@@ -169,6 +169,9 @@ use crate::heap::{self, GuestClass, LuaTableResource, LuaUserdataResource, Table
 #[path = "active_typed_callback_root_retirement.rs"]
 mod active_typed_callback_root_retirement;
 
+#[path = "active_typed_sibling_dispatch.rs"]
+mod active_typed_sibling_dispatch;
+
 /// The fixture the positive and resource-key control arms execute.
 const FIXTURE: &str = "active_typed_resource_transport.lua";
 /// The fixture whose only structural difference is the actual second argument.
@@ -223,6 +226,21 @@ const RETIRE_IMPORT: &str = "retire";
 const SWEEP_IMPORT: &str = "sweep";
 /// Producer-shaped gate whose compiled target result is `Bool(false)`.
 const FALSE_RETURN_GATE: usize = 11;
+/// Fixture and gate range for the sequential published-sibling slice.
+const SIBLING_FIXTURE: &str = "active_typed_sibling_dispatch.lua";
+/// The first gate mode that lowers through `patch_sibling_ir`. Existing modes
+/// never reach the sibling path.
+const SIBLING_GATE_BASE: usize = 14;
+/// The existing controlled write port, reached from inside the first
+/// finalizer body: it rewrites the receiver's real raw `__call` to the actual
+/// `second` candidate Arc held by the suspended parent frame.
+const SWAP_INSIDE_IMPORT: &str = "swap_inside";
+const SWAP_INSIDE_ENTRY_LABEL: &str = "swap-inside-enter";
+/// The in-body real collection performed by the second finalizer.
+const COLLECT_B_IMPORT: &str = "collect_b";
+const COLLECT_B_ENTRY_LABEL: &str = "collect-b-enter";
+/// The weak-value key of the independent in-body orphan.
+const B_ORPHAN_KEY: f64 = 4.0;
 
 /// The first statement of the two declared closures names them.
 const TARGET_LABEL: &str = "target-enter";
@@ -273,6 +291,8 @@ struct RunScope {
     witness: Witness,
     /// Compiled `CallValue` result local. Set only for the retirement arms.
     call_result_slot: Option<LocalSlot>,
+    /// The second compiled `CallValue` result local, for the sibling slice.
+    call_result_slot_b: Option<LocalSlot>,
 }
 
 fn with_run_scope<T>(vm: &mut Vm, body: impl FnOnce(&mut RunScope) -> T) -> T {
@@ -463,6 +483,9 @@ enum Arm {
     CallbackRootRetirement,
     CallbackRootOmission,
     CallbackRootFalseReturn,
+    SiblingDispatch,
+    SiblingOldReaderRefused,
+    SiblingPostReadReplaced,
 }
 
 impl Arm {
@@ -488,6 +511,9 @@ impl Arm {
             Arm::CallbackRootRetirement => "callback-root-retirement",
             Arm::CallbackRootOmission => "callback-root-omission",
             Arm::CallbackRootFalseReturn => "callback-root-false-return",
+            Arm::SiblingDispatch => "sibling-dispatch",
+            Arm::SiblingOldReaderRefused => "sibling-old-reader-refused",
+            Arm::SiblingPostReadReplaced => "sibling-post-read-replaced",
         }
     }
 
@@ -505,6 +531,9 @@ impl Arm {
             Arm::CallbackRootRetirement
             | Arm::CallbackRootOmission
             | Arm::CallbackRootFalseReturn => RETIREMENT_FIXTURE,
+            Arm::SiblingDispatch | Arm::SiblingOldReaderRefused | Arm::SiblingPostReadReplaced => {
+                SIBLING_FIXTURE
+            }
             _ => FIXTURE,
         }
     }
@@ -522,6 +551,9 @@ impl Arm {
             Arm::PublishedHeadProducerWrongSignature => 11,
             Arm::CallbackRootRetirement | Arm::CallbackRootFalseReturn => 12,
             Arm::CallbackRootOmission => 13,
+            Arm::SiblingDispatch => 14,
+            Arm::SiblingOldReaderRefused => 15,
+            Arm::SiblingPostReadReplaced => 16,
             _ => 0,
         }
     }
@@ -541,6 +573,9 @@ impl Arm {
             Arm::CallbackRootRetirement => 12,
             Arm::CallbackRootOmission => 13,
             Arm::CallbackRootFalseReturn => FALSE_RETURN_GATE,
+            Arm::SiblingDispatch => 14,
+            Arm::SiblingOldReaderRefused => 15,
+            Arm::SiblingPostReadReplaced => 16,
             _ => 0,
         }
     }
@@ -548,7 +583,19 @@ impl Arm {
     fn observes_call_result(self) -> bool {
         matches!(
             self,
-            Arm::CallbackRootRetirement | Arm::CallbackRootOmission | Arm::CallbackRootFalseReturn
+            Arm::CallbackRootRetirement
+                | Arm::CallbackRootOmission
+                | Arm::CallbackRootFalseReturn
+                | Arm::SiblingDispatch
+                | Arm::SiblingOldReaderRefused
+                | Arm::SiblingPostReadReplaced
+        )
+    }
+
+    fn sibling(self) -> bool {
+        matches!(
+            self,
+            Arm::SiblingDispatch | Arm::SiblingOldReaderRefused | Arm::SiblingPostReadReplaced
         )
     }
 }
@@ -747,6 +794,22 @@ fn transport_catalog() -> &'static Arc<HostApiCatalog> {
             Vec::new(),
             HostTypeSchema::Bool,
         ));
+        // The sequential published-sibling slice: the existing heap write
+        // port reached from inside the first finalizer body, and the real
+        // in-body collection performed by the second finalizer.
+        builder.function(HostFunctionSchema::with_return(
+            SWAP_INSIDE_IMPORT,
+            vec![HostParamSchema::value(
+                "receiver",
+                HostTypeSchema::Array(Box::new(HostTypeSchema::Int)),
+            )],
+            HostTypeSchema::Bool,
+        ));
+        builder.function(HostFunctionSchema::with_return(
+            COLLECT_B_IMPORT,
+            Vec::new(),
+            HostTypeSchema::Bool,
+        ));
         // One freshly issued LuaHeap table carrier, whose real shape is
         // `Array<Int>`.
         builder.function(HostFunctionSchema::with_return(
@@ -816,6 +879,18 @@ fn bind_hosts_for(vm: &mut Vm, retirement: bool) -> Result<(), VmError> {
             active_typed_callback_root_retirement::host_sweep,
         )?;
     }
+    registry.register_exact_static(
+        SWAP_INSIDE_IMPORT,
+        1,
+        catalog_schema(SWAP_INSIDE_IMPORT),
+        host_swap_inside,
+    )?;
+    registry.register_exact_static(
+        COLLECT_B_IMPORT,
+        0,
+        catalog_schema(COLLECT_B_IMPORT),
+        host_collect_b,
+    )?;
     registry.bind_vm_cached(vm)
 }
 
@@ -921,6 +996,80 @@ struct ProducerRecord {
     settled_after: [bool; 2],
 }
 
+/// One single-head read of B through the real parent continuation.
+#[derive(Clone, Debug)]
+struct SiblingReadRecord {
+    requested: UserdataRef,
+    requested_raw: i64,
+    payload: Option<UserdataRef>,
+    payload_raw: i64,
+    receiver_class: GuestClass,
+    receiver_is_issued: bool,
+    queue_before: Vec<(u64, u32, u32)>,
+    queue_after: Vec<(u64, u32, u32)>,
+    top_before: Option<heap::RootFrameId>,
+    top_after: Option<heap::RootFrameId>,
+    pending_before: Option<bool>,
+    pending_after: Option<bool>,
+    settled_before: Option<bool>,
+    settled_after: Option<bool>,
+    actual_head: Option<UserdataRef>,
+    actual_raw: Option<u64>,
+    closure: Option<heap::ClosureRef>,
+    metatable: Option<TableRef>,
+    callable: Option<std::sync::Weak<vm::CallableValue>>,
+    published_count: Option<usize>,
+    read_error: Option<String>,
+    old_reader_error: Option<String>,
+}
+
+/// The real heap write performed inside the first finalizer body.
+#[derive(Clone, Debug)]
+struct SiblingSwapRecord {
+    receiver: TableRef,
+    metatable: TableRef,
+    old_closure: Option<heap::ClosureRef>,
+    new_closure: heap::ClosureRef,
+    executing_prototype: Option<u32>,
+    parent_prototype: Option<u32>,
+    parent_parameter_slot: Option<u16>,
+    arc_matches_alternate: bool,
+    arc_matches_note: bool,
+}
+
+/// One real in-body collection executed by the second finalizer.
+#[derive(Clone, Debug)]
+struct SiblingCollectRecord {
+    frame: heap::RootFrameId,
+    top: Option<heap::RootFrameId>,
+    queue_len: usize,
+    published_count: usize,
+    orphan: TableRef,
+    weak_table: TableRef,
+    orphan_rooted: bool,
+    roots_before: u32,
+    roots_after_create: u32,
+    roots_after_clear: u32,
+    collections_before: u32,
+    collections_after: u32,
+    weak_cleared: bool,
+    orphan_dead: bool,
+    a_alive_before: bool,
+    a_alive_after: bool,
+    a_generation_before: u32,
+    a_generation_after: u32,
+    a_token_open_before: bool,
+    a_token_open_after: bool,
+    b_alive: bool,
+    b_token_open: bool,
+    b_generation: u32,
+    receiver_alive: bool,
+    sentinel_alive: bool,
+    frame_userdata: Option<UserdataRef>,
+    frame_closure: Option<heap::ClosureRef>,
+    frame_receiver: Option<TableRef>,
+}
+
 /// The first observation of one host callback. Recorded before any frame
 /// verification, resource probe, or error wrapping, from the live execution
 /// frames alone, so a later probe failure cannot erase whether the callback
@@ -994,6 +1143,9 @@ struct Witness {
     prepared: Option<PublishedPrepareRecord>,
     commits: Vec<PublishedCommitRecord>,
     producers: Vec<ProducerRecord>,
+    sibling_reads: Vec<SiblingReadRecord>,
+    sibling_swaps: Vec<SiblingSwapRecord>,
+    sibling_collects: Vec<SiblingCollectRecord>,
     issued_table: Option<Value>,
     issued_table_ref: Option<TableRef>,
     issued_userdata: Option<UserdataRef>,
@@ -1161,7 +1313,7 @@ fn host_mark(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
             })
             .flatten();
 
-        child_return = (label == "parent-after")
+        child_return = (label == "parent-after" || label == "parent-after-b")
             .then(|| {
                 current.and_then(|frame| {
                     let values =
@@ -1308,8 +1460,14 @@ fn host_mark(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         record.continuation = Some(probe_userdata(&host, raw)?);
     }
 
-    if label == "parent-after" {
-        let slot = with_run_scope(vm, |scope| scope.call_result_slot);
+    if label == "parent-after" || label == "parent-after-b" {
+        let slot = with_run_scope(vm, |scope| {
+            if label == "parent-after" {
+                scope.call_result_slot
+            } else {
+                scope.call_result_slot_b
+            }
+        });
         if let Some(slot) = slot {
             let (value, host_true) = {
                 let frames = vm.execution_frames();
@@ -1364,6 +1522,55 @@ fn compiled_call_result_slot(program: &Program) -> Option<LocalSlot> {
     None
 }
 
+/// The compiled result slots of the sibling parent's two `CallValue(2)` +
+/// `Stloc` pairs, in program order. The IR slot numbers are remapped into the
+/// compact parent frame, so this reads the actual instruction operands.
+fn compiled_parent_call_result_slots(program: &Program) -> Vec<LocalSlot> {
+    let parents: Vec<u32> = program
+        .callable_prototypes
+        .iter()
+        .enumerate()
+        .filter(|(_, prototype)| {
+            matches!(prototype.target, vm::CallableTarget::ScriptFunction(_))
+                && prototype.parameter_slots.len() == PUBLISHED_PARENT_PARAMS
+        })
+        .map(|(index, _)| index as u32)
+        .collect();
+    let [parent] = parents.as_slice() else {
+        return Vec::new();
+    };
+    let parent = *parent;
+    let code = &program.code;
+    let mut slots = Vec::new();
+    let mut ip = 0usize;
+    while ip < code.len() {
+        let Ok(op) = OpCode::try_from(code[ip]) else {
+            return Vec::new();
+        };
+        let next = ip + 1 + op.operand_len();
+        if next > code.len() {
+            return Vec::new();
+        }
+        if op == OpCode::CallValue && code[ip + 1] == CALL_ARGC {
+            let owners: Vec<_> = program
+                .function_regions
+                .iter()
+                .filter(|region| region.start_ip as usize <= ip && next <= region.end_ip as usize)
+                .collect();
+            if owners.len() == 1
+                && owners[0].prototype_id == Some(parent)
+                && next < code.len()
+                && OpCode::try_from(code[next]).ok() == Some(OpCode::Stloc)
+                && let Ok(slot) = LocalSlot::try_from(usize::from(code[next + 1]))
+            {
+                slots.push(slot);
+            }
+        }
+        ip = next;
+    }
+    slots
+}
+
 /// The raw handle of one guest token, through the formal Core constructor.
 fn raw_handle(raw: i64) -> vm::VmResult<ResourceHandle> {
     let raw =
@@ -1383,10 +1590,10 @@ fn host_note(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
     let chosen = match *mode {
         0 | 3 | 4 | 6 | 7 => target,
         5 => other,
-        // The producer arms still call the old selection once. Its staged mode
-        // is the published-head arm selector, and like every other published
-        // arm it names the written target candidate.
-        8..=13 => target,
+        // The producer and sibling arms still call the old selection once.
+        // Its staged mode is the published-head arm selector, and like every
+        // other published arm it names the written target candidate.
+        8..=16 => target,
         other_mode => {
             return Err(host_fault_error(format!(
                 "note mode {other_mode} is not a fixture arm"
@@ -1755,6 +1962,18 @@ fn host_produce(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         borrowed.get().userdata()
     };
 
+    // The sibling slice reuses this same exact static for the second stage.
+    // After A's commit has popped A and A's three roots have been released,
+    // the current published head is the one remaining B. The first call keeps
+    // the two-item read port; the second call uses the single-head port for
+    // the green/control arms or deliberately re-enters the old port for the
+    // business RED arm.
+    let (select, produce_index) =
+        with_run_scope(vm, |scope| (scope.select, scope.witness.producers.len()));
+    if select >= SIBLING_GATE_BASE && produce_index == 1 {
+        return produce_sibling_head(vm, receiver, token_raw, payload, &prepared);
+    }
+
     // The parent's own first parameter is the old fixture selection. Read its
     // prototype id and later its exact Arc identity by reference; no clone of
     // that candidate Arc is kept by this body.
@@ -1854,6 +2073,132 @@ fn host_produce(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
     ))))
 }
 
+/// The second `produce` in the sibling slice. It is the same exact static and
+/// the same exact Core typed return; only the queue read differs. The green
+/// and control arms use the single-head read of the unique current head B.
+/// The RED arm deliberately re-enters the original two-item read port so the
+/// business refusal is observed from the real queue instead of inferred.
+fn produce_sibling_head(
+    vm: &mut Vm,
+    receiver: &Value,
+    token_raw: i64,
+    payload: UserdataRef,
+    prepared: &PublishedPrepareRecord,
+) -> vm::VmResult<CallOutcome> {
+    let select = with_run_scope(vm, |scope| scope.select);
+    let requested = prepared.successor;
+    let requested_raw = prepared.successor_raw;
+    let mut record = SiblingReadRecord {
+        requested,
+        requested_raw,
+        payload: Some(payload),
+        payload_raw: token_raw,
+        receiver_class: GuestClass::Unissued,
+        receiver_is_issued: false,
+        queue_before: Vec::new(),
+        queue_after: Vec::new(),
+        top_before: None,
+        top_after: None,
+        pending_before: None,
+        pending_after: None,
+        settled_before: None,
+        settled_after: None,
+        actual_head: None,
+        actual_raw: None,
+        closure: None,
+        metatable: None,
+        callable: None,
+        published_count: None,
+        read_error: None,
+        old_reader_error: None,
+    };
+
+    let mut host = vm.host_context();
+    record.queue_before = heap::with_heap(&mut host, |heap| Ok(heap.pending_finalizer_records()))
+        .map_err(heap_fault)?;
+    record.receiver_class =
+        heap::with_heap(&mut host, |heap| Ok(heap.guest_class(receiver))).map_err(heap_fault)?;
+    let GuestClass::Table(receiver_ref) = record.receiver_class else {
+        return Err(host_fault_error(
+            "the sibling producer receiver is not the issued table carrier",
+        ));
+    };
+    record.receiver_is_issued = receiver_ref == prepared.receiver;
+
+    if select == 15 {
+        // The real original read port, with the real B payload and B token.
+        // It requires exactly two queued owners, so the one remaining B is
+        // refused before the flags, top frame, or any root are touched.
+        let error = read_published_typed_call_head(
+            &mut host,
+            receiver,
+            Some(payload),
+            u64::try_from(token_raw).unwrap_or(u64::MAX),
+            prepared.successor,
+            prepared.root_frame,
+        )
+        .err()
+        .ok_or_else(|| host_fault_error("the old two-item reader unexpectedly accepted B"))?;
+        record.queue_after =
+            heap::with_heap(&mut host, |heap| Ok(heap.pending_finalizer_records()))
+                .map_err(heap_fault)?;
+        record.top_before =
+            heap::with_heap(&mut host, |heap| Ok(heap.current_frame())).map_err(heap_fault)?;
+        record.top_after = record.top_before;
+        record.pending_before = Some(
+            heap::with_heap(&mut host, |heap| heap.slot_pending_finalizer(payload))
+                .map_err(heap_fault)?,
+        );
+        record.pending_after = record.pending_before;
+        record.settled_before = Some(
+            heap::with_heap(&mut host, |heap| heap.slot_finalizer_settled(payload))
+                .map_err(heap_fault)?,
+        );
+        record.settled_after = record.settled_before;
+        record.old_reader_error = Some(format!("{error:?}"));
+        let _ = host;
+        with_run_scope(vm, |scope| scope.witness.sibling_reads.push(record));
+        return Err(heap_fault(error));
+    }
+
+    let read = read_published_typed_call_head_single(
+        &mut host,
+        receiver,
+        Some(payload),
+        u64::try_from(token_raw).unwrap_or(u64::MAX),
+        prepared.root_frame,
+    )
+    .map_err(heap_fault)?;
+    if read.receiver != prepared.receiver {
+        return Err(host_fault_error(
+            "the single-head read resolved a different action receiver",
+        ));
+    }
+    record.queue_before = read.queue_before.clone();
+    record.queue_after = read.queue_after.clone();
+    record.top_before = read.top_frame_before;
+    record.top_after = read.top_frame_after;
+    record.pending_before = Some(read.pending_before);
+    record.pending_after = Some(read.pending_after);
+    record.settled_before = Some(read.settled_before);
+    record.settled_after = Some(read.settled_after);
+    record.actual_head = Some(read.userdata);
+    record.actual_raw = Some(read.raw_token);
+    record.closure = Some(read.closure);
+    record.metatable = Some(read.metatable);
+    record.callable = Some(read.callable.clone());
+    record.published_count = Some(read.published_count);
+    let _ = host;
+    let callable = read
+        .callable
+        .upgrade()
+        .ok_or_else(|| host_fault_error("the single published head callable is no longer live"))?;
+    with_run_scope(vm, |scope| scope.witness.sibling_reads.push(record));
+    Ok(CallOutcome::Return(CallReturn::one(Value::Callable(
+        callable,
+    ))))
+}
+
 /// Installs the exact target `Arc` into the receiver's own metatable raw
 /// `__call` record, the same heap admission the controlled field import runs,
 /// and pins that installed closure generation in the prepared witness.
@@ -1935,9 +2280,333 @@ fn host_swap(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         return Err(host_fault_error("swap expects the owner and the callable"));
     };
     let select = with_run_scope(vm, |scope| scope.select);
-    if select == 6 || select == 10 {
+    if select == 6 || select == 10 || select == 16 {
         install_guest_callable_into_raw_call(vm, owner, target).map_err(heap_fault)?;
     }
+    Ok(CallOutcome::Return(CallReturn::one(Value::Bool(true))))
+}
+
+/// The existing controlled write port, reached from inside the first
+/// finalizer body.
+///
+/// The only operand is the issued receiver carrier. The replacement Arc is
+/// read from the suspended parent frame's own `second` parameter slot; this
+/// body never receives a marker or a fabricated callable. It records both the
+/// real executing prototype of the first finalizer and the parent prototype
+/// whose slot supplied the Arc, then performs the same heap admission the
+/// controlled field import uses. A ties the installed Arc to the exact guest
+/// `second` Arc the fixture wrote at the call site.
+fn host_swap_inside(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
+    let entry = frame_entry(vm, SWAP_INSIDE_ENTRY_LABEL);
+    with_run_scope(vm, |scope| scope.witness.entries.push(entry));
+
+    let [receiver] = args else {
+        return Err(host_fault_error(
+            "swap_inside expects the issued receiver carrier",
+        ));
+    };
+    let (executing_prototype, parent_prototype, parent_parameter_slot, alternate) = {
+        let frames = vm.execution_frames();
+        let program = vm.program();
+        let locals = vm.locals();
+        let current = frames
+            .last()
+            .ok_or_else(|| host_fault_error("swap_inside requires the executing finalizer"))?;
+        let parent = frames
+            .iter()
+            .rev()
+            .nth(1)
+            .ok_or_else(|| host_fault_error("swap_inside requires the suspended parent"))?;
+        let parent_prototype = parent
+            .prototype_id
+            .and_then(|id| program.callable_prototypes.get(id as usize))
+            .ok_or_else(|| host_fault_error("the parent prototype is missing"))?;
+        if parent_prototype.parameter_slots.len() != PUBLISHED_PARENT_PARAMS {
+            return Err(host_fault_error(
+                "swap_inside runs under the published parent frame",
+            ));
+        }
+        let slot = *parent_prototype
+            .parameter_slots
+            .get(PUBLISHED_ALTERNATE_SLOT)
+            .ok_or_else(|| host_fault_error("the parent has no second candidate slot"))?;
+        let absolute = parent
+            .local_base
+            .checked_add(usize::from(slot))
+            .ok_or_else(|| host_fault_error("the parent second slot overflows"))?;
+        let Value::Callable(alternate) = locals
+            .get(absolute)
+            .cloned()
+            .ok_or_else(|| host_fault_error("the parent second slot is empty"))?
+        else {
+            return Err(host_fault_error(
+                "the parent second slot does not hold the alternate closure",
+            ));
+        };
+        (
+            current.prototype_id,
+            parent.prototype_id,
+            Some(slot),
+            alternate,
+        )
+    };
+
+    let prepared = with_run_scope(vm, |scope| scope.witness.prepared.clone())
+        .ok_or_else(|| host_fault_error("swap_inside requires the prepared published head"))?;
+    let arc_matches_note = with_run_scope(vm, |scope| {
+        scope
+            .witness
+            .picks
+            .first()
+            .is_some_and(|pick| match &pick.second {
+                Value::Callable(note) => Arc::ptr_eq(note, &alternate),
+                _ => false,
+            })
+    });
+    {
+        let mut host = vm.host_context();
+        let class = heap::with_heap(&mut host, |heap| Ok(heap.guest_class(receiver)))
+            .map_err(heap_fault)?;
+        let GuestClass::Table(receiver_ref) = class else {
+            return Err(host_fault_error(
+                "swap_inside expects the issued receiver table",
+            ));
+        };
+        if receiver_ref != prepared.receiver {
+            return Err(host_fault_error(
+                "swap_inside expects the prepared receiver table",
+            ));
+        }
+    }
+
+    install_guest_callable_into_raw_call(vm, receiver, &Value::Callable(Arc::clone(&alternate)))
+        .map_err(heap_fault)?;
+
+    let (metatable, new_closure, arc_matches_alternate) = {
+        let mut host = vm.host_context();
+        let metatable = heap::with_heap(&mut host, |heap| heap.metatable(prepared.receiver))
+            .map_err(heap_fault)?
+            .ok_or_else(|| host_fault_error("the receiver has no metatable"))?;
+        let new_closure = heap::with_heap(&mut host, |heap| {
+            heap.named_closure_edge(metatable, "__call")
+        })
+        .map_err(heap_fault)?;
+        let stored = heap::with_heap(&mut host, |heap| heap.closure_callable(new_closure))
+            .map_err(heap_fault)?;
+        let arc_matches_alternate = Arc::ptr_eq(&stored, &alternate);
+        (metatable, new_closure, arc_matches_alternate)
+    };
+    let record = SiblingSwapRecord {
+        receiver: prepared.receiver,
+        metatable,
+        old_closure: prepared.call_closure,
+        new_closure,
+        executing_prototype,
+        parent_prototype,
+        parent_parameter_slot,
+        arc_matches_alternate,
+        arc_matches_note,
+    };
+    with_run_scope(vm, |scope| scope.witness.sibling_swaps.push(record));
+    Ok(CallOutcome::Return(CallReturn::one(Value::Bool(true))))
+}
+
+/// One real collection executed inside the second finalizer body.
+///
+/// The running frame is the B commit frame. The body creates one independent
+/// weak-value orphan under a fresh weak table, roots the weak table in the
+/// still-open prepare frame's fourth slot, and runs the real collector. The
+/// record captures: the old A generation is dead and its token is closed; the
+/// running B, its token, and the receiver are alive; the collection really
+/// cleared the unrooted orphan; and the B frame's three roots are unchanged.
+fn host_collect_b(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
+    let entry = frame_entry(vm, COLLECT_B_ENTRY_LABEL);
+    with_run_scope(vm, |scope| scope.witness.entries.push(entry));
+    if !args.is_empty() {
+        return Err(host_fault_error("collect_b takes no arguments"));
+    }
+    let prepared = with_run_scope(vm, |scope| scope.witness.prepared.clone())
+        .ok_or_else(|| host_fault_error("collect_b requires the prepared published head"))?;
+    let commit = with_run_scope(vm, |scope| {
+        scope
+            .witness
+            .commits
+            .iter()
+            .rev()
+            .find(|commit| commit.outcome.is_ok())
+            .cloned()
+    })
+    .ok_or_else(|| host_fault_error("collect_b requires a successful commit"))?;
+    let (frame, _roots) = commit.outcome.clone().map_err(|error| {
+        host_fault_error(format!("collect_b requires a successful commit: {error}"))
+    })?;
+    let taken = commit
+        .taken_userdata
+        .ok_or_else(|| host_fault_error("collect_b requires the committed payload"))?;
+    if taken != prepared.successor {
+        return Err(host_fault_error(
+            "collect_b must run inside the last published B",
+        ));
+    }
+    let raw_a = raw_handle(prepared.userdata_raw)?;
+    let raw_b = raw_handle(prepared.successor_raw)?;
+
+    let mut host = vm.host_context();
+    let top = heap::with_heap(&mut host, |heap| Ok(heap.current_frame())).map_err(heap_fault)?;
+    let queue_len = heap::pending_finalizer_count(&mut host).map_err(heap_fault)?;
+    let published_count = heap::pending_finalizer_published_count(&mut host).map_err(heap_fault)?;
+    let a_alive_before =
+        heap::with_heap(&mut host, |heap| Ok(heap.userdata_alive(prepared.userdata)))
+            .map_err(heap_fault)?;
+    let a_generation_before = heap::with_heap(&mut host, |heap| {
+        heap.slot_generation(prepared.userdata.slot())
+            .ok_or(heap::HeapError::StaleHandle)
+    })
+    .map_err(heap_fault)?;
+    let a_token_open_before = host
+        .typed_resource_with_key::<LuaUserdataResource>(raw_a, &LuaUserdataResource::key())
+        .is_ok();
+    let orphan = {
+        let value = heap::publish_guest(&mut host).map_err(heap_fault)?;
+        let class =
+            heap::with_heap(&mut host, |heap| Ok(heap.guest_class(&value))).map_err(heap_fault)?;
+        let GuestClass::Table(orphan) = class else {
+            return Err(host_fault_error(
+                "collect_b's weak orphan must be an issued heap table",
+            ));
+        };
+        orphan
+    };
+    if orphan == prepared.weak_table || orphan == prepared.receiver || orphan == prepared.sentinel {
+        return Err(host_fault_error("collect_b's orphan must be a fresh table"));
+    }
+    heap::with_heap(&mut host, |heap| heap.set_edge(orphan, 1, orphan)).map_err(heap_fault)?;
+    let weak_table = heap::with_heap(&mut host, |heap| heap.alloc()).map_err(heap_fault)?;
+    let weak_mode = heap::with_heap(&mut host, |heap| heap.alloc()).map_err(heap_fault)?;
+    heap::with_heap(&mut host, |heap| {
+        heap.set_mode_scalar(weak_mode, Value::string("v"))
+    })
+    .map_err(heap_fault)?;
+    heap::with_heap(&mut host, |heap| {
+        heap.set_metatable(weak_table, Some(weak_mode))
+    })
+    .map_err(heap_fault)?;
+    heap::with_heap(&mut host, |heap| {
+        heap.set_number_edge(weak_table, B_ORPHAN_KEY, orphan)
+    })
+    .map_err(heap_fault)?;
+    let roots_before =
+        heap::with_heap(&mut host, |heap| Ok(heap.stats().root_slots)).map_err(heap_fault)?;
+    if heap::with_heap(&mut host, |heap| heap.rooted_table(prepared.root_frame, 3))
+        .map_err(heap_fault)?
+        .is_some()
+    {
+        return Err(host_fault_error(
+            "collect_b's prepare-frame slot must be empty",
+        ));
+    }
+    heap::with_heap(&mut host, |heap| {
+        heap.write_root(prepared.root_frame, 3, weak_table)
+    })
+    .map_err(heap_fault)?;
+    let roots_after_create =
+        heap::with_heap(&mut host, |heap| Ok(heap.stats().root_slots)).map_err(heap_fault)?;
+    let orphan_rooted = heap::current_frame_roots_table(&host, orphan);
+    if orphan_rooted || roots_after_create != roots_before {
+        return Err(host_fault_error(
+            "collect_b's orphan must not be entered into a root frame",
+        ));
+    }
+    if heap::with_heap(&mut host, |heap| heap.rooted_table(prepared.root_frame, 3))
+        .map_err(heap_fault)?
+        != Some(weak_table)
+    {
+        return Err(host_fault_error(
+            "collect_b's weak table must occupy the prepare-frame slot",
+        ));
+    }
+    let collections_before =
+        heap::with_heap(&mut host, |heap| Ok(heap.stats().collections)).map_err(heap_fault)?;
+    heap::collect(&mut host).map_err(heap_fault)?;
+    let collections_after =
+        heap::with_heap(&mut host, |heap| Ok(heap.stats().collections)).map_err(heap_fault)?;
+    let weak_value = heap::with_heap(&mut host, |heap| {
+        heap.number_value(weak_table, B_ORPHAN_KEY)
+    })
+    .map_err(heap_fault)?;
+    let orphan_dead =
+        heap::with_heap(&mut host, |heap| Ok(!heap.alive(orphan))).map_err(heap_fault)?;
+    let a_alive_after =
+        heap::with_heap(&mut host, |heap| Ok(heap.userdata_alive(prepared.userdata)))
+            .map_err(heap_fault)?;
+    let a_generation_after = heap::with_heap(&mut host, |heap| {
+        heap.slot_generation(prepared.userdata.slot())
+            .ok_or(heap::HeapError::StaleHandle)
+    })
+    .map_err(heap_fault)?;
+    let a_token_open_after = host
+        .typed_resource_with_key::<LuaUserdataResource>(raw_a, &LuaUserdataResource::key())
+        .is_ok();
+    let b_alive = heap::with_heap(
+        &mut host,
+        |heap| Ok(heap.userdata_alive(prepared.successor)),
+    )
+    .map_err(heap_fault)?;
+    let b_generation = heap::with_heap(&mut host, |heap| {
+        heap.slot_generation(prepared.successor.slot())
+            .ok_or(heap::HeapError::StaleHandle)
+    })
+    .map_err(heap_fault)?;
+    let b_token_open = host
+        .typed_resource_with_key::<LuaUserdataResource>(raw_b, &LuaUserdataResource::key())
+        .is_ok();
+    let receiver_alive =
+        heap::with_heap(&mut host, |heap| Ok(heap.alive(prepared.receiver))).map_err(heap_fault)?;
+    let sentinel_alive =
+        heap::with_heap(&mut host, |heap| Ok(heap.alive(prepared.sentinel))).map_err(heap_fault)?;
+    let frame_userdata =
+        heap::with_heap(&mut host, |heap| heap.rooted_userdata(frame, 0)).map_err(heap_fault)?;
+    let frame_closure =
+        heap::with_heap(&mut host, |heap| heap.rooted_closure(frame, 1)).map_err(heap_fault)?;
+    let frame_receiver =
+        heap::with_heap(&mut host, |heap| heap.rooted_table(frame, 2)).map_err(heap_fault)?;
+    heap::with_heap(&mut host, |heap| heap.clear_root(prepared.root_frame, 3))
+        .map_err(heap_fault)?;
+    let roots_after_clear =
+        heap::with_heap(&mut host, |heap| Ok(heap.stats().root_slots)).map_err(heap_fault)?;
+    let _ = host;
+
+    let record = SiblingCollectRecord {
+        frame,
+        top,
+        queue_len,
+        published_count,
+        orphan,
+        weak_table,
+        orphan_rooted,
+        roots_before,
+        roots_after_create,
+        roots_after_clear,
+        collections_before,
+        collections_after,
+        weak_cleared: weak_value == Value::Null,
+        orphan_dead,
+        a_alive_before,
+        a_alive_after,
+        a_generation_before,
+        a_generation_after,
+        a_token_open_before,
+        a_token_open_after,
+        b_alive,
+        b_token_open,
+        b_generation,
+        receiver_alive,
+        sentinel_alive,
+        frame_userdata,
+        frame_closure,
+        frame_receiver,
+    };
+    with_run_scope(vm, |scope| scope.witness.sibling_collects.push(record));
     Ok(CallOutcome::Return(CallReturn::one(Value::Bool(true))))
 }
 
@@ -2145,6 +2814,11 @@ struct PatchReport {
     continuation_rewritten: bool,
     producer: bool,
     producer_import: Option<u16>,
+    /// The two real parent `CallValue(2)` sites of the sibling slice, in
+    /// program order. `call` keeps the first for the existing accessors.
+    sibling_calls: Vec<CallPatch>,
+    sibling_swap_inside: bool,
+    sibling_collect: bool,
 }
 
 impl SourcePlugin for TransportPlugin {
@@ -2359,6 +3033,9 @@ fn patch_ir(
     resolver: &HostCallResolver<'_>,
     gate_mode: usize,
 ) -> Result<PatchReport, ParseError> {
+    if gate_mode >= SIBLING_GATE_BASE {
+        return patch_sibling_ir(ir, resolver, gate_mode);
+    }
     let mut report = PatchReport::default();
     let gate = if gate_mode == 0 {
         None
@@ -2595,6 +3272,590 @@ fn patch_ir(
     // produces for `ToOwned` and keep the exact declared schema intact.
     strip_callable_copies(&mut ir.stmts);
     Ok(report)
+}
+
+/// The exact imports and structural patch plan for the sequential sibling
+/// slice. Every import is the same exact static the existing published arms
+/// use; `swap` is only present for the post-read-replacement control.
+struct SiblingImports<'a> {
+    produce: &'a PublishedImport,
+    admit: &'a PublishedImport,
+    commit: &'a PublishedImport,
+    retire: &'a PublishedImport,
+    swap_inside: &'a PublishedImport,
+    collect: &'a PublishedImport,
+    swap: Option<&'a PublishedImport>,
+}
+
+/// Inserts the two real sequential stages of the sibling slice into the real
+/// lowered chunk.
+///
+/// A keeps the existing two-item read port and the existing exclusive commit.
+/// After A returns and its three-slot frame is released, the same typed local
+/// is re-assigned from the single-head read of the now-unique current head B;
+/// the same exclusive commit re-reads that head; and the parent's own second
+/// `CallValue(2)` executes the replacement closure through the real child
+/// frame. No virtual third owner is queued.
+fn patch_sibling_ir(
+    ir: &mut FrontendIr,
+    resolver: &HostCallResolver<'_>,
+    gate_mode: usize,
+) -> Result<PatchReport, ParseError> {
+    let mut report = PatchReport::default();
+    let bind = insert_published_import(
+        ir,
+        resolver,
+        BIND_IMPORT,
+        &[TypeSchema::Unknown, TypeSchema::Unknown],
+        vm::ValueType::Bool,
+    )?;
+    let wrong = insert_published_import(ir, resolver, WRONG_TOKEN_IMPORT, &[], vm::ValueType::Int)?;
+    let produce = insert_published_import(
+        ir,
+        resolver,
+        PRODUCER_IMPORT,
+        &[
+            TypeSchema::Array(Box::new(TypeSchema::Int)),
+            TypeSchema::Resource(LuaUserdataResource::key()),
+        ],
+        vm::ValueType::Callable,
+    )?;
+    let admit = insert_published_import(
+        ir,
+        resolver,
+        PRECOMMIT_IMPORT,
+        &[
+            userdata_callable_schema(),
+            TypeSchema::Array(Box::new(TypeSchema::Int)),
+            TypeSchema::Resource(LuaUserdataResource::key()),
+        ],
+        vm::ValueType::Bool,
+    )?;
+    let commit = insert_published_import(
+        ir,
+        resolver,
+        COMMIT_IMPORT,
+        &[
+            userdata_callable_schema(),
+            TypeSchema::Array(Box::new(TypeSchema::Int)),
+            TypeSchema::Resource(LuaUserdataResource::key()),
+        ],
+        vm::ValueType::Bool,
+    )?;
+    let retire = insert_published_import(ir, resolver, RETIRE_IMPORT, &[], vm::ValueType::Bool)?;
+    let sweep = insert_published_import(ir, resolver, SWEEP_IMPORT, &[], vm::ValueType::Bool)?;
+    let swap_inside = insert_published_import(
+        ir,
+        resolver,
+        SWAP_INSIDE_IMPORT,
+        &[TypeSchema::Array(Box::new(TypeSchema::Int))],
+        vm::ValueType::Bool,
+    )?;
+    let collect =
+        insert_published_import(ir, resolver, COLLECT_B_IMPORT, &[], vm::ValueType::Bool)?;
+    let swap = if gate_mode == 16 {
+        Some(insert_published_import(
+            ir,
+            resolver,
+            SWAP_IMPORT,
+            &[TypeSchema::Unknown, TypeSchema::Unknown],
+            vm::ValueType::Bool,
+        )?)
+    } else {
+        None
+    };
+
+    let mut next_local = ir.locals;
+    // The chunk keeps its real `fault`/`tick`/`note` shape and the real parent
+    // call. Only the successor-token operand and the two private chunk calls
+    // are added, exactly as the existing published arms do.
+    if !patch_published_chunk(
+        &mut ir.stmts,
+        &bind,
+        &wrong,
+        BindChoice::Target,
+        &mut next_local,
+        &mut report,
+    )? {
+        return Err(patch_error(
+            "the sibling chunk is missing its fault, tick, target or parent call",
+        ));
+    }
+
+    let imports = SiblingImports {
+        produce: &produce,
+        admit: &admit,
+        commit: &commit,
+        retire: &retire,
+        swap_inside: &swap_inside,
+        collect: &collect,
+        swap: swap.as_ref(),
+    };
+    if !patch_sibling_closures(
+        &mut ir.stmts,
+        &imports,
+        gate_mode,
+        &mut next_local,
+        &mut report,
+    )? {
+        return Err(patch_error(
+            "the sibling chunk is missing its target, alternate, other or parent closure",
+        ));
+    }
+    if !insert_sweep_before_done(&mut ir.stmts, &sweep, &mut next_local)? {
+        return Err(patch_error(
+            "the sibling chunk has no done mark for the final guest collection",
+        ));
+    }
+
+    ir.locals = next_local;
+    report.producer = true;
+    report.producer_import = Some(produce.import_index);
+    strip_callable_copies(&mut ir.stmts);
+    Ok(report)
+}
+
+/// Declares the exact closure schemas and inserts the two in-body host calls:
+/// `swap_inside(recv)` in the first finalizer and `collect_b()` in the second.
+fn patch_sibling_closures(
+    stmts: &mut [Stmt],
+    imports: &SiblingImports<'_>,
+    gate_mode: usize,
+    next_local: &mut usize,
+    report: &mut PatchReport,
+) -> Result<bool, ParseError> {
+    for stmt in stmts.iter_mut() {
+        if let Stmt::Let {
+            declared_schema,
+            expr: Expr::Closure(closure),
+            ..
+        } = stmt
+        {
+            match closure_first_mark_label(closure) {
+                Some(TARGET_LABEL) => {
+                    *declared_schema = Some(userdata_callable_schema());
+                    if let Expr::Block { expr, .. } = closure.body.as_mut() {
+                        **expr = Expr::Bool(true);
+                    }
+                    insert_sibling_body_call(
+                        closure,
+                        imports.swap_inside,
+                        vec![Expr::Var(*closure.param_slots.first().ok_or_else(
+                            || patch_error("the target has no receiver slot"),
+                        )?)],
+                        next_local,
+                    )?;
+                    report.target_declared = true;
+                    report.sibling_swap_inside = true;
+                }
+                Some(ALTERNATE_LABEL) => {
+                    *declared_schema = Some(userdata_callable_schema());
+                    if let Expr::Block { expr, .. } = closure.body.as_mut() {
+                        **expr = Expr::Bool(true);
+                    }
+                    insert_sibling_body_call(closure, imports.collect, Vec::new(), next_local)?;
+                    report.alternate_declared = true;
+                    report.sibling_collect = true;
+                }
+                Some(OTHER_LABEL) => {
+                    *declared_schema = Some(table_callable_schema());
+                    report.other_declared = true;
+                }
+                _ => {}
+            }
+            if closure.param_slots.len() == PUBLISHED_PARENT_PARAMS {
+                patch_sibling_parent(closure, imports, gate_mode, next_local, report)?;
+                return Ok(true);
+            }
+        }
+        if let Stmt::Expr {
+            expr: Expr::Block { stmts, .. },
+            ..
+        } = stmt
+            && patch_sibling_closures(stmts, imports, gate_mode, next_local, report)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn insert_sibling_body_call(
+    closure: &mut ClosureExpr,
+    import: &PublishedImport,
+    args: Vec<Expr>,
+    next_local: &mut usize,
+) -> Result<(), ParseError> {
+    let slot = LocalSlot::try_from(*next_local)
+        .map_err(|_| patch_error("the sibling in-body result local overflows a slot"))?;
+    *next_local = next_local
+        .checked_add(1)
+        .ok_or_else(|| patch_error("too many locals for the sibling in-body call"))?;
+    let Expr::Block { stmts, .. } = closure.body.as_mut() else {
+        return Err(patch_error("the finalizer body is not a block"));
+    };
+    stmts.push(Stmt::Let {
+        index: slot,
+        declared_schema: None,
+        expr: Expr::Call(
+            import.import_index,
+            Vec::new(),
+            args,
+            Some(Box::new(import.resolution.clone())),
+            None,
+        ),
+        line: 0,
+    });
+    Ok(())
+}
+
+/// Flattens the private completion continuation into real sequential
+/// statements. The lowering emits one `Let completion = LocalCall` followed by
+/// an `if get(completion, 0)` continuation per admitted call; both branches
+/// are removed so the real call statements keep their order in one parent
+/// frame.
+fn collect_parent_call_slots(expr: &Expr, slots: &mut Vec<LocalSlot>) {
+    match expr {
+        Expr::Block { stmts, expr } => {
+            for stmt in stmts {
+                match stmt {
+                    Stmt::Let {
+                        index,
+                        expr: Expr::LocalCall(..),
+                        ..
+                    } => slots.push(*index),
+                    Stmt::Let { expr, .. } | Stmt::Expr { expr, .. } => {
+                        collect_parent_call_slots(expr, slots)
+                    }
+                    _ => {}
+                }
+            }
+            collect_parent_call_slots(expr, slots);
+        }
+        Expr::IfElse {
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_parent_call_slots(then_expr, slots);
+            collect_parent_call_slots(else_expr, slots);
+        }
+        _ => {}
+    }
+}
+
+fn flatten_parent_tail(expr: &Expr, slots: &[LocalSlot], out: &mut Vec<Stmt>) -> Expr {
+    match expr {
+        Expr::Block { stmts, expr } => {
+            out.extend(stmts.iter().cloned());
+            flatten_parent_tail(expr, slots, out)
+        }
+        Expr::IfElse {
+            condition,
+            then_expr,
+            ..
+        } if slots.iter().any(|slot| reads_completion(condition, *slot)) => {
+            flatten_parent_tail(then_expr, slots, out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Writes the sequential two-stage parent body.
+fn patch_sibling_parent(
+    closure: &mut ClosureExpr,
+    imports: &SiblingImports<'_>,
+    gate_mode: usize,
+    next_local: &mut usize,
+    report: &mut PatchReport,
+) -> Result<(), ParseError> {
+    let parameters = closure.param_slots.clone();
+    if parameters.len() != PUBLISHED_PARENT_PARAMS {
+        return Err(patch_error("the sibling parent parameter list changed"));
+    }
+    report.parent_parameters = parameters.clone();
+    let Expr::Block { stmts, expr: tail } = closure.body.as_mut() else {
+        return Err(patch_error("the sibling parent body is not a block"));
+    };
+
+    let mut completion_slots = Vec::new();
+    collect_parent_call_slots(
+        &Expr::Block {
+            stmts: stmts.clone(),
+            expr: tail.clone(),
+        },
+        &mut completion_slots,
+    );
+    let mut flat = Vec::new();
+    let final_expr = flatten_parent_tail(
+        &Expr::Block {
+            stmts: stmts.clone(),
+            expr: tail.clone(),
+        },
+        &completion_slots,
+        &mut flat,
+    );
+
+    let note_position = flat
+        .iter()
+        .position(|stmt| {
+            matches!(
+                stmt,
+                Stmt::Let {
+                    expr: Expr::Call(_, _, _, Some(resolution), _),
+                    ..
+                } if resolution.name == "note"
+            )
+        })
+        .ok_or_else(|| patch_error("the sibling parent has no note call"))?;
+
+    let typed_local = LocalSlot::try_from(*next_local)
+        .map_err(|_| patch_error("the sibling typed local overflows a slot"))?;
+    *next_local = next_local
+        .checked_add(1)
+        .ok_or_else(|| patch_error("too many locals for the sibling typed local"))?;
+    report.typed_local = Some(typed_local);
+    report.declared_schema = Some(userdata_callable_schema());
+
+    // Retarget both real dynamic calls onto the one typed local and bind each
+    // to its own completion slot. The two argument pairs are distinct: A uses
+    // the real typed payload token, B uses the queued successor's real token.
+    let mut calls = Vec::new();
+    for stmt in flat.iter_mut() {
+        let Stmt::Let {
+            index: completion,
+            expr: Expr::LocalCall(callee, _, args, _),
+            ..
+        } = stmt
+        else {
+            continue;
+        };
+        if *callee != parameters[PARENT_CALLEE_SLOT]
+            || args.len() != usize::from(CALL_ARGC)
+            || !is_slot_read(&args[0], parameters[PARENT_RECEIVER_SLOT])
+        {
+            continue;
+        }
+        let argument_slot = match &args[1] {
+            Expr::Var(slot) => *slot,
+            _ => {
+                return Err(patch_error(
+                    "the sibling dynamic call does not pass a declared argument slot",
+                ));
+            }
+        };
+        if argument_slot != parameters[PARENT_ARGUMENT_SLOT]
+            && argument_slot != parameters[PUBLISHED_WRONG_SLOT]
+        {
+            return Err(patch_error(
+                "the sibling dynamic call passes an unexpected argument slot",
+            ));
+        }
+        *callee = typed_local;
+        calls.push(CallPatch {
+            completion_slot: *completion,
+            written_callee: parameters[PARENT_CALLEE_SLOT],
+            typed_callee: typed_local,
+            argc: CALL_ARGC,
+            arg_slots: vec![parameters[PARENT_RECEIVER_SLOT], argument_slot],
+        });
+    }
+    if calls.len() != 2
+        || calls[0].arg_slots[1] != parameters[PARENT_ARGUMENT_SLOT]
+        || calls[1].arg_slots[1] != parameters[PUBLISHED_WRONG_SLOT]
+    {
+        return Err(patch_error(
+            "the sibling parent must own exactly two ordered dynamic calls",
+        ));
+    }
+    let call_a_position = flat
+        .iter()
+        .position(|stmt| {
+            matches!(
+                stmt,
+                Stmt::Let { index, expr: Expr::LocalCall(..), .. }
+                    if *index == calls[0].completion_slot
+            )
+        })
+        .ok_or_else(|| patch_error("the first sibling call disappeared"))?;
+    let call_b_position = flat
+        .iter()
+        .position(|stmt| {
+            matches!(
+                stmt,
+                Stmt::Let { index, expr: Expr::LocalCall(..), .. }
+                    if *index == calls[1].completion_slot
+            )
+        })
+        .ok_or_else(|| patch_error("the second sibling call disappeared"))?;
+    let after_a_position = flat
+        .iter()
+        .position(|stmt| {
+            matches!(
+                stmt,
+                Stmt::Let {
+                    expr: Expr::Call(_, _, args, Some(resolution), _),
+                    ..
+                } if resolution.name == "mark"
+                    && matches!(args.as_slice(), [Expr::String(label)] if label == "parent-after")
+            )
+        })
+        .ok_or_else(|| patch_error("the sibling parent has no parent-after mark"))?;
+    let after_b_position = flat
+        .iter()
+        .position(|stmt| {
+            matches!(
+                stmt,
+                Stmt::Let {
+                    expr: Expr::Call(_, _, args, Some(resolution), _),
+                    ..
+                } if resolution.name == "mark"
+                    && matches!(args.as_slice(), [Expr::String(label)] if label == "parent-after-b")
+            )
+        })
+        .ok_or_else(|| patch_error("the sibling parent has no parent-after-b mark"))?;
+    if !(note_position < call_a_position
+        && call_a_position < after_a_position
+        && after_a_position < call_b_position
+        && call_b_position < after_b_position)
+    {
+        return Err(patch_error(
+            "the sibling parent statements are not in the expected order",
+        ));
+    }
+
+    let mut new_stmts = Vec::with_capacity(flat.len() + 8);
+    for (position, stmt) in flat.into_iter().enumerate() {
+        if position == note_position + 1 {
+            // A: the existing two-item read port and the existing exclusive
+            // commit, on the one typed local the first CallValue consumes.
+            new_stmts.push(plain_call_stmt(
+                imports.produce,
+                vec![
+                    Expr::Var(parameters[PARENT_RECEIVER_SLOT]),
+                    Expr::Var(parameters[PARENT_ARGUMENT_SLOT]),
+                ],
+                Some(userdata_callable_schema()),
+                typed_local,
+            ));
+            new_stmts.push(plain_call_stmt(
+                imports.admit,
+                vec![
+                    Expr::Var(typed_local),
+                    Expr::Var(parameters[PARENT_RECEIVER_SLOT]),
+                    Expr::Var(parameters[PARENT_ARGUMENT_SLOT]),
+                ],
+                None,
+                fresh_slot(next_local, "sibling admit A")?,
+            ));
+            new_stmts.push(plain_call_stmt(
+                imports.commit,
+                vec![
+                    Expr::Var(typed_local),
+                    Expr::Var(parameters[PARENT_RECEIVER_SLOT]),
+                    Expr::Var(parameters[PARENT_ARGUMENT_SLOT]),
+                ],
+                None,
+                fresh_slot(next_local, "sibling commit A")?,
+            ));
+        }
+        new_stmts.push(stmt);
+        if position == after_a_position {
+            new_stmts.push(plain_call_stmt(
+                imports.retire,
+                Vec::new(),
+                None,
+                fresh_slot(next_local, "sibling retire A")?,
+            ));
+            // B: the same typed local is re-assigned from the single-head
+            // read of the unique current head. The read resolves the raw
+            // `__call` the first finalizer installed, and Core checks the
+            // exact callable schema before the store.
+            new_stmts.push(plain_call_stmt(
+                imports.produce,
+                vec![
+                    Expr::Var(parameters[PARENT_RECEIVER_SLOT]),
+                    Expr::Var(parameters[PUBLISHED_WRONG_SLOT]),
+                ],
+                Some(userdata_callable_schema()),
+                typed_local,
+            ));
+            if let Some(swap) = imports.swap {
+                // Post-read replacement control: the real heap write runs
+                // after the read and before the exclusive commit.
+                new_stmts.push(plain_call_stmt(
+                    swap,
+                    vec![
+                        Expr::Var(parameters[PARENT_RECEIVER_SLOT]),
+                        Expr::Var(parameters[PARENT_CALLEE_SLOT]),
+                    ],
+                    None,
+                    fresh_slot(next_local, "sibling post-read swap")?,
+                ));
+            }
+            new_stmts.push(plain_call_stmt(
+                imports.commit,
+                vec![
+                    Expr::Var(typed_local),
+                    Expr::Var(parameters[PARENT_RECEIVER_SLOT]),
+                    Expr::Var(parameters[PUBLISHED_WRONG_SLOT]),
+                ],
+                None,
+                fresh_slot(next_local, "sibling commit B")?,
+            ));
+        }
+        if position == after_b_position {
+            new_stmts.push(plain_call_stmt(
+                imports.retire,
+                Vec::new(),
+                None,
+                fresh_slot(next_local, "sibling retire B")?,
+            ));
+        }
+    }
+
+    report.sibling_calls = calls.clone();
+    report.call = calls.first().cloned();
+    report.continuation_rewritten = true;
+    if gate_mode == 16 && imports.swap.is_none() {
+        return Err(patch_error("the post-read replacement control has no swap"));
+    }
+    *closure.body = Expr::Block {
+        stmts: new_stmts,
+        expr: Box::new(final_expr),
+    };
+    Ok(())
+}
+
+fn fresh_slot(next_local: &mut usize, what: &str) -> Result<LocalSlot, ParseError> {
+    let slot = LocalSlot::try_from(*next_local)
+        .map_err(|_| patch_error(format!("the {what} result local overflows a slot")))?;
+    *next_local = next_local
+        .checked_add(1)
+        .ok_or_else(|| patch_error(format!("too many locals for the {what} result")))?;
+    Ok(slot)
+}
+
+/// One inserted call stored into a known local. `declared` is `Some` only for
+/// the typed callable store the following CallValue consumes.
+fn plain_call_stmt(
+    import: &PublishedImport,
+    args: Vec<Expr>,
+    declared: Option<TypeSchema>,
+    slot: LocalSlot,
+) -> Stmt {
+    Stmt::Let {
+        index: slot,
+        declared_schema: declared,
+        expr: Expr::Call(
+            import.import_index,
+            Vec::new(),
+            args,
+            Some(Box::new(import.resolution.clone())),
+            None,
+        ),
+        line: 0,
+    }
 }
 
 fn strip_callable_copies(stmts: &mut [Stmt]) {
@@ -3383,10 +4644,22 @@ fn run_arm(arm: Arm) -> ArmRun {
 
 fn run_compiled(compiled: CompiledArm) -> ArmRun {
     let arm = compiled.arm;
-    let call_result_slot = if arm.observes_call_result() {
-        compiled_call_result_slot(&compiled.program)
+    let (call_result_slot, call_result_slot_b) = if arm.sibling() {
+        // The IR completion slots are remapped into the compact parent frame.
+        // Read the two slots the compiled parent's own `CallValue` + `Stloc`
+        // pairs actually write, in program order.
+        let slots = compiled_parent_call_result_slots(&compiled.program);
+        assert_eq!(
+            slots.len(),
+            2,
+            "{}: the compiled parent must own two CallValue/Stloc pairs, saw {slots:?}",
+            arm.label()
+        );
+        (Some(slots[0]), Some(slots[1]))
+    } else if arm.observes_call_result() {
+        (compiled_call_result_slot(&compiled.program), None)
     } else {
-        None
+        (None, None)
     };
     let mut runtime = Vm::new_with_jit_config(
         compiled.program,
@@ -3404,6 +4677,7 @@ fn run_compiled(compiled: CompiledArm) -> ArmRun {
             select: arm.select(),
             witness: Witness::default(),
             call_result_slot,
+            call_result_slot_b,
         })
         .unwrap_or_else(|error| panic!("{}: run scope: {error:?}", arm.label()));
     }
@@ -5298,6 +6572,62 @@ fn heap_query<T>(
 ) -> T {
     let mut host = vm.host_context();
     heap::with_heap(&mut host, body).unwrap_or_else(|error| panic!("heap query: {error:?}"))
+}
+
+/// One read-only single-head pass over the published head. The heap owner
+/// performs every identity read and the before/after comparison; this wrapper
+/// only re-shapes its test-only view. The callable stays a `Weak`.
+#[derive(Clone)]
+struct PublishedTypedHeadReadSingle {
+    userdata: UserdataRef,
+    raw_token: u64,
+    metatable: TableRef,
+    receiver: TableRef,
+    closure: heap::ClosureRef,
+    callable: std::sync::Weak<vm::CallableValue>,
+    published_count: usize,
+    queue_before: Vec<(u64, u32, u32)>,
+    queue_after: Vec<(u64, u32, u32)>,
+    top_frame_before: Option<heap::RootFrameId>,
+    top_frame_after: Option<heap::RootFrameId>,
+    pending_before: bool,
+    pending_after: bool,
+    settled_before: bool,
+    settled_after: bool,
+}
+
+fn read_published_typed_call_head_single(
+    host: &mut vm::HostContext,
+    expected_receiver: &Value,
+    expected_payload: Option<UserdataRef>,
+    expected_token: u64,
+    expected_top: heap::RootFrameId,
+) -> Result<PublishedTypedHeadReadSingle, heap::HeapError> {
+    heap::with_heap(host, |heap| {
+        let read = heap.test_read_published_typed_call_head_single(
+            expected_receiver,
+            expected_payload,
+            expected_token,
+            expected_top,
+        )?;
+        Ok(PublishedTypedHeadReadSingle {
+            userdata: read.call.userdata,
+            raw_token: read.call.raw_token,
+            metatable: read.call.metatable,
+            receiver: read.call.receiver,
+            closure: read.call.closure,
+            callable: read.call.callable,
+            published_count: read.call.published_count,
+            queue_before: read.queue_before,
+            queue_after: read.queue_after,
+            top_frame_before: read.top_frame_before,
+            top_frame_after: read.top_frame_after,
+            pending_before: read.pending_before,
+            pending_after: read.pending_after,
+            settled_before: read.settled_before,
+            settled_after: read.settled_after,
+        })
+    })
 }
 
 /// One read-only view of the current published head for the typed commit

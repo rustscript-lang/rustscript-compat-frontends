@@ -194,7 +194,128 @@ impl LuaHeap {
             settled_after,
         })
     }
+}
 
+/// Test-only read view of one read-only single-head pass over the published
+/// typed table-call head.
+///
+/// Unlike [`TestPublishedTypedCallRead`], this pass requires exactly one
+/// queued owner: the current published head itself. It is the read a parent
+/// continuation uses for a second sibling after the first has been committed
+/// and its three roots retired. The nested [`TestPublishedTypedCall`] carries
+/// the same `Weak` callable identity as the snapshot; the surrounding fields
+/// prove the pass did not move the queue, the pending/settled flags, or the
+/// top root frame.
+#[derive(Clone)]
+pub struct TestPublishedTypedHeadRead {
+    pub call: TestPublishedTypedCall,
+    pub queue_before: Vec<(u64, u32, u32)>,
+    pub queue_after: Vec<(u64, u32, u32)>,
+    pub top_frame_before: Option<RootFrameId>,
+    pub top_frame_after: Option<RootFrameId>,
+    pub pending_before: bool,
+    pub pending_after: bool,
+    pub settled_before: bool,
+    pub settled_after: bool,
+}
+
+impl LuaHeap {
+    /// Test-only read-only producer entry for the last published typed head.
+    ///
+    /// The queue must contain exactly the current published head and nothing
+    /// else; a saved mark or Release tail is refused before the queue is read.
+    /// The one record's live slot must still bind its exact generation, kind,
+    /// pending flag, and raw handle; the typed token stored for that userdata
+    /// must name the same raw handle; the current raw `__gc` must still resolve
+    /// to a live table receiver with its own raw `__call` closure; and the
+    /// receiver operand must be the exact array Arc the heap issued for the
+    /// action receiver. The same fields are re-read and compared, so a pass
+    /// that consumed the record, settled the generation, or opened a root
+    /// frame is refused instead of returning a credential. No strong `Arc` is
+    /// created here and no guest code runs.
+    pub fn test_read_published_typed_call_head_single(
+        &self,
+        expected_receiver: &Value,
+        expected_payload: Option<UserdataRef>,
+        expected_token: u64,
+        expected_top: RootFrameId,
+    ) -> Result<TestPublishedTypedHeadRead, HeapError> {
+        if self.has_sweep_tail() {
+            return Err(HeapError::SweepPending);
+        }
+        if self.has_saved_mark() {
+            return Err(HeapError::MarkActive);
+        }
+        let queue_before = self.pending_finalizer_records();
+        let [head] = queue_before.as_slice() else {
+            return Err(HeapError::Scope(
+                "lua typed published head read requires exactly one queued owner".to_string(),
+            ));
+        };
+        let userdata = UserdataRef::userdata(self.domain, head.1, head.2);
+        if Some(userdata) != expected_payload {
+            return Err(HeapError::TokenMismatch);
+        }
+        let top_frame_before = self.current_frame();
+        if top_frame_before != Some(expected_top) {
+            return Err(HeapError::Scope(
+                "lua typed published head read requires the prepared root frame".to_string(),
+            ));
+        }
+        let pending_before = self.slot_pending_finalizer(userdata)?;
+        let settled_before = self.slot_finalizer_settled(userdata)?;
+        if !pending_before || settled_before {
+            return Err(HeapError::Scope(
+                "lua typed published head read requires the owner pending and unsettled"
+                    .to_string(),
+            ));
+        }
+
+        let call = self.test_snapshot_published_typed_call()?;
+        if call.userdata != userdata || call.raw_token != expected_token {
+            return Err(HeapError::TokenMismatch);
+        }
+        if self.guest_class(expected_receiver) != GuestClass::Table(call.receiver) {
+            return Err(HeapError::WrongKind);
+        }
+        let Value::Array(operand) = expected_receiver else {
+            return Err(HeapError::WrongKind);
+        };
+        let Value::Array(issued) = self.issued_value(call.receiver)? else {
+            return Err(HeapError::StaleHandle);
+        };
+        if !Arc::ptr_eq(operand, &issued) {
+            return Err(HeapError::WrongKind);
+        }
+
+        let queue_after = self.pending_finalizer_records();
+        let top_frame_after = self.current_frame();
+        let pending_after = self.slot_pending_finalizer(userdata)?;
+        let settled_after = self.slot_finalizer_settled(userdata)?;
+        if queue_after != queue_before
+            || top_frame_after != top_frame_before
+            || pending_after != pending_before
+            || settled_after != settled_before
+        {
+            return Err(HeapError::Scope(
+                "lua typed published head read mutated the queue, flags, or root frame".to_string(),
+            ));
+        }
+        Ok(TestPublishedTypedHeadRead {
+            call,
+            queue_before,
+            queue_after,
+            top_frame_before,
+            top_frame_after,
+            pending_before,
+            pending_after,
+            settled_before,
+            settled_after,
+        })
+    }
+}
+
+impl LuaHeap {
     /// Test-only exclusive typed commit for the published table-call head.
     ///
     /// The caller supplies only the actual parent-frame operands: the exact

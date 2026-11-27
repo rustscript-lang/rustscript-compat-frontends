@@ -23,51 +23,62 @@ const ORPHAN_KEY: f64 = 2.0;
 const CLEARED_PREPARE_KEY: f64 = 1.0;
 
 #[derive(Clone, Debug)]
-struct ExitRecord {
-    frame: heap::RootFrameId,
-    prepare_frame: heap::RootFrameId,
-    top_before: heap::RootFrameId,
-    top_after: heap::RootFrameId,
-    roots_before: u32,
-    roots_after: u32,
-    collections_before: u32,
-    collections_after: u32,
-    scan_before: heap::ScanMeter,
-    scan_after: heap::ScanMeter,
-    tail_before: bool,
-    tail_after: bool,
-    mark_before: bool,
-    mark_after: bool,
-    token_open_before: bool,
-    borrowed_userdata: UserdataRef,
-    weak_before: TableRef,
-    receiver_before: TableRef,
-    sentinel_before: TableRef,
-    weak_after: TableRef,
-    receiver_after: TableRef,
-    sentinel_after: TableRef,
-    stale_userdata: bool,
-    stale_closure: bool,
-    stale_receiver: bool,
+pub(super) struct ExitRecord {
+    pub(super) frame: heap::RootFrameId,
+    pub(super) prepare_frame: heap::RootFrameId,
+    pub(super) top_before: heap::RootFrameId,
+    pub(super) top_after: heap::RootFrameId,
+    pub(super) roots_before: u32,
+    pub(super) roots_after: u32,
+    pub(super) collections_before: u32,
+    pub(super) collections_after: u32,
+    pub(super) scan_before: heap::ScanMeter,
+    pub(super) scan_after: heap::ScanMeter,
+    pub(super) tail_before: bool,
+    pub(super) tail_after: bool,
+    pub(super) mark_before: bool,
+    pub(super) mark_after: bool,
+    pub(super) token_open_before: bool,
+    pub(super) borrowed_userdata: UserdataRef,
+    pub(super) weak_before: TableRef,
+    pub(super) receiver_before: TableRef,
+    pub(super) sentinel_before: TableRef,
+    pub(super) weak_after: TableRef,
+    pub(super) receiver_after: TableRef,
+    pub(super) sentinel_after: TableRef,
+    pub(super) stale_userdata: bool,
+    pub(super) stale_closure: bool,
+    pub(super) stale_receiver: bool,
+    /// The exact payload this retire's latest successful commit took. For the
+    /// first stage it is A; for the second sibling stage it is B.
+    pub(super) expected_userdata: UserdataRef,
 }
 
 #[derive(Clone, Debug)]
-struct SweepRecord {
-    orphan: TableRef,
-    orphan_rooted: bool,
-    roots_before: u32,
-    roots_after_create: u32,
-    collections_before: u32,
-    collections_after: u32,
-    weak_cleared: bool,
-    prepare_key_still_null: bool,
-    orphan_dead: bool,
+pub(super) struct SweepRecord {
+    pub(super) orphan: TableRef,
+    pub(super) orphan_rooted: bool,
+    pub(super) roots_before: u32,
+    pub(super) roots_after_create: u32,
+    pub(super) collections_before: u32,
+    pub(super) collections_after: u32,
+    pub(super) weak_cleared: bool,
+    pub(super) prepare_key_still_null: bool,
+    pub(super) orphan_dead: bool,
+    pub(super) successor_alive: bool,
+    pub(super) successor_generation: u32,
+    pub(super) successor_token_open: bool,
+    pub(super) receiver_alive: bool,
+    pub(super) queue_len: usize,
 }
 
 #[derive(Clone, Debug, Default)]
-struct RetirementScope {
-    exit: Option<ExitRecord>,
-    sweep: Option<SweepRecord>,
+pub(super) struct RetirementScope {
+    pub(super) exit: Option<ExitRecord>,
+    /// Every exact retire that ran, in order. Existing arms have one; the
+    /// sequential sibling slice has A's and B's.
+    pub(super) retires: Vec<ExitRecord>,
+    pub(super) sweep: Option<SweepRecord>,
 }
 
 fn with_retirement<T>(
@@ -142,6 +153,9 @@ pub(super) fn host_retire(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutco
             "retire only leaves the current top frame, which must be this commit",
         ));
     }
+    let expected_userdata = commit
+        .taken_userdata
+        .ok_or_else(|| host_fault_error("retire requires the commit's taken userdata"))?;
     let rooted_user = heap::with_heap(&mut host, |heap| Ok(heap.rooted_userdata(frame, 0)))
         .map_err(heap_fault)?
         .map_err(heap_fault)?;
@@ -151,9 +165,9 @@ pub(super) fn host_retire(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutco
     let rooted_receiver = heap::with_heap(&mut host, |heap| Ok(heap.rooted_table(frame, 2)))
         .map_err(heap_fault)?
         .map_err(heap_fault)?;
-    if rooted_user != Some(prepared.userdata) {
+    if rooted_user != Some(expected_userdata) {
         return Err(host_fault_error(
-            "the commit frame's first root is not the live userdata A",
+            "the commit frame's first root is not the commit's payload",
         ));
     }
     let Some(closure) = rooted_closure else {
@@ -201,17 +215,19 @@ pub(super) fn host_retire(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutco
         let host = vm.host_context();
         let borrowed = host
             .borrow_resource_with_key::<LuaUserdataResource>(
-                raw_handle(prepared.userdata_raw)?,
+                raw_handle(commit.token_raw)?,
                 &LuaUserdataResource::key(),
             )
             .map_err(|error| {
-                host_fault_error(format!("A token must still borrow before retire: {error}"))
+                host_fault_error(format!(
+                    "the commit's token must still borrow before retire: {error}"
+                ))
             })?;
         borrowed.get().userdata()
     };
-    if borrowed_userdata != prepared.userdata {
+    if borrowed_userdata != expected_userdata {
         return Err(host_fault_error(
-            "the live token borrow does not name userdata A",
+            "the live token borrow does not name the commit's payload",
         ));
     }
 
@@ -310,12 +326,14 @@ pub(super) fn host_retire(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutco
         stale_userdata: true,
         stale_closure: true,
         stale_receiver: true,
+        expected_userdata,
     };
     // End this host borrow before the next host_context() call.
     {
         let _host = host;
     }
     with_retirement(vm, |scope| {
+        scope.retires.push(record.clone());
         scope.exit = Some(record);
     })?;
     Ok(CallOutcome::Return(CallReturn::one(Value::Bool(true))))
@@ -390,6 +408,27 @@ pub(super) fn host_sweep(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcom
     .map_err(heap_fault)?;
     let orphan_dead =
         heap::with_heap(&mut host, |heap| Ok(!heap.alive(orphan))).map_err(heap_fault)?;
+    let successor_alive =
+        heap::with_heap(
+            &mut host,
+            |heap| Ok(heap.userdata_alive(prepared.successor)),
+        )
+        .map_err(heap_fault)?;
+    let successor_generation = heap::with_heap(&mut host, |heap| {
+        heap.slot_generation(prepared.successor.slot())
+            .ok_or(heap::HeapError::StaleHandle)
+    })
+    .map_err(heap_fault)?;
+    let successor_token_open = host
+        .typed_resource_with_key::<LuaUserdataResource>(
+            raw_handle(prepared.successor_raw)?,
+            &LuaUserdataResource::key(),
+        )
+        .is_ok();
+    let receiver_alive =
+        heap::with_heap(&mut host, |heap| Ok(heap.alive(prepared.receiver))).map_err(heap_fault)?;
+    let queue_len = heap::with_heap(&mut host, |heap| Ok(heap.pending_finalizer_records().len()))
+        .map_err(heap_fault)?;
     let record = SweepRecord {
         orphan,
         orphan_rooted,
@@ -400,6 +439,11 @@ pub(super) fn host_sweep(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcom
         weak_cleared: weak_value == Value::Null,
         prepare_key_still_null: prepare_key == Value::Null && prepare_after == Value::Null,
         orphan_dead,
+        successor_alive,
+        successor_generation,
+        successor_token_open,
+        receiver_alive,
+        queue_len,
     };
     // End this host borrow before the next host_context() call.
     {
@@ -411,7 +455,7 @@ pub(super) fn host_sweep(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcom
     Ok(CallOutcome::Return(CallReturn::one(Value::Bool(true))))
 }
 
-fn take_retirement(run: &mut ArmRun) -> RetirementScope {
+pub(super) fn take_retirement(run: &mut ArmRun) -> RetirementScope {
     let mut host = run.vm.host_context();
     host.take_scope_state::<RetirementScope>()
         .unwrap_or_else(|| {
@@ -422,7 +466,7 @@ fn take_retirement(run: &mut ArmRun) -> RetirementScope {
         })
 }
 
-fn token_borrows(run: &mut ArmRun, raw: i64) -> bool {
+pub(super) fn token_borrows(run: &mut ArmRun, raw: i64) -> bool {
     let Ok(raw) = u64::try_from(raw) else {
         return false;
     };
