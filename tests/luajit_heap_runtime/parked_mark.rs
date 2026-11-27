@@ -20079,3 +20079,367 @@ fn abandoned_deferred_edge_queue_drains_one_metered_record_per_member() {
         "a two-member abandoned queue charges two drain units"
     );
 }
+
+fn late_mode_links(heap: &super::LuaHeap, table: TableRef) -> (u64, Option<u32>, Option<u32>) {
+    let slot = &heap.slots[table.slot() as usize];
+    (
+        slot.late_mode_epoch,
+        slot.late_mode_prev,
+        slot.late_mode_next,
+    )
+}
+
+fn drain_parked(parked: &mut ParkedMark<'_>) -> super::ScanMeter {
+    for _ in 0..256 {
+        let view = parked.pulse(64);
+        assert_eq!(view.meter.sweep_edge_checks, 0, "a pulse must not sweep");
+        assert_eq!(
+            view.meter.mark_passes, 1,
+            "drain stays in the original pass"
+        );
+        if view.finished {
+            return view.meter;
+        }
+    }
+    panic!("mark did not finish within the late-mode drain bound");
+}
+
+struct AbandonedModeChain {
+    old_head: TableRef,
+    old_successor: TableRef,
+    weak_owner: TableRef,
+    weak_orphan: TableRef,
+    strong_owner: TableRef,
+    strong_child: TableRef,
+    owner: TableRef,
+    gate: TableRef,
+    gate_record: u32,
+    queued_epoch: u64,
+}
+
+fn plant_abandoned_mode_chain() -> (LuaHeap, AbandonedModeChain) {
+    let mut heap = LuaHeap::new(limits(64, 16, 96));
+    let (boundary, mut parked) = plant_deferred_boundary(&mut heap);
+    pause_at(&mut parked, boundary.gate.slot(), boundary.gate_record);
+    let old_head = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("old mode head");
+    let old_successor = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("old mode successor");
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(old_head, Value::string("v")))
+        .expect("queue the old mode head through the setter");
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(old_successor, Value::string("k")))
+        .expect("queue the old mode successor through the setter");
+    let queued_epoch =
+        parked.with_saved_heap(|heap| heap.slots[old_head.slot() as usize].late_mode_epoch);
+    let head_links = parked.with_saved_heap(|heap| late_mode_links(heap, old_head));
+    let successor_links = parked.with_saved_heap(|heap| late_mode_links(heap, old_successor));
+    assert_eq!(
+        head_links,
+        (queued_epoch, None, Some(old_successor.slot())),
+        "the setter must link the live head before it is popped"
+    );
+    assert_eq!(
+        successor_links,
+        (queued_epoch, Some(old_head.slot()), None),
+        "the setter must link the live successor before it is popped"
+    );
+    assert!(queued_epoch != 0, "the queued stamp must be a real round");
+    drop(parked);
+    assert!(
+        heap.saved_mark_query().is_none(),
+        "dropping without park abandons the first round"
+    );
+    assert_eq!(
+        late_mode_links(&heap, old_head),
+        head_links,
+        "abandon must keep the unpopped mode head link"
+    );
+    assert_eq!(
+        late_mode_links(&heap, old_successor),
+        successor_links,
+        "abandon must keep the unpopped mode successor link"
+    );
+    let weak_mode = heap.alloc().expect("independent weak mode");
+    heap.set_mode_scalar(weak_mode, Value::string("v"))
+        .expect("write the independent weak mode");
+    let weak_owner = heap.alloc().expect("independent weak owner");
+    heap.set_metatable(weak_owner, Some(weak_mode))
+        .expect("attach the independent weak mode");
+    let weak_orphan = heap.alloc().expect("independent weak orphan");
+    heap.set_named_edge(weak_owner, "orphan", weak_orphan)
+        .expect("hold the orphan only through the weak owner");
+    let strong_owner = heap.alloc().expect("strong owner");
+    let strong_child = heap.alloc().expect("strong child");
+    heap.set_named_edge(strong_owner, "child", strong_child)
+        .expect("hold the strong child");
+    let frame = heap.enter_roots(2).expect("collection roots");
+    heap.write_root(frame, 0, weak_owner)
+        .expect("root the weak owner");
+    heap.write_root(frame, 1, strong_owner)
+        .expect("root the strong owner");
+    (
+        heap,
+        AbandonedModeChain {
+            old_head,
+            old_successor,
+            weak_owner,
+            weak_orphan,
+            strong_owner,
+            strong_child,
+            owner: boundary.owner,
+            gate: boundary.gate,
+            gate_record: boundary.gate_record,
+            queued_epoch,
+        },
+    )
+}
+
+fn start_reused_mode_round<'a>(
+    heap: &'a mut LuaHeap,
+    chain: &AbandonedModeChain,
+    reuse: bool,
+) -> ParkedMark<'a> {
+    if reuse {
+        heap.rescan_epoch = u64::MAX;
+    }
+    let _ = heap.take_scan_meter();
+    let _ = chain;
+    ParkedMark::start(heap).expect("second mark")
+}
+
+#[test]
+fn late_mode_reused_stamp_release_before_reset_visit_keeps_the_empty_chain() {
+    let (mut heap, chain) = plant_abandoned_mode_chain();
+    let mut parked = start_reused_mode_round(&mut heap, &chain, true);
+    assert_eq!(
+        parked.phase_name(),
+        "start",
+        "rollback happens before Reset"
+    );
+    assert_eq!(
+        parked.meter().node_slot_visits,
+        0,
+        "Reset has not visited the old mode slot"
+    );
+    let before = parked.with_saved_heap(|heap| late_mode_links(heap, chain.old_successor));
+    let before_ends = parked.with_saved_heap(|heap| heap.saved_late_mode_ends());
+    assert_eq!(
+        before,
+        (chain.queued_epoch, Some(chain.old_head.slot()), None),
+        "the new round still has the real abandoned neighbour, ends {before_ends:?}"
+    );
+    assert_eq!(
+        before_ends,
+        Some((None, None)),
+        "the new round has not opened a mode chain"
+    );
+    parked
+        .with_saved_heap(|heap| heap.rollback(chain.old_head))
+        .expect("release the abandoned mode head");
+    let after = parked.with_saved_heap(|heap| late_mode_links(heap, chain.old_successor));
+    let ends = parked.with_saved_heap(|heap| heap.saved_late_mode_ends());
+    assert_eq!(
+        (after.1, after.2, ends),
+        (Some(chain.old_head.slot()), None, Some((None, None))),
+        "an empty mode chain must not adopt or rewrite the old neighbour: links {after:?} head_tail {ends:?}"
+    );
+    let meter = drain_parked(&mut parked);
+    assert_eq!(
+        meter.mode_late_parsed, 0,
+        "the empty chain does not late-parse the old successor"
+    );
+    parked.complete().expect("sweep the empty-chain round");
+    drop(parked);
+    assert!(
+        !heap.alive(chain.weak_orphan),
+        "the independent weak orphan is cleared by its own mode parse"
+    );
+    assert!(
+        heap.alive(chain.strong_child),
+        "the strong child stays reachable"
+    );
+    assert!(heap.alive(chain.weak_owner), "the weak owner stays rooted");
+}
+
+#[test]
+fn late_mode_reused_stamp_release_after_reset_drops_the_current_parse() {
+    let (mut heap, chain) = plant_abandoned_mode_chain();
+    let mut parked = start_reused_mode_round(&mut heap, &chain, true);
+    pause_at(&mut parked, chain.gate.slot(), chain.gate_record);
+    assert_eq!(
+        parked.phase_name(),
+        "gray",
+        "the current mode work starts after Reset"
+    );
+    let stale =
+        parked.with_saved_heap(|heap| heap.slots[chain.old_head.slot() as usize].late_mode_epoch);
+    let mode = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("current mode table");
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(mode, Value::string("v")))
+        .expect("queue the current mode through the setter");
+    parked
+        .with_saved_heap(|heap| heap.set_metatable(chain.owner, Some(mode)))
+        .expect("attach the current mode to the discovered owner");
+    let value = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("current weak value");
+    parked
+        .with_saved_heap(|heap| heap.set_named_edge(chain.owner, "held", value))
+        .expect("defer the current value while the mode is unread");
+    let queued = parked.with_saved_heap(|heap| heap.saved_late_mode_ends());
+    assert_eq!(
+        queued,
+        Some((Some(mode.slot()), Some(mode.slot()))),
+        "the setter queued only the current mode before rollback"
+    );
+    parked
+        .with_saved_heap(|heap| heap.rollback(chain.old_head))
+        .expect("release the abandoned mode head after Reset");
+    let ends = parked.with_saved_heap(|heap| heap.saved_late_mode_ends());
+    let meter = drain_parked(&mut parked);
+    let mode_round = parked.with_saved_heap(|heap| heap.slots[mode.slot() as usize].mode_round);
+    let epoch = parked.with_saved_heap(|heap| heap.rescan_epoch);
+    parked.complete().expect("sweep the current-mode round");
+    drop(parked);
+    let value_alive = heap.alive(value);
+    let child_alive = heap.alive(chain.strong_child);
+    let orphan_alive = heap.alive(chain.weak_orphan);
+    assert!(
+        !value_alive && mode_round == epoch,
+        "the current weak value must be collected only after its mode is parsed: alive {value_alive} mode_round {mode_round} epoch {epoch} stale {stale} parsed {} cancels {} registrations {} head_tail {ends:?} child {child_alive} orphan {orphan_alive}",
+        meter.mode_late_parsed,
+        meter.mode_late_cancels,
+        meter.mode_late_registrations
+    );
+    assert!(child_alive, "the strong child stays reachable");
+    assert!(!orphan_alive, "the independent weak orphan still clears");
+}
+
+#[test]
+fn late_mode_same_round_member_release_keeps_the_queued_successor() {
+    let mut heap = LuaHeap::new(limits(64, 16, 96));
+    let weak_mode = heap.alloc().expect("independent weak mode");
+    heap.set_mode_scalar(weak_mode, Value::string("v"))
+        .expect("write the independent weak mode");
+    let weak_owner = heap.alloc().expect("independent weak owner");
+    heap.set_metatable(weak_owner, Some(weak_mode))
+        .expect("attach the independent weak mode");
+    let weak_orphan = heap.alloc().expect("independent weak orphan");
+    heap.set_named_edge(weak_owner, "orphan", weak_orphan)
+        .expect("hold the orphan only through the weak owner");
+    let strong_owner = heap.alloc().expect("strong owner");
+    let strong_child = heap.alloc().expect("strong child");
+    heap.set_named_edge(strong_owner, "child", strong_child)
+        .expect("hold the strong child");
+    let (boundary, mut parked) = plant_deferred_boundary(&mut heap);
+    let frame = parked
+        .with_saved_heap(|heap| heap.enter_roots(2))
+        .expect("collection roots");
+    parked
+        .with_saved_heap(|heap| heap.write_root(frame, 0, weak_owner))
+        .expect("root the weak owner");
+    parked
+        .with_saved_heap(|heap| heap.write_root(frame, 1, strong_owner))
+        .expect("root the strong owner");
+    pause_at(&mut parked, boundary.gate.slot(), boundary.gate_record);
+    let head = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("current mode head");
+    let successor = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("current mode successor");
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(head, Value::string("k")))
+        .expect("queue the current head");
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(successor, Value::string("v")))
+        .expect("queue the current successor");
+    parked
+        .with_saved_heap(|heap| heap.set_metatable(boundary.owner, Some(successor)))
+        .expect("attach the successor mode");
+    let value = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("successor weak value");
+    parked
+        .with_saved_heap(|heap| heap.set_named_edge(boundary.owner, "held", value))
+        .expect("defer the successor value");
+    parked
+        .with_saved_heap(|heap| heap.rollback(head))
+        .expect("release the current mode head");
+    let links = parked.with_saved_heap(|heap| late_mode_links(heap, successor));
+    let ends = parked.with_saved_heap(|heap| heap.saved_late_mode_ends());
+    assert_eq!(
+        (links.1, links.2, ends),
+        (
+            None,
+            None,
+            Some((Some(successor.slot()), Some(successor.slot())))
+        ),
+        "releasing the real head must leave the successor as the current chain: links {links:?} head_tail {ends:?}"
+    );
+    let meter = drain_parked(&mut parked);
+    parked.complete().expect("sweep the same-round release");
+    drop(parked);
+    assert!(
+        !heap.alive(value),
+        "the remaining member's weak mode still collects its value, parsed {}",
+        meter.mode_late_parsed
+    );
+    assert!(
+        !heap.alive(weak_orphan),
+        "the independent weak orphan clears"
+    );
+    assert!(heap.alive(strong_child), "the strong child stays reachable");
+}
+
+#[test]
+fn late_mode_reused_stamp_controls_keep_their_own_outcomes() {
+    let (mut heap, chain) = plant_abandoned_mode_chain();
+    let mut parked = start_reused_mode_round(&mut heap, &chain, false);
+    let round_epoch = parked.with_saved_heap(|heap| heap.rescan_epoch);
+    assert_ne!(
+        round_epoch, chain.queued_epoch,
+        "the control round must not reuse the abandoned stamp"
+    );
+    parked
+        .with_saved_heap(|heap| heap.rollback(chain.old_head))
+        .expect("release a non-matching mode head");
+    let after = parked.with_saved_heap(|heap| late_mode_links(heap, chain.old_successor));
+    let ends = parked.with_saved_heap(|heap| heap.saved_late_mode_ends());
+    assert_eq!(
+        (after.1, after.2, ends),
+        (Some(chain.old_head.slot()), None, Some((None, None))),
+        "a distinct stamp must not rewrite the old neighbour: links {after:?} head_tail {ends:?}"
+    );
+    drain_parked(&mut parked);
+    parked.complete().expect("sweep the distinct-stamp control");
+    drop(parked);
+    assert!(!heap.alive(chain.weak_orphan));
+    assert!(heap.alive(chain.strong_child));
+    drop(heap);
+
+    let (mut heap, chain) = plant_abandoned_mode_chain();
+    let mut parked = start_reused_mode_round(&mut heap, &chain, true);
+    pause_at(&mut parked, chain.gate.slot(), chain.gate_record);
+    let value = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("strong value");
+    parked
+        .with_saved_heap(|heap| heap.set_named_edge(chain.strong_owner, "held", value))
+        .expect("keep the value through a strong owner");
+    drain_parked(&mut parked);
+    parked.complete().expect("sweep the no-mode-change control");
+    drop(parked);
+    assert!(
+        heap.alive(value),
+        "a value with no mode change stays reachable through the strong owner"
+    );
+    assert!(!heap.alive(chain.weak_orphan));
+    assert!(heap.alive(chain.strong_child));
+}

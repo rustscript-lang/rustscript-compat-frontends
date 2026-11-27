@@ -1110,13 +1110,13 @@ fn step_reset(heap: &mut LuaHeap, state: &mut MarkState) -> bool {
     }
     let index = state.index;
     // Every slot the round may reuse loses the ordinary Gray tag, both Gray
-    // neighbour links, this slot's weak-start/rescan membership tag, and any
-    // late-target queue tag in the existing per-slot Reset unit. The stamp can
-    // wrap and be reused by a later round, so flags or links left by an
-    // abandoned mark must never join the new round's rescan scheduling or its
-    // late-target list. The rescan header and cursor and the late-mode,
-    // late-owner, and deferred-edge queues are elsewhere and are not touched
-    // here.
+    // neighbour links, this slot's weak-start/rescan membership tag, and the
+    // late-target and late-mode queue tags in the existing per-slot Reset unit.
+    // The stamp can wrap and be reused by a later round, so flags or links left
+    // by an abandoned mark must never join the new round's rescan scheduling,
+    // its late-target list, or its late-mode list. The rescan header and cursor
+    // and the late-owner and deferred-edge queues are elsewhere and are not
+    // touched here.
     {
         let stored = &mut heap.slots[index];
         clear_gray_slot(stored);
@@ -1127,6 +1127,9 @@ fn step_reset(heap: &mut LuaHeap, state: &mut MarkState) -> bool {
         stored.late_target_epoch = 0;
         stored.late_target_prev = None;
         stored.late_target_next = None;
+        stored.late_mode_epoch = 0;
+        stored.late_mode_prev = None;
+        stored.late_mode_next = None;
         if let SlotState::Live { marked } = &mut stored.state {
             *marked = false;
         }
@@ -1673,21 +1676,33 @@ pub(super) fn release_late_slot(state: Option<&mut MarkState>, slots: &mut [Slot
     let target_epoch = stored.late_target_epoch;
     let target_prev = stored.late_target_prev;
     let target_next = stored.late_target_next;
-    if mode_epoch == epoch {
+    // A matching stamp is not membership. The header must name this node, or
+    // the recorded predecessor must really link to it under the same stamp.
+    // An empty header is not an open chain: a stale head must not adopt its
+    // old successor or rewrite that neighbour. A nonempty header that names a
+    // different node is likewise left alone.
+    let chain_open = mode_epoch == epoch && state.late_mode_head.is_some();
+    let linked_head = chain_open && state.late_mode_head == Some(index);
+    let linked_prev = chain_open
+        && mode_prev.is_some_and(|prev| {
+            slots.get(prev as usize).is_some_and(|prev_slot| {
+                prev_slot.late_mode_epoch == epoch && prev_slot.late_mode_next == Some(index)
+            })
+        });
+    if linked_head || linked_prev {
         let prev = mode_prev;
         let next = mode_next;
-        match prev {
-            Some(prev) => {
-                if let Some(prev) = slots.get_mut(prev as usize) {
-                    prev.late_mode_next = next;
-                }
-            }
-            None => state.late_mode_head = next,
+        if linked_head {
+            state.late_mode_head = next;
+        } else if let Some(prev) = prev
+            && let Some(prev_slot) = slots.get_mut(prev as usize)
+        {
+            prev_slot.late_mode_next = next;
         }
         match next {
             Some(next) => {
-                if let Some(next) = slots.get_mut(next as usize) {
-                    next.late_mode_prev = prev;
+                if let Some(next_slot) = slots.get_mut(next as usize) {
+                    next_slot.late_mode_prev = prev;
                 }
             }
             None => state.late_mode_tail = prev,
@@ -3274,6 +3289,14 @@ impl LuaHeap {
                 || state.discover_on
                 || state.has_late_work(),
         ))
+    }
+
+    /// Late-mode queue ends. Reads the saved header only. Does not walk, unlink,
+    /// or write.
+    #[cfg(test)]
+    pub fn saved_late_mode_ends(&self) -> Option<(Option<u32>, Option<u32>)> {
+        let state = self.mark.as_ref()?;
+        Some((state.late_mode_head, state.late_mode_tail))
     }
 
     /// Phase, pending bit, cursor owner slot, cursor record, and gray length.
