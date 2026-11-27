@@ -991,6 +991,27 @@ fn assert_collect_inside_b(run: &ArmRun, a_survives_its_own_frame: bool) {
         "{}: the original independent outer sentinel is still rooted by the prepare frame",
         run.arm.label()
     );
+    assert_eq!(
+        record.receiver_child_after,
+        Some(prepared.receiver_child),
+        "{}: the receiver's exclusive child subgraph keeps its exact identity",
+        run.arm.label()
+    );
+    assert!(
+        record.receiver_child_self_cycle,
+        "{}: the exclusive child subgraph's self-cycle is still readable",
+        run.arm.label()
+    );
+    assert!(
+        record.receiver_child_alive,
+        "{}: the exclusive child is alive after the real collection",
+        run.arm.label()
+    );
+    assert!(
+        !record.receiver_child_rooted,
+        "{}: the exclusive child subgraph did not become a root of this body",
+        run.arm.label()
+    );
 }
 
 #[test]

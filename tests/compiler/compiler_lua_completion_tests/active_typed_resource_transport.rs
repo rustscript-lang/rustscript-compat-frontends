@@ -241,6 +241,9 @@ const COLLECT_B_IMPORT: &str = "collect_b";
 const COLLECT_B_ENTRY_LABEL: &str = "collect-b-enter";
 /// The weak-value key of the independent in-body orphan.
 const B_ORPHAN_KEY: f64 = 4.0;
+/// The receiver's exclusive child subgraph key. The child is reachable only
+/// through the issued receiver; it is never separately rooted.
+const RECEIVER_CHILD_KEY: f64 = 9.0;
 
 /// The first statement of the two declared closures names them.
 const TARGET_LABEL: &str = "target-enter";
@@ -954,6 +957,11 @@ struct PublishedPrepareRecord {
     call_closure: Option<heap::ClosureRef>,
     weak_table: TableRef,
     sentinel: TableRef,
+    /// One fresh child table with a self-cycle, attached only to the issued
+    /// receiver. It has no other incoming edge and is never written into a
+    /// root frame, so any survival proves transitive reachability through the
+    /// receiver.
+    receiver_child: TableRef,
     root_frame: heap::RootFrameId,
     published_count: usize,
     queue_len: usize,
@@ -1149,6 +1157,13 @@ struct SiblingCollectRecord {
     receiver_carrier_is_issued: bool,
     receiver_rooted_in_prepare: bool,
     sentinel_rooted_in_prepare: bool,
+    /// The receiver's exclusive child subgraph, read back after the real
+    /// collection. The edge is keyed on the issued receiver and the child has
+    /// a self-cycle; neither the child nor the cycle is separately rooted.
+    receiver_child_after: Option<TableRef>,
+    receiver_child_self_cycle: bool,
+    receiver_child_alive: bool,
+    receiver_child_rooted: bool,
 }
 
 /// The first observation of one host callback. Recorded before any frame
@@ -1935,6 +1950,27 @@ fn host_build_published_head(vm: &mut Vm) -> vm::VmResult<CallOutcome> {
     })
     .map_err(heap_fault)?;
     let sentinel = heap::with_heap(&mut host, |heap| heap.alloc()).map_err(heap_fault)?;
+    // One exclusive child subgraph: a fresh issued table with a self-cycle,
+    // attached only to the issued receiver. It is not rooted on its own.
+    let receiver_child = {
+        let value = heap::publish_guest(&mut host).map_err(heap_fault)?;
+        let class =
+            heap::with_heap(&mut host, |heap| Ok(heap.guest_class(&value))).map_err(heap_fault)?;
+        let GuestClass::Table(child) = class else {
+            return Err(host_fault_error(
+                "prepare's receiver child must be an issued heap table",
+            ));
+        };
+        child
+    };
+    heap::with_heap(&mut host, |heap| {
+        heap.set_number_edge(receiver_child, 1.0, receiver_child)
+    })
+    .map_err(heap_fault)?;
+    heap::with_heap(&mut host, |heap| {
+        heap.set_number_edge(receiver_ref, RECEIVER_CHILD_KEY, receiver_child)
+    })
+    .map_err(heap_fault)?;
     let root_frame = heap::with_heap(&mut host, |heap| heap.enter_roots(4)).map_err(heap_fault)?;
     heap::with_heap(&mut host, |heap| heap.write_root(root_frame, 0, weak_table))
         .map_err(heap_fault)?;
@@ -1992,6 +2028,7 @@ fn host_build_published_head(vm: &mut Vm) -> vm::VmResult<CallOutcome> {
         call_closure: None,
         weak_table,
         sentinel,
+        receiver_child,
         root_frame,
         published_count,
         queue_len,
@@ -2850,6 +2887,38 @@ fn host_collect_b(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         heap::with_heap(&mut host, |heap| heap.rooted_table(prepared.root_frame, 2))
             .map_err(heap_fault)?
             == Some(prepared.sentinel);
+    // The exclusive child subgraph is reachable only through the receiver. It
+    // must be the same child, still readable through its self-cycle, and must
+    // not have been written into a root frame by this body.
+    let receiver_child_value = heap::with_heap(&mut host, |heap| {
+        heap.number_value(prepared.receiver, RECEIVER_CHILD_KEY)
+    })
+    .map_err(heap_fault)?;
+    let receiver_child_after =
+        match heap::with_heap(
+            &mut host,
+            |heap| Ok(heap.guest_class(&receiver_child_value)),
+        )
+        .map_err(heap_fault)?
+        {
+            GuestClass::Table(child) => Some(child),
+            _ => None,
+        };
+    let receiver_child_self_cycle = {
+        let value = heap::with_heap(&mut host, |heap| {
+            heap.number_value(prepared.receiver_child, 1.0)
+        })
+        .map_err(heap_fault)?;
+        matches!(
+            heap::with_heap(&mut host, |heap| Ok(heap.guest_class(&value)))
+                .map_err(heap_fault)?,
+            GuestClass::Table(child) if child == prepared.receiver_child
+        )
+    };
+    let receiver_child_alive =
+        heap::with_heap(&mut host, |heap| Ok(heap.alive(prepared.receiver_child)))
+            .map_err(heap_fault)?;
+    let receiver_child_rooted = heap::current_frame_roots_table(&host, prepared.receiver_child);
     let frame_userdata =
         heap::with_heap(&mut host, |heap| heap.rooted_userdata(frame, 0)).map_err(heap_fault)?;
     let frame_closure =
@@ -2897,6 +2966,10 @@ fn host_collect_b(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         receiver_carrier_is_issued,
         receiver_rooted_in_prepare,
         sentinel_rooted_in_prepare,
+        receiver_child_after,
+        receiver_child_self_cycle,
+        receiver_child_alive,
+        receiver_child_rooted,
     };
     with_run_scope(vm, |scope| scope.witness.sibling_collects.push(record));
     Ok(CallOutcome::Return(CallReturn::one(Value::Bool(true))))
