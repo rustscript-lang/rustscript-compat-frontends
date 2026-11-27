@@ -54,8 +54,49 @@ pub(super) struct ExitRecord {
     pub(super) expected_userdata: UserdataRef,
 }
 
+/// The shared weak orphan B's body issued, read at the later sweep before that
+/// sweep collects. Every field is sampled from the live heap at this point, so
+/// the same original handle, the same weak edge, liveness, and "no collection
+/// ran since B issued it" are observed rather than inferred.
+#[derive(Clone, Debug)]
+pub(super) struct BodyOrphanBefore {
+    /// The original handle B's body recorded, slot and generation intact.
+    pub(super) handle: TableRef,
+    pub(super) weak_table: TableRef,
+    pub(super) weak_key: f64,
+    /// The original weak edge still names this exact issued table.
+    pub(super) weak_matches: bool,
+    /// The recorded slot still carries the recorded generation.
+    pub(super) slot_matches: bool,
+    pub(super) alive: bool,
+    pub(super) rooted: bool,
+    /// The shared weak-value table is still the prepare frame's own root, so
+    /// the container outlives B without any root added for the orphan.
+    pub(super) prepare_weak_rooted: bool,
+    pub(super) collections_at_issue: u32,
+    pub(super) collections_before: u32,
+}
+
+/// The same shared weak orphan after that one real sweep ran. Only the facts
+/// this sweep can change are sampled; the identity was fixed by the pre-sweep
+/// sample above.
+#[derive(Clone, Debug)]
+pub(super) struct BodyOrphanAfter {
+    /// The original weak edge no longer names anything.
+    pub(super) weak_cleared: bool,
+    /// The original generation is no longer live.
+    pub(super) alive: bool,
+    /// The slot's generation after the sweep.
+    pub(super) generation: Option<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct SweepRecord {
+    /// The shared weak orphan B's body issued, sampled at this same sweep just
+    /// before and just after its one real collection. `None` for every arm
+    /// that does not run the last published B body.
+    pub(super) body_orphan_before: Option<BodyOrphanBefore>,
+    pub(super) body_orphan_after: Option<BodyOrphanAfter>,
     pub(super) orphan: TableRef,
     pub(super) orphan_rooted: bool,
     pub(super) orphan_alive_before: bool,
@@ -398,6 +439,11 @@ pub(super) fn host_sweep(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcom
     }
     let prepared = super::with_run_scope(vm, |scope| scope.witness.prepared.clone())
         .ok_or_else(|| host_fault_error("sweep requires the prepared published head"))?;
+    // The shared weak orphan the last published B body issued, if this arm ran
+    // that body. Its handle is the one B recorded; this sweep never creates a
+    // stand-in for it.
+    let body_weak =
+        super::with_run_scope(vm, |scope| scope.witness.sibling_body_weaks.last().cloned());
     let mut host = vm.host_context();
     if heap::with_heap(&mut host, |heap| Ok(heap.saved_tail_state().is_some()))
         .map_err(heap_fault)?
@@ -461,11 +507,71 @@ pub(super) fn host_sweep(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcom
     .map_err(heap_fault)?;
     let orphan_alive_before =
         heap::with_heap(&mut host, |heap| Ok(heap.alive(orphan))).map_err(heap_fault)?;
+    // Sample the shared weak orphan B's body issued, at the one boundary this
+    // arm allows: B has already returned (and, where the arm retires, its frame
+    // is already gone), the later sweep has not collected yet. The sample keeps
+    // B's original handle, the original weak edge, liveness, the root facts,
+    // and the real collection counter, so "alive, unrooted, and not collected
+    // since issue" is observed here rather than assumed.
+    let body_orphan_before = match &body_weak {
+        Some(body) => {
+            let weak_value = heap::with_heap(&mut host, |heap| {
+                heap.number_value(body.weak_table, body.weak_key)
+            })
+            .map_err(heap_fault)?;
+            let weak_matches = matches!(
+                heap::with_heap(&mut host, |heap| Ok(heap.guest_class(&weak_value)))
+                    .map_err(heap_fault)?,
+                GuestClass::Table(seen) if seen == body.orphan
+            );
+            let slot_matches = heap::with_heap(&mut host, |heap| {
+                Ok(heap.slot_generation(body.orphan.slot()))
+            })
+            .map_err(heap_fault)?
+                == Some(body.orphan.generation());
+            Some(BodyOrphanBefore {
+                handle: body.orphan,
+                weak_table: body.weak_table,
+                weak_key: body.weak_key,
+                weak_matches,
+                slot_matches,
+                alive: heap::with_heap(&mut host, |heap| Ok(heap.alive(body.orphan)))
+                    .map_err(heap_fault)?,
+                rooted: heap::current_frame_roots_table(&host, body.orphan),
+                prepare_weak_rooted: heap::with_heap(&mut host, |heap| {
+                    heap.rooted_table(prepared.root_frame, 0)
+                })
+                .map_err(heap_fault)?
+                    == Some(body.weak_table),
+                collections_at_issue: body.collections,
+                collections_before,
+            })
+        }
+        None => None,
+    };
     // The guest path collects here, after the unrooted weak orphan exists and
     // before done. This import does not leave roots.
     heap::collect(&mut host).map_err(heap_fault)?;
     let collections_after =
         heap::with_heap(&mut host, |heap| Ok(heap.stats().collections)).map_err(heap_fault)?;
+    let body_orphan_after = match &body_weak {
+        Some(body) => {
+            let weak_value = heap::with_heap(&mut host, |heap| {
+                heap.number_value(body.weak_table, body.weak_key)
+            })
+            .map_err(heap_fault)?;
+            Some(BodyOrphanAfter {
+                weak_cleared: weak_value == Value::Null,
+                alive: heap::with_heap(&mut host, |heap| Ok(heap.alive(body.orphan)))
+                    .map_err(heap_fault)?,
+                generation: heap::with_heap(&mut host, |heap| {
+                    Ok(heap.slot_generation(body.orphan.slot()))
+                })
+                .map_err(heap_fault)?,
+            })
+        }
+        None => None,
+    };
     let weak_value = heap::with_heap(&mut host, |heap| {
         heap.number_value(prepared.weak_table, ORPHAN_KEY)
     })
@@ -512,6 +618,8 @@ pub(super) fn host_sweep(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcom
     let queue_len = heap::with_heap(&mut host, |heap| Ok(heap.pending_finalizer_records().len()))
         .map_err(heap_fault)?;
     let record = SweepRecord {
+        body_orphan_before,
+        body_orphan_after,
         orphan,
         orphan_rooted,
         orphan_alive_before,

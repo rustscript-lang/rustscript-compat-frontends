@@ -22,8 +22,17 @@
 //! - retain A's original three-slot frame across B's identical in-body
 //!   collection (A alive, B alive; B's exit reveals A; A's later exact retire
 //!   is followed by the real collection that releases it);
-//! - retire A normally but omit B's in-body collection entirely (A and the
-//!   later collection's new weak orphan both survive to that real collection).
+//! - retire A normally but omit B's in-body collection entirely. B still
+//!   enters, still issues its one shared weak orphan, and still runs its own
+//!   second dynamic call; only the in-body collector is dropped.
+//!
+//! All three successful arms issue that one shared weak orphan at the same tail
+//! position of the same B body, after the in-body collection when it runs: one
+//! fresh table named only by a weak edge in the prepare frame's own weak-value
+//! table under one independent key. No root, marker, `Arc` clone, or later
+//! allocation stands in for it. The recorded handle therefore survives B's
+//! return and the same later sweep observes it alive and unrooted with no
+//! collection in between, then clears that edge and expires that generation.
 //!
 //! The two controls are orthogonal and sample the live state separately
 //! before and after each call (top frame, root-slot count, real queue head, B
@@ -37,7 +46,7 @@ use vm::{Value, VmError, VmStatus};
 
 use crate::heap::GuestClass;
 
-use super::active_typed_callback_root_retirement::{take_retirement, token_borrows};
+use super::active_typed_callback_root_retirement::{SweepRecord, take_retirement, token_borrows};
 use super::{
     Arm, ArmRun, PublishedPrepareRecord, assert_resumed_call_site, heap_query, published_pending,
     published_prepared, published_slot_generation, run_arm, typed_callback_entries,
@@ -98,6 +107,171 @@ fn prepare(run: &ArmRun) -> PublishedPrepareRecord {
     published_prepared(run).clone()
 }
 
+/// The one shared weak orphan the last published B body issues.
+fn body_weak_record(run: &ArmRun) -> &super::SiblingBodyWeakRecord {
+    assert_eq!(
+        run.witness.sibling_body_weaks.len(),
+        1,
+        "{}: B's body must issue exactly one shared weak orphan",
+        run.arm.label()
+    );
+    &run.witness.sibling_body_weaks[0]
+}
+
+/// B's body issues the shared weak orphan at the same tail position in all
+/// three successful arms. It is written into the prepare frame's own
+/// weak-value table under one independent key, so only that weak edge and no
+/// root names it once B returns.
+fn assert_body_weak_issued_inside_b(run: &ArmRun) {
+    let prepared = prepare(run);
+    let record = body_weak_record(run);
+    let frame_b = run.witness.commits[1].outcome.as_ref().expect("B commit").0;
+    assert_eq!(
+        record.frame,
+        frame_b,
+        "{}: the shared weak orphan is issued inside the B commit frame",
+        run.arm.label()
+    );
+    assert_eq!(
+        record.top,
+        Some(frame_b),
+        "{}: the B commit frame is still the top root frame at issue",
+        run.arm.label()
+    );
+    assert_eq!(
+        record.weak_table,
+        prepared.weak_table,
+        "{}: the orphan reuses the one prepare-frame weak-value table",
+        run.arm.label()
+    );
+    assert_eq!(
+        record.weak_key,
+        super::SIBLING_ORPHAN_KEY,
+        "{}: the orphan occupies one independent weak key",
+        run.arm.label()
+    );
+    assert_eq!(
+        (record.orphan_slot, record.orphan_generation),
+        (record.orphan.slot(), record.orphan.generation()),
+        "{}: the record keeps the orphan's full slot and generation",
+        run.arm.label()
+    );
+    assert!(
+        record.weak_matches,
+        "{}: the weak edge stores the same issued table identity",
+        run.arm.label()
+    );
+    assert!(
+        record.alive,
+        "{}: the issued orphan is alive inside B",
+        run.arm.label()
+    );
+    assert!(
+        !record.rooted,
+        "{}: the issued orphan is not entered into any root frame",
+        run.arm.label()
+    );
+    assert_eq!(
+        record.roots_after,
+        record.roots_before,
+        "{}: issuing the shared orphan writes no root slot",
+        run.arm.label()
+    );
+    assert!(
+        record.prepare_weak_rooted,
+        "{}: the shared weak container is rooted by the prepare frame, not by this body",
+        run.arm.label()
+    );
+    assert!(
+        record.orphan != prepared.weak_table
+            && record.orphan != prepared.receiver
+            && record.orphan != prepared.sentinel
+            && record.orphan != prepared.receiver_child,
+        "{}: the shared orphan is a fresh issued table",
+        run.arm.label()
+    );
+    if let Some(collect) = run.witness.sibling_collects.first() {
+        assert_ne!(
+            record.orphan,
+            collect.orphan,
+            "{}: the shared orphan is not the in-body orphan and not a later substitute",
+            run.arm.label()
+        );
+    }
+}
+
+/// The same shared weak orphan is observed at the one real later sweep: the
+/// original handle and weak edge, alive and unrooted, with no collection since
+/// B issued it; after that same sweep its weak edge is cleared and its original
+/// generation is dead.
+fn assert_body_weak_swept(sweep: &SweepRecord, body: &super::SiblingBodyWeakRecord) {
+    let before = sweep
+        .body_orphan_before
+        .as_ref()
+        .unwrap_or_else(|| panic!("the later sweep must observe the shared weak orphan"));
+    let after = sweep
+        .body_orphan_after
+        .as_ref()
+        .unwrap_or_else(|| panic!("the later sweep must observe the shared weak orphan cleared"));
+    assert_eq!(
+        before.handle, body.orphan,
+        "the later sweep samples the same original handle B issued"
+    );
+    assert_eq!(
+        (before.handle.slot(), before.handle.generation()),
+        (body.orphan_slot, body.orphan_generation),
+        "the original slot and generation are unchanged across B's return"
+    );
+    assert_eq!(
+        (before.weak_table, before.weak_key),
+        (body.weak_table, body.weak_key),
+        "the same weak container and key still hold the edge"
+    );
+    assert!(
+        before.weak_matches,
+        "the original weak edge still names the same issued table"
+    );
+    assert!(
+        before.slot_matches,
+        "the original generation is still the live one before the sweep"
+    );
+    assert!(
+        before.alive,
+        "the shared orphan is alive after B returned and before the sweep collects"
+    );
+    assert!(
+        !before.rooted,
+        "the shared orphan is still unrooted outside B"
+    );
+    assert!(
+        before.prepare_weak_rooted,
+        "the shared weak container is still the prepare frame's own root"
+    );
+    assert!(
+        before.collections_before == before.collections_at_issue,
+        "no collection ran between B's issue and this sweep (issue {}, before {})",
+        before.collections_at_issue,
+        before.collections_before
+    );
+    assert_ne!(
+        sweep.orphan, body.orphan,
+        "the sweep's own new orphan is a separate table, never a substitute for B's"
+    );
+    assert!(
+        after.weak_cleared,
+        "that one real sweep clears the original weak edge"
+    );
+    assert!(
+        !after.alive,
+        "the original generation is dead after that sweep"
+    );
+    assert_eq!(
+        after.generation,
+        Some(body.orphan_generation + 1),
+        "the original slot advances exactly one generation at that sweep"
+    );
+}
+
 fn assert_patch(run: &ArmRun, expect_collect: bool) {
     // The one exact `produce` static is shared by both stages; its program
     // schema carries the exact callable return Core validates, and the same
@@ -127,6 +301,11 @@ fn assert_patch(run: &ArmRun, expect_collect: bool) {
         patch.sibling_collect,
         expect_collect,
         "{}: the in-body collection insertion must match this arm",
+        run.arm.label()
+    );
+    assert!(
+        patch.sibling_body_orphan,
+        "{}: the shared weak orphan call must be inserted in every sibling arm",
         run.arm.label()
     );
     assert_eq!(
@@ -1053,6 +1232,7 @@ fn sibling_dispatch_executes_the_last_published_head_after_the_first_retires() {
             "published-commit-enter",
             "alternate-enter",
             "collect-b-enter",
+            "issue-b-orphan-enter",
             "parent-after-b",
             "done",
         ],
@@ -1062,6 +1242,7 @@ fn sibling_dispatch_executes_the_last_published_head_after_the_first_retires() {
     assert_swap_inside_a(&run);
     assert_b_stage(&run);
     assert_collect_inside_b(&run, false);
+    assert_body_weak_issued_inside_b(&run);
 
     let prepared = prepare(&run);
     let b_commit = run.witness.commits[1].clone();
@@ -1091,6 +1272,7 @@ fn sibling_dispatch_executes_the_last_published_head_after_the_first_retires() {
         run.witness.host_true_beside_call,
         "sibling: a host true must still sit beside the second call result"
     );
+    let body = body_weak_record(&run).clone();
     let scope = take_retirement(&mut run);
     assert_eq!(
         scope.retires.len(),
@@ -1173,6 +1355,7 @@ fn sibling_dispatch_executes_the_last_published_head_after_the_first_retires() {
         sweep.weak_cleared && sweep.orphan_dead && sweep.prepare_key_still_null,
         "sibling: the final collection clears its independent weak orphan"
     );
+    assert_body_weak_swept(sweep, &body);
     assert!(
         !sweep.successor_alive && !sweep.successor_token_open,
         "sibling: after B's retire the final collection expires B"
@@ -1761,6 +1944,7 @@ fn sibling_dispatch_retained_a_roots_survive_b_body_collection() {
             "published-commit-enter",
             "alternate-enter",
             "collect-b-enter",
+            "issue-b-orphan-enter",
             "parent-after-b",
             "done",
         ],
@@ -1770,6 +1954,7 @@ fn sibling_dispatch_retained_a_roots_survive_b_body_collection() {
     assert_swap_inside_a(&run);
     assert_b_stage(&run);
     assert_collect_inside_b(&run, true);
+    assert_body_weak_issued_inside_b(&run);
 
     let prepared = prepare(&run);
     let frame_a = run.witness.commits[0]
@@ -1815,6 +2000,7 @@ fn sibling_dispatch_retained_a_roots_survive_b_body_collection() {
         "retained-a: the chunk returns the exact issued receiver carrier"
     );
 
+    let body = body_weak_record(&run).clone();
     let scope = take_retirement(&mut run);
     assert_eq!(
         scope.retires.len(),
@@ -1895,6 +2081,7 @@ fn sibling_dispatch_retained_a_roots_survive_b_body_collection() {
         sweep.orphan_alive_before && sweep.weak_cleared && sweep.orphan_dead,
         "retained-a: the later real collection clears its independent new orphan"
     );
+    assert_body_weak_swept(sweep, &body);
     assert!(
         sweep.userdata_alive_before,
         "retained-a: A is unrooted but still alive at the later real collection"
@@ -1970,9 +2157,12 @@ fn sibling_dispatch_retained_a_roots_survive_b_body_collection() {
     );
 }
 
-/// Contrast 2: A retires normally, but B's body does not collect at all. A
-/// and the later collection's new weak orphan therefore both stay alive until
-/// that real collection; B still entered and ran its own second dynamic call.
+/// Contrast 2: A retires normally, but B's body does not collect at all. B
+/// still enters, still issues the one shared weak orphan into the prepare
+/// frame's weak table, and still runs its own second dynamic call; only the
+/// in-body collector is dropped. That orphan and A therefore both stay alive
+/// until the later real collection, which clears the same weak edge and expires
+/// the same generation.
 #[test]
 fn sibling_dispatch_without_b_body_collection_defers_reclamation() {
     let mut run = run_arm(Arm::SiblingNoBodyCollection);
@@ -2011,6 +2201,7 @@ fn sibling_dispatch_without_b_body_collection_defers_reclamation() {
             "producer-enter",
             "published-commit-enter",
             "alternate-enter",
+            "issue-b-orphan-enter",
             "parent-after-b",
             "done",
         ],
@@ -2030,6 +2221,7 @@ fn sibling_dispatch_without_b_body_collection_defers_reclamation() {
             .any(|entry| entry.label == super::COLLECT_B_ENTRY_LABEL),
         "no-b-collect: the collect_b static never runs"
     );
+    assert_body_weak_issued_inside_b(&run);
 
     let prepared = prepare(&run);
     let frame_a = run.witness.commits[0]
@@ -2056,6 +2248,7 @@ fn sibling_dispatch_without_b_body_collection_defers_reclamation() {
         "no-b-collect: the chunk returns the exact issued receiver carrier"
     );
 
+    let body = body_weak_record(&run).clone();
     let scope = take_retirement(&mut run);
     assert_eq!(
         scope.retires.len(),
@@ -2111,6 +2304,7 @@ fn sibling_dispatch_without_b_body_collection_defers_reclamation() {
         sweep.orphan_alive_before && sweep.weak_cleared && sweep.orphan_dead,
         "no-b-collect: the later real collection creates and clears its own new orphan"
     );
+    assert_body_weak_swept(sweep, &body);
     assert!(
         sweep.userdata_alive_before,
         "no-b-collect: A survives to the later real collection because B did not collect"

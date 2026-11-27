@@ -241,6 +241,17 @@ const COLLECT_B_IMPORT: &str = "collect_b";
 const COLLECT_B_ENTRY_LABEL: &str = "collect-b-enter";
 /// The weak-value key of the independent in-body orphan.
 const B_ORPHAN_KEY: f64 = 4.0;
+/// The weak-value key of the shared orphan B's body issues in every
+/// successful arm. It is written into the prepare frame's one weak-value
+/// table, which that frame roots for the whole run, so the edge outlives B
+/// and is cleared only by the one later real sweep. The key is independent of
+/// the prepare orphan (`1.0`), the sweep's own orphan (`2.0`), and the in-body
+/// orphan (`4.0`, in a body-local weak table).
+const SIBLING_ORPHAN_KEY: f64 = 5.0;
+/// The one shared weak orphan B's body issues after the in-body collection,
+/// when that collection runs.
+const ISSUE_B_ORPHAN_IMPORT: &str = "issue_b_orphan";
+const ISSUE_B_ORPHAN_ENTRY_LABEL: &str = "issue-b-orphan-enter";
 /// The receiver's exclusive child subgraph key. The child is reachable only
 /// through the issued receiver; it is never separately rooted.
 const RECEIVER_CHILD_KEY: f64 = 9.0;
@@ -829,6 +840,13 @@ fn transport_catalog() -> &'static Arc<HostApiCatalog> {
             Vec::new(),
             HostTypeSchema::Bool,
         ));
+        // The one shared weak orphan the same B body issues in every arm. The
+        // omission contrast drops only `collect_b`, never this call.
+        builder.function(HostFunctionSchema::with_return(
+            ISSUE_B_ORPHAN_IMPORT,
+            Vec::new(),
+            HostTypeSchema::Bool,
+        ));
         // One freshly issued LuaHeap table carrier, whose real shape is
         // `Array<Int>`.
         builder.function(HostFunctionSchema::with_return(
@@ -909,6 +927,12 @@ fn bind_hosts_for(vm: &mut Vm, retirement: bool) -> Result<(), VmError> {
         0,
         catalog_schema(COLLECT_B_IMPORT),
         host_collect_b,
+    )?;
+    registry.register_exact_static(
+        ISSUE_B_ORPHAN_IMPORT,
+        0,
+        catalog_schema(ISSUE_B_ORPHAN_IMPORT),
+        host_issue_b_orphan,
     )?;
     registry.bind_vm_cached(vm)
 }
@@ -1166,6 +1190,37 @@ struct SiblingCollectRecord {
     receiver_child_rooted: bool,
 }
 
+/// The one shared weak orphan the last published B body issues in every
+/// successful arm, recorded from inside that body.
+///
+/// The record keeps the full issued handle (slot and generation), the exact
+/// weak container and key, the read-back identity of the edge, liveness, and
+/// the root-frame facts. It is an observation only: the orphan is reachable
+/// through one weak edge and no root, so it survives B's return and can only
+/// be reclaimed by the one later real sweep.
+#[derive(Clone, Debug)]
+struct SiblingBodyWeakRecord {
+    frame: heap::RootFrameId,
+    top: Option<heap::RootFrameId>,
+    weak_table: TableRef,
+    weak_key: f64,
+    orphan: TableRef,
+    orphan_slot: u32,
+    orphan_generation: u32,
+    /// The weak edge reads back as the same issued table (slot, generation,
+    /// and the exact carrier `Arc`), not merely as a value of the same shape.
+    weak_matches: bool,
+    alive: bool,
+    rooted: bool,
+    prepare_weak_rooted: bool,
+    roots_before: u32,
+    roots_after: u32,
+    /// The real collection counter at issue. The later sweep compares against
+    /// it, so "no collection ran between B's issue and that sweep" is sampled,
+    /// not assumed.
+    collections: u32,
+}
+
 /// The first observation of one host callback. Recorded before any frame
 /// verification, resource probe, or error wrapping, from the live execution
 /// frames alone, so a later probe failure cannot erase whether the callback
@@ -1247,6 +1302,10 @@ struct Witness {
     sibling_swaps: Vec<SiblingSwapRecord>,
     sibling_post_read_swaps: Vec<SiblingPostReadSwapRecord>,
     sibling_collects: Vec<SiblingCollectRecord>,
+    /// The shared weak orphan issued by the last published B body. The three
+    /// successful arms record exactly one each; the two refusal controls never
+    /// reach that body.
+    sibling_body_weaks: Vec<SiblingBodyWeakRecord>,
     issued_table: Option<Value>,
     issued_table_ref: Option<TableRef>,
     issued_userdata: Option<UserdataRef>,
@@ -2975,6 +3034,136 @@ fn host_collect_b(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
     Ok(CallOutcome::Return(CallReturn::one(Value::Bool(true))))
 }
 
+/// The one shared weak orphan the last published B body issues.
+///
+/// This is the same tail host call of the same B closure in all three
+/// successful arms: the normal dispatch, the retained-A contrast, and the
+/// omission contrast. It runs after the in-body collection when that
+/// collection is present, so the collection B does run can never clear this
+/// orphan; mode 18 omits only `collect_b()` and still issues, weak-writes, and
+/// observes it here. The orphan's only incoming edge is the prepare frame's own
+/// weak-value table under one independent key. No root, marker, `Arc` clone, or
+/// later allocation stands in for it, so it survives B's return and is only
+/// weakly reachable until the one real later sweep samples this same handle.
+fn host_issue_b_orphan(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
+    let entry = frame_entry(vm, ISSUE_B_ORPHAN_ENTRY_LABEL);
+    with_run_scope(vm, |scope| scope.witness.entries.push(entry));
+    if !args.is_empty() {
+        return Err(host_fault_error("issue_b_orphan takes no arguments"));
+    }
+    let prepared = with_run_scope(vm, |scope| scope.witness.prepared.clone())
+        .ok_or_else(|| host_fault_error("issue_b_orphan requires the prepared published head"))?;
+    let commit = with_run_scope(vm, |scope| {
+        scope
+            .witness
+            .commits
+            .iter()
+            .rev()
+            .find(|commit| commit.outcome.is_ok())
+            .cloned()
+    })
+    .ok_or_else(|| host_fault_error("issue_b_orphan requires a successful commit"))?;
+    let (frame, _roots) = commit.outcome.clone().map_err(|error| {
+        host_fault_error(format!(
+            "issue_b_orphan requires a successful commit: {error}"
+        ))
+    })?;
+    let taken = commit
+        .taken_userdata
+        .ok_or_else(|| host_fault_error("issue_b_orphan requires the committed payload"))?;
+    if taken != prepared.successor {
+        return Err(host_fault_error(
+            "issue_b_orphan must run inside the last published B",
+        ));
+    }
+
+    let mut host = vm.host_context();
+    let top = heap::with_heap(&mut host, |heap| Ok(heap.current_frame())).map_err(heap_fault)?;
+    if top != Some(frame) {
+        return Err(host_fault_error(
+            "issue_b_orphan must run while B's own commit frame is top",
+        ));
+    }
+    // The shared weak container must already be the prepare frame's own root.
+    // That root is what keeps the container, and with it this edge, alive
+    // across B's return; this body adds no root of its own.
+    let prepare_weak_rooted =
+        heap::with_heap(&mut host, |heap| heap.rooted_table(prepared.root_frame, 0))
+            .map_err(heap_fault)?
+            == Some(prepared.weak_table);
+    if !prepare_weak_rooted {
+        return Err(host_fault_error(
+            "issue_b_orphan requires the prepare frame's shared weak table root",
+        ));
+    }
+    let orphan = {
+        let value = heap::publish_guest(&mut host).map_err(heap_fault)?;
+        let class =
+            heap::with_heap(&mut host, |heap| Ok(heap.guest_class(&value))).map_err(heap_fault)?;
+        let GuestClass::Table(orphan) = class else {
+            return Err(host_fault_error(
+                "issue_b_orphan's shared orphan must be an issued heap table",
+            ));
+        };
+        orphan
+    };
+    if orphan == prepared.weak_table
+        || orphan == prepared.receiver
+        || orphan == prepared.sentinel
+        || orphan == prepared.receiver_child
+    {
+        return Err(host_fault_error(
+            "issue_b_orphan's shared orphan must be a fresh table",
+        ));
+    }
+    heap::with_heap(&mut host, |heap| heap.set_edge(orphan, 1, orphan)).map_err(heap_fault)?;
+    let roots_before =
+        heap::with_heap(&mut host, |heap| Ok(heap.stats().root_slots)).map_err(heap_fault)?;
+    heap::with_heap(&mut host, |heap| {
+        heap.set_number_edge(prepared.weak_table, SIBLING_ORPHAN_KEY, orphan)
+    })
+    .map_err(heap_fault)?;
+    let roots_after =
+        heap::with_heap(&mut host, |heap| Ok(heap.stats().root_slots)).map_err(heap_fault)?;
+    let orphan_rooted = heap::current_frame_roots_table(&host, orphan);
+    if orphan_rooted || roots_after != roots_before {
+        return Err(host_fault_error(
+            "issue_b_orphan's shared orphan must not be entered into a root frame",
+        ));
+    }
+    let weak_value = heap::with_heap(&mut host, |heap| {
+        heap.number_value(prepared.weak_table, SIBLING_ORPHAN_KEY)
+    })
+    .map_err(heap_fault)?;
+    let weak_matches = matches!(
+        heap::with_heap(&mut host, |heap| Ok(heap.guest_class(&weak_value))).map_err(heap_fault)?,
+        GuestClass::Table(seen) if seen == orphan
+    );
+    let alive = heap::with_heap(&mut host, |heap| Ok(heap.alive(orphan))).map_err(heap_fault)?;
+    let collections =
+        heap::with_heap(&mut host, |heap| Ok(heap.stats().collections)).map_err(heap_fault)?;
+    let _ = host;
+
+    let record = SiblingBodyWeakRecord {
+        frame,
+        top,
+        weak_table: prepared.weak_table,
+        weak_key: SIBLING_ORPHAN_KEY,
+        orphan,
+        orphan_slot: orphan.slot(),
+        orphan_generation: orphan.generation(),
+        weak_matches,
+        alive,
+        rooted: orphan_rooted,
+        prepare_weak_rooted,
+        roots_before,
+        roots_after,
+        collections,
+    };
+    with_run_scope(vm, |scope| scope.witness.sibling_body_weaks.push(record));
+    Ok(CallOutcome::Return(CallReturn::one(Value::Bool(true))))
+}
+
 /// The typed exclusive commit body.
 ///
 /// The operands are the parent frame's actual values: the same typed callable
@@ -3206,6 +3395,9 @@ struct PatchReport {
     sibling_calls: Vec<CallPatch>,
     sibling_swap_inside: bool,
     sibling_collect: bool,
+    /// The shared weak orphan call every sibling arm carries, including the
+    /// omission contrast.
+    sibling_body_orphan: bool,
 }
 
 impl SourcePlugin for TransportPlugin {
@@ -3673,6 +3865,9 @@ struct SiblingImports<'a> {
     /// Absent in the omission contrast: no declaration and no call, so the
     /// compiled program never names `collect_b` at all.
     collect: Option<&'a PublishedImport>,
+    /// Present in every sibling arm. The omission contrast keeps this call,
+    /// so it drops exactly the in-body collection and nothing else.
+    issue_b_orphan: &'a PublishedImport,
     swap: Option<&'a PublishedImport>,
 }
 
@@ -3751,6 +3946,16 @@ fn patch_sibling_ir(
     } else {
         None
     };
+    // The shared weak orphan is issued in every sibling arm, including the
+    // omission contrast. The omission drops exactly `collect_b` and nothing
+    // else: the issue, the weak write, and the observation still run.
+    let issue_b_orphan = insert_published_import(
+        ir,
+        resolver,
+        ISSUE_B_ORPHAN_IMPORT,
+        &[],
+        vm::ValueType::Bool,
+    )?;
     let swap = if gate_mode == 16 {
         Some(insert_published_import(
             ir,
@@ -3787,6 +3992,7 @@ fn patch_sibling_ir(
         retire: &retire,
         swap_inside: &swap_inside,
         collect: collect.as_ref(),
+        issue_b_orphan: &issue_b_orphan,
         swap: swap.as_ref(),
     };
     if !patch_sibling_closures(
@@ -3851,9 +4057,10 @@ fn patch_sibling_closures(
                     if let Expr::Block { expr, .. } = closure.body.as_mut() {
                         **expr = Expr::Bool(true);
                     }
-                    // The omission contrast keeps the same B entry and the
-                    // same real second dynamic call but does not run the
-                    // in-body collection at all.
+                    // The omission contrast keeps the same B entry, the same
+                    // real second dynamic call, and the same shared weak
+                    // orphan. It drops only the in-body collection, so the
+                    // collect call below is the one and only omitted step.
                     if gate_mode != 18 {
                         insert_sibling_body_call(
                             closure,
@@ -3865,6 +4072,17 @@ fn patch_sibling_closures(
                         )?;
                         report.sibling_collect = true;
                     }
+                    // The shared weak orphan is the same tail call of this
+                    // body in every arm. It follows the in-body collection
+                    // when that collection runs, so B's own collection can
+                    // never clear it and only the later sweep can.
+                    insert_sibling_body_call(
+                        closure,
+                        imports.issue_b_orphan,
+                        Vec::new(),
+                        next_local,
+                    )?;
+                    report.sibling_body_orphan = true;
                     report.alternate_declared = true;
                 }
                 Some(OTHER_LABEL) => {
