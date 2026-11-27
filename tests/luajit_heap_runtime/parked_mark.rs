@@ -18978,3 +18978,1468 @@ fn rescan_reused_stamp_stale_head_rollback_keeps_the_empty_chain() {
         "the unrooted dust node is released"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Deferred-edge queue: an abandoned round leaves live edge records tagged with
+// its stamp. If the heap stamp wraps and the next round really takes the same
+// value, those records must not look like members of the new round's queue.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EdgeLateSnapshot {
+    tag: u64,
+    owner: u32,
+    value: Option<(u32, u32)>,
+    key: Option<(u32, u32)>,
+    prev: Option<u32>,
+    next: Option<u32>,
+}
+
+fn edge_late_snapshot(heap: &LuaHeap, index: u32) -> EdgeLateSnapshot {
+    let record = &heap.edge_slots[index as usize];
+    EdgeLateSnapshot {
+        tag: record.late_epoch,
+        owner: record.late_owner,
+        value: record.late_value,
+        key: record.late_key,
+        prev: record.late_prev,
+        next: record.late_next,
+    }
+}
+
+struct AbandonedDeferredEdge {
+    owner: TableRef,
+    second: TableRef,
+    gate: TableRef,
+    gate_record: u32,
+    record: u32,
+    weak_owner: TableRef,
+    orphan: TableRef,
+}
+
+/// Build one real deferred edge write on an already scanned owner, finish its
+/// strong mode parse, and then really cancel the mark before the deferred edge
+/// check is consumed. The live edge record, its owner slot/generation, its key
+/// and its index are kept; only the heap stamp is later advanced.
+fn plant_abandoned_deferred_edge() -> (LuaHeap, AbandonedDeferredEdge) {
+    let mut heap = LuaHeap::new(limits(64, 16, 64));
+    let owner = heap.alloc().expect("edge owner");
+    let old = heap.alloc().expect("edge old value");
+    let first = heap.alloc().expect("edge first value");
+    let second = heap.alloc().expect("edge second value");
+    heap.set_named_edge(owner, "subj", old)
+        .expect("fixed live edge");
+    let record = heap
+        .locate_named(owner.slot(), "subj")
+        .expect("fixed edge record")
+        .1;
+    let metatable = heap.alloc().expect("round-one metatable");
+    let gate = heap.alloc().expect("edge gate");
+    heap.set_named_scalar(gate, "g0", Value::Bool(true))
+        .expect("gate g0");
+    heap.set_named_scalar(gate, "g1", Value::Bool(true))
+        .expect("gate g1");
+    let (_, gate_record) = heap
+        .locate_named(gate.slot(), "g1")
+        .expect("gate g1 record");
+    let weak_metatable = heap.alloc().expect("weak metatable");
+    heap.set_mode_scalar(weak_metatable, Value::string("v"))
+        .expect("weak mode");
+    let weak_owner = heap.alloc().expect("weak owner");
+    heap.set_metatable(weak_owner, Some(weak_metatable))
+        .expect("weak attach");
+    let orphan = heap.alloc().expect("weak orphan");
+    heap.set_named_edge(weak_owner, "dead", orphan)
+        .expect("weak orphan edge");
+    let frame = heap.enter_roots(4).expect("edge roots");
+    // Roots are pushed in order and the ordinary Gray pops last-in-first-out.
+    // Put the gate first so the owner and the weak owner are fully scanned
+    // before the pause lands on the gate: the deferred edge write must happen
+    // strictly after its owner chain has been charged.
+    heap.write_root(frame, 0, gate).expect("root gate");
+    heap.write_root(frame, 1, owner).expect("root owner");
+    heap.write_root(frame, 2, weak_owner)
+        .expect("root weak owner");
+    let _ = heap.take_scan_meter();
+
+    let owner_slot = owner.slot();
+    let owner_generation = owner.generation();
+    {
+        let mut parked = ParkedMark::start(&mut heap).expect("first edge round");
+        assert_eq!(
+            parked.with_saved_heap(|heap| heap.rescan_epoch),
+            1,
+            "the first round takes stamp one"
+        );
+        pause_at(&mut parked, gate.slot(), gate_record);
+        assert!(
+            parked.marked(owner),
+            "the owner is scanned before it is written"
+        );
+        parked
+            .with_saved_heap(|heap| heap.set_mode_scalar(metatable, Value::string("x")))
+            .expect("write the pending strong mode");
+        parked
+            .with_saved_heap(|heap| heap.set_metatable(owner, Some(metatable)))
+            .expect("attach the pending strong metatable");
+        let before = parked.meter();
+        parked
+            .with_saved_heap(|heap| heap.set_named_edge(owner, "subj", first))
+            .expect("queue the first live target");
+        parked
+            .with_saved_heap(|heap| heap.set_named_edge(owner, "subj", second))
+            .expect("coalesce the latest live target");
+        let after = parked.meter();
+        assert_eq!(
+            after.mode_late_events - before.mode_late_events,
+            1,
+            "the live edge keeps exactly one deferred site"
+        );
+        assert_eq!(
+            after.mode_late_event_reuses - before.mode_late_event_reuses,
+            1,
+            "the second write coalesces into that site"
+        );
+        let queued = parked.with_saved_heap(|heap| edge_late_snapshot(heap, record));
+        assert_eq!(queued.tag, 1, "the live record carries the first stamp");
+        assert_eq!(
+            queued.value,
+            Some((second.slot(), second.generation())),
+            "the latest payload really sits on the queued record"
+        );
+        assert!(
+            !parked.marked(second),
+            "the pending strong mode defers the payload"
+        );
+        pulse_until_late_parsed(&mut parked);
+        assert_eq!(
+            parked.meter().mode_late_deferred,
+            0,
+            "the mode parse finished before any deferred check"
+        );
+        parked.cancel();
+    }
+    assert!(heap.mark.is_none(), "the first mark is really abandoned");
+    assert_eq!(owner.slot(), owner_slot, "the owner slot is not reused");
+    assert_eq!(
+        owner.generation(),
+        owner_generation,
+        "the owner generation is not reused"
+    );
+    assert_eq!(
+        heap.locate_named(owner.slot(), "subj")
+            .expect("kept edge record")
+            .1,
+        record,
+        "the edge record index is not reused"
+    );
+    (
+        heap,
+        AbandonedDeferredEdge {
+            owner,
+            second,
+            gate,
+            gate_record,
+            record,
+            weak_owner,
+            orphan,
+        },
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredEdgeReuseArm {
+    /// Take stamp one again; the normal overwrite must still join the queue.
+    ReusedStamp,
+    /// Leave the stamp distinct; the same path is the positive control.
+    DistinctStamp,
+    /// A weak-values mode in the new round: the deferred check must not mark
+    /// the overwritten value.
+    WeakMode,
+    /// No new write: the old live value is scanned normally.
+    OmittedWrite,
+}
+
+struct DeferredEdgeReuseOutcome {
+    value_alive: bool,
+    child_alive: bool,
+    orphan_alive: bool,
+    weak_owner_alive: bool,
+    owner_alive: bool,
+    edge_is_value: bool,
+    old_value_alive: bool,
+    record_after: EdgeLateSnapshot,
+    tag_after_write: u64,
+    payload_after_write: Option<(u32, u32)>,
+    abandoned_tag: u64,
+    stamp: u64,
+    events: u64,
+    reuses: u64,
+}
+
+fn run_deferred_edge_reuse(arm: DeferredEdgeReuseArm) -> DeferredEdgeReuseOutcome {
+    let (mut heap, fixture) = plant_abandoned_deferred_edge();
+    let abandoned_tag = heap.edge_slots[fixture.record as usize].late_epoch;
+    if arm == DeferredEdgeReuseArm::ReusedStamp {
+        // A fresh heap starts at zero, so advancing to MAX makes the next real
+        // mark take stamp one again. The edge record itself is untouched.
+        heap.rescan_epoch = u64::MAX;
+    }
+    // Replace the abandoned metatable before the new round so no stale mode
+    // tag on the current attachment takes part in this scenario. The edge
+    // record is the only abandoned queue tag that remains.
+    let strong_mt = heap.alloc().expect("second-round strong metatable");
+    heap.set_mode_scalar(strong_mt, Value::string("x"))
+        .expect("second-round strong mode");
+    heap.set_metatable(fixture.owner, Some(strong_mt))
+        .expect("second-round strong attach");
+    let _ = heap.take_scan_meter();
+
+    let mut parked = ParkedMark::start(&mut heap).expect("second edge round");
+    let stamp = parked.with_saved_heap(|heap| heap.rescan_epoch);
+    pause_at(&mut parked, fixture.gate.slot(), fixture.gate_record);
+    assert!(parked.marked(fixture.owner));
+
+    let pending_mt = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("second-round pending metatable");
+    let mode = if arm == DeferredEdgeReuseArm::WeakMode {
+        "v"
+    } else {
+        "x"
+    };
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(pending_mt, Value::string(mode)))
+        .expect("second-round pending mode");
+    parked
+        .with_saved_heap(|heap| heap.set_metatable(fixture.owner, Some(pending_mt)))
+        .expect("second-round pending attach");
+
+    let value = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("second-round value");
+    let child = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("second-round child");
+    parked
+        .with_saved_heap(|heap| heap.set_named_edge(value, "child", child))
+        .expect("value's exclusive strong child");
+    assert!(!parked.marked(value), "the new value starts white");
+    assert!(!parked.marked(child), "the exclusive child starts white");
+
+    let before = parked.meter();
+    if arm != DeferredEdgeReuseArm::OmittedWrite {
+        parked
+            .with_saved_heap(|heap| heap.set_named_edge(fixture.owner, "subj", value))
+            .expect("overwrite the existing live edge");
+    }
+    let after_write = parked.meter();
+    let queued_after_write =
+        parked.with_saved_heap(|heap| edge_late_snapshot(heap, fixture.record));
+
+    let _ = finish(&mut parked);
+    parked.complete().expect("second edge sweep");
+    drop(parked);
+
+    DeferredEdgeReuseOutcome {
+        value_alive: heap.alive(value),
+        child_alive: heap.alive(child),
+        orphan_alive: heap.alive(fixture.orphan),
+        weak_owner_alive: heap.alive(fixture.weak_owner),
+        owner_alive: heap.alive(fixture.owner),
+        edge_is_value: heap.named_edge(fixture.owner, "subj") == Ok(Some(value)),
+        old_value_alive: heap.alive(fixture.second),
+        record_after: edge_late_snapshot(&heap, fixture.record),
+        tag_after_write: queued_after_write.tag,
+        payload_after_write: queued_after_write.value,
+        abandoned_tag,
+        stamp,
+        events: after_write.mode_late_events - before.mode_late_events,
+        reuses: after_write.mode_late_event_reuses - before.mode_late_event_reuses,
+    }
+}
+
+#[test]
+fn deferred_edge_reused_stamp_requeues_the_overwrite_and_keeps_the_white_value() {
+    let outcome = run_deferred_edge_reuse(DeferredEdgeReuseArm::ReusedStamp);
+    // Report every observed value before the first business assertion so a
+    // lost value, a lost child, and a lost orphan stay distinguishable.
+    assert!(
+        outcome.value_alive,
+        "the overwritten white value must be replayed after its strong mode is parsed; \
+         observed value_alive={} child_alive={} orphan_alive={} weak_owner_alive={} \
+         owner_alive={} edge_is_value={} stamp={} events={} reuses={} \
+         abandoned_tag={} tag_after_write={} payload_after_write={:?} record_after={:?}",
+        outcome.value_alive,
+        outcome.child_alive,
+        outcome.orphan_alive,
+        outcome.weak_owner_alive,
+        outcome.owner_alive,
+        outcome.edge_is_value,
+        outcome.stamp,
+        outcome.events,
+        outcome.reuses,
+        outcome.abandoned_tag,
+        outcome.tag_after_write,
+        outcome.payload_after_write,
+        outcome.record_after,
+    );
+    assert!(
+        outcome.child_alive,
+        "the overwritten value's exclusive strong child must also survive"
+    );
+    assert!(
+        !outcome.orphan_alive,
+        "an unrelated weak-only value must be cleared by the same collection"
+    );
+    assert!(outcome.weak_owner_alive, "the rooted weak owner survives");
+    assert!(outcome.owner_alive, "the rooted strong owner survives");
+    assert!(outcome.edge_is_value, "the live edge keeps the new value");
+    assert_eq!(outcome.stamp, 1, "the second round really reuses stamp one");
+    assert_eq!(
+        outcome.events,
+        1,
+        "a new deferred site is created for the overwritten live edge; observed \
+         value_alive={} child_alive={} orphan_alive={} stamp={} events={} reuses={} \
+         abandoned_tag={} tag_after_write={} payload_after_write={:?} record_after={:?}",
+        outcome.value_alive,
+        outcome.child_alive,
+        outcome.orphan_alive,
+        outcome.stamp,
+        outcome.events,
+        outcome.reuses,
+        outcome.abandoned_tag,
+        outcome.tag_after_write,
+        outcome.payload_after_write,
+        outcome.record_after,
+    );
+    assert_eq!(
+        outcome.reuses, 0,
+        "the stale abandoned tag must not be mistaken for a current membership"
+    );
+    assert_eq!(
+        outcome.record_after.tag, 0,
+        "the replayed record ends this round with no late tag"
+    );
+    assert_eq!(
+        outcome.abandoned_tag, 0,
+        "cancelling the first mark drains the edge site it left queued"
+    );
+}
+
+#[test]
+fn deferred_edge_reused_stamp_controls_keep_their_own_outcomes() {
+    let distinct = run_deferred_edge_reuse(DeferredEdgeReuseArm::DistinctStamp);
+    assert!(
+        distinct.value_alive && distinct.child_alive,
+        "a distinct stamp must keep the same-round replay: value_alive={} child_alive={} \
+         orphan_alive={} stamp={} events={} reuses={} payload_after_write={:?}",
+        distinct.value_alive,
+        distinct.child_alive,
+        distinct.orphan_alive,
+        distinct.stamp,
+        distinct.events,
+        distinct.reuses,
+        distinct.payload_after_write,
+    );
+    assert_eq!(distinct.stamp, 2, "the second round takes a new stamp");
+    assert_eq!(distinct.events, 1, "the distinct-stamp site is really new");
+    assert_eq!(distinct.reuses, 0, "no membership is reused");
+    assert!(!distinct.orphan_alive, "the weak orphan still clears");
+    assert!(distinct.owner_alive && distinct.weak_owner_alive);
+    assert_eq!(
+        distinct.record_after.tag, 0,
+        "the replayed record ends with no tag"
+    );
+
+    let weak = run_deferred_edge_reuse(DeferredEdgeReuseArm::WeakMode);
+    assert!(
+        !weak.value_alive && !weak.child_alive,
+        "a value-weak metatable must not retain the overwritten value: value_alive={} \
+         child_alive={} orphan_alive={} stamp={} events={} reuses={}",
+        weak.value_alive,
+        weak.child_alive,
+        weak.orphan_alive,
+        weak.stamp,
+        weak.events,
+        weak.reuses,
+    );
+    assert!(!weak.orphan_alive, "the unrelated weak orphan clears");
+    assert!(weak.owner_alive && weak.weak_owner_alive);
+    assert_eq!(weak.stamp, 2, "the weak control keeps a distinct stamp");
+    assert_eq!(weak.events, 1, "the deferred event really runs");
+    assert_eq!(weak.reuses, 0, "the event is a new site");
+    assert_eq!(weak.record_after.tag, 0);
+
+    let omitted = run_deferred_edge_reuse(DeferredEdgeReuseArm::OmittedWrite);
+    assert!(
+        omitted.old_value_alive,
+        "without a new write the old live value is scanned normally: value_alive={} \
+         old_value_alive={} child_alive={} orphan_alive={} stamp={} events={} reuses={}",
+        omitted.value_alive,
+        omitted.old_value_alive,
+        omitted.child_alive,
+        omitted.orphan_alive,
+        omitted.stamp,
+        omitted.events,
+        omitted.reuses,
+    );
+    assert!(!omitted.value_alive && !omitted.child_alive);
+    assert!(!omitted.orphan_alive);
+    assert!(
+        !omitted.edge_is_value,
+        "the live edge is not the omitted value"
+    );
+    assert_eq!(omitted.events, 0, "omitting the write creates no event");
+    assert_eq!(omitted.reuses, 0, "omitting the write reuses no site");
+}
+
+#[test]
+fn deferred_edge_same_round_coalescing_control_keeps_only_the_latest_value() {
+    let (mut heap, fixture) = plant_abandoned_deferred_edge();
+    let _ = heap.take_scan_meter();
+    // Replace the abandoned metatable and keep a distinct stamp: this is the
+    // ordinary same-round coalescing path, not the reused-stamp window.
+    let strong_mt = heap.alloc().expect("coalesce strong metatable");
+    heap.set_mode_scalar(strong_mt, Value::string("x"))
+        .expect("coalesce strong mode");
+    heap.set_metatable(fixture.owner, Some(strong_mt))
+        .expect("coalesce strong attach");
+    let _ = heap.take_scan_meter();
+    let mut parked = ParkedMark::start(&mut heap).expect("coalesce round");
+    assert_eq!(parked.with_saved_heap(|heap| heap.rescan_epoch), 2);
+    pause_at(&mut parked, fixture.gate.slot(), fixture.gate_record);
+
+    let pending_mt = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("coalesce pending metatable");
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(pending_mt, Value::string("x")))
+        .expect("coalesce pending mode");
+    parked
+        .with_saved_heap(|heap| heap.set_metatable(fixture.owner, Some(pending_mt)))
+        .expect("coalesce pending attach");
+    let first = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("coalesce first value");
+    let first_child = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("coalesce first child");
+    parked
+        .with_saved_heap(|heap| heap.set_named_edge(first, "child", first_child))
+        .expect("first child edge");
+    let last = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("coalesce last value");
+    let last_child = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("coalesce last child");
+    parked
+        .with_saved_heap(|heap| heap.set_named_edge(last, "child", last_child))
+        .expect("last child edge");
+
+    let before = parked.meter();
+    parked
+        .with_saved_heap(|heap| heap.set_named_edge(fixture.owner, "subj", first))
+        .expect("coalesce first write");
+    parked
+        .with_saved_heap(|heap| heap.set_named_edge(fixture.owner, "subj", last))
+        .expect("coalesce last write");
+    let after = parked.meter();
+    assert_eq!(
+        after.mode_late_events - before.mode_late_events,
+        1,
+        "one live edge keeps one deferred site"
+    );
+    assert_eq!(
+        after.mode_late_event_reuses - before.mode_late_event_reuses,
+        1,
+        "the later write updates the same site"
+    );
+    let queued = parked.with_saved_heap(|heap| edge_late_snapshot(heap, fixture.record));
+    assert_eq!(
+        queued.value,
+        Some((last.slot(), last.generation())),
+        "only the latest payload is queued"
+    );
+
+    let _ = finish(&mut parked);
+    parked.complete().expect("coalesce sweep");
+    drop(parked);
+    assert!(
+        heap.alive(last) && heap.alive(last_child),
+        "the latest strong graph survives the ordinary coalesced replay"
+    );
+    assert!(
+        !heap.alive(first) && !heap.alive(first_child),
+        "the overwritten first graph is not retained by the one site"
+    );
+    assert!(!heap.alive(fixture.orphan), "the weak orphan clears");
+}
+
+// ---------------------------------------------------------------------------
+// Deferred-edge queue: real release and cancel paths against an abandoned tag,
+// in a new round that already holds one independent edge event.
+// ---------------------------------------------------------------------------
+
+struct AbandonedPeerEdge {
+    owner: TableRef,
+    gate: TableRef,
+    gate_record: u32,
+    owner_record: u32,
+    peer: TableRef,
+    peer_record: u32,
+    orphan: TableRef,
+}
+
+fn plant_abandoned_deferred_edge_with_peer() -> (LuaHeap, AbandonedPeerEdge) {
+    let mut heap = LuaHeap::new(limits(96, 16, 96));
+    let owner = heap.alloc().expect("peer owner");
+    let owner_first = heap.alloc().expect("peer owner first");
+    let owner_second = heap.alloc().expect("peer owner second");
+    heap.set_named_edge(owner, "subj", owner_first)
+        .expect("peer owner fixed edge");
+    let owner_record = heap
+        .locate_named(owner.slot(), "subj")
+        .expect("peer owner record")
+        .1;
+    let peer = heap.alloc().expect("independent peer");
+    let peer_old = heap.alloc().expect("independent peer old");
+    heap.set_named_edge(peer, "b", peer_old)
+        .expect("independent peer edge");
+    let peer_record = heap
+        .locate_named(peer.slot(), "b")
+        .expect("independent peer record")
+        .1;
+    let metatable = heap.alloc().expect("peer round-one metatable");
+    let gate = heap.alloc().expect("peer gate");
+    heap.set_named_scalar(gate, "g0", Value::Bool(true))
+        .expect("peer gate g0");
+    heap.set_named_scalar(gate, "g1", Value::Bool(true))
+        .expect("peer gate g1");
+    let (_, gate_record) = heap
+        .locate_named(gate.slot(), "g1")
+        .expect("peer gate g1 record");
+    let weak_metatable = heap.alloc().expect("peer weak metatable");
+    heap.set_mode_scalar(weak_metatable, Value::string("v"))
+        .expect("peer weak mode");
+    let weak_owner = heap.alloc().expect("peer weak owner");
+    heap.set_metatable(weak_owner, Some(weak_metatable))
+        .expect("peer weak attach");
+    let orphan = heap.alloc().expect("peer weak orphan");
+    heap.set_named_edge(weak_owner, "dead", orphan)
+        .expect("peer weak edge");
+    let frame = heap.enter_roots(5).expect("peer roots");
+    // Last pushed roots are opened first, so every owner is fully scanned
+    // before the pause reaches the gate.
+    heap.write_root(frame, 0, gate).expect("peer root gate");
+    heap.write_root(frame, 1, owner).expect("peer root owner");
+    heap.write_root(frame, 2, peer).expect("peer root peer");
+    heap.write_root(frame, 3, weak_owner)
+        .expect("peer root weak owner");
+    let _ = heap.take_scan_meter();
+
+    {
+        let mut parked = ParkedMark::start(&mut heap).expect("peer first round");
+        assert_eq!(parked.with_saved_heap(|heap| heap.rescan_epoch), 1);
+        pause_at(&mut parked, gate.slot(), gate_record);
+        assert!(parked.marked(owner) && parked.marked(peer));
+        parked
+            .with_saved_heap(|heap| heap.set_mode_scalar(metatable, Value::string("x")))
+            .expect("peer pending mode");
+        parked
+            .with_saved_heap(|heap| heap.set_metatable(owner, Some(metatable)))
+            .expect("peer pending attach");
+        parked
+            .with_saved_heap(|heap| heap.set_named_edge(owner, "subj", owner_first))
+            .expect("peer queue first");
+        parked
+            .with_saved_heap(|heap| heap.set_named_edge(owner, "subj", owner_second))
+            .expect("peer queue second");
+        let queued = parked.with_saved_heap(|heap| edge_late_snapshot(heap, owner_record));
+        assert_eq!(queued.tag, 1);
+        assert_eq!(
+            queued.value,
+            Some((owner_second.slot(), owner_second.generation()))
+        );
+        pulse_until_late_parsed(&mut parked);
+        assert_eq!(parked.meter().mode_late_deferred, 0);
+        parked.cancel();
+    }
+    assert!(heap.mark.is_none());
+    assert_eq!(
+        heap.locate_named(owner.slot(), "subj")
+            .expect("peer kept record")
+            .1,
+        owner_record
+    );
+    (
+        heap,
+        AbandonedPeerEdge {
+            owner,
+            gate,
+            gate_record,
+            owner_record,
+            peer,
+            peer_record,
+            orphan,
+        },
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AbandonedPeerEdit {
+    /// Free the abandoned record through the real delete path.
+    ReleaseByDelete,
+    /// Known-mode scalar overwrite cancels the stale payload in place.
+    CancelByScalar,
+    /// Positive control: the same delete under a distinct stamp.
+    ReleaseDistinctStamp,
+}
+
+struct AbandonedPeerOutcome {
+    value_alive: bool,
+    child_alive: bool,
+    orphan_alive: bool,
+    peer_alive: bool,
+    owner_alive: bool,
+    owner_value_is_scalar: bool,
+    peer_edge_is_value: bool,
+    abandoned_record_after: EdgeLateSnapshot,
+    peer_record_after_write: EdgeLateSnapshot,
+    peer_record_after: EdgeLateSnapshot,
+    stamp: u64,
+    events: u64,
+    reuses: u64,
+}
+
+fn run_abandoned_peer_edge(edit: AbandonedPeerEdit) -> AbandonedPeerOutcome {
+    let (mut heap, fixture) = plant_abandoned_deferred_edge_with_peer();
+    if edit != AbandonedPeerEdit::ReleaseDistinctStamp {
+        heap.rescan_epoch = u64::MAX;
+    }
+    let strong_mt = heap.alloc().expect("peer strong metatable");
+    heap.set_mode_scalar(strong_mt, Value::string("x"))
+        .expect("peer strong mode");
+    heap.set_metatable(fixture.owner, Some(strong_mt))
+        .expect("peer strong attach");
+    let _ = heap.take_scan_meter();
+
+    let mut parked = ParkedMark::start(&mut heap).expect("peer second round");
+    let stamp = parked.with_saved_heap(|heap| heap.rescan_epoch);
+    pause_at(&mut parked, fixture.gate.slot(), fixture.gate_record);
+    assert!(parked.marked(fixture.owner) && parked.marked(fixture.peer));
+
+    // A real independent deferred edge event in the new round.
+    let pending_mt = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("peer pending metatable");
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(pending_mt, Value::string("x")))
+        .expect("peer pending mode");
+    parked
+        .with_saved_heap(|heap| heap.set_metatable(fixture.peer, Some(pending_mt)))
+        .expect("peer pending attach");
+    let value = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("peer new value");
+    let child = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("peer new child");
+    parked
+        .with_saved_heap(|heap| heap.set_named_edge(value, "child", child))
+        .expect("peer child edge");
+    let before = parked.meter();
+    parked
+        .with_saved_heap(|heap| heap.set_named_edge(fixture.peer, "b", value))
+        .expect("peer queue independent event");
+    let after_write = parked.meter();
+    let peer_after_write =
+        parked.with_saved_heap(|heap| edge_late_snapshot(heap, fixture.peer_record));
+    assert_eq!(
+        peer_after_write.tag, stamp,
+        "the independent peer event belongs to the current round"
+    );
+    assert_eq!(peer_after_write.prev, None);
+    assert_eq!(peer_after_write.next, None);
+    assert_eq!(
+        peer_after_write.value,
+        Some((value.slot(), value.generation()))
+    );
+    assert!(
+        !parked.marked(value) && !parked.marked(child),
+        "the peer value and child are white before the deferred replay"
+    );
+
+    match edit {
+        AbandonedPeerEdit::ReleaseByDelete | AbandonedPeerEdit::ReleaseDistinctStamp => {
+            parked
+                .with_saved_heap(|heap| heap.set_named_scalar(fixture.owner, "subj", Value::Null))
+                .expect("release the abandoned record through a real delete");
+        }
+        AbandonedPeerEdit::CancelByScalar => {
+            parked
+                .with_saved_heap(|heap| {
+                    heap.set_named_scalar(fixture.owner, "subj", Value::string("scalar"))
+                })
+                .expect("cancel the abandoned payload through a real scalar overwrite");
+        }
+    }
+    let abandoned_after =
+        parked.with_saved_heap(|heap| edge_late_snapshot(heap, fixture.owner_record));
+
+    let _ = finish(&mut parked);
+    parked.complete().expect("peer second sweep");
+    drop(parked);
+
+    AbandonedPeerOutcome {
+        value_alive: heap.alive(value),
+        child_alive: heap.alive(child),
+        orphan_alive: heap.alive(fixture.orphan),
+        peer_alive: heap.alive(fixture.peer),
+        owner_alive: heap.alive(fixture.owner),
+        owner_value_is_scalar: match edit {
+            AbandonedPeerEdit::CancelByScalar => {
+                heap.named_value(fixture.owner, "subj") == Ok(Value::string("scalar"))
+            }
+            _ => heap.named_edge(fixture.owner, "subj") == Ok(None),
+        },
+        peer_edge_is_value: heap.named_edge(fixture.peer, "b") == Ok(Some(value)),
+        abandoned_record_after: abandoned_after,
+        peer_record_after_write: peer_after_write,
+        peer_record_after: edge_late_snapshot(&heap, fixture.peer_record),
+        stamp,
+        events: after_write.mode_late_events - before.mode_late_events,
+        reuses: after_write.mode_late_event_reuses - before.mode_late_event_reuses,
+    }
+}
+
+#[test]
+fn deferred_edge_release_of_an_abandoned_record_keeps_the_current_peer_event() {
+    let outcome = run_abandoned_peer_edge(AbandonedPeerEdit::ReleaseByDelete);
+    assert!(
+        outcome.value_alive,
+        "releasing an abandoned record must not unlink the current peer event; \
+         observed value_alive={} child_alive={} peer_alive={} owner_alive={} \
+         orphan_alive={} stamp={} events={} reuses={} abandoned_record_after={:?} \
+         peer_record_after_write={:?} peer_record_after={:?}",
+        outcome.value_alive,
+        outcome.child_alive,
+        outcome.peer_alive,
+        outcome.owner_alive,
+        outcome.orphan_alive,
+        outcome.stamp,
+        outcome.events,
+        outcome.reuses,
+        outcome.abandoned_record_after,
+        outcome.peer_record_after_write,
+        outcome.peer_record_after,
+    );
+    assert!(
+        outcome.child_alive,
+        "the peer event's exclusive strong child must survive the same collection"
+    );
+    assert!(!outcome.orphan_alive, "the independent weak orphan clears");
+    assert!(outcome.peer_alive && outcome.owner_alive);
+    assert!(
+        outcome.peer_edge_is_value,
+        "the peer keeps its latest strong value"
+    );
+    assert!(
+        outcome.owner_value_is_scalar,
+        "the abandoned owner's deleted field stays absent"
+    );
+    assert_eq!(outcome.stamp, 1, "the second round reuses stamp one");
+    assert_eq!(outcome.events, 1, "the peer event is a real new site");
+    assert_eq!(outcome.reuses, 0, "the peer event is not a stale reuse");
+    assert_eq!(
+        outcome.peer_record_after.tag, 0,
+        "the replayed peer record ends with no late tag"
+    );
+}
+
+#[test]
+fn deferred_edge_scalar_cancel_of_an_abandoned_record_keeps_the_current_peer_event() {
+    let outcome = run_abandoned_peer_edge(AbandonedPeerEdit::CancelByScalar);
+    assert!(
+        outcome.value_alive,
+        "cancelling an abandoned payload must not remove the current peer event; \
+         observed value_alive={} child_alive={} peer_alive={} owner_alive={} \
+         orphan_alive={} stamp={} events={} reuses={} abandoned_record_after={:?} \
+         peer_record_after_write={:?} peer_record_after={:?}",
+        outcome.value_alive,
+        outcome.child_alive,
+        outcome.peer_alive,
+        outcome.owner_alive,
+        outcome.orphan_alive,
+        outcome.stamp,
+        outcome.events,
+        outcome.reuses,
+        outcome.abandoned_record_after,
+        outcome.peer_record_after_write,
+        outcome.peer_record_after,
+    );
+    assert!(
+        outcome.child_alive,
+        "the peer event's exclusive strong child must survive the same collection"
+    );
+    assert!(!outcome.orphan_alive, "the independent weak orphan clears");
+    assert!(outcome.peer_alive && outcome.owner_alive);
+    assert!(outcome.peer_edge_is_value);
+    assert!(
+        outcome.owner_value_is_scalar,
+        "the scalar overwrite keeps its live scalar"
+    );
+    assert_eq!(outcome.stamp, 1);
+    assert_eq!(outcome.events, 1);
+    assert_eq!(outcome.reuses, 0);
+    assert_eq!(outcome.peer_record_after.tag, 0);
+}
+
+#[test]
+fn deferred_edge_distinct_stamp_release_control_keeps_the_current_peer_event() {
+    let outcome = run_abandoned_peer_edge(AbandonedPeerEdit::ReleaseDistinctStamp);
+    assert!(
+        outcome.value_alive && outcome.child_alive,
+        "a distinct stamp must keep the peer graph; observed value_alive={} \
+         child_alive={} peer_alive={} owner_alive={} orphan_alive={} stamp={} \
+         events={} reuses={}",
+        outcome.value_alive,
+        outcome.child_alive,
+        outcome.peer_alive,
+        outcome.owner_alive,
+        outcome.orphan_alive,
+        outcome.stamp,
+        outcome.events,
+        outcome.reuses,
+    );
+    assert!(!outcome.orphan_alive);
+    assert!(outcome.peer_alive && outcome.owner_alive);
+    assert!(outcome.peer_edge_is_value);
+    assert_eq!(outcome.stamp, 2, "the control takes a distinct stamp");
+    assert_eq!(outcome.events, 1);
+    assert_eq!(outcome.reuses, 0);
+    assert_eq!(outcome.peer_record_after.tag, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Deferred-edge queue: releasing an abandoned record whose old successor is
+// still a live record must not adopt and replay that stale successor.
+// ---------------------------------------------------------------------------
+
+struct AbandonedSuccessorEdge {
+    owner: TableRef,
+    stale_payload: TableRef,
+    live_payload: TableRef,
+    gate: TableRef,
+    gate_record: u32,
+    aux_record: u32,
+    orphan: TableRef,
+}
+
+fn plant_abandoned_deferred_edge_with_successor() -> (LuaHeap, AbandonedSuccessorEdge) {
+    let mut heap = LuaHeap::new(limits(96, 16, 96));
+    let owner = heap.alloc().expect("successor owner");
+    let first = heap.alloc().expect("successor first");
+    let second = heap.alloc().expect("successor second");
+    let aux_old = heap.alloc().expect("successor aux old");
+    let stale_payload = heap.alloc().expect("successor stale payload");
+    let live_payload = heap.alloc().expect("successor live payload");
+    heap.set_named_edge(owner, "subj", first)
+        .expect("successor subj edge");
+    heap.set_named_edge(owner, "aux", aux_old)
+        .expect("successor aux edge");
+    let subj_record = heap
+        .locate_named(owner.slot(), "subj")
+        .expect("successor subj record")
+        .1;
+    let aux_record = heap
+        .locate_named(owner.slot(), "aux")
+        .expect("successor aux record")
+        .1;
+    let metatable = heap.alloc().expect("successor metatable");
+    let gate = heap.alloc().expect("successor gate");
+    heap.set_named_scalar(gate, "g0", Value::Bool(true))
+        .expect("successor gate g0");
+    heap.set_named_scalar(gate, "g1", Value::Bool(true))
+        .expect("successor gate g1");
+    let (_, gate_record) = heap
+        .locate_named(gate.slot(), "g1")
+        .expect("successor gate record");
+    let weak_metatable = heap.alloc().expect("successor weak metatable");
+    heap.set_mode_scalar(weak_metatable, Value::string("v"))
+        .expect("successor weak mode");
+    let weak_owner = heap.alloc().expect("successor weak owner");
+    heap.set_metatable(weak_owner, Some(weak_metatable))
+        .expect("successor weak attach");
+    let orphan = heap.alloc().expect("successor weak orphan");
+    heap.set_named_edge(weak_owner, "dead", orphan)
+        .expect("successor weak edge");
+    let frame = heap.enter_roots(4).expect("successor roots");
+    heap.write_root(frame, 0, gate)
+        .expect("successor root gate");
+    heap.write_root(frame, 1, owner)
+        .expect("successor root owner");
+    heap.write_root(frame, 2, weak_owner)
+        .expect("successor root weak owner");
+    let _ = heap.take_scan_meter();
+
+    {
+        let mut parked = ParkedMark::start(&mut heap).expect("successor first round");
+        assert_eq!(parked.with_saved_heap(|heap| heap.rescan_epoch), 1);
+        pause_at(&mut parked, gate.slot(), gate_record);
+        parked
+            .with_saved_heap(|heap| heap.set_mode_scalar(metatable, Value::string("x")))
+            .expect("successor pending mode");
+        parked
+            .with_saved_heap(|heap| heap.set_metatable(owner, Some(metatable)))
+            .expect("successor pending attach");
+        // Write A first, then S: the real intrusive list is [A, S].
+        parked
+            .with_saved_heap(|heap| heap.set_named_edge(owner, "subj", first))
+            .expect("successor queue A first");
+        parked
+            .with_saved_heap(|heap| heap.set_named_edge(owner, "subj", second))
+            .expect("successor coalesce A");
+        parked
+            .with_saved_heap(|heap| heap.set_named_edge(owner, "aux", stale_payload))
+            .expect("successor queue S");
+        let a = parked.with_saved_heap(|heap| edge_late_snapshot(heap, subj_record));
+        let s = parked.with_saved_heap(|heap| edge_late_snapshot(heap, aux_record));
+        assert_eq!(a.tag, 1);
+        assert_eq!(a.next, Some(aux_record), "A really precedes S");
+        assert_eq!(s.tag, 1);
+        assert_eq!(s.prev, Some(subj_record), "S really follows A");
+        assert_eq!(
+            s.value,
+            Some((stale_payload.slot(), stale_payload.generation()))
+        );
+        pulse_until_late_parsed(&mut parked);
+        assert_eq!(parked.meter().mode_late_deferred, 0);
+        parked.cancel();
+    }
+    assert!(heap.mark.is_none());
+    // With no mark, retarget the still-live successor edge. The abandoned
+    // payload on its record stays the old value.
+    heap.set_named_edge(owner, "aux", live_payload)
+        .expect("successor live retarget");
+    assert_eq!(
+        heap.named_edge(owner, "aux").expect("successor live edge"),
+        Some(live_payload)
+    );
+    (
+        heap,
+        AbandonedSuccessorEdge {
+            owner,
+            stale_payload,
+            live_payload,
+            gate,
+            gate_record,
+            aux_record,
+            orphan,
+        },
+    )
+}
+
+struct AbandonedSuccessorOutcome {
+    stale_alive: bool,
+    live_alive: bool,
+    orphan_alive: bool,
+    owner_alive: bool,
+    aux_is_live: bool,
+    subj_gone: bool,
+    stamp: u64,
+    record_after: EdgeLateSnapshot,
+}
+
+fn run_abandoned_successor_release() -> AbandonedSuccessorOutcome {
+    let (mut heap, fixture) = plant_abandoned_deferred_edge_with_successor();
+    heap.rescan_epoch = u64::MAX;
+    let strong_mt = heap.alloc().expect("successor strong metatable");
+    heap.set_mode_scalar(strong_mt, Value::string("x"))
+        .expect("successor strong mode");
+    heap.set_metatable(fixture.owner, Some(strong_mt))
+        .expect("successor strong attach");
+    let _ = heap.take_scan_meter();
+
+    let mut parked = ParkedMark::start(&mut heap).expect("successor second round");
+    let stamp = parked.with_saved_heap(|heap| heap.rescan_epoch);
+    pause_at(&mut parked, fixture.gate.slot(), fixture.gate_record);
+    assert!(parked.marked(fixture.owner));
+    assert!(
+        !parked.marked(fixture.stale_payload),
+        "the stale abandoned payload stays white"
+    );
+    assert!(
+        parked.marked(fixture.live_payload),
+        "the live successor value is scanned normally"
+    );
+
+    parked
+        .with_saved_heap(|heap| heap.set_named_scalar(fixture.owner, "subj", Value::Null))
+        .expect("release A through a real delete");
+    assert!(
+        parked.with_saved_heap(|heap| heap.locate_named(fixture.owner.slot(), "subj").is_none()),
+        "A is really unlinked"
+    );
+
+    // Make the late window run: a real mode write on a fresh metatable.
+    let trigger = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("successor trigger metatable");
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(trigger, Value::string("x")))
+        .expect("successor trigger mode");
+
+    let _ = finish(&mut parked);
+    parked.complete().expect("successor second sweep");
+    drop(parked);
+
+    AbandonedSuccessorOutcome {
+        stale_alive: heap.alive(fixture.stale_payload),
+        live_alive: heap.alive(fixture.live_payload),
+        orphan_alive: heap.alive(fixture.orphan),
+        owner_alive: heap.alive(fixture.owner),
+        aux_is_live: heap.named_edge(fixture.owner, "aux") == Ok(Some(fixture.live_payload)),
+        subj_gone: heap.named_edge(fixture.owner, "subj") == Ok(None),
+        stamp,
+        record_after: edge_late_snapshot(&heap, fixture.aux_record),
+    }
+}
+
+#[test]
+fn deferred_edge_release_does_not_adopt_and_replay_an_abandoned_successor() {
+    let outcome = run_abandoned_successor_release();
+    assert!(
+        !outcome.stale_alive,
+        "releasing the abandoned head must not adopt and replay its old successor; \
+         observed stale_alive={} live_alive={} owner_alive={} orphan_alive={} \
+         aux_is_live={} subj_gone={} stamp={} record_after={:?}",
+        outcome.stale_alive,
+        outcome.live_alive,
+        outcome.owner_alive,
+        outcome.orphan_alive,
+        outcome.aux_is_live,
+        outcome.subj_gone,
+        outcome.stamp,
+        outcome.record_after,
+    );
+    assert!(outcome.live_alive, "the live successor value survives");
+    assert!(outcome.owner_alive, "the rooted owner survives");
+    assert!(
+        outcome.aux_is_live,
+        "the live successor edge keeps its current value"
+    );
+    assert!(outcome.subj_gone, "the deleted edge stays deleted");
+    assert!(!outcome.orphan_alive, "the unrelated weak orphan clears");
+    assert_eq!(outcome.stamp, 1, "the second round reuses stamp one");
+    assert_eq!(
+        outcome.record_after.tag, 0,
+        "the released round leaves the successor record untagged"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The abandoned queue is drained once, one measured record per member, and
+// no live edge or heap node is otherwise touched.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn abandoned_deferred_edge_queue_drains_one_metered_record_per_member() {
+    let (mut heap, fixture) = plant_abandoned_deferred_edge();
+    let one = heap.take_scan_meter();
+    assert_eq!(
+        one.mode_late_abandoned_edges, 1,
+        "one queued edge record is one drain unit"
+    );
+    let cleared = edge_late_snapshot(&heap, fixture.record);
+    assert_eq!(
+        (
+            cleared.tag,
+            cleared.owner,
+            cleared.value,
+            cleared.key,
+            cleared.prev,
+            cleared.next
+        ),
+        (0, 0, None, None, None, None),
+        "the drained record carries no queue identity"
+    );
+    assert_eq!(
+        heap.named_edge(fixture.owner, "subj").expect("live edge"),
+        Some(fixture.second),
+        "the live edge record and its live value stay untouched"
+    );
+    assert!(heap.alive(fixture.owner) && heap.alive(fixture.second));
+
+    let (mut heap, _fixture) = plant_abandoned_deferred_edge_with_successor();
+    let two = heap.take_scan_meter();
+    assert_eq!(
+        two.mode_late_abandoned_edges, 2,
+        "a two-member abandoned queue charges two drain units"
+    );
+}
+
+fn late_mode_links(heap: &super::LuaHeap, table: TableRef) -> (u64, Option<u32>, Option<u32>) {
+    let slot = &heap.slots[table.slot() as usize];
+    (
+        slot.late_mode_epoch,
+        slot.late_mode_prev,
+        slot.late_mode_next,
+    )
+}
+
+fn drain_parked(parked: &mut ParkedMark<'_>) -> super::ScanMeter {
+    for _ in 0..256 {
+        let view = parked.pulse(64);
+        assert_eq!(view.meter.sweep_edge_checks, 0, "a pulse must not sweep");
+        assert_eq!(
+            view.meter.mark_passes, 1,
+            "drain stays in the original pass"
+        );
+        if view.finished {
+            return view.meter;
+        }
+    }
+    panic!("mark did not finish within the late-mode drain bound");
+}
+
+struct AbandonedModeChain {
+    old_head: TableRef,
+    old_successor: TableRef,
+    weak_owner: TableRef,
+    weak_orphan: TableRef,
+    strong_owner: TableRef,
+    strong_child: TableRef,
+    owner: TableRef,
+    gate: TableRef,
+    gate_record: u32,
+    queued_epoch: u64,
+}
+
+fn plant_abandoned_mode_chain() -> (LuaHeap, AbandonedModeChain) {
+    let mut heap = LuaHeap::new(limits(64, 16, 96));
+    let (boundary, mut parked) = plant_deferred_boundary(&mut heap);
+    pause_at(&mut parked, boundary.gate.slot(), boundary.gate_record);
+    let old_head = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("old mode head");
+    let old_successor = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("old mode successor");
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(old_head, Value::string("v")))
+        .expect("queue the old mode head through the setter");
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(old_successor, Value::string("k")))
+        .expect("queue the old mode successor through the setter");
+    let queued_epoch =
+        parked.with_saved_heap(|heap| heap.slots[old_head.slot() as usize].late_mode_epoch);
+    let head_links = parked.with_saved_heap(|heap| late_mode_links(heap, old_head));
+    let successor_links = parked.with_saved_heap(|heap| late_mode_links(heap, old_successor));
+    assert_eq!(
+        head_links,
+        (queued_epoch, None, Some(old_successor.slot())),
+        "the setter must link the live head before it is popped"
+    );
+    assert_eq!(
+        successor_links,
+        (queued_epoch, Some(old_head.slot()), None),
+        "the setter must link the live successor before it is popped"
+    );
+    assert!(queued_epoch != 0, "the queued stamp must be a real round");
+    drop(parked);
+    assert!(
+        heap.saved_mark_query().is_none(),
+        "dropping without park abandons the first round"
+    );
+    assert_eq!(
+        late_mode_links(&heap, old_head),
+        head_links,
+        "abandon must keep the unpopped mode head link"
+    );
+    assert_eq!(
+        late_mode_links(&heap, old_successor),
+        successor_links,
+        "abandon must keep the unpopped mode successor link"
+    );
+    let weak_mode = heap.alloc().expect("independent weak mode");
+    heap.set_mode_scalar(weak_mode, Value::string("v"))
+        .expect("write the independent weak mode");
+    let weak_owner = heap.alloc().expect("independent weak owner");
+    heap.set_metatable(weak_owner, Some(weak_mode))
+        .expect("attach the independent weak mode");
+    let weak_orphan = heap.alloc().expect("independent weak orphan");
+    heap.set_named_edge(weak_owner, "orphan", weak_orphan)
+        .expect("hold the orphan only through the weak owner");
+    let strong_owner = heap.alloc().expect("strong owner");
+    let strong_child = heap.alloc().expect("strong child");
+    heap.set_named_edge(strong_owner, "child", strong_child)
+        .expect("hold the strong child");
+    let frame = heap.enter_roots(2).expect("collection roots");
+    heap.write_root(frame, 0, weak_owner)
+        .expect("root the weak owner");
+    heap.write_root(frame, 1, strong_owner)
+        .expect("root the strong owner");
+    (
+        heap,
+        AbandonedModeChain {
+            old_head,
+            old_successor,
+            weak_owner,
+            weak_orphan,
+            strong_owner,
+            strong_child,
+            owner: boundary.owner,
+            gate: boundary.gate,
+            gate_record: boundary.gate_record,
+            queued_epoch,
+        },
+    )
+}
+
+fn start_reused_mode_round<'a>(
+    heap: &'a mut LuaHeap,
+    chain: &AbandonedModeChain,
+    reuse: bool,
+) -> ParkedMark<'a> {
+    if reuse {
+        heap.rescan_epoch = u64::MAX;
+    }
+    let _ = heap.take_scan_meter();
+    let _ = chain;
+    ParkedMark::start(heap).expect("second mark")
+}
+
+#[test]
+fn late_mode_reused_stamp_release_before_reset_visit_keeps_the_empty_chain() {
+    let (mut heap, chain) = plant_abandoned_mode_chain();
+    let mut parked = start_reused_mode_round(&mut heap, &chain, true);
+    assert_eq!(
+        parked.phase_name(),
+        "start",
+        "rollback happens before Reset"
+    );
+    assert_eq!(
+        parked.meter().node_slot_visits,
+        0,
+        "Reset has not visited the old mode slot"
+    );
+    let before = parked.with_saved_heap(|heap| late_mode_links(heap, chain.old_successor));
+    let before_ends = parked.with_saved_heap(|heap| heap.saved_late_mode_ends());
+    assert_eq!(
+        before,
+        (chain.queued_epoch, Some(chain.old_head.slot()), None),
+        "the new round still has the real abandoned neighbour, ends {before_ends:?}"
+    );
+    assert_eq!(
+        before_ends,
+        Some((None, None)),
+        "the new round has not opened a mode chain"
+    );
+    parked
+        .with_saved_heap(|heap| heap.rollback(chain.old_head))
+        .expect("release the abandoned mode head");
+    let after = parked.with_saved_heap(|heap| late_mode_links(heap, chain.old_successor));
+    let ends = parked.with_saved_heap(|heap| heap.saved_late_mode_ends());
+    assert_eq!(
+        (after.1, after.2, ends),
+        (Some(chain.old_head.slot()), None, Some((None, None))),
+        "an empty mode chain must not adopt or rewrite the old neighbour: links {after:?} head_tail {ends:?}"
+    );
+    let meter = drain_parked(&mut parked);
+    assert_eq!(
+        meter.mode_late_parsed, 0,
+        "the empty chain does not late-parse the old successor"
+    );
+    parked.complete().expect("sweep the empty-chain round");
+    drop(parked);
+    assert!(
+        !heap.alive(chain.weak_orphan),
+        "the independent weak orphan is cleared by its own mode parse"
+    );
+    assert!(
+        heap.alive(chain.strong_child),
+        "the strong child stays reachable"
+    );
+    assert!(heap.alive(chain.weak_owner), "the weak owner stays rooted");
+}
+
+#[test]
+fn late_mode_reused_stamp_release_after_reset_drops_the_current_parse() {
+    let (mut heap, chain) = plant_abandoned_mode_chain();
+    let mut parked = start_reused_mode_round(&mut heap, &chain, true);
+    pause_at(&mut parked, chain.gate.slot(), chain.gate_record);
+    assert_eq!(
+        parked.phase_name(),
+        "gray",
+        "the current mode work starts after Reset"
+    );
+    let stale =
+        parked.with_saved_heap(|heap| heap.slots[chain.old_head.slot() as usize].late_mode_epoch);
+    let mode = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("current mode table");
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(mode, Value::string("v")))
+        .expect("queue the current mode through the setter");
+    parked
+        .with_saved_heap(|heap| heap.set_metatable(chain.owner, Some(mode)))
+        .expect("attach the current mode to the discovered owner");
+    let value = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("current weak value");
+    parked
+        .with_saved_heap(|heap| heap.set_named_edge(chain.owner, "held", value))
+        .expect("defer the current value while the mode is unread");
+    let queued = parked.with_saved_heap(|heap| heap.saved_late_mode_ends());
+    assert_eq!(
+        queued,
+        Some((Some(mode.slot()), Some(mode.slot()))),
+        "the setter queued only the current mode before rollback"
+    );
+    parked
+        .with_saved_heap(|heap| heap.rollback(chain.old_head))
+        .expect("release the abandoned mode head after Reset");
+    let ends = parked.with_saved_heap(|heap| heap.saved_late_mode_ends());
+    let meter = drain_parked(&mut parked);
+    let mode_round = parked.with_saved_heap(|heap| heap.slots[mode.slot() as usize].mode_round);
+    let epoch = parked.with_saved_heap(|heap| heap.rescan_epoch);
+    parked.complete().expect("sweep the current-mode round");
+    drop(parked);
+    let value_alive = heap.alive(value);
+    let child_alive = heap.alive(chain.strong_child);
+    let orphan_alive = heap.alive(chain.weak_orphan);
+    assert!(
+        !value_alive && mode_round == epoch,
+        "the current weak value must be collected only after its mode is parsed: alive {value_alive} mode_round {mode_round} epoch {epoch} stale {stale} parsed {} cancels {} registrations {} head_tail {ends:?} child {child_alive} orphan {orphan_alive}",
+        meter.mode_late_parsed,
+        meter.mode_late_cancels,
+        meter.mode_late_registrations
+    );
+    assert!(child_alive, "the strong child stays reachable");
+    assert!(!orphan_alive, "the independent weak orphan still clears");
+}
+
+#[test]
+fn late_mode_same_round_member_release_keeps_the_queued_successor() {
+    let mut heap = LuaHeap::new(limits(64, 16, 96));
+    let weak_mode = heap.alloc().expect("independent weak mode");
+    heap.set_mode_scalar(weak_mode, Value::string("v"))
+        .expect("write the independent weak mode");
+    let weak_owner = heap.alloc().expect("independent weak owner");
+    heap.set_metatable(weak_owner, Some(weak_mode))
+        .expect("attach the independent weak mode");
+    let weak_orphan = heap.alloc().expect("independent weak orphan");
+    heap.set_named_edge(weak_owner, "orphan", weak_orphan)
+        .expect("hold the orphan only through the weak owner");
+    let strong_owner = heap.alloc().expect("strong owner");
+    let strong_child = heap.alloc().expect("strong child");
+    heap.set_named_edge(strong_owner, "child", strong_child)
+        .expect("hold the strong child");
+    let (boundary, mut parked) = plant_deferred_boundary(&mut heap);
+    let frame = parked
+        .with_saved_heap(|heap| heap.enter_roots(2))
+        .expect("collection roots");
+    parked
+        .with_saved_heap(|heap| heap.write_root(frame, 0, weak_owner))
+        .expect("root the weak owner");
+    parked
+        .with_saved_heap(|heap| heap.write_root(frame, 1, strong_owner))
+        .expect("root the strong owner");
+    pause_at(&mut parked, boundary.gate.slot(), boundary.gate_record);
+    let head = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("current mode head");
+    let successor = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("current mode successor");
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(head, Value::string("k")))
+        .expect("queue the current head");
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(successor, Value::string("v")))
+        .expect("queue the current successor");
+    parked
+        .with_saved_heap(|heap| heap.set_metatable(boundary.owner, Some(successor)))
+        .expect("attach the successor mode");
+    let value = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("successor weak value");
+    parked
+        .with_saved_heap(|heap| heap.set_named_edge(boundary.owner, "held", value))
+        .expect("defer the successor value");
+    parked
+        .with_saved_heap(|heap| heap.rollback(head))
+        .expect("release the current mode head");
+    let links = parked.with_saved_heap(|heap| late_mode_links(heap, successor));
+    let ends = parked.with_saved_heap(|heap| heap.saved_late_mode_ends());
+    assert_eq!(
+        (links.1, links.2, ends),
+        (
+            None,
+            None,
+            Some((Some(successor.slot()), Some(successor.slot())))
+        ),
+        "releasing the real head must leave the successor as the current chain: links {links:?} head_tail {ends:?}"
+    );
+    let meter = drain_parked(&mut parked);
+    parked.complete().expect("sweep the same-round release");
+    drop(parked);
+    assert!(
+        !heap.alive(value),
+        "the remaining member's weak mode still collects its value, parsed {}",
+        meter.mode_late_parsed
+    );
+    assert!(
+        !heap.alive(weak_orphan),
+        "the independent weak orphan clears"
+    );
+    assert!(heap.alive(strong_child), "the strong child stays reachable");
+}
+
+#[test]
+fn late_mode_reused_stamp_controls_keep_their_own_outcomes() {
+    let (mut heap, chain) = plant_abandoned_mode_chain();
+    let mut parked = start_reused_mode_round(&mut heap, &chain, false);
+    let round_epoch = parked.with_saved_heap(|heap| heap.rescan_epoch);
+    assert_ne!(
+        round_epoch, chain.queued_epoch,
+        "the control round must not reuse the abandoned stamp"
+    );
+    parked
+        .with_saved_heap(|heap| heap.rollback(chain.old_head))
+        .expect("release a non-matching mode head");
+    let after = parked.with_saved_heap(|heap| late_mode_links(heap, chain.old_successor));
+    let ends = parked.with_saved_heap(|heap| heap.saved_late_mode_ends());
+    assert_eq!(
+        (after.1, after.2, ends),
+        (Some(chain.old_head.slot()), None, Some((None, None))),
+        "a distinct stamp must not rewrite the old neighbour: links {after:?} head_tail {ends:?}"
+    );
+    drain_parked(&mut parked);
+    parked.complete().expect("sweep the distinct-stamp control");
+    drop(parked);
+    assert!(!heap.alive(chain.weak_orphan));
+    assert!(heap.alive(chain.strong_child));
+    drop(heap);
+
+    let (mut heap, chain) = plant_abandoned_mode_chain();
+    let mut parked = start_reused_mode_round(&mut heap, &chain, true);
+    pause_at(&mut parked, chain.gate.slot(), chain.gate_record);
+    let value = parked
+        .with_saved_heap(|heap| heap.alloc())
+        .expect("strong value");
+    parked
+        .with_saved_heap(|heap| heap.set_named_edge(chain.strong_owner, "held", value))
+        .expect("keep the value through a strong owner");
+    drain_parked(&mut parked);
+    parked.complete().expect("sweep the no-mode-change control");
+    drop(parked);
+    assert!(
+        heap.alive(value),
+        "a value with no mode change stays reachable through the strong owner"
+    );
+    assert!(!heap.alive(chain.weak_orphan));
+    assert!(heap.alive(chain.strong_child));
+}

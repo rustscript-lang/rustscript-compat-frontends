@@ -458,7 +458,7 @@ impl<'a> MarkSession<'a> {
 
 impl Drop for MarkSession<'_> {
     fn drop(&mut self) {
-        self.heap.mark = None;
+        self.heap.abandon_mark();
     }
 }
 
@@ -901,7 +901,7 @@ impl<'a> ParkedMark<'a> {
     }
 
     pub(super) fn cancel(mut self) {
-        self.heap.mark = None;
+        self.heap.abandon_mark();
         self.done = None;
     }
 
@@ -948,7 +948,7 @@ impl<'a> ParkedMark<'a> {
 impl Drop for ParkedMark<'_> {
     fn drop(&mut self) {
         if !self.keep {
-            self.heap.mark = None;
+            self.heap.abandon_mark();
         }
     }
 }
@@ -1110,13 +1110,13 @@ fn step_reset(heap: &mut LuaHeap, state: &mut MarkState) -> bool {
     }
     let index = state.index;
     // Every slot the round may reuse loses the ordinary Gray tag, both Gray
-    // neighbour links, this slot's weak-start/rescan membership tag, and any
-    // late-target queue tag in the existing per-slot Reset unit. The stamp can
-    // wrap and be reused by a later round, so flags or links left by an
-    // abandoned mark must never join the new round's rescan scheduling or its
-    // late-target list. The rescan header and cursor and the late-mode,
-    // late-owner, and deferred-edge queues are elsewhere and are not touched
-    // here.
+    // neighbour links, this slot's weak-start/rescan membership tag, and the
+    // late-target and late-mode queue tags in the existing per-slot Reset unit.
+    // The stamp can wrap and be reused by a later round, so flags or links left
+    // by an abandoned mark must never join the new round's rescan scheduling,
+    // its late-target list, or its late-mode list. The rescan header and cursor
+    // and the late-owner and deferred-edge queues are elsewhere and are not
+    // touched here.
     {
         let stored = &mut heap.slots[index];
         clear_gray_slot(stored);
@@ -1127,6 +1127,9 @@ fn step_reset(heap: &mut LuaHeap, state: &mut MarkState) -> bool {
         stored.late_target_epoch = 0;
         stored.late_target_prev = None;
         stored.late_target_next = None;
+        stored.late_mode_epoch = 0;
+        stored.late_mode_prev = None;
+        stored.late_mode_next = None;
         if let SlotState::Live { marked } = &mut stored.state {
             *marked = false;
         }
@@ -1622,6 +1625,34 @@ fn clear_late_edge(record: &mut super::EdgeSlot) {
     record.late_next = None;
 }
 
+/// Clear every edge record still linked into an abandoned mark's deferred
+/// queue. The records are live heap objects that outlive the state, so their
+/// stamps cannot be left for a later round: if that round reuses the stamp,
+/// the record would look like a member of its fresh (otherwise empty) list,
+/// suppress the new event's enqueue, or pass its stale neighbours to the
+/// release/cancel unlink. The walk follows this queue once, one record per
+/// unit, and writes no link outside it. The bound is a corruption guard; a
+/// healthy intrusive list visits each record at most once.
+fn abandon_late_edges(heap: &mut LuaHeap, state: &mut MarkState) {
+    let mut cursor = state.late_edge_head.take();
+    state.late_edge_tail = None;
+    let mut remaining = heap.edge_slots.len();
+    while let Some(index) = cursor {
+        if remaining == 0 {
+            break;
+        }
+        remaining -= 1;
+        let Some(record) = heap.edge_slots.get(index as usize) else {
+            break;
+        };
+        cursor = record.late_next;
+        if let Some(record) = heap.edge_slots.get_mut(index as usize) {
+            clear_late_edge(record);
+        }
+        heap.scan.mode_late_abandoned_edges += 1;
+    }
+}
+
 /// Remove a released slot from both intrusive late queues. A tag from an
 /// older epoch is not in the current list. A released slot must never stay
 /// queued: reuse would otherwise inherit queue membership or parse state.
@@ -1645,21 +1676,33 @@ pub(super) fn release_late_slot(state: Option<&mut MarkState>, slots: &mut [Slot
     let target_epoch = stored.late_target_epoch;
     let target_prev = stored.late_target_prev;
     let target_next = stored.late_target_next;
-    if mode_epoch == epoch {
+    // A matching stamp is not membership. The header must name this node, or
+    // the recorded predecessor must really link to it under the same stamp.
+    // An empty header is not an open chain: a stale head must not adopt its
+    // old successor or rewrite that neighbour. A nonempty header that names a
+    // different node is likewise left alone.
+    let chain_open = mode_epoch == epoch && state.late_mode_head.is_some();
+    let linked_head = chain_open && state.late_mode_head == Some(index);
+    let linked_prev = chain_open
+        && mode_prev.is_some_and(|prev| {
+            slots.get(prev as usize).is_some_and(|prev_slot| {
+                prev_slot.late_mode_epoch == epoch && prev_slot.late_mode_next == Some(index)
+            })
+        });
+    if linked_head || linked_prev {
         let prev = mode_prev;
         let next = mode_next;
-        match prev {
-            Some(prev) => {
-                if let Some(prev) = slots.get_mut(prev as usize) {
-                    prev.late_mode_next = next;
-                }
-            }
-            None => state.late_mode_head = next,
+        if linked_head {
+            state.late_mode_head = next;
+        } else if let Some(prev) = prev
+            && let Some(prev_slot) = slots.get_mut(prev as usize)
+        {
+            prev_slot.late_mode_next = next;
         }
         match next {
             Some(next) => {
-                if let Some(next) = slots.get_mut(next as usize) {
-                    next.late_mode_prev = prev;
+                if let Some(next_slot) = slots.get_mut(next as usize) {
+                    next_slot.late_mode_prev = prev;
                 }
             }
             None => state.late_mode_tail = prev,
@@ -1760,6 +1803,22 @@ pub(super) fn release_late_edge(
     }
     if let Some(record) = edge_slots.get_mut(index as usize) {
         clear_late_edge(record);
+    }
+}
+
+impl LuaHeap {
+    /// Drop the saved mark, clearing the deferred-edge sites it still holds.
+    ///
+    /// An abandoned mark never replays those sites, but the records are live
+    /// heap objects. Clearing their tags here keeps a later round that reuses
+    /// the stamp from treating them as members of its fresh queue. One queued
+    /// record is one measured unit; no other queue is touched and nothing is
+    /// allocated.
+    pub(super) fn abandon_mark(&mut self) {
+        let Some(mut state) = self.mark.take() else {
+            return;
+        };
+        abandon_late_edges(self, &mut state);
     }
 }
 
@@ -3230,6 +3289,14 @@ impl LuaHeap {
                 || state.discover_on
                 || state.has_late_work(),
         ))
+    }
+
+    /// Late-mode queue ends. Reads the saved header only. Does not walk, unlink,
+    /// or write.
+    #[cfg(test)]
+    pub fn saved_late_mode_ends(&self) -> Option<(Option<u32>, Option<u32>)> {
+        let state = self.mark.as_ref()?;
+        Some((state.late_mode_head, state.late_mode_tail))
     }
 
     /// Phase, pending bit, cursor owner slot, cursor record, and gray length.

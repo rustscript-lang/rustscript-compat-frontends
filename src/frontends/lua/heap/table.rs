@@ -1037,6 +1037,11 @@ pub struct ScanMeter {
     pub mode_late_event_reuses: u64,
     /// Deferred owner checks and edge writes consumed after every parse.
     pub mode_late_deferred: u64,
+    /// Edge records cleared from a deferred-edge queue when its mark is
+    /// abandoned. One per queued record; a record that was already popped or
+    /// released is not counted. The drain follows the intrusive queue once,
+    /// allocates nothing, and does not sweep the edge table.
+    pub mode_late_abandoned_edges: u64,
     /// Live slot records read by the private pending-finalizer selection scan.
     /// One per live-userdata chain node in the separate selection phase; a
     /// node that cannot be selected still counts, while a table, closure,
@@ -6109,8 +6114,7 @@ impl LuaHeap {
     /// Drops any parked mark, then marks from the current roots.
     /// A later close failure does not put that mark back.
     fn mark_reachable(&mut self) -> MarkSnapshot {
-        let abandoned = self.mark.take();
-        drop(abandoned);
+        self.abandon_mark();
         self.drain_mark()
     }
 
@@ -6121,8 +6125,7 @@ impl LuaHeap {
     /// does not put the mark back, but the records and marked bits remain
     /// until the next reset, so a retry marks the same records again.
     fn mark_reachable_selecting_pending(&mut self) -> MarkSnapshot {
-        let abandoned = self.mark.take();
-        drop(abandoned);
+        self.abandon_mark();
         let mut session = MarkSession::start_selecting_pending(self);
         session.drain();
         session.into_snapshot()
