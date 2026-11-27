@@ -486,6 +486,8 @@ enum Arm {
     SiblingDispatch,
     SiblingOldReaderRefused,
     SiblingPostReadReplaced,
+    SiblingRetainedARoots,
+    SiblingNoBodyCollection,
 }
 
 impl Arm {
@@ -514,6 +516,8 @@ impl Arm {
             Arm::SiblingDispatch => "sibling-dispatch",
             Arm::SiblingOldReaderRefused => "sibling-old-reader-refused",
             Arm::SiblingPostReadReplaced => "sibling-post-read-replaced",
+            Arm::SiblingRetainedARoots => "sibling-retained-a-roots",
+            Arm::SiblingNoBodyCollection => "sibling-without-b-body-collection",
         }
     }
 
@@ -531,9 +535,11 @@ impl Arm {
             Arm::CallbackRootRetirement
             | Arm::CallbackRootOmission
             | Arm::CallbackRootFalseReturn => RETIREMENT_FIXTURE,
-            Arm::SiblingDispatch | Arm::SiblingOldReaderRefused | Arm::SiblingPostReadReplaced => {
-                SIBLING_FIXTURE
-            }
+            Arm::SiblingDispatch
+            | Arm::SiblingOldReaderRefused
+            | Arm::SiblingPostReadReplaced
+            | Arm::SiblingRetainedARoots
+            | Arm::SiblingNoBodyCollection => SIBLING_FIXTURE,
             _ => FIXTURE,
         }
     }
@@ -554,6 +560,8 @@ impl Arm {
             Arm::SiblingDispatch => 14,
             Arm::SiblingOldReaderRefused => 15,
             Arm::SiblingPostReadReplaced => 16,
+            Arm::SiblingRetainedARoots => 17,
+            Arm::SiblingNoBodyCollection => 18,
             _ => 0,
         }
     }
@@ -576,6 +584,8 @@ impl Arm {
             Arm::SiblingDispatch => 14,
             Arm::SiblingOldReaderRefused => 15,
             Arm::SiblingPostReadReplaced => 16,
+            Arm::SiblingRetainedARoots => 17,
+            Arm::SiblingNoBodyCollection => 18,
             _ => 0,
         }
     }
@@ -589,13 +599,19 @@ impl Arm {
                 | Arm::SiblingDispatch
                 | Arm::SiblingOldReaderRefused
                 | Arm::SiblingPostReadReplaced
+                | Arm::SiblingRetainedARoots
+                | Arm::SiblingNoBodyCollection
         )
     }
 
     fn sibling(self) -> bool {
         matches!(
             self,
-            Arm::SiblingDispatch | Arm::SiblingOldReaderRefused | Arm::SiblingPostReadReplaced
+            Arm::SiblingDispatch
+                | Arm::SiblingOldReaderRefused
+                | Arm::SiblingPostReadReplaced
+                | Arm::SiblingRetainedARoots
+                | Arm::SiblingNoBodyCollection
         )
     }
 }
@@ -961,6 +977,24 @@ struct PublishedCommitRecord {
     action_closure: (u64, u32, u32),
     published_before: usize,
     queue_before: usize,
+    /// Independent state samples taken immediately before and immediately
+    /// after the exclusive commit call, in this body's own borrow. The
+    /// post-read replacement control therefore observes its pre-state from
+    /// after the real raw-edge write and adjacent to the commit.
+    top_before: Option<heap::RootFrameId>,
+    top_after: Option<heap::RootFrameId>,
+    roots_before: u32,
+    roots_after: u32,
+    real_head_before: Option<(u64, u32, u32)>,
+    real_head_after: Option<(u64, u32, u32)>,
+    successor_pending_before: Option<bool>,
+    successor_pending_after: Option<bool>,
+    successor_settled_before: Option<bool>,
+    successor_settled_after: Option<bool>,
+    successor_generation_before: Option<u32>,
+    successor_generation_after: Option<u32>,
+    successor_token_open_before: bool,
+    successor_token_open_after: bool,
     outcome: Result<(heap::RootFrameId, u32), String>,
     taken_userdata: Option<UserdataRef>,
 }
@@ -1005,14 +1039,26 @@ struct SiblingReadRecord {
     payload_raw: i64,
     receiver_class: GuestClass,
     receiver_is_issued: bool,
+    /// The top root frame the caller required at the read port. The baseline
+    /// arms read on the prepare frame; the retained-A contrast reads on A's
+    /// still-open three-slot commit frame.
+    expected_top: heap::RootFrameId,
     queue_before: Vec<(u64, u32, u32)>,
     queue_after: Vec<(u64, u32, u32)>,
     top_before: Option<heap::RootFrameId>,
     top_after: Option<heap::RootFrameId>,
+    roots_before: u32,
+    roots_after: u32,
+    head_before: Option<(u64, u32, u32)>,
+    head_after: Option<(u64, u32, u32)>,
     pending_before: Option<bool>,
     pending_after: Option<bool>,
     settled_before: Option<bool>,
     settled_after: Option<bool>,
+    generation_before: Option<u32>,
+    generation_after: Option<u32>,
+    token_open_before: bool,
+    token_open_after: bool,
     actual_head: Option<UserdataRef>,
     actual_raw: Option<u64>,
     closure: Option<heap::ClosureRef>,
@@ -1035,6 +1081,31 @@ struct SiblingSwapRecord {
     parent_parameter_slot: Option<u16>,
     arc_matches_alternate: bool,
     arc_matches_note: bool,
+}
+
+/// The real heap write performed between B's successful read and the
+/// exclusive commit. It is recorded so the commit's pre-state can be tied to
+/// the edge that this write installed, not to the earlier in-A swap.
+#[derive(Clone, Debug)]
+struct SiblingPostReadSwapRecord {
+    receiver: TableRef,
+    metatable: TableRef,
+    old_closure: Option<heap::ClosureRef>,
+    new_closure: heap::ClosureRef,
+    arc_matches_target: bool,
+}
+
+/// One independent state sample around a sibling read or commit call.
+#[derive(Clone, Debug)]
+struct SiblingStateSample {
+    queue: Vec<(u64, u32, u32)>,
+    top: Option<heap::RootFrameId>,
+    roots: u32,
+    head: Option<(u64, u32, u32)>,
+    pending: Option<bool>,
+    settled: Option<bool>,
+    generation: Option<u32>,
+    token_open: bool,
 }
 
 /// One real in-body collection executed by the second finalizer.
@@ -1068,6 +1139,16 @@ struct SiblingCollectRecord {
     frame_userdata: Option<UserdataRef>,
     frame_closure: Option<heap::ClosureRef>,
     frame_receiver: Option<TableRef>,
+    /// The receiver's metatable and its raw `__call` closure, read back after
+    /// the real collection. These are reachable only through the issued
+    /// receiver; they must be the same identities and must not have been
+    /// rooted by this body.
+    receiver_metatable_after: Option<TableRef>,
+    receiver_closure_after: Option<heap::ClosureRef>,
+    receiver_callable_after: Option<std::sync::Weak<vm::CallableValue>>,
+    receiver_carrier_is_issued: bool,
+    receiver_rooted_in_prepare: bool,
+    sentinel_rooted_in_prepare: bool,
 }
 
 /// The first observation of one host callback. Recorded before any frame
@@ -1099,6 +1180,10 @@ struct CalleeRecord {
     prototype_id: u32,
     parameter_slots: Vec<u16>,
     parameter_values: Vec<Option<Value>>,
+    /// `Arc::ptr_eq` of the callee's first formal (the receiver operand) with
+    /// the exact array Arc `tick` issued. This is an identity check, not a
+    /// content or type comparison.
+    receiver_matches_issued: bool,
     receiver_class: String,
     ordinary_array_class: String,
     token: TokenProbe,
@@ -1145,6 +1230,7 @@ struct Witness {
     producers: Vec<ProducerRecord>,
     sibling_reads: Vec<SiblingReadRecord>,
     sibling_swaps: Vec<SiblingSwapRecord>,
+    sibling_post_read_swaps: Vec<SiblingPostReadSwapRecord>,
     sibling_collects: Vec<SiblingCollectRecord>,
     issued_table: Option<Value>,
     issued_table_ref: Option<TableRef>,
@@ -1428,6 +1514,14 @@ fn host_mark(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
                 "the callee's second formal slot is not a handle token: {token:?}"
             )));
         };
+        // The receiver operand of this real subframe must be the exact array
+        // Arc `tick` issued, not an equal-valued or merely same-kind array.
+        let receiver_matches_issued = with_run_scope(vm, |scope| {
+            match (&receiver, scope.witness.issued_table.as_ref()) {
+                (Value::Array(param), Some(Value::Array(issued))) => Arc::ptr_eq(param, issued),
+                _ => false,
+            }
+        });
         let mut host = vm.host_context();
         let receiver_class = heap::with_heap(&mut host, |heap| Ok(heap.guest_class(&receiver)))
             .map_err(heap_fault)?;
@@ -1445,6 +1539,7 @@ fn host_mark(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
             prototype_id,
             parameter_slots: slots,
             parameter_values: values,
+            receiver_matches_issued,
             receiver_class: format!("{receiver_class:?}"),
             ordinary_array_class: format!("{ordinary_class:?}"),
             token: token_probe,
@@ -1593,7 +1688,7 @@ fn host_note(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         // The producer and sibling arms still call the old selection once.
         // Its staged mode is the published-head arm selector, and like every
         // other published arm it names the written target candidate.
-        8..=16 => target,
+        8..=18 => target,
         other_mode => {
             return Err(host_fault_error(format!(
                 "note mode {other_mode} is not a fixture arm"
@@ -2073,6 +2168,48 @@ fn host_produce(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
     ))))
 }
 
+/// One independent live-state sample for the sibling read and commit
+/// controls: the real queue (including its head record), the top root frame,
+/// the root-slot count, B's pending/settled flags and generation, and whether
+/// B's real token still borrows. Every field is read from the live heap, not
+/// copied from another observation.
+fn sample_sibling_state(
+    host: &mut vm::HostContext,
+    userdata: UserdataRef,
+    raw: i64,
+) -> vm::VmResult<SiblingStateSample> {
+    let queue =
+        heap::with_heap(host, |heap| Ok(heap.pending_finalizer_records())).map_err(heap_fault)?;
+    let top = heap::with_heap(host, |heap| Ok(heap.current_frame())).map_err(heap_fault)?;
+    let roots = heap::with_heap(host, |heap| Ok(heap.stats().root_slots)).map_err(heap_fault)?;
+    let head = queue.first().copied();
+    let pending = Some(
+        heap::with_heap(host, |heap| heap.slot_pending_finalizer(userdata)).map_err(heap_fault)?,
+    );
+    let settled = Some(
+        heap::with_heap(host, |heap| heap.slot_finalizer_settled(userdata)).map_err(heap_fault)?,
+    );
+    let generation = heap::with_heap(host, |heap| Ok(heap.slot_generation(userdata.slot())))
+        .map_err(heap_fault)?;
+    let token_open = u64::try_from(raw)
+        .ok()
+        .and_then(|value| ResourceHandle::from_raw(value).ok())
+        .is_some_and(|handle| {
+            host.typed_resource_with_key::<LuaUserdataResource>(handle, &LuaUserdataResource::key())
+                .is_ok()
+        });
+    Ok(SiblingStateSample {
+        queue,
+        top,
+        roots,
+        head,
+        pending,
+        settled,
+        generation,
+        token_open,
+    })
+}
+
 /// The second `produce` in the sibling slice. It is the same exact static and
 /// the same exact Core typed return; only the queue read differs. The green
 /// and control arms use the single-head read of the unique current head B.
@@ -2088,6 +2225,21 @@ fn produce_sibling_head(
     let select = with_run_scope(vm, |scope| scope.select);
     let requested = prepared.successor;
     let requested_raw = prepared.successor_raw;
+    // The retained-A contrast reads B while A's three-slot commit frame is
+    // still the top frame. Every other sibling arm reads after A's exact
+    // retire, on the prepare frame.
+    let expected_top = if select == 17 {
+        with_run_scope(vm, |scope| {
+            scope
+                .witness
+                .commits
+                .iter()
+                .find_map(|commit| commit.outcome.as_ref().ok().map(|(frame, _roots)| *frame))
+        })
+        .ok_or_else(|| host_fault_error("the retained-A read requires A's live commit frame"))?
+    } else {
+        prepared.root_frame
+    };
     let mut record = SiblingReadRecord {
         requested,
         requested_raw,
@@ -2095,14 +2247,23 @@ fn produce_sibling_head(
         payload_raw: token_raw,
         receiver_class: GuestClass::Unissued,
         receiver_is_issued: false,
+        expected_top,
         queue_before: Vec::new(),
         queue_after: Vec::new(),
         top_before: None,
         top_after: None,
+        roots_before: 0,
+        roots_after: 0,
+        head_before: None,
+        head_after: None,
         pending_before: None,
         pending_after: None,
         settled_before: None,
         settled_after: None,
+        generation_before: None,
+        generation_after: None,
+        token_open_before: false,
+        token_open_after: false,
         actual_head: None,
         actual_raw: None,
         closure: None,
@@ -2114,8 +2275,6 @@ fn produce_sibling_head(
     };
 
     let mut host = vm.host_context();
-    record.queue_before = heap::with_heap(&mut host, |heap| Ok(heap.pending_finalizer_records()))
-        .map_err(heap_fault)?;
     record.receiver_class =
         heap::with_heap(&mut host, |heap| Ok(heap.guest_class(receiver))).map_err(heap_fault)?;
     let GuestClass::Table(receiver_ref) = record.receiver_class else {
@@ -2124,6 +2283,19 @@ fn produce_sibling_head(
         ));
     };
     record.receiver_is_issued = receiver_ref == prepared.receiver;
+
+    // Independent pre-call sample. This is the only source of the record's
+    // before fields; nothing is copied from the read's own return or from a
+    // later observation.
+    let before = sample_sibling_state(&mut host, payload, token_raw)?;
+    record.queue_before = before.queue.clone();
+    record.top_before = before.top;
+    record.roots_before = before.roots;
+    record.head_before = before.head;
+    record.pending_before = before.pending;
+    record.settled_before = before.settled;
+    record.generation_before = before.generation;
+    record.token_open_before = before.token_open;
 
     if select == 15 {
         // The real original read port, with the real B payload and B token.
@@ -2139,22 +2311,16 @@ fn produce_sibling_head(
         )
         .err()
         .ok_or_else(|| host_fault_error("the old two-item reader unexpectedly accepted B"))?;
-        record.queue_after =
-            heap::with_heap(&mut host, |heap| Ok(heap.pending_finalizer_records()))
-                .map_err(heap_fault)?;
-        record.top_before =
-            heap::with_heap(&mut host, |heap| Ok(heap.current_frame())).map_err(heap_fault)?;
-        record.top_after = record.top_before;
-        record.pending_before = Some(
-            heap::with_heap(&mut host, |heap| heap.slot_pending_finalizer(payload))
-                .map_err(heap_fault)?,
-        );
-        record.pending_after = record.pending_before;
-        record.settled_before = Some(
-            heap::with_heap(&mut host, |heap| heap.slot_finalizer_settled(payload))
-                .map_err(heap_fault)?,
-        );
-        record.settled_after = record.settled_before;
+        // Independent post-call sample, after the refusal returned.
+        let after = sample_sibling_state(&mut host, payload, token_raw)?;
+        record.queue_after = after.queue.clone();
+        record.top_after = after.top;
+        record.roots_after = after.roots;
+        record.head_after = after.head;
+        record.pending_after = after.pending;
+        record.settled_after = after.settled;
+        record.generation_after = after.generation;
+        record.token_open_after = after.token_open;
         record.old_reader_error = Some(format!("{error:?}"));
         let _ = host;
         with_run_scope(vm, |scope| scope.witness.sibling_reads.push(record));
@@ -2166,7 +2332,7 @@ fn produce_sibling_head(
         receiver,
         Some(payload),
         u64::try_from(token_raw).unwrap_or(u64::MAX),
-        prepared.root_frame,
+        expected_top,
     )
     .map_err(heap_fault)?;
     if read.receiver != prepared.receiver {
@@ -2174,14 +2340,39 @@ fn produce_sibling_head(
             "the single-head read resolved a different action receiver",
         ));
     }
-    record.queue_before = read.queue_before.clone();
-    record.queue_after = read.queue_after.clone();
-    record.top_before = read.top_frame_before;
-    record.top_after = read.top_frame_after;
-    record.pending_before = Some(read.pending_before);
-    record.pending_after = Some(read.pending_after);
-    record.settled_before = Some(read.settled_before);
-    record.settled_after = Some(read.settled_after);
+    let after = sample_sibling_state(&mut host, payload, token_raw)?;
+    // The private reader's own before/after view must agree with these
+    // independent samples; a mismatch would mean the two observations are not
+    // of the same pass.
+    if read.queue_before != before.queue
+        || read.queue_after != after.queue
+        || read.top_frame_before != before.top
+        || read.top_frame_after != after.top
+        || Some(read.pending_before) != before.pending
+        || Some(read.pending_after) != after.pending
+        || Some(read.settled_before) != before.settled
+        || Some(read.settled_after) != after.settled
+    {
+        return Err(host_fault_error(
+            "the single-head read's own state view disagrees with the independent samples",
+        ));
+    }
+    record.queue_before = before.queue;
+    record.queue_after = after.queue;
+    record.top_before = before.top;
+    record.top_after = after.top;
+    record.roots_before = before.roots;
+    record.roots_after = after.roots;
+    record.head_before = before.head;
+    record.head_after = after.head;
+    record.pending_before = before.pending;
+    record.pending_after = after.pending;
+    record.settled_before = before.settled;
+    record.settled_after = after.settled;
+    record.generation_before = before.generation;
+    record.generation_after = after.generation;
+    record.token_open_before = before.token_open;
+    record.token_open_after = after.token_open;
     record.actual_head = Some(read.userdata);
     record.actual_raw = Some(read.raw_token);
     record.closure = Some(read.closure);
@@ -2275,14 +2466,67 @@ fn host_wrong_token(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
 /// between the typed seam and the typed commit. Only the arm whose selected
 /// mode is the raw-edge-change control performs the real heap admission; the
 /// other published arms execute the same compiled call but keep their edge.
+///
+/// The sibling post-read control records the exact receiver, metatable,
+/// replaced generation and installed generation, plus an `Arc::ptr_eq` check
+/// against the operand the parent frame supplied. The following commit's
+/// pre-sample therefore sees this write, not the earlier in-A swap.
 fn host_swap(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
     let [owner, target] = args else {
         return Err(host_fault_error("swap expects the owner and the callable"));
     };
     let select = with_run_scope(vm, |scope| scope.select);
-    if select == 6 || select == 10 || select == 16 {
-        install_guest_callable_into_raw_call(vm, owner, target).map_err(heap_fault)?;
+    if select != 6 && select != 10 && select != 16 {
+        return Ok(CallOutcome::Return(CallReturn::one(Value::Bool(true))));
     }
+    if select != 16 {
+        install_guest_callable_into_raw_call(vm, owner, target).map_err(heap_fault)?;
+        return Ok(CallOutcome::Return(CallReturn::one(Value::Bool(true))));
+    }
+    let (receiver, metatable, old_closure) = {
+        let mut host = vm.host_context();
+        let class =
+            heap::with_heap(&mut host, |heap| Ok(heap.guest_class(owner))).map_err(heap_fault)?;
+        let GuestClass::Table(receiver) = class else {
+            return Err(host_fault_error(
+                "the post-read swap owner is not the issued receiver table",
+            ));
+        };
+        let metatable = heap::with_heap(&mut host, |heap| heap.metatable(receiver))
+            .map_err(heap_fault)?
+            .ok_or_else(|| host_fault_error("the post-read swap receiver has no metatable"))?;
+        let old_closure = heap::with_heap(&mut host, |heap| {
+            heap.named_closure_edge(metatable, "__call")
+        })
+        .map_err(heap_fault)?;
+        (receiver, metatable, old_closure)
+    };
+    install_guest_callable_into_raw_call(vm, owner, target).map_err(heap_fault)?;
+    let (new_closure, arc_matches_target) = {
+        let Value::Callable(target_arc) = target else {
+            return Err(host_fault_error(
+                "the post-read swap target is not a callable",
+            ));
+        };
+        let mut host = vm.host_context();
+        let new_closure = heap::with_heap(&mut host, |heap| {
+            heap.named_closure_edge(metatable, "__call")
+        })
+        .map_err(heap_fault)?;
+        let stored = heap::with_heap(&mut host, |heap| heap.closure_callable(new_closure))
+            .map_err(heap_fault)?;
+        (new_closure, Arc::ptr_eq(&stored, target_arc))
+    };
+    let record = SiblingPostReadSwapRecord {
+        receiver,
+        metatable,
+        old_closure: Some(old_closure),
+        new_closure,
+        arc_matches_target,
+    };
+    with_run_scope(vm, |scope| {
+        scope.witness.sibling_post_read_swaps.push(record)
+    });
     Ok(CallOutcome::Return(CallReturn::one(Value::Bool(true))))
 }
 
@@ -2427,6 +2671,7 @@ fn host_collect_b(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
     }
     let prepared = with_run_scope(vm, |scope| scope.witness.prepared.clone())
         .ok_or_else(|| host_fault_error("collect_b requires the prepared published head"))?;
+    let issued_carrier = with_run_scope(vm, |scope| scope.witness.issued_table.clone());
     let commit = with_run_scope(vm, |scope| {
         scope
             .witness
@@ -2564,6 +2809,47 @@ fn host_collect_b(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         heap::with_heap(&mut host, |heap| Ok(heap.alive(prepared.receiver))).map_err(heap_fault)?;
     let sentinel_alive =
         heap::with_heap(&mut host, |heap| Ok(heap.alive(prepared.sentinel))).map_err(heap_fault)?;
+    // The exclusive subgraph is reachable only through the issued receiver:
+    // its own metatable, that metatable's raw `__call` closure, and the exact
+    // callable Arc stored for that generation. Read all three back after the
+    // real collection and keep the callable as a `Weak` only.
+    let receiver_metatable_after =
+        heap::with_heap(&mut host, |heap| heap.metatable(prepared.receiver)).map_err(heap_fault)?;
+    let receiver_closure_after = match receiver_metatable_after {
+        Some(metatable) => Some(
+            heap::with_heap(&mut host, |heap| {
+                heap.named_closure_edge(metatable, "__call")
+            })
+            .map_err(heap_fault)?,
+        ),
+        None => None,
+    };
+    let receiver_callable_after = match receiver_closure_after {
+        Some(closure) => Some(
+            heap::with_heap(&mut host, |heap| heap.closure_callable(closure))
+                .map_err(heap_fault)
+                .map(|callable| std::sync::Arc::downgrade(&callable))?,
+        ),
+        None => None,
+    };
+    let receiver_carrier_is_issued =
+        match heap::with_heap(&mut host, |heap| heap.issued_value(prepared.receiver))
+            .map_err(heap_fault)?
+        {
+            Value::Array(carrier) => match issued_carrier.as_ref() {
+                Some(Value::Array(issued)) => Arc::ptr_eq(&carrier, issued),
+                _ => false,
+            },
+            _ => false,
+        };
+    let receiver_rooted_in_prepare =
+        heap::with_heap(&mut host, |heap| heap.rooted_table(prepared.root_frame, 1))
+            .map_err(heap_fault)?
+            == Some(prepared.receiver);
+    let sentinel_rooted_in_prepare =
+        heap::with_heap(&mut host, |heap| heap.rooted_table(prepared.root_frame, 2))
+            .map_err(heap_fault)?
+            == Some(prepared.sentinel);
     let frame_userdata =
         heap::with_heap(&mut host, |heap| heap.rooted_userdata(frame, 0)).map_err(heap_fault)?;
     let frame_closure =
@@ -2605,6 +2891,12 @@ fn host_collect_b(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         frame_userdata,
         frame_closure,
         frame_receiver,
+        receiver_metatable_after,
+        receiver_closure_after,
+        receiver_callable_after,
+        receiver_carrier_is_issued,
+        receiver_rooted_in_prepare,
+        sentinel_rooted_in_prepare,
     };
     with_run_scope(vm, |scope| scope.witness.sibling_collects.push(record));
     Ok(CallOutcome::Return(CallReturn::one(Value::Bool(true))))
@@ -2639,6 +2931,8 @@ fn host_commit(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
             "the typed commit body received a non-handle token operand",
         ));
     };
+    let prepared = with_run_scope(vm, |scope| scope.witness.prepared.clone())
+        .ok_or_else(|| host_fault_error("the typed commit body requires the prepared head"))?;
 
     let (snapshot, payload, receiver_class, weak_matches) = {
         let mut host = vm.host_context();
@@ -2685,6 +2979,11 @@ fn host_commit(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
     let token_u64 = u64::try_from(token_raw).unwrap_or(u64::MAX);
 
     let mut host = vm.host_context();
+    // Independent pre-call sample, taken in this body immediately before the
+    // exclusive commit. The post-read control's raw edge write is the
+    // preceding compiled host call, so these fields describe the post-swap
+    // state, and the post sample is a separate read after the commit returns.
+    let before = sample_sibling_state(&mut host, prepared.successor, prepared.successor_raw)?;
     let outcome = commit_published_typed_table_call(
         &mut host,
         callable_arc,
@@ -2693,6 +2992,7 @@ fn host_commit(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         receiver,
         token_u64,
     );
+    let after = sample_sibling_state(&mut host, prepared.successor, prepared.successor_raw)?;
     let _ = host;
     let (recorded_outcome, taken_userdata) = match &outcome {
         Ok((frame, taken)) => (Ok((*frame, taken.roots_written)), Some(taken.userdata)),
@@ -2714,6 +3014,20 @@ fn host_commit(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         action_closure,
         published_before,
         queue_before,
+        top_before: before.top,
+        top_after: after.top,
+        roots_before: before.roots,
+        roots_after: after.roots,
+        real_head_before: before.head,
+        real_head_after: after.head,
+        successor_pending_before: before.pending,
+        successor_pending_after: after.pending,
+        successor_settled_before: before.settled,
+        successor_settled_after: after.settled,
+        successor_generation_before: before.generation,
+        successor_generation_after: after.generation,
+        successor_token_open_before: before.token_open,
+        successor_token_open_after: after.token_open,
         outcome: recorded_outcome,
         taken_userdata,
     };
@@ -3283,7 +3597,9 @@ struct SiblingImports<'a> {
     commit: &'a PublishedImport,
     retire: &'a PublishedImport,
     swap_inside: &'a PublishedImport,
-    collect: &'a PublishedImport,
+    /// Absent in the omission contrast: no declaration and no call, so the
+    /// compiled program never names `collect_b` at all.
+    collect: Option<&'a PublishedImport>,
     swap: Option<&'a PublishedImport>,
 }
 
@@ -3351,8 +3667,17 @@ fn patch_sibling_ir(
         &[TypeSchema::Array(Box::new(TypeSchema::Int))],
         vm::ValueType::Bool,
     )?;
-    let collect =
-        insert_published_import(ir, resolver, COLLECT_B_IMPORT, &[], vm::ValueType::Bool)?;
+    let collect = if gate_mode != 18 {
+        Some(insert_published_import(
+            ir,
+            resolver,
+            COLLECT_B_IMPORT,
+            &[],
+            vm::ValueType::Bool,
+        )?)
+    } else {
+        None
+    };
     let swap = if gate_mode == 16 {
         Some(insert_published_import(
             ir,
@@ -3388,7 +3713,7 @@ fn patch_sibling_ir(
         commit: &commit,
         retire: &retire,
         swap_inside: &swap_inside,
-        collect: &collect,
+        collect: collect.as_ref(),
         swap: swap.as_ref(),
     };
     if !patch_sibling_closures(
@@ -3453,9 +3778,21 @@ fn patch_sibling_closures(
                     if let Expr::Block { expr, .. } = closure.body.as_mut() {
                         **expr = Expr::Bool(true);
                     }
-                    insert_sibling_body_call(closure, imports.collect, Vec::new(), next_local)?;
+                    // The omission contrast keeps the same B entry and the
+                    // same real second dynamic call but does not run the
+                    // in-body collection at all.
+                    if gate_mode != 18 {
+                        insert_sibling_body_call(
+                            closure,
+                            imports
+                                .collect
+                                .expect("the collect_b import exists outside the omission arm"),
+                            Vec::new(),
+                            next_local,
+                        )?;
+                        report.sibling_collect = true;
+                    }
                     report.alternate_declared = true;
-                    report.sibling_collect = true;
                 }
                 Some(OTHER_LABEL) => {
                     *declared_schema = Some(table_callable_schema());
@@ -3761,12 +4098,17 @@ fn patch_sibling_parent(
         }
         new_stmts.push(stmt);
         if position == after_a_position {
-            new_stmts.push(plain_call_stmt(
-                imports.retire,
-                Vec::new(),
-                None,
-                fresh_slot(next_local, "sibling retire A")?,
-            ));
+            // The retained-A contrast deliberately keeps A's three-slot frame
+            // open across B's read/commit/body collection. Every other
+            // sibling arm retires A here, before the B stage.
+            if gate_mode != 17 {
+                new_stmts.push(plain_call_stmt(
+                    imports.retire,
+                    Vec::new(),
+                    None,
+                    fresh_slot(next_local, "sibling retire A")?,
+                ));
+            }
             // B: the same typed local is re-assigned from the single-head
             // read of the unique current head. The read resolves the raw
             // `__call` the first finalizer installed, and Core checks the
@@ -3811,6 +4153,17 @@ fn patch_sibling_parent(
                 None,
                 fresh_slot(next_local, "sibling retire B")?,
             ));
+            if gate_mode == 17 {
+                // B's exact retire reveals A's still-open frame. Retire the
+                // original A commit only after that, so the later real
+                // collection can release the unrooted A.
+                new_stmts.push(plain_call_stmt(
+                    imports.retire,
+                    Vec::new(),
+                    None,
+                    fresh_slot(next_local, "sibling retire retained A")?,
+                ));
+            }
         }
     }
 

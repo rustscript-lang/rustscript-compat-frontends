@@ -10,11 +10,28 @@
 //! its own body and then retires its own three roots; a later collection sees
 //! B expired and the run reaches the real guest completion.
 //!
-//! The two controls are orthogonal:
-//! - the original two-item reader sees the real one-item B and refuses it
-//!   before any pop, flag write, or root-frame write (business RED);
-//! - a raw `__call` replacement after B's successful read is refused by the
-//!   exclusive commit before it pops or opens a root frame.
+//! The receiver identity checks in this file use `Arc::ptr_eq` against the
+//! exact array Arc `tick` issued, for both the A and B subframe receiver
+//! parameters. They are not content or type comparisons. The in-body
+//! collection also reads back the receiver's metatable, its raw `__call`
+//! generation, the stored callable `Weak`, and the issued carrier Arc after
+//! the real collection, so the exclusive subgraph reachable only through the
+//! receiver is proven readable and identity-equal without adding a root.
+//!
+//! Two non-overlapping contrasts run the same B stage:
+//! - retain A's original three-slot frame across B's identical in-body
+//!   collection (A alive, B alive; B's exit reveals A; A's later exact retire
+//!   is followed by the real collection that releases it);
+//! - retire A normally but omit B's in-body collection entirely (A and the
+//!   later collection's new weak orphan both survive to that real collection).
+//!
+//! The two controls are orthogonal and sample the live state separately
+//! before and after each call (top frame, root-slot count, real queue head, B
+//! pending/settled/generation/token): the original two-item reader sees the
+//! real one-item B and refuses it before any pop, flag write, or root-frame
+//! write (business RED); a raw `__call` replacement after B's successful read
+//! is recorded as its own real heap write and refused by the exclusive commit
+//! before it pops or opens a root frame.
 
 use vm::{Value, VmError, VmStatus};
 
@@ -57,6 +74,16 @@ fn swap_record(run: &ArmRun) -> &super::SiblingSwapRecord {
     &run.witness.sibling_swaps[0]
 }
 
+fn post_read_swap_record(run: &ArmRun) -> &super::SiblingPostReadSwapRecord {
+    assert_eq!(
+        run.witness.sibling_post_read_swaps.len(),
+        1,
+        "{}: exactly one post-read raw __call write must run",
+        run.arm.label()
+    );
+    &run.witness.sibling_post_read_swaps[0]
+}
+
 fn collect_record(run: &ArmRun) -> &super::SiblingCollectRecord {
     assert_eq!(
         run.witness.sibling_collects.len(),
@@ -71,7 +98,7 @@ fn prepare(run: &ArmRun) -> PublishedPrepareRecord {
     published_prepared(run).clone()
 }
 
-fn assert_patch(run: &ArmRun) {
+fn assert_patch(run: &ArmRun, expect_collect: bool) {
     // The one exact `produce` static is shared by both stages; its program
     // schema carries the exact callable return Core validates, and the same
     // typed local receives both stores.
@@ -92,8 +119,14 @@ fn assert_patch(run: &ArmRun) {
         run.arm.label()
     );
     assert!(
-        patch.sibling_swap_inside && patch.sibling_collect,
-        "{}: both in-body host calls must be inserted",
+        patch.sibling_swap_inside,
+        "{}: the first finalizer's real raw __call write must be inserted",
+        run.arm.label()
+    );
+    assert_eq!(
+        patch.sibling_collect,
+        expect_collect,
+        "{}: the in-body collection insertion must match this arm",
         run.arm.label()
     );
     assert_eq!(
@@ -449,8 +482,48 @@ fn assert_b_stage(run: &ArmRun) {
     );
     assert_eq!(
         (read.top_before, read.top_after),
-        (Some(prepared.root_frame), Some(prepared.root_frame)),
-        "{}: B's read starts and ends on the released A frame",
+        (Some(read.expected_top), Some(read.expected_top)),
+        "{}: B's read starts and ends on the required top frame",
+        run.arm.label()
+    );
+    assert_eq!(
+        read.roots_before,
+        read.roots_after,
+        "{}: B's read writes no root slot",
+        run.arm.label()
+    );
+    let successor_record = (
+        u64::try_from(prepared.successor_raw).expect("B token"),
+        prepared.successor.slot(),
+        prepared.successor.generation(),
+    );
+    assert_eq!(
+        read.head_before,
+        Some(successor_record),
+        "{}: the real queue head before B's read is B",
+        run.arm.label()
+    );
+    assert_eq!(
+        read.head_after,
+        read.head_before,
+        "{}: B's read does not move the real queue head",
+        run.arm.label()
+    );
+    assert_eq!(
+        read.generation_before,
+        Some(prepared.successor.generation()),
+        "{}: B's slot starts at its prepared generation",
+        run.arm.label()
+    );
+    assert_eq!(
+        read.generation_after,
+        read.generation_before,
+        "{}: B's read does not advance its generation",
+        run.arm.label()
+    );
+    assert!(
+        read.token_open_before && read.token_open_after,
+        "{}: B's real token borrows before and after its read",
         run.arm.label()
     );
     assert_eq!(
@@ -665,15 +738,14 @@ fn assert_b_stage(run: &ArmRun) {
             "{}: callee {index} has two real formals",
             run.arm.label()
         );
-        assert_eq!(
-            callee.parameter_values[0]
-                .as_ref()
-                .map(|value| match value {
-                    Value::Array(items) => items.iter().all(|v| matches!(v, Value::Int(_))),
-                    _ => false,
-                }),
-            Some(true),
-            "{}: callee {index} received the issued Array<Int> carrier",
+        assert!(
+            callee.receiver_matches_issued,
+            "{}: callee {index} receiver parameter is not the exact issued carrier Arc",
+            run.arm.label()
+        );
+        assert!(
+            matches!(callee.parameter_values[0], Some(Value::Array(_))),
+            "{}: callee {index} first formal is the carrier array",
             run.arm.label()
         );
         assert_eq!(
@@ -706,9 +778,9 @@ fn assert_b_stage(run: &ArmRun) {
     let _ = (frame_b, alternate_prototype);
 }
 
-/// B really collects inside its own body: the old A generation expires, the
-/// running B/receiver survive, and B's three roots stay intact.
-fn assert_collect_inside_b(run: &ArmRun) {
+/// B really collects inside its own body. The identical collection code runs
+/// in both contrasts; only the expected A lifetime differs.
+fn assert_collect_inside_b(run: &ArmRun, a_survives_its_own_frame: bool) {
     let prepared = prepare(run);
     let swap = swap_record(run);
     let record = collect_record(run);
@@ -788,28 +860,54 @@ fn assert_collect_inside_b(run: &ArmRun) {
         "{}: A is still alive before the in-body collection",
         run.arm.label()
     );
-    assert!(
-        !record.a_alive_after,
-        "{}: the old A generation is collected inside B",
-        run.arm.label()
-    );
     assert_eq!(
         record.a_generation_before,
         prepared.userdata.generation(),
         "{}: A's slot starts at its prepared generation",
         run.arm.label()
     );
-    assert_eq!(
-        record.a_generation_after,
-        prepared.userdata.generation() + 1,
-        "{}: A's slot advances exactly one generation",
-        run.arm.label()
-    );
     assert!(
-        record.a_token_open_before && !record.a_token_open_after,
-        "{}: A's typed token is retired by the in-body collection",
+        record.a_token_open_before,
+        "{}: A's typed token still borrows before the in-body collection",
         run.arm.label()
     );
+    if a_survives_its_own_frame {
+        // The retained-A contrast keeps A's original three-slot frame open,
+        // so the exact same collection must not reclaim A.
+        assert!(
+            record.a_alive_after,
+            "{}: A survives because its own three-slot frame is still open",
+            run.arm.label()
+        );
+        assert_eq!(
+            record.a_generation_after,
+            prepared.userdata.generation(),
+            "{}: A's generation does not advance while its frame roots it",
+            run.arm.label()
+        );
+        assert!(
+            record.a_token_open_after,
+            "{}: A's real token stays open while its frame roots it",
+            run.arm.label()
+        );
+    } else {
+        assert!(
+            !record.a_alive_after,
+            "{}: the old A generation is collected inside B",
+            run.arm.label()
+        );
+        assert_eq!(
+            record.a_generation_after,
+            prepared.userdata.generation() + 1,
+            "{}: A's slot advances exactly one generation",
+            run.arm.label()
+        );
+        assert!(
+            !record.a_token_open_after,
+            "{}: A's typed token is retired by the in-body collection",
+            run.arm.label()
+        );
+    }
 
     assert!(
         record.b_alive && record.b_token_open,
@@ -845,6 +943,54 @@ fn assert_collect_inside_b(run: &ArmRun) {
         "{}: B's frame still roots the issued receiver",
         run.arm.label()
     );
+
+    // The exclusive subgraph reachable only through the issued receiver is
+    // still readable after the real collection and keeps exactly the same
+    // identities. The callable witness is a Weak, so this observation adds no
+    // strong reference of its own.
+    assert_eq!(
+        record.receiver_metatable_after,
+        Some(prepared.receiver_metatable),
+        "{}: the receiver's metatable identity survives the collection",
+        run.arm.label()
+    );
+    assert_eq!(
+        record.receiver_closure_after,
+        Some(swap.new_closure),
+        "{}: the raw __call generation under that metatable survives",
+        run.arm.label()
+    );
+    let alternate = run.pick().second.clone();
+    let Value::Callable(alternate_arc) = &alternate else {
+        panic!(
+            "{}: the alternate candidate is not callable",
+            run.arm.label()
+        );
+    };
+    assert!(
+        record
+            .receiver_callable_after
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .is_some_and(|callable| std::sync::Arc::ptr_eq(&callable, alternate_arc)),
+        "{}: the stored callable is the live exact alternate Arc after the collection",
+        run.arm.label()
+    );
+    assert!(
+        record.receiver_carrier_is_issued,
+        "{}: the receiver's issued carrier is the same array Arc after the collection",
+        run.arm.label()
+    );
+    assert!(
+        record.receiver_rooted_in_prepare,
+        "{}: the receiver is rooted by its existing prepare-frame slot, not by this body",
+        run.arm.label()
+    );
+    assert!(
+        record.sentinel_rooted_in_prepare,
+        "{}: the original independent outer sentinel is still rooted by the prepare frame",
+        run.arm.label()
+    );
 }
 
 #[test]
@@ -864,7 +1010,7 @@ fn sibling_dispatch_executes_the_last_published_head_after_the_first_retires() {
         ],
         "sibling: the replacement finalizer must run through the parent's own second call"
     );
-    assert_patch(&run);
+    assert_patch(&run, true);
     let entry_order: Vec<&str> = run
         .witness
         .entries
@@ -894,7 +1040,7 @@ fn sibling_dispatch_executes_the_last_published_head_after_the_first_retires() {
     assert_a_stage(&run);
     assert_swap_inside_a(&run);
     assert_b_stage(&run);
-    assert_collect_inside_b(&run);
+    assert_collect_inside_b(&run, false);
 
     let prepared = prepare(&run);
     let b_commit = run.witness.commits[1].clone();
@@ -1181,6 +1327,41 @@ fn old_two_item_reader_refuses_the_real_single_head_b_without_mutating_it() {
         (Some(prepared.root_frame), Some(prepared.root_frame)),
         "old-reader-red: the refused read opens no root frame"
     );
+    assert_eq!(
+        read.expected_top, prepared.root_frame,
+        "old-reader-red: the caller required the prepare frame"
+    );
+    assert_eq!(
+        read.roots_before, read.roots_after,
+        "old-reader-red: the refused read writes no root slot"
+    );
+    let successor_record = (
+        u64::try_from(prepared.successor_raw).expect("B token"),
+        prepared.successor.slot(),
+        prepared.successor.generation(),
+    );
+    assert_eq!(
+        read.head_before,
+        Some(successor_record),
+        "old-reader-red: the real queue head before the call is B"
+    );
+    assert_eq!(
+        read.head_after, read.head_before,
+        "old-reader-red: the real queue head after the call is unchanged"
+    );
+    assert_eq!(
+        read.generation_before,
+        Some(prepared.successor.generation()),
+        "old-reader-red: B's generation before the call"
+    );
+    assert_eq!(
+        read.generation_after, read.generation_before,
+        "old-reader-red: B's generation after the call is unchanged"
+    );
+    assert!(
+        read.token_open_before && read.token_open_after,
+        "old-reader-red: B's real token borrows before and after the call"
+    );
     assert!(
         read.actual_head.is_none() && read.actual_raw.is_none(),
         "old-reader-red: the old reader returned no credential"
@@ -1292,6 +1473,32 @@ fn post_read_replacement_is_refused_before_the_commit_pops_or_opens_a_frame() {
         "post-read-replaced: the in-body write installed a new generation"
     );
 
+    // The real post-read write happened between the read and the commit, and
+    // the commit's own pre-sample must already see that installed generation.
+    let prepared_record = prepare(&run);
+    let post_read = post_read_swap_record(&run).clone();
+    assert_eq!(
+        post_read.receiver, prepared_record.receiver,
+        "post-read-replaced: the post-read write targets the issued receiver"
+    );
+    assert_eq!(
+        post_read.metatable, prepared_record.receiver_metatable,
+        "post-read-replaced: the post-read write targets the receiver's own metatable"
+    );
+    assert_eq!(
+        post_read.old_closure,
+        Some(swap_closure),
+        "post-read-replaced: the post-read write replaces the generation the read resolved"
+    );
+    assert_ne!(
+        post_read.new_closure, swap_closure,
+        "post-read-replaced: the post-read write installs a different generation"
+    );
+    assert!(
+        post_read.arc_matches_target,
+        "post-read-replaced: the installed generation holds the parent's exact target Arc"
+    );
+
     assert_eq!(
         run.witness.commits.len(),
         2,
@@ -1338,6 +1545,112 @@ fn post_read_replacement_is_refused_before_the_commit_pops_or_opens_a_frame() {
         ),
         "post-read-replaced: the live edge is no longer the generation the read resolved"
     );
+    assert_eq!(
+        b_attempt.action_closure,
+        (
+            post_read.new_closure.domain(),
+            post_read.new_closure.slot(),
+            post_read.new_closure.generation(),
+        ),
+        "post-read-replaced: the commit pre-sample is immediately after the post-read write"
+    );
+
+    // Independent samples around the refused commit call. The pre-sample is
+    // taken inside the commit body after the post-read write; the post-sample
+    // is a separate read after the refusal returns.
+    let successor_tuple = (
+        u64::try_from(prepared.successor_raw).expect("B token"),
+        prepared.successor.slot(),
+        prepared.successor.generation(),
+    );
+    let userdata_tuple = (
+        u64::try_from(prepared.userdata_raw).expect("A token"),
+        prepared.userdata.slot(),
+        prepared.userdata.generation(),
+    );
+    assert_eq!(
+        a_commit.top_before,
+        Some(prepared.root_frame),
+        "post-read-replaced: A's commit starts on the prepare frame"
+    );
+    assert_eq!(
+        a_commit.top_after,
+        Some(frame_a),
+        "post-read-replaced: A's successful commit opens its own frame"
+    );
+    assert_eq!(
+        a_commit.roots_after,
+        a_commit.roots_before + 3,
+        "post-read-replaced: A's commit writes exactly three roots"
+    );
+    assert_eq!(
+        a_commit.real_head_before,
+        Some(userdata_tuple),
+        "post-read-replaced: A's commit starts with A at the real queue head"
+    );
+    assert_eq!(
+        a_commit.real_head_after,
+        Some(successor_tuple),
+        "post-read-replaced: A's commit leaves B at the real queue head"
+    );
+    assert_eq!(
+        (
+            a_commit.successor_pending_before,
+            a_commit.successor_pending_after,
+            a_commit.successor_settled_before,
+            a_commit.successor_settled_after
+        ),
+        (Some(true), Some(true), Some(false), Some(false)),
+        "post-read-replaced: A's commit does not touch B's pending/settled flags"
+    );
+    assert_eq!(
+        a_commit.successor_generation_after, a_commit.successor_generation_before,
+        "post-read-replaced: A's commit does not advance B's generation"
+    );
+    assert!(
+        a_commit.successor_token_open_before && a_commit.successor_token_open_after,
+        "post-read-replaced: B's token still borrows across A's commit"
+    );
+    assert_eq!(
+        b_attempt.top_before,
+        Some(prepared.root_frame),
+        "post-read-replaced: the refused commit starts on the prepare frame"
+    );
+    assert_eq!(
+        b_attempt.top_after, b_attempt.top_before,
+        "post-read-replaced: the refused commit opens no root frame"
+    );
+    assert_eq!(
+        b_attempt.roots_before, b_attempt.roots_after,
+        "post-read-replaced: the refused commit writes no root slot"
+    );
+    assert_eq!(
+        b_attempt.real_head_before,
+        Some(successor_tuple),
+        "post-read-replaced: the refused commit pre-sample sees B at the real head"
+    );
+    assert_eq!(
+        b_attempt.real_head_after, b_attempt.real_head_before,
+        "post-read-replaced: the refused commit leaves the real head unchanged"
+    );
+    assert_eq!(
+        (
+            b_attempt.successor_pending_before,
+            b_attempt.successor_pending_after,
+            b_attempt.successor_settled_before,
+            b_attempt.successor_settled_after
+        ),
+        (Some(true), Some(true), Some(false), Some(false)),
+        "post-read-replaced: the refused commit leaves B's pending/settled flags unchanged"
+    );
+    assert_eq!(
+        b_attempt.successor_generation_after, b_attempt.successor_generation_before,
+        "post-read-replaced: the refused commit leaves B's generation unchanged"
+    );
+    assert!(
+        b_attempt.successor_token_open_before && b_attempt.successor_token_open_after,
+        "post-read-replaced: B's token still borrows across the refused commit"
+    );
 
     let scope = take_retirement(&mut run);
     assert_eq!(scope.retires.len(), 1, "post-read-replaced: only A retired");
@@ -1381,5 +1694,465 @@ fn post_read_replacement_is_refused_before_the_commit_pops_or_opens_a_frame() {
     assert!(
         run.witness.sibling_collects.is_empty(),
         "post-read-replaced: B's in-body collection never runs"
+    );
+}
+
+/// Contrast 1: A's original three-slot commit frame stays open across B's
+/// read, commit, and the identical in-body collection. A therefore survives
+/// that collection; B's own exit reveals A as the top frame, and only A's
+/// later exact retire followed by a real collection releases A.
+#[test]
+fn sibling_dispatch_retained_a_roots_survive_b_body_collection() {
+    let mut run = run_arm(Arm::SiblingRetainedARoots);
+    run.assert_fuel();
+    assert_halted(&run);
+    assert_eq!(
+        run.labels(),
+        [
+            "parent-enter",
+            "target-enter",
+            "parent-after",
+            "alternate-enter",
+            "parent-after-b",
+            "done"
+        ],
+        "retained-a: the replacement finalizer must run through the parent's own second call"
+    );
+    assert_patch(&run, true);
+    let entry_order: Vec<&str> = run
+        .witness
+        .entries
+        .iter()
+        .map(|entry| entry.label.as_str())
+        .collect();
+    assert_eq!(
+        entry_order,
+        [
+            "chunk-mode",
+            "parent-enter",
+            "producer-enter",
+            "precommit-admit-enter",
+            "published-commit-enter",
+            "target-enter",
+            "swap-inside-enter",
+            "parent-after",
+            "producer-enter",
+            "published-commit-enter",
+            "alternate-enter",
+            "collect-b-enter",
+            "parent-after-b",
+            "done",
+        ],
+        "retained-a: A stays committed, then B reads/commits/calls/collects/retires"
+    );
+    assert_a_stage(&run);
+    assert_swap_inside_a(&run);
+    assert_b_stage(&run);
+    assert_collect_inside_b(&run, true);
+
+    let prepared = prepare(&run);
+    let frame_a = run.witness.commits[0]
+        .outcome
+        .as_ref()
+        .expect("retained-a: A commit")
+        .0;
+    let frame_b = run.witness.commits[1]
+        .outcome
+        .as_ref()
+        .expect("retained-a: B commit")
+        .0;
+    let read = read_record(&run);
+    assert_eq!(
+        read.expected_top, frame_a,
+        "retained-a: B's read requires A's still-open commit frame"
+    );
+    assert_eq!(
+        (read.top_before, read.top_after),
+        (Some(frame_a), Some(frame_a)),
+        "retained-a: B's read starts and ends on A's frame"
+    );
+    assert_eq!(
+        run.witness.commits[0].successor_pending_after,
+        Some(true),
+        "retained-a: A's commit leaves B pending"
+    );
+
+    let values = run
+        .exit()
+        .unwrap_or_else(|| panic!("retained-a: no guest completion, got {:?}", run.status));
+    assert_eq!(
+        values.len(),
+        3,
+        "retained-a: [true] plus the parent result and receiver"
+    );
+    assert_eq!(values[0], Value::Bool(true));
+    assert_eq!(values[1], Value::Bool(true));
+    assert!(
+        matches!(&values[2], Value::Array(items)
+            if matches!(run.witness.issued_table.as_ref(), Some(Value::Array(issued))
+                if std::sync::Arc::ptr_eq(items, issued))),
+        "retained-a: the chunk returns the exact issued receiver carrier"
+    );
+
+    let scope = take_retirement(&mut run);
+    assert_eq!(
+        scope.retires.len(),
+        2,
+        "retained-a: B and then the original A each retire exactly once"
+    );
+    let b_exit = &scope.retires[0];
+    let a_exit = &scope.retires[1];
+    assert_eq!(
+        b_exit.expected_userdata, prepared.successor,
+        "retained-a: B's retire releases B's commit"
+    );
+    assert_eq!(b_exit.frame, frame_b, "retained-a: B retires its own frame");
+    assert_eq!(
+        (b_exit.top_before, b_exit.top_after),
+        (frame_b, frame_a),
+        "retained-a: B's exit explicitly reveals A's still-open frame"
+    );
+    assert_eq!(
+        a_exit.expected_userdata, prepared.userdata,
+        "retained-a: the second retire releases the original A commit"
+    );
+    assert_eq!(
+        a_exit.frame, frame_a,
+        "retained-a: the second retire is A's"
+    );
+    assert_eq!(
+        (a_exit.top_before, a_exit.top_after),
+        (frame_a, prepared.root_frame),
+        "retained-a: A's exact retire reveals the prepare frame"
+    );
+    for exit in [b_exit, a_exit] {
+        assert_eq!(
+            exit.roots_after,
+            exit.roots_before - 3,
+            "retained-a: each retire shortens the root vector by exactly three slots"
+        );
+        assert_eq!(
+            exit.collections_before, exit.collections_after,
+            "retained-a: retire does not collect"
+        );
+        assert_eq!(
+            exit.scan_before, exit.scan_after,
+            "retained-a: retire does not advance a scan"
+        );
+        assert!(!exit.tail_before && !exit.tail_after);
+        assert!(!exit.mark_before && !exit.mark_after);
+        assert!(
+            exit.token_open_before,
+            "retained-a: the commit's token still borrows before retire"
+        );
+        assert!(
+            exit.stale_userdata && exit.stale_closure && exit.stale_receiver,
+            "retained-a: the retired frame's three roots are stale"
+        );
+        assert_eq!(
+            (exit.weak_before, exit.receiver_before, exit.sentinel_before),
+            (prepared.weak_table, prepared.receiver, prepared.sentinel),
+            "retained-a: the prepare frame's independent roots stay exact"
+        );
+        assert_eq!(
+            (exit.weak_after, exit.receiver_after, exit.sentinel_after),
+            (exit.weak_before, exit.receiver_before, exit.sentinel_before),
+            "retained-a: retire does not change the prepare frame's independent roots"
+        );
+    }
+
+    let sweep = scope
+        .sweep
+        .as_ref()
+        .unwrap_or_else(|| panic!("retained-a: the final guest collection must run"));
+    assert_eq!(
+        sweep.collections_after,
+        sweep.collections_before + 1,
+        "retained-a: the final guest collection is one real collection"
+    );
+    assert!(
+        sweep.orphan_alive_before && sweep.weak_cleared && sweep.orphan_dead,
+        "retained-a: the later real collection clears its independent new orphan"
+    );
+    assert!(
+        sweep.userdata_alive_before,
+        "retained-a: A is unrooted but still alive at the later real collection"
+    );
+    assert_eq!(
+        sweep.userdata_generation_before,
+        prepared.userdata.generation(),
+        "retained-a: A's generation is still the prepared one before that collection"
+    );
+    assert!(
+        !sweep.userdata_alive_after,
+        "retained-a: the later real collection releases A after its exact retire"
+    );
+    assert_eq!(
+        sweep.userdata_generation_after,
+        prepared.userdata.generation() + 1,
+        "retained-a: A's slot advances exactly one generation at that collection"
+    );
+    assert!(
+        sweep.userdata_token_open_before && !sweep.userdata_token_open_after,
+        "retained-a: A's real token closes only at that collection"
+    );
+    assert!(
+        !sweep.successor_alive && !sweep.successor_token_open,
+        "retained-a: B is also released by the later collection"
+    );
+    assert!(
+        sweep.receiver_alive,
+        "retained-a: the prepare frame's receiver root survives the final collection"
+    );
+    assert_eq!(
+        sweep.queue_len, 0,
+        "retained-a: no owner is left queued after the final collection"
+    );
+
+    assert_eq!(
+        heap_query(&mut run.vm, |heap| Ok(heap.current_frame())),
+        Some(prepared.root_frame),
+        "retained-a: the outer prepare frame must remain top after the run"
+    );
+    assert!(
+        published_pending(&mut run).is_empty(),
+        "retained-a: the pending queue is empty after both commits"
+    );
+    assert_eq!(
+        published_slot_generation(&mut run, prepared.userdata),
+        prepared.userdata.generation() + 1,
+        "retained-a: A's final generation is observable after the run"
+    );
+    assert!(
+        !token_borrows(&mut run, prepared.userdata_raw),
+        "retained-a: A's real token is closed after the final collection"
+    );
+
+    let all_entries = typed_callback_entries(&run);
+    let finalizer_entries: Vec<_> = all_entries
+        .iter()
+        .copied()
+        .filter(|entry| entry.label == "target-enter" || entry.label == "alternate-enter")
+        .collect();
+    assert_eq!(
+        finalizer_entries.len(),
+        2,
+        "retained-a: exactly two finalizer entries"
+    );
+    assert_eq!(
+        run.labels()
+            .iter()
+            .filter(|label| **label == "alternate-enter")
+            .count(),
+        1,
+        "retained-a: the replacement finalizer must not re-enter"
+    );
+}
+
+/// Contrast 2: A retires normally, but B's body does not collect at all. A
+/// and the later collection's new weak orphan therefore both stay alive until
+/// that real collection; B still entered and ran its own second dynamic call.
+#[test]
+fn sibling_dispatch_without_b_body_collection_defers_reclamation() {
+    let mut run = run_arm(Arm::SiblingNoBodyCollection);
+    run.assert_fuel();
+    assert_halted(&run);
+    assert_eq!(
+        run.labels(),
+        [
+            "parent-enter",
+            "target-enter",
+            "parent-after",
+            "alternate-enter",
+            "parent-after-b",
+            "done"
+        ],
+        "no-b-collect: the replacement finalizer must still run"
+    );
+    assert_patch(&run, false);
+    let entry_order: Vec<&str> = run
+        .witness
+        .entries
+        .iter()
+        .map(|entry| entry.label.as_str())
+        .collect();
+    assert_eq!(
+        entry_order,
+        [
+            "chunk-mode",
+            "parent-enter",
+            "producer-enter",
+            "precommit-admit-enter",
+            "published-commit-enter",
+            "target-enter",
+            "swap-inside-enter",
+            "parent-after",
+            "producer-enter",
+            "published-commit-enter",
+            "alternate-enter",
+            "parent-after-b",
+            "done",
+        ],
+        "no-b-collect: B enters and returns, but its body never calls collect_b"
+    );
+    assert_a_stage(&run);
+    assert_swap_inside_a(&run);
+    assert_b_stage(&run);
+    assert!(
+        run.witness.sibling_collects.is_empty(),
+        "no-b-collect: no in-body collection record may exist"
+    );
+    assert!(
+        !run.witness
+            .entries
+            .iter()
+            .any(|entry| entry.label == super::COLLECT_B_ENTRY_LABEL),
+        "no-b-collect: the collect_b static never runs"
+    );
+
+    let prepared = prepare(&run);
+    let frame_a = run.witness.commits[0]
+        .outcome
+        .as_ref()
+        .expect("no-b-collect: A commit")
+        .0;
+    let frame_b = run.witness.commits[1]
+        .outcome
+        .as_ref()
+        .expect("no-b-collect: B commit")
+        .0;
+
+    let values = run
+        .exit()
+        .unwrap_or_else(|| panic!("no-b-collect: no guest completion, got {:?}", run.status));
+    assert_eq!(values.len(), 3);
+    assert_eq!(values[0], Value::Bool(true));
+    assert_eq!(values[1], Value::Bool(true));
+    assert!(
+        matches!(&values[2], Value::Array(items)
+            if matches!(run.witness.issued_table.as_ref(), Some(Value::Array(issued))
+                if std::sync::Arc::ptr_eq(items, issued))),
+        "no-b-collect: the chunk returns the exact issued receiver carrier"
+    );
+
+    let scope = take_retirement(&mut run);
+    assert_eq!(
+        scope.retires.len(),
+        2,
+        "no-b-collect: A and B each retire exactly once"
+    );
+    let a_exit = &scope.retires[0];
+    let b_exit = &scope.retires[1];
+    assert_eq!(
+        a_exit.expected_userdata, prepared.userdata,
+        "no-b-collect: the first retire is A's"
+    );
+    assert_eq!(a_exit.frame, frame_a);
+    assert_eq!(
+        (a_exit.top_before, a_exit.top_after),
+        (frame_a, prepared.root_frame),
+        "no-b-collect: A's retire reveals the prepare frame"
+    );
+    assert_eq!(
+        b_exit.expected_userdata, prepared.successor,
+        "no-b-collect: the second retire is B's"
+    );
+    assert_eq!(b_exit.frame, frame_b);
+    assert_eq!(
+        (b_exit.top_before, b_exit.top_after),
+        (frame_b, prepared.root_frame),
+        "no-b-collect: B's retire reveals the prepare frame"
+    );
+    for exit in [a_exit, b_exit] {
+        assert_eq!(
+            exit.roots_after,
+            exit.roots_before - 3,
+            "no-b-collect: each retire shortens the root vector by exactly three slots"
+        );
+        assert_eq!(
+            exit.collections_before, exit.collections_after,
+            "no-b-collect: retire does not collect"
+        );
+        assert!(exit.token_open_before);
+        assert!(exit.stale_userdata && exit.stale_closure && exit.stale_receiver);
+    }
+
+    let sweep = scope
+        .sweep
+        .as_ref()
+        .unwrap_or_else(|| panic!("no-b-collect: the final guest collection must run"));
+    assert_eq!(
+        sweep.collections_after,
+        sweep.collections_before + 1,
+        "no-b-collect: only the later guest collection runs"
+    );
+    assert!(
+        sweep.orphan_alive_before && sweep.weak_cleared && sweep.orphan_dead,
+        "no-b-collect: the later real collection creates and clears its own new orphan"
+    );
+    assert!(
+        sweep.userdata_alive_before,
+        "no-b-collect: A survives to the later real collection because B did not collect"
+    );
+    assert_eq!(
+        sweep.userdata_generation_before,
+        prepared.userdata.generation(),
+        "no-b-collect: A's generation is still the prepared one before that collection"
+    );
+    assert!(
+        !sweep.userdata_alive_after,
+        "no-b-collect: the later real collection releases A"
+    );
+    assert_eq!(
+        sweep.userdata_generation_after,
+        prepared.userdata.generation() + 1,
+        "no-b-collect: A's slot advances exactly one generation at that collection"
+    );
+    assert!(
+        sweep.userdata_token_open_before && !sweep.userdata_token_open_after,
+        "no-b-collect: A's token stays open until that collection"
+    );
+    assert!(
+        !sweep.successor_alive && !sweep.successor_token_open,
+        "no-b-collect: B is released by the same later collection"
+    );
+    assert!(
+        sweep.receiver_alive,
+        "no-b-collect: the prepare frame's receiver root survives the final collection"
+    );
+    assert_eq!(sweep.queue_len, 0);
+
+    assert_eq!(
+        heap_query(&mut run.vm, |heap| Ok(heap.current_frame())),
+        Some(prepared.root_frame),
+        "no-b-collect: the outer prepare frame must remain top after the run"
+    );
+    assert!(
+        published_pending(&mut run).is_empty(),
+        "no-b-collect: the pending queue is empty after both commits"
+    );
+    assert!(
+        !token_borrows(&mut run, prepared.userdata_raw),
+        "no-b-collect: A's real token is closed after the final collection"
+    );
+
+    let all_entries = typed_callback_entries(&run);
+    let finalizer_entries: Vec<_> = all_entries
+        .iter()
+        .copied()
+        .filter(|entry| entry.label == "target-enter" || entry.label == "alternate-enter")
+        .collect();
+    assert_eq!(
+        finalizer_entries.len(),
+        2,
+        "no-b-collect: exactly two finalizer entries, both real"
+    );
+    assert_eq!(
+        run.labels()
+            .iter()
+            .filter(|label| **label == "alternate-enter")
+            .count(),
+        1,
+        "no-b-collect: the replacement finalizer ran exactly once"
     );
 }

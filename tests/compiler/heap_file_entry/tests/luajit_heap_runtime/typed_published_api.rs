@@ -229,10 +229,12 @@ impl LuaHeap {
     /// must name the same raw handle; the current raw `__gc` must still resolve
     /// to a live table receiver with its own raw `__call` closure; and the
     /// receiver operand must be the exact array Arc the heap issued for the
-    /// action receiver. The same fields are re-read and compared, so a pass
-    /// that consumed the record, settled the generation, or opened a root
-    /// frame is refused instead of returning a credential. No strong `Arc` is
-    /// created here and no guest code runs.
+    /// action receiver. `expected_top` is the caller's required top root
+    /// frame: the prepare frame after A's exact retire, or A's still-open
+    /// commit frame in the retained-A contrast. The same fields are re-read
+    /// and compared, so a pass that consumed the record, settled a generation,
+    /// or opened a root frame is refused instead of returning a credential. No
+    /// strong `Arc` is created here and no guest code runs.
     pub fn test_read_published_typed_call_head_single(
         &self,
         expected_receiver: &Value,
@@ -259,7 +261,8 @@ impl LuaHeap {
         let top_frame_before = self.current_frame();
         if top_frame_before != Some(expected_top) {
             return Err(HeapError::Scope(
-                "lua typed published head read requires the prepared root frame".to_string(),
+                "lua typed published head read requires the caller's expected top frame"
+                    .to_string(),
             ));
         }
         let pending_before = self.slot_pending_finalizer(userdata)?;

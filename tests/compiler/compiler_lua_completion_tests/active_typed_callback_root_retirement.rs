@@ -58,6 +58,7 @@ pub(super) struct ExitRecord {
 pub(super) struct SweepRecord {
     pub(super) orphan: TableRef,
     pub(super) orphan_rooted: bool,
+    pub(super) orphan_alive_before: bool,
     pub(super) roots_before: u32,
     pub(super) roots_after_create: u32,
     pub(super) collections_before: u32,
@@ -65,6 +66,15 @@ pub(super) struct SweepRecord {
     pub(super) weak_cleared: bool,
     pub(super) prepare_key_still_null: bool,
     pub(super) orphan_dead: bool,
+    /// A's state sampled independently just before and just after this real
+    /// collection. The omission contrast leaves A unrooted but alive until
+    /// here, so `before` is true and `after` is false.
+    pub(super) userdata_alive_before: bool,
+    pub(super) userdata_alive_after: bool,
+    pub(super) userdata_generation_before: u32,
+    pub(super) userdata_generation_after: u32,
+    pub(super) userdata_token_open_before: bool,
+    pub(super) userdata_token_open_after: bool,
     pub(super) successor_alive: bool,
     pub(super) successor_generation: u32,
     pub(super) successor_token_open: bool,
@@ -109,18 +119,49 @@ pub(super) fn host_retire(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutco
     }
     let prepared = super::with_run_scope(vm, |scope| scope.witness.prepared.clone())
         .ok_or_else(|| host_fault_error("retire requires the prepared published head"))?;
-    let commit = super::with_run_scope(vm, |scope| {
-        scope
-            .witness
-            .commits
-            .iter()
-            .rev()
-            .find(|commit| commit.outcome.is_ok())
-            .cloned()
-    })
-    .ok_or_else(|| host_fault_error("retire requires this run's successful commit"))?;
-    let (frame, roots_written) = commit.outcome.clone().map_err(|error| {
-        host_fault_error(format!("retire requires a successful commit, got {error}"))
+    // Candidates in reverse commit order. The retained-A contrast retires B
+    // first and the original A commit second, so the most recent successful
+    // commit is not necessarily the one whose root frame is still live.
+    let candidates: Vec<(super::PublishedCommitRecord, heap::RootFrameId, u32)> =
+        super::with_run_scope(vm, |scope| {
+            scope
+                .witness
+                .commits
+                .iter()
+                .rev()
+                .filter_map(|commit| {
+                    commit
+                        .outcome
+                        .as_ref()
+                        .ok()
+                        .map(|(frame, roots)| (commit.clone(), *frame, *roots))
+                })
+                .collect()
+        });
+    if candidates.is_empty() {
+        return Err(host_fault_error(
+            "retire requires this run's successful commit",
+        ));
+    }
+
+    let mut host = vm.host_context();
+    let mut chosen = None;
+    for (commit, frame, roots_written) in candidates {
+        // Only a commit frame that still holds its payload can be retired.
+        // A frame already left by an earlier retire reads as StaleFrame and is
+        // skipped rather than reused.
+        let live = matches!(
+            heap::with_heap(&mut host, |heap| Ok(heap.rooted_userdata(frame, 0)))
+                .map_err(heap_fault)?,
+            Ok(Some(_))
+        );
+        if live {
+            chosen = Some((commit, frame, roots_written));
+            break;
+        }
+    }
+    let (commit, frame, roots_written) = chosen.ok_or_else(|| {
+        host_fault_error("retire requires a successful commit whose root frame is still live")
     })?;
     if roots_written != 3 {
         return Err(host_fault_error(
@@ -128,7 +169,6 @@ pub(super) fn host_retire(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutco
         ));
     }
 
-    let mut host = vm.host_context();
     let tail_before = heap::with_heap(&mut host, |heap| Ok(heap.saved_tail_state().is_some()))
         .map_err(heap_fault)?;
     if tail_before {
@@ -243,9 +283,19 @@ pub(super) fn host_retire(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutco
         .map_err(heap_fault)?
         .ok_or_else(|| host_fault_error("leave_roots left no prepare frame"))?;
     if top_after != prepared.root_frame {
-        return Err(host_fault_error(
-            "leave_roots must reveal the prepare frame as the new top",
-        ));
+        // The retained-A contrast retires B while A's commit frame is still
+        // open. In every arm the revealed frame must be either the prepare
+        // frame or a commit frame that still holds its payload root.
+        let revealed_live_commit = matches!(
+            heap::with_heap(&mut host, |heap| Ok(heap.rooted_userdata(top_after, 0)))
+                .map_err(heap_fault)?,
+            Ok(Some(_))
+        );
+        if !revealed_live_commit {
+            return Err(host_fault_error(
+                "leave_roots must reveal the prepare frame or a live commit frame as the new top",
+            ));
+        }
     }
     if stats_after.root_slots != stats_before.root_slots - 3 {
         return Err(host_fault_error(format!(
@@ -360,6 +410,22 @@ pub(super) fn host_sweep(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcom
         heap::with_heap(&mut host, |heap| Ok(heap.stats().root_slots)).map_err(heap_fault)?;
     let collections_before =
         heap::with_heap(&mut host, |heap| Ok(heap.stats().collections)).map_err(heap_fault)?;
+    // Independent pre-collection sample of A. It is unrooted here in the
+    // normal and omission arms, but only a real collection may release it.
+    let userdata_alive_before =
+        heap::with_heap(&mut host, |heap| Ok(heap.userdata_alive(prepared.userdata)))
+            .map_err(heap_fault)?;
+    let userdata_generation_before = heap::with_heap(&mut host, |heap| {
+        heap.slot_generation(prepared.userdata.slot())
+            .ok_or(heap::HeapError::StaleHandle)
+    })
+    .map_err(heap_fault)?;
+    let userdata_token_open_before = host
+        .typed_resource_with_key::<LuaUserdataResource>(
+            raw_handle(prepared.userdata_raw)?,
+            &LuaUserdataResource::key(),
+        )
+        .is_ok();
     let orphan = {
         let value = heap::publish_guest(&mut host).map_err(heap_fault)?;
         let class =
@@ -393,6 +459,8 @@ pub(super) fn host_sweep(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcom
         heap.number_value(prepared.weak_table, CLEARED_PREPARE_KEY)
     })
     .map_err(heap_fault)?;
+    let orphan_alive_before =
+        heap::with_heap(&mut host, |heap| Ok(heap.alive(orphan))).map_err(heap_fault)?;
     // The guest path collects here, after the unrooted weak orphan exists and
     // before done. This import does not leave roots.
     heap::collect(&mut host).map_err(heap_fault)?;
@@ -408,6 +476,20 @@ pub(super) fn host_sweep(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcom
     .map_err(heap_fault)?;
     let orphan_dead =
         heap::with_heap(&mut host, |heap| Ok(!heap.alive(orphan))).map_err(heap_fault)?;
+    let userdata_alive_after =
+        heap::with_heap(&mut host, |heap| Ok(heap.userdata_alive(prepared.userdata)))
+            .map_err(heap_fault)?;
+    let userdata_generation_after = heap::with_heap(&mut host, |heap| {
+        heap.slot_generation(prepared.userdata.slot())
+            .ok_or(heap::HeapError::StaleHandle)
+    })
+    .map_err(heap_fault)?;
+    let userdata_token_open_after = host
+        .typed_resource_with_key::<LuaUserdataResource>(
+            raw_handle(prepared.userdata_raw)?,
+            &LuaUserdataResource::key(),
+        )
+        .is_ok();
     let successor_alive =
         heap::with_heap(
             &mut host,
@@ -432,6 +514,7 @@ pub(super) fn host_sweep(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcom
     let record = SweepRecord {
         orphan,
         orphan_rooted,
+        orphan_alive_before,
         roots_before,
         roots_after_create,
         collections_before,
@@ -439,6 +522,12 @@ pub(super) fn host_sweep(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcom
         weak_cleared: weak_value == Value::Null,
         prepare_key_still_null: prepare_key == Value::Null && prepare_after == Value::Null,
         orphan_dead,
+        userdata_alive_before,
+        userdata_alive_after,
+        userdata_generation_before,
+        userdata_generation_after,
+        userdata_token_open_before,
+        userdata_token_open_after,
         successor_alive,
         successor_generation,
         successor_token_open,
