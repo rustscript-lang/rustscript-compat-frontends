@@ -458,7 +458,7 @@ impl<'a> MarkSession<'a> {
 
 impl Drop for MarkSession<'_> {
     fn drop(&mut self) {
-        self.heap.mark = None;
+        self.heap.abandon_mark();
     }
 }
 
@@ -901,7 +901,7 @@ impl<'a> ParkedMark<'a> {
     }
 
     pub(super) fn cancel(mut self) {
-        self.heap.mark = None;
+        self.heap.abandon_mark();
         self.done = None;
     }
 
@@ -948,7 +948,7 @@ impl<'a> ParkedMark<'a> {
 impl Drop for ParkedMark<'_> {
     fn drop(&mut self) {
         if !self.keep {
-            self.heap.mark = None;
+            self.heap.abandon_mark();
         }
     }
 }
@@ -1622,6 +1622,34 @@ fn clear_late_edge(record: &mut super::EdgeSlot) {
     record.late_next = None;
 }
 
+/// Clear every edge record still linked into an abandoned mark's deferred
+/// queue. The records are live heap objects that outlive the state, so their
+/// stamps cannot be left for a later round: if that round reuses the stamp,
+/// the record would look like a member of its fresh (otherwise empty) list,
+/// suppress the new event's enqueue, or pass its stale neighbours to the
+/// release/cancel unlink. The walk follows this queue once, one record per
+/// unit, and writes no link outside it. The bound is a corruption guard; a
+/// healthy intrusive list visits each record at most once.
+fn abandon_late_edges(heap: &mut LuaHeap, state: &mut MarkState) {
+    let mut cursor = state.late_edge_head.take();
+    state.late_edge_tail = None;
+    let mut remaining = heap.edge_slots.len();
+    while let Some(index) = cursor {
+        if remaining == 0 {
+            break;
+        }
+        remaining -= 1;
+        let Some(record) = heap.edge_slots.get(index as usize) else {
+            break;
+        };
+        cursor = record.late_next;
+        if let Some(record) = heap.edge_slots.get_mut(index as usize) {
+            clear_late_edge(record);
+        }
+        heap.scan.mode_late_abandoned_edges += 1;
+    }
+}
+
 /// Remove a released slot from both intrusive late queues. A tag from an
 /// older epoch is not in the current list. A released slot must never stay
 /// queued: reuse would otherwise inherit queue membership or parse state.
@@ -1760,6 +1788,22 @@ pub(super) fn release_late_edge(
     }
     if let Some(record) = edge_slots.get_mut(index as usize) {
         clear_late_edge(record);
+    }
+}
+
+impl LuaHeap {
+    /// Drop the saved mark, clearing the deferred-edge sites it still holds.
+    ///
+    /// An abandoned mark never replays those sites, but the records are live
+    /// heap objects. Clearing their tags here keeps a later round that reuses
+    /// the stamp from treating them as members of its fresh queue. One queued
+    /// record is one measured unit; no other queue is touched and nothing is
+    /// allocated.
+    pub(super) fn abandon_mark(&mut self) {
+        let Some(mut state) = self.mark.take() else {
+            return;
+        };
+        abandon_late_edges(self, &mut state);
     }
 }
 
