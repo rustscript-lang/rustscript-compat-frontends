@@ -1653,6 +1653,27 @@ fn abandon_late_edges(heap: &mut LuaHeap, state: &mut MarkState) {
     }
 }
 
+/// A matching owner stamp is not membership. The open header must name this
+/// node, or its recorded predecessor must link back to it under the same stamp.
+/// An empty header and a header that names a different node are not this chain.
+fn owner_in_open_chain(state: &MarkState, slots: &[Slot], index: u32) -> bool {
+    let Some(stored) = slots.get(index as usize) else {
+        return false;
+    };
+    if stored.late_owner_epoch != state.rescan_epoch || state.late_owner_head.is_none() {
+        return false;
+    }
+    if state.late_owner_head == Some(index) {
+        return true;
+    }
+    let Some(prev) = stored.late_owner_prev else {
+        return false;
+    };
+    slots.get(prev as usize).is_some_and(|prev_slot| {
+        prev_slot.late_owner_epoch == state.rescan_epoch && prev_slot.late_owner_next == Some(index)
+    })
+}
+
 /// Remove a released slot from both intrusive late queues. A tag from an
 /// older epoch is not in the current list. A released slot must never stay
 /// queued: reuse would otherwise inherit queue membership or parse state.
@@ -1670,7 +1691,6 @@ pub(super) fn release_late_slot(state: Option<&mut MarkState>, slots: &mut [Slot
     let mode_epoch = stored.late_mode_epoch;
     let mode_prev = stored.late_mode_prev;
     let mode_next = stored.late_mode_next;
-    let owner_epoch = stored.late_owner_epoch;
     let owner_prev = stored.late_owner_prev;
     let owner_next = stored.late_owner_next;
     let target_epoch = stored.late_target_epoch;
@@ -1714,7 +1734,7 @@ pub(super) fn release_late_slot(state: Option<&mut MarkState>, slots: &mut [Slot
             state.late_pending_mode = WeakMode::default();
         }
     }
-    if owner_epoch == epoch {
+    if owner_in_open_chain(state, slots, index) {
         let prev = owner_prev;
         let next = owner_next;
         match prev {
@@ -1832,7 +1852,7 @@ fn queue_owner_check(
     new_tuple: Option<(u32, u32)>,
 ) {
     heap.scan.mode_late_lookups += 1;
-    if heap.slots[owner as usize].late_owner_epoch == state.rescan_epoch {
+    if owner_in_open_chain(state, &heap.slots, owner) {
         heap.slots[owner as usize].late_owner_new = new_tuple;
         heap.scan.mode_late_event_reuses += 1;
         return;
@@ -3299,6 +3319,14 @@ impl LuaHeap {
         Some((state.late_mode_head, state.late_mode_tail))
     }
 
+    /// Late-owner queue ends. Reads the saved header only. Does not walk, unlink,
+    /// or write.
+    #[cfg(test)]
+    pub fn saved_late_owner_ends(&self) -> Option<(Option<u32>, Option<u32>)> {
+        let state = self.mark.as_ref()?;
+        Some((state.late_owner_head, state.late_owner_tail))
+    }
+
     /// Phase, pending bit, cursor owner slot, cursor record, and gray length.
     /// Reads the saved mark only. Does not take it, walk an edge, enqueue, or write.
     #[cfg(test)]
@@ -3566,10 +3594,7 @@ impl LuaHeap {
         };
         let mut rescan = false;
         if state.write_barriers_open() && old_tuple != new_tuple {
-            let queued = self
-                .slots
-                .get(owner as usize)
-                .is_some_and(|slot| slot.late_owner_epoch == state.rescan_epoch);
+            let queued = owner_in_open_chain(&state, &self.slots, owner);
             if queued {
                 self.slots[owner as usize].late_owner_new = new_tuple;
                 self.scan.mode_late_lookups += 1;
