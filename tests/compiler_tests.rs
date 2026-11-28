@@ -8,6 +8,13 @@
 #[path = "compiler/heap_file_entry/link/pad1/pad2/heap.rs"]
 mod heap;
 
+#[allow(dead_code, unused_imports)]
+#[path = "../src/frontends/lua/host_owner.rs"]
+mod host_owner;
+
+#[path = "compiler/lua_ownership_guard.rs"]
+mod lua_ownership_guard;
+
 #[path = "compiler/compiler_javascript_tests.rs"]
 mod compiler_javascript_tests;
 

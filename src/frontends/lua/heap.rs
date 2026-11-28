@@ -1,7 +1,7 @@
 //! Private Lua table heap and explicit root frames.
 //!
-//! Not wired into `lua/mod.rs`, `lib.rs`, or the `.lua` entry. Tests compile
-//! this file through `#[path]`. A future production wiring is a separate scope.
+//! The strict runtime owner installs this heap. Legacy tests compile the same
+//! file through `#[path]` to exercise lower-level operations and custom limits.
 //!
 //! Table nodes, reference edges, explicit root frames, and the mark/sweep scan
 //! live in one `LuaHeap` stored in the current `ExecutionScope`. A published
@@ -137,15 +137,247 @@ pub use table::{SavedTailPhase, SavedTailState};
 
 use vm::{HostContext, Value};
 
+use super::host_owner::HeapOwnerCapability;
+
+#[cfg(not(test))]
+mod construction {
+    use super::{HeapLimits, HeapOwnerCapability, LuaHeap};
+
+    // Keep the consumed authority in the heap. Table code can lay out the
+    // storage but cannot create the proof required even by a struct literal.
+    pub struct Authorization {
+        _owner: HeapOwnerCapability,
+    }
+
+    pub(super) fn authorize_heap(owner: HeapOwnerCapability, limits: HeapLimits) -> LuaHeap {
+        LuaHeap::new(limits, Authorization { _owner: owner })
+    }
+}
+
+pub(super) fn for_owner(owner: HeapOwnerCapability, limits: HeapLimits) -> LuaHeap {
+    #[cfg(not(test))]
+    {
+        construction::authorize_heap(owner, limits)
+    }
+    #[cfg(test)]
+    {
+        let _ = owner;
+        new_test_heap(limits)
+    }
+}
+
+#[cfg(test)]
+fn new_test_heap(limits: HeapLimits) -> LuaHeap {
+    LuaHeap::new(limits)
+}
+
 /// Installs the scope heap before the first use. A second install is refused
 /// so a test cannot silently replace a live heap.
+#[cfg(test)]
 pub fn install(host: &mut HostContext, limits: HeapLimits) -> Result<(), HeapError> {
     if host.scope_state::<LuaHeap>().is_some() {
         return Err(HeapError::AlreadyInstalled);
     }
-    host.scope_state_or_insert_with(|| LuaHeap::new(limits))
+    host.scope_state_or_insert_with(|| new_test_heap(limits))
         .map_err(HeapError::from_scope)?;
     Ok(())
+}
+
+// The legacy `note` adapters are fixture-only, separate from the sealed catalog.
+#[cfg(test)]
+mod legacy_callable_imports {
+    use super::{LuaHeap, table};
+    use vm::{
+        HostFunctionRegistry, HostFunctionSchema, HostImportSchema, HostParamSchema,
+        HostTypeSchema, VmError, VmResult,
+    };
+
+    impl LuaHeap {
+        /// Fixed name of the controlled `.lua` guest callable import.
+        ///
+        /// The completion slice already admits the `note` host name, so the
+        /// heap-owned admission reuses that slot instead of changing the lowerer.
+        /// The test compile catalog declares exactly this import, and its
+        /// dispatch function is private to this module. There is no crate-visible
+        /// entry that takes an `Arc<CallableValue>`, a `Value`, a VM, or a capture
+        /// count.
+        pub(crate) const GUEST_CALLABLE_IMPORT: &'static str = "note";
+
+        /// Declares the schema of the controlled guest callable import.
+        ///
+        /// One untyped guest argument is the callable. The boolean result is
+        /// `true` when a live closure generation now holds the exact Arc and
+        /// `false` when the same VM's compiled prototype declares captures. The
+        /// caller cannot choose the count: [`table::admit_guest_callable`] reads the
+        /// prototype layout from the VM that invoked the import.
+        pub(crate) fn guest_callable_import_schema() -> HostFunctionSchema {
+            HostFunctionSchema::with_return(
+                Self::GUEST_CALLABLE_IMPORT,
+                vec![HostParamSchema::value("target", HostTypeSchema::Unknown)],
+                HostTypeSchema::Bool,
+            )
+        }
+
+        /// Registers the heap-owned callable import on one host registry.
+        ///
+        /// The caller supplies the schema compiled into its catalog. Only the
+        /// exact controlled shape is accepted. The dispatch function stays
+        /// private, so registering this import is the whole crate-visible
+        /// surface: no API accepts an `Arc<CallableValue>` and a bare count, and
+        /// no API accepts a caller-supplied `Value` together with a VM to mint an
+        /// admission. The import derives the capture count from the VM that
+        /// invokes it and from the value's prototype in that VM.
+        ///
+        /// This is a direct Lua producer, not an arbitrary host injection check.
+        /// Core's `Vm::owns_callable` is not visible here and `CallableValue`
+        /// carries no VM identity, so this entry does not claim that a callable
+        /// returned by some host belongs to this VM. The issuance evidence is the
+        /// guest argument itself.
+        pub(crate) fn register_guest_callable_import(
+            registry: &mut HostFunctionRegistry,
+            schema: HostImportSchema,
+        ) -> VmResult<u16> {
+            if schema.name != Self::GUEST_CALLABLE_IMPORT
+                || schema.params.len() != 1
+                || schema.params[0].name != "target"
+                || schema.params[0].schema != HostTypeSchema::Unknown
+                || schema.params[0].passing != vm::HostParamPassing::Value
+                || schema.return_type != HostTypeSchema::Bool
+            {
+                return Err(VmError::HostError(
+                    "the guest callable import schema is not the heap-controlled shape".to_string(),
+                ));
+            }
+            registry.register_exact_static(
+                Self::GUEST_CALLABLE_IMPORT,
+                1,
+                schema,
+                table::admit_guest_callable,
+            )
+        }
+
+        /// Declares the fixed two-argument raw-call-field shape.
+        ///
+        /// The owner is the receiver table's issued guest array; the target is one
+        /// callable this VM's guest produced. Both are `Unknown` values, and the
+        /// boolean result is `true` only when the existing raw `__call` record was
+        /// replaced by a fresh closure generation holding the exact target Arc.
+        /// The caller cannot choose a slot, generation, capture count, or field.
+        pub(crate) fn guest_callable_field_import_schema() -> HostFunctionSchema {
+            HostFunctionSchema::with_return(
+                Self::GUEST_CALLABLE_IMPORT,
+                vec![
+                    HostParamSchema::value("owner", HostTypeSchema::Unknown),
+                    HostParamSchema::value("target", HostTypeSchema::Unknown),
+                ],
+                HostTypeSchema::Bool,
+            )
+        }
+
+        /// Registers the heap-owned two-argument raw-call-field import.
+        ///
+        /// The caller supplies the schema compiled into its catalog. Only the
+        /// exact controlled shape is accepted; the dispatch function remains
+        /// private. There is no crate-visible entry that accepts a raw slot,
+        /// generation, field id, `Arc<CallableValue>`, or caller-supplied capture
+        /// count, and this method does not widen the one-argument admission above.
+        pub(crate) fn register_guest_callable_field_import(
+            registry: &mut HostFunctionRegistry,
+            schema: HostImportSchema,
+        ) -> VmResult<u16> {
+            if schema.name != Self::GUEST_CALLABLE_IMPORT
+                || schema.params.len() != 2
+                || schema.params[0].name != "owner"
+                || schema.params[0].schema != HostTypeSchema::Unknown
+                || schema.params[0].passing != vm::HostParamPassing::Value
+                || schema.params[1].name != "target"
+                || schema.params[1].schema != HostTypeSchema::Unknown
+                || schema.params[1].passing != vm::HostParamPassing::Value
+                || schema.return_type != HostTypeSchema::Bool
+            {
+                return Err(VmError::HostError(
+                    "the raw call field import schema is not the heap-controlled shape".to_string(),
+                ));
+            }
+            registry.register_exact_static(
+                Self::GUEST_CALLABLE_IMPORT,
+                2,
+                schema,
+                table::admit_guest_callable_to_raw_call,
+            )
+        }
+    }
+
+    #[test]
+    fn guest_import_schema_is_registered_only_in_the_controlled_shape() {
+        let schema = LuaHeap::guest_callable_import_schema();
+        assert_eq!(schema.name, LuaHeap::GUEST_CALLABLE_IMPORT);
+        assert_eq!(schema.params.len(), 1);
+        assert_eq!(schema.params[0].name, "target");
+        assert_eq!(schema.params[0].ty, HostTypeSchema::Unknown);
+        assert_eq!(schema.params[0].passing, vm::HostParamPassing::Value);
+        assert_eq!(schema.return_type, HostTypeSchema::Bool);
+
+        let mut builder = vm::HostApiBuilder::new();
+        builder.function(schema);
+        let catalog = builder.build().expect("controlled catalog");
+        let function = catalog
+            .function(LuaHeap::GUEST_CALLABLE_IMPORT)
+            .expect("declared function");
+        let import = HostImportSchema::from_function(&catalog, function);
+        let mut registry = HostFunctionRegistry::empty();
+        LuaHeap::register_guest_callable_import(&mut registry, import.clone())
+            .expect("the controlled import registers");
+
+        let mut tampered = import;
+        tampered.return_type = HostTypeSchema::Int;
+        let mut registry = HostFunctionRegistry::empty();
+        assert!(
+            LuaHeap::register_guest_callable_import(&mut registry, tampered).is_err(),
+            "a caller-supplied shape is not accepted as the controlled import"
+        );
+    }
+
+    #[test]
+    fn raw_call_field_import_schema_is_registered_only_in_the_fixed_two_argument_shape() {
+        let schema = LuaHeap::guest_callable_field_import_schema();
+        assert_eq!(schema.name, LuaHeap::GUEST_CALLABLE_IMPORT);
+        assert_eq!(schema.params.len(), 2);
+        assert_eq!(schema.params[0].name, "owner");
+        assert_eq!(schema.params[0].ty, HostTypeSchema::Unknown);
+        assert_eq!(schema.params[0].passing, vm::HostParamPassing::Value);
+        assert_eq!(schema.params[1].name, "target");
+        assert_eq!(schema.params[1].ty, HostTypeSchema::Unknown);
+        assert_eq!(schema.params[1].passing, vm::HostParamPassing::Value);
+        assert_eq!(schema.return_type, HostTypeSchema::Bool);
+
+        let mut builder = vm::HostApiBuilder::new();
+        builder.function(schema);
+        let catalog = builder.build().expect("raw call field catalog");
+        let function = catalog
+            .function(LuaHeap::GUEST_CALLABLE_IMPORT)
+            .expect("declared field function");
+        let import = HostImportSchema::from_function(&catalog, function);
+        let mut registry = HostFunctionRegistry::empty();
+        LuaHeap::register_guest_callable_field_import(&mut registry, import.clone())
+            .expect("the fixed two-argument import registers");
+
+        let mut tampered = import;
+        tampered.params[0].name = "slot".to_string();
+        let mut registry = HostFunctionRegistry::empty();
+        assert!(
+            LuaHeap::register_guest_callable_field_import(&mut registry, tampered).is_err(),
+            "a caller-supplied owner name is not accepted as the controlled shape"
+        );
+
+        let mut tampered = HostImportSchema::from_function(&catalog, function);
+        tampered.params[1].schema = HostTypeSchema::Int;
+        let mut registry = HostFunctionRegistry::empty();
+        assert!(
+            LuaHeap::register_guest_callable_field_import(&mut registry, tampered).is_err(),
+            "a caller-supplied target type is not accepted as the controlled shape"
+        );
+    }
 }
 
 /// Allocates a table and publishes its typed resource token.
@@ -532,15 +764,19 @@ pub fn publish_userdata_after_register_failure(
     unreachable!("rollback_registered_userdata always returns its failure")
 }
 
-/// Runs `body` against the scope heap, creating it with production limits if
-/// this scope has not been installed yet.
+/// Runs `body` against the installed scope heap. Only legacy fixtures can
+/// implicitly install a heap with the generic limits.
 pub fn with_heap<T>(
     host: &mut HostContext,
     body: impl FnOnce(&mut LuaHeap) -> Result<T, HeapError>,
 ) -> Result<T, HeapError> {
+    #[cfg(test)]
+    if host.scope_state::<LuaHeap>().is_none() {
+        install(host, HeapLimits::production())?;
+    }
     let heap = host
-        .scope_state_or_insert_with(|| LuaHeap::new(HeapLimits::production()))
-        .map_err(HeapError::from_scope)?;
+        .scope_state_mut::<LuaHeap>()
+        .ok_or_else(|| HeapError::Scope("lua heap is not installed".into()))?;
     body(heap)
 }
 

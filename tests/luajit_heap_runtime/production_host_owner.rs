@@ -184,11 +184,28 @@ fn assert_host_error(vm: &mut Vm, expected: &str) {
 }
 
 #[test]
-fn catalog_inventory_is_exact_and_unique() {
+fn sealed_catalog_inventory_matches_manifest() {
     let expected = manifest();
     let actual = &catalog().unwrap();
+    let repeated = catalog().unwrap();
+    assert!(
+        std::ptr::eq(actual.functions(), repeated.functions()),
+        "the owner must reuse its canonical catalog"
+    );
     assert_eq!(actual.functions(), expected.functions());
     assert_eq!(actual.fingerprint(), expected.fingerprint());
+    assert_eq!(
+        actual
+            .functions()
+            .iter()
+            .map(|function| function.name.as_str())
+            .collect::<Vec<_>>(),
+        NAMES,
+    );
+    let options = pd_vm_compat_frontends::strict_lua_compile_options().unwrap();
+    let compile_catalog = options.host_api_catalog().unwrap();
+    assert_eq!(compile_catalog.functions(), expected.functions());
+    assert_eq!(compile_catalog.fingerprint(), expected.fingerprint());
     for (i, name) in NAMES.iter().enumerate() {
         let functions = actual.functions_named(name);
         assert_eq!(functions.len(), 1, "{name}");
@@ -199,7 +216,9 @@ fn catalog_inventory_is_exact_and_unique() {
         );
     }
     let mut exact = Vm::new(Code::default().program(true));
-    let registry = registry();
+    let mut registry = HostFunctionRegistry::empty();
+    pd_vm_compat_frontends::register_lua_hosts(&mut registry).unwrap();
+    assert!(pd_vm_compat_frontends::register_lua_hosts(&mut registry).is_err());
     registry
         .bind_vm_cached(&mut exact)
         .expect("bind all six independently declared schemas");
@@ -654,6 +673,18 @@ impl HostOwnedFunction for Control {
     fn call(&mut self, _: &mut OwnedHostCall<'_>) -> vm::VmResult<CallOutcome> {
         Ok(CallOutcome::Return(CallReturn::one(Value::Float(37.0))))
     }
+}
+
+#[test]
+fn owner_capability_is_not_cloneable() {
+    // If the capability gains Clone (and therefore possibly Copy), both
+    // marker impls match and this test stops compiling.
+    trait CloneCheck<Marker> {
+        fn check() {}
+    }
+    impl<T> CloneCheck<()> for T {}
+    impl<T: Clone> CloneCheck<u8> for T {}
+    <super::host_owner::HeapOwnerCapability as CloneCheck<_>>::check();
 }
 
 #[test]
