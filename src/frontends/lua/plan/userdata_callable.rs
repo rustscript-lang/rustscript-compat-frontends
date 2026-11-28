@@ -1,4 +1,4 @@
-//! Positive seal for a one-shot userdata identity callable. Keeping this
+//! Positive seals for one-shot userdata callables. Keeping this
 //! grammar separate prevents a registry ID from becoming a general Float value.
 use super::*;
 use ast::{Args, Expr, Name, Span, Stmt, Suffix};
@@ -11,7 +11,7 @@ pub(crate) enum UserdataOperand {
 }
 
 #[derive(Debug)]
-pub(crate) struct UserdataBool {
+pub(crate) struct UserdataCallable {
     pub binding: BindingId,
     pub param: BindingId,
     pub caller: BindingId,
@@ -24,11 +24,33 @@ pub(crate) struct UserdataBool {
     pub store_span: Span,
     pub compare: HostCallId,
     pub compare_span: Span,
-    pub finish: HostCallId,
     pub finish_span: Span,
 }
 
-impl UserdataBool {
+#[derive(Debug)]
+pub(crate) struct NormalResult {
+    pub completion: Completion,
+    pub assert_span: Span,
+    pub return_span: Span,
+}
+
+#[derive(Debug)]
+pub(crate) enum Completion {
+    Zero,
+    FalseBytes { payload: Vec<u8>, len: u8 },
+}
+
+impl Completion {
+    pub(crate) fn decoder_budget(&self) -> (usize, usize) {
+        // Counts of statements and locals, including the staged envelope.
+        match self {
+            Self::Zero => (5, 1),
+            Self::FalseBytes { .. } => (11, 3),
+        }
+    }
+}
+
+impl UserdataCallable {
     pub(super) fn validate_calls(
         &self,
         unit: &Unit<'_>,
@@ -46,11 +68,6 @@ impl UserdataBool {
                 self.compare,
                 HostOrigin::UserdataCallableObserver,
                 self.compare_span,
-            ),
-            (
-                self.finish,
-                HostOrigin::Compiler(CompilerOp::ReturnScalar),
-                self.finish_span,
             ),
         ] {
             mark_call(unit, draft, next, id, origin, span)?;
@@ -108,8 +125,18 @@ pub(super) fn seal<'a>(
         return Err(host.unsupported_stmt(*span, "one fixed userdata parameter"));
     }
     let child = &func.body;
-    let [new_table, new_other, store, compare] = child.stmts.as_slice() else {
-        return Err(host.unsupported_stmt(child.span, "userdata callable body"));
+    // Select the normal completion sibling before the unchanged four-statement
+    // Bool form. Each form seals its own observer and return syntax below.
+    let (new_table, new_other, store, compare, normal) = match child.stmts.as_slice() {
+        [
+            new_table @ Stmt::Local { .. },
+            new_other @ Stmt::Local { .. },
+            store @ Stmt::Assign { .. },
+            assertion @ Stmt::Call { .. },
+            result @ Stmt::Return { .. },
+        ] => (new_table, new_other, store, assertion, Some(result)),
+        [new_table, new_other, store, compare] => (new_table, new_other, store, compare, None),
+        _ => return Err(host.unsupported_stmt(child.span, "userdata callable body")),
     };
     let mut uses = Uses {
         unit,
@@ -148,15 +175,35 @@ pub(super) fn seal<'a>(
     let stored = if uses.is_binding(value, 1, param) {
         uses.binding(&host, value, 1, param)?;
         UserdataOperand::UserdataParam(param)
-    } else {
+    } else if normal.is_none() {
         uses.binding(&host, value, 1, other)?;
         UserdataOperand::UserdataLocal(other)
+    } else {
+        return Err(host.unsupported_expr(value.span(), "expected the incoming userdata"));
     };
     let store_span = target.span();
     let store = host.compiler_call(CompilerOp::SetNumberUserdata, store_span)?;
 
-    let (observer, [observed, operand], compare_span) = terminal_call(&host, compare)?;
+    let (observer, [observed, operand], compare_span) = if normal.is_some() {
+        let Stmt::Call { span, call } = compare else {
+            unreachable!("normal completion shape has an assertion statement")
+        };
+        let (assertion, [condition], assert_span) = direct_call(call)
+            .ok_or_else(|| host.unsupported_stmt(*span, "assert(rawequal(t[1], userdata))"))?;
+        uses.global(&host, assertion, 1, b"assert")?;
+        node(&mut host, assert_span)?;
+        node(&mut host, assertion.span())?;
+        host.budget.add_call_site(profile.caps, assert_span, unit)?;
+        direct_call(condition).ok_or_else(|| {
+            host.unsupported_expr(condition.span(), "expected the userdata identity observer")
+        })?
+    } else {
+        terminal_call(&host, compare)?
+    };
     uses.global(&host, observer, 1, b"rawequal")?;
+    if normal.is_some() && key != 1.0 {
+        return Err(host.unsupported_expr(*target_span, "expected userdata key 1"));
+    }
     if key != index(&mut host, &mut uses, observed, table)? {
         return Err(
             host.unsupported_expr(observed.span(), "store and observer must use the same key")
@@ -182,15 +229,13 @@ pub(super) fn seal<'a>(
         return Err(host.unsupported_stmt(root.span, "userdata callable use inventory"));
     }
     let finish_span = stmt_span(finish);
-    let finish = host.compiler_call(CompilerOp::ReturnScalar, finish_span)?;
-
-    // Four root statements (including the staged ID) and four child
-    // statements/result. The three allocation statements were charged by local().
-    for at in [*span, finish_span, finish_span, store_span, compare_span] {
+    // Root materialization and staged ID, then the child store and observer.
+    // The three allocation statements were already charged by local().
+    for at in [*span, finish_span, store_span, compare_span] {
         host.add_instruction(at)?;
     }
-    // Exact remaining syntax: declaration and parameter, store and operand,
-    // two returns, two calls, their callees, and the root argument.
+    // Shared syntax not yet charged: declaration and parameter, store and
+    // operand, child observer statement, root return, and the call operands.
     for at in [
         *span,
         unit.resolution().bindings[param].span,
@@ -211,7 +256,7 @@ pub(super) fn seal<'a>(
         // Discarded store result, staged ID, and Core's hidden callable slot.
         host.budget.add_local(profile.caps, at, unit)?;
     }
-    let callable = CallablePlan::UserdataBool(UserdataBool {
+    let transport = UserdataCallable {
         binding,
         param,
         caller,
@@ -227,9 +272,32 @@ pub(super) fn seal<'a>(
         store_span,
         compare,
         compare_span,
-        finish,
         finish_span,
-    });
+    };
+    let callable = if let Some(result) = normal {
+        let return_span = stmt_span(result);
+        let completion = completion(&mut host, result)?;
+        let (stmts, locals) = completion.decoder_budget();
+        for _ in 0..stmts {
+            host.add_instruction(finish_span)?;
+        }
+        for _ in 0..locals {
+            host.budget.add_local(profile.caps, finish_span, unit)?;
+        }
+        host.add_instruction(return_span)?;
+        CallablePlan::UserdataCompletion(
+            transport,
+            NormalResult {
+                completion,
+                assert_span: stmt_span(&child.stmts[3]),
+                return_span,
+            },
+        )
+    } else {
+        host.add_instruction(finish_span)?;
+        let finish = host.compiler_call(CompilerOp::ReturnScalar, finish_span)?;
+        CallablePlan::UserdataBool(transport, finish)
+    };
     let mut draft = host.into_draft(BlockPlan {
         span: root.span,
         stmts: vec![init],
@@ -254,6 +322,40 @@ pub(super) fn seal<'a>(
         callable: Some(callable),
         _seal: Seal,
     })
+}
+
+fn completion(host: &mut Planner<'_, '_>, stmt: &Stmt) -> Result<Completion, PlanError> {
+    let Stmt::Return { span, values } = stmt else {
+        unreachable!("normal completion shape ends in return")
+    };
+    node(host, *span)?;
+    match values.exprs.as_slice() {
+        [] => Ok(Completion::Zero),
+        [
+            Expr::Bool {
+                span: bool_span,
+                value: false,
+            },
+            Expr::String {
+                span: payload_span,
+                bytes,
+            },
+        ] => {
+            let len = u8::try_from(bytes.len()).map_err(|_| {
+                host.unsupported_expr(
+                    *payload_span,
+                    "userdata completion payload exceeds 255 bytes",
+                )
+            })?;
+            node(host, *bool_span)?;
+            node(host, *payload_span)?;
+            Ok(Completion::FalseBytes {
+                payload: bytes.clone(),
+                len,
+            })
+        }
+        _ => Err(host.unsupported_stmt(*span, "zero results or false and a byte string")),
+    }
 }
 
 fn node(host: &mut Planner<'_, '_>, span: Span) -> Result<(), PlanError> {
@@ -336,8 +438,15 @@ fn terminal_call<'a, const N: usize>(
     let Stmt::Return { values, .. } = stmt else {
         return Err(refuse());
     };
-    let [Expr::SuffixChain { span, base, steps }] = values.exprs.as_slice() else {
+    let [expr] = values.exprs.as_slice() else {
         return Err(refuse());
+    };
+    direct_call(expr).ok_or_else(refuse)
+}
+
+fn direct_call<const N: usize>(expr: &Expr) -> Option<(&Expr, &[Expr; N], Span)> {
+    let Expr::SuffixChain { span, base, steps } = expr else {
+        return None;
     };
     let [
         Suffix::Call {
@@ -347,10 +456,9 @@ fn terminal_call<'a, const N: usize>(
         },
     ] = steps.as_slice()
     else {
-        return Err(refuse());
+        return None;
     };
-    let args = args.exprs.as_slice().try_into().map_err(|_| refuse())?;
-    Ok((base, args, *span))
+    Some((base, args.exprs.as_slice().try_into().ok()?, *span))
 }
 
 fn index(

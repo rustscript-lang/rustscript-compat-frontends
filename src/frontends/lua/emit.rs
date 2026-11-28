@@ -11,7 +11,7 @@ use vm::BuiltinFunction;
 use vm::compiler::ir::{FunctionImpl, ResolvedHostCall, ResolvedHostParam};
 
 use super::plan::producer::{Float, Located, Producer, Root, Terminal, Test};
-use super::plan::userdata_callable::{UserdataBool, UserdataOperand};
+use super::plan::userdata_callable::{Completion, NormalResult, UserdataCallable, UserdataOperand};
 use vm::{
     AssignmentKind, Expr, FrontendIr, HostImportSchema, HostTypeSchema, LocalIrBuilder, LocalSlot,
     Stmt, TypeSchema, ValueType,
@@ -62,9 +62,20 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
     emitter.emit_block(plan.chunk())?;
     match plan.callable() {
         Some(CallablePlan::FloatProducer(plan)) => emitter.emit_producer(plan),
-        Some(CallablePlan::UserdataBool(plan)) => emitter.emit_userdata_bool(plan),
+        Some(CallablePlan::UserdataBool(plan, finish)) => {
+            emitter.emit_userdata_callable(plan, UserdataExit::Bool(*finish))
+        }
+        Some(CallablePlan::UserdataCompletion(plan, result)) => {
+            emitter.emit_userdata_callable(plan, UserdataExit::Normal(result))
+        }
         None => emitter.finish(),
     }
+}
+
+#[derive(Clone, Copy)]
+enum UserdataExit<'a> {
+    Bool(HostCallId),
+    Normal(&'a NormalResult),
 }
 
 struct Emitter<'a> {
@@ -217,15 +228,22 @@ impl<'a> Emitter<'a> {
         Ok(ir)
     }
 
-    fn emit_userdata_bool(mut self, plan: &UserdataBool) -> Result<FrontendIr, EmitError> {
-        const NAME: &str = "__strict_userdata_bool";
+    fn emit_userdata_callable(
+        mut self,
+        plan: &UserdataCallable,
+        exit: UserdataExit<'_>,
+    ) -> Result<FrontendIr, EmitError> {
+        let name = match exit {
+            UserdataExit::Bool(_) => "__strict_userdata_bool",
+            UserdataExit::Normal(_) => "__strict_userdata_completion",
+        };
         self.builder
-            .declare_function(NAME, Some(1))
+            .declare_function(name, Some(1))
             .map_err(|e| EmitError::Builder(e.message))?;
         let index = self
             .builder
-            .function_index(NAME)
-            .ok_or_else(|| EmitError::Builder(NAME.into()))?;
+            .function_index(name)
+            .ok_or_else(|| EmitError::Builder(name.into()))?;
         let lexical = self.declare_slot(plan.binding)?;
         let param = self.declare_slot(plan.param)?;
         let staged = self
@@ -245,18 +263,18 @@ impl<'a> Emitter<'a> {
             binding_literal(plan.caller),
             line,
         ));
-        let result = self.call_expr(
-            self.call(plan.finish)?,
-            vec![Expr::LocalCall(
-                lexical,
-                vec![],
-                vec![Expr::Var(staged)],
-                None,
-            )],
-            None,
-        )?;
-        self.stmts.push(Stmt::Expr { expr: result, line });
-        self.instructions += 3;
+        let result = Expr::LocalCall(lexical, vec![], vec![Expr::Var(staged)], None);
+        self.instructions += 2;
+        match exit {
+            UserdataExit::Bool(finish) => {
+                let expr = self.call_expr(self.call(finish)?, vec![result], None)?;
+                self.stmts.push(Stmt::Expr { expr, line });
+                self.instructions += 1;
+            }
+            UserdataExit::Normal(normal) => {
+                self.emit_completion_decoder(result, &normal.completion, line)?;
+            }
+        }
 
         let root_stmts = std::mem::take(&mut self.stmts);
         self.emit_block(&plan.child_setup)?;
@@ -286,20 +304,119 @@ impl<'a> Emitter<'a> {
             None,
         )?;
         self.instructions += 2;
+        let (body_expr, body_expr_line, return_type, return_schema) = match exit {
+            UserdataExit::Bool(_) => (
+                body_expr,
+                self.line(plan.compare_span)?,
+                ValueType::Bool,
+                TypeSchema::Bool,
+            ),
+            UserdataExit::Normal(normal) => {
+                self.stmts
+                    .push(require(body_expr, self.line(normal.assert_span)?));
+                let bytes = match &normal.completion {
+                    Completion::Zero => vec![0, 1, 0],
+                    Completion::FalseBytes { payload, len } => {
+                        let mut bytes = vec![0, 2, *len, 0];
+                        bytes.extend_from_slice(payload);
+                        bytes
+                    }
+                };
+                self.instructions += 1;
+                (
+                    Expr::Bytes(bytes),
+                    self.line(normal.return_span)?,
+                    ValueType::Bytes,
+                    TypeSchema::Bytes,
+                )
+            }
+        };
         let implementation = FunctionImpl {
             param_slots: vec![param],
             capture_copies: vec![],
             body_stmts: std::mem::replace(&mut self.stmts, root_stmts),
             body_expr,
-            body_expr_line: self.line(plan.compare_span)?,
+            body_expr_line,
         };
         let mut ir = self.finish()?;
         let decl = &mut ir.functions[index as usize];
         decl.arg_schemas = vec![Some(TypeSchema::Float)];
-        decl.return_type = ValueType::Bool;
-        decl.return_schema = Some(TypeSchema::Bool);
+        decl.return_type = return_type;
+        decl.return_schema = Some(return_schema);
         ir.function_impls.insert(index, implementation);
         Ok(ir)
+    }
+
+    fn emit_completion_decoder(
+        &mut self,
+        value: Expr,
+        completion: &Completion,
+        line: u32,
+    ) -> Result<(), EmitError> {
+        let mut alloc = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|e| EmitError::Builder(e.message))
+        };
+        let first = self.stmts.len();
+        let envelope = alloc("__userdata_completion")?;
+        self.stmts
+            .push(bind(envelope, Some(TypeSchema::Bytes), value, line));
+        let length = builtin(BuiltinFunction::Len, vec![Expr::Var(envelope)]);
+        let get = |index| {
+            builtin(
+                BuiltinFunction::Get,
+                vec![Expr::Var(envelope), Expr::Int(index)],
+            )
+        };
+        let eq = |left, right| require(Expr::Eq(Box::new(left), Box::new(right)), line);
+        let eq_int = |left, right| eq(left, Expr::Int(right));
+        match completion {
+            Completion::Zero => self.stmts.extend([
+                eq_int(length, 3),
+                eq_int(get(0), 0),
+                eq_int(get(1), 1),
+                eq_int(get(2), 0),
+            ]),
+            Completion::FalseBytes { len, .. } => {
+                let total = alloc("__userdata_completion_length")?;
+                let count = alloc("__userdata_payload_length")?;
+                // These assertions dominate the indexed reads, and every check
+                // dominates both stack results. Slice only projects checked bytes.
+                self.stmts.extend([
+                    bind(total, Some(TypeSchema::Int), length, line),
+                    require(
+                        Expr::Not(Box::new(Expr::Lt(
+                            Box::new(Expr::Var(total)),
+                            Box::new(Expr::Int(4)),
+                        ))),
+                        line,
+                    ),
+                    eq_int(get(0), 0),
+                    eq_int(get(1), 2),
+                    bind(count, Some(TypeSchema::Int), get(2), line),
+                    eq(
+                        Expr::Var(count),
+                        Expr::Sub(Box::new(Expr::Var(total)), Box::new(Expr::Int(4))),
+                    ),
+                    eq_int(Expr::Var(count), i64::from(*len)),
+                    eq_int(get(3), 0),
+                    Stmt::Expr {
+                        expr: Expr::Bool(false),
+                        line,
+                    },
+                    Stmt::Expr {
+                        expr: builtin(
+                            BuiltinFunction::Slice,
+                            vec![Expr::Var(envelope), Expr::Int(4), Expr::Var(count)],
+                        ),
+                        line,
+                    },
+                ]);
+            }
+        }
+        self.instructions += (self.stmts.len() - first) as u32;
+        Ok(())
     }
 
     fn userdata_operand(&self, operand: UserdataOperand) -> Result<Expr, EmitError> {
@@ -736,6 +853,17 @@ fn coarse_value_type(schema: &HostTypeSchema) -> ValueType {
         HostTypeSchema::Array(_) => ValueType::Array,
         HostTypeSchema::Map(_) | HostTypeSchema::Named { .. } => ValueType::Map,
         _ => ValueType::Unknown,
+    }
+}
+
+fn builtin(function: BuiltinFunction, args: Vec<Expr>) -> Expr {
+    Expr::Call(function.call_index(), vec![], args, None, None)
+}
+
+fn require(condition: Expr, line: u32) -> Stmt {
+    Stmt::Expr {
+        expr: builtin(BuiltinFunction::Assert, vec![condition]),
+        line,
     }
 }
 

@@ -1480,7 +1480,11 @@ pub struct PlannedUnit {
 #[derive(Debug)]
 pub(super) enum CallablePlan {
     FloatProducer(producer::Producer),
-    UserdataBool(userdata_callable::UserdataBool),
+    UserdataBool(userdata_callable::UserdataCallable, HostCallId),
+    UserdataCompletion(
+        userdata_callable::UserdataCallable,
+        userdata_callable::NormalResult,
+    ),
 }
 
 #[derive(Debug)]
@@ -3501,7 +3505,18 @@ fn validate_sites_and_calls(
         Some(CallablePlan::FloatProducer(plan)) => {
             plan.validate_calls(unit, draft, &mut referenced)?;
         }
-        Some(CallablePlan::UserdataBool(plan)) => {
+        Some(CallablePlan::UserdataBool(plan, finish)) => {
+            plan.validate_calls(unit, draft, &mut referenced)?;
+            mark_call(
+                unit,
+                draft,
+                &mut referenced,
+                *finish,
+                HostOrigin::Compiler(CompilerOp::ReturnScalar),
+                plan.finish_span,
+            )?;
+        }
+        Some(CallablePlan::UserdataCompletion(plan, _)) => {
             plan.validate_calls(unit, draft, &mut referenced)?;
         }
         None => {}

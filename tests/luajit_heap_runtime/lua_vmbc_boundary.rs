@@ -16,6 +16,8 @@ use vm::{
 mod float_producer;
 #[path = "userdata_bool_callable.rs"]
 mod userdata_bool_callable;
+#[path = "userdata_completion.rs"]
+mod userdata_completion;
 
 const FIRST_IMPORT: &str = "lua_internal::new_table";
 const PLAN_A_IMPORTS: [(&str, &[&str], ValueType, HostTypeSchema); 6] = [
