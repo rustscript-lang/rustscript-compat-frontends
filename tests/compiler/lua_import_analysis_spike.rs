@@ -28,3 +28,6 @@ mod binding;
 
 #[path = "../lua_import_analysis_spike/locations.rs"]
 mod locations;
+
+#[path = "../lua_import_analysis_spike/parser_endpoints.rs"]
+mod parser_endpoints;

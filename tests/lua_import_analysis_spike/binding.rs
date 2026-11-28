@@ -44,17 +44,17 @@ fn named_import_permits_only_direct_alias_call() {
         "match(\"x\")\n",
     );
     let unit = analyze_ok(source);
-    assert_eq!(unit.uses.len(), 1);
-    assert_eq!(unit.uses[0].stmt_index, 1);
-    assert_eq!(unit.uses[0].context, UseContext::DirectCall);
+    assert_eq!(unit.uses().len(), 1);
+    assert_eq!(unit.uses()[0].stmt_index, 1);
+    assert_eq!(unit.uses()[0].context, UseContext::DirectCall);
     let admitted = match admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG) {
         Ok(admitted) => admitted,
         Err(error) => panic!("admission failed: {error:?}"),
     };
     assert_eq!(admitted.projected().len(), 1);
     assert_eq!(
-        admitted.projected()[0].clause,
-        super::analyzer::ImportClauseProjection::Named {
+        &admitted.projected()[0].clause,
+        &super::analyzer::ImportClauseProjection::Named {
             imported: "match".to_string(),
             local: "match".to_string(),
         }
@@ -208,29 +208,29 @@ fn captures_and_function_targets_are_refused() {
 fn later_shadowing_does_not_fall_back_by_spelling() {
     let source = concat!("local m = require(\"./m.rss\")\n", "local m = 2\n", "m()\n",);
     let unit = analyze_ok(source);
-    let declaration = &unit.candidates[0];
+    let declaration = &unit.candidates()[0];
     let declared_binding = declaration.decl.binding;
-    let super::ast::Stmt::Local { names, .. } = &unit.chunk.body.stmts[1] else {
+    let super::ast::Stmt::Local { names, .. } = &unit.chunk().body.stmts[1] else {
         panic!("expected shadowing local");
     };
     let shadow_span = names[0].name.span;
     let shadow_binding = unit
-        .resolution
+        .resolution()
         .bindings
         .iter()
         .position(|binding| binding.span == shadow_span)
         .expect("shadow binding");
     assert_ne!(shadow_binding, declared_binding);
-    assert!(unit.import_by_binding[shadow_binding].is_none());
+    assert!(unit.import_role(shadow_binding).is_none());
     let call_use = unit
-        .resolution
+        .resolution()
         .uses
         .iter()
         .find(|use_site| use_site.span.start == python_style_find(source, "\nm()") + 1)
         .expect("call use");
     assert_eq!(call_use.binding, Some(shadow_binding));
     assert!(
-        unit.uses
+        unit.uses()
             .iter()
             .all(|use_site| use_site.span != call_use.span)
     );
@@ -255,9 +255,9 @@ fn parameter_and_nested_block_shadows_keep_ordinary_slots() {
         "end\n",
     );
     let unit = analyze_ok(nested);
-    let declaration = &unit.candidates[0];
+    let declaration = &unit.candidates()[0];
     let inner_span = {
-        let super::ast::Stmt::Do { body, .. } = &unit.chunk.body.stmts[1] else {
+        let super::ast::Stmt::Do { body, .. } = &unit.chunk().body.stmts[1] else {
             panic!("expected do block");
         };
         let super::ast::Stmt::Local { names, .. } = &body.stmts[0] else {
@@ -266,7 +266,7 @@ fn parameter_and_nested_block_shadows_keep_ordinary_slots() {
         names[0].name.span
     };
     let inner_binding = unit
-        .resolution
+        .resolution()
         .bindings
         .iter()
         .position(|binding| binding.span == inner_span)
@@ -283,17 +283,92 @@ fn local_function_shadow_keeps_ordinary_slot() {
         "m()\n",
     );
     let unit = analyze_ok(source);
-    let declared_binding = unit.candidates[0].decl.binding;
-    let super::ast::Stmt::LocalFunction { name, .. } = &unit.chunk.body.stmts[1] else {
+    let declared_binding = unit.candidates()[0].decl.binding;
+    let super::ast::Stmt::LocalFunction { name, .. } = &unit.chunk().body.stmts[1] else {
         panic!("expected local function");
     };
     let function_binding = unit
-        .resolution
+        .resolution()
         .bindings
         .iter()
         .position(|binding| binding.span == name.span)
         .expect("function binding");
     assert_ne!(function_binding, declared_binding);
-    assert!(unit.import_by_binding[function_binding].is_none());
+    assert!(unit.import_role(function_binding).is_none());
     assert!(admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG).is_ok());
+}
+
+#[test]
+fn structural_walk_covers_nested_parenthesized_and_suffix_requires() {
+    let cases: &[(&str, &str, u32)] = &[
+        ("print(require(m))\n", "require(m)", "require(".len() as u32),
+        (
+            "print((require)(m))\n",
+            "(require)(m)",
+            "(require)(".len() as u32,
+        ),
+        (
+            "print(require(m).field())\n",
+            "require(m)",
+            "require(".len() as u32,
+        ),
+        (
+            "print(require(m):run())\n",
+            "require(m)",
+            "require(".len() as u32,
+        ),
+    ];
+    for (tail, call_needle, argument_offset) in cases {
+        let source = format!("local m = require(\"./m.rss\")\n{tail}");
+        let unit = analyze_ok(&source);
+        let call_start = python_style_find(&source, call_needle);
+        assert_eq!(unit.uses().len(), 1, "use inside '{tail}' must be recorded");
+        assert_eq!(unit.uses()[0].context, UseContext::Value);
+        assert_eq!(unit.uses()[0].span.start, call_start + argument_offset);
+        let globals: Vec<_> = unit
+            .issues()
+            .iter()
+            .filter(|issue| issue.kind == ImportIssueKind::GlobalRequireCall)
+            .collect();
+        assert_eq!(globals.len(), 1, "one global require in '{tail}'");
+        assert_eq!(globals[0].span.start, call_start);
+        let error = refuse_unit(unit);
+        assert_eq!(
+            error.kind,
+            Some(ImportIssueKind::GlobalRequireCall),
+            "tail '{tail}'"
+        );
+        assert_eq!(error.span.start, call_start, "tail '{tail}'");
+    }
+}
+
+#[test]
+fn classified_argument_walks_import_suffix_and_member_chains() {
+    let cases = [
+        ("local b = require(m.run())\n", UseContext::MemberCall),
+        ("local b = require(m.field)\n", UseContext::IndexUse),
+    ];
+    for (tail, context) in cases {
+        let source = format!("local m = require(\"./m.rss\")\n{tail}");
+        let unit = analyze_ok(&source);
+        assert_eq!(unit.uses().len(), 1, "chain in '{tail}'");
+        assert_eq!(unit.uses()[0].context, context, "chain in '{tail}'");
+        assert_eq!(
+            unit.uses()[0].span.start,
+            python_style_find(&source, "require(m.") + "require(".len() as u32,
+            "chain in '{tail}'"
+        );
+        assert!(
+            unit.issues()
+                .iter()
+                .all(|issue| issue.kind != ImportIssueKind::GlobalRequireCall)
+        );
+        let error = refuse_unit(unit);
+        assert_eq!(error.phase, Phase::Admission);
+        assert_eq!(
+            error.kind,
+            Some(ImportIssueKind::UnsupportedShape),
+            "chain in '{tail}'"
+        );
+    }
 }

@@ -7,7 +7,7 @@
 
 use super::analyzer::{
     AdmittedUnit, AnalysisError, AnalyzedLuaUnit, ImportClauseProjection, ImportIssueKind, Phase,
-    SPIKE_PROFILE, StaticSpec, TEST_HOST_CATALOG, admit, analyze,
+    SPIKE_PROFILE, StaticSpec, TEST_HOST_CATALOG, UseContext, admit, analyze,
 };
 
 fn analyze_ok(source: &str) -> AnalyzedLuaUnit<'_> {
@@ -33,6 +33,10 @@ fn refused(source: &str) -> AnalysisError {
     refuse_unit(analyze_ok(source))
 }
 
+fn byte_position(source: &str, needle: &str) -> u32 {
+    u32::try_from(source.find(needle).expect("needle")).expect("offset")
+}
+
 #[test]
 fn ordered_rss_declarations_project_ordered_clauses() {
     let source = concat!(
@@ -45,11 +49,11 @@ fn ordered_rss_declarations_project_ordered_clauses() {
     assert_eq!(admitted.statements_to_skip(), [0, 1, 2]);
     let actual: Vec<(ImportClauseProjection, String, bool, u32, u32)> = admitted
         .projected()
-        .into_iter()
+        .iter()
         .map(|import| {
             (
-                import.clause,
-                import.spec,
+                import.clause.clone(),
+                import.spec.clone(),
                 import.extensionless,
                 import.stmt_index,
                 import.physical_line,
@@ -122,12 +126,12 @@ fn every_normal_statement_closes_the_prefix_identically() {
             format!("local a = require(\"./a.rss\")\n{tail}\nlocal b = require(\"./b.rss\")\n");
         let unit = analyze_ok(&source);
         assert_eq!(
-            unit.candidates.len(),
+            unit.candidates().len(),
             1,
             "the prefix must stop before '{tail}': {:?}",
-            unit.candidates
+            unit.candidates()
         );
-        assert!(unit.issues.iter().any(|issue| {
+        assert!(unit.issues().iter().any(|issue| {
             issue.kind == ImportIssueKind::OutsidePrefix && issue.stmt_index == 2
         }));
         let error = refuse_unit(unit);
@@ -153,7 +157,7 @@ fn nested_global_require_after_a_valid_prefix_refuses_atomically() {
         "end\n",
     );
     let unit = analyze_ok(source);
-    assert_eq!(unit.candidates.len(), 1);
+    assert_eq!(unit.candidates().len(), 1);
     let error = refuse_unit(unit);
     assert_eq!(error.phase, Phase::Admission);
     assert_eq!(error.kind, Some(ImportIssueKind::GlobalRequireCall));
@@ -167,7 +171,7 @@ fn nested_global_require_after_a_valid_prefix_refuses_atomically() {
 fn ordinary_global_require_after_a_valid_prefix_refuses_atomically() {
     let source = concat!("local a = require(\"./a.rss\")\n", "require(\"./b.rss\")\n",);
     let unit = analyze_ok(source);
-    assert_eq!(unit.candidates.len(), 1);
+    assert_eq!(unit.candidates().len(), 1);
     let error = refuse_unit(unit);
     assert_eq!(error.phase, Phase::Admission);
     assert_eq!(error.kind, Some(ImportIssueKind::GlobalRequireCall));
@@ -256,4 +260,118 @@ fn lexically_bound_require_is_a_negative_control() {
     assert_eq!(admitted.candidates().len(), 1);
     assert_eq!(admitted.statements_to_skip(), [0]);
     assert!(admitted.projected().is_empty());
+}
+
+#[test]
+fn classified_statement_still_walks_import_argument_uses() {
+    let source = concat!("local a = require(\"./m.rss\")\n", "local b = require(a)\n",);
+    let unit = analyze_ok(source);
+    assert_eq!(unit.candidates().len(), 1);
+    assert_eq!(
+        unit.uses().len(),
+        1,
+        "the classified statement must not hide its argument use"
+    );
+    assert_eq!(unit.uses()[0].stmt_index, 1);
+    assert_eq!(unit.uses()[0].context, UseContext::Value);
+    assert_eq!(
+        unit.uses()[0].span.start,
+        byte_position(source, "require(a)") + "require(".len() as u32
+    );
+    assert!(
+        unit.issues()
+            .iter()
+            .all(|issue| issue.kind != ImportIssueKind::GlobalRequireCall),
+        "the classified call must suppress only its own duplicate diagnostic"
+    );
+    let error = refuse_unit(unit);
+    assert_eq!(error.phase, Phase::Admission);
+    assert_eq!(error.kind, Some(ImportIssueKind::UnsupportedShape));
+    assert_eq!(error.span.start, byte_position(source, "require(a)"));
+}
+
+#[test]
+fn nested_global_require_inside_a_classified_statement_is_not_suppressed() {
+    let source = concat!(
+        "local a = require(\"./m.rss\")\n",
+        "local b = require(require(a))\n",
+    );
+    let unit = analyze_ok(source);
+    let global: Vec<_> = unit
+        .issues()
+        .iter()
+        .filter(|issue| issue.kind == ImportIssueKind::GlobalRequireCall)
+        .collect();
+    assert_eq!(
+        global.len(),
+        1,
+        "the nested call is a distinct ordinary global require"
+    );
+    let inner = byte_position(source, "require(a)");
+    assert_eq!(global[0].span.start, inner);
+    assert_eq!(unit.uses().len(), 1);
+    assert_eq!(unit.uses()[0].span.start, inner + "require(".len() as u32);
+    assert_eq!(unit.uses()[0].context, UseContext::Value);
+    assert!(unit.issues().iter().any(|issue| {
+        issue.kind == ImportIssueKind::UnsupportedShape
+            && issue.span.start == byte_position(source, "require(require")
+    }));
+    let error = refuse_unit(unit);
+    assert_eq!(error.phase, Phase::Admission);
+    assert_eq!(error.kind, Some(ImportIssueKind::UnsupportedShape));
+    assert_eq!(error.span.start, byte_position(source, "require(require"));
+}
+
+#[test]
+fn failed_admission_produces_no_projection_api_value() {
+    let source = concat!(
+        "local a = require(\"./a.rss\")\n",
+        "require(\"./b.rss\")\n",
+        "local b = require(\"./c.rss\")\n",
+    );
+    let unit = analyze_ok(source);
+    assert_eq!(unit.candidates().len(), 1);
+    assert_eq!(unit.issues().len(), 2);
+    assert!(
+        unit.issues()
+            .iter()
+            .any(|issue| issue.kind == ImportIssueKind::GlobalRequireCall)
+    );
+    assert!(
+        unit.issues()
+            .iter()
+            .any(|issue| issue.kind == ImportIssueKind::OutsidePrefix)
+    );
+    assert_eq!(unit.uses().len(), 0);
+    let result = admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG);
+    assert!(
+        result.is_err(),
+        "the refused unit must not become an AdmittedUnit"
+    );
+    let error = result.err().expect("admission refusal");
+    assert_eq!(error.phase, Phase::Admission);
+    assert_eq!(error.kind, Some(ImportIssueKind::GlobalRequireCall));
+}
+
+#[test]
+fn ordinary_nested_and_unsupported_requires_expose_no_projection() {
+    let sources = [
+        concat!("local a = require(\"./a.rss\")\n", "require(\"./b.rss\")\n",),
+        concat!(
+            "local a = require(\"./a.rss\")\n",
+            "function f() return require(\"./b.rss\") end\n",
+        ),
+        concat!("local a = require(\"./a.rss\")\n", "local b = require(a)\n",),
+    ];
+    for source in sources {
+        let unit = analyze_ok(source);
+        assert_eq!(unit.candidates().len(), 1, "source {source:?}");
+        let result = admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG);
+        assert!(result.is_err(), "source {source:?}");
+        assert_eq!(
+            result.err().expect("refusal").phase,
+            Phase::Admission,
+            "source {source:?}"
+        );
+    }
 }

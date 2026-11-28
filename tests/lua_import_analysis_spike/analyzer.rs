@@ -10,8 +10,8 @@
 //! the whole unit is admitted.
 
 use super::ast::{
-    Args, AssignTarget, Block, Chunk, Expr, ExprList, Field, LocalName, Name, ShortBody, Span,
-    Stmt, Suffix,
+    Args, AssignTarget, Block, Chunk, Expr, ExprList, Field, FuncBody, LocalName, Name, ShortBody,
+    Span, Stmt, Suffix,
 };
 use super::lexer::{self, Token};
 use super::parser;
@@ -192,6 +192,12 @@ pub(crate) struct PhysicalMap {
 }
 
 impl PhysicalMap {
+    /// Constant-size map for diagnostics that must be produced before any
+    /// input-proportional allocation. Every offset reports line one.
+    pub(crate) fn none() -> Self {
+        Self { starts: vec![0] }
+    }
+
     pub(crate) fn new(bytes: &[u8]) -> Self {
         let mut starts = vec![0];
         let mut offset = 0;
@@ -214,35 +220,79 @@ impl PhysicalMap {
     }
 }
 
-/// The analyzed unit. Candidates, issues and uses are analysis data; only
-/// `admit` may project edges or statements to skip.
+/// The analyzed unit. Candidate evidence is readable but immutable; admission
+/// state and the only projection path stay private to this module. An
+/// unadmitted unit has no statement-to-import map, no edge list and no skip
+/// list, so a caller cannot project or reopen a refused unit.
 pub(crate) struct AnalyzedLuaUnit<'a> {
-    pub source: &'a str,
-    pub chunk: Chunk,
-    pub resolution: Resolution,
-    pub tokens: Vec<Token>,
-    pub has_bom: bool,
-    pub physical: PhysicalMap,
-    pub candidates: Vec<ImportCandidate>,
-    pub import_by_binding: Vec<Option<ImportRole>>,
-    pub import_by_stmt: Vec<Option<u32>>,
-    pub issues: Vec<ImportIssue>,
-    pub uses: Vec<UseSite>,
-    pub retained: Vec<RetainedStmt>,
+    source: &'a str,
+    chunk: Chunk,
+    resolution: Resolution,
+    tokens: Vec<Token>,
+    has_bom: bool,
+    physical: PhysicalMap,
+    candidates: Vec<ImportCandidate>,
+    import_by_binding: Vec<Option<ImportRole>>,
+    issues: Vec<ImportIssue>,
+    uses: Vec<UseSite>,
+    retained: Vec<RetainedStmt>,
     /// Sorted resolver evidence. Lookups are indexed; vector order is never
     /// treated as source order.
     name_uses: Vec<(Span, Option<usize>, u32)>,
     binding_spans: Vec<(Span, usize)>,
-    /// Top-level statements already reported by import classification. The
-    /// structural walk skips them so one source construct is not reported
-    /// twice as an ordinary global `require`.
-    classified_stmts: Vec<bool>,
+    /// The exact already-classified global `require` call per top-level
+    /// statement. The structural walk still visits the whole statement and
+    /// suppresses only this one duplicate diagnostic.
+    classified_requires: Vec<Option<Span>>,
 }
 
 impl<'a> AnalyzedLuaUnit<'a> {
     /// Exact source slice for a recorded span.
     pub(crate) fn slice(&self, span: Span) -> &'a str {
         &self.source[span.start as usize..span.end as usize]
+    }
+
+    pub(crate) fn chunk(&self) -> &Chunk {
+        &self.chunk
+    }
+
+    pub(crate) fn resolution(&self) -> &Resolution {
+        &self.resolution
+    }
+
+    pub(crate) fn tokens(&self) -> &[Token] {
+        &self.tokens
+    }
+
+    pub(crate) fn has_bom(&self) -> bool {
+        self.has_bom
+    }
+
+    pub(crate) fn physical(&self) -> &PhysicalMap {
+        &self.physical
+    }
+
+    pub(crate) fn candidates(&self) -> &[ImportCandidate] {
+        &self.candidates
+    }
+
+    /// Read-only candidate refusals. Admission cannot be reopened or cleared
+    /// through this accessor.
+    pub(crate) fn issues(&self) -> &[ImportIssue] {
+        &self.issues
+    }
+
+    pub(crate) fn uses(&self) -> &[UseSite] {
+        &self.uses
+    }
+
+    pub(crate) fn retained(&self) -> &[RetainedStmt] {
+        &self.retained
+    }
+
+    /// Read-only import role for one resolver binding.
+    pub(crate) fn import_role(&self, binding: usize) -> Option<&ImportRole> {
+        self.import_by_binding.get(binding)?.as_ref()
     }
 }
 
@@ -323,79 +373,83 @@ pub(crate) struct ProjectedImport {
     pub physical_line: u32,
 }
 
-/// An admitted unit. Constructing this value is the only way to observe
-/// ordered edges or statements to skip.
+/// An admitted unit. This is the only type that owns ordered projected edges
+/// and statement-skip identities, and only `admit` can construct it.
 pub(crate) struct AdmittedUnit<'a> {
     unit: AnalyzedLuaUnit<'a>,
+    projected: Vec<ProjectedImport>,
+    statements_to_skip: Vec<u32>,
 }
 
 impl<'a> AdmittedUnit<'a> {
     pub(crate) fn candidates(&self) -> &[ImportCandidate] {
-        &self.unit.candidates
+        self.unit.candidates()
     }
 
-    pub(crate) fn statements_to_skip(&self) -> Vec<u32> {
-        self.unit
-            .candidates
-            .iter()
-            .map(|candidate| candidate.decl.stmt_index)
-            .collect()
+    pub(crate) fn statements_to_skip(&self) -> &[u32] {
+        &self.statements_to_skip
     }
 
-    pub(crate) fn projected(&self) -> Vec<ProjectedImport> {
-        self.unit
-            .candidates
-            .iter()
-            .filter_map(|candidate| {
-                let (spec, extensionless, clause) = match &candidate.role {
-                    ImportRole::Namespace { alias, spec } => match spec {
-                        StaticSpec::RssFile {
-                            text,
-                            extensionless,
-                        } => (
-                            text,
-                            *extensionless,
-                            ImportClauseProjection::Namespace(alias.clone()),
-                        ),
-                        StaticSpec::HostNamespace { .. } => return None,
-                    },
-                    ImportRole::Named {
-                        alias,
-                        imported,
-                        spec,
-                    } => match spec {
-                        StaticSpec::RssFile {
-                            text,
-                            extensionless,
-                        } => (
-                            text,
-                            *extensionless,
-                            ImportClauseProjection::Named {
-                                imported: imported.clone(),
-                                local: alias.clone(),
-                            },
-                        ),
-                        StaticSpec::HostNamespace { .. } => return None,
-                    },
-                    ImportRole::Host { .. } => return None,
-                };
-                Some(ProjectedImport {
-                    stmt_index: candidate.decl.stmt_index,
-                    spec: spec.clone(),
-                    extensionless,
-                    clause,
-                    physical_line: candidate.decl.physical_line,
-                })
-            })
-            .collect()
+    pub(crate) fn projected(&self) -> &[ProjectedImport] {
+        &self.projected
     }
 }
 
-/// Build the unit from unchanged bytes. Fails on lexer/parser errors, resolver
-/// errors and resolver limits; import refusals are recorded for admission.
+/// Project candidates in their existing source order. This is called only
+/// after every admission check passed.
+fn project_candidates(candidates: &[ImportCandidate]) -> Vec<ProjectedImport> {
+    candidates
+        .iter()
+        .filter_map(|candidate| {
+            let (spec, extensionless, clause) = match &candidate.role {
+                ImportRole::Namespace { alias, spec } => match spec {
+                    StaticSpec::RssFile {
+                        text,
+                        extensionless,
+                    } => (
+                        text,
+                        *extensionless,
+                        ImportClauseProjection::Namespace(alias.clone()),
+                    ),
+                    StaticSpec::HostNamespace { .. } => return None,
+                },
+                ImportRole::Named {
+                    alias,
+                    imported,
+                    spec,
+                } => match spec {
+                    StaticSpec::RssFile {
+                        text,
+                        extensionless,
+                    } => (
+                        text,
+                        *extensionless,
+                        ImportClauseProjection::Named {
+                            imported: imported.clone(),
+                            local: alias.clone(),
+                        },
+                    ),
+                    StaticSpec::HostNamespace { .. } => return None,
+                },
+                ImportRole::Host { .. } => return None,
+            };
+            Some(ProjectedImport {
+                stmt_index: candidate.decl.stmt_index,
+                spec: spec.clone(),
+                extensionless,
+                clause,
+                physical_line: candidate.decl.physical_line,
+            })
+        })
+        .collect()
+}
+
+/// Build the unit from unchanged bytes. The byte cap is checked before every
+/// input-proportional allocation, scan, lex or parse step. Import refusals are
+/// recorded for admission.
 pub(crate) fn analyze(source: &str) -> Result<AnalyzedLuaUnit<'_>, AnalysisError> {
-    let physical = PhysicalMap::new(source.as_bytes());
     if source.len() > MAX_SOURCE_BYTES {
+        let physical = PhysicalMap::none();
         return Err(AnalysisError::new(
             Phase::SourceLimit,
             Span::new(0, source.len()),
@@ -404,6 +458,7 @@ pub(crate) fn analyze(source: &str) -> Result<AnalyzedLuaUnit<'_>, AnalysisError
             "source byte cap exceeded",
         ));
     }
+    let physical = PhysicalMap::new(source.as_bytes());
     let lexed = lexer::lex(source.as_bytes()).map_err(|error| {
         AnalysisError::new(Phase::Lex, error.span, &physical, None, error.message)
     })?;
@@ -454,7 +509,6 @@ pub(crate) fn analyze(source: &str) -> Result<AnalyzedLuaUnit<'_>, AnalysisError
         tokens: lexed.tokens,
         chunk,
         import_by_binding: vec![None; resolution.bindings.len()],
-        import_by_stmt: vec![None; stmt_count],
         resolution,
         physical,
         candidates: Vec::new(),
@@ -463,7 +517,7 @@ pub(crate) fn analyze(source: &str) -> Result<AnalyzedLuaUnit<'_>, AnalysisError
         retained: Vec::new(),
         name_uses,
         binding_spans,
-        classified_stmts: vec![false; stmt_count],
+        classified_requires: vec![None; stmt_count],
     };
     unit.build_retained();
     unit.classify_prefix();
@@ -598,7 +652,17 @@ pub(crate) fn admit<'a>(
             message,
         ));
     }
-    Ok(AdmittedUnit { unit })
+    let projected = project_candidates(&unit.candidates);
+    let statements_to_skip = unit
+        .candidates
+        .iter()
+        .map(|candidate| candidate.decl.stmt_index)
+        .collect();
+    Ok(AdmittedUnit {
+        unit,
+        projected,
+        statements_to_skip,
+    })
 }
 
 impl AnalyzedLuaUnit<'_> {
@@ -641,7 +705,7 @@ impl AnalyzedLuaUnit<'_> {
                         &self.physical,
                     ) {
                         LocalClass::Import(candidate) => {
-                            self.classified_stmts[index] = true;
+                            self.classified_requires[index] = Some(candidate.decl.call_span);
                             let alias = role_alias(&candidate.role).to_string();
                             if aliases.contains(&alias) {
                                 self.issues.push(ImportIssue {
@@ -652,16 +716,13 @@ impl AnalyzedLuaUnit<'_> {
                                 open = false;
                             } else {
                                 aliases.push(alias);
-                                let candidate_index =
-                                    u32::try_from(self.candidates.len()).unwrap_or(u32::MAX);
-                                self.import_by_stmt[index] = Some(candidate_index);
                                 self.import_by_binding[candidate.decl.binding] =
                                     Some(candidate.role.clone());
                                 self.candidates.push(candidate);
                             }
                         }
-                        LocalClass::Unsupported(issue) => {
-                            self.classified_stmts[index] = true;
+                        LocalClass::Unsupported { issue, call_span } => {
+                            self.classified_requires[index] = Some(call_span);
                             self.issues.push(issue);
                             open = false;
                         }
@@ -670,7 +731,7 @@ impl AnalyzedLuaUnit<'_> {
                 }
                 Stmt::Local { values, .. } => {
                     if let Some(require) = single_local_require(values, &self.name_uses) {
-                        self.classified_stmts[index] = true;
+                        self.classified_requires[index] = Some(require.call_span);
                         self.issues.push(ImportIssue {
                             kind: ImportIssueKind::OutsidePrefix,
                             span: require.call_span,
@@ -686,7 +747,7 @@ impl AnalyzedLuaUnit<'_> {
 
 enum LocalClass {
     Import(ImportCandidate),
-    Unsupported(ImportIssue),
+    Unsupported { issue: ImportIssue, call_span: Span },
     Ordinary,
 }
 
@@ -777,12 +838,14 @@ fn classify_local_decl(
         return LocalClass::Ordinary;
     };
     let stmt_index = u32::try_from(stmt_index).unwrap_or(u32::MAX);
-    let unsupported = |kind, span| {
-        LocalClass::Unsupported(ImportIssue {
+    let call_span = require.call_span;
+    let unsupported = |kind, span| LocalClass::Unsupported {
+        issue: ImportIssue {
             kind,
             span,
             stmt_index,
-        })
+        },
+        call_span,
     };
     let [local] = names else {
         return unsupported(ImportIssueKind::UnsupportedShape, require.call_span);
@@ -947,13 +1010,17 @@ impl AnalyzedLuaUnit<'_> {
             import_by_binding: &self.import_by_binding,
             requires: Vec::new(),
             uses: Vec::new(),
+            suppressed_require: None,
             visited: 0,
             overflow: None,
         };
+        walk.charge(self.chunk.span);
+        walk.charge(self.chunk.body.span);
         for (index, stmt) in self.chunk.body.stmts.iter().enumerate() {
-            if self.classified_stmts[index] {
-                continue;
+            if walk.overflow.is_some() {
+                break;
             }
+            walk.suppressed_require = self.classified_requires[index];
             let stmt_index = u32::try_from(index).unwrap_or(u32::MAX);
             walk.walk_stmt(stmt, stmt_index);
         }
@@ -984,12 +1051,18 @@ impl AnalyzedLuaUnit<'_> {
 }
 
 /// The one structural walk. Import uses are resolved by the binding recorded
-/// for the exact name span; spelling is never the key.
+/// for the exact name span; spelling is never the key. Every AST node and
+/// every flat-loop item charges the same bounded budget, so wide suffixes,
+/// arguments, targets, names, arms and fields cannot hide behind a shallow
+/// recursive entry charge.
 struct StructuralWalk<'a> {
     name_uses: &'a [(Span, Option<usize>, u32)],
     import_by_binding: &'a [Option<ImportRole>],
     requires: Vec<(Span, u32)>,
     uses: Vec<UseSite>,
+    /// Exact call to suppress because import classification already reported
+    /// it. Every other expression in the same statement is still visited.
+    suppressed_require: Option<Span>,
     visited: u32,
     overflow: Option<Span>,
 }
@@ -1006,6 +1079,7 @@ impl StructuralWalk<'_> {
         }
         false
     }
+
     fn import_use(&self, span: Span) -> Option<(usize, u32)> {
         let (binding, function_id) = lookup_name_use(self.name_uses, span)?;
         let binding = binding?;
@@ -1030,8 +1104,10 @@ impl StructuralWalk<'_> {
             return;
         }
         match stmt {
-            Stmt::Empty { .. } | Stmt::Label { .. } | Stmt::Goto { .. } | Stmt::Break { .. } => {}
-            Stmt::Continue { .. } => {}
+            Stmt::Empty { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            Stmt::Label { name, .. } | Stmt::Goto { name, .. } => {
+                self.charge(name.span);
+            }
             Stmt::Do { body, .. } => self.walk_block(body, stmt_index),
             Stmt::While { cond, body, .. } => {
                 self.walk_expr(cond, stmt_index, UseContext::Value);
@@ -1045,6 +1121,9 @@ impl StructuralWalk<'_> {
                 arms, else_body, ..
             } => {
                 for arm in arms {
+                    if self.charge(arm.cond.span()) {
+                        return;
+                    }
                     self.walk_expr(&arm.cond, stmt_index, UseContext::Value);
                     self.walk_block(&arm.body, stmt_index);
                 }
@@ -1053,12 +1132,14 @@ impl StructuralWalk<'_> {
                 }
             }
             Stmt::NumericFor {
+                name,
                 start,
                 limit,
                 step,
                 body,
                 ..
             } => {
+                self.charge(name.span);
                 self.walk_expr(start, stmt_index, UseContext::Value);
                 self.walk_expr(limit, stmt_index, UseContext::Value);
                 if let Some(step) = step {
@@ -1066,17 +1147,37 @@ impl StructuralWalk<'_> {
                 }
                 self.walk_block(body, stmt_index);
             }
-            Stmt::GenericFor { iters, body, .. } => {
+            Stmt::GenericFor {
+                names, iters, body, ..
+            } => {
+                for name in names {
+                    self.charge(name.span);
+                }
                 self.walk_expr_list(iters, stmt_index);
                 self.walk_block(body, stmt_index);
             }
-            Stmt::Local { values, .. } => self.walk_expr_list(values, stmt_index),
-            Stmt::LocalFunction { func, .. } => self.walk_block(&func.body, stmt_index),
+            Stmt::Local { names, values, .. } => {
+                for local in names {
+                    self.charge(local.name.span);
+                }
+                self.walk_expr_list(values, stmt_index);
+            }
+            Stmt::LocalFunction { name, func, .. } => {
+                self.charge(name.span);
+                self.walk_func_body(func, stmt_index);
+            }
             Stmt::Function { name, body, .. } => {
+                self.charge(name.span);
+                for segment in &name.segments {
+                    self.charge(segment.span);
+                }
+                if let Some(method) = &name.method {
+                    self.charge(method.span);
+                }
                 if let Some(base) = name.segments.first() {
                     self.record_name(stmt_index, base.span, UseContext::FunctionTarget);
                 }
-                self.walk_block(&body.body, stmt_index);
+                self.walk_func_body(body, stmt_index);
             }
             Stmt::Assign {
                 targets, values, ..
@@ -1096,18 +1197,43 @@ impl StructuralWalk<'_> {
     }
 
     fn walk_block(&mut self, block: &Block, stmt_index: u32) {
+        if self.charge(block.span) {
+            return;
+        }
         for stmt in &block.stmts {
+            if self.overflow.is_some() {
+                return;
+            }
             self.walk_stmt(stmt, stmt_index);
         }
     }
 
+    fn walk_func_body(&mut self, body: &FuncBody, stmt_index: u32) {
+        if self.charge(body.span) {
+            return;
+        }
+        for param in &body.params {
+            self.charge(param.span);
+        }
+        self.walk_block(&body.body, stmt_index);
+    }
+
     fn walk_expr_list(&mut self, list: &ExprList, stmt_index: u32) {
+        if self.charge(list.span) {
+            return;
+        }
         for expr in &list.exprs {
+            if self.overflow.is_some() {
+                return;
+            }
             self.walk_expr(expr, stmt_index, UseContext::Value);
         }
     }
 
     fn walk_args(&mut self, args: &Args, stmt_index: u32) {
+        if self.charge(args_span(args)) {
+            return;
+        }
         match args {
             Args::List(list) => self.walk_expr_list(list, stmt_index),
             Args::String { .. } => {}
@@ -1117,12 +1243,19 @@ impl StructuralWalk<'_> {
 
     fn walk_fields(&mut self, fields: &[Field], stmt_index: u32) {
         for field in fields {
+            if self.charge(field_span(field)) {
+                return;
+            }
             match field {
                 Field::Index { key, value, .. } => {
                     self.walk_expr(key, stmt_index, UseContext::Value);
                     self.walk_expr(value, stmt_index, UseContext::Value);
                 }
-                Field::Name { value, .. } | Field::Item { value, .. } => {
+                Field::Name { name, value, .. } => {
+                    self.charge(name.span);
+                    self.walk_expr(value, stmt_index, UseContext::Value);
+                }
+                Field::Item { value, .. } => {
                     self.walk_expr(value, stmt_index, UseContext::Value);
                 }
             }
@@ -1130,11 +1263,16 @@ impl StructuralWalk<'_> {
     }
 
     fn walk_target(&mut self, target: &AssignTarget, stmt_index: u32) {
+        if self.charge(target.span()) {
+            return;
+        }
         match target {
             AssignTarget::Name(name) => {
+                self.charge(name.span);
                 self.record_name(stmt_index, name.span, UseContext::AssignTarget);
             }
-            AssignTarget::Field { table, .. } => {
+            AssignTarget::Field { table, name, .. } => {
+                self.charge(name.span);
                 self.walk_expr(table, stmt_index, UseContext::Receiver);
             }
             AssignTarget::Index { table, key, .. } => {
@@ -1148,7 +1286,9 @@ impl StructuralWalk<'_> {
         if self.charge(expr.span()) {
             return;
         }
-        if let Some(call_span) = self.global_require_call_span(expr) {
+        if let Some(call_span) = self.global_require_call_span(expr)
+            && Some(call_span) != self.suppressed_require
+        {
             self.requires.push((call_span, stmt_index));
         }
         match expr {
@@ -1167,6 +1307,9 @@ impl StructuralWalk<'_> {
             Expr::BinaryChain { base, steps, .. } => {
                 self.walk_expr(base, stmt_index, UseContext::Value);
                 for step in steps {
+                    if self.charge(step.expr.span()) {
+                        return;
+                    }
                     self.walk_expr(&step.expr, stmt_index, UseContext::Value);
                 }
             }
@@ -1183,6 +1326,7 @@ impl StructuralWalk<'_> {
             Expr::SuffixChain { base, steps, .. } => {
                 if let Expr::Name { span, .. } = base.as_ref() {
                     if self.import_use(*span).is_some() {
+                        self.charge(*span);
                         self.record_name(stmt_index, *span, chain_context(steps));
                     } else {
                         self.walk_expr(base, stmt_index, UseContext::Value);
@@ -1191,22 +1335,38 @@ impl StructuralWalk<'_> {
                     self.walk_expr(base, stmt_index, UseContext::Value);
                 }
                 for step in steps {
+                    if self.charge(step.span()) {
+                        return;
+                    }
                     match step {
-                        Suffix::Field { .. } => {}
+                        Suffix::Field { name, .. } => {
+                            self.charge(name.span);
+                        }
                         Suffix::Index { key, .. } => {
                             self.walk_expr(key, stmt_index, UseContext::Value);
                         }
-                        Suffix::Call { args, .. } | Suffix::Method { args, .. } => {
+                        Suffix::Call { args, .. } => {
+                            self.walk_args(args, stmt_index);
+                        }
+                        Suffix::Method { method, args, .. } => {
+                            self.charge(method.span);
                             self.walk_args(args, stmt_index);
                         }
                     }
                 }
             }
-            Expr::Function { body, .. } => self.walk_block(&body.body, stmt_index),
-            Expr::ShortFunction { body, .. } => match body.as_ref() {
-                ShortBody::Expr(expr) => self.walk_expr(expr, stmt_index, UseContext::Value),
-                ShortBody::Block(block) => self.walk_block(block, stmt_index),
-            },
+            Expr::Function { body, .. } => self.walk_func_body(body, stmt_index),
+            Expr::ShortFunction { params, body, .. } => {
+                for param in params {
+                    self.charge(param.span);
+                }
+                match body.as_ref() {
+                    ShortBody::Expr(expr) => {
+                        self.walk_expr(expr, stmt_index, UseContext::Value);
+                    }
+                    ShortBody::Block(block) => self.walk_block(block, stmt_index),
+                }
+            }
             Expr::Table { fields, .. } => self.walk_fields(fields, stmt_index),
         }
     }
@@ -1223,6 +1383,19 @@ impl StructuralWalk<'_> {
             Some(Suffix::Call { span, .. }) => Some(*span),
             _ => None,
         }
+    }
+}
+
+fn args_span(args: &Args) -> Span {
+    match args {
+        Args::List(list) => list.span,
+        Args::String { span, .. } | Args::Table { span, .. } => *span,
+    }
+}
+
+fn field_span(field: &Field) -> Span {
+    match field {
+        Field::Index { span, .. } | Field::Name { span, .. } | Field::Item { span, .. } => *span,
     }
 }
 
