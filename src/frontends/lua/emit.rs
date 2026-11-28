@@ -33,6 +33,7 @@ pub enum EmitError {
         actual: usize,
     },
     GlobalCalleeEmitted(String),
+    InvalidUserdataOperand,
     BudgetMismatch {
         counter: &'static str,
         planned: u32,
@@ -133,7 +134,11 @@ impl<'a> Emitter<'a> {
                 binding,
                 value,
             } => {
-                let expr = self.emit_expr(value)?;
+                let expr = if let ExprPlan::AllocUserdataLocal { alloc, .. } = value {
+                    self.call_expr(self.call(*alloc)?, vec![binding_literal(*binding)], None)?
+                } else {
+                    self.emit_expr(value)?
+                };
                 let index = self.declare_slot(*binding)?;
                 self.stmts.push(Stmt::Let {
                     index,
@@ -158,7 +163,10 @@ impl<'a> Emitter<'a> {
                         (self.emit_expr(table)?, self.emit_expr(key)?)
                     }
                 };
-                let value = self.emit_expr(value)?;
+                let value = match value {
+                    ExprPlan::UserdataLocal { binding, .. } => binding_literal(*binding),
+                    _ => self.emit_expr(value)?,
+                };
                 let args = vec![table, key, value];
                 let expr = self.call_expr(call, args, None)?;
                 self.push_ignored(expr, self.line(*span)?)?;
@@ -193,6 +201,9 @@ impl<'a> Emitter<'a> {
 
     fn emit_expr(&mut self, expr: &ExprPlan) -> Result<Expr, EmitError> {
         match expr {
+            ExprPlan::AllocUserdataLocal { .. }
+            | ExprPlan::UserdataLocal { .. }
+            | ExprPlan::UserdataNumberIndex { .. } => Err(EmitError::InvalidUserdataOperand),
             ExprPlan::Table { alloc, .. } => {
                 let call = self.call(*alloc)?;
                 self.call_expr(call, Vec::new(), None)
@@ -223,6 +234,20 @@ impl<'a> Emitter<'a> {
                 .iter()
                 .map(|arg| self.emit_expr(arg))
                 .collect::<Result<Vec<_>, _>>()?,
+            super::plan::SiteDecision::Admit(BuiltinOp::UserdataRawEqualNumber) => {
+                let [
+                    ExprPlan::UserdataNumberIndex { table, key, .. },
+                    ExprPlan::UserdataLocal { binding, .. },
+                ] = site.args.as_slice()
+                else {
+                    return Err(EmitError::InvalidUserdataOperand);
+                };
+                vec![
+                    self.emit_expr(table)?,
+                    self.emit_expr(key)?,
+                    binding_literal(*binding),
+                ]
+            }
             super::plan::SiteDecision::Admit(BuiltinOp::CollectGarbageCollect) => {
                 // The literal mode argument is the planner's explicit
                 // collection decision and is not part of the emitted call.
@@ -336,6 +361,11 @@ impl<'a> Emitter<'a> {
     fn call(&self, id: HostCallId) -> Result<&'a HostCallPlan, EmitError> {
         self.plan.call(id).ok_or(EmitError::UnknownCall(id))
     }
+}
+
+// Binding IDs were capped at sealing, far below Float's exact integer limit.
+fn binding_literal(binding: BindingId) -> Expr {
+    Expr::Float(binding as f64)
 }
 
 fn resolution_from_schema(schema: &HostImportSchema) -> ResolvedHostCall {

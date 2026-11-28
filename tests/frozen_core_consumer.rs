@@ -208,6 +208,141 @@ mod lua_cli {
     use super::*;
 
     #[test]
+    fn strict_file_runner_refuses_unsealed_userdata_shapes() {
+        for (name, source, reason) in [
+            ("true", "local p = newproxy(true)", "literal false"),
+            (
+                "proxy",
+                "local p = newproxy(false); local q = newproxy(p)",
+                "literal false",
+            ),
+            ("zero", "local p = newproxy()", "WrongArity"),
+            ("two", "local p = newproxy(false, false)", "WrongArity"),
+            (
+                "statement",
+                "newproxy(false)",
+                "requires a local initializer",
+            ),
+            (
+                "return-new",
+                "return newproxy(false)",
+                "requires a local initializer",
+            ),
+            (
+                "shadow",
+                "local newproxy = {}; local p = newproxy(false)",
+                "ShadowedBuiltin",
+            ),
+            (
+                "shadow-equal",
+                "local rawequal = {}; return rawequal(false, false)",
+                "ShadowedBuiltin",
+            ),
+            (
+                "read",
+                "local t = {}; local p = newproxy(false); t[2] = t[1]",
+                "value expression",
+            ),
+            (
+                "statement-read",
+                "local t = {}; local p = newproxy(false); rawequal(t[1], p)",
+                "requires a terminal return",
+            ),
+            (
+                "store-key",
+                "local t = {}; local p = newproxy(false); t['x'] = p",
+                "numeric literal key",
+            ),
+            (
+                "read-key",
+                "local t = {}; local p = newproxy(false); return rawequal(t[t], p)",
+                "numeric literal key",
+            ),
+            (
+                "return-proxy",
+                "local p = newproxy(false); return p",
+                "non-chain call expression",
+            ),
+            (
+                "scope",
+                "local t = {}; do local p = newproxy(false) end; t[1] = p",
+                "global name value",
+            ),
+        ] {
+            let path = control_file(&format!("userdata-{name}.lua"), source.as_bytes());
+            let result = run_cli(|command| {
+                command.arg(path);
+            });
+            assert!(!result.status.success(), "accepted {name}");
+            assert!(result.stderr.contains(reason), "{name}: {}", result.stderr);
+            assert!(result.stdout.is_empty(), "{name}: {}", result.stdout);
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_halts_with_ordinary_userdata_collection() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-userdata");
+        for (file, expected) in [
+            ("collect-strong.lua", "[Float(1.0)]"),
+            ("collect-weak-only.lua", "[Float(0.0)]"),
+        ] {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                halted_stack(&result.stdout),
+                Some(expected),
+                "ordinary userdata liveness: {file}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_collection_requires_userdata_local_to_be_out_of_scope() {
+        let source = "local p = newproxy(false); collectgarbage('collect')";
+        let path = control_file("userdata-live-at-collection.lua", source.as_bytes());
+        let result = run_cli(|command| {
+            command.arg(path);
+        });
+        assert!(
+            result
+                .stderr
+                .contains("collection requires userdata locals to be out of scope"),
+            "{}",
+            result.stderr
+        );
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+    }
+
+    #[test]
+    fn strict_file_runner_halts_with_typed_userdata_identity() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-userdata");
+        for (file, expected) in [
+            ("identity-same.lua", "[Bool(true)]"),
+            ("identity-distinct.lua", "[Bool(false)]"),
+        ] {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_eq!(
+                result.status.code(),
+                Some(0),
+                "typed userdata identity must Halt: {file}: {}",
+                result.stderr
+            );
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                halted_stack(&result.stdout),
+                Some(expected),
+                "typed userdata identity: {file}"
+            );
+        }
+    }
+
+    #[test]
     fn strict_file_runner_halts_with_weak_object_key_presence_matrix() {
         let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-weak-object-key");
         for (file, empty) in [

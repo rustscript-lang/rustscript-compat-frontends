@@ -6018,7 +6018,7 @@ impl LuaHeap {
         )
     }
 
-    fn require_userdata(&self, handle: UserdataRef) -> Result<(), HeapError> {
+    pub(crate) fn require_userdata(&self, handle: UserdataRef) -> Result<(), HeapError> {
         self.require_kind(
             handle.domain(),
             handle.slot(),

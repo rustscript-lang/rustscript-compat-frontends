@@ -3,7 +3,8 @@
 //! adapters and installs their execution-scope state.
 
 use super::heap;
-use heap::{GuestClass, HeapError, HeapLimits, LuaHeap, TableRef};
+use heap::{GuestClass, HeapError, HeapLimits, LuaHeap, TableRef, UserdataRef};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use vm::{
     CallOutcome, CallReturn, HostApiBuilder, HostApiCatalog, HostContext, HostFunctionRegistry,
@@ -12,6 +13,7 @@ use vm::{
 };
 
 pub(crate) const ROOT_LIMIT: u32 = 16;
+pub(crate) const USERDATA_LOCAL_LIMIT: u32 = 80;
 
 /// Selected for the VM before execution, never via source text.
 #[derive(Clone, Copy)]
@@ -63,6 +65,11 @@ pub fn register(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
     Ok(())
 }
 
+// These tokens retain identity, not liveness. The sealed plan enforces
+// lexical visibility, and the execution scope owns the registry lifetime.
+#[derive(Default)]
+struct UserdataLocals(HashMap<u32, UserdataRef>);
+
 struct RuntimeState {
     collection: Collection,
 }
@@ -77,7 +84,10 @@ pub fn install(vm: &mut Vm, collection: Collection) -> Result<(), VmError> {
 }
 
 fn install_runtime(host: &mut HostContext<'_>, collection: Collection) -> Result<(), VmError> {
-    if host.scope_state::<RuntimeState>().is_some() || host.scope_state::<LuaHeap>().is_some() {
+    if host.scope_state::<RuntimeState>().is_some()
+        || host.scope_state::<LuaHeap>().is_some()
+        || host.scope_state::<UserdataLocals>().is_some()
+    {
         return Err(heap_fault(HeapError::AlreadyInstalled));
     }
     host.scope_state_or_insert_with(|| {
@@ -90,8 +100,8 @@ fn install_runtime(host: &mut HostContext<'_>, collection: Collection) -> Result
         )
     })
     .map_err(|error| heap_fault(HeapError::Scope(error.to_string())))?;
-    // Both insertions use the same active scope, and the install rejected
-    // any preexisting heap before this state could claim it.
+    host.scope_state_or_insert_with(UserdataLocals::default)
+        .map_err(|error| fault(error.to_string()))?;
     host.scope_state_or_insert_with(|| RuntimeState { collection })
         .map_err(|error| fault(error.to_string()))?;
     Ok(())
@@ -119,10 +129,13 @@ enum Op {
     ReturnScalar,
     RawGetObject,
     NextIsEmpty,
+    AllocUserdataLocal,
+    SetNumberUserdata,
+    UserdataRawEqualNumber,
 }
 
 impl Op {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 11] = [
         Self::NewTable,
         Self::SetEdge,
         Self::SetMetatable,
@@ -131,6 +144,9 @@ impl Op {
         Self::ReturnScalar,
         Self::RawGetObject,
         Self::NextIsEmpty,
+        Self::AllocUserdataLocal,
+        Self::SetNumberUserdata,
+        Self::UserdataRawEqualNumber,
     ];
 
     fn name(self) -> &'static str {
@@ -143,29 +159,38 @@ impl Op {
             Self::ReturnScalar => "lua_internal::return_scalar",
             Self::RawGetObject => "lua_internal::raw_get_object",
             Self::NextIsEmpty => "lua_internal::next_is_empty",
+            Self::AllocUserdataLocal => "lua_internal::alloc_userdata_local",
+            Self::SetNumberUserdata => "lua_internal::set_number_userdata",
+            Self::UserdataRawEqualNumber => "lua_internal::userdata_rawequal_number",
         }
     }
 
     fn schema(self) -> HostFunctionSchema {
-        use HostTypeSchema::{Bool, Float, Unknown};
-        // These are private Plan A carriers, not a public dynamic host API.
-        // Core has no schema for an identity-checked issued Lua array; each
-        // adapter validates the precise admitted shapes at dispatch.
-        let (params, result): (&[&str], _) = match self {
+        use HostTypeSchema::{Bool, Float, Null, Unknown};
+        // Core has no schema for an identity-checked issued Lua array. The
+        // private table carriers keep their existing dispatch checks.
+        let userdata_access = &[("table", Unknown), ("key", Float), ("id", Float)];
+        let (params, result): (&[(&str, HostTypeSchema)], _) = match self {
             Self::NewTable => (&[], Unknown),
-            Self::SetEdge => (&["from", "key", "to"], Unknown),
-            Self::SetMetatable => (&["owner", "metatable"], Unknown),
-            Self::Collect => (&["roots"], Float),
-            Self::RawLen => (&["value"], Float),
-            Self::ReturnScalar => (&["value"], Unknown),
-            Self::RawGetObject => (&["owner", "key"], Unknown),
-            Self::NextIsEmpty => (&["owner"], Bool),
+            Self::SetEdge => (
+                &[("from", Unknown), ("key", Unknown), ("to", Unknown)],
+                Unknown,
+            ),
+            Self::SetMetatable => (&[("owner", Unknown), ("metatable", Unknown)], Unknown),
+            Self::Collect => (&[("roots", Unknown)], Float),
+            Self::RawLen => (&[("value", Unknown)], Float),
+            Self::ReturnScalar => (&[("value", Unknown)], Unknown),
+            Self::RawGetObject => (&[("owner", Unknown), ("key", Unknown)], Unknown),
+            Self::NextIsEmpty => (&[("owner", Unknown)], Bool),
+            Self::AllocUserdataLocal => (&[("id", Float)], Null),
+            Self::SetNumberUserdata => (userdata_access, Null),
+            Self::UserdataRawEqualNumber => (userdata_access, Bool),
         };
         HostFunctionSchema::with_return(
             self.name(),
             params
                 .iter()
-                .map(|name| HostParamSchema::value(*name, Unknown))
+                .map(|(name, schema)| HostParamSchema::value(*name, schema.clone()))
                 .collect(),
             result,
         )
@@ -189,6 +214,13 @@ impl HostOwnedFunction for Adapter {
             (Op::RawLen, [value]) => raw_len(&host, value)?,
             (Op::RawGetObject, [owner, key]) => raw_get_object(&host, owner, key)?,
             (Op::NextIsEmpty, [owner]) => next_is_empty(&host, owner)?,
+            (Op::AllocUserdataLocal, [id]) => alloc_userdata_local(&mut host, id)?,
+            (Op::SetNumberUserdata, [table, Value::Float(key), id]) => {
+                set_number_userdata(&mut host, table, *key, id)?
+            }
+            (Op::UserdataRawEqualNumber, [table, Value::Float(key), id]) => {
+                userdata_rawequal_number(&host, table, *key, id)?
+            }
             (
                 Op::ReturnScalar,
                 [value @ (Value::Float(_) | Value::String(_) | Value::Bool(_) | Value::Null)],
@@ -218,6 +250,88 @@ fn checked_table(heap: &LuaHeap, value: &Value, error: &'static str) -> Result<T
         GuestClass::Table(table) => Ok(table),
         _ => Err(fault(error)),
     }
+}
+
+fn userdata_id(value: &Value) -> Result<u32, VmError> {
+    if let Value::Float(id) = value
+        && *id >= 0.0
+        && *id < f64::from(USERDATA_LOCAL_LIMIT)
+        && id.fract() == 0.0
+    {
+        return Ok(*id as u32);
+    }
+    Err(fault("invalid userdata local ID"))
+}
+
+fn userdata_locals<'a>(host: &'a HostContext<'_>) -> Result<&'a UserdataLocals, VmError> {
+    host.scope_state::<UserdataLocals>()
+        .ok_or_else(|| fault("Lua userdata locals are not installed"))
+}
+
+fn alloc_userdata_local(host: &mut HostContext<'_>, id: &Value) -> Result<Value, VmError> {
+    let id = userdata_id(id)?;
+    if userdata_locals(host)?.0.contains_key(&id) {
+        return Err(fault("duplicate userdata local allocation"));
+    }
+    let token = heap::with_heap(host, |heap| {
+        let token = heap.alloc_userdata()?;
+        heap.require_userdata(token)?;
+        Ok(token)
+    })
+    .map_err(heap_fault)?;
+    host.scope_state_mut::<UserdataLocals>()
+        .ok_or_else(|| fault("Lua userdata locals are not installed"))?
+        .0
+        .insert(id, token);
+    Ok(Value::Null)
+}
+
+fn checked_userdata_local(
+    host: &HostContext<'_>,
+    heap: &LuaHeap,
+    id: &Value,
+) -> Result<UserdataRef, VmError> {
+    let id = userdata_id(id)?;
+    let token = *userdata_locals(host)?
+        .0
+        .get(&id)
+        .ok_or_else(|| fault("missing userdata local"))?;
+    heap.require_userdata(token).map_err(heap_fault)?;
+    Ok(token)
+}
+
+fn set_number_userdata(
+    host: &mut HostContext<'_>,
+    table: &Value,
+    key: f64,
+    id: &Value,
+) -> Result<Value, VmError> {
+    let heap = checked_heap(host)?;
+    let table = checked_table(heap, table, "userdata store requires a live Lua table")?;
+    let token = checked_userdata_local(host, heap, id)?;
+    heap::with_heap(host, |heap| heap.set_number_userdata(table, key, token))
+        .map_err(heap_fault)?;
+    Ok(Value::Null)
+}
+
+fn userdata_rawequal_number(
+    host: &HostContext<'_>,
+    table: &Value,
+    key: f64,
+    id: &Value,
+) -> Result<Value, VmError> {
+    let heap = checked_heap(host)?;
+    let table = checked_table(
+        heap,
+        table,
+        "userdata observation requires a live Lua table",
+    )?;
+    let local = checked_userdata_local(host, heap, id)?;
+    let edge = heap.number_userdata(table, key).map_err(heap_fault)?;
+    if let Some(edge) = edge {
+        heap.require_userdata(edge).map_err(heap_fault)?;
+    }
+    Ok(Value::Bool(edge == Some(local)))
 }
 
 fn set_edge(
@@ -406,4 +520,41 @@ pub(super) fn table_identity(vm: &mut Vm, value: &Value) -> Option<(u64, u32, u3
     let host = vm.host_context();
     let table = checked_table(checked_heap(&host).ok()?, value, "not a table").ok()?;
     Some((table.domain(), table.slot(), table.generation()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn userdata_registry_does_not_adopt_foreign_identity() {
+        let new_vm = || {
+            Vm::new(vm::Program::with_imports_and_debug(
+                vec![],
+                vec![],
+                vec![],
+                None,
+            ))
+        };
+        let (mut a, mut b) = (new_vm(), new_vm());
+        install(&mut a, Collection::Enabled).unwrap();
+        install(&mut b, Collection::Enabled).unwrap();
+        let id = Value::Float(1.0);
+        alloc_userdata_local(&mut a.host_context(), &id).unwrap();
+        let foreign = userdata_locals(&a.host_context()).unwrap().0[&1];
+        let mut host = b.host_context();
+        let table = heap::publish_guest(&mut host).unwrap();
+        host.scope_state_mut::<UserdataLocals>()
+            .unwrap()
+            .0
+            .insert(1, foreign);
+        let wrong_domain = HeapError::WrongDomain.to_string();
+        for error in [
+            set_number_userdata(&mut host, &table, 1.0, &id).unwrap_err(),
+            userdata_rawequal_number(&host, &table, 1.0, &id).unwrap_err(),
+        ] {
+            assert!(matches!(error, VmError::HostError(message) if message == wrong_domain));
+        }
+        assert_eq!(checked_heap(&host).unwrap().stats().live_edges, 0);
+    }
 }

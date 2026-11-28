@@ -293,6 +293,121 @@ fn source_emit_preserves_exact_plan_a_metadata() {
 }
 
 #[test]
+fn typed_userdata_vmbc_preserves_first_use_schemas() {
+    use HostTypeSchema::{Bool, Float, Null, Unknown};
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/luajit/strict-userdata");
+    let new_table = (FIRST_IMPORT, &[][..], ValueType::Unknown, Unknown);
+    let alloc = (
+        "lua_internal::alloc_userdata_local",
+        &[("id", Float)][..],
+        ValueType::Null,
+        Null,
+    );
+    let store = (
+        "lua_internal::set_number_userdata",
+        &[("table", Unknown), ("key", Float), ("id", Float)][..],
+        ValueType::Null,
+        Null,
+    );
+    let compare = (
+        "lua_internal::userdata_rawequal_number",
+        store.1,
+        ValueType::Bool,
+        Bool,
+    );
+    let finish = (
+        "lua_internal::return_scalar",
+        &[("value", Unknown)][..],
+        ValueType::Unknown,
+        Unknown,
+    );
+    let collect = (
+        "lua_internal::collect",
+        &[("roots", Unknown)][..],
+        ValueType::Float,
+        Float,
+    );
+    let rawlen = (
+        "lua_internal::raw_len",
+        &[("value", Unknown)][..],
+        ValueType::Float,
+        Float,
+    );
+    let set_edge = (
+        "lua_internal::set_edge",
+        &[("from", Unknown), ("key", Unknown), ("to", Unknown)][..],
+        ValueType::Unknown,
+        Unknown,
+    );
+    let set_meta = (
+        "lua_internal::set_metatable",
+        &[("owner", Unknown), ("metatable", Unknown)][..],
+        ValueType::Unknown,
+        Unknown,
+    );
+    let catalog = crate::host_owner::catalog().unwrap();
+    for (file, expected) in [
+        (
+            "identity-same.lua",
+            vec![
+                new_table.clone(),
+                alloc.clone(),
+                store.clone(),
+                compare,
+                finish.clone(),
+            ],
+        ),
+        (
+            "collect-strong.lua",
+            vec![
+                new_table, set_edge, set_meta, alloc, store, collect, rawlen, finish,
+            ],
+        ),
+    ] {
+        let path = fixtures.join(file);
+        let decoded = emit(&Scratch::new(), &path);
+        assert_eq!(decoded.imports.len(), expected.len(), "{file}");
+        assert_eq!(
+            decoded.host_import_schemas().len(),
+            expected.len(),
+            "{file}"
+        );
+        for ((import, schema), (name, params, coarse, result)) in decoded
+            .imports
+            .iter()
+            .zip(decoded.host_import_schemas())
+            .zip(expected)
+        {
+            assert_eq!(
+                (
+                    import.name.as_str(),
+                    usize::from(import.arity),
+                    import.return_type
+                ),
+                (name, params.len(), coarse)
+            );
+            let schema = schema.as_ref().expect("exact VMBC import schema");
+            assert_eq!(schema.name, name);
+            assert_eq!(schema.fingerprint, catalog.fingerprint());
+            assert_eq!(schema.return_type, result);
+            assert_eq!(
+                schema
+                    .params
+                    .iter()
+                    .map(|param| (param.name.as_str(), &param.schema, param.passing))
+                    .collect::<Vec<_>>(),
+                params
+                    .iter()
+                    .map(|(name, schema)| (*name, schema, HostParamPassing::Value))
+                    .collect::<Vec<_>>()
+            );
+            println!("{file}: import={import:?}, schema={schema:?}");
+        }
+    }
+}
+
+#[test]
 fn weak_object_key_presence_preserves_exact_schema() {
     let fixtures =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/luajit/strict-weak-object-key");

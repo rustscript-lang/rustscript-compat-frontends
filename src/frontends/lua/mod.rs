@@ -27,7 +27,10 @@ mod support;
 use runtime::host_owner;
 
 #[cfg(not(test))]
-const _: () = assert!(plan::S1A_ROOT_SLOTS == host_owner::ROOT_LIMIT);
+const _: () = {
+    assert!(plan::S1A_ROOT_SLOTS == host_owner::ROOT_LIMIT);
+    assert!(plan::S1A_CAPS.bindings == host_owner::USERDATA_LOCAL_LIMIT);
+};
 
 #[cfg(not(test))]
 pub(super) use host_owner::catalog as strict_catalog;

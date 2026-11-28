@@ -238,6 +238,7 @@ pub enum BuiltinOp {
     RawLen,
     RawGetObject,
     NextIsEmpty,
+    UserdataRawEqualNumber,
 }
 
 impl BuiltinOp {
@@ -248,13 +249,20 @@ impl BuiltinOp {
             Self::RawLen => "rawlen",
             Self::RawGetObject => "rawget",
             Self::NextIsEmpty => "next",
+            Self::UserdataRawEqualNumber => "rawequal",
         }
     }
 
     fn admits_origin(self, origin: SiteOrigin) -> bool {
         match origin {
-            SiteOrigin::ReturnValue => matches!(self, Self::RawLen | Self::RawGetObject),
-            SiteOrigin::CallStatement => !matches!(self, Self::RawGetObject | Self::NextIsEmpty),
+            SiteOrigin::ReturnValue => matches!(
+                self,
+                Self::RawLen | Self::RawGetObject | Self::UserdataRawEqualNumber
+            ),
+            SiteOrigin::CallStatement => !matches!(
+                self,
+                Self::RawGetObject | Self::NextIsEmpty | Self::UserdataRawEqualNumber
+            ),
             SiteOrigin::ReturnNilComparison => self == Self::NextIsEmpty,
         }
     }
@@ -265,6 +273,8 @@ pub enum CompilerOp {
     NewTable,
     SetEdge,
     ReturnScalar,
+    AllocUserdataLocal,
+    SetNumberUserdata,
 }
 
 impl CompilerOp {
@@ -273,6 +283,8 @@ impl CompilerOp {
             Self::NewTable => "new_table",
             Self::SetEdge => "set_edge",
             Self::ReturnScalar => "return_scalar",
+            Self::AllocUserdataLocal => "alloc_userdata_local",
+            Self::SetNumberUserdata => "set_number_userdata",
         }
     }
 }
@@ -371,6 +383,19 @@ pub fn s1a_profile() -> &'static Profile {
                     HostTypeSchema::Bool,
                 ),
             },
+            BuiltinRule {
+                spelling: "rawequal",
+                op: BuiltinOp::UserdataRawEqualNumber,
+                target: spec(
+                    "lua_internal::userdata_rawequal_number",
+                    &[
+                        ("table", unknown()),
+                        ("key", HostTypeSchema::Float),
+                        ("id", HostTypeSchema::Float),
+                    ],
+                    HostTypeSchema::Bool,
+                ),
+            },
         ],
         compiler_ops: vec![
             (
@@ -391,6 +416,26 @@ pub fn s1a_profile() -> &'static Profile {
                     "lua_internal::return_scalar",
                     &[("value", unknown())],
                     unknown(),
+                ),
+            ),
+            (
+                CompilerOp::AllocUserdataLocal,
+                spec(
+                    "lua_internal::alloc_userdata_local",
+                    &[("id", HostTypeSchema::Float)],
+                    HostTypeSchema::Null,
+                ),
+            ),
+            (
+                CompilerOp::SetNumberUserdata,
+                spec(
+                    "lua_internal::set_number_userdata",
+                    &[
+                        ("table", unknown()),
+                        ("key", HostTypeSchema::Float),
+                        ("id", HostTypeSchema::Float),
+                    ],
+                    HostTypeSchema::Null,
                 ),
             ),
             // Test-only schema decoy: the compiler never selects it and the
@@ -438,7 +483,7 @@ impl Profile {
     }
 
     pub fn is_builtin_spelling(&self, spelling: &str) -> bool {
-        self.builtin(spelling).is_some()
+        spelling == "newproxy" || self.builtin(spelling).is_some()
     }
 
     fn builtin_target_name(&self, op: BuiltinOp) -> Option<&'static str> {
@@ -507,6 +552,22 @@ impl SiteDecision {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprPlan {
+    AllocUserdataLocal {
+        span: ast::Span,
+        callee_span: ast::Span,
+        false_span: ast::Span,
+        alloc: HostCallId,
+    },
+    UserdataLocal {
+        span: ast::Span,
+        binding: BindingId,
+    },
+    // This is an operand of the terminal observation, not a guest value.
+    UserdataNumberIndex {
+        span: ast::Span,
+        table: Box<ExprPlan>,
+        key: Box<ExprPlan>,
+    },
     Table {
         span: ast::Span,
         alloc: HostCallId,
@@ -552,7 +613,10 @@ pub enum ExprPlan {
 impl ExprPlan {
     pub fn span(&self) -> ast::Span {
         match self {
-            Self::Table { span, .. }
+            Self::AllocUserdataLocal { span, .. }
+            | Self::UserdataLocal { span, .. }
+            | Self::UserdataNumberIndex { span, .. }
+            | Self::Table { span, .. }
             | Self::String { span, .. }
             | Self::Number { span, .. }
             | Self::Bool { span, .. }
@@ -572,7 +636,9 @@ impl ExprPlan {
             Self::Bool { value, .. } => NodeKind::ExprBool(*value),
             Self::Nil { .. } => NodeKind::ExprNil,
             Self::Local { .. } | Self::GlobalName { .. } => NodeKind::ExprName,
-            Self::Call { .. } => NodeKind::ExprCall,
+            Self::Call { .. } | Self::AllocUserdataLocal { .. } => NodeKind::ExprCall,
+            Self::UserdataLocal { .. } => NodeKind::ExprName,
+            Self::UserdataNumberIndex { .. } => NodeKind::ExprIndex,
             Self::NextIsEmpty { .. } => NodeKind::ExprEqualsNil,
         }
     }
@@ -672,6 +738,7 @@ pub struct BlockPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingKindPlan {
     Local,
+    UserdataLocal,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1657,9 +1724,13 @@ impl<'a> Planner<'a> {
                 if name.const_binding {
                     return Err(self.unsupported_stmt(name.name.span, "const local"));
                 }
-                let value = self.plan_table_literal(&values.exprs[0])?;
+                let value = self.plan_local_initializer(&values.exprs[0])?;
                 self.add_plan_node(*span)?;
-                let binding = self.declare_binding(&name.name)?;
+                let kind = match value {
+                    ExprPlan::AllocUserdataLocal { .. } => BindingKindPlan::UserdataLocal,
+                    _ => BindingKindPlan::Local,
+                };
+                let binding = self.declare_binding(&name.name, kind)?;
                 self.add_instruction(*span)?;
                 Ok(PlanStmt::Local {
                     span: *span,
@@ -1689,10 +1760,23 @@ impl<'a> Planner<'a> {
                         "object-key value requires a string, nil or table local",
                     ));
                 }
-                let value = self.plan_value(rhs)?;
+                let (value, op) = if self.userdata_binding(rhs).is_some() {
+                    if !is_numeric_target(&target) {
+                        return Err(self.unsupported_target(
+                            target.span(),
+                            "userdata store requires a numeric literal key",
+                        ));
+                    }
+                    (
+                        self.plan_userdata_local(rhs)?,
+                        CompilerOp::SetNumberUserdata,
+                    )
+                } else {
+                    (self.plan_value(rhs)?, CompilerOp::SetEdge)
+                };
                 self.add_plan_node(*span)?;
                 self.charge_ignored_slot(*span)?;
-                let edge = self.compiler_call(CompilerOp::SetEdge, target.span())?;
+                let edge = self.compiler_call(op, target.span())?;
                 self.add_instruction(*span)?;
                 Ok(PlanStmt::Assign {
                     span: *span,
@@ -1791,6 +1875,124 @@ impl<'a> Planner<'a> {
         }
     }
 
+    fn plan_local_initializer(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        let ast::Expr::SuffixChain { span, base, steps } = expr else {
+            return self.plan_table_literal(expr);
+        };
+        let ast::Expr::Name {
+            span: callee_span,
+            name,
+        } = base.as_ref()
+        else {
+            return self.plan_table_literal(expr);
+        };
+        if name.bytes != b"newproxy" {
+            return self.plan_table_literal(expr);
+        }
+        if let Some(binding) = self
+            .unit
+            .use_at(*callee_span)
+            .and_then(|use_site| use_site.binding)
+        {
+            return Err(self.err(
+                *callee_span,
+                PlanErrorKind::ShadowedBuiltin {
+                    spelling: "newproxy".into(),
+                    binding,
+                },
+            ));
+        }
+        let [
+            ast::Suffix::Call {
+                args: ast::Args::List(list),
+                nav: false,
+                ..
+            },
+        ] = steps.as_slice()
+        else {
+            return Err(
+                self.unsupported_call(*span, "newproxy requires a direct call with literal false")
+            );
+        };
+        let [arg] = list.exprs.as_slice() else {
+            return Err(self.err(
+                *span,
+                PlanErrorKind::WrongArity {
+                    expected: 1,
+                    actual: list.exprs.len(),
+                },
+            ));
+        };
+        let ast::Expr::Bool {
+            span: false_span,
+            value: false,
+        } = arg
+        else {
+            return Err(self.unsupported_call(arg.span(), "newproxy requires literal false"));
+        };
+        for node in [*span, *callee_span, *false_span] {
+            self.add_ast(node)?;
+            self.add_plan_node(node)?;
+        }
+        let alloc = self.compiler_call(CompilerOp::AllocUserdataLocal, *span)?;
+        Ok(ExprPlan::AllocUserdataLocal {
+            span: *span,
+            callee_span: *callee_span,
+            false_span: *false_span,
+            alloc,
+        })
+    }
+
+    fn userdata_binding(&self, expr: &ast::Expr) -> Option<BindingId> {
+        let ast::Expr::Name { span, .. } = expr else {
+            return None;
+        };
+        let use_site = self.unit.use_at(*span)?;
+        let binding = use_site.binding?;
+        (use_site.function_id == 0
+            && self.bindings.get(binding)?.kind == BindingKindPlan::UserdataLocal)
+            .then_some(binding)
+    }
+
+    fn plan_userdata_local(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        let span = expr.span();
+        let binding = self
+            .userdata_binding(expr)
+            .ok_or_else(|| self.unsupported_expr(span, "expected a userdata local"))?;
+        self.add_ast(span)?;
+        self.add_plan_node(span)?;
+        Ok(ExprPlan::UserdataLocal { span, binding })
+    }
+
+    fn plan_userdata_number_index(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        let refuse = || {
+            self.unsupported_expr(
+                expr.span(),
+                "userdata observation requires a table local and numeric literal key",
+            )
+        };
+        let ast::Expr::SuffixChain { span, base, steps } = expr else {
+            return Err(refuse());
+        };
+        let [
+            ast::Suffix::Index {
+                key: key @ ast::Expr::Number { .. },
+                nav: false,
+                ..
+            },
+        ] = steps.as_slice()
+        else {
+            return Err(refuse());
+        };
+        self.add_ast(*span)?;
+        self.add_plan_node(*span)?;
+        Ok(ExprPlan::UserdataNumberIndex {
+            span: *span,
+            table: Box::new(self.plan_target_base(base)?),
+            key: Box::new(self.plan_value(key)?),
+        })
+    }
+
     fn plan_table_literal(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
         let ast::Expr::Table { span, fields } = expr else {
             return Err(self.unsupported_expr(expr.span(), "non-table local initializer"));
@@ -1864,6 +2066,9 @@ impl<'a> Planner<'a> {
         }
         if binding >= self.bindings.len() {
             return Err(self.err(span, PlanErrorKind::ForeignBinding { binding }));
+        }
+        if self.bindings[binding].kind != BindingKindPlan::Local {
+            return Err(self.unsupported_expr(span, "userdata local is not a guest value"));
         }
         self.add_ast(span)?;
         self.add_plan_node(span)?;
@@ -2017,6 +2222,9 @@ impl<'a> Planner<'a> {
             }
             return Err(self.unsupported_call(*callee_span, "lexically bound callee"));
         }
+        if spelling == "newproxy" {
+            return Err(self.unsupported_call(*span, "newproxy requires a local initializer"));
+        }
         let Some(rule) = self.profile.builtin(&spelling) else {
             if spelling == "require" {
                 let spec_span = list.exprs.first().map(ast::Expr::span).unwrap_or(*span);
@@ -2029,8 +2237,16 @@ impl<'a> Planner<'a> {
             }
             return Err(self.unsupported_call(*callee_span, "unknown callee"));
         };
-        if rule.op == BuiltinOp::RawGetObject && !rule.op.admits_origin(origin) {
-            return Err(self.unsupported_call(*span, "rawget requires a terminal return"));
+        if !rule.op.admits_origin(origin) {
+            match rule.op {
+                BuiltinOp::RawGetObject => {
+                    return Err(self.unsupported_call(*span, "rawget requires a terminal return"));
+                }
+                BuiltinOp::UserdataRawEqualNumber => {
+                    return Err(self.unsupported_call(*span, "rawequal requires a terminal return"));
+                }
+                _ => {}
+            }
         }
         if (rule.op == BuiltinOp::NextIsEmpty || origin == SiteOrigin::ReturnNilComparison)
             && !rule.op.admits_origin(origin)
@@ -2054,12 +2270,29 @@ impl<'a> Planner<'a> {
             span: *callee_span,
             name: spelling.clone(),
         };
-        let mut args = Vec::with_capacity(list.exprs.len());
-        for arg in &list.exprs {
-            args.push(self.plan_value(arg)?);
-        }
+        let args = if rule.op == BuiltinOp::UserdataRawEqualNumber {
+            let [index, userdata] = list.exprs.as_slice() else {
+                return Err(self.err(
+                    *span,
+                    PlanErrorKind::WrongArity {
+                        expected: 2,
+                        actual: list.exprs.len(),
+                    },
+                ));
+            };
+            vec![
+                self.plan_userdata_number_index(index)?,
+                self.plan_userdata_local(userdata)?,
+            ]
+        } else {
+            list.exprs
+                .iter()
+                .map(|arg| self.plan_value(arg))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let position = diagnostic_position(self.unit, *callee_span);
         match rule.op {
+            BuiltinOp::UserdataRawEqualNumber => {}
             BuiltinOp::SetMetatable => {
                 if args.len() != 2 {
                     return Err(self.err(
@@ -2139,7 +2372,20 @@ impl<'a> Planner<'a> {
         let id = u32::try_from(self.sites.len()).unwrap_or(u32::MAX);
         let call = self.push_call(*span, HostOrigin::Source(id), target)?;
         let roots = if rule.op == BuiltinOp::CollectGarbageCollect {
-            self.scopes.iter().flatten().copied().collect()
+            let live = self.scopes.iter().flatten().copied();
+            // This slice only supports collection after userdata locals expire.
+            // Passing their Null slots or silently omitting a live local would
+            // not preserve guest liveness.
+            if live
+                .clone()
+                .any(|id| self.bindings[id].kind == BindingKindPlan::UserdataLocal)
+            {
+                return Err(self.unsupported_call(
+                    *span,
+                    "collection requires userdata locals to be out of scope",
+                ));
+            }
+            live.collect()
         } else {
             Vec::new()
         };
@@ -2205,7 +2451,11 @@ impl<'a> Planner<'a> {
         Ok(value)
     }
 
-    fn declare_binding(&mut self, name: &ast::Name) -> Result<BindingId, PlanError> {
+    fn declare_binding(
+        &mut self,
+        name: &ast::Name,
+        kind: BindingKindPlan,
+    ) -> Result<BindingId, PlanError> {
         let Some(binding) = self
             .unit
             .resolution()
@@ -2237,7 +2487,7 @@ impl<'a> Planner<'a> {
             name: String::from_utf8_lossy(&name.bytes).into_owned(),
             decl_span: name.span,
             scope_id: resolved.scope_id,
-            kind: BindingKindPlan::Local,
+            kind,
             visible_from: resolved.visible_from,
             visible_to: resolved.visible_to,
         });
@@ -2289,6 +2539,7 @@ enum NodeKind {
     ExprName,
     ExprTable,
     ExprCall,
+    ExprIndex,
     ExprEqualsNil,
     TargetName,
     TargetField(Vec<u8>),
@@ -2434,6 +2685,16 @@ fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
                 }
             }
         }
+        ast::Expr::SuffixChain { span, base, steps }
+            if matches!(steps.as_slice(), [ast::Suffix::Index { nav: false, .. }]) =>
+        {
+            let [ast::Suffix::Index { key, .. }] = steps.as_slice() else {
+                unreachable!()
+            };
+            out.push((NodeKind::ExprIndex, *span));
+            ast_expr_shape(base, out);
+            ast_expr_shape(key, out);
+        }
         other => {
             if let Some((span, lhs, nil_span)) = nil_comparison(other) {
                 out.push((NodeKind::ExprEqualsNil, span));
@@ -2492,6 +2753,21 @@ fn plan_expr_shape(
     out: &mut Vec<(NodeKind, ast::Span)>,
 ) -> Result<(), PlanError> {
     out.push((expr.kind(), expr.span()));
+    match expr {
+        ExprPlan::AllocUserdataLocal {
+            callee_span,
+            false_span,
+            ..
+        } => {
+            out.push((NodeKind::ExprName, *callee_span));
+            out.push((NodeKind::ExprBool(false), *false_span));
+        }
+        ExprPlan::UserdataNumberIndex { table, key, .. } => {
+            plan_expr_shape(table, draft, out)?;
+            plan_expr_shape(key, draft, out)?;
+        }
+        _ => {}
+    }
     if let ExprPlan::NextIsEmpty {
         call_span,
         nil_span,
@@ -2611,7 +2887,6 @@ fn validate_bindings(unit: &Unit<'_>, draft: &PlanDraft<'_>) -> Result<(), PlanE
             || resolved.scope_id != binding.scope_id
             || resolved.visible_from != binding.visible_from
             || resolved.visible_to != binding.visible_to
-            || binding.kind != BindingKindPlan::Local
         {
             return Err(error(
                 unit,
@@ -2663,7 +2938,7 @@ fn declare_walk(
 ) -> Result<(), PlanError> {
     for stmt in &block.stmts {
         match stmt {
-            PlanStmt::Local { binding, .. } => {
+            PlanStmt::Local { binding, value, .. } => {
                 if *binding >= draft.bindings.len() {
                     return Err(error_from_lines(
                         &draft.positions,
@@ -2673,6 +2948,18 @@ fn declare_walk(
                             binding: *binding,
                             len: u32::try_from(draft.bindings.len()).unwrap_or(u32::MAX),
                         },
+                    ));
+                }
+                let expected = match value {
+                    ExprPlan::AllocUserdataLocal { .. } => BindingKindPlan::UserdataLocal,
+                    _ => BindingKindPlan::Local,
+                };
+                if draft.bindings[*binding].kind != expected {
+                    return Err(error_from_lines(
+                        &draft.positions,
+                        stmt.span(),
+                        Phase::Validate,
+                        PlanErrorKind::LocalDeclarationMismatch { binding: *binding },
                     ));
                 }
                 out.push(*binding);
@@ -2701,11 +2988,11 @@ fn binding_visible_at(unit: &Unit<'_>, binding: BindingId, at: u32) -> Result<bo
 
 fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Result<(), PlanError> {
     match expr {
-        ExprPlan::Local {
-            span,
-            binding,
-            use_span,
-        } => {
+        ExprPlan::Local { span, binding, .. } | ExprPlan::UserdataLocal { span, binding } => {
+            let (use_span, kind) = match expr {
+                ExprPlan::Local { use_span, .. } => (*use_span, BindingKindPlan::Local),
+                _ => (*span, BindingKindPlan::UserdataLocal),
+            };
             if *binding >= draft.bindings.len() {
                 return Err(error(
                     unit,
@@ -2717,7 +3004,7 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
                     },
                 ));
             }
-            let Some(use_site) = unit.use_at(*use_span) else {
+            let Some(use_site) = unit.use_at(use_span) else {
                 return Err(error(
                     unit,
                     Phase::Validate,
@@ -2726,7 +3013,8 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
                 ));
             };
             if use_site.binding != Some(*binding)
-                || *use_span != *span
+                || use_span != *span
+                || draft.bindings[*binding].kind != kind
                 || use_site.function_id != 0
                 || !binding_visible_at(unit, *binding, span.start)?
             {
@@ -2738,6 +3026,41 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
                 ));
             }
             Ok(())
+        }
+        ExprPlan::AllocUserdataLocal { callee_span, .. } => {
+            validate_expr(
+                unit,
+                draft,
+                &ExprPlan::GlobalName {
+                    span: *callee_span,
+                    name: "newproxy".into(),
+                },
+            )?;
+            if unit.text(*callee_span) != "newproxy" {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    *callee_span,
+                    PlanErrorKind::UnsupportedCall {
+                        shape: "userdata allocator spelling",
+                    },
+                ));
+            }
+            Ok(())
+        }
+        ExprPlan::UserdataNumberIndex { span, table, key } => {
+            if !is_table_local(table) || !matches!(key.as_ref(), ExprPlan::Number { .. }) {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    *span,
+                    PlanErrorKind::UnsupportedExpression {
+                        shape: "userdata observation operands",
+                    },
+                ));
+            }
+            validate_expr(unit, draft, table)?;
+            validate_expr(unit, draft, key)
         }
         ExprPlan::GlobalName { span, .. } => {
             let Some(use_site) = unit.use_at(*span) else {
@@ -2803,11 +3126,15 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
     }
 }
 
-// All checked local uses in this profile refer to empty-table declarations.
-// The planner accepts no local reassignment; sealing independently checks
-// declaration shape/ownership and the resolver identity of each use.
+// Ordinary local operands only refer to table declarations. Userdata
+// references have their own plan variant and are never loaded as values.
 fn is_table_local(expr: &ExprPlan) -> bool {
     matches!(expr, ExprPlan::Local { .. })
+}
+
+fn is_numeric_target(target: &TargetPlan) -> bool {
+    matches!(target, TargetPlan::Index { table, key, .. }
+        if is_table_local(table) && matches!(key.as_ref(), ExprPlan::Number { .. }))
 }
 
 fn validate_block_exprs(
@@ -2819,6 +3146,16 @@ fn validate_block_exprs(
         match stmt {
             PlanStmt::Local { value, .. } => validate_expr(unit, draft, value)?,
             PlanStmt::Assign { target, value, .. } => {
+                if matches!(value, ExprPlan::UserdataLocal { .. }) && !is_numeric_target(target) {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        target.span(),
+                        PlanErrorKind::UnsupportedTarget {
+                            shape: "userdata store requires a numeric literal key",
+                        },
+                    ));
+                }
                 match target {
                     TargetPlan::Field { table, .. } => validate_expr(unit, draft, table)?,
                     TargetPlan::Index { table, key, .. } => {
@@ -2923,7 +3260,10 @@ fn validate_site_references(unit: &Unit<'_>, draft: &PlanDraft<'_>) -> Result<()
                 | ExprPlan::Bool { .. }
                 | ExprPlan::Nil { .. }
                 | ExprPlan::Local { .. }
-                | ExprPlan::GlobalName { .. } => Ok(()),
+                | ExprPlan::GlobalName { .. }
+                | ExprPlan::AllocUserdataLocal { .. }
+                | ExprPlan::UserdataLocal { .. }
+                | ExprPlan::UserdataNumberIndex { .. } => Ok(()),
             }
         }
         for stmt in &block.stmts {
@@ -3154,7 +3494,9 @@ fn validate_sites_and_calls(
             ));
         }
         let expected_args = match op {
-            BuiltinOp::SetMetatable | BuiltinOp::RawGetObject => 2,
+            BuiltinOp::SetMetatable
+            | BuiltinOp::RawGetObject
+            | BuiltinOp::UserdataRawEqualNumber => 2,
             BuiltinOp::CollectGarbageCollect | BuiltinOp::RawLen | BuiltinOp::NextIsEmpty => 1,
         };
         if site.args.len() != expected_args {
@@ -3182,6 +3524,13 @@ fn validate_sites_and_calls(
             (BuiltinOp::RawLen, [ExprPlan::Local { .. }]) => true,
             (BuiltinOp::RawGetObject, [owner, key]) => is_table_local(owner) && is_table_local(key),
             (BuiltinOp::NextIsEmpty, [owner]) => is_table_local(owner),
+            (
+                BuiltinOp::UserdataRawEqualNumber,
+                [
+                    ExprPlan::UserdataNumberIndex { .. },
+                    ExprPlan::UserdataLocal { .. },
+                ],
+            ) => true,
             _ => false,
         };
         if !operands_match {
@@ -3240,6 +3589,17 @@ fn validate_sites_and_calls(
 
         if op == BuiltinOp::CollectGarbageCollect {
             let live = live_binding_ids(unit, draft.bindings.len(), site.span.start)?;
+            if live
+                .iter()
+                .any(|&id| draft.bindings[id].kind == BindingKindPlan::UserdataLocal)
+            {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    site.span,
+                    PlanErrorKind::WrongRoots { site: site.id },
+                ));
+            }
             if site.roots != live {
                 let kind = site.roots.iter().find(|root| !live.contains(root)).map_or(
                     PlanErrorKind::WrongRoots { site: site.id },
@@ -3352,6 +3712,19 @@ fn mark_block_calls(
                     *span,
                 )?;
             }
+            PlanStmt::Local {
+                value: ExprPlan::AllocUserdataLocal { alloc, span, .. },
+                ..
+            } => {
+                mark_call(
+                    unit,
+                    draft,
+                    next,
+                    *alloc,
+                    HostOrigin::Compiler(CompilerOp::AllocUserdataLocal),
+                    *span,
+                )?;
+            }
             PlanStmt::Assign {
                 target,
                 value,
@@ -3373,7 +3746,11 @@ fn mark_block_calls(
                     draft,
                     next,
                     *edge,
-                    HostOrigin::Compiler(CompilerOp::SetEdge),
+                    HostOrigin::Compiler(if matches!(value, ExprPlan::UserdataLocal { .. }) {
+                        CompilerOp::SetNumberUserdata
+                    } else {
+                        CompilerOp::SetEdge
+                    }),
                     target.span(),
                 )?;
             }

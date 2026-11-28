@@ -6,6 +6,88 @@ use pd_vm_compat_frontends::{
 use vm::{SourcePlugin, VmError, VmStatus};
 
 #[test]
+fn typed_userdata_plan_seals_binding_literals_and_collection_roots() {
+    use super::{
+        BuiltinOp,
+        plan::{BindingKindPlan, CompilerOp, HostOrigin},
+    };
+    use vm::{Expr, Stmt};
+
+    let source = include_str!("../fixtures/luajit/strict-userdata/identity-distinct.lua");
+    let planned = super::planned(source);
+    assert_eq!(
+        planned
+            .bindings()
+            .iter()
+            .map(|binding| (binding.id, binding.kind))
+            .collect::<Vec<_>>(),
+        [
+            (0, BindingKindPlan::Local),
+            (1, BindingKindPlan::UserdataLocal),
+            (2, BindingKindPlan::UserdataLocal)
+        ]
+    );
+    assert_eq!(
+        (
+            planned.budget().bindings,
+            planned.budget().instructions,
+            planned.budget().locals,
+            planned.budget().host_calls
+        ),
+        (3, 5, 4, 6)
+    );
+    assert_eq!(
+        planned.calls()[1].origin,
+        HostOrigin::Compiler(CompilerOp::AllocUserdataLocal)
+    );
+    assert_eq!(
+        planned.calls()[3].origin,
+        HostOrigin::Compiler(CompilerOp::SetNumberUserdata)
+    );
+    let ir = super::emit::emit(&planned).unwrap();
+    let [
+        Stmt::Let { index: table, .. },
+        Stmt::Let {
+            expr: Expr::Call(_, _, a, _, _),
+            ..
+        },
+        Stmt::Let {
+            expr: Expr::Call(_, _, b, _, _),
+            ..
+        },
+        Stmt::Let {
+            expr: Expr::Call(_, _, store, _, _),
+            ..
+        },
+        Stmt::Expr {
+            expr: Expr::Call(_, _, finish, _, _),
+            ..
+        },
+    ] = ir.stmts.as_slice()
+    else {
+        panic!("expected two allocation lets, a typed store, and terminal observer");
+    };
+    assert!(matches!(a.as_slice(), [Expr::Float(1.0)]));
+    assert!(matches!(b.as_slice(), [Expr::Float(2.0)]));
+    assert!(
+        matches!(store.as_slice(), [Expr::Var(slot), Expr::Float(1.0), Expr::Float(1.0)] if slot == table)
+    );
+    assert!(matches!(finish.as_slice(), [Expr::Call(_, _, args, _, _)]
+        if matches!(args.as_slice(), [Expr::Var(slot), Expr::Float(1.0), Expr::Float(2.0)] if slot == table)));
+
+    let strong = super::planned(include_str!(
+        "../fixtures/luajit/strict-userdata/collect-strong.lua"
+    ));
+    let collect = strong
+        .sites()
+        .iter()
+        .find(|site| site.decision.op() == BuiltinOp::CollectGarbageCollect)
+        .unwrap();
+    assert_eq!(collect.roots, [0, 1, 2]);
+    assert_eq!(strong.bindings()[3].kind, BindingKindPlan::UserdataLocal);
+}
+
+#[test]
 fn strict_weak_object_key_presence_plan_and_halt() {
     use super::{BuiltinOp, PlanErrorKind, plan};
 

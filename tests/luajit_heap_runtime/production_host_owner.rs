@@ -12,7 +12,7 @@ use vm::{
     OpCode, OwnedHostCall, Program, Value, ValueType, Vm, VmError,
 };
 
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 11] = [
     "lua_internal::new_table",
     "lua_internal::set_edge",
     "lua_internal::set_metatable",
@@ -21,6 +21,9 @@ const NAMES: [&str; 8] = [
     "lua_internal::return_scalar",
     "lua_internal::raw_get_object",
     "lua_internal::next_is_empty",
+    "lua_internal::alloc_userdata_local",
+    "lua_internal::set_number_userdata",
+    "lua_internal::userdata_rawequal_number",
 ];
 const NEW_TABLE: u16 = 0;
 const EDGE: u16 = 1;
@@ -30,10 +33,13 @@ const LEN: u16 = 4;
 const RETURN: u16 = 5;
 const RAW_GET: u16 = 6;
 const NEXT_IS_EMPTY: u16 = 7;
-const ARITIES: [u8; 8] = [0, 3, 2, 1, 1, 1, 2, 1];
+const ALLOC_USERDATA: u16 = 8;
+const STORE_USERDATA: u16 = 9;
+const EQUAL_USERDATA: u16 = 10;
+const ARITIES: [u8; 11] = [0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3];
 
 fn manifest() -> HostApiCatalog {
-    use HostTypeSchema::{Bool, Float, Unknown};
+    use HostTypeSchema::{Bool, Float, Null, Unknown};
     let mut builder = HostApiBuilder::new();
     builder.resource(vm::ResourceTypeSchema::new(
         vm::ResourceTypeKey::new("lua.table").unwrap(),
@@ -57,6 +63,28 @@ fn manifest() -> HostApiCatalog {
             params
                 .iter()
                 .map(|name| HostParamSchema::value(*name, Unknown))
+                .collect(),
+            result,
+        ));
+    }
+    for (index, params, result) in [
+        (ALLOC_USERDATA, &[("id", Float)][..], Null),
+        (
+            STORE_USERDATA,
+            &[("table", Unknown), ("key", Float), ("id", Float)][..],
+            Null,
+        ),
+        (
+            EQUAL_USERDATA,
+            &[("table", Unknown), ("key", Float), ("id", Float)][..],
+            Bool,
+        ),
+    ] {
+        builder.function(HostFunctionSchema::with_return(
+            NAMES[usize::from(index)],
+            params
+                .iter()
+                .map(|(name, ty)| HostParamSchema::value(*name, ty.clone()))
                 .collect(),
             result,
         ));
@@ -136,7 +164,8 @@ impl Code {
                     arity: ARITIES[i],
                     return_type: match i as u16 {
                         COLLECT | LEN => ValueType::Float,
-                        NEXT_IS_EMPTY => ValueType::Bool,
+                        NEXT_IS_EMPTY | EQUAL_USERDATA => ValueType::Bool,
+                        ALLOC_USERDATA | STORE_USERDATA => ValueType::Null,
                         _ => ValueType::Unknown,
                     },
                 })
@@ -187,6 +216,126 @@ fn assert_host_error(vm: &mut Vm, expected: &str) {
     assert!(
         matches!(&error, VmError::HostError(message) if message.contains(expected)),
         "{error:?}"
+    );
+}
+
+#[test]
+fn userdata_identity_survives_fuel_and_reallocates_after_reset() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit/strict-userdata/identity-same.lua");
+    let program = vm::compile_source_file_with_options(
+        &path,
+        pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+    )
+    .unwrap()
+    .program;
+    let registry = registry();
+    let mut vm = Vm::new(program);
+    registry.bind_vm_cached(&mut vm).unwrap();
+    let mut yielded_with_userdata = false;
+    let mut halted = false;
+    for _ in 0..128 {
+        vm.set_fuel(1);
+        match vm.run().unwrap() {
+            vm::VmStatus::Yielded => {
+                if let Some(heap) = vm.host_context().scope_state::<LuaHeap>() {
+                    yielded_with_userdata |= heap.stats().live_nodes >= 2;
+                }
+            }
+            vm::VmStatus::Halted => {
+                halted = true;
+                break;
+            }
+            status => panic!("unexpected status: {status:?}"),
+        }
+    }
+    assert!(
+        yielded_with_userdata,
+        "no fuel yield with allocated userdata"
+    );
+    assert!(halted, "refueled chunk never halted");
+    assert_eq!(vm.stack(), &[Value::Bool(true)]);
+    let (stats, _, resources) = snapshot(&mut vm);
+    assert_eq!(
+        (
+            stats.live_nodes,
+            stats.peak_roots,
+            stats.collections,
+            resources
+        ),
+        (3, 0, 0, 1)
+    );
+
+    vm.reset_for_reuse().unwrap();
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(
+        vm.poll_reset_for_reuse(&mut context),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    assert!(vm.host_context().scope_state::<LuaHeap>().is_none());
+    vm.set_fuel(1000);
+    assert_eq!(vm.run().unwrap(), vm::VmStatus::Halted);
+    assert_eq!(vm.stack(), &[Value::Bool(true)]);
+    assert_eq!(snapshot(&mut vm).0.live_nodes, 3);
+}
+
+#[test]
+fn userdata_calls_reject_duplicate_missing_and_stale_ids() {
+    let mut code = Code::default();
+    code.table(0);
+    code.constant(Value::Float(1.0));
+    code.host(ALLOC_USERDATA);
+    code.ignore();
+
+    let mut duplicate = code.clone();
+    duplicate.constant(Value::Float(1.0));
+    duplicate.host(ALLOC_USERDATA);
+    let mut vm = bind(duplicate.program(true), Collection::Enabled);
+    assert_host_error(&mut vm, "duplicate userdata local allocation");
+    assert_eq!(snapshot(&mut vm).0.live_nodes, 2);
+
+    let mut missing = code.clone();
+    missing.load(0);
+    missing.constant(Value::Float(1.0));
+    missing.constant(Value::Float(2.0));
+    missing.host(STORE_USERDATA);
+    let mut vm = bind(missing.program(true), Collection::Enabled);
+    assert_host_error(&mut vm, "missing userdata local");
+    assert_eq!(snapshot(&mut vm).0.live_edges, 0);
+
+    let mut wrong_kind = code.clone();
+    wrong_kind.table(1);
+    wrong_kind.table_edge(0, Value::Float(1.0), 1);
+    wrong_kind.load(0);
+    wrong_kind.constant(Value::Float(1.0));
+    wrong_kind.constant(Value::Float(1.0));
+    wrong_kind.host(EQUAL_USERDATA);
+    let mut vm = bind(wrong_kind.program(true), Collection::Enabled);
+    assert_host_error(&mut vm, &super::heap::HeapError::WrongKind.to_string());
+
+    // Only the table is rooted. The bare registry token becomes stale.
+    code.roots(&[0]);
+    code.host(COLLECT);
+    code.ignore();
+    code.load(0);
+    code.constant(Value::Float(1.0));
+    code.constant(Value::Float(1.0));
+    code.host(EQUAL_USERDATA);
+    let mut vm = bind(code.program(true), Collection::Enabled);
+    assert_host_error(&mut vm, &super::heap::HeapError::StaleHandle.to_string());
+    let (stats, meter, resources) = snapshot(&mut vm);
+    assert_eq!(
+        (
+            stats.collections,
+            stats.live_nodes,
+            stats.live_roots,
+            resources
+        ),
+        (1, 1, 0, 1)
+    );
+    assert_eq!(
+        meter.pending_finalizer_scan_slots, 0,
+        "ordinary collector must not run finalizer selection"
     );
 }
 
@@ -243,7 +392,7 @@ fn sealed_catalog_inventory_matches_manifest() {
     assert!(pd_vm_compat_frontends::register_lua_hosts(&mut registry).is_err());
     registry
         .bind_vm_cached(&mut exact)
-        .expect("bind all eight independently declared schemas");
+        .expect("bind all eleven independently declared schemas");
     let mut changed = Code::default().program(true);
     let mut schemas = changed
         .host_import_schemas()
