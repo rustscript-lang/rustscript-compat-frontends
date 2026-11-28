@@ -2,13 +2,6 @@
 //! Core owns the registry and the bind; this module only appends the exact
 //! adapters and installs their execution-scope state.
 
-// The production heap type and its low-level constructors are unnameable
-// outside this owner. Path-based test harnesses exercise the same heap file.
-#[cfg(not(test))]
-#[allow(unused_imports)] // The shared heap also exports legacy fixture APIs.
-#[path = "heap.rs"]
-mod heap;
-#[cfg(test)]
 use super::heap;
 use heap::{GuestClass, HeapError, HeapLimits, LuaHeap, TableRef};
 use std::sync::{Arc, OnceLock};
@@ -74,7 +67,7 @@ struct RuntimeState {
     collection: Collection,
 }
 
-// Only this module can construct the proof required by the scope heap install.
+// Neither the parent nor the sibling heap can mint construction authority.
 // Keep the field private and do not make this capability Clone or Copy.
 pub(super) struct HeapOwnerCapability(());
 
@@ -84,18 +77,19 @@ pub fn install(vm: &mut Vm, collection: Collection) -> Result<(), VmError> {
 }
 
 fn install_runtime(host: &mut HostContext<'_>, collection: Collection) -> Result<(), VmError> {
-    if host.scope_state::<RuntimeState>().is_some() {
+    if host.scope_state::<RuntimeState>().is_some() || host.scope_state::<LuaHeap>().is_some() {
         return Err(heap_fault(HeapError::AlreadyInstalled));
     }
-    heap::install_owned_heap(
-        host,
-        &HeapOwnerCapability(()),
-        HeapLimits {
-            roots: ROOT_LIMIT,
-            ..HeapLimits::production()
-        },
-    )
-    .map_err(heap_fault)?;
+    host.scope_state_or_insert_with(|| {
+        heap::for_owner(
+            HeapOwnerCapability(()),
+            HeapLimits {
+                roots: ROOT_LIMIT,
+                ..HeapLimits::production()
+            },
+        )
+    })
+    .map_err(|error| heap_fault(HeapError::Scope(error.to_string())))?;
     // Both insertions use the same active scope, and the install rejected
     // any preexisting heap before this state could claim it.
     host.scope_state_or_insert_with(|| RuntimeState { collection })

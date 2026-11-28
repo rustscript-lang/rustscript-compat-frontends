@@ -6,7 +6,6 @@ use std::path::Path;
 
 const OWNER_FILES: &[&str] = &[
     "src/frontends/lua/heap.rs",
-    "src/frontends/lua/heap/table.rs",
     "src/frontends/lua/host_owner.rs",
     "src/lib.rs",
 ];
@@ -22,7 +21,8 @@ const DENIED_TOKENS: &[&str] = &[
     "HostModuleDescriptor",
     "LuaHeap::new",
     "install_lua_runtime",
-    "install_owned_heap",
+    "authorize_heap",
+    "for_owner",
     "pd_host_function",
     "register_catalog",
     "register_exact",
@@ -37,7 +37,11 @@ fn rust_sources(root: &Path) -> Vec<String> {
     let mut pending = vec![String::from("src")];
     let mut sources = Vec::new();
     let mut remaining_entries = MAX_ENTRIES;
-    assert!(fs::symlink_metadata(root.join("src")).unwrap().is_dir());
+    let src_kind = fs::symlink_metadata(root.join("src"))
+        .unwrap_or_else(|error| panic!("stat src: {error}"))
+        .file_type();
+    refuse_symlink("src", src_kind);
+    assert!(src_kind.is_dir(), "not a source directory: src");
     while let Some(directory) = pending.pop() {
         let entries = fs::read_dir(root.join(&directory))
             .unwrap_or_else(|error| panic!("read {directory}: {error}"));
@@ -51,19 +55,21 @@ fn rust_sources(root: &Path) -> Vec<String> {
             let kind = entry
                 .file_type()
                 .unwrap_or_else(|error| panic!("stat {path}: {error}"));
+            refuse_symlink(&path, kind);
             if kind.is_dir() {
                 pending.push(path);
-            } else {
-                assert!(!kind.is_symlink(), "unexpected symlink under src: {path}");
-                if path.ends_with(".rs") {
-                    assert!(kind.is_file(), "not a regular source file: {path}");
-                    sources.push(path);
-                }
+            } else if path.ends_with(".rs") {
+                assert!(kind.is_file(), "not a regular source file: {path}");
+                sources.push(path);
             }
         }
     }
     sources.sort_unstable();
     sources
+}
+
+fn refuse_symlink(path: &str, kind: fs::FileType) {
+    assert!(!kind.is_symlink(), "unexpected symlink under src: {path}");
 }
 
 fn check_allowlist(sources: &[String]) -> Result<(), String> {
@@ -136,7 +142,6 @@ fn runtime_owner_allowlist_is_exact_files() {
         OWNER_FILES,
         [
             "src/frontends/lua/heap.rs",
-            "src/frontends/lua/heap/table.rs",
             "src/frontends/lua/host_owner.rs",
             "src/lib.rs",
         ]
@@ -151,6 +156,7 @@ fn runtime_owner_allowlist_is_exact_files() {
         }
         for consumer in [
             "src/frontends/lua/consumer.rs",
+            "src/frontends/lua/heap/table.rs",
             "src/frontends/lua/heap/consumer.rs",
             "src/other/host_owner.rs",
             "src/bin/pd-vm-compat-run.rs",
@@ -162,4 +168,56 @@ fn runtime_owner_allowlist_is_exact_files() {
             );
         }
     }
+}
+
+#[cfg(unix)]
+struct SymlinkFixture(std::path::PathBuf);
+
+#[cfg(unix)]
+impl SymlinkFixture {
+    fn new(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("g4-{}-{label}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SymlinkFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "unexpected symlink under src: src/linked.rs")]
+fn guard_refuses_symlink_file() {
+    let fixture = SymlinkFixture::new("file-link");
+    fs::create_dir(fixture.0.join("src")).unwrap();
+    fs::write(fixture.0.join("target.rs"), "").unwrap();
+    std::os::unix::fs::symlink(fixture.0.join("target.rs"), fixture.0.join("src/linked.rs"))
+        .unwrap();
+    rust_sources(&fixture.0);
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "unexpected symlink under src: src/linked")]
+fn guard_refuses_symlink_directory() {
+    let fixture = SymlinkFixture::new("directory-link");
+    fs::create_dir(fixture.0.join("src")).unwrap();
+    fs::create_dir(fixture.0.join("target")).unwrap();
+    std::os::unix::fs::symlink(fixture.0.join("target"), fixture.0.join("src/linked")).unwrap();
+    rust_sources(&fixture.0);
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "unexpected symlink under src: src")]
+fn guard_refuses_symlink_source_root() {
+    let fixture = SymlinkFixture::new("source-root-link");
+    fs::create_dir(fixture.0.join("target")).unwrap();
+    std::os::unix::fs::symlink(fixture.0.join("target"), fixture.0.join("src")).unwrap();
+    rust_sources(&fixture.0);
 }

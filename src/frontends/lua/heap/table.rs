@@ -12,11 +12,11 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vm::{
-    CallOutcome, CallReturn, CallableKind, CallableTarget, CallableValue, HostContextError,
-    HostFunctionRegistry, HostFunctionSchema, HostImportSchema, HostParamSchema, HostTypeSchema,
-    Value, Vm, VmError, VmResult,
-};
+#[cfg(test)]
+use super::new_test_heap;
+#[cfg(test)]
+use vm::{CallOutcome, CallReturn, CallableTarget, Vm, VmError, VmResult};
+use vm::{CallableKind, CallableValue, HostContextError, Value};
 
 use super::handle::{ClosureRef, HandleKind, TableRef, UpvalueRef, UserdataRef};
 use super::{
@@ -137,6 +137,7 @@ impl HeapError {
     }
 }
 
+#[cfg(test)]
 fn guest_import_fault(error: HeapError) -> VmError {
     VmError::HostError(format!("lua heap: {error:?}"))
 }
@@ -145,6 +146,7 @@ fn guest_import_fault(error: HeapError) -> VmError {
 ///
 /// It is stored as ordinary UTF-8, not a numeric field id. The one-argument
 /// admission callback and the two-argument raw-field handoff share this name.
+#[cfg(test)]
 const RAW_CALL_FIELD: &str = "__call";
 
 /// Checks the exact compiled shape a controlled guest callable must have and
@@ -154,6 +156,7 @@ const RAW_CALL_FIELD: &str = "__call";
 /// the invoking VM compiled, never from a caller-supplied number. A prototype
 /// that is not one compiled Lua closure script function is a host error, so a
 /// non-closure value cannot reach either heap admission.
+#[cfg(test)]
 fn script_callable_capture_slots(vm: &Vm, callable: &Arc<CallableValue>) -> VmResult<usize> {
     let prototype = vm
         .program()
@@ -190,7 +193,8 @@ fn script_callable_capture_slots(vm: &Vm, callable: &Arc<CallableValue>) -> VmRe
 /// with a real capture returns `false` and leaves the heap unchanged. A
 /// zero-capture callable is allocated a fresh closure generation and stored
 /// there; `true` reports that admission.
-fn admit_guest_callable(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
+#[cfg(test)]
+pub(super) fn admit_guest_callable(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
     let [value] = args else {
         return Err(VmError::HostError(
             "the guest callable import expects exactly one argument".to_string(),
@@ -242,7 +246,11 @@ fn admit_guest_callable(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
 /// guest argument is the issuance evidence; Core's `Vm::owns_callable` is not
 /// visible here, so this entry does not claim that a callable returned by some
 /// host belongs to this VM.
-fn admit_guest_callable_to_raw_call(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
+#[cfg(test)]
+pub(super) fn admit_guest_callable_to_raw_call(
+    vm: &mut Vm,
+    args: &[Value],
+) -> VmResult<CallOutcome> {
     let [owner, target] = args else {
         return Err(VmError::HostError(
             "the raw call field import expects exactly two arguments".to_string(),
@@ -1198,6 +1206,8 @@ pub enum GuestClass {
 
 /// One scope's table nodes, edges, roots, and scan state.
 pub struct LuaHeap {
+    #[cfg(not(test))]
+    _authorization: super::construction::Authorization,
     domain: u64,
     limits: HeapLimits,
     slots: Vec<Slot>,
@@ -2006,8 +2016,13 @@ impl LuaHeap {
 
     /// Creates an empty heap. Slot zero is ordinary storage; handles start at
     /// generation 1 so generation 0 never denotes a live node.
-    pub fn new(limits: HeapLimits) -> Self {
+    pub fn new(
+        limits: HeapLimits,
+        #[cfg(not(test))] authorization: super::construction::Authorization,
+    ) -> Self {
         Self {
+            #[cfg(not(test))]
+            _authorization: authorization,
             domain: NEXT_DOMAIN.fetch_add(1, Ordering::Relaxed),
             limits,
             slots: Vec::new(),
@@ -2375,115 +2390,6 @@ impl LuaHeap {
         Ok(value)
     }
 
-    /// Fixed name of the controlled `.lua` guest callable import.
-    ///
-    /// The completion slice already admits the `note` host name, so the
-    /// heap-owned admission reuses that slot instead of changing the lowerer.
-    /// The test compile catalog declares exactly this import, and its
-    /// dispatch function is private to this module. There is no crate-visible
-    /// entry that takes an `Arc<CallableValue>`, a `Value`, a VM, or a capture
-    /// count.
-    pub(crate) const GUEST_CALLABLE_IMPORT: &'static str = "note";
-
-    /// Declares the schema of the controlled guest callable import.
-    ///
-    /// One untyped guest argument is the callable. The boolean result is
-    /// `true` when a live closure generation now holds the exact Arc and
-    /// `false` when the same VM's compiled prototype declares captures. The
-    /// caller cannot choose the count: [`admit_guest_callable`] reads the
-    /// prototype layout from the VM that invoked the import.
-    pub(crate) fn guest_callable_import_schema() -> HostFunctionSchema {
-        HostFunctionSchema::with_return(
-            Self::GUEST_CALLABLE_IMPORT,
-            vec![HostParamSchema::value("target", HostTypeSchema::Unknown)],
-            HostTypeSchema::Bool,
-        )
-    }
-
-    /// Registers the heap-owned callable import on one host registry.
-    ///
-    /// The caller supplies the schema compiled into its catalog. Only the
-    /// exact controlled shape is accepted. The dispatch function stays
-    /// private, so registering this import is the whole crate-visible
-    /// surface: no API accepts an `Arc<CallableValue>` and a bare count, and
-    /// no API accepts a caller-supplied `Value` together with a VM to mint an
-    /// admission. The import derives the capture count from the VM that
-    /// invokes it and from the value's prototype in that VM.
-    ///
-    /// This is a direct Lua producer, not an arbitrary host injection check.
-    /// Core's `Vm::owns_callable` is not visible here and `CallableValue`
-    /// carries no VM identity, so this entry does not claim that a callable
-    /// returned by some host belongs to this VM. The issuance evidence is the
-    /// guest argument itself.
-    pub(crate) fn register_guest_callable_import(
-        registry: &mut HostFunctionRegistry,
-        schema: HostImportSchema,
-    ) -> VmResult<u16> {
-        if schema.name != Self::GUEST_CALLABLE_IMPORT
-            || schema.params.len() != 1
-            || schema.params[0].name != "target"
-            || schema.params[0].schema != HostTypeSchema::Unknown
-            || schema.params[0].passing != vm::HostParamPassing::Value
-            || schema.return_type != HostTypeSchema::Bool
-        {
-            return Err(VmError::HostError(
-                "the guest callable import schema is not the heap-controlled shape".to_string(),
-            ));
-        }
-        registry.register_exact_static(Self::GUEST_CALLABLE_IMPORT, 1, schema, admit_guest_callable)
-    }
-
-    /// Declares the fixed two-argument raw-call-field shape.
-    ///
-    /// The owner is the receiver table's issued guest array; the target is one
-    /// callable this VM's guest produced. Both are `Unknown` values, and the
-    /// boolean result is `true` only when the existing raw `__call` record was
-    /// replaced by a fresh closure generation holding the exact target Arc.
-    /// The caller cannot choose a slot, generation, capture count, or field.
-    pub(crate) fn guest_callable_field_import_schema() -> HostFunctionSchema {
-        HostFunctionSchema::with_return(
-            Self::GUEST_CALLABLE_IMPORT,
-            vec![
-                HostParamSchema::value("owner", HostTypeSchema::Unknown),
-                HostParamSchema::value("target", HostTypeSchema::Unknown),
-            ],
-            HostTypeSchema::Bool,
-        )
-    }
-
-    /// Registers the heap-owned two-argument raw-call-field import.
-    ///
-    /// The caller supplies the schema compiled into its catalog. Only the
-    /// exact controlled shape is accepted; the dispatch function remains
-    /// private. There is no crate-visible entry that accepts a raw slot,
-    /// generation, field id, `Arc<CallableValue>`, or caller-supplied capture
-    /// count, and this method does not widen the one-argument admission above.
-    pub(crate) fn register_guest_callable_field_import(
-        registry: &mut HostFunctionRegistry,
-        schema: HostImportSchema,
-    ) -> VmResult<u16> {
-        if schema.name != Self::GUEST_CALLABLE_IMPORT
-            || schema.params.len() != 2
-            || schema.params[0].name != "owner"
-            || schema.params[0].schema != HostTypeSchema::Unknown
-            || schema.params[0].passing != vm::HostParamPassing::Value
-            || schema.params[1].name != "target"
-            || schema.params[1].schema != HostTypeSchema::Unknown
-            || schema.params[1].passing != vm::HostParamPassing::Value
-            || schema.return_type != HostTypeSchema::Bool
-        {
-            return Err(VmError::HostError(
-                "the raw call field import schema is not the heap-controlled shape".to_string(),
-            ));
-        }
-        registry.register_exact_static(
-            Self::GUEST_CALLABLE_IMPORT,
-            2,
-            schema,
-            admit_guest_callable_to_raw_call,
-        )
-    }
-
     /// Replaces one existing raw `__call` record with a fresh closure
     /// generation that owns the exact guest callable Arc.
     ///
@@ -2498,6 +2404,7 @@ impl LuaHeap {
     /// generation, and one in-place replacement of the existing edge value.
     /// None of those three steps can fail, and none inserts a new edge, root,
     /// scan rule, or metatable.
+    #[cfg(test)]
     fn handoff_guest_callable_to_raw_call(
         &mut self,
         owner_value: &Value,
@@ -2598,6 +2505,7 @@ impl LuaHeap {
     /// does not read it, it is not a root or an edge, and it does not add scan
     /// work. Release clears it with the slot, and a reused generation starts
     /// empty.
+    #[cfg(test)]
     fn store_guest_callable(
         &mut self,
         closure: ClosureRef,
@@ -6712,7 +6620,7 @@ mod callable_carrier_units {
 
     #[test]
     fn slot_units_cover_rebind_capture_foreign_wrong_kind_and_table_carrier() {
-        let mut heap = LuaHeap::new(HeapLimits::production());
+        let mut heap = new_test_heap(HeapLimits::production());
         let closure = heap.alloc_closure().expect("closure");
         let first = callable(1);
         let second = callable(2);
@@ -6786,7 +6694,7 @@ mod callable_carrier_units {
             Err(HeapError::WrongKind)
         );
 
-        let mut foreign_heap = LuaHeap::new(HeapLimits::production());
+        let mut foreign_heap = new_test_heap(HeapLimits::production());
         let foreign = foreign_heap.alloc_closure().expect("foreign closure");
         assert!(matches!(
             heap.closure_callable(foreign),
@@ -6815,79 +6723,8 @@ mod callable_carrier_units {
     }
 
     #[test]
-    fn guest_import_schema_is_registered_only_in_the_controlled_shape() {
-        let schema = LuaHeap::guest_callable_import_schema();
-        assert_eq!(schema.name, LuaHeap::GUEST_CALLABLE_IMPORT);
-        assert_eq!(schema.params.len(), 1);
-        assert_eq!(schema.params[0].name, "target");
-        assert_eq!(schema.params[0].ty, HostTypeSchema::Unknown);
-        assert_eq!(schema.params[0].passing, vm::HostParamPassing::Value);
-        assert_eq!(schema.return_type, HostTypeSchema::Bool);
-
-        let mut builder = vm::HostApiBuilder::new();
-        builder.function(schema);
-        let catalog = builder.build().expect("controlled catalog");
-        let function = catalog
-            .function(LuaHeap::GUEST_CALLABLE_IMPORT)
-            .expect("declared function");
-        let import = HostImportSchema::from_function(&catalog, function);
-        let mut registry = HostFunctionRegistry::empty();
-        LuaHeap::register_guest_callable_import(&mut registry, import.clone())
-            .expect("the controlled import registers");
-
-        let mut tampered = import;
-        tampered.return_type = HostTypeSchema::Int;
-        let mut registry = HostFunctionRegistry::empty();
-        assert!(
-            LuaHeap::register_guest_callable_import(&mut registry, tampered).is_err(),
-            "a caller-supplied shape is not accepted as the controlled import"
-        );
-    }
-
-    #[test]
-    fn raw_call_field_import_schema_is_registered_only_in_the_fixed_two_argument_shape() {
-        let schema = LuaHeap::guest_callable_field_import_schema();
-        assert_eq!(schema.name, LuaHeap::GUEST_CALLABLE_IMPORT);
-        assert_eq!(schema.params.len(), 2);
-        assert_eq!(schema.params[0].name, "owner");
-        assert_eq!(schema.params[0].ty, HostTypeSchema::Unknown);
-        assert_eq!(schema.params[0].passing, vm::HostParamPassing::Value);
-        assert_eq!(schema.params[1].name, "target");
-        assert_eq!(schema.params[1].ty, HostTypeSchema::Unknown);
-        assert_eq!(schema.params[1].passing, vm::HostParamPassing::Value);
-        assert_eq!(schema.return_type, HostTypeSchema::Bool);
-
-        let mut builder = vm::HostApiBuilder::new();
-        builder.function(schema);
-        let catalog = builder.build().expect("raw call field catalog");
-        let function = catalog
-            .function(LuaHeap::GUEST_CALLABLE_IMPORT)
-            .expect("declared field function");
-        let import = HostImportSchema::from_function(&catalog, function);
-        let mut registry = HostFunctionRegistry::empty();
-        LuaHeap::register_guest_callable_field_import(&mut registry, import.clone())
-            .expect("the fixed two-argument import registers");
-
-        let mut tampered = import;
-        tampered.params[0].name = "slot".to_string();
-        let mut registry = HostFunctionRegistry::empty();
-        assert!(
-            LuaHeap::register_guest_callable_field_import(&mut registry, tampered).is_err(),
-            "a caller-supplied owner name is not accepted as the controlled shape"
-        );
-
-        let mut tampered = HostImportSchema::from_function(&catalog, function);
-        tampered.params[1].schema = HostTypeSchema::Int;
-        let mut registry = HostFunctionRegistry::empty();
-        assert!(
-            LuaHeap::register_guest_callable_field_import(&mut registry, tampered).is_err(),
-            "a caller-supplied target type is not accepted as the controlled shape"
-        );
-    }
-
-    #[test]
     fn release_drops_one_arc_and_a_reused_generation_starts_unbound() {
-        let mut heap = LuaHeap::new(HeapLimits::production());
+        let mut heap = new_test_heap(HeapLimits::production());
         let first_slot = heap.alloc_closure().expect("first closure");
         let first = callable(10);
         heap.store_guest_callable(first_slot, Arc::clone(&first), 0)
@@ -7001,7 +6838,7 @@ mod raw_call_field_units {
 
     #[test]
     fn full_edge_cap_replaces_the_sentinel_then_the_installed_closure() {
-        let mut heap = LuaHeap::new(HeapLimits {
+        let mut heap = new_test_heap(HeapLimits {
             nodes: 8,
             roots: 2,
             edges: 1,
@@ -7090,7 +6927,7 @@ mod raw_call_field_units {
 
     #[test]
     fn missing_and_unsupported_raw_states_refuse_without_a_change() {
-        let mut heap = LuaHeap::new(HeapLimits {
+        let mut heap = new_test_heap(HeapLimits {
             nodes: 10,
             roots: 2,
             edges: 4,
@@ -7193,7 +7030,7 @@ mod raw_call_field_units {
 
     #[test]
     fn saved_mark_and_published_release_tail_refuse_before_any_write() {
-        let mut heap = LuaHeap::new(HeapLimits {
+        let mut heap = new_test_heap(HeapLimits {
             nodes: 10,
             roots: 2,
             edges: 2,
@@ -7254,7 +7091,7 @@ mod raw_call_field_units {
 
     #[test]
     fn full_node_capacity_refuses_without_changing_the_field() {
-        let mut heap = LuaHeap::new(HeapLimits {
+        let mut heap = new_test_heap(HeapLimits {
             nodes: 2,
             roots: 2,
             edges: 1,
