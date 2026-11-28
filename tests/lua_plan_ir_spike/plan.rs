@@ -1,0 +1,3810 @@
+//! Bounded, test-owned S1a planner for the exact weak-table fixture.
+//!
+//! The planner consumes an immutable analyzed/resolved unit, one immutable
+//! host catalog and one explicit strict profile. `plan` produces a private
+//! draft; [`validate_plan`] consumes that draft, re-checks every reference and
+//! every resolver decision, and only then returns a [`PlannedUnit`]. A
+//! [`PlannedUnit`] has no public fields, no public constructor and no mutable
+//! accessor, so parent tests and the sibling emitter cannot alter a validated
+//! payload or forge the seal. There is no IR produced before the whole plan
+//! succeeds.
+
+use std::sync::{Arc, OnceLock};
+
+use vm::{HostApiCatalog, HostFunctionSchema, HostImportSchema, HostTypeSchema};
+
+use super::{ast, lexer, parser, resolve};
+
+/// Exact resolver declaration index. A plan binding, a use and a collection
+/// root all carry this identity; the planner never invents a second numbering.
+pub type BindingId = usize;
+pub type SiteId = u32;
+pub type HostCallId = u32;
+
+/// Test runtime root-frame width. The heap install, the profile cap and the
+/// planner gate all read this one constant.
+pub const S1A_ROOT_SLOTS: u32 = 16;
+
+/// The phase that produced a refusal. Every error keeps the exact half-open
+/// byte span and the physical line/column derived from the original bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Analyze,
+    Plan,
+    Validate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanErrorKind {
+    Parse {
+        message: String,
+    },
+    Resolve {
+        message: String,
+    },
+    ImportRefused {
+        spec: String,
+    },
+    ShadowedBuiltin {
+        spelling: String,
+        binding: BindingId,
+    },
+    BuiltinWrite {
+        spelling: String,
+    },
+    UnsupportedStatement {
+        shape: &'static str,
+    },
+    UnsupportedExpression {
+        shape: &'static str,
+    },
+    UnsupportedCall {
+        shape: &'static str,
+    },
+    UnsupportedTarget {
+        shape: &'static str,
+    },
+    WrongArity {
+        expected: u8,
+        actual: usize,
+    },
+    MissingCatalogEntry {
+        name: String,
+    },
+    DuplicateCatalogIdentity {
+        name: String,
+    },
+    CatalogSchemaMismatch {
+        name: String,
+        expected: String,
+        actual: String,
+    },
+    DuplicateImportIdentity {
+        name: String,
+    },
+    CapExceeded {
+        cap: &'static str,
+        used: u32,
+        limit: u32,
+    },
+    ForeignUnit,
+    UnplannedAstNode {
+        span: ast::Span,
+    },
+    ExtraPlanNode {
+        span: ast::Span,
+    },
+    ShapeMismatch {
+        ast_shape: String,
+        plan_shape: String,
+    },
+    DuplicateSite {
+        site: SiteId,
+    },
+    MissingSiteReference {
+        site: SiteId,
+    },
+    OutOfRangeReference {
+        what: &'static str,
+        value: u64,
+        len: u32,
+    },
+    UnreferencedSite {
+        site: SiteId,
+    },
+    DuplicateSiteReference {
+        site: SiteId,
+    },
+    ForeignBinding {
+        binding: BindingId,
+    },
+    BindingOutOfRange {
+        binding: BindingId,
+        len: u32,
+    },
+    LocalDeclarationMismatch {
+        binding: BindingId,
+    },
+    RootNotLive {
+        site: SiteId,
+        binding: BindingId,
+    },
+    WrongRoots {
+        site: SiteId,
+    },
+    CallWithoutSite {
+        call: HostCallId,
+    },
+    CallOwnerMismatch {
+        call: HostCallId,
+    },
+    WrongSiteTarget {
+        site: SiteId,
+    },
+    BudgetMismatch {
+        counter: &'static str,
+        planned: u32,
+        actual: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Position {
+    pub line: u32,
+    pub column: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanError {
+    pub phase: Phase,
+    pub span: ast::Span,
+    pub line: u32,
+    pub column: u32,
+    pub kind: PlanErrorKind,
+}
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:?} refusal at bytes {}..{} (line {}, column {}): {:?}",
+            self.phase, self.span.start, self.span.end, self.line, self.column, self.kind
+        )
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caps {
+    pub source_bytes: u32,
+    pub blocks: u32,
+    pub bindings: u32,
+    pub call_sites: u32,
+    /// Defensive absolute cap only. It is unreachable: every host call is
+    /// charged by a statement or a call site, so the reachable maximum is
+    /// [`Caps::host_call_reachable_max`]. See the `host_calls` note below.
+    pub host_calls_absolute: u32,
+    pub ast_nodes: u32,
+    pub plan_nodes: u32,
+    pub instructions: u32,
+    pub locals: u32,
+    pub collection_roots: u32,
+}
+
+impl Caps {
+    /// A write with a table RHS or a rawlen return expands to two calls;
+    /// other instructions use one. To reach any two-call instruction, a
+    /// local table declaration must precede it and costs one call.
+    pub fn host_call_reachable_max(self) -> u32 {
+        self.instructions
+            .saturating_add(self.instructions.saturating_sub(1))
+    }
+}
+
+/// Deliberately small bounds so the exact-at-cap acceptance and the first
+/// over-cap refusal are reachable through the pinned parser/resolver.
+///
+/// The shipped profile keeps `ast_nodes == plan_nodes` one-to-one: every plan
+/// node is the counterpart of exactly one AST node. A test profile lowers
+/// `plan_nodes` to exercise that counter independently.
+pub const S1A_CAPS: Caps = Caps {
+    source_bytes: 8192,
+    blocks: 16,
+    bindings: 80,
+    call_sites: 64,
+    host_calls_absolute: 1024,
+    ast_nodes: 634,
+    plan_nodes: 634,
+    instructions: 128,
+    locals: 80,
+    collection_roots: S1A_ROOT_SLOTS,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Budget {
+    pub source_bytes: u32,
+    pub blocks: u32,
+    pub bindings: u32,
+    pub call_sites: u32,
+    pub host_calls: u32,
+    pub ast_nodes: u32,
+    pub plan_nodes: u32,
+    pub instructions: u32,
+    pub locals: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinOp {
+    SetMetatable,
+    CollectGarbageCollect,
+    RawLen,
+}
+
+impl BuiltinOp {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SetMetatable => "setmetatable",
+            Self::CollectGarbageCollect => "collectgarbage('collect')",
+            Self::RawLen => "rawlen",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompilerOp {
+    NewTable,
+    SetEdge,
+    ReturnScalar,
+}
+
+impl CompilerOp {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NewTable => "new_table",
+            Self::SetEdge => "set_edge",
+            Self::ReturnScalar => "return_scalar",
+        }
+    }
+}
+
+/// The exact catalog shape one profile entry requires. Parameter names take
+/// part in [`HostImportSchema`] identity, so they are frozen here too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostTargetSpec {
+    pub name: &'static str,
+    pub params: Vec<(&'static str, HostTypeSchema)>,
+    pub return_type: HostTypeSchema,
+}
+
+#[derive(Clone, Debug)]
+pub struct BuiltinRule {
+    pub spelling: &'static str,
+    pub op: BuiltinOp,
+    pub target: HostTargetSpec,
+}
+
+#[derive(Clone, Debug)]
+pub struct Profile {
+    pub id: &'static str,
+    pub caps: Caps,
+    pub builtins: Vec<BuiltinRule>,
+    pub compiler_ops: Vec<(CompilerOp, HostTargetSpec)>,
+}
+
+fn unknown() -> HostTypeSchema {
+    HostTypeSchema::Unknown
+}
+
+fn spec(
+    name: &'static str,
+    params: &[(&'static str, HostTypeSchema)],
+    return_type: HostTypeSchema,
+) -> HostTargetSpec {
+    HostTargetSpec {
+        name,
+        params: params.to_vec(),
+        return_type,
+    }
+}
+
+/// The one explicit strict profile. It admits only the weak-table pair:
+/// top-level table locals, literal field/index writes, a `do` scope exit,
+/// `setmetatable`, `collectgarbage("collect")`, `rawlen` and the exact
+/// compiler-owned operations those need.
+pub fn s1a_profile() -> &'static Profile {
+    static PROFILE: OnceLock<Profile> = OnceLock::new();
+    PROFILE.get_or_init(|| Profile {
+        id: "s1a-weak-table-v1",
+        caps: S1A_CAPS,
+        builtins: vec![
+            BuiltinRule {
+                spelling: "setmetatable",
+                op: BuiltinOp::SetMetatable,
+                target: spec(
+                    "lua_internal::set_metatable",
+                    &[("owner", unknown()), ("metatable", unknown())],
+                    unknown(),
+                ),
+            },
+            BuiltinRule {
+                spelling: "collectgarbage",
+                op: BuiltinOp::CollectGarbageCollect,
+                target: spec(
+                    "lua_internal::collect",
+                    &[("roots", unknown())],
+                    HostTypeSchema::Float,
+                ),
+            },
+            BuiltinRule {
+                spelling: "rawlen",
+                op: BuiltinOp::RawLen,
+                target: spec(
+                    "lua_internal::raw_len",
+                    &[("value", unknown())],
+                    HostTypeSchema::Float,
+                ),
+            },
+        ],
+        compiler_ops: vec![
+            (
+                CompilerOp::NewTable,
+                spec("lua_internal::new_table", &[], unknown()),
+            ),
+            (
+                CompilerOp::SetEdge,
+                spec(
+                    "lua_internal::set_edge",
+                    &[("from", unknown()), ("key", unknown()), ("to", unknown())],
+                    unknown(),
+                ),
+            ),
+            (
+                CompilerOp::ReturnScalar,
+                spec(
+                    "lua_internal::return_scalar",
+                    &[("value", unknown())],
+                    unknown(),
+                ),
+            ),
+            // Test-only alternate target with an exact, valid schema. The
+            // planner never selects it from source; only the sealed-target
+            // replacement gate substitutes it for an already-planned target,
+            // and the substitution must keep the same operand/result schema.
+            (
+                CompilerOp::NewTable,
+                spec(
+                    "lua_internal::raw_len_alt",
+                    &[("value", unknown())],
+                    HostTypeSchema::Float,
+                ),
+            ),
+        ],
+    })
+}
+
+impl Profile {
+    pub fn with_caps(&self, caps: Caps) -> Profile {
+        Profile {
+            id: self.id,
+            caps,
+            builtins: self.builtins.clone(),
+            compiler_ops: self.compiler_ops.clone(),
+        }
+    }
+
+    pub fn target_spec(&self, name: &str) -> Option<&HostTargetSpec> {
+        self.builtins
+            .iter()
+            .map(|rule| &rule.target)
+            .chain(self.compiler_ops.iter().map(|(_, target)| target))
+            .find(|target| target.name == name)
+    }
+
+    pub fn builtin(&self, spelling: &str) -> Option<&BuiltinRule> {
+        self.builtins.iter().find(|rule| rule.spelling == spelling)
+    }
+
+    pub fn compiler_op(&self, op: CompilerOp) -> Option<&HostTargetSpec> {
+        self.compiler_ops
+            .iter()
+            .find_map(|(candidate, target)| (*candidate == op).then_some(target))
+    }
+
+    pub fn is_builtin_spelling(&self, spelling: &str) -> bool {
+        self.builtin(spelling).is_some()
+    }
+
+    fn builtin_target_name(&self, op: BuiltinOp) -> Option<&'static str> {
+        self.builtins
+            .iter()
+            .find(|rule| rule.op == op)
+            .map(|rule| rule.target.name)
+    }
+}
+
+/// An exact resolved host target: full schema (which carries the catalog
+/// fingerprint) plus the pieces the emitter needs to build a host call without
+/// ever consulting a catalog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostTarget {
+    pub name: String,
+    pub params: Vec<HostTypeSchema>,
+    pub return_type: HostTypeSchema,
+    pub schema: HostImportSchema,
+}
+
+impl HostTarget {
+    /// Same operand types and same result type. The import name may differ;
+    /// that is what the authorized test replacement exercises.
+    fn same_schema_shape(&self, other: &HostTarget) -> bool {
+        self.params == other.params
+            && self.return_type == other.return_type
+            && self.schema.params == other.schema.params
+            && self.schema.return_type == other.schema.return_type
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedImport {
+    pub name: String,
+    pub arity: u8,
+    pub return_type: HostTypeSchema,
+    pub schema: HostImportSchema,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkipReason {
+    EmptyStatement,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiteOrigin {
+    CallStatement,
+    ReturnValue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiteDecision {
+    Admit(BuiltinOp),
+}
+
+impl SiteDecision {
+    pub fn op(self) -> BuiltinOp {
+        match self {
+            Self::Admit(op) => op,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExprPlan {
+    Table {
+        span: ast::Span,
+        alloc: HostCallId,
+    },
+    String {
+        span: ast::Span,
+        value: String,
+    },
+    Number {
+        span: ast::Span,
+        value: f64,
+    },
+    Bool {
+        span: ast::Span,
+        value: bool,
+    },
+    Nil {
+        span: ast::Span,
+    },
+    Local {
+        span: ast::Span,
+        binding: BindingId,
+        use_span: ast::Span,
+    },
+    GlobalName {
+        span: ast::Span,
+        name: String,
+    },
+    Call {
+        span: ast::Span,
+        site: SiteId,
+    },
+}
+
+impl ExprPlan {
+    pub fn span(&self) -> ast::Span {
+        match self {
+            Self::Table { span, .. }
+            | Self::String { span, .. }
+            | Self::Number { span, .. }
+            | Self::Bool { span, .. }
+            | Self::Nil { span }
+            | Self::Local { span, .. }
+            | Self::GlobalName { span, .. }
+            | Self::Call { span, .. } => *span,
+        }
+    }
+
+    fn kind(&self) -> NodeKind {
+        match self {
+            Self::Table { .. } => NodeKind::ExprTable,
+            Self::String { value, .. } => NodeKind::ExprString(value.as_bytes().to_vec()),
+            Self::Number { value, .. } => NodeKind::ExprNumber(value.to_bits()),
+            Self::Bool { value, .. } => NodeKind::ExprBool(*value),
+            Self::Nil { .. } => NodeKind::ExprNil,
+            Self::Local { .. } | Self::GlobalName { .. } => NodeKind::ExprName,
+            Self::Call { .. } => NodeKind::ExprCall,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TargetPlan {
+    Field {
+        span: ast::Span,
+        table: Box<ExprPlan>,
+        name: String,
+    },
+    Index {
+        span: ast::Span,
+        table: Box<ExprPlan>,
+        key: Box<ExprPlan>,
+    },
+}
+
+impl TargetPlan {
+    pub fn span(&self) -> ast::Span {
+        match self {
+            Self::Field { span, .. } | Self::Index { span, .. } => *span,
+        }
+    }
+
+    fn kind(&self) -> NodeKind {
+        match self {
+            Self::Field { name, .. } => NodeKind::TargetField(name.as_bytes().to_vec()),
+            Self::Index { .. } => NodeKind::TargetIndex,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlanStmt {
+    Local {
+        span: ast::Span,
+        binding: BindingId,
+        value: ExprPlan,
+    },
+    Assign {
+        span: ast::Span,
+        target: TargetPlan,
+        value: ExprPlan,
+        edge: HostCallId,
+    },
+    Call {
+        span: ast::Span,
+        call: ExprPlan,
+    },
+    Return {
+        span: ast::Span,
+        value: ExprPlan,
+        finish: HostCallId,
+    },
+    Do {
+        span: ast::Span,
+        block: BlockPlan,
+    },
+    Skipped {
+        span: ast::Span,
+        reason: SkipReason,
+    },
+}
+
+impl PlanStmt {
+    pub fn span(&self) -> ast::Span {
+        match self {
+            Self::Local { span, .. }
+            | Self::Assign { span, .. }
+            | Self::Call { span, .. }
+            | Self::Return { span, .. }
+            | Self::Do { span, .. }
+            | Self::Skipped { span, .. } => *span,
+        }
+    }
+
+    fn kind(&self) -> NodeKind {
+        match self {
+            Self::Local { .. } => NodeKind::StmtLocal,
+            Self::Assign { .. } => NodeKind::StmtAssign,
+            Self::Call { .. } => NodeKind::StmtCall,
+            Self::Return { .. } => NodeKind::StmtReturn,
+            Self::Do { .. } => NodeKind::StmtDo,
+            Self::Skipped { .. } => NodeKind::StmtEmpty,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockPlan {
+    pub span: ast::Span,
+    pub stmts: Vec<PlanStmt>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingKindPlan {
+    Local,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingPlan {
+    pub id: BindingId,
+    pub name: String,
+    pub decl_span: ast::Span,
+    pub scope_id: u32,
+    pub kind: BindingKindPlan,
+    pub visible_from: u32,
+    pub visible_to: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostOrigin {
+    Compiler(CompilerOp),
+    Source(SiteId),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostCallPlan {
+    pub id: HostCallId,
+    pub span: ast::Span,
+    pub line: u32,
+    pub column: u32,
+    pub origin: HostOrigin,
+    pub target: HostTarget,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SitePlan {
+    pub id: SiteId,
+    pub span: ast::Span,
+    pub callee_span: ast::Span,
+    pub line: u32,
+    pub column: u32,
+    pub origin: SiteOrigin,
+    pub call: HostCallId,
+    pub callee: ExprPlan,
+    pub args: Vec<ExprPlan>,
+    pub decision: SiteDecision,
+    /// Exact resolver bindings live at a collection decision. The emitter
+    /// gathers only these slots; it never asks the AST about reachability.
+    pub roots: Vec<BindingId>,
+}
+
+/// Physical line table built with the pinned lexer newline widths: a lone CR
+/// and a lone LF each end one line, while CRLF and LFCR are one break.
+#[derive(Clone, Debug)]
+struct LineMap {
+    starts: Vec<u32>,
+    source_len: u32,
+}
+
+impl LineMap {
+    fn build(source: &[u8]) -> Self {
+        let mut starts = vec![0u32];
+        let mut offset = 0usize;
+        while offset < source.len() {
+            let width = lexer::newline_width(&source[offset..]);
+            if width == 0 {
+                offset += 1;
+                continue;
+            }
+            offset = offset.saturating_add(width);
+            starts.push(u32::try_from(offset).unwrap_or(u32::MAX));
+        }
+        Self {
+            starts,
+            source_len: u32::try_from(source.len()).unwrap_or(u32::MAX),
+        }
+    }
+
+    fn diagnostic_position(&self, span: ast::Span) -> Position {
+        let start = span.start.min(self.source_len);
+        self.position(ast::Span { start, end: start })
+            .expect("point lies within the source")
+    }
+
+    fn position(&self, span: ast::Span) -> Option<Position> {
+        if span.start > span.end || span.end > self.source_len {
+            return None;
+        }
+        let index = self
+            .starts
+            .partition_point(|start| *start <= span.start)
+            .checked_sub(1)?;
+        let line_start = self.starts[index];
+        Some(Position {
+            line: u32::try_from(index + 1).unwrap_or(u32::MAX),
+            column: span.start.saturating_sub(line_start).saturating_add(1),
+        })
+    }
+}
+
+/// One immutable analyzed unit. The AST and resolver output are owned, so no
+/// parser handle or process-global cache escapes.
+#[derive(Debug)]
+pub struct Unit {
+    source: Arc<str>,
+    source_len: u32,
+    chunk: ast::Chunk,
+    resolution: resolve::Resolution,
+    lines: LineMap,
+}
+
+impl Unit {
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn source_len(&self) -> u32 {
+        self.source_len
+    }
+
+    pub fn chunk(&self) -> &ast::Chunk {
+        &self.chunk
+    }
+
+    pub fn resolution(&self) -> &resolve::Resolution {
+        &self.resolution
+    }
+
+    /// Physical position of a byte span, or `None` when the span is not a
+    /// valid range of this unit. There is no line-1 fallback.
+    pub fn position(&self, span: ast::Span) -> Option<Position> {
+        self.lines.position(span)
+    }
+
+    pub fn text(&self, span: ast::Span) -> &str {
+        let start = usize::try_from(span.start)
+            .unwrap_or(usize::MAX)
+            .min(self.source.len());
+        let end = usize::try_from(span.end)
+            .unwrap_or(usize::MAX)
+            .min(self.source.len());
+        self.source.get(start..end).unwrap_or("")
+    }
+
+    fn use_at(&self, span: ast::Span) -> Option<&resolve::NameUse> {
+        self.resolution
+            .uses
+            .iter()
+            .find(|use_site| use_site.span == span)
+    }
+}
+
+fn diagnostic_position(unit: &Unit, span: ast::Span) -> Position {
+    unit.lines.diagnostic_position(span)
+}
+
+fn error(unit: &Unit, phase: Phase, span: ast::Span, kind: PlanErrorKind) -> PlanError {
+    let Position { line, column } = diagnostic_position(unit, span);
+    PlanError {
+        phase,
+        span,
+        line,
+        column,
+        kind,
+    }
+}
+
+fn error_from_lines(
+    lines: &LineMap,
+    span: ast::Span,
+    phase: Phase,
+    kind: PlanErrorKind,
+) -> PlanError {
+    let position = lines.diagnostic_position(span);
+    error_with_position(position.line, position.column, span, phase, kind)
+}
+
+fn error_with_position(
+    line: u32,
+    column: u32,
+    span: ast::Span,
+    phase: Phase,
+    kind: PlanErrorKind,
+) -> PlanError {
+    PlanError {
+        phase,
+        span,
+        line,
+        column,
+        kind,
+    }
+}
+
+fn resolve_error_span(failure: &resolve::ResolveError) -> ast::Span {
+    match failure {
+        resolve::ResolveError::JumpIntoLocal { goto_span, .. } => *goto_span,
+        resolve::ResolveError::UndefinedLabel { span, .. }
+        | resolve::ResolveError::DuplicateLabel { span, .. }
+        | resolve::ResolveError::BreakOutsideLoop { span }
+        | resolve::ResolveError::ContinueOutsideLoop { span }
+        | resolve::ResolveError::AssignConst { span, .. }
+        | resolve::ResolveError::RedeclareConst { span, .. }
+        | resolve::ResolveError::VarargOutside { span } => *span,
+    }
+}
+
+/// Test-only work counters. The early source-byte refusal must leave every
+/// counter at zero: no copy, lex, parse, resolve or shadow scan may happen.
+#[cfg(test)]
+pub mod work_probe {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct WorkCounts {
+        pub parse: u64,
+        pub resolve: u64,
+        pub source_copy: u64,
+        pub shadow_scan: u64,
+        pub plan_steps: u64,
+    }
+
+    thread_local! { static COUNTS: Cell<WorkCounts> = Cell::new(WorkCounts::default()); }
+
+    pub(super) fn note_parse() {
+        COUNTS.update(|mut v| {
+            v.parse += 1;
+            v
+        });
+    }
+    pub(super) fn note_resolve() {
+        COUNTS.update(|mut v| {
+            v.resolve += 1;
+            v
+        });
+    }
+    pub(super) fn note_copy() {
+        COUNTS.update(|mut v| {
+            v.source_copy += 1;
+            v
+        });
+    }
+    pub(super) fn note_shadow() {
+        COUNTS.update(|mut v| {
+            v.shadow_scan += 1;
+            v
+        });
+    }
+    pub(super) fn note_plan_step() {
+        COUNTS.update(|mut v| {
+            v.plan_steps += 1;
+            v
+        });
+    }
+    pub fn reset() {
+        COUNTS.set(WorkCounts::default());
+    }
+    pub fn snapshot() -> WorkCounts {
+        COUNTS.get()
+    }
+}
+
+#[cfg(not(test))]
+mod work_probe_stub {
+    #[inline(always)]
+    pub(super) fn note_parse() {}
+    #[inline(always)]
+    pub(super) fn note_copy() {}
+    #[inline(always)]
+    pub(super) fn note_resolve() {}
+    #[inline(always)]
+    pub(super) fn note_shadow() {}
+    #[inline(always)]
+    pub(super) fn note_plan_step() {}
+}
+
+#[cfg(not(test))]
+use work_probe_stub as work_probe;
+
+/// The public planning entry. The source-byte cap is checked before the
+/// string is copied, before the lexer runs, before the parser runs, before the
+/// resolver runs and before any shadow scan.
+pub fn analyze(source: &str) -> Result<Unit, PlanError> {
+    analyze_with_caps(source, S1A_CAPS)
+}
+
+pub fn analyze_with_caps(source: &str, caps: Caps) -> Result<Unit, PlanError> {
+    let source_len = u32::try_from(source.len()).unwrap_or(u32::MAX);
+    if source.len() > caps.source_bytes as usize {
+        return Err(error_with_position(
+            1,
+            1,
+            ast::Span::new(0, source.len().min(u32::MAX as usize)),
+            Phase::Analyze,
+            PlanErrorKind::CapExceeded {
+                cap: "source_bytes",
+                used: source_len,
+                limit: caps.source_bytes,
+            },
+        ));
+    }
+    let lines = LineMap::build(source.as_bytes());
+    work_probe::note_parse();
+    let chunk = parser::parse_chunk(source.as_bytes()).map_err(|failure| {
+        let position = lines.position(failure.span).unwrap_or(Position {
+            line: failure.line,
+            column: 1,
+        });
+        error_with_position(
+            position.line,
+            position.column,
+            failure.span,
+            Phase::Analyze,
+            PlanErrorKind::Parse {
+                message: failure.message,
+            },
+        )
+    })?;
+    work_probe::note_resolve();
+    let resolution = resolve::resolve(&chunk);
+    work_probe::note_copy();
+    let unit = Unit {
+        source: Arc::from(source),
+        source_len,
+        chunk,
+        resolution,
+        lines,
+    };
+    if let Some(failure) = unit.resolution.errors.first() {
+        return Err(error(
+            &unit,
+            Phase::Analyze,
+            resolve_error_span(failure),
+            PlanErrorKind::Resolve {
+                message: format!("{failure:?}"),
+            },
+        ));
+    }
+    if let Some(limit) = unit.resolution.limits.first() {
+        return Err(error(
+            &unit,
+            Phase::Analyze,
+            limit.span,
+            PlanErrorKind::Resolve {
+                message: format!("lexical limit {:?} at count {}", limit.kind, limit.count),
+            },
+        ));
+    }
+    if let Some(import) = unit.resolution.imports.first() {
+        return Err(error(
+            &unit,
+            Phase::Analyze,
+            import.spec_span,
+            PlanErrorKind::ImportRefused {
+                spec: String::from_utf8_lossy(&import.spec).into_owned(),
+            },
+        ));
+    }
+    Ok(unit)
+}
+
+/// Resolve one profile target against the exact immutable catalog.
+pub fn resolve_target(
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+    name: &str,
+    span: ast::Span,
+    position: Position,
+) -> Result<HostTarget, PlanError> {
+    let failure =
+        |kind| error_with_position(position.line, position.column, span, Phase::Plan, kind);
+    let Some(spec) = profile.target_spec(name) else {
+        return Err(failure(PlanErrorKind::MissingCatalogEntry {
+            name: name.to_string(),
+        }));
+    };
+    let named = catalog.functions_named(name);
+    let function: &HostFunctionSchema = match named.as_slice() {
+        [] => {
+            return Err(failure(PlanErrorKind::MissingCatalogEntry {
+                name: name.to_string(),
+            }));
+        }
+        [single] => single,
+        _ => {
+            return Err(failure(PlanErrorKind::DuplicateCatalogIdentity {
+                name: name.to_string(),
+            }));
+        }
+    };
+    let expected_params = spec
+        .params
+        .iter()
+        .map(|(name, ty)| format!("{name}:{ty:?}:Value"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let actual_params = function
+        .params
+        .iter()
+        .map(|param| format!("{}:{:?}:{:?}", param.name, param.ty, param.passing))
+        .collect::<Vec<_>>()
+        .join(",");
+    if function.params.len() != spec.params.len() {
+        return Err(failure(PlanErrorKind::WrongArity {
+            expected: u8::try_from(spec.params.len()).unwrap_or(u8::MAX),
+            actual: function.params.len(),
+        }));
+    }
+    let exact_params = spec
+        .params
+        .iter()
+        .zip(&function.params)
+        .all(|((name, ty), param)| {
+            *name == param.name && *ty == param.ty && param.passing == vm::HostParamPassing::Value
+        });
+    if !exact_params || function.return_type != spec.return_type {
+        return Err(failure(PlanErrorKind::CatalogSchemaMismatch {
+            name: name.to_string(),
+            expected: format!("({expected_params}) -> {:?}", spec.return_type),
+            actual: format!("({actual_params}) -> {:?}", function.return_type),
+        }));
+    }
+    Ok(HostTarget {
+        name: function.name.clone(),
+        params: function
+            .params
+            .iter()
+            .map(|param| param.ty.clone())
+            .collect(),
+        return_type: function.return_type.clone(),
+        schema: HostImportSchema::from_function(catalog, function),
+    })
+}
+
+fn cap_error(unit: &Unit, cap: &'static str, used: u32, limit: u32, span: ast::Span) -> PlanError {
+    error(
+        unit,
+        Phase::Plan,
+        span,
+        PlanErrorKind::CapExceeded { cap, used, limit },
+    )
+}
+
+impl Budget {
+    fn add_block(&mut self, caps: Caps, span: ast::Span, unit: &Unit) -> Result<(), PlanError> {
+        self.blocks = self.blocks.saturating_add(1);
+        if self.blocks > caps.blocks {
+            return Err(cap_error(unit, "blocks", self.blocks, caps.blocks, span));
+        }
+        Ok(())
+    }
+
+    fn add_binding(&mut self, caps: Caps, span: ast::Span, unit: &Unit) -> Result<(), PlanError> {
+        self.bindings = self.bindings.saturating_add(1);
+        if self.bindings > caps.bindings {
+            return Err(cap_error(
+                unit,
+                "bindings",
+                self.bindings,
+                caps.bindings,
+                span,
+            ));
+        }
+        self.add_local(caps, span, unit)
+    }
+
+    fn add_local(&mut self, caps: Caps, span: ast::Span, unit: &Unit) -> Result<(), PlanError> {
+        self.locals = self.locals.saturating_add(1);
+        if self.locals > caps.locals {
+            return Err(cap_error(unit, "locals", self.locals, caps.locals, span));
+        }
+        Ok(())
+    }
+
+    fn add_call_site(&mut self, caps: Caps, span: ast::Span, unit: &Unit) -> Result<(), PlanError> {
+        self.call_sites = self.call_sites.saturating_add(1);
+        if self.call_sites > caps.call_sites {
+            return Err(cap_error(
+                unit,
+                "call_sites",
+                self.call_sites,
+                caps.call_sites,
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    fn add_host_call(&mut self, caps: Caps, span: ast::Span, unit: &Unit) -> Result<(), PlanError> {
+        self.host_calls = self.host_calls.saturating_add(1);
+        if self.host_calls > caps.host_calls_absolute {
+            return Err(cap_error(
+                unit,
+                "host_calls",
+                self.host_calls,
+                caps.host_calls_absolute,
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    fn add_ast(&mut self, caps: Caps, span: ast::Span, unit: &Unit) -> Result<(), PlanError> {
+        self.ast_nodes = self.ast_nodes.saturating_add(1);
+        if self.ast_nodes > caps.ast_nodes {
+            return Err(cap_error(
+                unit,
+                "ast_nodes",
+                self.ast_nodes,
+                caps.ast_nodes,
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    fn add_plan_node(&mut self, caps: Caps, span: ast::Span, unit: &Unit) -> Result<(), PlanError> {
+        self.plan_nodes = self.plan_nodes.saturating_add(1);
+        if self.plan_nodes > caps.plan_nodes {
+            return Err(cap_error(
+                unit,
+                "plan_nodes",
+                self.plan_nodes,
+                caps.plan_nodes,
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    fn add_instruction(
+        &mut self,
+        caps: Caps,
+        span: ast::Span,
+        unit: &Unit,
+    ) -> Result<(), PlanError> {
+        self.instructions = self.instructions.saturating_add(1);
+        if self.instructions > caps.instructions {
+            return Err(cap_error(
+                unit,
+                "instructions",
+                self.instructions,
+                caps.instructions,
+                span,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A resolver-backed shadow gate over every direct call in the unit, including
+/// calls inside function bodies that the strict profile refuses later. It uses
+/// resolver binding identity, never spelling lookup of a scope.
+fn scan_shadowed_builtin_calls(unit: &Unit, profile: &Profile) -> Result<(), PlanError> {
+    fn walk_block(unit: &Unit, profile: &Profile, block: &ast::Block) -> Result<(), PlanError> {
+        for stmt in &block.stmts {
+            walk_stmt(unit, profile, stmt)?;
+        }
+        Ok(())
+    }
+
+    fn walk_stmt(unit: &Unit, profile: &Profile, stmt: &ast::Stmt) -> Result<(), PlanError> {
+        match stmt {
+            ast::Stmt::Do { body, .. } => walk_block(unit, profile, body),
+            ast::Stmt::While { cond, body, .. } => {
+                walk_expr(unit, profile, cond)?;
+                walk_block(unit, profile, body)
+            }
+            ast::Stmt::Repeat { body, until, .. } => {
+                walk_block(unit, profile, body)?;
+                walk_expr(unit, profile, until)
+            }
+            ast::Stmt::If {
+                arms, else_body, ..
+            } => {
+                for arm in arms {
+                    walk_expr(unit, profile, &arm.cond)?;
+                    walk_block(unit, profile, &arm.body)?;
+                }
+                if let Some(body) = else_body {
+                    walk_block(unit, profile, body)?;
+                }
+                Ok(())
+            }
+            ast::Stmt::NumericFor {
+                start,
+                limit,
+                step,
+                body,
+                ..
+            } => {
+                walk_expr(unit, profile, start)?;
+                walk_expr(unit, profile, limit)?;
+                if let Some(step) = step {
+                    walk_expr(unit, profile, step)?;
+                }
+                walk_block(unit, profile, body)
+            }
+            ast::Stmt::GenericFor { iters, body, .. } => {
+                for iter in &iters.exprs {
+                    walk_expr(unit, profile, iter)?;
+                }
+                walk_block(unit, profile, body)
+            }
+            ast::Stmt::Local { values, .. } => {
+                for value in &values.exprs {
+                    walk_expr(unit, profile, value)?;
+                }
+                Ok(())
+            }
+            ast::Stmt::LocalFunction { func, .. } => walk_func(unit, profile, func),
+            ast::Stmt::Function { body, .. } => walk_func(unit, profile, body),
+            ast::Stmt::Assign {
+                targets, values, ..
+            } => {
+                for target in targets {
+                    walk_target(unit, profile, target)?;
+                }
+                for value in &values.exprs {
+                    walk_expr(unit, profile, value)?;
+                }
+                Ok(())
+            }
+            ast::Stmt::CompoundAssign { target, value, .. } => {
+                walk_target(unit, profile, target)?;
+                walk_expr(unit, profile, value)
+            }
+            ast::Stmt::Call { call, .. } => walk_expr(unit, profile, call),
+            ast::Stmt::Return { values, .. } => {
+                for value in &values.exprs {
+                    walk_expr(unit, profile, value)?;
+                }
+                Ok(())
+            }
+            ast::Stmt::Empty { .. }
+            | ast::Stmt::Label { .. }
+            | ast::Stmt::Goto { .. }
+            | ast::Stmt::Break { .. }
+            | ast::Stmt::Continue { .. } => Ok(()),
+        }
+    }
+
+    fn walk_func(unit: &Unit, profile: &Profile, func: &ast::FuncBody) -> Result<(), PlanError> {
+        walk_block(unit, profile, &func.body)
+    }
+
+    fn walk_target(
+        unit: &Unit,
+        profile: &Profile,
+        target: &ast::AssignTarget,
+    ) -> Result<(), PlanError> {
+        match target {
+            ast::AssignTarget::Name(_) => Ok(()),
+            ast::AssignTarget::Index { table, key, .. } => {
+                walk_expr(unit, profile, table)?;
+                walk_expr(unit, profile, key)
+            }
+            ast::AssignTarget::Field { table, .. } => walk_expr(unit, profile, table),
+        }
+    }
+
+    fn walk_expr(unit: &Unit, profile: &Profile, expr: &ast::Expr) -> Result<(), PlanError> {
+        if let ast::Expr::SuffixChain { base, steps, .. } = expr
+            && let ast::Expr::Name { span, name } = base.as_ref()
+            && let [
+                ast::Suffix::Call {
+                    args: ast::Args::List(list),
+                    nav: false,
+                    ..
+                },
+            ] = steps.as_slice()
+        {
+            let spelling = std::str::from_utf8(&name.bytes).ok();
+            if let Some(spelling) = spelling
+                && profile.is_builtin_spelling(spelling)
+                && let Some(use_site) = unit.use_at(*span)
+                && let Some(binding) = use_site.binding
+            {
+                return Err(error(
+                    unit,
+                    Phase::Plan,
+                    *span,
+                    PlanErrorKind::ShadowedBuiltin {
+                        spelling: spelling.to_string(),
+                        binding,
+                    },
+                ));
+            }
+            for arg in &list.exprs {
+                walk_expr(unit, profile, arg)?;
+            }
+            return Ok(());
+        }
+        match expr {
+            ast::Expr::Paren { inner, .. } => walk_expr(unit, profile, inner),
+            ast::Expr::Unary { expr, .. } => walk_expr(unit, profile, expr),
+            ast::Expr::Binary { left, right, .. } => {
+                walk_expr(unit, profile, left)?;
+                walk_expr(unit, profile, right)
+            }
+            ast::Expr::BinaryChain { base, steps, .. } => {
+                walk_expr(unit, profile, base)?;
+                for step in steps {
+                    walk_expr(unit, profile, &step.expr)?;
+                }
+                Ok(())
+            }
+            ast::Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                walk_expr(unit, profile, cond)?;
+                walk_expr(unit, profile, then_expr)?;
+                walk_expr(unit, profile, else_expr)
+            }
+            ast::Expr::SuffixChain { base, steps, .. } => {
+                walk_expr(unit, profile, base)?;
+                for step in steps {
+                    match step {
+                        ast::Suffix::Field { .. } => {}
+                        ast::Suffix::Index { key, .. } => walk_expr(unit, profile, key)?,
+                        ast::Suffix::Call { args, .. } | ast::Suffix::Method { args, .. } => {
+                            match args {
+                                ast::Args::List(list) => {
+                                    for arg in &list.exprs {
+                                        walk_expr(unit, profile, arg)?;
+                                    }
+                                }
+                                ast::Args::String { .. } => {}
+                                ast::Args::Table { fields, .. } => {
+                                    for field in fields {
+                                        walk_field(unit, profile, field)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ast::Expr::Function { body, .. } => walk_func(unit, profile, body),
+            ast::Expr::ShortFunction { body, .. } => match body.as_ref() {
+                ast::ShortBody::Expr(inner) => walk_expr(unit, profile, inner),
+                ast::ShortBody::Block(block) => walk_block(unit, profile, block),
+            },
+            ast::Expr::Table { fields, .. } => {
+                for field in fields {
+                    walk_field(unit, profile, field)?;
+                }
+                Ok(())
+            }
+            ast::Expr::Nil { .. }
+            | ast::Expr::Bool { .. }
+            | ast::Expr::Number { .. }
+            | ast::Expr::String { .. }
+            | ast::Expr::Vararg { .. }
+            | ast::Expr::Name { .. } => Ok(()),
+        }
+    }
+
+    fn walk_field(unit: &Unit, profile: &Profile, field: &ast::Field) -> Result<(), PlanError> {
+        match field {
+            ast::Field::Index { key, value, .. } => {
+                walk_expr(unit, profile, key)?;
+                walk_expr(unit, profile, value)
+            }
+            ast::Field::Name { value, .. } | ast::Field::Item { value, .. } => {
+                walk_expr(unit, profile, value)
+            }
+        }
+    }
+
+    walk_block(unit, profile, &unit.chunk.body)
+}
+
+struct Planner<'a> {
+    unit: &'a Unit,
+    catalog: &'a HostApiCatalog,
+    profile: &'a Profile,
+    budget: Budget,
+    bindings: Vec<BindingPlan>,
+    sites: Vec<SitePlan>,
+    calls: Vec<HostCallPlan>,
+    scopes: Vec<Vec<BindingId>>,
+    block_depth: u32,
+    max_roots: u32,
+    ignored_slot_charged: bool,
+}
+
+/// Private mutable plan. It has no public constructor, no public field and no
+/// emitter input; [`validate_plan`] consumes it.
+#[derive(Debug)]
+pub struct PlanDraft {
+    profile_id: &'static str,
+    caps: Caps,
+    chunk: BlockPlan,
+    bindings: Vec<BindingPlan>,
+    sites: Vec<SitePlan>,
+    calls: Vec<HostCallPlan>,
+    budget: Budget,
+    positions: LineMap,
+    source: Arc<str>,
+    target_overrides: Vec<(SiteId, HostTarget)>,
+}
+
+/// A validated plan. Fields are private and there is no mutable accessor, so
+/// parent tests and the sibling emitter can only read it. The seal marker
+/// cannot be named outside this module.
+#[derive(Debug)]
+pub struct PlannedUnit {
+    profile_id: &'static str,
+    caps: Caps,
+    chunk: BlockPlan,
+    bindings: Vec<BindingPlan>,
+    sites: Vec<SitePlan>,
+    calls: Vec<HostCallPlan>,
+    budget: Budget,
+    positions: LineMap,
+    source: Arc<str>,
+    seal: Seal,
+}
+
+#[derive(Debug)]
+struct Seal;
+
+impl PlannedUnit {
+    pub fn profile_id(&self) -> &'static str {
+        self.profile_id
+    }
+
+    pub fn caps(&self) -> Caps {
+        self.caps
+    }
+
+    pub fn chunk(&self) -> &BlockPlan {
+        &self.chunk
+    }
+
+    pub fn bindings(&self) -> &[BindingPlan] {
+        &self.bindings
+    }
+
+    pub fn sites(&self) -> &[SitePlan] {
+        &self.sites
+    }
+
+    pub fn calls(&self) -> &[HostCallPlan] {
+        &self.calls
+    }
+
+    pub fn budget(&self) -> Budget {
+        self.budget
+    }
+
+    pub fn position(&self, span: ast::Span) -> Option<Position> {
+        self.positions.position(span)
+    }
+
+    pub fn call(&self, call: HostCallId) -> Option<&HostCallPlan> {
+        self.calls
+            .get(call as usize)
+            .filter(|candidate| candidate.id == call)
+    }
+
+    /// Project the exact import list from the planned host calls, in first-use
+    /// order. Same name with a different exact schema is refused rather than
+    /// collapsed by name or arity.
+    pub fn project_imports(&self) -> Result<Vec<PlannedImport>, PlanError> {
+        project_imports(&self.calls, &self.positions)
+    }
+}
+
+pub fn plan(
+    unit: &Unit,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+) -> Result<PlanDraft, PlanError> {
+    if unit.source_len() > profile.caps.source_bytes {
+        return Err(cap_error(
+            unit,
+            "source_bytes",
+            unit.source_len(),
+            profile.caps.source_bytes,
+            ast::Span::new(0, unit.source_len() as usize),
+        ));
+    }
+    let max_roots = profile.caps.collection_roots.min(S1A_ROOT_SLOTS);
+    work_probe::note_shadow();
+    scan_shadowed_builtin_calls(unit, profile)?;
+    let mut planner = Planner {
+        unit,
+        catalog,
+        profile,
+        budget: Budget {
+            source_bytes: unit.source_len(),
+            ..Budget::default()
+        },
+        bindings: Vec::new(),
+        sites: Vec::new(),
+        calls: Vec::new(),
+        scopes: Vec::new(),
+        block_depth: 0,
+        max_roots,
+        ignored_slot_charged: false,
+    };
+    let chunk = planner.plan_block(&unit.chunk.body, true)?;
+    Ok(PlanDraft {
+        profile_id: profile.id,
+        caps: profile.caps,
+        chunk,
+        bindings: planner.bindings,
+        sites: planner.sites,
+        calls: planner.calls,
+        budget: planner.budget,
+        positions: unit.lines.clone(),
+        source: Arc::clone(&unit.source),
+        target_overrides: Vec::new(),
+    })
+}
+
+impl<'a> Planner<'a> {
+    fn err(&self, span: ast::Span, kind: PlanErrorKind) -> PlanError {
+        error(self.unit, Phase::Plan, span, kind)
+    }
+
+    fn unsupported_stmt(&self, span: ast::Span, shape: &'static str) -> PlanError {
+        self.err(span, PlanErrorKind::UnsupportedStatement { shape })
+    }
+
+    fn unsupported_expr(&self, span: ast::Span, shape: &'static str) -> PlanError {
+        self.err(span, PlanErrorKind::UnsupportedExpression { shape })
+    }
+
+    fn unsupported_call(&self, span: ast::Span, shape: &'static str) -> PlanError {
+        self.err(span, PlanErrorKind::UnsupportedCall { shape })
+    }
+
+    fn unsupported_target(&self, span: ast::Span, shape: &'static str) -> PlanError {
+        self.err(span, PlanErrorKind::UnsupportedTarget { shape })
+    }
+
+    fn add_ast(&mut self, span: ast::Span) -> Result<(), PlanError> {
+        work_probe::note_plan_step();
+        self.budget.add_ast(self.profile.caps, span, self.unit)
+    }
+
+    fn add_plan_node(&mut self, span: ast::Span) -> Result<(), PlanError> {
+        self.budget
+            .add_plan_node(self.profile.caps, span, self.unit)
+    }
+
+    fn add_instruction(&mut self, span: ast::Span) -> Result<(), PlanError> {
+        self.budget
+            .add_instruction(self.profile.caps, span, self.unit)
+    }
+
+    fn charge_ignored_slot(&mut self, span: ast::Span) -> Result<(), PlanError> {
+        if self.ignored_slot_charged {
+            return Ok(());
+        }
+        self.ignored_slot_charged = true;
+        self.budget.add_local(self.profile.caps, span, self.unit)
+    }
+
+    fn push_call(
+        &mut self,
+        span: ast::Span,
+        origin: HostOrigin,
+        target: HostTarget,
+    ) -> Result<HostCallId, PlanError> {
+        let position = diagnostic_position(self.unit, span);
+        self.budget
+            .add_host_call(self.profile.caps, span, self.unit)?;
+        let id = u32::try_from(self.calls.len()).unwrap_or(u32::MAX);
+        self.calls.push(HostCallPlan {
+            id,
+            span,
+            line: position.line,
+            column: position.column,
+            origin,
+            target,
+        });
+        Ok(id)
+    }
+
+    fn compiler_call(&mut self, op: CompilerOp, span: ast::Span) -> Result<HostCallId, PlanError> {
+        let Some(spec) = self.profile.compiler_op(op) else {
+            return Err(self.err(
+                span,
+                PlanErrorKind::MissingCatalogEntry {
+                    name: op.name().to_string(),
+                },
+            ));
+        };
+        let position = diagnostic_position(self.unit, span);
+        let target = resolve_target(self.catalog, self.profile, spec.name, span, position)?;
+        self.push_call(span, HostOrigin::Compiler(op), target)
+    }
+
+    fn plan_block(&mut self, block: &ast::Block, top: bool) -> Result<BlockPlan, PlanError> {
+        self.scopes.push(Vec::new());
+        let mut stmts = Vec::with_capacity(block.stmts.len());
+        let last = block.stmts.len().saturating_sub(1);
+        for (index, stmt) in block.stmts.iter().enumerate() {
+            stmts.push(self.plan_stmt(stmt, top, index == last)?);
+        }
+        self.scopes.pop();
+        Ok(BlockPlan {
+            span: block.span,
+            stmts,
+        })
+    }
+
+    fn plan_stmt(
+        &mut self,
+        stmt: &ast::Stmt,
+        top: bool,
+        is_last: bool,
+    ) -> Result<PlanStmt, PlanError> {
+        let span = stmt_span(stmt);
+        self.add_ast(span)?;
+        match stmt {
+            ast::Stmt::Empty { span } => {
+                self.add_plan_node(*span)?;
+                Ok(PlanStmt::Skipped {
+                    span: *span,
+                    reason: SkipReason::EmptyStatement,
+                })
+            }
+            ast::Stmt::Local {
+                span,
+                names,
+                values,
+            } => {
+                if names.len() != 1 || values.exprs.len() != 1 {
+                    return Err(self.unsupported_stmt(*span, "local declaration width"));
+                }
+                let name = &names[0];
+                if name.const_binding {
+                    return Err(self.unsupported_stmt(name.name.span, "const local"));
+                }
+                let value = self.plan_table_literal(&values.exprs[0])?;
+                self.add_plan_node(*span)?;
+                let binding = self.declare_binding(&name.name)?;
+                self.add_instruction(*span)?;
+                Ok(PlanStmt::Local {
+                    span: *span,
+                    binding,
+                    value,
+                })
+            }
+            ast::Stmt::Assign {
+                span,
+                targets,
+                values,
+            } => {
+                if targets.len() != 1 || values.exprs.len() != 1 {
+                    return Err(self.unsupported_stmt(*span, "assignment width"));
+                }
+                let target = self.plan_target(&targets[0])?;
+                let value = self.plan_value(&values.exprs[0])?;
+                self.add_plan_node(*span)?;
+                self.charge_ignored_slot(*span)?;
+                let edge = self.compiler_call(CompilerOp::SetEdge, target.span())?;
+                self.add_instruction(*span)?;
+                Ok(PlanStmt::Assign {
+                    span: *span,
+                    target,
+                    value,
+                    edge,
+                })
+            }
+            ast::Stmt::Call { span, call } => {
+                let call_expr = self.plan_call_expr(call, SiteOrigin::CallStatement)?;
+                self.add_plan_node(*span)?;
+                self.charge_ignored_slot(*span)?;
+                self.add_instruction(*span)?;
+                Ok(PlanStmt::Call {
+                    span: *span,
+                    call: call_expr,
+                })
+            }
+            ast::Stmt::Return { span, values } => {
+                if !top || self.block_depth != 0 {
+                    return Err(self.unsupported_stmt(*span, "return inside do"));
+                }
+                if !is_last {
+                    return Err(self.unsupported_stmt(*span, "return with following statement"));
+                }
+                if values.exprs.len() != 1 {
+                    return Err(self.unsupported_stmt(*span, "return width"));
+                }
+                let value = self.plan_return_value(&values.exprs[0])?;
+                self.add_plan_node(*span)?;
+                self.add_instruction(*span)?;
+                let finish = self.compiler_call(CompilerOp::ReturnScalar, *span)?;
+                Ok(PlanStmt::Return {
+                    span: *span,
+                    value,
+                    finish,
+                })
+            }
+            ast::Stmt::Do { span, body } => {
+                self.add_plan_node(*span)?;
+                self.block_depth += 1;
+                if self.block_depth > self.profile.caps.blocks {
+                    return Err(cap_error(
+                        self.unit,
+                        "blocks",
+                        self.block_depth,
+                        self.profile.caps.blocks,
+                        *span,
+                    ));
+                }
+                self.budget.add_block(self.profile.caps, *span, self.unit)?;
+                let block = self.plan_block(body, false)?;
+                self.block_depth -= 1;
+                Ok(PlanStmt::Do { span: *span, block })
+            }
+            ast::Stmt::Function { span, name, .. } => {
+                if let ([first], None) = (name.segments.as_slice(), &name.method) {
+                    match self
+                        .unit
+                        .use_at(first.span)
+                        .and_then(|use_site| use_site.binding)
+                    {
+                        Some(_) => {
+                            return Err(self.unsupported_stmt(
+                                *span,
+                                "function declaration assigning a local",
+                            ));
+                        }
+                        None => {
+                            let spelling = String::from_utf8_lossy(&first.bytes).into_owned();
+                            if self.profile.is_builtin_spelling(&spelling) {
+                                return Err(
+                                    self.err(first.span, PlanErrorKind::BuiltinWrite { spelling })
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(self.unsupported_stmt(*span, "function declaration"))
+            }
+            ast::Stmt::While { span, .. } => Err(self.unsupported_stmt(*span, "while")),
+            ast::Stmt::Repeat { span, .. } => Err(self.unsupported_stmt(*span, "repeat")),
+            ast::Stmt::If { span, .. } => Err(self.unsupported_stmt(*span, "if")),
+            ast::Stmt::NumericFor { span, .. } => Err(self.unsupported_stmt(*span, "numeric for")),
+            ast::Stmt::GenericFor { span, .. } => Err(self.unsupported_stmt(*span, "generic for")),
+            ast::Stmt::LocalFunction { span, .. } => {
+                Err(self.unsupported_stmt(*span, "local function"))
+            }
+            ast::Stmt::CompoundAssign { span, .. } => {
+                Err(self.unsupported_stmt(*span, "compound assignment"))
+            }
+            ast::Stmt::Label { span, .. } => Err(self.unsupported_stmt(*span, "label")),
+            ast::Stmt::Goto { span, .. } => Err(self.unsupported_stmt(*span, "goto")),
+            ast::Stmt::Break { .. } => Err(self.unsupported_stmt(span, "break")),
+            ast::Stmt::Continue { .. } => Err(self.unsupported_stmt(span, "continue")),
+        }
+    }
+
+    fn plan_table_literal(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        let ast::Expr::Table { span, fields } = expr else {
+            return Err(self.unsupported_expr(expr.span(), "non-table local initializer"));
+        };
+        if !fields.is_empty() {
+            return Err(self.unsupported_expr(*span, "non-empty table constructor"));
+        }
+        self.add_ast(*span)?;
+        self.add_plan_node(*span)?;
+        let alloc = self.compiler_call(CompilerOp::NewTable, *span)?;
+        Ok(ExprPlan::Table { span: *span, alloc })
+    }
+
+    fn plan_value(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        match expr {
+            ast::Expr::Table { .. } => self.plan_table_literal(expr),
+            ast::Expr::String { span, bytes } => {
+                let value = String::from_utf8(bytes.clone())
+                    .map_err(|_| self.unsupported_expr(*span, "non-UTF-8 string literal"))?;
+                self.add_ast(*span)?;
+                self.add_plan_node(*span)?;
+                Ok(ExprPlan::String { span: *span, value })
+            }
+            ast::Expr::Number { span, raw, kind } => {
+                if !matches!(kind, ast::NumberKind::Integer | ast::NumberKind::Float) {
+                    return Err(self.unsupported_expr(*span, "non-decimal number literal"));
+                }
+                let value = raw
+                    .parse::<f64>()
+                    .map_err(|_| self.unsupported_expr(*span, "unparseable number literal"))?;
+                self.add_ast(*span)?;
+                self.add_plan_node(*span)?;
+                Ok(ExprPlan::Number { span: *span, value })
+            }
+            ast::Expr::Bool { span, value } => {
+                self.add_ast(*span)?;
+                self.add_plan_node(*span)?;
+                Ok(ExprPlan::Bool {
+                    span: *span,
+                    value: *value,
+                })
+            }
+            ast::Expr::Nil { span } => {
+                self.add_ast(*span)?;
+                self.add_plan_node(*span)?;
+                Ok(ExprPlan::Nil { span: *span })
+            }
+            ast::Expr::Name { span, name } => self.plan_local_name(*span, name),
+            other => Err(self.unsupported_expr(other.span(), "value expression")),
+        }
+    }
+
+    fn plan_local_name(
+        &mut self,
+        span: ast::Span,
+        _name: &ast::Name,
+    ) -> Result<ExprPlan, PlanError> {
+        let Some(use_site) = self.unit.use_at(span) else {
+            return Err(self.err(
+                span,
+                PlanErrorKind::ForeignBinding {
+                    binding: usize::MAX,
+                },
+            ));
+        };
+        let Some(binding) = use_site.binding else {
+            return Err(self.unsupported_expr(span, "global name value"));
+        };
+        if use_site.function_id != 0 {
+            return Err(self.unsupported_expr(span, "captured name value"));
+        }
+        if binding >= self.bindings.len() {
+            return Err(self.err(span, PlanErrorKind::ForeignBinding { binding }));
+        }
+        self.add_ast(span)?;
+        self.add_plan_node(span)?;
+        Ok(ExprPlan::Local {
+            span,
+            binding,
+            use_span: use_site.span,
+        })
+    }
+
+    fn plan_target(&mut self, target: &ast::AssignTarget) -> Result<TargetPlan, PlanError> {
+        match target {
+            ast::AssignTarget::Name(name) => {
+                let spelling = String::from_utf8_lossy(&name.bytes).into_owned();
+                match self
+                    .unit
+                    .use_at(name.span)
+                    .and_then(|use_site| use_site.binding)
+                {
+                    Some(_) => {
+                        Err(self.unsupported_target(name.span, "local name assignment target"))
+                    }
+                    None if self.profile.is_builtin_spelling(&spelling) => {
+                        Err(self.err(name.span, PlanErrorKind::BuiltinWrite { spelling }))
+                    }
+                    None => {
+                        Err(self.unsupported_target(name.span, "global name assignment target"))
+                    }
+                }
+            }
+            ast::AssignTarget::Field {
+                span,
+                table,
+                name,
+                nav,
+            } => {
+                if *nav {
+                    return Err(self.unsupported_target(*span, "optional field target"));
+                }
+                let base = self.plan_target_base(table)?;
+                let field = String::from_utf8(name.bytes.clone())
+                    .map_err(|_| self.unsupported_target(*span, "non-UTF-8 field name"))?;
+                self.add_ast(*span)?;
+                self.add_plan_node(*span)?;
+                Ok(TargetPlan::Field {
+                    span: *span,
+                    table: Box::new(base),
+                    name: field,
+                })
+            }
+            ast::AssignTarget::Index {
+                span,
+                table,
+                key,
+                nav,
+            } => {
+                if *nav {
+                    return Err(self.unsupported_target(*span, "optional index target"));
+                }
+                let base = self.plan_target_base(table)?;
+                let key = self.plan_index_key(key)?;
+                self.add_ast(*span)?;
+                self.add_plan_node(*span)?;
+                Ok(TargetPlan::Index {
+                    span: *span,
+                    table: Box::new(base),
+                    key: Box::new(key),
+                })
+            }
+        }
+    }
+
+    fn plan_target_base(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        match expr {
+            ast::Expr::Name { span, name } => {
+                let use_site = self.unit.use_at(*span).ok_or_else(|| {
+                    self.err(
+                        *span,
+                        PlanErrorKind::ForeignBinding {
+                            binding: usize::MAX,
+                        },
+                    )
+                })?;
+                let Some(binding) = use_site.binding else {
+                    let spelling = String::from_utf8_lossy(&name.bytes);
+                    if spelling == "_G" || spelling == "_ENV" {
+                        return Err(self.unsupported_target(*span, "global _G/_ENV receiver"));
+                    }
+                    return Err(self.unsupported_target(*span, "non-local target receiver"));
+                };
+                if binding >= self.bindings.len() || use_site.function_id != 0 {
+                    return Err(self.err(*span, PlanErrorKind::ForeignBinding { binding }));
+                }
+                self.plan_local_name(*span, name)
+            }
+            other => Err(self.unsupported_target(other.span(), "non-local target receiver")),
+        }
+    }
+
+    fn plan_index_key(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        match expr {
+            ast::Expr::String { .. } | ast::Expr::Number { .. } => self.plan_value(expr),
+            other => Err(self.unsupported_target(other.span(), "non-literal index key")),
+        }
+    }
+
+    fn plan_call_expr(
+        &mut self,
+        expr: &ast::Expr,
+        origin: SiteOrigin,
+    ) -> Result<ExprPlan, PlanError> {
+        let ast::Expr::SuffixChain { span, base, steps } = expr else {
+            return Err(self.unsupported_call(expr.span(), "non-chain call expression"));
+        };
+        let ast::Expr::Name {
+            span: callee_span,
+            name,
+        } = base.as_ref()
+        else {
+            return Err(self.unsupported_call(*span, "non-name callee"));
+        };
+        let [
+            ast::Suffix::Call {
+                args: ast::Args::List(list),
+                nav: false,
+                ..
+            },
+        ] = steps.as_slice()
+        else {
+            return Err(self.unsupported_call(*span, "method or complex call chain"));
+        };
+        let spelling = std::str::from_utf8(&name.bytes)
+            .map_err(|_| self.unsupported_call(*callee_span, "non-UTF-8 callee"))?
+            .to_string();
+        let use_site = self.unit.use_at(*callee_span).ok_or_else(|| {
+            self.err(
+                *callee_span,
+                PlanErrorKind::ForeignBinding {
+                    binding: usize::MAX,
+                },
+            )
+        })?;
+        if let Some(binding) = use_site.binding {
+            if self.profile.is_builtin_spelling(&spelling) {
+                return Err(self.err(
+                    *callee_span,
+                    PlanErrorKind::ShadowedBuiltin { spelling, binding },
+                ));
+            }
+            return Err(self.unsupported_call(*callee_span, "lexically bound callee"));
+        }
+        let Some(rule) = self.profile.builtin(&spelling) else {
+            if spelling == "require" {
+                let spec_span = list.exprs.first().map(ast::Expr::span).unwrap_or(*span);
+                return Err(self.err(
+                    spec_span,
+                    PlanErrorKind::ImportRefused {
+                        spec: self.unit.text(spec_span).to_string(),
+                    },
+                ));
+            }
+            return Err(self.unsupported_call(*callee_span, "unknown callee"));
+        };
+        self.add_ast(*span)?;
+        self.add_plan_node(*span)?;
+        self.add_ast(*callee_span)?;
+        self.add_plan_node(*callee_span)?;
+        let callee = ExprPlan::GlobalName {
+            span: *callee_span,
+            name: spelling.clone(),
+        };
+        let mut args = Vec::with_capacity(list.exprs.len());
+        for arg in &list.exprs {
+            args.push(self.plan_value(arg)?);
+        }
+        let position = diagnostic_position(self.unit, *callee_span);
+        match rule.op {
+            BuiltinOp::SetMetatable => {
+                if args.len() != 2 {
+                    return Err(self.err(
+                        *span,
+                        PlanErrorKind::WrongArity {
+                            expected: 2,
+                            actual: args.len(),
+                        },
+                    ));
+                }
+                if !matches!(args[0], ExprPlan::Local { .. })
+                    || !matches!(args[1], ExprPlan::Local { .. } | ExprPlan::Nil { .. })
+                {
+                    return Err(self.unsupported_call(*span, "setmetatable argument shape"));
+                }
+            }
+            BuiltinOp::CollectGarbageCollect => {
+                if args.len() != 1 {
+                    return Err(self.err(
+                        *span,
+                        PlanErrorKind::WrongArity {
+                            expected: 1,
+                            actual: args.len(),
+                        },
+                    ));
+                }
+                let ExprPlan::String { value, .. } = &args[0] else {
+                    return Err(self.unsupported_call(*span, "non-literal collectgarbage mode"));
+                };
+                if value != "collect" {
+                    return Err(self.unsupported_call(*span, "collectgarbage mode"));
+                }
+            }
+            BuiltinOp::RawLen => {
+                if args.len() != 1 {
+                    return Err(self.err(
+                        *span,
+                        PlanErrorKind::WrongArity {
+                            expected: 1,
+                            actual: args.len(),
+                        },
+                    ));
+                }
+                if !matches!(args[0], ExprPlan::Local { .. }) {
+                    return Err(self.unsupported_call(*span, "rawlen argument shape"));
+                }
+            }
+        }
+        self.budget
+            .add_call_site(self.profile.caps, *span, self.unit)?;
+        let target = resolve_target(
+            self.catalog,
+            self.profile,
+            rule.target.name,
+            *span,
+            position,
+        )?;
+        let id = u32::try_from(self.sites.len()).unwrap_or(u32::MAX);
+        let call = self.push_call(*span, HostOrigin::Source(id), target)?;
+        let roots = if rule.op == BuiltinOp::CollectGarbageCollect {
+            self.scopes.iter().flatten().copied().collect()
+        } else {
+            Vec::new()
+        };
+        let root_count = u32::try_from(roots.len()).unwrap_or(u32::MAX);
+        if root_count > self.max_roots {
+            return Err(cap_error(
+                self.unit,
+                "collection_roots",
+                root_count,
+                self.max_roots,
+                *span,
+            ));
+        }
+        self.sites.push(SitePlan {
+            id,
+            span: *span,
+            callee_span: *callee_span,
+            line: position.line,
+            column: position.column,
+            origin,
+            call,
+            callee,
+            args,
+            decision: SiteDecision::Admit(rule.op),
+            roots,
+        });
+        Ok(ExprPlan::Call {
+            span: *span,
+            site: id,
+        })
+    }
+
+    fn plan_return_value(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        let value = self.plan_call_expr(expr, SiteOrigin::ReturnValue)?;
+        let ExprPlan::Call { site, .. } = value else {
+            return Err(self.unsupported_expr(expr.span(), "non-call return value"));
+        };
+        let Some(planned) = self.sites.get(site as usize) else {
+            return Err(self.unsupported_expr(expr.span(), "return site out of range"));
+        };
+        if !matches!(planned.decision, SiteDecision::Admit(BuiltinOp::RawLen)) {
+            return Err(self.unsupported_expr(expr.span(), "return call is not rawlen"));
+        }
+        Ok(value)
+    }
+
+    fn declare_binding(&mut self, name: &ast::Name) -> Result<BindingId, PlanError> {
+        let Some(binding) = self
+            .unit
+            .resolution
+            .bindings
+            .iter()
+            .position(|binding| binding.span == name.span && binding.name == name.bytes)
+        else {
+            return Err(self.err(
+                name.span,
+                PlanErrorKind::ForeignBinding {
+                    binding: usize::MAX,
+                },
+            ));
+        };
+        let resolved = &self.unit.resolution.bindings[binding];
+        if resolved.function_id != 0 || resolved.kind != resolve::BindingKind::Local {
+            return Err(self.unsupported_stmt(name.span, "non-chunk local binding"));
+        }
+        if binding != self.bindings.len() {
+            return Err(self.err(
+                name.span,
+                PlanErrorKind::LocalDeclarationMismatch { binding },
+            ));
+        }
+        self.budget
+            .add_binding(self.profile.caps, name.span, self.unit)?;
+        self.bindings.push(BindingPlan {
+            id: binding,
+            name: String::from_utf8_lossy(&name.bytes).into_owned(),
+            decl_span: name.span,
+            scope_id: resolved.scope_id,
+            kind: BindingKindPlan::Local,
+            visible_from: resolved.visible_from,
+            visible_to: resolved.visible_to,
+        });
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.push(binding);
+        }
+        Ok(binding)
+    }
+}
+
+fn stmt_span(stmt: &ast::Stmt) -> ast::Span {
+    match stmt {
+        ast::Stmt::Empty { span }
+        | ast::Stmt::Do { span, .. }
+        | ast::Stmt::While { span, .. }
+        | ast::Stmt::Repeat { span, .. }
+        | ast::Stmt::If { span, .. }
+        | ast::Stmt::NumericFor { span, .. }
+        | ast::Stmt::GenericFor { span, .. }
+        | ast::Stmt::Local { span, .. }
+        | ast::Stmt::LocalFunction { span, .. }
+        | ast::Stmt::Function { span, .. }
+        | ast::Stmt::Assign { span, .. }
+        | ast::Stmt::CompoundAssign { span, .. }
+        | ast::Stmt::Call { span, .. }
+        | ast::Stmt::Label { span, .. }
+        | ast::Stmt::Goto { span, .. }
+        | ast::Stmt::Break { span }
+        | ast::Stmt::Continue { span }
+        | ast::Stmt::Return { span, .. } => *span,
+    }
+}
+
+/// Exact structural node kinds. The AST walker and the plan walker emit the
+/// same kind for the same admitted node; the sequences must match one-to-one
+/// in kind and span.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NodeKind {
+    StmtEmpty,
+    StmtLocal,
+    StmtAssign,
+    StmtCall,
+    StmtReturn,
+    StmtDo,
+    ExprNil,
+    ExprBool(bool),
+    ExprNumber(u64),
+    ExprString(Vec<u8>),
+    ExprName,
+    ExprTable,
+    ExprCall,
+    TargetName,
+    TargetField(Vec<u8>),
+    TargetIndex,
+    FieldIndex,
+    FieldName,
+    FieldItem,
+    AstOther(&'static str),
+}
+
+fn ast_block_shape(block: &ast::Block, out: &mut Vec<(NodeKind, ast::Span)>) {
+    for stmt in &block.stmts {
+        match stmt {
+            ast::Stmt::Empty { span } => out.push((NodeKind::StmtEmpty, *span)),
+            ast::Stmt::Local { span, values, .. } => {
+                out.push((NodeKind::StmtLocal, *span));
+                for value in &values.exprs {
+                    ast_expr_shape(value, out);
+                }
+            }
+            ast::Stmt::Assign {
+                span,
+                targets,
+                values,
+                ..
+            } => {
+                out.push((NodeKind::StmtAssign, *span));
+                for target in targets {
+                    ast_target_shape(target, out);
+                }
+                for value in &values.exprs {
+                    ast_expr_shape(value, out);
+                }
+            }
+            ast::Stmt::Call { span, call } => {
+                out.push((NodeKind::StmtCall, *span));
+                ast_expr_shape(call, out);
+            }
+            ast::Stmt::Return { span, values, .. } => {
+                out.push((NodeKind::StmtReturn, *span));
+                for value in &values.exprs {
+                    ast_expr_shape(value, out);
+                }
+            }
+            ast::Stmt::Do { span, body } => {
+                out.push((NodeKind::StmtDo, *span));
+                ast_block_shape(body, out);
+            }
+            other => out.push((NodeKind::AstOther("stmt"), stmt_span(other))),
+        }
+    }
+}
+
+fn ast_target_shape(target: &ast::AssignTarget, out: &mut Vec<(NodeKind, ast::Span)>) {
+    match target {
+        ast::AssignTarget::Name(name) => out.push((NodeKind::TargetName, name.span)),
+        ast::AssignTarget::Field {
+            span, table, name, ..
+        } => {
+            out.push((NodeKind::TargetField(name.bytes.clone()), *span));
+            ast_expr_shape(table, out);
+        }
+        ast::AssignTarget::Index {
+            span, table, key, ..
+        } => {
+            out.push((NodeKind::TargetIndex, *span));
+            ast_expr_shape(table, out);
+            ast_expr_shape(key, out);
+        }
+    }
+}
+
+fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
+    match expr {
+        ast::Expr::Nil { span } => out.push((NodeKind::ExprNil, *span)),
+        ast::Expr::Bool { span, value } => out.push((NodeKind::ExprBool(*value), *span)),
+        ast::Expr::Number { span, raw, .. } => out.push((
+            raw.parse::<f64>()
+                .map_or(NodeKind::AstOther("number"), |value| {
+                    NodeKind::ExprNumber(value.to_bits())
+                }),
+            *span,
+        )),
+        ast::Expr::String { span, bytes } => out.push((NodeKind::ExprString(bytes.clone()), *span)),
+        ast::Expr::Name { span, .. } => out.push((NodeKind::ExprName, *span)),
+        ast::Expr::Table { span, fields } => {
+            out.push((NodeKind::ExprTable, *span));
+            for field in fields {
+                match field {
+                    ast::Field::Index { span, key, value } => {
+                        out.push((NodeKind::FieldIndex, *span));
+                        ast_expr_shape(key, out);
+                        ast_expr_shape(value, out);
+                    }
+                    ast::Field::Name { span, value, .. } => {
+                        out.push((NodeKind::FieldName, *span));
+                        ast_expr_shape(value, out);
+                    }
+                    ast::Field::Item { span, value } => {
+                        out.push((NodeKind::FieldItem, *span));
+                        ast_expr_shape(value, out);
+                    }
+                }
+            }
+        }
+        ast::Expr::SuffixChain { span, base, steps }
+            if matches!(
+                steps.as_slice(),
+                [ast::Suffix::Call {
+                    args: ast::Args::List(_),
+                    nav: false,
+                    ..
+                }]
+            ) =>
+        {
+            out.push((NodeKind::ExprCall, *span));
+            ast_expr_shape(base, out);
+            if let [
+                ast::Suffix::Call {
+                    args: ast::Args::List(list),
+                    ..
+                },
+            ] = steps.as_slice()
+            {
+                for arg in &list.exprs {
+                    ast_expr_shape(arg, out);
+                }
+            }
+        }
+        other => out.push((NodeKind::AstOther("expr"), other.span())),
+    }
+}
+
+fn plan_block_shape(
+    block: &BlockPlan,
+    draft: &PlanDraft,
+    out: &mut Vec<(NodeKind, ast::Span)>,
+) -> Result<(), PlanError> {
+    for stmt in &block.stmts {
+        out.push((stmt.kind(), stmt.span()));
+        match stmt {
+            PlanStmt::Local { value, .. } => plan_expr_shape(value, draft, out)?,
+            PlanStmt::Assign { target, value, .. } => {
+                plan_target_shape(target, draft, out)?;
+                plan_expr_shape(value, draft, out)?;
+            }
+            PlanStmt::Call { call, .. } => plan_expr_shape(call, draft, out)?,
+            PlanStmt::Return { value, .. } => plan_expr_shape(value, draft, out)?,
+            PlanStmt::Do { block, .. } => plan_block_shape(block, draft, out)?,
+            PlanStmt::Skipped { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn plan_target_shape(
+    target: &TargetPlan,
+    draft: &PlanDraft,
+    out: &mut Vec<(NodeKind, ast::Span)>,
+) -> Result<(), PlanError> {
+    out.push((target.kind(), target.span()));
+    match target {
+        TargetPlan::Field { table, .. } => plan_expr_shape(table, draft, out),
+        TargetPlan::Index { table, key, .. } => {
+            plan_expr_shape(table, draft, out)?;
+            plan_expr_shape(key, draft, out)
+        }
+    }
+}
+
+/// Emit the same normalized shape as [`ast_expr_shape`]. A planned call owns
+/// its callee and argument expression plans in the site table, so the walker
+/// expands them here rather than storing duplicate expression nodes.
+fn plan_expr_shape(
+    expr: &ExprPlan,
+    draft: &PlanDraft,
+    out: &mut Vec<(NodeKind, ast::Span)>,
+) -> Result<(), PlanError> {
+    out.push((expr.kind(), expr.span()));
+    if let ExprPlan::Call { site, .. } = expr {
+        let planned = draft.sites.get(*site as usize).ok_or_else(|| {
+            error_from_lines(
+                &draft.positions,
+                expr.span(),
+                Phase::Validate,
+                PlanErrorKind::OutOfRangeReference {
+                    what: "site",
+                    value: u64::from(*site),
+                    len: u32::try_from(draft.sites.len()).unwrap_or(u32::MAX),
+                },
+            )
+        })?;
+        if planned.id != *site {
+            return Err(error_from_lines(
+                &draft.positions,
+                expr.span(),
+                Phase::Validate,
+                PlanErrorKind::MissingSiteReference { site: *site },
+            ));
+        }
+        out.push((planned.callee.kind(), planned.callee.span()));
+        for arg in &planned.args {
+            plan_expr_shape(arg, draft, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_shape(
+    unit: &Unit,
+    ast_shape: &[(NodeKind, ast::Span)],
+    plan_shape: &[(NodeKind, ast::Span)],
+) -> Result<(), PlanError> {
+    let common = ast_shape.len().min(plan_shape.len());
+    for index in 0..common {
+        if ast_shape[index] != plan_shape[index] {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                ast_shape[index].1,
+                PlanErrorKind::ShapeMismatch {
+                    ast_shape: format!("{:?}@{:?}", ast_shape[index].0, ast_shape[index].1),
+                    plan_shape: format!("{:?}@{:?}", plan_shape[index].0, plan_shape[index].1),
+                },
+            ));
+        }
+    }
+    if ast_shape.len() > plan_shape.len() {
+        let span = ast_shape[plan_shape.len()].1;
+        return Err(error(
+            unit,
+            Phase::Validate,
+            span,
+            PlanErrorKind::UnplannedAstNode { span },
+        ));
+    }
+    if plan_shape.len() > ast_shape.len() {
+        let span = plan_shape[ast_shape.len()].1;
+        return Err(error(
+            unit,
+            Phase::Validate,
+            span,
+            PlanErrorKind::ExtraPlanNode { span },
+        ));
+    }
+    Ok(())
+}
+
+fn validate_bindings(unit: &Unit, draft: &PlanDraft) -> Result<(), PlanError> {
+    if draft.bindings.len() > unit.resolution.bindings.len() {
+        return Err(error(
+            unit,
+            Phase::Validate,
+            draft.chunk.span,
+            PlanErrorKind::BindingOutOfRange {
+                binding: draft.bindings.len(),
+                len: u32::try_from(unit.resolution.bindings.len()).unwrap_or(u32::MAX),
+            },
+        ));
+    }
+    for (index, binding) in draft.bindings.iter().enumerate() {
+        if binding.id != index {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                binding.decl_span,
+                PlanErrorKind::LocalDeclarationMismatch {
+                    binding: binding.id,
+                },
+            ));
+        }
+        let resolved = &unit.resolution.bindings[index];
+        if resolved.span != binding.decl_span
+            || resolved.name != binding.name.as_bytes()
+            || resolved.function_id != 0
+            || resolved.kind != resolve::BindingKind::Local
+            || resolved.const_binding
+            || resolved.scope_id != binding.scope_id
+            || resolved.visible_from != binding.visible_from
+            || resolved.visible_to != binding.visible_to
+            || binding.kind != BindingKindPlan::Local
+        {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                binding.decl_span,
+                PlanErrorKind::ForeignBinding {
+                    binding: binding.id,
+                },
+            ));
+        }
+    }
+
+    // Every plan binding is declared by exactly one Local plan statement, in
+    // resolver declaration order. This ties the plan slot to the resolver
+    // declaration decision.
+    let mut declared = Vec::new();
+    declare_walk(&draft.chunk, draft, &mut declared)?;
+    if declared.len() != draft.bindings.len()
+        || declared
+            .iter()
+            .enumerate()
+            .any(|(index, binding)| *binding != index)
+    {
+        let offending = declared
+            .iter()
+            .enumerate()
+            .find_map(|(index, binding)| (*binding != index).then_some(*binding))
+            .unwrap_or_else(|| {
+                draft
+                    .bindings
+                    .get(declared.len())
+                    .map(|binding| binding.id)
+                    .unwrap_or(declared.len())
+            });
+        return Err(error(
+            unit,
+            Phase::Validate,
+            draft.chunk.span,
+            PlanErrorKind::LocalDeclarationMismatch { binding: offending },
+        ));
+    }
+    Ok(())
+}
+
+fn declare_walk(
+    block: &BlockPlan,
+    draft: &PlanDraft,
+    out: &mut Vec<BindingId>,
+) -> Result<(), PlanError> {
+    for stmt in &block.stmts {
+        match stmt {
+            PlanStmt::Local { binding, .. } => {
+                if *binding >= draft.bindings.len() {
+                    return Err(error_from_lines(
+                        &draft.positions,
+                        stmt.span(),
+                        Phase::Validate,
+                        PlanErrorKind::BindingOutOfRange {
+                            binding: *binding,
+                            len: u32::try_from(draft.bindings.len()).unwrap_or(u32::MAX),
+                        },
+                    ));
+                }
+                out.push(*binding);
+            }
+            PlanStmt::Do { block, .. } => declare_walk(block, draft, out)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn binding_visible_at(unit: &Unit, binding: BindingId, at: u32) -> Result<bool, PlanError> {
+    let Some(resolved) = unit.resolution.bindings.get(binding) else {
+        return Err(error(
+            unit,
+            Phase::Validate,
+            ast::Span { start: at, end: at },
+            PlanErrorKind::BindingOutOfRange {
+                binding,
+                len: u32::try_from(unit.resolution.bindings.len()).unwrap_or(u32::MAX),
+            },
+        ));
+    };
+    Ok(resolved.visible_from <= at && at < resolved.visible_to)
+}
+
+fn validate_expr(unit: &Unit, draft: &PlanDraft, expr: &ExprPlan) -> Result<(), PlanError> {
+    match expr {
+        ExprPlan::Local {
+            span,
+            binding,
+            use_span,
+        } => {
+            if *binding >= draft.bindings.len() {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    *span,
+                    PlanErrorKind::BindingOutOfRange {
+                        binding: *binding,
+                        len: u32::try_from(draft.bindings.len()).unwrap_or(u32::MAX),
+                    },
+                ));
+            }
+            let Some(use_site) = unit.use_at(*use_span) else {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    *span,
+                    PlanErrorKind::ForeignBinding { binding: *binding },
+                ));
+            };
+            if use_site.binding != Some(*binding)
+                || *use_span != *span
+                || use_site.function_id != 0
+                || !binding_visible_at(unit, *binding, span.start)?
+            {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    *span,
+                    PlanErrorKind::ForeignBinding { binding: *binding },
+                ));
+            }
+            Ok(())
+        }
+        ExprPlan::GlobalName { span, .. } => {
+            let Some(use_site) = unit.use_at(*span) else {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    *span,
+                    PlanErrorKind::ForeignBinding {
+                        binding: usize::MAX,
+                    },
+                ));
+            };
+            if use_site.binding.is_some() || use_site.function_id != 0 {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    *span,
+                    PlanErrorKind::ShadowedBuiltin {
+                        spelling: "lexical callee".to_string(),
+                        binding: use_site.binding.unwrap_or(usize::MAX),
+                    },
+                ));
+            }
+            Ok(())
+        }
+        ExprPlan::Call { span, site } => {
+            let Some(planned) = draft.sites.get(*site as usize) else {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    *span,
+                    PlanErrorKind::OutOfRangeReference {
+                        what: "site",
+                        value: u64::from(*site),
+                        len: u32::try_from(draft.sites.len()).unwrap_or(u32::MAX),
+                    },
+                ));
+            };
+            if planned.id != *site || planned.span != *span {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    *span,
+                    PlanErrorKind::MissingSiteReference { site: *site },
+                ));
+            }
+            validate_expr(unit, draft, &planned.callee)?;
+            for arg in &planned.args {
+                validate_expr(unit, draft, arg)?;
+            }
+            Ok(())
+        }
+        ExprPlan::Table { .. }
+        | ExprPlan::String { .. }
+        | ExprPlan::Number { .. }
+        | ExprPlan::Bool { .. }
+        | ExprPlan::Nil { .. } => Ok(()),
+    }
+}
+
+fn validate_block_exprs(
+    unit: &Unit,
+    draft: &PlanDraft,
+    block: &BlockPlan,
+) -> Result<(), PlanError> {
+    for stmt in &block.stmts {
+        match stmt {
+            PlanStmt::Local { value, .. } => validate_expr(unit, draft, value)?,
+            PlanStmt::Assign { target, value, .. } => {
+                match target {
+                    TargetPlan::Field { table, .. } => validate_expr(unit, draft, table)?,
+                    TargetPlan::Index { table, key, .. } => {
+                        validate_expr(unit, draft, table)?;
+                        validate_expr(unit, draft, key)?;
+                    }
+                }
+                validate_expr(unit, draft, value)?;
+            }
+            PlanStmt::Call { call, .. } => validate_expr(unit, draft, call)?,
+            PlanStmt::Return { value, .. } => validate_expr(unit, draft, value)?,
+            PlanStmt::Do { block, .. } => validate_block_exprs(unit, draft, block)?,
+            PlanStmt::Skipped { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_site_references(unit: &Unit, draft: &PlanDraft) -> Result<(), PlanError> {
+    fn walk(
+        unit: &Unit,
+        draft: &PlanDraft,
+        block: &BlockPlan,
+        counts: &mut [u8],
+    ) -> Result<(), PlanError> {
+        fn visit(
+            unit: &Unit,
+            draft: &PlanDraft,
+            expr: &ExprPlan,
+            counts: &mut [u8],
+        ) -> Result<(), PlanError> {
+            match expr {
+                ExprPlan::Call { span, site } => {
+                    let Some(planned) = draft.sites.get(*site as usize) else {
+                        return Err(error(
+                            unit,
+                            Phase::Validate,
+                            *span,
+                            PlanErrorKind::OutOfRangeReference {
+                                what: "site",
+                                value: u64::from(*site),
+                                len: u32::try_from(draft.sites.len()).unwrap_or(u32::MAX),
+                            },
+                        ));
+                    };
+                    if planned.id != *site {
+                        return Err(error(
+                            unit,
+                            Phase::Validate,
+                            *span,
+                            PlanErrorKind::MissingSiteReference { site: *site },
+                        ));
+                    }
+                    counts[*site as usize] = counts[*site as usize].saturating_add(1);
+                    // This grammar has no nested call in a callee or argument.
+                    // Do not follow corrupted indices recursively.
+                    if std::iter::once(&planned.callee)
+                        .chain(&planned.args)
+                        .any(|expr| matches!(expr, ExprPlan::Call { .. }))
+                    {
+                        return Err(error(
+                            unit,
+                            Phase::Validate,
+                            *span,
+                            PlanErrorKind::MissingSiteReference { site: *site },
+                        ));
+                    }
+                    Ok(())
+                }
+                ExprPlan::Table { .. }
+                | ExprPlan::String { .. }
+                | ExprPlan::Number { .. }
+                | ExprPlan::Bool { .. }
+                | ExprPlan::Nil { .. }
+                | ExprPlan::Local { .. }
+                | ExprPlan::GlobalName { .. } => Ok(()),
+            }
+        }
+        for stmt in &block.stmts {
+            match stmt {
+                PlanStmt::Local { value, .. } => visit(unit, draft, value, counts)?,
+                PlanStmt::Assign { target, value, .. } => {
+                    match target {
+                        TargetPlan::Field { table, .. } => visit(unit, draft, table, counts)?,
+                        TargetPlan::Index { table, key, .. } => {
+                            visit(unit, draft, table, counts)?;
+                            visit(unit, draft, key, counts)?;
+                        }
+                    }
+                    visit(unit, draft, value, counts)?;
+                }
+                PlanStmt::Call { call, .. } => visit(unit, draft, call, counts)?,
+                PlanStmt::Return { value, .. } => visit(unit, draft, value, counts)?,
+                PlanStmt::Do { block, .. } => walk(unit, draft, block, counts)?,
+                PlanStmt::Skipped { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    let mut counts = vec![0u8; draft.sites.len()];
+    walk(unit, draft, &draft.chunk, &mut counts)?;
+    for (index, site) in draft.sites.iter().enumerate() {
+        if site.id as usize != index {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                site.span,
+                PlanErrorKind::DuplicateSite { site: site.id },
+            ));
+        }
+    }
+    for (index, count) in counts.iter().enumerate() {
+        if *count > 1 {
+            let site = &draft.sites[index];
+            return Err(error(
+                unit,
+                Phase::Validate,
+                site.span,
+                PlanErrorKind::DuplicateSiteReference { site: site.id },
+            ));
+        }
+    }
+    for (index, count) in counts.iter().enumerate() {
+        if *count == 0 {
+            let site = &draft.sites[index];
+            return Err(error(
+                unit,
+                Phase::Validate,
+                site.span,
+                PlanErrorKind::UnreferencedSite { site: site.id },
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn live_binding_ids(
+    unit: &Unit,
+    plan_binding_count: usize,
+    at: u32,
+) -> Result<Vec<BindingId>, PlanError> {
+    let mut live = Vec::new();
+    for (index, resolved) in unit.resolution.bindings.iter().enumerate() {
+        if resolved.function_id != 0
+            || resolved.kind != resolve::BindingKind::Local
+            || resolved.const_binding
+        {
+            continue;
+        }
+        if resolved.visible_from <= at && at < resolved.visible_to {
+            if index >= plan_binding_count {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    resolved.span,
+                    PlanErrorKind::BindingOutOfRange {
+                        binding: index,
+                        len: u32::try_from(plan_binding_count).unwrap_or(u32::MAX),
+                    },
+                ));
+            }
+            live.push(index);
+        }
+    }
+    Ok(live)
+}
+
+fn validate_sites_and_calls(
+    unit: &Unit,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+    draft: &PlanDraft,
+) -> Result<(), PlanError> {
+    for (index, call) in draft.calls.iter().enumerate() {
+        if call.id != u32::try_from(index).unwrap_or(u32::MAX) {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                call.span,
+                PlanErrorKind::BudgetMismatch {
+                    counter: "host_calls",
+                    planned: call.id,
+                    actual: u32::try_from(index).unwrap_or(u32::MAX),
+                },
+            ));
+        }
+        if call.target.name != call.target.schema.name
+            || call.target.params
+                != call
+                    .target
+                    .schema
+                    .params
+                    .iter()
+                    .map(|param| param.schema.clone())
+                    .collect::<Vec<_>>()
+            || call.target.return_type != call.target.schema.return_type
+        {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                call.span,
+                PlanErrorKind::CatalogSchemaMismatch {
+                    name: call.target.name.clone(),
+                    expected: format!("{:?}", call.target.params),
+                    actual: format!("{:?}", call.target.schema),
+                },
+            ));
+        }
+    }
+
+    for call in &draft.calls {
+        if let HostOrigin::Compiler(op) = call.origin {
+            let expected = profile.compiler_op(op).ok_or_else(|| {
+                error(
+                    unit,
+                    Phase::Validate,
+                    call.span,
+                    PlanErrorKind::MissingCatalogEntry {
+                        name: op.name().into(),
+                    },
+                )
+            })?;
+            let target = validate_target(
+                catalog,
+                profile,
+                expected.name,
+                call.span,
+                diagnostic_position(unit, call.span),
+            )?;
+            if target != call.target {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    call.span,
+                    PlanErrorKind::CallOwnerMismatch { call: call.id },
+                ));
+            }
+        }
+    }
+    let mut referenced = 0;
+    mark_block_calls(unit, draft, &draft.chunk, &mut referenced)?;
+    if let Some(call) = draft.calls.get(referenced) {
+        return Err(error(
+            unit,
+            Phase::Validate,
+            call.span,
+            PlanErrorKind::CallWithoutSite { call: call.id },
+        ));
+    }
+    validate_block_exprs(unit, draft, &draft.chunk)?;
+
+    for site in &draft.sites {
+        let call = &draft.calls[site.call as usize]; // checked by mark_block_calls
+        if site.callee.span() != site.callee_span
+            || !matches!(site.callee, ExprPlan::GlobalName { .. })
+        {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                site.callee_span,
+                PlanErrorKind::ShapeMismatch {
+                    ast_shape: "expr:name(global)".to_string(),
+                    plan_shape: format!("{:?}", site.callee.kind()),
+                },
+            ));
+        }
+        let position = draft.positions.position(site.span).ok_or_else(|| {
+            error(
+                unit,
+                Phase::Validate,
+                site.span,
+                PlanErrorKind::OutOfRangeReference {
+                    what: "span",
+                    value: u64::from(site.span.start),
+                    len: unit.source_len(),
+                },
+            )
+        })?;
+        if site.line != position.line || site.column != position.column {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                site.span,
+                PlanErrorKind::ShapeMismatch {
+                    ast_shape: format!("line:{} column:{}", position.line, position.column),
+                    plan_shape: format!("line:{} column:{}", site.line, site.column),
+                },
+            ));
+        }
+
+        let op = site.decision.op();
+        let ExprPlan::GlobalName { name, .. } = &site.callee else {
+            unreachable!("checked above")
+        };
+        if unit.text(site.callee_span) != name
+            || profile.builtin(name).map(|rule| rule.op) != Some(op)
+        {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                site.callee_span,
+                PlanErrorKind::WrongSiteTarget { site: site.id },
+            ));
+        }
+        let expected_args = match op {
+            BuiltinOp::SetMetatable => 2,
+            BuiltinOp::CollectGarbageCollect | BuiltinOp::RawLen => 1,
+        };
+        if site.args.len() != expected_args {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                site.span,
+                PlanErrorKind::WrongArity {
+                    expected: u8::try_from(expected_args).unwrap_or(u8::MAX),
+                    actual: site.args.len(),
+                },
+            ));
+        }
+        let operands_match = match (op, site.args.as_slice()) {
+            (
+                BuiltinOp::SetMetatable,
+                [
+                    ExprPlan::Local { .. },
+                    ExprPlan::Local { .. } | ExprPlan::Nil { .. },
+                ],
+            ) => true,
+            (BuiltinOp::CollectGarbageCollect, [ExprPlan::String { value, .. }]) => {
+                value == "collect"
+            }
+            (BuiltinOp::RawLen, [ExprPlan::Local { .. }]) => true,
+            _ => false,
+        };
+        if !operands_match {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                site.span,
+                PlanErrorKind::WrongSiteTarget { site: site.id },
+            ));
+        }
+        let Some(target_name) = profile.builtin_target_name(op) else {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                site.span,
+                PlanErrorKind::MissingCatalogEntry {
+                    name: op.name().to_string(),
+                },
+            ));
+        };
+        let default_target = validate_target(catalog, profile, target_name, site.span, position)?;
+        let effective = match draft
+            .target_overrides
+            .iter()
+            .find(|(override_site, _)| *override_site == site.id)
+        {
+            Some((_, target)) => {
+                let credentialed =
+                    validate_target(catalog, profile, &target.name, site.span, position)?;
+                if credentialed != *target
+                    || !target.same_schema_shape(&default_target)
+                    || !target.same_schema_shape(&call.target)
+                {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        site.span,
+                        PlanErrorKind::WrongSiteTarget { site: site.id },
+                    ));
+                }
+                target
+            }
+            None => &default_target,
+        };
+        if call.target != *effective {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                site.span,
+                PlanErrorKind::WrongSiteTarget { site: site.id },
+            ));
+        }
+
+        if op == BuiltinOp::CollectGarbageCollect {
+            let live = live_binding_ids(unit, draft.bindings.len(), site.span.start)?;
+            if site.roots != live {
+                let kind = site.roots.iter().find(|root| !live.contains(root)).map_or(
+                    PlanErrorKind::WrongRoots { site: site.id },
+                    |binding| PlanErrorKind::RootNotLive {
+                        site: site.id,
+                        binding: *binding,
+                    },
+                );
+                return Err(error(unit, Phase::Validate, site.span, kind));
+            }
+            let count = u32::try_from(site.roots.len()).unwrap_or(u32::MAX);
+            let limit = draft.caps.collection_roots.min(S1A_ROOT_SLOTS);
+            if count > limit {
+                return Err(cap_error(unit, "collection_roots", count, limit, site.span));
+            }
+        } else if !site.roots.is_empty() {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                site.span,
+                PlanErrorKind::WrongRoots { site: site.id },
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_target(
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+    name: &str,
+    span: ast::Span,
+    position: Position,
+) -> Result<HostTarget, PlanError> {
+    resolve_target(catalog, profile, name, span, position).map_err(|mut error| {
+        error.phase = Phase::Validate;
+        error
+    })
+}
+
+fn mark_call(
+    unit: &Unit,
+    draft: &PlanDraft,
+    next: &mut usize,
+    id: HostCallId,
+    origin: HostOrigin,
+    span: ast::Span,
+) -> Result<(), PlanError> {
+    let ordinal = id as usize;
+    let Some(call) = draft.calls.get(ordinal) else {
+        return Err(error(
+            unit,
+            Phase::Validate,
+            span,
+            PlanErrorKind::OutOfRangeReference {
+                what: "host call",
+                value: u64::from(id),
+                len: draft.calls.len() as u32,
+            },
+        ));
+    };
+    let position = unit.position(span);
+    if call.id != id
+        || call.origin != origin
+        || call.span != span
+        || position
+            != Some(Position {
+                line: call.line,
+                column: call.column,
+            })
+    {
+        return Err(error(
+            unit,
+            Phase::Validate,
+            span,
+            PlanErrorKind::CallOwnerMismatch { call: id },
+        ));
+    }
+    // Records are in evaluation order, which is also import first-use order.
+    if *next != ordinal {
+        return Err(error(
+            unit,
+            Phase::Validate,
+            span,
+            PlanErrorKind::CallOwnerMismatch { call: id },
+        ));
+    }
+    *next += 1;
+    Ok(())
+}
+
+fn mark_block_calls(
+    unit: &Unit,
+    draft: &PlanDraft,
+    block: &BlockPlan,
+    next: &mut usize,
+) -> Result<(), PlanError> {
+    for stmt in &block.stmts {
+        match stmt {
+            PlanStmt::Local {
+                value: ExprPlan::Table { alloc, span },
+                ..
+            } => {
+                mark_call(
+                    unit,
+                    draft,
+                    next,
+                    *alloc,
+                    HostOrigin::Compiler(CompilerOp::NewTable),
+                    *span,
+                )?;
+            }
+            PlanStmt::Assign {
+                target,
+                value,
+                edge,
+                ..
+            } => {
+                if let ExprPlan::Table { alloc, span } = value {
+                    mark_call(
+                        unit,
+                        draft,
+                        next,
+                        *alloc,
+                        HostOrigin::Compiler(CompilerOp::NewTable),
+                        *span,
+                    )?;
+                }
+                mark_call(
+                    unit,
+                    draft,
+                    next,
+                    *edge,
+                    HostOrigin::Compiler(CompilerOp::SetEdge),
+                    target.span(),
+                )?;
+            }
+            PlanStmt::Call {
+                call: ExprPlan::Call { site, span },
+                ..
+            } => {
+                mark_source_call(unit, draft, next, *site, *span, SiteOrigin::CallStatement)?;
+            }
+            PlanStmt::Return {
+                value: ExprPlan::Call { site, span },
+                finish,
+                span: return_span,
+            } => {
+                mark_source_call(unit, draft, next, *site, *span, SiteOrigin::ReturnValue)?;
+                mark_call(
+                    unit,
+                    draft,
+                    next,
+                    *finish,
+                    HostOrigin::Compiler(CompilerOp::ReturnScalar),
+                    *return_span,
+                )?;
+            }
+            PlanStmt::Do { block, .. } => mark_block_calls(unit, draft, block, next)?,
+            PlanStmt::Skipped { .. } => {}
+            _ => {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    stmt.span(),
+                    PlanErrorKind::ShapeMismatch {
+                        ast_shape: "host-bearing statement".into(),
+                        plan_shape: format!("{:?}", stmt.kind()),
+                    },
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mark_source_call(
+    unit: &Unit,
+    draft: &PlanDraft,
+    next: &mut usize,
+    id: SiteId,
+    span: ast::Span,
+    origin: SiteOrigin,
+) -> Result<(), PlanError> {
+    let site = &draft.sites[id as usize]; // checked by validate_site_references
+    if site.origin != origin
+        || site.span != span
+        || (origin == SiteOrigin::ReturnValue && site.decision.op() != BuiltinOp::RawLen)
+    {
+        return Err(error(
+            unit,
+            Phase::Validate,
+            span,
+            PlanErrorKind::MissingSiteReference { site: id },
+        ));
+    }
+    mark_call(unit, draft, next, site.call, HostOrigin::Source(id), span)
+}
+
+fn project_imports(
+    calls: &[HostCallPlan],
+    positions: &LineMap,
+) -> Result<Vec<PlannedImport>, PlanError> {
+    let mut imports: Vec<PlannedImport> = Vec::new();
+    for call in calls {
+        let import = PlannedImport {
+            name: call.target.name.clone(),
+            arity: u8::try_from(call.target.schema.params.len()).unwrap_or(u8::MAX),
+            return_type: call.target.schema.return_type.clone(),
+            schema: call.target.schema.clone(),
+        };
+        if let Some(existing) = imports.iter().find(|existing| existing.name == import.name) {
+            if existing.schema != import.schema {
+                return Err(error_from_lines(
+                    positions,
+                    call.span,
+                    Phase::Validate,
+                    PlanErrorKind::DuplicateImportIdentity { name: import.name },
+                ));
+            }
+            continue;
+        }
+        imports.push(import);
+    }
+    Ok(imports)
+}
+
+fn count_budget(unit: &Unit, draft: &PlanDraft, ast_nodes: usize, plan_nodes: usize) -> Budget {
+    let mut budget = Budget {
+        source_bytes: unit.source_len(),
+        ast_nodes: u32::try_from(ast_nodes).unwrap_or(u32::MAX),
+        plan_nodes: u32::try_from(plan_nodes).unwrap_or(u32::MAX),
+        bindings: u32::try_from(draft.bindings.len()).unwrap_or(u32::MAX),
+        call_sites: u32::try_from(draft.sites.len()).unwrap_or(u32::MAX),
+        host_calls: u32::try_from(draft.calls.len()).unwrap_or(u32::MAX),
+        ..Budget::default()
+    };
+    budget.blocks = count_blocks(&draft.chunk);
+    budget.instructions = count_instructions(&draft.chunk);
+    budget.locals = budget
+        .bindings
+        .saturating_add(u32::from(has_ignored_slot(&draft.chunk)));
+    budget
+}
+
+fn count_blocks(block: &BlockPlan) -> u32 {
+    block
+        .stmts
+        .iter()
+        .map(|stmt| match stmt {
+            PlanStmt::Do { block, .. } => 1 + count_blocks(block),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn count_instructions(block: &BlockPlan) -> u32 {
+    block
+        .stmts
+        .iter()
+        .map(|stmt| match stmt {
+            PlanStmt::Local { .. }
+            | PlanStmt::Assign { .. }
+            | PlanStmt::Call { .. }
+            | PlanStmt::Return { .. } => 1,
+            PlanStmt::Do { block, .. } => count_instructions(block),
+            PlanStmt::Skipped { .. } => 0,
+        })
+        .sum()
+}
+
+fn has_ignored_slot(block: &BlockPlan) -> bool {
+    block.stmts.iter().any(|stmt| match stmt {
+        PlanStmt::Assign { .. } | PlanStmt::Call { .. } => true,
+        PlanStmt::Do { block, .. } => has_ignored_slot(block),
+        _ => false,
+    })
+}
+
+fn check_caps(unit: &Unit, draft: &PlanDraft) -> Result<(), PlanError> {
+    let caps = draft.caps;
+    for (cap, used, limit) in [
+        ("source_bytes", draft.budget.source_bytes, caps.source_bytes),
+        ("bindings", draft.budget.bindings, caps.bindings),
+        ("call_sites", draft.budget.call_sites, caps.call_sites),
+        (
+            "host_calls",
+            draft.budget.host_calls,
+            caps.host_calls_absolute,
+        ),
+        ("ast_nodes", draft.budget.ast_nodes, caps.ast_nodes),
+        ("plan_nodes", draft.budget.plan_nodes, caps.plan_nodes),
+        ("instructions", draft.budget.instructions, caps.instructions),
+        ("locals", draft.budget.locals, caps.locals),
+        ("blocks", draft.budget.blocks, caps.blocks),
+    ] {
+        if used > limit {
+            return Err(cap_error(unit, cap, used, limit, draft.chunk.span));
+        }
+    }
+    // The absolute host-call cap is redundant for every profile that reaches
+    // planning: the reachable total is bounded by owned statements and sites.
+    let reachable = caps.host_call_reachable_max();
+    if draft.budget.host_calls > reachable {
+        return Err(cap_error(
+            unit,
+            "host_calls_reachable",
+            draft.budget.host_calls,
+            reachable,
+            draft.chunk.span,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_imports(
+    unit: &Unit,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+    draft: &PlanDraft,
+) -> Result<(), PlanError> {
+    let imports = project_imports(&draft.calls, &draft.positions)?;
+    for import in &imports {
+        let Some(spec) = profile.target_spec(&import.name) else {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                draft.chunk.span,
+                PlanErrorKind::MissingCatalogEntry {
+                    name: import.name.clone(),
+                },
+            ));
+        };
+        if spec.name != import.name {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                draft.chunk.span,
+                PlanErrorKind::CatalogSchemaMismatch {
+                    name: import.name.clone(),
+                    expected: spec.name.to_string(),
+                    actual: import.name.clone(),
+                },
+            ));
+        }
+        let named = catalog.functions_named(&import.name);
+        let function = match named.as_slice() {
+            [] => {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    draft.chunk.span,
+                    PlanErrorKind::MissingCatalogEntry {
+                        name: import.name.clone(),
+                    },
+                ));
+            }
+            [single] => single,
+            _ => {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    draft.chunk.span,
+                    PlanErrorKind::DuplicateCatalogIdentity {
+                        name: import.name.clone(),
+                    },
+                ));
+            }
+        };
+        let actual = HostImportSchema::from_function(catalog, function);
+        if actual != import.schema {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                draft.chunk.span,
+                PlanErrorKind::CatalogSchemaMismatch {
+                    name: import.name.clone(),
+                    expected: format!("{:?}", import.schema),
+                    actual: format!("{actual:?}"),
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Consume a draft, re-check every invariant and only then seal it. A failure
+/// returns no plan and drops the draft; there is no value to emit.
+pub fn validate_plan(
+    unit: &Unit,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+    draft: PlanDraft,
+) -> Result<PlannedUnit, PlanError> {
+    if draft.source != unit.source {
+        return Err(error(
+            unit,
+            Phase::Validate,
+            unit.chunk.body.span,
+            PlanErrorKind::ForeignUnit,
+        ));
+    }
+    if draft.profile_id != profile.id || draft.caps != profile.caps {
+        return Err(error(
+            unit,
+            Phase::Validate,
+            draft.chunk.span,
+            PlanErrorKind::BudgetMismatch {
+                counter: "profile",
+                planned: draft.caps.source_bytes,
+                actual: profile.caps.source_bytes,
+            },
+        ));
+    }
+    if draft.target_overrides.len() > 1 {
+        let (site, _) = &draft.target_overrides[1];
+        return Err(error(
+            unit,
+            Phase::Validate,
+            draft.chunk.span,
+            PlanErrorKind::WrongSiteTarget { site: *site },
+        ));
+    }
+
+    validate_site_references(unit, &draft)?;
+    validate_bindings(unit, &draft)?;
+    validate_sites_and_calls(unit, catalog, profile, &draft)?;
+
+    let mut ast_shape = Vec::new();
+    ast_block_shape(&unit.chunk.body, &mut ast_shape);
+    let mut plan_shape = Vec::new();
+    plan_block_shape(&draft.chunk, &draft, &mut plan_shape)?;
+    validate_shape(unit, &ast_shape, &plan_shape)?;
+
+    let actual = count_budget(unit, &draft, ast_shape.len(), plan_shape.len());
+    for (counter, planned, recounted) in [
+        (
+            "source_bytes",
+            draft.budget.source_bytes,
+            actual.source_bytes,
+        ),
+        ("ast_nodes", draft.budget.ast_nodes, actual.ast_nodes),
+        ("plan_nodes", draft.budget.plan_nodes, actual.plan_nodes),
+        ("bindings", draft.budget.bindings, actual.bindings),
+        ("call_sites", draft.budget.call_sites, actual.call_sites),
+        ("host_calls", draft.budget.host_calls, actual.host_calls),
+        (
+            "instructions",
+            draft.budget.instructions,
+            actual.instructions,
+        ),
+        ("locals", draft.budget.locals, actual.locals),
+        ("blocks", draft.budget.blocks, actual.blocks),
+    ] {
+        if planned != recounted {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                draft.chunk.span,
+                PlanErrorKind::BudgetMismatch {
+                    counter,
+                    planned,
+                    actual: recounted,
+                },
+            ));
+        }
+    }
+    check_caps(unit, &draft)?;
+    validate_imports(unit, catalog, profile, &draft)?;
+
+    Ok(PlannedUnit {
+        profile_id: draft.profile_id,
+        caps: draft.caps,
+        chunk: draft.chunk,
+        bindings: draft.bindings,
+        sites: draft.sites,
+        calls: draft.calls,
+        budget: draft.budget,
+        positions: draft.positions,
+        source: draft.source,
+        seal: Seal,
+    })
+}
+
+// Test-only mutation API. These are the only escapes, they exist only in test
+// builds, and none of them can produce a sealed plan: a corrupted draft is
+// still a draft that `emit` cannot accept.
+#[cfg(test)]
+impl PlannedUnit {
+    fn into_draft(self) -> PlanDraft {
+        PlanDraft {
+            profile_id: self.profile_id,
+            caps: self.caps,
+            chunk: self.chunk,
+            bindings: self.bindings,
+            sites: self.sites,
+            calls: self.calls,
+            budget: self.budget,
+            positions: self.positions,
+            source: self.source,
+            target_overrides: Vec::new(),
+        }
+    }
+
+    /// The single authorized mutation: consume one valid plan, replace exactly
+    /// one site target and re-run every validation invariant. A target whose
+    /// operand or result schema differs from the site's planned decision is
+    /// refused, so the replacement cannot drift the call ABI.
+    pub fn replace_site_target(
+        self,
+        unit: &Unit,
+        catalog: &HostApiCatalog,
+        profile: &Profile,
+        site: SiteId,
+        target: HostTarget,
+    ) -> Result<PlannedUnit, PlanError> {
+        let mut draft = self.into_draft();
+        if site as usize >= draft.sites.len() {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                draft.chunk.span,
+                PlanErrorKind::OutOfRangeReference {
+                    what: "site",
+                    value: u64::from(site),
+                    len: u32::try_from(draft.sites.len()).unwrap_or(u32::MAX),
+                },
+            ));
+        }
+        let planned = &draft.sites[site as usize];
+        let call = &mut draft.calls[planned.call as usize];
+        if !call.target.same_schema_shape(&target) {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                planned.span,
+                PlanErrorKind::WrongSiteTarget { site },
+            ));
+        }
+        call.target = target.clone();
+        draft.target_overrides.push((site, target));
+        validate_plan(unit, catalog, profile, draft)
+    }
+}
+
+/// Test-only draft corruption controls for the negative matrix. A corrupted
+/// draft is not a plan and cannot be emitted; the caller can only feed it back
+/// to [`validate_plan`] and observe the deterministic refusal.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftCorruption {
+    DeleteSite(SiteId),
+    DuplicateSite(SiteId),
+    UnreferencedSite,
+    OutOfRangeSiteReference,
+    DuplicateSiteReference,
+    WrongBinding,
+    WrongLocalSlot,
+    ForeignRoot,
+    FutureRoot,
+    ExpiredRoot,
+    OutOfRangeCall,
+}
+
+#[cfg(test)]
+pub fn corrupt_draft(mut draft: PlanDraft, corruption: DraftCorruption) -> PlanDraft {
+    fn first_call_expr_mut(block: &mut BlockPlan) -> Option<&mut ExprPlan> {
+        for stmt in &mut block.stmts {
+            match stmt {
+                PlanStmt::Call {
+                    call: expr @ ExprPlan::Call { .. },
+                    ..
+                } => return Some(expr),
+                PlanStmt::Call { call, .. } => {
+                    if let ExprPlan::Call { .. } = call {
+                        return Some(call);
+                    }
+                }
+                PlanStmt::Return {
+                    value: expr @ ExprPlan::Call { .. },
+                    ..
+                } => return Some(expr),
+                PlanStmt::Do { block, .. } => {
+                    if let Some(found) = first_call_expr_mut(block) {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    fn first_local_mut(block: &mut BlockPlan) -> Option<&mut BindingId> {
+        for stmt in &mut block.stmts {
+            match stmt {
+                PlanStmt::Local { binding, .. } => return Some(binding),
+                PlanStmt::Do { block, .. } => {
+                    if let Some(found) = first_local_mut(block) {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    match corruption {
+        DraftCorruption::DeleteSite(site) => {
+            if (site as usize) < draft.sites.len() {
+                draft.sites.remove(site as usize);
+            }
+        }
+        DraftCorruption::DuplicateSite(site) => {
+            if let Some(clone) = draft.sites.get(site as usize).cloned() {
+                draft.sites.push(clone);
+            }
+        }
+        DraftCorruption::UnreferencedSite => {
+            if let Some(clone) = draft.sites.first().cloned() {
+                let id = u32::try_from(draft.sites.len()).unwrap_or(u32::MAX);
+                draft.sites.push(SitePlan {
+                    id,
+                    span: clone.span,
+                    callee_span: clone.callee_span,
+                    line: clone.line,
+                    column: clone.column,
+                    origin: clone.origin,
+                    call: clone.call,
+                    callee: clone.callee,
+                    args: clone.args,
+                    decision: clone.decision,
+                    roots: clone.roots,
+                });
+            }
+        }
+        DraftCorruption::OutOfRangeSiteReference => {
+            if let Some(expr) = first_call_expr_mut(&mut draft.chunk) {
+                *expr = ExprPlan::Call {
+                    span: expr.span(),
+                    site: 99,
+                };
+            }
+        }
+        DraftCorruption::DuplicateSiteReference => {
+            let expr = first_call_expr_mut(&mut draft.chunk).expect("fixture call reference");
+            let ExprPlan::Call { site, .. } = expr else {
+                unreachable!()
+            };
+            assert_eq!(*site, 0);
+            assert_eq!(draft.sites[1].id, 1);
+            *site = 1;
+        }
+        DraftCorruption::WrongBinding => {
+            let site = draft
+                .sites
+                .iter_mut()
+                .find(|site| site.decision.op() == BuiltinOp::RawLen)
+                .expect("fixture rawlen site");
+            let [ExprPlan::Local { binding, .. }] = site.args.as_mut_slice() else {
+                panic!("fixture rawlen local")
+            };
+            assert_eq!(*binding, 0);
+            assert_eq!(draft.bindings[1].id, 1);
+            *binding = 1;
+        }
+        DraftCorruption::WrongLocalSlot => {
+            if let Some(binding) = first_local_mut(&mut draft.chunk) {
+                *binding = if *binding == 0 { 1 } else { 0 };
+            }
+        }
+        DraftCorruption::ForeignRoot => {
+            if let Some(site) = draft.sites.iter_mut().find(|site| {
+                matches!(
+                    site.decision,
+                    SiteDecision::Admit(BuiltinOp::CollectGarbageCollect)
+                )
+            }) {
+                assert!(!site.roots.contains(&999));
+                site.roots.push(999);
+            }
+        }
+        DraftCorruption::FutureRoot | DraftCorruption::ExpiredRoot => {
+            if let Some(site) = draft.sites.iter_mut().find(|site| {
+                matches!(
+                    site.decision,
+                    SiteDecision::Admit(BuiltinOp::CollectGarbageCollect)
+                )
+            }) {
+                let late = draft
+                    .bindings
+                    .iter()
+                    .rev()
+                    .find(|binding| match corruption {
+                        DraftCorruption::FutureRoot => binding.visible_from > site.span.start,
+                        DraftCorruption::ExpiredRoot => binding.visible_to <= site.span.start,
+                        _ => unreachable!(),
+                    })
+                    .map(|binding| binding.id);
+                let late = late.expect("fixture has a non-live binding");
+                assert!(!site.roots.contains(&late));
+                site.roots.push(late);
+            }
+        }
+        DraftCorruption::OutOfRangeCall => {
+            if let Some(site) = draft.sites.first_mut() {
+                let len = u32::try_from(draft.calls.len()).unwrap_or(u32::MAX);
+                assert!(site.call < len);
+                site.call = len;
+            }
+        }
+    }
+    draft
+}

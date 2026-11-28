@@ -34,3 +34,6 @@ mod compiler_lua_completion_tests;
 
 #[path = "compiler/lua_import_analysis_spike.rs"]
 mod lua_import_analysis_spike;
+
+#[path = "lua_plan_ir_spike/mod.rs"]
+mod lua_plan_ir_spike;
