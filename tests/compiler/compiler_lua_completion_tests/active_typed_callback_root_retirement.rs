@@ -56,8 +56,11 @@ pub(super) struct ExitRecord {
 
 /// The shared weak orphan B's body issued, read at the later sweep before that
 /// sweep collects. Every field is sampled from the live heap at this point, so
-/// the same original handle, the same weak edge, liveness, and "no collection
-/// ran since B issued it" are observed rather than inferred.
+/// the same original handle, the original weak container and key, liveness,
+/// and the real collection counter are observed rather than inferred. A
+/// positive arm arrives here after B's own in-body collection already cleared
+/// the edge and expired the generation; the omission arm arrives with the edge
+/// still intact.
 #[derive(Clone, Debug)]
 pub(super) struct BodyOrphanBefore {
     /// The original handle B's body recorded, slot and generation intact.
@@ -66,6 +69,8 @@ pub(super) struct BodyOrphanBefore {
     pub(super) weak_key: f64,
     /// The original weak edge still names this exact issued table.
     pub(super) weak_matches: bool,
+    /// The original weak edge is already cleared.
+    pub(super) weak_cleared: bool,
     /// The recorded slot still carries the recorded generation.
     pub(super) slot_matches: bool,
     pub(super) alive: bool,
@@ -534,6 +539,7 @@ pub(super) fn host_sweep(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcom
                 weak_table: body.weak_table,
                 weak_key: body.weak_key,
                 weak_matches,
+                weak_cleared: weak_value == Value::Null,
                 slot_matches,
                 alive: heap::with_heap(&mut host, |heap| Ok(heap.alive(body.orphan)))
                     .map_err(heap_fault)?,

@@ -239,17 +239,17 @@ const SWAP_INSIDE_ENTRY_LABEL: &str = "swap-inside-enter";
 /// The in-body real collection performed by the second finalizer.
 const COLLECT_B_IMPORT: &str = "collect_b";
 const COLLECT_B_ENTRY_LABEL: &str = "collect-b-enter";
-/// The weak-value key of the independent in-body orphan.
-const B_ORPHAN_KEY: f64 = 4.0;
 /// The weak-value key of the shared orphan B's body issues in every
 /// successful arm. It is written into the prepare frame's one weak-value
-/// table, which that frame roots for the whole run, so the edge outlives B
-/// and is cleared only by the one later real sweep. The key is independent of
-/// the prepare orphan (`1.0`), the sweep's own orphan (`2.0`), and the in-body
-/// orphan (`4.0`, in a body-local weak table).
+/// table, which that frame roots for the whole run. The same body issues it
+/// before the optional in-body collection, so a positive arm's one real
+/// collection clears this edge and expires the original handle; the omission
+/// arm skips that collection, and the one later real sweep clears the same
+/// edge. The key is independent of the prepare orphan (`1.0`), the sweep's own
+/// orphan (`2.0`), and any other body-local state.
 const SIBLING_ORPHAN_KEY: f64 = 5.0;
-/// The one shared weak orphan B's body issues after the in-body collection,
-/// when that collection runs.
+/// The one shared weak orphan B's body issues before the optional in-body
+/// collection, when that collection runs.
 const ISSUE_B_ORPHAN_IMPORT: &str = "issue_b_orphan";
 const ISSUE_B_ORPHAN_ENTRY_LABEL: &str = "issue-b-orphan-enter";
 /// The receiver's exclusive child subgraph key. The child is reachable only
@@ -1140,6 +1140,25 @@ struct SiblingStateSample {
     token_open: bool,
 }
 
+/// The shared weak orphan the same B body issued immediately before the
+/// in-body collector, sampled from the live heap at the collector's own start.
+/// The collector consumes this exact record; it never issues an orphan of its
+/// own.
+#[derive(Clone, Debug)]
+struct SiblingCollectWeakBefore {
+    frame: heap::RootFrameId,
+    top: Option<heap::RootFrameId>,
+    handle: TableRef,
+    weak_table: TableRef,
+    weak_key: f64,
+    weak_matches: bool,
+    slot_matches: bool,
+    alive: bool,
+    rooted: bool,
+    prepare_weak_rooted: bool,
+    collections_at_issue: u32,
+}
+
 /// One real in-body collection executed by the second finalizer.
 #[derive(Clone, Debug)]
 struct SiblingCollectRecord {
@@ -1147,6 +1166,9 @@ struct SiblingCollectRecord {
     top: Option<heap::RootFrameId>,
     queue_len: usize,
     published_count: usize,
+    /// The shared weak orphan this same B body issued immediately before this
+    /// collector, sampled at the collector's start.
+    body_weak_before: Option<SiblingCollectWeakBefore>,
     orphan: TableRef,
     weak_table: TableRef,
     orphan_rooted: bool,
@@ -1157,6 +1179,10 @@ struct SiblingCollectRecord {
     collections_after: u32,
     weak_cleared: bool,
     orphan_dead: bool,
+    /// The original slot's generation after the real collection, if the slot
+    /// still exists. A change from the issued generation is what invalidates
+    /// the original handle; a positive arm never requires later stability.
+    orphan_generation_after: Option<u32>,
     a_alive_before: bool,
     a_alive_after: bool,
     a_generation_before: u32,
@@ -2753,12 +2779,14 @@ fn host_swap_inside(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
 
 /// One real collection executed inside the second finalizer body.
 ///
-/// The running frame is the B commit frame. The body creates one independent
-/// weak-value orphan under a fresh weak table, roots the weak table in the
-/// still-open prepare frame's fourth slot, and runs the real collector. The
-/// record captures: the old A generation is dead and its token is closed; the
-/// running B, its token, and the receiver are alive; the collection really
-/// cleared the unrooted orphan; and the B frame's three roots are unchanged.
+/// The running frame is the B commit frame. The same body issued one shared
+/// weak-value orphan immediately before this call; this collector consumes
+/// that exact record instead of issuing anything of its own. It verifies the
+/// shared handle, weak container, key, edge identity, liveness, and root facts
+/// at its start, runs the real collector, and records: the old A generation is
+/// dead and its token is closed; the running B, its token, and the receiver
+/// are alive; that one collection cleared the shared weak edge and expired
+/// the original handle; and the B frame's three roots are unchanged.
 fn host_collect_b(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
     let entry = frame_entry(vm, COLLECT_B_ENTRY_LABEL);
     with_run_scope(vm, |scope| scope.witness.entries.push(entry));
@@ -2791,6 +2819,10 @@ fn host_collect_b(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
     }
     let raw_a = raw_handle(prepared.userdata_raw)?;
     let raw_b = raw_handle(prepared.successor_raw)?;
+    // The shared weak orphan the same B body must have issued immediately
+    // before this collector. The collector does not issue an orphan of its
+    // own: it consumes this exact handle, weak container, and key.
+    let body_weak = with_run_scope(vm, |scope| scope.witness.sibling_body_weaks.last().cloned());
 
     let mut host = vm.host_context();
     let top = heap::with_heap(&mut host, |heap| Ok(heap.current_frame())).map_err(heap_fault)?;
@@ -2807,76 +2839,85 @@ fn host_collect_b(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
     let a_token_open_before = host
         .typed_resource_with_key::<LuaUserdataResource>(raw_a, &LuaUserdataResource::key())
         .is_ok();
-    let orphan = {
-        let value = heap::publish_guest(&mut host).map_err(heap_fault)?;
-        let class =
-            heap::with_heap(&mut host, |heap| Ok(heap.guest_class(&value))).map_err(heap_fault)?;
-        let GuestClass::Table(orphan) = class else {
-            return Err(host_fault_error(
-                "collect_b's weak orphan must be an issued heap table",
-            ));
-        };
-        orphan
-    };
-    if orphan == prepared.weak_table || orphan == prepared.receiver || orphan == prepared.sentinel {
-        return Err(host_fault_error("collect_b's orphan must be a fresh table"));
+    // Consume the one shared weak orphan this same B body issued immediately
+    // before this collector. The collector never issues an orphan or a weak
+    // table of its own: the observed self-cycle table, container, and key are
+    // exactly the ones the body wrote.
+    let body = body_weak.ok_or_else(|| {
+        host_fault_error("collect_b requires the shared weak orphan issued immediately before it")
+    })?;
+    if body.frame != frame || body.top != Some(frame) {
+        return Err(host_fault_error(
+            "collect_b's shared weak orphan must be issued at the top of the same B commit frame",
+        ));
     }
-    heap::with_heap(&mut host, |heap| heap.set_edge(orphan, 1, orphan)).map_err(heap_fault)?;
-    let weak_table = heap::with_heap(&mut host, |heap| heap.alloc()).map_err(heap_fault)?;
-    let weak_mode = heap::with_heap(&mut host, |heap| heap.alloc()).map_err(heap_fault)?;
-    heap::with_heap(&mut host, |heap| {
-        heap.set_mode_scalar(weak_mode, Value::string("v"))
+    if body.weak_table != prepared.weak_table
+        || body.weak_key != SIBLING_ORPHAN_KEY
+        || !body.prepare_weak_rooted
+    {
+        return Err(host_fault_error(
+            "collect_b's shared weak orphan must use the prepare frame's rooted weak table and one key",
+        ));
+    }
+    let weak_value = heap::with_heap(&mut host, |heap| {
+        heap.number_value(body.weak_table, body.weak_key)
     })
     .map_err(heap_fault)?;
-    heap::with_heap(&mut host, |heap| {
-        heap.set_metatable(weak_table, Some(weak_mode))
+    let body_weak_matches = matches!(
+        heap::with_heap(&mut host, |heap| Ok(heap.guest_class(&weak_value))).map_err(heap_fault)?,
+        GuestClass::Table(seen) if seen == body.orphan
+    );
+    let body_slot_matches = heap::with_heap(&mut host, |heap| {
+        Ok(heap.slot_generation(body.orphan.slot()))
     })
-    .map_err(heap_fault)?;
-    heap::with_heap(&mut host, |heap| {
-        heap.set_number_edge(weak_table, B_ORPHAN_KEY, orphan)
-    })
-    .map_err(heap_fault)?;
+    .map_err(heap_fault)?
+        == Some(body.orphan_generation);
+    let body_alive =
+        heap::with_heap(&mut host, |heap| Ok(heap.alive(body.orphan))).map_err(heap_fault)?;
+    let body_rooted = heap::current_frame_roots_table(&host, body.orphan);
+    if !body_weak_matches || !body_slot_matches || !body_alive || body_rooted {
+        return Err(host_fault_error(
+            "collect_b's shared weak orphan must still be the live, unrooted weak edge at its start",
+        ));
+    }
     let roots_before =
         heap::with_heap(&mut host, |heap| Ok(heap.stats().root_slots)).map_err(heap_fault)?;
-    if heap::with_heap(&mut host, |heap| heap.rooted_table(prepared.root_frame, 3))
-        .map_err(heap_fault)?
-        .is_some()
-    {
-        return Err(host_fault_error(
-            "collect_b's prepare-frame slot must be empty",
-        ));
-    }
-    heap::with_heap(&mut host, |heap| {
-        heap.write_root(prepared.root_frame, 3, weak_table)
-    })
-    .map_err(heap_fault)?;
-    let roots_after_create =
-        heap::with_heap(&mut host, |heap| Ok(heap.stats().root_slots)).map_err(heap_fault)?;
-    let orphan_rooted = heap::current_frame_roots_table(&host, orphan);
-    if orphan_rooted || roots_after_create != roots_before {
-        return Err(host_fault_error(
-            "collect_b's orphan must not be entered into a root frame",
-        ));
-    }
-    if heap::with_heap(&mut host, |heap| heap.rooted_table(prepared.root_frame, 3))
-        .map_err(heap_fault)?
-        != Some(weak_table)
-    {
-        return Err(host_fault_error(
-            "collect_b's weak table must occupy the prepare-frame slot",
-        ));
-    }
+    let roots_after_create = roots_before;
     let collections_before =
         heap::with_heap(&mut host, |heap| Ok(heap.stats().collections)).map_err(heap_fault)?;
+    if body.collections != collections_before {
+        return Err(host_fault_error(
+            "no collection may run between the shared weak orphan's issue and collect_b",
+        ));
+    }
+    let body_weak_before = SiblingCollectWeakBefore {
+        frame: body.frame,
+        top: body.top,
+        handle: body.orphan,
+        weak_table: body.weak_table,
+        weak_key: body.weak_key,
+        weak_matches: body_weak_matches,
+        slot_matches: body_slot_matches,
+        alive: body_alive,
+        rooted: body_rooted,
+        prepare_weak_rooted: body.prepare_weak_rooted,
+        collections_at_issue: body.collections,
+    };
+    let orphan = body.orphan;
+    let weak_table = body.weak_table;
+    let orphan_rooted = body_rooted;
     heap::collect(&mut host).map_err(heap_fault)?;
     let collections_after =
         heap::with_heap(&mut host, |heap| Ok(heap.stats().collections)).map_err(heap_fault)?;
     let weak_value = heap::with_heap(&mut host, |heap| {
-        heap.number_value(weak_table, B_ORPHAN_KEY)
+        heap.number_value(weak_table, SIBLING_ORPHAN_KEY)
     })
     .map_err(heap_fault)?;
     let orphan_dead =
         heap::with_heap(&mut host, |heap| Ok(!heap.alive(orphan))).map_err(heap_fault)?;
+    let orphan_generation_after =
+        heap::with_heap(&mut host, |heap| Ok(heap.slot_generation(orphan.slot())))
+            .map_err(heap_fault)?;
     let a_alive_after =
         heap::with_heap(&mut host, |heap| Ok(heap.userdata_alive(prepared.userdata)))
             .map_err(heap_fault)?;
@@ -2984,8 +3025,6 @@ fn host_collect_b(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         heap::with_heap(&mut host, |heap| heap.rooted_closure(frame, 1)).map_err(heap_fault)?;
     let frame_receiver =
         heap::with_heap(&mut host, |heap| heap.rooted_table(frame, 2)).map_err(heap_fault)?;
-    heap::with_heap(&mut host, |heap| heap.clear_root(prepared.root_frame, 3))
-        .map_err(heap_fault)?;
     let roots_after_clear =
         heap::with_heap(&mut host, |heap| Ok(heap.stats().root_slots)).map_err(heap_fault)?;
     let _ = host;
@@ -2995,6 +3034,7 @@ fn host_collect_b(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         top,
         queue_len,
         published_count,
+        body_weak_before: Some(body_weak_before),
         orphan,
         weak_table,
         orphan_rooted,
@@ -3005,6 +3045,7 @@ fn host_collect_b(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         collections_after,
         weak_cleared: weak_value == Value::Null,
         orphan_dead,
+        orphan_generation_after,
         a_alive_before,
         a_alive_after,
         a_generation_before,
@@ -3036,15 +3077,17 @@ fn host_collect_b(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
 
 /// The one shared weak orphan the last published B body issues.
 ///
-/// This is the same tail host call of the same B closure in all three
+/// This is the same first in-body host call of the same B closure in all three
 /// successful arms: the normal dispatch, the retained-A contrast, and the
-/// omission contrast. It runs after the in-body collection when that
-/// collection is present, so the collection B does run can never clear this
-/// orphan; mode 18 omits only `collect_b()` and still issues, weak-writes, and
-/// observes it here. The orphan's only incoming edge is the prepare frame's own
+/// omission contrast. The body issues it before the optional in-body
+/// collection, so a positive arm's one real collection consumes and clears it;
+/// mode 18 omits only `collect_b()` and still issues, weak-writes, and observes
+/// it here. The orphan's only incoming edge is the prepare frame's own
 /// weak-value table under one independent key. No root, marker, `Arc` clone, or
-/// later allocation stands in for it, so it survives B's return and is only
-/// weakly reachable until the one real later sweep samples this same handle.
+/// later allocation stands in for it. In a positive arm the original handle is
+/// expired by that in-body collection; in the omission arm it is only weakly
+/// reachable across B's return until the one real later sweep samples this
+/// same handle.
 fn host_issue_b_orphan(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
     let entry = frame_entry(vm, ISSUE_B_ORPHAN_ENTRY_LABEL);
     with_run_scope(vm, |scope| scope.witness.entries.push(entry));
@@ -4057,6 +4100,19 @@ fn patch_sibling_closures(
                     if let Expr::Block { expr, .. } = closure.body.as_mut() {
                         **expr = Expr::Bool(true);
                     }
+                    // The shared weak orphan is issued first in every arm: one
+                    // fresh self-cycle table at this B frame's top, written
+                    // only into the prepare frame's rooted weak-value table.
+                    // The optional in-body collection below then consumes that
+                    // same edge, so a positive arm's one real collection can
+                    // clear it and expire the original handle.
+                    insert_sibling_body_call(
+                        closure,
+                        imports.issue_b_orphan,
+                        Vec::new(),
+                        next_local,
+                    )?;
+                    report.sibling_body_orphan = true;
                     // The omission contrast keeps the same B entry, the same
                     // real second dynamic call, and the same shared weak
                     // orphan. It drops only the in-body collection, so the
@@ -4072,17 +4128,6 @@ fn patch_sibling_closures(
                         )?;
                         report.sibling_collect = true;
                     }
-                    // The shared weak orphan is the same tail call of this
-                    // body in every arm. It follows the in-body collection
-                    // when that collection runs, so B's own collection can
-                    // never clear it and only the later sweep can.
-                    insert_sibling_body_call(
-                        closure,
-                        imports.issue_b_orphan,
-                        Vec::new(),
-                        next_local,
-                    )?;
-                    report.sibling_body_orphan = true;
                     report.alternate_declared = true;
                 }
                 Some(OTHER_LABEL) => {

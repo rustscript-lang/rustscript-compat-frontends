@@ -26,13 +26,17 @@
 //!   enters, still issues its one shared weak orphan, and still runs its own
 //!   second dynamic call; only the in-body collector is dropped.
 //!
-//! All three successful arms issue that one shared weak orphan at the same tail
-//! position of the same B body, after the in-body collection when it runs: one
-//! fresh table named only by a weak edge in the prepare frame's own weak-value
-//! table under one independent key. No root, marker, `Arc` clone, or later
-//! allocation stands in for it. The recorded handle therefore survives B's
-//! return and the same later sweep observes it alive and unrooted with no
-//! collection in between, then clears that edge and expires that generation.
+//! All three successful arms issue that one shared weak orphan at the same
+//! position of the same B body, before the optional in-body collection: one
+//! fresh self-cycle table at B's own frame top, named only by a weak edge in
+//! the prepare frame's own weak-value table under one independent key. No
+//! root, marker, `Arc` clone, or later allocation stands in for it. In the two
+//! positive arms the same body's one real collection consumes that exact
+//! record, clears that weak edge, and expires the original generation inside
+//! B; the later sweep samples the same handle already cleared. Only the
+//! omission arm keeps the edge intact across B's return, and its later sweep
+//! observes the same handle alive and unrooted with no collection in between,
+//! then clears that edge and expires that generation.
 //!
 //! The two controls are orthogonal and sample the live state separately
 //! before and after each call (top frame, root-slot count, real queue head, B
@@ -191,28 +195,41 @@ fn assert_body_weak_issued_inside_b(run: &ArmRun) {
         run.arm.label()
     );
     if let Some(collect) = run.witness.sibling_collects.first() {
-        assert_ne!(
+        assert_eq!(
             record.orphan,
             collect.orphan,
-            "{}: the shared orphan is not the in-body orphan and not a later substitute",
+            "{}: the in-body collector consumes the same shared orphan this body issued",
+            run.arm.label()
+        );
+        assert_eq!(
+            record.weak_table,
+            collect.weak_table,
+            "{}: the in-body collector consumes the same shared weak table and key",
             run.arm.label()
         );
     }
 }
 
-/// The same shared weak orphan is observed at the one real later sweep: the
-/// original handle and weak edge, alive and unrooted, with no collection since
-/// B issued it; after that same sweep its weak edge is cleared and its original
-/// generation is dead.
-fn assert_body_weak_swept(sweep: &SweepRecord, body: &super::SiblingBodyWeakRecord) {
+/// The same shared weak orphan is observed at the one real later sweep.
+///
+/// When B collected inside its own body (`collected_inside_b`), that one
+/// collection already cleared the original weak edge and expired the original
+/// generation; the later sweep must see exactly that and must not replace it.
+/// When B omitted its in-body collection, the sweep samples the same original
+/// handle alive and weakly reachable with no collection since the issue, then
+/// clears that edge and expires that generation itself.
+fn assert_body_weak_swept(
+    sweep: &SweepRecord,
+    body: &super::SiblingBodyWeakRecord,
+    collected_inside_b: bool,
+) {
     let before = sweep
         .body_orphan_before
         .as_ref()
         .unwrap_or_else(|| panic!("the later sweep must observe the shared weak orphan"));
-    let after = sweep
-        .body_orphan_after
-        .as_ref()
-        .unwrap_or_else(|| panic!("the later sweep must observe the shared weak orphan cleared"));
+    let after = sweep.body_orphan_after.as_ref().unwrap_or_else(|| {
+        panic!("the later sweep must observe the shared weak orphan after it collects")
+    });
     assert_eq!(
         before.handle, body.orphan,
         "the later sweep samples the same original handle B issued"
@@ -225,51 +242,74 @@ fn assert_body_weak_swept(sweep: &SweepRecord, body: &super::SiblingBodyWeakReco
     assert_eq!(
         (before.weak_table, before.weak_key),
         (body.weak_table, body.weak_key),
-        "the same weak container and key still hold the edge"
-    );
-    assert!(
-        before.weak_matches,
-        "the original weak edge still names the same issued table"
-    );
-    assert!(
-        before.slot_matches,
-        "the original generation is still the live one before the sweep"
-    );
-    assert!(
-        before.alive,
-        "the shared orphan is alive after B returned and before the sweep collects"
+        "the same weak container and key hold the edge"
     );
     assert!(
         !before.rooted,
-        "the shared orphan is still unrooted outside B"
+        "the shared orphan is never rooted outside B"
     );
     assert!(
         before.prepare_weak_rooted,
         "the shared weak container is still the prepare frame's own root"
     );
-    assert!(
-        before.collections_before == before.collections_at_issue,
-        "no collection ran between B's issue and this sweep (issue {}, before {})",
-        before.collections_at_issue,
-        before.collections_before
-    );
     assert_ne!(
         sweep.orphan, body.orphan,
         "the sweep's own new orphan is a separate table, never a substitute for B's"
     );
-    assert!(
-        after.weak_cleared,
-        "that one real sweep clears the original weak edge"
-    );
-    assert!(
-        !after.alive,
-        "the original generation is dead after that sweep"
-    );
-    assert_eq!(
-        after.generation,
-        Some(body.orphan_generation + 1),
-        "the original slot advances exactly one generation at that sweep"
-    );
+    if collected_inside_b {
+        assert!(
+            before.weak_cleared && !before.weak_matches,
+            "B's in-body collection already cleared the shared weak edge"
+        );
+        assert!(
+            !before.alive && !before.slot_matches,
+            "B's in-body collection already expired the original generation"
+        );
+        assert_eq!(
+            before.collections_before,
+            before.collections_at_issue + 1,
+            "exactly one collection (B's own) ran between the issue and the sweep"
+        );
+        assert!(
+            after.weak_cleared && !after.alive,
+            "the later sweep leaves the already-cleared edge and generation alone"
+        );
+        // A positive arm does not require the old generation to stay live or
+        // the later generation to stay fixed; only that the original handle
+        // is not live.
+        assert_ne!(
+            after.generation,
+            Some(body.orphan_generation),
+            "the original generation remains invalid after the later sweep"
+        );
+    } else {
+        assert!(
+            before.weak_matches && !before.weak_cleared,
+            "the original weak edge still names the same issued table"
+        );
+        assert!(
+            before.slot_matches && before.alive,
+            "the shared orphan is alive after B returned and before the sweep collects"
+        );
+        assert_eq!(
+            before.collections_before, before.collections_at_issue,
+            "no collection ran between B's issue and this sweep (issue {}, before {})",
+            before.collections_at_issue, before.collections_before
+        );
+        assert!(
+            after.weak_cleared,
+            "that one real sweep clears the original weak edge"
+        );
+        assert!(
+            !after.alive,
+            "the original generation is dead after that sweep"
+        );
+        assert_ne!(
+            after.generation,
+            Some(body.orphan_generation),
+            "the original slot's generation changes at that sweep"
+        );
+    }
 }
 
 fn assert_patch(run: &ArmRun, expect_collect: bool) {
@@ -965,6 +1005,73 @@ fn assert_collect_inside_b(run: &ArmRun, a_survives_its_own_frame: bool) {
     let record = collect_record(run);
     let b_commit = &run.witness.commits[1];
     let frame_b = b_commit.outcome.as_ref().expect("B commit").0;
+    // The business requirement: B's optional in-body collection runs only
+    // after the same body issued the one shared weak orphan into the prepare
+    // frame's weak table. The collector must consume that already-issued
+    // record and the edge must read back as the same issued table.
+    let body_before = record.body_weak_before.as_ref().unwrap_or_else(|| {
+        panic!(
+            "{}: B's in-body collector must run after the shared weak orphan was issued into the same weak table",
+            run.arm.label()
+        )
+    });
+    let body_issued = body_weak_record(run);
+    assert_eq!(
+        body_before.frame,
+        frame_b,
+        "{}: the shared weak orphan was issued in the same B commit frame as the collector",
+        run.arm.label()
+    );
+    assert_eq!(
+        body_before.top,
+        Some(frame_b),
+        "{}: the shared weak orphan was issued while the B frame was top",
+        run.arm.label()
+    );
+    assert_eq!(
+        body_before.handle,
+        body_issued.orphan,
+        "{}: the collector consumes the exact handle the body issued",
+        run.arm.label()
+    );
+    assert_eq!(
+        (body_before.handle.slot(), body_before.handle.generation()),
+        (body_issued.orphan_slot, body_issued.orphan_generation),
+        "{}: the collector sees the issued slot and generation unchanged",
+        run.arm.label()
+    );
+    assert_eq!(
+        (body_before.weak_table, body_before.weak_key),
+        (body_issued.weak_table, body_issued.weak_key),
+        "{}: the collector consumes the same weak container and key the body wrote",
+        run.arm.label()
+    );
+    assert!(
+        body_before.weak_matches,
+        "{}: the shared weak edge reads back as the same issued table at the collector's start",
+        run.arm.label()
+    );
+    assert!(
+        body_before.slot_matches && body_before.alive,
+        "{}: the shared orphan's original generation is live at the collector's start",
+        run.arm.label()
+    );
+    assert!(
+        !body_before.rooted,
+        "{}: the shared orphan is still unrooted at the collector's start",
+        run.arm.label()
+    );
+    assert!(
+        body_before.prepare_weak_rooted,
+        "{}: the shared weak container is rooted by the prepare frame, not by B",
+        run.arm.label()
+    );
+    assert_eq!(
+        body_before.collections_at_issue,
+        record.collections_before,
+        "{}: no collection ran between the shared orphan's issue and this collector",
+        run.arm.label()
+    );
     assert_eq!(
         record.frame,
         frame_b,
@@ -991,21 +1098,27 @@ fn assert_collect_inside_b(run: &ArmRun, a_survives_its_own_frame: bool) {
     );
     assert!(
         !record.orphan_rooted,
-        "{}: the independent weak orphan is not rooted",
+        "{}: the shared weak orphan is not rooted at the collector's start",
         run.arm.label()
     );
     assert_ne!(
         record.orphan,
         record.weak_table,
-        "{}: the orphan and its weak witness are distinct tables",
+        "{}: the shared orphan and its weak container are distinct tables",
+        run.arm.label()
+    );
+    assert_eq!(
+        record.weak_table,
+        prepared.weak_table,
+        "{}: the collector consumes the prepare frame's one shared weak-value table",
         run.arm.label()
     );
     assert!(
         record.orphan != prepared.weak_table
             && record.orphan != prepared.receiver
             && record.orphan != prepared.sentinel
-            && record.weak_table != prepared.weak_table,
-        "{}: the in-body orphan and weak witness are fresh tables",
+            && record.orphan != prepared.receiver_child,
+        "{}: the shared orphan is a distinct issued table",
         run.arm.label()
     );
     assert_eq!(
@@ -1030,7 +1143,13 @@ fn assert_collect_inside_b(run: &ArmRun, a_survives_its_own_frame: bool) {
     );
     assert!(
         record.weak_cleared && record.orphan_dead,
-        "{}: the real collection clears the independent weak orphan",
+        "{}: B's one real collection clears the shared weak edge and expires the original handle",
+        run.arm.label()
+    );
+    assert_ne!(
+        record.orphan_generation_after,
+        Some(body_issued.orphan_generation),
+        "{}: the original handle's generation changes at the in-body collection",
         run.arm.label()
     );
 
@@ -1231,8 +1350,8 @@ fn sibling_dispatch_executes_the_last_published_head_after_the_first_retires() {
             "producer-enter",
             "published-commit-enter",
             "alternate-enter",
-            "collect-b-enter",
             "issue-b-orphan-enter",
+            "collect-b-enter",
             "parent-after-b",
             "done",
         ],
@@ -1355,7 +1474,7 @@ fn sibling_dispatch_executes_the_last_published_head_after_the_first_retires() {
         sweep.weak_cleared && sweep.orphan_dead && sweep.prepare_key_still_null,
         "sibling: the final collection clears its independent weak orphan"
     );
-    assert_body_weak_swept(sweep, &body);
+    assert_body_weak_swept(sweep, &body, true);
     assert!(
         !sweep.successor_alive && !sweep.successor_token_open,
         "sibling: after B's retire the final collection expires B"
@@ -1943,8 +2062,8 @@ fn sibling_dispatch_retained_a_roots_survive_b_body_collection() {
             "producer-enter",
             "published-commit-enter",
             "alternate-enter",
-            "collect-b-enter",
             "issue-b-orphan-enter",
+            "collect-b-enter",
             "parent-after-b",
             "done",
         ],
@@ -2081,7 +2200,7 @@ fn sibling_dispatch_retained_a_roots_survive_b_body_collection() {
         sweep.orphan_alive_before && sweep.weak_cleared && sweep.orphan_dead,
         "retained-a: the later real collection clears its independent new orphan"
     );
-    assert_body_weak_swept(sweep, &body);
+    assert_body_weak_swept(sweep, &body, true);
     assert!(
         sweep.userdata_alive_before,
         "retained-a: A is unrooted but still alive at the later real collection"
@@ -2304,7 +2423,7 @@ fn sibling_dispatch_without_b_body_collection_defers_reclamation() {
         sweep.orphan_alive_before && sweep.weak_cleared && sweep.orphan_dead,
         "no-b-collect: the later real collection creates and clears its own new orphan"
     );
-    assert_body_weak_swept(sweep, &body);
+    assert_body_weak_swept(sweep, &body, false);
     assert!(
         sweep.userdata_alive_before,
         "no-b-collect: A survives to the later real collection because B did not collect"
