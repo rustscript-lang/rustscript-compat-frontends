@@ -31,8 +31,10 @@ pub(crate) fn catalog() -> Result<HostApiCatalog, VmError> {
     builder.build().map_err(|error| fault(error.to_string()))
 }
 
-/// Core's file-runner registration callback. It has no VM or per-run mode.
-pub(crate) fn register(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
+pub use register as register_lua_hosts;
+
+/// Appends Lua's exact host adapters to Core's registry without binding a VM.
+pub fn register(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
     let catalog = catalog()?;
     for op in Op::ALL {
         let name = op.name();

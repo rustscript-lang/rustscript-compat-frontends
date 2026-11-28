@@ -17,7 +17,7 @@ mod resolve;
 // which depend on their test crate's support modules.
 #[cfg(not(test))]
 #[allow(dead_code)] // The planner and file runner attach in later steps.
-mod runtime;
+pub(super) mod runtime;
 mod support;
 
 use analysis::{AdmittedUnit, AnalyzedLuaUnit};

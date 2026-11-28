@@ -4,6 +4,17 @@ mod js_namespace;
 mod lua;
 mod source_loader;
 
+#[cfg(not(test))]
+pub use lua::runtime::host_owner::register_lua_hosts;
+
+#[cfg(not(test))]
+const _: () = {
+    // Compare the actual library items before pointer coercion: even a
+    // wrapper with the same signature has a distinct function-item type.
+    const fn same_item<T: Copy>(_: T, _: T) {}
+    same_item(register_lua_hosts, lua::runtime::host_owner::register);
+};
+
 use std::path::Path;
 
 use vm::{

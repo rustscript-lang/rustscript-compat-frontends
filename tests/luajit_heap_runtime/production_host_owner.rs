@@ -557,6 +557,27 @@ fn named_value(vm: &mut Vm, local: usize, name: &str) -> Value {
 }
 
 #[test]
+fn public_registration_is_the_exact_owner_function() {
+    type Register = fn(&mut HostFunctionRegistry) -> vm::VmResult<()>;
+    let public: Register = pd_vm_compat_frontends::register_lua_hosts;
+    // The harness compiles the owner source in its own crate for heap
+    // inspection. Compare addresses within that copy, not across crates.
+    let reexport: Register = super::host_owner::register_lua_hosts;
+    let canonical: Register = register;
+    assert!(std::ptr::fn_addr_eq(reexport, canonical));
+
+    let mut registry = HostFunctionRegistry::new();
+    public(&mut registry).unwrap();
+    let mut code = self_cycles();
+    code.load(0);
+    code.host(LEN);
+    let mut vm = Vm::new(code.program(true));
+    registry.bind_vm_cached(&mut vm).unwrap();
+    vm.run().unwrap();
+    assert_eq!(vm.stack(), &[Value::Float(2.0)]);
+}
+
+#[test]
 fn register_appends_to_core_registry_without_binding_or_replacing_hosts() {
     const CONTROL: &str = "runner::control";
     let mut builder = HostApiBuilder::new();
