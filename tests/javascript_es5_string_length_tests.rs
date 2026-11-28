@@ -6017,17 +6017,50 @@ fn number_namespace_ir(source: &str) -> Result<vm::FrontendIr, vm::ParseError> {
     )
 }
 
-fn number_namespace_roots(ir: &vm::FrontendIr) -> Vec<i64> {
-    let id = |name| ir.functions.iter().find(|f| f.name == name).unwrap().index;
-    let bootstrap = id("__compat_es5_intrinsic_bootstrap");
-    let allocate = id("__compat_es5_object_allocate");
-    ir.function_impls[&bootstrap].body_stmts.iter()
-        .filter_map(|stmt| match stmt {
-            vm::Stmt::Assign { expr: vm::Expr::Call(id, _, args, _, _), .. } if *id == allocate => match args.as_slice() {
-                [_, vm::Expr::Int(4), _, vm::Expr::Int(11), vm::Expr::Int(299), _, _, _, vm::Expr::Int(root)] => Some(*root),
-                _ => None,
-            },
+fn number_bootstrap(ir: &vm::FrontendIr) -> (&[vm::Stmt], u16, i64) {
+    let bootstrap = helper(ir, "__compat_es5_intrinsic_bootstrap");
+    let root_enter = helper(ir, "__compat_es5_root_enter");
+    let body = &ir.function_impls[&bootstrap].body_stmts;
+    // Bootstrap installs the permanent frame first, before opening its staging frame.
+    let (permanent, capacity) = body
+        .iter()
+        .find_map(|stmt| match stmt {
+            vm::Stmt::Assign {
+                index,
+                expr: vm::Expr::Call(id, _, args, _, _),
+                ..
+            } if *id == root_enter => {
+                let [_, vm::Expr::Int(capacity)] = args.as_slice() else {
+                    panic!("expected a constant permanent root frame capacity");
+                };
+                Some((*index, *capacity))
+            }
             _ => None,
+        })
+        .expect("permanent root frame");
+    (body, permanent, capacity)
+}
+
+fn number_namespace_roots(ir: &vm::FrontendIr) -> Vec<i64> {
+    let (body, permanent, _) = number_bootstrap(ir);
+    let allocate = helper(ir, "__compat_es5_object_allocate");
+    body.iter()
+        .filter_map(|stmt| {
+            let vm::Stmt::Assign {
+                expr: vm::Expr::Call(id, _, args, _, _),
+                ..
+            } = stmt else {
+                return None;
+            };
+            if *id != allocate {
+                return None;
+            }
+            match args.as_slice() {
+                // The full Number carrier has an additional own `prototype` row.
+                [_, vm::Expr::Int(4), _, vm::Expr::Int(12), vm::Expr::Int(299), _, _, vm::Expr::Var(frame), vm::Expr::Int(root)]
+                    if *frame == permanent => Some(*root),
+                _ => None,
+            }
         })
         .collect()
 }
@@ -6176,37 +6209,8 @@ fn number_namespace_excluded_calls() {
 }
 
 fn number_parse_layout(ir: &vm::FrontendIr) -> (i64, Vec<(i64, i64, bool)>) {
-    let id = |name: &str| {
-        ir.functions
-            .iter()
-            .find(|f| f.name == name)
-            .unwrap_or_else(|| panic!("missing {name}"))
-            .index
-    };
-    let bootstrap = id("__compat_es5_intrinsic_bootstrap");
-    let allocate = id("__compat_es5_object_allocate");
-    let enter = id("__compat_es5_root_enter");
-    let body = &ir.function_impls[&bootstrap].body_stmts;
-    let mut permanent = None;
-    let mut capacity = 0;
-    for stmt in body {
-        if let vm::Stmt::Assign {
-            index,
-            expr: vm::Expr::Call(fn_id, _, args, _, _),
-            ..
-        } = stmt
-        {
-            if *fn_id == enter {
-                if let vm::Expr::Int(cap) = args[1] {
-                    if cap > 8 {
-                        permanent = Some(*index);
-                        capacity = cap;
-                    }
-                }
-            }
-        }
-    }
-    let permanent = permanent.expect("permanent root frame");
+    let (body, permanent, capacity) = number_bootstrap(ir);
+    let allocate = helper(ir, "__compat_es5_object_allocate");
     let parses = body
         .iter()
         .filter_map(|stmt| {
@@ -6247,10 +6251,50 @@ fn number_parse_int_static_only() {
 #[test]
 fn number_parse_float_static_only() {
     let source = r#"Number.parseFloat("3.5e1")===35;"#;
-    let ir = number_namespace_ir(source).expect("static Number.parseFloat");
+    let mut ir = number_namespace_ir(source).expect("static Number.parseFloat");
     let (capacity, parses) = number_parse_layout(&ir);
     assert_eq!(capacity, 12, "static parseFloat must not publish a bare global root");
     assert!(parses.iter().all(|(_, _, permanent)| !permanent));
+    assert_eq!(number_namespace_roots(&ir), [11]);
+
+    // Change only the destination frame on the emitted carrier. Its code,
+    // function kind, row count, and root-entry argument still match.
+    let (body, permanent, _) = number_bootstrap(&ir);
+    let enter = helper(&ir, "__compat_es5_root_enter");
+    let stage = body
+        .iter()
+        .find_map(|stmt| match stmt {
+            vm::Stmt::Assign {
+                index,
+                expr: vm::Expr::Call(id, _, _, _, _),
+                ..
+            } if *id == enter && *index != permanent => Some(*index),
+            _ => None,
+        })
+        .expect("bootstrap staging frame");
+    let bootstrap = helper(&ir, "__compat_es5_intrinsic_bootstrap");
+    let allocate = helper(&ir, "__compat_es5_object_allocate");
+    let body = &mut ir.function_impls.get_mut(&bootstrap).unwrap().body_stmts;
+    let frame = body
+        .iter_mut()
+        .find_map(|stmt| match stmt {
+            vm::Stmt::Assign {
+                expr: vm::Expr::Call(id, _, args, _, _),
+                ..
+            } if *id == allocate => match args.as_mut_slice() {
+                [_, _, _, _, vm::Expr::Int(299), _, _, vm::Expr::Var(frame), _]
+                    if *frame == permanent => Some(frame),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("Number carrier frame argument");
+    *frame = stage;
+    assert!(
+        number_namespace_roots(&ir).is_empty(),
+        "a carrier allocated into the staging frame is not a permanent Number root"
+    );
+
     guest_flag(source);
 }
 
@@ -6351,6 +6395,7 @@ fn number_parse_namespace_budget() {
     let (_, both_parses) = number_parse_layout(&both);
     assert_eq!(object_cap, 11);
     assert!(object_parses.is_empty(), "no-Number control must not allocate parse functions");
+    assert!(number_namespace_roots(&object).is_empty());
     assert_eq!(number_cap, 12, "static methods must not add a bare global root");
     assert_eq!(number_parses, vec![(530, 1, false), (531, 1, false)]);
     assert_eq!(number_namespace_roots(&number), [11]);

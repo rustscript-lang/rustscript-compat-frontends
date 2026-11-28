@@ -658,31 +658,40 @@ fn primitive135_es5_radix_policy() {
 }
 #[test]
 fn primitive135_parser_demand_reuse() {
-    for source in [
-        "+'1';",
-        "var s='2';+s;",
-        "if(false){+'3';}",
-        "function f(){return +'4';}f();",
-        "function outer(){function inner(){return +'5';}return inner();}outer();",
+    for (source, realm_parser, numeric_globals) in [
+        ("+'1';", 0, 0),
+        ("var s='2';+s;", 0, 0),
+        ("if(false){+'3';}", 0, 0),
+        ("function f(){return +'4';}f();", 1, 0),
+        (
+            "function outer(){function inner(){return +'5';}return inner();}outer();",
+            1,
+            0,
+        ),
+        ("Math.abs(-1);+'2';", 1, 1),
+        ("isNaN(+undefined);+'3';", 1, 1),
+        ("function f(){return +'4';}Math.abs(-1);f();", 1, 1),
     ] {
         let ir = parse(source).unwrap();
-        let names: Vec<_> = ir.functions.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(
-            names.iter().filter(|n| n.contains("numeric_scan")).count(),
-            1,
-            "{source}: {names:?}"
-        );
-        assert_eq!(
-            names.iter().filter(|n| n.contains("round_decimal")).count(),
-            1,
-            "{source}: {names:?}"
-        );
-        assert!(
-            !names
-                .iter()
-                .any(|n| n.contains("numeric_call") || n.contains("numeric_primitive")),
-            "{source}: {names:?}"
-        );
+        // Object-realm support emits its own charCodeAt pair; it cannot satisfy
+        // the primitive/Math parser expectation or count as a duplicate of it.
+        for (name, expected) in [
+            ("__compat_es5_numeric_scan", 1),
+            ("__compat_es5_round_decimal", 1),
+            ("__compat_es5_char_code_at_numeric_scan", realm_parser),
+            ("__compat_es5_char_code_at_round_decimal", realm_parser),
+            ("__compat_es5_numeric_call", numeric_globals),
+            ("__compat_es5_numeric_primitive", numeric_globals),
+        ] {
+            let functions: Vec<_> = ir.functions.iter().filter(|f| f.name == name).collect();
+            assert_eq!(functions.len(), expected, "{source}: {name}");
+            assert!(
+                functions
+                    .iter()
+                    .all(|f| ir.function_impls.contains_key(&f.index)),
+                "{source}: missing body for {name}"
+            );
+        }
         let mut indices = std::collections::HashSet::new();
         assert!(
             ir.functions.iter().all(|f| indices.insert(f.index)),
@@ -691,34 +700,6 @@ fn primitive135_parser_demand_reuse() {
         for f in ir.function_impls.values() {
             assert!(f.param_slots.iter().all(|s| usize::from(*s) < ir.locals));
         }
-        eprintln!(
-            "PRIM135_DEMAND source={source:?} names={names:?} locals={}",
-            ir.locals
-        );
-    }
-    for source in [
-        "Math.abs(-1);+'2';",
-        "isNaN(+undefined);+'3';",
-        "function f(){return +'4';}Math.abs(-1);f();",
-    ] {
-        let ir = parse(source).unwrap();
-        let names: Vec<_> = ir.functions.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(
-            names.iter().filter(|n| n.contains("numeric_scan")).count(),
-            1,
-            "{source}: {names:?}"
-        );
-        assert_eq!(
-            names.iter().filter(|n| n.contains("round_decimal")).count(),
-            1,
-            "{source}: {names:?}"
-        );
-        assert_eq!(
-            names.iter().filter(|n| n.contains("numeric_call")).count(),
-            1,
-            "{source}: {names:?}"
-        );
-        eprintln!("PRIM135_REUSE source={source:?} names={names:?}");
     }
 }
 #[test]
