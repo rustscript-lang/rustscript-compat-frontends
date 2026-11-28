@@ -133,12 +133,14 @@ impl SourcePlugin for StrictLuaPlugin {
     }
 }
 
-/// Select strict Lua before reading source and install its canonical compile
-/// catalog. Registry registration and per-VM runtime installation are separate.
+/// Select strict Lua before reading source and validate its canonical catalog.
+/// The strict Lua plugin uses that catalog locally to emit exact host calls;
+/// it is not a compile-wide catalog for JavaScript or RustScript modules.
+/// Registry registration and per-VM runtime installation are separate.
 #[cfg(not(test))]
 pub fn strict_lua_compile_options() -> Result<vm::CompileSourceFileOptions, vm::VmError> {
+    lua::strict_catalog()?;
     Ok(vm::CompileSourceFileOptions::new()
         .with_source_plugin(&JAVASCRIPT_PLUGIN)
-        .with_source_plugin(&STRICT_LUA_PLUGIN)
-        .with_host_api_catalog(lua::strict_catalog()?))
+        .with_source_plugin(&STRICT_LUA_PLUGIN))
 }

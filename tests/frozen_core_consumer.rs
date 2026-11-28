@@ -2,14 +2,15 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 use vm::{
     SourceFlavor, SourcePathError, Value, Vm, VmStatus, compile_source,
     compile_source_file_with_options, compile_source_with_flavor_and_options, encode_program,
 };
 
-const FROZEN_RUSTSCRIPT_REV: &str = "b1d6cffede77f49410bf63525f30b9a46b02dc01";
+const CORE_REV: &str = "5119713296ac3aba18c4a0864680544e4fb4a3ac";
+const FROZEN_STRINGS_ORIGIN_REV: &str = "b1d6cffede77f49410bf63525f30b9a46b02dc01";
 const RUSTSCRIPT_GIT: &str = "https://github.com/rustscript-lang/rustscript";
 const FROZEN_STRINGS_RSS: &str = include_str!("fixtures/frozen_stdlib/strings.rss");
 const FROZEN_STRINGS_SHA256: &str =
@@ -29,8 +30,11 @@ fn scratch_root() -> PathBuf {
 }
 
 fn exclusive_subroot(owner: &str) -> PathBuf {
-    let parent = scratch_root().join(owner);
-    fs::create_dir_all(&parent).expect("owned scratch parent");
+    exclusive_subroot_at(&scratch_root().join(owner))
+}
+
+fn exclusive_subroot_at(parent: &Path) -> PathBuf {
+    fs::create_dir_all(parent).expect("owned scratch parent");
     let mut index = 0u32;
     loop {
         let root = parent.join(index.to_string());
@@ -39,7 +43,7 @@ fn exclusive_subroot(owner: &str) -> PathBuf {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 index = index.checked_add(1).expect("owned scratch index");
             }
-            Err(error) => panic!("create owned scratch {owner}: {error}"),
+            Err(error) => panic!("create owned scratch {}: {error}", root.display()),
         }
     }
 }
@@ -49,7 +53,7 @@ fn diagnostic_scratch() -> PathBuf {
 }
 
 fn rustscript_lock_source() -> String {
-    format!("git+{RUSTSCRIPT_GIT}?rev={FROZEN_RUSTSCRIPT_REV}#{FROZEN_RUSTSCRIPT_REV}")
+    format!("git+{RUSTSCRIPT_GIT}?rev={CORE_REV}#{CORE_REV}")
 }
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -142,38 +146,222 @@ fn runner_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
 }
 
-fn run_example_cli(path: &Path) -> (String, String) {
-    let output = Command::new(runner_bin())
-        .arg(path)
-        .output()
-        .unwrap_or_else(|error| panic!("run {}: {error}", path.display()));
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert!(
-        output.status.success(),
-        "{} failed through pd-vm-compat-run (status {}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        path.display(),
-        output.status,
+struct CliResult {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_cli(configure: impl FnOnce(&mut Command)) -> CliResult {
+    let mut command = Command::new(runner_bin());
+    configure(&mut command);
+    let output = command.output().expect("launch pd-vm-compat-run");
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 CLI stdout");
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 CLI stderr");
+    println!(
+        "CLI {command:?}: {}; stdout={stdout:?}; stderr={stderr:?}",
+        output.status
     );
-    (stdout, stderr)
+    CliResult {
+        status: output.status,
+        stdout,
+        stderr,
+    }
+}
+
+fn halted_stack(stdout: &str) -> Option<&str> {
+    let (before_stack, stack) = stdout.trim_end_matches(['\n', '\r']).rsplit_once('\n')?;
+    let mut halt_markers = before_stack.lines().filter(|line| *line == "vm halted");
+    if before_stack.lines().last() != Some("vm halted")
+        || halt_markers.next().is_none()
+        || halt_markers.next().is_some()
+    {
+        return None;
+    }
+    stack.strip_prefix("stack: ")
+}
+
+fn assert_halted(result: &CliResult, expected_stack: &str) {
+    assert!(
+        result.status.success(),
+        "runner failed: {}: {}",
+        result.status,
+        result.stderr,
+    );
+    assert!(
+        result.stderr.is_empty(),
+        "unexpected stderr: {}",
+        result.stderr
+    );
+    assert_eq!(halted_stack(&result.stdout), Some(expected_stack));
 }
 
 fn expected_corpus_output(name: &str) -> &'static str {
     match name {
         "example.js" => "6",
-        "example.lua" => "42",
-        "example_complex.js" | "example_complex.lua" => "12",
+        "example_complex.js" => "12",
         other => panic!("unexpected corpus example {other}"),
     }
 }
 
-#[test]
-fn rustscript_crates_are_pinned_to_the_frozen_full_sha() {
+mod lua_cli {
+    use super::*;
+
+    fn weak_cycle_file() -> PathBuf {
+        manifest_dir().join("tests/fixtures/luajit/file-entry-weak-self-cycle.lua")
+    }
+
+    fn control_file(name: &str, bytes: &[u8]) -> PathBuf {
+        let path = exclusive_subroot_at(&std::env::temp_dir().join("g5-lua-cli")).join(name);
+        fs::write(&path, bytes).expect("write CLI control file");
+        path
+    }
+
+    #[test]
+    fn strict_file_runner_halts_with_collection_and_omission() {
+        let collected = weak_cycle_file();
+        let program = compile_source_file_with_options(
+            &collected,
+            pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
+        )
+        .expect("strict weak-cycle program")
+        .program;
+        assert_eq!(
+            program
+                .imports
+                .iter()
+                .map(|import| (import.name.as_str(), import.arity))
+                .collect::<Vec<_>>(),
+            [
+                ("lua_internal::new_table", 0),
+                ("lua_internal::set_edge", 3),
+                ("lua_internal::set_metatable", 2),
+                ("lua_internal::collect", 1),
+                ("lua_internal::raw_len", 1),
+                ("lua_internal::return_scalar", 1),
+            ],
+        );
+        let schemas = program.host_import_schemas();
+        assert_eq!(schemas.len(), program.imports.len());
+        for (import, schema) in program.imports.iter().zip(schemas) {
+            let schema = schema.as_ref().expect("each Lua import must bind exactly");
+            assert_eq!(schema.name, import.name);
+            println!("strict Lua exact schema: {schema:?}");
+        }
+        let source = fs::read(&collected).expect("checked-in weak-cycle fixture");
+        let lines: Vec<_> = source.split_inclusive(|byte| *byte == b'\n').collect();
+        let removed = b"collectgarbage('collect')\n";
+        let positions: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| (*line == removed).then_some(index))
+            .collect();
+        assert_eq!(positions, [12], "delete only the collection statement");
+        let [before, after] = [&lines[..12], &lines[13..]].map(|part| part.concat());
+        let omitted = control_file(
+            "weak-self-cycle-omitted.lua",
+            &[&before[..], &after].concat(),
+        );
+        let control = fs::read(&omitted).expect("read raw control bytes");
+        assert_eq!(
+            [&control[..before.len()], removed, &control[before.len()..]].concat(),
+            source
+        );
+
+        for (path, stack) in [(&collected, "[Float(1.0)]"), (&omitted, "[Float(2.0)]")] {
+            let result = run_cli(|command| {
+                command.arg(path);
+            });
+            assert_halted(&result, stack);
+        }
+    }
+
+    #[test]
+    fn epoch_yield_does_not_qualify_as_a_halt() {
+        let result = run_cli(|command| {
+            command
+                .args(["--epoch-deadline", "0", "--epoch-check-interval", "1"])
+                .arg(weak_cycle_file());
+        });
+        assert!(
+            result.status.success(),
+            "{}: {}",
+            result.status,
+            result.stderr
+        );
+        assert!(
+            result.stderr.is_empty(),
+            "unexpected stderr: {}",
+            result.stderr
+        );
+        assert!(
+            result
+                .stdout
+                .lines()
+                .any(|line| line.starts_with("vm yielded at epoch deadline ("))
+        );
+        assert!(
+            !result
+                .stdout
+                .lines()
+                .any(|line| line == "vm halted" || line.starts_with("stack: "))
+        );
+        assert_eq!(halted_stack(&result.stdout), None);
+    }
+
+    #[test]
+    fn file_runner_requires_a_source_and_declines_repl() {
+        for args in [&[][..], &["--repl"], &["--epoch-deadline", "0"]] {
+            let result = run_cli(|command| {
+                command.args(args);
+            });
+            assert_eq!(
+                result.status.code(),
+                Some(1),
+                "unexpected result for {args:?}"
+            );
+            assert!(
+                result.stdout.is_empty(),
+                "unexpected stdout: {}",
+                result.stdout
+            );
+            assert!(result.stderr.contains("file runner mode requires"));
+            assert!(result.stderr.contains("source path"));
+            if args.len() < 2 {
+                assert!(result.stderr.contains("REPL mode is not available"));
+            }
+        }
+    }
+
+    #[test]
+    fn rss_file_runner_preserves_core_cli_hosts() {
+        let path = control_file(
+            "core-cli-hosts.rss",
+            b"fn add_one(x);\nfn echo(x);\necho(add_one(41));\n",
+        );
+        let result = run_cli(|command| {
+            command.arg(path);
+        });
+        assert_halted(&result, "[Int(42)]");
+    }
+
+    #[test]
+    fn example_corpus_compiles_emits_vmbc_and_runs_through_the_runner() {
+        assert_example_corpus_boundaries();
+    }
+
+    #[test]
+    fn rustscript_crates_are_pinned_to_the_frozen_full_sha() {
+        assert_rustscript_pin();
+    }
+}
+
+fn assert_rustscript_pin() {
     let cargo_toml = fs::read_to_string(manifest_dir().join("Cargo.toml")).expect("Cargo.toml");
     let cargo_lock = fs::read_to_string(manifest_dir().join("Cargo.lock")).expect("Cargo.lock");
 
     assert!(
-        cargo_toml.contains(&format!("rev = \"{FROZEN_RUSTSCRIPT_REV}\"")),
+        cargo_toml.contains(&format!("rev = \"{CORE_REV}\"")),
         "Cargo.toml must pin the frozen full SHA"
     );
     assert!(
@@ -232,8 +420,7 @@ fn example_corpus_has_the_exact_checked_in_count() {
     );
 }
 
-#[test]
-fn example_corpus_compiles_emits_vmbc_and_runs_through_the_runner() {
+fn assert_example_corpus_boundaries() {
     let corpus = example_corpus();
     assert_eq!(corpus.len(), EXPECTED_JS_LUA_EXAMPLES);
     let runnable = prepare_runnable_corpus();
@@ -277,18 +464,58 @@ fn example_corpus_compiles_emits_vmbc_and_runs_through_the_runner() {
             );
         }
 
-        let (stdout, stderr) = run_example_cli(&runnable_path);
+        let result = run_cli(|command| {
+            command.arg(&runnable_path);
+        });
+        match name {
+            "example.lua" | "example_complex.lua" => {
+                assert_eq!(
+                    result.status.code(),
+                    Some(1),
+                    "strict CLI must refuse {name}"
+                );
+                assert!(
+                    result.stdout.is_empty(),
+                    "unexpected stdout for {name}: {}",
+                    result.stdout
+                );
+                assert!(
+                    result.stderr.contains(name),
+                    "missing file diagnostic: {}",
+                    result.stderr
+                );
+                continue;
+            }
+            _ => assert!(result.status.success(), "{name}: {}", result.stderr),
+        }
+        let CliResult { stdout, stderr, .. } = result;
+
         assert!(
             stderr.trim().is_empty(),
             "{} produced unexpected stderr:\n{stderr}",
             source.display()
         );
+        // Core's CLI print sink does not append a newline to guest output.
+        let printed = expected_corpus_output(name);
         assert!(
-            stdout.contains(expected_corpus_output(name)),
-            "{} stdout should contain {}: {stdout:?}",
-            source.display(),
-            expected_corpus_output(name)
+            stdout
+                .strip_prefix(printed)
+                .and_then(halted_stack)
+                .is_some(),
+            "{name} must print {printed:?} and halt: {stdout:?}"
         );
+        if name == "example_complex.js" {
+            let strict = compile_source_file_with_options(
+                &runnable_path,
+                pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
+            )
+            .expect("strict-runner options must also accept JS importing RSS");
+            assert_eq!(strict.program.imports, compiled.program.imports);
+            assert_eq!(
+                strict.program.host_import_schemas(),
+                compiled.program.host_import_schemas(),
+            );
+        }
     }
 }
 
@@ -493,14 +720,14 @@ fn unsupported_language_and_invalid_sources_produce_portable_diagnostics() {
 }
 
 #[test]
-fn frozen_strings_fixture_matches_pinned_core_revision() {
+fn frozen_strings_fixture_matches_recorded_origin() {
     let bytes = include_bytes!("fixtures/frozen_stdlib/strings.rss");
     assert_eq!(bytes.len(), FROZEN_STRINGS_BYTES);
     let origin = fs::read_to_string(manifest_dir().join("tests/fixtures/frozen_stdlib/ORIGIN"))
         .expect("frozen strings ORIGIN");
     assert!(
-        origin.contains(FROZEN_RUSTSCRIPT_REV),
-        "ORIGIN must record the frozen rustscript revision"
+        origin.contains(FROZEN_STRINGS_ORIGIN_REV),
+        "ORIGIN must record the original strings.rss source revision"
     );
     assert!(
         origin.contains(FROZEN_STRINGS_SHA256),

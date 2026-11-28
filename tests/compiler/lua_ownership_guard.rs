@@ -5,6 +5,7 @@ use std::io::Read;
 use std::path::Path;
 
 const OWNER_FILES: &[&str] = &[
+    "src/bin/pd-vm-compat-run.rs",
     "src/frontends/lua/heap.rs",
     "src/frontends/lua/host_owner.rs",
     "src/lib.rs",
@@ -141,6 +142,7 @@ fn runtime_owner_allowlist_is_exact_files() {
     assert_eq!(
         OWNER_FILES,
         [
+            "src/bin/pd-vm-compat-run.rs",
             "src/frontends/lua/heap.rs",
             "src/frontends/lua/host_owner.rs",
             "src/lib.rs",
@@ -159,7 +161,7 @@ fn runtime_owner_allowlist_is_exact_files() {
             "src/frontends/lua/heap/table.rs",
             "src/frontends/lua/heap/consumer.rs",
             "src/other/host_owner.rs",
-            "src/bin/pd-vm-compat-run.rs",
+            "src/bin/other-runner.rs",
         ] {
             assert_eq!(
                 denied_token(consumer, &raw_literal),

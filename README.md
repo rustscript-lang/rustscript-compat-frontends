@@ -25,19 +25,23 @@ let options = pd_vm_compat_frontends::compile_options();
 let compiled = compile_source_file_with_options("examples/example.js", options)?;
 ```
 
-The crate also ships a CLI binary with the same entry surface as `pd-vm-run`, but with the JavaScript and Lua source plugins pre-registered:
+The crate also ships `pd-vm-compat-run`, a file runner for RustScript, JavaScript, and strict Lua. Source execution requires an explicit path; this binary has no REPL.
 
 ```bash
 cargo run --bin pd-vm-compat-run -- examples/example.js
-cargo run --bin pd-vm-compat-run -- examples/example.lua
+cargo run --bin pd-vm-compat-run -- tests/fixtures/luajit/file-entry-weak-self-cycle.lua
 pd-vm-compat-run fmt --check examples/example.js
-pd-vm-compat-run --emit-vmbc out.vmbc examples/example.lua
 ```
+
+The Lua CLI currently supports a narrow strict subset, including the weak-table
+example above. The legacy Lua examples use constructs outside this subset and
+are intended for the library's compatibility `compile_options()` API. Strict
+Lua VMBC emission and replay have not been qualified.
 
 ## Supported extensions
 
 - `.js` -> JavaScript compatibility frontend
-- `.lua` -> Lua compatibility frontend
+- `.lua` -> strict Lua subset in the CLI; compatibility frontend via the library API
 
 Core RustScript (`.rss`) remains in the `pd-vm` crate.
 
