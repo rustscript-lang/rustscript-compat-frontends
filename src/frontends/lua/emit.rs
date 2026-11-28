@@ -203,7 +203,9 @@ impl<'a> Emitter<'a> {
             ExprPlan::Nil { .. } => Ok(Expr::Null),
             ExprPlan::Local { binding, .. } => Ok(Expr::Var(self.binding_slot(*binding)?)),
             ExprPlan::GlobalName { name, .. } => Err(EmitError::GlobalCalleeEmitted(name.clone())),
-            ExprPlan::Call { site, .. } => self.emit_site(*site),
+            ExprPlan::Call { site, .. } | ExprPlan::NextIsEmpty { site, .. } => {
+                self.emit_site(*site)
+            }
         }
     }
 
@@ -212,7 +214,10 @@ impl<'a> Emitter<'a> {
         let call = self.call(site.call)?;
         let args = match site.decision {
             super::plan::SiteDecision::Admit(
-                BuiltinOp::SetMetatable | BuiltinOp::RawLen | BuiltinOp::RawGetObject,
+                BuiltinOp::SetMetatable
+                | BuiltinOp::RawLen
+                | BuiltinOp::RawGetObject
+                | BuiltinOp::NextIsEmpty,
             ) => site
                 .args
                 .iter()

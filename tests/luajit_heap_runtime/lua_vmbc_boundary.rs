@@ -293,6 +293,80 @@ fn source_emit_preserves_exact_plan_a_metadata() {
 }
 
 #[test]
+fn weak_object_key_presence_preserves_exact_schema() {
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/luajit/strict-weak-object-key");
+    let catalog = crate::host_owner::catalog().expect("canonical catalog");
+    for (file, collects) in [
+        ("plain-k-collect.lua", true),
+        ("plain-k-omitted.lua", false),
+        ("plain-strong-collect.lua", true),
+        ("backref-k-collect.lua", true),
+        ("backref-kv-collect.lua", true),
+        ("backref-kv-omitted.lua", false),
+    ] {
+        let path = fixtures.join(file);
+        let decoded = emit(&Scratch::new(), &path);
+        let expected = PLAN_A_IMPORTS
+            .into_iter()
+            .filter_map(|row| match row.0 {
+                "lua_internal::collect" if !collects => None,
+                "lua_internal::raw_len" => Some((
+                    "lua_internal::next_is_empty",
+                    &["owner"][..],
+                    ValueType::Bool,
+                    HostTypeSchema::Bool,
+                )),
+                _ => Some(row),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(decoded.imports.len(), expected.len());
+        assert_eq!(decoded.host_import_schemas().len(), expected.len());
+        for ((import, schema), (name, params, coarse, result)) in decoded
+            .imports
+            .iter()
+            .zip(decoded.host_import_schemas())
+            .zip(expected)
+        {
+            assert_eq!(
+                (
+                    import.name.as_str(),
+                    usize::from(import.arity),
+                    import.return_type
+                ),
+                (name, params.len(), coarse)
+            );
+            let schema = schema.as_ref().expect("exact schema");
+            assert_eq!(schema.name, name);
+            assert_eq!(schema.fingerprint, catalog.fingerprint());
+            assert_eq!(schema.return_type, result);
+            assert_eq!(
+                schema
+                    .params
+                    .iter()
+                    .map(|param| (param.name.as_str(), &param.schema, param.passing))
+                    .collect::<Vec<_>>(),
+                params
+                    .iter()
+                    .map(|name| (*name, &HostTypeSchema::Unknown, HostParamPassing::Value))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                *schema,
+                HostImportSchema::from_function(&catalog, catalog.function(name).unwrap())
+            );
+            println!("{file}: import={import:?}, schema={schema:?}");
+        }
+        let source = compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+            .unwrap()
+            .program;
+        assert_eq!(decoded.code, source.code);
+        assert_eq!(decoded.imports, source.imports);
+        assert_eq!(decoded.host_import_schemas(), source.host_import_schemas());
+    }
+}
+
+#[test]
 fn core_replay_refuses_first_lua_internal_import() {
     let decoded = emit(&Scratch::new(), &weak_cycle_file());
     assert_eq!(decoded.imports[0].name, FIRST_IMPORT);

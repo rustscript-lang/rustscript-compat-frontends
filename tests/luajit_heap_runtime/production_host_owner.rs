@@ -12,7 +12,7 @@ use vm::{
     OpCode, OwnedHostCall, Program, Value, ValueType, Vm, VmError,
 };
 
-const NAMES: [&str; 7] = [
+const NAMES: [&str; 8] = [
     "lua_internal::new_table",
     "lua_internal::set_edge",
     "lua_internal::set_metatable",
@@ -20,6 +20,7 @@ const NAMES: [&str; 7] = [
     "lua_internal::raw_len",
     "lua_internal::return_scalar",
     "lua_internal::raw_get_object",
+    "lua_internal::next_is_empty",
 ];
 const NEW_TABLE: u16 = 0;
 const EDGE: u16 = 1;
@@ -28,10 +29,11 @@ const COLLECT: u16 = 3;
 const LEN: u16 = 4;
 const RETURN: u16 = 5;
 const RAW_GET: u16 = 6;
-const ARITIES: [u8; 7] = [0, 3, 2, 1, 1, 1, 2];
+const NEXT_IS_EMPTY: u16 = 7;
+const ARITIES: [u8; 8] = [0, 3, 2, 1, 1, 1, 2, 1];
 
 fn manifest() -> HostApiCatalog {
-    use HostTypeSchema::{Float, Unknown};
+    use HostTypeSchema::{Bool, Float, Unknown};
     let mut builder = HostApiBuilder::new();
     builder.resource(vm::ResourceTypeSchema::new(
         vm::ResourceTypeKey::new("lua.table").unwrap(),
@@ -45,6 +47,7 @@ fn manifest() -> HostApiCatalog {
         (&["value"][..], Float),
         (&["value"][..], Unknown),
         (&["owner", "key"][..], Unknown),
+        (&["owner"][..], Bool),
     ]
     .into_iter()
     .enumerate()
@@ -131,10 +134,10 @@ impl Code {
                 .map(|(i, name)| HostImport {
                     name: (*name).into(),
                     arity: ARITIES[i],
-                    return_type: if matches!(i, 3 | 4) {
-                        ValueType::Float
-                    } else {
-                        ValueType::Unknown
+                    return_type: match i as u16 {
+                        COLLECT | LEN => ValueType::Float,
+                        NEXT_IS_EMPTY => ValueType::Bool,
+                        _ => ValueType::Unknown,
                     },
                 })
                 .collect(),
@@ -240,7 +243,7 @@ fn sealed_catalog_inventory_matches_manifest() {
     assert!(pd_vm_compat_frontends::register_lua_hosts(&mut registry).is_err());
     registry
         .bind_vm_cached(&mut exact)
-        .expect("bind all seven independently declared schemas");
+        .expect("bind all eight independently declared schemas");
     let mut changed = Code::default().program(true);
     let mut schemas = changed
         .host_import_schemas()
@@ -345,33 +348,34 @@ fn object_key_set_read_clear_stays_in_one_heap() {
         (Some(foreign), "not a live issued Lua table"),
         (None, "not a live issued Lua table"), // use retired local 3
     ] {
-        for (op, bad_receiver) in [
-            (EDGE, false),
-            (EDGE, true),
-            (RAW_GET, false),
-            (RAW_GET, true),
+        for (op, bad_operand) in [
+            (EDGE, 0),
+            (EDGE, 1),
+            (EDGE, 2),
+            (RAW_GET, 0),
+            (RAW_GET, 1),
+            (NEXT_IS_EMPTY, 0),
         ] {
             let mut code = setup.clone();
             let load_invalid = |code: &mut Code| match &key {
                 Some(value) => code.constant(value.clone()),
                 None => code.load(3),
             };
-            if bad_receiver {
-                load_invalid(&mut code);
-                code.load(1);
-            } else {
-                code.load(0);
-                load_invalid(&mut code);
-            }
-            if op == EDGE {
-                code.constant(Value::Null);
+            for operand in 0..ARITIES[usize::from(op)] {
+                if operand == bad_operand {
+                    load_invalid(&mut code);
+                } else if operand == 2 {
+                    code.load(2); // valid table RHS for the receiver and key probes
+                } else {
+                    code.load(operand);
+                }
             }
             code.host(op);
             let mut vm = bind(code.program(true), Collection::Enabled);
-            let error = if op == EDGE && bad_receiver {
-                "edge source"
-            } else {
-                error
+            let error = match (op, bad_operand) {
+                (EDGE, 0) => "edge source",
+                (EDGE, 2) => "object edge target",
+                _ => error,
             };
             assert_host_error(&mut vm, error);
             assert_eq!(snapshot(&mut vm), before);
@@ -379,17 +383,83 @@ fn object_key_set_read_clear_stays_in_one_heap() {
             assert_eq!(stored_object_value(&mut vm, 2), sibling);
         }
     }
+}
 
-    let mut code = setup;
+#[test]
+fn next_presence_and_object_table_edges_share_one_heap() {
+    let mut code = Code::default();
+    for local in 0..4 {
+        code.table(local);
+    }
+    code.load(1);
+    code.constant(Value::string("__mode"));
+    code.constant(Value::string("kv"));
+    code.host(EDGE);
+    code.ignore();
     code.load(0);
     code.load(1);
+    code.host(METATABLE);
+    code.ignore();
+    code.load(0);
     code.load(2);
+    code.load(3);
     code.host(EDGE);
-    let mut vm = bind(code.program(true), Collection::Enabled);
-    assert_host_error(&mut vm, "object edge target");
-    assert_eq!(snapshot(&mut vm), before);
-    assert_eq!(stored_object_value(&mut vm, 1), original);
-    assert_eq!(stored_object_value(&mut vm, 2), sibling);
+    code.ignore();
+
+    let mut table_lookup = code.clone();
+    table_lookup.load(0);
+    table_lookup.load(2);
+    table_lookup.host(RAW_GET);
+    let mut refused = bind(table_lookup.program(true), Collection::Enabled);
+    assert_host_error(&mut refused, "string or nil result");
+    assert_eq!(stored_object_value(&mut refused, 2), refused.locals()[3]);
+
+    // The value expires but the explicitly rooted key remains usable as a
+    // cursor. The weak clear leaves its record at the head of the chain.
+    code.load(0);
+    code.host(NEXT_IS_EMPTY);
+    code.roots(&[0, 1, 2]);
+    code.host(COLLECT);
+    code.ignore();
+    code.load(0);
+    code.host(NEXT_IS_EMPTY);
+    let mut gap_only = run(code.clone());
+    let check_gap = |vm: &mut Vm, successor| {
+        let [owner, key] = [vm.locals()[0].clone(), vm.locals()[2].clone()];
+        let host = vm.host_context();
+        let heap = host.scope_state::<LuaHeap>().unwrap();
+        let GuestClass::Table(owner) = heap.guest_class(&owner) else {
+            panic!("owner not issued by this heap")
+        };
+        assert_eq!(
+            heap.next_guest(owner, &key).unwrap(),
+            successor,
+            "retained cursor gap"
+        );
+    };
+    check_gap(&mut gap_only, None);
+    assert_eq!(
+        gap_only.stack(),
+        &[Value::Bool(false), Value::Bool(true)],
+        "adapter must skip a cleared gap"
+    );
+
+    code.load(0);
+    code.constant(Value::string("sibling"));
+    code.constant(Value::string("live"));
+    code.host(EDGE);
+    code.ignore();
+    code.load(0);
+    code.host(NEXT_IS_EMPTY);
+    let mut sibling = run(code);
+    check_gap(
+        &mut sibling,
+        Some((Value::string("sibling"), Value::string("live"))),
+    );
+    assert_eq!(
+        sibling.stack(),
+        &[Value::Bool(false), Value::Bool(true), Value::Bool(false)]
+    );
 }
 
 fn stored_object_value(vm: &mut Vm, key: usize) -> Value {
@@ -793,7 +863,7 @@ fn register_appends_to_core_registry_without_binding_or_replacing_hosts() {
     code.load(0);
     code.host(LEN);
     code.host(RETURN);
-    code.call(6, 0);
+    code.call(u16::try_from(NAMES.len()).unwrap(), 0);
     let mut program = code.program(true);
     let mut schemas = program
         .host_import_schemas()

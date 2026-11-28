@@ -208,6 +208,42 @@ mod lua_cli {
     use super::*;
 
     #[test]
+    fn strict_file_runner_halts_with_weak_object_key_presence_matrix() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-weak-object-key");
+        for (file, empty) in [
+            ("plain-k-collect.lua", true),
+            ("plain-k-omitted.lua", false),
+            ("plain-strong-collect.lua", false),
+            ("backref-k-collect.lua", false),
+            ("backref-kv-collect.lua", true),
+            ("backref-kv-omitted.lua", false),
+        ] {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: [Bool({empty})]\n"),
+                "{file}"
+            );
+        }
+
+        let source = fs::read_to_string(fixtures.join("backref-k-collect.lua")).unwrap();
+        let edge = "  value.key = key\n";
+        assert_eq!(source.matches(edge).count(), 1);
+        let control = control_file(
+            "backref-k-without-backref.lua",
+            source.replacen(edge, "", 1).as_bytes(),
+        );
+        let result = run_cli(|command| {
+            command.arg(control);
+        });
+        assert_halted(&result, "[Bool(true)]");
+    }
+
+    #[test]
     fn strict_file_runner_halts_with_object_key_rawget_matrix() {
         let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-object-key");
         for (file, stack) in [

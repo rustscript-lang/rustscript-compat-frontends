@@ -237,6 +237,7 @@ pub enum BuiltinOp {
     CollectGarbageCollect,
     RawLen,
     RawGetObject,
+    NextIsEmpty,
 }
 
 impl BuiltinOp {
@@ -246,13 +247,15 @@ impl BuiltinOp {
             Self::CollectGarbageCollect => "collectgarbage('collect')",
             Self::RawLen => "rawlen",
             Self::RawGetObject => "rawget",
+            Self::NextIsEmpty => "next",
         }
     }
 
     fn admits_origin(self, origin: SiteOrigin) -> bool {
         match origin {
             SiteOrigin::ReturnValue => matches!(self, Self::RawLen | Self::RawGetObject),
-            SiteOrigin::CallStatement => self != Self::RawGetObject,
+            SiteOrigin::CallStatement => !matches!(self, Self::RawGetObject | Self::NextIsEmpty),
+            SiteOrigin::ReturnNilComparison => self == Self::NextIsEmpty,
         }
     }
 }
@@ -316,7 +319,7 @@ fn spec(
 
 /// The one explicit strict profile: empty-table locals, bounded field and
 /// index writes, `do` scopes, `setmetatable`, `collectgarbage("collect")`,
-/// `rawlen`, and terminal table-key `rawget`.
+/// `rawlen`, terminal table-key `rawget`, and terminal `next(owner) == nil`.
 pub fn s1a_profile() -> &'static Profile {
     static PROFILE: OnceLock<Profile> = OnceLock::new();
     PROFILE.get_or_init(|| Profile {
@@ -357,6 +360,15 @@ pub fn s1a_profile() -> &'static Profile {
                     "lua_internal::raw_get_object",
                     &[("owner", unknown()), ("key", unknown())],
                     unknown(),
+                ),
+            },
+            BuiltinRule {
+                spelling: "next",
+                op: BuiltinOp::NextIsEmpty,
+                target: spec(
+                    "lua_internal::next_is_empty",
+                    &[("owner", unknown())],
+                    HostTypeSchema::Bool,
                 ),
             },
         ],
@@ -477,6 +489,7 @@ pub enum SkipReason {
 pub enum SiteOrigin {
     CallStatement,
     ReturnValue,
+    ReturnNilComparison,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -526,6 +539,14 @@ pub enum ExprPlan {
         span: ast::Span,
         site: SiteId,
     },
+    // Retain the comparison and operand spans for sealing, but emit one
+    // Boolean host call instead of exposing either result of Lua's next.
+    NextIsEmpty {
+        span: ast::Span,
+        call_span: ast::Span,
+        nil_span: ast::Span,
+        site: SiteId,
+    },
 }
 
 impl ExprPlan {
@@ -538,7 +559,8 @@ impl ExprPlan {
             | Self::Nil { span }
             | Self::Local { span, .. }
             | Self::GlobalName { span, .. }
-            | Self::Call { span, .. } => *span,
+            | Self::Call { span, .. }
+            | Self::NextIsEmpty { span, .. } => *span,
         }
     }
 
@@ -551,6 +573,7 @@ impl ExprPlan {
             Self::Nil { .. } => NodeKind::ExprNil,
             Self::Local { .. } | Self::GlobalName { .. } => NodeKind::ExprName,
             Self::Call { .. } => NodeKind::ExprCall,
+            Self::NextIsEmpty { .. } => NodeKind::ExprEqualsNil,
         }
     }
 }
@@ -1656,10 +1679,15 @@ impl<'a> Planner<'a> {
                 let rhs = &values.exprs[0];
                 if let TargetPlan::Index { key, .. } = &target
                     && is_table_local(key)
-                    && !matches!(rhs, ast::Expr::String { .. } | ast::Expr::Nil { .. })
+                    && !matches!(
+                        rhs,
+                        ast::Expr::String { .. } | ast::Expr::Nil { .. } | ast::Expr::Name { .. }
+                    )
                 {
-                    return Err(self
-                        .unsupported_expr(rhs.span(), "object-key value must be a string or nil"));
+                    return Err(self.unsupported_expr(
+                        rhs.span(),
+                        "object-key value requires a string, nil or table local",
+                    ));
                 }
                 let value = self.plan_value(rhs)?;
                 self.add_plan_node(*span)?;
@@ -2004,6 +2032,20 @@ impl<'a> Planner<'a> {
         if rule.op == BuiltinOp::RawGetObject && !rule.op.admits_origin(origin) {
             return Err(self.unsupported_call(*span, "rawget requires a terminal return"));
         }
+        if (rule.op == BuiltinOp::NextIsEmpty || origin == SiteOrigin::ReturnNilComparison)
+            && !rule.op.admits_origin(origin)
+        {
+            return Err(self.unsupported_call(*span, "requires terminal next(owner) == nil"));
+        }
+        if rule.op == BuiltinOp::NextIsEmpty && list.exprs.len() != 1 {
+            return Err(self.err(
+                *span,
+                PlanErrorKind::WrongArity {
+                    expected: 1,
+                    actual: list.exprs.len(),
+                },
+            ));
+        }
         self.add_ast(*span)?;
         self.add_plan_node(*span)?;
         self.add_ast(*callee_span)?;
@@ -2079,6 +2121,11 @@ impl<'a> Planner<'a> {
                     return Err(self.unsupported_call(*span, "rawlen argument shape"));
                 }
             }
+            BuiltinOp::NextIsEmpty => {
+                if !is_table_local(&args[0]) {
+                    return Err(self.unsupported_call(*span, "next requires one table local"));
+                }
+            }
         }
         self.budget
             .add_call_site(self.profile.caps, *span, self.unit)?;
@@ -2126,6 +2173,25 @@ impl<'a> Planner<'a> {
     }
 
     fn plan_return_value(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        if let Some((span, lhs, nil_span)) = nil_comparison(expr) {
+            self.add_ast(span)?;
+            self.add_plan_node(span)?;
+            let ExprPlan::Call {
+                span: call_span,
+                site,
+            } = self.plan_call_expr(lhs, SiteOrigin::ReturnNilComparison)?
+            else {
+                unreachable!("plan_call_expr only constructs calls");
+            };
+            self.add_ast(nil_span)?;
+            self.add_plan_node(nil_span)?;
+            return Ok(ExprPlan::NextIsEmpty {
+                span,
+                call_span,
+                nil_span,
+                site,
+            });
+        }
         let value = self.plan_call_expr(expr, SiteOrigin::ReturnValue)?;
         let ExprPlan::Call { site, .. } = value else {
             return Err(self.unsupported_expr(expr.span(), "non-call return value"));
@@ -2223,6 +2289,7 @@ enum NodeKind {
     ExprName,
     ExprTable,
     ExprCall,
+    ExprEqualsNil,
     TargetName,
     TargetField(Vec<u8>),
     TargetIndex,
@@ -2294,6 +2361,22 @@ fn ast_target_shape(target: &ast::AssignTarget, out: &mut Vec<(NodeKind, ast::Sp
     }
 }
 
+fn nil_comparison(expr: &ast::Expr) -> Option<(ast::Span, &ast::Expr, ast::Span)> {
+    let ast::Expr::BinaryChain { span, base, steps } = expr else {
+        return None;
+    };
+    let [
+        ast::BinStep {
+            op: ast::BinOp::Eq,
+            expr: ast::Expr::Nil { span: nil_span },
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    Some((*span, base, *nil_span))
+}
+
 fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
     match expr {
         ast::Expr::Nil { span } => out.push((NodeKind::ExprNil, *span)),
@@ -2351,7 +2434,15 @@ fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
                 }
             }
         }
-        other => out.push((NodeKind::AstOther("expr"), other.span())),
+        other => {
+            if let Some((span, lhs, nil_span)) = nil_comparison(other) {
+                out.push((NodeKind::ExprEqualsNil, span));
+                ast_expr_shape(lhs, out);
+                out.push((NodeKind::ExprNil, nil_span));
+            } else {
+                out.push((NodeKind::AstOther("expr"), other.span()));
+            }
+        }
     }
 }
 
@@ -2401,6 +2492,24 @@ fn plan_expr_shape(
     out: &mut Vec<(NodeKind, ast::Span)>,
 ) -> Result<(), PlanError> {
     out.push((expr.kind(), expr.span()));
+    if let ExprPlan::NextIsEmpty {
+        call_span,
+        nil_span,
+        site,
+        ..
+    } = expr
+    {
+        plan_expr_shape(
+            &ExprPlan::Call {
+                span: *call_span,
+                site: *site,
+            },
+            draft,
+            out,
+        )?;
+        out.push((NodeKind::ExprNil, *nil_span));
+        return Ok(());
+    }
     if let ExprPlan::Call { site, .. } = expr {
         let planned = draft.sites.get(*site as usize).ok_or_else(|| {
             error_from_lines(
@@ -2654,7 +2763,12 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
             }
             Ok(())
         }
-        ExprPlan::Call { span, site } => {
+        ExprPlan::Call { span, site }
+        | ExprPlan::NextIsEmpty {
+            call_span: span,
+            site,
+            ..
+        } => {
             let Some(planned) = draft.sites.get(*site as usize) else {
                 return Err(error(
                     unit,
@@ -2712,7 +2826,11 @@ fn validate_block_exprs(
                             && match key.as_ref() {
                                 ExprPlan::String { .. } | ExprPlan::Number { .. } => true,
                                 key if is_table_local(key) => {
-                                    matches!(value, ExprPlan::String { .. } | ExprPlan::Nil { .. })
+                                    is_table_local(value)
+                                        || matches!(
+                                            value,
+                                            ExprPlan::String { .. } | ExprPlan::Nil { .. }
+                                        )
                                 }
                                 _ => false,
                             };
@@ -2755,7 +2873,12 @@ fn validate_site_references(unit: &Unit<'_>, draft: &PlanDraft<'_>) -> Result<()
             counts: &mut [u8],
         ) -> Result<(), PlanError> {
             match expr {
-                ExprPlan::Call { span, site } => {
+                ExprPlan::Call { span, site }
+                | ExprPlan::NextIsEmpty {
+                    call_span: span,
+                    site,
+                    ..
+                } => {
                     let Some(planned) = draft.sites.get(*site as usize) else {
                         return Err(error(
                             unit,
@@ -2781,7 +2904,9 @@ fn validate_site_references(unit: &Unit<'_>, draft: &PlanDraft<'_>) -> Result<()
                     // Do not follow corrupted indices recursively.
                     if std::iter::once(&planned.callee)
                         .chain(&planned.args)
-                        .any(|expr| matches!(expr, ExprPlan::Call { .. }))
+                        .any(|expr| {
+                            matches!(expr, ExprPlan::Call { .. } | ExprPlan::NextIsEmpty { .. })
+                        })
                     {
                         return Err(error(
                             unit,
@@ -3030,7 +3155,7 @@ fn validate_sites_and_calls(
         }
         let expected_args = match op {
             BuiltinOp::SetMetatable | BuiltinOp::RawGetObject => 2,
-            BuiltinOp::CollectGarbageCollect | BuiltinOp::RawLen => 1,
+            BuiltinOp::CollectGarbageCollect | BuiltinOp::RawLen | BuiltinOp::NextIsEmpty => 1,
         };
         if site.args.len() != expected_args {
             return Err(error(
@@ -3056,6 +3181,7 @@ fn validate_sites_and_calls(
             }
             (BuiltinOp::RawLen, [ExprPlan::Local { .. }]) => true,
             (BuiltinOp::RawGetObject, [owner, key]) => is_table_local(owner) && is_table_local(key),
+            (BuiltinOp::NextIsEmpty, [owner]) => is_table_local(owner),
             _ => false,
         };
         if !operands_match {
@@ -3258,11 +3384,28 @@ fn mark_block_calls(
                 mark_source_call(unit, draft, next, *site, *span, SiteOrigin::CallStatement)?;
             }
             PlanStmt::Return {
-                value: ExprPlan::Call { site, span },
+                value,
                 finish,
                 span: return_span,
             } => {
-                mark_source_call(unit, draft, next, *site, *span, SiteOrigin::ReturnValue)?;
+                let (site, span, origin) = match value {
+                    ExprPlan::Call { span, site } => (*site, *span, SiteOrigin::ReturnValue),
+                    ExprPlan::NextIsEmpty {
+                        call_span, site, ..
+                    } => (*site, *call_span, SiteOrigin::ReturnNilComparison),
+                    _ => {
+                        return Err(error(
+                            unit,
+                            Phase::Validate,
+                            value.span(),
+                            PlanErrorKind::ShapeMismatch {
+                                ast_shape: "host-bearing return".into(),
+                                plan_shape: format!("{:?}", value.kind()),
+                            },
+                        ));
+                    }
+                };
+                mark_source_call(unit, draft, next, site, span, origin)?;
                 mark_call(
                     unit,
                     draft,

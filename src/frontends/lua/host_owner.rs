@@ -118,10 +118,11 @@ enum Op {
     RawLen,
     ReturnScalar,
     RawGetObject,
+    NextIsEmpty,
 }
 
 impl Op {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::NewTable,
         Self::SetEdge,
         Self::SetMetatable,
@@ -129,6 +130,7 @@ impl Op {
         Self::RawLen,
         Self::ReturnScalar,
         Self::RawGetObject,
+        Self::NextIsEmpty,
     ];
 
     fn name(self) -> &'static str {
@@ -140,11 +142,12 @@ impl Op {
             Self::RawLen => "lua_internal::raw_len",
             Self::ReturnScalar => "lua_internal::return_scalar",
             Self::RawGetObject => "lua_internal::raw_get_object",
+            Self::NextIsEmpty => "lua_internal::next_is_empty",
         }
     }
 
     fn schema(self) -> HostFunctionSchema {
-        use HostTypeSchema::{Float, Unknown};
+        use HostTypeSchema::{Bool, Float, Unknown};
         // These are private Plan A carriers, not a public dynamic host API.
         // Core has no schema for an identity-checked issued Lua array; each
         // adapter validates the precise admitted shapes at dispatch.
@@ -156,6 +159,7 @@ impl Op {
             Self::RawLen => (&["value"], Float),
             Self::ReturnScalar => (&["value"], Unknown),
             Self::RawGetObject => (&["owner", "key"], Unknown),
+            Self::NextIsEmpty => (&["owner"], Bool),
         };
         HostFunctionSchema::with_return(
             self.name(),
@@ -184,6 +188,7 @@ impl HostOwnedFunction for Adapter {
             (Op::Collect, [roots]) => collect(&mut host, roots, collection)?,
             (Op::RawLen, [value]) => raw_len(&host, value)?,
             (Op::RawGetObject, [owner, key]) => raw_get_object(&host, owner, key)?,
+            (Op::NextIsEmpty, [owner]) => next_is_empty(&host, owner)?,
             (
                 Op::ReturnScalar,
                 [value @ (Value::Float(_) | Value::String(_) | Value::Bool(_) | Value::Null)],
@@ -243,10 +248,15 @@ fn set_edge(
         }
         _ => {
             let key = checked_object_operand(heap, key, "object edge key")?;
-            match to {
-                Value::String(_) => EdgeWrite::ObjectString(key, to),
-                Value::Null => EdgeWrite::ObjectClear(key),
-                _ => return Err(fault("object edge target requires a Lua string or nil")),
+            match (class, to) {
+                (GuestClass::Table(target), _) => EdgeWrite::ObjectTable(key, target),
+                (_, Value::String(_)) => EdgeWrite::ObjectString(key, to),
+                (_, Value::Null) => EdgeWrite::ObjectClear(key),
+                _ => {
+                    return Err(fault(
+                        "object edge target requires a Lua string, nil or live issued table",
+                    ));
+                }
             }
         }
     };
@@ -256,6 +266,7 @@ fn set_edge(
         EdgeWrite::NumberTable(key, target) => heap.set_number_edge(from, key, target),
         EdgeWrite::NumberString(key, value) => heap.set_number_scalar(from, key, value.clone()),
         EdgeWrite::NumberClear(key) => heap.clear_number_edge(from, key),
+        EdgeWrite::ObjectTable(key, target) => heap.set_object_edge(from, key, target),
         EdgeWrite::ObjectString(key, value) => heap.set_object_scalar(from, key, value.clone()),
         EdgeWrite::ObjectClear(key) => heap.clear_object_edge(from, key),
     })
@@ -269,6 +280,7 @@ enum EdgeWrite<'a> {
     NumberTable(f64, TableRef),
     NumberString(f64, &'a Value),
     NumberClear(f64),
+    ObjectTable(TableRef, TableRef),
     ObjectString(TableRef, &'a Value),
     ObjectClear(TableRef),
 }
@@ -291,6 +303,16 @@ fn raw_get_object(host: &HostContext<'_>, owner: &Value, key: &Value) -> Result<
         result @ (Value::String(_) | Value::Null) => Ok(result),
         _ => Err(fault("object rawget requires a Lua string or nil result")),
     }
+}
+
+fn next_is_empty(host: &HostContext<'_>, owner: &Value) -> Result<Value, VmError> {
+    let heap = checked_heap(host)?;
+    let owner = checked_object_operand(heap, owner, "next owner")?;
+    let empty = heap
+        .next_guest(owner, &Value::Null)
+        .map_err(heap_fault)?
+        .is_none();
+    Ok(Value::Bool(empty))
 }
 
 fn set_metatable(
