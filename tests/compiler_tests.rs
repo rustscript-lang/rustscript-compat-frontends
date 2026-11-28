@@ -31,3 +31,6 @@ mod compiler_lua_call_boundary_tests;
 
 #[path = "compiler/compiler_lua_completion_tests.rs"]
 mod compiler_lua_completion_tests;
+
+#[path = "lua_plan_ir_spike/mod.rs"]
+mod lua_plan_ir_spike;
