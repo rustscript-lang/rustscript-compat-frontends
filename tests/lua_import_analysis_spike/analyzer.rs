@@ -22,6 +22,34 @@ pub(crate) const MAX_SOURCE_BYTES: usize = 64 * 1024;
 /// Hard cap on structural nodes visited by the single admission walk.
 pub(crate) const MAX_TRAVERSAL: u32 = 4096;
 
+/// Test-private budget counters. Production parser code never sees these;
+/// they exist so the spike tests can prove that the walk stops on the first
+/// refused charge instead of only checking the diagnostic kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TraversalStats {
+    /// Charges offered to the budget, including the one refused charge.
+    pub attempts: u32,
+    /// Charges accepted. Every accepted charge is followed by exactly one
+    /// inspection of that node, and nothing is inspected after a refusal.
+    pub inspected: u32,
+    /// Refused charges. The walk stops on the first refusal, so this is one
+    /// for a traversal failure and zero otherwise.
+    pub refused: u32,
+}
+
+/// Test-private traversal evidence. `charged_spans` proves which nodes were
+/// paid for; `callee_spans` records the paren/name nodes classified by the
+/// charged suffix-chain callee descent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TraversalEvidence {
+    pub stats: TraversalStats,
+    /// Every successfully charged span, in walk order.
+    pub charged_spans: Vec<Span>,
+    /// Paren and name spans inspected by the charged callee descent. An entry
+    /// is appended only after its span has been charged successfully.
+    pub callee_spans: Vec<Span>,
+}
+
 /// Phase precedence for the one reported diagnostic. Within a phase the
 /// earliest physical byte offset wins; resolver vector order is not order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -448,6 +476,27 @@ fn project_candidates(candidates: &[ImportCandidate]) -> Vec<ProjectedImport> {
 /// input-proportional allocation, scan, lex or parse step. Import refusals are
 /// recorded for admission.
 pub(crate) fn analyze(source: &str) -> Result<AnalyzedLuaUnit<'_>, AnalysisError> {
+    analyze_inner(source, &mut TraversalEvidence::default())
+}
+
+/// Test-only entry point that also returns the structural-walk budget
+/// evidence, including when the walk refused a charge. This never mutates the
+/// production parser API.
+pub(crate) fn analyze_with_traversal_evidence(
+    source: &str,
+) -> (
+    Result<AnalyzedLuaUnit<'_>, AnalysisError>,
+    TraversalEvidence,
+) {
+    let mut evidence = TraversalEvidence::default();
+    let result = analyze_inner(source, &mut evidence);
+    (result, evidence)
+}
+
+fn analyze_inner<'a>(
+    source: &'a str,
+    evidence: &mut TraversalEvidence,
+) -> Result<AnalyzedLuaUnit<'a>, AnalysisError> {
     if source.len() > MAX_SOURCE_BYTES {
         let physical = PhysicalMap::none();
         return Err(AnalysisError::new(
@@ -521,7 +570,7 @@ pub(crate) fn analyze(source: &str) -> Result<AnalyzedLuaUnit<'_>, AnalysisError
     };
     unit.build_retained();
     unit.classify_prefix();
-    unit.collect_structural_evidence()?;
+    unit.collect_structural_evidence(evidence)?;
     Ok(unit)
 }
 
@@ -1004,36 +1053,26 @@ fn issue_message(kind: &ImportIssueKind) -> String {
 }
 
 impl AnalyzedLuaUnit<'_> {
-    fn collect_structural_evidence(&mut self) -> Result<(), AnalysisError> {
+    fn collect_structural_evidence(
+        &mut self,
+        evidence: &mut TraversalEvidence,
+    ) -> Result<(), AnalysisError> {
         let mut walk = StructuralWalk {
             name_uses: &self.name_uses,
             import_by_binding: &self.import_by_binding,
             requires: Vec::new(),
             uses: Vec::new(),
             suppressed_require: None,
-            visited: 0,
-            overflow: None,
+            evidence: TraversalEvidence::default(),
         };
-        walk.charge(self.chunk.span);
-        walk.charge(self.chunk.body.span);
-        for (index, stmt) in self.chunk.body.stmts.iter().enumerate() {
-            if walk.overflow.is_some() {
-                break;
-            }
-            walk.suppressed_require = self.classified_requires[index];
-            let stmt_index = u32::try_from(index).unwrap_or(u32::MAX);
-            walk.walk_stmt(stmt, stmt_index);
-        }
-        let StructuralWalk {
-            requires,
-            uses,
-            overflow,
-            ..
-        } = walk;
-        if let Some(span) = overflow {
+        let outcome = walk.walk_unit(&self.chunk, &self.classified_requires);
+        let requires = std::mem::take(&mut walk.requires);
+        let uses = std::mem::take(&mut walk.uses);
+        *evidence = std::mem::take(&mut walk.evidence);
+        if let Err(overflow) = outcome {
             return Err(AnalysisError::new(
                 Phase::TraversalLimit,
-                span,
+                overflow.span,
                 &self.physical,
                 None,
                 "structural traversal cap exceeded",
@@ -1054,7 +1093,9 @@ impl AnalyzedLuaUnit<'_> {
 /// for the exact name span; spelling is never the key. Every AST node and
 /// every flat-loop item charges the same bounded budget, so wide suffixes,
 /// arguments, targets, names, arms and fields cannot hide behind a shallow
-/// recursive entry charge.
+/// recursive entry charge. Every charge is fallible: the first refusal ends
+/// the whole walk, so no node is inspected, resolved, classified or recorded
+/// after it.
 struct StructuralWalk<'a> {
     name_uses: &'a [(Span, Option<usize>, u32)],
     import_by_binding: &'a [Option<ImportRole>],
@@ -1063,21 +1104,62 @@ struct StructuralWalk<'a> {
     /// Exact call to suppress because import classification already reported
     /// it. Every other expression in the same statement is still visited.
     suppressed_require: Option<Span>,
-    visited: u32,
-    overflow: Option<Span>,
+    evidence: TraversalEvidence,
+}
+
+/// One refused charge. Carries the exact span the diagnostic reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WalkOverflow {
+    span: Span,
+}
+
+/// Charged classification of a suffix-chain base.
+enum ChainBase {
+    /// Already walked and charged; it contributes no import or require use.
+    Plain,
+    /// An import binding charged on the way to the base name.
+    Import {
+        span: Span,
+        binding: usize,
+        function_id: u32,
+        /// True only when the base was the direct `Name`, false through
+        /// parentheses. Parenthesized import uses keep the old value context.
+        direct: bool,
+    },
+    /// A global `require` name charged on the way to the base name.
+    GlobalRequire,
 }
 
 impl StructuralWalk<'_> {
-    fn charge(&mut self, span: Span) -> bool {
-        if self.overflow.is_some() {
-            return true;
+    fn walk_unit(
+        &mut self,
+        chunk: &Chunk,
+        classified_requires: &[Option<Span>],
+    ) -> Result<(), WalkOverflow> {
+        self.charge(chunk.span)?;
+        self.charge(chunk.body.span)?;
+        for (index, stmt) in chunk.body.stmts.iter().enumerate() {
+            self.suppressed_require = classified_requires[index];
+            let stmt_index = u32::try_from(index).unwrap_or(u32::MAX);
+            self.walk_stmt(stmt, stmt_index)?;
         }
-        self.visited = self.visited.saturating_add(1);
-        if self.visited > MAX_TRAVERSAL {
-            self.overflow = Some(span);
-            return true;
+        Ok(())
+    }
+
+    fn charge(&mut self, span: Span) -> Result<(), WalkOverflow> {
+        debug_assert_eq!(
+            self.evidence.stats.refused, 0,
+            "the structural walk must stop at its first refused charge"
+        );
+        let stats = &mut self.evidence.stats;
+        stats.attempts = stats.attempts.saturating_add(1);
+        if stats.inspected >= MAX_TRAVERSAL {
+            stats.refused = stats.refused.saturating_add(1);
+            return Err(WalkOverflow { span });
         }
-        false
+        stats.inspected = stats.inspected.saturating_add(1);
+        self.evidence.charged_spans.push(span);
+        Ok(())
     }
 
     fn import_use(&self, span: Span) -> Option<(usize, u32)> {
@@ -1087,48 +1169,59 @@ impl StructuralWalk<'_> {
         Some((binding, function_id))
     }
 
+    fn is_global_name(&self, span: Span) -> bool {
+        lookup_name_use(self.name_uses, span).map(|(binding, _)| binding) == Some(None)
+    }
+
     fn record_name(&mut self, stmt_index: u32, span: Span, context: UseContext) {
         if let Some((binding, function_id)) = self.import_use(span) {
-            self.uses.push(UseSite {
-                stmt_index,
-                span,
-                binding,
-                function_id,
-                context,
-            });
+            self.record_use(stmt_index, span, binding, function_id, context);
         }
     }
 
-    fn walk_stmt(&mut self, stmt: &Stmt, stmt_index: u32) {
-        if self.charge(stmt_span(stmt)) {
-            return;
-        }
+    fn record_use(
+        &mut self,
+        stmt_index: u32,
+        span: Span,
+        binding: usize,
+        function_id: u32,
+        context: UseContext,
+    ) {
+        self.uses.push(UseSite {
+            stmt_index,
+            span,
+            binding,
+            function_id,
+            context,
+        });
+    }
+
+    fn walk_stmt(&mut self, stmt: &Stmt, stmt_index: u32) -> Result<(), WalkOverflow> {
+        self.charge(stmt_span(stmt))?;
         match stmt {
             Stmt::Empty { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Label { name, .. } | Stmt::Goto { name, .. } => {
-                self.charge(name.span);
+                self.charge(name.span)?;
             }
-            Stmt::Do { body, .. } => self.walk_block(body, stmt_index),
+            Stmt::Do { body, .. } => self.walk_block(body, stmt_index)?,
             Stmt::While { cond, body, .. } => {
-                self.walk_expr(cond, stmt_index, UseContext::Value);
-                self.walk_block(body, stmt_index);
+                self.walk_expr(cond, stmt_index, UseContext::Value)?;
+                self.walk_block(body, stmt_index)?;
             }
             Stmt::Repeat { body, until, .. } => {
-                self.walk_block(body, stmt_index);
-                self.walk_expr(until, stmt_index, UseContext::Value);
+                self.walk_block(body, stmt_index)?;
+                self.walk_expr(until, stmt_index, UseContext::Value)?;
             }
             Stmt::If {
                 arms, else_body, ..
             } => {
                 for arm in arms {
-                    if self.charge(arm.cond.span()) {
-                        return;
-                    }
-                    self.walk_expr(&arm.cond, stmt_index, UseContext::Value);
-                    self.walk_block(&arm.body, stmt_index);
+                    self.charge(arm.cond.span())?;
+                    self.walk_expr(&arm.cond, stmt_index, UseContext::Value)?;
+                    self.walk_block(&arm.body, stmt_index)?;
                 }
                 if let Some(body) = else_body {
-                    self.walk_block(body, stmt_index);
+                    self.walk_block(body, stmt_index)?;
                 }
             }
             Stmt::NumericFor {
@@ -1139,158 +1232,143 @@ impl StructuralWalk<'_> {
                 body,
                 ..
             } => {
-                self.charge(name.span);
-                self.walk_expr(start, stmt_index, UseContext::Value);
-                self.walk_expr(limit, stmt_index, UseContext::Value);
+                self.charge(name.span)?;
+                self.walk_expr(start, stmt_index, UseContext::Value)?;
+                self.walk_expr(limit, stmt_index, UseContext::Value)?;
                 if let Some(step) = step {
-                    self.walk_expr(step, stmt_index, UseContext::Value);
+                    self.walk_expr(step, stmt_index, UseContext::Value)?;
                 }
-                self.walk_block(body, stmt_index);
+                self.walk_block(body, stmt_index)?;
             }
             Stmt::GenericFor {
                 names, iters, body, ..
             } => {
                 for name in names {
-                    self.charge(name.span);
+                    self.charge(name.span)?;
                 }
-                self.walk_expr_list(iters, stmt_index);
-                self.walk_block(body, stmt_index);
+                self.walk_expr_list(iters, stmt_index)?;
+                self.walk_block(body, stmt_index)?;
             }
             Stmt::Local { names, values, .. } => {
                 for local in names {
-                    self.charge(local.name.span);
+                    self.charge(local.name.span)?;
                 }
-                self.walk_expr_list(values, stmt_index);
+                self.walk_expr_list(values, stmt_index)?;
             }
             Stmt::LocalFunction { name, func, .. } => {
-                self.charge(name.span);
-                self.walk_func_body(func, stmt_index);
+                self.charge(name.span)?;
+                self.walk_func_body(func, stmt_index)?;
             }
             Stmt::Function { name, body, .. } => {
-                self.charge(name.span);
+                self.charge(name.span)?;
                 for segment in &name.segments {
-                    self.charge(segment.span);
+                    self.charge(segment.span)?;
                 }
                 if let Some(method) = &name.method {
-                    self.charge(method.span);
+                    self.charge(method.span)?;
                 }
                 if let Some(base) = name.segments.first() {
                     self.record_name(stmt_index, base.span, UseContext::FunctionTarget);
                 }
-                self.walk_func_body(body, stmt_index);
+                self.walk_func_body(body, stmt_index)?;
             }
             Stmt::Assign {
                 targets, values, ..
             } => {
-                self.walk_expr_list(values, stmt_index);
+                self.walk_expr_list(values, stmt_index)?;
                 for target in targets {
-                    self.walk_target(target, stmt_index);
+                    self.walk_target(target, stmt_index)?;
                 }
             }
             Stmt::CompoundAssign { target, value, .. } => {
-                self.walk_target(target, stmt_index);
-                self.walk_expr(value, stmt_index, UseContext::Value);
+                self.walk_target(target, stmt_index)?;
+                self.walk_expr(value, stmt_index, UseContext::Value)?;
             }
-            Stmt::Call { call, .. } => self.walk_expr(call, stmt_index, UseContext::Value),
-            Stmt::Return { values, .. } => self.walk_expr_list(values, stmt_index),
+            Stmt::Call { call, .. } => self.walk_expr(call, stmt_index, UseContext::Value)?,
+            Stmt::Return { values, .. } => self.walk_expr_list(values, stmt_index)?,
         }
+        Ok(())
     }
 
-    fn walk_block(&mut self, block: &Block, stmt_index: u32) {
-        if self.charge(block.span) {
-            return;
-        }
+    fn walk_block(&mut self, block: &Block, stmt_index: u32) -> Result<(), WalkOverflow> {
+        self.charge(block.span)?;
         for stmt in &block.stmts {
-            if self.overflow.is_some() {
-                return;
-            }
-            self.walk_stmt(stmt, stmt_index);
+            self.walk_stmt(stmt, stmt_index)?;
         }
+        Ok(())
     }
 
-    fn walk_func_body(&mut self, body: &FuncBody, stmt_index: u32) {
-        if self.charge(body.span) {
-            return;
-        }
+    fn walk_func_body(&mut self, body: &FuncBody, stmt_index: u32) -> Result<(), WalkOverflow> {
+        self.charge(body.span)?;
         for param in &body.params {
-            self.charge(param.span);
+            self.charge(param.span)?;
         }
-        self.walk_block(&body.body, stmt_index);
+        self.walk_block(&body.body, stmt_index)
     }
 
-    fn walk_expr_list(&mut self, list: &ExprList, stmt_index: u32) {
-        if self.charge(list.span) {
-            return;
-        }
+    fn walk_expr_list(&mut self, list: &ExprList, stmt_index: u32) -> Result<(), WalkOverflow> {
+        self.charge(list.span)?;
         for expr in &list.exprs {
-            if self.overflow.is_some() {
-                return;
-            }
-            self.walk_expr(expr, stmt_index, UseContext::Value);
+            self.walk_expr(expr, stmt_index, UseContext::Value)?;
         }
+        Ok(())
     }
 
-    fn walk_args(&mut self, args: &Args, stmt_index: u32) {
-        if self.charge(args_span(args)) {
-            return;
-        }
+    fn walk_args(&mut self, args: &Args, stmt_index: u32) -> Result<(), WalkOverflow> {
+        self.charge(args_span(args))?;
         match args {
             Args::List(list) => self.walk_expr_list(list, stmt_index),
-            Args::String { .. } => {}
+            Args::String { .. } => Ok(()),
             Args::Table { fields, .. } => self.walk_fields(fields, stmt_index),
         }
     }
 
-    fn walk_fields(&mut self, fields: &[Field], stmt_index: u32) {
+    fn walk_fields(&mut self, fields: &[Field], stmt_index: u32) -> Result<(), WalkOverflow> {
         for field in fields {
-            if self.charge(field_span(field)) {
-                return;
-            }
+            self.charge(field_span(field))?;
             match field {
                 Field::Index { key, value, .. } => {
-                    self.walk_expr(key, stmt_index, UseContext::Value);
-                    self.walk_expr(value, stmt_index, UseContext::Value);
+                    self.walk_expr(key, stmt_index, UseContext::Value)?;
+                    self.walk_expr(value, stmt_index, UseContext::Value)?;
                 }
                 Field::Name { name, value, .. } => {
-                    self.charge(name.span);
-                    self.walk_expr(value, stmt_index, UseContext::Value);
+                    self.charge(name.span)?;
+                    self.walk_expr(value, stmt_index, UseContext::Value)?;
                 }
                 Field::Item { value, .. } => {
-                    self.walk_expr(value, stmt_index, UseContext::Value);
+                    self.walk_expr(value, stmt_index, UseContext::Value)?;
                 }
             }
         }
+        Ok(())
     }
 
-    fn walk_target(&mut self, target: &AssignTarget, stmt_index: u32) {
-        if self.charge(target.span()) {
-            return;
-        }
+    fn walk_target(&mut self, target: &AssignTarget, stmt_index: u32) -> Result<(), WalkOverflow> {
+        self.charge(target.span())?;
         match target {
             AssignTarget::Name(name) => {
-                self.charge(name.span);
+                self.charge(name.span)?;
                 self.record_name(stmt_index, name.span, UseContext::AssignTarget);
             }
             AssignTarget::Field { table, name, .. } => {
-                self.charge(name.span);
-                self.walk_expr(table, stmt_index, UseContext::Receiver);
+                self.charge(name.span)?;
+                self.walk_expr(table, stmt_index, UseContext::Receiver)?;
             }
             AssignTarget::Index { table, key, .. } => {
-                self.walk_expr(table, stmt_index, UseContext::Receiver);
-                self.walk_expr(key, stmt_index, UseContext::Value);
+                self.walk_expr(table, stmt_index, UseContext::Receiver)?;
+                self.walk_expr(key, stmt_index, UseContext::Value)?;
             }
         }
+        Ok(())
     }
 
-    fn walk_expr(&mut self, expr: &Expr, stmt_index: u32, context: UseContext) {
-        if self.charge(expr.span()) {
-            return;
-        }
-        if let Some(call_span) = self.global_require_call_span(expr)
-            && Some(call_span) != self.suppressed_require
-        {
-            self.requires.push((call_span, stmt_index));
-        }
+    fn walk_expr(
+        &mut self,
+        expr: &Expr,
+        stmt_index: u32,
+        context: UseContext,
+    ) -> Result<(), WalkOverflow> {
+        self.charge(expr.span())?;
         match expr {
             Expr::Nil { .. }
             | Expr::Bool { .. }
@@ -1298,19 +1376,19 @@ impl StructuralWalk<'_> {
             | Expr::String { .. }
             | Expr::Vararg { .. } => {}
             Expr::Name { span, .. } => self.record_name(stmt_index, *span, context),
-            Expr::Paren { inner, .. } => self.walk_expr(inner, stmt_index, context),
-            Expr::Unary { expr, .. } => self.walk_expr(expr, stmt_index, UseContext::Value),
+            Expr::Paren { inner, .. } => self.walk_expr(inner, stmt_index, context)?,
+            Expr::Unary { expr, .. } => {
+                self.walk_expr(expr, stmt_index, UseContext::Value)?;
+            }
             Expr::Binary { left, right, .. } => {
-                self.walk_expr(left, stmt_index, UseContext::Value);
-                self.walk_expr(right, stmt_index, UseContext::Value);
+                self.walk_expr(left, stmt_index, UseContext::Value)?;
+                self.walk_expr(right, stmt_index, UseContext::Value)?;
             }
             Expr::BinaryChain { base, steps, .. } => {
-                self.walk_expr(base, stmt_index, UseContext::Value);
+                self.walk_expr(base, stmt_index, UseContext::Value)?;
                 for step in steps {
-                    if self.charge(step.expr.span()) {
-                        return;
-                    }
-                    self.walk_expr(&step.expr, stmt_index, UseContext::Value);
+                    self.charge(step.expr.span())?;
+                    self.walk_expr(&step.expr, stmt_index, UseContext::Value)?;
                 }
             }
             Expr::Ternary {
@@ -1319,70 +1397,124 @@ impl StructuralWalk<'_> {
                 else_expr,
                 ..
             } => {
-                self.walk_expr(cond, stmt_index, UseContext::Value);
-                self.walk_expr(then_expr, stmt_index, UseContext::Value);
-                self.walk_expr(else_expr, stmt_index, UseContext::Value);
+                self.walk_expr(cond, stmt_index, UseContext::Value)?;
+                self.walk_expr(then_expr, stmt_index, UseContext::Value)?;
+                self.walk_expr(else_expr, stmt_index, UseContext::Value)?;
             }
             Expr::SuffixChain { base, steps, .. } => {
-                if let Expr::Name { span, .. } = base.as_ref() {
-                    if self.import_use(*span).is_some() {
-                        self.charge(*span);
-                        self.record_name(stmt_index, *span, chain_context(steps));
-                    } else {
-                        self.walk_expr(base, stmt_index, UseContext::Value);
-                    }
-                } else {
-                    self.walk_expr(base, stmt_index, UseContext::Value);
-                }
-                for step in steps {
-                    if self.charge(step.span()) {
-                        return;
-                    }
-                    match step {
-                        Suffix::Field { name, .. } => {
-                            self.charge(name.span);
-                        }
-                        Suffix::Index { key, .. } => {
-                            self.walk_expr(key, stmt_index, UseContext::Value);
-                        }
-                        Suffix::Call { args, .. } => {
-                            self.walk_args(args, stmt_index);
-                        }
-                        Suffix::Method { method, args, .. } => {
-                            self.charge(method.span);
-                            self.walk_args(args, stmt_index);
-                        }
-                    }
-                }
+                self.walk_suffix_chain(base, steps, stmt_index)?;
             }
-            Expr::Function { body, .. } => self.walk_func_body(body, stmt_index),
+            Expr::Function { body, .. } => self.walk_func_body(body, stmt_index)?,
             Expr::ShortFunction { params, body, .. } => {
                 for param in params {
-                    self.charge(param.span);
+                    self.charge(param.span)?;
                 }
                 match body.as_ref() {
                     ShortBody::Expr(expr) => {
-                        self.walk_expr(expr, stmt_index, UseContext::Value);
+                        self.walk_expr(expr, stmt_index, UseContext::Value)?;
                     }
-                    ShortBody::Block(block) => self.walk_block(block, stmt_index),
+                    ShortBody::Block(block) => self.walk_block(block, stmt_index)?,
                 }
             }
-            Expr::Table { fields, .. } => self.walk_fields(fields, stmt_index),
+            Expr::Table { fields, .. } => self.walk_fields(fields, stmt_index)?,
+        }
+        Ok(())
+    }
+
+    /// Walk a suffix chain. The base is classified by the same charged
+    /// descent that pays for every parenthesis and the terminal name, so no
+    /// callee node is inspected before its charge. Suffix step spans are all
+    /// charged before their shapes are used to classify the base context or
+    /// the first call.
+    fn walk_suffix_chain(
+        &mut self,
+        base: &Expr,
+        steps: &[Suffix],
+        stmt_index: u32,
+    ) -> Result<(), WalkOverflow> {
+        let base = self.walk_chain_base(base, stmt_index, true)?;
+        for step in steps {
+            self.charge(step.span())?;
+        }
+        match base {
+            ChainBase::Import {
+                span,
+                binding,
+                function_id,
+                direct,
+            } => {
+                let context = if direct {
+                    chain_context(steps)
+                } else {
+                    UseContext::Value
+                };
+                self.record_use(stmt_index, span, binding, function_id, context);
+            }
+            ChainBase::GlobalRequire => {
+                if let Some(Suffix::Call { span, .. }) = steps.first()
+                    && Some(*span) != self.suppressed_require
+                {
+                    self.requires.push((*span, stmt_index));
+                }
+            }
+            ChainBase::Plain => {}
+        }
+        for step in steps {
+            self.walk_suffix_step(step, stmt_index)?;
+        }
+        Ok(())
+    }
+
+    fn walk_chain_base(
+        &mut self,
+        expr: &Expr,
+        stmt_index: u32,
+        direct: bool,
+    ) -> Result<ChainBase, WalkOverflow> {
+        match expr {
+            Expr::Paren { span, inner } => {
+                self.charge(*span)?;
+                self.evidence.callee_spans.push(*span);
+                self.walk_chain_base(inner, stmt_index, false)
+            }
+            Expr::Name { name, span } => {
+                self.charge(*span)?;
+                self.evidence.callee_spans.push(*span);
+                if let Some((binding, function_id)) = self.import_use(*span) {
+                    Ok(ChainBase::Import {
+                        span: *span,
+                        binding,
+                        function_id,
+                        direct,
+                    })
+                } else if name.is("require") && self.is_global_name(*span) {
+                    Ok(ChainBase::GlobalRequire)
+                } else {
+                    Ok(ChainBase::Plain)
+                }
+            }
+            _ => {
+                self.walk_expr(expr, stmt_index, UseContext::Value)?;
+                Ok(ChainBase::Plain)
+            }
         }
     }
 
-    fn global_require_call_span(&self, expr: &Expr) -> Option<Span> {
-        let Expr::SuffixChain { base, steps, .. } = expr else {
-            return None;
-        };
-        let require_span = require_name_span(base)?;
-        if lookup_name_use(self.name_uses, require_span).map(|(binding, _)| binding) != Some(None) {
-            return None;
+    fn walk_suffix_step(&mut self, step: &Suffix, stmt_index: u32) -> Result<(), WalkOverflow> {
+        match step {
+            Suffix::Field { name, .. } => {
+                self.charge(name.span)?;
+            }
+            Suffix::Index { key, .. } => {
+                self.walk_expr(key, stmt_index, UseContext::Value)?;
+            }
+            Suffix::Call { args, .. } => self.walk_args(args, stmt_index)?,
+            Suffix::Method { method, args, .. } => {
+                self.charge(method.span)?;
+                self.walk_args(args, stmt_index)?;
+            }
         }
-        match steps.first() {
-            Some(Suffix::Call { span, .. }) => Some(*span),
-            _ => None,
-        }
+        Ok(())
     }
 }
 
@@ -1410,14 +1542,6 @@ fn chain_context(steps: &[Suffix]) -> UseContext {
         [Suffix::Index { .. }, ..] => UseContext::IndexUse,
         [Suffix::Field { .. }, ..] => UseContext::IndexUse,
         _ => UseContext::Value,
-    }
-}
-
-fn require_name_span(expr: &Expr) -> Option<Span> {
-    match expr {
-        Expr::Name { name, span } if name.is("require") => Some(*span),
-        Expr::Paren { inner, .. } => require_name_span(inner),
-        _ => None,
     }
 }
 

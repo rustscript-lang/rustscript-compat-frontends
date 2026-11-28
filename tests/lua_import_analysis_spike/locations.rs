@@ -287,6 +287,8 @@ fn suffix_spine_hits_the_traversal_cap_before_admission() {
 
 #[test]
 fn traversal_budget_boundary_admits_exactly_4096_and_refuses_4101() {
+    // Coarse over-cap companion to the exact 4,096/4,097 work-count proof in
+    // `traversal`. The inclusive cap is 4,096; 4,101 must of course refuse.
     // One chunk, its top-level block, one leading empty statement, the import
     // statement (nine charged nodes), one four-node `local z = 1` statement
     // and five charged nodes per `x = 1` assignment.

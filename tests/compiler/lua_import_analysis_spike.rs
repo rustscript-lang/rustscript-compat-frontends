@@ -31,3 +31,6 @@ mod locations;
 
 #[path = "../lua_import_analysis_spike/parser_endpoints.rs"]
 mod parser_endpoints;
+
+#[path = "../lua_import_analysis_spike/traversal.rs"]
+mod traversal;
