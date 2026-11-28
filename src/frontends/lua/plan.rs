@@ -1485,6 +1485,10 @@ pub(super) enum CallablePlan {
         userdata_callable::UserdataCallable,
         userdata_callable::NormalResult,
     ),
+    UserdataResult(
+        userdata_callable::UserdataCallable,
+        userdata_callable::CallableResult,
+    ),
 }
 
 #[derive(Debug)]
@@ -3516,7 +3520,7 @@ fn validate_sites_and_calls(
                 plan.finish_span,
             )?;
         }
-        Some(CallablePlan::UserdataCompletion(plan, _)) => {
+        Some(CallablePlan::UserdataCompletion(plan, _) | CallablePlan::UserdataResult(plan, _)) => {
             plan.validate_calls(unit, draft, &mut referenced)?;
         }
         None => {}

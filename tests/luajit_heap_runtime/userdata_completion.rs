@@ -2,11 +2,16 @@ use super::float_producer::{Insn, decode, replay};
 use super::*;
 use vm::{BuiltinFunction, CallableKind, CallableTarget, OpCode, TypeSchema, VmYieldReason};
 
-const CASES: [(&str, &[u8], &str); 2] = [
+const CASES: [(&str, &[u8], &str); 3] = [
     ("completion-zero.lua", &[0, 1, 0], "[]"),
     (
         "completion-pair.lua",
         &[0, 2, 2, 0, 0, 255],
+        "[Bool(false), Bytes([0, 255])]",
+    ),
+    (
+        "completion-result-error.lua",
+        &[1, 2, 2, 0, 0, 255],
         "[Bool(false), Bytes([0, 255])]",
     ),
 ];
@@ -249,7 +254,7 @@ fn audit(p: &Program, envelope: &[u8]) -> Result<Seal, &'static str> {
         root.op(OpCode::Clt);
         root.op(OpCode::Not);
         let minimum = root.builtin(BuiltinFunction::Assert, 1);
-        let tag = root.byte_equals(carrier, 0, 0);
+        let tag = root.byte_equals(carrier, 0, i64::from(envelope[0]));
         let arity = root.byte_equals(carrier, 1, 2);
         root.get(carrier, 2);
         let n = root.store();
@@ -412,6 +417,8 @@ fn mutations_fault_or_preserve_raw_payload() {
         assert_eq!(vm.stack(), expected_stack(envelope));
         println!("static audit rejected identity bypass although it Halted");
 
+        let status = envelope[0];
+        let wrong_status = if status == 1 { 0 } else { 1 };
         let failures: &[(&str, &[u8], usize)] = if envelope.len() == 3 {
             &[
                 ("length", &[0, 1], 0),
@@ -421,16 +428,16 @@ fn mutations_fault_or_preserve_raw_payload() {
             ]
         } else {
             &[
-                ("minimum length", &[0, 2, 0], 0),
-                ("tag", &[1, 2, 2, 0, 0, 255], 1),
-                ("arity", &[0, 1, 2, 0, 0, 255], 2),
-                ("inconsistent N", &[0, 2, 1, 0, 0, 255], 3),
-                ("consistent but unsealed N", &[0, 2, 1, 0, 255], 4),
-                ("marker", &[0, 2, 2, 1, 0, 255], 5),
+                ("minimum length", &[status, 2, 0], 0),
+                ("status", &[wrong_status, 2, 2, 0, 0, 255], 1),
+                ("arity", &[status, 1, 2, 0, 0, 255], 2),
+                ("inconsistent N", &[status, 2, 1, 0, 0, 255], 3),
+                ("consistent but unsealed N", &[status, 2, 1, 0, 255], 4),
+                ("marker", &[status, 2, 2, 1, 0, 255], 5),
             ]
         };
         for (field, bytes, check) in failures {
-            println!("corrupt {field}: {bytes:?}");
+            println!("{name}: corrupt {field}: {bytes:?}");
             let mut mutant = p.clone();
             mutant.constants[seal.envelope_const] = Value::Bytes(bytes.to_vec().into());
             assert_fault(
@@ -442,7 +449,7 @@ fn mutations_fault_or_preserve_raw_payload() {
         }
 
         if envelope.len() > 3 {
-            let changed = [0, 2, 2, 0, 0, 254];
+            let changed = [status, 2, 2, 0, 0, 254];
             let mut mutant = p.clone();
             mutant.constants[seal.envelope_const] = Value::Bytes(changed.to_vec().into());
             let mut vm = replay(roundtrip(&mutant));
@@ -627,7 +634,7 @@ fn fixture(name: &str) -> PathBuf {
 fn expected_stack(envelope: &[u8]) -> Vec<Value> {
     match envelope {
         [0, 1, 0] => vec![],
-        [0, 2, _, 0, payload @ ..] => {
+        [0 | 1, 2, _, 0, payload @ ..] => {
             vec![Value::Bool(false), Value::Bytes(payload.to_vec().into())]
         }
         _ => panic!("unexpected test envelope: {envelope:?}"),
@@ -644,6 +651,66 @@ fn vmbc_provenance_and_replay() {
         let mut vm = replay(p);
         assert_eq!(vm.run().unwrap(), VmStatus::Halted);
         assert_eq!(vm.stack(), expected_stack(envelope));
+    }
+}
+
+#[test]
+fn sealed_result_error_halts_with_raw_payload() {
+    let output = Command::new(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
+        .arg(fixture("completion-result-error.lua"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    println!(
+        "CLI exit={:?}; stdout={stdout:?}; stderr={stderr:?}",
+        output.status.code()
+    );
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(stdout, "vm halted\nstack: [Bool(false), Bytes([0, 255])]\n");
+}
+
+#[test]
+fn result_seal_refuses_other_shapes() {
+    let source = fs::read_to_string(fixture("completion-result-error.lua")).unwrap();
+    let scratch = Scratch::new();
+    let path = scratch.0.join("refused-result.lua");
+    let error = r#"error("\000\255", 0)"#;
+    let finish = "return pcall(check, original)";
+    let oversize = format!("error('{}', 0)", "x".repeat(256));
+    let cases = [
+        ("original", "pcall"), // The root's userdata shadows pcall.
+        ("local other =", "local error ="),
+        (finish, "return pcall(original, original)"),
+        (finish, "return pcall(check, check)"),
+        (finish, "return pcall(check)"),
+        (finish, "return pcall(check, original, original)"),
+        (finish, "return xpcall(check, original)"),
+        (finish, "return check(original)"),
+        (
+            finish,
+            "pcall(check, original)\nreturn pcall(check, original)",
+        ),
+        (error, r#"error("\000\255")"#),
+        (error, r#"error("\000\255", 1)"#),
+        (error, r#"error("\000\255", 0 + 0)"#),
+        (error, r#"error("\000\255", 0, 0)"#),
+        (error, "error(proxy, 0)"),
+        (error, "error(123, 0)"),
+        (error, "error('a' .. 'b', 0)"),
+        (error, &oversize),
+        (error, "return false, 'normal'"),
+        (error, "error('first', 0)\n    error('second', 0)"),
+    ];
+    for (from, to) in cases {
+        let changed = source.replace(from, to);
+        assert_ne!(changed, source);
+        fs::write(&path, changed).unwrap();
+        assert!(
+            compile_source_file_with_options(&path, strict_lua_compile_options().unwrap()).is_err(),
+            "admitted: {to}"
+        );
     }
 }
 

@@ -11,7 +11,9 @@ use vm::BuiltinFunction;
 use vm::compiler::ir::{FunctionImpl, ResolvedHostCall, ResolvedHostParam};
 
 use super::plan::producer::{Float, Located, Producer, Root, Terminal, Test};
-use super::plan::userdata_callable::{Completion, NormalResult, UserdataCallable, UserdataOperand};
+use super::plan::userdata_callable::{
+    CallableResult, Completion, NormalResult, UserdataCallable, UserdataOperand,
+};
 use vm::{
     AssignmentKind, Expr, FrontendIr, HostImportSchema, HostTypeSchema, LocalIrBuilder, LocalSlot,
     Stmt, TypeSchema, ValueType,
@@ -68,6 +70,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::UserdataCompletion(plan, result)) => {
             emitter.emit_userdata_callable(plan, UserdataExit::Normal(result))
         }
+        Some(CallablePlan::UserdataResult(plan, result)) => {
+            emitter.emit_userdata_callable(plan, UserdataExit::Protected(result))
+        }
         None => emitter.finish(),
     }
 }
@@ -76,6 +81,26 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
 enum UserdataExit<'a> {
     Bool(HostCallId),
     Normal(&'a NormalResult),
+    Protected(&'a CallableResult),
+}
+
+#[derive(Clone, Copy)]
+enum CompletionStatus {
+    Normal = 0,
+    Error = 1,
+}
+
+impl CompletionStatus {
+    fn pair(self, len: u8, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![self as u8, 2, len, 0];
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+}
+
+enum CompletionDecoder {
+    Zero,
+    Pair { status: CompletionStatus, len: u8 },
 }
 
 struct Emitter<'a> {
@@ -236,6 +261,7 @@ impl<'a> Emitter<'a> {
         let name = match exit {
             UserdataExit::Bool(_) => "__strict_userdata_bool",
             UserdataExit::Normal(_) => "__strict_userdata_completion",
+            UserdataExit::Protected(_) => "__strict_userdata_result",
         };
         self.builder
             .declare_function(name, Some(1))
@@ -272,7 +298,24 @@ impl<'a> Emitter<'a> {
                 self.instructions += 1;
             }
             UserdataExit::Normal(normal) => {
-                self.emit_completion_decoder(result, &normal.completion, line)?;
+                let decoder = match normal.completion {
+                    Completion::Zero => CompletionDecoder::Zero,
+                    Completion::FalseBytes { len, .. } => CompletionDecoder::Pair {
+                        status: CompletionStatus::Normal,
+                        len,
+                    },
+                };
+                self.emit_completion_decoder(result, decoder, line)?;
+            }
+            UserdataExit::Protected(CallableResult::ErrBytes { len, .. }) => {
+                self.emit_completion_decoder(
+                    result,
+                    CompletionDecoder::Pair {
+                        status: CompletionStatus::Error,
+                        len: *len,
+                    },
+                    line,
+                )?;
             }
         }
 
@@ -317,15 +360,31 @@ impl<'a> Emitter<'a> {
                 let bytes = match &normal.completion {
                     Completion::Zero => vec![0, 1, 0],
                     Completion::FalseBytes { payload, len } => {
-                        let mut bytes = vec![0, 2, *len, 0];
-                        bytes.extend_from_slice(payload);
-                        bytes
+                        CompletionStatus::Normal.pair(*len, payload)
                     }
                 };
                 self.instructions += 1;
                 (
                     Expr::Bytes(bytes),
                     self.line(normal.return_span)?,
+                    ValueType::Bytes,
+                    TypeSchema::Bytes,
+                )
+            }
+            UserdataExit::Protected(CallableResult::ErrBytes {
+                payload,
+                len,
+                assert_span,
+                error_span,
+            }) => {
+                self.stmts
+                    .push(require(body_expr, self.line(*assert_span)?));
+                self.instructions += 1;
+                // The source error is an ordinary typed return. Faults in the
+                // setup or identity assertion are never converted to Results.
+                (
+                    Expr::Bytes(CompletionStatus::Error.pair(*len, payload)),
+                    self.line(*error_span)?,
                     ValueType::Bytes,
                     TypeSchema::Bytes,
                 )
@@ -350,7 +409,7 @@ impl<'a> Emitter<'a> {
     fn emit_completion_decoder(
         &mut self,
         value: Expr,
-        completion: &Completion,
+        decoder: CompletionDecoder,
         line: u32,
     ) -> Result<(), EmitError> {
         let mut alloc = |name| {
@@ -371,14 +430,14 @@ impl<'a> Emitter<'a> {
         };
         let eq = |left, right| require(Expr::Eq(Box::new(left), Box::new(right)), line);
         let eq_int = |left, right| eq(left, Expr::Int(right));
-        match completion {
-            Completion::Zero => self.stmts.extend([
+        match decoder {
+            CompletionDecoder::Zero => self.stmts.extend([
                 eq_int(length, 3),
                 eq_int(get(0), 0),
                 eq_int(get(1), 1),
                 eq_int(get(2), 0),
             ]),
-            Completion::FalseBytes { len, .. } => {
+            CompletionDecoder::Pair { status, len } => {
                 let total = alloc("__userdata_completion_length")?;
                 let count = alloc("__userdata_payload_length")?;
                 // These assertions dominate the indexed reads, and every check
@@ -392,14 +451,14 @@ impl<'a> Emitter<'a> {
                         ))),
                         line,
                     ),
-                    eq_int(get(0), 0),
+                    eq_int(get(0), i64::from(status as u8)),
                     eq_int(get(1), 2),
                     bind(count, Some(TypeSchema::Int), get(2), line),
                     eq(
                         Expr::Var(count),
                         Expr::Sub(Box::new(Expr::Var(total)), Box::new(Expr::Int(4))),
                     ),
-                    eq_int(Expr::Var(count), i64::from(*len)),
+                    eq_int(Expr::Var(count), i64::from(len)),
                     eq_int(get(3), 0),
                     Stmt::Expr {
                         expr: Expr::Bool(false),
