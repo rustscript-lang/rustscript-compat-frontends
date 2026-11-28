@@ -20948,6 +20948,13 @@ struct AbandonedOwnerChain {
 /// Two live owners, queued by the real setter and abandoned before either is
 /// popped. Neither slot is released.
 fn plant_abandoned_owner_chain() -> (LuaHeap, AbandonedOwnerChain) {
+    let (heap, chain, _graph) = plant_abandoned_owner_chain_with_graph();
+    (heap, chain)
+}
+
+/// The same real abandoned chain, keeping the planted weak graph so a later
+/// round can pause on the old successor's own weak record.
+fn plant_abandoned_owner_chain_with_graph() -> (LuaHeap, AbandonedOwnerChain, SharedModeGraph) {
     let mut heap = LuaHeap::new(limits(40, 12, 80));
     let graph = plant_shared_mode_graph(&mut heap).expect("shared weak graph");
     let queued_epoch;
@@ -21005,6 +21012,7 @@ fn plant_abandoned_owner_chain() -> (LuaHeap, AbandonedOwnerChain) {
             orphan: graph.orphan,
             successor_child: graph.right_child,
         },
+        graph,
     )
 }
 
@@ -21256,6 +21264,199 @@ fn late_owner_independent_distinct_stamp_release_leaves_the_neighbour() {
     assert!(
         !heap.alive(chain.orphan),
         "the independent weak orphan is cleared"
+    );
+}
+
+/// Advances the saved mark until every named owner has opened its weak scan and
+/// the pending cursor has left all of them. The mark is still in Gray, so a
+/// real setter can write. Only the real scan work moves the cursor.
+fn scan_past_weak_owners(parked: &mut ParkedMark<'_>, owners: &[TableRef]) -> u64 {
+    let epoch = parked.with_saved_heap(|heap| heap.rescan_epoch);
+    for _ in 0..512 {
+        let view = parked.pulse(1);
+        assert!(
+            !view.finished,
+            "the mark finished before every owner opened its weak scan"
+        );
+        assert_eq!(view.meter.sweep_edge_checks, 0, "a pulse must not sweep");
+        assert_eq!(view.meter.mark_passes, 1, "the warm-up stays in one pass");
+        let ready = parked.with_saved_heap(|heap| {
+            owners.iter().all(|owner| {
+                heap.slots
+                    .get(owner.slot() as usize)
+                    .is_some_and(|stored| stored.rescan_epoch == epoch)
+            })
+        });
+        let pending_owner = parked.pending().map(|scan| scan.owner);
+        let away = owners
+            .iter()
+            .all(|owner| pending_owner != Some(owner.slot()));
+        if parked.mutation_open() && ready && away {
+            assert_eq!(
+                parked.phase_name(),
+                "gray",
+                "the warm-up stops with mutation open"
+            );
+            return epoch;
+        }
+    }
+    panic!("the named owners did not finish their weak scan");
+}
+
+/// The abandoned chain's tail is released after the reused stamp opened a real
+/// current chain. Its stale back-link must not be taken as membership, must not
+/// move the current tail to the old predecessor, and the next append must still
+/// reach the delayed scan.
+#[test]
+fn late_owner_reused_stamp_old_tail_rollback_keeps_current_chain() {
+    let (mut heap, chain) = plant_abandoned_owner_chain();
+    let first = root_independent_weak_owner(&mut heap);
+    let appended = root_independent_weak_owner(&mut heap);
+    heap.rescan_epoch = u64::MAX;
+    let _ = heap.take_scan_meter();
+    let mut parked = ParkedMark::start(&mut heap).expect("second owner round");
+    let epoch = scan_past_weak_owners(&mut parked, &[first.owner, appended.owner]);
+    assert_eq!(
+        epoch, chain.queued_epoch,
+        "the real round reuses the old stamp"
+    );
+    let late = grow_one_table(&mut parked);
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(late, Value::string("x")))
+        .expect("queue the current unread mode");
+    parked
+        .with_saved_heap(|heap| heap.set_metatable(first.owner, Some(late)))
+        .expect("open the current owner chain");
+    let opened = parked.with_saved_heap(|heap| heap.saved_late_owner_ends());
+    assert_eq!(
+        opened,
+        Some((Some(first.owner.slot()), Some(first.owner.slot()))),
+        "the real setter opens a current chain of its own"
+    );
+    parked
+        .with_saved_heap(|heap| heap.rollback(chain.old_successor))
+        .expect("release the old chain tail");
+    let ends_after_release = parked.with_saved_heap(|heap| heap.saved_late_owner_ends());
+    let old_head_links = parked.with_saved_heap(|heap| late_owner_links(heap, chain.old_head));
+    let second = grow_one_table(&mut parked);
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(second, Value::string("x")))
+        .expect("queue the appended unread mode");
+    parked
+        .with_saved_heap(|heap| heap.set_metatable(appended.owner, Some(second)))
+        .expect("append after the old tail release");
+    let ends_after_append = parked.with_saved_heap(|heap| heap.saved_late_owner_ends());
+    let head_links = parked.with_saved_heap(|heap| late_owner_links(heap, first.owner));
+    let appended_links = parked.with_saved_heap(|heap| late_owner_links(heap, appended.owner));
+    let _ = finish_owner_reuse(&mut parked);
+    parked.complete().expect("sweep the reused-tail round");
+    drop(parked);
+    let first_alive = heap.alive(first.value) && heap.alive(first.child);
+    let appended_alive = heap.alive(appended.value) && heap.alive(appended.child);
+    let orphan_alive = heap.alive(chain.orphan);
+    assert!(
+        first_alive,
+        "the current head keeps its scanned value and exclusive child"
+    );
+    assert!(
+        appended_alive,
+        "the appended current owner keeps its scanned value and child; \
+         ends_after_release={ends_after_release:?} ends_after_append={ends_after_append:?} \
+         head_links={head_links:?} appended_links={appended_links:?}"
+    );
+    assert_eq!(
+        ends_after_release,
+        Some((Some(first.owner.slot()), Some(first.owner.slot()))),
+        "releasing the old tail must not move the current tail to the old predecessor"
+    );
+    assert_eq!(
+        head_links.2,
+        Some(appended.owner.slot()),
+        "the appended owner follows the real current head"
+    );
+    assert_eq!(
+        appended_links.1,
+        Some(first.owner.slot()),
+        "the appended owner's predecessor is the current head"
+    );
+    assert_eq!(
+        old_head_links.0, 0,
+        "the old predecessor is not a member of the current chain"
+    );
+    assert!(!orphan_alive, "the independent weak orphan is cleared");
+}
+
+/// The abandoned successor is weakly scanned by the reused round, then really
+/// turns strong while an independent current chain is open. Its natural rescan
+/// must keep the value and child; the still-weak control disappears and the
+/// independent chain still processes its own delayed transition.
+#[test]
+fn late_owner_reused_stamp_old_successor_weak_to_strong_rescans_current_owner() {
+    let (mut heap, chain, graph) = plant_abandoned_owner_chain_with_graph();
+    let fresh = root_independent_weak_owner(&mut heap);
+    heap.set_metatable(chain.old_head, Some(graph.shared))
+        .expect("quiescence restores the old head weak mode");
+    heap.set_metatable(chain.old_successor, Some(graph.shared))
+        .expect("quiescence restores the old successor weak mode");
+    heap.rescan_epoch = u64::MAX;
+    let _ = heap.take_scan_meter();
+    let mut parked = ParkedMark::start(&mut heap).expect("second owner round");
+    let epoch = scan_past_weak_owners(&mut parked, &[chain.old_successor]);
+    assert_eq!(
+        epoch, chain.queued_epoch,
+        "the real round reuses the old stamp"
+    );
+    let started =
+        parked.with_saved_heap(|heap| heap.slots[chain.old_successor.slot() as usize].rescan_epoch);
+    assert_eq!(
+        started, epoch,
+        "the old successor really started its weak scan"
+    );
+    let late = grow_one_table(&mut parked);
+    parked
+        .with_saved_heap(|heap| heap.set_mode_scalar(late, Value::string("x")))
+        .expect("queue the independent unread mode");
+    parked
+        .with_saved_heap(|heap| heap.set_metatable(fresh.owner, Some(late)))
+        .expect("open the independent current chain");
+    let opened = parked.with_saved_heap(|heap| heap.saved_late_owner_ends());
+    assert_eq!(
+        opened,
+        Some((Some(fresh.owner.slot()), Some(fresh.owner.slot()))),
+        "the independent setter opens a real current chain"
+    );
+    let before = parked.meter();
+    parked
+        .with_saved_heap(|heap| heap.set_metatable(chain.old_successor, Some(graph.strong_mt)))
+        .expect("the old successor turns strong");
+    let scheduled = parked.meter().owner_rescan_schedules - before.owner_rescan_schedules;
+    let reuses = parked.meter().mode_late_event_reuses - before.mode_late_event_reuses;
+    let _ = finish_owner_reuse(&mut parked);
+    parked.complete().expect("sweep the reused-successor round");
+    drop(parked);
+    let successor_alive = heap.alive(graph.right_value) && heap.alive(graph.right_child);
+    let independent_alive = heap.alive(fresh.value) && heap.alive(fresh.child);
+    let weak_control_alive = heap.alive(graph.left_value) || heap.alive(graph.left_child);
+    assert!(
+        successor_alive,
+        "the old successor's natural rescan keeps its value and child; \
+         scheduled={scheduled} reuses={reuses}"
+    );
+    assert!(
+        independent_alive,
+        "the independent current chain keeps its own value and child"
+    );
+    assert!(
+        !weak_control_alive,
+        "the still-weak control owner's value and child clear"
+    );
+    assert!(
+        !heap.alive(chain.orphan),
+        "the independent weak orphan is cleared"
+    );
+    assert!(
+        scheduled >= 1,
+        "the known strong transition schedules its own rescan"
     );
 }
 

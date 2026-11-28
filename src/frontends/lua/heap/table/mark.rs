@@ -1110,13 +1110,14 @@ fn step_reset(heap: &mut LuaHeap, state: &mut MarkState) -> bool {
     }
     let index = state.index;
     // Every slot the round may reuse loses the ordinary Gray tag, both Gray
-    // neighbour links, this slot's weak-start/rescan membership tag, and the
-    // late-target and late-mode queue tags in the existing per-slot Reset unit.
-    // The stamp can wrap and be reused by a later round, so flags or links left
-    // by an abandoned mark must never join the new round's rescan scheduling,
-    // its late-target list, or its late-mode list. The rescan header and cursor
-    // and the late-owner and deferred-edge queues are elsewhere and are not
-    // touched here.
+    // neighbour links, this slot's weak-start/rescan membership tag, the
+    // late-target and late-mode queue tags, and the late-owner membership tag,
+    // its links, and its deferred transition payload in the existing per-slot
+    // Reset unit. The stamp can wrap and be reused by a later round, so flags
+    // or links left by an abandoned mark must never join the new round's
+    // rescan scheduling, its late-target list, its late-mode list, or its
+    // late-owner list. The rescan header and cursor and the deferred-edge
+    // queue are elsewhere and are not touched here.
     {
         let stored = &mut heap.slots[index];
         clear_gray_slot(stored);
@@ -1130,6 +1131,12 @@ fn step_reset(heap: &mut LuaHeap, state: &mut MarkState) -> bool {
         stored.late_mode_epoch = 0;
         stored.late_mode_prev = None;
         stored.late_mode_next = None;
+        stored.late_owner_epoch = 0;
+        stored.late_owner_old = None;
+        stored.late_owner_old_mode = None;
+        stored.late_owner_new = None;
+        stored.late_owner_prev = None;
+        stored.late_owner_next = None;
         if let SlotState::Live { marked } = &mut stored.state {
             *marked = false;
         }
