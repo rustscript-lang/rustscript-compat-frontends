@@ -204,36 +204,31 @@ fn expected_corpus_output(name: &str) -> &'static str {
     }
 }
 
-#[test]
-fn strict_file_runner_halts_with_object_key_rawget_matrix() {
-    let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-object-key");
-    for (file, stack) in [
-        ("original.lua", r#"[String("original-value")]"#),
-        ("other.lua", r#"[String("other-value")]"#),
-        ("absent.lua", "[Null]"),
-        ("deleted-original.lua", "[Null]"),
-        ("deleted-other.lua", r#"[String("other-value")]"#),
-    ] {
-        let result = run_cli(|command| {
-            command.arg(fixtures.join(file));
-        });
-        assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
-        assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
-        assert_eq!(
-            result.stdout,
-            format!("vm halted\nstack: {stack}\n"),
-            "{file}"
-        );
-    }
-}
-
-#[test]
-fn strict_file_runner_halts_with_collection_and_omission() {
-    lua_cli::assert_collection_and_omission();
-}
-
 mod lua_cli {
     use super::*;
+
+    #[test]
+    fn strict_file_runner_halts_with_object_key_rawget_matrix() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-object-key");
+        for (file, stack) in [
+            ("original.lua", r#"[String("original-value")]"#),
+            ("other.lua", r#"[String("other-value")]"#),
+            ("absent.lua", "[Null]"),
+            ("deleted-original.lua", "[Null]"),
+            ("deleted-other.lua", r#"[String("other-value")]"#),
+        ] {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {stack}\n"),
+                "{file}"
+            );
+        }
+    }
 
     fn weak_cycle_file() -> PathBuf {
         manifest_dir().join("tests/fixtures/luajit/file-entry-weak-self-cycle.lua")
@@ -245,7 +240,8 @@ mod lua_cli {
         path
     }
 
-    pub(super) fn assert_collection_and_omission() {
+    #[test]
+    fn strict_file_runner_halts_with_collection_and_omission() {
         let collected = weak_cycle_file();
         let program = compile_source_file_with_options(
             &collected,
