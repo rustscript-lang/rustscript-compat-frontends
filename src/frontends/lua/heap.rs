@@ -1972,29 +1972,85 @@ pub fn rooted_table(
 /// id is not treated as proof that the token is still open. Phase, frame,
 /// slot, and mark are checked again before the slot is written. This does not
 /// call the ordinary root writer.
-#[cfg(test)]
-pub fn publish_release_return_root(
+pub(super) fn publish_release_return_root(
     host: &mut HostContext,
     caller: RootFrameId,
     slot: u32,
     value: &Value,
 ) -> Result<(), HeapError> {
-    if host.scope_state::<LuaHeap>().is_none() {
-        return Err(HeapError::SweepDenied);
+    let (_, table, next_count) =
+        preflight_release_return(host, caller, slot, std::slice::from_ref(value))?;
+    host.scope_state_mut::<LuaHeap>()
+        .ok_or(HeapError::SweepDenied)?
+        .store_release_caller_root(caller, slot, table, next_count)
+}
+
+/// Finishes an already decoded batch. Observation is optional and retains at
+/// most one table identity; it never owns the transport or samples the meter.
+pub(super) fn finish_release_return(
+    host: &mut HostContext,
+    caller: RootFrameId,
+    slot: u32,
+    values: &[Value],
+    observation: Option<&mut Option<TableRef>>,
+) -> Result<(), HeapError> {
+    finish_release_return_with(
+        host,
+        caller,
+        slot,
+        values,
+        observation,
+        publish_release_return_root,
+    )
+}
+
+pub(super) fn finish_release_return_with(
+    host: &mut HostContext,
+    caller: RootFrameId,
+    slot: u32,
+    values: &[Value],
+    observation: Option<&mut Option<TableRef>>,
+    publish: impl FnOnce(&mut HostContext, RootFrameId, u32, &Value) -> Result<(), HeapError>,
+) -> Result<(), HeapError> {
+    let (value, table, _) = preflight_release_return(host, caller, slot, values)?;
+    publish(host, caller, slot, value)?;
+    if let Some(observation) = observation {
+        *observation = Some(table);
     }
-    let table = with_heap(host, |heap| match heap.guest_class(value) {
-        GuestClass::Table(table) => Ok(table),
-        _ => Err(HeapError::StaleHandle),
-    })?;
-    let raw = with_heap(host, |heap| heap.published_token(table))?;
-    admit_open_table_token(host, table, raw)?;
-    with_heap(host, |heap| {
-        heap.store_release_caller_root(caller, slot, table)
-    })
+    Ok(())
+}
+
+fn preflight_release_return<'a>(
+    host: &HostContext,
+    caller: RootFrameId,
+    slot: u32,
+    values: &'a [Value],
+) -> Result<(&'a Value, TableRef, u64), HeapError> {
+    let heap = host
+        .scope_state::<LuaHeap>()
+        .ok_or(HeapError::SweepDenied)?;
+    heap.release_return_destination(caller, slot)?;
+    let mut table = None;
+    // Validate even elements beyond any observation bound, before testing arity.
+    for value in values {
+        match heap.guest_class(value) {
+            GuestClass::Table(issued) => table = Some(issued),
+            GuestClass::Number | GuestClass::Boolean | GuestClass::String => {}
+            GuestClass::Unissued if matches!(value, Value::Null) => {}
+            GuestClass::Unissued => return Err(HeapError::StaleHandle),
+        }
+    }
+    let [value] = values else {
+        return Err(HeapError::SweepPending);
+    };
+    let table = table.ok_or(HeapError::SweepPending)?;
+    admit_open_table_token(host, table, heap.marked_release_token(table)?)?;
+    heap.require_active_release_suffix()?;
+    let next_count = heap.next_release_return_count()?;
+    Ok((value, table, next_count))
 }
 
 /// Borrows the typed token. Does not take ownership and does not write a root.
-#[cfg(test)]
 fn admit_open_table_token(host: &HostContext, table: TableRef, raw: u64) -> Result<(), HeapError> {
     let handle = vm::ResourceHandle::from_raw(raw).map_err(|_| HeapError::CarrierOutOfRange)?;
     let borrowed = host

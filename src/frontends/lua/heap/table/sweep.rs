@@ -140,12 +140,10 @@ pub(super) enum TailStep {
 }
 
 impl SweepTail {
-    #[cfg(test)]
     pub(super) fn phase(&self) -> TailPhase {
         self.phase
     }
 
-    #[cfg(test)]
     pub(super) fn cursor(&self) -> usize {
         self.index
     }
@@ -156,7 +154,6 @@ impl SweepTail {
         self.live_roots
     }
 
-    #[cfg(test)]
     pub(super) fn dead_len(&self) -> usize {
         self.dead.len()
     }

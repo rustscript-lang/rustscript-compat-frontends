@@ -15,6 +15,8 @@ mod owner_adjacency;
 mod pending_finalizer;
 #[path = "luajit_heap_runtime/production_host_owner.rs"]
 mod production_host_owner;
+#[path = "luajit_heap_runtime/release_return_invariants.rs"]
+mod release_return;
 #[path = "luajit_heap_runtime/mod.rs"]
 mod support;
 #[path = "luajit_heap_runtime/userdata_resource.rs"]

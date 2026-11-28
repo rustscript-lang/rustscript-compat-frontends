@@ -121,6 +121,8 @@ pub enum HeapError {
     SweepPending,
     /// No heap is installed, or no published sweep tail can accept this resume.
     SweepDenied,
+    /// This heap cannot account for another Release return publication.
+    ReleaseReturnCountOverflow,
     /// The closure-slot callable carrier does not admit an environment with
     /// captures. Core's empty Lua environment container is not a capture.
     CallableHasEnvironment,
@@ -302,6 +304,9 @@ impl fmt::Display for HeapError {
                 write!(formatter, "lua closure carrier already bound")
             }
             Self::CarrierNotBound => write!(formatter, "lua closure carrier is not bound"),
+            Self::ReleaseReturnCountOverflow => {
+                write!(formatter, "lua Release return count overflow")
+            }
         }
     }
 }
@@ -1220,6 +1225,8 @@ pub struct LuaHeap {
     peak_roots: u32,
     peak_edges: u32,
     scan: ScanMeter,
+    /// Successful Release return handoffs, not collector scan work.
+    release_return_count: u64,
     /// Mark progress saved between pulses. Absent unless a session or the
     /// parked driver is active. Done is not stored for the parked caller.
     mark: Option<mark::MarkState>,
@@ -2026,6 +2033,7 @@ impl LuaHeap {
             peak_roots: 0,
             peak_edges: 0,
             scan: ScanMeter::default(),
+            release_return_count: 0,
             mark: None,
             rescan_epoch: 0,
             sweep_tail: None,
@@ -4191,28 +4199,25 @@ impl LuaHeap {
         Ok(())
     }
 
-    /// Stores one marked, published table in the direct caller's empty slot.
-    ///
-    /// Only a saved Release tail admits this. Phase, frame, slot, emptiness,
-    /// liveness, and the mark bit are all checked before the assignment. The
-    /// ordinary writer is not used: this does not call `ensure_sweep_open`,
-    /// does not park a mark, and does not move the tail cursor, its accounted
-    /// root count, the scan meter, or the frame stack.
     #[cfg(test)]
-    pub(super) fn store_release_caller_root(
-        &mut self,
+    pub(crate) fn release_return_count_for_test(&mut self) -> &mut u64 {
+        &mut self.release_return_count
+    }
+
+    pub(super) fn next_release_return_count(&self) -> Result<u64, HeapError> {
+        self.release_return_count
+            .checked_add(1)
+            .ok_or(HeapError::ReleaseReturnCountOverflow)
+    }
+
+    /// Checks the saved Release phase and the direct caller's empty destination.
+    pub(super) fn release_return_destination(
+        &self,
         caller: RootFrameId,
         slot: u32,
-        table: TableRef,
-    ) -> Result<(), HeapError> {
-        let release = self
-            .sweep_tail
-            .as_ref()
-            .is_some_and(|tail| tail.phase() == sweep::TailPhase::Release);
-        if self.sweep_tail.is_none() {
-            return Err(HeapError::SweepDenied);
-        }
-        if !release {
+    ) -> Result<usize, HeapError> {
+        let tail = self.sweep_tail.as_ref().ok_or(HeapError::SweepDenied)?;
+        if tail.phase() != sweep::TailPhase::Release {
             return Err(HeapError::SweepPending);
         }
         let Some(direct) = self.frames.len().checked_sub(2) else {
@@ -4226,20 +4231,50 @@ impl LuaHeap {
             return Err(HeapError::StaleFrame);
         }
         let index = found.start as usize + slot as usize;
-        if self.roots.get(index).is_none() {
-            return Err(HeapError::StaleFrame);
-        }
-        if self.roots[index].is_some() {
+        if self
+            .roots
+            .get(index)
+            .ok_or(HeapError::StaleFrame)?
+            .is_some()
+        {
             return Err(HeapError::SweepPending);
         }
-        self.require_live(table)?;
+        Ok(index)
+    }
+
+    pub(super) fn require_active_release_suffix(&self) -> Result<(), HeapError> {
+        let tail = self.sweep_tail.as_ref().ok_or(HeapError::SweepDenied)?;
+        let cursor = tail.cursor();
+        if tail.phase() != sweep::TailPhase::Release || cursor == 0 || cursor >= tail.dead_len() {
+            return Err(HeapError::SweepPending);
+        }
+        Ok(())
+    }
+
+    /// The mark and heap binding do not establish that Core's token is open.
+    pub(super) fn marked_release_token(&self, table: TableRef) -> Result<u64, HeapError> {
+        let raw = self.published_token(table)?;
         if !Self::slot_marked(&self.slots[table.slot() as usize].state) {
             return Err(HeapError::SweepPending);
         }
-        // The binding must still be on this slot. Core usability is a separate
-        // check and is not implied by this raw id.
-        self.published_token(table)?;
+        Ok(raw)
+    }
+
+    /// Commits the root, then the preflighted publication count. The ordinary
+    /// writer would deny a saved tail; this handoff does not move the tail or
+    /// charge any scan work.
+    pub(super) fn store_release_caller_root(
+        &mut self,
+        caller: RootFrameId,
+        slot: u32,
+        table: TableRef,
+        next_count: u64,
+    ) -> Result<(), HeapError> {
+        let index = self.release_return_destination(caller, slot)?;
+        self.require_active_release_suffix()?;
+        self.marked_release_token(table)?;
         self.roots[index] = Some(Rooted::Table(table));
+        self.release_return_count = next_count;
         Ok(())
     }
 
