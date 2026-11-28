@@ -315,7 +315,8 @@ pub(super) fn seal<'a>(
     validate_shape(unit, &ast_shape, &plan_shape)?;
     validate_site_references(unit, &draft, &producer.host_exprs())?;
     validate_bindings(unit, &draft)?;
-    validate_sites_and_calls(unit, catalog, profile, &draft, Some(&producer))?;
+    let callable = CallablePlan::FloatProducer(producer);
+    validate_sites_and_calls(unit, catalog, profile, &draft, Some(&callable))?;
     validate_imports(unit, catalog, profile, &draft)?;
     Ok(PlannedUnit {
         #[cfg(test)]
@@ -329,12 +330,12 @@ pub(super) fn seal<'a>(
         calls: draft.calls,
         budget: draft.budget,
         positions: draft.positions,
-        producer: Some(producer),
+        callable: Some(callable),
         _seal: Seal,
     })
 }
 
-fn declaration_id(
+pub(super) fn declaration_id(
     unit: &Unit<'_>,
     name: &ast::Name,
     owner: u32,
@@ -356,7 +357,7 @@ fn declaration_id(
                 Phase::Validate,
                 name.span,
                 PlanErrorKind::UnsupportedStatement {
-                    shape: "producer declaration owner",
+                    shape: "callable declaration owner",
                 },
             )
         })

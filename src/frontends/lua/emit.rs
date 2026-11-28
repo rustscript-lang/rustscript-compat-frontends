@@ -11,14 +11,15 @@ use vm::BuiltinFunction;
 use vm::compiler::ir::{FunctionImpl, ResolvedHostCall, ResolvedHostParam};
 
 use super::plan::producer::{Float, Located, Producer, Root, Terminal, Test};
+use super::plan::userdata_callable::{UserdataBool, UserdataOperand};
 use vm::{
     AssignmentKind, Expr, FrontendIr, HostImportSchema, HostTypeSchema, LocalIrBuilder, LocalSlot,
     Stmt, TypeSchema, ValueType,
 };
 
 use super::plan::{
-    BindingId, BlockPlan, BuiltinOp, ExprPlan, HostCallId, HostCallPlan, PlanErrorKind, PlanStmt,
-    PlannedImport, PlannedUnit, SiteId, SitePlan, TargetPlan,
+    BindingId, BlockPlan, BuiltinOp, CallablePlan, ExprPlan, HostCallId, HostCallPlan,
+    PlanErrorKind, PlanStmt, PlannedImport, PlannedUnit, SiteId, SitePlan, TargetPlan,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,10 +60,11 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         .map_err(|error| EmitError::PlanInvalid(error.kind))?;
     let mut emitter = Emitter::new(plan, imports)?;
     emitter.emit_block(plan.chunk())?;
-    if let Some(producer) = plan.producer() {
-        return emitter.emit_producer(producer);
+    match plan.callable() {
+        Some(CallablePlan::FloatProducer(plan)) => emitter.emit_producer(plan),
+        Some(CallablePlan::UserdataBool(plan)) => emitter.emit_userdata_bool(plan),
+        None => emitter.finish(),
     }
-    emitter.finish()
 }
 
 struct Emitter<'a> {
@@ -102,29 +104,17 @@ impl<'a> Emitter<'a> {
         })
     }
 
-    fn finish(self) -> Result<FrontendIr, EmitError> {
-        self.finish_with(None)
-    }
-
-    fn finish_with(
-        mut self,
-        producer: Option<(u16, TypeSchema, FunctionImpl)>,
-    ) -> Result<FrontendIr, EmitError> {
+    fn finish(mut self) -> Result<FrontendIr, EmitError> {
         let mut ir = self.builder.finish(std::mem::take(&mut self.stmts));
-        if let Some((index, schema, implementation)) = producer {
-            let decl = &mut ir.functions[index as usize];
-            decl.arg_schemas = vec![Some(TypeSchema::Float); 2];
-            decl.return_type = ValueType::Array;
-            decl.return_schema = Some(schema);
-            ir.function_impls.insert(index, implementation);
-        }
         for decl in &mut ir.functions {
             if let Some(import) = self.imports.iter().find(|import| import.name == decl.name) {
                 decl.return_type = coarse_value_type(&import.return_type);
                 decl.return_schema = None;
             }
         }
-        if self.plan.producer().is_none() && self.instructions != self.plan.budget().instructions {
+        if !matches!(self.plan.callable(), Some(CallablePlan::FloatProducer(_)))
+            && self.instructions != self.plan.budget().instructions
+        {
             return Err(EmitError::BudgetMismatch {
                 counter: "instructions",
                 planned: self.plan.budget().instructions,
@@ -218,7 +208,105 @@ impl<'a> Emitter<'a> {
             body_expr: Expr::Var(merge),
             body_expr_line: line,
         };
-        self.finish_with(Some((index, schema, implementation)))
+        let mut ir = self.finish()?;
+        let decl = &mut ir.functions[index as usize];
+        decl.arg_schemas = vec![Some(TypeSchema::Float); 2];
+        decl.return_type = ValueType::Array;
+        decl.return_schema = Some(schema);
+        ir.function_impls.insert(index, implementation);
+        Ok(ir)
+    }
+
+    fn emit_userdata_bool(mut self, plan: &UserdataBool) -> Result<FrontendIr, EmitError> {
+        const NAME: &str = "__strict_userdata_bool";
+        self.builder
+            .declare_function(NAME, Some(1))
+            .map_err(|e| EmitError::Builder(e.message))?;
+        let index = self
+            .builder
+            .function_index(NAME)
+            .ok_or_else(|| EmitError::Builder(NAME.into()))?;
+        let lexical = self.declare_slot(plan.binding)?;
+        let param = self.declare_slot(plan.param)?;
+        let staged = self
+            .builder
+            .alloc_local_named("__userdata_arg")
+            .map_err(|e| EmitError::Builder(e.message))?;
+        let line = self.line(plan.finish_span)?;
+        self.stmts.push(bind(
+            lexical,
+            None,
+            Expr::FunctionRef(index, vec![]),
+            self.line(plan.declaration)?,
+        ));
+        self.stmts.push(bind(
+            staged,
+            Some(TypeSchema::Float),
+            binding_literal(plan.caller),
+            line,
+        ));
+        let result = self.call_expr(
+            self.call(plan.finish)?,
+            vec![Expr::LocalCall(
+                lexical,
+                vec![],
+                vec![Expr::Var(staged)],
+                None,
+            )],
+            None,
+        )?;
+        self.stmts.push(Stmt::Expr { expr: result, line });
+        self.instructions += 3;
+
+        let root_stmts = std::mem::take(&mut self.stmts);
+        self.emit_block(&plan.child_setup)?;
+        let table = self.binding_slot(plan.table)?;
+        let store = self.call_expr(
+            self.call(plan.store)?,
+            vec![
+                Expr::Var(table),
+                Expr::Float(plan.key),
+                self.userdata_operand(plan.stored)?,
+            ],
+            None,
+        )?;
+        let ignored = self
+            .builder
+            .alloc_local_named("__userdata_store_result")
+            .map_err(|e| EmitError::Builder(e.message))?;
+        self.stmts
+            .push(bind(ignored, None, store, self.line(plan.store_span)?));
+        let body_expr = self.call_expr(
+            self.call(plan.compare)?,
+            vec![
+                Expr::Var(table),
+                Expr::Float(plan.key),
+                self.userdata_operand(UserdataOperand::UserdataParam(plan.param))?,
+            ],
+            None,
+        )?;
+        self.instructions += 2;
+        let implementation = FunctionImpl {
+            param_slots: vec![param],
+            capture_copies: vec![],
+            body_stmts: std::mem::replace(&mut self.stmts, root_stmts),
+            body_expr,
+            body_expr_line: self.line(plan.compare_span)?,
+        };
+        let mut ir = self.finish()?;
+        let decl = &mut ir.functions[index as usize];
+        decl.arg_schemas = vec![Some(TypeSchema::Float)];
+        decl.return_type = ValueType::Bool;
+        decl.return_schema = Some(TypeSchema::Bool);
+        ir.function_impls.insert(index, implementation);
+        Ok(ir)
+    }
+
+    fn userdata_operand(&self, operand: UserdataOperand) -> Result<Expr, EmitError> {
+        Ok(match operand {
+            UserdataOperand::UserdataLocal(id) => binding_literal(id),
+            UserdataOperand::UserdataParam(id) => Expr::Var(self.binding_slot(id)?),
+        })
     }
 
     fn producer_slot(&mut self) -> Result<LocalSlot, EmitError> {

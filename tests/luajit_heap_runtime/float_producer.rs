@@ -4,27 +4,27 @@ use std::sync::Arc;
 use vm::{BuiltinFunction, CallableKind, JitConfig, OpCode, TypeSchema, VmYieldReason};
 
 #[derive(Debug)]
-struct Insn<'a> {
-    ip: usize,
-    op: OpCode,
-    args: &'a [u8],
+pub(super) struct Insn<'a> {
+    pub(super) ip: usize,
+    pub(super) op: OpCode,
+    pub(super) args: &'a [u8],
 }
 impl Insn<'_> {
     fn next(&self) -> usize {
         self.ip + 1 + self.args.len()
     }
-    fn addr(&self) -> usize {
+    pub(super) fn addr(&self) -> usize {
         u32::from_le_bytes(self.args.try_into().unwrap()) as usize
     }
     fn call(&self) -> Option<u16> {
         (self.op == OpCode::Call).then(|| u16::from_le_bytes(self.args[..2].try_into().unwrap()))
     }
-    fn slot(&self) -> Option<u8> {
+    pub(super) fn slot(&self) -> Option<u8> {
         matches!(self.op, OpCode::Ldloc | OpCode::Stloc).then(|| self.args[0])
     }
 }
 
-fn decode(program: &Program) -> Vec<Insn<'_>> {
+pub(super) fn decode(program: &Program) -> Vec<Insn<'_>> {
     let mut ip = 0;
     let mut out = Vec::new();
     while ip < program.code.len() {
@@ -198,7 +198,7 @@ fn fixture(name: &str) -> PathBuf {
         .join("tests/fixtures/luajit/strict-float-producer")
         .join(name)
 }
-fn replay(program: Program) -> Vm {
+pub(super) fn replay(program: Program) -> Vm {
     let mut vm = Vm::new_with_jit_config(
         program,
         JitConfig {

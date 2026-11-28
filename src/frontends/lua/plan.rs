@@ -18,6 +18,8 @@ use super::{ast, resolve};
 
 #[path = "plan/producer.rs"]
 pub(super) mod producer;
+#[path = "plan/userdata_callable.rs"]
+pub(super) mod userdata_callable;
 
 /// Exact resolver declaration index. A plan binding, a use and a collection
 /// root all carry this identity; the planner never invents a second numbering.
@@ -761,6 +763,7 @@ pub struct BindingPlan {
 pub enum HostOrigin {
     Compiler(CompilerOp),
     Source(SiteId),
+    UserdataCallableObserver,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1470,16 +1473,22 @@ pub struct PlannedUnit {
     calls: Vec<HostCallPlan>,
     budget: Budget,
     positions: Positions,
-    producer: Option<producer::Producer>,
+    callable: Option<CallablePlan>,
     _seal: Seal,
+}
+
+#[derive(Debug)]
+pub(super) enum CallablePlan {
+    FloatProducer(producer::Producer),
+    UserdataBool(userdata_callable::UserdataBool),
 }
 
 #[derive(Debug)]
 struct Seal;
 
 impl PlannedUnit {
-    pub(super) fn producer(&self) -> Option<&producer::Producer> {
-        self.producer.as_ref()
+    pub(super) fn callable(&self) -> Option<&CallablePlan> {
+        self.callable.as_ref()
     }
 
     #[cfg(test)]
@@ -1539,14 +1548,18 @@ pub(super) fn seal_source(
 ) -> Result<PlannedUnit, PlanError> {
     let profile = s1a_profile();
     let unit = analyze_with_caps(source, profile.caps)?;
-    if unit
+    if let Some(ast::Stmt::LocalFunction { func, .. }) = unit
         .chunk()
         .body
         .stmts
         .iter()
-        .any(|stmt| matches!(stmt, ast::Stmt::LocalFunction { .. }))
+        .find(|stmt| matches!(stmt, ast::Stmt::LocalFunction { .. }))
     {
-        return producer::seal(&unit, catalog, profile);
+        return if func.params.len() == 1 {
+            userdata_callable::seal(&unit, catalog, profile)
+        } else {
+            producer::seal(&unit, catalog, profile)
+        };
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -3403,7 +3416,7 @@ fn validate_sites_and_calls(
     catalog: &HostApiCatalog,
     profile: &Profile,
     draft: &PlanDraft<'_>,
-    producer: Option<&producer::Producer>,
+    callable: Option<&CallablePlan>,
 ) -> Result<(), PlanError> {
     for (index, call) in draft.calls.iter().enumerate() {
         if call.id != u32::try_from(index).unwrap_or(u32::MAX) {
@@ -3443,21 +3456,32 @@ fn validate_sites_and_calls(
     }
 
     for call in &draft.calls {
-        if let HostOrigin::Compiler(op) = call.origin {
-            let expected = profile.compiler_op(op).ok_or_else(|| {
-                error(
-                    unit,
-                    Phase::Validate,
-                    call.span,
-                    PlanErrorKind::MissingCatalogEntry {
-                        name: op.name().into(),
-                    },
-                )
-            })?;
+        let expected_name = match call.origin {
+            HostOrigin::Compiler(op) => Some(
+                profile
+                    .compiler_op(op)
+                    .ok_or_else(|| {
+                        error(
+                            unit,
+                            Phase::Validate,
+                            call.span,
+                            PlanErrorKind::MissingCatalogEntry {
+                                name: op.name().into(),
+                            },
+                        )
+                    })?
+                    .name,
+            ),
+            HostOrigin::UserdataCallableObserver => Some(userdata_callable::observer_target(
+                unit, profile, call.span,
+            )?),
+            HostOrigin::Source(_) => None,
+        };
+        if let Some(name) = expected_name {
             let target = validate_target(
                 catalog,
                 profile,
-                expected.name,
+                name,
                 call.span,
                 diagnostic_position(unit, call.span),
             )?;
@@ -3473,8 +3497,14 @@ fn validate_sites_and_calls(
     }
     let mut referenced = 0;
     mark_block_calls(unit, draft, &draft.chunk, &mut referenced)?;
-    if let Some(producer) = producer {
-        producer.validate_calls(unit, draft, &mut referenced)?;
+    match callable {
+        Some(CallablePlan::FloatProducer(plan)) => {
+            plan.validate_calls(unit, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::UserdataBool(plan)) => {
+            plan.validate_calls(unit, draft, &mut referenced)?;
+        }
+        None => {}
     }
     if let Some(call) = draft.calls.get(referenced) {
         return Err(error(
@@ -3634,7 +3664,7 @@ fn validate_sites_and_calls(
         }
 
         if op == BuiltinOp::CollectGarbageCollect {
-            let live = if producer.is_some() {
+            let live = if matches!(callable, Some(CallablePlan::FloatProducer(_))) {
                 draft
                     .bindings
                     .iter()
@@ -4177,7 +4207,7 @@ fn seal_draft(
         calls: draft.calls,
         budget: draft.budget,
         positions: draft.positions,
-        producer: None,
+        callable: None,
         _seal: Seal,
     })
 }
