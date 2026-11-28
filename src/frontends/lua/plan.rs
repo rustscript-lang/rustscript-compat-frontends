@@ -236,6 +236,7 @@ pub enum BuiltinOp {
     SetMetatable,
     CollectGarbageCollect,
     RawLen,
+    RawGetObject,
 }
 
 impl BuiltinOp {
@@ -244,6 +245,14 @@ impl BuiltinOp {
             Self::SetMetatable => "setmetatable",
             Self::CollectGarbageCollect => "collectgarbage('collect')",
             Self::RawLen => "rawlen",
+            Self::RawGetObject => "rawget",
+        }
+    }
+
+    fn admits_origin(self, origin: SiteOrigin) -> bool {
+        match origin {
+            SiteOrigin::ReturnValue => matches!(self, Self::RawLen | Self::RawGetObject),
+            SiteOrigin::CallStatement => self != Self::RawGetObject,
         }
     }
 }
@@ -305,10 +314,9 @@ fn spec(
     }
 }
 
-/// The one explicit strict profile. It admits only the weak-table pair:
-/// top-level table locals, literal field/index writes, a `do` scope exit,
-/// `setmetatable`, `collectgarbage("collect")`, `rawlen` and the exact
-/// compiler-owned operations those need.
+/// The one explicit strict profile: empty-table locals, bounded field and
+/// index writes, `do` scopes, `setmetatable`, `collectgarbage("collect")`,
+/// `rawlen`, and terminal table-key `rawget`.
 pub fn s1a_profile() -> &'static Profile {
     static PROFILE: OnceLock<Profile> = OnceLock::new();
     PROFILE.get_or_init(|| Profile {
@@ -340,6 +348,15 @@ pub fn s1a_profile() -> &'static Profile {
                     "lua_internal::raw_len",
                     &[("value", unknown())],
                     HostTypeSchema::Float,
+                ),
+            },
+            BuiltinRule {
+                spelling: "rawget",
+                op: BuiltinOp::RawGetObject,
+                target: spec(
+                    "lua_internal::raw_get_object",
+                    &[("owner", unknown()), ("key", unknown())],
+                    unknown(),
                 ),
             },
         ],
@@ -1636,7 +1653,15 @@ impl<'a> Planner<'a> {
                     return Err(self.unsupported_stmt(*span, "assignment width"));
                 }
                 let target = self.plan_target(&targets[0])?;
-                let value = self.plan_value(&values.exprs[0])?;
+                let rhs = &values.exprs[0];
+                if let TargetPlan::Index { key, .. } = &target
+                    && is_table_local(key)
+                    && !matches!(rhs, ast::Expr::String { .. } | ast::Expr::Nil { .. })
+                {
+                    return Err(self
+                        .unsupported_expr(rhs.span(), "object-key value must be a string or nil"));
+                }
+                let value = self.plan_value(rhs)?;
                 self.add_plan_node(*span)?;
                 self.charge_ignored_slot(*span)?;
                 let edge = self.compiler_call(CompilerOp::SetEdge, target.span())?;
@@ -1912,7 +1937,9 @@ impl<'a> Planner<'a> {
 
     fn plan_index_key(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
         match expr {
-            ast::Expr::String { .. } | ast::Expr::Number { .. } => self.plan_value(expr),
+            ast::Expr::String { .. } | ast::Expr::Number { .. } | ast::Expr::Name { .. } => {
+                self.plan_value(expr)
+            }
             other => Err(self.unsupported_target(other.span(), "non-literal index key")),
         }
     }
@@ -1974,6 +2001,9 @@ impl<'a> Planner<'a> {
             }
             return Err(self.unsupported_call(*callee_span, "unknown callee"));
         };
+        if rule.op == BuiltinOp::RawGetObject && !rule.op.admits_origin(origin) {
+            return Err(self.unsupported_call(*span, "rawget requires a terminal return"));
+        }
         self.add_ast(*span)?;
         self.add_plan_node(*span)?;
         self.add_ast(*callee_span)?;
@@ -2019,6 +2049,20 @@ impl<'a> Planner<'a> {
                 };
                 if value != "collect" {
                     return Err(self.unsupported_call(*span, "collectgarbage mode"));
+                }
+            }
+            BuiltinOp::RawGetObject => {
+                if args.len() != 2 {
+                    return Err(self.err(
+                        *span,
+                        PlanErrorKind::WrongArity {
+                            expected: 2,
+                            actual: args.len(),
+                        },
+                    ));
+                }
+                if !args.iter().all(is_table_local) {
+                    return Err(self.unsupported_call(*span, "rawget requires two table locals"));
                 }
             }
             BuiltinOp::RawLen => {
@@ -2089,8 +2133,8 @@ impl<'a> Planner<'a> {
         let Some(planned) = self.sites.get(site as usize) else {
             return Err(self.unsupported_expr(expr.span(), "return site out of range"));
         };
-        if !matches!(planned.decision, SiteDecision::Admit(BuiltinOp::RawLen)) {
-            return Err(self.unsupported_expr(expr.span(), "return call is not rawlen"));
+        if !planned.decision.op().admits_origin(SiteOrigin::ReturnValue) {
+            return Err(self.unsupported_expr(expr.span(), "call not admitted as a return value"));
         }
         Ok(value)
     }
@@ -2645,6 +2689,13 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
     }
 }
 
+// All checked local uses in this profile refer to empty-table declarations.
+// The planner accepts no local reassignment; sealing independently checks
+// declaration shape/ownership and the resolver identity of each use.
+fn is_table_local(expr: &ExprPlan) -> bool {
+    matches!(expr, ExprPlan::Local { .. })
+}
+
 fn validate_block_exprs(
     unit: &Unit<'_>,
     draft: &PlanDraft<'_>,
@@ -2657,6 +2708,24 @@ fn validate_block_exprs(
                 match target {
                     TargetPlan::Field { table, .. } => validate_expr(unit, draft, table)?,
                     TargetPlan::Index { table, key, .. } => {
+                        let admitted = is_table_local(table)
+                            && match key.as_ref() {
+                                ExprPlan::String { .. } | ExprPlan::Number { .. } => true,
+                                key if is_table_local(key) => {
+                                    matches!(value, ExprPlan::String { .. } | ExprPlan::Nil { .. })
+                                }
+                                _ => false,
+                            };
+                        if !admitted {
+                            return Err(error(
+                                unit,
+                                Phase::Validate,
+                                target.span(),
+                                PlanErrorKind::UnsupportedTarget {
+                                    shape: "index assignment operands",
+                                },
+                            ));
+                        }
                         validate_expr(unit, draft, table)?;
                         validate_expr(unit, draft, key)?;
                     }
@@ -2960,7 +3029,7 @@ fn validate_sites_and_calls(
             ));
         }
         let expected_args = match op {
-            BuiltinOp::SetMetatable => 2,
+            BuiltinOp::SetMetatable | BuiltinOp::RawGetObject => 2,
             BuiltinOp::CollectGarbageCollect | BuiltinOp::RawLen => 1,
         };
         if site.args.len() != expected_args {
@@ -2986,6 +3055,7 @@ fn validate_sites_and_calls(
                 value == "collect"
             }
             (BuiltinOp::RawLen, [ExprPlan::Local { .. }]) => true,
+            (BuiltinOp::RawGetObject, [owner, key]) => is_table_local(owner) && is_table_local(key),
             _ => false,
         };
         if !operands_match {
@@ -3229,10 +3299,7 @@ fn mark_source_call(
     origin: SiteOrigin,
 ) -> Result<(), PlanError> {
     let site = &draft.sites[id as usize]; // checked by validate_site_references
-    if site.origin != origin
-        || site.span != span
-        || (origin == SiteOrigin::ReturnValue && site.decision.op() != BuiltinOp::RawLen)
-    {
+    if site.origin != origin || site.span != span || !site.decision.op().admits_origin(origin) {
         return Err(error(
             unit,
             Phase::Validate,
@@ -3609,6 +3676,8 @@ pub enum DraftCorruption {
     OutOfRangeSiteReference,
     DuplicateSiteReference,
     WrongBinding,
+    WrongObjectLookupBindings { owner: BindingId, key: BindingId },
+    WrongObjectIndexBinding(BindingId),
     WrongLocalSlot,
     ForeignRoot,
     FutureRoot,
@@ -3717,6 +3786,44 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
             assert_eq!(*binding, 0);
             assert_eq!(draft.bindings[1].id, 1);
             *binding = 1;
+        }
+        DraftCorruption::WrongObjectLookupBindings { owner, key } => {
+            let site = draft
+                .sites
+                .iter_mut()
+                .find(|site| site.decision.op() == BuiltinOp::RawGetObject)
+                .expect("fixture rawget site");
+            let [
+                ExprPlan::Local {
+                    binding: owner_id, ..
+                },
+                ExprPlan::Local {
+                    binding: key_id, ..
+                },
+            ] = site.args.as_mut_slice()
+            else {
+                panic!("fixture rawget locals");
+            };
+            *owner_id = owner;
+            *key_id = key;
+        }
+        DraftCorruption::WrongObjectIndexBinding(new) => {
+            let key = draft
+                .chunk
+                .stmts
+                .iter_mut()
+                .find_map(|stmt| match stmt {
+                    PlanStmt::Assign {
+                        target: TargetPlan::Index { key, .. },
+                        ..
+                    } => match key.as_mut() {
+                        ExprPlan::Local { binding, .. } => Some(binding),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("fixture index key local");
+            *key = new;
         }
         DraftCorruption::WrongLocalSlot => {
             if let Some(binding) = first_local_mut(&mut draft.chunk) {

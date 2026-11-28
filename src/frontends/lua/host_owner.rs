@@ -117,16 +117,18 @@ enum Op {
     Collect,
     RawLen,
     ReturnScalar,
+    RawGetObject,
 }
 
 impl Op {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::NewTable,
         Self::SetEdge,
         Self::SetMetatable,
         Self::Collect,
         Self::RawLen,
         Self::ReturnScalar,
+        Self::RawGetObject,
     ];
 
     fn name(self) -> &'static str {
@@ -137,6 +139,7 @@ impl Op {
             Self::Collect => "lua_internal::collect",
             Self::RawLen => "lua_internal::raw_len",
             Self::ReturnScalar => "lua_internal::return_scalar",
+            Self::RawGetObject => "lua_internal::raw_get_object",
         }
     }
 
@@ -152,6 +155,7 @@ impl Op {
             Self::Collect => (&["roots"], Float),
             Self::RawLen => (&["value"], Float),
             Self::ReturnScalar => (&["value"], Unknown),
+            Self::RawGetObject => (&["owner", "key"], Unknown),
         };
         HostFunctionSchema::with_return(
             self.name(),
@@ -179,6 +183,7 @@ impl HostOwnedFunction for Adapter {
             (Op::SetMetatable, [owner, metatable]) => set_metatable(&mut host, owner, metatable)?,
             (Op::Collect, [roots]) => collect(&mut host, roots, collection)?,
             (Op::RawLen, [value]) => raw_len(&host, value)?,
+            (Op::RawGetObject, [owner, key]) => raw_get_object(&host, owner, key)?,
             (
                 Op::ReturnScalar,
                 [value @ (Value::Float(_) | Value::String(_) | Value::Bool(_) | Value::Null)],
@@ -236,7 +241,14 @@ fn set_edge(
         (Value::String(_) | Value::Float(_), _, _) => {
             return Err(fault("edge target is not an admitted Lua value"));
         }
-        _ => return Err(fault("edge key is not a Lua string or number")),
+        _ => {
+            let key = checked_object_operand(heap, key, "object edge key")?;
+            match to {
+                Value::String(_) => EdgeWrite::ObjectString(key, to),
+                Value::Null => EdgeWrite::ObjectClear(key),
+                _ => return Err(fault("object edge target requires a Lua string or nil")),
+            }
+        }
     };
     heap::with_heap(host, |heap| match write {
         EdgeWrite::NamedTable(name, target) => heap.set_named_edge(from, name, target),
@@ -244,6 +256,8 @@ fn set_edge(
         EdgeWrite::NumberTable(key, target) => heap.set_number_edge(from, key, target),
         EdgeWrite::NumberString(key, value) => heap.set_number_scalar(from, key, value.clone()),
         EdgeWrite::NumberClear(key) => heap.clear_number_edge(from, key),
+        EdgeWrite::ObjectString(key, value) => heap.set_object_scalar(from, key, value.clone()),
+        EdgeWrite::ObjectClear(key) => heap.clear_object_edge(from, key),
     })
     .map_err(heap_fault)?;
     Ok(issued)
@@ -255,6 +269,28 @@ enum EdgeWrite<'a> {
     NumberTable(f64, TableRef),
     NumberString(f64, &'a Value),
     NumberClear(f64),
+    ObjectString(TableRef, &'a Value),
+    ObjectClear(TableRef),
+}
+
+fn checked_object_operand(heap: &LuaHeap, value: &Value, role: &str) -> Result<TableRef, VmError> {
+    match heap.guest_class(value) {
+        GuestClass::Table(table) => Ok(table),
+        GuestClass::Unissued if matches!(value, Value::Array(_)) => {
+            Err(fault(format!("{role} is not a live issued Lua table")))
+        }
+        _ => Err(fault(format!("{role} requires a Lua table"))),
+    }
+}
+
+fn raw_get_object(host: &HostContext<'_>, owner: &Value, key: &Value) -> Result<Value, VmError> {
+    let heap = checked_heap(host)?;
+    let owner = checked_object_operand(heap, owner, "rawget owner")?;
+    let key = checked_object_operand(heap, key, "rawget key")?;
+    match heap.object_value(owner, key).map_err(heap_fault)? {
+        result @ (Value::String(_) | Value::Null) => Ok(result),
+        _ => Err(fault("object rawget requires a Lua string or nil result")),
+    }
 }
 
 fn set_metatable(

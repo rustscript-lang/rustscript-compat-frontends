@@ -211,12 +211,9 @@ impl<'a> Emitter<'a> {
         let site = self.site(site)?.clone();
         let call = self.call(site.call)?;
         let args = match site.decision {
-            super::plan::SiteDecision::Admit(BuiltinOp::SetMetatable) => site
-                .args
-                .iter()
-                .map(|arg| self.emit_expr(arg))
-                .collect::<Result<Vec<_>, _>>()?,
-            super::plan::SiteDecision::Admit(BuiltinOp::RawLen) => site
+            super::plan::SiteDecision::Admit(
+                BuiltinOp::SetMetatable | BuiltinOp::RawLen | BuiltinOp::RawGetObject,
+            ) => site
                 .args
                 .iter()
                 .map(|arg| self.emit_expr(arg))

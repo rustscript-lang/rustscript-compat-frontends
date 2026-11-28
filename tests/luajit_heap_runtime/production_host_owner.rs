@@ -12,13 +12,14 @@ use vm::{
     OpCode, OwnedHostCall, Program, Value, ValueType, Vm, VmError,
 };
 
-const NAMES: [&str; 6] = [
+const NAMES: [&str; 7] = [
     "lua_internal::new_table",
     "lua_internal::set_edge",
     "lua_internal::set_metatable",
     "lua_internal::collect",
     "lua_internal::raw_len",
     "lua_internal::return_scalar",
+    "lua_internal::raw_get_object",
 ];
 const NEW_TABLE: u16 = 0;
 const EDGE: u16 = 1;
@@ -26,7 +27,8 @@ const METATABLE: u16 = 2;
 const COLLECT: u16 = 3;
 const LEN: u16 = 4;
 const RETURN: u16 = 5;
-const ARITIES: [u8; 6] = [0, 3, 2, 1, 1, 1];
+const RAW_GET: u16 = 6;
+const ARITIES: [u8; 7] = [0, 3, 2, 1, 1, 1, 2];
 
 fn manifest() -> HostApiCatalog {
     use HostTypeSchema::{Float, Unknown};
@@ -42,6 +44,7 @@ fn manifest() -> HostApiCatalog {
         (&["roots"][..], Float),
         (&["value"][..], Float),
         (&["value"][..], Unknown),
+        (&["owner", "key"][..], Unknown),
     ]
     .into_iter()
     .enumerate()
@@ -214,10 +217,13 @@ fn sealed_catalog_inventory_matches_manifest() {
         .expect("strict source uses the owner-local catalog")
         .program;
     let expected_exact = Code::default().program(true);
-    assert_eq!(emitted.imports, expected_exact.imports);
+    // The new catalog changes all exact fingerprints, not the weak file's
+    // six first-use imports or their parameter/result shapes.
+    let weak_import_count = usize::from(RAW_GET);
+    assert_eq!(emitted.imports, expected_exact.imports[..weak_import_count]);
     assert_eq!(
         emitted.host_import_schemas(),
-        expected_exact.host_import_schemas()
+        &expected_exact.host_import_schemas()[..weak_import_count]
     );
     for (i, name) in NAMES.iter().enumerate() {
         let functions = actual.functions_named(name);
@@ -234,7 +240,7 @@ fn sealed_catalog_inventory_matches_manifest() {
     assert!(pd_vm_compat_frontends::register_lua_hosts(&mut registry).is_err());
     registry
         .bind_vm_cached(&mut exact)
-        .expect("bind all six independently declared schemas");
+        .expect("bind all seven independently declared schemas");
     let mut changed = Code::default().program(true);
     let mut schemas = changed
         .host_import_schemas()
@@ -259,6 +265,143 @@ fn sealed_catalog_inventory_matches_manifest() {
         .bind_vm_cached(&mut Vm::new(Code::default().program(true)))
         .unwrap_err();
     assert!(matches!(error, VmError::UnboundImport(_)), "{error:?}");
+}
+
+#[test]
+fn object_key_set_read_clear_stays_in_one_heap() {
+    let mut setup = Code::default();
+    for local in 0..4 {
+        setup.table(local);
+    }
+    setup.load(1);
+    setup.op(OpCode::Stloc, 4); // Same issued identity, not a new table.
+    let write = |code: &mut Code, key, value| {
+        code.load(0);
+        code.load(key);
+        code.constant(value);
+        code.host(EDGE);
+        code.ignore();
+    };
+    let read = |code: &mut Code, key| {
+        code.load(0);
+        code.load(key);
+        code.host(RAW_GET);
+    };
+    let original = Value::string("original");
+    let sibling = Value::string("sibling");
+    write(&mut setup, 1, original.clone());
+    write(&mut setup, 2, sibling.clone());
+    let mut code = setup.clone();
+    read(&mut code, 1);
+    read(&mut code, 4);
+    read(&mut code, 2);
+    read(&mut code, 3);
+    write(&mut code, 4, Value::Null);
+    read(&mut code, 1);
+    read(&mut code, 2);
+    let mut vm = bind(code.program(true), Collection::Enabled);
+    assert_eq!(vm.run().unwrap(), vm::VmStatus::Halted);
+    assert_eq!(
+        vm.stack(),
+        &[
+            original.clone(),
+            original.clone(),
+            sibling.clone(),
+            Value::Null,
+            Value::Null,
+            sibling.clone()
+        ]
+    );
+    let identities = (0..4)
+        .map(|index| {
+            let carrier = vm.locals()[index].clone();
+            table_identity(&mut vm, &carrier).unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert!(identities.iter().all(|id| id.0 == identities[0].0));
+    assert_ne!(identities[1], identities[2]);
+
+    // Retire all but the owner and the two stored keys before the failure
+    // probes. The absent key local still carries the old array.
+    setup.roots(&[0, 1, 2]);
+    setup.host(COLLECT);
+    setup.ignore();
+    let mut control = run(setup.clone());
+    let before = snapshot(&mut control);
+    let retired = control.locals()[3].clone();
+    assert!(table_identity(&mut control, &retired).is_none());
+    let mut foreign_code = Code::default();
+    foreign_code.table(0);
+    foreign_code.host(NEW_TABLE);
+    let foreign = run(foreign_code).stack()[0].clone();
+    let Value::Array(valid_key) = &control.locals()[1] else {
+        panic!("issued key array")
+    };
+    let forged = Value::Array(Arc::new(valid_key.as_ref().clone()));
+    let wrong_kind = Value::Bool(false);
+    for (key, error) in [
+        (Some(wrong_kind), "requires a Lua table"),
+        (Some(forged), "not a live issued Lua table"),
+        (Some(foreign), "not a live issued Lua table"),
+        (None, "not a live issued Lua table"), // use retired local 3
+    ] {
+        for (op, bad_receiver) in [
+            (EDGE, false),
+            (EDGE, true),
+            (RAW_GET, false),
+            (RAW_GET, true),
+        ] {
+            let mut code = setup.clone();
+            let load_invalid = |code: &mut Code| match &key {
+                Some(value) => code.constant(value.clone()),
+                None => code.load(3),
+            };
+            if bad_receiver {
+                load_invalid(&mut code);
+                code.load(1);
+            } else {
+                code.load(0);
+                load_invalid(&mut code);
+            }
+            if op == EDGE {
+                code.constant(Value::Null);
+            }
+            code.host(op);
+            let mut vm = bind(code.program(true), Collection::Enabled);
+            let error = if op == EDGE && bad_receiver {
+                "edge source"
+            } else {
+                error
+            };
+            assert_host_error(&mut vm, error);
+            assert_eq!(snapshot(&mut vm), before);
+            assert_eq!(stored_object_value(&mut vm, 1), original);
+            assert_eq!(stored_object_value(&mut vm, 2), sibling);
+        }
+    }
+
+    let mut code = setup;
+    code.load(0);
+    code.load(1);
+    code.load(2);
+    code.host(EDGE);
+    let mut vm = bind(code.program(true), Collection::Enabled);
+    assert_host_error(&mut vm, "object edge target");
+    assert_eq!(snapshot(&mut vm), before);
+    assert_eq!(stored_object_value(&mut vm, 1), original);
+    assert_eq!(stored_object_value(&mut vm, 2), sibling);
+}
+
+fn stored_object_value(vm: &mut Vm, key: usize) -> Value {
+    let values = [vm.locals()[0].clone(), vm.locals()[key].clone()];
+    let host = vm.host_context();
+    let heap = host.scope_state::<LuaHeap>().unwrap();
+    let [GuestClass::Table(owner), GuestClass::Table(key)] =
+        values.map(|value| heap.guest_class(&value))
+    else {
+        panic!("expected two issued tables");
+    };
+    heap.object_value(owner, key).unwrap()
 }
 
 fn self_cycles() -> Code {

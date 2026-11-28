@@ -278,6 +278,139 @@ fn happy_weak_table_plan_emits_exact_schemas_and_runs_1_or_2() {
     run_program(disabled_program, LuaCollection::Disabled, 2);
 }
 
+mod tests {
+    use super::*;
+    use vm::{HostImportSchema, HostParamPassing, HostTypeSchema::Unknown};
+
+    #[test]
+    fn object_key_rawget_plan_emits_exact_schema_and_rejects_shadowed_forms() {
+        const RAW_GET: &str = "lua_internal::raw_get_object";
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/luajit/strict-object-key/original.lua");
+        let source = std::fs::read_to_string(&path).unwrap();
+        let plan = planned(&source);
+        let imports = plan.project_imports().unwrap();
+        assert_eq!(
+            imports
+                .iter()
+                .map(|import| import.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                catalogs::NEW_TABLE,
+                catalogs::SET_EDGE,
+                RAW_GET,
+                catalogs::RETURN_SCALAR
+            ],
+        );
+        let expected = HostImportSchema::from_function(
+            &catalog(),
+            catalog().function(RAW_GET).expect("canonical rawget host"),
+        );
+        assert_eq!(
+            expected
+                .params
+                .iter()
+                .map(|param| (param.name.as_str(), &param.schema, param.passing))
+                .collect::<Vec<_>>(),
+            [
+                ("owner", &Unknown, HostParamPassing::Value),
+                ("key", &Unknown, HostParamPassing::Value)
+            ],
+        );
+        assert_eq!(expected.return_type, Unknown);
+        assert_eq!(imports[2].schema, expected);
+        assert_eq!(imports[2].arity, 2);
+
+        let program =
+            vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+                .unwrap()
+                .program;
+        for (index, import) in imports.iter().enumerate() {
+            assert_eq!(program.imports[index].name, import.name);
+            assert_eq!(program.imports[index].arity, import.arity);
+            assert_eq!(
+                program.host_import_schemas()[index].as_ref(),
+                Some(&import.schema)
+            );
+        }
+        assert_eq!(program.imports.len(), imports.len());
+        let mut vm = bind_program(program, LuaCollection::Enabled);
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+        assert_eq!(vm.stack(), &[Value::string("original-value")]);
+
+        use plan::DraftCorruption::{WrongObjectIndexBinding, WrongObjectLookupBindings};
+        for (mutation, bad_binding, offset) in [
+            (
+                WrongObjectIndexBinding(2),
+                2,
+                source.find("[original]").unwrap() + 1,
+            ),
+            (
+                WrongObjectLookupBindings { owner: 1, key: 0 },
+                1,
+                source.rfind("owner").unwrap(),
+            ),
+            (
+                WrongObjectLookupBindings { owner: 0, key: 2 },
+                2,
+                source.rfind("original").unwrap(),
+            ),
+        ] {
+            let error = corruption_error(&source, mutation);
+            assert_eq!(
+                error.kind,
+                PlanErrorKind::ForeignBinding {
+                    binding: bad_binding
+                }
+            );
+            assert_eq!(error.span.start, offset as u32);
+        }
+
+        let prelude = "local owner = {}\nlocal key = {}\n";
+        assert_refusal(
+            &format!("{prelude}local rawget = {{}}\nreturn rawget(owner, key)"),
+            |error| {
+                assert!(
+                    matches!(&error.kind, PlanErrorKind::ShadowedBuiltin { spelling, binding: 2 } if spelling == "rawget")
+                );
+                assert_eq!(
+                    error.span.start,
+                    (prelude.len() + "local rawget = {}\nreturn ".len()) as u32
+                );
+            },
+        );
+        assert_refusal(&format!("{prelude}return rawget(owner)"), |error| {
+            assert_eq!(
+                error.kind,
+                PlanErrorKind::WrongArity {
+                    expected: 2,
+                    actual: 1
+                }
+            );
+        });
+        for tail in [
+            "local function f(rawget) return rawget(owner, key) end",
+            "local function rawget(a, b) end\nreturn rawget(owner, key)",
+            "function rawget(a, b) end\nreturn rawget(owner, key)",
+            "owner[global_key] = 'value'",
+            "owner[next(owner)] = 'value'",
+            "owner[{}] = 'value'",
+            "owner[key] = {}",
+            "rawget(owner, key)",
+            "return rawget(owner, {})",
+            "return rawget(owner, 'key')",
+            "return rawget(global_owner, key)",
+            "return lua_internal.raw_get_object(owner, key)",
+        ] {
+            assert_refusal(&format!("{prelude}{tail}"), |_| {});
+        }
+        let alias = include_str!("../fixtures/luajit/strict-object-key/alias-original.lua");
+        assert_refusal(alias, |error| {
+            assert_eq!(error.span.start, span_of(alias, "= original\n") + 2);
+        });
+    }
+}
+
 fn coarse(schema: &vm::HostTypeSchema) -> vm::ValueType {
     match schema {
         vm::HostTypeSchema::Float => vm::ValueType::Float,
