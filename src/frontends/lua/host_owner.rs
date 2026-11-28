@@ -7,9 +7,10 @@ use heap::{GuestClass, HeapError, HeapLimits, LuaHeap, TableRef, UserdataRef};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use vm::{
-    CallOutcome, CallReturn, HostApiBuilder, HostApiCatalog, HostContext, HostFunctionRegistry,
-    HostFunctionSchema, HostImportSchema, HostOwnedFunction, HostParamSchema, HostTypeSchema,
-    OwnedHostCall, ResourceTypeSchema, Value, Vm, VmError,
+    CallOutcome, CallReturn, CallableKind, CallableTarget, HostApiBuilder, HostApiCatalog,
+    HostContext, HostFunctionRegistry, HostFunctionSchema, HostImportSchema, HostOwnedFunction,
+    HostParamSchema, HostTypeSchema, OwnedHostCall, ResourceTypeSchema, TypeSchema, Value, Vm,
+    VmError,
 };
 
 pub(crate) const ROOT_LIMIT: u32 = 16;
@@ -132,10 +133,11 @@ enum Op {
     AllocUserdataLocal,
     SetNumberUserdata,
     UserdataRawEqualNumber,
+    InstallUserdataGc,
 }
 
 impl Op {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::NewTable,
         Self::SetEdge,
         Self::SetMetatable,
@@ -147,6 +149,7 @@ impl Op {
         Self::AllocUserdataLocal,
         Self::SetNumberUserdata,
         Self::UserdataRawEqualNumber,
+        Self::InstallUserdataGc,
     ];
 
     fn name(self) -> &'static str {
@@ -162,14 +165,26 @@ impl Op {
             Self::AllocUserdataLocal => "lua_internal::alloc_userdata_local",
             Self::SetNumberUserdata => "lua_internal::set_number_userdata",
             Self::UserdataRawEqualNumber => "lua_internal::userdata_rawequal_number",
+            Self::InstallUserdataGc => "lua_internal::install_userdata_gc",
         }
     }
 
     fn schema(self) -> HostFunctionSchema {
-        use HostTypeSchema::{Bool, Float, Null, Unknown};
+        use HostTypeSchema::{Bool, Bytes, Float, Null, Unknown};
         // Core has no schema for an identity-checked issued Lua array. The
         // private table carriers keep their existing dispatch checks.
         let userdata_access = &[("table", Unknown), ("key", Float), ("id", Float)];
+        let finalizer = &[
+            ("id", Float),
+            ("metatable", Unknown),
+            (
+                "finalizer",
+                HostTypeSchema::Callable {
+                    params: vec![Float],
+                    result: Box::new(Bytes),
+                },
+            ),
+        ];
         let (params, result): (&[(&str, HostTypeSchema)], _) = match self {
             Self::NewTable => (&[], Unknown),
             Self::SetEdge => (
@@ -185,6 +200,7 @@ impl Op {
             Self::AllocUserdataLocal => (&[("id", Float)], Null),
             Self::SetNumberUserdata => (userdata_access, Null),
             Self::UserdataRawEqualNumber => (userdata_access, Bool),
+            Self::InstallUserdataGc => (finalizer, Null),
         };
         HostFunctionSchema::with_return(
             self.name(),
@@ -204,7 +220,12 @@ struct Adapter {
 impl HostOwnedFunction for Adapter {
     fn call(&mut self, call: &mut OwnedHostCall<'_>) -> Result<CallOutcome, VmError> {
         let args = call.args().to_vec();
-        let mut host = call.vm().host_context();
+        let vm = call.vm();
+        if let (Op::InstallUserdataGc, [id, metatable, finalizer]) = (self.op, args.as_slice()) {
+            install_userdata_gc(vm, id, metatable, finalizer)?;
+            return Ok(CallOutcome::Return(CallReturn::one(Value::Null)));
+        }
+        let mut host = vm.host_context();
         let collection = runtime_collection(&mut host)?;
         let value = match (self.op, args.as_slice()) {
             (Op::NewTable, []) => heap::publish_guest(&mut host).map_err(heap_fault)?,
@@ -268,6 +289,13 @@ fn userdata_locals<'a>(host: &'a HostContext<'_>) -> Result<&'a UserdataLocals, 
         .ok_or_else(|| fault("Lua userdata locals are not installed"))
 }
 
+#[cfg(test)]
+pub(crate) fn userdata_local_tokens<'a>(
+    host: &'a HostContext<'_>,
+) -> &'a HashMap<u32, UserdataRef> {
+    &userdata_locals(host).unwrap().0
+}
+
 fn alloc_userdata_local(host: &mut HostContext<'_>, id: &Value) -> Result<Value, VmError> {
     let id = userdata_id(id)?;
     if userdata_locals(host)?.0.contains_key(&id) {
@@ -298,6 +326,54 @@ fn checked_userdata_local(
         .ok_or_else(|| fault("missing userdata local"))?;
     heap.require_userdata(token).map_err(heap_fault)?;
     Ok(token)
+}
+
+fn install_userdata_gc(
+    vm: &mut Vm,
+    id: &Value,
+    metatable: &Value,
+    finalizer: &Value,
+) -> Result<(), VmError> {
+    let Value::Callable(callable) = finalizer else {
+        return Err(fault("userdata finalizer requires a callable"));
+    };
+    let program = vm.program();
+    let valid = callable.kind == CallableKind::FunctionItem
+        && callable.env.is_none()
+        && program
+            .callable_prototypes
+            .get(callable.prototype_id as usize)
+            .is_some_and(|prototype| {
+                prototype.kind == callable.kind
+                    && matches!(prototype.target, CallableTarget::ScriptFunction(_))
+                    && prototype.arity == 1
+                    && prototype.capture_slots.is_empty()
+                    && prototype.capture_source_slots.is_empty()
+                    && prototype.capture_modes.is_empty()
+                    && matches!(&prototype.schema, Some(TypeSchema::Callable { params, result })
+                    if params == &[TypeSchema::Float] && **result == TypeSchema::Bytes)
+            }) && program.root_callable_bindings.iter().any(|binding| {
+        binding.prototype_id == callable.prototype_id
+            && matches!(vm.locals().get(binding.local_slot as usize), Some(Value::Callable(issued))
+                    if Arc::ptr_eq(issued, callable))
+    });
+    if !valid {
+        return Err(fault(
+            "userdata finalizer requires the VM-issued zero-capture function",
+        ));
+    }
+    let mut host = vm.host_context();
+    let heap = checked_heap(&host)?;
+    let userdata = checked_userdata_local(&host, heap, id)?;
+    let metatable = checked_table(
+        heap,
+        metatable,
+        "userdata finalizer requires an issued Lua metatable",
+    )?;
+    heap::with_heap(&mut host, |heap| {
+        heap.install_userdata_gc(userdata, metatable, Arc::clone(callable))
+    })
+    .map_err(heap_fault)
 }
 
 fn set_number_userdata(

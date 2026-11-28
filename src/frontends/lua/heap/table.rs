@@ -3935,6 +3935,34 @@ impl LuaHeap {
             .map(|(slot, generation)| TableRef::table(self.domain, slot, generation)))
     }
 
+    /// Installs the already checked callable on a bare userdata and fresh table.
+    /// No collection phase or finalizer queue is entered here.
+    pub(crate) fn install_userdata_gc(
+        &mut self,
+        userdata: UserdataRef,
+        metatable: TableRef,
+        callable: Arc<CallableValue>,
+    ) -> Result<(), HeapError> {
+        self.require_userdata(userdata)?;
+        self.require_live(metatable)?;
+        self.deny_unbarriered()?;
+        if self.userdata_metatable(userdata)?.is_some()
+            || self.slots[metatable.slot() as usize].metatable.is_some()
+            || self.slots[metatable.slot() as usize].edge_head.is_some()
+        {
+            return Err(HeapError::AlreadyInstalled);
+        }
+        // Ensure the new edge can be written without reclaiming an unrelated
+        // cursor gap. The checked handles and phase stay valid for both writes.
+        if self.occupied_edges >= self.limits.edges {
+            return Err(HeapError::EdgeCapacity);
+        }
+        let closure = self.alloc_closure()?;
+        self.slots[closure.slot() as usize].carrier = Some(SlotCarrier::Callable(callable));
+        self.set_named_closure(metatable, "__gc", closure)?;
+        self.set_userdata_metatable(userdata, Some(metatable))
+    }
+
     /// Attaches or clears one metatable reference on a typed userdata.
     ///
     /// This is the minimal fixture wiring for the private pending-finalizer

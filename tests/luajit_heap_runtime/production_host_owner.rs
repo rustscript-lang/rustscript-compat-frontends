@@ -12,7 +12,7 @@ use vm::{
     OpCode, OwnedHostCall, Program, Value, ValueType, Vm, VmError,
 };
 
-const NAMES: [&str; 11] = [
+const NAMES: [&str; 12] = [
     "lua_internal::new_table",
     "lua_internal::set_edge",
     "lua_internal::set_metatable",
@@ -24,6 +24,7 @@ const NAMES: [&str; 11] = [
     "lua_internal::alloc_userdata_local",
     "lua_internal::set_number_userdata",
     "lua_internal::userdata_rawequal_number",
+    "lua_internal::install_userdata_gc",
 ];
 const NEW_TABLE: u16 = 0;
 const EDGE: u16 = 1;
@@ -36,10 +37,11 @@ const NEXT_IS_EMPTY: u16 = 7;
 const ALLOC_USERDATA: u16 = 8;
 const STORE_USERDATA: u16 = 9;
 const EQUAL_USERDATA: u16 = 10;
-const ARITIES: [u8; 11] = [0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3];
+const INSTALL_GC: u16 = 11;
+const ARITIES: [u8; 12] = [0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3];
 
 fn manifest() -> HostApiCatalog {
-    use HostTypeSchema::{Bool, Float, Null, Unknown};
+    use HostTypeSchema::{Bool, Bytes, Callable, Float, Null, Unknown};
     let mut builder = HostApiBuilder::new();
     builder.resource(vm::ResourceTypeSchema::new(
         vm::ResourceTypeKey::new("lua.table").unwrap(),
@@ -78,6 +80,21 @@ fn manifest() -> HostApiCatalog {
             EQUAL_USERDATA,
             &[("table", Unknown), ("key", Float), ("id", Float)][..],
             Bool,
+        ),
+        (
+            INSTALL_GC,
+            &[
+                ("id", Float),
+                ("metatable", Unknown),
+                (
+                    "finalizer",
+                    Callable {
+                        params: vec![Float],
+                        result: Box::new(Bytes),
+                    },
+                ),
+            ][..],
+            Null,
         ),
     ] {
         builder.function(HostFunctionSchema::with_return(
@@ -165,7 +182,7 @@ impl Code {
                     return_type: match i as u16 {
                         COLLECT | LEN => ValueType::Float,
                         NEXT_IS_EMPTY | EQUAL_USERDATA => ValueType::Bool,
-                        ALLOC_USERDATA | STORE_USERDATA => ValueType::Null,
+                        ALLOC_USERDATA | STORE_USERDATA | INSTALL_GC => ValueType::Null,
                         _ => ValueType::Unknown,
                     },
                 })
@@ -392,7 +409,7 @@ fn sealed_catalog_inventory_matches_manifest() {
     assert!(pd_vm_compat_frontends::register_lua_hosts(&mut registry).is_err());
     registry
         .bind_vm_cached(&mut exact)
-        .expect("bind all eleven independently declared schemas");
+        .expect("bind all twelve independently declared schemas");
     let mut changed = Code::default().program(true);
     let mut schemas = changed
         .host_import_schemas()

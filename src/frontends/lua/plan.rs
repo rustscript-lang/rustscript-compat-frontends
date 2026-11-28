@@ -281,6 +281,7 @@ pub enum CompilerOp {
     ReturnScalar,
     AllocUserdataLocal,
     SetNumberUserdata,
+    InstallUserdataGc,
 }
 
 impl CompilerOp {
@@ -291,6 +292,7 @@ impl CompilerOp {
             Self::ReturnScalar => "return_scalar",
             Self::AllocUserdataLocal => "alloc_userdata_local",
             Self::SetNumberUserdata => "set_number_userdata",
+            Self::InstallUserdataGc => "install_userdata_gc",
         }
     }
 }
@@ -444,6 +446,24 @@ pub fn s1a_profile() -> &'static Profile {
                     HostTypeSchema::Null,
                 ),
             ),
+            (
+                CompilerOp::InstallUserdataGc,
+                spec(
+                    "lua_internal::install_userdata_gc",
+                    &[
+                        ("id", HostTypeSchema::Float),
+                        ("metatable", unknown()),
+                        (
+                            "finalizer",
+                            HostTypeSchema::Callable {
+                                params: vec![HostTypeSchema::Float],
+                                result: Box::new(HostTypeSchema::Bytes),
+                            },
+                        ),
+                    ],
+                    HostTypeSchema::Null,
+                ),
+            ),
             // Test-only schema decoy: the compiler never selects it and the
             // canonical runtime has no adapter for it.
             #[cfg(test)]
@@ -562,7 +582,8 @@ pub enum ExprPlan {
     AllocUserdataLocal {
         span: ast::Span,
         callee_span: ast::Span,
-        false_span: ast::Span,
+        arg_span: ast::Span,
+        with_metatable: bool,
         alloc: HostCallId,
     },
     UserdataLocal {
@@ -1489,6 +1510,11 @@ pub(super) enum CallablePlan {
         userdata_callable::UserdataCallable,
         userdata_callable::CallableResult,
     ),
+    UserdataFinalizer(
+        userdata_callable::UserdataCallable,
+        userdata_callable::CallableResult,
+        userdata_callable::FinalizerInstall,
+    ),
 }
 
 #[derive(Debug)]
@@ -1991,7 +2017,8 @@ impl<'a, 'u> Planner<'a, 'u> {
         Ok(ExprPlan::AllocUserdataLocal {
             span: *span,
             callee_span: *callee_span,
-            false_span: *false_span,
+            arg_span: *false_span,
+            with_metatable: false,
             alloc,
         })
     }
@@ -2812,11 +2839,12 @@ fn plan_expr_shape(
     match expr {
         ExprPlan::AllocUserdataLocal {
             callee_span,
-            false_span,
+            arg_span,
+            with_metatable,
             ..
         } => {
             out.push((NodeKind::ExprName, *callee_span));
-            out.push((NodeKind::ExprBool(false), *false_span));
+            out.push((NodeKind::ExprBool(*with_metatable), *arg_span));
         }
         ExprPlan::UserdataNumberIndex { table, key, .. } => {
             plan_expr_shape(table, draft, out)?;
@@ -3522,6 +3550,18 @@ fn validate_sites_and_calls(
         }
         Some(CallablePlan::UserdataCompletion(plan, _) | CallablePlan::UserdataResult(plan, _)) => {
             plan.validate_calls(unit, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::UserdataFinalizer(plan, _, install)) => {
+            plan.validate_calls(unit, draft, &mut referenced)?;
+            mark_block_calls(unit, draft, &install.setup, &mut referenced)?;
+            mark_call(
+                unit,
+                draft,
+                &mut referenced,
+                install.write,
+                HostOrigin::Compiler(CompilerOp::InstallUserdataGc),
+                install.write_span,
+            )?;
         }
         None => {}
     }

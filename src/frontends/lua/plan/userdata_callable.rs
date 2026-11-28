@@ -34,6 +34,14 @@ pub(crate) struct NormalResult {
     pub return_span: Span,
 }
 
+#[derive(Debug)]
+pub(crate) struct FinalizerInstall {
+    pub setup: BlockPlan,
+    pub metatable: BindingId,
+    pub write: HostCallId,
+    pub write_span: Span,
+}
+
 /// Compiler-owned Result for the only protected exit in this seal.
 #[derive(Debug)]
 pub(crate) enum CallableResult {
@@ -121,16 +129,26 @@ pub(super) fn seal<'a>(
     let root = &unit.chunk().body;
     let mut host = Planner::new(unit, catalog, profile, 0);
     scan_shadowed_builtin_calls(unit, profile)?;
-    let [
-        init,
-        Stmt::LocalFunction {
-            span,
-            name,
-            const_binding: false,
-            func,
-        },
-        finish,
-    ] = root.stmts.as_slice()
+    let (init, function, finish, install) = match root.stmts.as_slice() {
+        [init, function, finish] => (init, function, finish, None),
+        [
+            init,
+            function,
+            mt @ Stmt::Local { .. },
+            write @ Stmt::Assign { .. },
+            finish @ Stmt::Return { values, .. },
+        ] if values.exprs.is_empty() => (init, function, finish, Some((mt, write))),
+        _ => return Err(host.unsupported_stmt(
+            root.span,
+            "one userdata initializer, callable and terminal invocation or finalizer installation",
+        )),
+    };
+    let Stmt::LocalFunction {
+        span,
+        name,
+        const_binding: false,
+        func,
+    } = function
     else {
         return Err(host.unsupported_stmt(
             root.span,
@@ -182,15 +200,21 @@ pub(super) fn seal<'a>(
         unit,
         spans: Vec::new(),
     };
-    let (caller, init) = local(&mut host, &mut uses, init, 0, true)?;
+    let (caller, init) = if install.is_some() {
+        finalizer_userdata(&mut host, &mut uses, init)?
+    } else {
+        local(&mut host, &mut uses, init, 0, true)?
+    };
     let binding = declare(&mut host, name, 0, BindingKind::Function)?;
     let param = declare(&mut host, param, 1, BindingKind::Param)?;
     host.budget.add_block(profile.caps, child.span, unit)?;
     let (table, new_table) = local(&mut host, &mut uses, new_table, 1, false)?;
     let (other, new_other) = local(&mut host, &mut uses, new_other, 1, true)?;
-    // Only these five declarations, in resolver order. Positive syntax below
-    // accounts for every name use and allows exactly one dynamic invocation.
-    if unit.resolution().bindings.len() != host.budget.bindings as usize {
+    // Only the five shared declarations and, for installation, the metatable
+    // local. Positive syntax below accounts for every name use.
+    if unit.resolution().bindings.len()
+        != host.budget.bindings as usize + usize::from(install.is_some())
+    {
         return Err(host.unsupported_stmt(*span, "userdata callable binding inventory"));
     }
     let Stmt::Assign {
@@ -263,18 +287,26 @@ pub(super) fn seal<'a>(
     let assert_span = stmt_span(compare);
     let compare = host.push_call(compare_span, HostOrigin::UserdataCallableObserver, target)?;
 
-    let (callee, arg, invoke_span) = if matches!(terminal, Terminal::Error(..)) {
-        let (protected, [callee, arg], span) = terminal_call(&host, finish)?;
-        uses.global(&host, protected, 0, b"pcall")?;
-        node(&mut host, protected.span())?;
-        host.budget.add_call_site(profile.caps, span, unit)?;
-        (callee, arg, span)
+    let invoke = if install.is_some() {
+        if !matches!(terminal, Terminal::Error(..)) {
+            return Err(host.unsupported_stmt(child.span, "sealed userdata Result-error body"));
+        }
+        None
     } else {
-        let (callee, [arg], span) = terminal_call(&host, finish)?;
-        (callee, arg, span)
+        let (callee, arg, span) = if matches!(terminal, Terminal::Error(..)) {
+            let (protected, [callee, arg], span) = terminal_call(&host, finish)?;
+            uses.global(&host, protected, 0, b"pcall")?;
+            node(&mut host, protected.span())?;
+            host.budget.add_call_site(profile.caps, span, unit)?;
+            (callee, arg, span)
+        } else {
+            let (callee, [arg], span) = terminal_call(&host, finish)?;
+            (callee, arg, span)
+        };
+        uses.binding(&host, callee, 0, binding)?;
+        uses.binding(&host, arg, 0, caller)?;
+        Some([span, callee.span(), arg.span()])
     };
-    uses.binding(&host, callee, 0, binding)?;
-    uses.binding(&host, arg, 0, caller)?;
     let result = if let Terminal::Error(stmt, call) = terminal {
         Some(error_result(
             &mut host,
@@ -286,11 +318,22 @@ pub(super) fn seal<'a>(
     } else {
         None
     };
+    let install = if let Some((metatable, write)) = install {
+        if !matches!(&result, Some(CallableResult::ErrBytes { payload, .. }) if payload == &[0, 255])
+        {
+            return Err(host.unsupported_stmt(child.span, "exact userdata finalizer error payload"));
+        }
+        Some(finalizer_install(
+            &mut host, &mut uses, metatable, write, caller, binding,
+        )?)
+    } else {
+        None
+    };
     if uses.spans.len() != unit.resolution().uses.len() {
         return Err(host.unsupported_stmt(root.span, "userdata callable use inventory"));
     }
     let finish_span = stmt_span(finish);
-    // Root materialization and staged ID, then the child store and observer.
+    // Root materialization and terminal operation, then the child store and observer.
     // The three allocation statements were already charged by local().
     for at in [*span, finish_span, store_span, compare_span] {
         host.add_instruction(at)?;
@@ -307,15 +350,18 @@ pub(super) fn seal<'a>(
         observer.span(),
         operand.span(),
         finish_span,
-        invoke_span,
-        callee.span(),
-        arg.span(),
     ] {
         node(&mut host, at)?;
     }
-    for at in [store_span, finish_span, *span] {
-        // Discarded store result, staged ID, and Core's hidden callable slot.
+    for at in invoke.into_iter().flatten() {
+        node(&mut host, at)?;
+    }
+    for at in [store_span, *span] {
+        // Discarded store result and Core's hidden callable slot.
         host.budget.add_local(profile.caps, at, unit)?;
+    }
+    if install.is_none() {
+        host.budget.add_local(profile.caps, finish_span, unit)?; // Staged ID.
     }
     let transport = UserdataCallable {
         binding,
@@ -351,10 +397,18 @@ pub(super) fn seal<'a>(
             Some((return_span, budget)),
         )
     } else if let Some(result @ CallableResult::ErrBytes { error_span, .. }) = result {
-        (
-            CallablePlan::UserdataResult(transport, result),
-            Some((error_span, PAIR_DECODER_BUDGET)),
-        )
+        if let Some(install) = install {
+            host.add_instruction(error_span)?;
+            (
+                CallablePlan::UserdataFinalizer(transport, result, install),
+                None,
+            )
+        } else {
+            (
+                CallablePlan::UserdataResult(transport, result),
+                Some((error_span, PAIR_DECODER_BUDGET)),
+            )
+        }
     } else {
         host.add_instruction(finish_span)?;
         let finish = host.compiler_call(CompilerOp::ReturnScalar, finish_span)?;
@@ -392,6 +446,150 @@ pub(super) fn seal<'a>(
         positions: draft.positions,
         callable: Some(callable),
         _seal: Seal,
+    })
+}
+
+fn finalizer_userdata(
+    host: &mut Planner<'_, '_>,
+    uses: &mut Uses<'_>,
+    stmt: &Stmt,
+) -> Result<(BindingId, PlanStmt), PlanError> {
+    let (span, name, value) = finalizer_local(host, stmt)?;
+    let Some((callee, [arg @ Expr::Bool { value: true, .. }], call_span)) = direct_call(value)
+    else {
+        return Err(host.unsupported_stmt(span, "sealed newproxy(true) initializer"));
+    };
+    uses.global(host, callee, 0, b"newproxy")?;
+    host.budget
+        .add_call_site(host.profile.caps, call_span, host.unit)?;
+    for at in [span, call_span, callee.span(), arg.span()] {
+        node(host, at)?;
+    }
+    let alloc = host.compiler_call(CompilerOp::AllocUserdataLocal, call_span)?;
+    host.add_instruction(span)?;
+    let binding = declare(host, name, 0, BindingKind::Local)?;
+    Ok((
+        binding,
+        PlanStmt::Local {
+            span,
+            binding,
+            // The seal absorbs the literal; only the binding ID reaches this op.
+            value: ExprPlan::AllocUserdataLocal {
+                span: call_span,
+                callee_span: callee.span(),
+                arg_span: arg.span(),
+                with_metatable: true,
+                alloc,
+            },
+        },
+    ))
+}
+
+fn finalizer_local<'a>(
+    host: &Planner<'_, '_>,
+    stmt: &'a Stmt,
+) -> Result<(Span, &'a Name, &'a Expr), PlanError> {
+    if let Stmt::Local {
+        span,
+        names,
+        values,
+    } = stmt
+        && let (
+            [
+                ast::LocalName {
+                    name,
+                    const_binding: false,
+                },
+            ],
+            [value],
+        ) = (names.as_slice(), values.exprs.as_slice())
+    {
+        return Ok((*span, name, value));
+    }
+    Err(host.unsupported_stmt(
+        stmt_span(stmt),
+        "one mutable finalizer local with one initializer",
+    ))
+}
+
+fn finalizer_install(
+    host: &mut Planner<'_, '_>,
+    uses: &mut Uses<'_>,
+    stmt: &Stmt,
+    write: &Stmt,
+    caller: BindingId,
+    binding: BindingId,
+) -> Result<FinalizerInstall, PlanError> {
+    let (span, name, value) = finalizer_local(host, stmt)?;
+    let (callee, [arg], call_span) = direct_call(value)
+        .ok_or_else(|| host.unsupported_stmt(span, "sealed getmetatable(userdata) initializer"))?;
+    uses.global(host, callee, 0, b"getmetatable")?;
+    uses.binding(host, arg, 0, caller)?;
+    host.budget
+        .add_call_site(host.profile.caps, call_span, host.unit)?;
+    let metatable = declare(host, name, 0, BindingKind::Local)?;
+    // This temporary cannot escape: the sole consumer attaches it in the
+    // same install operation that writes its raw __gc field.
+    let alloc = host.compiler_call(CompilerOp::NewTable, call_span)?;
+    let Stmt::Assign {
+        span: write_span,
+        targets,
+        values,
+    } = write
+    else {
+        unreachable!("the installation root has an assignment");
+    };
+    let (
+        [
+            ast::AssignTarget::Field {
+                span: target_span,
+                table,
+                name: field,
+                nav: false,
+            },
+        ],
+        [rhs],
+    ) = (targets.as_slice(), values.exprs.as_slice())
+    else {
+        return Err(host.unsupported_stmt(*write_span, "one raw __gc field assignment"));
+    };
+    if field.bytes != b"__gc" {
+        return Err(host.unsupported_target(*target_span, "expected raw __gc field"));
+    }
+    uses.binding(host, table, 0, metatable)?;
+    uses.binding(host, rhs, 0, binding)?;
+    for at in [
+        span,
+        call_span,
+        callee.span(),
+        arg.span(),
+        *write_span,
+        *target_span,
+        table.span(),
+        rhs.span(),
+    ] {
+        node(host, at)?;
+    }
+    host.add_instruction(span)?; // Allocate the fresh metatable.
+    host.budget
+        .add_local(host.profile.caps, *write_span, host.unit)?; // Discard the write result.
+    // The common root terminal instruction accounts for the non-returning write.
+    let write = host.compiler_call(CompilerOp::InstallUserdataGc, *write_span)?;
+    Ok(FinalizerInstall {
+        setup: BlockPlan {
+            span,
+            stmts: vec![PlanStmt::Local {
+                span,
+                binding: metatable,
+                value: ExprPlan::Table {
+                    span: call_span,
+                    alloc,
+                },
+            }],
+        },
+        metatable,
+        write,
+        write_span: *write_span,
     })
 }
 

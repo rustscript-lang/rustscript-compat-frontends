@@ -12,7 +12,7 @@ use vm::compiler::ir::{FunctionImpl, ResolvedHostCall, ResolvedHostParam};
 
 use super::plan::producer::{Float, Located, Producer, Root, Terminal, Test};
 use super::plan::userdata_callable::{
-    CallableResult, Completion, NormalResult, UserdataCallable, UserdataOperand,
+    CallableResult, Completion, FinalizerInstall, NormalResult, UserdataCallable, UserdataOperand,
 };
 use vm::{
     AssignmentKind, Expr, FrontendIr, HostImportSchema, HostTypeSchema, LocalIrBuilder, LocalSlot,
@@ -73,6 +73,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::UserdataResult(plan, result)) => {
             emitter.emit_userdata_callable(plan, UserdataExit::Protected(result))
         }
+        Some(CallablePlan::UserdataFinalizer(plan, result, install)) => {
+            emitter.emit_userdata_callable(plan, UserdataExit::Finalizer(result, install))
+        }
         None => emitter.finish(),
     }
 }
@@ -82,6 +85,7 @@ enum UserdataExit<'a> {
     Bool(HostCallId),
     Normal(&'a NormalResult),
     Protected(&'a CallableResult),
+    Finalizer(&'a CallableResult, &'a FinalizerInstall),
 }
 
 #[derive(Clone, Copy)]
@@ -262,6 +266,7 @@ impl<'a> Emitter<'a> {
             UserdataExit::Bool(_) => "__strict_userdata_bool",
             UserdataExit::Normal(_) => "__strict_userdata_completion",
             UserdataExit::Protected(_) => "__strict_userdata_result",
+            UserdataExit::Finalizer(..) => "__strict_userdata_finalizer",
         };
         self.builder
             .declare_function(name, Some(1))
@@ -272,10 +277,6 @@ impl<'a> Emitter<'a> {
             .ok_or_else(|| EmitError::Builder(name.into()))?;
         let lexical = self.declare_slot(plan.binding)?;
         let param = self.declare_slot(plan.param)?;
-        let staged = self
-            .builder
-            .alloc_local_named("__userdata_arg")
-            .map_err(|e| EmitError::Builder(e.message))?;
         let line = self.line(plan.finish_span)?;
         self.stmts.push(bind(
             lexical,
@@ -283,21 +284,34 @@ impl<'a> Emitter<'a> {
             Expr::FunctionRef(index, vec![]),
             self.line(plan.declaration)?,
         ));
-        self.stmts.push(bind(
-            staged,
-            Some(TypeSchema::Float),
-            binding_literal(plan.caller),
-            line,
-        ));
-        let result = Expr::LocalCall(lexical, vec![], vec![Expr::Var(staged)], None);
         self.instructions += 2;
+        let mut invoke = || -> Result<Expr, EmitError> {
+            let staged = self
+                .builder
+                .alloc_local_named("__userdata_arg")
+                .map_err(|e| EmitError::Builder(e.message))?;
+            self.stmts.push(bind(
+                staged,
+                Some(TypeSchema::Float),
+                binding_literal(plan.caller),
+                line,
+            ));
+            Ok(Expr::LocalCall(
+                lexical,
+                vec![],
+                vec![Expr::Var(staged)],
+                None,
+            ))
+        };
         match exit {
             UserdataExit::Bool(finish) => {
+                let result = invoke()?;
                 let expr = self.call_expr(self.call(finish)?, vec![result], None)?;
                 self.stmts.push(Stmt::Expr { expr, line });
                 self.instructions += 1;
             }
             UserdataExit::Normal(normal) => {
+                let result = invoke()?;
                 let decoder = match normal.completion {
                     Completion::Zero => CompletionDecoder::Zero,
                     Completion::FalseBytes { len, .. } => CompletionDecoder::Pair {
@@ -308,6 +322,7 @@ impl<'a> Emitter<'a> {
                 self.emit_completion_decoder(result, decoder, line)?;
             }
             UserdataExit::Protected(CallableResult::ErrBytes { len, .. }) => {
+                let result = invoke()?;
                 self.emit_completion_decoder(
                     result,
                     CompletionDecoder::Pair {
@@ -316,6 +331,19 @@ impl<'a> Emitter<'a> {
                     },
                     line,
                 )?;
+            }
+            UserdataExit::Finalizer(_, install) => {
+                self.emit_block(&install.setup)?;
+                let expr = self.call_expr(
+                    self.call(install.write)?,
+                    vec![
+                        binding_literal(plan.caller),
+                        Expr::Var(self.binding_slot(install.metatable)?),
+                        Expr::Var(lexical),
+                    ],
+                    None,
+                )?;
+                self.push_ignored(expr, self.line(install.write_span)?)?;
             }
         }
 
@@ -376,7 +404,16 @@ impl<'a> Emitter<'a> {
                 len,
                 assert_span,
                 error_span,
-            }) => {
+            })
+            | UserdataExit::Finalizer(
+                CallableResult::ErrBytes {
+                    payload,
+                    len,
+                    assert_span,
+                    error_span,
+                },
+                _,
+            ) => {
                 self.stmts
                     .push(require(body_expr, self.line(*assert_span)?));
                 self.instructions += 1;
