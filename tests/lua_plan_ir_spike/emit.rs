@@ -20,7 +20,7 @@ use super::plan::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EmitError {
-    NotSealed,
+    InvalidPosition(super::ast::Span),
     PlanInvalid(PlanErrorKind),
     Builder(String),
     DuplicateImport(String),
@@ -50,14 +50,11 @@ impl std::error::Error for EmitError {}
 
 /// Build one real Core IR from one sealed plan.
 pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
-    if !plan.is_sealed() {
-        return Err(EmitError::NotSealed);
-    }
     let imports = plan
         .project_imports()
         .map_err(|error| EmitError::PlanInvalid(error.kind))?;
     let mut emitter = Emitter::new(plan, imports)?;
-    emitter.emit_block(&plan.chunk)?;
+    emitter.emit_block(plan.chunk())?;
     emitter.finish()
 }
 
@@ -104,18 +101,18 @@ impl<'a> Emitter<'a> {
                 decl.return_schema = None;
             }
         }
-        if self.instructions != self.plan.budget.instructions {
+        if self.instructions != self.plan.budget().instructions {
             return Err(EmitError::BudgetMismatch {
                 counter: "instructions",
-                planned: self.plan.budget.instructions,
+                planned: self.plan.budget().instructions,
                 actual: self.instructions,
             });
         }
         let locals = u32::try_from(ir.locals).unwrap_or(u32::MAX);
-        if locals != self.plan.budget.locals {
+        if locals != self.plan.budget().locals {
             return Err(EmitError::BudgetMismatch {
                 counter: "locals",
-                planned: self.plan.budget.locals,
+                planned: self.plan.budget().locals,
                 actual: locals,
             });
         }
@@ -137,12 +134,12 @@ impl<'a> Emitter<'a> {
                 value,
             } => {
                 let expr = self.emit_expr(value)?;
-                let index = self.binding_slot(*binding)?;
+                let index = self.declare_slot(*binding)?;
                 self.stmts.push(Stmt::Let {
                     index,
                     declared_schema: None,
                     expr,
-                    line: self.line(*span),
+                    line: self.line(*span)?,
                 });
                 self.instructions = self.instructions.saturating_add(1);
             }
@@ -152,7 +149,7 @@ impl<'a> Emitter<'a> {
                 value,
                 edge,
             } => {
-                let call = self.plan.call(*edge)?;
+                let call = self.call(*edge)?;
                 let (table, key) = match target {
                     TargetPlan::Field { table, name, .. } => {
                         (self.emit_expr(table)?, Expr::String(name.clone()))
@@ -164,12 +161,12 @@ impl<'a> Emitter<'a> {
                 let value = self.emit_expr(value)?;
                 let args = vec![table, key, value];
                 let expr = self.call_expr(call, args, None)?;
-                self.push_ignored(expr, self.line(*span))?;
+                self.push_ignored(expr, self.line(*span)?)?;
                 self.instructions = self.instructions.saturating_add(1);
             }
             PlanStmt::Call { span, call } => {
                 let expr = self.emit_expr(call)?;
-                self.push_ignored(expr, self.line(*span))?;
+                self.push_ignored(expr, self.line(*span)?)?;
                 self.instructions = self.instructions.saturating_add(1);
             }
             PlanStmt::Return {
@@ -177,14 +174,14 @@ impl<'a> Emitter<'a> {
                 value,
                 finish,
             } => {
-                let call = self.plan.call(*finish)?;
+                let call = self.call(*finish)?;
                 let value = self.emit_expr(value)?;
                 let expr = self.call_expr(call, vec![value], None)?;
                 // The chunk's last expression is the guest result observed by
                 // the Core VM stack.
                 self.stmts.push(Stmt::Expr {
                     expr,
-                    line: self.line(*span),
+                    line: self.line(*span)?,
                 });
                 self.instructions = self.instructions.saturating_add(1);
             }
@@ -197,7 +194,7 @@ impl<'a> Emitter<'a> {
     fn emit_expr(&mut self, expr: &ExprPlan) -> Result<Expr, EmitError> {
         match expr {
             ExprPlan::Table { alloc, .. } => {
-                let call = self.plan.call(*alloc)?;
+                let call = self.call(*alloc)?;
                 self.call_expr(call, Vec::new(), None)
             }
             ExprPlan::String { value, .. } => Ok(Expr::String(value.clone())),
@@ -212,7 +209,7 @@ impl<'a> Emitter<'a> {
 
     fn emit_site(&mut self, site: SiteId) -> Result<Expr, EmitError> {
         let site = self.site(site)?.clone();
-        let call = self.plan.call(site.call)?;
+        let call = self.call(site.call)?;
         let args = match site.decision {
             super::plan::SiteDecision::Admit(BuiltinOp::SetMetatable) => site
                 .args
@@ -267,10 +264,14 @@ impl<'a> Emitter<'a> {
         ))
     }
 
-    fn binding_slot(&mut self, binding: BindingId) -> Result<LocalSlot, EmitError> {
-        if let Some(slot) = self.slots.get(&binding) {
-            return Ok(*slot);
-        }
+    fn binding_slot(&self, binding: BindingId) -> Result<LocalSlot, EmitError> {
+        self.slots
+            .get(&binding)
+            .copied()
+            .ok_or(EmitError::UnknownBinding(binding))
+    }
+
+    fn declare_slot(&mut self, binding: BindingId) -> Result<LocalSlot, EmitError> {
         let name = format!("$lua.binding.{binding}");
         let slot = self
             .builder
@@ -317,30 +318,21 @@ impl<'a> Emitter<'a> {
 
     fn site(&self, site: SiteId) -> Result<&SitePlan, EmitError> {
         self.plan
-            .sites
+            .sites()
             .get(site as usize)
             .filter(|candidate| candidate.id == site)
             .ok_or(EmitError::UnknownSite(site))
     }
 
-    fn line(&self, span: super::ast::Span) -> u32 {
-        // Plan nodes carry exact spans; the physical line is only diagnostic
-        // text here and never a classification input.
+    fn line(&self, span: super::ast::Span) -> Result<u32, EmitError> {
         self.plan
-            .calls
-            .iter()
-            .find(|call| call.span == span)
-            .map(|call| call.line)
-            .unwrap_or(1)
+            .position(span)
+            .map(|position| position.line)
+            .ok_or(EmitError::InvalidPosition(span))
     }
-}
 
-impl PlannedUnit {
-    fn call(&self, call: HostCallId) -> Result<&HostCallPlan, EmitError> {
-        self.calls
-            .get(call as usize)
-            .filter(|candidate| candidate.id == call)
-            .ok_or(EmitError::UnknownCall(call))
+    fn call(&self, id: HostCallId) -> Result<&'a HostCallPlan, EmitError> {
+        self.plan.call(id).ok_or(EmitError::UnknownCall(id))
     }
 }
 

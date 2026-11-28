@@ -39,6 +39,10 @@ pub struct CollectionWitness {
     pub live_nodes_after: u32,
     pub set_metatable_calls: u32,
     pub raw_len_calls: u32,
+    pub allocations: u32,
+    pub entry_allocations: u32,
+    pub edge_writes: u32,
+    pub returns: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,7 +179,7 @@ pub fn install_heap(vm: &mut vm::Vm) -> Result<(), VmError> {
         &mut vm.host_context(),
         heap::HeapLimits {
             nodes: 32,
-            roots: 16,
+            roots: super::plan::S1A_ROOT_SLOTS,
             edges: 64,
             max_generation: 8,
         },
@@ -187,16 +191,34 @@ impl HostOwnedFunction for Op {
     fn call(&mut self, call: &mut OwnedHostCall<'_>) -> Result<CallOutcome, VmError> {
         let value = match self {
             Self::NewTable => {
-                heap::publish_guest(&mut call.vm().host_context()).map_err(heap_error)?
+                // Core advances IP past Call and its operands before dispatch.
+                let at_entry = call.vm_ref().ip() == 1 + vm::OpCode::Call.operand_len();
+                let host = &mut call.vm().host_context();
+                let value = heap::publish_guest(host).map_err(heap_error)?;
+                note_witness(host, |witness| {
+                    witness.allocations += 1;
+                    witness.entry_allocations += u32::from(at_entry);
+                });
+                value
             }
-            Self::SetEdge => set_edge(call)?,
+            Self::SetEdge => {
+                let value = set_edge(call)?;
+                note_witness(&mut call.vm().host_context(), |witness| {
+                    witness.edge_writes += 1
+                });
+                value
+            }
             Self::SetMetatable => set_metatable(call)?,
             Self::Collect => collect(call)?,
             Self::RawLen => raw_len(call, 0.0)?,
             Self::RawLenAlt => raw_len(call, 100.0)?,
             Self::ReturnScalar => match call.args() {
                 [value @ (Value::Float(_) | Value::String(_) | Value::Bool(_) | Value::Null)] => {
-                    value.clone()
+                    let value = value.clone();
+                    note_witness(&mut call.vm().host_context(), |witness| {
+                        witness.returns += 1
+                    });
+                    value
                 }
                 _ => {
                     return Err(host_fault("return_scalar needs one scalar Lua value"));

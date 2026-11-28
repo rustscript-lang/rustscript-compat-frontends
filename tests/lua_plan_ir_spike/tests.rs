@@ -11,11 +11,9 @@ use vm::{
     Value, Vm, VmStatus, VmYieldReason,
 };
 
-use crate::lua_plan_ir_spike::emit::EmitError;
 use crate::lua_plan_ir_spike::hosts::{CollectionDecision, CollectionWitness};
 use crate::lua_plan_ir_spike::plan::{
-    BindingId, BuiltinOp, CompilerOp, HostTargetSpec, Phase, PlanError, PlanErrorKind, PlannedUnit,
-    S1A_CAPS, SiteDecision,
+    BuiltinOp, Phase, PlanError, PlanErrorKind, PlannedUnit, S1A_CAPS,
 };
 
 const FIXTURE_SOURCE: &str = include_str!("../fixtures/luajit/file-entry-weak-self-cycle.lua");
@@ -40,11 +38,10 @@ fn analyzed(source: &str) -> plan::Unit {
 
 fn planned(source: &str) -> PlannedUnit {
     let unit = analyzed(source);
-    let mut plan = plan::plan(&unit, &catalog(), profile())
+    let draft = plan::plan(&unit, &catalog(), profile())
         .unwrap_or_else(|error| panic!("plan failed: {error}"));
-    plan::validate_plan(&unit, &catalog(), profile(), &mut plan)
-        .unwrap_or_else(|error| panic!("validation failed: {error}"));
-    plan
+    plan::validate_plan(&unit, &catalog(), profile(), draft)
+        .unwrap_or_else(|error| panic!("validation failed: {error}"))
 }
 
 fn plan_error(source: &str) -> PlanError {
@@ -80,7 +77,6 @@ fn span_of(source: &str, needle: &str) -> u32 {
 enum PluginMutation {
     None,
     RawLenAlt,
-    SetEdgeTarget,
 }
 
 struct SpikePlugin {
@@ -96,37 +92,17 @@ static ALT_PLUGIN: SpikePlugin = SpikePlugin {
 
 impl SpikePlugin {
     fn lower(&self, source: &str) -> Result<FrontendIr, ParseError> {
-        let unit = plan::analyze(source)
-            .map_err(|error| ParseError::at_line(error.line as usize, error.to_string()))?;
+        let unit = plan::analyze_with_caps(source, profile().caps).map_err(plugin_error)?;
         let catalog = catalog();
-        let mut planned = plan::plan(&unit, &catalog, profile())
-            .map_err(|error| ParseError::at_line(error.line as usize, error.to_string()))?;
-        plan::validate_plan(&unit, &catalog, profile(), &mut planned)
-            .map_err(|error| ParseError::at_line(error.line as usize, error.to_string()))?;
-        match self.mutation {
-            PluginMutation::None => {}
+        let draft = plan::plan(&unit, &catalog, profile()).map_err(plugin_error)?;
+        let planned =
+            plan::validate_plan(&unit, &catalog, profile(), draft).map_err(plugin_error)?;
+        let planned = match self.mutation {
+            PluginMutation::None => planned,
             PluginMutation::RawLenAlt => {
-                let site = raw_len_site(&planned);
-                let target = plan::resolve_target(
-                    &catalog,
-                    profile(),
-                    hosts::RAW_LEN_ALT,
-                    site.0,
-                    site.1,
-                )
-                .map_err(|error| ParseError::at_line(error.line as usize, error.to_string()))?;
-                planned.mutate_site_target(site.2, target);
+                replace_rawlen(&unit, planned, hosts::RAW_LEN_ALT).map_err(plugin_error)?
             }
-            PluginMutation::SetEdgeTarget => {
-                let site = raw_len_site(&planned);
-                let target =
-                    plan::resolve_target(&catalog, profile(), hosts::SET_EDGE, site.0, site.1)
-                        .map_err(|error| {
-                            ParseError::at_line(error.line as usize, error.to_string())
-                        })?;
-                planned.mutate_site_target(site.2, target);
-            }
-        }
+        };
         emit::emit(&planned)
             .map_err(|error| ParseError::at_line(1, format!("spike emit failed: {error}")))
     }
@@ -168,13 +144,31 @@ fn compile_fixture(plugin: &'static dyn SourcePlugin) -> CompiledProgram {
         .unwrap_or_else(|error| panic!("spike compile failed: {error}"))
 }
 
-fn raw_len_site(plan: &PlannedUnit) -> (crate::lua_plan_ir_spike::ast::Span, u32, u32) {
+fn plugin_error(error: PlanError) -> ParseError {
+    ParseError::at_line(error.line as usize, error.to_string())
+}
+
+fn replace_rawlen(
+    unit: &plan::Unit,
+    plan: PlannedUnit,
+    name: &str,
+) -> Result<PlannedUnit, PlanError> {
+    let catalog = catalog();
     let site = plan
-        .sites
+        .sites()
         .iter()
-        .find(|site| matches!(site.decision, SiteDecision::Admit(BuiltinOp::RawLen)))
-        .expect("one rawlen site");
-    (site.callee_span, site.line, site.id)
+        .find(|site| site.decision.op() == BuiltinOp::RawLen)
+        .expect("rawlen site");
+    let id = site.id;
+    let span = site.callee_span;
+    let target = plan::resolve_target(
+        &catalog,
+        profile(),
+        name,
+        span,
+        unit.position(span).unwrap(),
+    )?;
+    plan.replace_site_target(unit, &catalog, profile(), id, target)
 }
 
 // ---------------------------------------------------------------------------
@@ -186,7 +180,9 @@ struct RunOutcome {
     status: VmStatus,
     result: Option<i64>,
     witness: CollectionWitness,
-    yield_reason: Option<VmYieldReason>,
+    live_nodes: u32,
+    live_roots: u32,
+    peak_roots: u32,
 }
 
 fn exact_int(value: &Value) -> Option<i64> {
@@ -226,11 +222,14 @@ fn run_program(program: vm::Program, decision: CollectionDecision) -> RunOutcome
         .host_context()
         .scope_state::<CollectionWitness>()
         .expect("collection witness");
+    let heap_stats = heap::stats(&mut vm.host_context()).expect("real heap stats");
     RunOutcome {
         status,
         result,
         witness,
-        yield_reason: vm.last_yield_reason(),
+        live_nodes: heap_stats.live_nodes,
+        live_roots: heap_stats.live_roots,
+        peak_roots: heap_stats.peak_roots,
     }
 }
 
@@ -264,9 +263,7 @@ fn assert_exact_int(value: &Value, expected: i64) {
 
 #[test]
 fn happy_weak_table_plan_emits_exact_schemas_and_runs_1_or_2() {
-    let unit = analyzed(FIXTURE_SOURCE);
-    let mut plan = plan::plan(&unit, &catalog(), profile()).expect("plan the weak-table fixture");
-    plan::validate_plan(&unit, &catalog(), profile(), &mut plan).expect("validate plan");
+    let plan = planned(FIXTURE_SOURCE);
 
     let imports = plan.project_imports().expect("project imports");
     let names = imports
@@ -300,10 +297,28 @@ fn happy_weak_table_plan_emits_exact_schemas_and_runs_1_or_2() {
         assert_eq!(import.return_type, function.return_type);
     }
 
-    assert_eq!(plan.budget.instructions, 13, "plan instruction count");
-    assert_eq!(plan.budget.bindings, 4, "four chunk/do locals");
-    assert_eq!(plan.budget.call_sites, 3, "setmetatable, collect, rawlen");
-    assert_eq!(plan.budget.locals, 5, "four bindings plus one ignored slot");
+    assert_eq!(plan.budget().instructions, 13, "plan instruction count");
+    assert_eq!(plan.budget().source_bytes, 255);
+    assert_eq!(
+        (plan.budget().ast_nodes, plan.budget().plan_nodes),
+        (48, 48)
+    );
+    assert_eq!(plan.budget().host_calls, 14);
+    assert_eq!(plan.sites()[1].roots, [0, 1, 2]);
+    assert_eq!(
+        plan.bindings()
+            .iter()
+            .map(|b| b.name.as_str())
+            .collect::<Vec<_>>(),
+        ["weak", "mode", "held", "orphan"]
+    );
+    assert_eq!(plan.budget().bindings, 4, "four chunk/do locals");
+    assert_eq!(plan.budget().call_sites, 3, "setmetatable, collect, rawlen");
+    assert_eq!(
+        plan.budget().locals,
+        5,
+        "four bindings plus one ignored slot"
+    );
 
     let ir = emit::emit(&plan).expect("emit real Core IR");
     assert_eq!(ir.stmts.len(), 13);
@@ -355,7 +370,7 @@ fn happy_weak_table_plan_emits_exact_schemas_and_runs_1_or_2() {
 
     assert_eq!(enabled.status, VmStatus::Halted);
     assert_eq!(enabled.result, Some(1), "collected weak pair must be 1");
-    assert_eq!(enabled.status, VmStatus::Halted);
+    assert_eq!(disabled.status, VmStatus::Halted);
     assert_eq!(disabled.result, Some(2), "uncollected weak pair must be 2");
 
     // Semantic weak-reference witness: `held` is reachable from a chunk-local
@@ -379,9 +394,12 @@ fn happy_weak_table_plan_emits_exact_schemas_and_runs_1_or_2() {
     assert_eq!(disabled.witness.collections, 0, "collection disabled");
     assert_eq!(
         disabled.witness.live_nodes_after, 0,
-        "no collection observed"
+        "no post-collection sample was taken"
     );
     assert_eq!(disabled.witness.raw_len_calls, 1);
+    assert_eq!((enabled.live_nodes, disabled.live_nodes), (3, 4));
+    assert_eq!((enabled.live_roots, disabled.live_roots), (0, 0));
+    assert_eq!((enabled.peak_roots, disabled.peak_roots), (3, 0));
 }
 
 fn coarse(schema: &vm::HostTypeSchema) -> vm::ValueType {
@@ -398,7 +416,7 @@ fn empty_statement_is_skipped_with_exact_span_and_reason() {
     let source = ";\nlocal weak = {}\nreturn rawlen(weak)\n";
     let plan = planned(source);
     let skipped = plan
-        .chunk
+        .chunk()
         .stmts
         .iter()
         .find_map(|stmt| match stmt {
@@ -410,9 +428,9 @@ fn empty_statement_is_skipped_with_exact_span_and_reason() {
     assert_eq!(skipped.1, plan::SkipReason::EmptyStatement);
     // The skipped node is not an emitted instruction but still has exactly one
     // plan node, so the structural budget counts it.
-    assert_eq!(plan.budget.instructions, 2);
-    assert_eq!(plan.budget.ast_nodes, 7);
-    assert_eq!(plan.budget.plan_nodes, 7);
+    assert_eq!(plan.budget().instructions, 2);
+    assert_eq!(plan.budget().ast_nodes, 7);
+    assert_eq!(plan.budget().plan_nodes, 7);
 }
 
 // ---------------------------------------------------------------------------
@@ -444,7 +462,8 @@ fn shadowed_builtin_refuses_at_resolved_use_span() {
             assert_eq!(
                 error.kind,
                 PlanErrorKind::ShadowedBuiltin {
-                    spelling: spelling.to_string()
+                    spelling: spelling.to_string(),
+                    binding: 1,
                 },
                 "{error}"
             );
@@ -481,7 +500,8 @@ fn parameter_shadowed_builtin_refuses_at_resolved_use_span() {
             assert_eq!(
                 error.kind,
                 PlanErrorKind::ShadowedBuiltin {
-                    spelling: spelling.to_string()
+                    spelling: spelling.to_string(),
+                    binding: 1,
                 },
                 "{error}"
             );
@@ -616,7 +636,7 @@ fn assert_cap(source: &str, cap: &'static str) {
         } => {
             assert_eq!(actual, cap, "first overflow was not {cap}: {error}");
             assert_eq!(limit, cap_limit(cap));
-            assert!(used > limit, "{error}");
+            assert_eq!(used, limit + 1, "{error}");
         }
         other => panic!("unexpected refusal for {cap}: {other:?}"),
     }
@@ -628,7 +648,7 @@ fn cap_limit(cap: &str) -> u32 {
         "blocks" => S1A_CAPS.blocks,
         "bindings" => S1A_CAPS.bindings,
         "call_sites" => S1A_CAPS.call_sites,
-        "host_calls" => S1A_CAPS.host_calls,
+        "host_calls" => S1A_CAPS.host_calls_absolute,
         "ast_nodes" => S1A_CAPS.ast_nodes,
         "plan_nodes" => S1A_CAPS.plan_nodes,
         "instructions" => S1A_CAPS.instructions,
@@ -648,11 +668,37 @@ fn limits_accept_exact_cap_and_reject_first_overflow() {
     exact.push_str(&"x".repeat(pad - 2));
     assert_eq!(exact.len(), S1A_CAPS.source_bytes as usize);
     let exact_plan = planned(&exact);
-    assert_eq!(exact_plan.budget.source_bytes, S1A_CAPS.source_bytes);
+    assert_eq!(exact_plan.budget().source_bytes, S1A_CAPS.source_bytes);
     let mut over = exact.clone();
     over.push('x');
     assert_eq!(over.len(), S1A_CAPS.source_bytes as usize + 1);
-    assert_cap(&over, "source_bytes");
+    plan::work_probe::reset();
+    let oversized = plan::analyze(&over).expect_err("source cap precedes parsing");
+    assert_eq!(
+        plan::work_probe::snapshot(),
+        plan::work_probe::WorkCounts::default()
+    );
+    // Positive control: the same probe observes all four work stages on a valid unit.
+    let _ = planned(base);
+    assert_eq!(
+        plan::work_probe::snapshot(),
+        plan::work_probe::WorkCounts {
+            parse: 1,
+            resolve: 1,
+            source_copy: 1,
+            shadow_scan: 1,
+            plan_steps: 6,
+        }
+    );
+    assert_eq!(oversized.phase, Phase::Analyze);
+    assert_eq!(
+        oversized.kind,
+        PlanErrorKind::CapExceeded {
+            cap: "source_bytes",
+            used: 8193,
+            limit: 8192
+        }
+    );
 
     // blocks: 16 nested `do` accepted, 17 refused.
     let nested = |depth: usize| {
@@ -664,7 +710,7 @@ fn limits_accept_exact_cap_and_reject_first_overflow() {
         )
     };
     let depth_plan = planned(&nested(usize::try_from(S1A_CAPS.blocks).unwrap()));
-    assert_eq!(depth_plan.budget.blocks, S1A_CAPS.blocks);
+    assert_eq!(depth_plan.budget().blocks, S1A_CAPS.blocks);
     assert_cap(
         &nested(usize::try_from(S1A_CAPS.blocks).unwrap() + 1),
         "blocks",
@@ -678,9 +724,9 @@ fn limits_accept_exact_cap_and_reject_first_overflow() {
         "weak[1] = held\n".repeat(writes)
     );
     let structural_plan = planned(&structural_exact);
-    assert_eq!(structural_plan.budget.ast_nodes, S1A_CAPS.ast_nodes);
-    assert_eq!(structural_plan.budget.plan_nodes, S1A_CAPS.plan_nodes);
-    assert_eq!(structural_plan.budget.instructions, S1A_CAPS.instructions);
+    assert_eq!(structural_plan.budget().ast_nodes, S1A_CAPS.ast_nodes);
+    assert_eq!(structural_plan.budget().plan_nodes, S1A_CAPS.plan_nodes);
+    assert_eq!(structural_plan.budget().instructions, S1A_CAPS.instructions);
     let ast_over = format!("{structural_exact}do end\n");
     assert_cap(&ast_over, "ast_nodes");
 
@@ -689,8 +735,8 @@ fn limits_accept_exact_cap_and_reject_first_overflow() {
         .map(|index| format!("local a{index} = {{}}\n"))
         .collect::<String>();
     let locals_plan = planned(&locals_exact);
-    assert_eq!(locals_plan.budget.bindings, S1A_CAPS.bindings);
-    assert_eq!(locals_plan.budget.locals, S1A_CAPS.locals);
+    assert_eq!(locals_plan.budget().bindings, S1A_CAPS.bindings);
+    assert_eq!(locals_plan.budget().locals, S1A_CAPS.locals);
     let locals_over = (1..=S1A_CAPS.bindings + 1)
         .map(|index| format!("local a{index} = {{}}\n"))
         .collect::<String>();
@@ -702,7 +748,7 @@ fn limits_accept_exact_cap_and_reject_first_overflow() {
         "rawlen(weak)\n".repeat(S1A_CAPS.call_sites as usize)
     );
     let calls_plan = planned(&calls_exact);
-    assert_eq!(calls_plan.budget.call_sites, S1A_CAPS.call_sites);
+    assert_eq!(calls_plan.budget().call_sites, S1A_CAPS.call_sites);
     let calls_over = format!(
         "local weak = {{}}\n{}",
         "rawlen(weak)\n".repeat(S1A_CAPS.call_sites as usize + 1)
@@ -721,9 +767,12 @@ fn limits_accept_exact_cap_and_reject_first_overflow() {
     let mut instruction_source = call_block.clone();
     instruction_source.push_str(&"rawlen(weak)\n".repeat(S1A_CAPS.call_sites as usize));
     let instructions_plan = planned(&instruction_source);
-    assert_eq!(instructions_plan.budget.call_sites, S1A_CAPS.call_sites);
-    assert_eq!(instructions_plan.budget.bindings, S1A_CAPS.call_sites);
-    assert_eq!(instructions_plan.budget.instructions, S1A_CAPS.instructions);
+    assert_eq!(instructions_plan.budget().call_sites, S1A_CAPS.call_sites);
+    assert_eq!(instructions_plan.budget().bindings, S1A_CAPS.call_sites);
+    assert_eq!(
+        instructions_plan.budget().instructions,
+        S1A_CAPS.instructions
+    );
     let instructions_over = format!("{instruction_source}weak[1] = weak\n");
     assert_cap(&instructions_over, "instructions");
 
@@ -808,59 +857,70 @@ fn catalog_absence_and_schema_decoys_refuse_without_fallback() {
 
 #[test]
 fn plan_validation_rejects_mutations_before_emission() {
-    for mutate in [
-        PlannedUnit::mutate_delete_first_statement as fn(&mut PlannedUnit),
-        PlannedUnit::mutate_duplicate_first_statement,
-        PlannedUnit::mutate_unplan_first_local,
-        PlannedUnit::mutate_push_second_site,
+    use plan::DraftCorruption::*;
+    for (mutation, expected) in [
+        (
+            DeleteSite(2),
+            PlanErrorKind::OutOfRangeReference {
+                what: "site",
+                value: 2,
+                len: 2,
+            },
+        ),
+        (DuplicateSite(0), PlanErrorKind::DuplicateSite { site: 0 }),
+        (
+            UnreferencedSite,
+            PlanErrorKind::UnreferencedSite { site: 3 },
+        ),
+        (
+            OutOfRangeSiteReference,
+            PlanErrorKind::OutOfRangeReference {
+                what: "site",
+                value: 99,
+                len: 3,
+            },
+        ),
+        (
+            DuplicateSiteReference,
+            PlanErrorKind::DuplicateSiteReference { site: 1 },
+        ),
+        (
+            WrongLocalSlot,
+            PlanErrorKind::LocalDeclarationMismatch { binding: 1 },
+        ),
+        (
+            OutOfRangeCall,
+            PlanErrorKind::OutOfRangeReference {
+                what: "host call",
+                value: 14,
+                len: 14,
+            },
+        ),
     ] {
-        let unit = analyzed(FIXTURE_SOURCE);
-        let mut plan = plan::plan(&unit, &catalog(), profile()).expect("base plan for mutation");
-        plan::validate_plan(&unit, &catalog(), profile(), &mut plan).expect("sealed base plan");
-        mutate(&mut plan);
-        let error = plan::validate_plan(&unit, &catalog(), profile(), &mut plan)
-            .expect_err("mutated plan validated");
-        assert!(
-            matches!(
-                error.kind,
-                PlanErrorKind::UnplannedAstNode { .. }
-                    | PlanErrorKind::ExtraPlanNode { .. }
-                    | PlanErrorKind::ShapeMismatch { .. }
-                    | PlanErrorKind::DuplicateSite { .. }
-            ),
-            "{error}"
-        );
-        assert!(
-            matches!(emit::emit(&plan), Err(EmitError::NotSealed)),
-            "emitter accepted an unsealed mutated plan"
+        assert_eq!(
+            corruption_error(FIXTURE_SOURCE, mutation).kind,
+            expected,
+            "{mutation:?}"
         );
     }
 }
 
+fn corruption_error(source: &str, mutation: plan::DraftCorruption) -> PlanError {
+    let unit = analyzed(source);
+    let draft = plan::plan(&unit, &catalog(), profile()).unwrap();
+    let changed = plan::corrupt_draft(draft, mutation);
+    let error = plan::validate_plan(&unit, &catalog(), profile(), changed)
+        .expect_err("corrupt draft sealed");
+    assert_eq!(error.phase, Phase::Validate);
+    error
+}
+
 #[test]
 fn plan_validation_rejects_changed_binding_identity() {
-    // `local weakl = {}` with a second local whose identity is swapped into the
-    // first table plan.
     let source = "local weak = {}\nlocal held = {}\nreturn rawlen(weak)\n";
-    let unit = analyzed(source);
-    let mut plan = plan::plan(&unit, &catalog(), profile()).expect("binding plan");
-    plan::validate_plan(&unit, &catalog(), profile(), &mut plan).expect("sealed plan");
-    plan.mutate_first_binding(1 as BindingId);
-    assert!(
-        format!("{:?}", plan.sites).contains("binding: 1"),
-        "test mutation did not retag a site argument: {:?}",
-        plan.sites
-    );
-    let error = plan::validate_plan(&unit, &catalog(), profile(), &mut plan)
-        .expect_err("foreign binding validated");
-    assert!(
-        matches!(error.kind, PlanErrorKind::ForeignBinding { binding: 1 }),
-        "{error}"
-    );
-    assert!(
-        matches!(emit::emit(&plan), Err(EmitError::NotSealed)),
-        "emitter accepted an unsealed binding mutation"
-    );
+    let error = corruption_error(source, plan::DraftCorruption::WrongBinding);
+    assert_eq!(error.kind, PlanErrorKind::ForeignBinding { binding: 1 });
+    assert_eq!(error.span.start, source.rfind("weak").unwrap() as u32);
 }
 
 // ---------------------------------------------------------------------------
@@ -870,16 +930,8 @@ fn plan_validation_rejects_changed_binding_identity() {
 #[test]
 fn sealed_target_mutation_is_followed_by_emitter() {
     let unit = analyzed(FIXTURE_SOURCE);
-    let mut plan = plan::plan(&unit, &catalog(), profile()).expect("mutation plan");
-    plan::validate_plan(&unit, &catalog(), profile(), &mut plan).expect("sealed plan");
-    let (callee_span, line, site) = raw_len_site(&plan);
-    let alt = plan::resolve_target(&catalog(), profile(), hosts::RAW_LEN_ALT, callee_span, line)
-        .expect("alt target");
-    plan.mutate_site_target(site, alt);
-    assert!(
-        plan.is_sealed(),
-        "authorized target mutation keeps the seal"
-    );
+    let plan = replace_rawlen(&unit, planned(FIXTURE_SOURCE), hosts::RAW_LEN_ALT)
+        .expect("same-schema target must reseal");
 
     let ir = emit::emit(&plan).expect("emit mutated plan");
     let names = ir
@@ -921,138 +973,44 @@ fn sealed_target_mutation_is_followed_by_emitter() {
 #[test]
 fn sealed_target_mutation_with_wrong_operands_is_refused() {
     let unit = analyzed(FIXTURE_SOURCE);
-    let mut plan = plan::plan(&unit, &catalog(), profile()).expect("mutation plan");
-    plan::validate_plan(&unit, &catalog(), profile(), &mut plan).expect("sealed plan");
-    let (callee_span, line, site) = raw_len_site(&plan);
-    let mismatched =
-        plan::resolve_target(&catalog(), profile(), hosts::SET_EDGE, callee_span, line)
-            .expect("set_edge target is in the exact catalog");
-    plan.mutate_site_target(site, mismatched);
-    assert!(
-        matches!(
-            emit::emit(&plan),
-            Err(EmitError::TargetArityMismatch {
-                site: actual_site,
-                expected: 3,
-                actual: 1,
-            }) if actual_site == site
+    for (target, reason) in [
+        (hosts::SET_EDGE, "wrong arity"),
+        (
+            hosts::COLLECT,
+            "same arity and result, different parameter schema",
         ),
-        "schema-mismatched target was not refused"
-    );
+        (
+            hosts::RETURN_SCALAR,
+            "same arity and parameters, different result",
+        ),
+    ] {
+        let error = replace_rawlen(&unit, planned(FIXTURE_SOURCE), target).expect_err(reason);
+        assert_eq!(error.phase, Phase::Validate);
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::WrongSiteTarget { site: 2 },
+            "{reason}"
+        );
+        assert_eq!((error.line, error.column), (15, 8));
+    }
 }
 
 // ---------------------------------------------------------------------------
 // I. Determinism without checksum evidence.
 // ---------------------------------------------------------------------------
 
-fn plan_structure(plan: &PlannedUnit) -> Vec<String> {
-    let mut out = Vec::new();
-    fn walk_block(plan_block: &plan::BlockPlan, out: &mut Vec<String>) {
-        for stmt in &plan_block.stmts {
-            out.push(format!("{}@{:?}", stmt_kind(stmt), stmt.span()));
-            match stmt {
-                plan::PlanStmt::Local { binding, value, .. } => {
-                    out.push(format!("local:{binding}"));
-                    expr(value, out);
-                }
-                plan::PlanStmt::Assign {
-                    target,
-                    value,
-                    edge,
-                    ..
-                } => {
-                    out.push(format!("edge:{edge}"));
-                    target_plan(target, out);
-                    expr(value, out);
-                }
-                plan::PlanStmt::Call { call, .. } => expr(call, out),
-                plan::PlanStmt::Return { value, finish, .. } => {
-                    out.push(format!("finish:{finish}"));
-                    expr(value, out);
-                }
-                plan::PlanStmt::Do { block, .. } => walk_block(block, out),
-                plan::PlanStmt::Skipped { .. } => {}
-            }
-        }
-    }
-    fn target_plan(target: &plan::TargetPlan, out: &mut Vec<String>) {
-        out.push(format!("{}@{:?}", target_shape(target), target.span()));
-        match target {
-            plan::TargetPlan::Field { table, name, .. } => {
-                out.push(format!("field:{name}"));
-                expr(table, out);
-            }
-            plan::TargetPlan::Index { table, key, .. } => {
-                expr(table, out);
-                expr(key, out);
-            }
-        }
-    }
-    fn expr(value: &plan::ExprPlan, out: &mut Vec<String>) {
-        out.push(format!("{}@{:?}", expr_shape(value), value.span()));
-        match value {
-            plan::ExprPlan::Table { alloc, .. } => out.push(format!("alloc:{alloc}")),
-            plan::ExprPlan::Local {
-                binding, use_span, ..
-            } => out.push(format!("local:{binding}:{use_span:?}")),
-            plan::ExprPlan::Call { site, .. } => out.push(format!("site:{site}")),
-            _ => {}
-        }
-    }
-    fn stmt_kind(stmt: &plan::PlanStmt) -> &'static str {
-        match stmt {
-            plan::PlanStmt::Local { .. } => "local",
-            plan::PlanStmt::Assign { .. } => "assign",
-            plan::PlanStmt::Call { .. } => "call",
-            plan::PlanStmt::Return { .. } => "return",
-            plan::PlanStmt::Do { .. } => "do",
-            plan::PlanStmt::Skipped { .. } => "skipped",
-        }
-    }
-    fn target_shape(target: &plan::TargetPlan) -> &'static str {
-        match target {
-            plan::TargetPlan::Field { .. } => "field",
-            plan::TargetPlan::Index { .. } => "index",
-        }
-    }
-    fn expr_shape(value: &plan::ExprPlan) -> &'static str {
-        match value {
-            plan::ExprPlan::Table { .. } => "table",
-            plan::ExprPlan::String { .. } => "string",
-            plan::ExprPlan::Number { .. } => "number",
-            plan::ExprPlan::Bool { .. } => "bool",
-            plan::ExprPlan::Nil { .. } => "nil",
-            plan::ExprPlan::Local { .. } => "name",
-            plan::ExprPlan::GlobalName { .. } => "global",
-            plan::ExprPlan::Call { .. } => "call",
-        }
-    }
-    walk_block(&plan.chunk, &mut out);
-    for call in &plan.calls {
-        out.push(format!(
-            "call:{}@{}:{}:{:?}",
-            call.id, call.target.name, call.span.start, call.origin
-        ));
-    }
-    for site in &plan.sites {
-        out.push(format!(
-            "site:{}@{}:{}:roots={:?}",
-            site.id, site.span.start, site.line, site.roots
-        ));
-    }
-    out
-}
-
 #[test]
 fn deterministic_plan_and_ir_structure() {
-    let first_unit = analyzed(FIXTURE_SOURCE);
-    let mut first = plan::plan(&first_unit, &catalog(), profile()).expect("first plan");
-    plan::validate_plan(&first_unit, &catalog(), profile(), &mut first).expect("first validate");
-    let second_unit = analyzed(FIXTURE_SOURCE);
-    let mut second = plan::plan(&second_unit, &catalog(), profile()).expect("second plan");
-    plan::validate_plan(&second_unit, &catalog(), profile(), &mut second).expect("second validate");
+    let first = planned(FIXTURE_SOURCE);
+    let second = planned(FIXTURE_SOURCE);
 
-    assert_eq!(plan_structure(&first), plan_structure(&second));
+    assert_eq!(first.profile_id(), second.profile_id());
+    assert_eq!(first.caps(), second.caps());
+    assert_eq!(first.budget(), second.budget());
+    assert_eq!(first.chunk(), second.chunk());
+    assert_eq!(first.bindings(), second.bindings());
+    assert_eq!(first.sites(), second.sites());
+    assert_eq!(first.calls(), second.calls());
     assert_eq!(
         first.project_imports().expect("first imports"),
         second.project_imports().expect("second imports")
@@ -1084,11 +1042,8 @@ fn deterministic_plan_and_ir_structure() {
 
 #[test]
 fn fuel_zero_retry_makes_no_progress_and_refuel_runs_once() {
-    // Scope: this proves the first fuel pause observes no host effect, a
-    // zero-fuel retry makes no progress, and refuelling invokes each host body
-    // exactly once. This plan-to-IR slice has no per-instruction map from a
-    // planned site to a pause boundary, so "pause immediately before every
-    // host call" remains a later integration gate rather than a claim here.
+    // The first fixture bytecode instruction is the zero-argument new_table import.
+    // No claim is made about mapping later host boundaries to planned sites.
     let compiled = compile_fixture(&NORMAL_PLUGIN);
     let mut vm = Vm::new(compiled.program);
     hosts::install_heap(&mut vm).expect("heap");
@@ -1102,29 +1057,61 @@ fn fuel_zero_retry_makes_no_progress_and_refuel_runs_once() {
         .scope_state_or_insert_with(CollectionWitness::default)
         .expect("witness");
 
-    vm.set_fuel(1);
-    assert_eq!(vm.run().expect("fuel run"), VmStatus::Yielded);
-    assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
-    let witness = vm
-        .host_context()
-        .scope_state::<CollectionWitness>()
-        .copied()
-        .expect("witness");
-    assert_eq!(witness.collect_calls, 0, "a host call ran before the pause");
+    fn snapshot(vm: &mut Vm) -> (usize, Vec<Value>, CollectionWitness, heap::HeapStats) {
+        let ip = vm.ip();
+        let stack = vm.stack().to_vec();
+        let host = &mut vm.host_context();
+        (
+            ip,
+            stack,
+            *host.scope_state::<CollectionWitness>().unwrap(),
+            heap::stats(host).unwrap(),
+        )
+    }
+    let before = snapshot(&mut vm);
+    assert_eq!(before.0, 0);
+    assert_eq!(before.2, CollectionWitness::default());
+    assert_eq!(before.3.live_nodes, 0);
+    let [op, lo, hi, 0, ..] = vm.program().code.as_slice() else {
+        panic!("missing entry call")
+    };
+    assert_eq!(*op, vm::OpCode::Call as u8);
+    let import = usize::from(u16::from_le_bytes([*lo, *hi]));
+    assert_eq!(vm.program().imports[import].name, hosts::NEW_TABLE);
 
-    // Zero fuel retries without making progress or repeating a host effect.
+    vm.set_fuel(0);
+    assert_eq!(vm.run().expect("initial zero-fuel run"), VmStatus::Yielded);
+    assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+    let paused = snapshot(&mut vm);
+    assert_eq!(
+        paused, before,
+        "first host instruction made progress before yielding"
+    );
+
     vm.set_fuel(0);
     assert_eq!(vm.run().expect("zero-fuel retry"), VmStatus::Yielded);
     assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
-    let retried = vm
-        .host_context()
-        .scope_state::<CollectionWitness>()
-        .copied()
-        .expect("witness");
-    assert_eq!(retried, witness, "zero-fuel retry made progress");
+    assert_eq!(snapshot(&mut vm), paused, "zero-fuel retry made progress");
+
+    vm.set_fuel(1);
+    assert_eq!(vm.run().expect("one-unit refuel"), VmStatus::Yielded);
+    assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+    let after_first = snapshot(&mut vm);
+    assert_eq!(after_first.0, 1 + vm::OpCode::Call.operand_len());
+    assert_eq!(after_first.1.len(), 1);
+    assert_eq!(
+        after_first.2,
+        CollectionWitness {
+            allocations: 1,
+            entry_allocations: 1,
+            ..CollectionWitness::default()
+        }
+    );
+    assert_eq!(after_first.3.live_nodes, 1);
 
     vm.set_fuel(1_000_000);
     assert_eq!(vm.run().expect("refueled run"), VmStatus::Halted);
+    assert!(vm.ip() > paused.0, "refuel did not advance IP");
     assert_eq!(
         vm.stack(),
         &[Value::Float(1.0)],
@@ -1140,6 +1127,10 @@ fn fuel_zero_retry_makes_no_progress_and_refuel_runs_once() {
     assert_eq!(finished.set_metatable_calls, 1);
     assert_eq!(finished.raw_len_calls, 1);
     assert_eq!(finished.live_nodes_after, 3);
+    assert_eq!(finished.entry_allocations, 1, "entry new_table ran once");
+    assert_eq!(finished.allocations, 4);
+    assert_eq!(finished.edge_writes, 6);
+    assert_eq!(finished.returns, 1);
 }
 
 // Keep the exact-int helper exercised on the witnessed value.
@@ -1149,10 +1140,242 @@ fn exact_integer_witness_accepts_only_integral_values() {
     assert_exact_int(&Value::Int(2), 2);
     assert_eq!(exact_int(&Value::Float(1.5)), None);
     assert_eq!(exact_int(&Value::String("1".to_string().into())), None);
-    let _ = HostTargetSpec {
-        name: hosts::RAW_LEN,
-        params: Vec::new(),
-        return_type: vm::HostTypeSchema::Float,
+}
+
+#[test]
+fn foreign_unit_with_matching_geometry_cannot_seal() {
+    let original = analyzed("collectgarbage('collect')\n");
+    let foreign = analyzed("collectgarbage('restart')\n");
+    assert_eq!(original.source_len(), foreign.source_len());
+    let draft = plan::plan(&original, &catalog(), profile()).unwrap();
+    let error = plan::validate_plan(&foreign, &catalog(), profile(), draft)
+        .expect_err("same-geometry foreign unit sealed");
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!(error.kind, PlanErrorKind::ForeignUnit);
+}
+
+#[test]
+fn plan_node_and_host_call_bounds_are_independent() {
+    let source = "local weak = {}\ndo end\n";
+    let profile = profile().with_caps(plan::Caps {
+        plan_nodes: 2,
+        ..S1A_CAPS
+    });
+    let accepted = analyzed("local weak = {}\n");
+    let draft = plan::plan(&accepted, &catalog(), &profile).unwrap();
+    assert_eq!(
+        plan::validate_plan(&accepted, &catalog(), &profile, draft)
+            .unwrap()
+            .budget()
+            .plan_nodes,
+        2
+    );
+    let error = plan::plan(&analyzed(source), &catalog(), &profile).unwrap_err();
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::CapExceeded {
+            cap: "plan_nodes",
+            used: 3,
+            limit: 2
+        }
+    );
+    let narrow_source = profile.with_caps(plan::Caps {
+        source_bytes: 15,
+        ..S1A_CAPS
+    });
+    assert_eq!(
+        plan::analyze_with_caps("local weak = {}", narrow_source.caps)
+            .unwrap()
+            .source_len(),
+        15
+    );
+    assert_eq!(
+        plan::analyze_with_caps("local weak = {}\n", narrow_source.caps)
+            .unwrap_err()
+            .phase,
+        Phase::Analyze
+    );
+    let error = plan::plan(&accepted, &catalog(), &narrow_source).unwrap_err();
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::CapExceeded {
+            cap: "source_bytes",
+            used: 16,
+            limit: 15
+        }
+    );
+
+    let source = format!("local weak = {{}}\n{}", "weak.field = {}\n".repeat(127));
+    let expanded = planned(&source);
+    assert_eq!(expanded.budget().instructions, 128);
+    assert_eq!(expanded.budget().host_calls, 255);
+    assert_eq!(
+        expanded.budget().host_calls,
+        expanded.caps().host_call_reachable_max()
+    );
+    assert!(expanded.budget().host_calls < expanded.caps().host_calls_absolute);
+    let narrow = plan::s1a_profile().with_caps(plan::Caps {
+        host_calls_absolute: 254,
+        ..S1A_CAPS
+    });
+    let error = plan::plan(&analyzed(&source), &catalog(), &narrow).unwrap_err();
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::CapExceeded {
+            cap: "host_calls",
+            used: 255,
+            limit: 254
+        }
+    );
+    let error = plan_error(&format!("{source}weak.field = {{}}\n"));
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::CapExceeded {
+            cap: "instructions",
+            used: 129,
+            limit: 128
+        }
+    );
+}
+
+#[test]
+fn builtin_diagnostics_follow_binding_and_physical_coordinates() {
+    for newline in ["\r", "\n", "\r\n", "\n\r"] {
+        let source = format!("-- π{newline}local a = {{}}{newline}  rawlen = a");
+        let error = plan_error(&source);
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::BuiltinWrite {
+                spelling: "rawlen".into()
+            }
+        );
+        assert_eq!((error.line, error.column), (3, 3));
+        assert_eq!(
+            error.span,
+            ast::Span::new(
+                source.find("rawlen").unwrap(),
+                source.find("rawlen").unwrap() + 6
+            )
+        );
+        let source = format!("local a = {{}}{newline}  a.field = a{newline}  return rawlen(a)");
+        let ir = emit::emit(&planned(&source)).unwrap();
+        let [
+            vm::Stmt::Let { line: 1, .. },
+            vm::Stmt::Let { line: 2, .. },
+            vm::Stmt::Expr { line: 3, .. },
+        ] = ir.stmts.as_slice()
+        else {
+            panic!("wrong IR lines: {:?}", ir.stmts);
+        };
+    }
+    for source in ["function rawlen.field() end", "function rawlen:field() end"] {
+        assert_eq!(
+            plan_error(source).kind,
+            PlanErrorKind::UnsupportedStatement {
+                shape: "function declaration"
+            }
+        );
+    }
+    assert_eq!(
+        plan_error("function rawlen() end").kind,
+        PlanErrorKind::BuiltinWrite {
+            spelling: "rawlen".into()
+        }
+    );
+    assert_eq!(
+        plan_error("local rawlen = {}\nrawlen = {}").kind,
+        PlanErrorKind::UnsupportedTarget {
+            shape: "local name assignment target"
+        }
+    );
+    assert_eq!(
+        plan_error("local t = {}\nt.key = rawlen").kind,
+        PlanErrorKind::UnsupportedExpression {
+            shape: "global name value"
+        }
+    );
+    let local_builtins = planned(
+        "local rawlen = {}\nlocal _G = {}\nlocal _ENV = {}\n_G.rawlen = rawlen\n_ENV.rawlen = rawlen\nrawlen.rawlen = rawlen",
+    );
+    assert_eq!(local_builtins.budget().instructions, 6);
+}
+
+#[test]
+fn collection_roots_reject_foreign_expired_and_future_bindings() {
+    use plan::DraftCorruption::*;
+    assert_eq!(
+        corruption_error(FIXTURE_SOURCE, ExpiredRoot).kind,
+        PlanErrorKind::RootNotLive {
+            site: 1,
+            binding: 3
+        }
+    );
+    assert_eq!(
+        corruption_error(FIXTURE_SOURCE, ForeignRoot).kind,
+        PlanErrorKind::RootNotLive {
+            site: 1,
+            binding: 999
+        }
+    );
+    let source = format!(
+        "{}local future = {{}}\nreturn rawlen(weak)\n",
+        FIXTURE_SOURCE.split("return rawlen").next().unwrap()
+    );
+    assert_eq!(
+        corruption_error(&source, FutureRoot).kind,
+        PlanErrorKind::RootNotLive {
+            site: 1,
+            binding: 4
+        }
+    );
+}
+
+#[test]
+fn collection_root_capacity_matches_real_heap_at_16_and_refuses_17() {
+    let source = |count| {
+        let mut text = (0..count)
+            .map(|id| format!("local a{id} = {{}}\n"))
+            .collect::<String>();
+        text.push_str("collectgarbage('collect')\nreturn rawlen(a0)\n");
+        text
     };
-    let _ = CompilerOp::SetEdge.name();
+    let at_cap = source(16);
+    assert_eq!(
+        planned(&at_cap).sites()[0].roots,
+        (0..16).collect::<Vec<_>>()
+    );
+    let program = vm::compile_source_with_flavor_and_options(
+        &at_cap,
+        SourceFlavor::Lua,
+        CompileSourceFileOptions::new()
+            .with_source_plugin(&NORMAL_PLUGIN)
+            .with_host_api_catalog(catalog()),
+    )
+    .expect("root-cap witness compiles")
+    .program;
+    let outcome = run_program(program, CollectionDecision { enabled: true });
+    assert_eq!(outcome.status, VmStatus::Halted);
+    assert_eq!(outcome.result, Some(0));
+    assert_eq!(outcome.witness.collections, 1);
+    assert_eq!(
+        (outcome.live_nodes, outcome.peak_roots, outcome.live_roots),
+        (16, 16, 0)
+    );
+
+    let too_many = source(17);
+    let expected = PlanErrorKind::CapExceeded {
+        cap: "collection_roots",
+        used: 17,
+        limit: 16,
+    };
+    assert_eq!(plan_error(&too_many).kind, expected);
+    let widened = profile().with_caps(plan::Caps {
+        collection_roots: 17,
+        ..S1A_CAPS
+    });
+    let unit = plan::analyze_with_caps(&too_many, widened.caps).unwrap();
+    let error = plan::plan(&unit, &catalog(), &widened).expect_err("custom cap cannot widen heap");
+    assert_eq!(error.phase, Phase::Plan);
+    assert_eq!(error.kind, expected);
+    assert_eq!((error.line, error.column), (18, 1));
 }
