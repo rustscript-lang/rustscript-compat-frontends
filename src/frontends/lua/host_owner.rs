@@ -1,92 +1,90 @@
 //! Owns the compiler-private Lua table host catalog and its per-VM heap.
-//! The catalog is read-only to consumers; registry construction and heap
-//! access stay here. No source hook registers these imports.
+//! Core owns the registry and the bind; this module only appends the exact
+//! adapters and installs their execution-scope state.
 
 use super::heap;
 use heap::{GuestClass, HeapError, HeapLimits, LuaHeap, TableRef};
 use vm::{
-    CallOutcome, CallReturn, CapabilityProfile, HostApiBuilder, HostApiCatalog, HostContext,
-    HostFunctionRegistry, HostFunctionSchema, HostImportSchema, HostOwnedFunction, HostParamSchema,
-    HostTypeSchema, OwnedHostCall, ResourceTypeSchema, Value, Vm, VmError,
+    CallOutcome, CallReturn, HostApiBuilder, HostApiCatalog, HostContext, HostFunctionRegistry,
+    HostFunctionSchema, HostImportSchema, HostOwnedFunction, HostParamSchema, HostTypeSchema,
+    OwnedHostCall, ResourceTypeSchema, Value, Vm, VmError,
 };
 
 const ROOT_LIMIT: u32 = 16;
 
-/// Selected by the runtime owner before binding, never via source text.
+/// Selected for the VM before execution, never via source text.
 #[derive(Clone, Copy)]
 pub(crate) enum Collection {
     Enabled,
     Disabled,
 }
 
-/// One catalog and one private registry, consumed when binding a single VM.
-pub(crate) struct Owner {
-    catalog: HostApiCatalog,
-    registry: HostFunctionRegistry,
+pub(crate) fn catalog() -> Result<HostApiCatalog, VmError> {
+    let mut builder = HostApiBuilder::new();
+    builder.resource(ResourceTypeSchema::new(
+        heap::LuaTableResource::key(),
+        "Lua table",
+    ));
+    for op in Op::ALL {
+        builder.function(op.schema());
+    }
+    builder.build().map_err(|error| fault(error.to_string()))
 }
 
-impl Owner {
-    pub(crate) fn new(collection: Collection) -> Result<Self, VmError> {
-        let mut builder = HostApiBuilder::new();
-        builder.resource(ResourceTypeSchema::new(
-            heap::LuaTableResource::key(),
-            "Lua table",
-        ));
-        for op in Op::ALL {
-            builder.function(op.schema());
-        }
-        let catalog = builder.build().map_err(|error| fault(error.to_string()))?;
-        let mut registry = HostFunctionRegistry::empty();
-        registry.set_capability_profile(CapabilityProfile::deny_all());
-        for op in Op::ALL {
-            let name = op.name();
-            let function = catalog
-                .function(name)
-                .ok_or_else(|| fault("missing Lua host schema"))?;
-            let schema = HostImportSchema::from_function(&catalog, function);
-            let arity =
-                u8::try_from(schema.arity()).map_err(|_| fault("Lua host arity overflow"))?;
-            registry.register_exact_owned(name, arity, schema, move |_| {
-                Box::new(Adapter { op, collection })
-            })?;
-            registry.authorize_registered_builtin_import(name);
-        }
-        Ok(Self { catalog, registry })
+/// Core's file-runner registration callback. It has no VM or per-run mode.
+pub(crate) fn register(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
+    let catalog = catalog()?;
+    for op in Op::ALL {
+        let name = op.name();
+        let function = catalog
+            .function(name)
+            .ok_or_else(|| fault("missing Lua host schema"))?;
+        let schema = HostImportSchema::from_function(&catalog, function);
+        let arity = u8::try_from(schema.arity()).map_err(|_| fault("Lua host arity overflow"))?;
+        registry.register_exact_owned(name, arity, schema, move |_| Box::new(Adapter { op }))?;
+        registry.authorize_registered_builtin_import(name);
     }
+    Ok(())
+}
 
-    pub(crate) fn catalog(&self) -> &HostApiCatalog {
-        &self.catalog
-    }
+struct RuntimeState {
+    collection: Collection,
+}
 
-    pub(crate) fn bind(self, vm: &mut Vm) -> Result<(), VmError> {
-        if vm.host_context().scope_state::<LuaHeap>().is_some() {
-            return Err(heap_fault(HeapError::AlreadyInstalled));
-        }
-        // Require an exact schema even if Core's legacy import mode could
-        // resolve a unique name and arity. Only this catalog is bindable.
-        let program = vm.program();
-        for (index, import) in program.imports.iter().enumerate() {
-            let schema = program
-                .host_import_schemas()
-                .get(index)
-                .and_then(Option::as_ref);
-            let Some(function) = self.catalog.function(&import.name) else {
-                return Err(VmError::UnboundImport(import.name.clone()));
-            };
-            if schema != Some(&HostImportSchema::from_function(&self.catalog, function)) {
-                return Err(VmError::UnboundImport(import.name.clone()));
-            }
-        }
-        self.registry.bind_vm_cached(vm)?;
-        heap::install(
-            &mut vm.host_context(),
-            HeapLimits {
-                roots: ROOT_LIMIT,
-                ..HeapLimits::production()
-            },
-        )
-        .map_err(heap_fault)
+/// Explicit mode selection for an already bound VM, before running it.
+pub(crate) fn install(vm: &mut Vm, collection: Collection) -> Result<(), VmError> {
+    install_runtime(&mut vm.host_context(), collection)
+}
+
+fn install_runtime(host: &mut HostContext<'_>, collection: Collection) -> Result<(), VmError> {
+    if host.scope_state::<RuntimeState>().is_some() {
+        return Err(heap_fault(HeapError::AlreadyInstalled));
     }
+    heap::install(
+        host,
+        HeapLimits {
+            roots: ROOT_LIMIT,
+            ..HeapLimits::production()
+        },
+    )
+    .map_err(heap_fault)?;
+    // Both insertions use the same active scope, and heap::install rejected
+    // any preexisting heap before this state could claim it.
+    host.scope_state_or_insert_with(|| RuntimeState { collection })
+        .map_err(|error| fault(error.to_string()))?;
+    Ok(())
+}
+
+fn runtime_collection(host: &mut HostContext<'_>) -> Result<Collection, VmError> {
+    if let Some(state) = host.scope_state::<RuntimeState>() {
+        checked_heap(host)?;
+        return Ok(state.collection);
+    }
+    // Core's file runner has no pre-run VM callback. Bootstrap its normal
+    // mode on the already bound VM, never via the generic heap defaults.
+    let collection = Collection::Enabled;
+    install_runtime(host, collection)?;
+    Ok(collection)
 }
 
 #[derive(Clone, Copy)]
@@ -146,23 +144,18 @@ impl Op {
 
 struct Adapter {
     op: Op,
-    collection: Collection,
 }
 
 impl HostOwnedFunction for Adapter {
     fn call(&mut self, call: &mut OwnedHostCall<'_>) -> Result<CallOutcome, VmError> {
         let args = call.args().to_vec();
         let mut host = call.vm().host_context();
-        // The generic heap helpers can lazily install a default heap. Exact
-        // owner dispatch must never do so, even after scope teardown.
-        if host.scope_state::<LuaHeap>().is_none() {
-            return Err(fault("Lua host owner heap is not installed"));
-        }
+        let collection = runtime_collection(&mut host)?;
         let value = match (self.op, args.as_slice()) {
             (Op::NewTable, []) => heap::publish_guest(&mut host).map_err(heap_fault)?,
             (Op::SetEdge, [from, key, to]) => set_edge(&mut host, from, key, to)?,
             (Op::SetMetatable, [owner, metatable]) => set_metatable(&mut host, owner, metatable)?,
-            (Op::Collect, [roots]) => collect(&mut host, roots, self.collection)?,
+            (Op::Collect, [roots]) => collect(&mut host, roots, collection)?,
             (Op::RawLen, [value]) => raw_len(&host, value)?,
             (
                 Op::ReturnScalar,
@@ -209,11 +202,12 @@ fn set_edge(
     // number-key operations preflight NaN and the storage/phase limits.
     let write = match (key, class, to) {
         (Value::String(name), GuestClass::Table(target), _) => EdgeWrite::NamedTable(name, target),
-        (
-            Value::String(name),
-            _,
-            Value::Float(_) | Value::Bool(_) | Value::String(_) | Value::Null,
-        ) => EdgeWrite::NamedScalar(name, to),
+        (Value::String(name), _, Value::Bool(_) | Value::String(_) | Value::Null) => {
+            EdgeWrite::NamedScalar(name, to)
+        }
+        (Value::String(name), _, Value::Float(_)) if name.as_ref() == "__mode" => {
+            EdgeWrite::NamedScalar(name, to)
+        }
         (Value::Float(key), GuestClass::Table(target), _) => EdgeWrite::NumberTable(*key, target),
         (Value::Float(key), _, Value::String(_)) => EdgeWrite::NumberString(*key, to),
         (Value::Float(key), _, Value::Null) => EdgeWrite::NumberClear(*key),

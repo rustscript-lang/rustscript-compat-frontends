@@ -5987,6 +5987,11 @@ impl LuaHeap {
         std::mem::take(&mut *self.settlement_journal_trace.borrow_mut())
     }
 
+    #[cfg(test)]
+    pub(crate) fn limits_for_test(&self) -> HeapLimits {
+        self.limits
+    }
+
     /// Current occupancy. Peaks count storage, not only live objects.
     /// Does not collect and does not add scan counts.
     pub fn stats(&self) -> HeapStats {

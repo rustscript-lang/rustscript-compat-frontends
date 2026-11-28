@@ -1,12 +1,14 @@
 //! Runtime owner acceptance using real Core bytecode, without the future planner.
 
-use super::heap::{GuestClass, LuaHeap};
-use super::host_owner::{Collection, Owner, snapshot, table_identity};
+use super::heap::{GuestClass, HeapLimits, LuaHeap};
+use super::host_owner::{Collection, catalog, install, register, snapshot, table_identity};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use vm::bytecode::HostImport;
 use vm::{
-    BuiltinFunction, HostApiBuilder, HostApiCatalog, HostFunctionRegistry, HostFunctionSchema,
-    HostImportSchema, HostParamSchema, HostTypeSchema, OpCode, Program, Value, ValueType, Vm,
-    VmError,
+    BuiltinFunction, CallOutcome, CallReturn, HostApiBuilder, HostApiCatalog, HostFunctionRegistry,
+    HostFunctionSchema, HostImportSchema, HostOwnedFunction, HostParamSchema, HostTypeSchema,
+    OpCode, OwnedHostCall, Program, Value, ValueType, Vm, VmError,
 };
 
 const NAMES: [&str; 6] = [
@@ -156,8 +158,15 @@ impl Code {
 
 fn bind(program: Program, collection: Collection) -> Vm {
     let mut vm = Vm::new(program);
-    Owner::new(collection).unwrap().bind(&mut vm).unwrap();
+    registry().bind_vm_cached(&mut vm).unwrap();
+    install(&mut vm, collection).unwrap();
     vm
+}
+
+fn registry() -> HostFunctionRegistry {
+    let mut registry = HostFunctionRegistry::empty();
+    register(&mut registry).unwrap();
+    registry
 }
 
 fn run(code: Code) -> Vm {
@@ -176,9 +185,8 @@ fn assert_host_error(vm: &mut Vm, expected: &str) {
 
 #[test]
 fn catalog_inventory_is_exact_and_unique() {
-    let owner = Owner::new(Collection::Enabled).unwrap();
     let expected = manifest();
-    let actual = owner.catalog();
+    let actual = &catalog().unwrap();
     assert_eq!(actual.functions(), expected.functions());
     assert_eq!(actual.fingerprint(), expected.fingerprint());
     for (i, name) in NAMES.iter().enumerate() {
@@ -191,8 +199,9 @@ fn catalog_inventory_is_exact_and_unique() {
         );
     }
     let mut exact = Vm::new(Code::default().program(true));
-    owner
-        .bind(&mut exact)
+    let registry = registry();
+    registry
+        .bind_vm_cached(&mut exact)
         .expect("bind all six independently declared schemas");
     let mut changed = Code::default().program(true);
     let mut schemas = changed
@@ -203,15 +212,11 @@ fn catalog_inventory_is_exact_and_unique() {
         .collect::<Vec<_>>();
     schemas[usize::from(LEN)].params[0].schema = HostTypeSchema::String;
     changed = changed.with_host_import_schemas(schemas).unwrap();
-    let error = Owner::new(Collection::Enabled)
-        .unwrap()
-        .bind(&mut Vm::new(changed))
-        .unwrap_err();
+    let error = registry.bind_vm_cached(&mut Vm::new(changed)).unwrap_err();
     assert!(matches!(error, VmError::UnboundImport(name) if name == NAMES[usize::from(LEN)]));
     let mut legacy = Vm::new(Code::default().program(false));
-    Owner::new(Collection::Enabled)
-        .unwrap()
-        .bind(&mut legacy)
+    registry
+        .bind_vm_cached(&mut legacy)
         .expect_err("schema-less import bound");
 
     let mut decoy = HostFunctionRegistry::empty();
@@ -271,10 +276,7 @@ fn all_bindings_share_one_checked_heap_domain() {
         [(0, 1), (1, 1), (2, 1), (3, 1)]
     );
     let before = snapshot(&mut vm);
-    Owner::new(Collection::Disabled)
-        .unwrap()
-        .bind(&mut vm)
-        .expect_err("a second owner bound the same VM");
+    install(&mut vm, Collection::Disabled).expect_err("a second heap was installed in the same VM");
     assert_eq!(snapshot(&mut vm), before);
     assert_eq!(table_identity(&mut vm, &values[0]), Some(identities[0]));
 
@@ -478,4 +480,228 @@ fn weak_table_contents(vm: &mut Vm) -> (Option<(u32, u32)>, [Value; 2]) {
             heap.number_value(weak, 2.0).unwrap(),
         ],
     )
+}
+
+#[test]
+fn float_target_requires_exact_mode_key_before_mutation() {
+    let mut prefix = self_cycles();
+    prefix.load(0);
+    prefix.constant(Value::string("ordinary"));
+    prefix.constant(Value::string("keep"));
+    prefix.host(EDGE);
+    prefix.ignore();
+    let mut control = run(prefix.clone());
+    let before = snapshot(&mut control);
+    let graph = weak_table_contents(&mut control);
+
+    for (valid_owner, key, target, expected) in [
+        (
+            true,
+            Value::string("ordinary"),
+            Value::Float(8.0),
+            "edge target",
+        ),
+        (
+            true,
+            Value::string("__mode\0"),
+            Value::Float(8.0),
+            "edge target",
+        ),
+        (true, Value::Float(1.0), Value::Float(8.0), "edge target"),
+        (
+            false,
+            Value::string("__mode"),
+            Value::Float(8.0),
+            "edge source",
+        ),
+        (true, Value::string("__mode"), Value::Int(8), "edge target"),
+    ] {
+        let mut code = prefix.clone();
+        if valid_owner {
+            code.load(0);
+        } else {
+            code.constant(Value::Null);
+        }
+        code.constant(key);
+        code.constant(target);
+        code.host(EDGE);
+        let mut vm = bind(code.program(true), Collection::Enabled);
+        assert_host_error(&mut vm, expected);
+        assert_eq!(snapshot(&mut vm), before);
+        assert_eq!(weak_table_contents(&mut vm), graph);
+        assert_eq!(named_value(&mut vm, 0, "ordinary"), Value::string("keep"));
+        assert_eq!(named_value(&mut vm, 0, "__mode"), Value::Null);
+        let owner = vm.locals()[0].clone();
+        let target = vm.locals()[2].clone();
+        let (domain, slot, generation) = table_identity(&mut vm, &owner).unwrap();
+        assert_eq!((slot, generation), (0, 1));
+        assert_eq!(table_identity(&mut vm, &target), Some((domain, 2, 1)));
+    }
+
+    prefix.load(1);
+    prefix.constant(Value::string("__mode"));
+    prefix.constant(Value::Float(8.0));
+    prefix.host(EDGE);
+    let mut vm = run(prefix);
+    assert_eq!(named_value(&mut vm, 1, "__mode"), Value::Float(8.0));
+}
+
+fn named_value(vm: &mut Vm, local: usize, name: &str) -> Value {
+    let value = vm.locals()[local].clone();
+    let host = vm.host_context();
+    let heap = host.scope_state::<LuaHeap>().unwrap();
+    let GuestClass::Table(table) = heap.guest_class(&value) else {
+        panic!("expected live table");
+    };
+    heap.named_value(table, name).unwrap()
+}
+
+#[test]
+fn register_appends_to_core_registry_without_binding_or_replacing_hosts() {
+    const CONTROL: &str = "runner::control";
+    let mut builder = HostApiBuilder::new();
+    builder.function(HostFunctionSchema::with_return(
+        CONTROL,
+        vec![],
+        HostTypeSchema::Float,
+    ));
+    let control_catalog = builder.build().unwrap();
+    let schema = HostImportSchema::from_function(
+        &control_catalog,
+        control_catalog.function(CONTROL).unwrap(),
+    );
+    let mut registry = HostFunctionRegistry::new();
+    let binds = Arc::new(AtomicUsize::new(0));
+    registry
+        .register_exact_owned(CONTROL, 0, schema.clone(), {
+            let binds = Arc::clone(&binds);
+            move |_| {
+                binds.fetch_add(1, Ordering::Relaxed);
+                Box::new(Control)
+            }
+        })
+        .unwrap();
+    registry.authorize_registered_builtin_import(CONTROL);
+    registry.register_static(NAMES[usize::from(LEN)], 1, |_, _| {
+        panic!("legacy decoy ran")
+    });
+
+    let append: fn(&mut HostFunctionRegistry) -> vm::VmResult<()> = register;
+    append(&mut registry).unwrap();
+    assert_eq!(binds.load(Ordering::Relaxed), 0);
+
+    let mut code = self_cycles();
+    code.roots(&[0, 1, 2]);
+    code.host(COLLECT);
+    code.ignore();
+    code.load(0);
+    code.host(LEN);
+    code.host(RETURN);
+    code.call(6, 0);
+    let mut program = code.program(true);
+    let mut schemas = program
+        .host_import_schemas()
+        .iter()
+        .cloned()
+        .map(Option::unwrap)
+        .collect::<Vec<_>>();
+    program.imports.push(HostImport {
+        name: CONTROL.into(),
+        arity: 0,
+        return_type: ValueType::Float,
+    });
+    schemas.push(schema);
+    let program = program.with_host_import_schemas(schemas.clone()).unwrap();
+    schemas[usize::from(LEN)].params[0].schema = HostTypeSchema::String;
+    let mut wrong = Vm::new(program.clone().with_host_import_schemas(schemas).unwrap());
+    assert!(
+        matches!(registry.bind_vm_cached(&mut wrong), Err(VmError::UnboundImport(name)) if name == NAMES[usize::from(LEN)])
+    );
+    assert_eq!(binds.load(Ordering::Relaxed), 0);
+    let mut vm = Vm::new(program);
+    registry.bind_vm_cached(&mut vm).unwrap();
+    assert_eq!(binds.load(Ordering::Relaxed), 1);
+    assert!(vm.host_context().scope_state::<LuaHeap>().is_none());
+    vm.run().unwrap();
+    assert_eq!(vm.stack(), &[Value::Float(1.0), Value::Float(37.0)]);
+    assert_eq!(binds.load(Ordering::Relaxed), 1);
+}
+
+struct Control;
+
+impl HostOwnedFunction for Control {
+    fn call(&mut self, _: &mut OwnedHostCall<'_>) -> vm::VmResult<CallOutcome> {
+        Ok(CallOutcome::Return(CallReturn::one(Value::Float(37.0))))
+    }
+}
+
+#[test]
+fn one_exact_heap_is_installed_in_core_owned_vm() {
+    let mut code = self_cycles();
+    code.load(0);
+    code.host(LEN);
+    let program = code.program(true);
+    let registry = registry();
+    for eager in [true, false] {
+        let mut vm = Vm::new(program.clone());
+        registry.bind_vm_cached(&mut vm).unwrap();
+        assert!(vm.host_context().scope_state::<LuaHeap>().is_none());
+        if eager {
+            install(&mut vm, Collection::Enabled).unwrap();
+            assert_eq!(snapshot(&mut vm).0.live_nodes, 0);
+        }
+        vm.run().unwrap();
+        assert_eq!(vm.stack(), &[Value::Float(2.0)]);
+        let host = vm.host_context();
+        assert_eq!(
+            host.scope_state::<LuaHeap>().unwrap().limits_for_test(),
+            HeapLimits {
+                roots: 16,
+                ..HeapLimits::production()
+            }
+        );
+        let before = snapshot(&mut vm);
+        let a = vm.locals()[0].clone();
+        let b = vm.locals()[1].clone();
+        let identity = table_identity(&mut vm, &a).unwrap();
+        assert_eq!(table_identity(&mut vm, &b), Some((identity.0, 1, 1)));
+        for mode in [Collection::Enabled, Collection::Disabled] {
+            assert!(
+                matches!(install(&mut vm, mode), Err(VmError::HostError(message)) if message.contains("already installed"))
+            );
+            assert_eq!(snapshot(&mut vm), before);
+            assert_eq!(table_identity(&mut vm, &a), Some(identity));
+        }
+    }
+
+    let mut incompatible = Vm::new(program);
+    registry.bind_vm_cached(&mut incompatible).unwrap();
+    super::heap::install(&mut incompatible.host_context(), HeapLimits::production()).unwrap();
+    install(&mut incompatible, Collection::Enabled).expect_err("foreign heap was adopted");
+    assert_host_error(&mut incompatible, "already installed");
+    assert_eq!(snapshot(&mut incompatible).0.live_nodes, 0);
+}
+
+#[test]
+fn collection_mode_is_runtime_state_not_registry_state() {
+    let mut code = self_cycles();
+    code.roots(&[0, 1, 2]);
+    code.host(COLLECT);
+    code.ignore();
+    code.load(0);
+    code.host(LEN);
+    let program = code.program(true);
+    let registry = registry();
+    let mut enabled = Vm::new(program.clone());
+    let mut disabled = Vm::new(program);
+    registry.bind_vm_cached(&mut enabled).unwrap();
+    registry.bind_vm_cached(&mut disabled).unwrap();
+    install(&mut enabled, Collection::Enabled).unwrap();
+    install(&mut disabled, Collection::Disabled).unwrap();
+    install(&mut disabled, Collection::Enabled).expect_err("collection mode was replaced");
+    for (mut vm, len, collections) in [(enabled, 1.0, 1), (disabled, 2.0, 0)] {
+        vm.run().unwrap();
+        assert_eq!(vm.stack(), &[Value::Float(len)]);
+        assert_eq!(snapshot(&mut vm).0.collections, collections);
+    }
 }
