@@ -1,0 +1,335 @@
+//! Owns the compiler-private Lua table host catalog and its per-VM heap.
+//! The catalog is read-only to consumers; registry construction and heap
+//! access stay here. No source hook registers these imports.
+
+use super::heap;
+use heap::{GuestClass, HeapError, HeapLimits, LuaHeap, TableRef};
+use vm::{
+    CallOutcome, CallReturn, CapabilityProfile, HostApiBuilder, HostApiCatalog, HostContext,
+    HostFunctionRegistry, HostFunctionSchema, HostImportSchema, HostOwnedFunction, HostParamSchema,
+    HostTypeSchema, OwnedHostCall, ResourceTypeSchema, Value, Vm, VmError,
+};
+
+const ROOT_LIMIT: u32 = 16;
+
+/// Selected by the runtime owner before binding, never via source text.
+#[derive(Clone, Copy)]
+pub(crate) enum Collection {
+    Enabled,
+    Disabled,
+}
+
+/// One catalog and one private registry, consumed when binding a single VM.
+pub(crate) struct Owner {
+    catalog: HostApiCatalog,
+    registry: HostFunctionRegistry,
+}
+
+impl Owner {
+    pub(crate) fn new(collection: Collection) -> Result<Self, VmError> {
+        let mut builder = HostApiBuilder::new();
+        builder.resource(ResourceTypeSchema::new(
+            heap::LuaTableResource::key(),
+            "Lua table",
+        ));
+        for op in Op::ALL {
+            builder.function(op.schema());
+        }
+        let catalog = builder.build().map_err(|error| fault(error.to_string()))?;
+        let mut registry = HostFunctionRegistry::empty();
+        registry.set_capability_profile(CapabilityProfile::deny_all());
+        for op in Op::ALL {
+            let name = op.name();
+            let function = catalog
+                .function(name)
+                .ok_or_else(|| fault("missing Lua host schema"))?;
+            let schema = HostImportSchema::from_function(&catalog, function);
+            let arity =
+                u8::try_from(schema.arity()).map_err(|_| fault("Lua host arity overflow"))?;
+            registry.register_exact_owned(name, arity, schema, move |_| {
+                Box::new(Adapter { op, collection })
+            })?;
+            registry.authorize_registered_builtin_import(name);
+        }
+        Ok(Self { catalog, registry })
+    }
+
+    pub(crate) fn catalog(&self) -> &HostApiCatalog {
+        &self.catalog
+    }
+
+    pub(crate) fn bind(self, vm: &mut Vm) -> Result<(), VmError> {
+        if vm.host_context().scope_state::<LuaHeap>().is_some() {
+            return Err(heap_fault(HeapError::AlreadyInstalled));
+        }
+        // Require an exact schema even if Core's legacy import mode could
+        // resolve a unique name and arity. Only this catalog is bindable.
+        let program = vm.program();
+        for (index, import) in program.imports.iter().enumerate() {
+            let schema = program
+                .host_import_schemas()
+                .get(index)
+                .and_then(Option::as_ref);
+            let Some(function) = self.catalog.function(&import.name) else {
+                return Err(VmError::UnboundImport(import.name.clone()));
+            };
+            if schema != Some(&HostImportSchema::from_function(&self.catalog, function)) {
+                return Err(VmError::UnboundImport(import.name.clone()));
+            }
+        }
+        self.registry.bind_vm_cached(vm)?;
+        heap::install(
+            &mut vm.host_context(),
+            HeapLimits {
+                roots: ROOT_LIMIT,
+                ..HeapLimits::production()
+            },
+        )
+        .map_err(heap_fault)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Op {
+    NewTable,
+    SetEdge,
+    SetMetatable,
+    Collect,
+    RawLen,
+    ReturnScalar,
+}
+
+impl Op {
+    const ALL: [Self; 6] = [
+        Self::NewTable,
+        Self::SetEdge,
+        Self::SetMetatable,
+        Self::Collect,
+        Self::RawLen,
+        Self::ReturnScalar,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::NewTable => "lua_internal::new_table",
+            Self::SetEdge => "lua_internal::set_edge",
+            Self::SetMetatable => "lua_internal::set_metatable",
+            Self::Collect => "lua_internal::collect",
+            Self::RawLen => "lua_internal::raw_len",
+            Self::ReturnScalar => "lua_internal::return_scalar",
+        }
+    }
+
+    fn schema(self) -> HostFunctionSchema {
+        use HostTypeSchema::{Float, Unknown};
+        // These are private Plan A carriers, not a public dynamic host API.
+        // Core has no schema for an identity-checked issued Lua array; each
+        // adapter validates the precise admitted shapes at dispatch.
+        let (params, result): (&[&str], _) = match self {
+            Self::NewTable => (&[], Unknown),
+            Self::SetEdge => (&["from", "key", "to"], Unknown),
+            Self::SetMetatable => (&["owner", "metatable"], Unknown),
+            Self::Collect => (&["roots"], Float),
+            Self::RawLen => (&["value"], Float),
+            Self::ReturnScalar => (&["value"], Unknown),
+        };
+        HostFunctionSchema::with_return(
+            self.name(),
+            params
+                .iter()
+                .map(|name| HostParamSchema::value(*name, Unknown))
+                .collect(),
+            result,
+        )
+    }
+}
+
+struct Adapter {
+    op: Op,
+    collection: Collection,
+}
+
+impl HostOwnedFunction for Adapter {
+    fn call(&mut self, call: &mut OwnedHostCall<'_>) -> Result<CallOutcome, VmError> {
+        let args = call.args().to_vec();
+        let mut host = call.vm().host_context();
+        // The generic heap helpers can lazily install a default heap. Exact
+        // owner dispatch must never do so, even after scope teardown.
+        if host.scope_state::<LuaHeap>().is_none() {
+            return Err(fault("Lua host owner heap is not installed"));
+        }
+        let value = match (self.op, args.as_slice()) {
+            (Op::NewTable, []) => heap::publish_guest(&mut host).map_err(heap_fault)?,
+            (Op::SetEdge, [from, key, to]) => set_edge(&mut host, from, key, to)?,
+            (Op::SetMetatable, [owner, metatable]) => set_metatable(&mut host, owner, metatable)?,
+            (Op::Collect, [roots]) => collect(&mut host, roots, self.collection)?,
+            (Op::RawLen, [value]) => raw_len(&host, value)?,
+            (
+                Op::ReturnScalar,
+                [value @ (Value::Float(_) | Value::String(_) | Value::Bool(_) | Value::Null)],
+            ) => value.clone(),
+            (Op::ReturnScalar, [_]) => return Err(fault("return_scalar requires a Lua scalar")),
+            (op, _) => return Err(fault(format!("invalid argument count for {}", op.name()))),
+        };
+        Ok(CallOutcome::Return(CallReturn::one(value)))
+    }
+}
+
+fn fault(message: impl Into<String>) -> VmError {
+    VmError::HostError(message.into())
+}
+
+fn heap_fault(error: HeapError) -> VmError {
+    fault(error.to_string())
+}
+
+fn checked_heap<'a>(host: &'a HostContext<'_>) -> Result<&'a LuaHeap, VmError> {
+    host.scope_state::<LuaHeap>()
+        .ok_or_else(|| fault("Lua host owner heap is not installed"))
+}
+
+fn checked_table(heap: &LuaHeap, value: &Value, error: &'static str) -> Result<TableRef, VmError> {
+    match heap.guest_class(value) {
+        GuestClass::Table(table) => Ok(table),
+        _ => Err(fault(error)),
+    }
+}
+
+fn set_edge(
+    host: &mut HostContext<'_>,
+    from: &Value,
+    key: &Value,
+    to: &Value,
+) -> Result<Value, VmError> {
+    let heap = checked_heap(host)?;
+    let from = checked_table(heap, from, "edge source is not a live Lua table")?;
+    let class = heap.guest_class(to);
+    let issued = heap.issued_value(from).map_err(heap_fault)?;
+    // Determine the full write before entering the mutation. The heap's
+    // number-key operations preflight NaN and the storage/phase limits.
+    let write = match (key, class, to) {
+        (Value::String(name), GuestClass::Table(target), _) => EdgeWrite::NamedTable(name, target),
+        (
+            Value::String(name),
+            _,
+            Value::Float(_) | Value::Bool(_) | Value::String(_) | Value::Null,
+        ) => EdgeWrite::NamedScalar(name, to),
+        (Value::Float(key), GuestClass::Table(target), _) => EdgeWrite::NumberTable(*key, target),
+        (Value::Float(key), _, Value::String(_)) => EdgeWrite::NumberString(*key, to),
+        (Value::Float(key), _, Value::Null) => EdgeWrite::NumberClear(*key),
+        (Value::String(_) | Value::Float(_), _, _) => {
+            return Err(fault("edge target is not an admitted Lua value"));
+        }
+        _ => return Err(fault("edge key is not a Lua string or number")),
+    };
+    heap::with_heap(host, |heap| match write {
+        EdgeWrite::NamedTable(name, target) => heap.set_named_edge(from, name, target),
+        EdgeWrite::NamedScalar(name, value) => heap.set_named_scalar(from, name, value.clone()),
+        EdgeWrite::NumberTable(key, target) => heap.set_number_edge(from, key, target),
+        EdgeWrite::NumberString(key, value) => heap.set_number_scalar(from, key, value.clone()),
+        EdgeWrite::NumberClear(key) => heap.clear_number_edge(from, key),
+    })
+    .map_err(heap_fault)?;
+    Ok(issued)
+}
+
+enum EdgeWrite<'a> {
+    NamedTable(&'a str, TableRef),
+    NamedScalar(&'a str, &'a Value),
+    NumberTable(f64, TableRef),
+    NumberString(f64, &'a Value),
+    NumberClear(f64),
+}
+
+fn set_metatable(
+    host: &mut HostContext<'_>,
+    owner: &Value,
+    metatable: &Value,
+) -> Result<Value, VmError> {
+    let heap = checked_heap(host)?;
+    let owner = checked_table(heap, owner, "metatable owner is not a live Lua table")?;
+    let metatable = match metatable {
+        Value::Null => None,
+        value => Some(checked_table(
+            heap,
+            value,
+            "metatable target is not a live Lua table",
+        )?),
+    };
+    let issued = heap.issued_value(owner).map_err(heap_fault)?;
+    heap::with_heap(host, |heap| heap.set_metatable(owner, metatable)).map_err(heap_fault)?;
+    Ok(issued)
+}
+
+fn raw_len(host: &HostContext<'_>, value: &Value) -> Result<Value, VmError> {
+    let length = match value {
+        Value::String(text) => text.len() as f64,
+        Value::Bytes(bytes) => bytes.len() as f64,
+        value => {
+            let heap = checked_heap(host)?;
+            let table = checked_table(heap, value, "rawlen operand is not a live Lua table")?;
+            heap.raw_sequence_len(table).map_err(heap_fault)?
+        }
+    };
+    Ok(Value::Float(length))
+}
+
+fn collect(
+    host: &mut HostContext<'_>,
+    roots: &Value,
+    collection: Collection,
+) -> Result<Value, VmError> {
+    let Value::Array(values) = roots else {
+        return Err(fault("collection requires a packed root set"));
+    };
+    let width = u32::try_from(values.len()).map_err(|_| fault("collection root limit exceeded"))?;
+    if width > ROOT_LIMIT {
+        return Err(fault("collection root limit exceeded"));
+    }
+
+    let heap = checked_heap(host)?;
+    let mut tables = Vec::with_capacity(values.len());
+    for value in values.iter() {
+        let table = checked_table(heap, value, "collection requires a live table root")?;
+        if tables.contains(&table) {
+            return Err(fault("duplicate root in collection"));
+        }
+        tables.push(table);
+    }
+    if matches!(collection, Collection::Disabled) {
+        return Ok(Value::Float(0.0));
+    }
+    if tables.is_empty() {
+        heap::collect(host).map_err(heap_fault)?;
+    } else {
+        let frame = heap::with_heap(host, |heap| {
+            let frame = heap.enter_roots(width)?;
+            for (index, table) in (0..width).zip(tables) {
+                if let Err(error) = heap.write_root(frame, index, table) {
+                    heap.leave_roots(frame)?;
+                    return Err(error);
+                }
+            }
+            Ok(frame)
+        })
+        .map_err(heap_fault)?;
+        let result = heap::collect(host);
+        heap::with_heap(host, |heap| heap.leave_roots(frame)).map_err(heap_fault)?;
+        result.map_err(heap_fault)?;
+    }
+    Ok(Value::Float(0.0))
+}
+
+#[cfg(test)]
+pub(super) fn snapshot(vm: &mut Vm) -> (heap::HeapStats, heap::ScanMeter, usize) {
+    let host = vm.host_context();
+    let heap = checked_heap(&host).expect("owner heap");
+    (heap.stats(), heap.scan_meter(), host.resource_count())
+}
+
+#[cfg(test)]
+pub(super) fn table_identity(vm: &mut Vm, value: &Value) -> Option<(u64, u32, u32)> {
+    let host = vm.host_context();
+    let table = checked_table(checked_heap(&host).ok()?, value, "not a table").ok()?;
+    Some((table.domain(), table.slot(), table.generation()))
+}

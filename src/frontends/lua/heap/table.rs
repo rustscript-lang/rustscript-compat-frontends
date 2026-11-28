@@ -2045,6 +2045,7 @@ impl LuaHeap {
             pending_gc_edge_trace: std::cell::RefCell::new(Vec::new()),
             #[cfg(test)]
             pending_live_trace: LiveTrace::new(),
+            #[cfg(test)]
             pending_offer_trace: LiveTrace::new(),
             #[cfg(test)]
             owner_verification_trace: std::cell::RefCell::new(Vec::new()),
