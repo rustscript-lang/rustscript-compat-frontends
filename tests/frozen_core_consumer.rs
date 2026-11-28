@@ -208,6 +208,103 @@ mod lua_cli {
     use super::*;
 
     #[test]
+    fn strict_float_producer_halts_at_all_widths() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-float-producer");
+        for (file, expected) in [
+            ("w1.lua", "[String(\"producer-float:w1\")]"),
+            ("w2.lua", "[String(\"producer-float:w2\")]"),
+            ("w3.lua", "[String(\"producer-float:w3\")]"),
+        ] {
+            assert_halted(
+                &run_cli(|cmd| {
+                    cmd.arg(fixtures.join(file));
+                }),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn strict_float_producer_stages_ordered_effects_once() {
+        let source = include_str!("fixtures/luajit/strict-float-producer/order.lua");
+        let path = manifest_dir().join("tests/fixtures/luajit/strict-float-producer/order.lua");
+        assert_halted(
+            &run_cli(|cmd| {
+                cmd.arg(path);
+            }),
+            "[String(\"producer-float:order\")]",
+        );
+        for (case, args) in [
+            ("reversed", r#"collectgarbage("collect"), rawlen(weak)"#),
+            ("late", r#"collectgarbage("collect") + rawlen(weak), 0"#),
+            (
+                "duplicated",
+                r#"rawlen(weak) + rawlen(weak), collectgarbage("collect")"#,
+            ),
+            ("suppressed", "rawlen(weak), 0"),
+        ] {
+            let changed = source.replace(r#"rawlen(weak), collectgarbage("collect")"#, args);
+            assert_ne!(changed, source);
+            let path = control_file(&format!("producer-{case}.lua"), changed.as_bytes());
+            assert_halted(
+                &run_cli(|cmd| {
+                    cmd.arg(path);
+                }),
+                "[String(\"producer-float:failed\")]",
+            );
+        }
+    }
+
+    #[test]
+    fn strict_float_producer_width_controls_halt_with_failure() {
+        let source = include_str!("fixtures/luajit/strict-float-producer/w3.lua");
+        for (case, before, after) in [
+            (
+                "first-result",
+                "return state - phase,",
+                "return state - phase + 1,",
+            ),
+            ("argument-order", "produce(10, phase)", "produce(phase, 10)"),
+            ("missing-break", "        break", "        ;"),
+        ] {
+            let changed = source.replace(before, after);
+            assert_ne!(changed, source);
+            let path = control_file(&format!("producer-{case}.lua"), changed.as_bytes());
+            assert_halted(
+                &run_cli(|cmd| {
+                    cmd.arg(path);
+                }),
+                "[String(\"producer-float:failed\")]",
+            );
+        }
+    }
+
+    #[test]
+    fn strict_float_producer_refuses_unsealed_shapes() {
+        let base = "local function p(x, y) return x, y end\n";
+        for (case, source) in [
+            ("capture", "local t = {}\nlocal function p(x,y) return x, t end\nlocal a,b = p(1,2)\nreturn 'unexpected'".to_string()),
+            ("null", "local function p(x,y) if x < y then return x else return nil end end\nlocal a = p(1,2)\nreturn 'unexpected'".to_string()),
+            ("float-bool", "local function p(x,y) return x, false end\nlocal a = p(1,2)\nreturn 'unexpected'".to_string()),
+            ("fallthrough", "local function p(x,y) if x < y then return x end end\nlocal a = p(1,2)\nreturn 'unexpected'".to_string()),
+            ("generic-for", format!("{base}for a in p,1,2 do break end\nlocal b = p(1,2)\nreturn 'unexpected'")),
+            ("missing", format!("{base}local a,b,c = p(1,2)\nreturn 'unexpected'")),
+            ("alias", format!("{base}local q = p\nlocal a = q(1,2)\nreturn 'unexpected'")),
+            ("assign", format!("{base}p = 1\nlocal a = p(1,2)\nreturn 'unexpected'")),
+            ("escape", format!("{base}local a = p(1,2)\nreturn p")),
+            ("second-call", format!("{base}local a = p(1,2)\nlocal b = p(2,1)\nreturn 'unexpected'")),
+            ("second-function", format!("{base}local function q(x,y) return x end\nlocal a = p(1,2)\nreturn 'unexpected'")),
+            ("hidden-by-branch", format!("{base}if false then local a = p(1,2) end\nreturn 'unexpected'")),
+            ("non-progress", format!("{base}local i = 0\nwhile i < 4 do\n i = i + 0\n local a = p(1,2)\nend\nreturn 'unexpected'")),
+        ] {
+            let path = control_file(&format!("producer-refuse-{case}.lua"), source.as_bytes());
+            let result = run_cli(|cmd| { cmd.arg(path); });
+            assert_eq!(result.status.code(), Some(1), "{case}: {}", result.stderr);
+            assert!(result.stdout.is_empty() && result.stderr.contains("Plan refusal"), "{case}: {}", result.stderr);
+        }
+    }
+
+    #[test]
     fn strict_file_runner_refuses_unsealed_userdata_shapes() {
         for (name, source, reason) in [
             ("true", "local p = newproxy(true)", "literal false"),

@@ -7,7 +7,10 @@
 
 use std::collections::HashMap;
 
-use vm::compiler::ir::{ResolvedHostCall, ResolvedHostParam};
+use vm::BuiltinFunction;
+use vm::compiler::ir::{FunctionImpl, ResolvedHostCall, ResolvedHostParam};
+
+use super::plan::producer::{Float, Located, Producer, Root, Terminal, Test};
 use vm::{
     AssignmentKind, Expr, FrontendIr, HostImportSchema, HostTypeSchema, LocalIrBuilder, LocalSlot,
     Stmt, TypeSchema, ValueType,
@@ -56,6 +59,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         .map_err(|error| EmitError::PlanInvalid(error.kind))?;
     let mut emitter = Emitter::new(plan, imports)?;
     emitter.emit_block(plan.chunk())?;
+    if let Some(producer) = plan.producer() {
+        return emitter.emit_producer(producer);
+    }
     emitter.finish()
 }
 
@@ -68,6 +74,7 @@ struct Emitter<'a> {
     ignored_initialized: bool,
     stmts: Vec<Stmt>,
     instructions: u32,
+    producer_temps: u32,
 }
 
 impl<'a> Emitter<'a> {
@@ -91,18 +98,33 @@ impl<'a> Emitter<'a> {
             ignored_initialized: false,
             stmts: Vec::new(),
             instructions: 0,
+            producer_temps: 0,
         })
     }
 
-    fn finish(mut self) -> Result<FrontendIr, EmitError> {
+    fn finish(self) -> Result<FrontendIr, EmitError> {
+        self.finish_with(None)
+    }
+
+    fn finish_with(
+        mut self,
+        producer: Option<(u16, TypeSchema, FunctionImpl)>,
+    ) -> Result<FrontendIr, EmitError> {
         let mut ir = self.builder.finish(std::mem::take(&mut self.stmts));
+        if let Some((index, schema, implementation)) = producer {
+            let decl = &mut ir.functions[index as usize];
+            decl.arg_schemas = vec![Some(TypeSchema::Float); 2];
+            decl.return_type = ValueType::Array;
+            decl.return_schema = Some(schema);
+            ir.function_impls.insert(index, implementation);
+        }
         for decl in &mut ir.functions {
             if let Some(import) = self.imports.iter().find(|import| import.name == decl.name) {
                 decl.return_type = coarse_value_type(&import.return_type);
                 decl.return_schema = None;
             }
         }
-        if self.instructions != self.plan.budget().instructions {
+        if self.plan.producer().is_none() && self.instructions != self.plan.budget().instructions {
             return Err(EmitError::BudgetMismatch {
                 counter: "instructions",
                 planned: self.plan.budget().instructions,
@@ -118,6 +140,199 @@ impl<'a> Emitter<'a> {
             });
         }
         Ok(ir)
+    }
+
+    fn emit_producer(mut self, plan: &Producer) -> Result<FrontendIr, EmitError> {
+        let line = self.line(plan.span)?;
+        const NAME: &str = "__strict_float_producer";
+        self.builder
+            .declare_function(NAME, Some(2))
+            .map_err(|e| EmitError::Builder(e.message))?;
+        let index = self
+            .builder
+            .function_index(NAME)
+            .ok_or_else(|| EmitError::Builder(NAME.into()))?;
+        let params = plan
+            .params
+            .map(|p| self.declare_slot(p))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let lexical = self.declare_slot(plan.binding)?;
+        self.stmts
+            .push(bind(lexical, None, Expr::FunctionRef(index, vec![]), line));
+        let schema = TypeSchema::ArrayTuple(vec![TypeSchema::Float; plan.width]);
+        let root = self.producer_body(&plan.body, lexical, &schema)?;
+        self.stmts.extend(root);
+        let result = self.terminal(&plan.result, &mut |_, value| {
+            Ok(Expr::String(value.clone()))
+        })?;
+        let result = self.call_expr(self.call(plan.finish)?, vec![result], None)?;
+        self.stmts.push(Stmt::Expr {
+            expr: result,
+            line: self.line(plan.finish_span)?,
+        });
+        let mut body_stmts = Vec::new();
+        for (span, id, value) in &plan.callee.0 {
+            body_stmts.push(bind(
+                self.declare_slot(*id)?,
+                Some(TypeSchema::Float),
+                self.float(value)?,
+                self.line(*span)?,
+            ));
+        }
+        // Declare the merge carrier before either branch. Each leaf returns
+        // a separately declared carrier of exactly the same TupleW schema.
+        let merge = self.producer_slot()?;
+        let body_expr = self.terminal(&plan.callee.1, &mut |this, values| {
+            let mut stmts = Vec::with_capacity(values.len() + 1);
+            let mut prefix = Vec::with_capacity(plan.width);
+            for (i, value) in values.iter().enumerate() {
+                let slot = this.producer_slot()?;
+                stmts.push(bind(
+                    slot,
+                    Some(TypeSchema::Float),
+                    this.float(value)?,
+                    line,
+                ));
+                if i < plan.width {
+                    prefix.push(Expr::Var(slot));
+                }
+            }
+            let carrier = this.producer_slot()?;
+            stmts.push(bind(
+                carrier,
+                Some(schema.clone()),
+                pack_array(prefix),
+                line,
+            ));
+            Ok(Expr::Block {
+                stmts,
+                expr: Box::new(Expr::Var(carrier)),
+            })
+        })?;
+        body_stmts.push(bind(merge, Some(schema.clone()), body_expr, line));
+        let implementation = FunctionImpl {
+            param_slots: params,
+            capture_copies: vec![],
+            body_stmts,
+            body_expr: Expr::Var(merge),
+            body_expr_line: line,
+        };
+        self.finish_with(Some((index, schema, implementation)))
+    }
+
+    fn producer_slot(&mut self) -> Result<LocalSlot, EmitError> {
+        let name = format!("__producer_temp_{}", self.producer_temps);
+        self.producer_temps += 1;
+        self.builder
+            .alloc_local_named(&name)
+            .map_err(|e| EmitError::Builder(e.message))
+    }
+
+    fn float(&mut self, expr: &Float) -> Result<Expr, EmitError> {
+        Ok(match expr {
+            Float::Literal(v) => Expr::Float(*v),
+            Float::Local(id) => Expr::Var(self.binding_slot(*id)?),
+            Float::Host(value) => self.emit_expr(value)?,
+            Float::Add(a, b) => Expr::Add(Box::new(self.float(a)?), Box::new(self.float(b)?)),
+            Float::Sub(a, b) => Expr::Sub(Box::new(self.float(a)?), Box::new(self.float(b)?)),
+        })
+    }
+
+    fn test(&mut self, value: &Test) -> Result<Expr, EmitError> {
+        Ok(match value {
+            Test::Literal(v) => Expr::Bool(*v),
+            Test::Eq(a, b) => Expr::Eq(Box::new(self.float(a)?), Box::new(self.float(b)?)),
+            Test::Lt(a, b) => Expr::Lt(Box::new(self.float(a)?), Box::new(self.float(b)?)),
+            Test::Not(v) => Expr::Not(Box::new(self.test(v)?)),
+            Test::And(a, b) => Expr::And(Box::new(self.test(a)?), Box::new(self.test(b)?)),
+            Test::Or(a, b) => Expr::Or(Box::new(self.test(a)?), Box::new(self.test(b)?)),
+        })
+    }
+
+    fn terminal<T>(
+        &mut self,
+        node: &Terminal<T>,
+        emit_leaf: &mut impl FnMut(&mut Self, &T) -> Result<Expr, EmitError>,
+    ) -> Result<Expr, EmitError> {
+        Ok(match node {
+            Terminal::Value(value) => emit_leaf(self, value)?,
+            Terminal::Branch(cond, a, b) => Expr::IfElse {
+                condition: Box::new(self.test(cond)?),
+                then_expr: Box::new(self.terminal(a, emit_leaf)?),
+                else_expr: Box::new(self.terminal(b, emit_leaf)?),
+            },
+        })
+    }
+
+    fn producer_body(
+        &mut self,
+        body: &[Located],
+        lexical: LocalSlot,
+        schema: &TypeSchema,
+    ) -> Result<Vec<Stmt>, EmitError> {
+        let mut stmts = Vec::new();
+        for (span, stmt) in body {
+            let line = self.line(*span)?;
+            let stmt = match stmt {
+                Root::Let(id, v) => bind(
+                    self.declare_slot(*id)?,
+                    Some(TypeSchema::Float),
+                    self.float(v)?,
+                    line,
+                ),
+                Root::Set(id, v) => Stmt::Assign {
+                    kind: AssignmentKind::Set,
+                    index: self.binding_slot(*id)?,
+                    expr: self.float(v)?,
+                    line,
+                },
+                Root::Invoke(names, args) => {
+                    let mut staged = Vec::new();
+                    for arg in args {
+                        let slot = self.producer_slot()?;
+                        stmts.push(bind(slot, Some(TypeSchema::Float), self.float(arg)?, line));
+                        staged.push(Expr::Var(slot));
+                    }
+                    let tuple = self.producer_slot()?;
+                    stmts.push(bind(
+                        tuple,
+                        Some(schema.clone()),
+                        Expr::LocalCall(lexical, vec![], staged, None),
+                        line,
+                    ));
+                    for (i, name) in names.iter().enumerate() {
+                        stmts.push(bind(
+                            self.declare_slot(*name)?,
+                            Some(TypeSchema::Float),
+                            Expr::Call(
+                                BuiltinFunction::Get.call_index(),
+                                vec![],
+                                vec![Expr::Var(tuple), Expr::Int(i as i64)],
+                                None,
+                                None,
+                            ),
+                            line,
+                        ));
+                    }
+                    continue;
+                }
+                Root::If(cond, a, b) => Stmt::IfElse {
+                    condition: self.test(cond)?,
+                    then_branch: self.producer_body(a, lexical, schema)?,
+                    else_branch: self.producer_body(b, lexical, schema)?,
+                    line,
+                },
+                Root::While(cond, body) => Stmt::While {
+                    condition: self.test(cond)?,
+                    body: self.producer_body(body, lexical, schema)?,
+                    line,
+                },
+                Root::Break => Stmt::Break { line },
+            };
+            stmts.push(stmt);
+        }
+        Ok(stmts)
     }
 
     fn emit_block(&mut self, block: &BlockPlan) -> Result<(), EmitError> {
@@ -364,6 +579,15 @@ impl<'a> Emitter<'a> {
 }
 
 // Binding IDs were capped at sealing, far below Float's exact integer limit.
+fn bind(index: LocalSlot, declared_schema: Option<TypeSchema>, expr: Expr, line: u32) -> Stmt {
+    Stmt::Let {
+        index,
+        declared_schema,
+        expr,
+        line,
+    }
+}
+
 fn binding_literal(binding: BindingId) -> Expr {
     Expr::Float(binding as f64)
 }

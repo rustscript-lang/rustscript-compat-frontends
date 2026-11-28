@@ -16,6 +16,9 @@ use vm::{HostApiCatalog, HostFunctionSchema, HostImportSchema, HostTypeSchema};
 use super::analysis::{self, AdmittedUnit, PhysicalMap};
 use super::{ast, resolve};
 
+#[path = "plan/producer.rs"]
+pub(super) mod producer;
+
 /// Exact resolver declaration index. A plan binding, a use and a collection
 /// root all carry this identity; the planner never invents a second numbering.
 pub type BindingId = usize;
@@ -264,6 +267,7 @@ impl BuiltinOp {
                 Self::RawGetObject | Self::NextIsEmpty | Self::UserdataRawEqualNumber
             ),
             SiteOrigin::ReturnNilComparison => self == Self::NextIsEmpty,
+            SiteOrigin::ProducerFloat => matches!(self, Self::RawLen | Self::CollectGarbageCollect),
         }
     }
 }
@@ -535,6 +539,7 @@ pub enum SiteOrigin {
     CallStatement,
     ReturnValue,
     ReturnNilComparison,
+    ProducerFloat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1418,8 +1423,8 @@ fn scan_shadowed_builtin_calls(unit: &Unit<'_>, profile: &Profile) -> Result<(),
     walk_block(unit, profile, &unit.chunk().body)
 }
 
-struct Planner<'a> {
-    unit: &'a Unit<'a>,
+struct Planner<'a, 'u> {
+    unit: &'u Unit<'u>,
     catalog: &'a HostApiCatalog,
     profile: &'a Profile,
     budget: Budget,
@@ -1465,6 +1470,7 @@ pub struct PlannedUnit {
     calls: Vec<HostCallPlan>,
     budget: Budget,
     positions: Positions,
+    producer: Option<producer::Producer>,
     _seal: Seal,
 }
 
@@ -1472,6 +1478,10 @@ pub struct PlannedUnit {
 struct Seal;
 
 impl PlannedUnit {
+    pub(super) fn producer(&self) -> Option<&producer::Producer> {
+        self.producer.as_ref()
+    }
+
     #[cfg(test)]
     pub fn profile_id(&self) -> &'static str {
         self.profile_id
@@ -1529,6 +1539,15 @@ pub(super) fn seal_source(
 ) -> Result<PlannedUnit, PlanError> {
     let profile = s1a_profile();
     let unit = analyze_with_caps(source, profile.caps)?;
+    if unit
+        .chunk()
+        .body
+        .stmts
+        .iter()
+        .any(|stmt| matches!(stmt, ast::Stmt::LocalFunction { .. }))
+    {
+        return producer::seal(&unit, catalog, profile);
+    }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
 }
@@ -1572,39 +1591,52 @@ fn build_draft<'u>(
     }
     let max_roots = profile.caps.collection_roots.min(S1A_ROOT_SLOTS);
     scan_shadowed_builtin_calls(unit, profile)?;
-    let mut planner = Planner {
-        unit,
-        catalog,
-        profile,
-        budget: Budget {
-            source_bytes: unit.source_len(),
-            ..Budget::default()
-        },
-        bindings: Vec::new(),
-        sites: Vec::new(),
-        calls: Vec::new(),
-        scopes: Vec::new(),
-        block_depth: 0,
-        max_roots,
-        ignored_slot_charged: false,
-    };
+    let mut planner = Planner::new(unit, catalog, profile, max_roots);
     let chunk = planner.plan_block(&unit.chunk().body, true)?;
-    Ok(PlanDraft {
-        profile_id: profile.id,
-        caps: profile.caps,
-        chunk,
-        bindings: planner.bindings,
-        sites: planner.sites,
-        calls: planner.calls,
-        budget: planner.budget,
-        positions: unit.positions.clone(),
-        unit,
-        #[cfg(test)]
-        target_overrides: Vec::new(),
-    })
+    Ok(planner.into_draft(chunk))
 }
 
-impl<'a> Planner<'a> {
+impl<'a, 'u> Planner<'a, 'u> {
+    fn new(
+        unit: &'u Unit<'u>,
+        catalog: &'a HostApiCatalog,
+        profile: &'a Profile,
+        max_roots: u32,
+    ) -> Self {
+        Self {
+            unit,
+            catalog,
+            profile,
+            budget: Budget {
+                source_bytes: unit.source_len(),
+                ..Budget::default()
+            },
+            bindings: Vec::new(),
+            sites: Vec::new(),
+            calls: Vec::new(),
+            scopes: Vec::new(),
+            block_depth: 0,
+            max_roots,
+            ignored_slot_charged: false,
+        }
+    }
+
+    fn into_draft(self, chunk: BlockPlan) -> PlanDraft<'u> {
+        PlanDraft {
+            profile_id: self.profile.id,
+            caps: self.profile.caps,
+            chunk,
+            bindings: self.bindings,
+            sites: self.sites,
+            calls: self.calls,
+            budget: self.budget,
+            positions: self.unit.positions.clone(),
+            unit: self.unit,
+            #[cfg(test)]
+            target_overrides: Vec::new(),
+        }
+    }
+
     fn err(&self, span: ast::Span, kind: PlanErrorKind) -> PlanError {
         error(self.unit, Phase::Plan, span, kind)
     }
@@ -2237,6 +2269,9 @@ impl<'a> Planner<'a> {
             }
             return Err(self.unsupported_call(*callee_span, "unknown callee"));
         };
+        if origin == SiteOrigin::ProducerFloat && !rule.op.admits_origin(origin) {
+            return Err(self.unsupported_call(*span, "producer Float host expression"));
+        }
         if !rule.op.admits_origin(origin) {
             match rule.op {
                 BuiltinOp::RawGetObject => {
@@ -3196,76 +3231,80 @@ fn validate_block_exprs(
     Ok(())
 }
 
-fn validate_site_references(unit: &Unit<'_>, draft: &PlanDraft<'_>) -> Result<(), PlanError> {
+fn validate_site_references(
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
+    extra: &[ExprPlan],
+) -> Result<(), PlanError> {
+    fn visit(
+        unit: &Unit<'_>,
+        draft: &PlanDraft<'_>,
+        expr: &ExprPlan,
+        counts: &mut [u8],
+    ) -> Result<(), PlanError> {
+        match expr {
+            ExprPlan::Call { span, site }
+            | ExprPlan::NextIsEmpty {
+                call_span: span,
+                site,
+                ..
+            } => {
+                let Some(planned) = draft.sites.get(*site as usize) else {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        *span,
+                        PlanErrorKind::OutOfRangeReference {
+                            what: "site",
+                            value: u64::from(*site),
+                            len: u32::try_from(draft.sites.len()).unwrap_or(u32::MAX),
+                        },
+                    ));
+                };
+                if planned.id != *site {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        *span,
+                        PlanErrorKind::MissingSiteReference { site: *site },
+                    ));
+                }
+                counts[*site as usize] = counts[*site as usize].saturating_add(1);
+                // This grammar has no nested call in a callee or argument.
+                // Do not follow corrupted indices recursively.
+                if std::iter::once(&planned.callee)
+                    .chain(&planned.args)
+                    .any(|expr| {
+                        matches!(expr, ExprPlan::Call { .. } | ExprPlan::NextIsEmpty { .. })
+                    })
+                {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        *span,
+                        PlanErrorKind::MissingSiteReference { site: *site },
+                    ));
+                }
+                Ok(())
+            }
+            ExprPlan::Table { .. }
+            | ExprPlan::String { .. }
+            | ExprPlan::Number { .. }
+            | ExprPlan::Bool { .. }
+            | ExprPlan::Nil { .. }
+            | ExprPlan::Local { .. }
+            | ExprPlan::GlobalName { .. }
+            | ExprPlan::AllocUserdataLocal { .. }
+            | ExprPlan::UserdataLocal { .. }
+            | ExprPlan::UserdataNumberIndex { .. } => Ok(()),
+        }
+    }
     fn walk(
         unit: &Unit<'_>,
         draft: &PlanDraft<'_>,
         block: &BlockPlan,
         counts: &mut [u8],
     ) -> Result<(), PlanError> {
-        fn visit(
-            unit: &Unit<'_>,
-            draft: &PlanDraft<'_>,
-            expr: &ExprPlan,
-            counts: &mut [u8],
-        ) -> Result<(), PlanError> {
-            match expr {
-                ExprPlan::Call { span, site }
-                | ExprPlan::NextIsEmpty {
-                    call_span: span,
-                    site,
-                    ..
-                } => {
-                    let Some(planned) = draft.sites.get(*site as usize) else {
-                        return Err(error(
-                            unit,
-                            Phase::Validate,
-                            *span,
-                            PlanErrorKind::OutOfRangeReference {
-                                what: "site",
-                                value: u64::from(*site),
-                                len: u32::try_from(draft.sites.len()).unwrap_or(u32::MAX),
-                            },
-                        ));
-                    };
-                    if planned.id != *site {
-                        return Err(error(
-                            unit,
-                            Phase::Validate,
-                            *span,
-                            PlanErrorKind::MissingSiteReference { site: *site },
-                        ));
-                    }
-                    counts[*site as usize] = counts[*site as usize].saturating_add(1);
-                    // This grammar has no nested call in a callee or argument.
-                    // Do not follow corrupted indices recursively.
-                    if std::iter::once(&planned.callee)
-                        .chain(&planned.args)
-                        .any(|expr| {
-                            matches!(expr, ExprPlan::Call { .. } | ExprPlan::NextIsEmpty { .. })
-                        })
-                    {
-                        return Err(error(
-                            unit,
-                            Phase::Validate,
-                            *span,
-                            PlanErrorKind::MissingSiteReference { site: *site },
-                        ));
-                    }
-                    Ok(())
-                }
-                ExprPlan::Table { .. }
-                | ExprPlan::String { .. }
-                | ExprPlan::Number { .. }
-                | ExprPlan::Bool { .. }
-                | ExprPlan::Nil { .. }
-                | ExprPlan::Local { .. }
-                | ExprPlan::GlobalName { .. }
-                | ExprPlan::AllocUserdataLocal { .. }
-                | ExprPlan::UserdataLocal { .. }
-                | ExprPlan::UserdataNumberIndex { .. } => Ok(()),
-            }
-        }
         for stmt in &block.stmts {
             match stmt {
                 PlanStmt::Local { value, .. } => visit(unit, draft, value, counts)?,
@@ -3290,6 +3329,9 @@ fn validate_site_references(unit: &Unit<'_>, draft: &PlanDraft<'_>) -> Result<()
 
     let mut counts = vec![0u8; draft.sites.len()];
     walk(unit, draft, &draft.chunk, &mut counts)?;
+    for expr in extra {
+        visit(unit, draft, expr, &mut counts)?;
+    }
     for (index, site) in draft.sites.iter().enumerate() {
         if site.id as usize != index {
             return Err(error(
@@ -3361,6 +3403,7 @@ fn validate_sites_and_calls(
     catalog: &HostApiCatalog,
     profile: &Profile,
     draft: &PlanDraft<'_>,
+    producer: Option<&producer::Producer>,
 ) -> Result<(), PlanError> {
     for (index, call) in draft.calls.iter().enumerate() {
         if call.id != u32::try_from(index).unwrap_or(u32::MAX) {
@@ -3430,6 +3473,9 @@ fn validate_sites_and_calls(
     }
     let mut referenced = 0;
     mark_block_calls(unit, draft, &draft.chunk, &mut referenced)?;
+    if let Some(producer) = producer {
+        producer.validate_calls(unit, draft, &mut referenced)?;
+    }
     if let Some(call) = draft.calls.get(referenced) {
         return Err(error(
             unit,
@@ -3588,7 +3634,19 @@ fn validate_sites_and_calls(
         }
 
         if op == BuiltinOp::CollectGarbageCollect {
-            let live = live_binding_ids(unit, draft.bindings.len(), site.span.start)?;
+            let live = if producer.is_some() {
+                draft
+                    .bindings
+                    .iter()
+                    .filter(|binding| {
+                        binding.visible_from <= site.span.start
+                            && site.span.start < binding.visible_to
+                    })
+                    .map(|binding| binding.id)
+                    .collect()
+            } else {
+                live_binding_ids(unit, draft.bindings.len(), site.span.start)?
+            };
             if live
                 .iter()
                 .any(|&id| draft.bindings[id].kind == BindingKindPlan::UserdataLocal)
@@ -4061,9 +4119,9 @@ fn seal_draft(
         ));
     }
 
-    validate_site_references(unit, &draft)?;
+    validate_site_references(unit, &draft, &[])?;
     validate_bindings(unit, &draft)?;
-    validate_sites_and_calls(unit, catalog, profile, &draft)?;
+    validate_sites_and_calls(unit, catalog, profile, &draft, None)?;
 
     let mut ast_shape = Vec::new();
     ast_block_shape(&unit.chunk().body, &mut ast_shape);
@@ -4119,6 +4177,7 @@ fn seal_draft(
         calls: draft.calls,
         budget: draft.budget,
         positions: draft.positions,
+        producer: None,
         _seal: Seal,
     })
 }
