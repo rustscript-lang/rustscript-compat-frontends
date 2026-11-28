@@ -9,6 +9,8 @@ mod heap;
 
 #[path = "../src/frontends/lua/host_owner.rs"]
 mod host_owner;
+#[path = "luajit_heap_runtime/lua_vmbc_boundary.rs"]
+mod lua_vmbc_boundary;
 #[path = "luajit_heap_runtime/owner_adjacency.rs"]
 mod owner_adjacency;
 #[path = "luajit_heap_runtime/pending_finalizer.rs"]

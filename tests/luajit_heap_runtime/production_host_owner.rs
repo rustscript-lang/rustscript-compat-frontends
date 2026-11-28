@@ -2,6 +2,7 @@
 
 use super::heap::{GuestClass, HeapLimits, LuaHeap};
 use super::host_owner::{Collection, catalog, install, register, snapshot, table_identity};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use vm::bytecode::HostImport;
@@ -203,9 +204,21 @@ fn sealed_catalog_inventory_matches_manifest() {
         NAMES,
     );
     let options = pd_vm_compat_frontends::strict_lua_compile_options().unwrap();
-    let compile_catalog = options.host_api_catalog().unwrap();
-    assert_eq!(compile_catalog.functions(), expected.functions());
-    assert_eq!(compile_catalog.fingerprint(), expected.fingerprint());
+    assert!(
+        options.host_api_catalog().is_none(),
+        "the Lua catalog is owner-local, not shared with other source flavors"
+    );
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit/file-entry-weak-self-cycle.lua");
+    let emitted = vm::compile_source_file_with_options(&path, options)
+        .expect("strict source uses the owner-local catalog")
+        .program;
+    let expected_exact = Code::default().program(true);
+    assert_eq!(emitted.imports, expected_exact.imports);
+    assert_eq!(
+        emitted.host_import_schemas(),
+        expected_exact.host_import_schemas()
+    );
     for (i, name) in NAMES.iter().enumerate() {
         let functions = actual.functions_named(name);
         assert_eq!(functions.len(), 1, "{name}");

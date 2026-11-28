@@ -4,8 +4,6 @@ use std::sync::Arc;
 
 use vm::{HostApiBuilder, HostApiCatalog, HostFunctionSchema, HostParamSchema, HostTypeSchema};
 
-use pd_vm_compat_frontends::strict_lua_compile_options;
-
 pub const NEW_TABLE: &str = "lua_internal::new_table";
 pub const SET_EDGE: &str = "lua_internal::set_edge";
 pub const SET_METATABLE: &str = "lua_internal::set_metatable";
@@ -24,11 +22,7 @@ pub enum CatalogVariant {
 }
 
 pub fn exact_catalog() -> Arc<HostApiCatalog> {
-    strict_lua_compile_options()
-        .expect("strict options")
-        .host_api_catalog()
-        .expect("canonical Lua catalog")
-        .clone()
+    crate::host_owner::catalog().expect("canonical owner-local Lua catalog")
 }
 
 /// Metadata-only failure and replacement controls. No decoy can bind in a VM.
