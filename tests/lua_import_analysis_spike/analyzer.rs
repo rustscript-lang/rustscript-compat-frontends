@@ -1,0 +1,1272 @@
+//! Bounded, test-only declarative-prefix analyzer for Lua import analysis.
+//!
+//! This module is analyzer-only evidence. It reuses the pinned lexer, parser
+//! and resolver through the same `#[path]` pattern as the other compiler test
+//! modules. It does not lower, emit IR, execute Lua or qualify Core linking.
+//!
+//! The prefix is the longest leading run of empty statements and exact
+//! declaration shapes. Every other statement closes it permanently. Candidate
+//! classification is separate from admission: no projected edge exists until
+//! the whole unit is admitted.
+
+use super::ast::{
+    Args, AssignTarget, Block, Chunk, Expr, ExprList, Field, LocalName, Name, ShortBody, Span,
+    Stmt, Suffix,
+};
+use super::lexer::{self, Token};
+use super::parser;
+use super::resolve::{self, Resolution};
+/// Hard cap on the analyzed source. The spike is evidence, not a loader.
+pub(crate) const MAX_SOURCE_BYTES: usize = 64 * 1024;
+
+/// Hard cap on structural nodes visited by the single admission walk.
+pub(crate) const MAX_TRAVERSAL: u32 = 4096;
+
+/// Phase precedence for the one reported diagnostic. Within a phase the
+/// earliest physical byte offset wins; resolver vector order is not order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Phase {
+    SourceLimit,
+    Lex,
+    Parse,
+    Resolve,
+    ResolveLimit,
+    TraversalLimit,
+    Admission,
+}
+
+/// Structural use of an import binding, recorded by the single walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UseContext {
+    /// `alias(...)`, the only named-import call shape.
+    DirectCall,
+    /// `alias.member(...)`, the only namespace/host call shape.
+    MemberCall,
+    /// Return, local value, argument, table item, or any other read.
+    Value,
+    /// `alias = ...` or `alias += ...`.
+    AssignTarget,
+    /// `alias.field = ...` or `alias[key] = ...` receiver.
+    Receiver,
+    /// `function alias.field()` / `function alias:method()` target.
+    FunctionTarget,
+    /// `alias:method(...)`.
+    MethodCall,
+    /// `alias.field` read or `alias[key]` read.
+    IndexUse,
+}
+
+/// Import-specific refusal reason. The spike never reports a partial edge set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImportIssueKind {
+    OutsidePrefix,
+    UnsupportedShape,
+    UnsupportedSpec,
+    NamedHost,
+    ReservedSpec,
+    DuplicateAlias,
+    ReservedAlias,
+    NonAsciiAlias,
+    NonAsciiMember,
+    GlobalRequireCall,
+    UnknownHost,
+    ProfileDisabled,
+    ImportUse(UseContext),
+    Capture,
+    UnresolvedBinding,
+}
+
+/// One diagnostic. `physical_line` always comes from `PhysicalMap`, never from
+/// the lexer's logical `Token.line` or a line directive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AnalysisError {
+    pub phase: Phase,
+    pub span: Span,
+    pub physical_line: u32,
+    pub kind: Option<ImportIssueKind>,
+    pub message: String,
+}
+
+impl AnalysisError {
+    fn new(
+        phase: Phase,
+        span: Span,
+        physical: &PhysicalMap,
+        kind: Option<ImportIssueKind>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            phase,
+            span,
+            physical_line: physical.line_of(span.start),
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+/// Decoded static spec. The original literal span stays on `ImportDecl`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StaticSpec {
+    RssFile { text: String, extensionless: bool },
+    HostNamespace { text: String },
+}
+
+impl StaticSpec {
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            Self::RssFile { text, .. } | Self::HostNamespace { text } => text,
+        }
+    }
+}
+
+/// Admitted role of one declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImportRole {
+    Namespace {
+        alias: String,
+        spec: StaticSpec,
+    },
+    Named {
+        alias: String,
+        imported: String,
+        spec: StaticSpec,
+    },
+    Host {
+        alias: String,
+        spec: StaticSpec,
+    },
+}
+
+/// One proven prefix declaration with exact source spans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImportDecl {
+    pub stmt_index: u32,
+    pub stmt_span: Span,
+    pub binding: usize,
+    pub name_span: Span,
+    pub require_span: Span,
+    pub call_span: Span,
+    pub spec_span: Span,
+    pub spec: StaticSpec,
+    pub member_span: Option<Span>,
+    pub physical_line: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImportCandidate {
+    pub decl: ImportDecl,
+    pub role: ImportRole,
+}
+
+/// A source-ordered import refusal found while classifying a unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImportIssue {
+    pub kind: ImportIssueKind,
+    pub span: Span,
+    pub stmt_index: u32,
+}
+
+/// Structural use context keyed by enclosing top-level statement and resolver
+/// binding identity. Spelling is never the key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UseSite {
+    pub stmt_index: u32,
+    pub span: Span,
+    pub binding: usize,
+    pub function_id: u32,
+    pub context: UseContext,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RetainedStmt {
+    pub index: u32,
+    pub span: Span,
+    pub physical_line: u32,
+}
+
+/// Physical line starts. A CR, LF, CRLF or LFCR sequence advances exactly one
+/// line. BOM, shebang, comments and directives never shift byte offsets.
+pub(crate) struct PhysicalMap {
+    starts: Vec<u32>,
+}
+
+impl PhysicalMap {
+    pub(crate) fn new(bytes: &[u8]) -> Self {
+        let mut starts = vec![0];
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let width = lexer::newline_width(&bytes[offset..]);
+            if width == 0 {
+                offset += 1;
+                continue;
+            }
+            offset += width;
+            starts.push(u32::try_from(offset).unwrap_or(u32::MAX));
+        }
+        Self { starts }
+    }
+
+    /// One-based physical line for a byte offset.
+    pub(crate) fn line_of(&self, offset: u32) -> u32 {
+        let index = self.starts.partition_point(|start| *start <= offset);
+        u32::try_from(index).unwrap_or(u32::MAX).max(1)
+    }
+}
+
+/// The analyzed unit. Candidates, issues and uses are analysis data; only
+/// `admit` may project edges or statements to skip.
+pub(crate) struct AnalyzedLuaUnit<'a> {
+    pub source: &'a str,
+    pub chunk: Chunk,
+    pub resolution: Resolution,
+    pub tokens: Vec<Token>,
+    pub has_bom: bool,
+    pub physical: PhysicalMap,
+    pub candidates: Vec<ImportCandidate>,
+    pub import_by_binding: Vec<Option<ImportRole>>,
+    pub import_by_stmt: Vec<Option<u32>>,
+    pub issues: Vec<ImportIssue>,
+    pub uses: Vec<UseSite>,
+    pub retained: Vec<RetainedStmt>,
+    /// Sorted resolver evidence. Lookups are indexed; vector order is never
+    /// treated as source order.
+    name_uses: Vec<(Span, Option<usize>, u32)>,
+    binding_spans: Vec<(Span, usize)>,
+    /// Top-level statements already reported by import classification. The
+    /// structural walk skips them so one source construct is not reported
+    /// twice as an ordinary global `require`.
+    classified_stmts: Vec<bool>,
+}
+
+impl<'a> AnalyzedLuaUnit<'a> {
+    /// Exact source slice for a recorded span.
+    pub(crate) fn slice(&self, span: Span) -> &'a str {
+        &self.source[span.start as usize..span.end as usize]
+    }
+}
+
+fn lookup_name_use(
+    entries: &[(Span, Option<usize>, u32)],
+    span: Span,
+) -> Option<(Option<usize>, u32)> {
+    entries
+        .binary_search_by(|(candidate, _, _)| {
+            (candidate.start, candidate.end).cmp(&(span.start, span.end))
+        })
+        .ok()
+        .map(|index| (entries[index].1, entries[index].2))
+}
+
+fn lookup_span<T: Copy>(entries: &[(Span, T)], span: Span) -> Option<T> {
+    entries
+        .binary_search_by(|(candidate, _)| {
+            (candidate.start, candidate.end).cmp(&(span.start, span.end))
+        })
+        .ok()
+        .map(|index| entries[index].1)
+}
+
+/// Lowerer profile. The spike uses one shared constant; no discovery mode.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LowererProfile {
+    pub namespace_rss: bool,
+    pub named_rss_direct_call: bool,
+    pub host_namespace: bool,
+    pub import_binding_as_value: bool,
+    pub member_calls_on_import_namespace: bool,
+    pub runtime_require: bool,
+}
+
+pub(crate) const SPIKE_PROFILE: LowererProfile = LowererProfile {
+    namespace_rss: true,
+    named_rss_direct_call: true,
+    host_namespace: true,
+    import_binding_as_value: false,
+    member_calls_on_import_namespace: true,
+    runtime_require: false,
+};
+
+/// Explicit immutable catalog. A host identifier is admitted only when this
+/// exact catalog proves that namespace.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HostCatalog {
+    names: &'static [&'static str],
+}
+
+impl HostCatalog {
+    pub(crate) const fn new(names: &'static [&'static str]) -> Self {
+        Self { names }
+    }
+
+    fn contains(self, name: &str) -> bool {
+        self.names.contains(&name)
+    }
+}
+
+/// Small explicit test catalog: one proven host namespace.
+pub(crate) const TEST_HOST_CATALOG: HostCatalog = HostCatalog::new(&["io"]);
+
+/// Projected clause shape. This is analysis data only, not `ModuleImport`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImportClauseProjection {
+    Namespace(String),
+    Named { imported: String, local: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectedImport {
+    pub stmt_index: u32,
+    pub spec: String,
+    pub extensionless: bool,
+    pub clause: ImportClauseProjection,
+    pub physical_line: u32,
+}
+
+/// An admitted unit. Constructing this value is the only way to observe
+/// ordered edges or statements to skip.
+pub(crate) struct AdmittedUnit<'a> {
+    unit: AnalyzedLuaUnit<'a>,
+}
+
+impl<'a> AdmittedUnit<'a> {
+    pub(crate) fn candidates(&self) -> &[ImportCandidate] {
+        &self.unit.candidates
+    }
+
+    pub(crate) fn statements_to_skip(&self) -> Vec<u32> {
+        self.unit
+            .candidates
+            .iter()
+            .map(|candidate| candidate.decl.stmt_index)
+            .collect()
+    }
+
+    pub(crate) fn projected(&self) -> Vec<ProjectedImport> {
+        self.unit
+            .candidates
+            .iter()
+            .filter_map(|candidate| {
+                let (spec, extensionless, clause) = match &candidate.role {
+                    ImportRole::Namespace { alias, spec } => match spec {
+                        StaticSpec::RssFile {
+                            text,
+                            extensionless,
+                        } => (
+                            text,
+                            *extensionless,
+                            ImportClauseProjection::Namespace(alias.clone()),
+                        ),
+                        StaticSpec::HostNamespace { .. } => return None,
+                    },
+                    ImportRole::Named {
+                        alias,
+                        imported,
+                        spec,
+                    } => match spec {
+                        StaticSpec::RssFile {
+                            text,
+                            extensionless,
+                        } => (
+                            text,
+                            *extensionless,
+                            ImportClauseProjection::Named {
+                                imported: imported.clone(),
+                                local: alias.clone(),
+                            },
+                        ),
+                        StaticSpec::HostNamespace { .. } => return None,
+                    },
+                    ImportRole::Host { .. } => return None,
+                };
+                Some(ProjectedImport {
+                    stmt_index: candidate.decl.stmt_index,
+                    spec: spec.clone(),
+                    extensionless,
+                    clause,
+                    physical_line: candidate.decl.physical_line,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Build the unit from unchanged bytes. Fails on lexer/parser errors, resolver
+/// errors and resolver limits; import refusals are recorded for admission.
+pub(crate) fn analyze(source: &str) -> Result<AnalyzedLuaUnit<'_>, AnalysisError> {
+    let physical = PhysicalMap::new(source.as_bytes());
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(AnalysisError::new(
+            Phase::SourceLimit,
+            Span::new(0, source.len()),
+            &physical,
+            None,
+            "source byte cap exceeded",
+        ));
+    }
+    let lexed = lexer::lex(source.as_bytes()).map_err(|error| {
+        AnalysisError::new(Phase::Lex, error.span, &physical, None, error.message)
+    })?;
+    let chunk =
+        parser::parse_lexed(source.as_bytes(), &lexed.tokens, lexed.has_bom).map_err(|error| {
+            AnalysisError::new(Phase::Parse, error.span, &physical, None, error.message)
+        })?;
+    let resolution = resolve::resolve(&chunk);
+    if let Some(error) = first_resolve_error(&resolution) {
+        let span = resolve_error_span(error);
+        return Err(AnalysisError::new(
+            Phase::Resolve,
+            span,
+            &physical,
+            None,
+            format!("resolve error: {error:?}"),
+        ));
+    }
+    if let Some(limit) = first_resolve_limit(&resolution) {
+        return Err(AnalysisError::new(
+            Phase::ResolveLimit,
+            limit.span,
+            &physical,
+            None,
+            format!(
+                "lexical {:?} limit: slot {} exceeds {}",
+                limit.kind, limit.count, limit.limit
+            ),
+        ));
+    }
+    let mut name_uses: Vec<(Span, Option<usize>, u32)> = resolution
+        .uses
+        .iter()
+        .map(|use_site| (use_site.span, use_site.binding, use_site.function_id))
+        .collect();
+    name_uses.sort_by_key(|(span, _, _)| (span.start, span.end));
+    let mut binding_spans: Vec<(Span, usize)> = resolution
+        .bindings
+        .iter()
+        .enumerate()
+        .map(|(index, binding)| (binding.span, index))
+        .collect();
+    binding_spans.sort_by_key(|(span, _)| (span.start, span.end));
+    let stmt_count = chunk.body.stmts.len();
+    let mut unit = AnalyzedLuaUnit {
+        source,
+        has_bom: lexed.has_bom,
+        tokens: lexed.tokens,
+        chunk,
+        import_by_binding: vec![None; resolution.bindings.len()],
+        import_by_stmt: vec![None; stmt_count],
+        resolution,
+        physical,
+        candidates: Vec::new(),
+        issues: Vec::new(),
+        uses: Vec::new(),
+        retained: Vec::new(),
+        name_uses,
+        binding_spans,
+        classified_stmts: vec![false; stmt_count],
+    };
+    unit.build_retained();
+    unit.classify_prefix();
+    unit.collect_structural_evidence()?;
+    Ok(unit)
+}
+
+fn first_resolve_error(resolution: &Resolution) -> Option<&resolve::ResolveError> {
+    resolution.errors.iter().min_by_key(|error| {
+        let span = resolve_error_span(error);
+        (span.start, span.end)
+    })
+}
+
+fn resolve_error_span(error: &resolve::ResolveError) -> Span {
+    match error {
+        resolve::ResolveError::JumpIntoLocal { goto_span, .. } => *goto_span,
+        resolve::ResolveError::UndefinedLabel { span, .. }
+        | resolve::ResolveError::DuplicateLabel { span, .. }
+        | resolve::ResolveError::BreakOutsideLoop { span }
+        | resolve::ResolveError::ContinueOutsideLoop { span }
+        | resolve::ResolveError::AssignConst { span, .. }
+        | resolve::ResolveError::RedeclareConst { span, .. }
+        | resolve::ResolveError::VarargOutside { span } => *span,
+    }
+}
+
+fn first_resolve_limit(resolution: &Resolution) -> Option<&resolve::LexicalLimit> {
+    resolution
+        .limits
+        .iter()
+        .min_by_key(|limit| (limit.span.start, limit.span.end))
+}
+
+/// Admit the whole unit atomically. Any import-related refusal returns no
+/// partial edge list.
+pub(crate) fn admit<'a>(
+    unit: AnalyzedLuaUnit<'a>,
+    profile: LowererProfile,
+    catalog: HostCatalog,
+) -> Result<AdmittedUnit<'a>, AnalysisError> {
+    debug_assert!(
+        !profile.runtime_require,
+        "the spike never models runtime require"
+    );
+    let mut failures: Vec<(u32, u8, Span, ImportIssueKind, String)> = Vec::new();
+    for issue in &unit.issues {
+        failures.push((
+            issue.span.start,
+            0,
+            issue.span,
+            issue.kind.clone(),
+            issue_message(&issue.kind),
+        ));
+    }
+    for candidate in &unit.candidates {
+        if let Some(kind) = profile_refusal(&candidate.role, profile) {
+            failures.push((
+                candidate.decl.name_span.start,
+                1,
+                candidate.decl.name_span,
+                kind.clone(),
+                issue_message(&kind),
+            ));
+        }
+        if let ImportRole::Host { spec, .. } = &candidate.role
+            && let StaticSpec::HostNamespace { text } = spec
+            && !catalog.contains(text)
+        {
+            failures.push((
+                candidate.decl.spec_span.start,
+                1,
+                candidate.decl.spec_span,
+                ImportIssueKind::UnknownHost,
+                issue_message(&ImportIssueKind::UnknownHost),
+            ));
+        }
+    }
+    for use_site in &unit.uses {
+        let Some(role) = unit.import_by_binding[use_site.binding].as_ref() else {
+            continue;
+        };
+        let binding = &unit.resolution.bindings[use_site.binding];
+        if use_site.function_id != binding.function_id {
+            failures.push((
+                use_site.span.start,
+                2,
+                use_site.span,
+                ImportIssueKind::Capture,
+                issue_message(&ImportIssueKind::Capture),
+            ));
+            continue;
+        }
+        let shape_supported = matches!(
+            (role, use_site.context),
+            (ImportRole::Named { .. }, UseContext::DirectCall)
+                | (
+                    ImportRole::Namespace { .. } | ImportRole::Host { .. },
+                    UseContext::MemberCall
+                )
+        );
+        let profile_enabled = match role {
+            ImportRole::Named { .. } => profile.named_rss_direct_call,
+            ImportRole::Namespace { .. } => {
+                profile.namespace_rss && profile.member_calls_on_import_namespace
+            }
+            ImportRole::Host { .. } => {
+                profile.host_namespace && profile.member_calls_on_import_namespace
+            }
+        };
+        let as_value = use_site.context == UseContext::Value && profile.import_binding_as_value;
+        if !(as_value || (shape_supported && profile_enabled)) {
+            let kind = ImportIssueKind::ImportUse(use_site.context);
+            failures.push((
+                use_site.span.start,
+                2,
+                use_site.span,
+                kind.clone(),
+                issue_message(&kind),
+            ));
+        }
+    }
+    if let Some((_, _, span, kind, message)) = failures
+        .into_iter()
+        .min_by_key(|(offset, priority, _, _, _)| (*offset, *priority))
+    {
+        return Err(AnalysisError::new(
+            Phase::Admission,
+            span,
+            &unit.physical,
+            Some(kind),
+            message,
+        ));
+    }
+    Ok(AdmittedUnit { unit })
+}
+
+impl AnalyzedLuaUnit<'_> {
+    fn build_retained(&mut self) {
+        self.retained = self
+            .chunk
+            .body
+            .stmts
+            .iter()
+            .enumerate()
+            .map(|(index, stmt)| {
+                let span = stmt_span(stmt);
+                RetainedStmt {
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    span,
+                    physical_line: self.physical.line_of(span.start),
+                }
+            })
+            .collect();
+    }
+
+    fn classify_prefix(&mut self) {
+        let mut open = true;
+        let mut aliases: Vec<String> = Vec::new();
+        for (index, stmt) in self.chunk.body.stmts.iter().enumerate() {
+            match stmt {
+                Stmt::Empty { .. } => {}
+                Stmt::Local {
+                    span,
+                    names,
+                    values,
+                } if open => {
+                    match classify_local_decl(
+                        index,
+                        *span,
+                        names,
+                        values,
+                        &self.name_uses,
+                        &self.binding_spans,
+                        &self.physical,
+                    ) {
+                        LocalClass::Import(candidate) => {
+                            self.classified_stmts[index] = true;
+                            let alias = role_alias(&candidate.role).to_string();
+                            if aliases.contains(&alias) {
+                                self.issues.push(ImportIssue {
+                                    kind: ImportIssueKind::DuplicateAlias,
+                                    span: candidate.decl.name_span,
+                                    stmt_index: candidate.decl.stmt_index,
+                                });
+                                open = false;
+                            } else {
+                                aliases.push(alias);
+                                let candidate_index =
+                                    u32::try_from(self.candidates.len()).unwrap_or(u32::MAX);
+                                self.import_by_stmt[index] = Some(candidate_index);
+                                self.import_by_binding[candidate.decl.binding] =
+                                    Some(candidate.role.clone());
+                                self.candidates.push(candidate);
+                            }
+                        }
+                        LocalClass::Unsupported(issue) => {
+                            self.classified_stmts[index] = true;
+                            self.issues.push(issue);
+                            open = false;
+                        }
+                        LocalClass::Ordinary => open = false,
+                    }
+                }
+                Stmt::Local { values, .. } => {
+                    if let Some(require) = single_local_require(values, &self.name_uses) {
+                        self.classified_stmts[index] = true;
+                        self.issues.push(ImportIssue {
+                            kind: ImportIssueKind::OutsidePrefix,
+                            span: require.call_span,
+                            stmt_index: u32::try_from(index).unwrap_or(u32::MAX),
+                        });
+                    }
+                }
+                _ => open = false,
+            }
+        }
+    }
+}
+
+enum LocalClass {
+    Import(ImportCandidate),
+    Unsupported(ImportIssue),
+    Ordinary,
+}
+
+struct RequireCall<'e> {
+    require_span: Span,
+    call_span: Span,
+    literal: Option<(Span, &'e [u8])>,
+    shape: RequireShape<'e>,
+}
+
+enum RequireShape<'e> {
+    Namespace,
+    Named(&'e Name),
+    Other,
+}
+
+fn single_local_require<'e>(
+    values: &'e ExprList,
+    name_uses: &[(Span, Option<usize>, u32)],
+) -> Option<RequireCall<'e>> {
+    let [value] = values.exprs.as_slice() else {
+        return None;
+    };
+    global_require_call(value, name_uses)
+}
+
+fn global_require_call<'e>(
+    expr: &'e Expr,
+    name_uses: &[(Span, Option<usize>, u32)],
+) -> Option<RequireCall<'e>> {
+    let Expr::SuffixChain { base, steps, .. } = expr else {
+        return None;
+    };
+    let Expr::Name { name, span } = base.as_ref() else {
+        return None;
+    };
+    if !name.is("require")
+        || lookup_name_use(name_uses, *span).map(|(binding, _)| binding) != Some(None)
+    {
+        return None;
+    }
+    let Some(Suffix::Call {
+        span: call_span,
+        args,
+        ..
+    }) = steps.first()
+    else {
+        return None;
+    };
+    let literal = match args {
+        Args::List(list) => match list.exprs.as_slice() {
+            [Expr::String { span, bytes }] => Some((*span, bytes.as_slice())),
+            _ => None,
+        },
+        Args::String { .. } | Args::Table { .. } => None,
+    };
+    let shape = match steps.as_slice() {
+        [Suffix::Call { nav: false, .. }] => RequireShape::Namespace,
+        [
+            Suffix::Call { nav: false, .. },
+            Suffix::Field {
+                name, nav: false, ..
+            },
+        ] => RequireShape::Named(name),
+        _ => RequireShape::Other,
+    };
+    Some(RequireCall {
+        require_span: *span,
+        call_span: *call_span,
+        literal,
+        shape,
+    })
+}
+
+fn classify_local_decl(
+    stmt_index: usize,
+    stmt_span: Span,
+    names: &[LocalName],
+    values: &ExprList,
+    name_uses: &[(Span, Option<usize>, u32)],
+    binding_spans: &[(Span, usize)],
+    physical: &PhysicalMap,
+) -> LocalClass {
+    let [value] = values.exprs.as_slice() else {
+        return LocalClass::Ordinary;
+    };
+    let Some(require) = global_require_call(value, name_uses) else {
+        return LocalClass::Ordinary;
+    };
+    let stmt_index = u32::try_from(stmt_index).unwrap_or(u32::MAX);
+    let unsupported = |kind, span| {
+        LocalClass::Unsupported(ImportIssue {
+            kind,
+            span,
+            stmt_index,
+        })
+    };
+    let [local] = names else {
+        return unsupported(ImportIssueKind::UnsupportedShape, require.call_span);
+    };
+    if local.const_binding {
+        return unsupported(ImportIssueKind::UnsupportedShape, require.call_span);
+    }
+    let Some(alias) = ascii_ident(&local.name.bytes) else {
+        return unsupported(ImportIssueKind::NonAsciiAlias, local.name.span);
+    };
+    if matches!(alias, "require" | "_ENV" | "_G") {
+        return unsupported(ImportIssueKind::ReservedAlias, local.name.span);
+    }
+    let Some((spec_span, spec_bytes)) = require.literal else {
+        return unsupported(ImportIssueKind::UnsupportedShape, require.call_span);
+    };
+    let Some(spec) = classify_spec(spec_bytes) else {
+        return unsupported(ImportIssueKind::UnsupportedSpec, spec_span);
+    };
+    if spec.text() == "lua_internal" {
+        return unsupported(ImportIssueKind::ReservedSpec, spec_span);
+    }
+    let (role, member_span) = match require.shape {
+        RequireShape::Namespace => {
+            let role = match spec {
+                StaticSpec::HostNamespace { .. } => ImportRole::Host {
+                    alias: alias.to_string(),
+                    spec: spec.clone(),
+                },
+                StaticSpec::RssFile { .. } => ImportRole::Namespace {
+                    alias: alias.to_string(),
+                    spec: spec.clone(),
+                },
+            };
+            (role, None)
+        }
+        RequireShape::Named(member) => {
+            let Some(imported) = ascii_ident(&member.bytes) else {
+                return unsupported(ImportIssueKind::NonAsciiMember, member.span);
+            };
+            if matches!(spec, StaticSpec::HostNamespace { .. }) {
+                return unsupported(ImportIssueKind::NamedHost, member.span);
+            }
+            (
+                ImportRole::Named {
+                    alias: alias.to_string(),
+                    imported: imported.to_string(),
+                    spec: spec.clone(),
+                },
+                Some(member.span),
+            )
+        }
+        RequireShape::Other => {
+            return unsupported(ImportIssueKind::UnsupportedShape, require.call_span);
+        }
+    };
+    let Some(binding) = lookup_span(binding_spans, local.name.span) else {
+        return unsupported(ImportIssueKind::UnresolvedBinding, local.name.span);
+    };
+    let decl = ImportDecl {
+        stmt_index,
+        stmt_span,
+        binding,
+        name_span: local.name.span,
+        require_span: require.require_span,
+        call_span: require.call_span,
+        spec_span,
+        spec,
+        member_span,
+        physical_line: physical.line_of(stmt_span.start),
+    };
+    LocalClass::Import(ImportCandidate { decl, role })
+}
+
+fn classify_spec(bytes: &[u8]) -> Option<StaticSpec> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text.is_empty() || text.contains(['\r', '\n', '\0', '\\']) {
+        return None;
+    }
+    if text.ends_with(".rss") {
+        return Some(StaticSpec::RssFile {
+            text: text.to_string(),
+            extensionless: false,
+        });
+    }
+    if (text.starts_with("./") || text.starts_with("../")) && !text.ends_with('/') {
+        let last = text.rsplit('/').next().unwrap_or("");
+        if !last.is_empty() && !last.contains('.') {
+            return Some(StaticSpec::RssFile {
+                text: text.to_string(),
+                extensionless: true,
+            });
+        }
+    }
+    if is_ascii_lua_ident(text.as_bytes()) {
+        return Some(StaticSpec::HostNamespace {
+            text: text.to_string(),
+        });
+    }
+    None
+}
+
+fn ascii_ident(bytes: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    is_ascii_lua_ident(bytes).then_some(text)
+}
+
+fn is_ascii_lua_ident(bytes: &[u8]) -> bool {
+    let Some((first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || *first == b'_') {
+        return false;
+    }
+    rest.iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
+fn role_alias(role: &ImportRole) -> &str {
+    match role {
+        ImportRole::Namespace { alias, .. }
+        | ImportRole::Named { alias, .. }
+        | ImportRole::Host { alias, .. } => alias,
+    }
+}
+
+fn profile_refusal(role: &ImportRole, profile: LowererProfile) -> Option<ImportIssueKind> {
+    let enabled = match role {
+        ImportRole::Namespace { .. } => profile.namespace_rss,
+        ImportRole::Named { .. } => profile.named_rss_direct_call,
+        ImportRole::Host { .. } => profile.host_namespace,
+    };
+    (!enabled).then_some(ImportIssueKind::ProfileDisabled)
+}
+
+fn issue_message(kind: &ImportIssueKind) -> String {
+    match kind {
+        ImportIssueKind::OutsidePrefix => "import declaration is outside the prefix".to_string(),
+        ImportIssueKind::UnsupportedShape => "unsupported import declaration shape".to_string(),
+        ImportIssueKind::UnsupportedSpec => "unsupported static import spec".to_string(),
+        ImportIssueKind::NamedHost => "named host import is unsupported".to_string(),
+        ImportIssueKind::ReservedSpec => "reserved import spec".to_string(),
+        ImportIssueKind::DuplicateAlias => "duplicate import alias".to_string(),
+        ImportIssueKind::ReservedAlias => "reserved import alias".to_string(),
+        ImportIssueKind::NonAsciiAlias => "import alias must be ASCII".to_string(),
+        ImportIssueKind::NonAsciiMember => "import member must be ASCII".to_string(),
+        ImportIssueKind::GlobalRequireCall => "global require call is not an import".to_string(),
+        ImportIssueKind::UnknownHost => "unknown host namespace".to_string(),
+        ImportIssueKind::ProfileDisabled => "import kind is disabled by the profile".to_string(),
+        ImportIssueKind::ImportUse(context) => format!("unsupported import use: {context:?}"),
+        ImportIssueKind::Capture => "import binding is captured by a function".to_string(),
+        ImportIssueKind::UnresolvedBinding => {
+            "import declaration has no resolver binding".to_string()
+        }
+    }
+}
+
+impl AnalyzedLuaUnit<'_> {
+    fn collect_structural_evidence(&mut self) -> Result<(), AnalysisError> {
+        let mut walk = StructuralWalk {
+            name_uses: &self.name_uses,
+            import_by_binding: &self.import_by_binding,
+            requires: Vec::new(),
+            uses: Vec::new(),
+            visited: 0,
+            overflow: None,
+        };
+        for (index, stmt) in self.chunk.body.stmts.iter().enumerate() {
+            if self.classified_stmts[index] {
+                continue;
+            }
+            let stmt_index = u32::try_from(index).unwrap_or(u32::MAX);
+            walk.walk_stmt(stmt, stmt_index);
+        }
+        let StructuralWalk {
+            requires,
+            uses,
+            overflow,
+            ..
+        } = walk;
+        if let Some(span) = overflow {
+            return Err(AnalysisError::new(
+                Phase::TraversalLimit,
+                span,
+                &self.physical,
+                None,
+                "structural traversal cap exceeded",
+            ));
+        }
+        self.issues
+            .extend(requires.into_iter().map(|(span, stmt_index)| ImportIssue {
+                kind: ImportIssueKind::GlobalRequireCall,
+                span,
+                stmt_index,
+            }));
+        self.uses = uses;
+        Ok(())
+    }
+}
+
+/// The one structural walk. Import uses are resolved by the binding recorded
+/// for the exact name span; spelling is never the key.
+struct StructuralWalk<'a> {
+    name_uses: &'a [(Span, Option<usize>, u32)],
+    import_by_binding: &'a [Option<ImportRole>],
+    requires: Vec<(Span, u32)>,
+    uses: Vec<UseSite>,
+    visited: u32,
+    overflow: Option<Span>,
+}
+
+impl StructuralWalk<'_> {
+    fn charge(&mut self, span: Span) -> bool {
+        if self.overflow.is_some() {
+            return true;
+        }
+        self.visited = self.visited.saturating_add(1);
+        if self.visited > MAX_TRAVERSAL {
+            self.overflow = Some(span);
+            return true;
+        }
+        false
+    }
+    fn import_use(&self, span: Span) -> Option<(usize, u32)> {
+        let (binding, function_id) = lookup_name_use(self.name_uses, span)?;
+        let binding = binding?;
+        self.import_by_binding.get(binding)?.as_ref()?;
+        Some((binding, function_id))
+    }
+
+    fn record_name(&mut self, stmt_index: u32, span: Span, context: UseContext) {
+        if let Some((binding, function_id)) = self.import_use(span) {
+            self.uses.push(UseSite {
+                stmt_index,
+                span,
+                binding,
+                function_id,
+                context,
+            });
+        }
+    }
+
+    fn walk_stmt(&mut self, stmt: &Stmt, stmt_index: u32) {
+        if self.charge(stmt_span(stmt)) {
+            return;
+        }
+        match stmt {
+            Stmt::Empty { .. } | Stmt::Label { .. } | Stmt::Goto { .. } | Stmt::Break { .. } => {}
+            Stmt::Continue { .. } => {}
+            Stmt::Do { body, .. } => self.walk_block(body, stmt_index),
+            Stmt::While { cond, body, .. } => {
+                self.walk_expr(cond, stmt_index, UseContext::Value);
+                self.walk_block(body, stmt_index);
+            }
+            Stmt::Repeat { body, until, .. } => {
+                self.walk_block(body, stmt_index);
+                self.walk_expr(until, stmt_index, UseContext::Value);
+            }
+            Stmt::If {
+                arms, else_body, ..
+            } => {
+                for arm in arms {
+                    self.walk_expr(&arm.cond, stmt_index, UseContext::Value);
+                    self.walk_block(&arm.body, stmt_index);
+                }
+                if let Some(body) = else_body {
+                    self.walk_block(body, stmt_index);
+                }
+            }
+            Stmt::NumericFor {
+                start,
+                limit,
+                step,
+                body,
+                ..
+            } => {
+                self.walk_expr(start, stmt_index, UseContext::Value);
+                self.walk_expr(limit, stmt_index, UseContext::Value);
+                if let Some(step) = step {
+                    self.walk_expr(step, stmt_index, UseContext::Value);
+                }
+                self.walk_block(body, stmt_index);
+            }
+            Stmt::GenericFor { iters, body, .. } => {
+                self.walk_expr_list(iters, stmt_index);
+                self.walk_block(body, stmt_index);
+            }
+            Stmt::Local { values, .. } => self.walk_expr_list(values, stmt_index),
+            Stmt::LocalFunction { func, .. } => self.walk_block(&func.body, stmt_index),
+            Stmt::Function { name, body, .. } => {
+                if let Some(base) = name.segments.first() {
+                    self.record_name(stmt_index, base.span, UseContext::FunctionTarget);
+                }
+                self.walk_block(&body.body, stmt_index);
+            }
+            Stmt::Assign {
+                targets, values, ..
+            } => {
+                self.walk_expr_list(values, stmt_index);
+                for target in targets {
+                    self.walk_target(target, stmt_index);
+                }
+            }
+            Stmt::CompoundAssign { target, value, .. } => {
+                self.walk_target(target, stmt_index);
+                self.walk_expr(value, stmt_index, UseContext::Value);
+            }
+            Stmt::Call { call, .. } => self.walk_expr(call, stmt_index, UseContext::Value),
+            Stmt::Return { values, .. } => self.walk_expr_list(values, stmt_index),
+        }
+    }
+
+    fn walk_block(&mut self, block: &Block, stmt_index: u32) {
+        for stmt in &block.stmts {
+            self.walk_stmt(stmt, stmt_index);
+        }
+    }
+
+    fn walk_expr_list(&mut self, list: &ExprList, stmt_index: u32) {
+        for expr in &list.exprs {
+            self.walk_expr(expr, stmt_index, UseContext::Value);
+        }
+    }
+
+    fn walk_args(&mut self, args: &Args, stmt_index: u32) {
+        match args {
+            Args::List(list) => self.walk_expr_list(list, stmt_index),
+            Args::String { .. } => {}
+            Args::Table { fields, .. } => self.walk_fields(fields, stmt_index),
+        }
+    }
+
+    fn walk_fields(&mut self, fields: &[Field], stmt_index: u32) {
+        for field in fields {
+            match field {
+                Field::Index { key, value, .. } => {
+                    self.walk_expr(key, stmt_index, UseContext::Value);
+                    self.walk_expr(value, stmt_index, UseContext::Value);
+                }
+                Field::Name { value, .. } | Field::Item { value, .. } => {
+                    self.walk_expr(value, stmt_index, UseContext::Value);
+                }
+            }
+        }
+    }
+
+    fn walk_target(&mut self, target: &AssignTarget, stmt_index: u32) {
+        match target {
+            AssignTarget::Name(name) => {
+                self.record_name(stmt_index, name.span, UseContext::AssignTarget);
+            }
+            AssignTarget::Field { table, .. } => {
+                self.walk_expr(table, stmt_index, UseContext::Receiver);
+            }
+            AssignTarget::Index { table, key, .. } => {
+                self.walk_expr(table, stmt_index, UseContext::Receiver);
+                self.walk_expr(key, stmt_index, UseContext::Value);
+            }
+        }
+    }
+
+    fn walk_expr(&mut self, expr: &Expr, stmt_index: u32, context: UseContext) {
+        if self.charge(expr.span()) {
+            return;
+        }
+        if let Some(call_span) = self.global_require_call_span(expr) {
+            self.requires.push((call_span, stmt_index));
+        }
+        match expr {
+            Expr::Nil { .. }
+            | Expr::Bool { .. }
+            | Expr::Number { .. }
+            | Expr::String { .. }
+            | Expr::Vararg { .. } => {}
+            Expr::Name { span, .. } => self.record_name(stmt_index, *span, context),
+            Expr::Paren { inner, .. } => self.walk_expr(inner, stmt_index, context),
+            Expr::Unary { expr, .. } => self.walk_expr(expr, stmt_index, UseContext::Value),
+            Expr::Binary { left, right, .. } => {
+                self.walk_expr(left, stmt_index, UseContext::Value);
+                self.walk_expr(right, stmt_index, UseContext::Value);
+            }
+            Expr::BinaryChain { base, steps, .. } => {
+                self.walk_expr(base, stmt_index, UseContext::Value);
+                for step in steps {
+                    self.walk_expr(&step.expr, stmt_index, UseContext::Value);
+                }
+            }
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.walk_expr(cond, stmt_index, UseContext::Value);
+                self.walk_expr(then_expr, stmt_index, UseContext::Value);
+                self.walk_expr(else_expr, stmt_index, UseContext::Value);
+            }
+            Expr::SuffixChain { base, steps, .. } => {
+                if let Expr::Name { span, .. } = base.as_ref() {
+                    if self.import_use(*span).is_some() {
+                        self.record_name(stmt_index, *span, chain_context(steps));
+                    } else {
+                        self.walk_expr(base, stmt_index, UseContext::Value);
+                    }
+                } else {
+                    self.walk_expr(base, stmt_index, UseContext::Value);
+                }
+                for step in steps {
+                    match step {
+                        Suffix::Field { .. } => {}
+                        Suffix::Index { key, .. } => {
+                            self.walk_expr(key, stmt_index, UseContext::Value);
+                        }
+                        Suffix::Call { args, .. } | Suffix::Method { args, .. } => {
+                            self.walk_args(args, stmt_index);
+                        }
+                    }
+                }
+            }
+            Expr::Function { body, .. } => self.walk_block(&body.body, stmt_index),
+            Expr::ShortFunction { body, .. } => match body.as_ref() {
+                ShortBody::Expr(expr) => self.walk_expr(expr, stmt_index, UseContext::Value),
+                ShortBody::Block(block) => self.walk_block(block, stmt_index),
+            },
+            Expr::Table { fields, .. } => self.walk_fields(fields, stmt_index),
+        }
+    }
+
+    fn global_require_call_span(&self, expr: &Expr) -> Option<Span> {
+        let Expr::SuffixChain { base, steps, .. } = expr else {
+            return None;
+        };
+        let require_span = require_name_span(base)?;
+        if lookup_name_use(self.name_uses, require_span).map(|(binding, _)| binding) != Some(None) {
+            return None;
+        }
+        match steps.first() {
+            Some(Suffix::Call { span, .. }) => Some(*span),
+            _ => None,
+        }
+    }
+}
+
+fn chain_context(steps: &[Suffix]) -> UseContext {
+    match steps {
+        [Suffix::Call { nav: false, .. }] => UseContext::DirectCall,
+        [
+            Suffix::Field { nav: false, .. },
+            Suffix::Call { nav: false, .. },
+        ] => UseContext::MemberCall,
+        [Suffix::Method { .. }, ..] => UseContext::MethodCall,
+        [Suffix::Index { .. }, ..] => UseContext::IndexUse,
+        [Suffix::Field { .. }, ..] => UseContext::IndexUse,
+        _ => UseContext::Value,
+    }
+}
+
+fn require_name_span(expr: &Expr) -> Option<Span> {
+    match expr {
+        Expr::Name { name, span } if name.is("require") => Some(*span),
+        Expr::Paren { inner, .. } => require_name_span(inner),
+        _ => None,
+    }
+}
+
+fn stmt_span(stmt: &Stmt) -> Span {
+    match stmt {
+        Stmt::Empty { span }
+        | Stmt::Do { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::Repeat { span, .. }
+        | Stmt::If { span, .. }
+        | Stmt::NumericFor { span, .. }
+        | Stmt::GenericFor { span, .. }
+        | Stmt::Local { span, .. }
+        | Stmt::LocalFunction { span, .. }
+        | Stmt::Function { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::CompoundAssign { span, .. }
+        | Stmt::Call { span, .. }
+        | Stmt::Label { span, .. }
+        | Stmt::Goto { span, .. }
+        | Stmt::Break { span }
+        | Stmt::Continue { span }
+        | Stmt::Return { span, .. } => *span,
+    }
+}

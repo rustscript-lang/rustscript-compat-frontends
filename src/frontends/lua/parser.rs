@@ -41,7 +41,7 @@ impl Flags {
 
 struct Parser<'a> {
     source: &'a [u8],
-    tokens: Vec<Token>,
+    tokens: &'a [Token],
     index: usize,
     last_statement: bool,
     level: u32,
@@ -51,9 +51,19 @@ const LJ_MAX_XLEVEL: u32 = 200;
 
 pub fn parse_chunk(source: &[u8]) -> Result<Chunk, lexer::SyntaxError> {
     let lexed = lexer::lex(source)?;
+    parse_lexed(source, &lexed.tokens, lexed.has_bom)
+}
+
+/// Parse tokens the caller already lexed. The analyzer owns the token/trivia
+/// evidence and must not lex the unchanged bytes twice.
+pub fn parse_lexed(
+    source: &[u8],
+    tokens: &[Token],
+    has_bom: bool,
+) -> Result<Chunk, lexer::SyntaxError> {
     let mut parser = Parser {
         source,
-        tokens: lexed.tokens,
+        tokens,
         index: 0,
         last_statement: false,
         level: 0,
@@ -63,7 +73,7 @@ pub fn parse_chunk(source: &[u8]) -> Result<Chunk, lexer::SyntaxError> {
     parser.expect_kind(Tok::Eof, "end of file")?;
     Ok(Chunk {
         span: start.cover(parser.previous_span()),
-        has_bom: lexed.has_bom,
+        has_bom,
         body,
     })
 }
@@ -832,8 +842,9 @@ impl<'a> Parser<'a> {
                     nav_used = true;
                 }
                 let args = self.args()?;
+                let end = self.previous_span();
                 steps.push(Suffix::Method {
-                    span: base_span.cover(args_span(&args)),
+                    span: base_span.cover(end),
                     method,
                     args,
                     receiver_nav: nav,
@@ -841,8 +852,9 @@ impl<'a> Parser<'a> {
                 });
             } else if is_args_start(self.kind()) {
                 let args = self.args()?;
+                let end = self.previous_span();
                 steps.push(Suffix::Call {
-                    span: base_span.cover(args_span(&args)),
+                    span: base_span.cover(end),
                     args,
                     nav,
                 });
@@ -1024,13 +1036,6 @@ fn finish_suffix_chain(base: Expr, steps: Vec<Suffix>) -> Expr {
         span,
         base: Box::new(base),
         steps,
-    }
-}
-
-fn args_span(args: &Args) -> Span {
-    match args {
-        Args::List(list) => list.span,
-        Args::String { span, .. } | Args::Table { span, .. } => *span,
     }
 }
 
