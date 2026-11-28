@@ -307,6 +307,27 @@ struct RunScope {
     call_result_slot: Option<LocalSlot>,
     /// The second compiled `CallValue` result local, for the sibling slice.
     call_result_slot_b: Option<LocalSlot>,
+    /// Test-only boundary control for the sibling fuel slice. When `Some`,
+    /// the unique successful commit that takes B arms exactly this fuel
+    /// budget after it returns, for the parent continuation between that
+    /// static `Call` and the parent's own second `CallValue(2)`.
+    sibling_fuel_pause_after_b_commit: Option<u64>,
+    /// The exact arming that took effect, recorded once by the commit body.
+    sibling_fuel_arm: Option<SiblingFuelArmRecord>,
+}
+
+/// The one test-only fuel arming performed by the B commit body. It records
+/// the static `Call` site, its already advanced resume address, the exact
+/// budget Core accepted and the fuel already spent before the reset, before
+/// the interpreter reaches the next tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SiblingFuelArmRecord {
+    commit_index: usize,
+    commit_ip: usize,
+    resume_ip: usize,
+    budget: u64,
+    interval: u32,
+    prior_consumed: u64,
 }
 
 fn with_run_scope<T>(vm: &mut Vm, body: impl FnOnce(&mut RunScope) -> T) -> T {
@@ -3336,7 +3357,58 @@ fn host_commit(vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         outcome: recorded_outcome,
         taken_userdata,
     };
+
+    // Test-only boundary control. The record above already names the exact
+    // payload this successful commit took from the queue. Only the unique
+    // second successful commit that took B may arm the parent continuation;
+    // every other arm leaves fuel mode and the initial budget untouched.
+    let commit_index = with_run_scope(vm, |scope| scope.witness.commits.len());
+    let arms_b = outcome.is_ok()
+        && record.payload_is_head
+        && record.taken_userdata == Some(prepared.successor);
     with_run_scope(vm, |scope| scope.witness.commits.push(record));
+    if arms_b && commit_index == 1 {
+        let budget = with_run_scope(vm, |scope| {
+            scope
+                .sibling_fuel_pause_after_b_commit
+                .filter(|_| scope.sibling_fuel_arm.is_none())
+        });
+        if let Some(budget) = budget {
+            let resume_ip = vm.ip();
+            let commit_ip = resume_ip
+                .checked_sub(4)
+                .filter(|&ip| vm.program().code.get(ip) == Some(&(OpCode::Call as u8)))
+                .ok_or_else(|| {
+                    host_fault_error("the sibling fuel boundary is not a four-byte static Call")
+                })?;
+            let interval = vm.fuel_check_interval();
+            if interval != FUEL_CHECK_INTERVAL {
+                return Err(host_fault_error(
+                    "the sibling fuel boundary requires the one-tick interval",
+                ));
+            }
+            // This is the test's only fuel write. It happens after the commit
+            // completed and before Core interprets the next instruction, so
+            // the next countdown step is the boundary under test.
+            let prior_remaining = vm
+                .get_fuel()
+                .ok_or_else(|| host_fault_error("the sibling fuel boundary lost fuel metering"))?;
+            let prior_consumed = FUEL_BUDGET.checked_sub(prior_remaining).ok_or_else(|| {
+                host_fault_error("the sibling fuel boundary observed an increased budget")
+            })?;
+            vm.set_fuel(budget);
+            with_run_scope(vm, |scope| {
+                scope.sibling_fuel_arm = Some(SiblingFuelArmRecord {
+                    commit_index,
+                    commit_ip,
+                    resume_ip,
+                    budget,
+                    interval,
+                    prior_consumed,
+                });
+            });
+        }
+    }
     match outcome {
         Ok(_) => Ok(CallOutcome::Return(CallReturn::one(Value::Bool(true)))),
         Err(error) => Err(host_fault_error(format!(
@@ -5331,7 +5403,47 @@ fn run_arm(arm: Arm) -> ArmRun {
     run_compiled(compile_arm(arm))
 }
 
-fn run_compiled(compiled: CompiledArm) -> ArmRun {
+/// One pause at the end of the parent continuation's tick window into the
+/// second `CallValue(2)`. Every field is read from the same VM that produced
+/// the `Yielded` status, before any resume.
+#[derive(Debug)]
+struct SiblingFuelPauseSnapshot {
+    status: Result<VmStatus, VmError>,
+    yield_reason: Option<vm::VmYieldReason>,
+    ip: usize,
+    frames: Vec<vm::vm::VmExecutionFrameSnapshot>,
+    stack: Vec<Value>,
+    locals: Vec<Value>,
+    fuel: Option<u64>,
+    witness: Witness,
+    arm: Option<SiblingFuelArmRecord>,
+    /// The exact B callable prototype and its real script entry address,
+    /// resolved from the B commit's own callable while the VM is paused.
+    b_prototype: Option<u32>,
+    b_entry_ip: Option<usize>,
+    current_root: Option<heap::RootFrameId>,
+    root_slots: u32,
+    pending: Vec<(u64, u32, u32)>,
+    b_token_open: bool,
+    rooted_b_userdata: Option<UserdataRef>,
+    rooted_b_closure: Option<heap::ClosureRef>,
+    rooted_b_table: Option<TableRef>,
+}
+
+struct SiblingFuelPauseRun {
+    pause: SiblingFuelPauseSnapshot,
+    run: ArmRun,
+}
+
+/// Runs one already compiled optimization arm. `None` is the ordinary
+/// run-to-completion path every existing arm uses. `Some(budget)` is the
+/// test-only sibling boundary slice: the B commit body arms exactly `budget`
+/// after it returns, the first `run` must stop on a real fuel yield, and the
+/// same VM is then given one fresh budget and resumed once.
+fn run_compiled_with(
+    compiled: CompiledArm,
+    sibling_fuel_pause_after_b_commit: Option<u64>,
+) -> (Option<SiblingFuelPauseSnapshot>, ArmRun) {
     let arm = compiled.arm;
     let (call_result_slot, call_result_slot_b) = if arm.sibling() {
         // The IR completion slots are remapped into the compact parent frame.
@@ -5367,6 +5479,8 @@ fn run_compiled(compiled: CompiledArm) -> ArmRun {
             witness: Witness::default(),
             call_result_slot,
             call_result_slot_b,
+            sibling_fuel_pause_after_b_commit,
+            sibling_fuel_arm: None,
         })
         .unwrap_or_else(|error| panic!("{}: run scope: {error:?}", arm.label()));
     }
@@ -5374,13 +5488,50 @@ fn run_compiled(compiled: CompiledArm) -> ArmRun {
         .set_fuel_check_interval(FUEL_CHECK_INTERVAL)
         .unwrap_or_else(|error| panic!("{}: fuel interval: {error}", arm.label()));
     runtime.set_fuel(FUEL_BUDGET);
-    let status = runtime.run();
+    let first_status = runtime.run();
+    let (status, pause) = match sibling_fuel_pause_after_b_commit {
+        Some(_) => {
+            let snapshot = capture_sibling_fuel_pause(&mut runtime, first_status);
+            assert!(
+                matches!(&snapshot.status, Ok(VmStatus::Yielded)),
+                "{}: the sibling fuel boundary must yield, got {:?}",
+                arm.label(),
+                snapshot.status
+            );
+            assert_eq!(
+                snapshot.yield_reason,
+                Some(vm::VmYieldReason::Fuel),
+                "{}: the sibling fuel boundary must report Fuel",
+                arm.label()
+            );
+            runtime
+                .add_fuel(FUEL_BUDGET)
+                .unwrap_or_else(|error| panic!("{}: resume fuel: {error}", arm.label()));
+            (runtime.resume(), Some(snapshot))
+        }
+        None => (first_status, None),
+    };
     let remaining = runtime
         .get_fuel()
         .unwrap_or_else(|| panic!("{}: fuel metering missing", arm.label()));
-    let fuel_consumed = FUEL_BUDGET
-        .checked_sub(remaining)
-        .unwrap_or_else(|| panic!("{}: fuel increased", arm.label()));
+    // The boundary arm resets the initial meter to the exact small budget, so
+    // the total spent is: fuel spent before that reset, the boundary budget
+    // itself, and the fresh resume budget minus what is left.
+    let fuel_consumed = match pause.as_ref().and_then(|snapshot| snapshot.arm.as_ref()) {
+        Some(armed) => {
+            let resumed = FUEL_BUDGET
+                .checked_sub(remaining)
+                .unwrap_or_else(|| panic!("{}: resumed fuel increased", arm.label()));
+            armed
+                .prior_consumed
+                .checked_add(armed.budget)
+                .and_then(|value| value.checked_add(resumed))
+                .unwrap_or_else(|| panic!("{}: fuel total overflow", arm.label()))
+        }
+        None => FUEL_BUDGET
+            .checked_sub(remaining)
+            .unwrap_or_else(|| panic!("{}: fuel increased", arm.label())),
+    };
     let stack = runtime.stack().to_vec();
     let bound_functions = runtime.bound_function_count();
     interleave_pause(InterleavePoint::Take);
@@ -5409,7 +5560,121 @@ fn run_compiled(compiled: CompiledArm) -> ArmRun {
         vm: runtime,
     };
     run.report();
-    run
+    (pause, run)
+}
+
+fn run_compiled(compiled: CompiledArm) -> ArmRun {
+    run_compiled_with(compiled, None).1
+}
+
+/// Runs one sibling dispatch compile to the B commit boundary, captures the
+/// real pause, then resumes that same VM once to its guest completion.
+fn run_sibling_fuel_pause(compiled: CompiledArm, budget: u64) -> SiblingFuelPauseRun {
+    let arm = compiled.arm;
+    let (pause, run) = run_compiled_with(compiled, Some(budget));
+    SiblingFuelPauseRun {
+        pause: pause.unwrap_or_else(|| panic!("{}: no sibling fuel pause", arm.label())),
+        run,
+    }
+}
+
+/// Captures the live state of one real fuel yield and puts the run scope back
+/// unchanged, so the same VM can be resumed exactly once.
+fn capture_sibling_fuel_pause(
+    runtime: &mut Vm,
+    status: Result<VmStatus, VmError>,
+) -> SiblingFuelPauseSnapshot {
+    let yield_reason = runtime.last_yield_reason();
+    let ip = runtime.ip();
+    let frames = runtime.execution_frames();
+    let stack = runtime.stack().to_vec();
+    let locals = runtime.locals().to_vec();
+    let fuel = runtime.get_fuel();
+    let (witness, arm) = {
+        let mut host = runtime.host_context();
+        let scope = host
+            .take_scope_state::<RunScope>()
+            .expect("the sibling fuel pause scope must still be installed");
+        let snapshot = (scope.witness.clone(), scope.sibling_fuel_arm.clone());
+        host.scope_state_or_insert_with(|| scope)
+            .unwrap_or_else(|error| panic!("sibling fuel pause scope reinstall: {error:?}"));
+        snapshot
+    };
+    let prepared = witness
+        .prepared
+        .clone()
+        .expect("the sibling fuel pause must follow a prepared B");
+    let b_prototype = witness
+        .commits
+        .get(1)
+        .and_then(|commit| match &commit.callable {
+            Value::Callable(callable) => Some(callable.prototype_id),
+            _ => None,
+        });
+    let b_entry_ip = b_prototype.and_then(|prototype_id| {
+        let prototype = runtime
+            .program()
+            .callable_prototypes
+            .get(prototype_id as usize)?;
+        match prototype.target {
+            vm::CallableTarget::ScriptFunction(function_id) => runtime
+                .program()
+                .script_functions
+                .get(function_id as usize)
+                .map(|function| function.entry_ip as usize),
+            _ => None,
+        }
+    });
+    let frame_b = witness
+        .commits
+        .get(1)
+        .and_then(|commit| commit.outcome.as_ref().ok())
+        .map(|(frame, _)| *frame);
+    let mut host = runtime.host_context();
+    let current_root = heap::with_heap(&mut host, |heap| Ok(heap.current_frame()))
+        .unwrap_or_else(|error| panic!("sibling fuel pause current root: {error:?}"));
+    let root_slots = heap::with_heap(&mut host, |heap| Ok(heap.stats().root_slots))
+        .unwrap_or_else(|error| panic!("sibling fuel pause root slots: {error:?}"));
+    let pending = heap::with_heap(&mut host, |heap| Ok(heap.pending_finalizer_records()))
+        .unwrap_or_else(|error| panic!("sibling fuel pause pending queue: {error:?}"));
+    let b_token_open = u64::try_from(prepared.successor_raw)
+        .ok()
+        .and_then(|value| ResourceHandle::from_raw(value).ok())
+        .is_some_and(|handle| {
+            host.typed_resource_with_key::<LuaUserdataResource>(handle, &LuaUserdataResource::key())
+                .is_ok()
+        });
+    let (rooted_b_userdata, rooted_b_closure, rooted_b_table) = match frame_b {
+        Some(frame) => (
+            heap::rooted_userdata(&mut host, frame, 0)
+                .unwrap_or_else(|error| panic!("sibling fuel pause root 0: {error:?}")),
+            heap::rooted_closure(&mut host, frame, 1)
+                .unwrap_or_else(|error| panic!("sibling fuel pause root 1: {error:?}")),
+            heap::rooted_table(&mut host, frame, 2)
+                .unwrap_or_else(|error| panic!("sibling fuel pause root 2: {error:?}")),
+        ),
+        None => (None, None, None),
+    };
+    SiblingFuelPauseSnapshot {
+        status,
+        yield_reason,
+        ip,
+        frames,
+        stack,
+        locals,
+        fuel,
+        witness,
+        arm,
+        b_prototype,
+        b_entry_ip,
+        current_root,
+        root_slots,
+        pending,
+        b_token_open,
+        rooted_b_userdata,
+        rooted_b_closure,
+        rooted_b_table,
+    }
 }
 
 impl ArmRun {

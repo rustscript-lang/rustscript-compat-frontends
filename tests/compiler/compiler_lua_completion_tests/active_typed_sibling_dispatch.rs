@@ -46,9 +46,10 @@
 //! is recorded as its own real heap write and refused by the exclusive commit
 //! before it pops or opens a root frame.
 
-use vm::{Value, VmError, VmStatus};
+use vm::vm::VmFrameContinuation;
+use vm::{OpCode, Value, VmError, VmStatus, VmYieldReason};
 
-use crate::heap::GuestClass;
+use crate::heap::{GuestClass, RootFrameId};
 
 use super::active_typed_callback_root_retirement::{SweepRecord, take_retirement, token_borrows};
 use super::{
@@ -2489,4 +2490,644 @@ fn sibling_dispatch_without_b_body_collection_defers_reclamation() {
         1,
         "no-b-collect: the replacement finalizer ran exactly once"
     );
+}
+
+/// Decodes the exact straight-line instruction window between the return of
+/// B's static commit `Call` and the parent's own second `CallValue(2)`.
+///
+/// `boundary_ticks` is the number of interpreter loop-head ticks between the
+/// already advanced commit resume address and the terminal `CallValue`
+/// opcode, counted at instruction boundaries from the same compiled program.
+/// It is not a byte distance and never a previously observed total budget.
+struct DecodedBFuelWindow {
+    parent_prototype: u32,
+    commit_ip: usize,
+    resume_ip: usize,
+    call_ip: usize,
+    return_ip: usize,
+    boundary_ticks: u64,
+    instructions: Vec<(usize, OpCode)>,
+}
+
+fn decode_b_fuel_window(compiled: &super::CompiledArm) -> DecodedBFuelWindow {
+    let program = &compiled.program;
+    let code = &program.code;
+    let commit_import = u16::try_from(
+        program
+            .imports
+            .iter()
+            .position(|import| import.name == super::COMMIT_IMPORT)
+            .expect("the sibling program has a commit import"),
+    )
+    .expect("the commit import fits the static call operand");
+    let commit_sites = super::decoded_host_calls(program, commit_import);
+    assert_eq!(
+        commit_sites.len(),
+        2,
+        "the sibling parent must own exactly the A and B static commit calls, saw {commit_sites:?}"
+    );
+    let (a_commit_ip, _, a_owner) = commit_sites[0];
+    let (b_commit_ip, b_argc, b_owner) = commit_sites[1];
+    assert!(
+        a_commit_ip < b_commit_ip,
+        "the two static commits must be in program order"
+    );
+    assert_eq!(b_argc, 3, "the B commit Call carries three arguments");
+    assert_eq!(
+        a_owner, b_owner,
+        "both commits must be owned by one parent region"
+    );
+    let parent_prototype = b_owner.expect("the B commit must be inside a function region");
+    let mut parent_calls: Vec<_> = compiled
+        .call_sites
+        .iter()
+        .filter(|site| site.owner == Some(parent_prototype) && site.argc == 2)
+        .copied()
+        .collect();
+    parent_calls.sort_by_key(|site| site.ip);
+    assert_eq!(
+        parent_calls.len(),
+        2,
+        "the parent must own exactly two decoded CallValue(2) sites, saw {parent_calls:?}"
+    );
+    assert!(
+        parent_calls[0].ip < b_commit_ip,
+        "the first dynamic call must precede the B commit"
+    );
+    let call = parent_calls[1];
+    assert!(
+        b_commit_ip < call.ip,
+        "the B commit must precede the parent's second dynamic call"
+    );
+    assert_eq!(
+        call.return_ip,
+        call.ip + 2,
+        "CallValue carries exactly one argc operand byte"
+    );
+    let resume_ip = b_commit_ip + 1 + OpCode::Call.operand_len();
+    assert_eq!(
+        OpCode::try_from(code[b_commit_ip]).expect("B commit opcode"),
+        OpCode::Call,
+        "the decoded B commit site must be a static Call"
+    );
+    assert!(
+        code.get(resume_ip).is_some(),
+        "the B commit resume address must be inside the program"
+    );
+    let mut cursor = resume_ip;
+    let mut instructions = Vec::new();
+    while cursor < call.ip {
+        let op = OpCode::try_from(code[cursor])
+            .unwrap_or_else(|_| panic!("invalid opcode {} in the B continuation", code[cursor]));
+        assert!(
+            !matches!(
+                op,
+                OpCode::Ret
+                    | OpCode::Br
+                    | OpCode::Brfalse
+                    | OpCode::Call
+                    | OpCode::CallValue
+                    | OpCode::CallScript
+            ),
+            "the B continuation must stay straight-line and single-metered; found {} at {cursor}",
+            op.mnemonic()
+        );
+        let next = cursor + 1 + op.operand_len();
+        assert!(
+            next <= call.ip,
+            "instruction {} at {cursor} crosses the terminal CallValue",
+            op.mnemonic()
+        );
+        instructions.push((cursor, op));
+        cursor = next;
+    }
+    assert_eq!(
+        cursor, call.ip,
+        "the decoded instruction boundaries must land exactly on the second CallValue"
+    );
+    assert_eq!(
+        OpCode::try_from(code[call.ip]).expect("terminal opcode"),
+        OpCode::CallValue
+    );
+    assert_eq!(
+        code[call.ip + 1],
+        2,
+        "the terminal dynamic call takes two arguments"
+    );
+    DecodedBFuelWindow {
+        parent_prototype,
+        commit_ip: b_commit_ip,
+        resume_ip,
+        call_ip: call.ip,
+        return_ip: call.return_ip,
+        boundary_ticks: u64::try_from(instructions.len())
+            .expect("the boundary count fits a fuel budget"),
+        instructions,
+    }
+}
+
+/// The pause-independent facts both boundary arms must show: one real fuel
+/// yield, one B commit, an unopened B body and B's still-open three-slot root
+/// frame with the exact prepared identities.
+fn assert_b_commit_pause_common(
+    pause: &super::SiblingFuelPauseSnapshot,
+    window: &DecodedBFuelWindow,
+    expected_budget: u64,
+) -> (super::PublishedPrepareRecord, RootFrameId) {
+    assert!(
+        matches!(&pause.status, Ok(VmStatus::Yielded)),
+        "the boundary run must return the Core yielded status: {:?}",
+        pause.status
+    );
+    assert_eq!(
+        pause.yield_reason,
+        Some(VmYieldReason::Fuel),
+        "the boundary run must carry the real fuel reason"
+    );
+    assert_eq!(
+        pause.fuel,
+        Some(0),
+        "the exact boundary budget must be consumed"
+    );
+    let armed = pause
+        .arm
+        .as_ref()
+        .unwrap_or_else(|| panic!("the B commit must arm fuel exactly once"));
+    assert_eq!(
+        (armed.commit_index, armed.commit_ip, armed.resume_ip),
+        (1, window.commit_ip, window.resume_ip),
+        "fuel must be armed after the decoded B commit Call and before its next instruction"
+    );
+    assert_eq!(
+        armed.budget, expected_budget,
+        "the armed budget must be the decoded boundary count"
+    );
+    assert_eq!(
+        armed.interval, 1,
+        "the boundary slice requires the one-tick interval"
+    );
+    let prepared = pause
+        .witness
+        .prepared
+        .clone()
+        .expect("the sibling pause must follow the prepared A/B state");
+    assert_eq!(
+        pause.witness.commits.len(),
+        2,
+        "A and B must each commit exactly once before the pause"
+    );
+    let b_commit = &pause.witness.commits[1];
+    assert_eq!(
+        b_commit.taken_userdata,
+        Some(prepared.successor),
+        "the second commit must take the prepared successor B"
+    );
+    assert!(
+        b_commit.outcome.is_ok(),
+        "the second commit must have succeeded"
+    );
+    assert_eq!(
+        pause
+            .witness
+            .commits
+            .iter()
+            .filter(|commit| commit.taken_userdata == Some(prepared.successor))
+            .count(),
+        1,
+        "B's userdata must be taken by exactly one commit"
+    );
+    let labels: Vec<&str> = pause
+        .witness
+        .entries
+        .iter()
+        .map(|entry| entry.label.as_str())
+        .collect();
+    assert_eq!(
+        labels
+            .iter()
+            .filter(|label| **label == "published-commit-enter")
+            .count(),
+        2,
+        "the two commit bodies must have entered, saw {labels:?}"
+    );
+    for absent in ["alternate-enter", "issue-b-orphan-enter", "collect-b-enter"] {
+        assert_eq!(
+            labels.iter().filter(|label| **label == absent).count(),
+            0,
+            "B's body must not have started at this pause; saw {labels:?}"
+        );
+    }
+    let frame_b = b_commit
+        .outcome
+        .as_ref()
+        .ok()
+        .map(|(frame, _roots)| *frame)
+        .expect("B's commit must have opened its three-slot root frame");
+    assert_eq!(
+        pause.current_root,
+        Some(frame_b),
+        "B's commit root frame must still be the top root frame"
+    );
+    assert_eq!(
+        pause.root_slots, b_commit.roots_after,
+        "the root vector must still hold exactly the roots B's commit wrote"
+    );
+    assert_eq!(
+        pause.rooted_b_userdata,
+        Some(prepared.successor),
+        "B's root slot 0 must still hold B's userdata"
+    );
+    let swap = pause
+        .witness
+        .sibling_swaps
+        .first()
+        .expect("A's in-body swap must have run");
+    assert_eq!(
+        pause.rooted_b_closure,
+        Some(swap.new_closure),
+        "B's root slot 1 must still hold the replacement closure A installed"
+    );
+    assert_eq!(
+        pause.rooted_b_table,
+        Some(prepared.receiver),
+        "B's root slot 2 must still hold the issued receiver"
+    );
+    assert!(
+        pause.pending.is_empty(),
+        "both published owners must already be committed, saw {:?}",
+        pause.pending
+    );
+    assert!(
+        pause.b_token_open,
+        "B's real token must still borrow through the open commit frame"
+    );
+    (prepared, frame_b)
+}
+
+/// The resumed half: the same VM must halt once with the original guest
+/// completion, B must enter and retire exactly once, no commit may repeat and
+/// the final real collection must still release B.
+fn assert_sibling_pause_resumed_once(paused: &mut super::SiblingFuelPauseRun) {
+    let run = &mut paused.run;
+    assert!(
+        matches!(&run.status, Ok(VmStatus::Halted)),
+        "the resumed VM must reach the guest completion, got {:?}",
+        run.status
+    );
+    run.assert_fuel();
+    assert_eq!(
+        run.witness.commits.len(),
+        2,
+        "the resume must not commit either finalizer again"
+    );
+    let prepared = prepare(run).clone();
+    let b_commit = run.witness.commits[1].clone();
+    let frame_b = b_commit.outcome.as_ref().expect("B commit").0;
+    let values = run
+        .exit()
+        .unwrap_or_else(|| panic!("sibling fuel: no guest completion, got {:?}", run.status));
+    assert_eq!(
+        values.len(),
+        3,
+        "sibling fuel: [true] plus the parent result and receiver"
+    );
+    assert_eq!(values[0], Value::Bool(true));
+    assert_eq!(values[1], Value::Bool(true));
+    assert!(
+        matches!(&values[2], Value::Array(items)
+            if matches!(run.witness.issued_table.as_ref(), Some(Value::Array(issued))
+                if std::sync::Arc::ptr_eq(items, issued))),
+        "sibling fuel: the chunk returns the exact issued receiver carrier"
+    );
+    assert_eq!(
+        run.witness.call_result,
+        Some(Value::Bool(true)),
+        "sibling fuel: the second compiled CallValue stored the alternate's Bool return"
+    );
+    assert!(
+        run.witness.host_true_beside_call,
+        "sibling fuel: a host true must still sit beside the second call result"
+    );
+    let body = body_weak_record(run).clone();
+    let scope = take_retirement(run);
+    assert_eq!(
+        scope.retires.len(),
+        2,
+        "sibling fuel: A and B must each retire exactly once"
+    );
+    let a_exit = &scope.retires[0];
+    let b_exit = &scope.retires[1];
+    assert_eq!(a_exit.expected_userdata, prepared.userdata);
+    assert_eq!(b_exit.expected_userdata, prepared.successor);
+    assert_eq!(
+        b_exit.frame, frame_b,
+        "sibling fuel: the second retire drops the B commit frame"
+    );
+    assert_eq!(
+        (b_exit.top_before, b_exit.top_after),
+        (frame_b, prepared.root_frame),
+        "sibling fuel: B's retire only drops B's three-slot frame"
+    );
+    for exit in [a_exit, b_exit] {
+        assert_eq!(
+            exit.roots_after,
+            exit.roots_before - 3,
+            "sibling fuel: each retire shortens the root vector by exactly its three slots"
+        );
+        assert_eq!(
+            exit.collections_before, exit.collections_after,
+            "sibling fuel: retire does not collect"
+        );
+        assert_eq!(
+            exit.scan_before, exit.scan_after,
+            "sibling fuel: retire does not advance a scan"
+        );
+        assert!(exit.token_open_before);
+        assert!(exit.stale_userdata && exit.stale_closure && exit.stale_receiver);
+    }
+    let sweep = scope
+        .sweep
+        .as_ref()
+        .unwrap_or_else(|| panic!("sibling fuel: the final guest collection must run"));
+    assert_eq!(
+        sweep.collections_after,
+        sweep.collections_before + 1,
+        "sibling fuel: the final guest collection is one real collection"
+    );
+    assert!(
+        sweep.weak_cleared && sweep.orphan_dead && sweep.prepare_key_still_null,
+        "sibling fuel: the final collection clears its independent weak orphan"
+    );
+    assert_body_weak_swept(sweep, &body, true);
+    assert!(
+        !sweep.successor_alive && !sweep.successor_token_open,
+        "sibling fuel: after B's retire the final collection expires B"
+    );
+    assert_eq!(
+        sweep.successor_generation,
+        prepared.successor.generation() + 1,
+        "sibling fuel: B's slot advances exactly one generation after its retire"
+    );
+    assert!(
+        sweep.receiver_alive,
+        "sibling fuel: the prepare frame's receiver root survives the final collection"
+    );
+    assert_eq!(
+        sweep.queue_len, 0,
+        "sibling fuel: no owner is left queued after the final collection"
+    );
+    assert_eq!(
+        heap_query(&mut run.vm, |heap| Ok(heap.current_frame())),
+        Some(prepared.root_frame),
+        "sibling fuel: the outer prepare frame must remain top after resume"
+    );
+    assert!(
+        published_pending(run).is_empty(),
+        "sibling fuel: the pending queue is empty after both commits"
+    );
+    assert_eq!(
+        published_slot_generation(run, prepared.successor),
+        prepared.successor.generation() + 1,
+        "sibling fuel: B's final generation is observable after resume"
+    );
+    assert!(
+        !token_borrows(run, prepared.successor_raw),
+        "sibling fuel: B's real token is closed after the final collection"
+    );
+    let all_entries = typed_callback_entries(run);
+    let finalizer_entries: Vec<_> = all_entries
+        .iter()
+        .copied()
+        .filter(|entry| entry.label == "target-enter" || entry.label == "alternate-enter")
+        .collect();
+    assert_eq!(
+        finalizer_entries.len(),
+        2,
+        "sibling fuel: exactly two finalizer entries, saw {:?}",
+        run.witness.entries
+    );
+    assert_eq!(
+        finalizer_entries
+            .iter()
+            .filter(|entry| entry.label == "alternate-enter")
+            .count(),
+        1,
+        "sibling fuel: the replacement finalizer ran exactly once"
+    );
+    let swap_entries: Vec<_> = all_entries
+        .iter()
+        .copied()
+        .filter(|entry| entry.label == super::SWAP_INSIDE_ENTRY_LABEL)
+        .collect();
+    let collect_entries: Vec<_> = all_entries
+        .iter()
+        .copied()
+        .filter(|entry| entry.label == super::COLLECT_B_ENTRY_LABEL)
+        .collect();
+    assert_eq!(
+        (swap_entries.len(), collect_entries.len()),
+        (1, 1),
+        "sibling fuel: each in-body host call runs once in its own finalizer frame"
+    );
+}
+
+/// Fuel pause exactly before B's own `CallValue(2)`: the parent has not taken
+/// the three evaluated operands and B has not been entered. One add-fuel and
+/// one resume on the same VM must then finish the original run.
+#[test]
+fn sibling_dispatch_fuel_pause_before_b_callvalue_resumes_once() {
+    let compiled = super::compile_arm(super::Arm::SiblingDispatch);
+    let window = decode_b_fuel_window(&compiled);
+    eprintln!(
+        "LUA_SIBLING_FUEL arm=before-b-callvalue parent={} commit_ip={} resume_ip={} call_ip={} return_ip={} boundary_ticks={} instructions={:?}",
+        window.parent_prototype,
+        window.commit_ip,
+        window.resume_ip,
+        window.call_ip,
+        window.return_ip,
+        window.boundary_ticks,
+        window.instructions,
+    );
+    let budget = window.boundary_ticks;
+    let mut paused = super::run_sibling_fuel_pause(compiled, budget);
+    let (prepared, _frame_b) = assert_b_commit_pause_common(&paused.pause, &window, budget);
+
+    assert_eq!(
+        paused.pause.ip, window.call_ip,
+        "the parent must stop on the exact B CallValue opcode"
+    );
+    assert_eq!(
+        paused.pause.frames.len(),
+        2,
+        "the pause before B's call must still have only the chunk and parent frames"
+    );
+    let parent_frame = paused
+        .pause
+        .frames
+        .last()
+        .expect("the parent frame must be top");
+    assert_eq!(
+        parent_frame.prototype_id,
+        Some(window.parent_prototype),
+        "the top execution frame must still be the parent"
+    );
+    assert_eq!(
+        paused.pause.frames[0].prototype_id, None,
+        "the outer frame must be the compiled chunk"
+    );
+    let chunk_call = paused
+        .run
+        .call_sites
+        .iter()
+        .find(|site| site.owner.is_none() && site.argc == 9)
+        .expect("the chunk's own parent call must be decoded");
+    assert_eq!(
+        parent_frame.continuation,
+        VmFrameContinuation::ResumeBytecode {
+            return_ip: chunk_call.return_ip
+        },
+        "the parent frame must still carry its real chunk continuation"
+    );
+    let base = parent_frame.operand_stack_base;
+    assert_eq!(
+        paused.pause.stack.len(),
+        base + 3,
+        "the three evaluated operands must still be on the parent stack"
+    );
+    let Value::Callable(callee) = &paused.pause.stack[base] else {
+        panic!(
+            "the first pending operand must be the B callable, saw {:?}",
+            paused.pause.stack[base]
+        );
+    };
+    let Value::Callable(alternate) = &paused.pause.witness.commits[1].callable else {
+        panic!("B's commit operand is not callable");
+    };
+    assert!(
+        std::sync::Arc::ptr_eq(callee, alternate),
+        "the pending callable must be the exact alternate Arc B committed"
+    );
+    let Value::Array(receiver) = &paused.pause.stack[base + 1] else {
+        panic!(
+            "the second pending operand must be the receiver array, saw {:?}",
+            paused.pause.stack[base + 1]
+        );
+    };
+    let Some(Value::Array(issued)) = paused.pause.witness.issued_table.as_ref() else {
+        panic!("the issued receiver carrier must be an array");
+    };
+    assert!(
+        std::sync::Arc::ptr_eq(receiver, issued),
+        "the pending receiver must be the exact issued carrier Arc"
+    );
+    assert_eq!(
+        paused.pause.stack[base + 2],
+        Value::Int(prepared.successor_raw),
+        "the third pending operand must be B's real token"
+    );
+    assert_ne!(
+        Some(paused.pause.ip),
+        paused.pause.b_entry_ip,
+        "the pause must be before B's prototype entry"
+    );
+    assert_sibling_pause_resumed_once(&mut paused);
+}
+
+/// Fuel pause immediately after B's real child frame is installed, before its
+/// first instruction. The same VM must then finish the original run once.
+#[test]
+fn sibling_dispatch_fuel_pause_after_b_frame_install_resumes_once() {
+    let compiled = super::compile_arm(super::Arm::SiblingDispatch);
+    let window = decode_b_fuel_window(&compiled);
+    eprintln!(
+        "LUA_SIBLING_FUEL arm=after-b-frame-install parent={} commit_ip={} resume_ip={} call_ip={} return_ip={} boundary_ticks={} budget={} instructions={:?}",
+        window.parent_prototype,
+        window.commit_ip,
+        window.resume_ip,
+        window.call_ip,
+        window.return_ip,
+        window.boundary_ticks,
+        window.boundary_ticks + 1,
+        window.instructions,
+    );
+    let budget = window.boundary_ticks + 1;
+    let mut paused = super::run_sibling_fuel_pause(compiled, budget);
+    let (prepared, _frame_b) = assert_b_commit_pause_common(&paused.pause, &window, budget);
+
+    let alternate_prototype = paused
+        .pause
+        .b_prototype
+        .expect("the B commit callable must have a prototype");
+    let entry_ip = paused
+        .pause
+        .b_entry_ip
+        .expect("the B prototype must resolve to a real script entry");
+    assert_eq!(
+        paused.pause.ip, entry_ip,
+        "the pause must be exactly at B's prototype entry"
+    );
+    assert_eq!(
+        paused.pause.frames.len(),
+        3,
+        "the installed B frame must sit on the chunk and parent frames"
+    );
+    let parent_frame = &paused.pause.frames[1];
+    assert_eq!(
+        parent_frame.prototype_id,
+        Some(window.parent_prototype),
+        "the parent frame must still be the caller of the installed B frame"
+    );
+    let child = paused
+        .pause
+        .frames
+        .last()
+        .expect("the installed B frame must be top");
+    assert_eq!(
+        child.prototype_id,
+        Some(alternate_prototype),
+        "the installed frame must be B's own prototype"
+    );
+    assert_eq!(
+        child.continuation,
+        VmFrameContinuation::ResumeBytecode {
+            return_ip: window.return_ip
+        },
+        "the B frame must resume at the parent CallValue's next instruction"
+    );
+    assert_eq!(
+        paused.pause.stack.len(),
+        parent_frame.operand_stack_base,
+        "CallValue must have consumed exactly the three pending operands"
+    );
+    let prototype = &paused.run.prototypes[alternate_prototype as usize];
+    assert_eq!(
+        prototype.parameter_slots.len(),
+        2,
+        "B's prototype must declare its two real parameters"
+    );
+    assert!(
+        child.local_count > prototype.parameter_slots[1] as usize,
+        "the installed B frame must contain its declared parameter slots"
+    );
+    let first_slot = child.local_base + prototype.parameter_slots[0] as usize;
+    let second_slot = child.local_base + prototype.parameter_slots[1] as usize;
+    let Value::Array(child_receiver) = &paused.pause.locals[first_slot] else {
+        panic!(
+            "B's first formal must be the receiver array, saw {:?}",
+            paused.pause.locals[first_slot]
+        );
+    };
+    let Some(Value::Array(issued)) = paused.pause.witness.issued_table.as_ref() else {
+        panic!("the issued receiver carrier must be an array");
+    };
+    assert!(
+        std::sync::Arc::ptr_eq(child_receiver, issued),
+        "B's first formal must be the exact issued carrier Arc"
+    );
+    assert_eq!(
+        paused.pause.locals[second_slot],
+        Value::Int(prepared.successor_raw),
+        "B's second formal must be its real token"
+    );
+    assert_sibling_pause_resumed_once(&mut paused);
 }
