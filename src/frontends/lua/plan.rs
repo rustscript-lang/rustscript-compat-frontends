@@ -1,4 +1,4 @@
-//! Bounded, test-owned S1a planner for the exact weak-table fixture.
+//! Bounded S1a planner for the strict weak-table profile.
 //!
 //! The planner consumes an immutable analyzed/resolved unit, one immutable
 //! host catalog and one explicit strict profile. `plan` produces a private
@@ -9,11 +9,12 @@
 //! payload or forge the seal. There is no IR produced before the whole plan
 //! succeeds.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use vm::{HostApiCatalog, HostFunctionSchema, HostImportSchema, HostTypeSchema};
 
-use super::{ast, lexer, parser, resolve};
+use super::analysis::{self, AdmittedUnit, PhysicalMap};
+use super::{ast, resolve};
 
 /// Exact resolver declaration index. A plan binding, a use and a collection
 /// root all carry this identity; the planner never invents a second numbering.
@@ -21,9 +22,8 @@ pub type BindingId = usize;
 pub type SiteId = u32;
 pub type HostCallId = u32;
 
-/// Test runtime root-frame width. The heap install, the profile cap and the
-/// planner gate all read this one constant.
-pub const S1A_ROOT_SLOTS: u32 = 16;
+/// S1a profile root width, asserted against the runtime owner in `lua`.
+pub(super) const S1A_ROOT_SLOTS: u32 = 16;
 
 /// The phase that produced a refusal. Every error keeps the exact half-open
 /// byte span and the physical line/column derived from the original bytes.
@@ -36,10 +36,7 @@ pub enum Phase {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanErrorKind {
-    Parse {
-        message: String,
-    },
-    Resolve {
+    Admission {
         message: String,
     },
     ImportRefused {
@@ -367,10 +364,9 @@ pub fn s1a_profile() -> &'static Profile {
                     unknown(),
                 ),
             ),
-            // Test-only alternate target with an exact, valid schema. The
-            // planner never selects it from source; only the sealed-target
-            // replacement gate substitutes it for an already-planned target,
-            // and the substitution must keep the same operand/result schema.
+            // Test-only schema decoy: the compiler never selects it and the
+            // canonical runtime has no adapter for it.
+            #[cfg(test)]
             (
                 CompilerOp::NewTable,
                 spec(
@@ -384,6 +380,7 @@ pub fn s1a_profile() -> &'static Profile {
 }
 
 impl Profile {
+    #[cfg(test)]
     pub fn with_caps(&self, caps: Caps) -> Profile {
         Profile {
             id: self.id,
@@ -434,6 +431,7 @@ pub struct HostTarget {
     pub schema: HostImportSchema,
 }
 
+#[cfg(test)]
 impl HostTarget {
     /// Same operand types and same result type. The import name may differ;
     /// that is what the authorized test replacement exercises.
@@ -682,31 +680,14 @@ pub struct SitePlan {
 
 /// Physical line table built with the pinned lexer newline widths: a lone CR
 /// and a lone LF each end one line, while CRLF and LFCR are one break.
+/// A bounded diagnostic view of the G0 physical map, not a second scan.
 #[derive(Clone, Debug)]
-struct LineMap {
-    starts: Vec<u32>,
+struct Positions {
+    physical: PhysicalMap,
     source_len: u32,
 }
 
-impl LineMap {
-    fn build(source: &[u8]) -> Self {
-        let mut starts = vec![0u32];
-        let mut offset = 0usize;
-        while offset < source.len() {
-            let width = lexer::newline_width(&source[offset..]);
-            if width == 0 {
-                offset += 1;
-                continue;
-            }
-            offset = offset.saturating_add(width);
-            starts.push(u32::try_from(offset).unwrap_or(u32::MAX));
-        }
-        Self {
-            starts,
-            source_len: u32::try_from(source.len()).unwrap_or(u32::MAX),
-        }
-    }
-
+impl Positions {
     fn diagnostic_position(&self, span: ast::Span) -> Position {
         let start = span.start.min(self.source_len);
         self.position(ast::Span { start, end: start })
@@ -717,75 +698,65 @@ impl LineMap {
         if span.start > span.end || span.end > self.source_len {
             return None;
         }
-        let index = self
-            .starts
-            .partition_point(|start| *start <= span.start)
-            .checked_sub(1)?;
-        let line_start = self.starts[index];
         Some(Position {
-            line: u32::try_from(index + 1).unwrap_or(u32::MAX),
-            column: span.start.saturating_sub(line_start).saturating_add(1),
+            line: self.physical.line_of(span.start),
+            column: self.physical.column_of(span.start),
         })
     }
 }
 
-/// One immutable analyzed unit. The AST and resolver output are owned, so no
-/// parser handle or process-global cache escapes.
-#[derive(Debug)]
-pub struct Unit {
-    source: Arc<str>,
-    source_len: u32,
-    chunk: ast::Chunk,
-    resolution: resolve::Resolution,
-    lines: LineMap,
+/// The planner can only read a G0-admitted typed AST and its resolver evidence.
+pub struct Unit<'s> {
+    admitted: AdmittedUnit<'s>,
+    positions: Positions,
 }
 
-impl Unit {
-    pub fn source(&self) -> &str {
-        &self.source
+impl std::fmt::Debug for Unit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unit")
+            .field("positions", &self.positions)
+            .finish_non_exhaustive()
     }
+}
 
+impl Unit<'_> {
     pub fn source_len(&self) -> u32 {
-        self.source_len
+        self.positions.source_len
     }
 
     pub fn chunk(&self) -> &ast::Chunk {
-        &self.chunk
+        self.admitted.unit().chunk()
     }
 
     pub fn resolution(&self) -> &resolve::Resolution {
-        &self.resolution
+        self.admitted.unit().resolution()
     }
 
-    /// Physical position of a byte span, or `None` when the span is not a
-    /// valid range of this unit. There is no line-1 fallback.
     pub fn position(&self, span: ast::Span) -> Option<Position> {
-        self.lines.position(span)
+        self.positions.position(span)
     }
 
     pub fn text(&self, span: ast::Span) -> &str {
-        let start = usize::try_from(span.start)
-            .unwrap_or(usize::MAX)
-            .min(self.source.len());
-        let end = usize::try_from(span.end)
-            .unwrap_or(usize::MAX)
-            .min(self.source.len());
-        self.source.get(start..end).unwrap_or("")
+        self.admitted
+            .unit()
+            .source()
+            .get(span.start as usize..span.end as usize)
+            .unwrap_or("")
     }
 
     fn use_at(&self, span: ast::Span) -> Option<&resolve::NameUse> {
-        self.resolution
+        self.resolution()
             .uses
             .iter()
             .find(|use_site| use_site.span == span)
     }
 }
 
-fn diagnostic_position(unit: &Unit, span: ast::Span) -> Position {
-    unit.lines.diagnostic_position(span)
+fn diagnostic_position(unit: &Unit<'_>, span: ast::Span) -> Position {
+    unit.positions.diagnostic_position(span)
 }
 
-fn error(unit: &Unit, phase: Phase, span: ast::Span, kind: PlanErrorKind) -> PlanError {
+fn error(unit: &Unit<'_>, phase: Phase, span: ast::Span, kind: PlanErrorKind) -> PlanError {
     let Position { line, column } = diagnostic_position(unit, span);
     PlanError {
         phase,
@@ -797,7 +768,7 @@ fn error(unit: &Unit, phase: Phase, span: ast::Span, kind: PlanErrorKind) -> Pla
 }
 
 fn error_from_lines(
-    lines: &LineMap,
+    lines: &Positions,
     span: ast::Span,
     phase: Phase,
     kind: PlanErrorKind,
@@ -822,105 +793,20 @@ fn error_with_position(
     }
 }
 
-fn resolve_error_span(failure: &resolve::ResolveError) -> ast::Span {
-    match failure {
-        resolve::ResolveError::JumpIntoLocal { goto_span, .. } => *goto_span,
-        resolve::ResolveError::UndefinedLabel { span, .. }
-        | resolve::ResolveError::DuplicateLabel { span, .. }
-        | resolve::ResolveError::BreakOutsideLoop { span }
-        | resolve::ResolveError::ContinueOutsideLoop { span }
-        | resolve::ResolveError::AssignConst { span, .. }
-        | resolve::ResolveError::RedeclareConst { span, .. }
-        | resolve::ResolveError::VarargOutside { span } => *span,
-    }
-}
-
-/// Test-only work counters. The early source-byte refusal must leave every
-/// counter at zero: no copy, lex, parse, resolve or shadow scan may happen.
+/// Check the strict byte bound before G0 can allocate, lex or parse. The
+/// original bytes and analysis are then used directly through admission.
 #[cfg(test)]
-pub mod work_probe {
-    use std::cell::Cell;
-
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct WorkCounts {
-        pub parse: u64,
-        pub resolve: u64,
-        pub source_copy: u64,
-        pub shadow_scan: u64,
-        pub plan_steps: u64,
-    }
-
-    thread_local! { static COUNTS: Cell<WorkCounts> = Cell::new(WorkCounts::default()); }
-
-    pub(super) fn note_parse() {
-        COUNTS.update(|mut v| {
-            v.parse += 1;
-            v
-        });
-    }
-    pub(super) fn note_resolve() {
-        COUNTS.update(|mut v| {
-            v.resolve += 1;
-            v
-        });
-    }
-    pub(super) fn note_copy() {
-        COUNTS.update(|mut v| {
-            v.source_copy += 1;
-            v
-        });
-    }
-    pub(super) fn note_shadow() {
-        COUNTS.update(|mut v| {
-            v.shadow_scan += 1;
-            v
-        });
-    }
-    pub(super) fn note_plan_step() {
-        COUNTS.update(|mut v| {
-            v.plan_steps += 1;
-            v
-        });
-    }
-    pub fn reset() {
-        COUNTS.set(WorkCounts::default());
-    }
-    pub fn snapshot() -> WorkCounts {
-        COUNTS.get()
-    }
-}
-
-#[cfg(not(test))]
-mod work_probe_stub {
-    #[inline(always)]
-    pub(super) fn note_parse() {}
-    #[inline(always)]
-    pub(super) fn note_copy() {}
-    #[inline(always)]
-    pub(super) fn note_resolve() {}
-    #[inline(always)]
-    pub(super) fn note_shadow() {}
-    #[inline(always)]
-    pub(super) fn note_plan_step() {}
-}
-
-#[cfg(not(test))]
-use work_probe_stub as work_probe;
-
-/// The public planning entry. The source-byte cap is checked before the
-/// string is copied, before the lexer runs, before the parser runs, before the
-/// resolver runs and before any shadow scan.
-pub fn analyze(source: &str) -> Result<Unit, PlanError> {
+pub fn analyze(source: &str) -> Result<Unit<'_>, PlanError> {
     analyze_with_caps(source, S1A_CAPS)
 }
 
-pub fn analyze_with_caps(source: &str, caps: Caps) -> Result<Unit, PlanError> {
+pub fn analyze_with_caps(source: &str, caps: Caps) -> Result<Unit<'_>, PlanError> {
     let source_len = u32::try_from(source.len()).unwrap_or(u32::MAX);
     if source.len() > caps.source_bytes as usize {
         return Err(error_with_position(
             1,
             1,
-            ast::Span::new(0, source.len().min(u32::MAX as usize)),
+            ast::Span::new(0, source_len as usize),
             Phase::Analyze,
             PlanErrorKind::CapExceeded {
                 cap: "source_bytes",
@@ -929,64 +815,54 @@ pub fn analyze_with_caps(source: &str, caps: Caps) -> Result<Unit, PlanError> {
             },
         ));
     }
-    let lines = LineMap::build(source.as_bytes());
-    work_probe::note_parse();
-    let chunk = parser::parse_chunk(source.as_bytes()).map_err(|failure| {
-        let position = lines.position(failure.span).unwrap_or(Position {
-            line: failure.line,
-            column: 1,
-        });
+    let unit = analysis::analyze(source).map_err(|failure| {
         error_with_position(
-            position.line,
-            position.column,
+            failure.physical_line,
+            failure.physical_column,
             failure.span,
             Phase::Analyze,
-            PlanErrorKind::Parse {
+            PlanErrorKind::Admission {
                 message: failure.message,
             },
         )
     })?;
-    work_probe::note_resolve();
-    let resolution = resolve::resolve(&chunk);
-    work_probe::note_copy();
-    let unit = Unit {
-        source: Arc::from(source),
+    let positions = Positions {
         source_len,
-        chunk,
-        resolution,
-        lines,
+        physical: unit.physical().clone(),
     };
-    if let Some(failure) = unit.resolution.errors.first() {
-        return Err(error(
-            &unit,
-            Phase::Analyze,
-            resolve_error_span(failure),
-            PlanErrorKind::Resolve {
-                message: format!("{failure:?}"),
-            },
-        ));
-    }
-    if let Some(limit) = unit.resolution.limits.first() {
-        return Err(error(
-            &unit,
-            Phase::Analyze,
-            limit.span,
-            PlanErrorKind::Resolve {
-                message: format!("lexical limit {:?} at count {}", limit.kind, limit.count),
-            },
-        ));
-    }
-    if let Some(import) = unit.resolution.imports.first() {
-        return Err(error(
-            &unit,
-            Phase::Analyze,
+    // Strict S1a has no source imports. Use G0's resolver evidence for the
+    // literal span, before admission can publish edges or a skip list.
+    if let Some(import) = unit.resolution().imports.first() {
+        return Err(error_from_lines(
+            &positions,
             import.spec_span,
+            Phase::Analyze,
             PlanErrorKind::ImportRefused {
                 spec: String::from_utf8_lossy(&import.spec).into_owned(),
             },
         ));
     }
-    Ok(unit)
+    let admitted = analysis::admit(
+        unit,
+        analysis::PRODUCTION_PROFILE,
+        analysis::PRODUCTION_HOST_CATALOG,
+    )
+    .map_err(|failure| {
+        error_from_lines(
+            &positions,
+            failure.span,
+            Phase::Analyze,
+            PlanErrorKind::Admission {
+                message: failure.message,
+            },
+        )
+    })?;
+    debug_assert!(admitted.statements_to_skip().is_empty());
+    debug_assert!(admitted.projected().is_empty());
+    Ok(Unit {
+        admitted,
+        positions,
+    })
 }
 
 /// Resolve one profile target against the exact immutable catalog.
@@ -1062,7 +938,13 @@ pub fn resolve_target(
     })
 }
 
-fn cap_error(unit: &Unit, cap: &'static str, used: u32, limit: u32, span: ast::Span) -> PlanError {
+fn cap_error(
+    unit: &Unit<'_>,
+    cap: &'static str,
+    used: u32,
+    limit: u32,
+    span: ast::Span,
+) -> PlanError {
     error(
         unit,
         Phase::Plan,
@@ -1072,7 +954,7 @@ fn cap_error(unit: &Unit, cap: &'static str, used: u32, limit: u32, span: ast::S
 }
 
 impl Budget {
-    fn add_block(&mut self, caps: Caps, span: ast::Span, unit: &Unit) -> Result<(), PlanError> {
+    fn add_block(&mut self, caps: Caps, span: ast::Span, unit: &Unit<'_>) -> Result<(), PlanError> {
         self.blocks = self.blocks.saturating_add(1);
         if self.blocks > caps.blocks {
             return Err(cap_error(unit, "blocks", self.blocks, caps.blocks, span));
@@ -1080,7 +962,12 @@ impl Budget {
         Ok(())
     }
 
-    fn add_binding(&mut self, caps: Caps, span: ast::Span, unit: &Unit) -> Result<(), PlanError> {
+    fn add_binding(
+        &mut self,
+        caps: Caps,
+        span: ast::Span,
+        unit: &Unit<'_>,
+    ) -> Result<(), PlanError> {
         self.bindings = self.bindings.saturating_add(1);
         if self.bindings > caps.bindings {
             return Err(cap_error(
@@ -1094,7 +981,7 @@ impl Budget {
         self.add_local(caps, span, unit)
     }
 
-    fn add_local(&mut self, caps: Caps, span: ast::Span, unit: &Unit) -> Result<(), PlanError> {
+    fn add_local(&mut self, caps: Caps, span: ast::Span, unit: &Unit<'_>) -> Result<(), PlanError> {
         self.locals = self.locals.saturating_add(1);
         if self.locals > caps.locals {
             return Err(cap_error(unit, "locals", self.locals, caps.locals, span));
@@ -1102,7 +989,12 @@ impl Budget {
         Ok(())
     }
 
-    fn add_call_site(&mut self, caps: Caps, span: ast::Span, unit: &Unit) -> Result<(), PlanError> {
+    fn add_call_site(
+        &mut self,
+        caps: Caps,
+        span: ast::Span,
+        unit: &Unit<'_>,
+    ) -> Result<(), PlanError> {
         self.call_sites = self.call_sites.saturating_add(1);
         if self.call_sites > caps.call_sites {
             return Err(cap_error(
@@ -1116,7 +1008,12 @@ impl Budget {
         Ok(())
     }
 
-    fn add_host_call(&mut self, caps: Caps, span: ast::Span, unit: &Unit) -> Result<(), PlanError> {
+    fn add_host_call(
+        &mut self,
+        caps: Caps,
+        span: ast::Span,
+        unit: &Unit<'_>,
+    ) -> Result<(), PlanError> {
         self.host_calls = self.host_calls.saturating_add(1);
         if self.host_calls > caps.host_calls_absolute {
             return Err(cap_error(
@@ -1130,7 +1027,7 @@ impl Budget {
         Ok(())
     }
 
-    fn add_ast(&mut self, caps: Caps, span: ast::Span, unit: &Unit) -> Result<(), PlanError> {
+    fn add_ast(&mut self, caps: Caps, span: ast::Span, unit: &Unit<'_>) -> Result<(), PlanError> {
         self.ast_nodes = self.ast_nodes.saturating_add(1);
         if self.ast_nodes > caps.ast_nodes {
             return Err(cap_error(
@@ -1144,7 +1041,12 @@ impl Budget {
         Ok(())
     }
 
-    fn add_plan_node(&mut self, caps: Caps, span: ast::Span, unit: &Unit) -> Result<(), PlanError> {
+    fn add_plan_node(
+        &mut self,
+        caps: Caps,
+        span: ast::Span,
+        unit: &Unit<'_>,
+    ) -> Result<(), PlanError> {
         self.plan_nodes = self.plan_nodes.saturating_add(1);
         if self.plan_nodes > caps.plan_nodes {
             return Err(cap_error(
@@ -1162,7 +1064,7 @@ impl Budget {
         &mut self,
         caps: Caps,
         span: ast::Span,
-        unit: &Unit,
+        unit: &Unit<'_>,
     ) -> Result<(), PlanError> {
         self.instructions = self.instructions.saturating_add(1);
         if self.instructions > caps.instructions {
@@ -1181,15 +1083,15 @@ impl Budget {
 /// A resolver-backed shadow gate over every direct call in the unit, including
 /// calls inside function bodies that the strict profile refuses later. It uses
 /// resolver binding identity, never spelling lookup of a scope.
-fn scan_shadowed_builtin_calls(unit: &Unit, profile: &Profile) -> Result<(), PlanError> {
-    fn walk_block(unit: &Unit, profile: &Profile, block: &ast::Block) -> Result<(), PlanError> {
+fn scan_shadowed_builtin_calls(unit: &Unit<'_>, profile: &Profile) -> Result<(), PlanError> {
+    fn walk_block(unit: &Unit<'_>, profile: &Profile, block: &ast::Block) -> Result<(), PlanError> {
         for stmt in &block.stmts {
             walk_stmt(unit, profile, stmt)?;
         }
         Ok(())
     }
 
-    fn walk_stmt(unit: &Unit, profile: &Profile, stmt: &ast::Stmt) -> Result<(), PlanError> {
+    fn walk_stmt(unit: &Unit<'_>, profile: &Profile, stmt: &ast::Stmt) -> Result<(), PlanError> {
         match stmt {
             ast::Stmt::Do { body, .. } => walk_block(unit, profile, body),
             ast::Stmt::While { cond, body, .. } => {
@@ -1270,12 +1172,16 @@ fn scan_shadowed_builtin_calls(unit: &Unit, profile: &Profile) -> Result<(), Pla
         }
     }
 
-    fn walk_func(unit: &Unit, profile: &Profile, func: &ast::FuncBody) -> Result<(), PlanError> {
+    fn walk_func(
+        unit: &Unit<'_>,
+        profile: &Profile,
+        func: &ast::FuncBody,
+    ) -> Result<(), PlanError> {
         walk_block(unit, profile, &func.body)
     }
 
     fn walk_target(
-        unit: &Unit,
+        unit: &Unit<'_>,
         profile: &Profile,
         target: &ast::AssignTarget,
     ) -> Result<(), PlanError> {
@@ -1289,7 +1195,7 @@ fn scan_shadowed_builtin_calls(unit: &Unit, profile: &Profile) -> Result<(), Pla
         }
     }
 
-    fn walk_expr(unit: &Unit, profile: &Profile, expr: &ast::Expr) -> Result<(), PlanError> {
+    fn walk_expr(unit: &Unit<'_>, profile: &Profile, expr: &ast::Expr) -> Result<(), PlanError> {
         if let ast::Expr::SuffixChain { base, steps, .. } = expr
             && let ast::Expr::Name { span, name } = base.as_ref()
             && let [
@@ -1390,7 +1296,7 @@ fn scan_shadowed_builtin_calls(unit: &Unit, profile: &Profile) -> Result<(), Pla
         }
     }
 
-    fn walk_field(unit: &Unit, profile: &Profile, field: &ast::Field) -> Result<(), PlanError> {
+    fn walk_field(unit: &Unit<'_>, profile: &Profile, field: &ast::Field) -> Result<(), PlanError> {
         match field {
             ast::Field::Index { key, value, .. } => {
                 walk_expr(unit, profile, key)?;
@@ -1402,11 +1308,11 @@ fn scan_shadowed_builtin_calls(unit: &Unit, profile: &Profile) -> Result<(), Pla
         }
     }
 
-    walk_block(unit, profile, &unit.chunk.body)
+    walk_block(unit, profile, &unit.chunk().body)
 }
 
 struct Planner<'a> {
-    unit: &'a Unit,
+    unit: &'a Unit<'a>,
     catalog: &'a HostApiCatalog,
     profile: &'a Profile,
     budget: Budget,
@@ -1420,9 +1326,9 @@ struct Planner<'a> {
 }
 
 /// Private mutable plan. It has no public constructor, no public field and no
-/// emitter input; [`validate_plan`] consumes it.
+/// emitter input; `seal_draft` consumes it.
 #[derive(Debug)]
-pub struct PlanDraft {
+struct PlanDraft<'u> {
     profile_id: &'static str,
     caps: Caps,
     chunk: BlockPlan,
@@ -1430,8 +1336,9 @@ pub struct PlanDraft {
     sites: Vec<SitePlan>,
     calls: Vec<HostCallPlan>,
     budget: Budget,
-    positions: LineMap,
-    source: Arc<str>,
+    positions: Positions,
+    unit: &'u Unit<'u>,
+    #[cfg(test)]
     target_overrides: Vec<(SiteId, HostTarget)>,
 }
 
@@ -1440,26 +1347,30 @@ pub struct PlanDraft {
 /// cannot be named outside this module.
 #[derive(Debug)]
 pub struct PlannedUnit {
+    #[cfg(test)]
     profile_id: &'static str,
+    #[cfg(test)]
     caps: Caps,
     chunk: BlockPlan,
+    #[cfg(test)]
     bindings: Vec<BindingPlan>,
     sites: Vec<SitePlan>,
     calls: Vec<HostCallPlan>,
     budget: Budget,
-    positions: LineMap,
-    source: Arc<str>,
-    seal: Seal,
+    positions: Positions,
+    _seal: Seal,
 }
 
 #[derive(Debug)]
 struct Seal;
 
 impl PlannedUnit {
+    #[cfg(test)]
     pub fn profile_id(&self) -> &'static str {
         self.profile_id
     }
 
+    #[cfg(test)]
     pub fn caps(&self) -> Caps {
         self.caps
     }
@@ -1468,6 +1379,7 @@ impl PlannedUnit {
         &self.chunk
     }
 
+    #[cfg(test)]
     pub fn bindings(&self) -> &[BindingPlan] {
         &self.bindings
     }
@@ -1476,6 +1388,7 @@ impl PlannedUnit {
         &self.sites
     }
 
+    #[cfg(test)]
     pub fn calls(&self) -> &[HostCallPlan] {
         &self.calls
     }
@@ -1502,11 +1415,45 @@ impl PlannedUnit {
     }
 }
 
-pub fn plan(
-    unit: &Unit,
+/// The only production planning entry: no draft escapes to the caller.
+pub(super) fn seal_source(
+    source: &str,
+    catalog: &HostApiCatalog,
+) -> Result<PlannedUnit, PlanError> {
+    let profile = s1a_profile();
+    let unit = analyze_with_caps(source, profile.caps)?;
+    let draft = build_draft(&unit, catalog, profile)?;
+    seal_draft(&unit, catalog, profile, draft)
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct TestDraft<'u>(PlanDraft<'u>);
+
+#[cfg(test)]
+pub(super) fn plan<'u>(
+    unit: &'u Unit<'u>,
     catalog: &HostApiCatalog,
     profile: &Profile,
-) -> Result<PlanDraft, PlanError> {
+) -> Result<TestDraft<'u>, PlanError> {
+    build_draft(unit, catalog, profile).map(TestDraft)
+}
+
+#[cfg(test)]
+pub(super) fn validate_plan(
+    unit: &Unit<'_>,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+    draft: TestDraft<'_>,
+) -> Result<PlannedUnit, PlanError> {
+    seal_draft(unit, catalog, profile, draft.0)
+}
+
+fn build_draft<'u>(
+    unit: &'u Unit<'u>,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+) -> Result<PlanDraft<'u>, PlanError> {
     if unit.source_len() > profile.caps.source_bytes {
         return Err(cap_error(
             unit,
@@ -1517,7 +1464,6 @@ pub fn plan(
         ));
     }
     let max_roots = profile.caps.collection_roots.min(S1A_ROOT_SLOTS);
-    work_probe::note_shadow();
     scan_shadowed_builtin_calls(unit, profile)?;
     let mut planner = Planner {
         unit,
@@ -1535,7 +1481,7 @@ pub fn plan(
         max_roots,
         ignored_slot_charged: false,
     };
-    let chunk = planner.plan_block(&unit.chunk.body, true)?;
+    let chunk = planner.plan_block(&unit.chunk().body, true)?;
     Ok(PlanDraft {
         profile_id: profile.id,
         caps: profile.caps,
@@ -1544,8 +1490,9 @@ pub fn plan(
         sites: planner.sites,
         calls: planner.calls,
         budget: planner.budget,
-        positions: unit.lines.clone(),
-        source: Arc::clone(&unit.source),
+        positions: unit.positions.clone(),
+        unit,
+        #[cfg(test)]
         target_overrides: Vec::new(),
     })
 }
@@ -1572,7 +1519,6 @@ impl<'a> Planner<'a> {
     }
 
     fn add_ast(&mut self, span: ast::Span) -> Result<(), PlanError> {
-        work_probe::note_plan_step();
         self.budget.add_ast(self.profile.caps, span, self.unit)
     }
 
@@ -2152,7 +2098,7 @@ impl<'a> Planner<'a> {
     fn declare_binding(&mut self, name: &ast::Name) -> Result<BindingId, PlanError> {
         let Some(binding) = self
             .unit
-            .resolution
+            .resolution()
             .bindings
             .iter()
             .position(|binding| binding.span == name.span && binding.name == name.bytes)
@@ -2164,7 +2110,7 @@ impl<'a> Planner<'a> {
                 },
             ));
         };
-        let resolved = &self.unit.resolution.bindings[binding];
+        let resolved = &self.unit.resolution().bindings[binding];
         if resolved.function_id != 0 || resolved.kind != resolve::BindingKind::Local {
             return Err(self.unsupported_stmt(name.span, "non-chunk local binding"));
         }
@@ -2367,7 +2313,7 @@ fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
 
 fn plan_block_shape(
     block: &BlockPlan,
-    draft: &PlanDraft,
+    draft: &PlanDraft<'_>,
     out: &mut Vec<(NodeKind, ast::Span)>,
 ) -> Result<(), PlanError> {
     for stmt in &block.stmts {
@@ -2389,7 +2335,7 @@ fn plan_block_shape(
 
 fn plan_target_shape(
     target: &TargetPlan,
-    draft: &PlanDraft,
+    draft: &PlanDraft<'_>,
     out: &mut Vec<(NodeKind, ast::Span)>,
 ) -> Result<(), PlanError> {
     out.push((target.kind(), target.span()));
@@ -2407,7 +2353,7 @@ fn plan_target_shape(
 /// expands them here rather than storing duplicate expression nodes.
 fn plan_expr_shape(
     expr: &ExprPlan,
-    draft: &PlanDraft,
+    draft: &PlanDraft<'_>,
     out: &mut Vec<(NodeKind, ast::Span)>,
 ) -> Result<(), PlanError> {
     out.push((expr.kind(), expr.span()));
@@ -2441,7 +2387,7 @@ fn plan_expr_shape(
 }
 
 fn validate_shape(
-    unit: &Unit,
+    unit: &Unit<'_>,
     ast_shape: &[(NodeKind, ast::Span)],
     plan_shape: &[(NodeKind, ast::Span)],
 ) -> Result<(), PlanError> {
@@ -2480,15 +2426,15 @@ fn validate_shape(
     Ok(())
 }
 
-fn validate_bindings(unit: &Unit, draft: &PlanDraft) -> Result<(), PlanError> {
-    if draft.bindings.len() > unit.resolution.bindings.len() {
+fn validate_bindings(unit: &Unit<'_>, draft: &PlanDraft<'_>) -> Result<(), PlanError> {
+    if draft.bindings.len() > unit.resolution().bindings.len() {
         return Err(error(
             unit,
             Phase::Validate,
             draft.chunk.span,
             PlanErrorKind::BindingOutOfRange {
                 binding: draft.bindings.len(),
-                len: u32::try_from(unit.resolution.bindings.len()).unwrap_or(u32::MAX),
+                len: u32::try_from(unit.resolution().bindings.len()).unwrap_or(u32::MAX),
             },
         ));
     }
@@ -2503,7 +2449,7 @@ fn validate_bindings(unit: &Unit, draft: &PlanDraft) -> Result<(), PlanError> {
                 },
             ));
         }
-        let resolved = &unit.resolution.bindings[index];
+        let resolved = &unit.resolution().bindings[index];
         if resolved.span != binding.decl_span
             || resolved.name != binding.name.as_bytes()
             || resolved.function_id != 0
@@ -2559,7 +2505,7 @@ fn validate_bindings(unit: &Unit, draft: &PlanDraft) -> Result<(), PlanError> {
 
 fn declare_walk(
     block: &BlockPlan,
-    draft: &PlanDraft,
+    draft: &PlanDraft<'_>,
     out: &mut Vec<BindingId>,
 ) -> Result<(), PlanError> {
     for stmt in &block.stmts {
@@ -2585,22 +2531,22 @@ fn declare_walk(
     Ok(())
 }
 
-fn binding_visible_at(unit: &Unit, binding: BindingId, at: u32) -> Result<bool, PlanError> {
-    let Some(resolved) = unit.resolution.bindings.get(binding) else {
+fn binding_visible_at(unit: &Unit<'_>, binding: BindingId, at: u32) -> Result<bool, PlanError> {
+    let Some(resolved) = unit.resolution().bindings.get(binding) else {
         return Err(error(
             unit,
             Phase::Validate,
             ast::Span { start: at, end: at },
             PlanErrorKind::BindingOutOfRange {
                 binding,
-                len: u32::try_from(unit.resolution.bindings.len()).unwrap_or(u32::MAX),
+                len: u32::try_from(unit.resolution().bindings.len()).unwrap_or(u32::MAX),
             },
         ));
     };
     Ok(resolved.visible_from <= at && at < resolved.visible_to)
 }
 
-fn validate_expr(unit: &Unit, draft: &PlanDraft, expr: &ExprPlan) -> Result<(), PlanError> {
+fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Result<(), PlanError> {
     match expr {
         ExprPlan::Local {
             span,
@@ -2700,8 +2646,8 @@ fn validate_expr(unit: &Unit, draft: &PlanDraft, expr: &ExprPlan) -> Result<(), 
 }
 
 fn validate_block_exprs(
-    unit: &Unit,
-    draft: &PlanDraft,
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
     block: &BlockPlan,
 ) -> Result<(), PlanError> {
     for stmt in &block.stmts {
@@ -2726,16 +2672,16 @@ fn validate_block_exprs(
     Ok(())
 }
 
-fn validate_site_references(unit: &Unit, draft: &PlanDraft) -> Result<(), PlanError> {
+fn validate_site_references(unit: &Unit<'_>, draft: &PlanDraft<'_>) -> Result<(), PlanError> {
     fn walk(
-        unit: &Unit,
-        draft: &PlanDraft,
+        unit: &Unit<'_>,
+        draft: &PlanDraft<'_>,
         block: &BlockPlan,
         counts: &mut [u8],
     ) -> Result<(), PlanError> {
         fn visit(
-            unit: &Unit,
-            draft: &PlanDraft,
+            unit: &Unit<'_>,
+            draft: &PlanDraft<'_>,
             expr: &ExprPlan,
             counts: &mut [u8],
         ) -> Result<(), PlanError> {
@@ -2846,12 +2792,12 @@ fn validate_site_references(unit: &Unit, draft: &PlanDraft) -> Result<(), PlanEr
 }
 
 fn live_binding_ids(
-    unit: &Unit,
+    unit: &Unit<'_>,
     plan_binding_count: usize,
     at: u32,
 ) -> Result<Vec<BindingId>, PlanError> {
     let mut live = Vec::new();
-    for (index, resolved) in unit.resolution.bindings.iter().enumerate() {
+    for (index, resolved) in unit.resolution().bindings.iter().enumerate() {
         if resolved.function_id != 0
             || resolved.kind != resolve::BindingKind::Local
             || resolved.const_binding
@@ -2877,10 +2823,10 @@ fn live_binding_ids(
 }
 
 fn validate_sites_and_calls(
-    unit: &Unit,
+    unit: &Unit<'_>,
     catalog: &HostApiCatalog,
     profile: &Profile,
-    draft: &PlanDraft,
+    draft: &PlanDraft<'_>,
 ) -> Result<(), PlanError> {
     for (index, call) in draft.calls.iter().enumerate() {
         if call.id != u32::try_from(index).unwrap_or(u32::MAX) {
@@ -3061,6 +3007,7 @@ fn validate_sites_and_calls(
             ));
         };
         let default_target = validate_target(catalog, profile, target_name, site.span, position)?;
+        #[cfg(test)]
         let effective = match draft
             .target_overrides
             .iter()
@@ -3084,6 +3031,8 @@ fn validate_sites_and_calls(
             }
             None => &default_target,
         };
+        #[cfg(not(test))]
+        let effective = &default_target;
         if call.target != *effective {
             return Err(error(
                 unit,
@@ -3136,8 +3085,8 @@ fn validate_target(
 }
 
 fn mark_call(
-    unit: &Unit,
-    draft: &PlanDraft,
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
     next: &mut usize,
     id: HostCallId,
     origin: HostOrigin,
@@ -3187,8 +3136,8 @@ fn mark_call(
 }
 
 fn mark_block_calls(
-    unit: &Unit,
-    draft: &PlanDraft,
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
     block: &BlockPlan,
     next: &mut usize,
 ) -> Result<(), PlanError> {
@@ -3272,8 +3221,8 @@ fn mark_block_calls(
 }
 
 fn mark_source_call(
-    unit: &Unit,
-    draft: &PlanDraft,
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
     next: &mut usize,
     id: SiteId,
     span: ast::Span,
@@ -3296,7 +3245,7 @@ fn mark_source_call(
 
 fn project_imports(
     calls: &[HostCallPlan],
-    positions: &LineMap,
+    positions: &Positions,
 ) -> Result<Vec<PlannedImport>, PlanError> {
     let mut imports: Vec<PlannedImport> = Vec::new();
     for call in calls {
@@ -3322,7 +3271,12 @@ fn project_imports(
     Ok(imports)
 }
 
-fn count_budget(unit: &Unit, draft: &PlanDraft, ast_nodes: usize, plan_nodes: usize) -> Budget {
+fn count_budget(
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
+    ast_nodes: usize,
+    plan_nodes: usize,
+) -> Budget {
     let mut budget = Budget {
         source_bytes: unit.source_len(),
         ast_nodes: u32::try_from(ast_nodes).unwrap_or(u32::MAX),
@@ -3374,7 +3328,7 @@ fn has_ignored_slot(block: &BlockPlan) -> bool {
     })
 }
 
-fn check_caps(unit: &Unit, draft: &PlanDraft) -> Result<(), PlanError> {
+fn check_caps(unit: &Unit<'_>, draft: &PlanDraft<'_>) -> Result<(), PlanError> {
     let caps = draft.caps;
     for (cap, used, limit) in [
         ("source_bytes", draft.budget.source_bytes, caps.source_bytes),
@@ -3411,10 +3365,10 @@ fn check_caps(unit: &Unit, draft: &PlanDraft) -> Result<(), PlanError> {
 }
 
 fn validate_imports(
-    unit: &Unit,
+    unit: &Unit<'_>,
     catalog: &HostApiCatalog,
     profile: &Profile,
-    draft: &PlanDraft,
+    draft: &PlanDraft<'_>,
 ) -> Result<(), PlanError> {
     let imports = project_imports(&draft.calls, &draft.positions)?;
     for import in &imports {
@@ -3483,17 +3437,17 @@ fn validate_imports(
 
 /// Consume a draft, re-check every invariant and only then seal it. A failure
 /// returns no plan and drops the draft; there is no value to emit.
-pub fn validate_plan(
-    unit: &Unit,
+fn seal_draft(
+    unit: &Unit<'_>,
     catalog: &HostApiCatalog,
     profile: &Profile,
-    draft: PlanDraft,
+    draft: PlanDraft<'_>,
 ) -> Result<PlannedUnit, PlanError> {
-    if draft.source != unit.source {
+    if !std::ptr::eq(draft.unit, unit) {
         return Err(error(
             unit,
             Phase::Validate,
-            unit.chunk.body.span,
+            unit.chunk().body.span,
             PlanErrorKind::ForeignUnit,
         ));
     }
@@ -3509,6 +3463,7 @@ pub fn validate_plan(
             },
         ));
     }
+    #[cfg(test)]
     if draft.target_overrides.len() > 1 {
         let (site, _) = &draft.target_overrides[1];
         return Err(error(
@@ -3524,7 +3479,7 @@ pub fn validate_plan(
     validate_sites_and_calls(unit, catalog, profile, &draft)?;
 
     let mut ast_shape = Vec::new();
-    ast_block_shape(&unit.chunk.body, &mut ast_shape);
+    ast_block_shape(&unit.chunk().body, &mut ast_shape);
     let mut plan_shape = Vec::new();
     plan_block_shape(&draft.chunk, &draft, &mut plan_shape)?;
     validate_shape(unit, &ast_shape, &plan_shape)?;
@@ -3566,16 +3521,18 @@ pub fn validate_plan(
     validate_imports(unit, catalog, profile, &draft)?;
 
     Ok(PlannedUnit {
+        #[cfg(test)]
         profile_id: draft.profile_id,
+        #[cfg(test)]
         caps: draft.caps,
         chunk: draft.chunk,
+        #[cfg(test)]
         bindings: draft.bindings,
         sites: draft.sites,
         calls: draft.calls,
         budget: draft.budget,
         positions: draft.positions,
-        source: draft.source,
-        seal: Seal,
+        _seal: Seal,
     })
 }
 
@@ -3584,7 +3541,7 @@ pub fn validate_plan(
 // still a draft that `emit` cannot accept.
 #[cfg(test)]
 impl PlannedUnit {
-    fn into_draft(self) -> PlanDraft {
+    fn into_draft<'u>(self, unit: &'u Unit<'u>) -> PlanDraft<'u> {
         PlanDraft {
             profile_id: self.profile_id,
             caps: self.caps,
@@ -3594,7 +3551,7 @@ impl PlannedUnit {
             calls: self.calls,
             budget: self.budget,
             positions: self.positions,
-            source: self.source,
+            unit,
             target_overrides: Vec::new(),
         }
     }
@@ -3605,13 +3562,13 @@ impl PlannedUnit {
     /// refused, so the replacement cannot drift the call ABI.
     pub fn replace_site_target(
         self,
-        unit: &Unit,
+        unit: &Unit<'_>,
         catalog: &HostApiCatalog,
         profile: &Profile,
         site: SiteId,
         target: HostTarget,
     ) -> Result<PlannedUnit, PlanError> {
-        let mut draft = self.into_draft();
+        let mut draft = self.into_draft(unit);
         if site as usize >= draft.sites.len() {
             return Err(error(
                 unit,
@@ -3636,7 +3593,7 @@ impl PlannedUnit {
         }
         call.target = target.clone();
         draft.target_overrides.push((site, target));
-        validate_plan(unit, catalog, profile, draft)
+        seal_draft(unit, catalog, profile, draft)
     }
 }
 
@@ -3660,7 +3617,8 @@ pub enum DraftCorruption {
 }
 
 #[cfg(test)]
-pub fn corrupt_draft(mut draft: PlanDraft, corruption: DraftCorruption) -> PlanDraft {
+pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -> TestDraft<'_> {
+    let TestDraft(mut draft) = draft;
     fn first_call_expr_mut(block: &mut BlockPlan) -> Option<&mut ExprPlan> {
         for stmt in &mut block.stmts {
             match stmt {
@@ -3806,5 +3764,5 @@ pub fn corrupt_draft(mut draft: PlanDraft, corruption: DraftCorruption) -> PlanD
             }
         }
     }
-    draft
+    TestDraft(draft)
 }

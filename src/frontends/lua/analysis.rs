@@ -121,6 +121,7 @@ pub(crate) struct AnalysisError {
     pub phase: Phase,
     pub span: Span,
     pub physical_line: u32,
+    pub physical_column: u32,
     pub kind: Option<ImportIssueKind>,
     pub message: String,
 }
@@ -137,6 +138,7 @@ impl AnalysisError {
             phase,
             span,
             physical_line: physical.line_of(span.start),
+            physical_column: physical.column_of(span.start),
             kind,
             message: message.into(),
         }
@@ -236,6 +238,7 @@ pub(crate) struct RetainedStmt {
 
 /// Physical line starts. A CR, LF, CRLF or LFCR sequence advances exactly one
 /// line. BOM, shebang, comments and directives never shift byte offsets.
+#[derive(Clone, Debug)]
 pub(crate) struct PhysicalMap {
     starts: Vec<u32>,
 }
@@ -267,6 +270,13 @@ impl PhysicalMap {
         let index = self.starts.partition_point(|start| *start <= offset);
         u32::try_from(index).unwrap_or(u32::MAX).max(1)
     }
+
+    pub(super) fn column_of(&self, offset: u32) -> u32 {
+        let index = self.starts.partition_point(|start| *start <= offset);
+        offset
+            .saturating_sub(self.starts[index - 1])
+            .saturating_add(1)
+    }
 }
 
 /// The analyzed unit. Candidate evidence is readable but immutable; admission
@@ -296,6 +306,10 @@ pub(crate) struct AnalyzedLuaUnit<'a> {
 }
 
 impl<'a> AnalyzedLuaUnit<'a> {
+    pub(super) fn source(&self) -> &'a str {
+        self.source
+    }
+
     /// Exact source slice for a recorded span.
     pub(crate) fn slice(&self, span: Span) -> &'a str {
         &self.source[span.start as usize..span.end as usize]

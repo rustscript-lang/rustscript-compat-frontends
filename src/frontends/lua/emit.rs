@@ -1,4 +1,4 @@
-//! Plan-only emitter for the sealed weak-table spike.
+//! Plan-only emitter for the sealed strict weak-table plan.
 //!
 //! The emitter accepts exactly one type ([`PlannedUnit`]) and walks plan
 //! nodes only. It never reparses, never looks up a catalog entry by source

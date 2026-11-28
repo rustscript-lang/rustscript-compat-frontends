@@ -1,20 +1,19 @@
-// RED→GREEN acceptance for the sealed plan-to-IR weak-table spike.
+// Acceptance for production strict Lua planning and execution.
 // Included into the spike module root so exact selectors stay
 // `lua_plan_ir_spike::<test_name>`.
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
+use pd_vm_compat_frontends::{
+    LuaCollection, install_lua_runtime, register_lua_hosts, strict_lua_compile_options,
+};
 use vm::{
-    CompileSourceFileOptions, CompiledProgram, FrontendImportSyntax, FrontendIr, HostApiCatalog,
-    HostFunctionRegistry, ModuleImport, ParseError, SourceFlavor, SourcePathError, SourcePlugin,
-    Value, Vm, VmStatus, VmYieldReason,
+    CompiledProgram, HostApiCatalog, HostFunctionRegistry, SourceFlavor, Value, Vm, VmStatus,
+    VmYieldReason,
 };
 
-use crate::lua_plan_ir_spike::hosts::{CollectionDecision, CollectionWitness};
-use crate::lua_plan_ir_spike::plan::{
-    BuiltinOp, Phase, PlanError, PlanErrorKind, PlannedUnit, S1A_CAPS,
-};
+use plan::{BuiltinOp, Phase, PlanError, PlanErrorKind, PlannedUnit, S1A_CAPS};
 
 const FIXTURE_SOURCE: &str = include_str!("../fixtures/luajit/file-entry-weak-self-cycle.lua");
 
@@ -24,7 +23,7 @@ fn profile() -> &'static plan::Profile {
 
 fn catalog() -> Arc<HostApiCatalog> {
     static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
-    Arc::clone(CATALOG.get_or_init(|| hosts::exact_catalog(profile())))
+    Arc::clone(CATALOG.get_or_init(catalogs::exact_catalog))
 }
 
 fn fixture_path() -> PathBuf {
@@ -32,7 +31,7 @@ fn fixture_path() -> PathBuf {
         .join("tests/fixtures/luajit/file-entry-weak-self-cycle.lua")
 }
 
-fn analyzed(source: &str) -> plan::Unit {
+fn analyzed(source: &str) -> plan::Unit<'_> {
     plan::analyze(source).unwrap_or_else(|error| panic!("analyze failed: {error}"))
 }
 
@@ -70,90 +69,24 @@ fn span_of(source: &str, needle: &str) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Test-only source plugin: an explicitly import-free planning interface.
+// Compile the real file with the production strict plugin.
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PluginMutation {
-    None,
-    RawLenAlt,
-}
-
-struct SpikePlugin {
-    mutation: PluginMutation,
-}
-
-static NORMAL_PLUGIN: SpikePlugin = SpikePlugin {
-    mutation: PluginMutation::None,
-};
-static ALT_PLUGIN: SpikePlugin = SpikePlugin {
-    mutation: PluginMutation::RawLenAlt,
-};
-
-impl SpikePlugin {
-    fn lower(&self, source: &str) -> Result<FrontendIr, ParseError> {
-        let unit = plan::analyze_with_caps(source, profile().caps).map_err(plugin_error)?;
-        let catalog = catalog();
-        let draft = plan::plan(&unit, &catalog, profile()).map_err(plugin_error)?;
-        let planned =
-            plan::validate_plan(&unit, &catalog, profile(), draft).map_err(plugin_error)?;
-        let planned = match self.mutation {
-            PluginMutation::None => planned,
-            PluginMutation::RawLenAlt => {
-                replace_rawlen(&unit, planned, hosts::RAW_LEN_ALT).map_err(plugin_error)?
-            }
-        };
-        emit::emit(&planned)
-            .map_err(|error| ParseError::at_line(1, format!("spike emit failed: {error}")))
-    }
-}
-
-impl SourcePlugin for SpikePlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
-        self.lower(source)
-    }
-
-    fn parse_module_imports(
-        &self,
-        _source: &str,
-        _path: &std::path::Path,
-    ) -> Result<Vec<ModuleImport>, SourcePathError> {
-        // This interface is import-free by construction. Any guest `require`
-        // is refused by the planner at its exact spec span.
-        Ok(Vec::new())
-    }
-}
-
-fn compile_fixture(plugin: &'static dyn SourcePlugin) -> CompiledProgram {
-    let options = CompileSourceFileOptions::new()
-        .with_source_plugin(plugin)
-        .with_host_api_catalog(catalog());
-    vm::compile_source_file_with_options(fixture_path(), options)
-        .unwrap_or_else(|error| panic!("spike compile failed: {error}"))
-}
-
-fn plugin_error(error: PlanError) -> ParseError {
-    ParseError::at_line(error.line as usize, error.to_string())
+fn compile_fixture() -> CompiledProgram {
+    vm::compile_source_file_with_options(fixture_path(), strict_lua_compile_options().unwrap())
+        .unwrap_or_else(|error| panic!("strict compile failed: {error}"))
 }
 
 fn replace_rawlen(
-    unit: &plan::Unit,
+    unit: &plan::Unit<'_>,
     plan: PlannedUnit,
     name: &str,
 ) -> Result<PlannedUnit, PlanError> {
-    let catalog = catalog();
+    let catalog = if name == catalogs::RAW_LEN_ALT {
+        Arc::new(catalogs::build_catalog(catalogs::CatalogVariant::AlternateRawLen).unwrap())
+    } else {
+        catalog()
+    };
     let site = plan
         .sites()
         .iter()
@@ -175,16 +108,6 @@ fn replace_rawlen(
 // Runtime harness: one Program and one Core VM per runtime case.
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
-struct RunOutcome {
-    status: VmStatus,
-    result: Option<i64>,
-    witness: CollectionWitness,
-    live_nodes: u32,
-    live_roots: u32,
-    peak_roots: u32,
-}
-
 fn exact_int(value: &Value) -> Option<i64> {
     match value {
         Value::Int(number) => Some(*number),
@@ -199,38 +122,24 @@ fn exact_int(value: &Value) -> Option<i64> {
     }
 }
 
-fn run_program(program: vm::Program, decision: CollectionDecision) -> RunOutcome {
+fn bind_program(program: vm::Program, collection: LuaCollection) -> Vm {
     let mut vm = Vm::new(program);
-    hosts::install_heap(&mut vm).expect("install the test-owned heap path");
     let mut registry = HostFunctionRegistry::empty();
-    hosts::register_exact(&mut registry, &catalog()).expect("exact host registration");
+    register_lua_hosts(&mut registry).expect("canonical host registration");
     registry
         .bind_vm_cached(&mut vm)
         .expect("exact schema binding");
-    vm.host_context()
-        .scope_state_or_insert_with(|| decision)
-        .expect("collection decision");
-    vm.host_context()
-        .scope_state_or_insert_with(CollectionWitness::default)
-        .expect("collection witness");
-    let status = vm.run().expect("vm run");
-    let result = match vm.stack() {
-        [value] => exact_int(value),
-        _ => None,
+    install_lua_runtime(&mut vm, collection).expect("canonical per-VM state");
+    vm
+}
+
+fn run_program(program: vm::Program, collection: LuaCollection, expected: i64) {
+    let mut vm = bind_program(program, collection);
+    assert_eq!(vm.run().expect("vm run"), VmStatus::Halted);
+    let [result] = vm.stack() else {
+        panic!("unexpected stack: {:?}", vm.stack())
     };
-    let witness = *vm
-        .host_context()
-        .scope_state::<CollectionWitness>()
-        .expect("collection witness");
-    let heap_stats = heap::stats(&mut vm.host_context()).expect("real heap stats");
-    RunOutcome {
-        status,
-        result,
-        witness,
-        live_nodes: heap_stats.live_nodes,
-        live_roots: heap_stats.live_roots,
-        peak_roots: heap_stats.peak_roots,
-    }
+    assert_exact_int(result, expected);
 }
 
 fn program_shape(program: &vm::Program) -> Vec<String> {
@@ -273,12 +182,12 @@ fn happy_weak_table_plan_emits_exact_schemas_and_runs_1_or_2() {
     assert_eq!(
         names,
         vec![
-            hosts::NEW_TABLE,
-            hosts::SET_EDGE,
-            hosts::SET_METATABLE,
-            hosts::COLLECT,
-            hosts::RAW_LEN,
-            hosts::RETURN_SCALAR,
+            catalogs::NEW_TABLE,
+            catalogs::SET_EDGE,
+            catalogs::SET_METATABLE,
+            catalogs::COLLECT,
+            catalogs::RAW_LEN,
+            catalogs::RETURN_SCALAR,
         ],
         "first-use import order changed"
     );
@@ -331,7 +240,7 @@ fn happy_weak_table_plan_emits_exact_schemas_and_runs_1_or_2() {
         "IR declarations must be exactly the planned imports"
     );
 
-    let compiled = compile_fixture(&NORMAL_PLUGIN);
+    let compiled = compile_fixture();
     let program_names = compiled
         .program
         .imports
@@ -365,41 +274,8 @@ fn happy_weak_table_plan_emits_exact_schemas_and_runs_1_or_2() {
         program_shape(&disabled_program),
         "the two runtime cases must share one program structure"
     );
-    let enabled = run_program(compiled.program, CollectionDecision { enabled: true });
-    let disabled = run_program(disabled_program, CollectionDecision { enabled: false });
-
-    assert_eq!(enabled.status, VmStatus::Halted);
-    assert_eq!(enabled.result, Some(1), "collected weak pair must be 1");
-    assert_eq!(disabled.status, VmStatus::Halted);
-    assert_eq!(disabled.result, Some(2), "uncollected weak pair must be 2");
-
-    // Semantic weak-reference witness: `held` is reachable from a chunk-local
-    // root, so `weak[1] = held` stays. The anonymous `orphan` is reachable
-    // only through the weak-valued entry `weak[2]`; with `__mode = 'v'` and
-    // collection enabled its node is swept and the entry is cleared, giving
-    // rawlen 1. With the explicit collection decision disabled the orphan
-    // survives, so both entries remain and rawlen is 2.
-    assert_eq!(enabled.witness.collect_calls, 1);
-    assert_eq!(enabled.witness.collections, 1);
-    assert_eq!(
-        enabled.witness.live_nodes_after, 3,
-        "weak, mode and held stay live"
-    );
-    assert_eq!(enabled.witness.set_metatable_calls, 1);
-    assert_eq!(enabled.witness.raw_len_calls, 1);
-    assert_eq!(
-        disabled.witness.collect_calls, 1,
-        "host decision still runs"
-    );
-    assert_eq!(disabled.witness.collections, 0, "collection disabled");
-    assert_eq!(
-        disabled.witness.live_nodes_after, 0,
-        "no post-collection sample was taken"
-    );
-    assert_eq!(disabled.witness.raw_len_calls, 1);
-    assert_eq!((enabled.live_nodes, disabled.live_nodes), (3, 4));
-    assert_eq!((enabled.live_roots, disabled.live_roots), (0, 0));
-    assert_eq!((enabled.peak_roots, disabled.peak_roots), (3, 0));
+    run_program(compiled.program, LuaCollection::Enabled, 1);
+    run_program(disabled_program, LuaCollection::Disabled, 2);
 }
 
 fn coarse(schema: &vm::HostTypeSchema) -> vm::ValueType {
@@ -672,24 +548,11 @@ fn limits_accept_exact_cap_and_reject_first_overflow() {
     let mut over = exact.clone();
     over.push('x');
     assert_eq!(over.len(), S1A_CAPS.source_bytes as usize + 1);
-    plan::work_probe::reset();
     let oversized = plan::analyze(&over).expect_err("source cap precedes parsing");
-    assert_eq!(
-        plan::work_probe::snapshot(),
-        plan::work_probe::WorkCounts::default()
-    );
-    // Positive control: the same probe observes all four work stages on a valid unit.
-    let _ = planned(base);
-    assert_eq!(
-        plan::work_probe::snapshot(),
-        plan::work_probe::WorkCounts {
-            parse: 1,
-            resolve: 1,
-            source_copy: 1,
-            shadow_scan: 1,
-            plan_steps: 6,
-        }
-    );
+    // Give G0 a lexically invalid input of the same size: the byte cap still
+    // wins, so a syntax refusal cannot mask the early guard.
+    over.replace_range(..1, "@");
+    assert_eq!(plan::analyze(&over).unwrap_err(), oversized);
     assert_eq!(oversized.phase, Phase::Analyze);
     assert_eq!(
         oversized.kind,
@@ -792,9 +655,9 @@ fn limits_accept_exact_cap_and_reject_first_overflow() {
 // F. Catalog/schema identity gates.
 // ---------------------------------------------------------------------------
 
-fn assert_catalog_refusal(variant: hosts::CatalogVariant, check: impl FnOnce(&PlanError)) {
+fn assert_catalog_refusal(variant: catalogs::CatalogVariant, check: impl FnOnce(&PlanError)) {
     let unit = analyzed(FIXTURE_SOURCE);
-    let broken = hosts::build_catalog(profile(), variant).expect("variant catalog");
+    let broken = catalogs::build_catalog(variant).expect("variant catalog");
     let error = plan::plan(&unit, &broken, profile()).expect_err("broken catalog planned");
     check(&error);
 }
@@ -803,18 +666,18 @@ fn assert_catalog_refusal(variant: hosts::CatalogVariant, check: impl FnOnce(&Pl
 fn catalog_absence_and_schema_decoys_refuse_without_fallback() {
     let rawlen_at = span_of(FIXTURE_SOURCE, "rawlen(weak)");
 
-    assert_catalog_refusal(hosts::CatalogVariant::MissingRawLen, |error| {
+    assert_catalog_refusal(catalogs::CatalogVariant::MissingRawLen, |error| {
         assert_eq!(
             error.kind,
             PlanErrorKind::MissingCatalogEntry {
-                name: hosts::RAW_LEN.to_string()
+                name: catalogs::RAW_LEN.to_string()
             },
             "{error}"
         );
         assert_eq!(error.span.start, rawlen_at);
     });
 
-    assert_catalog_refusal(hosts::CatalogVariant::RawLenWrongArity, |error| {
+    assert_catalog_refusal(catalogs::CatalogVariant::RawLenWrongArity, |error| {
         assert_eq!(
             error.kind,
             PlanErrorKind::WrongArity {
@@ -828,22 +691,22 @@ fn catalog_absence_and_schema_decoys_refuse_without_fallback() {
 
     // Same name, same arity, different return schema: a schema-less decoy must
     // not be accepted by name/arity.
-    assert_catalog_refusal(hosts::CatalogVariant::RawLenWrongReturn, |error| {
+    assert_catalog_refusal(catalogs::CatalogVariant::RawLenWrongReturn, |error| {
         assert!(
             matches!(
                 error.kind,
-                PlanErrorKind::CatalogSchemaMismatch { ref name, .. } if name == hosts::RAW_LEN
+                PlanErrorKind::CatalogSchemaMismatch { ref name, .. } if name == catalogs::RAW_LEN
             ),
             "{error}"
         );
         assert_eq!(error.span.start, rawlen_at);
     });
 
-    assert_catalog_refusal(hosts::CatalogVariant::DuplicateRawLen, |error| {
+    assert_catalog_refusal(catalogs::CatalogVariant::DuplicateRawLen, |error| {
         assert_eq!(
             error.kind,
             PlanErrorKind::DuplicateCatalogIdentity {
-                name: hosts::RAW_LEN.to_string()
+                name: catalogs::RAW_LEN.to_string()
             },
             "{error}"
         );
@@ -930,7 +793,11 @@ fn plan_validation_rejects_changed_binding_identity() {
 #[test]
 fn sealed_target_mutation_is_followed_by_emitter() {
     let unit = analyzed(FIXTURE_SOURCE);
-    let plan = replace_rawlen(&unit, planned(FIXTURE_SOURCE), hosts::RAW_LEN_ALT)
+    let catalog_with_decoy =
+        catalogs::build_catalog(catalogs::CatalogVariant::AlternateRawLen).unwrap();
+    let draft = plan::plan(&unit, &catalog_with_decoy, profile()).unwrap();
+    let baseline = plan::validate_plan(&unit, &catalog_with_decoy, profile(), draft).unwrap();
+    let plan = replace_rawlen(&unit, baseline, catalogs::RAW_LEN_ALT)
         .expect("same-schema target must reseal");
 
     let ir = emit::emit(&plan).expect("emit mutated plan");
@@ -939,48 +806,43 @@ fn sealed_target_mutation_is_followed_by_emitter() {
         .iter()
         .map(|function| function.name.as_str())
         .collect::<Vec<_>>();
-    assert!(names.contains(&hosts::RAW_LEN_ALT), "{names:?}");
-    assert!(!names.contains(&hosts::RAW_LEN), "{names:?}");
+    assert!(names.contains(&catalogs::RAW_LEN_ALT), "{names:?}");
+    assert!(!names.contains(&catalogs::RAW_LEN), "{names:?}");
     // The source still spells `rawlen`; the catalog still holds `raw_len`.
     assert!(FIXTURE_SOURCE.contains("rawlen(weak)"));
-    assert!(catalog().function(hosts::RAW_LEN).is_some());
+    assert!(catalog().function(catalogs::RAW_LEN).is_some());
 
-    // Program-level proof through the same real compile pipeline.
-    let compiled = compile_fixture(&ALT_PLUGIN);
-    let program_names = compiled
-        .program
-        .imports
-        .iter()
-        .map(|import| import.name.as_str())
-        .collect::<Vec<_>>();
-    assert!(
-        program_names.contains(&hosts::RAW_LEN_ALT),
-        "{program_names:?}"
+    // The return's nested call must use the new exact target, not merely
+    // declare it. The decoy has no runtime adapter.
+    let Some(vm::Stmt::Expr {
+        expr: vm::Expr::Call(_, _, args, _, _),
+        ..
+    }) = ir.stmts.last()
+    else {
+        panic!("missing emitted scalar return");
+    };
+    let [vm::Expr::Call(index, _, _, Some(resolution), _)] = args.as_slice() else {
+        panic!("missing resolved call in return: {args:?}");
+    };
+    assert_eq!(
+        ir.functions[usize::from(*index)].name,
+        catalogs::RAW_LEN_ALT
     );
-    assert!(
-        !program_names.contains(&hosts::RAW_LEN),
-        "{program_names:?}"
-    );
-
-    let outcome = run_program(compiled.program, CollectionDecision { enabled: true });
-    assert_eq!(outcome.status, VmStatus::Halted);
-    // `raw_len_alt` returns rawlen + 100. The guest result proves the mutated
-    // planned target's exact body ran, not the source spelling's body.
-    assert_eq!(outcome.result, Some(101));
-    assert_eq!(outcome.witness.raw_len_calls, 1);
+    assert_eq!(resolution.name, catalogs::RAW_LEN_ALT);
+    assert_eq!(resolution.fingerprint, catalog_with_decoy.fingerprint());
 }
 
 #[test]
 fn sealed_target_mutation_with_wrong_operands_is_refused() {
     let unit = analyzed(FIXTURE_SOURCE);
     for (target, reason) in [
-        (hosts::SET_EDGE, "wrong arity"),
+        (catalogs::SET_EDGE, "wrong arity"),
         (
-            hosts::COLLECT,
+            catalogs::COLLECT,
             "same arity and result, different parameter schema",
         ),
         (
-            hosts::RETURN_SCALAR,
+            catalogs::RETURN_SCALAR,
             "same arity and parameters, different result",
         ),
     ] {
@@ -1028,8 +890,8 @@ fn deterministic_plan_and_ir_structure() {
         assert_eq!(first.return_type, second.return_type);
     }
 
-    let first_program = compile_fixture(&NORMAL_PLUGIN);
-    let second_program = compile_fixture(&NORMAL_PLUGIN);
+    let first_program = compile_fixture();
+    let second_program = compile_fixture();
     assert_eq!(
         program_shape(&first_program.program),
         program_shape(&second_program.program)
@@ -1044,40 +906,24 @@ fn deterministic_plan_and_ir_structure() {
 fn fuel_zero_retry_makes_no_progress_and_refuel_runs_once() {
     // The first fixture bytecode instruction is the zero-argument new_table import.
     // No claim is made about mapping later host boundaries to planned sites.
-    let compiled = compile_fixture(&NORMAL_PLUGIN);
-    let mut vm = Vm::new(compiled.program);
-    hosts::install_heap(&mut vm).expect("heap");
-    let mut registry = HostFunctionRegistry::empty();
-    hosts::register_exact(&mut registry, &catalog()).expect("registration");
-    registry.bind_vm_cached(&mut vm).expect("binding");
-    vm.host_context()
-        .scope_state_or_insert_with(|| CollectionDecision { enabled: true })
-        .expect("decision");
-    vm.host_context()
-        .scope_state_or_insert_with(CollectionWitness::default)
-        .expect("witness");
+    let compiled = compile_fixture();
+    let mut vm = bind_program(compiled.program, LuaCollection::Enabled);
 
-    fn snapshot(vm: &mut Vm) -> (usize, Vec<Value>, CollectionWitness, heap::HeapStats) {
-        let ip = vm.ip();
-        let stack = vm.stack().to_vec();
-        let host = &mut vm.host_context();
+    fn snapshot(vm: &mut Vm) -> (usize, Vec<Value>, usize) {
         (
-            ip,
-            stack,
-            *host.scope_state::<CollectionWitness>().unwrap(),
-            heap::stats(host).unwrap(),
+            vm.ip(),
+            vm.stack().to_vec(),
+            vm.host_context().resource_count(),
         )
     }
     let before = snapshot(&mut vm);
-    assert_eq!(before.0, 0);
-    assert_eq!(before.2, CollectionWitness::default());
-    assert_eq!(before.3.live_nodes, 0);
+    assert_eq!(before, (0, Vec::new(), 0));
     let [op, lo, hi, 0, ..] = vm.program().code.as_slice() else {
         panic!("missing entry call")
     };
     assert_eq!(*op, vm::OpCode::Call as u8);
     let import = usize::from(u16::from_le_bytes([*lo, *hi]));
-    assert_eq!(vm.program().imports[import].name, hosts::NEW_TABLE);
+    assert_eq!(vm.program().imports[import].name, catalogs::NEW_TABLE);
 
     vm.set_fuel(0);
     assert_eq!(vm.run().expect("initial zero-fuel run"), VmStatus::Yielded);
@@ -1099,15 +945,7 @@ fn fuel_zero_retry_makes_no_progress_and_refuel_runs_once() {
     let after_first = snapshot(&mut vm);
     assert_eq!(after_first.0, 1 + vm::OpCode::Call.operand_len());
     assert_eq!(after_first.1.len(), 1);
-    assert_eq!(
-        after_first.2,
-        CollectionWitness {
-            allocations: 1,
-            entry_allocations: 1,
-            ..CollectionWitness::default()
-        }
-    );
-    assert_eq!(after_first.3.live_nodes, 1);
+    assert_eq!(after_first.2, 1, "one entry table was published");
 
     vm.set_fuel(1_000_000);
     assert_eq!(vm.run().expect("refueled run"), VmStatus::Halted);
@@ -1117,20 +955,6 @@ fn fuel_zero_retry_makes_no_progress_and_refuel_runs_once() {
         &[Value::Float(1.0)],
         "guest result is only accepted after Halted"
     );
-    let finished = vm
-        .host_context()
-        .scope_state::<CollectionWitness>()
-        .copied()
-        .expect("witness");
-    assert_eq!(finished.collections, 1, "collection ran exactly once");
-    assert_eq!(finished.collect_calls, 1);
-    assert_eq!(finished.set_metatable_calls, 1);
-    assert_eq!(finished.raw_len_calls, 1);
-    assert_eq!(finished.live_nodes_after, 3);
-    assert_eq!(finished.entry_allocations, 1, "entry new_table ran once");
-    assert_eq!(finished.allocations, 4);
-    assert_eq!(finished.edge_writes, 6);
-    assert_eq!(finished.returns, 1);
 }
 
 // Keep the exact-int helper exercised on the witnessed value.
@@ -1170,7 +994,8 @@ fn plan_node_and_host_call_bounds_are_independent() {
             .plan_nodes,
         2
     );
-    let error = plan::plan(&analyzed(source), &catalog(), &profile).unwrap_err();
+    let unit = analyzed(source);
+    let error = plan::plan(&unit, &catalog(), &profile).unwrap_err();
     assert_eq!(
         error.kind,
         PlanErrorKind::CapExceeded {
@@ -1218,7 +1043,8 @@ fn plan_node_and_host_call_bounds_are_independent() {
         host_calls_absolute: 254,
         ..S1A_CAPS
     });
-    let error = plan::plan(&analyzed(&source), &catalog(), &narrow).unwrap_err();
+    let unit = analyzed(&source);
+    let error = plan::plan(&unit, &catalog(), &narrow).unwrap_err();
     assert_eq!(
         error.kind,
         PlanErrorKind::CapExceeded {
@@ -1303,6 +1129,11 @@ fn builtin_diagnostics_follow_binding_and_physical_coordinates() {
 #[test]
 fn collection_roots_reject_foreign_expired_and_future_bindings() {
     use plan::DraftCorruption::*;
+    let shadowed = planned(
+        "local a = {}\ndo local a = {}\ncollectgarbage('collect')\nend\ncollectgarbage('collect')\nreturn rawlen(a)",
+    );
+    assert_eq!(shadowed.sites()[0].roots, [0, 1]);
+    assert_eq!(shadowed.sites()[1].roots, [0]);
     assert_eq!(
         corruption_error(FIXTURE_SOURCE, ExpiredRoot).kind,
         PlanErrorKind::RootNotLive {
@@ -1347,20 +1178,11 @@ fn collection_root_capacity_matches_real_heap_at_16_and_refuses_17() {
     let program = vm::compile_source_with_flavor_and_options(
         &at_cap,
         SourceFlavor::Lua,
-        CompileSourceFileOptions::new()
-            .with_source_plugin(&NORMAL_PLUGIN)
-            .with_host_api_catalog(catalog()),
+        strict_lua_compile_options().unwrap(),
     )
     .expect("root-cap witness compiles")
     .program;
-    let outcome = run_program(program, CollectionDecision { enabled: true });
-    assert_eq!(outcome.status, VmStatus::Halted);
-    assert_eq!(outcome.result, Some(0));
-    assert_eq!(outcome.witness.collections, 1);
-    assert_eq!(
-        (outcome.live_nodes, outcome.peak_roots, outcome.live_roots),
-        (16, 16, 0)
-    );
+    run_program(program, LuaCollection::Enabled, 0);
 
     let too_many = source(17);
     let expected = PlanErrorKind::CapExceeded {

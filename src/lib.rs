@@ -5,7 +5,9 @@ mod lua;
 mod source_loader;
 
 #[cfg(not(test))]
-pub use lua::runtime::host_owner::register_lua_hosts;
+pub use lua::runtime::host_owner::{
+    Collection as LuaCollection, install as install_lua_runtime, register_lua_hosts,
+};
 
 #[cfg(not(test))]
 const _: () = {
@@ -94,4 +96,49 @@ pub fn compile_options() -> vm::CompileSourceFileOptions {
         .fold(vm::CompileSourceFileOptions::new(), |options, plugin| {
             options.with_source_plugin(plugin)
         })
+}
+
+/// Explicit opt-in to the sealed S1a weak-table profile. The existing Lua
+/// plugin and `compile_options()` keep their compatibility semantics.
+#[cfg(not(test))]
+pub struct StrictLuaPlugin;
+
+#[cfg(not(test))]
+pub static STRICT_LUA_PLUGIN: StrictLuaPlugin = StrictLuaPlugin;
+
+#[cfg(not(test))]
+impl SourcePlugin for StrictLuaPlugin {
+    fn flavor(&self) -> SourceFlavor {
+        SourceFlavor::Lua
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["lua"]
+    }
+
+    fn import_syntax(&self) -> FrontendImportSyntax {
+        FrontendImportSyntax::Lua
+    }
+
+    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+        lua::lower_strict(source)
+    }
+
+    fn parse_module_imports(
+        &self,
+        source: &str,
+        _path: &Path,
+    ) -> Result<Vec<ModuleImport>, SourcePathError> {
+        lua::strict_module_imports(source)
+    }
+}
+
+/// Select strict Lua before reading source and install its canonical compile
+/// catalog. Registry registration and per-VM runtime installation are separate.
+#[cfg(not(test))]
+pub fn strict_lua_compile_options() -> Result<vm::CompileSourceFileOptions, vm::VmError> {
+    Ok(vm::CompileSourceFileOptions::new()
+        .with_source_plugin(&JAVASCRIPT_PLUGIN)
+        .with_source_plugin(&STRICT_LUA_PLUGIN)
+        .with_host_api_catalog(lua::strict_catalog()?))
 }

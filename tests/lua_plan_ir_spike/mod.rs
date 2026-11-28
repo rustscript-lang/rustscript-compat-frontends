@@ -1,25 +1,24 @@
-//! Test-only sealed plan-to-IR spike for the S1a weak-table fixture.
-//!
-//! This module is compiled only into the `compiler_tests` integration target.
-//! It includes the pinned Lua syntax modules through the established `#[path]`
-//! pattern and the pinned private heap through the `compiler_tests` root
-//! `heap` module. Nothing here is production-wired.
+//! Acceptance tests for the production sealed planner and emitter. The path
+//! modules expose private draft mutation controls without a public plan API.
 
 #![allow(dead_code)]
 
+#[path = "../../src/frontends/lua/analysis.rs"]
+mod analysis;
 #[path = "../../src/frontends/lua/ast.rs"]
 mod ast;
+#[path = "../../src/frontends/lua/emit.rs"]
+mod emit;
 #[path = "../../src/frontends/lua/lexer.rs"]
 mod lexer;
 #[path = "../../src/frontends/lua/parser.rs"]
 mod parser;
+#[path = "../../src/frontends/lua/plan.rs"]
+mod plan;
 #[path = "../../src/frontends/lua/resolve.rs"]
 mod resolve;
 
-use crate::heap;
-
-mod emit;
-mod hosts;
-mod plan;
+mod catalogs;
+mod production;
 
 include!("tests.rs");

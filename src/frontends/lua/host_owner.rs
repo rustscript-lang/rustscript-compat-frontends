@@ -10,11 +10,11 @@ use vm::{
     OwnedHostCall, ResourceTypeSchema, Value, Vm, VmError,
 };
 
-const ROOT_LIMIT: u32 = 16;
+pub(crate) const ROOT_LIMIT: u32 = 16;
 
 /// Selected for the VM before execution, never via source text.
 #[derive(Clone, Copy)]
-pub(crate) enum Collection {
+pub enum Collection {
     Enabled,
     Disabled,
 }
@@ -54,7 +54,7 @@ struct RuntimeState {
 }
 
 /// Explicit mode selection for an already bound VM, before running it.
-pub(crate) fn install(vm: &mut Vm, collection: Collection) -> Result<(), VmError> {
+pub fn install(vm: &mut Vm, collection: Collection) -> Result<(), VmError> {
     install_runtime(&mut vm.host_context(), collection)
 }
 
