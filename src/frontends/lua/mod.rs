@@ -1,43 +1,33 @@
-mod expr;
-mod support;
+//! Production Lua integration. Discovery and lowering admit the same source
+//! independently before projecting anything to Core.
 
-// Private syntax modules for the locked LuaJIT 5.2-compat grammar.
-// Production lowering still goes through expr/support until a later phase
-// switches the file entry. These modules are not a second execution entry.
+#[allow(dead_code)]
+mod analysis;
 #[allow(dead_code)]
 mod ast;
+mod expr;
+mod imports;
 #[allow(dead_code)]
 mod lexer;
 #[allow(dead_code)]
 mod parser;
 #[allow(dead_code)]
 mod resolve;
+mod support;
 
-use expr::{
-    LuaDirectLowering, build_lua_unpack_get_expr, parse_lua_direct_expr, parse_lua_direct_expr_top,
-};
-use std::collections::HashMap;
+use analysis::{AdmittedUnit, AnalyzedLuaUnit};
+use ast::{AssignTarget, Block, FuncBody, Name, Span};
+use expr::build_lua_unpack_get_expr;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use support::{
-    build_lua_return_expr, is_valid_lua_ident, lower_lua_multi_local_binding, lua_return_arity,
-    parse_lua_assignment_targets, parse_lua_direct_return_exprs, parse_lua_function_signature,
-    parse_lua_local_assignment, parse_lua_numeric_for_header, parse_lua_pub_fn_declaration,
-    parse_lua_require_call, remove_lua_comments, split_top_level_csv, sync_callable_return_arity,
-};
-use vm::{Expr, FrontendIr, LocalIrBuilder, LocalSlot, ParseError, Stmt};
+use support::{build_lua_return_expr, lua_return_arity};
+use vm::{AssignmentKind, Expr, FrontendIr, LocalIrBuilder, LocalSlot, ParseError, Stmt};
 
 static LUA_DIRECT_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn fresh_lua_direct_temp(prefix: &str) -> String {
     let id = LUA_DIRECT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("__lua_direct_{prefix}_{id}")
-}
-
-fn is_virtual_host_namespace_spec(spec: &str) -> bool {
-    if spec.contains('/') || spec.ends_with(".rss") {
-        return false;
-    }
-    is_valid_lua_ident(spec)
 }
 
 #[derive(Clone, Debug)]
@@ -77,860 +67,463 @@ impl LuaLoweredExpr {
 }
 
 pub(crate) fn lower_to_ir(source: &str) -> Result<FrontendIr, ParseError> {
-    if let Some(ir) = try_lower_direct_subset_to_ir(source)? {
-        return Ok(ir);
-    }
-    Err(ParseError::at_line(
-        1,
-        "lua direct lowering does not yet support this construct",
-    ))
+    let admitted = analysis::admit_production(source).map_err(imports::analysis_parse_error)?;
+    DirectLowerer::new(admitted.unit()).lower(&admitted)
 }
 
-fn try_lower_direct_subset_to_ir(source: &str) -> Result<Option<FrontendIr>, ParseError> {
-    let cleaned_source = remove_lua_comments(source)?;
-    let mut builder = LocalIrBuilder::new();
-    let mut root_stmts = Vec::<Stmt>::new();
-    let mut block_stack = Vec::<LuaDirectBlock>::new();
-    let mut namespace_aliases = HashMap::<String, String>::new();
-    let mut callable_return_arities = HashMap::<LocalSlot, usize>::new();
+pub(crate) fn module_imports(source: &str) -> Result<Vec<vm::ModuleImport>, vm::SourcePathError> {
+    imports::module_imports(source)
+}
 
-    for (index, raw_line) in cleaned_source.lines().enumerate() {
-        let line_no = index + 1;
-        let line_u32 = u32::try_from(line_no).unwrap_or(u32::MAX);
-        let trimmed = raw_line.trim().trim_end_matches(';').trim();
-        if trimmed.is_empty() {
-            continue;
+#[derive(Default)]
+struct ClosureFrame {
+    // Bindings declared in this frame are never captured by this frame.
+    locals: BTreeSet<LocalSlot>,
+    captures: HashMap<LocalSlot, LocalSlot>,
+}
+
+struct DirectLowerer<'a> {
+    unit: &'a AnalyzedLuaUnit<'a>,
+    builder: LocalIrBuilder,
+    slots: HashMap<usize, LocalSlot>,
+    global_functions: HashMap<String, LocalSlot>,
+    frames: Vec<ClosureFrame>,
+    callable_arities: HashMap<LocalSlot, usize>,
+    implicit_externs: BTreeSet<String>,
+}
+
+impl<'a> DirectLowerer<'a> {
+    fn new(unit: &'a AnalyzedLuaUnit<'a>) -> Self {
+        Self {
+            unit,
+            builder: LocalIrBuilder::new(),
+            slots: HashMap::new(),
+            global_functions: HashMap::new(),
+            frames: Vec::new(),
+            callable_arities: HashMap::new(),
+            implicit_externs: BTreeSet::new(),
         }
+    }
 
-        if let Some((name, params)) = parse_lua_pub_fn_declaration(trimmed) {
-            builder
-                .declare_function(&name, Some(u8::try_from(params.len()).unwrap_or(u8::MAX)))
-                .ok();
-            continue;
-        }
-
-        if let Some((name, rhs)) = parse_lua_local_assignment(trimmed)
-            && let Some((spec, remainder)) = parse_lua_require_call(rhs)
-        {
-            if remainder.is_empty()
-                && (spec == "io"
-                    || spec == "re"
-                    || spec == "json"
-                    || is_virtual_host_namespace_spec(&spec)
-                    || crate::source_loader::is_file_module_spec(&spec))
-            {
-                namespace_aliases.insert(name.to_string(), spec);
+    fn lower(mut self, admitted: &AdmittedUnit<'_>) -> Result<FrontendIr, ParseError> {
+        let mut stmts = Vec::new();
+        let mut skipped = admitted.statements_to_skip().iter().copied().peekable();
+        for (index, stmt) in self.unit.chunk().body.stmts.iter().enumerate() {
+            if skipped.peek().is_some_and(|skip| *skip as usize == index) {
+                skipped.next();
                 continue;
             }
-            // Module require lines are import directives handled by the source loader.
-            continue;
+            self.statement(stmt, &mut stmts)?;
         }
+        debug_assert!(skipped.next().is_none());
+        let mut ir = self.builder.finish(stmts);
+        ir.implicit_extern_names = self.implicit_externs.into_iter().collect();
+        Ok(ir)
+    }
 
-        if let Some((_spec, _remainder)) = parse_lua_require_call(trimmed) {
-            continue;
+    fn line(&self, span: Span) -> u32 {
+        self.unit.physical().line_of(span.start)
+    }
+
+    fn error(&self, span: Span, message: impl Into<String>) -> ParseError {
+        ParseError {
+            line: self.line(span) as usize,
+            span: Some(vm::Span::new(0, span.start as usize, span.end as usize)),
+            message: message.into(),
+            code: None,
         }
+    }
 
-        if block_stack.len() >= 2 {
-            let split = block_stack.len() - 1;
-            let (prefix, tail) = block_stack.split_at_mut(split);
-            if let (
-                Some(LuaDirectBlock::Function {
-                    param_lookup,
-                    captures,
-                    body_result,
-                    ..
-                }),
-                LuaDirectBlock::FunctionIfChain {
-                    branches,
-                    active_branch,
-                    else_branch,
-                    in_else,
-                },
-            ) = (prefix.last_mut(), &mut tail[0])
-            {
-                if trimmed == "return" {
-                    if *in_else {
-                        *else_branch = Some(vec![LuaLoweredExpr::scalar(Expr::Null)]);
-                    } else if let Some((_, branch_return)) = branches.get_mut(*active_branch) {
-                        *branch_return = Some(vec![LuaLoweredExpr::scalar(Expr::Null)]);
-                    } else {
-                        return Ok(None);
-                    }
-                    continue;
-                }
-                if let Some(rest) = trimmed.strip_prefix("return ") {
-                    let Some(exprs) = parse_lua_direct_return_exprs(
-                        rest.trim(),
-                        &mut builder,
-                        &namespace_aliases,
-                        param_lookup,
-                        captures,
-                        &callable_return_arities,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    if *in_else {
-                        *else_branch = Some(exprs);
-                    } else if let Some((_, branch_return)) = branches.get_mut(*active_branch) {
-                        *branch_return = Some(exprs);
-                    } else {
-                        return Ok(None);
-                    }
-                    continue;
-                }
+    fn unsupported(&self, span: Span) -> ParseError {
+        self.error(
+            span,
+            "lua direct lowering does not yet support this construct",
+        )
+    }
 
-                let elseif_condition = trimmed
-                    .strip_prefix("elseif ")
-                    .or_else(|| trimmed.strip_prefix("elif "))
-                    .and_then(|rest| rest.strip_suffix(" then"));
-                if let Some(condition_raw) = elseif_condition {
-                    if *in_else {
-                        return Ok(None);
-                    }
-                    let mut lowering = LuaDirectLowering::new(
-                        &mut builder,
-                        &namespace_aliases,
-                        param_lookup,
-                        captures,
-                        true,
-                        &callable_return_arities,
-                    );
-                    let Some(condition) =
-                        parse_lua_direct_expr(condition_raw, &mut lowering, true)?
-                    else {
-                        return Ok(None);
-                    };
-                    branches.push((condition.expr, None));
-                    *active_branch = branches.len().saturating_sub(1);
-                    continue;
-                }
+    fn name(&self, name: &Name) -> Result<String, ParseError> {
+        String::from_utf8(name.bytes.clone()).map_err(|_| self.unsupported(name.span))
+    }
 
-                if trimmed == "else" {
-                    if *in_else {
-                        return Ok(None);
-                    }
-                    *in_else = true;
-                    continue;
-                }
+    fn declare(&mut self, name: &Name) -> Result<LocalSlot, ParseError> {
+        let binding = self
+            .unit
+            .declaration_binding(name.span)
+            .ok_or_else(|| self.unsupported(name.span))?;
+        let label = format!("__lua_binding_{binding}_{}", self.name(name)?);
+        let slot = self.builder.alloc_local_named(&label)?;
+        self.slots.insert(binding, slot);
+        if let Some(frame) = self.frames.last_mut() {
+            frame.locals.insert(slot);
+        }
+        Ok(slot)
+    }
 
-                if trimmed == "end" {
-                    *body_result = Some(build_lua_if_chain_expr(
-                        branches.clone(),
-                        else_branch.clone(),
-                        &mut builder,
-                        line_u32,
-                    ));
-                    block_stack.pop();
-                    continue;
-                }
+    fn capture(&mut self, slot: LocalSlot) -> Result<LocalSlot, ParseError> {
+        let first = self
+            .frames
+            .iter()
+            .rposition(|frame| frame.locals.contains(&slot))
+            .map_or(0, |index| index + 1);
+        let mut source = slot;
+        for frame in &mut self.frames[first..] {
+            source = if let Some(&capture) = frame.captures.get(&source) {
+                capture
+            } else {
+                let capture = self
+                    .builder
+                    .alloc_local_named(&fresh_lua_direct_temp("capture_slot"))?;
+                frame.captures.insert(source, capture);
+                capture
+            };
+        }
+        Ok(source)
+    }
 
-                return Ok(None);
+    fn raw_local_slot(&self, name: &Name) -> Option<LocalSlot> {
+        if let Some(binding) = self.unit.use_binding(name.span) {
+            return self.slots.get(&binding).copied();
+        }
+        self.global_functions
+            .get(std::str::from_utf8(&name.bytes).ok()?)
+            .copied()
+    }
+
+    fn read_local(&mut self, name: &Name) -> Result<LuaLoweredExpr, ParseError> {
+        let name_text = self.name(name)?;
+        let source = self
+            .raw_local_slot(name)
+            .ok_or_else(|| self.error(name.span, format!("unknown local '{name_text}'")))?;
+        Ok(LuaLoweredExpr {
+            expr: Expr::Var(self.capture(source)?),
+            unpack_arity: 1,
+            callable_return_arity: self.callable_arities.get(&source).copied(),
+        })
+    }
+
+    fn bind_value(
+        &mut self,
+        slot: LocalSlot,
+        value: LuaLoweredExpr,
+        line: u32,
+        assign: bool,
+    ) -> Stmt {
+        match value.callable_return_arity {
+            Some(arity) => {
+                self.callable_arities.insert(slot, arity);
+            }
+            None => {
+                self.callable_arities.remove(&slot);
             }
         }
+        if assign {
+            Stmt::Assign {
+                index: slot,
+                kind: AssignmentKind::Set,
+                expr: value.expr,
+                line,
+            }
+        } else {
+            let_value(slot, value.expr, line)
+        }
+    }
 
-        if let Some(LuaDirectBlock::Function {
-            param_lookup,
-            captures,
-            body_result,
-            ..
-        }) = block_stack.last_mut()
-        {
-            if trimmed == "return" {
-                *body_result = Some(LuaLoweredExpr::scalar(Expr::Null));
-                continue;
+    fn block(&mut self, block: &Block) -> Result<Vec<Stmt>, ParseError> {
+        let mut stmts = Vec::new();
+        for stmt in &block.stmts {
+            self.statement(stmt, &mut stmts)?;
+        }
+        Ok(stmts)
+    }
+
+    fn statement(&mut self, stmt: &ast::Stmt, out: &mut Vec<Stmt>) -> Result<(), ParseError> {
+        use ast::Stmt as Lua;
+        let span = analysis::statement_span(stmt);
+        let line = self.line(span);
+        let lowered = match stmt {
+            Lua::Empty { .. } => return Ok(()),
+            Lua::Do { body, .. } => {
+                // Resolution already encoded lexical scope in the binding IDs.
+                out.extend(self.block(body)?);
+                return Ok(());
             }
-            if let Some(rest) = trimmed.strip_prefix("return ") {
-                let Some(exprs) = parse_lua_direct_return_exprs(
-                    rest.trim(),
-                    &mut builder,
-                    &namespace_aliases,
-                    param_lookup,
-                    captures,
-                    &callable_return_arities,
-                )?
-                else {
-                    return Ok(None);
+            Lua::Call { call, .. } => Stmt::Expr {
+                expr: self.scalar(call)?,
+                line,
+            },
+
+            Lua::Local { names, values, .. } => {
+                let [raw] = values.exprs.as_slice() else {
+                    return Err(self.unsupported(span));
                 };
-                let target_arity = lua_return_arity(Some(exprs.as_slice()));
-                *body_result = Some(build_lua_return_expr(
-                    Some(exprs),
-                    target_arity,
-                    &mut builder,
-                    line_u32,
-                ));
-                continue;
-            }
-            if let Some(condition_raw) = trimmed
-                .strip_prefix("if ")
-                .and_then(|rest| rest.strip_suffix(" then"))
-            {
-                if body_result.is_some() {
-                    return Ok(None);
-                }
-                let mut lowering = LuaDirectLowering::new(
-                    &mut builder,
-                    &namespace_aliases,
-                    param_lookup,
-                    captures,
-                    true,
-                    &callable_return_arities,
-                );
-                let Some(condition) = parse_lua_direct_expr(condition_raw, &mut lowering, true)?
-                else {
-                    return Ok(None);
-                };
-                block_stack.push(LuaDirectBlock::FunctionIfChain {
-                    branches: vec![(condition.expr, None)],
-                    active_branch: 0,
-                    else_branch: None,
-                    in_else: false,
-                });
-                continue;
-            }
-            if trimmed == "end" {
-                let Some(block) = block_stack.pop() else {
-                    return Ok(None);
-                };
-                let LuaDirectBlock::Function {
-                    name,
-                    param_slots,
-                    captures,
-                    body_result,
-                    is_local,
-                    line,
-                    ..
-                } = block
-                else {
-                    return Ok(None);
-                };
-                let mut capture_copies = captures.into_iter().collect::<Vec<_>>();
-                capture_copies.sort_by_key(|(source_slot, _)| *source_slot);
-                let body_result = body_result.unwrap_or_else(|| LuaLoweredExpr::scalar(Expr::Null));
-                let closure = Expr::Closure(vm::ClosureExpr {
-                    param_slots,
-                    capture_copies,
-                    body: Box::new(body_result.expr),
-                });
-                let stmt = if is_local {
-                    builder.lower_local(&name, closure, line).ok()
-                } else if builder.resolve_local_expr(&name).is_some() {
-                    builder.lower_assign(&name, closure, line).ok()
+                let value = self.expression(raw, names.len() > 1)?;
+                if let [name] = names.as_slice() {
+                    let slot = self.declare(&name.name)?;
+                    self.bind_value(slot, value, line, false)
                 } else {
-                    builder.lower_local(&name, closure, line).ok()
-                };
-                if let Some(stmt) = stmt {
-                    sync_callable_return_arity(
-                        &stmt,
-                        Some(body_result.unpack_arity),
-                        &mut callable_return_arities,
-                    );
-                    emit_lua_direct_stmt(stmt, &mut root_stmts, &mut block_stack);
-                    continue;
+                    let unpack_arity = value.unpack_arity;
+                    if unpack_arity <= 1 {
+                        for (index, name) in names.iter().enumerate() {
+                            let slot = self.declare(&name.name)?;
+                            let item = if index == 0 {
+                                value.clone()
+                            } else {
+                                LuaLoweredExpr::scalar(Expr::Null)
+                            };
+                            out.push(self.bind_value(slot, item, line, false));
+                        }
+                    } else {
+                        let packed = self
+                            .builder
+                            .alloc_local_named(&fresh_lua_direct_temp("multi_ret"))?;
+                        out.push(let_value(packed, value.expr, line));
+                        for (index, name) in names.iter().enumerate() {
+                            let slot = self.declare(&name.name)?;
+                            let item = if index < unpack_arity {
+                                build_lua_unpack_get_expr(Expr::Var(packed), index as i64)
+                            } else {
+                                Expr::Null
+                            };
+                            out.push(let_value(slot, item, line));
+                        }
+                    }
+                    return Ok(());
                 }
-                return Ok(None);
             }
-            // Keep function body support minimal: only return is required by fixtures.
-            return Ok(None);
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("local function ") {
-            let Some((name, params)) = parse_lua_function_signature(rest) else {
-                return Ok(None);
-            };
-            let mut param_lookup = HashMap::new();
-            let mut param_slots = Vec::new();
-            for param in &params {
-                let slot_name = fresh_lua_direct_temp(&format!("fn_param_{param}"));
-                let slot = match builder.alloc_local_named(&slot_name) {
-                    Ok(slot) => slot,
-                    Err(_) => return Ok(None),
+            Lua::Assign {
+                targets, values, ..
+            } => {
+                let ([AssignTarget::Name(name)], [raw]) =
+                    (targets.as_slice(), values.exprs.as_slice())
+                else {
+                    return Err(self.unsupported(span));
                 };
-                param_lookup.insert(param.clone(), slot);
-                param_slots.push(slot);
+                let value = self.expression(raw, false)?;
+                let slot = self.raw_local_slot(name).ok_or_else(|| {
+                    self.error(
+                        name.span,
+                        format!("unknown local '{}'", String::from_utf8_lossy(&name.bytes)),
+                    )
+                })?;
+                self.bind_value(slot, value, line, true)
             }
-            block_stack.push(LuaDirectBlock::Function {
-                name,
-                param_lookup,
-                param_slots,
-                captures: HashMap::new(),
-                body_result: None,
-                is_local: true,
-                line: line_u32,
-            });
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("function ") {
-            let Some((name, params)) = parse_lua_function_signature(rest) else {
-                return Ok(None);
-            };
-            let mut param_lookup = HashMap::new();
-            let mut param_slots = Vec::new();
-            for param in &params {
-                let slot_name = fresh_lua_direct_temp(&format!("fn_param_{param}"));
-                let slot = match builder.alloc_local_named(&slot_name) {
-                    Ok(slot) => slot,
-                    Err(_) => return Ok(None),
+            Lua::LocalFunction { name, func, .. } => {
+                let value = self.closure(func)?;
+                let slot = self.declare(name)?;
+                self.bind_value(slot, value, line, false)
+            }
+            Lua::Function { name, body, .. } if name.external => {
+                let name = self.name(&name.segments[0])?;
+                let arity = u8::try_from(body.params.len()).map_err(|_| self.unsupported(span))?;
+                self.builder.declare_function(&name, Some(arity))?;
+                return Ok(());
+            }
+            Lua::Function { name, body, .. }
+                if name.method.is_none() && name.segments.len() == 1 =>
+            {
+                let name = &name.segments[0];
+                let value = self.closure(body)?;
+                let (slot, assign) = if let Some(slot) = self.raw_local_slot(name) {
+                    (slot, true)
+                } else {
+                    let name = self.name(name)?;
+                    let slot = self
+                        .builder
+                        .alloc_local_named(&fresh_lua_direct_temp("global_fn"))?;
+                    self.global_functions.insert(name, slot);
+                    (slot, false)
                 };
-                param_lookup.insert(param.clone(), slot);
-                param_slots.push(slot);
+                self.bind_value(slot, value, line, assign)
             }
-            block_stack.push(LuaDirectBlock::Function {
-                name,
-                param_lookup,
-                param_slots,
-                captures: HashMap::new(),
-                body_result: None,
-                is_local: false,
-                line: line_u32,
-            });
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("if ")
-            && let Some(condition_raw) = rest.strip_suffix(" then")
-        {
-            let condition = parse_lua_direct_expr_top(
-                condition_raw,
-                &mut builder,
-                &namespace_aliases,
-                &callable_return_arities,
-            )?;
-            let Some(condition) = condition else {
-                return Ok(None);
-            };
-            block_stack.push(LuaDirectBlock::IfChain {
-                branches: vec![(condition, Vec::new())],
-                in_else: false,
-                active_branch: 0,
-                else_branch: Vec::new(),
-                line: line_u32,
-            });
-            continue;
-        }
-
-        let elseif_condition = trimmed
-            .strip_prefix("elseif ")
-            .or_else(|| trimmed.strip_prefix("elif "))
-            .and_then(|rest| rest.strip_suffix(" then"));
-        if let Some(condition_raw) = elseif_condition {
-            let Some(LuaDirectBlock::IfChain {
-                branches,
-                in_else,
-                active_branch,
-                ..
-            }) = block_stack.last_mut()
-            else {
-                return Ok(None);
-            };
-            if *in_else {
-                return Ok(None);
+            Lua::If {
+                arms, else_body, ..
+            } => {
+                let mut branches = Vec::new();
+                for arm in arms {
+                    branches.push((self.scalar(&arm.cond)?, self.block(&arm.body)?));
+                }
+                let mut tail = match else_body {
+                    Some(body) => self.block(body)?,
+                    None => Vec::new(),
+                };
+                for (condition, then_branch) in branches.into_iter().rev() {
+                    tail = vec![Stmt::IfElse {
+                        condition,
+                        then_branch,
+                        else_branch: tail,
+                        line,
+                    }];
+                }
+                out.extend(tail);
+                return Ok(());
             }
-            let Some(condition) = parse_lua_direct_expr_top(
-                condition_raw,
-                &mut builder,
-                &namespace_aliases,
-                &callable_return_arities,
-            )?
-            else {
-                return Ok(None);
-            };
-            branches.push((condition, Vec::new()));
-            *active_branch = branches.len().saturating_sub(1);
-            continue;
-        }
-
-        if trimmed == "else" {
-            let Some(LuaDirectBlock::IfChain { in_else, .. }) = block_stack.last_mut() else {
-                return Ok(None);
-            };
-            *in_else = true;
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("while ")
-            && let Some(condition_raw) = rest.strip_suffix(" do")
-        {
-            let condition = parse_lua_direct_expr_top(
-                condition_raw,
-                &mut builder,
-                &namespace_aliases,
-                &callable_return_arities,
-            )?;
-            let Some(condition) = condition else {
-                return Ok(None);
-            };
-            block_stack.push(LuaDirectBlock::While {
-                condition,
-                body: Vec::new(),
-                line: line_u32,
-            });
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("for ")
-            && let Some(header) = rest.strip_suffix(" do")
-        {
-            let Some((name, start_raw, end_raw, step_raw)) = parse_lua_numeric_for_header(header)
-            else {
-                return Ok(None);
-            };
-            let Some(start) = parse_lua_direct_expr_top(
-                &start_raw,
-                &mut builder,
-                &namespace_aliases,
-                &callable_return_arities,
-            )?
-            else {
-                return Ok(None);
-            };
-            let Some(end) = parse_lua_direct_expr_top(
-                &end_raw,
-                &mut builder,
-                &namespace_aliases,
-                &callable_return_arities,
-            )?
-            else {
-                return Ok(None);
-            };
-            let Some(step) = parse_lua_direct_expr_top(
-                &step_raw,
-                &mut builder,
-                &namespace_aliases,
-                &callable_return_arities,
-            )?
-            else {
-                return Ok(None);
-            };
-            let init = match builder.lower_local(&name, start, line_u32) {
-                Ok(stmt) => stmt,
-                Err(_) => return Ok(None),
-            };
-            let post = match builder.lower_assign(
-                &name,
-                Expr::Add(
-                    Box::new(Expr::Var(match builder.resolve_local_expr(&name) {
-                        Some(Expr::Var(slot)) => slot,
-                        _ => return Ok(None),
-                    })),
-                    Box::new(step.clone()),
-                ),
-                line_u32,
-            ) {
-                Ok(stmt) => stmt,
-                Err(_) => return Ok(None),
-            };
-            let loop_var = match builder.resolve_local_expr(&name) {
-                Some(Expr::Var(slot)) => Expr::Var(slot),
-                _ => return Ok(None),
-            };
-            let condition = Expr::Or(
-                Box::new(Expr::And(
-                    Box::new(Expr::Gt(Box::new(step.clone()), Box::new(Expr::Int(0)))),
-                    Box::new(Expr::Not(Box::new(Expr::Gt(
-                        Box::new(loop_var.clone()),
-                        Box::new(end.clone()),
-                    )))),
-                )),
-                Box::new(Expr::And(
-                    Box::new(Expr::Lt(Box::new(step.clone()), Box::new(Expr::Int(0)))),
-                    Box::new(Expr::Not(Box::new(Expr::Lt(
-                        Box::new(loop_var),
-                        Box::new(end),
-                    )))),
-                )),
-            );
-            block_stack.push(LuaDirectBlock::For {
-                init: Box::new(init),
-                condition,
-                post: Box::new(post),
-                body: Vec::new(),
-                line: line_u32,
-            });
-            continue;
-        }
-
-        if trimmed == "repeat" {
-            block_stack.push(LuaDirectBlock::Repeat {
-                body: Vec::new(),
-                line: line_u32,
-            });
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("until ") {
-            let Some(LuaDirectBlock::Repeat { mut body, line }) = block_stack.pop() else {
-                return Ok(None);
-            };
-            let Some(condition) = parse_lua_direct_expr_top(
-                rest.trim(),
-                &mut builder,
-                &namespace_aliases,
-                &callable_return_arities,
-            )?
-            else {
-                return Ok(None);
-            };
-            body.push(Stmt::IfElse {
-                condition,
-                then_branch: vec![Stmt::Break { line: line_u32 }],
-                else_branch: Vec::new(),
-                line: line_u32,
-            });
-            emit_lua_direct_stmt(
+            Lua::While { cond, body, .. } => Stmt::While {
+                condition: self.scalar(cond)?,
+                body: self.block(body)?,
+                line,
+            },
+            Lua::Repeat { body, until, .. } => {
+                let mut body = self.block(body)?;
+                let until_line = self.line(until.span());
+                body.push(Stmt::IfElse {
+                    condition: self.scalar(until)?,
+                    then_branch: vec![Stmt::Break { line: until_line }],
+                    else_branch: Vec::new(),
+                    line: until_line,
+                });
                 Stmt::While {
                     condition: Expr::Bool(true),
                     body,
                     line,
-                },
-                &mut root_stmts,
-                &mut block_stack,
-            );
-            continue;
-        }
-
-        if trimmed == "do" {
-            block_stack.push(LuaDirectBlock::Do {
-                body: Vec::new(),
-                line: line_u32,
-            });
-            continue;
-        }
-
-        if trimmed == "end" {
-            let Some(block) = block_stack.pop() else {
-                return Ok(None);
-            };
-            let stmt = match block {
-                LuaDirectBlock::IfChain {
-                    branches,
-                    else_branch,
-                    line,
-                    ..
-                } => build_lua_if_chain_stmt(branches, else_branch, line),
-                LuaDirectBlock::While {
-                    condition,
-                    body,
-                    line,
-                } => Stmt::While {
-                    condition,
-                    body,
-                    line,
-                },
-                LuaDirectBlock::Do { body, line } => Stmt::IfElse {
-                    condition: Expr::Bool(true),
-                    then_branch: body,
-                    else_branch: Vec::new(),
-                    line,
-                },
-                LuaDirectBlock::For {
-                    init,
-                    condition,
-                    post,
-                    body,
-                    line,
-                } => Stmt::For {
-                    init,
-                    condition,
-                    post,
-                    body,
-                    line,
-                },
-                LuaDirectBlock::Repeat { .. }
-                | LuaDirectBlock::Function { .. }
-                | LuaDirectBlock::FunctionIfChain { .. } => return Ok(None),
-            };
-            emit_lua_direct_stmt(stmt, &mut root_stmts, &mut block_stack);
-            continue;
-        }
-
-        if trimmed == "break" {
-            emit_lua_direct_stmt(
-                Stmt::Break { line: line_u32 },
-                &mut root_stmts,
-                &mut block_stack,
-            );
-            continue;
-        }
-
-        if trimmed == "continue" {
-            emit_lua_direct_stmt(
-                Stmt::Continue { line: line_u32 },
-                &mut root_stmts,
-                &mut block_stack,
-            );
-            continue;
-        }
-
-        if trimmed == "::continue::" {
-            continue;
-        }
-        if trimmed == "goto continue" {
-            emit_lua_direct_stmt(
-                Stmt::Continue { line: line_u32 },
-                &mut root_stmts,
-                &mut block_stack,
-            );
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("local ") {
-            let Some((name_raw, expr_raw)) = rest.split_once('=') else {
-                return Ok(None);
-            };
-            let Some(names) = parse_lua_assignment_targets(name_raw.trim()) else {
-                return Ok(None);
-            };
-            let rhs_parts = split_top_level_csv(expr_raw.trim());
-            if rhs_parts.len() != 1 {
-                return Ok(None);
-            }
-            let params = HashMap::new();
-            let mut captures = HashMap::new();
-            let mut lowering = LuaDirectLowering::new(
-                &mut builder,
-                &namespace_aliases,
-                &params,
-                &mut captures,
-                false,
-                &callable_return_arities,
-            );
-            let Some(expr) =
-                parse_lua_direct_expr(rhs_parts[0].trim(), &mut lowering, names.len() > 1)?
-            else {
-                return Ok(None);
-            };
-            if names.len() == 1 {
-                let stmt = builder.lower_local(&names[0], expr.expr, line_u32)?;
-                sync_callable_return_arity(
-                    &stmt,
-                    expr.callable_return_arity,
-                    &mut callable_return_arities,
-                );
-                emit_lua_direct_stmt(stmt, &mut root_stmts, &mut block_stack);
-            } else {
-                for stmt in lower_lua_multi_local_binding(
-                    names,
-                    expr,
-                    &mut builder,
-                    line_u32,
-                    &mut callable_return_arities,
-                )? {
-                    emit_lua_direct_stmt(stmt, &mut root_stmts, &mut block_stack);
                 }
             }
-            continue;
-        }
-
-        if let Some((lhs, rhs)) = trimmed.split_once('=')
-            && is_valid_lua_ident(lhs.trim())
-            && !lhs.contains('!')
-            && !lhs.contains('<')
-            && !lhs.contains('>')
-        {
-            let mut captures = HashMap::new();
-            let empty_params = HashMap::new();
-            let mut lowering = LuaDirectLowering::new(
-                &mut builder,
-                &namespace_aliases,
-                &empty_params,
-                &mut captures,
-                false,
-                &callable_return_arities,
-            );
-            let Some(expr) = parse_lua_direct_expr(rhs.trim(), &mut lowering, false)? else {
-                return Ok(None);
-            };
-            let stmt = builder.lower_assign(lhs.trim(), expr.expr, line_u32)?;
-            sync_callable_return_arity(
-                &stmt,
-                expr.callable_return_arity,
-                &mut callable_return_arities,
-            );
-            emit_lua_direct_stmt(stmt, &mut root_stmts, &mut block_stack);
-            continue;
-        }
-
-        let expr = parse_lua_direct_expr_top(
-            trimmed,
-            &mut builder,
-            &namespace_aliases,
-            &callable_return_arities,
-        )?;
-        let Some(expr) = expr else {
-            return Ok(None);
-        };
-        emit_lua_direct_stmt(
-            Stmt::Expr {
-                expr,
-                line: line_u32,
-            },
-            &mut root_stmts,
-            &mut block_stack,
-        );
-    }
-
-    if !block_stack.is_empty() {
-        return Ok(None);
-    }
-
-    let mut ir = builder.finish(root_stmts);
-    ir.implicit_extern_names = ir
-        .functions
-        .iter()
-        .filter_map(|func| {
-            let (namespace, _) = func.name.split_once("::")?;
-            let spec = namespace_aliases.get(namespace)?;
-            crate::source_loader::is_file_module_spec(spec).then(|| func.name.clone())
-        })
-        .collect();
-    Ok(Some(ir))
-}
-
-enum LuaDirectBlock {
-    IfChain {
-        branches: Vec<(Expr, Vec<Stmt>)>,
-        active_branch: usize,
-        else_branch: Vec<Stmt>,
-        in_else: bool,
-        line: u32,
-    },
-    While {
-        condition: Expr,
-        body: Vec<Stmt>,
-        line: u32,
-    },
-    Do {
-        body: Vec<Stmt>,
-        line: u32,
-    },
-    For {
-        init: Box<Stmt>,
-        condition: Expr,
-        post: Box<Stmt>,
-        body: Vec<Stmt>,
-        line: u32,
-    },
-    Repeat {
-        body: Vec<Stmt>,
-        line: u32,
-    },
-    Function {
-        name: String,
-        param_lookup: HashMap<String, LocalSlot>,
-        param_slots: Vec<LocalSlot>,
-        captures: HashMap<LocalSlot, LocalSlot>,
-        body_result: Option<LuaLoweredExpr>,
-        is_local: bool,
-        line: u32,
-    },
-    FunctionIfChain {
-        branches: Vec<(Expr, Option<Vec<LuaLoweredExpr>>)>,
-        active_branch: usize,
-        else_branch: Option<Vec<LuaLoweredExpr>>,
-        in_else: bool,
-    },
-}
-
-fn emit_lua_direct_stmt(stmt: Stmt, root: &mut Vec<Stmt>, blocks: &mut [LuaDirectBlock]) {
-    let Some(current) = blocks.last_mut() else {
-        root.push(stmt);
-        return;
-    };
-    match current {
-        LuaDirectBlock::IfChain {
-            branches,
-            active_branch,
-            else_branch,
-            in_else,
-            ..
-        } => {
-            if *in_else {
-                else_branch.push(stmt);
-            } else if let Some((_, branch_body)) = branches.get_mut(*active_branch) {
-                branch_body.push(stmt);
+            Lua::NumericFor {
+                name,
+                start,
+                limit,
+                step,
+                body,
+                ..
+            } => {
+                let start = self.scalar(start)?;
+                let limit = self.scalar(limit)?;
+                let step = match step {
+                    Some(step) => self.scalar(step)?,
+                    None => Expr::Int(1),
+                };
+                let slot = self.declare(name)?;
+                let var = Expr::Var(slot);
+                let bin = |f: fn(Box<Expr>, Box<Expr>) -> Expr, a, b| f(Box::new(a), Box::new(b));
+                let positive = bin(
+                    Expr::And,
+                    bin(Expr::Gt, step.clone(), Expr::Int(0)),
+                    Expr::Not(Box::new(bin(Expr::Gt, var.clone(), limit.clone()))),
+                );
+                let negative = bin(
+                    Expr::And,
+                    bin(Expr::Lt, step.clone(), Expr::Int(0)),
+                    Expr::Not(Box::new(bin(Expr::Lt, var.clone(), limit))),
+                );
+                Stmt::For {
+                    init: Box::new(let_value(slot, start, line)),
+                    condition: bin(Expr::Or, positive, negative),
+                    post: Box::new(Stmt::Assign {
+                        kind: AssignmentKind::Set,
+                        index: slot,
+                        expr: bin(Expr::Add, var, step),
+                        line,
+                    }),
+                    body: self.block(body)?,
+                    line,
+                }
             }
+            Lua::Break { .. } => Stmt::Break { line },
+            Lua::Continue { .. } => Stmt::Continue { line },
+            // The production slice previously only lowered the loop `continue` idiom.
+            Lua::Label { name, .. } if name.is("continue") => return Ok(()),
+            Lua::Goto { name, .. } if name.is("continue") => Stmt::Continue { line },
+            _ => return Err(self.unsupported(span)),
+        };
+        out.push(lowered);
+        Ok(())
+    }
+
+    fn return_values(&mut self, values: &ast::ExprList) -> Result<Vec<LuaLoweredExpr>, ParseError> {
+        let tail = values.exprs.len().saturating_sub(1);
+        values
+            .exprs
+            .iter()
+            .enumerate()
+            .map(|(index, expr)| self.expression(expr, index == tail))
+            .collect()
+    }
+
+    fn branch_returns(&mut self, block: &Block) -> Result<Vec<LuaLoweredExpr>, ParseError> {
+        match block.stmts.as_slice() {
+            [] => Ok(Vec::new()),
+            [ast::Stmt::Return { values, .. }] => self.return_values(values),
+            _ => Err(self.unsupported(block.span)),
         }
-        LuaDirectBlock::While { body, .. }
-        | LuaDirectBlock::Do { body, .. }
-        | LuaDirectBlock::For { body, .. }
-        | LuaDirectBlock::Repeat { body, .. } => body.push(stmt),
-        LuaDirectBlock::Function { .. } | LuaDirectBlock::FunctionIfChain { .. } => {}
+    }
+
+    fn closure(&mut self, func: &FuncBody) -> Result<LuaLoweredExpr, ParseError> {
+        if func.vararg || func.self_param {
+            return Err(self.unsupported(func.span));
+        }
+        self.frames.push(ClosureFrame::default());
+        let param_slots = func
+            .params
+            .iter()
+            .map(|name| self.declare(name))
+            .collect::<Result<_, _>>()?;
+        let line = self.line(func.span);
+        let result = match func.body.stmts.as_slice() {
+            [
+                ast::Stmt::If {
+                    arms, else_body, ..
+                },
+            ] => {
+                let mut branches = Vec::new();
+                for arm in arms {
+                    branches.push((self.scalar(&arm.cond)?, self.branch_returns(&arm.body)?));
+                }
+                let otherwise = match else_body {
+                    Some(body) => self.branch_returns(body)?,
+                    None => Vec::new(),
+                };
+                let arity = branches
+                    .iter()
+                    .map(|(_, values)| lua_return_arity(Some(values)))
+                    .chain([lua_return_arity(Some(&otherwise))])
+                    .max()
+                    .unwrap_or(1);
+                let mut tail =
+                    build_lua_return_expr(Some(otherwise), arity, &mut self.builder, line).expr;
+                for (condition, values) in branches.into_iter().rev() {
+                    let branch =
+                        build_lua_return_expr(Some(values), arity, &mut self.builder, line).expr;
+                    tail = Expr::IfElse {
+                        condition: Box::new(condition),
+                        then_expr: Box::new(branch),
+                        else_expr: Box::new(tail),
+                    };
+                }
+                LuaLoweredExpr {
+                    expr: tail,
+                    unpack_arity: arity,
+                    callable_return_arity: None,
+                }
+            }
+            _ => {
+                let values = self.branch_returns(&func.body)?;
+                let arity = lua_return_arity(Some(&values));
+                build_lua_return_expr(Some(values), arity, &mut self.builder, line)
+            }
+        };
+        let mut capture_copies: Vec<_> = self
+            .frames
+            .pop()
+            .expect("closure frame")
+            .captures
+            .into_iter()
+            .collect();
+        capture_copies.sort_by_key(|(source, _)| *source);
+        Ok(LuaLoweredExpr::callable(
+            Expr::Closure(vm::ClosureExpr {
+                param_slots,
+                capture_copies,
+                body: Box::new(result.expr),
+            }),
+            result.unpack_arity,
+        ))
     }
 }
 
-fn build_lua_if_chain_stmt(
-    branches: Vec<(Expr, Vec<Stmt>)>,
-    else_branch: Vec<Stmt>,
-    line: u32,
-) -> Stmt {
-    let mut iter = branches.into_iter().rev();
-    let Some((last_condition, last_then_branch)) = iter.next() else {
-        return Stmt::IfElse {
-            condition: Expr::Bool(false),
-            then_branch: Vec::new(),
-            else_branch,
-            line,
-        };
-    };
-
-    let mut stmt = Stmt::IfElse {
-        condition: last_condition,
-        then_branch: last_then_branch,
-        else_branch,
-        line,
-    };
-
-    for (condition, then_branch) in iter {
-        stmt = Stmt::IfElse {
-            condition,
-            then_branch,
-            else_branch: vec![stmt],
-            line,
-        };
-    }
-    stmt
-}
-
-fn build_lua_if_chain_expr(
-    branches: Vec<(Expr, Option<Vec<LuaLoweredExpr>>)>,
-    else_branch: Option<Vec<LuaLoweredExpr>>,
-    builder: &mut LocalIrBuilder,
-    line: u32,
-) -> LuaLoweredExpr {
-    let target_arity = branches
-        .iter()
-        .map(|(_, values)| lua_return_arity(values.as_deref()))
-        .chain(std::iter::once(lua_return_arity(else_branch.as_deref())))
-        .max()
-        .unwrap_or(1);
-    let mut iter = branches.into_iter().rev();
-    let Some((last_condition, last_then_branch)) = iter.next() else {
-        return build_lua_return_expr(else_branch, target_arity, builder, line);
-    };
-
-    let mut expr = Expr::IfElse {
-        condition: Box::new(last_condition),
-        then_expr: Box::new(
-            build_lua_return_expr(last_then_branch, target_arity, builder, line).expr,
-        ),
-        else_expr: Box::new(build_lua_return_expr(else_branch, target_arity, builder, line).expr),
-    };
-
-    for (condition, then_branch) in iter {
-        expr = Expr::IfElse {
-            condition: Box::new(condition),
-            then_expr: Box::new(
-                build_lua_return_expr(then_branch, target_arity, builder, line).expr,
-            ),
-            else_expr: Box::new(expr),
-        };
-    }
-
-    LuaLoweredExpr {
+fn let_value(index: LocalSlot, expr: Expr, line: u32) -> Stmt {
+    Stmt::Let {
+        index,
+        declared_schema: None,
         expr,
-        unpack_arity: target_arity,
-        callable_return_arity: None,
+        line,
     }
 }

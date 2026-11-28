@@ -73,7 +73,7 @@ impl SourcePlugin for LuaPlugin {
         source: &str,
         _path: &Path,
     ) -> Result<Vec<ModuleImport>, SourcePathError> {
-        Ok(source_loader::parse_lua_imports(source))
+        lua::module_imports(source)
     }
 }
 

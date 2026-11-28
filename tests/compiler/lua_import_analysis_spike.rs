@@ -1,8 +1,13 @@
-//! Test-only declarative-prefix analyzer spike.
+//! Declarative-prefix analyzer parity selectors.
 //!
-//! The analyzer is analyzer-only evidence under the existing `compiler_tests`
-//! Cargo target. It reuses the pinned syntax modules through the established
-//! `#[path]` pattern and does not touch production `LuaPlugin` or lowering.
+//! These are the accepted 58 exact analyzer receipts. They now consume the
+//! production module `src/frontends/lua/analysis.rs` through the established
+//! `#[path]` pattern; the former test-only analyzer copy is deleted. The module
+//! path (`lua_import_analysis_spike`) is kept so every accepted selector string
+//! still names the same test.
+//!
+//! The selectors exercise analysis data only. They do not lower, emit IR,
+//! execute Lua or qualify Core linking.
 
 #[allow(dead_code)]
 #[path = "../../src/frontends/lua/ast.rs"]
@@ -17,8 +22,9 @@ pub(crate) mod parser;
 #[path = "../../src/frontends/lua/resolve.rs"]
 pub(crate) mod resolve;
 
-#[path = "../lua_import_analysis_spike/analyzer.rs"]
-pub(crate) mod analyzer;
+#[allow(dead_code)]
+#[path = "../../src/frontends/lua/analysis.rs"]
+pub(crate) mod analysis;
 
 #[path = "../lua_import_analysis_spike/prefix.rs"]
 mod prefix;

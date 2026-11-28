@@ -45,6 +45,7 @@ struct Parser<'a> {
     index: usize,
     last_statement: bool,
     level: u32,
+    compat_statements: bool,
 }
 
 const LJ_MAX_XLEVEL: u32 = 200;
@@ -61,12 +62,24 @@ pub fn parse_lexed(
     tokens: &[Token],
     has_bom: bool,
 ) -> Result<Chunk, lexer::SyntaxError> {
+    parse_with_statements(source, tokens, has_bom, false)
+}
+
+/// Production additionally accepts the expression-statement forms exposed by
+/// the compatibility frontend. Oracle callers keep the locked LuaJIT grammar.
+pub(super) fn parse_with_statements(
+    source: &[u8],
+    tokens: &[Token],
+    has_bom: bool,
+    compat_statements: bool,
+) -> Result<Chunk, lexer::SyntaxError> {
     let mut parser = Parser {
         source,
         tokens,
         index: 0,
         last_statement: false,
         level: 0,
+        compat_statements,
     };
     let start = parser.here();
     let body = parser.block()?;
@@ -148,7 +161,22 @@ impl<'a> Parser<'a> {
         matches!(
             self.kind(),
             Tok::Else | Tok::Elseif | Tok::End | Tok::Until | Tok::Eof
-        )
+        ) || self.is_elif()
+    }
+
+    fn is_elif(&self) -> bool {
+        self.compat_statements
+            && self.is_word(0, b"elif")
+            && self.peek_kind().is_some_and(|kind| {
+                !is_block_end(kind) && !matches!(kind, Tok::Char(b'=' | b';' | b'.' | b'[' | b'('))
+            })
+    }
+
+    fn is_word(&self, ahead: usize, word: &[u8]) -> bool {
+        self.tokens.get(self.index + ahead).is_some_and(|token| {
+            token.kind == Tok::Name
+                && &self.source[token.span.start as usize..token.span.end as usize] == word
+        })
     }
 
     fn is_name_kind(&self) -> bool {
@@ -223,6 +251,11 @@ impl<'a> Parser<'a> {
         self.last_statement = false;
         let start = self.here();
         match self.kind() {
+            Tok::Name
+                if self.compat_statements && self.is_word(0, b"pub") && self.is_word(1, b"fn") =>
+            {
+                self.external_decl(start)
+            }
             Tok::If => self.if_stmt(start),
             Tok::While => self.while_stmt(start),
             Tok::Do => {
@@ -308,7 +341,7 @@ impl<'a> Parser<'a> {
             self.expect_kind(Tok::Then, "then")?;
             let body = self.block()?;
             arms.push(IfArm { cond, body });
-            if self.kind() == Tok::Elseif {
+            if self.kind() == Tok::Elseif || self.is_elif() {
                 self.bump();
                 continue;
             }
@@ -415,8 +448,43 @@ impl<'a> Parser<'a> {
                 span: segments[0].span.cover(name_span),
                 segments,
                 method,
+                external: false,
             },
             body,
+        })
+    }
+
+    fn external_decl(&mut self, start: Span) -> Result<Stmt, lexer::SyntaxError> {
+        self.bump(); // pub
+        self.bump(); // fn
+        let name = self.name()?;
+        let open = self.expect_char(b'(')?.span;
+        let mut params = Vec::new();
+        if self.kind() != Tok::Char(b')') {
+            params.push(self.name()?);
+            while self.eat(Tok::Char(b',')) {
+                params.push(self.name()?);
+            }
+        }
+        let close = self.expect_char(b')')?.span;
+        Ok(Stmt::Function {
+            span: start.cover(close),
+            name: FuncName {
+                span: name.span,
+                segments: vec![name],
+                method: None,
+                external: true,
+            },
+            body: FuncBody {
+                span: open.cover(close),
+                params,
+                vararg: false,
+                self_param: false,
+                body: Block {
+                    span: close,
+                    stmts: Vec::new(),
+                },
+            },
         })
     }
 
@@ -470,8 +538,24 @@ impl<'a> Parser<'a> {
     }
 
     fn call_or_assign(&mut self, start: Span) -> Result<Stmt, lexer::SyntaxError> {
-        let primary = self.primary(Flags::stmt())?;
+        let primary = if self.compat_statements {
+            let expr = self.expr(Flags::stmt())?;
+            let nav_used = matches!(&expr, Expr::SuffixChain { steps, .. } if steps.iter().any(|step| matches!(step, Suffix::Field { nav: true, .. } | Suffix::Index { nav: true, .. })));
+            Primary { expr, nav_used }
+        } else {
+            self.primary(Flags::stmt())?
+        };
         if is_call(&primary.expr) {
+            return Ok(Stmt::Call {
+                span: primary.expr.span(),
+                call: primary.expr,
+            });
+        }
+        let compound = self.compound_op();
+        if self.compat_statements
+            && compound.is_none()
+            && !matches!(self.kind(), Tok::Char(b'=' | b','))
+        {
             return Ok(Stmt::Call {
                 span: primary.expr.span(),
                 call: primary.expr,
@@ -483,7 +567,7 @@ impl<'a> Parser<'a> {
         let target = assign_target(primary.expr).map_err(|span| {
             lexer::SyntaxError::at(span, self.line(), "invalid assignment target")
         })?;
-        if let Some(op) = self.compound_op() {
+        if let Some(op) = compound {
             let value = self.expr(Flags::expr())?;
             return Ok(Stmt::CompoundAssign {
                 span: start.cover(value.span()),

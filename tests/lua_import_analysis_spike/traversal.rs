@@ -6,7 +6,7 @@
 //! `require` callee. The test-private evidence counts attempts, inspections
 //! and the exact charged spans; nothing is inspected after a refusal.
 
-use super::analyzer::{
+use super::analysis::{
     AnalysisError, ImportIssueKind, MAX_SOURCE_BYTES, MAX_TRAVERSAL, Phase, TraversalEvidence,
     analyze_with_traversal_evidence,
 };

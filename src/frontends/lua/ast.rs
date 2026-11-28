@@ -128,6 +128,7 @@ pub enum Stmt {
         op: BinOp,
         value: Expr,
     },
+    /// A LuaJIT call statement or a production compatibility expression statement.
     Call {
         span: Span,
         call: Expr,
@@ -157,6 +158,8 @@ pub struct FuncName {
     pub span: Span,
     pub segments: Vec<Name>,
     pub method: Option<Name>,
+    /// A production `pub fn` declaration, with no executable body.
+    pub external: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

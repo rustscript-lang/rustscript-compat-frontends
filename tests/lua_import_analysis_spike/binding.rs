@@ -5,9 +5,9 @@
 //! Declaration IDs never fall back by spelling: shadowing locals, local
 //! functions and parameters have distinct resolver bindings.
 
-use super::analyzer::{
-    AdmittedUnit, AnalysisError, AnalyzedLuaUnit, ImportIssueKind, Phase, SPIKE_PROFILE,
-    TEST_HOST_CATALOG, UseContext, admit, analyze,
+use super::analysis::{
+    AdmittedUnit, AnalysisError, AnalyzedLuaUnit, ImportIssueKind, Phase, TEST_HOST_CATALOG,
+    TEST_PROFILE, UseContext, admit, analyze,
 };
 
 fn analyze_ok(source: &str) -> AnalyzedLuaUnit<'_> {
@@ -15,7 +15,7 @@ fn analyze_ok(source: &str) -> AnalyzedLuaUnit<'_> {
 }
 
 fn refuse_unit(unit: AnalyzedLuaUnit<'_>) -> AnalysisError {
-    match admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG) {
+    match admit(unit, TEST_PROFILE, TEST_HOST_CATALOG) {
         Ok(_) => panic!("unit was admitted but should have been refused"),
         Err(error) => error,
     }
@@ -23,7 +23,7 @@ fn refuse_unit(unit: AnalyzedLuaUnit<'_>) -> AnalysisError {
 
 fn admitted(source: &str) -> AdmittedUnit<'_> {
     let unit = analyze_ok(source);
-    match admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG) {
+    match admit(unit, TEST_PROFILE, TEST_HOST_CATALOG) {
         Ok(admitted) => admitted,
         Err(error) => panic!("admission failed: {error:?}"),
     }
@@ -47,14 +47,14 @@ fn named_import_permits_only_direct_alias_call() {
     assert_eq!(unit.uses().len(), 1);
     assert_eq!(unit.uses()[0].stmt_index, 1);
     assert_eq!(unit.uses()[0].context, UseContext::DirectCall);
-    let admitted = match admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG) {
+    let admitted = match admit(unit, TEST_PROFILE, TEST_HOST_CATALOG) {
         Ok(admitted) => admitted,
         Err(error) => panic!("admission failed: {error:?}"),
     };
     assert_eq!(admitted.projected().len(), 1);
     assert_eq!(
         &admitted.projected()[0].clause,
-        &super::analyzer::ImportClauseProjection::Named {
+        &super::analysis::ImportClauseProjection::Named {
             imported: "match".to_string(),
             local: "match".to_string(),
         }
@@ -234,7 +234,7 @@ fn later_shadowing_does_not_fall_back_by_spelling() {
             .iter()
             .all(|use_site| use_site.span != call_use.span)
     );
-    assert!(admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG).is_ok());
+    assert!(admit(unit, TEST_PROFILE, TEST_HOST_CATALOG).is_ok());
 }
 
 #[test]
@@ -245,7 +245,7 @@ fn parameter_and_nested_block_shadows_keep_ordinary_slots() {
         "    return m(\"x\")\n",
         "end\n",
     );
-    assert!(admit(analyze_ok(parameter), SPIKE_PROFILE, TEST_HOST_CATALOG).is_ok());
+    assert!(admit(analyze_ok(parameter), TEST_PROFILE, TEST_HOST_CATALOG).is_ok());
 
     let nested = concat!(
         "local m = require(\"./m.rss\")\n",
@@ -272,7 +272,7 @@ fn parameter_and_nested_block_shadows_keep_ordinary_slots() {
         .position(|binding| binding.span == inner_span)
         .expect("inner binding");
     assert_ne!(inner_binding, declaration.decl.binding);
-    assert!(admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG).is_ok());
+    assert!(admit(unit, TEST_PROFILE, TEST_HOST_CATALOG).is_ok());
 }
 
 #[test]
@@ -295,7 +295,7 @@ fn local_function_shadow_keeps_ordinary_slot() {
         .expect("function binding");
     assert_ne!(function_binding, declared_binding);
     assert!(unit.import_role(function_binding).is_none());
-    assert!(admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG).is_ok());
+    assert!(admit(unit, TEST_PROFILE, TEST_HOST_CATALOG).is_ok());
 }
 
 #[test]

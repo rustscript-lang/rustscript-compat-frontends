@@ -5,9 +5,9 @@
 //! through its real closing `)`, and an optional member. Physical lines count
 //! CR, LF, CRLF and LFCR once each, independent of line directives.
 
-use super::analyzer::{
+use super::analysis::{
     AnalysisError, AnalyzedLuaUnit, ImportIssueKind, MAX_SOURCE_BYTES, MAX_TRAVERSAL, Phase,
-    SPIKE_PROFILE, TEST_HOST_CATALOG, admit, analyze,
+    TEST_HOST_CATALOG, TEST_PROFILE, admit, analyze,
 };
 use super::ast::Stmt;
 use super::lexer::Tok;
@@ -18,7 +18,7 @@ fn analyze_ok(source: &str) -> AnalyzedLuaUnit<'_> {
 
 fn refused(source: &str) -> AnalysisError {
     let unit = analyze_ok(source);
-    match admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG) {
+    match admit(unit, TEST_PROFILE, TEST_HOST_CATALOG) {
         Ok(_) => panic!("unit was admitted but should have been refused"),
         Err(error) => error,
     }
@@ -100,7 +100,7 @@ fn semicolon_same_line_statement_is_an_ast_statement() {
         b';'
     );
     assert_eq!(unit.slice(unit.retained()[1].span), "print(9)");
-    assert!(admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG).is_ok());
+    assert!(admit(unit, TEST_PROFILE, TEST_HOST_CATALOG).is_ok());
 }
 
 #[test]
@@ -164,7 +164,7 @@ fn bom_and_shebang_keep_original_offsets_and_physical_line() {
     assert_eq!(decl.physical_line, 2);
     assert_eq!(decl.stmt_span.start, byte_position(source, "local"));
     assert_eq!(unit.slice(decl.spec_span), r#""./m.rss""#);
-    assert!(admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG).is_ok());
+    assert!(admit(unit, TEST_PROFILE, TEST_HOST_CATALOG).is_ok());
 }
 
 #[test]
@@ -179,7 +179,7 @@ fn long_comments_are_trivia_and_never_candidates() {
     assert_eq!(unit.candidates().len(), 1);
     assert_eq!(unit.candidates()[0].decl.physical_line, 4);
     assert!(unit.issues().is_empty());
-    assert!(admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG).is_ok());
+    assert!(admit(unit, TEST_PROFILE, TEST_HOST_CATALOG).is_ok());
 }
 
 #[test]

@@ -1,13 +1,19 @@
-//! Bounded, test-only declarative-prefix analyzer for Lua import analysis.
+//! Bounded declarative-prefix analysis for the production Lua frontend.
 //!
-//! This module is analyzer-only evidence. It reuses the pinned lexer, parser
-//! and resolver through the same `#[path]` pattern as the other compiler test
-//! modules. It does not lower, emit IR, execute Lua or qualify Core linking.
+//! This module is the production home of the accepted declarative-prefix
+//! analyzer. Both `SourcePlugin` hooks call it on unchanged bytes: module-edge
+//! discovery before any module I/O, and source compilation before lowering.
+//! There is no object handoff between the hooks, so each hook runs the same
+//! pure lexer/parser/resolver/analyzer over the same text.
 //!
 //! The prefix is the longest leading run of empty statements and exact
 //! declaration shapes. Every other statement closes it permanently. Candidate
-//! classification is separate from admission: no projected edge exists until
-//! the whole unit is admitted.
+//! classification is separate from admission: no projected edge and no
+//! statement-skip identity exists until the whole unit is admitted.
+//!
+//! Structures are sealed on purpose. `AnalyzedLuaUnit` exposes read-only
+//! candidate evidence; only [`admit`] can build an [`AdmittedUnit`], and only
+//! an `AdmittedUnit` projects ordered edges or statement-skip identities.
 
 use super::ast::{
     Args, AssignTarget, Block, Chunk, Expr, ExprList, Field, FuncBody, LocalName, Name, ShortBody,
@@ -16,15 +22,18 @@ use super::ast::{
 use super::lexer::{self, Token};
 use super::parser;
 use super::resolve::{self, Resolution};
-/// Hard cap on the analyzed source. The spike is evidence, not a loader.
+
+/// Hard cap on analyzed source. A larger unit refuses before every
+/// input-proportional allocation, scan, lex or parse step.
 pub(crate) const MAX_SOURCE_BYTES: usize = 64 * 1024;
 
-/// Hard cap on structural nodes visited by the single admission walk.
+/// Hard cap on structural nodes visited by the single admission walk. The
+/// 4,096th charge is accepted; the 4,097th is refused and ends the walk.
 pub(crate) const MAX_TRAVERSAL: u32 = 4096;
 
-/// Test-private budget counters. Production parser code never sees these;
-/// they exist so the spike tests can prove that the walk stops on the first
-/// refused charge instead of only checking the diagnostic kind.
+/// Test-private budget counters. Production never sees these; they exist so
+/// the parity selectors can prove that the walk stops on the first refused
+/// charge instead of only checking the diagnostic kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TraversalStats {
     /// Charges offered to the budget, including the one refused charge.
@@ -84,7 +93,8 @@ pub(crate) enum UseContext {
     IndexUse,
 }
 
-/// Import-specific refusal reason. The spike never reports a partial edge set.
+/// Import-specific refusal reason. A refused unit never reports a partial edge
+/// set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ImportIssueKind {
     OutsidePrefix,
@@ -164,6 +174,17 @@ pub(crate) enum ImportRole {
         alias: String,
         spec: StaticSpec,
     },
+}
+
+impl ImportRole {
+    /// Alias spelling for the production lowering alias table.
+    pub(crate) fn alias(&self) -> &str {
+        match self {
+            Self::Namespace { alias, .. }
+            | Self::Named { alias, .. }
+            | Self::Host { alias, .. } => alias,
+        }
+    }
 }
 
 /// One proven prefix declaration with exact source spans.
@@ -322,6 +343,14 @@ impl<'a> AnalyzedLuaUnit<'a> {
     pub(crate) fn import_role(&self, binding: usize) -> Option<&ImportRole> {
         self.import_by_binding.get(binding)?.as_ref()
     }
+
+    pub(super) fn use_binding(&self, span: Span) -> Option<usize> {
+        lookup_name_use(&self.name_uses, span)?.0
+    }
+
+    pub(super) fn declaration_binding(&self, span: Span) -> Option<usize> {
+        lookup_span(&self.binding_spans, span)
+    }
 }
 
 fn lookup_name_use(
@@ -345,7 +374,8 @@ fn lookup_span<T: Copy>(entries: &[(Span, T)], span: Span) -> Option<T> {
         .map(|index| entries[index].1)
 }
 
-/// Lowerer profile. The spike uses one shared constant; no discovery mode.
+/// Lowerer profile. Both production hooks use one shared constant; there is no
+/// discovery-mode difference.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LowererProfile {
     pub namespace_rss: bool,
@@ -356,7 +386,23 @@ pub(crate) struct LowererProfile {
     pub runtime_require: bool,
 }
 
-pub(crate) const SPIKE_PROFILE: LowererProfile = LowererProfile {
+/// Production profile.
+///
+/// `named_rss_direct_call` stays disabled until the typed lowerer binds a
+/// named alias. A named prefix import therefore refuses deterministically
+/// instead of producing an edge that lowering cannot use.
+pub(crate) const PRODUCTION_PROFILE: LowererProfile = LowererProfile {
+    namespace_rss: true,
+    named_rss_direct_call: false,
+    host_namespace: true,
+    import_binding_as_value: false,
+    member_calls_on_import_namespace: true,
+    runtime_require: false,
+};
+
+/// The accepted analyzer-spike profile. Parity selectors keep exercising the
+/// full accepted contract, including named clause projection.
+pub(crate) const TEST_PROFILE: LowererProfile = LowererProfile {
     namespace_rss: true,
     named_rss_direct_call: true,
     host_namespace: true,
@@ -382,7 +428,13 @@ impl HostCatalog {
     }
 }
 
-/// Small explicit test catalog: one proven host namespace.
+/// Production host catalog. Each entry is an exact host namespace this
+/// frontend proves; nothing is inferred from a registered callback, a schema,
+/// or the alias spelling. Adding a host namespace is an explicit edit here.
+pub(crate) const PRODUCTION_HOST_CATALOG: HostCatalog =
+    HostCatalog::new(&["io", "json", "re", "runtime"]);
+
+/// Small explicit test catalog used by the accepted parity selectors.
 pub(crate) const TEST_HOST_CATALOG: HostCatalog = HostCatalog::new(&["io"]);
 
 /// Projected clause shape. This is analysis data only, not `ModuleImport`.
@@ -402,7 +454,7 @@ pub(crate) struct ProjectedImport {
 }
 
 /// An admitted unit. This is the only type that owns ordered projected edges
-/// and statement-skip identities, and only `admit` can construct it.
+/// and statement-skip identities, and only [`admit`] can construct it.
 pub(crate) struct AdmittedUnit<'a> {
     unit: AnalyzedLuaUnit<'a>,
     projected: Vec<ProjectedImport>,
@@ -410,10 +462,18 @@ pub(crate) struct AdmittedUnit<'a> {
 }
 
 impl<'a> AdmittedUnit<'a> {
+    /// Read-only view of the admitted analysis. Lowering reads statement spans
+    /// and physical lines from here; it cannot add candidates or edges.
+    pub(crate) fn unit(&self) -> &AnalyzedLuaUnit<'a> {
+        &self.unit
+    }
+
     pub(crate) fn candidates(&self) -> &[ImportCandidate] {
         self.unit.candidates()
     }
 
+    /// Exact top-level statement indices consumed by admitted declarations, in
+    /// source order. This is the only statement-skip authority.
     pub(crate) fn statements_to_skip(&self) -> &[u32] {
         &self.statements_to_skip
     }
@@ -476,67 +536,106 @@ fn project_candidates(candidates: &[ImportCandidate]) -> Vec<ProjectedImport> {
 /// input-proportional allocation, scan, lex or parse step. Import refusals are
 /// recorded for admission.
 pub(crate) fn analyze(source: &str) -> Result<AnalyzedLuaUnit<'_>, AnalysisError> {
-    analyze_inner(source, &mut TraversalEvidence::default())
+    analyze_core(source, false, false).0
 }
 
 /// Test-only entry point that also returns the structural-walk budget
-/// evidence, including when the walk refused a charge. This never mutates the
-/// production parser API.
+/// evidence, including when the walk refused a charge.
 pub(crate) fn analyze_with_traversal_evidence(
     source: &str,
 ) -> (
     Result<AnalyzedLuaUnit<'_>, AnalysisError>,
     TraversalEvidence,
 ) {
-    let mut evidence = TraversalEvidence::default();
-    let result = analyze_inner(source, &mut evidence);
-    (result, evidence)
+    let (result, evidence) = analyze_core(source, true, false);
+    (result, evidence.unwrap_or_default())
 }
 
-fn analyze_inner<'a>(
+fn analyze_core<'a>(
     source: &'a str,
-    evidence: &mut TraversalEvidence,
-) -> Result<AnalyzedLuaUnit<'a>, AnalysisError> {
+    record: bool,
+    compat_statements: bool,
+) -> (
+    Result<AnalyzedLuaUnit<'a>, AnalysisError>,
+    Option<TraversalEvidence>,
+) {
     if source.len() > MAX_SOURCE_BYTES {
         let physical = PhysicalMap::none();
-        return Err(AnalysisError::new(
-            Phase::SourceLimit,
-            Span::new(0, source.len()),
-            &physical,
+        return (
+            Err(AnalysisError::new(
+                Phase::SourceLimit,
+                Span::new(0, source.len()),
+                &physical,
+                None,
+                "source byte cap exceeded",
+            )),
             None,
-            "source byte cap exceeded",
-        ));
+        );
     }
     let physical = PhysicalMap::new(source.as_bytes());
-    let lexed = lexer::lex(source.as_bytes()).map_err(|error| {
-        AnalysisError::new(Phase::Lex, error.span, &physical, None, error.message)
-    })?;
-    let chunk =
-        parser::parse_lexed(source.as_bytes(), &lexed.tokens, lexed.has_bom).map_err(|error| {
-            AnalysisError::new(Phase::Parse, error.span, &physical, None, error.message)
-        })?;
+    let lexed = match lexer::lex(source.as_bytes()) {
+        Ok(lexed) => lexed,
+        Err(error) => {
+            return (
+                Err(AnalysisError::new(
+                    Phase::Lex,
+                    error.span,
+                    &physical,
+                    None,
+                    error.message,
+                )),
+                None,
+            );
+        }
+    };
+    let chunk = match parser::parse_with_statements(
+        source.as_bytes(),
+        &lexed.tokens,
+        lexed.has_bom,
+        compat_statements,
+    ) {
+        Ok(chunk) => chunk,
+        Err(error) => {
+            return (
+                Err(AnalysisError::new(
+                    Phase::Parse,
+                    error.span,
+                    &physical,
+                    None,
+                    error.message,
+                )),
+                None,
+            );
+        }
+    };
     let resolution = resolve::resolve(&chunk);
     if let Some(error) = first_resolve_error(&resolution) {
         let span = resolve_error_span(error);
-        return Err(AnalysisError::new(
-            Phase::Resolve,
-            span,
-            &physical,
+        return (
+            Err(AnalysisError::new(
+                Phase::Resolve,
+                span,
+                &physical,
+                None,
+                format!("resolve error: {error:?}"),
+            )),
             None,
-            format!("resolve error: {error:?}"),
-        ));
+        );
     }
     if let Some(limit) = first_resolve_limit(&resolution) {
-        return Err(AnalysisError::new(
-            Phase::ResolveLimit,
-            limit.span,
-            &physical,
+        return (
+            Err(AnalysisError::new(
+                Phase::ResolveLimit,
+                limit.span,
+                &physical,
+                None,
+                format!(
+                    "lexical {:?} limit: slot {} exceeds {}",
+                    limit.kind, limit.count, limit.limit
+                ),
+            )),
             None,
-            format!(
-                "lexical {:?} limit: slot {} exceeds {}",
-                limit.kind, limit.count, limit.limit
-            ),
-        ));
+        );
     }
     let mut name_uses: Vec<(Span, Option<usize>, u32)> = resolution
         .uses
@@ -570,8 +669,11 @@ fn analyze_inner<'a>(
     };
     unit.build_retained();
     unit.classify_prefix();
-    unit.collect_structural_evidence(evidence)?;
-    Ok(unit)
+    let (outcome, evidence) = unit.collect_structural_evidence(record);
+    if let Err(error) = outcome {
+        return (Err(error), evidence);
+    }
+    (Ok(unit), evidence)
 }
 
 fn first_resolve_error(resolution: &Resolution) -> Option<&resolve::ResolveError> {
@@ -602,7 +704,7 @@ fn first_resolve_limit(resolution: &Resolution) -> Option<&resolve::LexicalLimit
 }
 
 /// Admit the whole unit atomically. Any import-related refusal returns no
-/// partial edge list.
+/// partial edge list and no skip set.
 pub(crate) fn admit<'a>(
     unit: AnalyzedLuaUnit<'a>,
     profile: LowererProfile,
@@ -610,7 +712,7 @@ pub(crate) fn admit<'a>(
 ) -> Result<AdmittedUnit<'a>, AnalysisError> {
     debug_assert!(
         !profile.runtime_require,
-        "the spike never models runtime require"
+        "the Lua frontend never models runtime require"
     );
     let mut failures: Vec<(u32, u8, Span, ImportIssueKind, String)> = Vec::new();
     for issue in &unit.issues {
@@ -714,6 +816,16 @@ pub(crate) fn admit<'a>(
     })
 }
 
+/// Production admission: the only entry point both Core hooks use.
+///
+/// Analysis and admission are one atomic step over unchanged bytes with the
+/// immutable production catalog and profile. A refusal carries no edges, no
+/// skip set and no lowering input.
+pub(crate) fn admit_production(source: &str) -> Result<AdmittedUnit<'_>, AnalysisError> {
+    let unit = analyze_core(source, false, true).0?;
+    admit(unit, PRODUCTION_PROFILE, PRODUCTION_HOST_CATALOG)
+}
+
 impl AnalyzedLuaUnit<'_> {
     fn build_retained(&mut self) {
         self.retained = self
@@ -723,7 +835,7 @@ impl AnalyzedLuaUnit<'_> {
             .iter()
             .enumerate()
             .map(|(index, stmt)| {
-                let span = stmt_span(stmt);
+                let span = statement_span(stmt);
                 RetainedStmt {
                     index: u32::try_from(index).unwrap_or(u32::MAX),
                     span,
@@ -755,7 +867,7 @@ impl AnalyzedLuaUnit<'_> {
                     ) {
                         LocalClass::Import(candidate) => {
                             self.classified_requires[index] = Some(candidate.decl.call_span);
-                            let alias = role_alias(&candidate.role).to_string();
+                            let alias = candidate.role.alias().to_string();
                             if aliases.contains(&alias) {
                                 self.issues.push(ImportIssue {
                                     kind: ImportIssueKind::DuplicateAlias,
@@ -1013,14 +1125,6 @@ fn is_ascii_lua_ident(bytes: &[u8]) -> bool {
         .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
 }
 
-fn role_alias(role: &ImportRole) -> &str {
-    match role {
-        ImportRole::Namespace { alias, .. }
-        | ImportRole::Named { alias, .. }
-        | ImportRole::Host { alias, .. } => alias,
-    }
-}
-
 fn profile_refusal(role: &ImportRole, profile: LowererProfile) -> Option<ImportIssueKind> {
     let enabled = match role {
         ImportRole::Namespace { .. } => profile.namespace_rss,
@@ -1055,28 +1159,36 @@ fn issue_message(kind: &ImportIssueKind) -> String {
 impl AnalyzedLuaUnit<'_> {
     fn collect_structural_evidence(
         &mut self,
-        evidence: &mut TraversalEvidence,
-    ) -> Result<(), AnalysisError> {
+        record: bool,
+    ) -> (Result<(), AnalysisError>, Option<TraversalEvidence>) {
         let mut walk = StructuralWalk {
             name_uses: &self.name_uses,
             import_by_binding: &self.import_by_binding,
             requires: Vec::new(),
             uses: Vec::new(),
             suppressed_require: None,
-            evidence: TraversalEvidence::default(),
+            attempts: 0,
+            inspected: 0,
+            refused: 0,
+            charged_spans: Vec::new(),
+            callee_spans: Vec::new(),
+            record,
         };
         let outcome = walk.walk_unit(&self.chunk, &self.classified_requires);
         let requires = std::mem::take(&mut walk.requires);
         let uses = std::mem::take(&mut walk.uses);
-        *evidence = std::mem::take(&mut walk.evidence);
+        let evidence = walk.evidence();
         if let Err(overflow) = outcome {
-            return Err(AnalysisError::new(
-                Phase::TraversalLimit,
-                overflow.span,
-                &self.physical,
-                None,
-                "structural traversal cap exceeded",
-            ));
+            return (
+                Err(AnalysisError::new(
+                    Phase::TraversalLimit,
+                    overflow.span,
+                    &self.physical,
+                    None,
+                    "structural traversal cap exceeded",
+                )),
+                evidence,
+            );
         }
         self.issues
             .extend(requires.into_iter().map(|(span, stmt_index)| ImportIssue {
@@ -1085,7 +1197,7 @@ impl AnalyzedLuaUnit<'_> {
                 stmt_index,
             }));
         self.uses = uses;
-        Ok(())
+        (Ok(()), evidence)
     }
 }
 
@@ -1104,7 +1216,12 @@ struct StructuralWalk<'a> {
     /// Exact call to suppress because import classification already reported
     /// it. Every other expression in the same statement is still visited.
     suppressed_require: Option<Span>,
-    evidence: TraversalEvidence,
+    attempts: u32,
+    inspected: u32,
+    refused: u32,
+    charged_spans: Vec<Span>,
+    callee_spans: Vec<Span>,
+    record: bool,
 }
 
 /// One refused charge. Carries the exact span the diagnostic reports.
@@ -1148,18 +1265,31 @@ impl StructuralWalk<'_> {
 
     fn charge(&mut self, span: Span) -> Result<(), WalkOverflow> {
         debug_assert_eq!(
-            self.evidence.stats.refused, 0,
+            self.refused, 0,
             "the structural walk must stop at its first refused charge"
         );
-        let stats = &mut self.evidence.stats;
-        stats.attempts = stats.attempts.saturating_add(1);
-        if stats.inspected >= MAX_TRAVERSAL {
-            stats.refused = stats.refused.saturating_add(1);
+        self.attempts = self.attempts.saturating_add(1);
+        if self.inspected >= MAX_TRAVERSAL {
+            self.refused = self.refused.saturating_add(1);
             return Err(WalkOverflow { span });
         }
-        stats.inspected = stats.inspected.saturating_add(1);
-        self.evidence.charged_spans.push(span);
+        self.inspected = self.inspected.saturating_add(1);
+        if self.record {
+            self.charged_spans.push(span);
+        }
         Ok(())
+    }
+
+    fn evidence(&self) -> Option<TraversalEvidence> {
+        self.record.then(|| TraversalEvidence {
+            stats: TraversalStats {
+                attempts: self.attempts,
+                inspected: self.inspected,
+                refused: self.refused,
+            },
+            charged_spans: self.charged_spans.clone(),
+            callee_spans: self.callee_spans.clone(),
+        })
     }
 
     fn import_use(&self, span: Span) -> Option<(usize, u32)> {
@@ -1197,7 +1327,7 @@ impl StructuralWalk<'_> {
     }
 
     fn walk_stmt(&mut self, stmt: &Stmt, stmt_index: u32) -> Result<(), WalkOverflow> {
-        self.charge(stmt_span(stmt))?;
+        self.charge(statement_span(stmt))?;
         match stmt {
             Stmt::Empty { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Label { name, .. } | Stmt::Goto { name, .. } => {
@@ -1474,12 +1604,16 @@ impl StructuralWalk<'_> {
         match expr {
             Expr::Paren { span, inner } => {
                 self.charge(*span)?;
-                self.evidence.callee_spans.push(*span);
+                if self.record {
+                    self.callee_spans.push(*span);
+                }
                 self.walk_chain_base(inner, stmt_index, false)
             }
             Expr::Name { name, span } => {
                 self.charge(*span)?;
-                self.evidence.callee_spans.push(*span);
+                if self.record {
+                    self.callee_spans.push(*span);
+                }
                 if let Some((binding, function_id)) = self.import_use(*span) {
                     Ok(ChainBase::Import {
                         span: *span,
@@ -1545,7 +1679,8 @@ fn chain_context(steps: &[Suffix]) -> UseContext {
     }
 }
 
-fn stmt_span(stmt: &Stmt) -> Span {
+/// Exact statement span. Semicolons stay outside; comments stay trivia.
+pub(crate) fn statement_span(stmt: &Stmt) -> Span {
     match stmt {
         Stmt::Empty { span }
         | Stmt::Do { span, .. }

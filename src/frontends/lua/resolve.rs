@@ -743,6 +743,9 @@ impl Cx {
                 let _ = span;
             }
             Stmt::Function { name, body, .. } => {
+                if name.external {
+                    return;
+                }
                 if name.method.is_none() && name.segments.len() == 1 {
                     self.assign_name(&name.segments[0]);
                 } else if let Some(base) = name.segments.first() {

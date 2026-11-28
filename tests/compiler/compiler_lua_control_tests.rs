@@ -1,6 +1,6 @@
 //! Chunk scalar control flow through the real Lua parser and resolver.
 //!
-//! The plugin is test-only. Production `LuaPlugin` stays on the line lowerer.
+//! The plugin is test-only and retains its separate control-fixture link profile.
 //! Fixtures are legal Lua 5.2-compat chunks written to real `.lua` files and
 //! run through SourcePlugin, Core, and the interpreter. Observation is the
 //! single chunk return on the VM stack. Ordinary Cargo does not spawn LuaJIT.
@@ -13,22 +13,11 @@
 mod common;
 use common::*;
 
-#[allow(dead_code)]
-#[path = "../../src/frontends/lua/ast.rs"]
-mod ast;
 #[path = "../../src/frontends/lua/control.rs"]
 mod control;
-#[path = "../../src/frontends/lua/imports.rs"]
-mod imports;
-#[allow(dead_code)]
-#[path = "../../src/frontends/lua/lexer.rs"]
-mod lexer;
-#[allow(dead_code)]
-#[path = "../../src/frontends/lua/parser.rs"]
-mod parser;
-#[allow(dead_code)]
-#[path = "../../src/frontends/lua/resolve.rs"]
-mod resolve;
+use super::compiler_lua_static_import_tests::{
+    ast, lexer, parity_links as imports, parser, resolve,
+};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -59,9 +48,9 @@ after = 1\n\
 return skipped + hit * 10 + after * 100\n\
 ";
 
-struct ControlLuaPlugin;
+pub(super) struct ControlLuaPlugin;
 
-static CONTROL_LUA_PLUGIN: ControlLuaPlugin = ControlLuaPlugin;
+pub(super) static CONTROL_LUA_PLUGIN: ControlLuaPlugin = ControlLuaPlugin;
 
 impl SourcePlugin for ControlLuaPlugin {
     fn flavor(&self) -> SourceFlavor {

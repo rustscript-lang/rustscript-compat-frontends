@@ -5,9 +5,9 @@
 //! statement closes the prefix permanently, and any global `require` after a
 //! valid prefix refuses the whole unit.
 
-use super::analyzer::{
+use super::analysis::{
     AdmittedUnit, AnalysisError, AnalyzedLuaUnit, ImportClauseProjection, ImportIssueKind, Phase,
-    SPIKE_PROFILE, StaticSpec, TEST_HOST_CATALOG, UseContext, admit, analyze,
+    StaticSpec, TEST_HOST_CATALOG, TEST_PROFILE, UseContext, admit, analyze,
 };
 
 fn analyze_ok(source: &str) -> AnalyzedLuaUnit<'_> {
@@ -15,7 +15,7 @@ fn analyze_ok(source: &str) -> AnalyzedLuaUnit<'_> {
 }
 
 fn refuse_unit(unit: AnalyzedLuaUnit<'_>) -> AnalysisError {
-    match admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG) {
+    match admit(unit, TEST_PROFILE, TEST_HOST_CATALOG) {
         Ok(_) => panic!("unit was admitted but should have been refused"),
         Err(error) => error,
     }
@@ -23,7 +23,7 @@ fn refuse_unit(unit: AnalyzedLuaUnit<'_>) -> AnalysisError {
 
 fn admitted(source: &str) -> AdmittedUnit<'_> {
     let unit = analyze_ok(source);
-    match admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG) {
+    match admit(unit, TEST_PROFILE, TEST_HOST_CATALOG) {
         Ok(admitted) => admitted,
         Err(error) => panic!("admission failed: {error:?}"),
     }
@@ -97,7 +97,7 @@ fn catalog_host_namespace_has_no_file_edge() {
     assert!(admitted.projected().is_empty());
     assert!(matches!(
         admitted.candidates()[0].role,
-        super::analyzer::ImportRole::Host { ref alias, ref spec }
+        super::analysis::ImportRole::Host { ref alias, ref spec }
             if alias == "io" && spec == &StaticSpec::HostNamespace { text: "io".to_string() }
     ));
 }
@@ -343,7 +343,7 @@ fn failed_admission_produces_no_projection_api_value() {
             .any(|issue| issue.kind == ImportIssueKind::OutsidePrefix)
     );
     assert_eq!(unit.uses().len(), 0);
-    let result = admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG);
+    let result = admit(unit, TEST_PROFILE, TEST_HOST_CATALOG);
     assert!(
         result.is_err(),
         "the refused unit must not become an AdmittedUnit"
@@ -366,7 +366,7 @@ fn ordinary_nested_and_unsupported_requires_expose_no_projection() {
     for source in sources {
         let unit = analyze_ok(source);
         assert_eq!(unit.candidates().len(), 1, "source {source:?}");
-        let result = admit(unit, SPIKE_PROFILE, TEST_HOST_CATALOG);
+        let result = admit(unit, TEST_PROFILE, TEST_HOST_CATALOG);
         assert!(result.is_err(), "source {source:?}");
         assert_eq!(
             result.err().expect("refusal").phase,

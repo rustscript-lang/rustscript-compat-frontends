@@ -2,7 +2,79 @@
 mod common;
 use common::*;
 use std::fs;
+use vm::SourcePlugin;
 use vm::disassemble_program;
+
+#[test]
+fn lua_production_typed_external_declaration() {
+    let source = "pub fn add_one(value);\nadd_one(41)\n";
+    let ir = pd_vm_compat_frontends::LUA_PLUGIN
+        .parse_source(source)
+        .unwrap();
+    assert_eq!(ir.functions.len(), 1);
+    assert_eq!(ir.functions[0].name, "add_one");
+    assert_eq!(ir.functions[0].arity, 1);
+    assert_eq!(
+        ir.stmts.len(),
+        1,
+        "a declaration emits no runtime statement"
+    );
+}
+
+#[test]
+fn lua_production_hooks_refuse_before_module_io() {
+    let source = "\u{feff}local m = require('./absent.rss')\r\nlocal value = m\r\n";
+    let root = namespace_case_root("lua_production_atomic");
+    let path = root.join("main.lua");
+    fs::write(&path, source).unwrap();
+    let plugin = &pd_vm_compat_frontends::LUA_PLUGIN;
+    let lower = plugin.parse_source(source).unwrap_err();
+    let Err(vm::SourcePathError::Source(vm::SourceError::Parse(scan))) =
+        plugin.parse_module_imports(source, &path)
+    else {
+        panic!("discovery must refuse the entire unit");
+    };
+    assert_eq!(lower.message, scan.message);
+    assert_eq!(lower.line, 2);
+    assert_eq!(lower.line, scan.line);
+    let expected = source.rfind('m').unwrap();
+    assert_eq!(
+        lower.span.map(|s| (s.lo, s.hi)),
+        Some((expected, expected + 1))
+    );
+    assert_eq!(lower.span, scan.span);
+
+    let Err(vm::SourcePathError::SourceWithMap {
+        error: vm::SourceError::Parse(mapped),
+        sources,
+    }) = compile_source_file_with_options(&path, pd_vm_compat_frontends::compile_options())
+    else {
+        panic!("file entry must refuse admission before reading the absent module");
+    };
+    assert_eq!(mapped.message, scan.message);
+    assert_eq!(mapped.line, 2);
+    assert_eq!(
+        sources.span_text(mapped.span.unwrap()),
+        Some("local value = m")
+    );
+}
+
+#[test]
+fn lua_production_typed_suffix_and_binding_shadow() {
+    let source = concat!(
+        "\u{feff}local re = require(\r\n 're'\r\n)\r\n",
+        "local ok = re.match('^a$', 'a'); local result = 0\r\n",
+        "do local re = { match = 41 }; result = re.match +\r\n 1 end\r\n",
+        "ok; result; re.match('^b$', 'b')\r\n",
+    );
+    run_runtime_case(&RuntimeCase {
+        name: "typed suffix with a scoped shadow",
+        source,
+        flavor: SourceFlavor::Lua,
+        expected_stack: vec![Value::Bool(true), Value::Int(42), Value::Bool(true)],
+        expected_locals: None,
+    });
+}
 
 #[test]
 fn lua_runtime_cases_work() {
