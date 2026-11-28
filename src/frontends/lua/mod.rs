@@ -30,15 +30,7 @@ use runtime::host_owner;
 const _: () = assert!(plan::S1A_ROOT_SLOTS == host_owner::ROOT_LIMIT);
 
 #[cfg(not(test))]
-pub(super) fn strict_catalog() -> Result<std::sync::Arc<vm::HostApiCatalog>, vm::VmError> {
-    use std::sync::{Arc, OnceLock};
-    static CATALOG: OnceLock<Arc<vm::HostApiCatalog>> = OnceLock::new();
-    if let Some(catalog) = CATALOG.get() {
-        return Ok(Arc::clone(catalog));
-    }
-    let catalog = Arc::new(host_owner::catalog()?);
-    Ok(Arc::clone(CATALOG.get_or_init(|| catalog)))
-}
+pub(super) use host_owner::catalog as strict_catalog;
 
 #[cfg(not(test))]
 fn strict_plan(source: &str) -> Result<plan::PlannedUnit, ParseError> {

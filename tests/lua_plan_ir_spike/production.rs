@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use pd_vm_compat_frontends::{
-    LUA_PLUGIN, LuaCollection, STRICT_LUA_PLUGIN, strict_lua_compile_options,
+    LUA_PLUGIN, LuaCollection, STRICT_LUA_PLUGIN, install_lua_runtime, strict_lua_compile_options,
 };
-use vm::SourcePlugin;
+use vm::{SourcePlugin, VmError, VmStatus};
 
 #[test]
 fn strict_file_executes_exact_weak_table_one_or_two() {
@@ -13,8 +13,20 @@ fn strict_file_executes_exact_weak_table_one_or_two() {
         vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
             .expect("strict weak-table file must compile")
             .program;
-    super::run_program(program.clone(), LuaCollection::Enabled, 1);
-    super::run_program(program, LuaCollection::Disabled, 2);
+    for (mode, expected) in [(LuaCollection::Enabled, 1), (LuaCollection::Disabled, 2)] {
+        let mut vm = super::bind_program(program.clone(), mode);
+        for second_mode in [LuaCollection::Enabled, LuaCollection::Disabled] {
+            assert!(matches!(
+                install_lua_runtime(&mut vm, second_mode),
+                Err(VmError::HostError(message)) if message.contains("already installed")
+            ));
+        }
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+        let [result] = vm.stack() else {
+            panic!("unexpected stack: {:?}", vm.stack());
+        };
+        super::assert_exact_int(result, expected);
+    }
 
     let source = std::fs::read_to_string(path).unwrap();
     assert!(

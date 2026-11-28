@@ -2,8 +2,16 @@
 //! Core owns the registry and the bind; this module only appends the exact
 //! adapters and installs their execution-scope state.
 
+// The production heap type and its low-level constructors are unnameable
+// outside this owner. Path-based test harnesses exercise the same heap file.
+#[cfg(not(test))]
+#[allow(unused_imports)] // The shared heap also exports legacy fixture APIs.
+#[path = "heap.rs"]
+mod heap;
+#[cfg(test)]
 use super::heap;
 use heap::{GuestClass, HeapError, HeapLimits, LuaHeap, TableRef};
+use std::sync::{Arc, OnceLock};
 use vm::{
     CallOutcome, CallReturn, HostApiBuilder, HostApiCatalog, HostContext, HostFunctionRegistry,
     HostFunctionSchema, HostImportSchema, HostOwnedFunction, HostParamSchema, HostTypeSchema,
@@ -19,7 +27,17 @@ pub enum Collection {
     Disabled,
 }
 
-pub(crate) fn catalog() -> Result<HostApiCatalog, VmError> {
+/// Immutable catalog shared by strict planning and exact runtime registration.
+pub(crate) fn catalog() -> Result<Arc<HostApiCatalog>, VmError> {
+    static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(build_catalog)
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|message| fault(message.clone()))
+}
+
+fn build_catalog() -> Result<Arc<HostApiCatalog>, String> {
     let mut builder = HostApiBuilder::new();
     builder.resource(ResourceTypeSchema::new(
         heap::LuaTableResource::key(),
@@ -28,7 +46,10 @@ pub(crate) fn catalog() -> Result<HostApiCatalog, VmError> {
     for op in Op::ALL {
         builder.function(op.schema());
     }
-    builder.build().map_err(|error| fault(error.to_string()))
+    builder
+        .build()
+        .map(Arc::new)
+        .map_err(|error| error.to_string())
 }
 
 pub use register as register_lua_hosts;
@@ -53,6 +74,10 @@ struct RuntimeState {
     collection: Collection,
 }
 
+// Only this module can construct the proof required by the scope heap install.
+// Keep the field private and do not make this capability Clone or Copy.
+pub(super) struct HeapOwnerCapability(());
+
 /// Explicit mode selection for an already bound VM, before running it.
 pub fn install(vm: &mut Vm, collection: Collection) -> Result<(), VmError> {
     install_runtime(&mut vm.host_context(), collection)
@@ -62,15 +87,16 @@ fn install_runtime(host: &mut HostContext<'_>, collection: Collection) -> Result
     if host.scope_state::<RuntimeState>().is_some() {
         return Err(heap_fault(HeapError::AlreadyInstalled));
     }
-    heap::install(
+    heap::install_owned_heap(
         host,
+        &HeapOwnerCapability(()),
         HeapLimits {
             roots: ROOT_LIMIT,
             ..HeapLimits::production()
         },
     )
     .map_err(heap_fault)?;
-    // Both insertions use the same active scope, and heap::install rejected
+    // Both insertions use the same active scope, and the install rejected
     // any preexisting heap before this state could claim it.
     host.scope_state_or_insert_with(|| RuntimeState { collection })
         .map_err(|error| fault(error.to_string()))?;

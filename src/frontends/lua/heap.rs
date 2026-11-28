@@ -1,7 +1,7 @@
 //! Private Lua table heap and explicit root frames.
 //!
-//! Not wired into `lua/mod.rs`, `lib.rs`, or the `.lua` entry. Tests compile
-//! this file through `#[path]`. A future production wiring is a separate scope.
+//! The strict runtime owner installs this heap. Legacy tests compile the same
+//! file through `#[path]` to exercise lower-level operations and custom limits.
 //!
 //! Table nodes, reference edges, explicit root frames, and the mark/sweep scan
 //! live in one `LuaHeap` stored in the current `ExecutionScope`. A published
@@ -137,9 +137,27 @@ pub use table::{SavedTailPhase, SavedTailState};
 
 use vm::{HostContext, Value};
 
+#[cfg(not(test))]
+use super::HeapOwnerCapability;
+#[cfg(test)]
+use super::host_owner::HeapOwnerCapability;
+
+pub(super) fn install_owned_heap(
+    host: &mut HostContext,
+    _owner: &HeapOwnerCapability,
+    limits: HeapLimits,
+) -> Result<(), HeapError> {
+    install_scope_heap(host, limits)
+}
+
 /// Installs the scope heap before the first use. A second install is refused
 /// so a test cannot silently replace a live heap.
+#[cfg(test)]
 pub fn install(host: &mut HostContext, limits: HeapLimits) -> Result<(), HeapError> {
+    install_scope_heap(host, limits)
+}
+
+fn install_scope_heap(host: &mut HostContext, limits: HeapLimits) -> Result<(), HeapError> {
     if host.scope_state::<LuaHeap>().is_some() {
         return Err(HeapError::AlreadyInstalled);
     }
@@ -532,15 +550,19 @@ pub fn publish_userdata_after_register_failure(
     unreachable!("rollback_registered_userdata always returns its failure")
 }
 
-/// Runs `body` against the scope heap, creating it with production limits if
-/// this scope has not been installed yet.
+/// Runs `body` against the installed scope heap. Only legacy fixtures can
+/// implicitly install a heap with the generic limits.
 pub fn with_heap<T>(
     host: &mut HostContext,
     body: impl FnOnce(&mut LuaHeap) -> Result<T, HeapError>,
 ) -> Result<T, HeapError> {
+    #[cfg(test)]
+    if host.scope_state::<LuaHeap>().is_none() {
+        install(host, HeapLimits::production())?;
+    }
     let heap = host
-        .scope_state_or_insert_with(|| LuaHeap::new(HeapLimits::production()))
-        .map_err(HeapError::from_scope)?;
+        .scope_state_mut::<LuaHeap>()
+        .ok_or_else(|| HeapError::Scope("lua heap is not installed".into()))?;
     body(heap)
 }
 

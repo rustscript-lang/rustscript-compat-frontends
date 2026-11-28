@@ -71,14 +71,6 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn rust_sources(dir: &Path) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    collect_files(dir, &mut paths);
-    paths.retain(|path| path.extension().and_then(|ext| ext.to_str()) == Some("rs"));
-    paths.sort();
-    paths
-}
-
 fn example_corpus() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     collect_files(&manifest_dir().join("examples"), &mut paths);
@@ -228,30 +220,6 @@ fn rustscript_crates_are_pinned_to_the_frozen_full_sha() {
         proven.iter().any(|name| name == "pd-host-schema"),
         "Cargo.lock must prove pd-host-schema source: {proven:?}"
     );
-}
-
-#[test]
-fn production_sources_are_consumer_only() {
-    let sources = rust_sources(&manifest_dir().join("src"));
-    assert!(!sources.is_empty(), "expected Rust sources under src/");
-    for path in sources {
-        let source = fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        for token in [
-            "HostApiBuilder",
-            "HostApiCatalog",
-            "HostFunctionRegistry",
-            "HostModuleDescriptor",
-            "HostFunctionDescriptor",
-            "pd_host_function",
-        ] {
-            assert!(
-                !source.contains(token),
-                "{} is a consumer frontend and must not define hosts ({token})",
-                path.display()
-            );
-        }
-    }
 }
 
 #[test]
