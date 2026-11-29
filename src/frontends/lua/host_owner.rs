@@ -174,6 +174,8 @@ struct FreshSite {
     dispatch: Option<FreshDispatchOffset>,
     peer: Option<u32>,
     child: Option<ChildMetatableSite>,
+    /// Certified post-call IP of the second round's peer allocation.
+    peer_alloc_post_ip: Option<usize>,
     metatable: TableRef,
     original: UserdataRef,
     local: u32,
@@ -234,6 +236,8 @@ struct FreshHandoffSite {
     dispatch: Option<FreshDispatchOffset>,
     peer: Option<u32>,
     child: Option<ChildMetatableSite>,
+    /// Certified post-call IP of the second round's peer allocation.
+    peer_alloc_post_ip: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -303,6 +307,8 @@ enum FinalizerState {
         site: FreshHandoffSite,
         peer: Option<u32>,
         metatable_stage: Option<ChildMetatableStage>,
+        /// One use only: the second round may replace the peer binding once.
+        peer_reallocated: bool,
     },
 }
 
@@ -346,6 +352,10 @@ struct ChildMetatableSite {
     store_return_ip: usize,
     param_slot: u8,
     stage: ChildMetatableStage,
+    /// Post-call IP of the certified peer allocation inside the child. Only
+    /// the two-round artifact records this, once its whole child body has
+    /// been certified straight-line.
+    peer_alloc_post_ip: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -617,30 +627,27 @@ impl HostOwnedFunction for Adapter {
         if let (Op::AllocUserdataLocal, [id @ Value::Float(number)]) = (self.op, args.as_slice())
             && vm.call_depth() == 2
         {
+            let (alloc_ip, alloc_depth) = (vm.ip(), vm.call_depth());
+            // The second round replaces the peer binding only at its certified
+            // child call site, exactly once, and only after the new typed
+            // token has been published.
+            if let Some(value) = second_peer_reallocation(vm, id, *number, alloc_ip, alloc_depth)? {
+                return Ok(CallOutcome::Return(CallReturn::one(value)));
+            }
             let mut host = vm.host_context();
-            let (peer, replay) = match host
+            let peer = match host
                 .scope_state::<RuntimeState>()
                 .map(|state| state.finalizer)
             {
                 // The peer binding is certified with the completion site and
                 // travels with the fresh dispatch instead of becoming a new
                 // constant.
-                Some(FinalizerState::CompletionIssued { site, .. }) => (site.reclaim_peer, false),
-                Some(FinalizerState::FreshDispatchIssued { peer, .. }) => (peer, true),
-                _ => (None, false),
+                Some(FinalizerState::CompletionIssued { site, .. }) => site.reclaim_peer,
+                _ => None,
             };
             if peer.is_some_and(|peer| *number == f64::from(peer)) {
                 // Preserve the child call and binding. This peer has a typed
                 // token, while newproxy(false) still has no finalizer.
-                if replay {
-                    // The second child rebinds the same guest peer local to a
-                    // new typed, non-finalizable userdata.
-                    let local = userdata_id(id)?;
-                    host.scope_state_mut::<UserdataLocals>()
-                        .ok_or_else(|| fault("Lua userdata locals are not installed"))?
-                        .0
-                        .remove(&local);
-                }
                 let value = alloc_typed_userdata_local(&mut host, id)?;
                 return Ok(CallOutcome::Return(CallReturn::one(value)));
             }
@@ -729,6 +736,80 @@ fn alloc_typed_userdata_local(host: &mut HostContext<'_>, id: &Value) -> Result<
         heap::require_no_userdata_reservation(host)?;
         heap::publish_userdata(host)
     })
+}
+
+// The second round rebinds the peer local to a new typed, non-finalizable
+// userdata. It is legal only at the child allocation site certified with the
+// second issuance, only once per round, and the previous binding is replaced
+// only after the new typed token has been published.
+fn second_peer_reallocation(
+    vm: &mut Vm,
+    id: &Value,
+    number: f64,
+    alloc_ip: usize,
+    alloc_depth: usize,
+) -> Result<Option<Value>, VmError> {
+    let mut host = vm.host_context();
+    let (peer, certified_ip, spent) = match host.scope_state::<RuntimeState>() {
+        Some(state) => match &state.finalizer {
+            FinalizerState::FreshDispatchIssued {
+                peer,
+                site,
+                peer_reallocated,
+                ..
+            } => (*peer, site.peer_alloc_post_ip, *peer_reallocated),
+            _ => return Ok(None),
+        },
+        None => return Ok(None),
+    };
+    if !peer.is_some_and(|peer| number == f64::from(peer)) {
+        return Ok(None);
+    }
+    if alloc_depth != 2 {
+        return Err(fault(
+            "fresh peer reallocation requires the recorded child stack depth",
+        ));
+    }
+    if spent {
+        return Err(fault("fresh peer reallocation is already spent"));
+    }
+    if certified_ip != Some(alloc_ip) {
+        return Err(fault(
+            "fresh peer reallocation requires the certified child allocation site",
+        ));
+    }
+    let value = reallocate_typed_userdata_local(&mut host, id)?;
+    match &mut host
+        .scope_state_mut::<RuntimeState>()
+        .expect("checked fresh owner")
+        .finalizer
+    {
+        FinalizerState::FreshDispatchIssued {
+            peer_reallocated, ..
+        } => *peer_reallocated = true,
+        _ => unreachable!("checked fresh dispatch"),
+    }
+    Ok(Some(value))
+}
+
+fn reallocate_typed_userdata_local(
+    host: &mut HostContext<'_>,
+    id: &Value,
+) -> Result<Value, VmError> {
+    let id = userdata_id(id)?;
+    if host.scope_state::<UserdataLocals>().is_none() {
+        return Err(fault("Lua userdata locals are not installed"));
+    }
+    let token = (|| {
+        heap::require_no_userdata_reservation(host)?;
+        heap::publish_userdata(host)
+    })()
+    .map_err(heap_fault)?;
+    host.scope_state_mut::<UserdataLocals>()
+        .expect("checked userdata locals")
+        .0
+        .insert(id, token);
+    Ok(Value::Null)
 }
 
 fn alloc_userdata(
@@ -1244,6 +1325,9 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
             dispatch: fresh.dispatch,
             peer: fresh.peer,
             child: site.child_metatable,
+            peer_alloc_post_ip: site
+                .child_metatable
+                .and_then(|child| child.peer_alloc_post_ip),
             metatable: publication.metatable(),
             original: action.userdata,
             local: fresh.local,
@@ -1338,6 +1422,7 @@ fn issue_fresh_finalizer_dispatch(
         site,
         peer: site.peer,
         metatable_stage: site.child.map(|_| ChildMetatableStage::Getter),
+        peer_reallocated: false,
     };
     Ok(callable)
 }
@@ -1513,6 +1598,139 @@ fn completion_site(
     })
 }
 
+/// A constant referenced by the exact child-body plan.
+#[derive(Clone, Copy)]
+enum ChildConstant {
+    Number(f64),
+    Null,
+    Envelope,
+}
+
+/// One expected straight-line child instruction for the two-round artifact.
+#[derive(Clone, Copy)]
+enum ChildInsn {
+    Ldc(ChildConstant),
+    Ldloc(u8),
+    Stloc(u8),
+    Call(u16, u8),
+    Ret,
+}
+
+fn child_constant_matches(expected: ChildConstant, value: &Value) -> bool {
+    match (expected, value) {
+        (ChildConstant::Number(expected), Value::Float(actual)) => {
+            expected.to_bits() == actual.to_bits()
+        }
+        (ChildConstant::Null, Value::Null) => true,
+        (ChildConstant::Envelope, Value::Bytes(bytes)) => bytes.as_slice() == [1, 2, 2, 0, 0, 255],
+        _ => false,
+    }
+}
+
+fn child_insn_matches(
+    expected: ChildInsn,
+    program: &vm::Program,
+    op: OpCode,
+    operands: &[u8],
+) -> bool {
+    match expected {
+        ChildInsn::Ldc(constant) => {
+            op == OpCode::Ldc
+                && operands.len() == 4
+                && program
+                    .constants
+                    .get(
+                        u32::from_le_bytes([operands[0], operands[1], operands[2], operands[3]])
+                            as usize,
+                    )
+                    .is_some_and(|value| child_constant_matches(constant, value))
+        }
+        ChildInsn::Ldloc(slot) => op == OpCode::Ldloc && operands == [slot],
+        ChildInsn::Stloc(slot) => op == OpCode::Stloc && operands == [slot],
+        ChildInsn::Call(target, argc) => {
+            op == OpCode::Call
+                && operands.len() == 3
+                && u16::from_le_bytes([operands[0], operands[1]]) == target
+                && operands[2] == argc
+        }
+        ChildInsn::Ret => op == OpCode::Ret && operands.is_empty(),
+    }
+}
+
+// The second issuance is only safe when the child reaches the metatable
+// getter and store unconditionally in both rounds. Certify the whole emitted
+// child body for `finalizer-settled-fresh-invoke.lua` as one exact
+// straight-line plan: every opcode, operand, slot and constant value must
+// match, so no branch, extra instruction or relocated peer allocation can be
+// interleaved. Returns the certified peer allocation's post-call IP.
+fn certify_fresh_child_body(
+    program: &vm::Program,
+    entry: usize,
+    end: usize,
+    getter: usize,
+    param_slot: u8,
+    peer: u32,
+) -> Option<usize> {
+    use ChildConstant::{Envelope, Null, Number};
+    let one = Number(1.0);
+    let peer = Number(f64::from(peer));
+    let getter = u16::try_from(getter).ok()?;
+    let expected = [
+        ChildInsn::Call(1, 0), // new_table
+        ChildInsn::Stloc(4),
+        ChildInsn::Ldc(peer),  // newproxy(false) binding ID
+        ChildInsn::Call(2, 1), // alloc_userdata_local: the peer
+        ChildInsn::Stloc(5),
+        ChildInsn::Ldc(Null),
+        ChildInsn::Stloc(5),
+        ChildInsn::Ldloc(4),
+        ChildInsn::Ldc(one),
+        ChildInsn::Ldloc(param_slot),
+        ChildInsn::Call(3, 3), // set_number_userdata: t[1] = proxy
+        ChildInsn::Stloc(5),
+        ChildInsn::Ldc(Null),
+        ChildInsn::Stloc(5),
+        ChildInsn::Ldloc(4),
+        ChildInsn::Ldc(one),
+        ChildInsn::Ldloc(param_slot),
+        ChildInsn::Call(4, 3),      // userdata_rawequal_number
+        ChildInsn::Call(0xffa1, 1), // builtin assert
+        ChildInsn::Ldc(Null),
+        ChildInsn::Stloc(4),
+        ChildInsn::Ldloc(param_slot),
+        ChildInsn::Call(getter, 1), // get_rooted_finalizer_metatable
+        ChildInsn::Ldc(one),
+        ChildInsn::Ldloc(param_slot),
+        ChildInsn::Call(3, 3), // set_number_userdata: metatable[1] = proxy
+        ChildInsn::Stloc(5),
+        ChildInsn::Ldc(Null),
+        ChildInsn::Stloc(3),
+        ChildInsn::Ldc(Null),
+        ChildInsn::Stloc(5),
+        ChildInsn::Ldc(Envelope),
+        ChildInsn::Ret,
+    ];
+    let code = program.code.get(entry..end)?;
+    let mut tail = code;
+    let mut peer_post_ip = None;
+    for expected in expected {
+        let (&byte, _) = tail.split_first()?;
+        let op = OpCode::try_from(byte).ok()?;
+        let (insn, rest) = tail.split_at_checked(1 + op.operand_len())?;
+        if !child_insn_matches(expected, program, op, &insn[1..]) {
+            return None;
+        }
+        if matches!(expected, ChildInsn::Call(2, 1)) {
+            peer_post_ip = Some(entry + code.len() - rest.len());
+        }
+        tail = rest;
+    }
+    if !tail.is_empty() {
+        return None;
+    }
+    peer_post_ip
+}
+
 fn child_metatable_site(
     program: &vm::Program,
     complete: usize,
@@ -1549,6 +1767,21 @@ fn child_metatable_site(
     };
     let param_slot = u8::try_from(*param_slot).ok()?;
     let entry = child.entry_ip as usize;
+    let second_issuance = completion
+        .fresh
+        .is_some_and(|fresh| fresh.dispatch.is_some());
+    let peer_alloc_post_ip = if second_issuance {
+        Some(certify_fresh_child_body(
+            program,
+            entry,
+            child.end_ip as usize,
+            getter,
+            param_slot,
+            completion.reclaim_peer?,
+        )?)
+    } else {
+        None
+    };
     if completion.metatable_root_slot.is_none() {
         let mut root_tail = program.code.get(completion.return_ip..entry)?;
         skip_finalizer_clears(program, &mut root_tail, None)?;
@@ -1632,6 +1865,7 @@ fn child_metatable_site(
             store_return_ip,
             param_slot,
             stage: ChildMetatableStage::Getter,
+            peer_alloc_post_ip,
         });
     }
     None
@@ -2541,6 +2775,7 @@ fn select_fresh_finalizer(vm: &mut Vm, id: &Value) -> Result<Value, VmError> {
                 dispatch: site.dispatch,
                 peer: site.peer,
                 child: site.child,
+                peer_alloc_post_ip: site.peer_alloc_post_ip,
             },
         };
     }
@@ -2829,6 +3064,68 @@ pub(crate) fn register_child_metatable_control(
             first_table: None,
         })
     })
+}
+
+/// Forge the second peer reallocation at a wrong site, a wrong depth, or a
+/// second time. Each variant drives the same guard the production adapter
+/// uses, so a refusal must leave the mapping and owner state unchanged.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SecondPeerControl {
+    WrongIp,
+    WrongDepth,
+    Repeat,
+}
+
+#[cfg(test)]
+pub(crate) fn register_second_peer_control(
+    registry: &mut HostFunctionRegistry,
+    control: SecondPeerControl,
+) -> Result<(), VmError> {
+    use SecondPeerControl::*;
+    struct Control {
+        op: Op,
+        control: SecondPeerControl,
+    }
+    impl HostOwnedFunction for Control {
+        fn call(&mut self, call: &mut OwnedHostCall<'_>) -> Result<CallOutcome, VmError> {
+            let number = match call.args() {
+                [Value::Float(number)] => Some(*number),
+                _ => None,
+            };
+            if matches!(self.op, Op::AllocUserdataLocal)
+                && let Some(number) = number
+            {
+                let id = Value::Float(number);
+                let (ip, depth) = (call.vm().ip(), call.vm().call_depth());
+                let outcome = match self.control {
+                    WrongIp => second_peer_reallocation(call.vm(), &id, number, ip + 1, depth),
+                    WrongDepth => second_peer_reallocation(call.vm(), &id, number, ip, depth + 1),
+                    Repeat => match second_peer_reallocation(call.vm(), &id, number, ip, depth)? {
+                        // The first replacement succeeded; the second must be
+                        // refused as already spent.
+                        Some(_) => second_peer_reallocation(call.vm(), &id, number, ip, depth),
+                        None => Ok(None),
+                    },
+                };
+                if let Some(value) = outcome? {
+                    return Ok(CallOutcome::Return(CallReturn::one(value)));
+                }
+            }
+            Adapter { op: self.op }.call(call)
+        }
+    }
+    register_adapters(registry, move |op| Box::new(Control { op, control }))
+}
+
+#[cfg(test)]
+pub(crate) fn peer_reallocated(host: &HostContext<'_>) -> Option<bool> {
+    match &host.scope_state::<RuntimeState>()?.finalizer {
+        FinalizerState::FreshDispatchIssued {
+            peer_reallocated, ..
+        } => Some(*peer_reallocated),
+        _ => None,
+    }
 }
 
 fn store_number_userdata(

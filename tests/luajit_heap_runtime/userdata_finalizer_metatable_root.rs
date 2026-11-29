@@ -2150,3 +2150,274 @@ fn fresh_dispatch_refuses_forged_fresh_owner_state() {
         println!("{case}: {expected}; fresh state unchanged");
     }
 }
+
+// The two-round artifact is only certified when the whole child body is the
+// exact straight-line plan. A branch that skips the getter/store in the second
+// round, a relocated peer allocation, or a changed peer binding ID must all be
+// refused at certification, before the first dispatch can publish anything.
+#[test]
+fn fresh_child_body_certification_refuses_branch_and_peer_mutations() {
+    use super::float_producer::Insn;
+
+    const CHILD: &str = "dispatch requires the sealed child metatable write";
+    let source = second_dispatch_fixture();
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    let code = decode(&program);
+    let param_slot = u8::try_from(program.callable_prototypes[0].parameter_slots[0]).unwrap();
+    let peer = code
+        .iter()
+        .position(|insn: &Insn<'_>| insn.op == OpCode::Call && insn.args == [2, 0, 1])
+        .expect("one peer allocation");
+    let peer_ldc = &code[peer - 1];
+    assert_eq!(peer_ldc.op, OpCode::Ldc);
+    assert_eq!(u32::from(param_slot), 3);
+    let getter = code
+        .iter()
+        .position(|insn: &Insn<'_>| insn.op == OpCode::Call && insn.args == [12, 0, 1])
+        .expect("one child metatable getter");
+    let store = &code[getter + 3];
+    assert_eq!((store.op, store.args), (OpCode::Call, &[3, 0, 3][..]));
+
+    // A conditional branch only the fresh round (ID 7) takes: round one still
+    // stores and completes, round two would skip the getter and the store.
+    let mut insert = Vec::new();
+    insert.push(OpCode::Ldloc as u8);
+    insert.push(param_slot);
+    insert.push(OpCode::Ldc as u8);
+    let seven = u32::try_from(
+        program
+            .constants
+            .iter()
+            .position(|value| *value == Value::Float(7.0))
+            .expect("fresh binding constant"),
+    )
+    .unwrap();
+    insert.extend_from_slice(&seven.to_le_bytes());
+    insert.push(OpCode::Ceq as u8);
+    let at = code[getter - 3].ip;
+    let len = u32::try_from(insert.len() + 10).unwrap();
+    insert.push(OpCode::Brfalse as u8);
+    insert.extend_from_slice(&(u32::try_from(at).unwrap() + len).to_le_bytes());
+    insert.push(OpCode::Br as u8);
+    let skip = u32::try_from(code[getter + 5].ip).unwrap() + len;
+    insert.extend_from_slice(&skip.to_le_bytes());
+    let branched = splice_code(&program, at, &insert);
+
+    // The peer allocation moved one instruction later.
+    let shifted = splice_code(&program, code[peer].ip, &[OpCode::Nop as u8]);
+
+    // The peer allocation names another binding ID.
+    let mut rebound = program.clone();
+    let one = u32::try_from(
+        program
+            .constants
+            .iter()
+            .position(|value| *value == Value::Float(1.0))
+            .unwrap(),
+    )
+    .unwrap();
+    rebound.code[peer_ldc.ip + 1..peer_ldc.ip + 5].copy_from_slice(&one.to_le_bytes());
+
+    for (label, artifact) in [
+        ("branched child body", branched),
+        ("shifted peer allocation", shifted),
+        ("rebound peer allocation", rebound),
+    ] {
+        let checked = checked_program(&artifact);
+        let hacked = decode(&checked);
+        let first_issue = hacked[issue_calls(&hacked)[0]].ip;
+        let mut vm = bind(checked);
+        pause(&mut vm, first_issue, 0);
+        let before = snapshot(&mut vm);
+        expect_fault(&mut vm, CHILD);
+        assert!(
+            !matches!(
+                state(&mut vm),
+                Some("FreshPublished" | "FreshHandedOff" | "FreshDispatchIssued")
+            ),
+            "{label} entered a post-issuance state"
+        );
+        assert_eq!(
+            host_owner::finalizer_handoff(&vm.host_context()),
+            Some((before.action, before.frame)),
+            "{label}"
+        );
+        let mut host = vm.host_context();
+        assert_eq!(
+            heap::pending_finalizer_count(&mut host).unwrap(),
+            0,
+            "{label}"
+        );
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            0,
+            "{label}"
+        );
+        assert_eq!(host_owner::userdata_local_tokens(&host).len(), 1, "{label}");
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(graph.stats().collections, 1, "{label}");
+        assert_eq!(graph.stats().live_roots, 2, "{label}");
+        println!("{label}: refused at certification with {CHILD}");
+    }
+}
+
+fn bind_with_peer_control(program: Program, control: host_owner::SecondPeerControl) -> Vm {
+    let mut vm = Vm::new_with_jit_config(
+        program,
+        vm::JitConfig {
+            enabled: false,
+            ..vm::JitConfig::default()
+        },
+    );
+    let mut registry = HostFunctionRegistry::empty();
+    host_owner::register_second_peer_control(&mut registry, control).unwrap();
+    registry.bind_vm_cached(&mut vm).unwrap();
+    vm.set_fuel_check_interval(1).unwrap();
+    vm.set_fuel(1);
+    vm
+}
+
+fn run_until_peer_site(vm: &mut Vm, ip: usize) {
+    for _ in 0..4096 {
+        assert_eq!(vm.run().unwrap(), VmStatus::Yielded);
+        if vm.ip() == ip && vm.call_depth() == 1 && state(vm) == Some("FreshDispatchIssued") {
+            return;
+        }
+        vm.recharge_fuel(1).unwrap();
+    }
+    panic!("no Fuel yield at the second-round peer site {ip:#x}");
+}
+
+#[derive(Clone, Copy)]
+struct PeerOwner {
+    pending: usize,
+    published: usize,
+    collections: u32,
+    root_slots: u32,
+    live_roots: u32,
+    frame: Option<heap::RootFrameId>,
+    fresh: Option<heap::UserdataRef>,
+    closure: Option<heap::ClosureRef>,
+    fresh_flags: (bool, bool),
+    resources: usize,
+    peer: heap::UserdataRef,
+}
+
+fn observe_peer_owner(vm: &mut Vm, peer_id: u32) -> PeerOwner {
+    let host = vm.host_context();
+    let peer = host_owner::userdata_local_tokens(&host)[&peer_id];
+    let (pending, published) = {
+        let mut host = vm.host_context();
+        (
+            heap::pending_finalizer_count(&mut host).unwrap(),
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+        )
+    };
+    let host = vm.host_context();
+    let resources = host.resource_count();
+    let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+    let stats = graph.stats();
+    let frame = graph.current_frame();
+    let (fresh, closure, fresh_flags) = match frame {
+        Some(frame) => {
+            let fresh = graph.rooted_userdata(frame, 0).unwrap();
+            (
+                fresh,
+                graph.rooted_closure(frame, 1).unwrap(),
+                fresh
+                    .map(|userdata| graph.finalizer_flags(userdata).unwrap())
+                    .unwrap_or((false, false)),
+            )
+        }
+        None => (None, None, (false, false)),
+    };
+    PeerOwner {
+        pending,
+        published,
+        collections: stats.collections,
+        root_slots: stats.root_slots,
+        live_roots: stats.live_roots,
+        frame,
+        fresh,
+        closure,
+        fresh_flags,
+        resources,
+        peer,
+    }
+}
+
+// The second round's peer binding may only be replaced at the certified child
+// call site, at the recorded depth, and once. Every refusal keeps the owner
+// frame, queue and the mapping it encountered.
+#[test]
+fn second_peer_reallocation_refuses_forged_site_depth_and_repeat() {
+    use host_owner::SecondPeerControl::*;
+
+    let source = second_dispatch_fixture();
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    let code = decode(&program);
+    let peer = code
+        .iter()
+        .position(|insn| insn.op == OpCode::Call && insn.args == [2, 0, 1])
+        .expect("one peer allocation");
+    let peer_ip = code[peer].ip;
+    let peer_ldc = &code[peer - 1];
+    assert_eq!(peer_ldc.op, OpCode::Ldc);
+    let peer_id = match program.constants[peer_ldc.addr()] {
+        Value::Float(id) => id as u32,
+        ref other => panic!("unexpected peer binding {other:?}"),
+    };
+
+    for (control, expected) in [
+        (
+            WrongIp,
+            "fresh peer reallocation requires the certified child allocation site",
+        ),
+        (
+            WrongDepth,
+            "fresh peer reallocation requires the recorded child stack depth",
+        ),
+        (Repeat, "fresh peer reallocation is already spent"),
+    ] {
+        let mut vm = bind_with_peer_control(program.clone(), control);
+        run_until_peer_site(&mut vm, peer_ip);
+        assert_eq!(state(&mut vm), Some("FreshDispatchIssued"));
+        let before = observe_peer_owner(&mut vm, peer_id);
+        assert_eq!(
+            host_owner::peer_reallocated(&vm.host_context()),
+            Some(false)
+        );
+
+        vm.recharge_fuel(1).unwrap();
+        expect_fault(&mut vm, expected);
+
+        assert_eq!(state(&mut vm), Some("FreshDispatchIssued"));
+        let after = observe_peer_owner(&mut vm, peer_id);
+        assert_eq!(after.pending, 0);
+        assert_eq!(after.published, 0);
+        assert_eq!(after.collections, 3);
+        assert_eq!((after.root_slots, after.live_roots), (2, 2));
+        assert_eq!(after.frame, before.frame);
+        assert_eq!(after.fresh, before.fresh);
+        assert_eq!(after.closure, before.closure);
+        assert_eq!(after.fresh_flags, before.fresh_flags);
+        match control {
+            Repeat => {
+                // The first replacement succeeded; the refused repeat did not
+                // allocate a third token or move any root.
+                assert_ne!(after.peer, before.peer, "the peer binding was replaced");
+                assert_eq!(after.resources, before.resources + 1);
+                assert_eq!(host_owner::peer_reallocated(&vm.host_context()), Some(true));
+            }
+            WrongIp | WrongDepth => {
+                assert_eq!(after.peer, before.peer, "the mapping is unchanged");
+                assert_eq!(after.resources, before.resources);
+                assert_eq!(
+                    host_owner::peer_reallocated(&vm.host_context()),
+                    Some(false)
+                );
+            }
+        }
+        println!("{control:?}: refused with {expected}");
+    }
+}
