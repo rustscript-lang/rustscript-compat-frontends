@@ -249,32 +249,31 @@ pub(crate) fn decode_header_known_kind(
     decode_header_impl(e, base, body, Some(known_kind))
 }
 
-// A view's lazily allocated named-property object sits on the already traced
-// prototype edge; its own prototype is the view's original prototype. The
-// flag uses the view's previously zero property header, not a new root.
-const VIEW_NAMED_ROWS: i64 = 1;
-
-fn prototype_edge(e: &Emit<'_, '_>, base: u16) -> E {
+// Named rows are private storage, separate from [[Prototype]].
+fn view_rows_edge(e: &Emit<'_, '_>, base: u16) -> E {
     value::dynamic_value(
         int(value::OBJECT),
         E::Float(0.0),
         E::Bool(false),
-        e.decoded(add(var(base), int(3))),
-        e.generation(add(var(base), int(4))),
+        e.decoded(add(var(base), int(layout::VIEW_ROWS))),
+        e.generation(add(var(base), int(layout::VIEW_ROWS + 1))),
     )
 }
 
 fn has_view_rows(e: &Emit<'_, '_>, base: u16) -> E {
     and(
         eq(e.decoded(var(base)), int(layout::KIND_VIEW)),
-        eq(e.decoded(add(var(base), int(2))), int(VIEW_NAMED_ROWS)),
+        not(eq(
+            e.generation(add(var(base), int(layout::VIEW_ROWS + 1))),
+            int(0),
+        )),
     )
 }
 
 fn view_rows_base(e: &Emit<'_, '_>, base: u16) -> S {
     branch(
         has_view_rows(e, base),
-        vec![assign(base, e.base(prototype_edge(e, base)), e.line)],
+        vec![assign(base, e.base(view_rows_edge(e, base)), e.line)],
         Vec::new(),
         e.line,
     )
@@ -286,22 +285,46 @@ fn prepare_view_rows(e: &mut Emit<'_, '_>, object: u16, frame: u16) -> Result<Ve
     let rows = e.boxed()?;
     let allocate = e.lower.intrinsics.expect("intrinsics").allocate;
     let attach = vec![
-        assign(rows, call(allocate, vec![
-            var(e.carrier), int(layout::KIND_OBJECT), prototype_edge(e, base),
-            int(0), int(0), int(0), int(0), var(frame), int(6),
-        ]), l),
+        assign(
+            rows,
+            call(
+                allocate,
+                vec![
+                    var(e.carrier),
+                    int(layout::KIND_OBJECT),
+                    value::null(),
+                    int(0),
+                    int(0),
+                    int(0),
+                    int(0),
+                    var(frame),
+                    int(6),
+                ],
+            ),
+            l,
+        ),
         // Allocation can collect. The original view is already in entry 0.
         assign(base, e.base(var(object)), l),
-        e.write(add(var(base), int(3)), field(var(rows), "ref_slot"))?,
-        e.write(add(var(base), int(4)), field(var(rows), "generation"))?,
-        e.write(add(var(base), int(2)), int(VIEW_NAMED_ROWS))?,
+        e.write(
+            add(var(base), int(layout::VIEW_ROWS)),
+            field(var(rows), "ref_slot"),
+        )?,
+        e.write(
+            add(var(base), int(layout::VIEW_ROWS + 1)),
+            field(var(rows), "generation"),
+        )?,
     ];
     Ok(vec![
         assign(base, e.base(var(object)), l),
-        branch(eq(e.decoded(var(base)), int(layout::KIND_VIEW)), vec![
-            branch(not(has_view_rows(e, base)), attach, Vec::new(), l),
-            assign(object, prototype_edge(e, base), l),
-        ], Vec::new(), l),
+        branch(
+            eq(e.decoded(var(base)), int(layout::KIND_VIEW)),
+            vec![
+                branch(not(has_view_rows(e, base)), attach, Vec::new(), l),
+                assign(object, view_rows_edge(e, base), l),
+            ],
+            Vec::new(),
+            l,
+        ),
     ])
 }
 
@@ -314,15 +337,49 @@ fn property_header(e: &mut Emit<'_, '_>, base: u16, body: &mut Vec<S>) -> Result
     body.push(assign(kind, e.decoded(var(base)), l));
     let mut ordinary = Vec::new();
     let header = decode_header_known_kind(e, base, &mut ordinary, kind)?;
-    body.push(branch(or(eq(var(kind), int(layout::KIND_BYTES)), eq(var(kind), int(layout::KIND_VIEW))), vec![
-        assert_stmt(or(eq(e.decoded(add(var(base), int(2))), int(0)), has_view_rows(e, base)), l),
-        assign(header.count, int(0), l),
-        assign(header.extensible, E::Bool(false), l),
-        assign(header.error, E::Bool(false), l),
-        assign(header.error_instance, E::Bool(false), l),
-        assign(header.header, choose(eq(var(kind), int(layout::KIND_VIEW)),
-            int(layout::VIEW_CELLS), int(layout::BYTES_HEADER_CELLS)), l),
-    ], ordinary, l));
+    let packed = e.integer()?;
+    let view = eq(var(kind), int(layout::KIND_VIEW));
+    body.push(branch(
+        or(eq(var(kind), int(layout::KIND_BYTES)), view.clone()),
+        vec![
+            // Cell 2 stores only the view's extensibility flag. Byte buffers
+            // retain their reserved zero, and neither kind stores a row count here.
+            assign(
+                packed,
+                e.decoded(add(var(base), int(layout::VIEW_FLAGS))),
+                l,
+            ),
+            assert_stmt(
+                or(
+                    eq(var(packed), int(0)),
+                    and(
+                        view.clone(),
+                        eq(var(packed), int(layout::OBJECT_EXTENSIBLE_FLAG)),
+                    ),
+                ),
+                l,
+            ),
+            assign(header.count, int(0), l),
+            assign(
+                header.extensible,
+                eq(var(packed), int(layout::OBJECT_EXTENSIBLE_FLAG)),
+                l,
+            ),
+            assign(header.error, E::Bool(false), l),
+            assign(header.error_instance, E::Bool(false), l),
+            assign(
+                header.header,
+                choose(
+                    view,
+                    int(layout::VIEW_CELLS),
+                    int(layout::BYTES_HEADER_CELLS),
+                ),
+                l,
+            ),
+        ],
+        ordinary,
+        l,
+    ));
     Ok(header)
 }
 
@@ -1297,12 +1354,24 @@ fn append_has(
     ];
     let load_base = assign(base, e.base(var(current)), l);
     let mut step = if e.lower.typed_array_used() {
-        // Ignore virtual indices for `in`, but follow the named rows and
-        // prototype chain just like for other objects.
+        // `in` ignores virtual indices of views, but sees their own named
+        // rows and follows their actual prototype chain.
+        let index = e.integer()?;
+        let view = eq(e.decoded(var(base)), int(layout::KIND_VIEW));
         vec![
             load_base,
             branch(
-                eq(e.decoded(var(base)), int(layout::KIND_VIEW)),
+                view.clone(),
+                vec![assign(
+                    index,
+                    call(h.index_key, vec![var(carrier), var(key)]),
+                    l,
+                )],
+                Vec::new(),
+                l,
+            ),
+            branch(
+                and(view, super::typed_array::in_range(&e, base, index)),
                 Vec::new(),
                 lookup,
                 l,
@@ -2637,11 +2706,7 @@ fn append_put(
         assign(base, e.base(var(object)), l),
     ];
     let header = property_header(&mut e, base, &mut ordinary)?;
-    let extensible = if e.lower.typed_array_used() {
-        or(var(header.extensible), eq(var(header.kind), int(layout::KIND_VIEW)))
-    } else {
-        var(header.extensible)
-    };
+
     let walk = vec![
         assign(
             d,
@@ -2698,7 +2763,7 @@ fn append_put(
                 tag_is(field(var(desc), "set"), value::UNDEFINED),
                 or(
                     and(var(found), not(field(var(desc), "writable"))),
-                    and(not(var(is_own)), not(extensible)),
+                    and(not(var(is_own)), not(var(header.extensible))),
                 ),
             ),
             l,
@@ -3883,6 +3948,7 @@ fn append_keys(
     let base = e.integer()?;
     let kind = e.integer()?;
     let count = e.integer()?;
+    let capacity = e.integer()?;
     let cells = e.integer()?;
     let cursor = e.integer()?;
     let kept = e.integer()?;
@@ -3913,39 +3979,40 @@ fn append_keys(
         eq(var(kind), int(layout::KIND_ARRAY)),
         eq(var(kind), int(layout::KIND_TAGGED_ARRAY)),
     );
-    let dense_prepare = vec![
-        assign(
-            count,
-            call(
-                e.decode_u32,
-                vec![call(heap.array_length, vec![var(carrier), var(base)])],
-            ),
-            l,
+    let dense_prepare = vec![assign(
+        count,
+        call(
+            e.decode_u32,
+            vec![call(heap.array_length, vec![var(carrier), var(base)])],
         ),
-        assign(
-            cells,
-            add(int(layout::ARRAY_HEADER_CELLS), mul(int(5), var(count))),
-            l,
-        ),
-    ];
-    let indices = if e.lower.typed_array_used() {
-        or(dense.clone(), eq(var(kind), int(layout::KIND_VIEW)))
-    } else { dense.clone() };
-    let dense_prepare = if e.lower.typed_array_used() {
-        vec![branch(eq(var(kind), int(layout::KIND_VIEW)), vec![
-            assign(count, e.decoded(add(var(base), int(layout::VIEW_LENGTH))), l),
-            assign(cells, add(int(layout::ARRAY_HEADER_CELLS), mul(int(5), var(count))), l),
-        ], dense_prepare, l)]
-    } else { dense_prepare };
+        l,
+    )];
     let mut ordinary_prepare = Vec::new();
+    if e.lower.typed_array_used() {
+        ordinary_prepare.push(branch(
+            eq(var(kind), int(layout::KIND_VIEW)),
+            vec![
+                // Save the virtual index count before switching to the
+                // optional named rows. The row header has its own count.
+                assign(
+                    count,
+                    e.decoded(add(var(base), int(layout::VIEW_LENGTH))),
+                    l,
+                ),
+                view_rows_base(&e, base),
+            ],
+            Vec::new(),
+            l,
+        ));
+    }
     let header = property_header(&mut e, base, &mut ordinary_prepare)?;
-    ordinary_prepare.push(assign(count, var(header.count), l));
-    ordinary_prepare.push(assign(
+    body.push(branch(dense, dense_prepare, ordinary_prepare, l));
+    body.push(assign(capacity, add(var(count), var(header.count)), l));
+    body.push(assign(
         cells,
-        add(int(layout::ARRAY_HEADER_CELLS), mul(int(5), var(count))),
+        add(int(layout::ARRAY_HEADER_CELLS), mul(int(5), var(capacity))),
         l,
     ));
-    body.push(branch(indices.clone(), dense_prepare, ordinary_prepare, l));
     // The complete output extent exists (as Undefined entries) and is rooted
     // before any key String allocation, so an interval collection inside the
     // key loop can only trace a fully initialized array.
@@ -3970,19 +4037,16 @@ fn append_keys(
         l,
     ));
     for (offset, payload) in [
-        (2i64, var(count)),
+        (2i64, var(capacity)),
         (3, num(value::field(proto, "ref_slot"))),
         (4, num(value::field(proto, "generation"))),
-        (
-            layout::ARRAY_PRESENT_OFFSET,
-            add(var(count), int(1)),
-        ),
+        (layout::ARRAY_PRESENT_OFFSET, add(var(capacity), int(1))),
     ] {
         body.push(e.write(add(var(out_base), int(offset)), payload)?);
     }
     body.push(assign(cursor, int(0), l));
     body.push(S::While {
-        condition: lt(var(cursor), mul(int(5), var(count))),
+        condition: lt(var(cursor), mul(int(5), var(capacity))),
         body: vec![
             e.write(
                 add(
@@ -4080,20 +4144,19 @@ fn append_keys(
     ];
     ordinary_fill.push(branch(field(var(desc), "enumerable"), take, Vec::new(), l));
     ordinary_fill.push(assign(cursor, add(var(cursor), int(1)), l));
-    body.push(branch(
-        indices,
-        vec![S::While {
+    body.extend([
+        S::While {
             condition: lt(var(cursor), var(count)),
             body: dense_fill,
             line: l,
-        }],
-        vec![S::While {
-            condition: lt(var(cursor), var(count)),
+        },
+        assign(cursor, int(0), l),
+        S::While {
+            condition: lt(var(cursor), var(header.count)),
             body: ordinary_fill,
             line: l,
-        }],
-        l,
-    ));
+        },
+    ]);
     body.push(assign(out_base, e.base(var(output)), l));
     body.push(e.write(add(var(out_base), int(2)), var(kept))?);
     body.push(e.write(
@@ -9531,11 +9594,8 @@ fn append_api(
         failure,
     )?);
     branches.push((261, own));
-    let mut proto = vec![assign(base, e.base(var(target)), l)];
-    if e.lower.typed_array_used() {
-        proto.push(view_rows_base(&e, base));
-    }
-    proto.extend([
+    let proto = vec![
+        assign(base, e.base(var(target)), l),
         assign(slot, e.decoded(add(var(base), int(3))), l),
         assign(generation, e.generation(add(var(base), int(4))), l),
         assert_stmt(
@@ -9557,17 +9617,19 @@ fn append_api(
             ),
             l,
         ),
-    ]);
+    ];
     branches.push((262, proto));
     let mut prevent = vec![assign(base, e.base(var(target)), l)];
     let header = property_header(&mut e, base, &mut prevent)?;
-    let clear_extensible = e.write(
+    prevent.push(e.write(
         add(var(base), int(2)),
-        pack_object_header(var(header.count), E::Bool(false), var(header.error), var(header.error_instance)),
-    )?;
-    prevent.push(if e.lower.typed_array_used() {
-        branch(not(eq(var(header.kind), int(layout::KIND_VIEW))), vec![clear_extensible], Vec::new(), l)
-    } else { clear_extensible });
+        pack_object_header(
+            var(header.count),
+            E::Bool(false),
+            var(header.error),
+            var(header.error_instance),
+        ),
+    )?);
     prevent.push(assign(answer, var(target), l));
     branches.push((263, prevent));
     let mut extensible = vec![assign(base, e.base(var(target)), l)];
@@ -9582,14 +9644,9 @@ fn append_api(
         assign(kind, e.decoded(var(base)), l),
         assert_stmt(object_like(var(kind)), l),
     ];
-    let logical_base = if e.lower.typed_array_used() {
-        let logical = e.integer()?;
-        set_proto.extend([assign(logical, var(base), l), view_rows_base(&e, logical)]);
-        logical
-    } else { base };
     set_proto.extend([
-        assign(slot, e.decoded(add(var(logical_base), int(3))), l),
-        assign(generation, e.generation(add(var(logical_base), int(4))), l),
+        assign(slot, e.decoded(add(var(base), int(3))), l),
+        assign(generation, e.generation(add(var(base), int(4))), l),
         assert_stmt(
             or(not(eq(var(generation), int(0))), eq(var(slot), int(0))),
             l,

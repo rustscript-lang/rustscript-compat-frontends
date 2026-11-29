@@ -6221,6 +6221,22 @@ pub(crate) fn append_heap_collect(
         helper_read, decode, decode_u32, mark, next, param_carrier, sink,
         ps, pg, line, &mut view_arm, base, layout::VIEW_BUFFER, layout::KIND_BYTES,
     );
+    emit_trace_pair(
+        helper_read,
+        decode,
+        decode_u32,
+        mark,
+        next,
+        param_carrier,
+        sink,
+        ps,
+        pg,
+        line,
+        &mut view_arm,
+        base,
+        layout::VIEW_ROWS,
+        3, // Marker's object-like selector, not a physical kind check.
+    );
     let mut env_arm = vec![assert_stmt(
         Expr::Eq(
             Box::new(Expr::Var(kind)),

@@ -245,8 +245,8 @@ fn subarray(e: &mut Emit<'_, '_>, method: &Method, base: u16) -> Result<Vec<S>, 
     )?;
     let view = e.boxed()?;
     // mqjs stores an element offset (mquickjs.c:15379, 15436–15437).
-    // Our checked window stores bytes. The receiver roots both edges while
-    // node_begin may collect; keep identities, never a raw address, across it.
+    // Our checked window stores bytes. The receiver roots the buffer and
+    // prototype while node_begin may collect; keep identities across it.
     let mut publish = vec![
         assign(base, e.base(var(method.receiver)), l),
         assign(buffer, backing(e, var(base)), l),
@@ -263,7 +263,7 @@ fn subarray(e: &mut Emit<'_, '_>, method: &Method, base: u16) -> Result<Vec<S>, 
         assign(base, field(var(allocation), "base"), l),
     ];
     for (field_offset, payload) in [
-        (2, int(0)),
+        (layout::VIEW_FLAGS, int(layout::OBJECT_EXTENSIBLE_FLAG)),
         (3, var(proto_slot)),
         (4, var(proto_generation)),
         (layout::VIEW_BUFFER, field(var(buffer), "ref_slot")),
@@ -278,6 +278,8 @@ fn subarray(e: &mut Emit<'_, '_>, method: &Method, base: u16) -> Result<Vec<S>, 
         ),
         (layout::VIEW_ELEMENT, var(window.element)),
         (layout::VIEW_WIDTH, var(window.width)),
+        (layout::VIEW_ROWS, int(0)),
+        (layout::VIEW_ROWS + 1, int(0)),
     ] {
         publish.push(e.write(add(var(base), int(field_offset)), payload)?);
     }

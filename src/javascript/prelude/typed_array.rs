@@ -710,7 +710,7 @@ pub(crate) fn append(
         assign(base, field(var(alloc), "base"), l),
     ];
     for (off, cell) in [
-        (2, int(0)),
+        (layout::VIEW_FLAGS, int(layout::OBJECT_EXTENSIBLE_FLAG)),
         (3, field(var(proto), "ref_slot")),
         (4, field(var(proto), "generation")),
         (layout::VIEW_BUFFER, field(var(buffer), "ref_slot")),
@@ -719,6 +719,8 @@ pub(crate) fn append(
         (layout::VIEW_LENGTH, var(len)),
         (layout::VIEW_ELEMENT, var(element)),
         (layout::VIEW_WIDTH, var(width)),
+        (layout::VIEW_ROWS, int(0)),
+        (layout::VIEW_ROWS + 1, int(0)),
     ] {
         publish.push(e.write(add(var(base), int(off)), cell)?);
     }

@@ -137,3 +137,96 @@ fn typed_array_element_keys_preserve_conversion_order() {
 fn typed_array_ordinary_keys_preserve_object_identity() {
     run(matrix(ORDINARY_KEYS, ORDINARY_CALL));
 }
+
+#[test]
+fn typed_array_object_keys_lists_indices_then_enumerable_own_names() {
+    run(r#"
+var a = new Uint8Array(new ArrayBuffer(4));
+var empty = new Uint8Array(new ArrayBuffer(0));
+a[1] = 9;
+a["01"] = 5;
+a.zz = 6;
+var keys = Object.keys(a);
+if (keys.length !== 6) throw "view keys length";
+if (keys.join("|") !== "0|1|2|3|01|zz") throw "view keys order";
+if (Object.keys(empty).length !== 0) throw "empty view keys";
+empty.zz = 8;
+if (Object.keys(empty).join("|") !== "zz") throw "named keys on empty view";
+if (0 in a) throw "view index in";
+if (!a.hasOwnProperty(0)) throw "view index hasOwnProperty";
+if (!("01" in a)) throw "named view property in";
+if (!delete a["01"]) throw "delete named view property";
+if ("01" in a) throw "deleted named view property in";
+if (a.hasOwnProperty("01")) throw "deleted named view property still present";
+if (!delete a.length || a.length !== 4) throw "delete inherited view length";
+if (Object.keys(a).join("|") !== "0|1|2|3|zz") throw "view keys after delete";
+true;
+"#
+    .into());
+}
+
+#[test]
+fn typed_array_prevent_extensions_controls_named_property_creation() {
+    run(r#"
+"use strict";
+var buffer = new ArrayBuffer(4);
+var a = new Uint8Array(buffer);
+var b = new Uint8Array(buffer);
+if (!Object.isExtensible(a) || !Object.isExtensible(b)) throw "fresh view extensibility";
+a["01"] = 5;
+if (Object.preventExtensions(a) !== a) throw "preventExtensions view identity";
+Object.preventExtensions(b);
+if (Object.isExtensible(a) || Object.isExtensible(b)) throw "preventExtensions view state";
+a["01"] = 7;
+a[0] = 9;
+if (a["01"] !== 7 || b[0] !== 9) throw "existing named and indexed writes";
+var rejected = false;
+try { a.zz = 1; } catch (e) { rejected = e.name === "TypeError"; }
+if (!rejected || a.zz !== undefined) throw "new name with existing rows";
+rejected = false;
+try { b.zz = 1; } catch (e) { rejected = e.name === "TypeError"; }
+if (!rejected || b.zz !== undefined) throw "new name without existing rows";
+true;
+"#
+    .into());
+}
+
+#[test]
+fn typed_array_set_prototype_of_preserves_named_properties() {
+    run(r#"
+var buffer = new ArrayBuffer(4);
+var a = new Uint8Array(buffer);
+var b = new Uint8Array(buffer);
+var p = {inherited: 9};
+if (Object.getPrototypeOf(a) !== Uint8Array.prototype) throw "initial view prototype";
+a["01"] = 5;
+try {
+    if (Object.setPrototypeOf(a, p) !== a) throw "setPrototypeOf view identity";
+} catch (e) { throw "setPrototypeOf extensible view"; }
+if (Object.getPrototypeOf(a) !== p || a.inherited !== 9) throw "new view prototype";
+if (Object.keys(a).join("|") !== "0|1|2|3|01") throw "exclude inherited keys";
+if (Object.getPrototypeOf(b) !== Uint8Array.prototype) throw "sibling view prototype";
+if (a["01"] !== 5) throw "named property after replacing prototype";
+var rejected = false;
+try { Object.setPrototypeOf(p, a); } catch (e) { rejected = e.name === "TypeError"; }
+if (!rejected) throw "view prototype cycle";
+Object.setPrototypeOf(a, null);
+if (Object.getPrototypeOf(a) !== null || a.inherited !== undefined) throw "null view prototype";
+if (a["01"] !== 5) throw "named property after clearing prototype";
+Object.setPrototypeOf(b, p);
+b["01"] = 6;
+if (Object.getPrototypeOf(b) !== p || b.inherited !== 9) throw "attach rows after changing prototype";
+if (a["01"] !== 5 || b["01"] !== 6) throw "per-view rows after prototype changes";
+Object.preventExtensions(b);
+if (Object.setPrototypeOf(b, p) !== b) throw "same prototype on non-extensible view";
+rejected = false;
+try { Object.setPrototypeOf(b, null); } catch (e) { rejected = e.name === "TypeError"; }
+if (!rejected || Object.getPrototypeOf(b) !== p) throw "change prototype on non-extensible view";
+Object.setPrototypeOf(a, {retained: 12});
+a.saved = {value: 13};
+// The view is the only long-lived owner of the new prototype and named rows.
+for (var i = 0; i < 40; i++) { ({temporary: i}); }
+if (a.retained !== 12 || a.saved.value !== 13) throw "view edges after collection";
+true;
+"#.into());
+}
