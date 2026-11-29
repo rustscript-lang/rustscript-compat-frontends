@@ -2091,7 +2091,7 @@ fn typed_array176_refusals_and_brand() {
         var four = new Uint8Array(4);
         var bad = [function(){new Uint8Array([1]);}, function(x){new Uint8Array(x);},
             function(){new Uint8Array({});}, function(){Uint8Array.prototype.length;},
-            function(x){x.extra = 3;}, function(x){x.fill(0);},
+            function(x){x.fill(0);},
             function(){Object.getPrototypeOf(Uint8Array)();},
             function(){new Uint8Array(new ArrayBuffer(1), 0, 1, 0);}];
         var i = 0;
@@ -2100,8 +2100,9 @@ fn typed_array176_refusals_and_brand() {
             try { attempt(v); } catch (e) { if (e.name === "TypeError" && e.message === "unsupported object class") count = count + 1; }
             i = i + 1;
         }
-        n === 1 && count === 9 && zero.length === 0 &&
-            four.length === 4 && four.byteLength === 4;
+        v.extra = 3;
+        n === 1 && count === 8 && zero.length === 0 &&
+            four.length === 4 && four.byteLength === 4 && v.extra === 3;
     "#);
 }
 
