@@ -1,4 +1,4 @@
-//! Owned-length `new Uint8Array(length)` interpreter receipts.
+//! Owned-length `new Uint8Array(length)` and `new Int8Array(length)` interpreter receipts.
 //!
 //! The admitted route allocates a fresh kind-7 byte backing and a kind-8 view
 //! directly from the typed-array helper: the ArrayBuffer constructor entry is
@@ -133,6 +133,153 @@ fn u8_owned_length_basic_interpreter() {
         zeros && attributes && identity && independent && shared && prototype;
     "#,
     ));
+}
+
+const I8_OWNED_STORAGE: &str = r#"
+    var a = new Int8Array(4);
+    var b = new Int8Array(4);
+    if (a.length !== 4 || a.byteLength !== 4 || a.byteOffset !== 0) throw "view bounds";
+    var backing = a.buffer;
+    if (backing.byteLength !== 4 || backing === b.buffer) throw "owned backing";
+    if (a.buffer !== backing) throw "backing identity";
+    if (Object.getPrototypeOf(a) !== Int8Array.prototype) throw "prototype";
+    if (a.constructor !== Int8Array) throw "constructor";
+    if (a[0] !== 0 || a[3] !== 0) throw "zero fill";
+    var bytes = new Uint8Array(backing);
+    a[0] = 128.9;
+    if (a[0] !== -128 || bytes[0] !== 128 || b[0] !== 0) throw "signed write";
+    bytes[1] = 255;
+    var window = new Int8Array(backing, 1, 2);
+    if (window[0] !== -1 || window.byteOffset !== 1 || window.length !== 2) throw "shared window";
+    window[1] = -129;
+    a[2] === 127 && bytes[2] === 127;
+"#;
+
+#[test]
+fn i8_owned_length_signed_storage() {
+    assert!(run_bool(I8_OWNED_STORAGE));
+}
+
+const I8_OWNED_CONVERSION: &str = r#"
+    function len(x) { return new Int8Array(x).length; }
+    if (new Int8Array().length !== 0 || len(undefined) !== 0) throw "missing or undefined";
+    if (len(null) !== 0 || len(NaN) !== 0) throw "null or NaN";
+    if (len(true) !== 1 || len(false) !== 0) throw "boolean";
+    if (len("4") !== 4 || len("junk") !== 0) throw "string";
+    if (len(2.9) !== 2 || len(-0.9) !== 0) throw "truncate";
+    var C = Int8Array;
+    var tail = {n: 0, valueOf: function() { "use strict"; this.n = this.n + 1; return 32769; }};
+    var order = 0;
+    var v = new C((order = order * 10 + 2), (order = order * 10 + 3, tail));
+    if (v.buffer.byteLength !== 2 || order !== 23 || tail.n !== 0) throw "actual order";
+    var hit = 0;
+    try { new Int8Array(-1); } catch (negative) {
+        if (negative.name === "RangeError" && negative.message === "invalid array index") hit = hit + 1;
+    }
+    try { new Int8Array(1073741824); } catch (wide) {
+        if (wide.name === "RangeError" && wide.message === "invalid array index") hit = hit + 2;
+    }
+    try { new Int8Array(tail); } catch (object) {
+        if (object.name === "TypeError" && object.message === "unsupported object class") hit = hit + 4;
+    }
+    hit === 7 && tail.n === 0;
+"#;
+
+#[test]
+fn i8_owned_length_primitive_conversion() {
+    assert!(run_bool(I8_OWNED_CONVERSION));
+}
+
+const I8_OWNED_LIMIT: &str = r#"
+    var v = new Int8Array(32768);
+    if (v.length !== 32768 || v.byteLength !== 32768) throw "view limit";
+    if (v.buffer.byteLength !== 32768 || v.byteOffset !== 0) throw "backing limit";
+    v[32767] = 255;
+    v[0] === 0 && v[32767] === -1;
+"#;
+
+const I8_OWNED_CATCH_QUOTA: &str = r#"
+    function f() {
+        var C = Int8Array;
+        try { throw 32769; }
+        catch (NaN) {
+            try { return new C(NaN, 0).length; } catch (e) { return -1; }
+        }
+    }
+"#;
+
+#[test]
+fn i8_owned_length_quota_catalog() {
+    for source in [
+        I8_OWNED_CATCH_QUOTA,
+        "function f(x){ return new Int8Array(32769, x); }",
+        "function f(x){ return new Int8Array(x); }",
+    ] {
+        let error = compile_without_throw_adapter(source)
+            .expect_err("reachable Int8 owned quota must require the fatal adapter");
+        assert!(
+            error.contains("typescript::throw_error"),
+            "{source}: {error}"
+        );
+        assert!(
+            error.contains("JavaScript Int8Array quota handling"),
+            "{source}: {error}"
+        );
+    }
+    let safe_unknown_tail = "function f(x){ return new Int8Array(4, x).buffer.byteLength; }";
+    for source in [
+        safe_unknown_tail,
+        "function f(x){ return new Int8Array(32768.9, x).length; }",
+        "function f(){ return new Int8Array(1073741824).length; }",
+        "function f(Int8Array, x){ try { new Int8Array(x); } catch (e) { return e.name; } }",
+    ] {
+        parse_without_throw_adapter(source)
+            .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
+    }
+    compile_without_throw_adapter(safe_unknown_tail).unwrap();
+}
+
+#[test]
+fn i8_owned_length_quota_runtime() {
+    // Compat's fatal cap is a deliberate divergence: the pinned MicroQuickJS
+    // accepts 32769 here, while both accept the 32768-byte witness below.
+    assert_host_quota(&format!("{I8_OWNED_CATCH_QUOTA}\nf();"));
+    assert!(run_bool(I8_OWNED_LIMIT));
+    owned_quota_observer_probe("new Int8Array(32769);");
+}
+
+const I8_OWNED_GC: &str = r#"
+    var v = new Int8Array(4);
+    Object.setPrototypeOf(v, Object.create(Int8Array.prototype));
+    Object.getPrototypeOf(v).inherited = {value: 13};
+    v["01"] = {value: 14};
+    v[0] = -87;
+    var n = v.length;
+    if (v.inherited.value !== 13) throw "view prototype lost after collection";
+    if (v["01"].value !== 14) throw "view named value lost after collection";
+    v[1] = 255;
+    n === 4 && v[0] === -87 && v[1] === -1 &&
+        v[2] === 0 && v[3] === 0 && v.buffer.byteLength === 4;
+"#;
+
+#[test]
+fn i8_owned_length_gc() {
+    static OBS: OwnedGcObserver = OwnedGcObserver { element: 2 };
+    with_big_stack(|| {
+        let mut machine = probe_vm_with_observer(I8_OWNED_GC, &OBS, "owned-length-gc");
+        assert_eq!(
+            machine.run().expect("Int8 GC probe must halt"),
+            vm::VmStatus::Halted
+        );
+        let Some(vm::Value::Map(map)) = machine.stack().last() else {
+            panic!("missing Boolean box");
+        };
+        assert_eq!(
+            map.get(&vm::Value::string("flag")),
+            Some(&vm::Value::Bool(true))
+        );
+        owned_broken_root_probe(I8_OWNED_GC);
+    });
 }
 
 #[test]
@@ -341,12 +488,14 @@ fn reset_machine(machine: &mut vm::Vm) {
 /// Injects a real collection exactly when the kind-8 view node is reserved,
 /// i.e. after the kind-7 backing was published and rooted but before the view
 /// allocation exists. A lost backing root fails here, not in a later read.
-struct OwnedGcObserver;
+struct OwnedGcObserver {
+    element: i64,
+}
 
 impl vm::SourcePlugin for OwnedGcObserver {
     fn descriptor(&self) -> vm::SourceFrontendDescriptor {
         let mut descriptor = vm::SourcePlugin::descriptor(&JAVASCRIPT_ES5_PLUGIN);
-        descriptor.id = vm::FrontendId::new("u8-owned-length-gc");
+        descriptor.id = vm::FrontendId::new("owned-length-gc");
         descriptor
     }
 
@@ -440,7 +589,7 @@ impl vm::SourcePlugin for OwnedGcObserver {
             )),
             check(eq(read_cell(view, 7), E::Int(0))),
             check(eq(read_cell(view, 8), E::Int(4))),
-            check(eq(read_cell(view, 9), E::Int(1))),
+            check(eq(read_cell(view, 9), E::Int(self.element))),
             check(eq(read_cell(view, 10), E::Int(1))),
             check(eq(read_cell(backing, 5), E::Int(4))),
             check(eq(read_cell(backing, 6), E::Int(169))),
@@ -574,7 +723,7 @@ impl vm::SourcePlugin for BrokenRootObserver {
 
 #[test]
 fn u8_owned_length_gc_and_budget() {
-    static OBS: OwnedGcObserver = OwnedGcObserver;
+    static OBS: OwnedGcObserver = OwnedGcObserver { element: 1 };
     // The original prototype stays in the chain so the length getter triggers
     // the second measured collection. Only the view retains the new prototype,
     // its named-row storage and its backing. Do not keep guest aliases to them.
@@ -592,7 +741,7 @@ fn u8_owned_length_gc_and_budget() {
             v[2] === 0 && v[3] === 0 && v.buffer.byteLength === 4;
     "#;
     with_big_stack(|| {
-        let mut machine = probe_vm_with_observer(source, &OBS, "u8-owned-length-gc");
+        let mut machine = probe_vm_with_observer(source, &OBS, "owned-length-gc");
         assert_eq!(
             machine.run().expect("GC probe must halt"),
             vm::VmStatus::Halted
@@ -610,13 +759,13 @@ fn u8_owned_length_gc_and_budget() {
         // A reset revokes source certification, and owned allocation requires
         // it, so each boundary run gets a freshly certified VM. The program is
         // deterministic with JIT disabled, so N is exactly the first run's use.
-        let mut exact = probe_vm_with_observer(source, &OBS, "u8-owned-length-gc");
+        let mut exact = probe_vm_with_observer(source, &OBS, "owned-length-gc");
         exact.set_fuel(used);
         assert_eq!(
             exact.run().expect("the exact N fuel budget must halt"),
             vm::VmStatus::Halted
         );
-        let mut short = probe_vm_with_observer(source, &OBS, "u8-owned-length-gc");
+        let mut short = probe_vm_with_observer(source, &OBS, "owned-length-gc");
         short.set_fuel(used - 1);
         assert_eq!(
             short.run().expect("N-1 fuel must yield, not fault"),
@@ -624,7 +773,7 @@ fn u8_owned_length_gc_and_budget() {
             "N-1 must be the exact fuel boundary"
         );
 
-        u8_broken_root_probe(source);
+        owned_broken_root_probe(source);
     });
 }
 
@@ -664,7 +813,7 @@ fn inject_quota_probe(statements: &mut Vec<vm::Stmt>, observe: u16, carrier: u16
                 index..index,
                 [
                     S::Expr {
-                        expr: E::String("U8_QUOTA".into()),
+                        expr: E::String("OWNED_QUOTA".into()),
                         line: 1,
                     },
                     S::Expr {
@@ -686,7 +835,7 @@ fn inject_quota_probe(statements: &mut Vec<vm::Stmt>, observe: u16, carrier: u16
 impl vm::SourcePlugin for OwnedQuotaObserver {
     fn descriptor(&self) -> vm::SourceFrontendDescriptor {
         let mut descriptor = vm::SourcePlugin::descriptor(&JAVASCRIPT_ES5_PLUGIN);
-        descriptor.id = vm::FrontendId::new("u8-owned-length-quota");
+        descriptor.id = vm::FrontendId::new("owned-length-quota");
         descriptor
     }
 
@@ -705,7 +854,7 @@ impl vm::SourcePlugin for OwnedQuotaObserver {
             0..0,
             [
                 S::Expr {
-                    expr: E::String("U8_ENTRY".into()),
+                    expr: E::String("OWNED_ENTRY".into()),
                     line: 1,
                 },
                 S::Expr {
@@ -787,7 +936,7 @@ fn u8_owned_length_quota_and_route_interpreter() {
         "{unproven} must name the adapter: {error}"
     );
 
-    u8_quota_observer_probe();
+    owned_quota_observer_probe("new Uint8Array(32769);");
 }
 
 #[test]
@@ -807,11 +956,10 @@ fn u8_owned_length_unknown_tail_keeps_the_owned_realm() {
     );
 }
 
-fn u8_quota_observer_probe() {
+fn owned_quota_observer_probe(source: &'static str) {
     static QUOTA: OwnedQuotaObserver = OwnedQuotaObserver;
-    with_big_stack(|| {
-        let mut machine =
-            probe_vm_with_observer("new Uint8Array(32769);", &QUOTA, "u8-owned-length-quota");
+    with_big_stack(move || {
+        let mut machine = probe_vm_with_observer(source, &QUOTA, "owned-length-quota");
         let error = machine.run().expect_err("the owned byte quota is fatal");
         assert!(
             matches!(&error, vm::VmError::HostError(message)
@@ -821,11 +969,11 @@ fn u8_quota_observer_probe() {
         let stack = machine.stack();
         let entry = stack
             .iter()
-            .rposition(|value| *value == vm::Value::string("U8_ENTRY"))
+            .rposition(|value| *value == vm::Value::string("OWNED_ENTRY"))
             .expect("typed-array helper entry observation");
         let quota = stack
             .iter()
-            .rposition(|value| *value == vm::Value::string("U8_QUOTA"))
+            .rposition(|value| *value == vm::Value::string("OWNED_QUOTA"))
             .expect("quota branch observation");
         let observed = |at: usize| -> (i64, i64) {
             let vm::Value::Int(live) = stack[at + 1] else {
@@ -846,7 +994,7 @@ fn u8_quota_observer_probe() {
     });
 }
 
-fn u8_broken_root_probe(source: &str) {
+fn owned_broken_root_probe(source: &str) {
     // Deleting the publication root at the same point must break the
     // construction: the forced collection frees the backing and the view
     // publication cannot resolve it.

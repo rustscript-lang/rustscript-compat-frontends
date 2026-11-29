@@ -59,6 +59,15 @@ impl Element {
         Self::ALL.into_iter().find(|element| element.name() == name)
     }
 
+    /// Only the two admitted one-byte classes have the owned-length route.
+    pub(crate) const fn owned_length_quota_site(self) -> Option<&'static str> {
+        match self {
+            Self::Uint8 => Some("JavaScript Uint8Array quota handling"),
+            Self::Int8 => Some("JavaScript Int8Array quota handling"),
+            _ => None,
+        }
+    }
+
     const fn width(self) -> i64 {
         match self {
             Self::Uint8 | Self::Int8 | Self::Uint8Clamped => 1,
@@ -811,7 +820,7 @@ pub(crate) fn append(
             vec![thrown(var(err)), assign(failed, E::Bool(true), l)],
         )?,
     ];
-    // --- Owned-length `new Uint8Array(length)` ---------------------------
+    // --- Owned-length `new Uint8Array(length)` / `new Int8Array(length)` ---
     // The first actual is converted exactly once, after every actual
     // expression already evaluated in JS order. Trailing actuals are never
     // read by this path, so their valueOf/toString hooks never run.
@@ -895,7 +904,7 @@ pub(crate) fn append(
         // The publication committed the backing into frame[0]: it is rooted
         // before the view reservation can collect.
         allocate.push(assign(buffer, var(bytes), l));
-        // The concrete Uint8Array prototype is immutable on its constructor.
+        // Resolve the selected concrete prototype from its constructor root.
         allocate.push(assign(
             base,
             e.base(call(intr.root, vec![var(c), var(root)])),
@@ -937,8 +946,8 @@ pub(crate) fn append(
             (layout::VIEW_BUFFER + 1, field(var(buffer), "generation")),
             (layout::VIEW_OFFSET, int(0)),
             (layout::VIEW_LENGTH, var(len)),
-            (layout::VIEW_ELEMENT, int(Element::Uint8 as i64)),
-            (layout::VIEW_WIDTH, int(1)),
+            (layout::VIEW_ELEMENT, var(element)),
+            (layout::VIEW_WIDTH, var(width)),
             (layout::VIEW_ROWS, int(0)),
             (layout::VIEW_ROWS + 1, int(0)),
         ] {
@@ -1005,6 +1014,12 @@ pub(crate) fn append(
     ]);
     build.push(e.effect(heap.root_leave, vec![var(c), var(frame)])?);
     let mut construct = Vec::new();
+    let owned_element = elements
+        .iter()
+        .filter(|kind| kind.owned_length_quota_site().is_some())
+        .map(|kind| eq(var(element), int(*kind as i64)))
+        .reduce(or)
+        .unwrap_or(E::Bool(false));
     // Only emit constructor roots for identifiers selected by the program.
     for element_kind in elements {
         construct.push(branch(eq(var(mode), int(element_kind.construct_mode())), vec![
@@ -1032,10 +1047,7 @@ pub(crate) fn append(
     // the existing shared-window path and still answers the guest TypeError
     // for every class other than the real kind-7 backing.
     construct.push(branch(
-        and(
-            eq(var(element), int(Element::Uint8 as i64)),
-            not(tag_is(var(buffer), value::OBJECT)),
-        ),
+        and(owned_element, not(tag_is(var(buffer), value::OBJECT))),
         owned,
         vec![branch(
             and(lt(int(0), var(argc)), lt(var(argc), int(4))),

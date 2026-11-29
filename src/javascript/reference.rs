@@ -694,14 +694,14 @@ pub(super) fn lower_script_statements(
 ///
 /// `may_guest_throw` drives the adapter install and the Script pending
 /// ownership. `array_buffer_quota_reachable` and
-/// `owned_uint8_quota_reachable` are the two fatal per-buffer quota facts:
+/// `owned_typed_array_quota_site` are the two fatal per-buffer quota facts:
 /// the public `ArrayBuffer` constructor helper and the owned-length
-/// `Uint8Array` branch respectively. Installing the ArrayBuffer realm is a
+/// TypedArray branch respectively. Installing the ArrayBuffer realm is a
 /// third, independent fact and never implies either quota.
 pub(super) struct ScriptThrowFacts {
     pub may_guest_throw: bool,
     pub array_buffer_quota_reachable: bool,
-    pub owned_uint8_quota_reachable: bool,
+    pub owned_typed_array_quota_site: Option<&'static str>,
 }
 
 /// Every general Call can fail the runtime callability check, even when no
@@ -724,7 +724,7 @@ pub(super) fn script_throw_facts(
     ScriptThrowFacts {
         may_guest_throw: scan.may_guest_throw,
         array_buffer_quota_reachable: scan.array_buffer_quota_reachable,
-        owned_uint8_quota_reachable: scan.owned_uint8_quota_reachable,
+        owned_typed_array_quota_site: scan.owned_typed_array_quota_site,
     }
 }
 
@@ -1170,10 +1170,8 @@ struct SourceScan<'a> {
     /// prove inside the per-buffer byte budget, so the constructor helper's
     /// fatal quota branch is reachable and needs the scalar adapter.
     array_buffer_quota_reachable: bool,
-    /// Some owned-length `new Uint8Array(...)` in this walk names a length the
-    /// guest cannot prove inside the per-buffer byte budget, so the typed-array
-    /// helper's fatal owned quota branch is reachable and needs the adapter.
-    owned_uint8_quota_reachable: bool,
+    /// An owned-length site's first actual can reach the fatal byte quota.
+    owned_typed_array_quota_site: Option<&'static str>,
 }
 
 /// True when any statement/expression in the source passes the bare
@@ -1227,14 +1225,14 @@ impl SourceScan<'_> {
     /// A route that can answer the Script with a guest `Err` needs the pending
     /// channel even when no other Call/Throw/Try spelling appears. The fatal
     /// per-buffer quota facts are separate from both that channel and the
-    /// ArrayBuffer realm: only a real `ArrayBuffer` or owned `Uint8Array`
+    /// ArrayBuffer realm: only a real `ArrayBuffer` or owned TypedArray
     /// construction with an unproven first actual reaches them.
     fn note_construct(&mut self, construct: &ast::NewExpr, deferred: bool) {
         let route = construct_route_in_scope(self.lower, construct, self.scope);
         let open = route.needs_guest_throw(construct);
         match construct_quota(&route, construct, self.lower, self.scope) {
             ConstructQuota::PublicArrayBuffer => self.array_buffer_quota_reachable = true,
-            ConstructQuota::OwnedUint8 => self.owned_uint8_quota_reachable = true,
+            ConstructQuota::OwnedTypedArray(site) => self.owned_typed_array_quota_site = Some(site),
             ConstructQuota::None => {}
         }
         // This walk carries the script's lexical scope into function bodies.
@@ -6611,7 +6609,7 @@ fn proven_count(expression: &ast::Expr) -> Option<f64> {
 ///
 /// The ArrayBuffer realm installation is deliberately not represented here:
 /// the realm is a separate fact ([`Lowerer::array_buffer_used`]) that owned
-/// Uint8 backings also need, and it never by itself reaches either
+/// TypedArray backings also need, and it never by itself reaches either
 /// constructor's quota branch.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConstructQuota {
@@ -6619,8 +6617,8 @@ enum ConstructQuota {
     None,
     /// The public `ArrayBuffer(length)` helper's quota branch.
     PublicArrayBuffer,
-    /// The owned-length `Uint8Array(length)` branch.
-    OwnedUint8,
+    /// The owned-length branch, with its constructor's adapter diagnostic.
+    OwnedTypedArray(&'static str),
 }
 
 /// One per-buffer first-actual domain after the runtime's conversion.
@@ -6656,10 +6654,10 @@ fn construct_quota(
     let reachable = || first_actual_may_reach_byte_quota(construct, lower, scope);
     match route {
         ConstructRoute::ArrayBuffer(_) if reachable() => ConstructQuota::PublicArrayBuffer,
-        ConstructRoute::TypedArray {
-            element: Element::Uint8,
-            ..
-        } if reachable() => ConstructQuota::OwnedUint8,
+        ConstructRoute::TypedArray { element, .. } => element
+            .owned_length_quota_site()
+            .filter(|_| reachable())
+            .map_or(ConstructQuota::None, ConstructQuota::OwnedTypedArray),
         _ => ConstructQuota::None,
     }
 }
@@ -7055,15 +7053,15 @@ fn validate_new_expr(
             validate_expr(lower, &ast::Expr::Call(call), facts)
         }
         ConstructRoute::TypedArray { call, element } => {
-            // Owned-length Uint8 allocation needs the ArrayBuffer realm for
+            // Owned-length allocation needs the ArrayBuffer realm for
             // the backing prototype pair and its `byteLength` getter, even
             // when the source never spells `ArrayBuffer` itself. Merely
             // reading the constructor name does not reach this walk.
-            if matches!(element, Element::Uint8) {
+            if element.owned_length_quota_site().is_some() {
                 lower.needs_ordinary_realm.set(true);
                 lower.array_buffer_used.set(true);
             }
-            if quota == ConstructQuota::OwnedUint8 {
+            if matches!(quota, ConstructQuota::OwnedTypedArray(_)) {
                 lower.typed_array_owned_quota_reachable.set(true);
             }
             validate_expr(lower, &ast::Expr::Call(call), facts)

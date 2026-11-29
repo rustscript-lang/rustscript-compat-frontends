@@ -264,7 +264,7 @@ pub(super) struct Lowerer<'a> {
     /// around nested activations, like `function_args`.
     pub(super) arguments_object: Option<u16>,
     pub(super) array_buffer_used: std::cell::Cell<bool>,
-    /// Some reachable `new Uint8Array(...)` first actual cannot be proven
+    /// A reachable owned-length TypedArray first actual cannot be proven
     /// inside the per-buffer byte budget, so the owned-length route's fatal
     /// host quota branch is live and needs the scalar adapter.
     pub(super) typed_array_owned_quota_reachable: std::cell::Cell<bool>,
@@ -8142,11 +8142,11 @@ helper_construct: None,
     let array_buffer_used = lower.array_buffer_used.get();
     // Three independent facts, kept apart on purpose:
     //   A. `array_buffer_used` installs the ArrayBuffer realm (a public
-    //      spelling or an owned Uint8 backing prototype pair needs it);
+    //      spelling or an owned TypedArray backing prototype pair needs it);
     //   B. `array_buffer_quota_reachable` is the public `new ArrayBuffer(...)`
     //      helper's fatal quota branch;
-    //   C. `owned_uint8_quota_reachable` is the owned `new Uint8Array(...)`
-    //      backing's fatal quota branch.
+    //   C. `owned_typed_array_quota_site` identifies an owned backing's
+    //      reachable fatal quota branch.
     // The realm fact never implies B or C: a safe owned literal installs the
     // realm without reaching either branch. B and C are the only fatal
     // adapter demands, and each is decided by the construction route's first
@@ -8154,7 +8154,7 @@ helper_construct: None,
     let array_buffer_quota = array_buffer_used && throw_facts.array_buffer_quota_reachable;
     let typed_array_quota = lower.typed_array_used()
         && (lower.typed_array_owned_quota_reachable.get()
-            || throw_facts.owned_uint8_quota_reachable);
+            || throw_facts.owned_typed_array_quota_site.is_some());
     let scalar_error_host = if catches_callee_throw || array_buffer_quota || typed_array_quota {
         Some(install_scalar_error_host(
             context,
@@ -8166,7 +8166,9 @@ helper_construct: None,
             } else if array_buffer_quota {
                 "JavaScript ArrayBuffer quota handling"
             } else {
-                "JavaScript Uint8Array quota handling"
+                throw_facts
+                    .owned_typed_array_quota_site
+                    .unwrap_or("JavaScript owned TypedArray quota handling")
             },
         )?)
     } else {
