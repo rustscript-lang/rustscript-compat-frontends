@@ -1,0 +1,237 @@
+//! Same-Script differential against bellard/mquickjs at
+//! `6d4d7eb6b99011d5aab6e88a9b99e8fd4d86c6e9`.
+//!
+//! Build `mqjs` at that revision and set `MQJS` to its absolute path. Run a
+//! case with `cargo test --locked --test javascript_es5_object_micro_tests
+//! <test_name> -- --ignored --exact --nocapture`. The tests are opt-in because
+//! the default Cargo suite does not build or fetch this external executable.
+//!
+//! The common domain is the finite set of Scripts below: direct calls on the
+//! tested ordinary objects/arrays, null or ordinary prototypes, simple data
+//! and callable accessor descriptors, and the tested TypeError classes (not
+//! messages). In particular, `getPrototypeOf` rejects primitives in ES5.1;
+//! boxing them is later ECMAScript behavior. No exotic targets, arbitrary
+//! descriptor conversion, or full API equivalence is inferred. Micro lacks
+//! `getOwnPropertyDescriptor`, `getOwnPropertyNames`, `isExtensible`, and
+//! `preventExtensions`; none is used as a shared observation.
+//! `Object.create` with a second argument is also outside the common domain:
+//! the pinned engine rejects additional properties.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use pd_vm_compat_frontends::compile_javascript_es5_source;
+use vm::{Value, VmStatus};
+
+fn micro_bool(source: &str) -> bool {
+    let path = PathBuf::from(std::env::var_os("MQJS").expect("set MQJS to the pinned mqjs path"));
+    assert!(path.is_absolute(), "MQJS must be an absolute path");
+    // The only wrapper is the observer: indirect eval receives the original
+    // Script, including its directives, and returns its Script completion.
+    let literal = serde_json::to_string(source).expect("encode the exact Script");
+    let observer = format!(
+        "var observed = (1, eval)({literal}); \
+         if (typeof observed !== 'boolean') throw 'expected a Boolean completion'; \
+         print(observed);"
+    );
+    let output = Command::new(&path)
+        .args(["-e", &observer])
+        .output()
+        .unwrap_or_else(|error| panic!("could not run {}: {error}", path.display()));
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "mqjs {}: stdout={:?}, stderr={:?}\n{source}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    match output.stdout.as_slice() {
+        b"true\n" => true,
+        b"false\n" => false,
+        other => panic!("unexpected mqjs stdout: {other:?}\n{source}"),
+    }
+}
+
+fn frontend_bool(source: &'static str) -> bool {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let mut machine = compile_javascript_es5_source(source)
+                .unwrap_or_else(|error| panic!("frontend compile/bind: {error:?}\n{source}"));
+            assert!(
+                machine
+                    .capture_certification_stats()
+                    .is_some_and(|s| s.valid)
+            );
+            assert!(!machine.jit_config().enabled);
+            machine.set_fuel(10_000_000);
+            let status = machine
+                .run()
+                .unwrap_or_else(|error| panic!("frontend run: {error:?}\n{source}"));
+            assert_eq!(status, VmStatus::Halted, "frontend run\n{source}");
+            assert_eq!(
+                (machine.aot_exec_count(), machine.jit_native_exec_count()),
+                (0, 0)
+            );
+            let Some(Value::Map(value)) = machine.stack().last() else {
+                panic!("expected boxed completion: {:?}\n{source}", machine.stack());
+            };
+            assert_eq!(
+                value.get(&Value::string("tag")),
+                Some(&Value::Int(2)),
+                "Boolean tag\n{source}"
+            );
+            let Some(Value::Bool(flag)) = value.get(&Value::string("flag")) else {
+                panic!("expected Boolean payload: {value:?}\n{source}");
+            };
+            *flag
+        })
+        .expect("spawn certified frontend run")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn compare(source: &'static str, expected: (bool, bool)) {
+    let micro = micro_bool(source);
+    assert_eq!(micro, expected.0, "pinned mqjs expectation\n{source}");
+    let frontend = frontend_bool(source);
+    eprintln!("mqjs={micro} frontend={frontend}");
+    assert_eq!((micro, frontend), expected, "(mqjs, frontend)\n{source}");
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn create_single_argument_prototypes() {
+    compare(
+        r#"var bare = Object.create(null);
+var proto = {inherited: 7};
+var child = Object.create(proto);
+if (Object.getPrototypeOf(bare) !== null || "toString" in bare) throw "null prototype";
+if (child === proto || Object.getPrototypeOf(child) !== proto) throw "prototype identity";
+if (child.inherited !== 7 || !("inherited" in child)) throw "inherited lookup";
+Object.keys(child).length === 0 && !child.hasOwnProperty("inherited");
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn get_prototype_of_object_and_array() {
+    compare(
+        r#"var o = {};
+var a = [1];
+if (Object.getPrototypeOf(o) !== Object.prototype) throw "Object.prototype";
+Object.getPrototypeOf(a) === Array.prototype && Object.getPrototypeOf(Object.prototype) === null;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn define_property_writable_data() {
+    compare(
+        r#"var o = {};
+var result = Object.defineProperty(o, "x", {
+    value: 7, writable: true, enumerable: true, configurable: true
+});
+if (result !== o || o.x !== 7 || !o.hasOwnProperty("x")) throw "definition";
+o.x = 8;
+if (o.x !== 8 || Object.keys(o).length !== 1) throw "write or enumeration";
+var removed = delete o.x;
+removed && !("x" in o);
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn define_property_accessor_functions() {
+    compare(
+        r#""use strict";
+function read() { return this.value; }
+function write(v) { this.value = v; }
+var o = {value: 7};
+var result = Object.defineProperty(o, "readonly", {get: read});
+if (result !== o || o.readonly !== 7) throw "getter receiver";
+var rejected = false;
+try { o.readonly = 8; } catch (err) { rejected = err.name === "TypeError"; }
+if (!rejected || o.readonly !== 7) throw "strict getter-only write";
+Object.defineProperty(o, "pair", {get: read, set: write});
+o.pair = 9;
+o.value === 9 && o.pair === 9;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn object_methods_reject_missing_and_invalid_targets() {
+    compare(
+        r#"var rejected = false;
+try { Object.create(); } catch (missingProto) { rejected = missingProto.name === "TypeError"; }
+if (!rejected) throw "missing prototype";
+rejected = false;
+try { Object.create(5); } catch (badProto) { rejected = badProto.name === "TypeError"; }
+if (!rejected) throw "primitive prototype";
+rejected = false;
+try { Object.getPrototypeOf(5); } catch (numberTarget) { rejected = numberTarget.name === "TypeError"; }
+if (!rejected) throw "number target";
+rejected = false;
+try { Object.getPrototypeOf("ab"); } catch (stringTarget) { rejected = stringTarget.name === "TypeError"; }
+if (!rejected) throw "string target";
+rejected = false;
+try { Object.defineProperty(); } catch (missingTarget) { rejected = missingTarget.name === "TypeError"; }
+if (!rejected) throw "missing defineProperty target";
+rejected = false;
+try { Object.defineProperty(5, "x", {value: 7}); } catch (badTarget) { rejected = badTarget.name === "TypeError"; }
+rejected;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn define_property_false_flags_diverge_from_es5() {
+    // D points: Micro ignores the three data flags; the product honors them.
+    // Check each independently before returning the Boolean classification.
+    compare(
+        r#""use strict";
+var o = {};
+Object.defineProperty(o, "x", {value: 7, writable: false, enumerable: true, configurable: true});
+var writeThrew = false;
+try { o.x = 8; } catch (writeError) {
+    if (writeError.name !== "TypeError") throw writeError;
+    writeThrew = true;
+}
+if (o.x !== (writeThrew ? 7 : 8)) throw "writable value";
+
+var hidden = {};
+Object.defineProperty(hidden, "x", {value: 7, writable: true, enumerable: false, configurable: true});
+if (hidden.x !== 7 || !hidden.hasOwnProperty("x")) throw "hidden own value";
+var keys = Object.keys(hidden);
+if (writeThrew) {
+    if (keys.length !== 0) throw "ES5 enumerable flag";
+} else {
+    if (keys.length !== 1 || keys[0] !== "x") throw "Micro enumerable flag";
+}
+
+var locked = {};
+Object.defineProperty(locked, "x", {value: 7, writable: false, enumerable: true, configurable: false});
+var redefineThrew = false;
+try { Object.defineProperty(locked, "x", {value: 2, configurable: true}); }
+catch (redefineError) {
+    if (redefineError.name !== "TypeError") throw redefineError;
+    redefineThrew = true;
+}
+if (redefineThrew !== writeThrew) throw "configurable flag";
+if (locked.x !== (redefineThrew ? 7 : 2)) throw "redefinition value";
+writeThrew;
+"#,
+        (false, true),
+    );
+}
