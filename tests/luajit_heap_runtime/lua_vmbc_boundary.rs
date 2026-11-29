@@ -32,6 +32,8 @@ mod userdata_finalizer_publish;
 mod userdata_finalizer_reclaim;
 #[path = "userdata_finalizer_retire.rs"]
 mod userdata_finalizer_retire;
+#[path = "userdata_finalizer_table_exclusion.rs"]
+mod userdata_finalizer_table_exclusion;
 
 const FIRST_IMPORT: &str = "lua_internal::new_table";
 const PLAN_A_IMPORTS: [(&str, &[&str], ValueType, HostTypeSchema); 6] = [

@@ -40,6 +40,7 @@ pub(crate) struct FinalizerInstall {
     pub metatable: BindingId,
     pub write: HostCallId,
     pub write_span: Span,
+    pub shared_table: Option<BlockPlan>,
     pub publish: Option<FinalizerPublish>,
 }
 
@@ -85,6 +86,7 @@ struct FinalizerMarkers<'a> {
     complete: Option<Span>,
     retire: Option<Span>,
     collect: Option<(&'a Expr, Span)>,
+    table_exclusion: bool,
 }
 
 /// Compiler-owned Result for the only protected exit in this seal.
@@ -196,6 +198,7 @@ pub(super) fn seal<'a>(
             install,
             publication: None,
             handoff: None,
+            shared_table: None,
         },
     )
 }
@@ -268,6 +271,23 @@ pub(super) fn seal_handoff<'a>(
     catalog: &'a HostApiCatalog,
     profile: &'a Profile,
 ) -> Result<PlannedUnit, PlanError> {
+    seal_handoff_shape(unit, catalog, profile, false)
+}
+
+pub(super) fn seal_table_exclusion<'a>(
+    unit: &'a Unit<'a>,
+    catalog: &'a HostApiCatalog,
+    profile: &'a Profile,
+) -> Result<PlannedUnit, PlanError> {
+    seal_handoff_shape(unit, catalog, profile, true)
+}
+
+fn seal_handoff_shape<'a>(
+    unit: &'a Unit<'a>,
+    catalog: &'a HostApiCatalog,
+    profile: &'a Profile,
+    table_exclusion: bool,
+) -> Result<PlannedUnit, PlanError> {
     let root = &unit.chunk().body;
     let mut host = Planner::new(unit, catalog, profile, 0);
     let [
@@ -298,6 +318,7 @@ pub(super) fn seal_handoff<'a>(
             complete: None,
             retire: None,
             collect: None,
+            table_exclusion,
         }),
     )
 }
@@ -424,6 +445,7 @@ fn seal_invocation_stage<'a>(
             complete,
             retire,
             collect,
+            table_exclusion: false,
         }),
     )
 }
@@ -458,14 +480,29 @@ fn seal_scoped_finalizer<'a>(
     handoff: Option<FinalizerMarkers<'a>>,
 ) -> Result<PlannedUnit, PlanError> {
     let (unit, profile) = (host.unit, host.profile);
-    let [
-        init,
-        function,
-        mt @ Stmt::Local { .. },
-        write @ Stmt::Assign { .. },
-    ] = body.stmts.as_slice()
-    else {
-        return Err(host.unsupported_stmt(body.span, "one finalizer installation"));
+    let table_exclusion = handoff.is_some_and(|markers| markers.table_exclusion);
+    let (init, function, mt, write, shared_table) = match (table_exclusion, body.stmts.as_slice()) {
+        (
+            false,
+            [
+                init,
+                function,
+                mt @ Stmt::Local { .. },
+                write @ Stmt::Assign { .. },
+            ],
+        ) => (init, function, mt, write, None),
+        (
+            true,
+            [
+                init,
+                function,
+                mt @ Stmt::Local { .. },
+                write @ Stmt::Assign { .. },
+                table @ Stmt::Local { .. },
+                attach @ Stmt::Call { .. },
+            ],
+        ) => (init, function, mt, write, Some((table, attach))),
+        _ => return Err(host.unsupported_stmt(body.span, "exact scoped finalizer installation")),
     };
     if !matches!(finish, Stmt::Return { values, .. } if values.exprs.is_empty()) {
         return Err(host.unsupported_stmt(stmt_span(finish), "empty return after publication"));
@@ -482,6 +519,7 @@ fn seal_scoped_finalizer<'a>(
             install: Some((mt, write)),
             publication: Some((callee, call_span, span)),
             handoff,
+            shared_table,
         },
     )
 }
@@ -512,6 +550,7 @@ struct CallableRoot<'a> {
     install: Option<(&'a Stmt, &'a Stmt)>,
     publication: Option<(&'a Expr, Span, Span)>,
     handoff: Option<FinalizerMarkers<'a>>,
+    shared_table: Option<(&'a Stmt, &'a Stmt)>,
 }
 
 fn seal_callable<'a>(
@@ -523,6 +562,7 @@ fn seal_callable<'a>(
         install,
         publication,
         handoff,
+        shared_table,
     }: CallableRoot<'a>,
 ) -> Result<PlannedUnit, PlanError> {
     let (unit, catalog, profile) = (host.unit, host.catalog, host.profile);
@@ -595,10 +635,12 @@ fn seal_callable<'a>(
     host.budget.add_block(profile.caps, child.span, unit)?;
     let (table, new_table) = local(&mut host, &mut uses, new_table, 1, false)?;
     let (other, new_other) = local(&mut host, &mut uses, new_other, 1, true)?;
-    // Only the five shared declarations and, for installation, the metatable
-    // local. Positive syntax below accounts for every name use.
+    // Positive syntax accounts for the metatable and optional plain table
+    // locals after the five callable declarations.
     if unit.resolution().bindings.len()
-        != host.budget.bindings as usize + usize::from(install.is_some())
+        != host.budget.bindings as usize
+            + usize::from(install.is_some())
+            + usize::from(shared_table.is_some())
     {
         return Err(host.unsupported_stmt(*span, "userdata callable binding inventory"));
     }
@@ -714,12 +756,15 @@ fn seal_callable<'a>(
             uses.global(&host, callee, 0, b"collectgarbage")?;
             let bindings = &unit.resolution().bindings;
             let scope_id = bindings[caller].scope_id;
-            if ![caller, binding, install.metatable].into_iter().all(|id| {
-                let binding = &bindings[id];
-                binding.scope_id == scope_id
-                    && binding.visible_to == scope.end
-                    && binding.visible_to <= callee.span().start
-            }) {
+            let expires = |id: BindingId| {
+                bindings[id].scope_id == scope_id
+                    && bindings[id].visible_to == scope.end
+                    && bindings[id].visible_to <= callee.span().start
+            };
+            if ![caller, binding, install.metatable]
+                .into_iter()
+                .all(expires)
+            {
                 return Err(host.unsupported_stmt(
                     scope,
                     "finalizer locals must leave scope before collection",
@@ -735,6 +780,7 @@ fn seal_callable<'a>(
                 complete,
                 retire,
                 collect,
+                ..
             }) = handoff
             {
                 host.budget.add_call_site(profile.caps, span, unit)?;
@@ -803,6 +849,25 @@ fn seal_callable<'a>(
                 span,
                 handoff,
             });
+            // Keep the handoff import prefix. This setup executes before
+            // collection, but its new source import follows the handoff.
+            if let Some((table, attach)) = shared_table {
+                let (plain, setup) = plan_shared_table(
+                    &mut host,
+                    &mut uses,
+                    table,
+                    attach,
+                    [caller, other],
+                    install.metatable,
+                )?;
+                if !expires(plain) {
+                    return Err(host.unsupported_stmt(
+                        scope,
+                        "plain table must leave scope before collection",
+                    ));
+                }
+                install.shared_table = Some(setup);
+            }
         }
         Some(install)
     } else {
@@ -908,7 +973,18 @@ fn seal_callable<'a>(
     });
     check_caps(unit, &draft)?;
     draft.budget.locals -= 1; // Hidden slot belongs to Core, not the frontend builder.
-    validate_site_references(unit, &draft, &[])?;
+    let shared_site = match &callable {
+        CallablePlan::UserdataFinalizer(_, _, install) => {
+            install.shared_table.as_ref().map(|block| {
+                let [_, PlanStmt::Call { call, .. }] = block.stmts.as_slice() else {
+                    unreachable!("sealed shared table setup")
+                };
+                std::slice::from_ref(call)
+            })
+        }
+        _ => None,
+    };
+    validate_site_references(unit, &draft, shared_site.unwrap_or_default())?;
     validate_sites_and_calls(unit, catalog, profile, &draft, Some(&callable))?;
     validate_imports(unit, catalog, profile, &draft)?;
     Ok(PlannedUnit {
@@ -1076,8 +1152,64 @@ fn finalizer_install(
         metatable,
         write,
         write_span: *write_span,
+        shared_table: None,
         publish: None,
     })
+}
+
+fn plan_shared_table(
+    host: &mut Planner<'_, '_>,
+    uses: &mut Uses<'_>,
+    table: &Stmt,
+    attach: &Stmt,
+    userdata: [BindingId; 2],
+    metatable: BindingId,
+) -> Result<(BindingId, BlockPlan), PlanError> {
+    let (table, init) = local(host, uses, table, 0, false)?;
+    let Stmt::Call { span, call } = attach else {
+        unreachable!("shared table attachment is a call statement");
+    };
+    let (callee, [owner, mt], _) = direct_call(call)
+        .ok_or_else(|| host.unsupported_stmt(*span, "sealed setmetatable(table, metatable)"))?;
+    uses.global(host, callee, 0, b"setmetatable")?;
+    uses.binding(host, owner, 0, table)?;
+    uses.binding(host, mt, 0, metatable)?;
+
+    // The callable seal has checked each declaration in resolver order.
+    // Supply that indexed metadata for ordinary source-site validation.
+    host.bindings = host
+        .unit
+        .resolution()
+        .bindings
+        .iter()
+        .enumerate()
+        .map(|(id, binding)| BindingPlan {
+            id,
+            name: String::from_utf8_lossy(&binding.name).into_owned(),
+            decl_span: binding.span,
+            scope_id: binding.scope_id,
+            kind: if userdata.contains(&id) {
+                BindingKindPlan::UserdataLocal
+            } else {
+                BindingKindPlan::Local
+            },
+            visible_from: binding.visible_from,
+            visible_to: binding.visible_to,
+        })
+        .collect();
+    node(host, *span)?;
+    host.add_instruction(*span)?; // The installation already owns the discard slot.
+    let call = host.plan_call_expr(call, SiteOrigin::CallStatement)?;
+    Ok((
+        table,
+        BlockPlan {
+            span: Span {
+                start: init.span().start,
+                end: span.end,
+            },
+            stmts: vec![init, PlanStmt::Call { span: *span, call }],
+        },
+    ))
 }
 
 fn error_result(

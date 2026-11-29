@@ -344,6 +344,9 @@ impl<'a> Emitter<'a> {
                     None,
                 )?;
                 self.push_ignored(expr, self.line(install.write_span)?)?;
+                if let Some(setup) = &install.shared_table {
+                    self.emit_block(setup)?;
+                }
                 if let Some(publish) = &install.publish {
                     let line = self.line(publish.span)?;
                     let count = self

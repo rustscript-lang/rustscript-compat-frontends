@@ -1673,6 +1673,10 @@ pub(super) fn seal_source(
         }
         if matches!(unit.chunk().body.stmts.as_slice(), [ast::Stmt::Do { .. }, ast::Stmt::Call { .. }, ast::Stmt::Do { body, .. }, ast::Stmt::Return { .. }] if body.stmts.is_empty())
         {
+            if matches!(&unit.chunk().body.stmts[0], ast::Stmt::Do { body, .. } if body.stmts.len() == 6)
+            {
+                return userdata_callable::seal_table_exclusion(&unit, catalog, profile);
+            }
             return userdata_callable::seal_handoff(&unit, catalog, profile);
         }
         if matches!(
@@ -3732,6 +3736,11 @@ fn validate_sites_and_calls(
                     }
                 }
             }
+            if let Some(setup) = &install.shared_table {
+                // The attachment's import follows the unchanged handoff prefix.
+                mark_block_calls(unit, draft, setup, &mut referenced)?;
+                validate_block_exprs(unit, draft, setup)?;
+            }
         }
         None => {}
     }
@@ -3995,7 +4004,7 @@ fn mark_call(
             PlanErrorKind::CallOwnerMismatch { call: id },
         ));
     }
-    // Records are in evaluation order, which is also import first-use order.
+    // Follow the seal's call-record order, which drives import projection.
     if *next != ordinal {
         return Err(error(
             unit,
