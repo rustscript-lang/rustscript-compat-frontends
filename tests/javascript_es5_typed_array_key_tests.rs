@@ -139,6 +139,34 @@ fn typed_array_ordinary_keys_preserve_object_identity() {
 }
 
 #[test]
+fn typed_array_owned_length_and_subarray_publish_independent_named_rows() {
+    run(r#"
+"use strict";
+var a = new Uint8Array(4);
+var rhs = {calls: 0, valueOf: function () { this.calls++; return 31; }};
+a[1] = 7;
+a["01"] = rhs;
+if (a["01"] !== rhs || rhs.calls !== 0 || a[1] !== 7) throw "owned named write";
+if (Object.keys(a).join("|") !== "0|1|2|3|01") throw "owned key order";
+
+var sub = a.subarray(1, 3);
+if (sub.buffer !== a.buffer || sub[0] !== 7) throw "subarray backing";
+if (sub["01"] !== undefined) throw "subarray inherited source rows";
+sub["01"] = 29;
+sub[0] = 12;
+if (sub["01"] !== 29 || a["01"] !== rhs || a[1] !== 12) throw "subarray rows and bytes";
+if (Object.keys(sub).join("|") !== "0|1|01") throw "subarray key order";
+
+var p = {inherited: 13};
+if (Object.setPrototypeOf(a, p) !== a) throw "owned prototype identity";
+if (Object.getPrototypeOf(a) !== p || a.inherited !== 13) throw "owned prototype change";
+if (a["01"] !== rhs || rhs.calls !== 0) throw "owned rows after prototype change";
+if (Object.getPrototypeOf(sub) !== Uint8Array.prototype || sub["01"] !== 29) throw "subarray independence";
+true;
+"#.into());
+}
+
+#[test]
 fn typed_array_object_keys_lists_indices_then_enumerable_own_names() {
     run(r#"
 var a = new Uint8Array(new ArrayBuffer(4));

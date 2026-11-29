@@ -12,9 +12,9 @@
 //!   ordinary guest error value.
 //! * `new Object()`, `new Error("boom")` and `new Date(0)` keep the
 //!   catalog-free compile: no `typescript::throw_error` entry is required.
-//! * No TypedArray construction is provable: the admitted constructor takes
-//!   an ArrayBuffer object as its one actual, so zero actuals and numeric
-//!   literals are the guest TypeError "unsupported object class". Every one
+//! * No TypedArray construction is provable. Uint8Array now admits an owned
+//!   numeric length while the other eight classes still answer a numeric
+//!   actual with the guest TypeError "unsupported object class". Every one
 //!   of the nine routes therefore keeps the channel.
 //! * A proven Array literal (`new Array()`, `new Array(1,2)`) and a proven
 //!   ArrayBuffer length (`new ArrayBuffer(8)`) keep the catalog-free compile,
@@ -262,11 +262,14 @@ fn a5_caught_array_buffer_length_is_the_guest_range_error() {
 
 #[test]
 fn a6_caught_typed_array_argument_is_the_guest_error() {
-    // The admitted typed-array construction takes a buffer object as its first
-    // actual only, so a numeric actual is the guest TypeError
-    // "unsupported object class", not a RangeError. The route judgement is
-    // unaffected: either way the construction answers the Script with `Err`.
-    assert_catch_mask("new Uint8Array(-1);", 24.0);
+    // Uint8Array now converts a primitive first actual as an owned length, so
+    // -1 is the catchable RangeError "invalid array index". The route
+    // judgement is unaffected: either way the construction answers the Script
+    // with `Err`.
+    assert_catch_mask("new Uint8Array(-1);", 5.0);
+    // The other eight classes still reject a numeric actual with the guest
+    // TypeError "unsupported object class" (8 + 16).
+    assert_catch_mask("new Int8Array(-1);", 24.0);
 }
 
 #[test]
@@ -305,11 +308,11 @@ fn b2_literal_element_list_is_proven() {
 
 #[test]
 fn b3_literal_typed_array_argument_keeps_the_channel() {
-    // No TypedArray shape is a proven-safe construction: the admitted
-    // constructor requires an ArrayBuffer object as its first actual, so
-    // zero actuals and the numeric literal are both the guest TypeError
-    // "unsupported object class" (prelude/typed_array.rs). The route must
-    // keep the Script channel for all nine element classes.
+    // No TypedArray shape is a proven-safe construction: Uint8Array still
+    // answers a negative or oversized owned length with a guest RangeError,
+    // and the other eight classes still answer any numeric actual with the
+    // guest TypeError "unsupported object class" (prelude/typed_array.rs).
+    // The route must keep the Script channel for all nine element classes.
     for element in [
         "Uint8Array",
         "Int8Array",
@@ -449,18 +452,22 @@ fn b9_function_local_direct_array_buffer_quota_is_fatal() {
 
 #[test]
 fn c1_typed_array_constructs_use_the_script_throw_channel() {
-    // With the adapter installed, the zero-argument and numeric-literal
-    // TypedArray constructions publish the ordinary uncaught guest throw and
-    // are catchable as the guest TypeError "unsupported object class" (8+16).
-    // Without the route's channel they would abort with a host assertion
-    // instead.
-    for source in ["new Uint8Array();", "new Uint8Array(4);"] {
+    // With the adapter installed, a negative owned Uint8 length publishes the
+    // ordinary uncaught guest RangeError and is catchable as "invalid array
+    // index" (1 + 4). The other eight classes keep the guest TypeError
+    // "unsupported object class" (8 + 16). Without the route's channel both
+    // would abort with a host assertion instead.
+    for (source, mask) in [
+        ("new Uint8Array(-1);", 5.0),
+        ("new Int8Array(4);", 24.0),
+        ("new Float64Array(4);", 24.0),
+    ] {
         let error = run_error(source);
         assert!(
             error.contains("uncaught JavaScript throw"),
             "{source} must publish the guest throw: {error}"
         );
-        assert_catch_mask(source, 24.0);
+        assert_catch_mask(source, mask);
     }
 }
 
@@ -486,5 +493,209 @@ fn c2_array_length_proof_boundary_is_4096() {
     assert!(
         compile.contains("typescript::throw_error"),
         "{source} must name the adapter: {compile}"
+    );
+}
+
+// -------------------------------- owned Uint8 quota vs. realm demand --
+#[test]
+fn b10_owned_uint8_safe_length_ignores_unknown_tail_for_the_quota() {
+    // The owned backing quota only reads the first actual. The safe literal 4
+    // proves the backing inside the byte budget, and a trailing actual is
+    // evaluated without being converted, so it cannot reach the fatal quota.
+    // The ArrayBuffer realm is still installed for the owned backing's
+    // prototype pair; that realm fact must not demand the fatal adapter by
+    // itself.
+    // The runtime `.buffer.byteLength === 4` receipt lives in the owned
+    // interpreter suite: a Script-level call would open the uncaught-throw
+    // channel and legitimately require the adapter for another reason.
+    let source = "function f(x){ return new Uint8Array(4, x); }";
+    parse_without_throw_error(source)
+        .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
+    compile_without_throw_error(source)
+        .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
+}
+
+#[test]
+fn b11_owned_uint8_first_actual_keeps_the_quota_gate() {
+    // The first actual is the only owned-length input: a proven 32769 and an
+    // unknown variable both need the fatal quota adapter, and the separate
+    // owned route must name its own adapter classification.
+    for source in [
+        "function f(x){ return new Uint8Array(32769, x); }",
+        "function f(x){ return new Uint8Array(x); }",
+    ] {
+        let error = compile_without_throw_error(source)
+            .expect_err("an unproven owned length needs the fatal quota adapter");
+        assert!(
+            error.contains("JavaScript Uint8Array quota handling"),
+            "{source} must classify the owned quota: {error}"
+        );
+        assert!(
+            !error.contains("JavaScript ArrayBuffer quota handling"),
+            "{source} must not classify the realm install as a public ArrayBuffer quota: {error}"
+        );
+    }
+    // A function-local ArrayBuffer alias still needs the public ArrayBuffer
+    // quota adapter when its first actual is unproven.
+    let source = "function f(x){ var B = ArrayBuffer; return new B(x); }";
+    let error = compile_without_throw_error(source)
+        .expect_err("a function-local ArrayBuffer alias needs the fatal quota adapter");
+    assert!(
+        error.contains("JavaScript ArrayBuffer quota handling"),
+        "{source} must classify the public ArrayBuffer quota: {error}"
+    );
+    // A script-level alias used from a function body stays a conservative
+    // refusal (free-variable capture), never a catalog-free construction.
+    let source = "var B = ArrayBuffer; function f(x){ return new B(x); }";
+    compile_without_throw_error(source)
+        .expect_err("a captured ArrayBuffer alias must stay refused");
+}
+
+#[test]
+fn b12_owned_uint8_first_actual_domain_matches_the_runtime() {
+    // The owned route converts only the first actual, truncates toward zero,
+    // and decides the guest index domain before the byte quota. These domains
+    // therefore keep the catalog-free compile in a deferred body.
+    for source in [
+        "function f(){ return new Uint8Array().length; }",
+        "function f(){ return new Uint8Array(undefined).length; }",
+        "function f(){ return new Uint8Array(null).length; }",
+        "function f(){ return new Uint8Array(false).length; }",
+        "function f(){ return new Uint8Array(true).length; }",
+        "function f(){ return new Uint8Array(NaN).length; }",
+        "function f(){ return new Uint8Array(\"junk\").length; }",
+        "function f(){ return new Uint8Array(32768).length; }",
+        "function f(){ return new Uint8Array(32768.9).length; }",
+        "function f(){ return new Uint8Array(-0.9).length; }",
+        // The guest index domain wins before the quota branch.
+        "function f(){ return new Uint8Array(-1).length; }",
+        "function f(){ return new Uint8Array(-1.9).length; }",
+        "function f(){ return new Uint8Array(Infinity).length; }",
+        "function f(){ return new Uint8Array(-Infinity).length; }",
+        "function f(){ return new Uint8Array(1073741824).length; }",
+        "function f(){ return new Uint8Array(1073741825).length; }",
+    ] {
+        parse_without_throw_error(source)
+            .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
+    }
+    // The fatal quota range still demands its own adapter classification.
+    for source in [
+        "function f(){ return new Uint8Array(32769).length; }",
+        "function f(){ return new Uint8Array(32769.9).length; }",
+        "function f(){ return new Uint8Array(40000).length; }",
+        "function f(){ return new Uint8Array(1073741823).length; }",
+        "function f(x){ return new Uint8Array(x).length; }",
+    ] {
+        let error = parse_without_throw_error(source)
+            .expect_err("a quota-range owned length needs the fatal adapter");
+        assert!(
+            error.contains("JavaScript Uint8Array quota handling"),
+            "{source} must classify the owned quota: {error}"
+        );
+    }
+}
+
+// ------------------- catch handler lexical scope vs. the fatal quota --
+
+/// The catch parameter shadows the builtin `NaN`, so the first actual is the
+/// captured number and emission reads a reachable fatal quota. The scan must
+/// enter the same catch scope validation and emission use; answering from
+/// the enclosing function scope would mistake the spelling for the builtin
+/// NaN and conclude that the quota branch is unreachable.
+const CATCH_SHADOW_NAN_QUOTA: &str = "function f() {\
+     try { throw 32769; }\
+     catch (NaN) {\
+       try { new ArrayBuffer(NaN); }\
+       catch (e) { return 1; }\
+     }\
+     return 0;\
+   }";
+
+#[test]
+fn d1_catch_shadowed_nan_needs_the_public_array_buffer_quota_adapter() {
+    // No Script-position call or throw: the only adapter demand is the
+    // reachable public ArrayBuffer quota, so the missing-catalog refusal
+    // carries that classification and not the uncaught-throw one.
+    let error = compile_without_throw_error(CATCH_SHADOW_NAN_QUOTA)
+        .expect_err("the captured NaN must make the public ArrayBuffer quota reachable");
+    assert!(
+        error.contains("JavaScript ArrayBuffer quota handling"),
+        "the refusal must be classified as the public ArrayBuffer quota: {error}"
+    );
+    assert!(
+        !error.contains("JavaScript Uint8Array quota handling"),
+        "the public route must not be classified as the owned Uint8 quota: {error}"
+    );
+}
+
+#[test]
+fn d2_catch_shadowed_nan_quota_is_a_fatal_host_error() {
+    let source = format!("{CATCH_SHADOW_NAN_QUOTA}\nf();");
+    let error = run_error(&source);
+    assert!(
+        error.contains("HostError(\"array buffer length exceeds host quota\")"),
+        "the captured 32769 must reach the fatal host quota: {error}"
+    );
+    assert!(
+        !error.contains("uncaught JavaScript throw"),
+        "no guest catch may observe the fatal quota: {error}"
+    );
+}
+
+#[test]
+fn d3_catch_handler_scope_restores_after_the_handler() {
+    // After the handler the function scope is back: `NaN` is the builtin
+    // again, so this construction cannot reach the fatal quota. A scan that
+    // leaks the catch scope past the handler refuses this source.
+    let source = "function f() {\
+        try { throw 1; } catch (NaN) { }\
+        new ArrayBuffer(NaN);\
+        return 0;\
+    }";
+    compile_without_throw_error(source)
+        .unwrap_or_else(|error| panic!("the handler scope must end at the handler: {error}"));
+}
+
+#[test]
+fn d4_nested_catch_handlers_resolve_their_own_scopes() {
+    // The inner handler body resolves `NaN` through its own catch scope and
+    // then the outer catch binding, so the first actual is unproven. The
+    // enclosing function scope would still spell the builtin NaN.
+    let source = "function f() {\
+        try { throw 1; } catch (NaN) {\
+          try { throw 2; } catch (e) { new ArrayBuffer(NaN); }\
+        }\
+        return 0;\
+    }";
+    let error = compile_without_throw_error(source)
+        .expect_err("the inner handler must resolve NaN through the outer catch binding");
+    assert!(
+        error.contains("JavaScript ArrayBuffer quota handling"),
+        "the nested handler must reach the public ArrayBuffer quota: {error}"
+    );
+}
+
+#[test]
+fn d5_catch_parameter_shadowing_array_buffer_is_not_the_builtin_route() {
+    // The inner catch parameter shadows the callee spelling, so the scan must
+    // not classify this `new` as the builtin public ArrayBuffer route. The
+    // source-construction slice itself refuses a catch parameter as callee,
+    // but the refusal must stay that admitted-shape diagnostic and must not
+    // become a false fatal-quota demand for the builtin route.
+    let source = "function f(x) {\
+        try { throw 1; } catch (e) {\
+          try { throw 2; } catch (ArrayBuffer) { new ArrayBuffer(x); }\
+        }\
+        return 0;\
+    }";
+    let error = compile_without_throw_error(source)
+        .expect_err("a catch parameter is not an admitted source constructor");
+    assert!(
+        error.contains("unsupported JavaScript ES5 P0 primitive expression"),
+        "the shadowed callee must keep the source-construct refusal: {error}"
+    );
+    assert!(
+        !error.contains("JavaScript ArrayBuffer quota handling"),
+        "the shadowed callee must not be classified as the builtin public route: {error}"
     );
 }
