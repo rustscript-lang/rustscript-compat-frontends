@@ -490,8 +490,16 @@ fn seal_invocation_stage<'a>(
     };
     let handoff = empty_do_marker(&mut host, handoff, 1)?;
     let invoke = empty_do_marker(&mut host, invoke, 2)?;
-    let child_metatable_write = matches!(stage, FinalizerStage::ChildMetatableWrite)
-        || (keep.is_some() && has_child_metatable_write_body(body));
+    let body_writes_child_metatable = keep.is_some() && has_child_metatable_write_body(body);
+    // The settled-fresh suffix imports the child getter before its allocation,
+    // so the write is part of that stage's shape. The earlier keep stages stay
+    // readable without it.
+    if matches!(stage, FinalizerStage::SettledFresh) && !body_writes_child_metatable {
+        let at = body.stmts.get(1).map_or(body.span, stmt_span);
+        return Err(host.unsupported_stmt(at, "settled fresh requires the child metatable write"));
+    }
+    let child_metatable_write =
+        matches!(stage, FinalizerStage::ChildMetatableWrite) || body_writes_child_metatable;
     let retained_metatable = if let Some(keep) = keep {
         let [_, _, _, _, alias @ Stmt::Assign { .. }] = body.stmts.as_slice() else {
             return Err(host.unsupported_stmt(body.span, "exact metatable root assignment"));

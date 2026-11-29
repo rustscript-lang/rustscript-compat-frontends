@@ -487,6 +487,26 @@ fn settled_fresh_source_seal_refuses_missing_edge_and_false_proxy() {
             "{from} -> {to}: {error}"
         );
     }
+    // The settled-fresh stage alone consumes the getter import prefix, so a
+    // callable without the child metatable write must be refused at plan
+    // time instead of surviving to the first callback dispatch.
+    let removed = "getmetatable(proxy)[1] = proxy\n";
+    assert!(
+        original.contains(removed),
+        "fixture lost the child metatable write"
+    );
+    let without_write = original.replacen(removed, "", 1);
+    assert!(!without_write.contains(removed));
+    fs::write(&path, without_write).unwrap();
+    let error = compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+        .err()
+        .expect("settled fresh source without the child write was accepted");
+    assert!(
+        error
+            .to_string()
+            .contains("settled fresh requires the child metatable write"),
+        "child write removed: {error}"
+    );
 }
 
 #[test]
