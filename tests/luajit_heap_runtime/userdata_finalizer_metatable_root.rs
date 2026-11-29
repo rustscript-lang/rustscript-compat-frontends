@@ -943,3 +943,404 @@ fn issuance_refuses_altered_guest_root_suffix() {
         }
     }
 }
+
+fn second_handoff_fixture() -> PathBuf {
+    fixture(true).with_file_name("finalizer-settled-fresh-handoff.lua")
+}
+
+fn second_handoff_call(code: &[super::float_producer::Insn<'_>], select: usize) -> usize {
+    let [index] = code
+        .iter()
+        .enumerate()
+        .filter_map(|(i, insn)| {
+            (i > select && insn.op == OpCode::Call && insn.args == [7, 0, 1]).then_some(i)
+        })
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("one second handoff call after the selecting scan")
+    };
+    index
+}
+
+#[test]
+fn second_handoff_roots_only_the_fresh_userdata_without_a_callback() {
+    let source = second_handoff_fixture();
+    let output = Command::new(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, b"vm halted\nstack: []\n");
+
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    assert_eq!(program.imports.len(), 16, "the handoff import is reused");
+    assert_eq!(
+        program.imports[7].name,
+        "lua_internal::finish_finalizer_handoff"
+    );
+    let code = decode(&program);
+    let select = exact_call(&code, [15, 0, 1]);
+    let second = second_handoff_call(&code, select);
+    assert_eq!(
+        code.iter()
+            .filter(|i| { i.op == OpCode::Call && i.args == [7, 0, 1] && i.ip > code[select].ip })
+            .count(),
+        1,
+        "one second handoff call"
+    );
+    let issue = code[exact_call(&code, [8, 0, 1])].ip;
+    let alloc = code[exact_call(&code, [13, 0, 3])].ip;
+    let clear = code[exact_call(&code, [14, 0, 2])].ip;
+    let select_ip = code[select].ip;
+    let handoff = second;
+    let handoff_ip = code[handoff].ip;
+    let handoff_next_ip = code[handoff + 1].ip;
+    assert!(alloc < clear && clear < select_ip && select_ip < handoff_ip);
+    let prior = emit(
+        &Scratch::new(),
+        &fixture(true).with_file_name("finalizer-settled-fresh-select.lua"),
+    );
+    let prior_code = decode(&prior);
+    let prior_select = exact_call(&prior_code, [15, 0, 1]);
+    let kept = code[prior_select + 1].ip;
+    assert_eq!(kept, prior_code[prior_select + 1].ip);
+    assert_eq!(&program.code[..kept], &prior.code[..kept]);
+    assert_eq!(
+        code.iter().filter(|i| i.op == OpCode::CallValue).count(),
+        1,
+        "the second publication never dispatches a second callback"
+    );
+    let arg = &code[handoff - 1];
+    assert_eq!(arg.op, OpCode::Ldc);
+    assert_eq!(program.constants[arg.addr()], Value::Float(7.0));
+    // The exact suffix ends the root: discard the Null result of the handoff
+    // call, then Ret. No guest instruction follows the second handoff.
+    let discard = &code[handoff + 1];
+    assert_eq!((discard.op, discard.args.len()), (OpCode::Stloc, 1));
+    // Core may emit synthetic Null local clears between the discarded result
+    // and the root Ret. Nothing else is admitted after the second handoff.
+    let mut at = handoff + 2;
+    while at < code.len() && code[at].op != OpCode::Ret {
+        assert_eq!(code[at].op, OpCode::Ldc, "unexpected guest instruction");
+        assert_eq!(program.constants[code[at].addr()], Value::Null);
+        assert_eq!(code[at + 1].op, OpCode::Stloc);
+        at += 2;
+    }
+    assert_eq!(code[at].op, OpCode::Ret);
+    let first_handoff = code
+        .iter()
+        .position(|i| i.op == OpCode::Call && i.args == [7, 0, 1])
+        .expect("the first handoff call");
+    let first_ignored = &code[first_handoff + 1];
+    assert_eq!(first_ignored.op, OpCode::Stloc);
+    assert_eq!(
+        discard.slot(),
+        first_ignored.slot(),
+        "the same discarded-result slot"
+    );
+
+    let mut vm = bind(program);
+    pause(&mut vm, issue, 0);
+    let first = snapshot(&mut vm);
+    let original = first.action.userdata;
+    let closure = match first.action.action {
+        heap::PendingFinalizerAction::Closure(closure) => closure,
+        _ => panic!("the first publication is a direct closure"),
+    };
+    assert_eq!(first.action.roots_written, 2);
+    let old_frame = first.frame;
+
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, alloc, 0);
+    assert_eq!(state(&mut vm), Some("Retired"));
+    let (metatable, old_raw) = {
+        let mut host = vm.host_context();
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        let metatable = graph.userdata_metatable(original).unwrap().unwrap();
+        assert_eq!(graph.finalizer_flags(original).unwrap(), (false, true));
+        assert!(graph.userdata_alive(original));
+        assert_eq!(
+            graph.slot_generation(original.slot()),
+            Some(original.generation())
+        );
+        assert_eq!(graph.stats().collections, 2);
+        assert_eq!(graph.stats().live_roots, 0);
+        assert_eq!(graph.current_frame(), None);
+        (metatable, graph.published_userdata_token(original).unwrap())
+    };
+
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, clear, 0);
+    let (fresh, fresh_raw, original_scan) = {
+        let mut host = vm.host_context();
+        let fresh = host_owner::userdata_local_tokens(&host)[&7];
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_ne!(fresh, original);
+        assert_eq!(graph.userdata_metatable(fresh).unwrap(), Some(metatable));
+        assert_eq!(graph.finalizer_flags(fresh).unwrap(), (false, false));
+        assert_eq!(
+            graph.number_userdata(metatable, 1.0).unwrap(),
+            Some(original)
+        );
+        assert_eq!(graph.stats().collections, 2);
+        let raw = graph.published_userdata_token(fresh).unwrap();
+        let scan = graph.scan_meter();
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+        (fresh, raw, scan)
+    };
+
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, handoff_ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshPublished"));
+    assert_eq!(vm.call_depth(), 0);
+    {
+        let mut host = vm.host_context();
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 1);
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            1
+        );
+        let tail = heap::saved_tail_state(&mut host).unwrap().unwrap();
+        assert_eq!(tail.phase, heap::SavedTailPhase::Release);
+        assert_eq!(tail.cursor, 0);
+        assert!(tail.dead_len >= 1, "the settled original awaits Release");
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        let scan = graph.scan_meter();
+        assert_eq!(
+            scan.pending_finalizers_selected - original_scan.pending_finalizers_selected,
+            1
+        );
+        assert_eq!(graph.finalizer_flags(fresh).unwrap(), (true, false));
+        assert_eq!(graph.finalizer_flags(original).unwrap(), (false, true));
+        assert!(graph.userdata_alive(original));
+        assert_eq!(
+            graph.slot_generation(original.slot()),
+            Some(original.generation())
+        );
+        assert_eq!(graph.stats().collections, 2);
+        assert_eq!(graph.stats().live_roots, 0);
+        assert_eq!(graph.current_frame(), None);
+        assert_eq!(
+            graph.pending_finalizer_records(),
+            [(fresh_raw, fresh.slot(), fresh.generation())]
+        );
+        assert_eq!(
+            host.borrow_resource_with_key::<heap::LuaUserdataResource>(
+                ResourceHandle::from_raw(fresh_raw).unwrap(),
+                &heap::LuaUserdataResource::key(),
+            )
+            .unwrap()
+            .get()
+            .userdata(),
+            fresh
+        );
+        assert_closed(
+            host.borrow_resource_with_key::<heap::LuaUserdataResource>(
+                ResourceHandle::from_raw(old_raw).unwrap(),
+                &heap::LuaUserdataResource::key(),
+            )
+            .err()
+            .unwrap(),
+        );
+    }
+
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, handoff_next_ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshHandedOff"));
+    assert_ne!(state(&mut vm), Some("Completed"));
+    assert_eq!(vm.call_depth(), 0);
+    assert!(
+        vm.stack().iter().all(|value| *value == Value::Null),
+        "only the discarded handoff result is pending: {:?}",
+        vm.stack()
+    );
+    {
+        let mut host = vm.host_context();
+        assert!(heap::saved_tail_state(&mut host).unwrap().is_none());
+        assert!(heap::saved_mark_query(&host).is_none());
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            0
+        );
+        assert!(host_owner::finalizer_handoff(&host).is_none());
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(graph.stats().collections, 3);
+        assert_eq!(
+            graph.scan_meter().pending_finalizers_selected,
+            original_scan.pending_finalizers_selected + 1,
+            "Release and Roots do not select again"
+        );
+        assert!(!graph.userdata_alive(original));
+        assert_eq!(
+            graph.slot_generation(original.slot()),
+            Some(original.generation() + 1)
+        );
+        assert_eq!(graph.finalizer_flags(fresh).unwrap(), (false, true));
+        assert_eq!(
+            host.borrow_resource_with_key::<heap::LuaUserdataResource>(
+                ResourceHandle::from_raw(fresh_raw).unwrap(),
+                &heap::LuaUserdataResource::key(),
+            )
+            .unwrap()
+            .get()
+            .userdata(),
+            fresh
+        );
+        let frame = graph.current_frame().expect("fresh owner root frame");
+        assert_ne!(frame.parts().1, old_frame.parts().1);
+        assert_eq!(graph.stats().live_roots, 2);
+        assert_eq!(graph.rooted_userdata(frame, 0).unwrap(), Some(fresh));
+        assert_eq!(graph.rooted_closure(frame, 1).unwrap(), Some(closure));
+        assert_eq!(
+            graph.named_closure_edge(metatable, "__gc").unwrap(),
+            closure
+        );
+        assert_eq!(
+            graph.closure_callable(closure).unwrap().kind,
+            vm::CallableKind::FunctionItem
+        );
+        assert!(
+            first
+                .issued
+                .ptr_eq(&Arc::downgrade(&graph.closure_callable(closure).unwrap())),
+            "the rooted closure is the first callback's issued callable"
+        );
+    }
+
+    vm.recharge_fuel(128).unwrap();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.call_depth(), 0);
+    assert!(vm.stack().is_empty());
+    assert_eq!(state(&mut vm), Some("FreshHandedOff"));
+    let mut host = vm.host_context();
+    assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+    assert_eq!(
+        heap::pending_finalizer_published_count(&mut host).unwrap(),
+        0
+    );
+    let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+    assert_eq!(graph.stats().collections, 3);
+    assert_eq!(graph.stats().live_roots, 2);
+}
+
+#[test]
+fn settled_fresh_handoff_source_seal_requires_the_empty_marker() {
+    let original = fs::read_to_string(second_handoff_fixture()).unwrap();
+    let scratch = Scratch::new();
+    let path = scratch.0.join("off-seal-second-handoff.lua");
+    let marker = "collectgarbage(\"collect\")\ndo end\nreturn";
+    assert!(original.contains(marker));
+    for (from, to) in [
+        (
+            "collectgarbage(\"collect\")\ndo end\nreturn",
+            "collectgarbage(\"collect\")\ndo local extra = 0 end\nreturn",
+        ),
+        (
+            "collectgarbage(\"collect\")\ndo end\nreturn",
+            "collectgarbage(\"collect\")\ndo do end end\nreturn",
+        ),
+        (
+            "collectgarbage(\"collect\")\ndo end\nreturn",
+            "collectgarbage(\"collect\")\ndo end\ndo end\nreturn",
+        ),
+        (
+            "collectgarbage(\"collect\")\ndo end\nreturn",
+            "collectgarbage(\"collect\")\ndo end\nreturn true",
+        ),
+        (
+            "collectgarbage(\"collect\")\ndo end\nreturn",
+            "collectgarbage(\"collect\")\nassert(true)\nreturn",
+        ),
+        (
+            "collectgarbage(\"collect\")\ndo end\nreturn",
+            "collectgarbage(\"collect\")\ndo end\nkeep[1] = nil\nreturn",
+        ),
+    ] {
+        let changed = original.replacen(from, to, 1);
+        assert_ne!(original, changed);
+        fs::write(&path, changed).unwrap();
+        let error = compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+            .err()
+            .expect("off-seal second handoff source was accepted");
+        assert!(
+            error.to_string().contains("Plan refusal"),
+            "{from:?} -> {to:?}: {error}"
+        );
+    }
+    // Dropping the marker restores the earlier select-only source exactly;
+    // that program stays valid under its own stage.
+    let select_only =
+        fs::read_to_string(fixture(true).with_file_name("finalizer-settled-fresh-select.lua"))
+            .unwrap();
+    assert_eq!(
+        original.replacen("do end\nreturn", "return", 1),
+        select_only
+    );
+}
+
+#[test]
+fn altered_second_handoff_suffix_is_refused_before_the_first_callback() {
+    let source = second_handoff_fixture();
+    let original = emit(&Scratch::new(), &source);
+    let code = decode(&original);
+    let issue = code[exact_call(&code, [8, 0, 1])].ip;
+    let select = exact_call(&code, [15, 0, 1]);
+    let handoff = second_handoff_call(&code, select);
+    let one = u32::try_from(
+        original
+            .constants
+            .iter()
+            .position(|v| *v == Value::Float(1.0))
+            .unwrap(),
+    )
+    .unwrap();
+    // Another arity-one import is still not the canonical handoff call.
+    {
+        let (ip, replacement) = (code[handoff].ip + 1, 8);
+        let mut changed = original.clone();
+        changed.code[ip] = replacement;
+        let mut vm = bind(checked_program(&changed));
+        pause(&mut vm, issue, 0);
+        let before = snapshot(&mut vm);
+        expect_fault(
+            &mut vm,
+            "dispatch requires the sealed finalizer result consumer",
+        );
+        assert_eq!(
+            host_owner::finalizer_handoff(&vm.host_context()),
+            Some((before.action, before.frame))
+        );
+        let mut host = vm.host_context();
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            0
+        );
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(graph.stats().collections, 1);
+        assert_eq!(graph.stats().live_roots, 2);
+    }
+    // The argument must be the fresh local, never the original slot constant.
+    let mut changed = original.clone();
+    let arg_ip = code[handoff - 1].ip;
+    changed.code[arg_ip + 1..arg_ip + 5].copy_from_slice(&one.to_le_bytes());
+    let mut vm = bind(checked_program(&changed));
+    pause(&mut vm, issue, 0);
+    let before = snapshot(&mut vm);
+    expect_fault(
+        &mut vm,
+        "dispatch requires the sealed finalizer result consumer",
+    );
+    assert_eq!(
+        host_owner::finalizer_handoff(&vm.host_context()),
+        Some((before.action, before.frame))
+    );
+}

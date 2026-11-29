@@ -1159,6 +1159,12 @@ impl FinalizerPublication {
         self.metatable
     }
 
+    /// The exact raw Core token captured for this identity. It names the
+    /// resource lifetime only; it is not a guest value.
+    pub(super) fn raw(&self) -> u64 {
+        self.raw
+    }
+
     /// Revalidate in the idle phase, then give the exact direct closure a
     /// two-slot owner frame. On refusal the queue stays intact.
     pub(super) fn take_into_new_roots(
@@ -1546,6 +1552,20 @@ pub fn rooted_closure(
 #[cfg(test)]
 pub fn open_saved_mark_for_test(host: &mut HostContext) -> Result<(), HeapError> {
     with_heap(host, |heap| heap.open_private_step())
+}
+
+/// Total and published lengths of the parked finalizer queue. The published
+/// prefix is the subset one successful publication made consumable. This is a
+/// count read only; it does not touch the release tail, a root, or the scan
+/// meter.
+pub(super) fn pending_finalizer_watermark(host: &HostContext) -> Result<(usize, usize), HeapError> {
+    let heap = host
+        .scope_state::<LuaHeap>()
+        .ok_or(HeapError::SweepDenied)?;
+    Ok((
+        heap.pending_finalizer_count(),
+        heap.pending_finalizer_published_count(),
+    ))
 }
 
 /// Continues a published sweep this scope already saved. Does not install a
@@ -2178,6 +2198,19 @@ fn retired_token(error: &vm::HostContextError) -> bool {
                 | vm::resource::ResourceErrorCode::ResourceStale
         ),
         _ => false,
+    }
+}
+
+/// Reads one exact typed `lua.userdata` lifetime without taking a guest value.
+/// `true` means the Core resource already ended (closed or stale); a live
+/// token is `false`. A malformed handle or another key is a real error.
+pub(super) fn typed_userdata_closed(host: &HostContext, raw: u64) -> Result<bool, HeapError> {
+    let handle = vm::ResourceHandle::from_raw(raw).map_err(|_| HeapError::CarrierOutOfRange)?;
+    match host.borrow_resource_with_key::<LuaUserdataResource>(handle, &LuaUserdataResource::key())
+    {
+        Ok(_) => Ok(false),
+        Err(error) if retired_token(&error) => Ok(true),
+        Err(error) => Err(HeapError::from_scope(error)),
     }
 }
 

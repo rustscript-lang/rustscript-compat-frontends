@@ -520,6 +520,15 @@ impl<'a> Emitter<'a> {
                         line,
                     ));
                     self.instructions += 2;
+                    if let Some((call, span)) = fresh.handoff {
+                        let expr = self.call_expr(
+                            self.call(call)?,
+                            vec![binding_literal(fresh.local)],
+                            None,
+                        )?;
+                        self.push_ignored(expr, self.line(span)?)?;
+                        self.instructions += 1;
+                    }
                 }
             }
         }

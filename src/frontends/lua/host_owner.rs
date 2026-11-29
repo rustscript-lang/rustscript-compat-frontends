@@ -170,11 +170,41 @@ struct FreshSite {
     alloc_ip: usize,
     clear_ip: usize,
     select_ip: usize,
+    handoff: Option<FreshHandoffOffset>,
     metatable: TableRef,
     original: UserdataRef,
     local: u32,
     userdata: Option<UserdataRef>,
     cleared: bool,
+}
+
+/// One certified second-handoff call site after the selecting scan.
+#[derive(Clone, Copy)]
+struct FreshHandoffOffset {
+    post_ip: usize,
+}
+
+/// Identity-only proof that the first published object completed, was
+/// released from its owner frame, and still holds its original slot
+/// generation. It retains no heap authority.
+#[derive(Clone, Copy)]
+struct OriginalFinalizer {
+    local: u32,
+    frame: heap::RootFrameId,
+    publication: heap::FinalizerPublication,
+    action: heap::TakenPendingFinalizer,
+}
+
+/// The exact fresh identity and the certified suffix site recorded by the
+/// selecting scan. It keeps no queue or frame authority.
+#[derive(Clone, Copy)]
+struct FreshHandoffSite {
+    post_ip: usize,
+    local: u32,
+    metatable: TableRef,
+    original: UserdataRef,
+    fresh: UserdataRef,
+    original_frame_generation: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -204,7 +234,35 @@ enum FinalizerState {
         return_ip: usize,
         read_return_ip: Option<usize>,
     },
-    Retired(Option<RetainedRead>),
+    Retired {
+        read: Option<RetainedRead>,
+        original: OriginalFinalizer,
+    },
+    /// The selecting scan published the fresh object and the owner is parked
+    /// at Release cursor 0. Both identities are retained; no dispatch exists.
+    FreshPublished {
+        original: OriginalFinalizer,
+        publication: heap::FinalizerPublication,
+        site: FreshHandoffSite,
+    },
+    /// The parked sweep finished, so the release tail is gone, but the real
+    /// two-slot take has not committed. This is not Idle and not Release 0.
+    // The retained identity is the state contract; the later dispatch
+    // milestone is its first consumer.
+    #[allow(dead_code)]
+    FreshResumedPending {
+        original: OriginalFinalizer,
+        publication: heap::FinalizerPublication,
+        site: FreshHandoffSite,
+    },
+    /// The fresh action owns a two-slot frame. A callback is not authorized.
+    #[allow(dead_code)]
+    FreshHandedOff {
+        local: u32,
+        publication: heap::FinalizerPublication,
+        action: heap::TakenPendingFinalizer,
+        frame: heap::RootFrameId,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -235,6 +293,7 @@ struct FreshOffsets {
     alloc_ip: usize,
     clear_ip: usize,
     select_ip: usize,
+    handoff: Option<FreshHandoffOffset>,
     local: u32,
 }
 
@@ -735,6 +794,22 @@ fn collect_pending_finalizers(vm: &mut Vm, id: &Value) -> Result<Value, VmError>
 }
 
 fn finish_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
+    match vm
+        .host_context()
+        .scope_state::<RuntimeState>()
+        .map(|state| state.finalizer)
+    {
+        Some(FinalizerState::FreshPublished { .. }) => {
+            return finish_fresh_finalizer_handoff(vm, id);
+        }
+        Some(FinalizerState::FreshResumedPending { .. }) => {
+            return Err(fault("fresh handoff already consumed the parked sweep"));
+        }
+        Some(FinalizerState::FreshHandedOff { .. }) => {
+            return Err(fault("fresh finalizer already handed off"));
+        }
+        _ => {}
+    }
     let (local, publication, callable) = {
         let host = vm.host_context();
         let (local, publication) = match host
@@ -752,7 +827,7 @@ fn finish_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
                 | FinalizerState::CompletionIssued { .. }
                 | FinalizerState::Completed
                 | FinalizerState::RetirementReady { .. }
-                | FinalizerState::Retired(_),
+                | FinalizerState::Retired { .. },
             ) => {
                 return Err(fault("finalizer already handed off"));
             }
@@ -797,6 +872,180 @@ fn finish_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
     result.map(|_| ()).map_err(heap_fault)
 }
 
+// The second handoff is a distinct arm: the first publication is already
+// completed, released, and closed, while the fresh record is the only
+// published queue entry parked at Release cursor 0.
+fn finish_fresh_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
+    let (original, publication, site) = match vm
+        .host_context()
+        .scope_state::<RuntimeState>()
+        .map(|state| state.finalizer)
+    {
+        Some(FinalizerState::FreshPublished {
+            original,
+            publication,
+            site,
+        }) => (original, publication, site),
+        _ => {
+            return Err(fault(
+                "fresh handoff requires the sealed second publication",
+            ));
+        }
+    };
+    if vm.call_depth() != 1 || vm.ip() != site.post_ip {
+        return Err(fault(
+            "fresh handoff requires the recorded post-publication site",
+        ));
+    }
+    if userdata_id(id)? != site.local || publication.userdata() != site.fresh {
+        return Err(fault(
+            "fresh handoff requires the published fresh userdata ID",
+        ));
+    }
+    if original.publication.metatable() != publication.metatable()
+        || original.publication.closure() != publication.closure()
+    {
+        return Err(fault("fresh handoff requires the shared finalizer graph"));
+    }
+    let callable = {
+        let host = vm.host_context();
+        let heap = checked_heap(&host)?;
+        if checked_userdata_local(&host, heap, id)? != site.fresh
+            || heap
+                .published_userdata_token(site.fresh)
+                .map_err(heap_fault)?
+                != publication.raw()
+            || heap.userdata_metatable(site.fresh).map_err(heap_fault)? != Some(site.metatable)
+        {
+            return Err(fault("fresh handoff requires the published fresh token"));
+        }
+        // One published record, saved Release at cursor 0, no roots, and the
+        // exact raw token/metatable/closure graph travel with this snapshot.
+        publication.observe(&host).map_err(heap_fault)?;
+        check_original_finalizer(&host, original)?;
+        heap.closure_callable(publication.closure())
+            .map_err(heap_fault)?
+    };
+    require_issued_finalizer(vm, &callable)?;
+    drop(callable);
+
+    let mut host = vm.host_context();
+    if !matches!(
+        heap::resume_published_sweep(&mut host, u64::MAX).map_err(heap_fault)?,
+        heap::PublishedResume::Completed(_)
+    ) {
+        return Err(fault("fresh handoff did not finish the parked sweep"));
+    }
+    // The saved tail is gone from here on. Record the honest intermediate
+    // state before the real two-slot take, so a refused take is neither Idle
+    // nor a second Release-parked publication.
+    host.scope_state_mut::<RuntimeState>()
+        .expect("fresh handoff requires an installed owner")
+        .finalizer = FinalizerState::FreshResumedPending {
+        original,
+        publication,
+        site,
+    };
+    let (pending, published) = heap::pending_finalizer_watermark(&host).map_err(heap_fault)?;
+    if !fresh_handoff_resumed(&host, site, publication, pending, published)? {
+        return Err(fault(
+            "fresh handoff requires the completed release of the settled original",
+        ));
+    }
+    let result = publication.take_into_new_roots(&mut host);
+    match result {
+        Ok((action, frame)) => {
+            host.scope_state_mut::<RuntimeState>()
+                .expect("fresh handoff requires an installed owner")
+                .finalizer = FinalizerState::FreshHandedOff {
+                local: site.local,
+                publication,
+                action,
+                frame,
+            };
+            let (pending, published) =
+                heap::pending_finalizer_watermark(&host).map_err(heap_fault)?;
+            fresh_handoff_rooted(&host, site, publication, action, frame, pending, published)
+        }
+        Err(error) => Err(heap_fault(error)),
+    }
+}
+
+fn check_original_finalizer(
+    host: &HostContext<'_>,
+    original: OriginalFinalizer,
+) -> Result<(), VmError> {
+    let heap = checked_heap(host)?;
+    let userdata = original.publication.userdata();
+    let metatable = original.publication.metatable();
+    if original.action.userdata != userdata
+        || original.action.action
+            != heap::PendingFinalizerAction::Closure(original.publication.closure())
+        || original.action.roots_written != 2
+        || userdata_locals(host)?.0.get(&original.local) != Some(&userdata)
+        || heap.finalizer_flags(userdata).map_err(heap_fault)? != (false, true)
+        || !heap.userdata_alive(userdata)
+        || heap.userdata_metatable(userdata).map_err(heap_fault)? != Some(metatable)
+        || !heap::typed_userdata_closed(host, original.publication.raw()).map_err(heap_fault)?
+    {
+        return Err(fault("fresh handoff requires the settled first finalizer"));
+    }
+    Ok(())
+}
+
+fn fresh_handoff_resumed(
+    host: &HostContext<'_>,
+    site: FreshHandoffSite,
+    publication: heap::FinalizerPublication,
+    pending: usize,
+    published: usize,
+) -> Result<bool, VmError> {
+    let heap = checked_heap(host)?;
+    let old = site.original;
+    Ok((pending, published) == (1, 1)
+        && heap.stats().collections == 3
+        && heap.stats().live_roots == 0
+        && heap.current_frame().is_none()
+        && heap.finalizer_flags(site.fresh).map_err(heap_fault)? == (true, false)
+        && heap.pending_finalizer_records()
+            == [(
+                publication.raw(),
+                site.fresh.slot(),
+                site.fresh.generation(),
+            )]
+        && !heap.userdata_alive(old)
+        && !heap::typed_userdata_closed(host, publication.raw()).map_err(heap_fault)?)
+}
+
+fn fresh_handoff_rooted(
+    host: &HostContext<'_>,
+    site: FreshHandoffSite,
+    publication: heap::FinalizerPublication,
+    action: heap::TakenPendingFinalizer,
+    frame: heap::RootFrameId,
+    pending: usize,
+    published: usize,
+) -> Result<(), VmError> {
+    let heap = checked_heap(host)?;
+    if (pending, published) != (0, 0)
+        || action.userdata != site.fresh
+        || action.action != heap::PendingFinalizerAction::Closure(publication.closure())
+        || action.roots_written != 2
+        || heap.current_frame() != Some(frame)
+        || (heap.stats().root_slots, heap.stats().live_roots) != (2, 2)
+        || heap.rooted_userdata(frame, 0).map_err(heap_fault)? != Some(site.fresh)
+        || heap.rooted_closure(frame, 1).map_err(heap_fault)? != Some(publication.closure())
+        || heap.finalizer_flags(site.fresh).map_err(heap_fault)? != (false, true)
+        || frame.parts().1 == site.original_frame_generation
+        || heap::typed_userdata_closed(host, publication.raw()).map_err(heap_fault)?
+    {
+        return Err(fault(
+            "fresh handoff requires the fresh two-slot owner frame",
+        ));
+    }
+    Ok(())
+}
+
 fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>, VmError> {
     let id_local = userdata_id(id)?;
     let (callable, local, publication, action, frame) = {
@@ -816,7 +1065,10 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
                 | FinalizerState::CompletionIssued { .. }
                 | FinalizerState::Completed
                 | FinalizerState::RetirementReady { .. }
-                | FinalizerState::Retired(_),
+                | FinalizerState::Retired { .. }
+                | FinalizerState::FreshPublished { .. }
+                | FinalizerState::FreshResumedPending { .. }
+                | FinalizerState::FreshHandedOff { .. },
             ) => {
                 return Err(fault("finalizer dispatch already issued"));
             }
@@ -913,6 +1165,7 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
             alloc_ip: fresh.alloc_ip,
             clear_ip: fresh.clear_ip,
             select_ip: fresh.select_ip,
+            handoff: fresh.handoff,
             metatable: publication.metatable(),
             original: action.userdata,
             local: fresh.local,
@@ -1074,6 +1327,9 @@ fn completion_site(
             alloc_ip: return_ip + fresh.alloc_ip,
             clear_ip: return_ip + fresh.clear_ip,
             select_ip: return_ip + fresh.select_ip,
+            handoff: fresh.handoff.map(|handoff| FreshHandoffOffset {
+                post_ip: return_ip + handoff.post_ip,
+            }),
             local: fresh.local,
         });
         Some(return_ip + suffix.return_offset)
@@ -1444,15 +1700,52 @@ fn fresh_suffix<'a>(
     }
     tail = fresh_constant(program, rest, &Value::Float(1.0))?;
     tail = tail.strip_prefix(&[OpCode::Ceq as u8, OpCode::Call as u8, 0xa1, 0xff, 1])?;
+    // The exact second handoff is one optional call on the already-projected
+    // canonical import, with the fresh binding slot as its only argument.
+    let mut probe = tail;
+    skip_finalizer_clears(program, &mut probe, None)?;
+    let handoff = match fresh_constant(program, probe, &local) {
+        Some(after) => {
+            let after = after.strip_prefix(&[OpCode::Call as u8, 7, 0, 1])?;
+            check_handoff_import(program)?;
+            let post_ip = code_len - after.len();
+            let [store, _, rest @ ..] = after else {
+                return None;
+            };
+            if *store != OpCode::Stloc as u8 {
+                return None;
+            }
+            tail = rest;
+            Some(FreshHandoffOffset { post_ip })
+        }
+        None => None,
+    };
     Some((
         tail,
         FreshOffsets {
             alloc_ip,
             clear_ip,
             select_ip,
+            handoff,
             local: 7,
         },
     ))
+}
+
+fn check_handoff_import(program: &vm::Program) -> Option<()> {
+    if program.imports.len() != 16 {
+        return None;
+    }
+    let import = program.imports.get(7)?;
+    if import.name != Op::FinishFinalizerHandoff.name() || import.arity != 1 {
+        return None;
+    }
+    let catalog = catalog().ok()?;
+    let expected = HostImportSchema::from_function(
+        &catalog,
+        catalog.function(Op::FinishFinalizerHandoff.name())?,
+    );
+    (program.host_import_schemas().get(7)?.as_ref()? == &expected).then_some(())
 }
 
 fn read_suffix<'a>(
@@ -1645,7 +1938,7 @@ fn complete_rooted_finalizer(vm: &mut Vm, id: &Value, result: &Value) -> Result<
         Some(
             FinalizerState::Completed
             | FinalizerState::RetirementReady { .. }
-            | FinalizerState::Retired(_),
+            | FinalizerState::Retired { .. },
         ) => return Err(fault("finalizer already completed")),
         _ => return Err(fault("completion requires a finalizer dispatch")),
     };
@@ -1734,7 +2027,9 @@ fn retire_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
             return_ip,
             read_return_ip,
         }) => (local, publication, action, frame, return_ip, read_return_ip),
-        Some(FinalizerState::Retired(_)) => return Err(fault("finalizer roots already retired")),
+        Some(FinalizerState::Retired { .. }) => {
+            return Err(fault("finalizer roots already retired"));
+        }
         _ => return Err(fault("retirement requires sealed finalizer completion")),
     };
     if vm.call_depth() != 1 || vm.ip() != return_ip {
@@ -1748,32 +2043,40 @@ fn retire_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
     heap::with_heap(&mut host, |heap| heap.leave_roots(frame)).map_err(heap_fault)?;
     host.scope_state_mut::<RuntimeState>()
         .expect("retirement requires an installed owner")
-        .finalizer = FinalizerState::Retired(read_return_ip.map(|return_ip| RetainedRead {
-        return_ip,
-        metatable: publication.metatable(),
-        userdata: action.userdata,
-    }));
+        .finalizer = FinalizerState::Retired {
+        read: read_return_ip.map(|return_ip| RetainedRead {
+            return_ip,
+            metatable: publication.metatable(),
+            userdata: action.userdata,
+        }),
+        original: OriginalFinalizer {
+            local,
+            frame,
+            publication,
+            action,
+        },
+    };
     Ok(())
 }
 
-fn checked_fresh_site(vm: &mut Vm) -> Result<FreshSite, VmError> {
-    let site = vm
+fn checked_fresh_site(vm: &mut Vm) -> Result<(FreshSite, OriginalFinalizer), VmError> {
+    let (site, finalizer) = vm
         .host_context()
         .scope_state::<RuntimeState>()
-        .and_then(|state| state.fresh)
+        .map(|state| (state.fresh, state.finalizer))
         .ok_or_else(|| fault("fresh finalizer requires the sealed continuation"))?;
+    let site = site.ok_or_else(|| fault("fresh finalizer requires the sealed continuation"))?;
     if vm.call_depth() != 1 {
         return Err(fault("fresh finalizer requires the recorded root site"));
     }
-    if !matches!(
-        vm.host_context()
-            .scope_state::<RuntimeState>()
-            .map(|state| state.finalizer),
-        Some(FinalizerState::Retired(None))
-    ) {
-        return Err(fault("fresh finalizer requires retired original roots"));
-    }
-    Ok(site)
+    let original = match finalizer {
+        FinalizerState::Retired {
+            read: None,
+            original,
+        } => original,
+        _ => return Err(fault("fresh finalizer requires retired original roots")),
+    };
+    Ok((site, original))
 }
 
 fn alloc_fresh_finalizer_userdata(
@@ -1782,7 +2085,7 @@ fn alloc_fresh_finalizer_userdata(
     key: f64,
     id: &Value,
 ) -> Result<(), VmError> {
-    let site = checked_fresh_site(vm)?;
+    let (site, _) = checked_fresh_site(vm)?;
     if vm.ip() != site.alloc_ip
         || key != 1.0
         || userdata_id(id)? != site.local
@@ -1831,7 +2134,7 @@ fn alloc_fresh_finalizer_userdata(
 }
 
 fn clear_retained_finalizer_edge(vm: &mut Vm, table: &Value, key: f64) -> Result<(), VmError> {
-    let site = checked_fresh_site(vm)?;
+    let (site, _) = checked_fresh_site(vm)?;
     if vm.ip() != site.clear_ip || key != 1.0 || site.userdata.is_none() || site.cleared {
         return Err(fault("fresh edge deletion requires the recorded site"));
     }
@@ -1859,7 +2162,7 @@ fn clear_retained_finalizer_edge(vm: &mut Vm, table: &Value, key: f64) -> Result
 }
 
 fn select_fresh_finalizer(vm: &mut Vm, id: &Value) -> Result<Value, VmError> {
-    let site = checked_fresh_site(vm)?;
+    let (site, original) = checked_fresh_site(vm)?;
     if vm.ip() != site.select_ip || userdata_id(id)? != site.local || !site.cleared {
         return Err(fault("fresh selection requires the deleted guest edge"));
     }
@@ -1896,7 +2199,30 @@ fn select_fresh_finalizer(vm: &mut Vm, id: &Value) -> Result<Value, VmError> {
         return Err(fault("fresh selection did not park at Published"));
     }
     let count = publication.observe(&host).map_err(heap_fault)?;
-    host.scope_state_mut::<RuntimeState>().unwrap().fresh = None;
+    let fresh = site
+        .userdata
+        .ok_or_else(|| fault("fresh userdata missing"))?;
+    let state = host
+        .scope_state_mut::<RuntimeState>()
+        .expect("selection requires an installed owner");
+    state.fresh = None;
+    if let Some(handoff) = site.handoff {
+        // The certified suffix owns exactly one fresh handoff. Only that
+        // shape transitions out of Retired; the earlier select-only program
+        // keeps its established terminal state.
+        state.finalizer = FinalizerState::FreshPublished {
+            original,
+            publication,
+            site: FreshHandoffSite {
+                post_ip: handoff.post_ip,
+                local: site.local,
+                metatable: site.metatable,
+                original: site.original,
+                fresh,
+                original_frame_generation: original.frame.parts().1,
+            },
+        };
+    }
     Ok(Value::Float(count as f64))
 }
 
@@ -1907,7 +2233,9 @@ fn read_retained_finalizer_userdata(
 ) -> Result<Value, VmError> {
     let (depth, ip) = (vm.call_depth(), vm.ip());
     let host = vm.host_context();
-    let Some(FinalizerState::Retired(Some(read))) = host
+    let Some(FinalizerState::Retired {
+        read: Some(read), ..
+    }) = host
         .scope_state::<RuntimeState>()
         .map(|state| state.finalizer)
     else {
@@ -1960,7 +2288,10 @@ pub(crate) fn finalizer_completion_state(host: &HostContext<'_>) -> Option<&'sta
         FinalizerState::CompletionIssued { .. } => Some("CompletionIssued"),
         FinalizerState::Completed => Some("Completed"),
         FinalizerState::RetirementReady { .. } => Some("RetirementReady"),
-        FinalizerState::Retired(_) => Some("Retired"),
+        FinalizerState::Retired { .. } => Some("Retired"),
+        FinalizerState::FreshPublished { .. } => Some("FreshPublished"),
+        FinalizerState::FreshResumedPending { .. } => Some("FreshResumedPending"),
+        FinalizerState::FreshHandedOff { .. } => Some("FreshHandedOff"),
         _ => None,
     }
 }

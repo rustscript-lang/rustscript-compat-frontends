@@ -3864,6 +3864,16 @@ fn validate_sites_and_calls(
                         span,
                     )?;
                 }
+                if let Some((call, span)) = fresh.handoff {
+                    mark_call(
+                        unit,
+                        draft,
+                        &mut referenced,
+                        call,
+                        HostOrigin::Compiler(CompilerOp::FinishFinalizerHandoff),
+                        span,
+                    )?;
+                }
             }
         }
         None => {}
