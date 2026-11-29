@@ -2229,6 +2229,7 @@ fn fresh_suffix<'a>(
     // verbatim before the first dispatch can publish a fresh record. The
     // staged copy and the result may not name any protected slot.
     let mut completion_destination = None;
+    let mut staged_copy = None;
     let mut probe = tail;
     skip_callable_clears(program, &mut probe, None, Some(guard))?;
     let (dispatch, completion) = match fresh_constant(program, probe, &local) {
@@ -2244,6 +2245,7 @@ fn fresh_suffix<'a>(
             {
                 return None;
             }
+            staged_copy = Some(*staged);
             let [load, loaded, rest @ ..] = rest else {
                 return None;
             };
@@ -2335,16 +2337,14 @@ fn fresh_suffix<'a>(
     // completion store. The completion artifact ends here, so an absent probe
     // is not fatal; once the fresh binding constant is seen the rest of the
     // shape is strict and any mismatch refuses the whole suffix.
-    let retirement = if let (Some(_), Some(destination)) = (completion, completion_destination) {
+    let retirement = if let (Some(completion), Some(destination), Some(staged)) =
+        (completion, completion_destination, staged_copy)
+    {
         let mut probe = tail;
-        let marked = skip_callable_clears(
-            program,
-            &mut probe,
-            None,
-            Some(IssuedCallableGuard::binding_only()),
-        )
-        .is_some()
-            && fresh_constant(program, probe, &local).is_some();
+        let marked =
+            skip_retirement_clears(program, &mut probe, completion.result_slot, staged, guard)
+                .is_some()
+                && fresh_constant(program, probe, &local).is_some();
         if marked {
             let after = fresh_constant(program, probe, &local)?;
             let after = after.strip_prefix(&[OpCode::Call as u8, 10, 0, 1])?;
@@ -2648,6 +2648,30 @@ fn skip_callable_clears(
     })
 }
 
+// Core's liveness pass emits one `Ldc Null; Stloc` per local whose last use has
+// passed, and the scope exit that ends the completion marker clears the second
+// dispatch result only after the completion consumer read it by name. The
+// retirement tail therefore begins with those clears, and the dispatched result
+// is the only protected slot among them: the completion store has already
+// happened (this tail begins at its first byte), the certified read of the slot
+// is the consumer's own `Ldloc`, and the tail accepts nothing but null stores
+// and the fresh binding constant, so the retired value cannot be read again. The
+// staged callable copy and every root callable binding — including the dispatch
+// copy — are still live at the retirement `Call`, so a clear that names any of
+// those refuses the suffix exactly like the completion tail does with
+// `store_overwrites_issued_callable`.
+fn skip_retirement_clears(
+    program: &vm::Program,
+    tail: &mut &[u8],
+    consumed_result: u8,
+    staged: u8,
+    guard: IssuedCallableGuard,
+) -> Option<()> {
+    skip_finalizer_clears_where(program, tail, |dst| {
+        dst == staged || (dst != consumed_result && guard.protects(program, dst))
+    })
+}
+
 // A stored result is the same hazard as a synthetic clear: once the store
 // names a protected slot, the issued callable is gone before the second
 // handoff rechecks the root binding, and the parked fresh record is stranded
@@ -2709,7 +2733,7 @@ fn complete_rooted_finalizer(vm: &mut Vm, id: &Value, result: &Value) -> Result<
             | FinalizerState::RetirementReady { .. }
             | FinalizerState::Retired { .. },
         ) => return Err(fault("finalizer already completed")),
-        Some(FinalizerState::FreshCompleted { .. }) => {
+        Some(FinalizerState::FreshCompleted { .. } | FinalizerState::FreshRetired { .. }) => {
             return Err(fault("fresh finalizer already completed"));
         }
         _ => return Err(fault("completion requires a finalizer dispatch")),

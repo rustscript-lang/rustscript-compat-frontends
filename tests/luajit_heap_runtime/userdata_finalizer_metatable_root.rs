@@ -3685,3 +3685,160 @@ fn fresh_retirement_refuses_out_of_state_calls() {
         println!("fresh retirement refusal preserved the heap for {case}");
     }
 }
+
+// Core's liveness pass clears a local once its last use has passed, so the
+// second round's dispatched result is cleared by the scope exit that ends the
+// completion marker. The retirement tail accepts exactly that one clear: the
+// completion consumer already read the slot by name, and the certified tail is
+// a run of null stores followed by the fresh binding constant, so the retired
+// result cannot be read again. Every other protected slot — the staged callable
+// copy, the dispatch copy it shares, and the root callable binding — is still
+// live at the retirement call, and the same result clear placed before the
+// consumer read is refused rather than accepted.
+#[test]
+fn fresh_retirement_tail_refuses_a_clear_of_a_still_live_protected_slot() {
+    const SUFFIX: &str = "dispatch requires the sealed finalizer result consumer";
+    let source = fourth_marker_fixture();
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    let code = decode(&program);
+    let completion = fresh_completion(&code, &program);
+    let retirement = fresh_retirement(&code, &program, &completion);
+    let hidden = u8::try_from(program.root_callable_bindings[0].local_slot).unwrap();
+    let null = u32::try_from(
+        program
+            .constants
+            .iter()
+            .position(|value| *value == Value::Null)
+            .unwrap(),
+    )
+    .unwrap();
+    let clear = |slot: u8| {
+        let mut bytes = vec![OpCode::Ldc as u8];
+        bytes.extend_from_slice(&null.to_le_bytes());
+        bytes.push(OpCode::Stloc as u8);
+        bytes.push(slot);
+        bytes
+    };
+
+    // The shipped artifact keeps exactly two protected-adjacent clears: the
+    // shared ignored slot that receives the completion result, and the
+    // dispatched result the completion already consumed. Pin both so a later
+    // relaxation cannot silently widen the allowance.
+    let mut cleared = Vec::new();
+    let mut at = completion.store + 1;
+    while at < retirement.ldc {
+        assert_eq!(code[at].op, OpCode::Ldc);
+        assert_eq!(program.constants[code[at].addr()], Value::Null);
+        assert_eq!(code[at + 1].op, OpCode::Stloc);
+        cleared.push(code[at + 1].slot().unwrap());
+        at += 2;
+    }
+    assert_eq!(
+        cleared,
+        vec![completion.destination, completion.result],
+        "the retirement tail clears the completion destination and the \
+         already-consumed dispatch result only"
+    );
+    assert_ne!(completion.staged, completion.result);
+
+    let mut cases: Vec<(&str, Program)> = Vec::new();
+    // The same result clear moved before the consumer read: still live.
+    cases.push((
+        "result clear before the consumer read",
+        splice_code(
+            &program,
+            code[completion.load].ip,
+            &clear(completion.result),
+        ),
+    ));
+    // A clear of the staged callable copy in the retirement tail.
+    cases.push((
+        "staged copy clear in the retirement tail",
+        splice_code(
+            &program,
+            code[completion.store + 1].ip,
+            &clear(completion.staged),
+        ),
+    ));
+    // A clear of the root callable binding in the retirement tail.
+    cases.push((
+        "root binding clear in the retirement tail",
+        splice_code(&program, code[completion.store + 1].ip, &clear(hidden)),
+    ));
+    // A clear between the fresh binding constant and the retirement call.
+    cases.push((
+        "root binding clear after the fresh binding constant",
+        splice_code(&program, code[retirement.call].ip, &clear(hidden)),
+    ));
+
+    for (label, hacked) in cases {
+        validate_program(&hacked, 0).unwrap_or_else(|error| panic!("{label}: {error:?}"));
+        let checked = checked_program(&hacked);
+        let first = {
+            let hacked_code = decode(&checked);
+            hacked_code[issue_calls(&hacked_code)[0]].ip
+        };
+        let mut vm = bind(checked);
+        pause(&mut vm, first, 0);
+        let before = snapshot(&mut vm);
+        expect_fault(&mut vm, SUFFIX);
+        assert_ne!(state(&mut vm), Some("FreshPublished"), "{label}");
+        assert_eq!(
+            host_owner::finalizer_handoff(&vm.host_context()),
+            Some((before.action, before.frame)),
+            "{label}: the accepted handoff watermark moved"
+        );
+        let mut host = vm.host_context();
+        assert_eq!(
+            heap::pending_finalizer_count(&mut host).unwrap(),
+            0,
+            "{label}"
+        );
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            0,
+            "{label}"
+        );
+        assert_eq!(
+            host_owner::userdata_local_tokens(&host).len(),
+            1,
+            "{label}: one userdata local token"
+        );
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(graph.stats().collections, 1, "{label}");
+        assert_eq!(graph.stats().live_roots, 2, "{label}");
+    }
+}
+
+// A retired fresh round is still a completed round, so replaying the completion
+// after the retirement keeps the completed-round refusal instead of falling
+// through to the dispatch-less generic message. The refusal writes nothing.
+#[test]
+fn fresh_completion_replay_after_retirement_keeps_its_dedicated_refusal() {
+    let source = fourth_marker_fixture();
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    let code = decode(&program);
+    let completion = fresh_completion(&code, &program);
+    let id = Value::Float(7.0);
+    let result = Value::bytes(FRESH_ENVELOPE.to_vec());
+
+    let mut vm = bind(program.clone());
+    drive_to_completion(&mut vm, &code, &completion);
+    vm.recharge_fuel(64).unwrap();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(state(&mut vm), Some("FreshRetired"));
+    let before = observe_fresh_completion(&mut vm);
+    assert_eq!(before.live_roots, 0, "the retirement released the roots");
+
+    let error = host_owner::probe_finalizer_completion(&mut vm, &id, &result).unwrap_err();
+    assert!(
+        matches!(&error, VmError::HostError(message) if message == "fresh finalizer already completed"),
+        "expected the completed-round refusal, got {error:?}"
+    );
+    assert_eq!(state(&mut vm), Some("FreshRetired"));
+    assert_eq!(
+        observe_fresh_completion(&mut vm),
+        before,
+        "the replay changed the owner observation"
+    );
+}
