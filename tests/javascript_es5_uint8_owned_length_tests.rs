@@ -1,4 +1,5 @@
-//! Owned-length interpreter receipts for the admitted one- and two-byte classes.
+//! Owned-length interpreter receipts for the admitted one-, two-, and
+//! four-byte classes.
 //!
 //! The admitted route allocates a fresh kind-7 byte backing and a kind-8 view
 //! directly from the typed-array helper: the ArrayBuffer constructor entry is
@@ -442,6 +443,48 @@ fn i16_owned_length_gc() {
             Some(&vm::Value::Bool(true))
         );
         owned_broken_root_probe(I16_OWNED_GC);
+    });
+}
+
+const F32_OWNED_GC: &str = r#"
+    var v = new Float32Array(4);
+    Object.setPrototypeOf(v, Object.create(Float32Array.prototype));
+    Object.getPrototypeOf(v).inherited = {value: 13};
+    v["01"] = {value: 14};
+    v[0] = 1;
+    var n = v.length;
+    if (v.inherited.value !== 13) throw "view prototype lost after collection";
+    if (v["01"].value !== 14) throw "view named value lost after collection";
+    v[1] = -0;
+    n === 4 && v[0] === 1 && 1 / v[1] === -Infinity &&
+        v[2] === 0 && 1 / v[2] === Infinity && v[3] === 0 &&
+        v.buffer.byteLength === 16;
+"#;
+
+#[test]
+fn f32_owned_length_gc() {
+    static OBS: OwnedGcObserver = OwnedGcObserver {
+        element: 8,
+        width: 4,
+    };
+    with_big_stack(|| {
+        let mut machine = probe_vm_with_observer(F32_OWNED_GC, &OBS, "owned-length-gc");
+        assert_eq!(
+            machine.run().expect("Float32 GC probe must halt"),
+            vm::VmStatus::Halted
+        );
+        let Some(vm::Value::Map(map)) = machine.stack().last() else {
+            panic!("missing Boolean box");
+        };
+        assert_eq!(
+            map.get(&vm::Value::string("tag")),
+            Some(&vm::Value::Int(2))
+        );
+        assert_eq!(
+            map.get(&vm::Value::string("flag")),
+            Some(&vm::Value::Bool(true))
+        );
+        owned_broken_root_probe(F32_OWNED_GC);
     });
 }
 
@@ -1058,14 +1101,25 @@ impl vm::SourcePlugin for OwnedGcObserver {
             check(eq(read_cell(view, 9), E::Int(self.element))),
             check(eq(read_cell(view, 10), E::Int(self.width))),
             check(eq(read_cell(backing, 5), E::Int(4 * self.width))),
-            check(eq(read_cell(backing, 6), E::Int(169))),
+            // The one-byte and two-byte fixtures both start with 0xa9; the
+            // Float32 fixture starts with 1.0, whose low byte is zero.
+            check(eq(
+                read_cell(backing, 6),
+                E::Int(if self.width == 4 { 0 } else { 169 }),
+            )),
         ];
         // Signed -32599 and unsigned 32937 both encode 0x80a9;
-        // the one-byte fixtures have only the low byte.
+        // the one-byte fixtures have only the low byte. Float32's 1.0 is
+        // 0x3f800000, so the four-byte fixture pins all four raw bytes.
         let mut zero_start = 7;
         if self.width == 2 {
             assertions.push(check(eq(read_cell(backing, 7), E::Int(128))));
             zero_start += 1;
+        } else if self.width == 4 {
+            assertions.push(check(eq(read_cell(backing, 7), E::Int(0))));
+            assertions.push(check(eq(read_cell(backing, 8), E::Int(128))));
+            assertions.push(check(eq(read_cell(backing, 9), E::Int(63))));
+            zero_start += 3;
         }
         for offset in zero_start..6 + 4 * self.width {
             assertions.push(check(eq(read_cell(backing, offset), E::Float(0.0))));

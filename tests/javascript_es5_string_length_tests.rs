@@ -1896,13 +1896,15 @@ fn typed_array_float_errors() {
 fn typed_array_float_scope_refusals() {
     guest_flag(r#"
         var v = new Float64Array(new ArrayBuffer(8));
+        var owned = new Float32Array(2);
         var errors = 0;
-        try { new Float32Array(2); } catch (a) { if (a.message === "unsupported object class") errors++; }
+        try { new Float64Array(2); } catch (a) { if (a.message === "unsupported object class") errors++; }
         try { new Float64Array([1]); } catch (b) { if (b.message === "unsupported object class") errors++; }
         try { new Float32Array(v); } catch (c) { if (c.message === "unsupported object class") errors++; }
         try { v.fill; } catch (h) { if (h.message === "unsupported object class") errors++; }
-        try { v.extra = 7; } catch (i) { if (i.message === "unsupported object class") errors++; }
-        errors === 5;
+        v.extra = 7;
+        owned.length === 2 && owned.byteLength === 8 &&
+            errors === 4 && v.extra === 7;
     "#);
 }
 
