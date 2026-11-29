@@ -24,6 +24,10 @@ use pd_vm_compat_frontends::compile_javascript_es5_source;
 use vm::{Value, VmStatus};
 
 fn micro_bool(source: &str) -> bool {
+    micro_bool_with_observer(source, "")
+}
+
+fn micro_bool_with_observer(source: &str, after_eval: &str) -> bool {
     let path = PathBuf::from(std::env::var_os("MQJS").expect("set MQJS to the pinned mqjs path"));
     assert!(path.is_absolute(), "MQJS must be an absolute path");
     // The only wrapper is the observer: indirect eval receives the original
@@ -32,7 +36,7 @@ fn micro_bool(source: &str) -> bool {
     let observer = format!(
         "var observed = (1, eval)({literal}); \
          if (typeof observed !== 'boolean') throw 'expected a Boolean completion'; \
-         print(observed);"
+         {after_eval}\nprint(observed);"
     );
     let output = Command::new(&path)
         .args(["-e", &observer])
@@ -97,6 +101,37 @@ fn compare(source: &'static str, expected: (bool, bool)) {
     let frontend = frontend_bool(source);
     eprintln!("mqjs={micro} frontend={frontend}");
     assert_eq!((micro, frontend), expected, "(mqjs, frontend)\n{source}");
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn integrated_date_typed_array_json_regexp_and_object() {
+    const SCRIPT: &str = r#"var d=new Date(0);var a=new Uint8Array(2);a['01']=7;var s=JSON.stringify('\ud800');var p=JSON.parse('true');var r=/a/;var ok=d.valueOf()===0&&a.length===2&&a['01']===7&&s==='"\\ud800"'&&p===true&&r.test('a')===true&&Object.create({x:1}).x===1;ok;"#;
+    let (_, input) = SCRIPT.split_once("JSON.stringify('").unwrap();
+    let (input, _) = input.split_once('\'').unwrap();
+    assert_eq!(input.as_bytes(), b"\x5cud800");
+    let (_, expected) = SCRIPT.split_once("s==='").unwrap();
+    assert_eq!(
+        expected.split_once('\'').unwrap().0.as_bytes(),
+        b"\x22\x5c\x5cud800\x22"
+    );
+
+    // Observe the argument and the original Script's resulting global `s`.
+    // This runs outside indirect eval; the Script itself is unchanged.
+    let input = serde_json::to_string(&format!("'{input}'")).unwrap();
+    let observer = format!(
+        "var input = (1, eval)({input}); \
+         if (input.length !== 1 || input.charCodeAt(0) !== 55296) throw 'input UTF-16'; \
+         var units = [34, 92, 117, 100, 56, 48, 48, 34]; \
+         if (s.length !== units.length) throw 'output UTF-16 length'; \
+         for (var i = 0; i < units.length; i++) {{ \
+             if (s.charCodeAt(i) !== units[i]) throw 'output UTF-16 unit ' + i; \
+         }}"
+    );
+    assert!(micro_bool_with_observer(SCRIPT, &observer));
+    eprintln!("mqjs=true; input UTF-16=[55296], output UTF-16=[34,92,117,100,56,48,48,34]");
+    assert!(frontend_bool(SCRIPT));
+    eprintln!("frontend=boxed Boolean true (Halted, AOT=0, JIT=0)");
 }
 
 #[test]
