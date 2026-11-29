@@ -1696,11 +1696,9 @@ const JSON_PARSE_NUMBER_BITS: [u64; 11] = [
     0x3fb9_9999_9999_999a,
 ];
 
-#[test]
-fn json_parse_top_level_canonical_numbers() {
-    let mut machine =
-        pd_vm_compat_frontends::compile_javascript_es5_source(JSON_PARSE_CANONICAL_NUMBERS)
-            .expect("compile canonical JSON numbers");
+fn assert_json_parse_number_bits(source: &str, expected: &[u64]) {
+    let mut machine = pd_vm_compat_frontends::compile_javascript_es5_source(source)
+        .expect("compile JSON numbers");
     assert!(!machine.jit_config().enabled);
     machine.set_fuel(10_000_000);
     assert_eq!(
@@ -1711,13 +1709,8 @@ fn json_parse_top_level_canonical_numbers() {
         (machine.aot_exec_count(), machine.jit_native_exec_count()),
         (0, 0)
     );
-    assert_eq!(machine.stack().len(), JSON_PARSE_NUMBER_BITS.len());
-    for (i, (value, bits)) in machine
-        .stack()
-        .iter()
-        .zip(JSON_PARSE_NUMBER_BITS)
-        .enumerate()
-    {
+    assert_eq!(machine.stack().len(), expected.len());
+    for (i, (value, &bits)) in machine.stack().iter().zip(expected).enumerate() {
         let Value::Map(fields) = value else {
             panic!("point {i}: expected a boxed Number, got {value:?}");
         };
@@ -1734,15 +1727,18 @@ fn json_parse_top_level_canonical_numbers() {
 }
 
 #[test]
-#[ignore = "requires bellard/mquickjs at 6d4d7eb6 (MQJS)"]
-fn json_parse_top_level_canonical_numbers_match_pinned_micro() {
+fn json_parse_top_level_canonical_numbers() {
+    assert_json_parse_number_bits(JSON_PARSE_CANONICAL_NUMBERS, &JSON_PARSE_NUMBER_BITS);
+}
+
+fn assert_json_parse_micro_bits(source: &str, globals: &str, expected: &[u64]) {
     let mqjs = std::path::PathBuf::from(std::env::var_os("MQJS").expect("set MQJS"));
     assert!(mqjs.is_absolute());
-    let script = serde_json::to_string(JSON_PARSE_CANONICAL_NUMBERS).expect("encode exact Script");
+    let script = serde_json::to_string(source).expect("encode exact Script");
     let observer = format!(
         r#"
 var last = (1, eval)({script});
-var values = [p0,p1,p2,p3,p4,p5,p6,p7,p8,p9,last];
+var values = [{globals}last];
 var floats = new Float64Array(1);
 var bytes = new Uint8Array(floats.buffer);
 floats[0] = 1;
@@ -1771,13 +1767,88 @@ for(var i = 0; i < values.length; i++) {{
         String::from_utf8_lossy(&output.stderr)
     );
     let observed = String::from_utf8(output.stdout).expect("mqjs hex output");
-    let expected: String = JSON_PARSE_NUMBER_BITS
+    let expected: String = expected
         .iter()
         .map(|bits| format!("{bits:016x}\n"))
         .collect();
     assert_eq!(observed, expected);
     eprintln!("pinned mqjs binary64 bits:\n{observed}");
+}
+
+#[test]
+#[ignore = "requires bellard/mquickjs at 6d4d7eb6 (MQJS)"]
+fn json_parse_top_level_canonical_numbers_match_pinned_micro() {
+    assert_json_parse_micro_bits(
+        JSON_PARSE_CANONICAL_NUMBERS,
+        "p0,p1,p2,p3,p4,p5,p6,p7,p8,p9,",
+        &JSON_PARSE_NUMBER_BITS,
+    );
     json_parse_top_level_canonical_numbers();
+}
+
+const JSON_PARSE_BOUNDED_EXPONENTS: &str = r#"
+var p0 = JSON.parse('1e2'); p0;
+var p1 = JSON.parse('1e-2'); p1;
+var p2 = JSON.parse('\t\v-1E' + '+3\f\r'); p2;
+var p3 = JSON.parse('-0e+3'); p3;
+var p4 = JSON.parse('2.147483647e9'); p4;
+var p5 = JSON.parse('-2.147483648e9'); p5;
+var p6 = JSON.parse('9999999999e-9'); p6;
+var p7 = JSON.parse('0.123456789e1'); p7;
+var p8 = JSON.parse('0e+9'); p8;
+JSON.parse('10.0e0');
+"#;
+
+const JSON_PARSE_EXPONENT_BITS: [u64; 10] = [
+    0x4059_0000_0000_0000,
+    0x3f84_7ae1_47ae_147b,
+    0xc08f_4000_0000_0000,
+    0x8000_0000_0000_0000,
+    0x41df_ffff_ffc0_0000,
+    0xc1e0_0000_0000_0000,
+    0x4023_ffff_fff7_68fa,
+    0x3ff3_c0ca_4283_de1b,
+    0x0000_0000_0000_0000,
+    0x4024_0000_0000_0000,
+];
+
+#[test]
+fn json_parse_top_level_bounded_exponents() {
+    assert_json_parse_number_bits(JSON_PARSE_BOUNDED_EXPONENTS, &JSON_PARSE_EXPONENT_BITS);
+}
+
+#[test]
+#[ignore = "requires bellard/mquickjs at 6d4d7eb6 (MQJS)"]
+fn json_parse_top_level_bounded_exponents_match_pinned_micro() {
+    assert_json_parse_micro_bits(
+        JSON_PARSE_BOUNDED_EXPONENTS,
+        "p0,p1,p2,p3,p4,p5,p6,p7,p8,",
+        &JSON_PARSE_EXPONENT_BITS,
+    );
+    json_parse_top_level_bounded_exponents();
+}
+
+#[test]
+fn json_parse_top_level_exponent_collection() {
+    let baseline = "var s='-0'+'e+3';1 / JSON.parse(s) === -Infinity;";
+    let churn = r#"
+        var s = '-0' + 'e+3';
+        function churn() {
+            var i = 0;
+            while (i < 64) { var t = {v:i}; i = i + 1; }
+            return 0;
+        }
+        churn();
+        1 / JSON.parse(s) === -Infinity;
+    "#;
+    let (base_ok, base_collections) = json_scalar_gc_run(baseline);
+    let (churn_ok, churn_collections) = json_scalar_gc_run(churn);
+    assert!(
+        base_ok && churn_ok,
+        "dynamic exponent String must parse to -0"
+    );
+    eprintln!("JSON_EXPONENT_GC base={base_collections} churn={churn_collections}");
+    assert!(churn_collections > base_collections, "churn must collect");
 }
 
 #[test]
@@ -1796,17 +1867,17 @@ hits===9;
 }
 
 const JSON_PARSE_MALFORMED_NUMBERS: &str = r#"
-var inputs=[' - ', '1e', '1e+', '1x'];
+var inputs=[' - ', '1e', '1e+', '1x', '1e2x', '1e2\u0000', '1e+ 2'];
 var hits=0;var i=0;
 while(i<inputs.length){
     try{JSON.parse(inputs[i]);}
     catch(e){
-        var message=i===3?'unexpected character':'invalid number literal';
+        var message=i>=3&&i<=5?'unexpected character':'invalid number literal';
         if(e.name==='SyntaxError'&&e.message===message){hits=hits+1;}
     }
     i=i+1;
 }
-hits===4;
+hits===7;
 "#;
 
 #[test]
@@ -1818,8 +1889,9 @@ fn json_parse_malformed_numeric_prefix_throws_syntax_error() {
 fn json_parse_preserves_exact_object_and_call_boundaries() {
     let source = r#"
 var s='{"a":'+7+'}';var a=JSON.parse(s);var b=JSON.parse(s);
-var inputs=['01','1.','1e2','1e309','2147483648','-2147483649',
-    '2147483647.000000000000000001','-2147483648.000000000000000001',
+var inputs=['01','1.','-.5','01e2','1.e2','-.5e2','1e00','1e-10','1e309',
+    '2.147483648e9','-2.147483649e9','21474836470e-1','0.1234567890e1',
+    '2147483648','-2147483649','2147483647.000000000000000001','-2147483648.000000000000000001',
     '[1]',' {"a":7}','"true"'];
 var hits=0;var i=0;
 while(i<inputs.length){
@@ -1834,7 +1906,8 @@ try{JSON.parse();}catch(missing){if(missing.name==='TypeError'&&missing.message=
 try{other.parse('true');}catch(receiver){if(receiver.name==='TypeError'&&receiver.message===''){hits=hits+1;}}
 a!==b&&a.a===7&&b.a===7&&hits===inputs.length+4;
 "#;
-    assert_json_parse_box(source, 2, Some(true), 10_000_000);
+    // This fixture constructs and catches a managed error for each refusal.
+    assert_json_parse_box(source, 2, Some(true), 30_000_000);
 }
 
 #[test]

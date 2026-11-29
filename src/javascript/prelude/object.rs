@@ -10396,6 +10396,12 @@ fn json_decimal_scan(
     let cursor = e.integer()?;
     let whole = e.temp(T::Float, E::Float(0.0))?;
     let limit = e.temp(T::Float, E::Float(0.0))?;
+    let mantissa_digits = e.integer()?;
+    let significand = e.temp(T::Float, E::Float(0.0))?;
+    let fraction_digits = e.temp(T::Float, E::Float(0.0))?;
+    let negative_exponent = e.boolean()?;
+    let extra_exponent_digits = e.boolean()?;
+    let power = e.temp(T::Float, E::Float(0.0))?;
     let nonzero_fraction = e.boolean()?;
     let valid = e.boolean()?;
     let result = e.integer()?;
@@ -10425,20 +10431,17 @@ fn json_decimal_scan(
             ),
         ]
     };
+    let append_digit = |slot| {
+        assign(
+            slot,
+            add(mul(var(slot), E::Float(10.0)), sub(var(unit), zero.clone())),
+            l,
+        )
+    };
+    let count_digit = || assign(mantissa_digits, add(var(mantissa_digits), int(1)), l);
     let positive_digits = vec![S::While {
         condition: and(digit(), not(lt(var(limit), var(whole)))),
-        body: [
-            vec![assign(
-                whole,
-                add(
-                    mul(var(whole), E::Float(10.0)),
-                    sub(var(unit), zero.clone()),
-                ),
-                l,
-            )],
-            advance(),
-        ]
-        .concat(),
+        body: [vec![append_digit(whole), count_digit()], advance()].concat(),
         line: l,
     }];
     let fraction = [
@@ -10448,11 +10451,27 @@ fn json_decimal_scan(
             S::While {
                 condition: digit(),
                 body: [
-                    vec![assign(
-                        nonzero_fraction,
-                        or(var(nonzero_fraction), not(eq(var(unit), zero.clone()))),
-                        l,
-                    )],
+                    vec![
+                        count_digit(),
+                        branch(
+                            not(lt(int(10), var(mantissa_digits))),
+                            vec![
+                                append_digit(significand),
+                                assign(
+                                    fraction_digits,
+                                    add(var(fraction_digits), E::Float(1.0)),
+                                    l,
+                                ),
+                            ],
+                            vec![],
+                            l,
+                        ),
+                        assign(
+                            nonzero_fraction,
+                            or(var(nonzero_fraction), not(eq(var(unit), zero.clone()))),
+                            l,
+                        ),
+                    ],
                     advance(),
                 ]
                 .concat(),
@@ -10474,26 +10493,97 @@ fn json_decimal_scan(
         branch(
             var(valid),
             vec![
-                branch(eq(var(unit), zero.clone()), advance(), positive_digits, l),
+                branch(
+                    eq(var(unit), zero.clone()),
+                    [vec![count_digit()], advance()].concat(),
+                    positive_digits,
+                    l,
+                ),
+                assign(significand, var(whole), l),
                 branch(eq(var(unit), E::Float(46.0)), fraction, vec![], l),
             ],
             vec![],
             l,
         ),
     ];
+    // Compare the exact source value before conversion. A negative decimal
+    // power makes a <=10-digit significand smaller than either i32 magnitude
+    // limit. Otherwise multiply by ten only while in range: every intermediate
+    // (including the first one beyond the bound) is an exact binary64 integer.
+    let scaled_range = vec![
+        S::While {
+            condition: and(
+                lt(E::Float(0.0), var(power)),
+                not(lt(var(limit), var(significand))),
+            ),
+            body: vec![
+                assign(significand, mul(var(significand), E::Float(10.0)), l),
+                assign(power, sub(var(power), E::Float(1.0)), l),
+            ],
+            line: l,
+        },
+        branch(
+            or(
+                lt(var(power), E::Float(0.0)),
+                not(lt(var(limit), var(significand))),
+            ),
+            vec![assign(result, int(JSON_DECIMAL_ACCEPTED), l)],
+            vec![],
+            l,
+        ),
+    ];
+    let exponent_digits = [
+        vec![assign(
+            power,
+            sub(
+                choose(
+                    var(negative_exponent),
+                    sub(zero.clone(), var(unit)),
+                    sub(var(unit), zero.clone()),
+                ),
+                var(fraction_digits),
+            ),
+            l,
+        )],
+        advance(),
+        vec![
+            assign(extra_exponent_digits, digit(), l),
+            S::While {
+                condition: digit(),
+                body: advance(),
+                line: l,
+            },
+            branch(
+                eq(var(cursor), var(end)),
+                vec![branch(
+                    and(
+                        not(var(extra_exponent_digits)),
+                        not(lt(int(10), var(mantissa_digits))),
+                    ),
+                    scaled_range,
+                    vec![],
+                    l,
+                )],
+                vec![assign(result, int(JSON_UNEXPECTED_CHARACTER), l)],
+                l,
+            ),
+        ],
+    ]
+    .concat();
     let exponent = [
         advance(),
         vec![
+            assign(negative_exponent, eq(var(unit), E::Float(45.0)), l),
             branch(
-                or(eq(var(unit), E::Float(43.0)), eq(var(unit), E::Float(45.0))),
+                or(eq(var(unit), E::Float(43.0)), var(negative_exponent)),
                 advance(),
                 vec![],
                 l,
             ),
             branch(
-                not(digit()),
+                digit(),
+                exponent_digits,
                 vec![assign(result, int(JSON_INVALID_NUMBER_LITERAL), l)],
-                vec![],
                 l,
             ),
         ],
@@ -10561,9 +10651,10 @@ fn json_decimal_scan(
 /// object. With the real `JSON` receiver and exactly one String argument,
 /// accept the exact object text `{"a":7}`, or a top-level keyword or canonical
 /// decimal in the signed i32 source range, surrounded by MicroQuickJS
-/// whitespace. Other JSON value categories and invalid call shapes retain the
-/// existing TypeError. Invalid keywords and selected malformed numeric
-/// prefixes use the managed guest SyntaxError path.
+/// whitespace. Exponent form allows up to ten mantissa digits and exactly
+/// one exponent digit with an optional sign. Other JSON value categories
+/// and invalid call shapes retain the existing TypeError. Invalid keywords
+/// and selected malformed numeric prefixes use the managed guest SyntaxError path.
 fn append_json_parse(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
