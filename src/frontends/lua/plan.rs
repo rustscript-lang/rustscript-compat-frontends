@@ -291,6 +291,9 @@ pub enum CompilerOp {
     CollectAfterFinalizerRetirement,
     ReadRetainedFinalizerUserdata,
     GetRootedFinalizerMetatable,
+    AllocFreshFinalizerUserdata,
+    ClearRetainedFinalizerEdge,
+    SelectFreshFinalizer,
 }
 
 impl CompilerOp {
@@ -311,6 +314,9 @@ impl CompilerOp {
             Self::CollectAfterFinalizerRetirement => "collect",
             Self::ReadRetainedFinalizerUserdata => super::host_owner::FINALIZER_READ,
             Self::GetRootedFinalizerMetatable => "get_rooted_finalizer_metatable",
+            Self::AllocFreshFinalizerUserdata => super::host_owner::FINALIZER_FRESH_ALLOC,
+            Self::ClearRetainedFinalizerEdge => super::host_owner::FINALIZER_FRESH_CLEAR,
+            Self::SelectFreshFinalizer => super::host_owner::FINALIZER_FRESH_SELECT,
         }
     }
 }
@@ -561,6 +567,34 @@ pub fn s1a_profile() -> &'static Profile {
                     "lua_internal::get_rooted_finalizer_metatable",
                     &[("id", HostTypeSchema::Float)],
                     unknown(),
+                ),
+            ),
+            (
+                CompilerOp::AllocFreshFinalizerUserdata,
+                spec(
+                    super::host_owner::FINALIZER_FRESH_ALLOC,
+                    &[
+                        ("metatable", unknown()),
+                        ("key", HostTypeSchema::Float),
+                        ("id", HostTypeSchema::Float),
+                    ],
+                    HostTypeSchema::Null,
+                ),
+            ),
+            (
+                CompilerOp::ClearRetainedFinalizerEdge,
+                spec(
+                    super::host_owner::FINALIZER_FRESH_CLEAR,
+                    &[("metatable", unknown()), ("key", HostTypeSchema::Float)],
+                    HostTypeSchema::Null,
+                ),
+            ),
+            (
+                CompilerOp::SelectFreshFinalizer,
+                spec(
+                    super::host_owner::FINALIZER_FRESH_SELECT,
+                    &[("id", HostTypeSchema::Float)],
+                    HostTypeSchema::Float,
                 ),
             ),
         ],
@@ -1113,14 +1147,21 @@ pub fn resolve_target(
             name: name.to_string(),
         }));
     };
-    let private = (name == super::host_owner::FINALIZER_READ)
-        .then(super::host_owner::finalizer_read_catalog)
-        .transpose()
-        .map_err(|_| {
-            failure(PlanErrorKind::MissingCatalogEntry {
-                name: name.to_string(),
-            })
-        })?;
+    let private = match name {
+        super::host_owner::FINALIZER_READ => Some(super::host_owner::finalizer_read_catalog()),
+        super::host_owner::FINALIZER_FRESH_ALLOC
+        | super::host_owner::FINALIZER_FRESH_CLEAR
+        | super::host_owner::FINALIZER_FRESH_SELECT => {
+            Some(super::host_owner::finalizer_fresh_catalog())
+        }
+        _ => None,
+    }
+    .transpose()
+    .map_err(|_| {
+        failure(PlanErrorKind::MissingCatalogEntry {
+            name: name.to_string(),
+        })
+    })?;
     let catalog = private.as_deref().unwrap_or(catalog);
     let named = catalog.functions_named(name);
     let function: &HostFunctionSchema = match named.as_slice() {
@@ -3796,6 +3837,34 @@ fn validate_sites_and_calls(
                     span,
                 )?;
             }
+            if let Some(fresh) = &install.fresh {
+                for (call, span, op) in [
+                    (
+                        fresh.alloc.0,
+                        fresh.alloc.1,
+                        CompilerOp::AllocFreshFinalizerUserdata,
+                    ),
+                    (
+                        fresh.clear.0,
+                        fresh.clear.1,
+                        CompilerOp::ClearRetainedFinalizerEdge,
+                    ),
+                    (
+                        fresh.select.0,
+                        fresh.select.1,
+                        CompilerOp::SelectFreshFinalizer,
+                    ),
+                ] {
+                    mark_call(
+                        unit,
+                        draft,
+                        &mut referenced,
+                        call,
+                        HostOrigin::Compiler(op),
+                        span,
+                    )?;
+                }
+            }
         }
         None => {}
     }
@@ -4372,19 +4441,26 @@ fn validate_imports(
                 },
             ));
         }
-        let private = (import.name == super::host_owner::FINALIZER_READ)
-            .then(super::host_owner::finalizer_read_catalog)
-            .transpose()
-            .map_err(|_| {
-                error(
-                    unit,
-                    Phase::Validate,
-                    draft.chunk.span,
-                    PlanErrorKind::MissingCatalogEntry {
-                        name: import.name.clone(),
-                    },
-                )
-            })?;
+        let private = match import.name.as_str() {
+            super::host_owner::FINALIZER_READ => Some(super::host_owner::finalizer_read_catalog()),
+            super::host_owner::FINALIZER_FRESH_ALLOC
+            | super::host_owner::FINALIZER_FRESH_CLEAR
+            | super::host_owner::FINALIZER_FRESH_SELECT => {
+                Some(super::host_owner::finalizer_fresh_catalog())
+            }
+            _ => None,
+        }
+        .transpose()
+        .map_err(|_| {
+            error(
+                unit,
+                Phase::Validate,
+                draft.chunk.span,
+                PlanErrorKind::MissingCatalogEntry {
+                    name: import.name.clone(),
+                },
+            )
+        })?;
         let catalog = private.as_deref().unwrap_or(catalog);
         let named = catalog.functions_named(&import.name);
         let function = match named.as_slice() {

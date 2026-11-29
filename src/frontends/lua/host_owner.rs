@@ -53,6 +53,32 @@ fn build_catalog() -> Result<Arc<HostApiCatalog>, String> {
 }
 
 pub(crate) const FINALIZER_READ: &str = "lua_internal::read_retained_finalizer_userdata";
+pub(crate) const FINALIZER_FRESH_ALLOC: &str = "lua_internal::alloc_fresh_finalizer_userdata";
+pub(crate) const FINALIZER_FRESH_CLEAR: &str = "lua_internal::clear_retained_finalizer_edge";
+pub(crate) const FINALIZER_FRESH_SELECT: &str = "lua_internal::select_fresh_finalizer";
+
+pub(crate) fn finalizer_fresh_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
+    static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            builder.resource(ResourceTypeSchema::new(
+                heap::LuaUserdataResource::key(),
+                "Lua userdata",
+            ));
+            for op in [
+                Op::AllocFreshFinalizerUserdata,
+                Op::ClearRetainedFinalizerEdge,
+                Op::SelectFreshFinalizer,
+            ] {
+                builder.function(op.schema());
+            }
+            builder.build().map(Arc::new).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|message| fault(message.clone()))
+}
 
 pub(crate) fn finalizer_read_result() -> HostTypeSchema {
     HostTypeSchema::Optional(Box::new(HostTypeSchema::Resource(
@@ -99,7 +125,16 @@ fn register_adapters(
         &read_catalog,
         Op::ReadRetainedFinalizerUserdata,
         make,
-    )
+    )?;
+    let fresh_catalog = finalizer_fresh_catalog()?;
+    for op in [
+        Op::AllocFreshFinalizerUserdata,
+        Op::ClearRetainedFinalizerEdge,
+        Op::SelectFreshFinalizer,
+    ] {
+        register_adapter(registry, &fresh_catalog, op, make)?;
+    }
+    Ok(())
 }
 
 fn register_adapter(
@@ -127,6 +162,19 @@ struct UserdataLocals(HashMap<u32, UserdataRef>);
 struct RuntimeState {
     collection: Collection,
     finalizer: FinalizerState,
+    fresh: Option<FreshSite>,
+}
+
+#[derive(Clone, Copy)]
+struct FreshSite {
+    alloc_ip: usize,
+    clear_ip: usize,
+    select_ip: usize,
+    metatable: TableRef,
+    original: UserdataRef,
+    local: u32,
+    userdata: Option<UserdataRef>,
+    cleared: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -179,6 +227,15 @@ struct CompletionSite {
     reclaim_peer: Option<u32>,
     metatable_root_slot: Option<u8>,
     child_metatable: Option<ChildMetatableSite>,
+    fresh: Option<FreshOffsets>,
+}
+
+#[derive(Clone, Copy)]
+struct FreshOffsets {
+    alloc_ip: usize,
+    clear_ip: usize,
+    select_ip: usize,
+    local: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -227,6 +284,7 @@ fn install_runtime(host: &mut HostContext<'_>, collection: Collection) -> Result
     host.scope_state_or_insert_with(|| RuntimeState {
         collection,
         finalizer: FinalizerState::Idle,
+        fresh: None,
     })
     .map_err(|error| fault(error.to_string()))?;
     Ok(())
@@ -266,6 +324,9 @@ enum Op {
     RetireRootedFinalizer,
     GetRootedFinalizerMetatable,
     ReadRetainedFinalizerUserdata,
+    AllocFreshFinalizerUserdata,
+    ClearRetainedFinalizerEdge,
+    SelectFreshFinalizer,
 }
 
 impl Op {
@@ -313,6 +374,9 @@ impl Op {
             Self::RetireRootedFinalizer => "lua_internal::retire_rooted_finalizer",
             Self::GetRootedFinalizerMetatable => "lua_internal::get_rooted_finalizer_metatable",
             Self::ReadRetainedFinalizerUserdata => FINALIZER_READ,
+            Self::AllocFreshFinalizerUserdata => FINALIZER_FRESH_ALLOC,
+            Self::ClearRetainedFinalizerEdge => FINALIZER_FRESH_CLEAR,
+            Self::SelectFreshFinalizer => FINALIZER_FRESH_SELECT,
         }
     }
 
@@ -362,6 +426,12 @@ impl Op {
                 &[("metatable", Unknown), ("key", Float)],
                 finalizer_read_result(),
             ),
+            Self::AllocFreshFinalizerUserdata => (
+                &[("metatable", Unknown), ("key", Float), ("id", Float)],
+                Null,
+            ),
+            Self::ClearRetainedFinalizerEdge => (&[("metatable", Unknown), ("key", Float)], Null),
+            Self::SelectFreshFinalizer => (&[("id", Float)], Float),
             Self::SetNumberUserdata => (userdata_access, Null),
             Self::UserdataRawEqualNumber => (userdata_access, Bool),
             Self::InstallUserdataGc => (finalizer, Null),
@@ -420,6 +490,22 @@ impl HostOwnedFunction for Adapter {
         {
             let value = read_retained_finalizer_userdata(vm, table, *key)?;
             return Ok(CallOutcome::Return(CallReturn::one(value)));
+        }
+        if let (Op::AllocFreshFinalizerUserdata, [table, Value::Float(key), id]) =
+            (self.op, args.as_slice())
+        {
+            alloc_fresh_finalizer_userdata(vm, table, *key, id)?;
+            return Ok(CallOutcome::Return(CallReturn::one(Value::Null)));
+        }
+        if let (Op::ClearRetainedFinalizerEdge, [table, Value::Float(key)]) =
+            (self.op, args.as_slice())
+        {
+            clear_retained_finalizer_edge(vm, table, *key)?;
+            return Ok(CallOutcome::Return(CallReturn::one(Value::Null)));
+        }
+        if let (Op::SelectFreshFinalizer, [id]) = (self.op, args.as_slice()) {
+            let count = select_fresh_finalizer(vm, id)?;
+            return Ok(CallOutcome::Return(CallReturn::one(count)));
         }
         if let (Op::SetNumberUserdata, [table, Value::Float(key), id]) = (self.op, args.as_slice())
         {
@@ -766,8 +852,16 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
     let collect = import_index(Op::Collect);
     let getter = import_index(Op::GetRootedFinalizerMetatable);
     let read = import_index(Op::ReadRetainedFinalizerUserdata);
+    let fresh = import_index(Op::AllocFreshFinalizerUserdata);
+    let continuation = ContinuationImports {
+        retirement,
+        collect,
+        getter,
+        read,
+        fresh,
+    };
     let state = if let Some(import) = import_index(Op::CompleteRootedFinalizer) {
-        let mut site = completion_site(vm, id, import, retirement, collect, getter, read)
+        let mut site = completion_site(vm, id, import, continuation)
             .ok_or_else(|| fault("dispatch requires the sealed finalizer result consumer"))?;
         if let Some(slot) = site.metatable_root_slot {
             let issued = publication
@@ -805,6 +899,27 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
         .scope_state_mut::<RuntimeState>()
         .expect("dispatch requires an installed owner")
         .finalizer = state;
+    if let FinalizerState::CompletionIssued {
+        site: CompletionSite {
+            fresh: Some(fresh), ..
+        },
+        ..
+    } = state
+    {
+        vm.host_context()
+            .scope_state_mut::<RuntimeState>()
+            .unwrap()
+            .fresh = Some(FreshSite {
+            alloc_ip: fresh.alloc_ip,
+            clear_ip: fresh.clear_ip,
+            select_ip: fresh.select_ip,
+            metatable: publication.metatable(),
+            original: action.userdata,
+            local: fresh.local,
+            userdata: None,
+            cleared: false,
+        });
+    }
     Ok(callable)
 }
 
@@ -838,14 +953,26 @@ fn require_finalizer_dispatch(vm: &Vm, id: &Value) -> Result<(), VmError> {
 // Called after the existing dispatch-prefix check. In the completion
 // artifact, certify the straight-line dataflow from that CallValue to the
 // owned consumer. Core may schedule synthetic local clears between uses.
-fn completion_site(
-    vm: &Vm,
-    id: &Value,
-    import: usize,
+#[derive(Clone, Copy)]
+struct ContinuationImports {
     retirement: Option<usize>,
     collect: Option<usize>,
     getter: Option<usize>,
     read: Option<usize>,
+    fresh: Option<usize>,
+}
+
+fn completion_site(
+    vm: &Vm,
+    id: &Value,
+    import: usize,
+    ContinuationImports {
+        retirement,
+        collect,
+        getter,
+        read,
+        fresh,
+    }: ContinuationImports,
 ) -> Option<CompletionSite> {
     let program = vm.program();
     let [child] = program.script_functions.as_slice() else {
@@ -910,24 +1037,45 @@ fn completion_site(
         }
         check_read_import(program, read, getter.is_some())?;
     }
+    if fresh.is_some() {
+        if fresh != Some(13)
+            || read.is_some()
+            || getter != Some(12)
+            || !matches!(collection_roots, Some(CollectionRoots::Metatable))
+        {
+            return None;
+        }
+        check_fresh_imports(program)?;
+    }
     if collection_roots.is_some() {
-        check_reclaim_import(program, getter.is_some(), read.is_some())?;
+        check_reclaim_import(program, getter.is_some(), read.is_some(), fresh.is_some())?;
     }
     let mut metatable_root_slot = None;
     let mut read_return_ip = None;
+    let mut fresh_offsets = None;
     let retirement_ip = if retirement.is_some() {
-        let suffix = retirement_offset(program, id, rest, collection_roots, read)?;
+        let suffix = retirement_offset(program, id, rest, collection_roots, read, fresh.is_some())?;
         if let Some(root) = suffix.root {
-            // Protect the alias through its last load, including the
-            // collection's return discard and synthetic clears.
-            let last_use = suffix
-                .read
-                .as_ref()
-                .map_or(root.offset, |read| read.load_offset);
+            // Protect the retained carrier until its final guest edge operation.
+            let last_use = suffix.fresh.as_ref().map_or_else(
+                || {
+                    suffix
+                        .read
+                        .as_ref()
+                        .map_or(root.offset, |read| read.load_offset)
+                },
+                |fresh| fresh.clear_ip,
+            );
             check_metatable_alias(program, start, return_ip + last_use, root.slot)?;
             metatable_root_slot = Some(root.slot);
         }
         read_return_ip = suffix.read.map(|read| return_ip + read.return_offset);
+        fresh_offsets = suffix.fresh.map(|fresh| FreshOffsets {
+            alloc_ip: return_ip + fresh.alloc_ip,
+            clear_ip: return_ip + fresh.clear_ip,
+            select_ip: return_ip + fresh.select_ip,
+            local: fresh.local,
+        });
         Some(return_ip + suffix.return_offset)
     } else {
         None
@@ -948,6 +1096,7 @@ fn completion_site(
         }),
         metatable_root_slot,
         child_metatable: None,
+        fresh: fresh_offsets,
     })
 }
 
@@ -967,7 +1116,10 @@ fn child_metatable_site(
         != (
             9,
             expected_getter,
-            expected_getter + 1 + usize::from(completion.read_return_ip.is_some()),
+            expected_getter
+                + 1
+                + usize::from(completion.read_return_ip.is_some())
+                + 3 * usize::from(completion.fresh.is_some()),
         )
         || program.imports.get(STORE)?.name != Op::SetNumberUserdata.name()
     {
@@ -1139,6 +1291,7 @@ struct RetirementSuffix {
     return_offset: usize,
     root: Option<GuestRootLoad>,
     read: Option<ReadOffsets>,
+    fresh: Option<FreshOffsets>,
 }
 
 struct ReadOffsets {
@@ -1155,6 +1308,7 @@ fn retirement_offset(
     code: &[u8],
     roots: Option<CollectionRoots>,
     read: Option<usize>,
+    with_fresh: bool,
 ) -> Option<RetirementSuffix> {
     let mut tail = code;
     skip_finalizer_clears(program, &mut tail, None)?;
@@ -1217,16 +1371,88 @@ fn retirement_offset(
     } else {
         None
     };
-    if read.is_some() {
-        // The compiler may clear the now-dead keeper after the terminal
-        // read. Its value was already loaded and the result stays on stack.
+    let fresh = if with_fresh {
+        let (rest, offsets) = fresh_suffix(program, tail, root.as_ref()?.slot, code.len())?;
+        tail = rest;
+        Some(offsets)
+    } else {
+        None
+    };
+    if read.is_some() || fresh.is_some() {
         skip_finalizer_clears(program, &mut tail, None)?;
     }
     (tail == [OpCode::Ret as u8]).then_some(RetirementSuffix {
         return_offset: offset,
         root,
         read,
+        fresh,
     })
+}
+
+fn fresh_constant<'a>(program: &vm::Program, tail: &'a [u8], value: &Value) -> Option<&'a [u8]> {
+    let [ldc, a, b, c, d, rest @ ..] = tail else {
+        return None;
+    };
+    (*ldc == OpCode::Ldc as u8
+        && program
+            .constants
+            .get(u32::from_le_bytes([*a, *b, *c, *d]) as usize)
+            == Some(value))
+    .then_some(rest)
+}
+
+fn fresh_suffix<'a>(
+    program: &vm::Program,
+    mut tail: &'a [u8],
+    keep: u8,
+    code_len: usize,
+) -> Option<(&'a [u8], FreshOffsets)> {
+    let local = Value::Float(7.0);
+    tail = tail.strip_prefix(&[OpCode::Ldloc as u8, keep])?;
+    tail = fresh_constant(program, tail, &Value::Float(1.0))?;
+    tail = fresh_constant(program, tail, &local)?;
+    tail = tail.strip_prefix(&[OpCode::Call as u8, 13, 0, 3])?;
+    let alloc_ip = code_len - tail.len();
+    let [store, _, rest @ ..] = tail else {
+        return None;
+    };
+    if *store != OpCode::Stloc as u8 {
+        return None;
+    }
+    tail = rest;
+    skip_finalizer_clears(program, &mut tail, Some(keep))?;
+    tail = tail.strip_prefix(&[OpCode::Ldloc as u8, keep])?;
+    tail = fresh_constant(program, tail, &Value::Float(1.0))?;
+    tail = tail.strip_prefix(&[OpCode::Call as u8, 14, 0, 2])?;
+    let clear_ip = code_len - tail.len();
+    let [store, _, rest @ ..] = tail else {
+        return None;
+    };
+    if *store != OpCode::Stloc as u8 {
+        return None;
+    }
+    tail = rest;
+    skip_finalizer_clears(program, &mut tail, None)?;
+    tail = fresh_constant(program, tail, &local)?;
+    tail = tail.strip_prefix(&[OpCode::Call as u8, 15, 0, 1])?;
+    let select_ip = code_len - tail.len();
+    let [store, count, load, loaded, rest @ ..] = tail else {
+        return None;
+    };
+    if *store != OpCode::Stloc as u8 || *load != OpCode::Ldloc as u8 || count != loaded {
+        return None;
+    }
+    tail = fresh_constant(program, rest, &Value::Float(1.0))?;
+    tail = tail.strip_prefix(&[OpCode::Ceq as u8, OpCode::Call as u8, 0xa1, 0xff, 1])?;
+    Some((
+        tail,
+        FreshOffsets {
+            alloc_ip,
+            clear_ip,
+            select_ip,
+            local: 7,
+        },
+    ))
 }
 
 fn read_suffix<'a>(
@@ -1264,10 +1490,42 @@ fn check_read_import(program: &vm::Program, read: usize, with_getter: bool) -> O
     (program.host_import_schemas().get(read)?.as_ref()? == &expected).then_some(())
 }
 
-fn check_reclaim_import(program: &vm::Program, with_getter: bool, with_read: bool) -> Option<()> {
+fn check_fresh_imports(program: &vm::Program) -> Option<()> {
+    if program.imports.len() != 16 {
+        return None;
+    }
+    let catalog = finalizer_fresh_catalog().ok()?;
+    for (index, op, arity) in [
+        (13, Op::AllocFreshFinalizerUserdata, 3),
+        (14, Op::ClearRetainedFinalizerEdge, 2),
+        (15, Op::SelectFreshFinalizer, 1),
+    ] {
+        let import = program.imports.get(index)?;
+        if import.name != op.name()
+            || import.arity != arity
+            || program.host_import_schemas().get(index)?.as_ref()?
+                != &HostImportSchema::from_function(&catalog, catalog.function(op.name())?)
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn check_reclaim_import(
+    program: &vm::Program,
+    with_getter: bool,
+    with_read: bool,
+    with_fresh: bool,
+) -> Option<()> {
     const COLLECT: usize = 11;
     let import = program.imports.get(COLLECT)?;
-    if program.imports.len() != COLLECT + 1 + usize::from(with_getter) + usize::from(with_read)
+    if program.imports.len()
+        != COLLECT
+            + 1
+            + usize::from(with_getter)
+            + usize::from(with_read)
+            + 3 * usize::from(with_fresh)
         || import.name != Op::Collect.name()
         || import.arity != 1
         || import.return_type != vm::ValueType::Float
@@ -1496,6 +1754,150 @@ fn retire_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
         userdata: action.userdata,
     }));
     Ok(())
+}
+
+fn checked_fresh_site(vm: &mut Vm) -> Result<FreshSite, VmError> {
+    let site = vm
+        .host_context()
+        .scope_state::<RuntimeState>()
+        .and_then(|state| state.fresh)
+        .ok_or_else(|| fault("fresh finalizer requires the sealed continuation"))?;
+    if vm.call_depth() != 1 {
+        return Err(fault("fresh finalizer requires the recorded root site"));
+    }
+    if !matches!(
+        vm.host_context()
+            .scope_state::<RuntimeState>()
+            .map(|state| state.finalizer),
+        Some(FinalizerState::Retired(None))
+    ) {
+        return Err(fault("fresh finalizer requires retired original roots"));
+    }
+    Ok(site)
+}
+
+fn alloc_fresh_finalizer_userdata(
+    vm: &mut Vm,
+    table: &Value,
+    key: f64,
+    id: &Value,
+) -> Result<(), VmError> {
+    let site = checked_fresh_site(vm)?;
+    if vm.ip() != site.alloc_ip
+        || key != 1.0
+        || userdata_id(id)? != site.local
+        || site.userdata.is_some()
+        || site.cleared
+    {
+        return Err(fault("fresh allocation requires the sealed source edge"));
+    }
+    let mut host = vm.host_context();
+    let heap = checked_heap(&host)?;
+    if checked_table(
+        heap,
+        table,
+        "fresh allocation requires the issued metatable",
+    )? != site.metatable
+        || heap
+            .number_userdata(site.metatable, key)
+            .map_err(heap_fault)?
+            != Some(site.original)
+        || heap.finalizer_flags(site.original).map_err(heap_fault)? != (false, true)
+        || heap.stats().collections != 2
+        || heap.current_frame().is_some()
+        || userdata_locals(&host)?.0.contains_key(&site.local)
+    {
+        return Err(fault(
+            "fresh allocation requires the settled original and idle collection",
+        ));
+    }
+    heap::borrow_published_userdata(&host, site.original).map_err(heap_fault)?;
+    let fresh = heap::publish_userdata(&mut host).map_err(heap_fault)?;
+    heap::with_heap(&mut host, |heap| {
+        heap.set_userdata_metatable(fresh, Some(site.metatable))
+    })
+    .map_err(heap_fault)?;
+    host.scope_state_mut::<UserdataLocals>()
+        .unwrap()
+        .0
+        .insert(site.local, fresh);
+    host.scope_state_mut::<RuntimeState>()
+        .unwrap()
+        .fresh
+        .as_mut()
+        .unwrap()
+        .userdata = Some(fresh);
+    Ok(())
+}
+
+fn clear_retained_finalizer_edge(vm: &mut Vm, table: &Value, key: f64) -> Result<(), VmError> {
+    let site = checked_fresh_site(vm)?;
+    if vm.ip() != site.clear_ip || key != 1.0 || site.userdata.is_none() || site.cleared {
+        return Err(fault("fresh edge deletion requires the recorded site"));
+    }
+    let mut host = vm.host_context();
+    let heap = checked_heap(&host)?;
+    if checked_table(heap, table, "fresh deletion requires the issued metatable")? != site.metatable
+        || heap
+            .number_userdata(site.metatable, key)
+            .map_err(heap_fault)?
+            != Some(site.original)
+    {
+        return Err(fault("fresh deletion requires the original back edge"));
+    }
+    heap::with_heap(&mut host, |heap| {
+        heap.clear_number_edge(site.metatable, key)
+    })
+    .map_err(heap_fault)?;
+    host.scope_state_mut::<RuntimeState>()
+        .unwrap()
+        .fresh
+        .as_mut()
+        .unwrap()
+        .cleared = true;
+    Ok(())
+}
+
+fn select_fresh_finalizer(vm: &mut Vm, id: &Value) -> Result<Value, VmError> {
+    let site = checked_fresh_site(vm)?;
+    if vm.ip() != site.select_ip || userdata_id(id)? != site.local || !site.cleared {
+        return Err(fault("fresh selection requires the deleted guest edge"));
+    }
+    let (publication, callable) = {
+        let host = vm.host_context();
+        let heap = checked_heap(&host)?;
+        let fresh = site
+            .userdata
+            .ok_or_else(|| fault("fresh userdata missing"))?;
+        if checked_userdata_local(&host, heap, id)? != fresh
+            || heap
+                .number_userdata(site.metatable, 1.0)
+                .map_err(heap_fault)?
+                .is_some()
+            || heap.finalizer_flags(site.original).map_err(heap_fault)? != (false, true)
+            || heap.current_frame().is_some()
+            || heap.stats().collections != 2
+        {
+            return Err(fault("fresh selection requires unrooted settled original"));
+        }
+        let publication =
+            heap::FinalizerPublication::preflight(&host, fresh).map_err(heap_fault)?;
+        let callable = heap
+            .closure_callable(publication.closure())
+            .map_err(heap_fault)?;
+        (publication, callable)
+    };
+    require_issued_finalizer(vm, &callable)?;
+    let mut host = vm.host_context();
+    if !matches!(
+        heap::collect_pending_finalizers(&mut host).map_err(heap_fault)?,
+        heap::PublishedBoundary::Published { .. }
+    ) {
+        return Err(fault("fresh selection did not park at Published"));
+    }
+    let count = publication.observe(&host).map_err(heap_fault)?;
+    host.scope_state_mut::<RuntimeState>().unwrap().fresh = None;
+    Ok(Value::Float(count as f64))
 }
 
 fn read_retained_finalizer_userdata(

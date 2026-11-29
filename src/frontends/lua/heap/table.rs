@@ -4033,7 +4033,7 @@ impl LuaHeap {
         Ok((metatable, closure))
     }
 
-    pub(super) fn finalizer_flags(&self, userdata: UserdataRef) -> Result<(bool, bool), HeapError> {
+    pub(crate) fn finalizer_flags(&self, userdata: UserdataRef) -> Result<(bool, bool), HeapError> {
         self.require_userdata(userdata)?;
         let slot = &self.slots[userdata.slot() as usize];
         Ok((slot.pending_finalizer, slot.finalizer_settled))

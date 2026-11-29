@@ -476,6 +476,51 @@ impl<'a> Emitter<'a> {
                     });
                     self.instructions += 1;
                 }
+                if let Some(fresh) = &install.fresh {
+                    let keep =
+                        retained_metatable.expect("sealed fresh requires retained metatable");
+                    let alloc = self.call_expr(
+                        self.call(fresh.alloc.0)?,
+                        vec![
+                            Expr::Var(keep),
+                            Expr::Float(1.0),
+                            binding_literal(fresh.local),
+                        ],
+                        None,
+                    )?;
+                    let fresh_slot = self.declare_slot(fresh.local)?;
+                    self.stmts.push(bind(
+                        fresh_slot,
+                        Some(TypeSchema::Null),
+                        alloc,
+                        self.line(fresh.alloc.1)?,
+                    ));
+                    self.instructions += 1;
+                    let clear = self.call_expr(
+                        self.call(fresh.clear.0)?,
+                        vec![Expr::Var(keep), Expr::Float(1.0)],
+                        None,
+                    )?;
+                    self.push_ignored(clear, self.line(fresh.clear.1)?)?;
+                    self.instructions += 1;
+                    let count = self
+                        .builder
+                        .alloc_local_named("__fresh_published_count")
+                        .map_err(|e| EmitError::Builder(e.message))?;
+                    let select = self.call_expr(
+                        self.call(fresh.select.0)?,
+                        vec![binding_literal(fresh.local)],
+                        None,
+                    )?;
+                    let line = self.line(fresh.select.1)?;
+                    self.stmts
+                        .push(bind(count, Some(TypeSchema::Float), select, line));
+                    self.stmts.push(require(
+                        Expr::Eq(Box::new(Expr::Var(count)), Box::new(Expr::Float(1.0))),
+                        line,
+                    ));
+                    self.instructions += 2;
+                }
             }
         }
 

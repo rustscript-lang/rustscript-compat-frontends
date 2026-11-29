@@ -276,6 +276,307 @@ fn issuance_refuses_altered_terminal_guest_read() {
     }
 }
 
+#[test]
+fn settled_original_and_fresh_share_the_later_selecting_pass() {
+    let source = fixture(true).with_file_name("finalizer-settled-fresh-select.lua");
+    let output = Command::new(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, b"vm halted\nstack: []\n");
+
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    let bytes = vm::encode_program(&program).unwrap();
+    assert_eq!(&bytes[..8], b"VMBC\x0d\x00\x00\x00");
+    assert_eq!(program.imports.len(), 16);
+    let old = emit(&Scratch::new(), &fixture(true));
+    assert_eq!(program.imports[..13], old.imports[..13]);
+    assert_eq!(
+        program.host_import_schemas()[..13],
+        old.host_import_schemas()[..13]
+    );
+    let private = host_owner::finalizer_fresh_catalog().unwrap();
+    for (index, name) in [
+        host_owner::FINALIZER_FRESH_ALLOC,
+        host_owner::FINALIZER_FRESH_CLEAR,
+        host_owner::FINALIZER_FRESH_SELECT,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let import = 13 + index;
+        assert_eq!(program.imports[import].name, name);
+        assert_eq!(
+            program.host_import_schemas()[import].as_ref().unwrap(),
+            &HostImportSchema::from_function(&private, private.function(name).unwrap())
+        );
+    }
+    let code = decode(&program);
+    let alloc = code[exact_call(&code, [13, 0, 3])].ip;
+    let clear = code[exact_call(&code, [14, 0, 2])].ip;
+    let select = code[exact_call(&code, [15, 0, 1])].ip;
+    let after_select = code[exact_call(&code, [15, 0, 1]) + 1].ip;
+    assert!(alloc < clear && clear < select);
+    let mut vm = bind(program);
+    pause(&mut vm, alloc, 0);
+    assert_eq!(state(&mut vm), Some("Retired"));
+    let (original, metatable, original_raw) = {
+        let mut host = vm.host_context();
+        let original = host_owner::userdata_local_tokens(&host)[&1];
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        let metatable = graph.userdata_metatable(original).unwrap().unwrap();
+        assert_eq!(
+            graph.number_userdata(metatable, 1.0).unwrap(),
+            Some(original)
+        );
+        assert_eq!(graph.finalizer_flags(original).unwrap(), (false, true));
+        assert_eq!(
+            (
+                graph.stats().collections,
+                graph.stats().root_slots,
+                graph.stats().live_roots
+            ),
+            (2, 0, 0)
+        );
+        assert_eq!(graph.current_frame(), None);
+        let raw = {
+            let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+            graph.published_userdata_token(original).unwrap()
+        };
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+        (original, metatable, raw)
+    };
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, clear, 0);
+    let (fresh, fresh_raw, before_scan) = {
+        let host = vm.host_context();
+        let fresh = host_owner::userdata_local_tokens(&host)[&7];
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_ne!(fresh, original);
+        assert_ne!(
+            (fresh.slot(), fresh.generation()),
+            (original.slot(), original.generation())
+        );
+        assert_eq!(graph.userdata_metatable(fresh).unwrap(), Some(metatable));
+        assert!(graph.named_closure_edge(metatable, "__gc").is_ok());
+        assert_eq!(graph.finalizer_flags(fresh).unwrap(), (false, false));
+        assert_eq!(
+            graph.number_userdata(metatable, 1.0).unwrap(),
+            Some(original)
+        );
+        assert_eq!(graph.stats().live_roots, 0);
+        (
+            fresh,
+            graph.published_userdata_token(fresh).unwrap(),
+            graph.scan_meter(),
+        )
+    };
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, select, 0);
+    {
+        let host = vm.host_context();
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(graph.number_userdata(metatable, 1.0).unwrap(), None);
+        assert_eq!(graph.finalizer_flags(original).unwrap(), (false, true));
+        assert_eq!(graph.finalizer_flags(fresh).unwrap(), (false, false));
+        assert_eq!(
+            (
+                graph.stats().collections,
+                graph.stats().root_slots,
+                graph.stats().live_roots
+            ),
+            (2, 0, 0)
+        );
+        assert_eq!(graph.current_frame(), None);
+    }
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, after_select, 0);
+    assert_eq!(state(&mut vm), Some("Retired"));
+    assert_eq!(vm.call_depth(), 0);
+    {
+        let mut host = vm.host_context();
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 1);
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            1
+        );
+        let tail = heap::saved_tail_state(&mut host).unwrap().unwrap();
+        assert_eq!(tail.phase, heap::SavedTailPhase::Release);
+        assert_eq!(tail.cursor, 0);
+        assert!(tail.dead_len >= 1, "the settled original awaits Release");
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        let scan = graph.scan_meter();
+        assert!(scan.pending_finalizer_scan_slots > before_scan.pending_finalizer_scan_slots);
+        assert_eq!(
+            scan.pending_finalizers_selected - before_scan.pending_finalizers_selected,
+            1
+        );
+        assert_eq!(graph.finalizer_flags(fresh).unwrap(), (true, false));
+        // Publication parks before Release: the doomed identity still occupies
+        // its slot, while its Core resource is already closed below.
+        assert!(graph.userdata_alive(original));
+        assert_eq!(
+            graph.slot_generation(original.slot()),
+            Some(original.generation())
+        );
+        assert_eq!(graph.published_userdata_token(fresh).unwrap(), fresh_raw);
+        assert_eq!(graph.stats().collections, 2);
+        assert_eq!(
+            graph.pending_finalizer_records(),
+            [(fresh_raw, fresh.slot(), fresh.generation())]
+        );
+        let old = ResourceHandle::from_raw(original_raw).unwrap();
+        let live = ResourceHandle::from_raw(fresh_raw).unwrap();
+        assert_closed(
+            host.borrow_resource_with_key::<heap::LuaUserdataResource>(
+                old,
+                &heap::LuaUserdataResource::key(),
+            )
+            .err()
+            .unwrap(),
+        );
+        assert_eq!(
+            host.borrow_resource_with_key::<heap::LuaUserdataResource>(
+                live,
+                &heap::LuaUserdataResource::key()
+            )
+            .unwrap()
+            .get()
+            .userdata(),
+            fresh
+        );
+    }
+    vm.recharge_fuel(128).unwrap();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert!(vm.stack().is_empty());
+}
+
+#[test]
+fn settled_fresh_source_seal_refuses_missing_edge_and_false_proxy() {
+    let original =
+        fs::read_to_string(fixture(true).with_file_name("finalizer-settled-fresh-select.lua"))
+            .unwrap();
+    let scratch = Scratch::new();
+    let path = scratch.0.join("off-seal-fresh.lua");
+    for (from, to) in [
+        ("newproxy(keep[1])", "newproxy(false)"),
+        ("keep[1] = nil", "keep[2] = nil"),
+        ("keep[1] = nil", ""),
+        (
+            "collectgarbage(\"collect\")\nreturn",
+            "collectgarbage(\"step\")\nreturn",
+        ),
+        (
+            "local fresh = newproxy(keep[1])",
+            "local fresh = newproxy(keep[2])",
+        ),
+    ] {
+        fs::write(&path, original.replacen(from, to, 1)).unwrap();
+        let error = compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+            .err()
+            .expect("off-seal fresh source accepted");
+        assert!(
+            error.to_string().contains("Plan refusal"),
+            "{from} -> {to}: {error}"
+        );
+    }
+}
+
+#[test]
+fn altered_fresh_suffix_is_refused_before_the_first_callback() {
+    let source = fixture(true).with_file_name("finalizer-settled-fresh-select.lua");
+    let original = emit(&Scratch::new(), &source);
+    let code = decode(&original);
+    let issue = code[exact_call(&code, [8, 0, 1])].ip;
+    let clear = exact_call(&code, [14, 0, 2]);
+    let select = exact_call(&code, [15, 0, 1]);
+    for (ip, replacement) in [
+        (code[clear - 1].ip + 1, code[select - 1].args[0]),
+        (code[select].ip + 1, 11),
+    ] {
+        let mut changed = original.clone();
+        changed.code[ip] = replacement;
+        let mut vm = bind(checked_program(&changed));
+        pause(&mut vm, issue, 0);
+        let before = snapshot(&mut vm);
+        expect_fault(
+            &mut vm,
+            "dispatch requires the sealed finalizer result consumer",
+        );
+        assert_eq!(
+            host_owner::finalizer_handoff(&vm.host_context()),
+            Some((before.action, before.frame))
+        );
+        let host = vm.host_context();
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert!(
+            graph
+                .number_userdata(
+                    graph
+                        .userdata_metatable(before.action.userdata)
+                        .unwrap()
+                        .unwrap(),
+                    1.0
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(graph.stats().collections, 1);
+        assert_eq!(graph.stats().live_roots, 2);
+    }
+}
+
+#[test]
+fn retained_back_edge_negative_keeps_the_settled_original_colored() {
+    let source = fixture(true).with_file_name("finalizer-settled-fresh-select.lua");
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    let code = decode(&program);
+    let select = code[exact_call(&code, [15, 0, 1])].ip;
+    let mut vm = bind(program);
+    pause(&mut vm, select, 0);
+    let mut host = vm.host_context();
+    let originals = host_owner::userdata_local_tokens(&host);
+    let original = originals[&1];
+    let fresh = originals[&7];
+    let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+    let mt = graph.userdata_metatable(original).unwrap().unwrap();
+    let original_raw = graph.published_userdata_token(original).unwrap();
+    assert_eq!(graph.number_userdata(mt, 1.0).unwrap(), None);
+    heap::with_heap(&mut host, |heap| {
+        heap.set_number_userdata(mt, 1.0, original)
+    })
+    .unwrap();
+    let before = host.scope_state::<heap::LuaHeap>().unwrap().scan_meter();
+    assert!(matches!(
+        heap::collect_pending_finalizers(&mut host).unwrap(),
+        heap::PublishedBoundary::Published { .. }
+    ));
+    let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+    assert!(graph.scan_meter().pending_finalizer_scan_slots > before.pending_finalizer_scan_slots);
+    assert_eq!(graph.finalizer_flags(original).unwrap(), (false, true));
+    assert_eq!(graph.finalizer_flags(fresh).unwrap(), (true, false));
+    assert_eq!(graph.number_userdata(mt, 1.0).unwrap(), Some(original));
+    assert_eq!(graph.pending_finalizer_records().len(), 1);
+    assert_eq!(graph.pending_finalizer_records()[0].1, fresh.slot());
+    assert_eq!(
+        host.borrow_resource_with_key::<heap::LuaUserdataResource>(
+            ResourceHandle::from_raw(original_raw).unwrap(),
+            &heap::LuaUserdataResource::key()
+        )
+        .unwrap()
+        .get()
+        .userdata(),
+        original
+    );
+}
+
 const COLLECT: &str = "lua_internal::collect";
 const GETTER: &str = "lua_internal::get_rooted_finalizer_metatable";
 

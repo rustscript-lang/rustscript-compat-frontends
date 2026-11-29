@@ -45,6 +45,15 @@ pub(crate) struct FinalizerInstall {
     pub child_metatable_write: Option<(HostCallId, Span)>,
     pub retained_metatable: Option<(BindingId, Span)>,
     pub read_metatable: Option<(HostCallId, Span)>,
+    pub fresh: Option<FinalizerFresh>,
+}
+
+#[derive(Debug)]
+pub(crate) struct FinalizerFresh {
+    pub local: BindingId,
+    pub alloc: (HostCallId, Span),
+    pub clear: (HostCallId, Span),
+    pub select: (HostCallId, Span),
 }
 
 #[derive(Debug)]
@@ -92,6 +101,7 @@ struct FinalizerMarkers<'a> {
     table_exclusion: bool,
     child_metatable_write: bool,
     retained_metatable: Option<(&'a Stmt, &'a Stmt)>,
+    fresh: Option<(&'a Stmt, &'a Stmt, (&'a Expr, Span))>,
 }
 
 /// Compiler-owned Result for the only protected exit in this seal.
@@ -326,6 +336,7 @@ fn seal_handoff_shape<'a>(
             table_exclusion,
             child_metatable_write: false,
             retained_metatable: None,
+            fresh: None,
         }),
     )
 }
@@ -394,6 +405,7 @@ pub(super) fn seal_metatable_root<'a>(
         Some(Stmt::Return { values, .. }) if !values.exprs.is_empty() => {
             FinalizerStage::MetatableRead
         }
+        _ if unit.chunk().body.stmts.len() == 12 => FinalizerStage::SettledFresh,
         _ => FinalizerStage::MetatableRoot,
     };
     seal_invocation_stage(unit, catalog, profile, stage)
@@ -441,6 +453,7 @@ enum FinalizerStage {
     Reclaim,
     MetatableRoot,
     MetatableRead,
+    SettledFresh,
 }
 
 fn seal_invocation_stage<'a>(
@@ -453,7 +466,9 @@ fn seal_invocation_stage<'a>(
     let mut host = Planner::new(unit, catalog, profile, 0);
     let (keep, stmts) = if matches!(
         stage,
-        FinalizerStage::MetatableRoot | FinalizerStage::MetatableRead
+        FinalizerStage::MetatableRoot
+            | FinalizerStage::MetatableRead
+            | FinalizerStage::SettledFresh
     ) {
         let [keep, stmts @ ..] = root.stmts.as_slice() else {
             return Err(host.unsupported_stmt(root.span, "outer metatable root declaration"));
@@ -485,14 +500,18 @@ fn seal_invocation_stage<'a>(
     } else {
         None
     };
-    let (complete, retire, collect) = match (stage, rest) {
-        (FinalizerStage::Invoke, []) => (None, None, None),
-        (FinalizerStage::Complete | FinalizerStage::ChildMetatableWrite, [marker]) => {
-            (Some(empty_do_marker(&mut host, marker, 3)?), None, None)
-        }
+    let (complete, retire, collect, fresh) = match (stage, rest) {
+        (FinalizerStage::Invoke, []) => (None, None, None, None),
+        (FinalizerStage::Complete | FinalizerStage::ChildMetatableWrite, [marker]) => (
+            Some(empty_do_marker(&mut host, marker, 3)?),
+            None,
+            None,
+            None,
+        ),
         (FinalizerStage::Retire, [complete, retire]) => (
             Some(empty_do_marker(&mut host, complete, 3)?),
             Some(empty_do_marker(&mut host, retire, 4)?),
+            None,
             None,
         ),
         (
@@ -502,6 +521,26 @@ fn seal_invocation_stage<'a>(
             Some(empty_do_marker(&mut host, complete, 3)?),
             Some(empty_do_marker(&mut host, retire, 4)?),
             Some(literal_collection(&mut host, *span, call)?),
+            None,
+        ),
+        (
+            FinalizerStage::SettledFresh,
+            [
+                complete,
+                retire,
+                Stmt::Call { span, call },
+                fresh @ Stmt::Do { .. },
+                clear @ Stmt::Assign { .. },
+                Stmt::Call {
+                    span: last,
+                    call: select,
+                },
+            ],
+        ) => (
+            Some(empty_do_marker(&mut host, complete, 3)?),
+            Some(empty_do_marker(&mut host, retire, 4)?),
+            Some(literal_collection(&mut host, *span, call)?),
+            Some((fresh, clear, literal_collection(&mut host, *last, select)?)),
         ),
         _ => return Err(host.unsupported_stmt(root.span, "exact finalizer continuation")),
     };
@@ -519,6 +558,7 @@ fn seal_invocation_stage<'a>(
             table_exclusion: false,
             child_metatable_write,
             retained_metatable,
+            fresh,
         }),
     )
 }
@@ -686,6 +726,7 @@ fn seal_callable<'a>(
         unit,
         spans: Vec::new(),
     };
+    let fresh_suffix = handoff.and_then(|markers| markers.fresh);
     let retained = handoff
         .and_then(|markers| markers.retained_metatable)
         .map(|(keep, alias)| declare_metatable_root(&mut host, keep).map(|id| (id, alias)))
@@ -706,6 +747,7 @@ fn seal_callable<'a>(
         != host.budget.bindings as usize
             + usize::from(install.is_some())
             + usize::from(shared_table.is_some())
+            + usize::from(fresh_suffix.is_some())
     {
         return Err(host.unsupported_stmt(*span, "userdata callable binding inventory"));
     }
@@ -949,6 +991,11 @@ fn seal_callable<'a>(
             // the child getter when present.
             if let Some((keep, _)) = retained {
                 install.read_metatable = plan_metatable_read(&mut host, &mut uses, finish, keep)?;
+                if let Some((block, clear, select)) = fresh_suffix {
+                    install.fresh = Some(plan_settled_fresh(
+                        &mut host, &mut uses, keep, block, clear, select,
+                    )?);
+                }
             }
         }
         Some(install)
@@ -1239,6 +1286,7 @@ fn finalizer_install(
         child_metatable_write: None,
         retained_metatable: None,
         read_metatable: None,
+        fresh: None,
     })
 }
 
@@ -1337,6 +1385,126 @@ fn plan_metatable_read(
         host.compiler_call(CompilerOp::ReadRetainedFinalizerUserdata, *index)?,
         *index,
     )))
+}
+
+fn retained_slot(
+    host: &mut Planner<'_, '_>,
+    uses: &mut Uses<'_>,
+    expr: &Expr,
+    keep: BindingId,
+) -> Result<(), PlanError> {
+    let Expr::SuffixChain { span, base, steps } = expr else {
+        return Err(host.unsupported_expr(expr.span(), "retained metatable slot 1"));
+    };
+    let [
+        Suffix::Index {
+            span: subscript,
+            key,
+            nav: false,
+        },
+    ] = steps.as_slice()
+    else {
+        return Err(host.unsupported_expr(*span, "one retained metatable index"));
+    };
+    if !matches!(key, Expr::Number { raw, kind: ast::NumberKind::Integer, .. } if raw == "1") {
+        return Err(host.unsupported_expr(key.span(), "literal integer slot 1"));
+    }
+    uses.binding(host, base, 0, keep)?;
+    for at in [*span, *subscript, base.span(), key.span()] {
+        node(host, at)?;
+    }
+    Ok(())
+}
+
+fn plan_settled_fresh(
+    host: &mut Planner<'_, '_>,
+    uses: &mut Uses<'_>,
+    keep: BindingId,
+    block: &Stmt,
+    clear: &Stmt,
+    (callee, select_span): (&Expr, Span),
+) -> Result<FinalizerFresh, PlanError> {
+    let Stmt::Do { span, body } = block else {
+        unreachable!()
+    };
+    let [stmt] = body.stmts.as_slice() else {
+        return Err(host.unsupported_stmt(*span, "one scoped fresh userdata"));
+    };
+    let (local_span, name, value) = finalizer_local(host, stmt)?;
+    let Some((newproxy, [argument], call_span)) = direct_call(value) else {
+        return Err(host.unsupported_stmt(local_span, "newproxy(keep[1])"));
+    };
+    uses.global(host, newproxy, 0, b"newproxy")?;
+    retained_slot(host, uses, argument, keep)?;
+    host.budget
+        .add_block(host.profile.caps, body.span, host.unit)?;
+    host.budget
+        .add_call_site(host.profile.caps, call_span, host.unit)?;
+    for at in [*span, local_span, call_span, newproxy.span()] {
+        node(host, at)?;
+    }
+    let local = declare(host, name, 0, BindingKind::Local)?;
+    host.budget
+        .add_local(host.profile.caps, local_span, host.unit)?;
+    host.add_instruction(local_span)?;
+    let alloc = (
+        host.compiler_call(CompilerOp::AllocFreshFinalizerUserdata, call_span)?,
+        call_span,
+    );
+    let Stmt::Assign {
+        span: clear_span,
+        targets,
+        values,
+    } = clear
+    else {
+        unreachable!()
+    };
+    let (
+        [
+            ast::AssignTarget::Index {
+                span: target_span,
+                table,
+                key,
+                nav: false,
+            },
+        ],
+        [Expr::Nil { span: nil_span }],
+    ) = (targets.as_slice(), values.exprs.as_slice())
+    else {
+        return Err(host.unsupported_stmt(*clear_span, "keep[1] = nil"));
+    };
+    if !matches!(key.as_ref(), Expr::Number { raw, kind: ast::NumberKind::Integer, .. } if raw == "1")
+    {
+        return Err(host.unsupported_target(*target_span, "literal integer slot 1"));
+    }
+    uses.binding(host, table, 0, keep)?;
+    for at in [
+        *clear_span,
+        *target_span,
+        table.span(),
+        key.span(),
+        *nil_span,
+    ] {
+        node(host, at)?;
+    }
+    host.add_instruction(*clear_span)?;
+    let clear = (
+        host.compiler_call(CompilerOp::ClearRetainedFinalizerEdge, *clear_span)?,
+        *clear_span,
+    );
+    uses.global(host, callee, 0, b"collectgarbage")?;
+    host.add_instruction(select_span)?;
+    host.add_instruction(select_span)?;
+    let select = (
+        host.compiler_call(CompilerOp::SelectFreshFinalizer, select_span)?,
+        select_span,
+    );
+    Ok(FinalizerFresh {
+        local,
+        alloc,
+        clear,
+        select,
+    })
 }
 
 fn plan_child_metatable_write(
