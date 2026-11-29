@@ -4501,7 +4501,7 @@ fn fresh_reclamation_refuses_a_tail_store_that_aliases_the_retained_metatable() 
         );
     }
 
-    // The second edge clear's own result store sits exactly at the old bound.
+    // The first edge clear's own result store sits exactly at the old bound.
     let mut clear_result = program.clone();
     clear_result.code[code[first_clear_store].ip + 1] = keep;
     // The second handoff's result store, deeper in the same certified region.
