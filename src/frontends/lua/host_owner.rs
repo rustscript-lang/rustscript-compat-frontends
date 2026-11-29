@@ -428,6 +428,11 @@ struct CompletionSite {
 struct FreshOffsets {
     alloc_ip: usize,
     clear_ip: usize,
+    /// Exclusive upper bound of the region in which no accepted store may name
+    /// the retained metatable local. It is the end of the final packing
+    /// `Ldloc keep` when the suffix carries a reclamation site, and the
+    /// first-round clear otherwise.
+    metatable_alias_bound: usize,
     select_ip: usize,
     handoff: Option<FreshHandoffOffset>,
     dispatch: Option<FreshDispatchOffset>,
@@ -1679,7 +1684,10 @@ fn completion_site(
             callable_slot,
         )?;
         if let Some(root) = suffix.root {
-            // Protect the retained carrier until its final guest edge operation.
+            // Protect the retained carrier up to its final read: the terminal
+            // guest read, the first-round clear, or — when the suffix carries a
+            // reclamation site — the packing `Ldloc keep` that feeds the root
+            // array of the second collection.
             let last_use = suffix.fresh.as_ref().map_or_else(
                 || {
                     suffix
@@ -1687,7 +1695,7 @@ fn completion_site(
                         .as_ref()
                         .map_or(root.offset, |read| read.load_offset)
                 },
-                |fresh| fresh.clear_ip,
+                |fresh| fresh.metatable_alias_bound,
             );
             check_metatable_alias(program, start, return_ip + last_use, root.slot)?;
             metatable_root_slot = Some(root.slot);
@@ -1696,6 +1704,7 @@ fn completion_site(
         fresh_offsets = suffix.fresh.map(|fresh| FreshOffsets {
             alloc_ip: return_ip + fresh.alloc_ip,
             clear_ip: return_ip + fresh.clear_ip,
+            metatable_alias_bound: return_ip + fresh.metatable_alias_bound,
             select_ip: return_ip + fresh.select_ip,
             handoff: fresh.handoff.map(|handoff| FreshHandoffOffset {
                 post_ip: return_ip + handoff.post_ip,
@@ -2028,7 +2037,12 @@ struct GuestRootLoad {
 }
 
 // Tie the collection operand to the copy of the metatable passed to the
-// installer. The retained slot must not be written again before packing.
+// installer. The retained slot must not be written again between the dispatch
+// and its final read, and that read is the final packing `Ldloc keep` whenever
+// the artifact ends in the reclamation tail. This single scan is the only
+// authority for the rule: the reclaim whitelist and the completion/retirement
+// destination exclusions below rely on the fact it proves, so neither may
+// accept a store that this scan would reject.
 fn check_metatable_alias(
     program: &vm::Program,
     dispatch_ip: usize,
@@ -2243,6 +2257,9 @@ fn fresh_suffix<'a>(
     tail = fresh_constant(program, tail, &Value::Float(1.0))?;
     tail = tail.strip_prefix(&[OpCode::Call as u8, 14, 0, 2])?;
     let clear_ip = code_len - tail.len();
+    // Until the reclamation site below is certified this bound is the same
+    // first-round clear every older artifact uses.
+    let mut metatable_alias_bound = clear_ip;
     let [store, dst, rest @ ..] = tail else {
         return None;
     };
@@ -2336,7 +2353,12 @@ fn fresh_suffix<'a>(
             // The optional third marker turns the dispatch result into the
             // same canonical completion call the first round uses. The value
             // is consumed by name, so the destination may be neither the
-            // staged copy, the result local, nor any protected slot.
+            // staged copy, the result local, nor any protected slot. It also
+            // cannot be the retained metatable: `check_metatable_alias` proves
+            // that no accepted store names `keep` between the dispatch and the
+            // final packing load, and this store is inside that region rather
+            // than excluded from it by assumption. The retirement store reuses
+            // the same destination, so the same proof covers it.
             //
             // The second handoff has already been certified at this point, so
             // the round-one dispatch copy may die here exactly as it does on
@@ -2468,6 +2490,11 @@ fn fresh_suffix<'a>(
             if *load != OpCode::Ldloc as u8 || *slot != keep {
                 return None;
             }
+            // The retained metatable is live up to this load, which feeds the
+            // root array of the second collection, so the alias rule has to
+            // reach all the way here rather than stop at the first-round
+            // clear.
+            metatable_alias_bound = code_len - rest.len();
             let mut after = rest;
             skip_reclaim_clears(program, &mut after, destination, staged, None)?;
             let [push, lo, hi, 2, rest @ ..] = after else {
@@ -2509,6 +2536,7 @@ fn fresh_suffix<'a>(
         FreshOffsets {
             alloc_ip,
             clear_ip,
+            metatable_alias_bound,
             select_ip,
             handoff,
             dispatch,
@@ -2822,6 +2850,13 @@ fn skip_retirement_clears(
 // may target exactly the shared ignored destination and the staged copy.
 // The clear+collect store reuses the same destination, so the clears after it
 // may additionally target `keep`, whose last use the packing load just spent.
+//
+// The whitelist is sound only because `check_metatable_alias` already proved
+// that no accepted store names `keep` anywhere between the dispatch and that
+// packing load. Without that proof a synthetic clear — or the shared
+// destination itself — could coincide with `keep`, and the `Some(keep)` branch
+// would be reasoning about a slot that the certified tail had already
+// overwritten.
 fn skip_reclaim_clears(
     program: &vm::Program,
     tail: &mut &[u8],

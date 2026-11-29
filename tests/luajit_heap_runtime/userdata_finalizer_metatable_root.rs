@@ -4073,6 +4073,17 @@ fn fresh_reclaim_closes_the_settled_fresh_resource() {
     );
 }
 
+/// The gate that must refuse a malformed artifact. Every mutation below pins
+/// this, so a future change cannot move a case to a different layer without
+/// the test noticing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefusalLayer {
+    /// VMBC validation rejects the artifact before any host code sees it.
+    VmbcValidation,
+    /// The artifact is valid VMBC; host certification refuses the suffix.
+    HostCertification,
+}
+
 // Everything the reclamation tail certifies is refused before the first
 // dispatch can publish: no queue, root or token change is possible.
 #[test]
@@ -4091,38 +4102,52 @@ fn fresh_reclamation_certification_refuses_altered_tail() {
     assert_eq!(code[reclaim.clear - 2].op, OpCode::Ldloc);
     assert_eq!(code[reclaim.collect - 3].op, OpCode::Call);
 
-    let mut cases: Vec<(&str, Program)> = Vec::new();
-    cases.push(("missing collection", remove_code(&program, collect_ip, 4)));
+    let mut cases: Vec<(&str, RefusalLayer, Program)> = Vec::new();
+    cases.push((
+        "missing collection",
+        RefusalLayer::HostCertification,
+        remove_code(&program, collect_ip, 4),
+    ));
     cases.push((
         "shifted reclamation",
+        RefusalLayer::HostCertification,
         splice_code(&program, keep_load_ip, &[OpCode::Nop as u8]),
     ));
-    for (label, at, bytes) in [
+    for (label, layer, at, bytes) in [
         (
             "clear import changed",
+            RefusalLayer::HostCertification,
             clear_ip,
             [OpCode::Call as u8, 13, 0, 3],
         ),
-        ("clear argc one", clear_ip, [OpCode::Call as u8, 14, 0, 1]),
+        (
+            "clear argc one",
+            RefusalLayer::VmbcValidation,
+            clear_ip,
+            [OpCode::Call as u8, 14, 0, 1],
+        ),
         (
             "collect import changed",
+            RefusalLayer::HostCertification,
             collect_ip,
             [OpCode::Call as u8, 12, 0, 1],
         ),
         (
             "collect argc two",
+            RefusalLayer::VmbcValidation,
             collect_ip,
             [OpCode::Call as u8, 11, 0, 2],
         ),
         (
             "collect argc zero",
+            RefusalLayer::VmbcValidation,
             collect_ip,
             [OpCode::Call as u8, 11, 0, 0],
         ),
     ] {
         let mut changed = program.clone();
         changed.code[at..at + 4].copy_from_slice(&bytes);
-        cases.push((label, changed));
+        cases.push((label, layer, changed));
     }
     // A destination that would overwrite the issued callable binding.
     for (label, at) in [
@@ -4134,26 +4159,61 @@ fn fresh_reclamation_certification_refuses_altered_tail() {
     ] {
         let mut changed = program.clone();
         changed.code[at] = hidden;
-        cases.push((label, changed));
+        cases.push((label, RefusalLayer::HostCertification, changed));
     }
     // The whole clear-and-collect injected twice before the certified one.
     let duplicate = program.code[keep_load_ip..collect_store_ip + 2].to_vec();
     cases.push((
         "injected second collection",
+        RefusalLayer::HostCertification,
         splice_code(&program, keep_load_ip, &duplicate),
     ));
-    // A collection whose packed root is not the retained metatable.
+    // Swapping the array constructor for the push builtin is caught by the
+    // argument-count rule, so this case pins the VMBC layer and proves nothing
+    // about the packing shape.
     let mut changed = program.clone();
     let other_builtin = u32::from(vm::BuiltinFunction::ArrayPush.call_index()).to_le_bytes();
     changed.code[array_ip + 1..array_ip + 4].copy_from_slice(&other_builtin[..3]);
-    cases.push(("collection is not the metatable pack", changed));
+    cases.push((
+        "array constructor swapped for the push builtin",
+        RefusalLayer::VmbcValidation,
+        changed,
+    ));
+    // The same packing error with valid VMBC: the root load names another
+    // local instead of the retained metatable. Nothing but host certification
+    // can refuse this shape.
+    let packing_load = code[reclaim.collect - 2].slot().expect("the packing Ldloc");
+    let mut changed = program.clone();
+    changed.code[code[reclaim.collect - 2].ip + 1] = packing_load + 1;
+    cases.push((
+        "collection packs a different local",
+        RefusalLayer::HostCertification,
+        changed,
+    ));
 
     assert_eq!(program.imports.len(), 16, "no import is added");
     assert!(collect_store_ip > collect_ip);
-    for (label, hacked) in cases {
-        if let Err(error) = validate_program(&hacked, 0) {
-            println!("{label}: refused by VMBC validation: {error:?}");
-            continue;
+    for (label, layer, hacked) in cases {
+        let validated = validate_program(&hacked, 0);
+        match layer {
+            RefusalLayer::VmbcValidation => {
+                assert!(
+                    validated.is_err(),
+                    "{label}: expected VMBC validation to refuse this artifact"
+                );
+                println!(
+                    "{label}: refused by VMBC validation: {:?}",
+                    validated.unwrap_err()
+                );
+                continue;
+            }
+            RefusalLayer::HostCertification => {
+                validated.unwrap_or_else(|error| {
+                    panic!(
+                        "{label}: expected valid VMBC so host certification refuses, got {error:?}"
+                    )
+                });
+            }
         }
         let checked = checked_program(&hacked);
         let first = {
@@ -4356,4 +4416,158 @@ fn fresh_reclamation_refuses_out_of_state_calls() {
         !heap::typed_userdata_closed(&host, graph.published_userdata_token(fresh).unwrap())
             .unwrap()
     );
+}
+
+// The retained metatable is live up to the packing `Ldloc keep` that feeds the
+// second collection's root array, so no accepted store may name that local
+// anywhere in between. Before the alias rule reached that load, three shapes
+// certified and then ran: the second edge clear's own result store — the
+// instruction immediately after the old bound — the second handoff's result
+// store, and the whole shared completion/retirement destination retargeted at
+// the metatable. Each one overwrites the retained metatable and faults at the
+// second edge clear after the fresh finalizer has already completed and its
+// root frame has already been retired, with the fresh token still open. All
+// three are now refused at the first dispatch, before any queue, root or token
+// change.
+//
+// The bound stops at the packing load rather than at `Ret`: the shipped
+// artifact clears `keep` itself after the collection, and that exit clear stays
+// accepted. So the accepted control below and the mutants bracket the region
+// from both sides.
+#[test]
+fn fresh_reclamation_refuses_a_tail_store_that_aliases_the_retained_metatable() {
+    const SUFFIX: &str = "dispatch requires the sealed finalizer result consumer";
+    let source = fifth_group_fixture();
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    let code = decode(&program);
+    let completion = fresh_completion(&code, &program);
+    let retirement = fresh_retirement(&code, &program, &completion);
+    let reclaim = fresh_reclaim_call(&code, &program);
+    let keep = code[reclaim.collect - 2]
+        .slot()
+        .expect("the packing Ldloc keep");
+    let packing_ip = code[reclaim.collect - 2].ip;
+    let hidden = u8::try_from(program.root_callable_bindings[0].local_slot).unwrap();
+    let clears: Vec<usize> = code
+        .iter()
+        .enumerate()
+        .filter(|(_, insn)| insn.op == OpCode::Call && insn.args == [14, 0, 2])
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(clears.len(), 2, "one edge clear per round");
+    assert_eq!(code[clears[1]].ip, code[reclaim.clear].ip);
+    let first_clear_store = clears[0] + 1;
+    let handoff_store = second_handoff_call(&code, exact_call(&code, [15, 0, 1])) + 1;
+    for at in [first_clear_store, handoff_store] {
+        assert_eq!(code[at].op, OpCode::Stloc, "a result destination");
+    }
+    assert_eq!(
+        code[reclaim.clear - 2].slot(),
+        Some(keep),
+        "the second edge clear loads the same retained metatable"
+    );
+    assert_ne!(keep, hidden, "the metatable local is not a root binding");
+    assert_ne!(
+        keep, completion.destination,
+        "the shared ignored destination of the shipped artifact"
+    );
+    assert_ne!(keep, completion.result);
+
+    // The accepted artifact passes the first dispatch and reaches the
+    // reclamation tail with this pre-state: the second round is retired, both
+    // root frames are gone, and exactly three collections have run. None of the
+    // mutants below may get here.
+    let mut accepted = bind(program.clone());
+    pause(&mut accepted, code[issue_calls(&code)[0]].ip, 0);
+    accepted.recharge_fuel(128).unwrap();
+    pause(&mut accepted, packing_ip, 0);
+    assert_eq!(state(&mut accepted), Some("FreshRetired"));
+    {
+        let mut host = accepted.host_context();
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            0
+        );
+        assert!(
+            host_owner::userdata_local_tokens(&host).contains_key(&7),
+            "the fresh local token is still open"
+        );
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(
+            (graph.stats().collections, graph.stats().live_roots),
+            (3, 0),
+            "the reclamation tail runs after the third collection with no roots"
+        );
+    }
+
+    // The second edge clear's own result store sits exactly at the old bound.
+    let mut clear_result = program.clone();
+    clear_result.code[code[first_clear_store].ip + 1] = keep;
+    // The second handoff's result store, deeper in the same certified region.
+    let mut handoff_result = program.clone();
+    handoff_result.code[code[handoff_store].ip + 1] = keep;
+    // Every store of the shared completion/retirement destination — including
+    // the retirement store and the null clear between it and the second edge
+    // clear — moves to the metatable local, so the certified shape still parses
+    // and only the alias rule can refuse it.
+    let mut shared_destination = program.clone();
+    for insn in code.iter().skip(completion.store) {
+        if insn.op == OpCode::Stloc && insn.slot() == Some(completion.destination) {
+            shared_destination.code[insn.ip + 1] = keep;
+        }
+    }
+    assert_eq!(code[retirement.store].slot(), Some(completion.destination));
+
+    for (label, hacked) in [
+        ("edge clear result store aliases keep", clear_result),
+        ("second handoff result store aliases keep", handoff_result),
+        (
+            "completion and retirement destination alias keep",
+            shared_destination,
+        ),
+    ] {
+        assert!(
+            validate_program(&hacked, 0).is_ok(),
+            "{label}: expected valid VMBC so only host certification can refuse it"
+        );
+        let checked = checked_program(&hacked);
+        let first = {
+            let hacked_code = decode(&checked);
+            hacked_code[issue_calls(&hacked_code)[0]].ip
+        };
+        let mut vm = bind(checked);
+        pause(&mut vm, first, 0);
+        let before = snapshot(&mut vm);
+        expect_fault(&mut vm, SUFFIX);
+        println!("{label}: refused at the first dispatch");
+        assert_ne!(state(&mut vm), Some("FreshPublished"), "{label}");
+        assert_eq!(
+            host_owner::finalizer_handoff(&vm.host_context()),
+            Some((before.action, before.frame)),
+            "{label}: the accepted handoff watermark moved"
+        );
+        let mut host = vm.host_context();
+        assert_eq!(
+            heap::pending_finalizer_count(&mut host).unwrap(),
+            0,
+            "{label}"
+        );
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            0,
+            "{label}"
+        );
+        assert_eq!(
+            host_owner::userdata_local_tokens(&host).len(),
+            1,
+            "{label}: one userdata local token"
+        );
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(
+            (graph.stats().collections, graph.stats().live_roots),
+            (1, 2),
+            "{label}"
+        );
+    }
 }
