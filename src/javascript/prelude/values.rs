@@ -644,7 +644,17 @@ pub(crate) fn append_dispatch(
         tail,
         line,
     )];
-    // Admitted `Date.prototype.getTime`: the function found by ordinary Get on
+    tail = vec![branch(
+        eq(var(code), int(super::intrinsics::DATE_VALUE_OF_CODE)),
+        vec![assign(
+            out,
+            call(objects.date_value_of, vec![var(carrier), var(receiver)]),
+            line,
+        )],
+        tail,
+        line,
+    )];
+    // Compat-only `getTime`: the function found by ordinary Get on
     // the object the one admitted `new Date(0)` construction returned. The
     // adapter receives that object as receiver and the real argument
     // container, and admits only the zero-argument shape.

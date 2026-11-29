@@ -141,6 +141,11 @@ pub(super) const OBJECT_COUNT_FACTOR: i64 = 8;
 pub(super) const OBJECT_EXTENSIBLE_FLAG: i64 = 1;
 pub(super) const OBJECT_LEGACY_ERROR_FLAG: i64 = 2;
 pub(super) const OBJECT_ERROR_INSTANCE_FLAG: i64 = 4;
+pub(super) const OBJECT_ERROR_INSTANCE_BRAND: i64 =
+    OBJECT_LEGACY_ERROR_FLAG | OBJECT_ERROR_INSTANCE_FLAG;
+/// The high bit alone was not an Error brand. A Date keeps the ordinary
+/// five-cell header and stores no extra GC edges.
+pub(super) const OBJECT_DATE_BRAND: i64 = OBJECT_ERROR_INSTANCE_FLAG;
 pub(super) const OBJECT_TAG_FACTOR: i64 = 16;
 pub(super) const OBJECT_MAX_PACKED_HEADER: i64 = 256 * OBJECT_COUNT_FACTOR + 7;
 pub(super) const OBJECT_MAX_DATA_META: i64 = 87;

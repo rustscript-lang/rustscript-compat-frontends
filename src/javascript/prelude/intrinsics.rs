@@ -108,6 +108,8 @@ pub(crate) const JSON_PARSE_CODE: i64 = JSON_STRINGIFY_CODE + 1;
 /// global binding and no other constructor or method is admitted, so this code
 /// is reachable only through the function node the construction publishes.
 pub(crate) const DATE_GETTIME_CODE: i64 = JSON_PARSE_CODE + 1;
+/// Inherited `valueOf` on the admitted epoch object (359).
+pub(crate) const DATE_VALUE_OF_CODE: i64 = FUNCTION_PROTOTYPE_SET_CODE + 1;
 /// The one admitted public `RegExp.prototype.test`-shaped adapter for the
 /// admitted `/a/` literal. Code 274 follows `Date.prototype.getTime` and, like
 /// it, never overlaps a static (257..267), Math (512..546), numeric-global or
@@ -757,9 +759,9 @@ pub(crate) fn trusted_data(
             l,
         ));
         choose(
-            lt(var(flags), int(layout::OBJECT_ERROR_INSTANCE_FLAG)),
-            int(layout::OBJECT_HEADER_CELLS),
+            not(lt(var(flags), int(layout::OBJECT_ERROR_INSTANCE_BRAND))),
             int(layout::ERROR_HEADER_CELLS),
+            int(layout::OBJECT_HEADER_CELLS),
         )
     };
     body.push(assign(
@@ -1876,14 +1878,8 @@ pub(crate) fn append(
         )?;
         let base = e.integer()?;
         let result = e.boxed()?;
-        // The brand is one of plain (0), legacy prototype (2, no longer
-        // emitted by this bootstrap) and branded Error instance (2|4).
-        // Only the instance brand extends the ordinary header with the internal
-        // message String pair.
-        let instance = not(lt(
-            var(*brand),
-            int(layout::OBJECT_ERROR_INSTANCE_FLAG),
-        ));
+        let instance = eq(var(*brand), int(layout::OBJECT_ERROR_INSTANCE_BRAND));
+        let date = eq(var(*brand), int(layout::OBJECT_DATE_BRAND));
         let mut body = vec![
             assert_stmt(
                 or(
@@ -1899,18 +1895,15 @@ pub(crate) fn append(
                         eq(var(*brand), int(0)),
                         eq(var(*brand), int(layout::OBJECT_LEGACY_ERROR_FLAG)),
                     ),
-                    eq(
-                        var(*brand),
-                        int(
-                            layout::OBJECT_LEGACY_ERROR_FLAG
-                                | layout::OBJECT_ERROR_INSTANCE_FLAG,
-                        ),
-                    ),
+                    or(instance.clone(), date.clone()),
                 ),
                 line,
             ),
             assert_stmt(
-                or(not(instance.clone()), eq(var(*kind), int(3))),
+                or(
+                    not(or(instance.clone(), date)),
+                    eq(var(*kind), int(layout::KIND_OBJECT)),
+                ),
                 line,
             ),
             assign(

@@ -220,6 +220,7 @@ pub(crate) struct Header {
     pub kind: u16,
     pub count: u16,
     pub extensible: u16,
+    brand: u16,
     pub error: u16,
     pub error_instance: u16,
     pub header: u16,
@@ -365,6 +366,7 @@ fn property_header(e: &mut Emit<'_, '_>, base: u16, body: &mut Vec<S>) -> Result
                 eq(var(packed), int(layout::OBJECT_EXTENSIBLE_FLAG)),
                 l,
             ),
+            assign(header.brand, int(0), l),
             assign(header.error, E::Bool(false), l),
             assign(header.error_instance, E::Bool(false), l),
             assign(
@@ -392,6 +394,7 @@ fn decode_header_impl(
     let packed = e.integer()?;
     let count = e.integer()?;
     let ext = e.boolean()?;
+    let brand = e.integer()?;
     let error = e.boolean()?;
     let error_instance = e.boolean()?;
     let cells = e.integer()?;
@@ -433,23 +436,32 @@ fn decode_header_impl(
             ],
             line: l,
         },
-        assign(error_instance, not(lt(var(packed), int(layout::OBJECT_ERROR_INSTANCE_FLAG))), l),
         assign(
-            packed,
-            choose(var(error_instance), sub(var(packed), int(layout::OBJECT_ERROR_INSTANCE_FLAG)), var(packed)),
+            ext,
+            eq(E::Mod(Box::new(var(packed)), Box::new(int(2))), int(1)),
             l,
         ),
-        assign(error, not(lt(var(packed), int(layout::OBJECT_LEGACY_ERROR_FLAG))), l),
+        assign(brand, sub(var(packed), choose(var(ext), int(1), int(0))), l),
         assign(
-            packed,
-            choose(var(error), sub(var(packed), int(layout::OBJECT_LEGACY_ERROR_FLAG)), var(packed)),
+            error_instance,
+            eq(var(brand), int(layout::OBJECT_ERROR_INSTANCE_BRAND)),
             l,
         ),
-        assign(ext, eq(var(packed), int(layout::OBJECT_EXTENSIBLE_FLAG)), l),
+        assign(
+            error,
+            or(
+                var(error_instance),
+                eq(var(brand), int(layout::OBJECT_LEGACY_ERROR_FLAG)),
+            ),
+            l,
+        ),
         assert_stmt(
             and(
                 not(and(eq(var(kind), int(layout::KIND_FUNCTION)), var(error))),
-                or(not(var(error_instance)), var(error)),
+                or(
+                    not(eq(var(brand), int(layout::OBJECT_DATE_BRAND))),
+                    eq(var(kind), int(layout::KIND_OBJECT)),
+                ),
             ),
             l,
         ),
@@ -485,6 +497,7 @@ fn decode_header_impl(
         kind,
         count,
         extensible: ext,
+        brand,
         error,
         error_instance,
         header,
@@ -904,13 +917,14 @@ pub(crate) fn object_like(kind: E) -> E {
 }
 
 pub(crate) fn pack_header(count: E, extensible: E, error: E) -> E {
-    pack_object_header(count, extensible, error, E::Bool(false))
+    pack_brand(
+        count,
+        extensible,
+        choose(error, int(layout::OBJECT_LEGACY_ERROR_FLAG), int(0)),
+    )
 }
 
-/// Pack the object header from explicit brand bits. `brand` is `0`, the
-/// legacy prototype brand `OBJECT_LEGACY_ERROR_FLAG`, or the instance brand
-/// `OBJECT_LEGACY_ERROR_FLAG | OBJECT_ERROR_INSTANCE_FLAG`. Extensibility is
-/// passed separately because every trusted allocation is extensible.
+/// Pack the count and extensibility without changing the private brand.
 pub(crate) fn pack_brand(count: E, extensible: E, brand: E) -> E {
     add(
         mul(int(layout::OBJECT_COUNT_FACTOR), count),
@@ -921,18 +935,7 @@ pub(crate) fn pack_brand(count: E, extensible: E, brand: E) -> E {
     )
 }
 
-fn pack_object_header(count: E, extensible: E, error: E, error_instance: E) -> E {
-    add(
-        mul(int(layout::OBJECT_COUNT_FACTOR), count),
-        add(
-            choose(extensible, int(layout::OBJECT_EXTENSIBLE_FLAG), int(0)),
-            add(
-                choose(error, int(layout::OBJECT_LEGACY_ERROR_FLAG), int(0)),
-                choose(error_instance, int(layout::OBJECT_ERROR_INSTANCE_FLAG), int(0)),
-            ),
-        ),
-    )
-}
+
 pub(crate) fn pack_data(tag: E, w: E, en: E, c: E) -> E {
     add(
         mul(int(layout::OBJECT_TAG_FACTOR), tag),
@@ -1088,6 +1091,8 @@ pub(crate) struct ObjectHelpers {
     /// Admitted `Date.prototype.getTime` adapter (code 273). It receives the
     /// epoch object as receiver and the real argument container.
     pub date_gettime: u16,
+    /// Receiver-checked inherited `valueOf` on the same epoch construction.
+    pub date_value_of: u16,
     /// The one admitted `/a/` literal value. It receives only the carrier and
     /// returns a fresh ordinary object whose single own data row is the
     /// `test` method function the literal publishes.
@@ -1126,10 +1131,10 @@ impl ObjectHelpers {
     /// (`__es5_regexp_*_fold` and `__es5_regexp_*_kernel`), the two private
     /// helpers that build and dispatch it, the canonical StringNumericLiteral
     /// parser pair, the numeric DefaultValue converter, and the real
-    /// `String.prototype.charCodeAt` adapter. Keeping all 33 inside one
+    /// `String.prototype.charCodeAt` adapter. Keeping the helpers inside one
     /// contiguous reservation means the dispatch index computed from this
     /// count still lands exactly on the next free function index.
-    pub const COUNT: u16 = 34;
+    pub const COUNT: u16 = 35;
     /// Initialization-time root-frame reservations, not each helper's runtime
     /// worst case. Sites: getter/setter, DefineOwnProperty, descriptor
     /// conversion in each direction, two-phase definitions, API, the
@@ -1197,6 +1202,7 @@ impl ObjectHelpers {
             regexp_matcher: start + 26,
             char_code_at: start + 32,
             array_method: start + 33,
+            date_value_of: start + 34,
             numeric_default_value: start + 31,
             index_key: start + 16,
             key_string: start + 17,
@@ -1939,7 +1945,7 @@ fn append_define(
     store_row(&mut e, var(row), var(key), var(merged), &mut commit)?;
     commit.push(e.write(
         add(var(base), int(2)),
-        pack_object_header(var(count), var(header.extensible), var(header.error), var(header.error_instance)),
+        pack_brand(var(count), var(header.extensible), var(header.brand)),
     )?);
     let mut fail = vec![assign(
         out,
@@ -2561,11 +2567,10 @@ fn append_delete(
     }
     remove.push(e.write(
         add(var(base), int(2)),
-        pack_object_header(
+        pack_brand(
             sub(var(header.count), int(1)),
             var(header.extensible),
-            var(header.error),
-            var(header.error_instance),
+            var(header.brand),
         ),
     )?);
     let rejected = vec![
@@ -8225,6 +8230,15 @@ fn append_function_call(
         var(target),
         int(super::intrinsics::FUNCTION_PROTOTYPE_CODE),
     ));
+    // These zero-arity methods ignore trailing actuals. They need thisArg,
+    // but do not need the argument vector copied by the source-function path.
+    let drops_actuals = or(
+        eq(var(target), int(super::intrinsics::DATE_VALUE_OF_CODE)),
+        or(
+            eq(var(target), int(super::intrinsics::ERROR_TO_STRING_CODE)),
+            eq(var(target), int(super::intrinsics::FUNCTION_TO_STRING_CODE)),
+        ),
+    );
     let can_invoke = if e.lower.typed_array_used() {
         // `Error.prototype.toString` is a zero-arity method: upstream ignores
         // extra arguments, so `.call(e, 1, 2)` must reach the brand check with
@@ -8237,14 +8251,8 @@ fn append_function_call(
                     eq(var(target), int(super::intrinsics::FUNCTION_BIND_CODE)),
                 ),
                 or(
-                    or(
-                        var(typed_method),
-                        eq(var(target), int(super::intrinsics::ERROR_TO_STRING_CODE)),
-                    ),
-                    or(
-                        eq(var(target), int(super::intrinsics::FUNCTION_TO_STRING_CODE)),
-                        eq(var(count), int(1)),
-                    ),
+                    var(typed_method),
+                    or(drops_actuals.clone(), eq(var(count), int(1))),
                 ),
             ),
         )
@@ -8256,13 +8264,7 @@ fn append_function_call(
                     var(source),
                     eq(var(target), int(super::intrinsics::FUNCTION_BIND_CODE)),
                 ),
-                or(
-                    eq(var(count), int(1)),
-                    or(
-                        eq(var(target), int(super::intrinsics::ERROR_TO_STRING_CODE)),
-                        eq(var(target), int(super::intrinsics::FUNCTION_TO_STRING_CODE)),
-                    ),
-                ),
+                or(eq(var(count), int(1)), drops_actuals),
             ),
         )
     };
@@ -9623,12 +9625,7 @@ fn append_api(
     let header = property_header(&mut e, base, &mut prevent)?;
     prevent.push(e.write(
         add(var(base), int(2)),
-        pack_object_header(
-            var(header.count),
-            E::Bool(false),
-            var(header.error),
-            var(header.error_instance),
-        ),
+        pack_brand(var(header.count), E::Bool(false), var(header.brand)),
     )?);
     prevent.push(assign(answer, var(target), l));
     branches.push((263, prevent));
@@ -10243,16 +10240,11 @@ fn append_json_parse(
     Ok(())
 }
 
-/// The one admitted `new Date(0)` construction.
-///
-/// `Date` is not a global binding and this module never installs one: the
-/// profile layer admits exactly the call callee `Date` with the single
-/// numeric literal argument `0`. This helper builds the real ordinary object
-/// that value denotes. Its own rows are the admitted `getTime` function (code
-/// 273) and one private non-enumerable data row carrying the epoch
-/// millisecond value as the Number 0, so no host clock is ever read. Nothing
-/// is rooted through the carrier's Core array: the object, its method and both
-/// keys are ordinary guest nodes published into this helper's own root frame.
+const DATE_EPOCH_MILLIS: f64 = 0.0;
+
+/// The one admitted `new Date(0)` construction. The branded object inherits
+/// `valueOf` from a private prototype shell. The existing two own rows stay
+/// in place for the Compat-only `getTime` extension.
 fn append_date_epoch(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -10270,17 +10262,61 @@ fn append_date_epoch(
     let function_proto = call(intrinsic.root, vec![var(c), int(1)]);
     let epoch = e.boxed()?;
     let method = e.boxed()?;
+    let date_proto = e.boxed()?;
     let frame = e.integer()?;
     let out = e.boxed()?;
     let mut body = vec![assign(
         frame,
-        call(heap.root_enter, vec![var(c), int(6)]),
+        call(heap.root_enter, vec![var(c), int(4)]),
         l,
     )];
-    // Entry 0 keeps the seven-unit `getTime` key alive across the method
-    // reservation; entry 1 keeps the method alive across the object
-    // reservation; entry 2 keeps the object alive while both rows are written;
-    // entry 3 keeps the private one-unit epoch key alive across that write.
+    let value_of = super::intrinsics::string(&mut e, "valueOf", frame, 0, &mut body)?;
+    body.push(assign(
+        method,
+        call(
+            intrinsic.allocate,
+            vec![
+                var(c),
+                int(layout::KIND_FUNCTION),
+                function_proto.clone(),
+                int(0),
+                int(super::intrinsics::DATE_VALUE_OF_CODE),
+                int(0),
+                int(0),
+                var(frame),
+                int(1),
+            ],
+        ),
+        l,
+    ));
+    body.push(assign(
+        date_proto,
+        call(
+            intrinsic.allocate,
+            vec![
+                var(c),
+                int(layout::KIND_OBJECT),
+                object_proto,
+                int(1),
+                int(0),
+                int(0),
+                int(0),
+                var(frame),
+                int(2),
+            ],
+        ),
+        l,
+    ));
+    super::intrinsics::trusted_data(
+        &mut e,
+        var(date_proto),
+        0,
+        var(value_of),
+        var(method),
+        (true, true, true),
+        &mut body,
+    )?;
+    // Root 2 now traces the key and function; reuse roots 0 and 1.
     let get_time = super::intrinsics::string(&mut e, "getTime", frame, 0, &mut body)?;
     body.push(assign(
         method,
@@ -10305,13 +10341,14 @@ fn append_date_epoch(
             intrinsic.allocate,
             vec![
                 var(c),
-                int(3),
-                object_proto,
+                int(layout::KIND_OBJECT),
+                var(date_proto),
                 int(2),
                 int(0),
-                int(0), int(0),
+                int(0),
+                int(layout::OBJECT_DATE_BRAND),
                 var(frame),
-                int(2),
+                int(3),
             ],
         ),
         l,
@@ -10325,13 +10362,13 @@ fn append_date_epoch(
         (true, false, true),
         &mut body,
     )?;
-    let time_key = super::intrinsics::string(&mut e, "\u{0}", frame, 3, &mut body)?;
+    let time_key = super::intrinsics::string(&mut e, "\u{0}", frame, 0, &mut body)?;
     super::intrinsics::trusted_data(
         &mut e,
         var(epoch),
         1,
         var(time_key),
-        value::number(E::Float(0.0)),
+        value::number(E::Float(DATE_EPOCH_MILLIS)),
         (false, false, false),
         &mut body,
     )?;
@@ -10353,7 +10390,93 @@ fn append_date_epoch(
     Ok(())
 }
 
-/// Admitted `Date.prototype.getTime` behind dispatch code 273.
+/// Check the receiver's private brand, without consulting mutable properties
+/// or its current prototype. The only supported Date holds the epoch time.
+fn append_date_value_of(
+    lower: &mut Lowerer<'_>,
+    ir: &mut FrontendIr,
+    carrier_schema: &T,
+    span: swc_common::Span,
+    stmts: &mut Vec<S>,
+    index: u16,
+) -> Result<(), ParseError> {
+    let c = lower.slot(span)?;
+    let receiver = lower.slot(span)?;
+    let type_error = lower.intrinsics.expect("intrinsics").type_error;
+    let mut e = Emit::new(lower, span, c)?;
+    let l = e.line;
+    let sp = e.lower.ir_span(span);
+    let out = e.temp(
+        value::logical_result_schema(),
+        value::result_ok(value::completion_normal(), sp),
+    )?;
+    let base = e.integer()?;
+    let flags = e.integer()?;
+    let fail = vec![assign(
+        out,
+        value::result_err(call(type_error, vec![var(c)]), sp),
+        l,
+    )];
+    let ordinary = vec![
+        assign(
+            flags,
+            E::Mod(
+                Box::new(e.decoded(add(var(base), int(2)))),
+                Box::new(int(layout::OBJECT_COUNT_FACTOR)),
+            ),
+            l,
+        ),
+        branch(
+            or(
+                eq(var(flags), int(layout::OBJECT_DATE_BRAND)),
+                eq(
+                    var(flags),
+                    int(layout::OBJECT_DATE_BRAND | layout::OBJECT_EXTENSIBLE_FLAG),
+                ),
+            ),
+            vec![assign(
+                out,
+                value::result_ok(
+                    value::completion_return(value::number(E::Float(DATE_EPOCH_MILLIS))),
+                    sp,
+                ),
+                l,
+            )],
+            fail.clone(),
+            l,
+        ),
+    ];
+    let body = vec![branch(
+        tag_is(var(receiver), value::OBJECT),
+        vec![
+            assign(base, e.base(var(receiver)), l),
+            branch(
+                eq(e.decoded(var(base)), int(layout::KIND_OBJECT)),
+                ordinary,
+                fail.clone(),
+                l,
+            ),
+        ],
+        fail,
+        l,
+    )];
+    let body = e.finish(body);
+    declare(
+        ir,
+        stmts,
+        "__compat_es5_date_value_of",
+        index,
+        vec![c, receiver],
+        vec![carrier_schema.clone(), value::schema()],
+        value::logical_result_schema(),
+        body,
+        var(out),
+        l,
+    );
+    Ok(())
+}
+
+/// Compat-only `getTime` behind dispatch code 273.
 ///
 /// The function is found by the unchanged ordinary Get on the object the one
 /// admitted construction returned, so no member name is special-cased in the
@@ -11957,6 +12080,7 @@ pub(crate) fn append(
         h,
     )?;
     append_array_method(lower, ir, carrier_schema, span, stmts, h.array_method, parser, h.numeric_default_value, dispatch, h.key_string)?;
+    append_date_value_of(lower, ir, carrier_schema, span, stmts, h.date_value_of)?;
     Ok(h)
 }
 
