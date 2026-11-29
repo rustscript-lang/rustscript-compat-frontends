@@ -100,14 +100,17 @@ pub(super) const KIND_VIEW: i64 = 8;
 pub(super) const KIND_REGEXP: i64 = 9;
 pub(super) const KIND_MAX: i64 = KIND_REGEXP;
 
-// Kind, generation, reserved, prototype pair, buffer pair, byte offset,
-// element count, element kind, and byte width. The backing owns all byte cells.
-pub(super) const VIEW_CELLS: i64 = 11;
+// Kind, generation, extensibility flag, prototype pair, buffer pair, byte
+// offset, element count, element kind, byte width, optional named-row pair.
+// The backing owns all byte cells; the named rows are independent of [[Prototype]].
+pub(super) const VIEW_CELLS: i64 = 13;
+pub(super) const VIEW_FLAGS: i64 = 2;
 pub(super) const VIEW_BUFFER: i64 = 5;
 pub(super) const VIEW_OFFSET: i64 = 7;
 pub(super) const VIEW_LENGTH: i64 = 8;
 pub(super) const VIEW_ELEMENT: i64 = 9;
 pub(super) const VIEW_WIDTH: i64 = 10;
+pub(super) const VIEW_ROWS: i64 = 11;
 
 // Kind, generation, reserved, prototype slot/generation, byte length, then
 // one Number cell per byte. No own property rows and no edges in the payload.
