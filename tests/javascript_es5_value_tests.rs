@@ -585,6 +585,10 @@ fn json_stringify_top_level_string_escapes() {
         r#"\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f\"\\/' "#,
         "\x7fZ\"",
     );
+    assert_json_stringify_units(source, expected);
+}
+
+fn assert_json_stringify_units(source: &str, expected: &str) {
     let units: Vec<u16> = expected.encode_utf16().collect();
     let (machine, tail) = observe_string_units(source, units.len(), false);
     let completions = &machine.stack()[..machine.stack().len() - tail.len()];
@@ -596,6 +600,31 @@ fn json_stringify_top_level_string_escapes() {
     expected_cells.extend(units.iter().map(|unit| Value::Float(f64::from(*unit))));
     assert_eq!(tail, expected_cells, "exact JSON String UTF-16");
     eprintln!("JSON_STRINGIFY_UTF16 tag=4 cells={tail:?}");
+}
+
+#[test]
+fn json_stringify_top_level_string_preserves_bmp_units() {
+    let source = r#"var s=JSON.stringify('\x7f\x80\xe9\u2028\u2029\uffff'); s;"#;
+    assert_json_stringify_units(source, "\"\u{7f}\u{80}\u{e9}\u{2028}\u{2029}\u{ffff}\"");
+}
+
+#[test]
+fn json_stringify_top_level_string_preserves_adjacent_pairs() {
+    let source = r#"var s=JSON.stringify('\ud83d\ude00\ud800\udc00\udbff\udfff'); s;"#;
+    assert_json_stringify_units(source, "\"\u{1f600}\u{10000}\u{10ffff}\"");
+}
+
+#[test]
+fn json_stringify_top_level_string_escapes_unpaired_surrogates() {
+    let source = r#"var quote=JSON.stringify; var s=quote('\udc00\ud800A\udc00\ud800\udbff\udfff\udfff\n"\\\udbff'); s;"#;
+    assert_json_stringify_units(
+        source,
+        concat!(
+            r#""\udc00\ud800A\udc00\ud800"#,
+            "\u{10ffff}",
+            r#"\udfff\n\"\\\udbff""#
+        ),
+    );
 }
 
 // ---------------------------------------------------------------------------

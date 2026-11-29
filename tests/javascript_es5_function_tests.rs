@@ -1272,11 +1272,9 @@ fn json_stringify_top_level_string_dispatch() {
 
 #[test]
 fn json_stringify_top_level_scalar_scope_boundary() {
-    // Compat scope checks, not Micro parity: non-ASCII String, Array, finite
-    // non-integer, finite outside i32 and a general object still throw here.
-    // Distinct weights 1+2+4+8+16+32 make a partial mismatch visible.
+    // Compat scope checks, not Micro parity: Array, finite non-integer,
+    // finite outside i32 and a general object still throw here.
     let source = "var n=0;\
-        try{JSON.stringify(\"prefix\\u0080\");}catch(e){if(e.name===\"TypeError\")n=n+1;}\
         try{JSON.stringify([1]);}catch(e){if(e.name===\"TypeError\")n=n+2;}\
         try{JSON.stringify(1.5);}catch(e){if(e.name===\"TypeError\")n=n+4;}\
         try{JSON.stringify(2147483648);}catch(e){if(e.name===\"TypeError\")n=n+8;}\
@@ -1286,7 +1284,7 @@ fn json_stringify_top_level_scalar_scope_boundary() {
     let (mut machine, _) = function_vm(source, false);
     assert_eq!(
         unboxed_number(&mut machine),
-        Value::Float(63.0),
+        Value::Float(62.0),
         "out-of-scope values changed their existing behavior; source={source:?}"
     );
 }
@@ -1384,6 +1382,10 @@ impl vm::SourcePlugin for JsonScalarGcPlugin {
 }
 
 fn json_scalar_gc_run(source: &str) -> (bool, i64) {
+    json_gc_run(source, 10_000_000)
+}
+
+fn json_gc_run(source: &str, fuel: u64) -> (bool, i64) {
     let catalog = function_catalog();
     let options = vm::CompileSourceFileOptions::new()
         .with_source_plugin(&JSON_SCALAR_GC_PLUGIN)
@@ -1401,7 +1403,7 @@ fn json_scalar_gc_run(source: &str) -> (bool, i64) {
         enabled: false,
         ..vm::JitConfig::default()
     });
-    machine.set_fuel(10_000_000);
+    machine.set_fuel(fuel);
     pd_vm_compat_frontends::runtime::array::initialize_typescript_owned_arrays(
         &mut machine,
         pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
@@ -1507,6 +1509,83 @@ fn json_stringify_top_level_string_survives_real_collection() {
     );
     eprintln!("JSON_STRING_GC base={base_collections} churn={churn_collections}");
     assert!(churn_collections > base_collections, "churn must collect");
+}
+
+#[test]
+fn json_stringify_top_level_utf16_survives_real_collection() {
+    let baseline = r#"var s=JSON.stringify('\ud800é\ud83d\ude00\udc00');
+        s === '"\\ud800é\ud83d\ude00\\udc00"' && s.length === 17;"#;
+    let churn = r#"
+        var s=JSON.stringify('\ud800é\ud83d\ude00\udc00');
+        function churn(){var i=0;while(i<64){var t={v:i};i=i+1;}return 0;}
+        churn();
+        s === '"\\ud800é\ud83d\ude00\\udc00"' && s.length === 17;
+    "#;
+    let (base_ok, base_collections) = json_scalar_gc_run(baseline);
+    let (churn_ok, churn_collections) = json_scalar_gc_run(churn);
+    assert!(
+        base_ok && churn_ok,
+        "the quoted UTF-16 String must read back exactly"
+    );
+    eprintln!("JSON_UTF16_GC base={base_collections} churn={churn_collections}");
+    assert!(churn_collections > base_collections, "churn must collect");
+}
+
+// Build the input at runtime, keeping this separate from the static literal
+// size/budget gate. Repeated high surrogates are all unpaired.
+const JSON_REPEAT_HIGH_SURROGATE: &str = r#"
+    function repeatHigh(n) {
+        var s = '', chunk = '\ud800';
+        while (n > 0) {
+            var bit = n % 2;
+            if (bit === 1) s = s + chunk;
+            n = (n - bit) / 2;
+            if (n > 0) chunk = chunk + chunk;
+        }
+        return s;
+    }
+"#;
+
+#[test]
+fn json_stringify_top_level_utf16_expansion_near_heap_limit() {
+    // The 39,008-cell raw output fits alongside the rooted input and realm.
+    // The 8,192-unit input can be built, but its 49,160-cell output fits
+    // neither the free extents nor the available growth in Compat's heap.
+    let source = format!(
+        r#"{JSON_REPEAT_HIGH_SURROGATE}
+        var x = repeatHigh(6500);
+        if (x.length !== 6500) throw 'input length';
+        var s = JSON.stringify(x);
+        if (s.length !== 39002) throw 'output length';
+        if (s.charCodeAt(0) !== 34) throw 'opening quote';
+        if (s.charCodeAt(1) !== 92) throw 'first escape';
+        if (s.charCodeAt(38995) !== 92) throw 'last escape';
+        s.charCodeAt(39001) === 34;
+        "#
+    );
+    let (ok, collections) = json_gc_run(&source, 100_000_000);
+    assert!(ok, "large quoted UTF-16 String width and edges must match");
+    eprintln!("JSON_UTF16_NEAR_LIMIT collections={collections}");
+}
+
+#[test]
+fn json_stringify_top_level_utf16_expansion_quota_is_fatal() {
+    // 10,921 escapes + four ASCII units + two quotes need 65,532 units.
+    // The String data fits with its own header; the raw header pushes it over.
+    let source = format!(
+        r#"{JSON_REPEAT_HIGH_SURROGATE}
+        var x = repeatHigh(10921) + 'abcd';
+        if (x.length !== 10925) throw 'bad input';
+        try {{ JSON.stringify(x); }} catch (caught) {{ 1; }}
+        "#
+    );
+    let (mut machine, _) = function_vm(&source, false);
+    machine.set_fuel(100_000_000);
+    let outcome = machine.run();
+    eprintln!("JSON_UTF16_OVER_LIMIT outcome={outcome:?}");
+    assert!(
+        matches!(outcome, Err(vm::VmError::HostError(message)) if message == "assertion failed")
+    );
 }
 
 #[test]

@@ -9628,14 +9628,13 @@ fn append_api(
     Ok(())
 }
 
-/// Quote a primitive ASCII String. The caller roots the argument at entry 1;
+/// Quote a primitive UTF-16 String. The caller roots the argument at entry 1;
 /// this arm publishes the completed node at entry 2.
-fn json_quote_ascii(
+fn json_quote_utf16(
     e: &mut Emit<'_, '_>,
     argument: u16,
     frame: u16,
     out: u16,
-    fail: Vec<S>,
 ) -> Result<Vec<S>, ParseError> {
     let heap = e.lower.heap_ref(e.span)?.helpers;
     let l = e.line;
@@ -9644,8 +9643,9 @@ fn json_quote_ascii(
     let length = e.integer()?;
     let i = e.integer()?;
     let unit = e.integer()?;
+    let tail = e.integer()?;
     let suffix = e.integer()?;
-    let ascii = e.boolean()?;
+    let width = e.integer()?;
     let quoted_length = e.integer()?;
     let alloc = e.temp(
         value::allocation_schema(),
@@ -9670,23 +9670,65 @@ fn json_quote_ascii(
             escape,
         );
     }
-    let read_unit = vec![
-        assign(
-            unit,
-            e.decoded(add(
-                add(var(input), int(layout::STRING_HEADER_CELLS)),
-                var(i),
-            )),
+    let read_unit = |offset: E| {
+        e.decoded(add(
+            add(var(input), int(layout::STRING_HEADER_CELLS)),
+            offset,
+        ))
+    };
+    let in_range = |v: E, first, end| and(not(lt(v.clone(), int(first))), lt(v, int(end)));
+    let short = not(eq(var(suffix), int(0)));
+    let pair = not(eq(var(tail), int(0)));
+    // Classify the same span in both passes. A high surrogate consumes its
+    // successor only when it is a low surrogate in bounds. A low surrogate
+    // reached by the scan was not consumed by a pair, so it must be escaped.
+    let classify = vec![
+        assign(unit, read_unit(var(i)), l),
+        assign(tail, int(0), l),
+        branch(
+            and(
+                in_range(var(unit), 0xd800, 0xdc00),
+                lt(add(var(i), int(1)), var(length)),
+            ),
+            vec![
+                assign(tail, read_unit(add(var(i), int(1))), l),
+                branch(
+                    not(in_range(var(tail), 0xdc00, 0xe000)),
+                    vec![assign(tail, int(0), l)],
+                    vec![],
+                    l,
+                ),
+            ],
+            vec![],
             l,
         ),
         assign(suffix, escape, l),
+        assign(
+            width,
+            choose(
+                or(short.clone(), pair.clone()),
+                int(2),
+                choose(
+                    or(lt(var(unit), int(32)), in_range(var(unit), 0xd800, 0xe000)),
+                    int(6),
+                    int(1),
+                ),
+            ),
+            l,
+        ),
     ];
-    let short = not(eq(var(suffix), int(0)));
-    let control = lt(var(unit), int(32));
+    let advance = assign(i, add(var(i), choose(pair.clone(), int(2), int(1))), l);
     let cells = add(int(layout::STRING_HEADER_CELLS), var(quoted_length));
     let mut render = vec![
-        // Heap exhaustion remains fatal, unlike an unsupported input value.
-        assert_stmt(not(lt(int(layout::PHYSICAL_CEILING), cells.clone())), l),
+        // Reject an impossible raw extent before opening a node. The allocator
+        // still enforces the actual shared-heap limit; exhaustion remains fatal.
+        assert_stmt(
+            not(lt(
+                int(layout::PHYSICAL_CEILING),
+                add(cells.clone(), int(layout::RAW_HEADER_CELLS)),
+            )),
+            l,
+        ),
         assign(
             alloc,
             call(
@@ -9712,26 +9754,31 @@ fn json_quote_ascii(
     let backslash = put(int(i64::from(b'\\')))?;
     let mut short_text = backslash.clone();
     short_text.extend(put(var(suffix))?);
-    let mut control_text = backslash;
-    for byte in b"u00" {
-        control_text.extend(put(int(i64::from(*byte)))?);
+    let mut hex_text = backslash;
+    hex_text.extend(put(int(i64::from(b'u')))?);
+    for place in [4096, 256, 16, 1] {
+        let quotient = if place == 1 {
+            var(unit)
+        } else {
+            E::Div(Box::new(var(unit)), Box::new(int(place)))
+        };
+        let nibble = E::Mod(Box::new(quotient), Box::new(int(16)));
+        hex_text.extend(put(choose(
+            lt(nibble.clone(), int(10)),
+            add(nibble.clone(), int(i64::from(b'0'))),
+            add(nibble, int(i64::from(b'a') - 10)),
+        ))?);
     }
-    // A C0 unit is at most 0x1f. Emit the high nibble and a lowercase low nibble.
-    control_text.extend(put(choose(lt(var(unit), int(16)), int(48), int(49)))?);
-    let nibble = E::Mod(Box::new(var(unit)), Box::new(int(16)));
-    control_text.extend(put(choose(
-        lt(nibble.clone(), int(10)),
-        add(nibble.clone(), int(48)),
-        add(nibble, int(87)),
-    ))?);
-    let mut emit_unit = read_unit.clone();
+    let mut literal_text = put(var(unit))?;
+    literal_text.push(branch(pair, put(var(tail))?, vec![], l));
+    let mut emit_unit = classify.clone();
     emit_unit.push(branch(
-        short.clone(),
+        short,
         short_text,
-        vec![branch(control.clone(), control_text, put(var(unit))?, l)],
+        vec![branch(eq(var(width), int(6)), hex_text, literal_text, l)],
         l,
     ));
-    emit_unit.push(assign(i, add(var(i), int(1)), l));
+    emit_unit.push(advance.clone());
     render.push(assign(i, int(0), l));
     render.push(S::While {
         condition: lt(var(i), var(length)),
@@ -9772,30 +9819,26 @@ fn json_quote_ascii(
 
     // Preflight the whole input before opening a node. Both passes use the
     // same width classification, and Strings are immutable between passes.
-    let mut scan = read_unit;
-    scan.push(assign(ascii, not(lt(int(127), var(unit))), l));
+    let mut scan = classify;
     scan.push(assign(
         quoted_length,
-        add(
-            var(quoted_length),
-            choose(short, int(2), choose(control, int(6), int(1))),
-        ),
+        add(var(quoted_length), var(width)),
         l,
     ));
-    scan.push(assign(i, add(var(i), int(1)), l));
-    Ok(vec![
+    scan.push(advance);
+    let mut body = vec![
         assign(input, e.base(var(argument)), l),
         assert_stmt(eq(e.decoded(var(input)), int(layout::KIND_STRING)), l),
         assign(length, e.decoded(add(var(input), int(2))), l),
-        assign(ascii, E::Bool(true), l),
         assign(quoted_length, int(2), l),
         S::While {
-            condition: and(var(ascii), lt(var(i), var(length))),
+            condition: lt(var(i), var(length)),
             body: scan,
             line: l,
         },
-        branch(var(ascii), render, fail, l),
-    ])
+    ];
+    body.extend(render);
+    Ok(body)
 }
 
 /// Admitted `JSON.stringify` behind dispatch code 271.
@@ -9812,14 +9855,14 @@ fn json_quote_ascii(
 /// * a top-level scalar: `null`, a Boolean, Undefined (including a missing
 ///   argument), a non-finite Number, either zero sign, or a signed i32. The
 ///   text is `null`, `true`, `false`, `0`, or the decimal integer produced by
-///   the accepted managed Number-to-String producer. A primitive ASCII
-///   String is quoted with escapes for double quote, backslash and C0
-///   controls. Scalar calls read only the first argument and ignore trailing
-///   values (already evaluated by the call
-///   lowering) and do not read the receiver brand, so an extracted
+///   the accepted managed Number-to-String producer. A primitive UTF-16
+///   String is quoted with escapes for double quote, backslash, C0 controls
+///   and unpaired surrogates; paired surrogates are preserved. Scalar calls
+///   read only the first argument, ignore trailing values (already evaluated
+///   by call lowering) and do not read the receiver brand, so an extracted
 ///   `var s=JSON.stringify; s(x)` reaches the same runtime tags.
 ///
-/// Everything else — non-ASCII String, Array, other finite numbers,
+/// Everything else — Array, other finite numbers,
 /// functions, general objects, accessor or exotic rows, other keys, nested
 /// objects and values, replacer/space — keeps the existing TypeError instead
 /// of growing the method. Array elements are never enumerated and no Core
@@ -10088,7 +10131,7 @@ fn append_json_stringify(
     // The legacy object path requires the exact installed JSON receiver.
     // Compare both slot and generation for object identity.
     if e.lower.json_used.get() {
-        let quote = json_quote_ascii(&mut e, argument, frame, out, fail.clone())?;
+        let quote = json_quote_utf16(&mut e, argument, frame, out)?;
         let json = e.boxed()?;
         let mut non_string = vec![assign(
             json,
