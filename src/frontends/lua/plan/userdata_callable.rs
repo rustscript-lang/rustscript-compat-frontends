@@ -44,6 +44,7 @@ pub(crate) struct FinalizerInstall {
     pub publish: Option<FinalizerPublish>,
     pub child_metatable_write: Option<(HostCallId, Span)>,
     pub retained_metatable: Option<(BindingId, Span)>,
+    pub read_metatable: Option<(HostCallId, Span)>,
 }
 
 #[derive(Debug)]
@@ -389,7 +390,13 @@ pub(super) fn seal_metatable_root<'a>(
     catalog: &'a HostApiCatalog,
     profile: &'a Profile,
 ) -> Result<PlannedUnit, PlanError> {
-    seal_invocation_stage(unit, catalog, profile, FinalizerStage::MetatableRoot)
+    let stage = match unit.chunk().body.stmts.last() {
+        Some(Stmt::Return { values, .. }) if !values.exprs.is_empty() => {
+            FinalizerStage::MetatableRead
+        }
+        _ => FinalizerStage::MetatableRoot,
+    };
+    seal_invocation_stage(unit, catalog, profile, stage)
 }
 
 #[cfg(test)]
@@ -433,6 +440,7 @@ enum FinalizerStage {
     Retire,
     Reclaim,
     MetatableRoot,
+    MetatableRead,
 }
 
 fn seal_invocation_stage<'a>(
@@ -443,7 +451,10 @@ fn seal_invocation_stage<'a>(
 ) -> Result<PlannedUnit, PlanError> {
     let root = &unit.chunk().body;
     let mut host = Planner::new(unit, catalog, profile, 0);
-    let (keep, stmts) = if matches!(stage, FinalizerStage::MetatableRoot) {
+    let (keep, stmts) = if matches!(
+        stage,
+        FinalizerStage::MetatableRoot | FinalizerStage::MetatableRead
+    ) {
         let [keep, stmts @ ..] = root.stmts.as_slice() else {
             return Err(host.unsupported_stmt(root.span, "outer metatable root declaration"));
         };
@@ -485,7 +496,7 @@ fn seal_invocation_stage<'a>(
             None,
         ),
         (
-            FinalizerStage::Reclaim | FinalizerStage::MetatableRoot,
+            FinalizerStage::Reclaim | FinalizerStage::MetatableRoot | FinalizerStage::MetatableRead,
             [complete, retire, Stmt::Call { span, call }],
         ) => (
             Some(empty_do_marker(&mut host, complete, 3)?),
@@ -571,7 +582,9 @@ fn seal_scoped_finalizer<'a>(
         ) => (init, function, mt, write, Some((table, attach))),
         _ => return Err(host.unsupported_stmt(body.span, "exact scoped finalizer installation")),
     };
-    if !matches!(finish, Stmt::Return { values, .. } if values.exprs.is_empty()) {
+    if !handoff.is_some_and(|markers| markers.retained_metatable.is_some())
+        && !matches!(finish, Stmt::Return { values, .. } if values.exprs.is_empty())
+    {
         return Err(host.unsupported_stmt(stmt_span(finish), "empty return after publication"));
     }
     host.budget.add_block(profile.caps, body.span, unit)?;
@@ -932,6 +945,11 @@ fn seal_callable<'a>(
                     &mut host, &mut uses, write, param,
                 )?);
             }
+            // The terminal read import follows the unchanged prefix, including
+            // the child getter when present.
+            if let Some((keep, _)) = retained {
+                install.read_metatable = plan_metatable_read(&mut host, &mut uses, finish, keep)?;
+            }
         }
         Some(install)
     } else {
@@ -1220,6 +1238,7 @@ fn finalizer_install(
         publish: None,
         child_metatable_write: None,
         retained_metatable: None,
+        read_metatable: None,
     })
 }
 
@@ -1270,6 +1289,54 @@ fn plan_metatable_alias(
         stmt_span(stmt),
         "retain the installed metatable in the outer local",
     ))
+}
+
+fn plan_metatable_read(
+    host: &mut Planner<'_, '_>,
+    uses: &mut Uses<'_>,
+    stmt: &Stmt,
+    keep: BindingId,
+) -> Result<Option<(HostCallId, Span)>, PlanError> {
+    let Stmt::Return { span, values } = stmt else {
+        unreachable!("sealed finalizer return");
+    };
+    if values.exprs.is_empty() {
+        return Ok(None);
+    }
+    let [
+        Expr::SuffixChain {
+            span: index,
+            base: table,
+            steps,
+        },
+    ] = values.exprs.as_slice()
+    else {
+        return Err(host.unsupported_stmt(*span, "return the retained metatable's slot 1"));
+    };
+    let [
+        Suffix::Index {
+            key,
+            span: subscript,
+            nav: false,
+        },
+    ] = steps.as_slice()
+    else {
+        return Err(host.unsupported_expr(*index, "one retained metatable subscript"));
+    };
+    if !matches!(key, Expr::Number { raw, kind: ast::NumberKind::Integer, .. } if raw == "1") {
+        return Err(host.unsupported_expr(key.span(), "literal integer metatable slot 1"));
+    }
+    uses.binding(host, table, 0, keep)?;
+    for at in [*index, *subscript, table.span(), key.span()] {
+        node(host, at)?;
+    }
+    host.budget
+        .add_call_site(host.profile.caps, *index, host.unit)?;
+    host.add_instruction(*span)?;
+    Ok(Some((
+        host.compiler_call(CompilerOp::ReadRetainedFinalizerUserdata, *index)?,
+        *index,
+    )))
 }
 
 fn plan_child_metatable_write(

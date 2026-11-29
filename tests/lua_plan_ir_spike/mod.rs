@@ -3,6 +3,10 @@
 
 #![allow(dead_code)]
 
+// The standalone planner source resolves its private read catalog through
+// the same owner module already included by the compiler test crate.
+use crate::host_owner;
+
 #[path = "../../src/frontends/lua/analysis.rs"]
 mod analysis;
 #[path = "../../src/frontends/lua/ast.rs"]

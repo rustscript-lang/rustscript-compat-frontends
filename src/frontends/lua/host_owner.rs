@@ -9,8 +9,8 @@ use std::sync::{Arc, OnceLock};
 use vm::{
     CallOutcome, CallReturn, CallableKind, CallableTarget, CallableValue, HostApiBuilder,
     HostApiCatalog, HostContext, HostFunctionRegistry, HostFunctionSchema, HostImportSchema,
-    HostOwnedFunction, HostParamSchema, HostTypeSchema, OpCode, OwnedHostCall, ResourceTypeSchema,
-    TypeSchema, Value, Vm, VmError,
+    HostOwnedFunction, HostParamSchema, HostTypeSchema, OpCode, OwnedHostCall, ResourceHandle,
+    ResourceTypeSchema, TypeSchema, Value, Vm, VmError,
 };
 
 pub(crate) const ROOT_LIMIT: u32 = 16;
@@ -52,6 +52,32 @@ fn build_catalog() -> Result<Arc<HostApiCatalog>, String> {
         .map_err(|error| error.to_string())
 }
 
+pub(crate) const FINALIZER_READ: &str = "lua_internal::read_retained_finalizer_userdata";
+
+pub(crate) fn finalizer_read_result() -> HostTypeSchema {
+    HostTypeSchema::Optional(Box::new(HostTypeSchema::Resource(
+        heap::LuaUserdataResource::key(),
+    )))
+}
+
+// Keep the established catalog (including its fingerprint) unchanged.
+pub(crate) fn finalizer_read_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
+    static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            builder.resource(ResourceTypeSchema::new(
+                heap::LuaUserdataResource::key(),
+                "Lua userdata",
+            ));
+            builder.function(Op::ReadRetainedFinalizerUserdata.schema());
+            builder.build().map(Arc::new).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|message| fault(message.clone()))
+}
+
 pub use register as register_lua_hosts;
 
 /// Appends Lua's exact host adapters to Core's registry without binding a VM.
@@ -65,15 +91,31 @@ fn register_adapters(
 ) -> Result<(), VmError> {
     let catalog = catalog()?;
     for op in Op::ALL {
-        let name = op.name();
-        let function = catalog
-            .function(name)
-            .ok_or_else(|| fault("missing Lua host schema"))?;
-        let schema = HostImportSchema::from_function(&catalog, function);
-        let arity = u8::try_from(schema.arity()).map_err(|_| fault("Lua host arity overflow"))?;
-        registry.register_exact_owned(name, arity, schema, move |_| make(op))?;
-        registry.authorize_registered_builtin_import(name);
+        register_adapter(registry, &catalog, op, make)?;
     }
+    let read_catalog = finalizer_read_catalog()?;
+    register_adapter(
+        registry,
+        &read_catalog,
+        Op::ReadRetainedFinalizerUserdata,
+        make,
+    )
+}
+
+fn register_adapter(
+    registry: &mut HostFunctionRegistry,
+    catalog: &HostApiCatalog,
+    op: Op,
+    make: impl Fn(Op) -> Box<dyn HostOwnedFunction> + Send + Sync + 'static,
+) -> Result<(), VmError> {
+    let name = op.name();
+    let function = catalog
+        .function(name)
+        .ok_or_else(|| fault("missing Lua host schema"))?;
+    let schema = HostImportSchema::from_function(catalog, function);
+    let arity = u8::try_from(schema.arity()).map_err(|_| fault("Lua host arity overflow"))?;
+    registry.register_exact_owned(name, arity, schema, move |_| make(op))?;
+    registry.authorize_registered_builtin_import(name);
     Ok(())
 }
 
@@ -112,8 +154,16 @@ enum FinalizerState {
         action: heap::TakenPendingFinalizer,
         frame: heap::RootFrameId,
         return_ip: usize,
+        read_return_ip: Option<usize>,
     },
-    Retired,
+    Retired(Option<RetainedRead>),
+}
+
+#[derive(Clone, Copy)]
+struct RetainedRead {
+    return_ip: usize,
+    metatable: TableRef,
+    userdata: UserdataRef,
 }
 
 #[derive(Clone, Copy)]
@@ -125,6 +175,7 @@ struct CompletionSite {
     _import: u16,
     return_ip: usize,
     retirement_ip: Option<usize>,
+    read_return_ip: Option<usize>,
     reclaim_peer: Option<u32>,
     metatable_root_slot: Option<u8>,
     child_metatable: Option<ChildMetatableSite>,
@@ -214,6 +265,7 @@ enum Op {
     CompleteRootedFinalizer,
     RetireRootedFinalizer,
     GetRootedFinalizerMetatable,
+    ReadRetainedFinalizerUserdata,
 }
 
 impl Op {
@@ -260,6 +312,7 @@ impl Op {
             Self::CompleteRootedFinalizer => "lua_internal::complete_rooted_finalizer",
             Self::RetireRootedFinalizer => "lua_internal::retire_rooted_finalizer",
             Self::GetRootedFinalizerMetatable => "lua_internal::get_rooted_finalizer_metatable",
+            Self::ReadRetainedFinalizerUserdata => FINALIZER_READ,
         }
     }
 
@@ -305,6 +358,10 @@ impl Op {
             ),
             Self::CompleteRootedFinalizer => (&[("id", Float), ("result", Bytes)], Null),
             Self::GetRootedFinalizerMetatable => (&[("id", Float)], Unknown),
+            Self::ReadRetainedFinalizerUserdata => (
+                &[("metatable", Unknown), ("key", Float)],
+                finalizer_read_result(),
+            ),
             Self::SetNumberUserdata => (userdata_access, Null),
             Self::UserdataRawEqualNumber => (userdata_access, Bool),
             Self::InstallUserdataGc => (finalizer, Null),
@@ -356,6 +413,12 @@ impl HostOwnedFunction for Adapter {
         }
         if let (Op::GetRootedFinalizerMetatable, [id]) = (self.op, args.as_slice()) {
             let value = get_rooted_finalizer_metatable(vm, id)?;
+            return Ok(CallOutcome::Return(CallReturn::one(value)));
+        }
+        if let (Op::ReadRetainedFinalizerUserdata, [table, Value::Float(key)]) =
+            (self.op, args.as_slice())
+        {
+            let value = read_retained_finalizer_userdata(vm, table, *key)?;
             return Ok(CallOutcome::Return(CallReturn::one(value)));
         }
         if let (Op::SetNumberUserdata, [table, Value::Float(key), id]) = (self.op, args.as_slice())
@@ -603,7 +666,7 @@ fn finish_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
                 | FinalizerState::CompletionIssued { .. }
                 | FinalizerState::Completed
                 | FinalizerState::RetirementReady { .. }
-                | FinalizerState::Retired,
+                | FinalizerState::Retired(_),
             ) => {
                 return Err(fault("finalizer already handed off"));
             }
@@ -667,7 +730,7 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
                 | FinalizerState::CompletionIssued { .. }
                 | FinalizerState::Completed
                 | FinalizerState::RetirementReady { .. }
-                | FinalizerState::Retired,
+                | FinalizerState::Retired(_),
             ) => {
                 return Err(fault("finalizer dispatch already issued"));
             }
@@ -702,8 +765,9 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
     let retirement = import_index(Op::RetireRootedFinalizer);
     let collect = import_index(Op::Collect);
     let getter = import_index(Op::GetRootedFinalizerMetatable);
+    let read = import_index(Op::ReadRetainedFinalizerUserdata);
     let state = if let Some(import) = import_index(Op::CompleteRootedFinalizer) {
-        let mut site = completion_site(vm, id, import, retirement, collect, getter)
+        let mut site = completion_site(vm, id, import, retirement, collect, getter, read)
             .ok_or_else(|| fault("dispatch requires the sealed finalizer result consumer"))?;
         if let Some(slot) = site.metatable_root_slot {
             let issued = publication
@@ -730,7 +794,7 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
             frame,
             site,
         }
-    } else if retirement.is_none() && collect.is_none() && getter.is_none() {
+    } else if retirement.is_none() && collect.is_none() && getter.is_none() && read.is_none() {
         FinalizerState::DispatchIssued
     } else {
         return Err(fault(
@@ -781,6 +845,7 @@ fn completion_site(
     retirement: Option<usize>,
     collect: Option<usize>,
     getter: Option<usize>,
+    read: Option<usize>,
 ) -> Option<CompletionSite> {
     let program = vm.program();
     let [child] = program.script_functions.as_slice() else {
@@ -839,17 +904,31 @@ fn completion_site(
         }
         _ => return None,
     };
+    if let Some(read) = read {
+        if !matches!(collection_roots, Some(CollectionRoots::Metatable)) {
+            return None;
+        }
+        check_read_import(program, read, getter.is_some())?;
+    }
     if collection_roots.is_some() {
-        check_reclaim_import(program, getter.is_some())?;
+        check_reclaim_import(program, getter.is_some(), read.is_some())?;
     }
     let mut metatable_root_slot = None;
+    let mut read_return_ip = None;
     let retirement_ip = if retirement.is_some() {
-        let (offset, root) = retirement_offset(program, id, rest, collection_roots)?;
-        if let Some(root) = root {
-            check_metatable_alias(program, start, return_ip + root.offset, root.slot)?;
+        let suffix = retirement_offset(program, id, rest, collection_roots, read)?;
+        if let Some(root) = suffix.root {
+            // Protect the alias through its last load, including the
+            // collection's return discard and synthetic clears.
+            let last_use = suffix
+                .read
+                .as_ref()
+                .map_or(root.offset, |read| read.load_offset);
+            check_metatable_alias(program, start, return_ip + last_use, root.slot)?;
             metatable_root_slot = Some(root.slot);
         }
-        Some(return_ip + offset)
+        read_return_ip = suffix.read.map(|read| return_ip + read.return_offset);
+        Some(return_ip + suffix.return_offset)
     } else {
         None
     };
@@ -860,6 +939,7 @@ fn completion_site(
         _import: import,
         return_ip,
         retirement_ip,
+        read_return_ip,
         // Child peer declaration follows the four prior bindings, plus
         // the outer local in the metatable-root comparison.
         reclaim_peer: collection_roots.map(|roots| match roots {
@@ -883,7 +963,12 @@ fn child_metatable_site(
     } else {
         10
     };
-    if (complete, getter, program.imports.len()) != (9, expected_getter, expected_getter + 1)
+    if (complete, getter, program.imports.len())
+        != (
+            9,
+            expected_getter,
+            expected_getter + 1 + usize::from(completion.read_return_ip.is_some()),
+        )
         || program.imports.get(STORE)?.name != Op::SetNumberUserdata.name()
     {
         return None;
@@ -1050,15 +1135,27 @@ fn check_metatable_alias(
     None
 }
 
+struct RetirementSuffix {
+    return_offset: usize,
+    root: Option<GuestRootLoad>,
+    read: Option<ReadOffsets>,
+}
+
+struct ReadOffsets {
+    load_offset: usize,
+    return_offset: usize,
+}
+
 // Certify the rest of the root before issuing the callable. Retirement must
-// follow completion and discard both Nulls. A collection, when present,
-// has exactly the certified root packing before the empty Ret.
+// follow completion and discard both Nulls. Collection has exactly the
+// certified root packing before Ret or the terminal read.
 fn retirement_offset(
     program: &vm::Program,
     id: &Value,
     code: &[u8],
     roots: Option<CollectionRoots>,
-) -> Option<(usize, Option<GuestRootLoad>)> {
+    read: Option<usize>,
+) -> Option<RetirementSuffix> {
     let mut tail = code;
     skip_finalizer_clears(program, &mut tail, None)?;
     let [store, discard, rest @ ..] = tail else {
@@ -1100,7 +1197,7 @@ fn retirement_offset(
     tail = rest;
     skip_finalizer_clears(program, &mut tail, None)?;
     let root = if let Some(roots) = roots {
-        let (rest, root) = reclaim_suffix(program, tail, *discard, roots)?;
+        let (rest, root) = reclaim_suffix(program, tail, *discard, roots, read.is_some())?;
         let suffix_start = code.len() - tail.len();
         tail = rest;
         root.map(|root| GuestRootLoad {
@@ -1110,13 +1207,67 @@ fn retirement_offset(
     } else {
         None
     };
-    (tail == [OpCode::Ret as u8]).then_some((offset, root))
+    let read = if let Some(read) = read {
+        let load_offset = code.len() - tail.len();
+        tail = read_suffix(program, tail, root.as_ref()?.slot, read)?;
+        Some(ReadOffsets {
+            load_offset,
+            return_offset: code.len() - tail.len(),
+        })
+    } else {
+        None
+    };
+    if read.is_some() {
+        // The compiler may clear the now-dead keeper after the terminal
+        // read. Its value was already loaded and the result stays on stack.
+        skip_finalizer_clears(program, &mut tail, None)?;
+    }
+    (tail == [OpCode::Ret as u8]).then_some(RetirementSuffix {
+        return_offset: offset,
+        root,
+        read,
+    })
 }
 
-fn check_reclaim_import(program: &vm::Program, with_getter: bool) -> Option<()> {
+fn read_suffix<'a>(
+    program: &vm::Program,
+    tail: &'a [u8],
+    keep: u8,
+    import: usize,
+) -> Option<&'a [u8]> {
+    let mut tail = tail.strip_prefix(&[OpCode::Ldloc as u8, keep])?;
+    skip_finalizer_clears(program, &mut tail, None)?;
+    let [ldc, a, b, c, d, rest @ ..] = tail else {
+        return None;
+    };
+    if *ldc != OpCode::Ldc as u8
+        || program
+            .constants
+            .get(u32::from_le_bytes([*a, *b, *c, *d]) as usize)
+            != Some(&Value::Float(1.0))
+    {
+        return None;
+    }
+    tail = rest;
+    skip_finalizer_clears(program, &mut tail, None)?;
+    let [lo, hi] = u16::try_from(import).ok()?.to_le_bytes();
+    tail.strip_prefix(&[OpCode::Call as u8, lo, hi, 2])
+}
+
+fn check_read_import(program: &vm::Program, read: usize, with_getter: bool) -> Option<()> {
+    let import = program.imports.get(read)?;
+    if read != 12 + usize::from(with_getter) || import.name != FINALIZER_READ || import.arity != 2 {
+        return None;
+    }
+    let catalog = finalizer_read_catalog().ok()?;
+    let expected = HostImportSchema::from_function(&catalog, catalog.function(FINALIZER_READ)?);
+    (program.host_import_schemas().get(read)?.as_ref()? == &expected).then_some(())
+}
+
+fn check_reclaim_import(program: &vm::Program, with_getter: bool, with_read: bool) -> Option<()> {
     const COLLECT: usize = 11;
     let import = program.imports.get(COLLECT)?;
-    if program.imports.len() != COLLECT + 1 + usize::from(with_getter)
+    if program.imports.len() != COLLECT + 1 + usize::from(with_getter) + usize::from(with_read)
         || import.name != Op::Collect.name()
         || import.arity != 1
         || import.return_type != vm::ValueType::Float
@@ -1133,6 +1284,7 @@ fn reclaim_suffix<'a>(
     mut tail: &'a [u8],
     discard: u8,
     roots: CollectionRoots,
+    followed_by_read: bool,
 ) -> Option<(&'a [u8], Option<GuestRootLoad>)> {
     let len = tail.len();
     let [array, lo, hi, 0, rest @ ..] = tail else {
@@ -1187,7 +1339,12 @@ fn reclaim_suffix<'a>(
         return None;
     }
     tail = rest;
-    skip_finalizer_clears(program, &mut tail, None)?;
+    let protected = if followed_by_read {
+        Some(root.as_ref()?.slot)
+    } else {
+        None
+    };
+    skip_finalizer_clears(program, &mut tail, protected)?;
     Some((tail, root))
 }
 
@@ -1230,7 +1387,7 @@ fn complete_rooted_finalizer(vm: &mut Vm, id: &Value, result: &Value) -> Result<
         Some(
             FinalizerState::Completed
             | FinalizerState::RetirementReady { .. }
-            | FinalizerState::Retired,
+            | FinalizerState::Retired(_),
         ) => return Err(fault("finalizer already completed")),
         _ => return Err(fault("completion requires a finalizer dispatch")),
     };
@@ -1267,6 +1424,7 @@ fn complete_rooted_finalizer(vm: &mut Vm, id: &Value, result: &Value) -> Result<
             action,
             frame,
             return_ip,
+            read_return_ip: site.read_return_ip,
         },
         None => FinalizerState::Completed,
     };
@@ -1305,7 +1463,7 @@ fn check_finalizer_action(
 }
 
 fn retire_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
-    let (local, publication, action, frame, return_ip) = match vm
+    let (local, publication, action, frame, return_ip, read_return_ip) = match vm
         .host_context()
         .scope_state::<RuntimeState>()
         .map(|state| state.finalizer)
@@ -1316,8 +1474,9 @@ fn retire_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
             action,
             frame,
             return_ip,
-        }) => (local, publication, action, frame, return_ip),
-        Some(FinalizerState::Retired) => return Err(fault("finalizer roots already retired")),
+            read_return_ip,
+        }) => (local, publication, action, frame, return_ip, read_return_ip),
+        Some(FinalizerState::Retired(_)) => return Err(fault("finalizer roots already retired")),
         _ => return Err(fault("retirement requires sealed finalizer completion")),
     };
     if vm.call_depth() != 1 || vm.ip() != return_ip {
@@ -1331,8 +1490,61 @@ fn retire_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
     heap::with_heap(&mut host, |heap| heap.leave_roots(frame)).map_err(heap_fault)?;
     host.scope_state_mut::<RuntimeState>()
         .expect("retirement requires an installed owner")
-        .finalizer = FinalizerState::Retired;
+        .finalizer = FinalizerState::Retired(read_return_ip.map(|return_ip| RetainedRead {
+        return_ip,
+        metatable: publication.metatable(),
+        userdata: action.userdata,
+    }));
     Ok(())
+}
+
+fn read_retained_finalizer_userdata(
+    vm: &mut Vm,
+    table: &Value,
+    key: f64,
+) -> Result<Value, VmError> {
+    let (depth, ip) = (vm.call_depth(), vm.ip());
+    let host = vm.host_context();
+    let Some(FinalizerState::Retired(Some(read))) = host
+        .scope_state::<RuntimeState>()
+        .map(|state| state.finalizer)
+    else {
+        return Err(fault("metatable read requires sealed finalizer retirement"));
+    };
+    if depth != 1 || ip != read.return_ip || key != 1.0 {
+        return Err(fault(
+            "metatable read requires the recorded root site and key",
+        ));
+    }
+    let heap = checked_heap(&host)?;
+    if checked_table(heap, table, "metatable read requires a live Lua table")? != read.metatable {
+        return Err(fault(
+            "metatable read requires the retained finalizer carrier",
+        ));
+    }
+    let Some(userdata) = heap
+        .number_userdata(read.metatable, key)
+        .map_err(heap_fault)?
+    else {
+        return Ok(Value::Null);
+    };
+    if userdata != read.userdata {
+        return Err(heap_fault(HeapError::TokenMismatch));
+    }
+    let raw = heap
+        .published_userdata_token(userdata)
+        .map_err(heap_fault)?;
+    let handle = ResourceHandle::from_raw(raw).map_err(|error| fault(error.to_string()))?;
+    let resource = host
+        .borrow_resource_with_key::<heap::LuaUserdataResource>(
+            handle,
+            &heap::LuaUserdataResource::key(),
+        )
+        .map_err(|error| fault(error.to_string()))?;
+    if resource.get().userdata() != userdata {
+        return Err(heap_fault(HeapError::TokenMismatch));
+    }
+    Ok(Value::Int(raw as i64))
 }
 
 #[cfg(test)]
@@ -1346,7 +1558,7 @@ pub(crate) fn finalizer_completion_state(host: &HostContext<'_>) -> Option<&'sta
         FinalizerState::CompletionIssued { .. } => Some("CompletionIssued"),
         FinalizerState::Completed => Some("Completed"),
         FinalizerState::RetirementReady { .. } => Some("RetirementReady"),
-        FinalizerState::Retired => Some("Retired"),
+        FinalizerState::Retired(_) => Some("Retired"),
         _ => None,
     }
 }

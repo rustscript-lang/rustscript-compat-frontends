@@ -289,6 +289,7 @@ pub enum CompilerOp {
     CompleteRootedFinalizer,
     RetireRootedFinalizer,
     CollectAfterFinalizerRetirement,
+    ReadRetainedFinalizerUserdata,
     GetRootedFinalizerMetatable,
 }
 
@@ -308,6 +309,7 @@ impl CompilerOp {
             Self::CompleteRootedFinalizer => "complete_rooted_finalizer",
             Self::RetireRootedFinalizer => "retire_rooted_finalizer",
             Self::CollectAfterFinalizerRetirement => "collect",
+            Self::ReadRetainedFinalizerUserdata => super::host_owner::FINALIZER_READ,
             Self::GetRootedFinalizerMetatable => "get_rooted_finalizer_metatable",
         }
     }
@@ -544,6 +546,14 @@ pub fn s1a_profile() -> &'static Profile {
             (
                 CompilerOp::CollectAfterFinalizerRetirement,
                 ordinary_collection_spec(),
+            ),
+            (
+                CompilerOp::ReadRetainedFinalizerUserdata,
+                spec(
+                    super::host_owner::FINALIZER_READ,
+                    &[("metatable", unknown()), ("key", HostTypeSchema::Float)],
+                    super::host_owner::finalizer_read_result(),
+                ),
             ),
             (
                 CompilerOp::GetRootedFinalizerMetatable,
@@ -1103,6 +1113,15 @@ pub fn resolve_target(
             name: name.to_string(),
         }));
     };
+    let private = (name == super::host_owner::FINALIZER_READ)
+        .then(super::host_owner::finalizer_read_catalog)
+        .transpose()
+        .map_err(|_| {
+            failure(PlanErrorKind::MissingCatalogEntry {
+                name: name.to_string(),
+            })
+        })?;
+    let catalog = private.as_deref().unwrap_or(catalog);
     let named = catalog.functions_named(name);
     let function: &HostFunctionSchema = match named.as_slice() {
         [] => {
@@ -3767,6 +3786,16 @@ fn validate_sites_and_calls(
                     span,
                 )?;
             }
+            if let Some((call, span)) = install.read_metatable {
+                mark_call(
+                    unit,
+                    draft,
+                    &mut referenced,
+                    call,
+                    HostOrigin::Compiler(CompilerOp::ReadRetainedFinalizerUserdata),
+                    span,
+                )?;
+            }
         }
         None => {}
     }
@@ -4343,6 +4372,20 @@ fn validate_imports(
                 },
             ));
         }
+        let private = (import.name == super::host_owner::FINALIZER_READ)
+            .then(super::host_owner::finalizer_read_catalog)
+            .transpose()
+            .map_err(|_| {
+                error(
+                    unit,
+                    Phase::Validate,
+                    draft.chunk.span,
+                    PlanErrorKind::MissingCatalogEntry {
+                        name: import.name.clone(),
+                    },
+                )
+            })?;
+        let catalog = private.as_deref().unwrap_or(catalog);
         let named = catalog.functions_named(&import.name);
         let function = match named.as_slice() {
             [] => {

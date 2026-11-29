@@ -38,6 +38,244 @@ fn cli_halts_with_guest_metatable_root_in_both_arms() {
     }
 }
 
+fn read_fixture(writes: bool) -> PathBuf {
+    fixture(writes).with_file_name(if writes {
+        "finalizer-metatable-read.lua"
+    } else {
+        "finalizer-metatable-read-no-write.lua"
+    })
+}
+
+#[test]
+fn cli_returns_original_userdata_or_nil_after_collection() {
+    for writes in [false, true] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
+            .arg(read_fixture(writes))
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "writes={writes}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if writes {
+            let raw = stdout
+                .strip_prefix("vm halted\nstack: [Int(")
+                .unwrap()
+                .strip_suffix(")]\n")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(ResourceHandle::from_raw(raw).is_ok());
+        } else {
+            assert_eq!(stdout, "vm halted\nstack: [Null]\n");
+        }
+    }
+}
+
+#[test]
+fn read_vmbc_uses_the_same_guest_keeper_and_a_private_typed_import() {
+    let canonical = host_owner::catalog().unwrap();
+    let private = host_owner::finalizer_read_catalog().unwrap();
+    assert_eq!(canonical.functions().len(), 19);
+    assert_eq!(canonical.fingerprint().as_u64(), 0x2f89_4b61_23e0_0750);
+    assert_ne!(private.fingerprint(), canonical.fingerprint());
+    let expected = HostImportSchema::from_function(
+        &private,
+        private.function(host_owner::FINALIZER_READ).unwrap(),
+    );
+    for writes in [false, true] {
+        let old = emit(&Scratch::new(), &fixture(writes));
+        let program = checked_program(&emit(&Scratch::new(), &read_fixture(writes)));
+        let read = 12 + usize::from(writes);
+        assert_eq!(program.imports.len(), old.imports.len() + 1);
+        assert_eq!(&program.imports[..read], old.imports);
+        assert_eq!(
+            &program.host_import_schemas()[..read],
+            old.host_import_schemas()
+        );
+        assert_eq!(program.imports[read].name, host_owner::FINALIZER_READ);
+        assert_eq!(
+            program.host_import_schemas()[read].as_ref().unwrap(),
+            &expected
+        );
+        let code = decode(&program);
+        let child = program.script_functions[0].entry_ip as usize;
+        let root = without_local_clears(&code[..code.partition_point(|i| i.ip < child)], &program);
+        let push = root
+            .iter()
+            .position(|i| i.op == OpCode::Call && i.args == [0xa6, 0xff, 2])
+            .unwrap();
+        let keep = root[push - 1];
+        assert_eq!(keep.op, OpCode::Ldloc);
+        let read_call = root
+            .iter()
+            .position(|i| i.op == OpCode::Call && i.args == [read as u8, 0, 2])
+            .unwrap();
+        assert!(push < read_call);
+        assert_eq!(
+            (root[read_call - 2].op, root[read_call - 2].slot()),
+            (OpCode::Ldloc, keep.slot())
+        );
+        assert_eq!(root[read_call - 1].op, OpCode::Ldc);
+        assert_eq!(
+            program.constants[root[read_call - 1].addr()],
+            Value::Float(1.0)
+        );
+        assert_eq!(root[read_call + 1].op, OpCode::Ret);
+    }
+}
+
+#[test]
+fn guest_read_returns_the_original_published_token_from_the_same_vm() {
+    for writes in [false, true] {
+        let program = checked_program(&emit(&Scratch::new(), &read_fixture(writes)));
+        let code = decode(&program);
+        let issue = code[exact_call(&code, [8, 0, 1])].ip;
+        let collect = exact_call(&code, [11, 0, 1]);
+        let after_collect = code[collect + 1].ip;
+        let read = 12 + u8::from(writes);
+        let read_ip = code[exact_call(&code, [read, 0, 2])].ip;
+        let mut vm = bind(program);
+        pause(&mut vm, issue, 0);
+        let before = snapshot(&mut vm);
+        let original = before.action.userdata;
+        let (metatable, raw) = {
+            let host = vm.host_context();
+            let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+            (
+                graph.userdata_metatable(original).unwrap().unwrap(),
+                graph.published_userdata_token(original).unwrap(),
+            )
+        };
+        vm.recharge_fuel(1).unwrap();
+        pause(&mut vm, after_collect, 0);
+        assert_eq!(state(&mut vm), Some("Retired"));
+        {
+            let host = vm.host_context();
+            let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+            assert_eq!(
+                (
+                    graph.stats().collections,
+                    graph.stats().root_slots,
+                    graph.stats().live_roots
+                ),
+                (2, 0, 0)
+            );
+            assert!(matches!(
+                graph.rooted_userdata(before.frame, 0),
+                Err(heap::HeapError::StaleFrame)
+            ));
+            assert_eq!(
+                graph.number_userdata(metatable, 1.0).unwrap(),
+                writes.then_some(original)
+            );
+        }
+        vm.recharge_fuel(1).unwrap();
+        pause(&mut vm, read_ip, 0);
+        assert_eq!(vm.stack().len(), 2);
+        assert_eq!(vm.stack()[1], Value::Float(1.0));
+        let read_carrier = vm.stack()[0].clone();
+        {
+            let host = vm.host_context();
+            let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+            assert_eq!(
+                graph.guest_class(&read_carrier),
+                heap::GuestClass::Table(metatable)
+            );
+        }
+        drop(read_carrier);
+        vm.recharge_fuel(128).unwrap();
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+        assert_eq!(
+            vm.stack(),
+            &[if writes {
+                Value::Int(raw as i64)
+            } else {
+                Value::Null
+            }]
+        );
+        let host = vm.host_context();
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(
+            graph.number_userdata(metatable, 1.0).unwrap(),
+            writes.then_some(original)
+        );
+        if writes {
+            let token = ResourceHandle::from_raw(raw).unwrap();
+            assert_eq!(
+                host.borrow_resource_with_key::<heap::LuaUserdataResource>(
+                    token,
+                    &heap::LuaUserdataResource::key()
+                )
+                .unwrap()
+                .get()
+                .userdata(),
+                original
+            );
+        }
+    }
+}
+
+#[test]
+fn source_seal_refuses_a_different_terminal_read() {
+    let source = fs::read_to_string(read_fixture(true)).unwrap();
+    let scratch = Scratch::new();
+    let path = scratch.0.join("wrong-read.lua");
+    for replacement in [
+        "return keep[2]",
+        "return keep[1.0]",
+        "return mt[1]",
+        "return u[1]",
+        "return keep[1], keep[1]",
+        "return keep[1]\nreturn keep[1]",
+        "return (keep[1])",
+    ] {
+        fs::write(&path, source.replacen("return keep[1]", replacement, 1)).unwrap();
+        let result = compile_source_file_with_options(&path, strict_lua_compile_options().unwrap());
+        assert!(result.is_err(), "accepted {replacement}");
+    }
+}
+
+#[test]
+fn issuance_refuses_altered_terminal_guest_read() {
+    for writes in [false, true] {
+        let program = emit(&Scratch::new(), &read_fixture(writes));
+        let code = decode(&program);
+        let issue = code[exact_call(&code, [8, 0, 1])].ip;
+        let read = 12 + u8::from(writes);
+        let call = exact_call(&code, [read, 0, 2]);
+        assert_eq!(code[call - 2].op, OpCode::Ldloc);
+        assert_eq!(code[call - 1].op, OpCode::Ldc);
+        let wrong_key = program
+            .constants
+            .iter()
+            .position(|value| *value == Value::Null)
+            .unwrap();
+        for (ip, replacement) in [
+            (code[call - 2].ip + 1, code[call - 2].args[0] + 1),
+            (code[call - 1].ip + 1, wrong_key as u8),
+        ] {
+            let mut changed = program.clone();
+            changed.code[ip] = replacement;
+            let mut vm = bind(checked_program(&changed));
+            pause(&mut vm, issue, 0);
+            let before = snapshot(&mut vm);
+            expect_fault(
+                &mut vm,
+                "dispatch requires the sealed finalizer result consumer",
+            );
+            assert_eq!(
+                host_owner::finalizer_handoff(&vm.host_context()),
+                Some((before.action, before.frame))
+            );
+        }
+    }
+}
+
 const COLLECT: &str = "lua_internal::collect";
 const GETTER: &str = "lua_internal::get_rooted_finalizer_metatable";
 

@@ -463,6 +463,19 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 }
+                if let Some((call, span)) = install.read_metatable {
+                    let keep = retained_metatable.expect("sealed read requires retained metatable");
+                    let expr = self.call_expr(
+                        self.call(call)?,
+                        vec![Expr::Var(keep), Expr::Float(1.0)],
+                        None,
+                    )?;
+                    self.stmts.push(Stmt::Expr {
+                        expr,
+                        line: self.line(span)?,
+                    });
+                    self.instructions += 1;
+                }
             }
         }
 
