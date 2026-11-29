@@ -1340,6 +1340,160 @@ fn fresh_handoff_suffix_refuses_a_synthetic_clear_of_the_issued_callable_slot() 
     }
 }
 
+// Every result store the certifier accepts in the fresh suffix must refuse a
+// protected destination, not only the selection-count store.
+#[test]
+fn fresh_handoff_suffix_refuses_every_result_store_of_the_issued_callable_slot() {
+    let source = second_handoff_fixture();
+    let original = emit(&Scratch::new(), &source);
+    let code = decode(&original);
+    let issue = code[exact_call(&code, [8, 0, 1])].ip;
+    let callable = u8::try_from(original.root_callable_bindings[0].local_slot).unwrap();
+    assert_eq!(callable, 6, "the root callable binding slot");
+    let complete = exact_call(&code, [9, 0, 2]);
+    let retire = exact_call(&code, [10, 0, 1]);
+    let select = exact_call(&code, [15, 0, 1]);
+    let handoff = second_handoff_call(&code, select);
+    let cases = [
+        ("allocation result", vec![exact_call(&code, [13, 0, 3]) + 1]),
+        ("clear result", vec![exact_call(&code, [14, 0, 2]) + 1]),
+        ("selection count", vec![select + 1, select + 2]),
+        ("second handoff result", vec![handoff + 1]),
+        (
+            "retirement discard",
+            vec![retirement_discard_store(&code, &original, complete, retire)],
+        ),
+    ];
+    for (label, indices) in &cases {
+        for &index in indices {
+            assert!(
+                matches!(code[index].op, OpCode::Stloc | OpCode::Ldloc),
+                "{label}: {index}"
+            );
+            assert_ne!(code[index].args[0], callable, "{label}: {index}");
+        }
+    }
+    let expected = "dispatch requires the sealed finalizer result consumer";
+    let mut seen = Vec::new();
+    let mut escaped = Vec::new();
+    for (label, indices) in &cases {
+        let (fault, state) = suffix_store_outcome(&original, indices, callable, issue);
+        if fault.as_deref() != Some(expected) || state == Some("FreshPublished") {
+            escaped.push(label);
+        }
+        seen.push(format!("{label}: fault={fault:?} state={state:?}"));
+    }
+    assert!(
+        escaped.is_empty(),
+        "stores accepted through the first dispatch: {escaped:?}\n{seen:#?}"
+    );
+}
+
+// Retarget each accepted store (or its count read-back) at the issued
+// callable, run to the first dispatch, and report the fault the VM actually
+// raised plus the outcome state. Certification must refuse the suffix, so the
+// dispatch faults before any publication, callback, or selecting pass.
+fn suffix_store_outcome(
+    original: &vm::Program,
+    indices: &[usize],
+    callable: u8,
+    issue: usize,
+) -> (Option<String>, Option<&'static str>) {
+    let code = decode(original);
+    let mut changed = original.clone();
+    for &index in indices {
+        changed.code[code[index].ip + 1] = callable;
+    }
+    let mut vm = bind(checked_program(&changed));
+    pause(&mut vm, issue, 0);
+    vm.recharge_fuel(256).unwrap();
+    let fault = match vm.run() {
+        Ok(_) => None,
+        Err(VmError::HostError(message)) => Some(message),
+        Err(error) => Some(format!("{error:?}")),
+    };
+    (fault, state(&mut vm))
+}
+
+// Walk the retirement prefix for the store that feeds the `Ldc id` operand of
+// the retire call, skipping the synthetic Null clears between them.
+fn retirement_discard_store(
+    code: &[super::float_producer::Insn<'_>],
+    program: &vm::Program,
+    complete: usize,
+    retire: usize,
+) -> usize {
+    (complete..retire)
+        .filter(|&index| code[index].op == OpCode::Stloc)
+        .filter(|&index| {
+            !(index > 0
+                && code[index - 1].op == OpCode::Ldc
+                && program.constants[code[index - 1].addr()] == Value::Null)
+        })
+        .find(|&index| {
+            let mut next = index + 1;
+            while next + 1 < retire
+                && code[next].op == OpCode::Ldc
+                && program.constants[code[next].addr()] == Value::Null
+                && code[next + 1].op == OpCode::Stloc
+            {
+                next += 2;
+            }
+            next == retire - 1 && code[next].op == OpCode::Ldc
+        })
+        .expect("the retirement discard store precedes the retire id operand")
+}
+
+// The selecting scan stores its selection count and immediately reads the
+// same slot back for the Ceq count assertion. That slot is not otherwise
+// pinned to anything, so a mutated artifact can point it at the issued
+// callable binding: the Float count then overwrites the root callable that
+// the second handoff rechecks after the first dispatch and the fresh
+// publication, stranding FreshPublished at Release cursor 0.
+#[test]
+fn fresh_handoff_suffix_refuses_overwriting_the_issued_callable_slot_with_the_selection_count() {
+    let source = second_handoff_fixture();
+    let original = emit(&Scratch::new(), &source);
+    let code = decode(&original);
+    let issue = code[exact_call(&code, [8, 0, 1])].ip;
+    let select = exact_call(&code, [15, 0, 1]);
+    let callable = u8::try_from(original.root_callable_bindings[0].local_slot).unwrap();
+    assert_eq!(callable, 6, "the root callable binding slot");
+    let (store, load) = (&code[select + 1], &code[select + 2]);
+    assert_eq!(store.op, OpCode::Stloc);
+    assert_eq!(load.op, OpCode::Ldloc);
+    assert_eq!(store.args[0], load.args[0], "the count slot is read back");
+    assert_ne!(
+        store.args[0], callable,
+        "the canonical count slot is not the issued callable"
+    );
+    let mut changed = original.clone();
+    changed.code[store.ip + 1] = callable;
+    changed.code[load.ip + 1] = callable;
+    let mut vm = bind(checked_program(&changed));
+    pause(&mut vm, issue, 0);
+    let before = snapshot(&mut vm);
+    expect_fault(
+        &mut vm,
+        "dispatch requires the sealed finalizer result consumer",
+    );
+    assert_ne!(state(&mut vm), Some("FreshPublished"));
+    assert_eq!(
+        host_owner::finalizer_handoff(&vm.host_context()),
+        Some((before.action, before.frame))
+    );
+    let mut host = vm.host_context();
+    assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+    assert_eq!(
+        heap::pending_finalizer_published_count(&mut host).unwrap(),
+        0
+    );
+    assert_eq!(host_owner::userdata_local_tokens(&host).len(), 1);
+    let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+    assert_eq!(graph.stats().collections, 1);
+    assert_eq!(graph.stats().live_roots, 2);
+}
+
 #[test]
 fn altered_second_handoff_suffix_is_refused_before_the_first_callback() {
     let source = second_handoff_fixture();

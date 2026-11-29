@@ -1243,7 +1243,9 @@ fn completion_site(
     let [store, result_slot, rest @ ..] = tail else {
         return None;
     };
-    if *store != OpCode::Stloc as u8 {
+    if *store != OpCode::Stloc as u8
+        || store_overwrites_issued_callable(program, callable_guard, *result_slot)
+    {
         return None;
     }
     let result_slot = *result_slot;
@@ -1587,7 +1589,9 @@ fn retirement_offset(
     let [store, discard, rest @ ..] = tail else {
         return None;
     };
-    if *store != OpCode::Stloc as u8 {
+    if *store != OpCode::Stloc as u8
+        || store_overwrites_issued_callable(program, callable_guard, *discard)
+    {
         return None;
     }
     tail = rest;
@@ -1699,10 +1703,11 @@ fn fresh_suffix<'a>(
     tail = fresh_constant(program, tail, &local)?;
     tail = tail.strip_prefix(&[OpCode::Call as u8, 13, 0, 3])?;
     let alloc_ip = code_len - tail.len();
-    let [store, _, rest @ ..] = tail else {
+    let [store, dst, rest @ ..] = tail else {
         return None;
     };
-    if *store != OpCode::Stloc as u8 {
+    if *store != OpCode::Stloc as u8 || store_overwrites_issued_callable(program, Some(guard), *dst)
+    {
         return None;
     }
     tail = rest;
@@ -1711,10 +1716,11 @@ fn fresh_suffix<'a>(
     tail = fresh_constant(program, tail, &Value::Float(1.0))?;
     tail = tail.strip_prefix(&[OpCode::Call as u8, 14, 0, 2])?;
     let clear_ip = code_len - tail.len();
-    let [store, _, rest @ ..] = tail else {
+    let [store, dst, rest @ ..] = tail else {
         return None;
     };
-    if *store != OpCode::Stloc as u8 {
+    if *store != OpCode::Stloc as u8 || store_overwrites_issued_callable(program, Some(guard), *dst)
+    {
         return None;
     }
     tail = rest;
@@ -1725,7 +1731,11 @@ fn fresh_suffix<'a>(
     let [store, count, load, loaded, rest @ ..] = tail else {
         return None;
     };
-    if *store != OpCode::Stloc as u8 || *load != OpCode::Ldloc as u8 || count != loaded {
+    if *store != OpCode::Stloc as u8
+        || *load != OpCode::Ldloc as u8
+        || count != loaded
+        || store_overwrites_issued_callable(program, Some(guard), *count)
+    {
         return None;
     }
     tail = fresh_constant(program, rest, &Value::Float(1.0))?;
@@ -1739,10 +1749,12 @@ fn fresh_suffix<'a>(
             let after = after.strip_prefix(&[OpCode::Call as u8, 7, 0, 1])?;
             check_handoff_import(program)?;
             let post_ip = code_len - after.len();
-            let [store, _, rest @ ..] = after else {
+            let [store, dst, rest @ ..] = after else {
                 return None;
             };
-            if *store != OpCode::Stloc as u8 {
+            if *store != OpCode::Stloc as u8
+                || store_overwrites_issued_callable(program, Some(guard), *dst)
+            {
                 return None;
             }
             tail = rest;
@@ -1980,6 +1992,18 @@ fn skip_callable_clears(
     skip_finalizer_clears_where(program, tail, |dst| {
         Some(dst) == keep || guard.is_some_and(|guard| guard.protects(program, dst))
     })
+}
+
+// A stored result is the same hazard as a synthetic clear: once the store
+// names a protected slot, the issued callable is gone before the second
+// handoff rechecks the root binding, and the parked fresh record is stranded
+// at Release cursor 0. Refuse at certification instead of at that handoff.
+fn store_overwrites_issued_callable(
+    program: &vm::Program,
+    guard: Option<IssuedCallableGuard>,
+    slot: u8,
+) -> bool {
+    guard.is_some_and(|guard| guard.protects(program, slot))
 }
 
 fn skip_finalizer_clears_where(
