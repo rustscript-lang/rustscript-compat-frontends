@@ -1253,12 +1253,30 @@ fn json_stringify_top_level_scalar_extracted_call() {
 }
 
 #[test]
+fn json_stringify_top_level_string_dispatch() {
+    let source = r#"
+        function encode(x) { return JSON.stringify(x); }
+        var plain = encode("hello" + "/'");
+        var empty = encode("");
+        var saved = JSON.stringify;
+        var extracted = saved("alias");
+        var n = 0;
+        if (typeof plain !== "string" || plain !== '"hello/\'"') n = n + 1;
+        if (typeof empty !== "string" || empty !== '""') n = n + 2;
+        if (typeof extracted !== "string" || extracted !== '"alias"') n = n + 4;
+        n;
+    "#;
+    let (mut machine, _) = function_vm(source, false);
+    assert_eq!(unboxed_number(&mut machine), Value::Float(0.0));
+}
+
+#[test]
 fn json_stringify_top_level_scalar_scope_boundary() {
-    // Everything outside this slice keeps the existing TypeError: String,
-    // Array, finite non-integer, finite outside i32 and a general object.
+    // Compat scope checks, not Micro parity: non-ASCII String, Array, finite
+    // non-integer, finite outside i32 and a general object still throw here.
     // Distinct weights 1+2+4+8+16+32 make a partial mismatch visible.
     let source = "var n=0;\
-        try{JSON.stringify(\"x\");}catch(e){if(e.name===\"TypeError\")n=n+1;}\
+        try{JSON.stringify(\"prefix\\u0080\");}catch(e){if(e.name===\"TypeError\")n=n+1;}\
         try{JSON.stringify([1]);}catch(e){if(e.name===\"TypeError\")n=n+2;}\
         try{JSON.stringify(1.5);}catch(e){if(e.name===\"TypeError\")n=n+4;}\
         try{JSON.stringify(2147483648);}catch(e){if(e.name===\"TypeError\")n=n+8;}\
@@ -1470,6 +1488,25 @@ fn json_stringify_top_level_scalar_survives_real_collection() {
         churn_collections > base_collections,
         "guest object churn must cross a real collection: base={base_collections} churn={churn_collections}"
     );
+}
+
+#[test]
+fn json_stringify_top_level_string_survives_real_collection() {
+    let baseline = r#"var s=JSON.stringify('x\n\x00'); s === '"x\\n\\u0000"' && s.length === 11;"#;
+    let churn = r#"
+        var s=JSON.stringify('x\n\x00');
+        function churn(){var i=0;while(i<64){var t={v:i};i=i+1;}return 0;}
+        churn();
+        s === '"x\\n\\u0000"' && s.length === 11;
+    "#;
+    let (base_ok, base_collections) = json_scalar_gc_run(baseline);
+    let (churn_ok, churn_collections) = json_scalar_gc_run(churn);
+    assert!(
+        base_ok && churn_ok,
+        "the quoted String must read back exactly"
+    );
+    eprintln!("JSON_STRING_GC base={base_collections} churn={churn_collections}");
+    assert!(churn_collections > base_collections, "churn must collect");
 }
 
 #[test]
