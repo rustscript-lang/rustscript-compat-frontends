@@ -1611,6 +1611,116 @@ fn json_parse_inventory_object_field_returns_seven() {
     assert_eq!(fields.get(&Value::string("number")), Some(&Value::Float(7.0)));
 }
 
+fn assert_json_parse_box(source: &str, tag: i64, flag: Option<bool>, fuel: u64) {
+    let mut machine = pd_vm_compat_frontends::compile_javascript_es5_source(source)
+        .unwrap_or_else(|error| panic!("compile {source:?}: {error:?}"));
+    machine.set_jit_config(vm::JitConfig {
+        enabled: false,
+        ..*machine.jit_config()
+    });
+    machine.set_fuel(fuel);
+    assert_eq!(
+        machine
+            .run()
+            .unwrap_or_else(|error| panic!("run {source:?}: {error:?}")),
+        VmStatus::Halted
+    );
+    assert_eq!(machine.jit_native_exec_count(), 0);
+    assert_eq!(machine.aot_exec_count(), 0);
+    let actual = machine.stack().last().expect("boxed completion");
+    let Value::Map(fields) = actual else {
+        panic!("expected boxed guest value from {source:?}, got {actual:?}");
+    };
+    assert_eq!(
+        fields.get(&Value::string("tag")),
+        Some(&Value::Int(tag)),
+        "{source:?}"
+    );
+    if let Some(flag) = flag {
+        assert_eq!(
+            fields.get(&Value::string("flag")),
+            Some(&Value::Bool(flag)),
+            "{source:?}"
+        );
+    }
+}
+
+#[test]
+fn json_parse_top_level_keywords() {
+    for (source, tag, flag) in [
+        (
+            r#"JSON.parse('\v\fnull\f\v')===null?JSON.parse('null'):undefined;"#,
+            1,
+            None,
+        ),
+        (
+            r#"JSON.parse(' \t\r\ntrue\v\f')===true?JSON.parse('true'):undefined;"#,
+            2,
+            Some(true),
+        ),
+        (
+            r#"var s='fa'+'lse';JSON.parse('\f\v'+s+'\n\r\t ')===false?JSON.parse('false'):undefined;"#,
+            2,
+            Some(false),
+        ),
+    ] {
+        assert_json_parse_box(source, tag, flag, 10_000_000);
+    }
+}
+
+#[test]
+fn json_parse_malformed_keywords_throw_syntax_error() {
+    let source = r#"
+var inputs=['',' \t\v\f\r\n','nul','truex','false false',' TRUE ','tr ue','\u00a0null','false\u0000'];
+var hits=0;var i=0;
+while(i<inputs.length){
+    try{JSON.parse(inputs[i]);}
+    catch(e){if(e.name==='SyntaxError'&&e.message==='unexpected character'){hits=hits+1;}}
+    i=i+1;
+}
+hits===9;
+"#;
+    assert_json_parse_box(source, 2, Some(true), 10_000_000);
+}
+
+#[test]
+fn json_parse_preserves_exact_object_and_call_boundaries() {
+    let source = r#"
+var s='{"a":'+7+'}';var a=JSON.parse(s);var b=JSON.parse(s);
+var inputs=['01','1.','1e','[1]',' {"a":7}','"true"','-1'];
+var hits=0;var i=0;
+while(i<inputs.length){
+    try{JSON.parse(inputs[i]);}
+    catch(e){if(e.name==='TypeError'&&e.message===''){hits=hits+1;}}
+    i=i+1;
+}
+var other={parse:JSON.parse};
+try{JSON.parse('true',null);}catch(extra){if(extra.name==='TypeError'&&extra.message===''){hits=hits+1;}}
+try{JSON.parse(true);}catch(type){if(type.name==='TypeError'&&type.message===''){hits=hits+1;}}
+try{JSON.parse();}catch(missing){if(missing.name==='TypeError'&&missing.message===''){hits=hits+1;}}
+try{other.parse('true');}catch(receiver){if(receiver.name==='TypeError'&&receiver.message===''){hits=hits+1;}}
+a!==b&&a.a===7&&b.a===7&&hits===11;
+"#;
+    assert_json_parse_box(source, 2, Some(true), 10_000_000);
+}
+
+#[test]
+fn json_parse_repeated_errors_preserve_caught_values() {
+    let source = r#"
+var first;var ok=true;var i=0;
+while(i<100){
+    try{JSON.parse('falsex');ok=false;}
+    catch(e){
+        if(i===0){first=e;}
+        else if(e===first){ok=false;}
+    }
+    i=i+1;
+}
+ok&&first.name==='SyntaxError'&&first.message==='unexpected character';
+"#;
+    assert_json_parse_box(source, 2, Some(true), 100_000_000);
+}
+
 #[test]
 fn object_get_own_property_descriptor_inventory_value_returns_one() {
     let source = "Object.getOwnPropertyDescriptor({a:1},\"a\").value;";

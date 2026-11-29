@@ -10382,14 +10382,11 @@ fn append_json_stringify(
 ///
 /// `JSON` is an ordinary global object and `parse` its second own data
 /// property, so the unchanged ordinary Get finds this function on the real
-/// object. Only the admitted shape succeeds: the ordinary `JSON` object as
-/// receiver, exactly one argument, and that argument the one guest String
-/// `{"a":7}`. The result is a new ordinary object whose single own data
-/// property is `a` with the Number 7, so the ordinary `.a` read yields 7.
-///
-/// Everything else — other strings, extra arguments and revivers, primitives,
-/// arrays, nested objects, borrowed functions and any other receiver — keeps
-/// the existing TypeError. No Core array is allocated or rooted here.
+/// object. With the real `JSON` receiver and exactly one String argument,
+/// accept the exact object text `{"a":7}` or a top-level keyword surrounded
+/// by MicroQuickJS whitespace. Other JSON value categories and invalid call
+/// shapes retain the existing TypeError. Invalid keyword text throws via the
+/// managed guest error path without installing a SyntaxError intrinsic.
 fn append_json_parse(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -10415,7 +10412,10 @@ fn append_json_parse(
     let count = e.integer()?;
     let argument = e.boxed()?;
     let base = e.integer()?;
-    let length = e.temp(T::Number, E::Float(0.0))?;
+    let length = e.integer()?;
+    let start = e.integer()?;
+    let end = e.integer()?;
+    let unit = e.temp(T::Number, E::Float(0.0))?;
     let error = e.boxed()?;
     let parsed = e.boxed()?;
     let mut body = vec![
@@ -10465,40 +10465,145 @@ fn append_json_parse(
         value::result_ok(value::completion_return(var(parsed)), sp),
         l,
     ));
-    // The argument must be a String whose seven units are exactly `{"a":7}`.
-    // The length is checked before any unit is read, so a shorter or longer
-    // String never reads outside its node, and each unit is compared through
-    // the already checked base.
-    let units: [(i64, f64); 7] = [
-        (0, 123.0),
-        (1, 34.0),
-        (2, 97.0),
-        (3, 34.0),
-        (4, 58.0),
-        (5, 55.0),
-        (6, 125.0),
-    ];
-    let mut literal: Option<E> = None;
-    for (offset, unit) in units {
-        let actual = e.read(add(
-            add(var(base), int(layout::STRING_HEADER_CELLS)),
-            int(offset),
-        ));
-        let comparison = eq(actual, E::Float(unit));
-        literal = Some(match literal {
-            Some(previous) => and(previous, comparison),
-            None => comparison,
-        });
+    let read_unit = |e: &Emit<'_, '_>, index| {
+        e.read(add(add(var(base), int(layout::STRING_HEADER_CELLS)), index))
+    };
+    // The length predicate short-circuits before any unit reads. The same
+    // matcher works at offset zero for the object and after leading space
+    // for keywords. All four spellings are ASCII (one byte per UTF-16 unit).
+    let matches_text = |e: &Emit<'_, '_>, offset: E, size: E, text: &[u8]| {
+        text.iter()
+            .enumerate()
+            .fold(eq(size, int(text.len() as i64)), |matches, (i, &byte)| {
+                and(
+                    matches,
+                    eq(
+                        read_unit(e, add(offset.clone(), int(i as i64))),
+                        E::Float(f64::from(byte)),
+                    ),
+                )
+            })
+    };
+    let whitespace = || {
+        or(
+            eq(var(unit), E::Float(32.0)),
+            and(
+                not(lt(var(unit), E::Float(9.0))),
+                lt(var(unit), E::Float(14.0)),
+            ),
+        )
+    };
+
+    // Root the Error before any String reservation. Once a row is published,
+    // the rooted Error traces both Strings and entries 3 and 4 can be reused.
+    let mut syntax_error = vec![assign(
+        error,
+        call(
+            intrinsic.allocate,
+            vec![
+                var(c),
+                int(layout::KIND_OBJECT),
+                call(intrinsic.root, vec![var(c), int(2)]),
+                int(2),
+                int(0),
+                int(0),
+                int(layout::OBJECT_LEGACY_ERROR_FLAG | layout::OBJECT_ERROR_INSTANCE_FLAG),
+                var(frame),
+                int(2),
+            ],
+        ),
+        l,
+    )];
+    for (row, (key, text)) in [("name", "SyntaxError"), ("message", "unexpected character")]
+        .into_iter()
+        .enumerate()
+    {
+        let key = super::intrinsics::string(&mut e, key, frame, 3, &mut syntax_error)?;
+        let text = super::intrinsics::string(&mut e, text, frame, 4, &mut syntax_error)?;
+        super::intrinsics::trusted_data(
+            &mut e,
+            var(error),
+            row as i64,
+            var(key),
+            var(text),
+            (true, false, true),
+            &mut syntax_error,
+        )?;
+        if row == 1 {
+            // Mirror the message row into the internal message pair without
+            // an allocation between writes.
+            let error_base = e.integer()?;
+            syntax_error.push(assign(error_base, e.base(var(error)), l));
+            for (offset, field_name) in [(0, "ref_slot"), (1, "generation")] {
+                syntax_error.push(e.write(
+                    add(var(error_base), int(layout::ERROR_MESSAGE_OFFSET + offset)),
+                    field(var(text), field_name),
+                )?);
+            }
+        }
     }
-    // Every one of the seven units is listed above, so the fold is total.
-    let literal = literal.expect("JSON.parse literal units");
+    syntax_error.push(assign(out, value::result_err(var(error), sp), l));
+
+    let mut keywords = vec![
+        assign(end, var(length), l),
+        S::While {
+            condition: lt(var(start), var(end)),
+            body: vec![
+                assign(unit, read_unit(&e, sub(var(end), int(1))), l),
+                branch(not(whitespace()), vec![S::Break { line: l }], vec![], l),
+                assign(end, sub(var(end), int(1)), l),
+            ],
+            line: l,
+        },
+    ];
+    let mut keyword_result = syntax_error;
+    for (text, parsed) in [
+        (b"null".as_slice(), value::null()),
+        (b"true".as_slice(), value::boolean(E::Bool(true))),
+        (b"false".as_slice(), value::boolean(E::Bool(false))),
+    ] {
+        keyword_result = vec![branch(
+            matches_text(&e, var(start), sub(var(end), var(start)), text),
+            vec![assign(
+                out,
+                value::result_ok(value::completion_return(parsed), sp),
+                l,
+            )],
+            keyword_result,
+            l,
+        )];
+    }
+    keywords.extend(keyword_result);
+
+    // Numeric, quoted-string, array, and object grammars stay out of scope.
+    // Everything else goes through the exact keyword matcher; NUL is a unit
+    // in the input, never an end marker.
+    let other_category = [b'"', b'{', b'[', b'-'].into_iter().fold(
+        and(
+            not(lt(var(unit), E::Float(48.0))),
+            lt(var(unit), E::Float(58.0)),
+        ),
+        |other, byte| or(other, eq(var(unit), E::Float(f64::from(byte)))),
+    );
+    let classify = vec![
+        S::While {
+            condition: lt(var(start), var(length)),
+            body: vec![
+                assign(unit, read_unit(&e, var(start)), l),
+                branch(not(whitespace()), vec![S::Break { line: l }], vec![], l),
+                assign(start, add(var(start), int(1)), l),
+            ],
+            line: l,
+        },
+        branch(other_category, fail.clone(), keywords, l),
+    ];
     let admitted = vec![
         assign(base, e.base(var(argument)), l),
-        assign(length, e.read(add(var(base), int(2))), l),
+        assign(length, e.decoded(add(var(base), int(2))), l),
         branch(
-            and(eq(var(length), E::Float(7.0)), literal),
+            matches_text(&e, int(0), var(length), br#"{"a":7}"#),
             succeed,
-            fail.clone(),
+            classify,
             l,
         ),
     ];
