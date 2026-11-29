@@ -1287,6 +1287,60 @@ fn settled_fresh_handoff_source_seal_requires_the_empty_marker() {
 }
 
 #[test]
+fn fresh_handoff_suffix_refuses_a_synthetic_clear_of_the_issued_callable_slot() {
+    let source = second_handoff_fixture();
+    let original = emit(&Scratch::new(), &source);
+    let code = decode(&original);
+    let issue = code[exact_call(&code, [8, 0, 1])].ip;
+    let call_value = code
+        .iter()
+        .position(|insn| insn.op == OpCode::CallValue)
+        .unwrap();
+    let getter = exact_call(&code, [10, 0, 1]);
+    let collect = exact_call(&code, [11, 0, 1]);
+    let clear = exact_call(&code, [14, 0, 2]);
+    let callable = u8::try_from(original.root_callable_bindings[0].local_slot).unwrap();
+    assert_eq!(callable, 6, "the root callable binding slot");
+    // The completion artifact, the retirement suffix, the reclaim tail, and
+    // the fresh suffix each carry their own synthetic clear. Retarget each
+    // one at the root binding that the fresh handoff rechecks after the
+    // callback and the selecting scan, instead of the dead local it names.
+    for index in [call_value + 3, getter + 3, collect + 3, clear + 3] {
+        let (ldc, store) = (&code[index - 1], &code[index]);
+        assert_eq!(ldc.op, OpCode::Ldc);
+        assert_eq!(original.constants[ldc.addr()], Value::Null);
+        assert_eq!(store.op, OpCode::Stloc);
+        assert!(store.ip > code[call_value].ip);
+        assert!(store.ip < original.script_functions[0].entry_ip as usize);
+        assert_ne!(store.args[0], callable);
+        let mut changed = original.clone();
+        changed.code[store.ip + 1] = callable;
+        let mut vm = bind(checked_program(&changed));
+        pause(&mut vm, issue, 0);
+        let before = snapshot(&mut vm);
+        expect_fault(
+            &mut vm,
+            "dispatch requires the sealed finalizer result consumer",
+        );
+        assert_ne!(state(&mut vm), Some("FreshPublished"));
+        assert_eq!(
+            host_owner::finalizer_handoff(&vm.host_context()),
+            Some((before.action, before.frame))
+        );
+        let mut host = vm.host_context();
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            0
+        );
+        assert_eq!(host_owner::userdata_local_tokens(&host).len(), 1);
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(graph.stats().collections, 1);
+        assert_eq!(graph.stats().live_roots, 2);
+    }
+}
+
+#[test]
 fn altered_second_handoff_suffix_is_refused_before_the_first_callback() {
     let source = second_handoff_fixture();
     let original = emit(&Scratch::new(), &source);

@@ -1235,8 +1235,11 @@ fn completion_site(
     let start = vm.ip();
     let code = program.code.get(start..child.entry_ip as usize)?;
     let callable_slot = *code.get(1)?;
+    let callable_guard = fresh
+        .is_some()
+        .then_some(IssuedCallableGuard::binding_only());
     let mut tail = code.get(11..)?;
-    skip_finalizer_clears(program, &mut tail, None)?;
+    skip_callable_clears(program, &mut tail, None, callable_guard)?;
     let [store, result_slot, rest @ ..] = tail else {
         return None;
     };
@@ -1245,7 +1248,7 @@ fn completion_site(
     }
     let result_slot = *result_slot;
     tail = rest;
-    skip_finalizer_clears(program, &mut tail, Some(result_slot))?;
+    skip_callable_clears(program, &mut tail, Some(result_slot), callable_guard)?;
     let [ldc, a, b, c, d, rest @ ..] = tail else {
         return None;
     };
@@ -1258,7 +1261,7 @@ fn completion_site(
         return None;
     }
     tail = rest;
-    skip_finalizer_clears(program, &mut tail, Some(result_slot))?;
+    skip_callable_clears(program, &mut tail, Some(result_slot), callable_guard)?;
     let [load, src, rest @ ..] = tail else {
         return None;
     };
@@ -1266,7 +1269,7 @@ fn completion_site(
         return None;
     }
     tail = rest;
-    skip_finalizer_clears(program, &mut tail, Some(result_slot))?;
+    skip_callable_clears(program, &mut tail, Some(result_slot), callable_guard)?;
     let [call, lo, hi, argc, rest @ ..] = tail else {
         return None;
     };
@@ -1307,7 +1310,15 @@ fn completion_site(
     let mut read_return_ip = None;
     let mut fresh_offsets = None;
     let retirement_ip = if retirement.is_some() {
-        let suffix = retirement_offset(program, id, rest, collection_roots, read, fresh.is_some())?;
+        let suffix = retirement_offset(
+            program,
+            id,
+            rest,
+            collection_roots,
+            read,
+            fresh.is_some(),
+            callable_slot,
+        )?;
         if let Some(root) = suffix.root {
             // Protect the retained carrier until its final guest edge operation.
             let last_use = suffix.fresh.as_ref().map_or_else(
@@ -1565,9 +1576,14 @@ fn retirement_offset(
     roots: Option<CollectionRoots>,
     read: Option<usize>,
     with_fresh: bool,
+    callable_slot: u8,
 ) -> Option<RetirementSuffix> {
+    // Only a fresh artifact can publish a record and then recheck the root
+    // callable binding at the second handoff. Keep every other accepted
+    // retirement shape unchanged.
+    let callable_guard = with_fresh.then_some(IssuedCallableGuard::fresh(callable_slot));
     let mut tail = code;
-    skip_finalizer_clears(program, &mut tail, None)?;
+    skip_callable_clears(program, &mut tail, None, callable_guard)?;
     let [store, discard, rest @ ..] = tail else {
         return None;
     };
@@ -1575,7 +1591,7 @@ fn retirement_offset(
         return None;
     }
     tail = rest;
-    skip_finalizer_clears(program, &mut tail, None)?;
+    skip_callable_clears(program, &mut tail, None, callable_guard)?;
     let [ldc, a, b, c, d, rest @ ..] = tail else {
         return None;
     };
@@ -1588,7 +1604,7 @@ fn retirement_offset(
         return None;
     }
     tail = rest;
-    skip_finalizer_clears(program, &mut tail, None)?;
+    skip_callable_clears(program, &mut tail, None, callable_guard)?;
     let [call, 10, 0, 1, rest @ ..] = tail else {
         return None;
     };
@@ -1597,7 +1613,7 @@ fn retirement_offset(
     }
     let offset = code.len() - rest.len();
     tail = rest;
-    skip_finalizer_clears(program, &mut tail, None)?;
+    skip_callable_clears(program, &mut tail, None, callable_guard)?;
     let [store, slot, rest @ ..] = tail else {
         return None;
     };
@@ -1605,9 +1621,16 @@ fn retirement_offset(
         return None;
     }
     tail = rest;
-    skip_finalizer_clears(program, &mut tail, None)?;
+    skip_callable_clears(program, &mut tail, None, callable_guard)?;
     let root = if let Some(roots) = roots {
-        let (rest, root) = reclaim_suffix(program, tail, *discard, roots, read.is_some())?;
+        let (rest, root) = reclaim_suffix(
+            program,
+            tail,
+            *discard,
+            roots,
+            read.is_some(),
+            callable_guard,
+        )?;
         let suffix_start = code.len() - tail.len();
         tail = rest;
         root.map(|root| GuestRootLoad {
@@ -1628,14 +1651,20 @@ fn retirement_offset(
         None
     };
     let fresh = if with_fresh {
-        let (rest, offsets) = fresh_suffix(program, tail, root.as_ref()?.slot, code.len())?;
+        let (rest, offsets) = fresh_suffix(
+            program,
+            tail,
+            root.as_ref()?.slot,
+            code.len(),
+            callable_guard?,
+        )?;
         tail = rest;
         Some(offsets)
     } else {
         None
     };
     if read.is_some() || fresh.is_some() {
-        skip_finalizer_clears(program, &mut tail, None)?;
+        skip_callable_clears(program, &mut tail, None, callable_guard)?;
     }
     (tail == [OpCode::Ret as u8]).then_some(RetirementSuffix {
         return_offset: offset,
@@ -1662,6 +1691,7 @@ fn fresh_suffix<'a>(
     mut tail: &'a [u8],
     keep: u8,
     code_len: usize,
+    guard: IssuedCallableGuard,
 ) -> Option<(&'a [u8], FreshOffsets)> {
     let local = Value::Float(7.0);
     tail = tail.strip_prefix(&[OpCode::Ldloc as u8, keep])?;
@@ -1676,7 +1706,7 @@ fn fresh_suffix<'a>(
         return None;
     }
     tail = rest;
-    skip_finalizer_clears(program, &mut tail, Some(keep))?;
+    skip_callable_clears(program, &mut tail, Some(keep), Some(guard))?;
     tail = tail.strip_prefix(&[OpCode::Ldloc as u8, keep])?;
     tail = fresh_constant(program, tail, &Value::Float(1.0))?;
     tail = tail.strip_prefix(&[OpCode::Call as u8, 14, 0, 2])?;
@@ -1688,7 +1718,7 @@ fn fresh_suffix<'a>(
         return None;
     }
     tail = rest;
-    skip_finalizer_clears(program, &mut tail, None)?;
+    skip_callable_clears(program, &mut tail, None, Some(guard))?;
     tail = fresh_constant(program, tail, &local)?;
     tail = tail.strip_prefix(&[OpCode::Call as u8, 15, 0, 1])?;
     let select_ip = code_len - tail.len();
@@ -1703,7 +1733,7 @@ fn fresh_suffix<'a>(
     // The exact second handoff is one optional call on the already-projected
     // canonical import, with the fresh binding slot as its only argument.
     let mut probe = tail;
-    skip_finalizer_clears(program, &mut probe, None)?;
+    skip_callable_clears(program, &mut probe, None, Some(guard))?;
     let handoff = match fresh_constant(program, probe, &local) {
         Some(after) => {
             let after = after.strip_prefix(&[OpCode::Call as u8, 7, 0, 1])?;
@@ -1836,6 +1866,7 @@ fn reclaim_suffix<'a>(
     discard: u8,
     roots: CollectionRoots,
     followed_by_read: bool,
+    guard: Option<IssuedCallableGuard>,
 ) -> Option<(&'a [u8], Option<GuestRootLoad>)> {
     let len = tail.len();
     let [array, lo, hi, 0, rest @ ..] = tail else {
@@ -1847,7 +1878,7 @@ fn reclaim_suffix<'a>(
         return None;
     }
     tail = rest;
-    skip_finalizer_clears(program, &mut tail, None)?;
+    skip_callable_clears(program, &mut tail, None, guard)?;
     let root = if matches!(roots, CollectionRoots::Metatable) {
         let [load, slot, rest @ ..] = tail else {
             return None;
@@ -1860,7 +1891,7 @@ fn reclaim_suffix<'a>(
             offset: len - tail.len(),
         };
         tail = rest;
-        skip_finalizer_clears(program, &mut tail, None)?;
+        skip_callable_clears(program, &mut tail, None, guard)?;
         let [push, lo, hi, 2, rest @ ..] = tail else {
             return None;
         };
@@ -1870,7 +1901,7 @@ fn reclaim_suffix<'a>(
             return None;
         }
         tail = rest;
-        skip_finalizer_clears(program, &mut tail, None)?;
+        skip_callable_clears(program, &mut tail, None, guard)?;
         Some(root)
     } else {
         None
@@ -1882,7 +1913,7 @@ fn reclaim_suffix<'a>(
         return None;
     }
     tail = rest;
-    skip_finalizer_clears(program, &mut tail, None)?;
+    skip_callable_clears(program, &mut tail, None, guard)?;
     let [store, slot, rest @ ..] = tail else {
         return None;
     };
@@ -1895,7 +1926,7 @@ fn reclaim_suffix<'a>(
     } else {
         None
     };
-    skip_finalizer_clears(program, &mut tail, protected)?;
+    skip_callable_clears(program, &mut tail, protected, guard)?;
     Some((tail, root))
 }
 
@@ -1903,6 +1934,58 @@ fn skip_finalizer_clears(
     program: &vm::Program,
     tail: &mut &[u8],
     protected_slot: Option<u8>,
+) -> Option<()> {
+    skip_finalizer_clears_where(program, tail, |dst| Some(dst) == protected_slot)
+}
+
+// Core schedules synthetic `Ldc Null; Stloc` clears between uses. While a
+// fresh record can still be published, the second handoff rechecks the root
+// callable binding, so certification refuses any clear that names a slot
+// holding the issued callable. Otherwise the store would only be rejected
+// after the first callback and the selecting scan, with the fresh record
+// already parked at Release cursor 0.
+#[derive(Clone, Copy)]
+struct IssuedCallableGuard {
+    dispatch_copy: Option<u8>,
+}
+
+impl IssuedCallableGuard {
+    fn binding_only() -> Self {
+        Self {
+            dispatch_copy: None,
+        }
+    }
+
+    fn fresh(dispatch_copy: u8) -> Self {
+        Self {
+            dispatch_copy: Some(dispatch_copy),
+        }
+    }
+
+    fn protects(self, program: &vm::Program, slot: u8) -> bool {
+        self.dispatch_copy == Some(slot)
+            || program
+                .root_callable_bindings
+                .iter()
+                .any(|binding| binding.local_slot == u16::from(slot))
+    }
+}
+
+fn skip_callable_clears(
+    program: &vm::Program,
+    tail: &mut &[u8],
+    keep: Option<u8>,
+    guard: Option<IssuedCallableGuard>,
+) -> Option<()> {
+    skip_finalizer_clears_where(program, tail, |dst| {
+        Some(dst) == keep || guard.is_some_and(|guard| guard.protects(program, dst))
+    })
+}
+
+fn skip_finalizer_clears_where(
+    program: &vm::Program,
+    tail: &mut &[u8],
+    protected: impl Fn(u8) -> bool,
 ) -> Option<()> {
     while let [ldc, a, b, c, d, store, dst, rest @ ..] = *tail {
         if *ldc != OpCode::Ldc as u8
@@ -1914,7 +1997,7 @@ fn skip_finalizer_clears(
         {
             break;
         }
-        if Some(*dst) == protected_slot {
+        if protected(*dst) {
             return None;
         }
         *tail = rest;
