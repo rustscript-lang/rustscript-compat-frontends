@@ -65,7 +65,10 @@ fn invocation_vmbc_has_one_root_callvalue() {
     );
     let schema = program.host_import_schemas()[8].as_ref().unwrap();
     assert_eq!(schema.name, ISSUE);
-    assert_eq!(schema.fingerprint.as_u64(), 0x90e8_2e98_c4dc_f083);
+    assert_eq!(
+        schema.fingerprint,
+        host_owner::catalog().unwrap().fingerprint()
+    );
     let [id] = schema.params.as_slice() else {
         panic!("one input")
     };

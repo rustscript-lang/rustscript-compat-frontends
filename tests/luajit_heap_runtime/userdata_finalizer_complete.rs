@@ -10,12 +10,12 @@ use vm::{BuiltinFunction, OpCode};
 const COMPLETE: &str = "lua_internal::complete_rooted_finalizer";
 const ERR_BYTES: &[u8] = &[1, 2, 2, 0, 0, 255];
 
-fn fixture() -> PathBuf {
+pub(super) fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/luajit/strict-userdata/finalizer-complete.lua")
 }
 
-fn exact_call(code: &[Insn<'_>], operands: [u8; 3]) -> usize {
+pub(super) fn exact_call(code: &[Insn<'_>], operands: [u8; 3]) -> usize {
     let [index] = code
         .iter()
         .enumerate()
@@ -27,7 +27,7 @@ fn exact_call(code: &[Insn<'_>], operands: [u8; 3]) -> usize {
     index
 }
 
-fn state(vm: &mut Vm) -> Option<&'static str> {
+pub(super) fn state(vm: &mut Vm) -> Option<&'static str> {
     host_owner::finalizer_completion_state(&vm.host_context())
 }
 
@@ -72,7 +72,10 @@ fn completion_vmbc_consumes_the_callvalue_result() {
     );
     let schema = program.host_import_schemas()[9].as_ref().unwrap();
     assert_eq!(schema.name, COMPLETE);
-    assert_eq!(schema.fingerprint.as_u64(), 0x90e8_2e98_c4dc_f083);
+    assert_eq!(
+        schema.fingerprint,
+        host_owner::catalog().unwrap().fingerprint()
+    );
     assert_eq!(schema.return_type, HostTypeSchema::Null);
     assert_eq!(
         schema
@@ -276,7 +279,7 @@ fn root_insert(program: &mut Program, at: usize, bytes: &[u8]) {
     }
 }
 
-fn expect_fault(vm: &mut Vm, expected: &str) {
+pub(super) fn expect_fault(vm: &mut Vm, expected: &str) {
     vm.recharge_fuel(256).unwrap();
     let error = vm.run().unwrap_err();
     assert!(

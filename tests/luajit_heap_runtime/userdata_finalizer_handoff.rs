@@ -54,7 +54,10 @@ fn handoff_vmbc_appends_one_exact_call_after_publication_assertion() {
     );
     let schema = program.host_import_schemas()[7].as_ref().unwrap();
     assert_eq!(schema.name, FINISH);
-    assert_eq!(schema.fingerprint.as_u64(), 0x90e8_2e98_c4dc_f083);
+    assert_eq!(
+        schema.fingerprint,
+        crate::host_owner::catalog().unwrap().fingerprint()
+    );
     assert_eq!(schema.return_type, HostTypeSchema::Null);
     let [id] = schema.params.as_slice() else {
         panic!("one id")

@@ -28,6 +28,8 @@ mod userdata_finalizer_install;
 mod userdata_finalizer_invoke;
 #[path = "userdata_finalizer_publish.rs"]
 mod userdata_finalizer_publish;
+#[path = "userdata_finalizer_retire.rs"]
+mod userdata_finalizer_retire;
 
 const FIRST_IMPORT: &str = "lua_internal::new_table";
 const PLAN_A_IMPORTS: [(&str, &[&str], ValueType, HostTypeSchema); 6] = [

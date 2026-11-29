@@ -12,7 +12,7 @@ use vm::{
     OpCode, OwnedHostCall, Program, Value, ValueType, Vm, VmError,
 };
 
-const NAMES: [&str; 17] = [
+const NAMES: [&str; 18] = [
     "lua_internal::new_table",
     "lua_internal::set_edge",
     "lua_internal::set_metatable",
@@ -30,6 +30,7 @@ const NAMES: [&str; 17] = [
     "lua_internal::finish_finalizer_handoff",
     "lua_internal::issue_rooted_finalizer",
     "lua_internal::complete_rooted_finalizer",
+    "lua_internal::retire_rooted_finalizer",
 ];
 const NEW_TABLE: u16 = 0;
 const EDGE: u16 = 1;
@@ -48,7 +49,8 @@ const COLLECT_PENDING: u16 = 13;
 const FINISH_HANDOFF: u16 = 14;
 const ISSUE_ROOTED: u16 = 15;
 const COMPLETE_ROOTED: u16 = 16;
-const ARITIES: [u8; 17] = [0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3, 1, 1, 1, 1, 2];
+const RETIRE_ROOTED: u16 = 17;
+const ARITIES: [u8; 18] = [0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3, 1, 1, 1, 1, 2, 1];
 
 fn manifest() -> HostApiCatalog {
     use HostTypeSchema::{Bool, Bytes, Callable, Float, Null, Unknown};
@@ -126,6 +128,7 @@ fn manifest() -> HostApiCatalog {
             &[("id", Float), ("result", Bytes)][..],
             Null,
         ),
+        (RETIRE_ROOTED, &[("id", Float)][..], Null),
     ] {
         builder.function(HostFunctionSchema::with_return(
             NAMES[usize::from(index)],
@@ -399,6 +402,7 @@ fn sealed_catalog_inventory_matches_manifest() {
     assert_eq!(actual.functions(), expected.functions());
     assert_eq!(actual.resources(), expected.resources());
     assert_eq!(actual.fingerprint(), expected.fingerprint());
+    assert_eq!(actual.fingerprint().as_u64(), 0x7472_4e69_af4e_a253);
     assert_eq!(
         actual
             .functions()

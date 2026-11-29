@@ -61,7 +61,14 @@ pub(crate) struct FinalizerHandoff {
 pub(crate) struct FinalizerInvoke {
     pub issue: HostCallId,
     pub span: Span,
-    pub complete: Option<(HostCallId, Span)>,
+    pub complete: Option<FinalizerComplete>,
+}
+
+#[derive(Debug)]
+pub(crate) struct FinalizerComplete {
+    pub call: HostCallId,
+    pub span: Span,
+    pub retire: Option<(HostCallId, Span)>,
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +76,7 @@ struct FinalizerMarkers {
     handoff: Span,
     invoke: Option<Span>,
     complete: Option<Span>,
+    retire: Option<Span>,
 }
 
 /// Compiler-owned Result for the only protected exit in this seal.
@@ -280,6 +288,7 @@ pub(super) fn seal_handoff<'a>(
             handoff: *marker,
             invoke: None,
             complete: None,
+            retire: None,
         }),
     )
 }
@@ -289,7 +298,7 @@ pub(super) fn seal_invocation<'a>(
     catalog: &'a HostApiCatalog,
     profile: &'a Profile,
 ) -> Result<PlannedUnit, PlanError> {
-    seal_invocation_stage(unit, catalog, profile, false)
+    seal_invocation_stage(unit, catalog, profile, FinalizerStage::Invoke)
 }
 
 pub(super) fn seal_finalizer_completion<'a>(
@@ -297,7 +306,15 @@ pub(super) fn seal_finalizer_completion<'a>(
     catalog: &'a HostApiCatalog,
     profile: &'a Profile,
 ) -> Result<PlannedUnit, PlanError> {
-    seal_invocation_stage(unit, catalog, profile, true)
+    seal_invocation_stage(unit, catalog, profile, FinalizerStage::Complete)
+}
+
+pub(super) fn seal_finalizer_retirement<'a>(
+    unit: &'a Unit<'a>,
+    catalog: &'a HostApiCatalog,
+    profile: &'a Profile,
+) -> Result<PlannedUnit, PlanError> {
+    seal_invocation_stage(unit, catalog, profile, FinalizerStage::Retire)
 }
 
 #[cfg(test)]
@@ -334,11 +351,17 @@ fn completion_seal_is_distinct_from_earlier_seals() {
     }
 }
 
+enum FinalizerStage {
+    Invoke,
+    Complete,
+    Retire,
+}
+
 fn seal_invocation_stage<'a>(
     unit: &'a Unit<'a>,
     catalog: &'a HostApiCatalog,
     profile: &'a Profile,
-    completion: bool,
+    stage: FinalizerStage,
 ) -> Result<PlannedUnit, PlanError> {
     let root = &unit.chunk().body;
     let mut host = Planner::new(unit, catalog, profile, 0);
@@ -355,9 +378,15 @@ fn seal_invocation_stage<'a>(
     };
     let handoff = empty_do_marker(&mut host, handoff, 1)?;
     let invoke = empty_do_marker(&mut host, invoke, 2)?;
-    let complete = match (completion, rest) {
-        (false, []) => None,
-        (true, [marker]) => Some(empty_do_marker(&mut host, marker, 3)?),
+    let (complete, retire) = match (stage, rest) {
+        (FinalizerStage::Invoke, []) => (None, None),
+        (FinalizerStage::Complete, [marker]) => {
+            (Some(empty_do_marker(&mut host, marker, 3)?), None)
+        }
+        (FinalizerStage::Retire, [complete, retire]) => (
+            Some(empty_do_marker(&mut host, complete, 3)?),
+            Some(empty_do_marker(&mut host, retire, 4)?),
+        ),
         _ => return Err(host.unsupported_stmt(root.span, "exact finalizer continuation")),
     };
     seal_scoped_finalizer(
@@ -369,6 +398,7 @@ fn seal_invocation_stage<'a>(
             handoff,
             invoke: Some(invoke),
             complete,
+            retire,
         }),
     )
 }
@@ -667,6 +697,7 @@ fn seal_callable<'a>(
                 handoff: span,
                 invoke,
                 complete,
+                retire,
             }) = handoff
             {
                 host.budget.add_call_site(profile.caps, span, unit)?;
@@ -682,10 +713,22 @@ fn seal_callable<'a>(
                     let complete = if let Some(at) = complete {
                         host.budget.add_call_site(profile.caps, at, unit)?;
                         host.add_instruction(at)?;
-                        Some((
-                            host.compiler_call(CompilerOp::CompleteRootedFinalizer, at)?,
-                            at,
-                        ))
+                        let call = host.compiler_call(CompilerOp::CompleteRootedFinalizer, at)?;
+                        let retire = if let Some(span) = retire {
+                            host.budget.add_call_site(profile.caps, span, unit)?;
+                            host.add_instruction(span)?;
+                            Some((
+                                host.compiler_call(CompilerOp::RetireRootedFinalizer, span)?,
+                                span,
+                            ))
+                        } else {
+                            None
+                        };
+                        Some(FinalizerComplete {
+                            call,
+                            span: at,
+                            retire,
+                        })
                     } else {
                         None
                     };

@@ -410,14 +410,23 @@ impl<'a> Emitter<'a> {
                                 line,
                             ));
                             self.instructions += 2;
-                            if let Some((complete, span)) = invoke.complete {
+                            if let Some(complete) = &invoke.complete {
                                 let expr = self.call_expr(
-                                    self.call(complete)?,
+                                    self.call(complete.call)?,
                                     vec![binding_literal(plan.caller), Expr::Var(result)],
                                     None,
                                 )?;
-                                self.push_ignored(expr, self.line(span)?)?;
+                                self.push_ignored(expr, self.line(complete.span)?)?;
                                 self.instructions += 1;
+                                if let Some((retire, span)) = complete.retire {
+                                    let expr = self.call_expr(
+                                        self.call(retire)?,
+                                        vec![binding_literal(plan.caller)],
+                                        None,
+                                    )?;
+                                    self.push_ignored(expr, self.line(span)?)?;
+                                    self.instructions += 1;
+                                }
                             }
                         }
                     }

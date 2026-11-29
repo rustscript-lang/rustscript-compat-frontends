@@ -287,6 +287,7 @@ pub enum CompilerOp {
     FinishFinalizerHandoff,
     IssueRootedFinalizer,
     CompleteRootedFinalizer,
+    RetireRootedFinalizer,
 }
 
 impl CompilerOp {
@@ -303,6 +304,7 @@ impl CompilerOp {
             Self::FinishFinalizerHandoff => "finish_finalizer_handoff",
             Self::IssueRootedFinalizer => "issue_rooted_finalizer",
             Self::CompleteRootedFinalizer => "complete_rooted_finalizer",
+            Self::RetireRootedFinalizer => "retire_rooted_finalizer",
         }
     }
 }
@@ -528,6 +530,14 @@ pub fn s1a_profile() -> &'static Profile {
                         ("id", HostTypeSchema::Float),
                         ("result", HostTypeSchema::Bytes),
                     ],
+                    HostTypeSchema::Null,
+                ),
+            ),
+            (
+                CompilerOp::RetireRootedFinalizer,
+                spec(
+                    "lua_internal::retire_rooted_finalizer",
+                    &[("id", HostTypeSchema::Float)],
                     HostTypeSchema::Null,
                 ),
             ),
@@ -1642,6 +1652,9 @@ pub(super) fn seal_source(
     if matches!(unit.chunk().body.stmts.first(), Some(ast::Stmt::Do { body, .. })
         if body.stmts.iter().any(|stmt| matches!(stmt, ast::Stmt::LocalFunction { .. })))
     {
+        if unit.chunk().body.stmts.len() == 7 {
+            return userdata_callable::seal_finalizer_retirement(&unit, catalog, profile);
+        }
         if unit.chunk().body.stmts.len() == 6 {
             return userdata_callable::seal_finalizer_completion(&unit, catalog, profile);
         }
@@ -3671,15 +3684,25 @@ fn validate_sites_and_calls(
                             HostOrigin::Compiler(CompilerOp::IssueRootedFinalizer),
                             invoke.span,
                         )?;
-                        if let Some((complete, span)) = invoke.complete {
+                        if let Some(complete) = &invoke.complete {
                             mark_call(
                                 unit,
                                 draft,
                                 &mut referenced,
-                                complete,
+                                complete.call,
                                 HostOrigin::Compiler(CompilerOp::CompleteRootedFinalizer),
-                                span,
+                                complete.span,
                             )?;
+                            if let Some((retire, span)) = complete.retire {
+                                mark_call(
+                                    unit,
+                                    draft,
+                                    &mut referenced,
+                                    retire,
+                                    HostOrigin::Compiler(CompilerOp::RetireRootedFinalizer),
+                                    span,
+                                )?;
+                            }
                         }
                     }
                 }

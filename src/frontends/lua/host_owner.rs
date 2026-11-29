@@ -99,6 +99,14 @@ enum FinalizerState {
         site: CompletionSite,
     },
     Completed,
+    RetirementReady {
+        local: u32,
+        publication: heap::FinalizerPublication,
+        action: heap::TakenPendingFinalizer,
+        frame: heap::RootFrameId,
+        return_ip: usize,
+    },
+    Retired,
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +117,7 @@ struct CompletionSite {
     result_slot: u8,
     _import: u16,
     return_ip: usize,
+    retirement_ip: Option<usize>,
 }
 
 // Neither the parent nor the sibling heap can mint construction authority.
@@ -178,10 +187,11 @@ enum Op {
     FinishFinalizerHandoff,
     IssueRootedFinalizer,
     CompleteRootedFinalizer,
+    RetireRootedFinalizer,
 }
 
 impl Op {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::NewTable,
         Self::SetEdge,
         Self::SetMetatable,
@@ -199,6 +209,7 @@ impl Op {
         Self::FinishFinalizerHandoff,
         Self::IssueRootedFinalizer,
         Self::CompleteRootedFinalizer,
+        Self::RetireRootedFinalizer,
     ];
 
     fn name(self) -> &'static str {
@@ -220,6 +231,7 @@ impl Op {
             Self::FinishFinalizerHandoff => "lua_internal::finish_finalizer_handoff",
             Self::IssueRootedFinalizer => "lua_internal::issue_rooted_finalizer",
             Self::CompleteRootedFinalizer => "lua_internal::complete_rooted_finalizer",
+            Self::RetireRootedFinalizer => "lua_internal::retire_rooted_finalizer",
         }
     }
 
@@ -253,7 +265,8 @@ impl Op {
             Self::NextIsEmpty => (&[("owner", Unknown)], Bool),
             Self::AllocUserdataLocal
             | Self::AllocFinalizableUserdataLocal
-            | Self::FinishFinalizerHandoff => (&[("id", Float)], Null),
+            | Self::FinishFinalizerHandoff
+            | Self::RetireRootedFinalizer => (&[("id", Float)], Null),
             Self::CollectPendingFinalizers => (&[("id", Float)], Float),
             Self::IssueRootedFinalizer => (
                 &[("id", Float)],
@@ -306,6 +319,10 @@ impl HostOwnedFunction for Adapter {
         }
         if let (Op::CompleteRootedFinalizer, [id, result]) = (self.op, args.as_slice()) {
             complete_rooted_finalizer(vm, id, result)?;
+            return Ok(CallOutcome::Return(CallReturn::one(Value::Null)));
+        }
+        if let (Op::RetireRootedFinalizer, [id]) = (self.op, args.as_slice()) {
+            retire_rooted_finalizer(vm, id)?;
             return Ok(CallOutcome::Return(CallReturn::one(Value::Null)));
         }
         let mut host = vm.host_context();
@@ -540,7 +557,9 @@ fn finish_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
                 FinalizerState::HandedOff { .. }
                 | FinalizerState::DispatchIssued
                 | FinalizerState::CompletionIssued { .. }
-                | FinalizerState::Completed,
+                | FinalizerState::Completed
+                | FinalizerState::RetirementReady { .. }
+                | FinalizerState::Retired,
             ) => {
                 return Err(fault("finalizer already handed off"));
             }
@@ -602,7 +621,9 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
             Some(
                 FinalizerState::DispatchIssued
                 | FinalizerState::CompletionIssued { .. }
-                | FinalizerState::Completed,
+                | FinalizerState::Completed
+                | FinalizerState::RetirementReady { .. }
+                | FinalizerState::Retired,
             ) => {
                 return Err(fault("finalizer dispatch already issued"));
             }
@@ -628,13 +649,15 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
     }
     require_issued_finalizer(vm, &callable)?;
     require_finalizer_dispatch(vm, id)?;
-    let state = if let Some(import) = vm
-        .program()
-        .imports
-        .iter()
-        .position(|import| import.name == Op::CompleteRootedFinalizer.name())
-    {
-        let site = completion_site(vm, id, import)
+    let import_index = |op: Op| {
+        vm.program()
+            .imports
+            .iter()
+            .position(|import| import.name == op.name())
+    };
+    let retirement = import_index(Op::RetireRootedFinalizer);
+    let state = if let Some(import) = import_index(Op::CompleteRootedFinalizer) {
+        let site = completion_site(vm, id, import, retirement)
             .ok_or_else(|| fault("dispatch requires the sealed finalizer result consumer"))?;
         FinalizerState::CompletionIssued {
             local,
@@ -643,8 +666,12 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
             frame,
             site,
         }
-    } else {
+    } else if retirement.is_none() {
         FinalizerState::DispatchIssued
+    } else {
+        return Err(fault(
+            "dispatch requires the sealed finalizer result consumer",
+        ));
     };
     vm.host_context()
         .scope_state_mut::<RuntimeState>()
@@ -683,7 +710,12 @@ fn require_finalizer_dispatch(vm: &Vm, id: &Value) -> Result<(), VmError> {
 // Called after the existing dispatch-prefix check. In the completion
 // artifact, certify the straight-line dataflow from that CallValue to the
 // owned consumer. Core may schedule synthetic local clears between uses.
-fn completion_site(vm: &Vm, id: &Value, import: usize) -> Option<CompletionSite> {
+fn completion_site(
+    vm: &Vm,
+    id: &Value,
+    import: usize,
+    retirement: Option<usize>,
+) -> Option<CompletionSite> {
     let program = vm.program();
     let [child] = program.script_functions.as_slice() else {
         return None;
@@ -730,13 +762,66 @@ fn completion_site(vm: &Vm, id: &Value, import: usize) -> Option<CompletionSite>
     if *call != OpCode::Call as u8 || u16::from_le_bytes([*lo, *hi]) != import || *argc != 2 {
         return None;
     }
+    let return_ip = start + (code.len() - rest.len());
+    let retirement_ip = match retirement {
+        None => None,
+        Some(10) => Some(return_ip + retirement_offset(program, id, rest)?),
+        Some(_) => return None,
+    };
     Some(CompletionSite {
         _callable_slot: callable_slot,
         _call_value_ip: start + 9,
         result_slot,
         _import: import,
-        return_ip: start + (code.len() - rest.len()),
+        return_ip,
+        retirement_ip,
     })
+}
+
+// Certify the rest of the root before issuing the callable. Retirement must
+// follow the real completion, discard both Nulls and end at the empty Ret.
+fn retirement_offset(program: &vm::Program, id: &Value, code: &[u8]) -> Option<usize> {
+    let mut tail = code;
+    skip_finalizer_clears(program, &mut tail, None)?;
+    let [store, discard, rest @ ..] = tail else {
+        return None;
+    };
+    if *store != OpCode::Stloc as u8 {
+        return None;
+    }
+    tail = rest;
+    skip_finalizer_clears(program, &mut tail, None)?;
+    let [ldc, a, b, c, d, rest @ ..] = tail else {
+        return None;
+    };
+    if *ldc != OpCode::Ldc as u8
+        || program
+            .constants
+            .get(u32::from_le_bytes([*a, *b, *c, *d]) as usize)
+            != Some(id)
+    {
+        return None;
+    }
+    tail = rest;
+    skip_finalizer_clears(program, &mut tail, None)?;
+    let [call, 10, 0, 1, rest @ ..] = tail else {
+        return None;
+    };
+    if *call != OpCode::Call as u8 {
+        return None;
+    }
+    let offset = code.len() - rest.len();
+    tail = rest;
+    skip_finalizer_clears(program, &mut tail, None)?;
+    let [store, slot, rest @ ..] = tail else {
+        return None;
+    };
+    if *store != OpCode::Stloc as u8 || slot != discard {
+        return None;
+    }
+    tail = rest;
+    skip_finalizer_clears(program, &mut tail, None)?;
+    (tail == [OpCode::Ret as u8]).then_some(offset)
 }
 
 fn skip_finalizer_clears(
@@ -775,7 +860,11 @@ fn complete_rooted_finalizer(vm: &mut Vm, id: &Value, result: &Value) -> Result<
             frame,
             site,
         }) => (local, publication, action, frame, site),
-        Some(FinalizerState::Completed) => return Err(fault("finalizer already completed")),
+        Some(
+            FinalizerState::Completed
+            | FinalizerState::RetirementReady { .. }
+            | FinalizerState::Retired,
+        ) => return Err(fault("finalizer already completed")),
         _ => return Err(fault("completion requires a finalizer dispatch")),
     };
     if vm.call_depth() != 1 || vm.ip() != site.return_ip {
@@ -791,8 +880,33 @@ fn complete_rooted_finalizer(vm: &mut Vm, id: &Value, result: &Value) -> Result<
         return Err(fault("completion requires the recorded result slot"));
     }
     let mut host = vm.host_context();
-    let heap = checked_heap(&host)?;
-    if checked_userdata_local(&host, heap, id)? != action.userdata
+    check_rooted_finalizer(&host, id, publication, action, frame)?;
+    // Completion alone leaves the roots and open token untouched. Only a
+    // certified retirement continuation retains the original frame authority.
+    host.scope_state_mut::<RuntimeState>()
+        .expect("completion requires an installed owner")
+        .finalizer = match site.retirement_ip {
+        Some(return_ip) => FinalizerState::RetirementReady {
+            local,
+            publication,
+            action,
+            frame,
+            return_ip,
+        },
+        None => FinalizerState::Completed,
+    };
+    Ok(())
+}
+
+fn check_rooted_finalizer(
+    host: &HostContext<'_>,
+    id: &Value,
+    publication: heap::FinalizerPublication,
+    action: heap::TakenPendingFinalizer,
+    frame: heap::RootFrameId,
+) -> Result<(), VmError> {
+    let heap = checked_heap(host)?;
+    if checked_userdata_local(host, heap, id)? != action.userdata
         || action.userdata != publication.userdata()
         || action.action != heap::PendingFinalizerAction::Closure(publication.closure())
         || action.roots_written != 2
@@ -800,14 +914,45 @@ fn complete_rooted_finalizer(vm: &mut Vm, id: &Value, result: &Value) -> Result<
         return Err(fault("completion requires the dispatched closure action"));
     }
     publication
-        .rooted_callable(&host, frame)
-        .map_err(heap_fault)?;
-    // Only the record changes. The frame and its open userdata token are
-    // still owned by the heap; retiring them is a separate operation.
+        .rooted_callable(host, frame)
+        .map(|_| ())
+        .map_err(heap_fault)
+}
+
+fn retire_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
+    let (local, publication, action, frame, return_ip) = match vm
+        .host_context()
+        .scope_state::<RuntimeState>()
+        .map(|state| state.finalizer)
+    {
+        Some(FinalizerState::RetirementReady {
+            local,
+            publication,
+            action,
+            frame,
+            return_ip,
+        }) => (local, publication, action, frame, return_ip),
+        Some(FinalizerState::Retired) => return Err(fault("finalizer roots already retired")),
+        _ => return Err(fault("retirement requires sealed finalizer completion")),
+    };
+    if vm.call_depth() != 1 || vm.ip() != return_ip {
+        return Err(fault("retirement requires the recorded root call site"));
+    }
+    if userdata_id(id)? != local {
+        return Err(fault("retirement requires the completed userdata ID"));
+    }
+    let mut host = vm.host_context();
+    check_rooted_finalizer(&host, id, publication, action, frame)?;
+    heap::with_heap(&mut host, |heap| heap.leave_roots(frame)).map_err(heap_fault)?;
     host.scope_state_mut::<RuntimeState>()
-        .expect("completion requires an installed owner")
-        .finalizer = FinalizerState::Completed;
+        .expect("retirement requires an installed owner")
+        .finalizer = FinalizerState::Retired;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn probe_finalizer_retirement(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
+    retire_rooted_finalizer(vm, id)
 }
 
 #[cfg(test)]
@@ -815,6 +960,8 @@ pub(crate) fn finalizer_completion_state(host: &HostContext<'_>) -> Option<&'sta
     match host.scope_state::<RuntimeState>()?.finalizer {
         FinalizerState::CompletionIssued { .. } => Some("CompletionIssued"),
         FinalizerState::Completed => Some("Completed"),
+        FinalizerState::RetirementReady { .. } => Some("RetirementReady"),
+        FinalizerState::Retired => Some("Retired"),
         _ => None,
     }
 }
