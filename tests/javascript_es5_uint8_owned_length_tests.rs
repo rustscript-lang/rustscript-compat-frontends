@@ -1,4 +1,4 @@
-//! Owned-length interpreter receipts for the admitted one- and two-byte classes.
+//! Owned-length interpreter receipts for the admitted integer classes.
 //!
 //! The admitted route allocates a fresh kind-7 byte backing and a kind-8 view
 //! directly from the typed-array helper: the ArrayBuffer constructor entry is
@@ -138,6 +138,185 @@ fn u8_owned_length_basic_interpreter() {
     ));
 }
 
+const I32_OWNED_STORAGE: &str = r#"
+    var a = new Int32Array(4);
+    var b = new Int32Array(4);
+    if (a.length !== 4 || a.byteLength !== 16 || a.byteOffset !== 0) throw "view bounds";
+    var backing = a.buffer;
+    if (backing.byteLength !== 16 || backing === b.buffer || a.buffer !== backing) throw "owned backing";
+    if (Object.getPrototypeOf(a) !== Int32Array.prototype || a.constructor !== Int32Array) throw "prototype";
+    if (Object.getPrototypeOf(backing) !== ArrayBuffer.prototype) throw "backing prototype";
+    a[0] === 0 && a[1] === 0 && a[2] === 0 && a[3] === 0;
+"#;
+
+const I32_OWNED_BYTES: &str = r#"
+    var a = new Int32Array(4);
+    var b = new Int32Array(4);
+    var bytes = new Uint8Array(a.buffer);
+    a[0] = 0x81020304;
+    if (a[0] !== -2130574588 || b[0] !== 0) throw "signed write";
+    bytes[0] === 4 && bytes[1] === 3 && bytes[2] === 2 && bytes[3] === 129;
+"#;
+
+const I32_OWNED_ALIAS: &str = r#"
+    var a = new Int32Array(4);
+    var backing = a.buffer;
+    var bytes = new Uint8Array(backing);
+    a[1] = 2147483648.9;
+    a[2] = -2147483649.9;
+    if (a[1] !== -2147483648 || a[2] !== 2147483647) throw "wrap and truncate";
+    var window = new Int32Array(backing, 4, 2);
+    if (window.buffer !== backing || window.byteOffset !== 4 || window.length !== 2) throw "shared window";
+    bytes[4] = 17;
+    if (window[0] !== -2147483631 || a[1] !== -2147483631) throw "byte alias";
+    window[1] = 0x01020304;
+    a[2] === 16909060 && bytes[8] === 4 && bytes[11] === 1;
+"#;
+
+#[test]
+fn i32_owned_length_storage() {
+    assert!(run_bool(I32_OWNED_STORAGE));
+    assert!(run_bool(I32_OWNED_BYTES));
+    assert!(run_bool(I32_OWNED_ALIAS));
+}
+
+const I32_OWNED_CONVERSION: &str = r#"
+    function len(x) { return new Int32Array(x).length; }
+    if (new Int32Array().byteLength !== 0 || len(undefined) !== 0) throw "missing or undefined";
+    if (len(null) !== 0 || len(NaN) !== 0) throw "null or NaN";
+    if (len(true) !== 1 || len(false) !== 0) throw "boolean";
+    if (len("4") !== 4 || len("junk") !== 0) throw "string";
+    len(2.9) === 2 && len(-0.9) === 0;
+"#;
+
+const I32_OWNED_TAIL: &str = r#"
+    var C = Int32Array;
+    var tail = {n: 0, valueOf: function() { "use strict"; this.n++; return 8193; }};
+    var order = 0;
+    var v = new C((order = order * 10 + 2), (order = order * 10 + 3, tail));
+    v.buffer.byteLength === 8 && order === 23 && tail.n === 0;
+"#;
+
+const I32_OWNED_INDEX_ERRORS: &str = r#"
+    function invalid(x) {
+        try { new Int32Array(x); } catch (e) {
+            return e.name === "RangeError" && e.message === "invalid array index";
+        }
+        return false;
+    }
+    if (!invalid(-1)) throw "negative";
+    if (!invalid(Infinity)) throw "infinite";
+    invalid(1073741824);
+"#;
+
+#[test]
+fn i32_owned_length_conversion() {
+    assert!(run_bool(I32_OWNED_CONVERSION));
+    assert!(run_bool(I32_OWNED_TAIL));
+    assert!(run_bool(I32_OWNED_INDEX_ERRORS));
+}
+
+const I32_OWNED_CATCH_QUOTA: &str = r#"
+    function f() {
+        var C = Int32Array;
+        try { throw 8193; }
+        catch (NaN) {
+            try { return new C(NaN, 0).length; } catch (e) { return -1; }
+        }
+    }
+"#;
+
+#[test]
+fn i32_owned_length_quota_catalog() {
+    for source in [
+        "function f(x){ return new Int32Array(8193, x); }",
+        "function f(x){ return new Int32Array(x); }",
+        "function f(x){ var C = Int32Array; return new C(x); }",
+        I32_OWNED_CATCH_QUOTA,
+    ] {
+        let error = parse_without_throw_adapter(source)
+            .expect_err("reachable Int32 owned quota must require the fatal adapter");
+        assert!(
+            error.contains("typescript::throw_error"),
+            "{source}: {error}"
+        );
+        assert!(
+            error.contains("JavaScript Int32Array quota handling"),
+            "{source}: {error}"
+        );
+    }
+    let safe_unknown_tail = "function f(x){ return new Int32Array(8192.9, x).buffer.byteLength; }";
+    for source in [
+        safe_unknown_tail,
+        "function f(){ return new Int32Array(1073741824); }",
+        "function f(){ return new Int32Array(-1); }",
+        "function f(){ return new Int32Array(Infinity); }",
+        "function f(Int32Array, x){ try { new Int32Array(x); } catch (e) { return e.name; } }",
+        "function f(x){ return new Uint32Array(x); }",
+        "function f(x){ return new Float32Array(x); }",
+        "function f(x){ return new Float64Array(x); }",
+    ] {
+        parse_without_throw_adapter(source)
+            .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
+    }
+    compile_without_throw_adapter(safe_unknown_tail).unwrap();
+}
+
+const I32_OWNED_LIMIT: &str = r#"
+    var v = new Int32Array(8192.9);
+    if (v.length !== 8192 || v.byteLength !== 32768) throw "view limit";
+    if (v.buffer.byteLength !== 32768 || v.byteOffset !== 0) throw "backing limit";
+    if (v[8191] !== 0) throw "zero fill";
+    v[8191] = -1;
+    v[0] === 0 && v[8191] === -1;
+"#;
+
+#[test]
+fn i32_owned_length_quota_runtime() {
+    // Pinned MicroQuickJS accepts 8193; Compat caps the backing at 32768 bytes.
+    assert_host_quota(&format!("{I32_OWNED_CATCH_QUOTA}\nf();"));
+    assert!(run_bool(I32_OWNED_LIMIT));
+    owned_quota_observer_probe("new Int32Array(8193);");
+}
+
+const I32_OWNED_GC: &str = r#"
+    var v = new Int32Array(4);
+    Object.setPrototypeOf(v, Object.create(Int32Array.prototype));
+    Object.getPrototypeOf(v).inherited = {value: 13};
+    v["01"] = {value: 14};
+    v[0] = 0x81020304;
+    var n = v.length;
+    if (v.inherited.value !== 13) throw "view prototype lost after collection";
+    if (v["01"].value !== 14) throw "view named value lost after collection";
+    v[1] = -1;
+    n === 4 && v[0] === -2130574588 && v[1] === -1 &&
+        v[2] === 0 && v[3] === 0 && v.buffer.byteLength === 16;
+"#;
+
+#[test]
+fn i32_owned_length_gc() {
+    static OBS: OwnedGcObserver = OwnedGcObserver {
+        element: 6,
+        width: 4,
+    };
+    with_big_stack(|| {
+        let mut machine = probe_vm_with_observer(I32_OWNED_GC, &OBS, "owned-length-gc");
+        assert_eq!(
+            machine.run().expect("Int32 GC probe must halt"),
+            vm::VmStatus::Halted
+        );
+        let Some(vm::Value::Map(map)) = machine.stack().last() else {
+            panic!("missing Boolean box");
+        };
+        assert_eq!(map.get(&vm::Value::string("tag")), Some(&vm::Value::Int(2)));
+        assert_eq!(
+            map.get(&vm::Value::string("flag")),
+            Some(&vm::Value::Bool(true))
+        );
+        owned_broken_root_probe(I32_OWNED_GC);
+    });
+}
+
 const U16_OWNED_STORAGE: &str = r#"
     var a = new Uint16Array(4);
     var b = new Uint16Array(4);
@@ -234,7 +413,7 @@ fn u16_owned_length_quota_catalog() {
         "function f(){ return new Uint16Array(-1); }",
         "function f(){ return new Uint16Array(Infinity); }",
         "function f(Uint16Array, x){ try { new Uint16Array(x); } catch (e) { return e.name; } }",
-        "function f(x){ return new Int32Array(x); }",
+        "function f(x){ return new Uint32Array(x); }",
     ] {
         parse_without_throw_adapter(source)
             .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
@@ -383,7 +562,7 @@ fn i16_owned_length_quota_catalog() {
         "function f(){ return new Int16Array(1073741824); }",
         "function f(){ return new Int16Array(-1); }",
         "function f(Int16Array, x){ try { new Int16Array(x); } catch (e) { return e.name; } }",
-        "function f(x){ return new Int32Array(x); }",
+        "function f(x){ return new Uint32Array(x); }",
     ] {
         parse_without_throw_adapter(source)
             .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
@@ -1058,16 +1237,20 @@ impl vm::SourcePlugin for OwnedGcObserver {
             check(eq(read_cell(view, 9), E::Int(self.element))),
             check(eq(read_cell(view, 10), E::Int(self.width))),
             check(eq(read_cell(backing, 5), E::Int(4 * self.width))),
-            check(eq(read_cell(backing, 6), E::Int(169))),
         ];
-        // Signed -32599 and unsigned 32937 both encode 0x80a9;
-        // the one-byte fixtures have only the low byte.
-        let mut zero_start = 7;
-        if self.width == 2 {
-            assertions.push(check(eq(read_cell(backing, 7), E::Int(128))));
-            zero_start += 1;
+        let first_element: &[i64] = match self.width {
+            1 => &[169],
+            2 => &[169, 128],
+            4 => &[4, 3, 2, 129],
+            _ => unreachable!("no owned GC fixture for this width"),
+        };
+        for (index, &byte) in first_element.iter().enumerate() {
+            assertions.push(check(eq(
+                read_cell(backing, 6 + index as i64),
+                E::Int(byte),
+            )));
         }
-        for offset in zero_start..6 + 4 * self.width {
+        for offset in 6 + self.width..6 + 4 * self.width {
             assertions.push(check(eq(read_cell(backing, offset), E::Float(0.0))));
         }
         implementation.body_stmts.insert(
@@ -1108,15 +1291,33 @@ impl vm::SourcePlugin for BrokenRootObserver {
         let read = helper(&ir, "__compat_ref_read");
         let write = helper(&ir, "__compat_ref_write");
         let decode = helper(&ir, "__compat_es5_decode_int");
+        let decode_u32 = helper(&ir, "__compat_es5_decode_u32");
+        let checked = helper(&ir, "__compat_es5_checked_base");
+        let observe = helper(&ir, "__compat_es5_heap_observe");
         let flag = u16::try_from(ir.locals).unwrap();
-        ir.locals += 2;
+        ir.locals += 4;
         let top = flag + 1;
+        let slot = flag + 2;
+        let generation = flag + 3;
         // Raw realm header `HDR_ROOT_TOP` and the root-frame entry stride.
         const ROOT_TOP: i64 = 3;
         const FRAME_FIXED_CELLS: i64 = 4;
         let implementation = ir.function_impls.get_mut(&node_begin).unwrap();
         let carrier = implementation.param_slots[0];
         let kind = implementation.param_slots[2];
+        let root_cell = |offset| {
+            call(
+                read,
+                vec![
+                    E::Var(carrier),
+                    num(plus(E::Var(top), E::Int(FRAME_FIXED_CELLS + offset))),
+                ],
+            )
+        };
+        let sample = |selector, slot| S::Expr {
+            expr: call(observe, vec![E::Var(carrier), E::Int(selector), slot]),
+            line: 1,
+        };
         implementation.body_stmts.splice(
             0..0,
             [
@@ -1147,6 +1348,25 @@ impl vm::SourcePlugin for BrokenRootObserver {
                             ),
                             line: 1,
                         },
+                        S::Let {
+                            index: slot,
+                            declared_schema: Some(T::Int),
+                            expr: call(decode, vec![root_cell(1)]),
+                            line: 1,
+                        },
+                        S::Let {
+                            index: generation,
+                            declared_schema: Some(T::Int),
+                            expr: call(decode_u32, vec![root_cell(2)]),
+                            line: 1,
+                        },
+                        S::Expr {
+                            expr: E::String("OWNED_ROOT_BEFORE".into()),
+                            line: 1,
+                        },
+                        sample(5, E::Int(0)),
+                        sample(13, E::Var(slot)),
+                        sample(14, E::Var(slot)),
                         S::Expr {
                             expr: call(
                                 write,
@@ -1182,6 +1402,20 @@ impl vm::SourcePlugin for BrokenRootObserver {
                         },
                         S::Expr {
                             expr: call(collect, vec![E::Var(carrier)]),
+                            line: 1,
+                        },
+                        S::Expr {
+                            expr: E::String("OWNED_ROOT_AFTER".into()),
+                            line: 1,
+                        },
+                        sample(5, E::Int(0)),
+                        sample(13, E::Var(slot)),
+                        sample(14, E::Var(slot)),
+                        S::Expr {
+                            expr: call(
+                                checked,
+                                vec![E::Var(carrier), E::Var(slot), E::Var(generation)],
+                            ),
                             line: 1,
                         },
                     ],
@@ -1479,9 +1713,32 @@ fn owned_broken_root_probe(source: &str) {
     let error = broken
         .run()
         .expect_err("a lost backing root must fail the construction");
-    let text = format!("{error:?}");
     assert!(
-        !text.contains("Fuel"),
-        "the negative control must fail on the lost root, got {text}"
+        matches!(&error, vm::VmError::HostError(message) if message == "assertion failed"),
+        "the checked backing handle must fail, got {error:?}"
+    );
+    let stack = broken.stack();
+    let observation = |marker: &str| {
+        let start = stack
+            .iter()
+            .rposition(|value| *value == vm::Value::string(marker))
+            .unwrap();
+        let [
+            vm::Value::Int(collections),
+            vm::Value::Int(state),
+            vm::Value::Int(generation),
+        ] = &stack[start + 1..start + 4]
+        else {
+            panic!("missing observation after {marker}");
+        };
+        (*collections, *state, *generation)
+    };
+    let (collections, state, generation) = observation("OWNED_ROOT_BEFORE");
+    assert_eq!(state, 2, "the backing row starts active");
+    assert!(generation > 0);
+    assert_eq!(
+        observation("OWNED_ROOT_AFTER"),
+        (collections + 1, 3, generation),
+        "one collection must free the backing without changing its generation"
     );
 }
