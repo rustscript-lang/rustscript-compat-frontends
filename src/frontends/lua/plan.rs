@@ -284,6 +284,7 @@ pub enum CompilerOp {
     InstallUserdataGc,
     AllocFinalizableUserdataLocal,
     CollectPendingFinalizers,
+    FinishFinalizerHandoff,
 }
 
 impl CompilerOp {
@@ -297,6 +298,7 @@ impl CompilerOp {
             Self::InstallUserdataGc => "install_userdata_gc",
             Self::AllocFinalizableUserdataLocal => "alloc_finalizable_userdata_local",
             Self::CollectPendingFinalizers => "collect_pending_finalizers",
+            Self::FinishFinalizerHandoff => "finish_finalizer_handoff",
         }
     }
 }
@@ -493,6 +495,14 @@ pub fn s1a_profile() -> &'static Profile {
                     "lua_internal::collect_pending_finalizers",
                     &[("id", HostTypeSchema::Float)],
                     HostTypeSchema::Float,
+                ),
+            ),
+            (
+                CompilerOp::FinishFinalizerHandoff,
+                spec(
+                    "lua_internal::finish_finalizer_handoff",
+                    &[("id", HostTypeSchema::Float)],
+                    HostTypeSchema::Null,
                 ),
             ),
         ],
@@ -1606,6 +1616,10 @@ pub(super) fn seal_source(
     if matches!(unit.chunk().body.stmts.first(), Some(ast::Stmt::Do { body, .. })
         if body.stmts.iter().any(|stmt| matches!(stmt, ast::Stmt::LocalFunction { .. })))
     {
+        if matches!(unit.chunk().body.stmts.as_slice(), [ast::Stmt::Do { .. }, ast::Stmt::Call { .. }, ast::Stmt::Do { body, .. }, ast::Stmt::Return { .. }] if body.stmts.is_empty())
+        {
+            return userdata_callable::seal_handoff(&unit, catalog, profile);
+        }
         return userdata_callable::seal_publication(&unit, catalog, profile);
     }
     if let Some(ast::Stmt::LocalFunction { func, .. }) = unit
@@ -3598,6 +3612,16 @@ fn validate_sites_and_calls(
                     HostOrigin::Compiler(CompilerOp::CollectPendingFinalizers),
                     publish.span,
                 )?;
+                if let Some(handoff) = &publish.handoff {
+                    mark_call(
+                        unit,
+                        draft,
+                        &mut referenced,
+                        handoff.call,
+                        HostOrigin::Compiler(CompilerOp::FinishFinalizerHandoff),
+                        handoff.span,
+                    )?;
+                }
             }
         }
         None => {}

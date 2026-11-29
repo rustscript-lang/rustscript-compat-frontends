@@ -18,6 +18,8 @@ mod float_producer;
 mod userdata_bool_callable;
 #[path = "userdata_completion.rs"]
 mod userdata_completion;
+#[path = "userdata_finalizer_handoff.rs"]
+mod userdata_finalizer_handoff;
 #[path = "userdata_finalizer_install.rs"]
 mod userdata_finalizer_install;
 #[path = "userdata_finalizer_publish.rs"]

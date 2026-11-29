@@ -362,6 +362,15 @@ impl<'a> Emitter<'a> {
                         line,
                     ));
                     self.instructions += 2;
+                    if let Some(handoff) = &publish.handoff {
+                        let expr = self.call_expr(
+                            self.call(handoff.call)?,
+                            vec![binding_literal(plan.caller)],
+                            None,
+                        )?;
+                        self.push_ignored(expr, self.line(handoff.span)?)?;
+                        self.instructions += 1;
+                    }
                 }
             }
         }

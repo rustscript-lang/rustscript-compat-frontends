@@ -954,8 +954,8 @@ fn close_then_halt_at_publish(
 ///    pending finalizer, and no live settled userdata finishes and returns
 ///    [`PublishedBoundary::Completed`].
 ///
-/// Release and Roots do not run here. The production seal halts at this
-/// boundary. Private callers can finish the tail with [`resume_published_sweep`].
+/// Release and Roots do not run here. The publication-only seal halts at this
+/// boundary. The separate handoff can finish the tail with [`resume_published_sweep`].
 pub(crate) fn collect_pending_finalizers(
     host: &mut HostContext,
 ) -> Result<PublishedBoundary, HeapError> {
@@ -1002,6 +1002,7 @@ pub(crate) fn collect_pending_finalizers(
 }
 
 /// Identity-only snapshot: holding it cannot keep any heap object alive.
+#[derive(Clone, Copy)]
 pub(super) struct FinalizerPublication {
     userdata: UserdataRef,
     raw: u64,
@@ -1046,20 +1047,37 @@ impl FinalizerPublication {
         self.closure
     }
 
+    pub(super) fn userdata(&self) -> UserdataRef {
+        self.userdata
+    }
+
     /// Verify the retained record and graph without resolving a dequeue or
     /// moving a root. The already-saved release tail stays parked.
     pub(super) fn observe(&self, host: &HostContext) -> Result<usize, HeapError> {
         let heap = host
             .scope_state::<LuaHeap>()
             .ok_or(HeapError::SweepDenied)?;
-        let count = heap.pending_finalizer_published_count();
         heap.require_unstarted_release()?;
+        self.checked_head(host, heap)?;
+        heap.require_retained_finalizer_graph(self.userdata, self.metatable, self.closure)?;
+        Ok(heap.pending_finalizer_published_count())
+    }
+
+    fn checked_head(
+        &self,
+        host: &HostContext,
+        heap: &LuaHeap,
+    ) -> Result<table::PendingFinalizer, HeapError> {
         if heap.has_saved_mark()
             || heap.current_frame().is_some()
-            || (heap.pending_finalizer_count(), count) != (1, 1)
+            || heap.pending_userdata_reservation()?.is_some()
+            || (
+                heap.pending_finalizer_count(),
+                heap.pending_finalizer_published_count(),
+            ) != (1, 1)
         {
             return Err(HeapError::Scope(
-                "expected one published finalizer and a parked sweep".into(),
+                "expected one published finalizer and no roots or active mark".into(),
             ));
         }
         let head = heap.pending_finalizer_published_front()?;
@@ -1077,9 +1095,38 @@ impl FinalizerPublication {
         {
             return Err(HeapError::Scope("published finalizer graph changed".into()));
         }
-        heap.require_retained_finalizer_graph(self.userdata, self.metatable, self.closure)?;
         admit_open_table_token(host, self.metatable, heap.published_token(self.metatable)?)?;
-        Ok(count)
+        Ok(head)
+    }
+
+    /// Revalidate in the idle phase, then give the exact direct closure a
+    /// two-slot owner frame. On refusal the queue stays intact.
+    pub(super) fn take_into_new_roots(
+        &self,
+        host: &mut HostContext,
+    ) -> Result<(TakenPendingFinalizer, RootFrameId), HeapError> {
+        let heap = host
+            .scope_state::<LuaHeap>()
+            .ok_or(HeapError::SweepDenied)?;
+        if heap.has_sweep_tail() {
+            return Err(HeapError::SweepPending);
+        }
+        let head = self.checked_head(host, heap)?;
+        with_heap(host, |heap| {
+            let frame = heap.enter_roots(2)?;
+            match heap.take_published_finalizer_action_into_roots(
+                frame,
+                &[0, 1],
+                head,
+                PendingFinalizerAction::Closure(self.closure),
+            ) {
+                Ok(action) => Ok((action, frame)),
+                Err(error) => {
+                    heap.leave_roots(frame)?;
+                    Err(error)
+                }
+            }
+        })
     }
 }
 

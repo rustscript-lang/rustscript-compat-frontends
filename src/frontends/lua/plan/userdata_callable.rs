@@ -47,6 +47,13 @@ pub(crate) struct FinalizerInstall {
 pub(crate) struct FinalizerPublish {
     pub call: HostCallId,
     pub span: Span,
+    pub handoff: Option<FinalizerHandoff>,
+}
+
+#[derive(Debug)]
+pub(crate) struct FinalizerHandoff {
+    pub call: HostCallId,
+    pub span: Span,
 }
 
 /// Compiler-owned Result for the only protected exit in this seal.
@@ -157,6 +164,7 @@ pub(super) fn seal<'a>(
             finish,
             install,
             publication: None,
+            handoff: None,
         },
     )
 }
@@ -167,11 +175,11 @@ pub(super) fn seal_publication<'a>(
     profile: &'a Profile,
 ) -> Result<PlannedUnit, PlanError> {
     let root = &unit.chunk().body;
-    let mut host = Planner::new(unit, catalog, profile, 0);
+    let host = Planner::new(unit, catalog, profile, 0);
     let [
         Stmt::Do { span, body },
         Stmt::Call { span: stmt, call },
-        finish @ Stmt::Return { values, .. },
+        finish @ Stmt::Return { .. },
     ] = root.stmts.as_slice()
     else {
         return Err(host.unsupported_stmt(
@@ -179,6 +187,59 @@ pub(super) fn seal_publication<'a>(
             "one scoped finalizer installation and terminal collection",
         ));
     };
+    seal_scoped_finalizer(host, (*span, body), (*stmt, call), finish, None)
+}
+
+#[cfg(test)]
+#[test]
+fn publication_seal_refuses_the_exact_handoff_marker() {
+    let source =
+        include_str!("../../../../tests/fixtures/luajit/strict-userdata/finalizer-handoff.lua");
+    let profile = s1a_profile();
+    let unit = analyze_with_caps(source, profile.caps).unwrap();
+    let catalog = Default::default();
+    let error = seal_publication(&unit, &catalog, profile).unwrap_err();
+    assert!(matches!(
+        error.kind,
+        PlanErrorKind::UnsupportedStatement { .. }
+    ));
+}
+
+pub(super) fn seal_handoff<'a>(
+    unit: &'a Unit<'a>,
+    catalog: &'a HostApiCatalog,
+    profile: &'a Profile,
+) -> Result<PlannedUnit, PlanError> {
+    let root = &unit.chunk().body;
+    let mut host = Planner::new(unit, catalog, profile, 0);
+    let [
+        Stmt::Do { span, body },
+        Stmt::Call { span: stmt, call },
+        Stmt::Do {
+            span: marker,
+            body: empty,
+        },
+        finish @ Stmt::Return { .. },
+    ] = root.stmts.as_slice()
+    else {
+        return Err(host.unsupported_stmt(root.span, "scoped finalizer handoff"));
+    };
+    if !empty.stmts.is_empty() {
+        return Err(host.unsupported_stmt(*marker, "empty finalizer handoff marker"));
+    }
+    host.budget.add_block(profile.caps, empty.span, unit)?;
+    node(&mut host, *marker)?;
+    seal_scoped_finalizer(host, (*span, body), (*stmt, call), finish, Some(*marker))
+}
+
+fn seal_scoped_finalizer<'a>(
+    mut host: Planner<'a, 'a>,
+    (span, body): (Span, &'a ast::Block),
+    (stmt, call): (Span, &'a Expr),
+    finish: &'a Stmt,
+    handoff: Option<Span>,
+) -> Result<PlannedUnit, PlanError> {
+    let (unit, profile) = (host.unit, host.profile);
     let [
         init,
         function,
@@ -188,7 +249,7 @@ pub(super) fn seal_publication<'a>(
     else {
         return Err(host.unsupported_stmt(body.span, "one finalizer installation"));
     };
-    if !values.exprs.is_empty() {
+    if !matches!(finish, Stmt::Return { values, .. } if values.exprs.is_empty()) {
         return Err(host.unsupported_stmt(stmt_span(finish), "empty return after publication"));
     }
     let Some((callee, [mode @ Expr::String { bytes, .. }], call_span)) = direct_call(call) else {
@@ -198,7 +259,7 @@ pub(super) fn seal_publication<'a>(
         return Err(host.unsupported_expr(mode.span(), "literal collect mode"));
     }
     host.budget.add_block(profile.caps, body.span, unit)?;
-    for at in [*span, *stmt, call_span, callee.span(), mode.span()] {
+    for at in [span, stmt, call_span, callee.span(), mode.span()] {
         node(&mut host, at)?;
     }
     host.budget.add_call_site(profile.caps, call_span, unit)?;
@@ -209,7 +270,8 @@ pub(super) fn seal_publication<'a>(
             function,
             finish,
             install: Some((mt, write)),
-            publication: Some((callee, call_span, *span)),
+            publication: Some((callee, call_span, span)),
+            handoff,
         },
     )
 }
@@ -220,6 +282,7 @@ struct CallableRoot<'a> {
     finish: &'a Stmt,
     install: Option<(&'a Stmt, &'a Stmt)>,
     publication: Option<(&'a Expr, Span, Span)>,
+    handoff: Option<Span>,
 }
 
 fn seal_callable<'a>(
@@ -230,6 +293,7 @@ fn seal_callable<'a>(
         finish,
         install,
         publication,
+        handoff,
     }: CallableRoot<'a>,
 ) -> Result<PlannedUnit, PlanError> {
     let (unit, catalog, profile) = (host.unit, host.catalog, host.profile);
@@ -435,9 +499,21 @@ fn seal_callable<'a>(
             host.add_instruction(span)?;
             host.add_instruction(span)?;
             host.budget.add_local(profile.caps, span, unit)?;
+            let call = host.compiler_call(CompilerOp::CollectPendingFinalizers, span)?;
+            let handoff = if let Some(span) = handoff {
+                host.budget.add_call_site(profile.caps, span, unit)?;
+                host.add_instruction(span)?;
+                Some(FinalizerHandoff {
+                    call: host.compiler_call(CompilerOp::FinishFinalizerHandoff, span)?,
+                    span,
+                })
+            } else {
+                None
+            };
             install.publish = Some(FinalizerPublish {
-                call: host.compiler_call(CompilerOp::CollectPendingFinalizers, span)?,
+                call,
                 span,
+                handoff,
             });
         }
         Some(install)

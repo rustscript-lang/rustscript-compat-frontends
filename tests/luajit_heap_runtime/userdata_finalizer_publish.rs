@@ -7,7 +7,7 @@ use vm::{BuiltinFunction, CallableKind, CallableTarget, JitConfig, OpCode, TypeS
 const ALLOC: &str = "lua_internal::alloc_finalizable_userdata_local";
 const SELECT: &str = "lua_internal::collect_pending_finalizers";
 
-fn fixture() -> PathBuf {
+pub(super) fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/luajit/strict-userdata/finalizer-publish.lua")
 }
@@ -90,7 +90,7 @@ fn publication_vmbc_consumes_the_exact_observed_count() {
         );
         let schema = schema.as_ref().unwrap();
         assert_eq!(schema.name, name);
-        assert_eq!(schema.fingerprint.as_u64(), 0x7c08_d346_a515_f80a);
+        assert_eq!(schema.fingerprint.as_u64(), 0xb20b_76a6_8947_cc68);
         assert_eq!(schema.return_type, result);
         assert_eq!(
             schema
@@ -329,6 +329,8 @@ fn publication_seal_refuses_adjacent_source() {
             "collectgarbage(\"collect\")\ncollectgarbage(\"collect\")",
         ),
         ("\nreturn", "\nreturn u"),
+        ("\ncollectgarbage", "\ndo end\ncollectgarbage"),
+        ("\nreturn", "\ndo local extra = 0 end\nreturn"),
     ] {
         let changed = source.replace(from, to);
         assert_ne!(changed, source, "replacement {from:?}");

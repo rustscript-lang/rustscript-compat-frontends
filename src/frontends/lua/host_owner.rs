@@ -77,6 +77,17 @@ struct UserdataLocals(HashMap<u32, UserdataRef>);
 
 struct RuntimeState {
     collection: Collection,
+    finalizer: FinalizerState,
+}
+
+#[derive(Clone, Copy)]
+enum FinalizerState {
+    Idle,
+    Published(u32, heap::FinalizerPublication),
+    HandedOff {
+        _action: heap::TakenPendingFinalizer,
+        _frame: heap::RootFrameId,
+    },
 }
 
 // Neither the parent nor the sibling heap can mint construction authority.
@@ -107,8 +118,11 @@ fn install_runtime(host: &mut HostContext<'_>, collection: Collection) -> Result
     .map_err(|error| heap_fault(HeapError::Scope(error.to_string())))?;
     host.scope_state_or_insert_with(UserdataLocals::default)
         .map_err(|error| fault(error.to_string()))?;
-    host.scope_state_or_insert_with(|| RuntimeState { collection })
-        .map_err(|error| fault(error.to_string()))?;
+    host.scope_state_or_insert_with(|| RuntimeState {
+        collection,
+        finalizer: FinalizerState::Idle,
+    })
+    .map_err(|error| fault(error.to_string()))?;
     Ok(())
 }
 
@@ -140,10 +154,11 @@ enum Op {
     InstallUserdataGc,
     AllocFinalizableUserdataLocal,
     CollectPendingFinalizers,
+    FinishFinalizerHandoff,
 }
 
 impl Op {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::NewTable,
         Self::SetEdge,
         Self::SetMetatable,
@@ -158,6 +173,7 @@ impl Op {
         Self::InstallUserdataGc,
         Self::AllocFinalizableUserdataLocal,
         Self::CollectPendingFinalizers,
+        Self::FinishFinalizerHandoff,
     ];
 
     fn name(self) -> &'static str {
@@ -176,6 +192,7 @@ impl Op {
             Self::InstallUserdataGc => "lua_internal::install_userdata_gc",
             Self::AllocFinalizableUserdataLocal => "lua_internal::alloc_finalizable_userdata_local",
             Self::CollectPendingFinalizers => "lua_internal::collect_pending_finalizers",
+            Self::FinishFinalizerHandoff => "lua_internal::finish_finalizer_handoff",
         }
     }
 
@@ -207,9 +224,9 @@ impl Op {
             Self::ReturnScalar => (&[("value", Unknown)], Unknown),
             Self::RawGetObject => (&[("owner", Unknown), ("key", Unknown)], Unknown),
             Self::NextIsEmpty => (&[("owner", Unknown)], Bool),
-            Self::AllocUserdataLocal | Self::AllocFinalizableUserdataLocal => {
-                (&[("id", Float)], Null)
-            }
+            Self::AllocUserdataLocal
+            | Self::AllocFinalizableUserdataLocal
+            | Self::FinishFinalizerHandoff => (&[("id", Float)], Null),
             Self::CollectPendingFinalizers => (&[("id", Float)], Float),
             Self::SetNumberUserdata => (userdata_access, Null),
             Self::UserdataRawEqualNumber => (userdata_access, Bool),
@@ -241,6 +258,10 @@ impl HostOwnedFunction for Adapter {
         if let (Op::CollectPendingFinalizers, [id]) = (self.op, args.as_slice()) {
             let value = collect_pending_finalizers(vm, id)?;
             return Ok(CallOutcome::Return(CallReturn::one(value)));
+        }
+        if let (Op::FinishFinalizerHandoff, [id]) = (self.op, args.as_slice()) {
+            finish_finalizer_handoff(vm, id)?;
+            return Ok(CallOutcome::Return(CallReturn::one(Value::Null)));
         }
         let mut host = vm.host_context();
         let collection = runtime_collection(&mut host)?;
@@ -421,6 +442,7 @@ fn require_issued_finalizer(vm: &Vm, callable: &Arc<CallableValue>) -> Result<()
 }
 
 fn collect_pending_finalizers(vm: &mut Vm, id: &Value) -> Result<Value, VmError> {
+    let local = userdata_id(id)?;
     let (publication, callable) = {
         let mut host = vm.host_context();
         if matches!(runtime_collection(&mut host)?, Collection::Disabled) {
@@ -451,7 +473,74 @@ fn collect_pending_finalizers(vm: &mut Vm, id: &Value) -> Result<Value, VmError>
         return Err(fault("finalizer collection did not stop at Published"));
     }
     let count = publication.observe(&host).map_err(heap_fault)?;
+    host.scope_state_mut::<RuntimeState>()
+        .expect("publication requires an installed owner")
+        .finalizer = FinalizerState::Published(local, publication);
     Ok(Value::Float(count as f64))
+}
+
+fn finish_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
+    let (publication, callable) = {
+        let host = vm.host_context();
+        let publication = match host
+            .scope_state::<RuntimeState>()
+            .map(|state| state.finalizer)
+        {
+            Some(FinalizerState::Published(expected, publication))
+                if expected == userdata_id(id)? =>
+            {
+                publication
+            }
+            Some(FinalizerState::HandedOff { .. }) => {
+                return Err(fault("finalizer already handed off"));
+            }
+            _ => return Err(fault("handoff requires a matching publication")),
+        };
+        let heap = checked_heap(&host)?;
+        if userdata_locals(&host)?.0.len() != 1
+            || checked_userdata_local(&host, heap, id)? != publication.userdata()
+        {
+            return Err(heap_fault(HeapError::TokenMismatch));
+        }
+        publication.observe(&host).map_err(heap_fault)?;
+        let callable = heap
+            .closure_callable(publication.closure())
+            .map_err(heap_fault)?;
+        (publication, callable)
+    };
+    require_issued_finalizer(vm, &callable)?;
+    drop(callable);
+
+    let mut host = vm.host_context();
+    if !matches!(
+        heap::resume_published_sweep(&mut host, u64::MAX).map_err(heap_fault)?,
+        heap::PublishedResume::Completed(_)
+    ) {
+        return Err(fault("finalizer handoff did not finish the parked sweep"));
+    }
+    let result = publication.take_into_new_roots(&mut host);
+    // The owner was checked above and the sweep and take only mutate the heap
+    // and its resources. No fallible step follows the queue/root commit.
+    host.scope_state_mut::<RuntimeState>()
+        .expect("handoff requires an installed owner")
+        .finalizer = match result {
+        Ok((action, frame)) => FinalizerState::HandedOff {
+            _action: action,
+            _frame: frame,
+        },
+        Err(_) => FinalizerState::Idle,
+    };
+    result.map(|_| ()).map_err(heap_fault)
+}
+
+#[cfg(test)]
+pub(crate) fn finalizer_handoff(
+    host: &HostContext<'_>,
+) -> Option<(heap::TakenPendingFinalizer, heap::RootFrameId)> {
+    match host.scope_state::<RuntimeState>()?.finalizer {
+        FinalizerState::HandedOff { _action, _frame } => Some((_action, _frame)),
+        _ => None,
+    }
 }
 
 fn set_number_userdata(
