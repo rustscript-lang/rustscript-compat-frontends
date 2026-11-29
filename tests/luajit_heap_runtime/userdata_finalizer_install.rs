@@ -85,7 +85,7 @@ fn finalizer_vmbc_has_only_an_installation_root() {
         );
         let schema = schema.as_ref().unwrap();
         assert_eq!(schema.name, name);
-        assert_eq!(schema.fingerprint.as_u64(), 0xb20b_76a6_8947_cc68);
+        assert_eq!(schema.fingerprint.as_u64(), 0x7061_6440_ef1f_5866);
         assert_eq!(schema.return_type, result);
         assert_eq!(
             schema

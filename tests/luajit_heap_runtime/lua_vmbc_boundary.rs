@@ -22,6 +22,8 @@ mod userdata_completion;
 mod userdata_finalizer_handoff;
 #[path = "userdata_finalizer_install.rs"]
 mod userdata_finalizer_install;
+#[path = "userdata_finalizer_invoke.rs"]
+mod userdata_finalizer_invoke;
 #[path = "userdata_finalizer_publish.rs"]
 mod userdata_finalizer_publish;
 

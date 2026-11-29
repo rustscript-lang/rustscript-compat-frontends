@@ -285,6 +285,7 @@ pub enum CompilerOp {
     AllocFinalizableUserdataLocal,
     CollectPendingFinalizers,
     FinishFinalizerHandoff,
+    IssueRootedFinalizer,
 }
 
 impl CompilerOp {
@@ -299,6 +300,7 @@ impl CompilerOp {
             Self::AllocFinalizableUserdataLocal => "alloc_finalizable_userdata_local",
             Self::CollectPendingFinalizers => "collect_pending_finalizers",
             Self::FinishFinalizerHandoff => "finish_finalizer_handoff",
+            Self::IssueRootedFinalizer => "issue_rooted_finalizer",
         }
     }
 }
@@ -503,6 +505,17 @@ pub fn s1a_profile() -> &'static Profile {
                     "lua_internal::finish_finalizer_handoff",
                     &[("id", HostTypeSchema::Float)],
                     HostTypeSchema::Null,
+                ),
+            ),
+            (
+                CompilerOp::IssueRootedFinalizer,
+                spec(
+                    "lua_internal::issue_rooted_finalizer",
+                    &[("id", HostTypeSchema::Float)],
+                    HostTypeSchema::Callable {
+                        params: vec![HostTypeSchema::Float],
+                        result: Box::new(HostTypeSchema::Bytes),
+                    },
                 ),
             ),
         ],
@@ -1619,6 +1632,18 @@ pub(super) fn seal_source(
         if matches!(unit.chunk().body.stmts.as_slice(), [ast::Stmt::Do { .. }, ast::Stmt::Call { .. }, ast::Stmt::Do { body, .. }, ast::Stmt::Return { .. }] if body.stmts.is_empty())
         {
             return userdata_callable::seal_handoff(&unit, catalog, profile);
+        }
+        if matches!(
+            unit.chunk().body.stmts.as_slice(),
+            [
+                ast::Stmt::Do { .. },
+                ast::Stmt::Call { .. },
+                ast::Stmt::Do { .. },
+                ast::Stmt::Do { .. },
+                ast::Stmt::Return { .. }
+            ]
+        ) {
+            return userdata_callable::seal_invocation(&unit, catalog, profile);
         }
         return userdata_callable::seal_publication(&unit, catalog, profile);
     }
@@ -3621,6 +3646,16 @@ fn validate_sites_and_calls(
                         HostOrigin::Compiler(CompilerOp::FinishFinalizerHandoff),
                         handoff.span,
                     )?;
+                    if let Some(invoke) = &handoff.invoke {
+                        mark_call(
+                            unit,
+                            draft,
+                            &mut referenced,
+                            invoke.issue,
+                            HostOrigin::Compiler(CompilerOp::IssueRootedFinalizer),
+                            invoke.span,
+                        )?;
+                    }
                 }
             }
         }

@@ -370,6 +370,43 @@ impl<'a> Emitter<'a> {
                         )?;
                         self.push_ignored(expr, self.line(handoff.span)?)?;
                         self.instructions += 1;
+                        if let Some(invoke) = &handoff.invoke {
+                            let line = self.line(invoke.span)?;
+                            let callable = self
+                                .builder
+                                .alloc_local_named("__rooted_finalizer")
+                                .map_err(|e| EmitError::Builder(e.message))?;
+                            let discarded = self
+                                .builder
+                                .alloc_local_named("__finalizer_discard")
+                                .map_err(|e| EmitError::Builder(e.message))?;
+                            let expr = self.call_expr(
+                                self.call(invoke.issue)?,
+                                vec![binding_literal(plan.caller)],
+                                None,
+                            )?;
+                            self.stmts.push(bind(
+                                callable,
+                                Some(TypeSchema::Callable {
+                                    params: vec![TypeSchema::Float],
+                                    result: Box::new(TypeSchema::Bytes),
+                                }),
+                                expr,
+                                line,
+                            ));
+                            self.stmts.push(bind(
+                                discarded,
+                                Some(TypeSchema::Bytes),
+                                Expr::LocalCall(
+                                    callable,
+                                    vec![],
+                                    vec![binding_literal(plan.caller)],
+                                    None,
+                                ),
+                                line,
+                            ));
+                            self.instructions += 2;
+                        }
                     }
                 }
             }

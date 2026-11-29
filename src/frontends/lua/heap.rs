@@ -1099,6 +1099,49 @@ impl FinalizerPublication {
         Ok(head)
     }
 
+    /// Revalidate the committed handoff without moving either owner root.
+    pub(super) fn rooted_callable(
+        &self,
+        host: &HostContext,
+        frame: RootFrameId,
+    ) -> Result<std::sync::Arc<vm::CallableValue>, HeapError> {
+        let heap = host
+            .scope_state::<LuaHeap>()
+            .ok_or(HeapError::SweepDenied)?;
+        if heap.has_sweep_tail() {
+            return Err(HeapError::SweepPending);
+        }
+        if heap.has_saved_mark() {
+            return Err(HeapError::MarkActive);
+        }
+        if heap.pending_finalizer_count() != 0 || heap.pending_finalizer_published_count() != 0 {
+            return Err(HeapError::Scope(
+                "dispatch requires an empty finalizer queue".into(),
+            ));
+        }
+        let bad_roots = || HeapError::Scope("dispatch requires the exact finalizer roots".into());
+        if heap.current_frame() != Some(frame) || heap.root_slot_count() != 2 {
+            return Err(bad_roots());
+        }
+        let userdata = heap.rooted_userdata(frame, 0)?.ok_or_else(bad_roots)?;
+        let closure = heap.rooted_closure(frame, 1)?.ok_or_else(bad_roots)?;
+        heap.require_userdata(userdata)?;
+        let callable = heap.closure_callable(closure)?;
+        if (userdata, closure) != (self.userdata, self.closure) {
+            return Err(bad_roots());
+        }
+        if heap.finalizer_flags(self.userdata)? != (false, true)
+            || heap.published_userdata_token(self.userdata)? != self.raw
+        {
+            return Err(HeapError::TokenMismatch);
+        }
+        borrow_published_userdata(host, self.userdata)?;
+        if heap.installed_userdata_gc(self.userdata)? != (self.metatable, self.closure) {
+            return Err(HeapError::Scope("rooted finalizer graph changed".into()));
+        }
+        Ok(callable)
+    }
+
     /// Revalidate in the idle phase, then give the exact direct closure a
     /// two-slot owner frame. On refusal the queue stays intact.
     pub(super) fn take_into_new_roots(

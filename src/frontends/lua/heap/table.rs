@@ -5577,9 +5577,11 @@ impl LuaHeap {
         }
     }
 
-    /// The userdata in one frame slot, if that slot holds a userdata. This is
-    /// a test observation for the private handoff and does not scan.
-    #[cfg(test)]
+    pub(super) fn root_slot_count(&self) -> usize {
+        self.roots.len()
+    }
+
+    /// Reads one typed owner root slot without scanning.
     pub(crate) fn rooted_userdata(
         &self,
         frame: RootFrameId,
@@ -5600,9 +5602,7 @@ impl LuaHeap {
         }
     }
 
-    /// The closure in one frame slot, if that slot holds a closure. This is a
-    /// test observation for the private action handoff and does not scan.
-    #[cfg(test)]
+    /// Reads one typed owner root slot without scanning.
     pub(crate) fn rooted_closure(
         &self,
         frame: RootFrameId,
@@ -5621,6 +5621,17 @@ impl LuaHeap {
             Some(Rooted::Closure(closure)) => Ok(Some(closure)),
             Some(_) => Err(HeapError::StaleHandle),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stale_finalizer_closure_root(&mut self, frame: RootFrameId, slot: u32) {
+        let closure = self.rooted_closure(frame, slot).unwrap().unwrap();
+        let index = (self.frame(frame).unwrap().start + slot) as usize;
+        self.roots[index] = Some(Rooted::Closure(ClosureRef::closure(
+            self.domain,
+            closure.slot(),
+            closure.generation().checked_add(1).unwrap(),
+        )));
     }
 
     /// Domain that issued handles for this heap. Does not read slots.

@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use vm::{
     CallOutcome, CallReturn, CallableKind, CallableTarget, CallableValue, HostApiBuilder,
     HostApiCatalog, HostContext, HostFunctionRegistry, HostFunctionSchema, HostImportSchema,
-    HostOwnedFunction, HostParamSchema, HostTypeSchema, OwnedHostCall, ResourceTypeSchema,
+    HostOwnedFunction, HostParamSchema, HostTypeSchema, OpCode, OwnedHostCall, ResourceTypeSchema,
     TypeSchema, Value, Vm, VmError,
 };
 
@@ -85,9 +85,12 @@ enum FinalizerState {
     Idle,
     Published(u32, heap::FinalizerPublication),
     HandedOff {
-        _action: heap::TakenPendingFinalizer,
-        _frame: heap::RootFrameId,
+        local: u32,
+        publication: heap::FinalizerPublication,
+        action: heap::TakenPendingFinalizer,
+        frame: heap::RootFrameId,
     },
+    DispatchIssued,
 }
 
 // Neither the parent nor the sibling heap can mint construction authority.
@@ -155,10 +158,11 @@ enum Op {
     AllocFinalizableUserdataLocal,
     CollectPendingFinalizers,
     FinishFinalizerHandoff,
+    IssueRootedFinalizer,
 }
 
 impl Op {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::NewTable,
         Self::SetEdge,
         Self::SetMetatable,
@@ -174,6 +178,7 @@ impl Op {
         Self::AllocFinalizableUserdataLocal,
         Self::CollectPendingFinalizers,
         Self::FinishFinalizerHandoff,
+        Self::IssueRootedFinalizer,
     ];
 
     fn name(self) -> &'static str {
@@ -193,6 +198,7 @@ impl Op {
             Self::AllocFinalizableUserdataLocal => "lua_internal::alloc_finalizable_userdata_local",
             Self::CollectPendingFinalizers => "lua_internal::collect_pending_finalizers",
             Self::FinishFinalizerHandoff => "lua_internal::finish_finalizer_handoff",
+            Self::IssueRootedFinalizer => "lua_internal::issue_rooted_finalizer",
         }
     }
 
@@ -228,6 +234,13 @@ impl Op {
             | Self::AllocFinalizableUserdataLocal
             | Self::FinishFinalizerHandoff => (&[("id", Float)], Null),
             Self::CollectPendingFinalizers => (&[("id", Float)], Float),
+            Self::IssueRootedFinalizer => (
+                &[("id", Float)],
+                HostTypeSchema::Callable {
+                    params: vec![Float],
+                    result: Box::new(Bytes),
+                },
+            ),
             Self::SetNumberUserdata => (userdata_access, Null),
             Self::UserdataRawEqualNumber => (userdata_access, Bool),
             Self::InstallUserdataGc => (finalizer, Null),
@@ -262,6 +275,12 @@ impl HostOwnedFunction for Adapter {
         if let (Op::FinishFinalizerHandoff, [id]) = (self.op, args.as_slice()) {
             finish_finalizer_handoff(vm, id)?;
             return Ok(CallOutcome::Return(CallReturn::one(Value::Null)));
+        }
+        if let (Op::IssueRootedFinalizer, [id]) = (self.op, args.as_slice()) {
+            let callable = issue_rooted_finalizer(vm, id)?;
+            return Ok(CallOutcome::Return(CallReturn::one(Value::Callable(
+                callable,
+            ))));
         }
         let mut host = vm.host_context();
         let collection = runtime_collection(&mut host)?;
@@ -480,18 +499,18 @@ fn collect_pending_finalizers(vm: &mut Vm, id: &Value) -> Result<Value, VmError>
 }
 
 fn finish_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
-    let (publication, callable) = {
+    let (local, publication, callable) = {
         let host = vm.host_context();
-        let publication = match host
+        let (local, publication) = match host
             .scope_state::<RuntimeState>()
             .map(|state| state.finalizer)
         {
             Some(FinalizerState::Published(expected, publication))
                 if expected == userdata_id(id)? =>
             {
-                publication
+                (expected, publication)
             }
-            Some(FinalizerState::HandedOff { .. }) => {
+            Some(FinalizerState::HandedOff { .. } | FinalizerState::DispatchIssued) => {
                 return Err(fault("finalizer already handed off"));
             }
             _ => return Err(fault("handoff requires a matching publication")),
@@ -506,7 +525,7 @@ fn finish_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
         let callable = heap
             .closure_callable(publication.closure())
             .map_err(heap_fault)?;
-        (publication, callable)
+        (local, publication, callable)
     };
     require_issued_finalizer(vm, &callable)?;
     drop(callable);
@@ -525,12 +544,86 @@ fn finish_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
         .expect("handoff requires an installed owner")
         .finalizer = match result {
         Ok((action, frame)) => FinalizerState::HandedOff {
-            _action: action,
-            _frame: frame,
+            local,
+            publication,
+            action,
+            frame,
         },
         Err(_) => FinalizerState::Idle,
     };
     result.map(|_| ()).map_err(heap_fault)
+}
+
+fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>, VmError> {
+    let id_local = userdata_id(id)?;
+    let callable = {
+        let host = vm.host_context();
+        let (local, publication, action, frame) = match host
+            .scope_state::<RuntimeState>()
+            .map(|state| state.finalizer)
+        {
+            Some(FinalizerState::HandedOff {
+                local,
+                publication,
+                action,
+                frame,
+            }) => (local, publication, action, frame),
+            Some(FinalizerState::DispatchIssued) => {
+                return Err(fault("finalizer dispatch already issued"));
+            }
+            _ => return Err(fault("dispatch requires a finalizer handoff")),
+        };
+        let heap = checked_heap(&host)?;
+        if id_local != local || checked_userdata_local(&host, heap, id)? != action.userdata {
+            return Err(fault("dispatch requires the handed-off userdata ID"));
+        }
+        if action.userdata != publication.userdata()
+            || action.action != heap::PendingFinalizerAction::Closure(publication.closure())
+            || action.roots_written != 2
+        {
+            return Err(fault("dispatch requires the handed-off closure action"));
+        }
+        publication
+            .rooted_callable(&host, frame)
+            .map_err(heap_fault)?
+    };
+    if vm.program().root_callable_bindings.len() != 1 {
+        return Err(fault("dispatch requires one VM-issued root callable"));
+    }
+    require_issued_finalizer(vm, &callable)?;
+    require_finalizer_dispatch(vm, id)?;
+    vm.host_context()
+        .scope_state_mut::<RuntimeState>()
+        .expect("dispatch requires an installed owner")
+        .finalizer = FinalizerState::DispatchIssued;
+    Ok(callable)
+}
+
+// The loan is for the sealed root continuation only, not a general callable
+// getter. The pinned VM has advanced past the host Call's operands here.
+fn require_finalizer_dispatch(vm: &Vm, id: &Value) -> Result<(), VmError> {
+    let program = vm.program();
+    let ip = vm.ip();
+    // Stloc, Ldloc, Ldc, CallValue(1). Check that the callable is loaded
+    // from the slot that receives this return, not from the lexical root.
+    let tail = program.code.get(ip..ip.saturating_add(11));
+    if vm.call_depth() == 1
+        && let Some([store, dst, load, src, ldc, a, b, c, d, call, argc]) = tail
+        && *store == OpCode::Stloc as u8
+        && *load == OpCode::Ldloc as u8
+        && dst == src
+        && u16::from(*dst) != program.root_callable_bindings[0].local_slot
+        && *ldc == OpCode::Ldc as u8
+        && program
+            .constants
+            .get(u32::from_le_bytes([*a, *b, *c, *d]) as usize)
+            == Some(id)
+        && *call == OpCode::CallValue as u8
+        && *argc == 1
+    {
+        return Ok(());
+    }
+    Err(fault("dispatch requires the staged rooted CallValue"))
 }
 
 #[cfg(test)]
@@ -538,7 +631,7 @@ pub(crate) fn finalizer_handoff(
     host: &HostContext<'_>,
 ) -> Option<(heap::TakenPendingFinalizer, heap::RootFrameId)> {
     match host.scope_state::<RuntimeState>()?.finalizer {
-        FinalizerState::HandedOff { _action, _frame } => Some((_action, _frame)),
+        FinalizerState::HandedOff { action, frame, .. } => Some((action, frame)),
         _ => None,
     }
 }

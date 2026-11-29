@@ -12,7 +12,7 @@ use vm::{
     OpCode, OwnedHostCall, Program, Value, ValueType, Vm, VmError,
 };
 
-const NAMES: [&str; 15] = [
+const NAMES: [&str; 16] = [
     "lua_internal::new_table",
     "lua_internal::set_edge",
     "lua_internal::set_metatable",
@@ -28,6 +28,7 @@ const NAMES: [&str; 15] = [
     "lua_internal::alloc_finalizable_userdata_local",
     "lua_internal::collect_pending_finalizers",
     "lua_internal::finish_finalizer_handoff",
+    "lua_internal::issue_rooted_finalizer",
 ];
 const NEW_TABLE: u16 = 0;
 const EDGE: u16 = 1;
@@ -44,7 +45,8 @@ const INSTALL_GC: u16 = 11;
 const ALLOC_FINALIZABLE: u16 = 12;
 const COLLECT_PENDING: u16 = 13;
 const FINISH_HANDOFF: u16 = 14;
-const ARITIES: [u8; 15] = [0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3, 1, 1, 1];
+const ISSUE_ROOTED: u16 = 15;
+const ARITIES: [u8; 16] = [0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3, 1, 1, 1, 1];
 
 fn manifest() -> HostApiCatalog {
     use HostTypeSchema::{Bool, Bytes, Callable, Float, Null, Unknown};
@@ -109,6 +111,14 @@ fn manifest() -> HostApiCatalog {
         (ALLOC_FINALIZABLE, &[("id", Float)][..], Null),
         (COLLECT_PENDING, &[("id", Float)][..], Float),
         (FINISH_HANDOFF, &[("id", Float)][..], Null),
+        (
+            ISSUE_ROOTED,
+            &[("id", Float)][..],
+            Callable {
+                params: vec![Float],
+                result: Box::new(Bytes),
+            },
+        ),
     ] {
         builder.function(HostFunctionSchema::with_return(
             NAMES[usize::from(index)],
