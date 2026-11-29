@@ -1337,7 +1337,9 @@ fn collection_root_capacity_matches_real_heap_at_16_and_refuses_17() {
 
 /// The exact marker nesting decides the block budget. The second handoff
 /// artifact spends the whole shipped block limit and the third marker adds
-/// three levels, so the sealed source lands exactly on that cap.
+/// three levels. The fourth marker owns the remaining four levels, so the
+/// completion artifact keeps its own nineteen blocks and the retirement
+/// artifact is the one that lands on the shipped cap.
 #[test]
 fn settled_fresh_marker_budget_is_pinned_to_nineteen_blocks() {
     let invoke =
@@ -1355,7 +1357,7 @@ fn settled_fresh_marker_budget_is_pinned_to_nineteen_blocks() {
         19,
         "the third marker adds three levels"
     );
-    assert_eq!(sealed(complete).budget().blocks, S1A_CAPS.blocks);
+    assert_eq!(sealed(complete).budget().blocks, 19);
 
     // One more top-level statement is refused by the sealed shape, not by a
     // cap: the statement-count router only admits the exact marker prefixes.
@@ -1372,4 +1374,128 @@ fn settled_fresh_marker_budget_is_pinned_to_nineteen_blocks() {
         error.kind,
         PlanErrorKind::UnsupportedStatement { .. }
     ));
+}
+
+/// The retirement suffix is the completion artifact plus one depth-four
+/// marker. That marker is the fourth scope level, so the sealed source spends
+/// four more blocks than the completion artifact and lands exactly on the
+/// shipped limit.
+#[test]
+fn settled_fresh_retire_marker_budget_is_pinned_to_twenty_three_blocks() {
+    let complete =
+        include_str!("../fixtures/luajit/strict-userdata/finalizer-settled-fresh-complete.lua");
+    let retire =
+        include_str!("../fixtures/luajit/strict-userdata/finalizer-settled-fresh-retire.lua");
+    let sealed = |source: &str| plan::seal_source(source, &catalog()).expect("sealed source");
+    // Without its own marker the retirement source is the completion artifact.
+    assert_eq!(
+        retire.replacen(
+            "do do do end end end\ndo do do do end end end end\nreturn",
+            "do do do end end end\nreturn",
+            1
+        ),
+        complete
+    );
+    assert_eq!(
+        sealed(retire).budget().blocks,
+        23,
+        "the fourth marker adds four levels"
+    );
+    assert_eq!(sealed(retire).budget().blocks, S1A_CAPS.blocks);
+    // Only the marker and its one call move: four nodes, one instruction, one
+    // call site and the retirement host call. Nothing is declared.
+    let (base, next) = (sealed(complete).budget(), sealed(retire).budget());
+    assert_eq!(base.blocks, 19, "the completion artifact keeps its budget");
+    assert_eq!(next.blocks, base.blocks + 4, "one block per marker level");
+    assert_eq!(
+        (next.ast_nodes, next.plan_nodes),
+        (base.ast_nodes + 4, base.plan_nodes + 4)
+    );
+    assert_eq!(next.instructions, base.instructions + 1);
+    assert_eq!(next.call_sites, base.call_sites + 1);
+    assert_eq!(next.host_calls, base.host_calls + 1);
+    assert_eq!(
+        (next.locals, next.bindings),
+        (base.locals, base.bindings),
+        "the retirement reuses the shared ignored slot"
+    );
+    for (name, used, limit) in [
+        ("ast_nodes", next.ast_nodes, S1A_CAPS.ast_nodes),
+        ("plan_nodes", next.plan_nodes, S1A_CAPS.plan_nodes),
+        ("instructions", next.instructions, S1A_CAPS.instructions),
+        ("call_sites", next.call_sites, S1A_CAPS.call_sites),
+        ("locals", next.locals, S1A_CAPS.locals),
+        ("bindings", next.bindings, S1A_CAPS.bindings),
+        ("source_bytes", next.source_bytes, S1A_CAPS.source_bytes),
+    ] {
+        assert!(used <= limit, "{name}: {used} > {limit}");
+    }
+}
+
+/// Every other shape of the fourth marker is refused by the planner, before
+/// any VM exists. The statement-count router admits the exact marker prefix
+/// only, and the fourth level must be empty.
+#[test]
+fn settled_fresh_retire_source_seal_requires_the_fourth_marker() {
+    let retire =
+        include_str!("../fixtures/luajit/strict-userdata/finalizer-settled-fresh-retire.lua");
+    let seal = |source: &str| plan::seal_source(source, &catalog());
+    let count = |source: &str| {
+        plan::analyze_with_caps(source, S1A_CAPS)
+            .unwrap()
+            .chunk()
+            .body
+            .stmts
+            .len()
+    };
+    let refuse = |from: &'static str, to: &'static str, shape: &'static str| {
+        let changed = retire.replacen(from, to, 1);
+        assert_ne!(retire, changed, "{from:?} -> {to:?}");
+        // The source still parses and resolves as sixteen statements; only
+        // the sealed shape refuses it.
+        assert_eq!(count(&changed), 16, "{to:?}");
+        match seal(&changed) {
+            Err(error) => assert_eq!(
+                error.kind,
+                PlanErrorKind::UnsupportedStatement { shape },
+                "{to:?}"
+            ),
+            Ok(_) => panic!("{to:?} was sealed"),
+        }
+    };
+    let marker = "do do do end end end\ndo do do do end end end end\nreturn";
+    for (to, shape) in [
+        (
+            "do do do end end end\ndo do do end end end\nreturn",
+            "nested empty finalizer marker",
+        ),
+        (
+            "do do do end end end\ndo local extra = 0 end\nreturn",
+            "nested empty finalizer marker",
+        ),
+        (
+            "do do do end end end\ndo ; end\nreturn",
+            "nested empty finalizer marker",
+        ),
+        (
+            "do do do end end end\ndo do do do end end end end\nreturn true",
+            "exact finalizer continuation",
+        ),
+    ] {
+        refuse(marker, to, shape);
+    }
+    // The trailing group must open at level one: a call in its place is not
+    // the exact continuation the router admits.
+    refuse(
+        "do end\ndo do end end\ndo do do end end end\ndo do do do end end end end\nreturn",
+        "collectgarbage(\"collect\")\ndo do end end\ndo do do end end end\ndo do do do end end end end\nreturn",
+        "exact finalizer continuation",
+    );
+    // A misplaced depth-one marker: the trailing group must start at level
+    // one, so a level-two opener is refused at its own body.
+    refuse(
+        "do end\ndo do end end\ndo do do end end end\ndo do do do end end end end\nreturn",
+        "do do end end\ndo end\ndo do do end end end\ndo do do do end end end end\nreturn",
+        "nested empty finalizer marker",
+    );
 }

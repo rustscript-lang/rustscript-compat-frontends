@@ -173,6 +173,7 @@ struct FreshSite {
     handoff: Option<FreshHandoffOffset>,
     dispatch: Option<FreshDispatchOffset>,
     completion: Option<FreshCompletionOffset>,
+    retirement: Option<FreshRetirementOffset>,
     peer: Option<u32>,
     child: Option<ChildMetatableSite>,
     /// Certified post-call IP of the second round's peer allocation.
@@ -230,6 +231,22 @@ impl FreshCompletionOffset {
     }
 }
 
+/// One certified retirement of the fresh owner root frame after the sealed
+/// value-level completion. `call_ip` is the retirement `Call`; its only
+/// operand is the fresh binding constant.
+#[derive(Clone, Copy)]
+struct FreshRetirementOffset {
+    call_ip: usize,
+}
+
+impl FreshRetirementOffset {
+    const CALL_LEN: usize = 4;
+
+    fn return_ip(self) -> usize {
+        self.call_ip + Self::CALL_LEN
+    }
+}
+
 /// Identity-only proof that the first published object completed, was
 /// released from its owner frame, and still holds its original slot
 /// generation. It retains no heap authority.
@@ -253,6 +270,7 @@ struct FreshHandoffSite {
     original_frame_generation: u32,
     dispatch: Option<FreshDispatchOffset>,
     completion: Option<FreshCompletionOffset>,
+    retirement: Option<FreshRetirementOffset>,
     peer: Option<u32>,
     child: Option<ChildMetatableSite>,
     /// Certified post-call IP of the second round's peer allocation.
@@ -333,7 +351,6 @@ enum FinalizerState {
     /// completion site and the post-completion state was written once. The
     /// two-slot root frame and the open typed token are untouched; a later
     /// retirement stage is the only consumer of the retained site.
-    #[allow(dead_code)]
     FreshCompleted {
         local: u32,
         publication: heap::FinalizerPublication,
@@ -341,6 +358,15 @@ enum FinalizerState {
         frame: heap::RootFrameId,
         site: FreshHandoffSite,
         completion: FreshCompletionOffset,
+    },
+    /// The certified fresh retirement dropped the fresh owner root frame once,
+    /// after the sealed value-level completion. The typed token is still open
+    /// and this state carries no root or frame authority.
+    FreshRetired {
+        local: u32,
+        publication: heap::FinalizerPublication,
+        action: heap::TakenPendingFinalizer,
+        frame: heap::RootFrameId,
     },
 }
 
@@ -375,6 +401,7 @@ struct FreshOffsets {
     handoff: Option<FreshHandoffOffset>,
     dispatch: Option<FreshDispatchOffset>,
     completion: Option<FreshCompletionOffset>,
+    retirement: Option<FreshRetirementOffset>,
     peer: Option<u32>,
     local: u32,
 }
@@ -985,7 +1012,7 @@ fn finish_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
         Some(FinalizerState::FreshDispatchIssued { .. }) => {
             return Err(fault("fresh finalizer already handed off"));
         }
-        Some(FinalizerState::FreshCompleted { .. }) => {
+        Some(FinalizerState::FreshCompleted { .. } | FinalizerState::FreshRetired { .. }) => {
             return Err(fault("fresh finalizer already completed"));
         }
         _ => {}
@@ -1265,7 +1292,8 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
                 | FinalizerState::FreshResumedPending { .. }
                 | FinalizerState::FreshHandedOff { .. }
                 | FinalizerState::FreshDispatchIssued { .. }
-                | FinalizerState::FreshCompleted { .. },
+                | FinalizerState::FreshCompleted { .. }
+                | FinalizerState::FreshRetired { .. },
             ) => {
                 return Err(fault("finalizer dispatch already issued"));
             }
@@ -1361,6 +1389,7 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
             handoff: fresh.handoff,
             dispatch: fresh.dispatch,
             completion: fresh.completion,
+            retirement: fresh.retirement,
             peer: fresh.peer,
             child: site.child_metatable,
             peer_alloc_post_ip: site
@@ -1617,6 +1646,9 @@ fn completion_site(
             completion: fresh.completion.map(|complete| FreshCompletionOffset {
                 call_ip: return_ip + complete.call_ip,
                 result_slot: complete.result_slot,
+            }),
+            retirement: fresh.retirement.map(|retirement| FreshRetirementOffset {
+                call_ip: return_ip + retirement.call_ip,
             }),
             peer: reclaim_peer,
             local: fresh.local,
@@ -2196,6 +2228,7 @@ fn fresh_suffix<'a>(
     // The second sealed issuance and its callable-local dispatch, certified
     // verbatim before the first dispatch can publish a fresh record. The
     // staged copy and the result may not name any protected slot.
+    let mut completion_destination = None;
     let mut probe = tail;
     skip_callable_clears(program, &mut probe, None, Some(guard))?;
     let (dispatch, completion) = match fresh_constant(program, probe, &local) {
@@ -2285,6 +2318,7 @@ fn fresh_suffix<'a>(
                     return None;
                 }
                 check_completion_import(program)?;
+                completion_destination = Some(*dst);
                 tail = rest;
                 Some(FreshCompletionOffset {
                     call_ip,
@@ -2297,6 +2331,39 @@ fn fresh_suffix<'a>(
         }
         None => (None, None),
     };
+    // The optional fourth marker retires the fresh owner root frame after the
+    // completion store. The completion artifact ends here, so an absent probe
+    // is not fatal; once the fresh binding constant is seen the rest of the
+    // shape is strict and any mismatch refuses the whole suffix.
+    let retirement = if let (Some(_), Some(destination)) = (completion, completion_destination) {
+        let mut probe = tail;
+        let marked = skip_callable_clears(
+            program,
+            &mut probe,
+            None,
+            Some(IssuedCallableGuard::binding_only()),
+        )
+        .is_some()
+            && fresh_constant(program, probe, &local).is_some();
+        if marked {
+            let after = fresh_constant(program, probe, &local)?;
+            let after = after.strip_prefix(&[OpCode::Call as u8, 10, 0, 1])?;
+            check_retire_import(program)?;
+            let call_ip = code_len - after.len() - FreshRetirementOffset::CALL_LEN;
+            let [store, dst, rest @ ..] = after else {
+                return None;
+            };
+            if *store != OpCode::Stloc as u8 || *dst != destination {
+                return None;
+            }
+            tail = rest;
+            Some(FreshRetirementOffset { call_ip })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Some((
         tail,
         FreshOffsets {
@@ -2306,6 +2373,7 @@ fn fresh_suffix<'a>(
             handoff,
             dispatch,
             completion,
+            retirement,
             peer: None,
             local: 7,
         },
@@ -2358,6 +2426,22 @@ fn check_issue_import(program: &vm::Program) -> Option<()> {
         catalog.function(Op::IssueRootedFinalizer.name())?,
     );
     (program.host_import_schemas().get(8)?.as_ref()? == &expected).then_some(())
+}
+
+fn check_retire_import(program: &vm::Program) -> Option<()> {
+    if program.imports.len() != 16 {
+        return None;
+    }
+    let import = program.imports.get(10)?;
+    if import.name != Op::RetireRootedFinalizer.name() || import.arity != 1 {
+        return None;
+    }
+    let catalog = catalog().ok()?;
+    let expected = HostImportSchema::from_function(
+        &catalog,
+        catalog.function(Op::RetireRootedFinalizer.name())?,
+    );
+    (program.host_import_schemas().get(10)?.as_ref()? == &expected).then_some(())
 }
 
 fn read_suffix<'a>(
@@ -2768,6 +2852,15 @@ fn check_finalizer_action(
 }
 
 fn retire_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
+    if let Some(
+        state @ (FinalizerState::FreshCompleted { .. } | FinalizerState::FreshRetired { .. }),
+    ) = vm
+        .host_context()
+        .scope_state::<RuntimeState>()
+        .map(|state| state.finalizer)
+    {
+        return retire_fresh_rooted_finalizer(vm, id, state);
+    }
     let (local, publication, action, frame, return_ip, read_return_ip) = match vm
         .host_context()
         .scope_state::<RuntimeState>()
@@ -2809,6 +2902,61 @@ fn retire_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
             publication,
             action,
         },
+    };
+    Ok(())
+}
+
+// The fresh retirement: the one place the second round gives up its owner root
+// frame. Everything is proven before the single infallible write, and the
+// open typed token, its metatable back edge and the settled finalizer flags
+// are all deliberately left untouched. No loan bookkeeping is needed because
+// the metatable stage and the peer only live in `FreshDispatchIssued`.
+fn retire_fresh_rooted_finalizer(
+    vm: &mut Vm,
+    id: &Value,
+    state: FinalizerState,
+) -> Result<(), VmError> {
+    let FinalizerState::FreshCompleted {
+        local,
+        publication,
+        action,
+        frame,
+        site,
+        completion,
+    } = state
+    else {
+        return Err(fault("fresh finalizer roots already retired"));
+    };
+    // The certified retirement must follow the completion store; a site that
+    // does not is not the site this stage recorded.
+    let retirement = site
+        .retirement
+        .filter(|retirement| retirement.call_ip >= completion.return_ip())
+        .ok_or_else(|| fault("fresh retirement requires the certified retirement site"))?;
+    if vm.call_depth() != 1 || vm.ip() != retirement.return_ip() {
+        return Err(fault(
+            "fresh retirement requires the recorded root call site",
+        ));
+    }
+    if userdata_id(id)? != local {
+        return Err(fault("fresh retirement requires the completed userdata ID"));
+    }
+    let mut host = vm.host_context();
+    // The token check precedes the shared root check because that check
+    // borrows the same typed resource: a closed fresh token must keep its own
+    // refusal instead of surfacing as a generic scope fault.
+    if heap::typed_userdata_closed(&host, publication.raw()).map_err(heap_fault)? {
+        return Err(fault("fresh retirement requires the open typed token"));
+    }
+    check_rooted_finalizer(&host, id, publication, action, frame)?;
+    heap::with_heap(&mut host, |heap| heap.leave_roots(frame)).map_err(heap_fault)?;
+    host.scope_state_mut::<RuntimeState>()
+        .expect("retirement requires an installed owner")
+        .finalizer = FinalizerState::FreshRetired {
+        local,
+        publication,
+        action,
+        frame,
     };
     Ok(())
 }
@@ -2976,6 +3124,7 @@ fn select_fresh_finalizer(vm: &mut Vm, id: &Value) -> Result<Value, VmError> {
                 original_frame_generation: original.frame.parts().1,
                 dispatch: site.dispatch,
                 completion: site.completion,
+                retirement: site.retirement,
                 peer: site.peer,
                 child: site.child,
                 peer_alloc_post_ip: site.peer_alloc_post_ip,
@@ -3062,6 +3211,7 @@ pub(crate) fn finalizer_completion_state(host: &HostContext<'_>) -> Option<&'sta
         FinalizerState::FreshHandedOff { .. } => Some("FreshHandedOff"),
         FinalizerState::FreshDispatchIssued { .. } => Some("FreshDispatchIssued"),
         FinalizerState::FreshCompleted { .. } => Some("FreshCompleted"),
+        FinalizerState::FreshRetired { .. } => Some("FreshRetired"),
         _ => None,
     }
 }
@@ -3072,6 +3222,29 @@ pub(crate) fn finalizer_handoff(
 ) -> Option<(heap::TakenPendingFinalizer, heap::RootFrameId)> {
     match host.scope_state::<RuntimeState>()?.finalizer {
         FinalizerState::HandedOff { action, frame, .. } => Some((action, frame)),
+        _ => None,
+    }
+}
+
+/// The identity the fresh retirement state retains. It is the whole state
+/// contract, and the observation exists so a test can prove the retired
+/// identity is the completion's and that no frame authority travels with it.
+#[cfg(test)]
+pub(crate) fn finalizer_fresh_retirement(
+    host: &HostContext<'_>,
+) -> Option<(
+    u32,
+    heap::FinalizerPublication,
+    heap::TakenPendingFinalizer,
+    heap::RootFrameId,
+)> {
+    match host.scope_state::<RuntimeState>()?.finalizer {
+        FinalizerState::FreshRetired {
+            local,
+            publication,
+            action,
+            frame,
+        } => Some((local, publication, action, frame)),
         _ => None,
     }
 }

@@ -57,6 +57,7 @@ pub(crate) struct FinalizerFresh {
     pub handoff: Option<(HostCallId, Span)>,
     pub invoke: Option<(HostCallId, Span)>,
     pub complete: Option<(HostCallId, Span)>,
+    pub retire: Option<(HostCallId, Span)>,
 }
 
 #[derive(Debug)]
@@ -108,6 +109,7 @@ struct FinalizerMarkers<'a> {
     fresh_handoff: Option<Span>,
     fresh_invoke: Option<Span>,
     fresh_complete: Option<Span>,
+    fresh_retire: Option<Span>,
 }
 
 /// Compiler-owned Result for the only protected exit in this seal.
@@ -346,6 +348,7 @@ fn seal_handoff_shape<'a>(
             fresh_handoff: None,
             fresh_invoke: None,
             fresh_complete: None,
+            fresh_retire: None,
         }),
     )
 }
@@ -418,6 +421,7 @@ pub(super) fn seal_metatable_root<'a>(
         _ if unit.chunk().body.stmts.len() == 13 => FinalizerStage::SettledFreshHandoff,
         _ if unit.chunk().body.stmts.len() == 14 => FinalizerStage::SettledFreshInvoke,
         _ if unit.chunk().body.stmts.len() == 15 => FinalizerStage::SettledFreshComplete,
+        _ if unit.chunk().body.stmts.len() == 16 => FinalizerStage::SettledFreshRetire,
         _ => FinalizerStage::MetatableRoot,
     };
     seal_invocation_stage(unit, catalog, profile, stage)
@@ -469,6 +473,7 @@ enum FinalizerStage {
     SettledFreshHandoff,
     SettledFreshInvoke,
     SettledFreshComplete,
+    SettledFreshRetire,
 }
 
 fn seal_invocation_stage<'a>(
@@ -487,6 +492,7 @@ fn seal_invocation_stage<'a>(
             | FinalizerStage::SettledFreshHandoff
             | FinalizerStage::SettledFreshInvoke
             | FinalizerStage::SettledFreshComplete
+            | FinalizerStage::SettledFreshRetire
     ) {
         let [keep, stmts @ ..] = root.stmts.as_slice() else {
             return Err(host.unsupported_stmt(root.span, "outer metatable root declaration"));
@@ -518,6 +524,7 @@ fn seal_invocation_stage<'a>(
             | FinalizerStage::SettledFreshHandoff
             | FinalizerStage::SettledFreshInvoke
             | FinalizerStage::SettledFreshComplete
+            | FinalizerStage::SettledFreshRetire
     ) && !body_writes_child_metatable
     {
         let at = body.stmts.get(1).map_or(body.span, stmt_span);
@@ -533,140 +540,180 @@ fn seal_invocation_stage<'a>(
     } else {
         None
     };
-    let (complete, retire, collect, fresh, fresh_handoff, fresh_invoke, fresh_complete) =
-        match (stage, rest) {
-            (FinalizerStage::Invoke, []) => (None, None, None, None, None, None, None),
-            (FinalizerStage::Complete | FinalizerStage::ChildMetatableWrite, [marker]) => (
-                Some(empty_do_marker(&mut host, marker, 3)?),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-            (FinalizerStage::Retire, [complete, retire]) => (
-                Some(empty_do_marker(&mut host, complete, 3)?),
-                Some(empty_do_marker(&mut host, retire, 4)?),
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-            (
-                FinalizerStage::Reclaim
-                | FinalizerStage::MetatableRoot
-                | FinalizerStage::MetatableRead,
-                [complete, retire, Stmt::Call { span, call }],
-            ) => (
-                Some(empty_do_marker(&mut host, complete, 3)?),
-                Some(empty_do_marker(&mut host, retire, 4)?),
-                Some(literal_collection(&mut host, *span, call)?),
-                None,
-                None,
-                None,
-                None,
-            ),
-            (
-                FinalizerStage::SettledFresh,
-                [
-                    complete,
-                    retire,
-                    Stmt::Call { span, call },
-                    fresh @ Stmt::Do { .. },
-                    clear @ Stmt::Assign { .. },
-                    Stmt::Call {
-                        span: last,
-                        call: select,
-                    },
-                ],
-            ) => (
-                Some(empty_do_marker(&mut host, complete, 3)?),
-                Some(empty_do_marker(&mut host, retire, 4)?),
-                Some(literal_collection(&mut host, *span, call)?),
-                Some((fresh, clear, literal_collection(&mut host, *last, select)?)),
-                None,
-                None,
-                None,
-            ),
-            (
-                FinalizerStage::SettledFreshHandoff,
-                [
-                    complete,
-                    retire,
-                    Stmt::Call { span, call },
-                    fresh @ Stmt::Do { .. },
-                    clear @ Stmt::Assign { .. },
-                    Stmt::Call {
-                        span: last,
-                        call: select,
-                    },
-                    marker @ Stmt::Do { .. },
-                ],
-            ) => (
-                Some(empty_do_marker(&mut host, complete, 3)?),
-                Some(empty_do_marker(&mut host, retire, 4)?),
-                Some(literal_collection(&mut host, *span, call)?),
-                Some((fresh, clear, literal_collection(&mut host, *last, select)?)),
-                Some(empty_do_marker(&mut host, marker, 1)?),
-                None,
-                None,
-            ),
-            (
-                FinalizerStage::SettledFreshInvoke,
-                [
-                    complete,
-                    retire,
-                    Stmt::Call { span, call },
-                    fresh @ Stmt::Do { .. },
-                    clear @ Stmt::Assign { .. },
-                    Stmt::Call {
-                        span: last,
-                        call: select,
-                    },
-                    marker @ Stmt::Do { .. },
-                    invoke_marker @ Stmt::Do { .. },
-                ],
-            ) => (
-                Some(empty_do_marker(&mut host, complete, 3)?),
-                Some(empty_do_marker(&mut host, retire, 4)?),
-                Some(literal_collection(&mut host, *span, call)?),
-                Some((fresh, clear, literal_collection(&mut host, *last, select)?)),
-                Some(empty_do_marker(&mut host, marker, 1)?),
-                Some(empty_do_marker(&mut host, invoke_marker, 2)?),
-                None,
-            ),
-            // The third empty marker seals the value-level completion of the
-            // fresh dispatch. It is the same source shape as the invoke stage
-            // plus one depth-three marker, so nothing else can be interleaved.
-            (
-                FinalizerStage::SettledFreshComplete,
-                [
-                    complete,
-                    retire,
-                    Stmt::Call { span, call },
-                    fresh @ Stmt::Do { .. },
-                    clear @ Stmt::Assign { .. },
-                    Stmt::Call {
-                        span: last,
-                        call: select,
-                    },
-                    marker @ Stmt::Do { .. },
-                    invoke_marker @ Stmt::Do { .. },
-                    complete_marker @ Stmt::Do { .. },
-                ],
-            ) => (
-                Some(empty_do_marker(&mut host, complete, 3)?),
-                Some(empty_do_marker(&mut host, retire, 4)?),
-                Some(literal_collection(&mut host, *span, call)?),
-                Some((fresh, clear, literal_collection(&mut host, *last, select)?)),
-                Some(empty_do_marker(&mut host, marker, 1)?),
-                Some(empty_do_marker(&mut host, invoke_marker, 2)?),
-                Some(empty_do_marker(&mut host, complete_marker, 3)?),
-            ),
-            _ => return Err(host.unsupported_stmt(root.span, "exact finalizer continuation")),
-        };
+    let (
+        complete,
+        retire,
+        collect,
+        fresh,
+        fresh_handoff,
+        fresh_invoke,
+        fresh_complete,
+        fresh_retire,
+    ) = match (stage, rest) {
+        (FinalizerStage::Invoke, []) => (None, None, None, None, None, None, None, None),
+        (
+            FinalizerStage::SettledFreshRetire,
+            [
+                complete,
+                retire,
+                Stmt::Call { span, call },
+                fresh @ Stmt::Do { .. },
+                clear @ Stmt::Assign { .. },
+                Stmt::Call {
+                    span: last,
+                    call: select,
+                },
+                marker @ Stmt::Do { .. },
+                invoke_marker @ Stmt::Do { .. },
+                complete_marker @ Stmt::Do { .. },
+                retire_marker @ Stmt::Do { .. },
+            ],
+        ) => (
+            Some(empty_do_marker(&mut host, complete, 3)?),
+            Some(empty_do_marker(&mut host, retire, 4)?),
+            Some(literal_collection(&mut host, *span, call)?),
+            Some((fresh, clear, literal_collection(&mut host, *last, select)?)),
+            Some(empty_do_marker(&mut host, marker, 1)?),
+            Some(empty_do_marker(&mut host, invoke_marker, 2)?),
+            Some(empty_do_marker(&mut host, complete_marker, 3)?),
+            Some(empty_do_marker(&mut host, retire_marker, 4)?),
+        ),
+        (FinalizerStage::Complete | FinalizerStage::ChildMetatableWrite, [marker]) => (
+            Some(empty_do_marker(&mut host, marker, 3)?),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        (FinalizerStage::Retire, [complete, retire]) => (
+            Some(empty_do_marker(&mut host, complete, 3)?),
+            Some(empty_do_marker(&mut host, retire, 4)?),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            FinalizerStage::Reclaim | FinalizerStage::MetatableRoot | FinalizerStage::MetatableRead,
+            [complete, retire, Stmt::Call { span, call }],
+        ) => (
+            Some(empty_do_marker(&mut host, complete, 3)?),
+            Some(empty_do_marker(&mut host, retire, 4)?),
+            Some(literal_collection(&mut host, *span, call)?),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            FinalizerStage::SettledFresh,
+            [
+                complete,
+                retire,
+                Stmt::Call { span, call },
+                fresh @ Stmt::Do { .. },
+                clear @ Stmt::Assign { .. },
+                Stmt::Call {
+                    span: last,
+                    call: select,
+                },
+            ],
+        ) => (
+            Some(empty_do_marker(&mut host, complete, 3)?),
+            Some(empty_do_marker(&mut host, retire, 4)?),
+            Some(literal_collection(&mut host, *span, call)?),
+            Some((fresh, clear, literal_collection(&mut host, *last, select)?)),
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            FinalizerStage::SettledFreshHandoff,
+            [
+                complete,
+                retire,
+                Stmt::Call { span, call },
+                fresh @ Stmt::Do { .. },
+                clear @ Stmt::Assign { .. },
+                Stmt::Call {
+                    span: last,
+                    call: select,
+                },
+                marker @ Stmt::Do { .. },
+            ],
+        ) => (
+            Some(empty_do_marker(&mut host, complete, 3)?),
+            Some(empty_do_marker(&mut host, retire, 4)?),
+            Some(literal_collection(&mut host, *span, call)?),
+            Some((fresh, clear, literal_collection(&mut host, *last, select)?)),
+            Some(empty_do_marker(&mut host, marker, 1)?),
+            None,
+            None,
+            None,
+        ),
+        (
+            FinalizerStage::SettledFreshInvoke,
+            [
+                complete,
+                retire,
+                Stmt::Call { span, call },
+                fresh @ Stmt::Do { .. },
+                clear @ Stmt::Assign { .. },
+                Stmt::Call {
+                    span: last,
+                    call: select,
+                },
+                marker @ Stmt::Do { .. },
+                invoke_marker @ Stmt::Do { .. },
+            ],
+        ) => (
+            Some(empty_do_marker(&mut host, complete, 3)?),
+            Some(empty_do_marker(&mut host, retire, 4)?),
+            Some(literal_collection(&mut host, *span, call)?),
+            Some((fresh, clear, literal_collection(&mut host, *last, select)?)),
+            Some(empty_do_marker(&mut host, marker, 1)?),
+            Some(empty_do_marker(&mut host, invoke_marker, 2)?),
+            None,
+            None,
+        ),
+        // The third empty marker seals the value-level completion of the
+        // fresh dispatch. It is the same source shape as the invoke stage
+        // plus one depth-three marker, so nothing else can be interleaved.
+        (
+            FinalizerStage::SettledFreshComplete,
+            [
+                complete,
+                retire,
+                Stmt::Call { span, call },
+                fresh @ Stmt::Do { .. },
+                clear @ Stmt::Assign { .. },
+                Stmt::Call {
+                    span: last,
+                    call: select,
+                },
+                marker @ Stmt::Do { .. },
+                invoke_marker @ Stmt::Do { .. },
+                complete_marker @ Stmt::Do { .. },
+            ],
+        ) => (
+            Some(empty_do_marker(&mut host, complete, 3)?),
+            Some(empty_do_marker(&mut host, retire, 4)?),
+            Some(literal_collection(&mut host, *span, call)?),
+            Some((fresh, clear, literal_collection(&mut host, *last, select)?)),
+            Some(empty_do_marker(&mut host, marker, 1)?),
+            Some(empty_do_marker(&mut host, invoke_marker, 2)?),
+            Some(empty_do_marker(&mut host, complete_marker, 3)?),
+            None,
+        ),
+        _ => return Err(host.unsupported_stmt(root.span, "exact finalizer continuation")),
+    };
     seal_scoped_finalizer(
         host,
         (*span, body),
@@ -685,6 +732,7 @@ fn seal_invocation_stage<'a>(
             fresh_handoff,
             fresh_invoke,
             fresh_complete,
+            fresh_retire,
         }),
     )
 }
@@ -856,6 +904,7 @@ fn seal_callable<'a>(
     let fresh_handoff = handoff.and_then(|markers| markers.fresh_handoff);
     let fresh_invoke = handoff.and_then(|markers| markers.fresh_invoke);
     let fresh_complete = handoff.and_then(|markers| markers.fresh_complete);
+    let fresh_retire = handoff.and_then(|markers| markers.fresh_retire);
     let retained = handoff
         .and_then(|markers| markers.retained_metatable)
         .map(|(keep, alias)| declare_metatable_root(&mut host, keep).map(|id| (id, alias)))
@@ -1132,6 +1181,7 @@ fn seal_callable<'a>(
                             handoff: fresh_handoff,
                             invoke: fresh_invoke,
                             complete: fresh_complete,
+                            retire: fresh_retire,
                         },
                     )?);
                 }
@@ -1561,6 +1611,7 @@ struct FreshSuffixMarkers {
     handoff: Option<Span>,
     invoke: Option<Span>,
     complete: Option<Span>,
+    retire: Option<Span>,
 }
 
 fn plan_settled_fresh(
@@ -1576,6 +1627,7 @@ fn plan_settled_fresh(
         handoff: handoff_marker,
         invoke: invoke_marker,
         complete: complete_marker,
+        retire: retire_marker,
     } = markers;
     let Stmt::Do { span, body } = block else {
         unreachable!()
@@ -1697,6 +1749,21 @@ fn plan_settled_fresh(
     } else {
         None
     };
+    // The fourth marker retires the fresh owner root frame after the sealed
+    // completion. It reuses the canonical retirement import the first round
+    // already projected and the shared discard slot, so nothing new is
+    // declared: one call site and one instruction.
+    let retire = if let (Some(span), Some(_)) = (retire_marker, complete) {
+        host.budget
+            .add_call_site(host.profile.caps, span, host.unit)?;
+        host.add_instruction(span)?;
+        Some((
+            host.compiler_call(CompilerOp::RetireRootedFinalizer, span)?,
+            span,
+        ))
+    } else {
+        None
+    };
     Ok(FinalizerFresh {
         local,
         alloc,
@@ -1705,6 +1772,7 @@ fn plan_settled_fresh(
         handoff,
         invoke,
         complete,
+        retire,
     })
 }
 

@@ -3071,3 +3071,617 @@ fn fresh_completion_refuses_out_of_state_calls() {
     assert_eq!(observe_fresh_completion(&mut vm), before);
     assert_eq!(before.live_roots, 2, "retirement never ran");
 }
+
+const FRESH_RETIRE_IMPORT: &str = "lua_internal::retire_rooted_finalizer";
+
+fn fourth_marker_fixture() -> PathBuf {
+    fixture(true).with_file_name("finalizer-settled-fresh-retire.lua")
+}
+
+struct FreshRetirement {
+    ldc: usize,
+    call: usize,
+    store: usize,
+    destination: u8,
+}
+
+// The certified retirement tail after the completion store:
+// `Ldc Float(7)`, `Call [10,0,1]`, `Stloc destination`. The canonical
+// retirement import is the one the first round already projected.
+fn fresh_retirement(
+    code: &[super::float_producer::Insn<'_>],
+    program: &Program,
+    completion: &FreshCompletion,
+) -> FreshRetirement {
+    assert_eq!(
+        code.iter()
+            .filter(|insn| insn.op == OpCode::Call && insn.args == [10, 0, 1])
+            .count(),
+        2,
+        "one retirement per round"
+    );
+    let call = code
+        .iter()
+        .enumerate()
+        .position(|(index, insn)| {
+            index > completion.store && insn.op == OpCode::Call && insn.args == [10, 0, 1]
+        })
+        .expect("the fresh retirement call");
+    let ldc = previous_meaningful(code, call, program);
+    let store = code
+        .iter()
+        .position(|insn| insn.ip == code[call].ip + 4)
+        .expect("the retirement result store");
+    assert_eq!((code[store].op, code[store].args.len()), (OpCode::Stloc, 1));
+    FreshRetirement {
+        ldc,
+        call,
+        store,
+        destination: code[store].args[0],
+    }
+}
+
+// Walks the artifact from the bind to the suspended completion call, the last
+// stop before the value-level completion runs.
+fn drive_to_completion(
+    vm: &mut Vm,
+    code: &[super::float_producer::Insn<'_>],
+    completion: &FreshCompletion,
+) {
+    let issues = issue_calls(code);
+    let [first_issue, dispatch] = issues.as_slice() else {
+        panic!("one issuance per round: {issues:?}")
+    };
+    let alloc = exact_call(code, [13, 0, 3]);
+    let handoff = second_handoff_call(code, exact_call(code, [15, 0, 1]));
+    pause(vm, code[*first_issue].ip, 0);
+    vm.recharge_fuel(1).unwrap();
+    pause(vm, code[alloc].ip, 0);
+    vm.recharge_fuel(1).unwrap();
+    pause(vm, code[handoff].ip, 0);
+    vm.recharge_fuel(1).unwrap();
+    pause(vm, code[handoff + 1].ip, 0);
+    vm.recharge_fuel(1).unwrap();
+    pause(vm, code[*dispatch].ip, 0);
+    vm.recharge_fuel(1).unwrap();
+    pause(vm, code[*dispatch + 4].ip, 0);
+    vm.recharge_fuel(1).unwrap();
+    let entry = vm.program().script_functions[0].entry_ip as usize;
+    pause(vm, entry, 1);
+    vm.recharge_fuel(1).unwrap();
+    pause(vm, code[completion.result_store].ip, 0);
+    vm.recharge_fuel(1).unwrap();
+    pause(vm, code[completion.call].ip, 0);
+}
+
+// The retirement observation keeps no frame authority: every field is read
+// from an identity the test already holds, so the same struct can be compared
+// across the retirement that destroys the root frame.
+#[derive(Debug, PartialEq, Eq)]
+struct FreshRetirementObservation {
+    queue: (usize, usize),
+    collections: u32,
+    root_slots: u32,
+    live_roots: u32,
+    frame: Option<heap::RootFrameId>,
+    fresh_flags: (bool, bool),
+    fresh_raw: u64,
+    locals: std::collections::HashMap<u32, heap::UserdataRef>,
+    resources: usize,
+    scan: heap::ScanMeter,
+    tail: bool,
+    mark: bool,
+}
+
+fn observe_fresh_retirement(vm: &mut Vm) -> FreshRetirementObservation {
+    let mut host = vm.host_context();
+    let resources = host.resource_count();
+    let queue = (
+        heap::pending_finalizer_count(&mut host).unwrap(),
+        heap::pending_finalizer_published_count(&mut host).unwrap(),
+    );
+    let tail = heap::saved_tail_state(&mut host).unwrap().is_some();
+    let mark = heap::saved_mark_query(&host).is_some();
+    let locals = host_owner::userdata_local_tokens(&host).clone();
+    let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+    let fresh = locals[&7];
+    let stats = graph.stats();
+    FreshRetirementObservation {
+        queue,
+        collections: stats.collections,
+        root_slots: stats.root_slots,
+        live_roots: stats.live_roots,
+        frame: graph.current_frame(),
+        fresh_flags: graph.finalizer_flags(fresh).unwrap(),
+        fresh_raw: graph.published_userdata_token(fresh).unwrap(),
+        locals,
+        resources,
+        scan: graph.scan_meter(),
+        tail,
+        mark,
+    }
+}
+
+// The positive witness for the fresh retirement: the sealed completion keeps
+// running into one certified retirement of the fresh owner root frame, both
+// root slots are released, and the typed token stays open and observable.
+#[test]
+fn fresh_retirement_leaves_the_typed_token_open() {
+    let source = fourth_marker_fixture();
+    let output = Command::new(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, b"vm halted\nstack: []\n");
+
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    assert_eq!(program.imports.len(), 16, "the retirement import is reused");
+    assert_eq!(
+        (
+            program.imports[10].name.as_str(),
+            program.imports[10].arity,
+            program.imports[10].return_type
+        ),
+        (FRESH_RETIRE_IMPORT, 1, ValueType::Null)
+    );
+    let schema = program.host_import_schemas()[10].as_ref().unwrap();
+    assert_eq!(schema.name, FRESH_RETIRE_IMPORT);
+    assert_eq!(schema.return_type, HostTypeSchema::Null);
+    let code = decode(&program);
+    let completion = fresh_completion(&code, &program);
+    let retirement = fresh_retirement(&code, &program, &completion);
+    assert_eq!(
+        program.constants[code[retirement.ldc].addr()],
+        Value::Float(7.0),
+        "the retirement operand is the fresh binding constant"
+    );
+    assert_eq!(
+        (code[retirement.call].op, code[retirement.call].args),
+        (OpCode::Call, &[10, 0, 1][..])
+    );
+    assert_eq!(
+        code[retirement.store].ip,
+        code[retirement.call].ip + 4,
+        "the retirement stores immediately after its call"
+    );
+    assert_eq!(
+        retirement.destination, completion.destination,
+        "the retirement reuses the shared ignored slot"
+    );
+    assert!(
+        completion.store < retirement.ldc,
+        "the retirement follows the completion store"
+    );
+    assert_eq!(
+        code.iter()
+            .filter(|insn| insn.op == OpCode::CallValue)
+            .count(),
+        2,
+        "the first round and the second dispatch only"
+    );
+    assert_eq!(
+        code.iter()
+            .filter(|insn| insn.op == OpCode::Call && insn.args == [9, 0, 2])
+            .count(),
+        2,
+        "one completion per round"
+    );
+    // After the retirement store only Null clears and the terminal Ret remain.
+    let mut at = retirement.store + 1;
+    while code[at].op != OpCode::Ret {
+        assert_eq!(code[at].op, OpCode::Ldc, "unexpected instruction");
+        assert_eq!(program.constants[code[at].addr()], Value::Null);
+        assert_eq!(code[at + 1].op, OpCode::Stloc);
+        at += 2;
+    }
+    assert_eq!(
+        code[at + 1].ip,
+        program.script_functions[0].entry_ip as usize
+    );
+
+    let mut vm = bind(program.clone());
+    pause(&mut vm, code[issue_calls(&code)[0]].ip, 0);
+    let first = snapshot(&mut vm);
+    let original = first.action.userdata;
+    let original_raw = {
+        let host = vm.host_context();
+        host.scope_state::<heap::LuaHeap>()
+            .unwrap()
+            .published_userdata_token(original)
+            .unwrap()
+    };
+    let closure = match first.action.action {
+        heap::PendingFinalizerAction::Closure(closure) => closure,
+        _ => panic!("the first publication is a direct closure"),
+    };
+    drive_to_completion(&mut vm, &code, &completion);
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[retirement.ldc].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshCompleted"));
+
+    let mut expected = observe_fresh_retirement(&mut vm);
+    assert_eq!((expected.root_slots, expected.live_roots), (2, 2));
+    let fresh_frame = current_frame(&mut vm);
+    assert_eq!(expected.frame, Some(fresh_frame));
+    let fresh = expected.locals[&7];
+    assert_eq!(expected.fresh_flags, (false, true));
+    {
+        let host = vm.host_context();
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        let frame = graph.current_frame().expect("the fresh owner frame");
+        assert_eq!(graph.rooted_userdata(frame, 0).unwrap(), Some(fresh));
+        assert_eq!(graph.rooted_closure(frame, 1).unwrap(), Some(closure));
+    }
+    assert_eq!(vm.call_depth(), 0);
+
+    vm.recharge_fuel(64).unwrap();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(state(&mut vm), Some("FreshRetired"));
+    assert_eq!(vm.call_depth(), 0);
+    assert!(vm.stack().is_empty());
+
+    expected.root_slots = 0;
+    expected.live_roots = 0;
+    expected.frame = None;
+    let after = observe_fresh_retirement(&mut vm);
+    assert_eq!(
+        after, expected,
+        "the retirement releases only the root frame and its two slots"
+    );
+    assert_eq!(after.collections, 3, "no collection runs here");
+    assert_eq!(after.queue, (0, 0), "no pending finalizer is left");
+    assert!(!after.tail && !after.mark, "no saved tail or mark");
+    assert_eq!(
+        after.locals[&7], fresh,
+        "the fresh local token is unchanged"
+    );
+
+    let host = vm.host_context();
+    let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+    assert_eq!(
+        graph.current_frame(),
+        None,
+        "the fresh owner frame is retired"
+    );
+    assert!(matches!(
+        graph.rooted_userdata(fresh_frame, 0),
+        Err(heap::HeapError::StaleFrame)
+    ));
+    assert!(matches!(
+        graph.rooted_closure(fresh_frame, 1),
+        Err(heap::HeapError::StaleFrame)
+    ));
+    // The fresh token is deliberately still open and observable.
+    assert!(
+        !heap::typed_userdata_closed(&host, after.fresh_raw).unwrap(),
+        "the fresh typed token stays open"
+    );
+    assert!(graph.userdata_alive(fresh));
+    assert_eq!(graph.finalizer_flags(fresh).unwrap(), (false, true));
+    let metatable = graph.userdata_metatable(fresh).unwrap().unwrap();
+    assert_eq!(graph.number_userdata(metatable, 1.0).unwrap(), Some(fresh));
+    assert!(
+        host.borrow_resource_with_key::<heap::LuaUserdataResource>(
+            ResourceHandle::from_raw(after.fresh_raw).unwrap(),
+            &heap::LuaUserdataResource::key(),
+        )
+        .is_ok(),
+        "the fresh typed resource is still borrowable"
+    );
+    // The original stays dead with its own token closed.
+    assert!(!graph.userdata_alive(original));
+    assert!(heap::typed_userdata_closed(&host, original_raw).unwrap());
+    // The retirement state retains the completion identity and no frame
+    // authority: the frame it names is already stale.
+    let (local, publication, action, retired) =
+        host_owner::finalizer_fresh_retirement(&host).expect("the fresh retirement identity");
+    assert_eq!(local, 7);
+    assert_eq!(publication.userdata(), fresh);
+    assert_eq!(action.userdata, fresh, "the fresh action, not the original");
+    assert_eq!(action.roots_written, 2);
+    assert_eq!(retired, fresh_frame);
+    println!(
+        "retired fresh {:?}; 2 -> 0 roots, token {:#x} still open, state FreshRetired",
+        fresh_frame.parts(),
+        after.fresh_raw
+    );
+}
+
+// The completion fixture still has no retirement call, so the probe must not
+// see one: the accepted-but-missing artifact stays byte-identical.
+#[test]
+fn third_completion_keeps_no_fresh_retirement_site() {
+    let source = third_completion_fixture();
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    let code = decode(&program);
+    assert_eq!(
+        code.iter()
+            .filter(|insn| insn.op == OpCode::Call && insn.args == [10, 0, 1])
+            .count(),
+        1,
+        "the first round's retirement only"
+    );
+    let mut vm = bind(program.clone());
+    vm.recharge_fuel(1024).unwrap();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(state(&mut vm), Some("FreshCompleted"));
+    let host = vm.host_context();
+    let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+    assert_eq!((graph.stats().root_slots, graph.stats().live_roots), (2, 2));
+    assert!(graph.current_frame().is_some());
+}
+
+fn current_frame(vm: &mut Vm) -> heap::RootFrameId {
+    let host = vm.host_context();
+    host.scope_state::<heap::LuaHeap>()
+        .unwrap()
+        .current_frame()
+        .expect("the fresh owner frame")
+}
+
+// Everything the fresh retirement certifies is refused before the first
+// dispatch can publish: no queue, root or token change is possible.
+#[test]
+fn fresh_retirement_certification_refuses_altered_tail() {
+    const SUFFIX: &str = "dispatch requires the sealed finalizer result consumer";
+    let source = fourth_marker_fixture();
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    let code = decode(&program);
+    let completion = fresh_completion(&code, &program);
+    let retirement = fresh_retirement(&code, &program, &completion);
+    let hidden = u8::try_from(program.root_callable_bindings[0].local_slot).unwrap();
+    let issues = issue_calls(&code);
+    let first_issue = issues[0];
+    let dispatch_copy = code[first_issue + 1].args[0];
+    let other_id = u32::try_from(
+        program
+            .constants
+            .iter()
+            .position(|value| *value == Value::Float(1.0))
+            .unwrap(),
+    )
+    .unwrap();
+    let call_ip = code[retirement.call].ip;
+    let ldc_ip = code[retirement.ldc].ip;
+    let store_ip = code[retirement.store].ip;
+
+    let mut cases: Vec<(&str, Program)> = Vec::new();
+    // The retirement call itself is gone but its operands remain.
+    cases.push(("missing retirement", remove_code(&program, call_ip, 4)));
+    // One instruction of padding before the certified constant.
+    cases.push((
+        "shifted retirement",
+        splice_code(&program, ldc_ip, &[OpCode::Nop as u8]),
+    ));
+    // A different import or arity on the canonical retirement call.
+    for (label, bytes) in [
+        ("import nine", [OpCode::Call as u8, 9, 0, 1]),
+        ("import eleven", [OpCode::Call as u8, 11, 0, 1]),
+        ("import twelve", [OpCode::Call as u8, 12, 0, 1]),
+        ("argc two", [OpCode::Call as u8, 10, 0, 2]),
+        ("argc zero", [OpCode::Call as u8, 10, 0, 0]),
+    ] {
+        let mut changed = program.clone();
+        changed.code[call_ip..call_ip + 4].copy_from_slice(&bytes);
+        cases.push((label, changed));
+    }
+    // A different identity constant on the retirement operand.
+    let mut changed = program.clone();
+    changed.code[ldc_ip + 1..ldc_ip + 5].copy_from_slice(&other_id.to_le_bytes());
+    cases.push(("changed identity constant", changed));
+    // A destination that would overwrite a protected binding, the dispatch
+    // copy, or the dispatched result local.
+    for (label, slot) in [
+        ("destination is a root binding", hidden),
+        ("destination is the dispatch copy", dispatch_copy),
+        ("destination is the result local", completion.result),
+    ] {
+        let mut changed = program.clone();
+        changed.code[store_ip + 1] = slot;
+        cases.push((label, changed));
+    }
+    // The whole retirement injected twice before the certified one.
+    let duplicate = program.code[ldc_ip..store_ip + 2].to_vec();
+    cases.push((
+        "injected second retirement",
+        splice_code(&program, ldc_ip, &duplicate),
+    ));
+
+    assert_eq!(program.imports.len(), 16, "no import is added");
+    assert_eq!(retirement.destination, completion.destination);
+    for (label, hacked) in cases {
+        if let Err(error) = validate_program(&hacked, 0) {
+            println!("{label}: refused by VMBC validation: {error:?}");
+            continue;
+        }
+        let checked = checked_program(&hacked);
+        let first = {
+            let hacked_code = decode(&checked);
+            hacked_code[issue_calls(&hacked_code)[0]].ip
+        };
+        let mut vm = bind(checked);
+        pause(&mut vm, first, 0);
+        let before = snapshot(&mut vm);
+        expect_fault(&mut vm, SUFFIX);
+        assert_ne!(state(&mut vm), Some("FreshPublished"), "{label}");
+        assert_eq!(
+            host_owner::finalizer_handoff(&vm.host_context()),
+            Some((before.action, before.frame)),
+            "{label}"
+        );
+        let mut host = vm.host_context();
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            0
+        );
+        assert_eq!(host_owner::userdata_local_tokens(&host).len(), 1);
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(graph.stats().collections, 1, "{label}");
+        assert_eq!(graph.stats().live_roots, 2, "{label}");
+    }
+}
+
+// The retirement entry point is only reachable for a completed fresh round at
+// its recorded site. Every other caller is refused before any state or heap
+// write.
+#[test]
+fn fresh_retirement_refuses_out_of_state_calls() {
+    let source = fourth_marker_fixture();
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    let code = decode(&program);
+    let completion = fresh_completion(&code, &program);
+    let retirement = fresh_retirement(&code, &program, &completion);
+    let id = Value::Float(7.0);
+    let handoff = second_handoff_call(&code, exact_call(&code, [15, 0, 1]));
+    let dispatch = issue_calls(&code)[1];
+
+    let expect_probe = |vm: &mut Vm, expected: &str| {
+        let error = host_owner::probe_finalizer_retirement(vm, &id).unwrap_err();
+        assert!(
+            matches!(&error, VmError::HostError(message) if message == expected),
+            "expected {expected:?}, got {error:?}"
+        );
+        println!("refused: {expected}");
+    };
+
+    // A staged handoff has no completion to retire.
+    let mut vm = bind(program.clone());
+    pause(&mut vm, code[handoff].ip, 0);
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[handoff + 1].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshHandedOff"));
+    let before = observe_fresh_retirement(&mut vm);
+    expect_probe(&mut vm, "retirement requires sealed finalizer completion");
+    assert_eq!(state(&mut vm), Some("FreshHandedOff"));
+    assert_eq!(observe_fresh_retirement(&mut vm), before);
+    assert_eq!(before.live_roots, 2);
+
+    // A staged dispatch is still before the completion.
+    let mut vm = bind(program.clone());
+    pause(&mut vm, code[handoff].ip, 0);
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[handoff + 1].ip, 0);
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[dispatch].ip, 0);
+    vm.recharge_fuel(1).unwrap();
+    let dispatch_post_ip = code[dispatch + 1].ip;
+    pause(&mut vm, dispatch_post_ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshDispatchIssued"));
+    let before = observe_fresh_retirement(&mut vm);
+    expect_probe(&mut vm, "retirement requires sealed finalizer completion");
+    assert_eq!(state(&mut vm), Some("FreshDispatchIssued"));
+    assert_eq!(observe_fresh_retirement(&mut vm), before);
+    assert_eq!(before.live_roots, 2);
+
+    // A completed round suspended at the retirement `Call` has the right
+    // state but not the post-operand IP.
+    let mut vm = bind(program.clone());
+    drive_to_completion(&mut vm, &code, &completion);
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[retirement.call].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshCompleted"));
+    assert_ne!(vm.ip(), code[retirement.store].ip);
+    let before = observe_fresh_retirement(&mut vm);
+    expect_probe(
+        &mut vm,
+        "fresh retirement requires the recorded root call site",
+    );
+    assert_eq!(state(&mut vm), Some("FreshCompleted"));
+    assert_eq!(observe_fresh_retirement(&mut vm), before);
+    assert_eq!(before.live_roots, 2);
+
+    // A retired round refuses a replay with its own message.
+    let mut vm = bind(program.clone());
+    drive_to_completion(&mut vm, &code, &completion);
+    vm.recharge_fuel(64).unwrap();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(state(&mut vm), Some("FreshRetired"));
+    let before = observe_fresh_retirement(&mut vm);
+    expect_probe(&mut vm, "fresh finalizer roots already retired");
+    assert_eq!(state(&mut vm), Some("FreshRetired"));
+    assert_eq!(observe_fresh_retirement(&mut vm), before);
+    assert_eq!(before.live_roots, 0);
+
+    // The root check still gates a nested frame, a same-index replacement
+    // generation and a closed typed token. Each is injected at the suspended
+    // retirement `Call`, so the state and the IP are already certified.
+    for case in ["nested", "replacement", "closed token"] {
+        let mut vm = bind(program.clone());
+        drive_to_completion(&mut vm, &code, &completion);
+        vm.recharge_fuel(1).unwrap();
+        pause(&mut vm, code[retirement.call].ip, 0);
+        assert_eq!(state(&mut vm), Some("FreshCompleted"));
+        let (frame, fresh, closure) = {
+            let host = vm.host_context();
+            let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+            let frame = graph.current_frame().unwrap();
+            (
+                frame,
+                host_owner::userdata_local_tokens(&host)[&7],
+                graph
+                    .rooted_closure(frame, 1)
+                    .unwrap()
+                    .expect("the fresh closure root"),
+            )
+        };
+        let expected = match case {
+            "nested" => {
+                heap::with_heap(&mut vm.host_context(), |graph| graph.enter_roots(1)).unwrap();
+                heap::HeapError::Scope("dispatch requires the exact finalizer roots".into())
+                    .to_string()
+            }
+            "replacement" => {
+                heap::with_heap(&mut vm.host_context(), |graph| {
+                    graph.leave_roots(frame)?;
+                    let replacement = graph.enter_roots(2)?;
+                    assert_eq!(replacement.parts().0, frame.parts().0);
+                    assert_ne!(replacement.parts().1, frame.parts().1);
+                    graph.write_userdata_root(replacement, 0, fresh)?;
+                    graph.write_closure_root(replacement, 1, closure)?;
+                    Ok(())
+                })
+                .unwrap();
+                heap::HeapError::Scope("dispatch requires the exact finalizer roots".into())
+                    .to_string()
+            }
+            "closed token" => {
+                let raw = {
+                    let host = vm.host_context();
+                    host.scope_state::<heap::LuaHeap>()
+                        .unwrap()
+                        .published_userdata_token(fresh)
+                        .unwrap()
+                };
+                let mut host = vm.host_context();
+                assert_eq!(
+                    host.close_resource::<heap::LuaUserdataResource>(
+                        ResourceHandle::from_raw(raw).unwrap(),
+                        vm::ResourceCloseReason::Requested
+                    )
+                    .unwrap(),
+                    vm::resource::CloseProgress::Ready
+                );
+                "fresh retirement requires the open typed token".to_string()
+            }
+            _ => unreachable!(),
+        };
+        let before = observe_fresh_retirement(&mut vm);
+        assert_eq!(before.live_roots, 2, "{case}");
+        expect_fault(&mut vm, &expected);
+        assert_eq!(state(&mut vm), Some("FreshCompleted"), "{case}");
+        assert_eq!(
+            observe_fresh_retirement(&mut vm),
+            before,
+            "{case}: refusal changed the owner heap"
+        );
+        println!("fresh retirement refusal preserved the heap for {case}");
+    }
+}

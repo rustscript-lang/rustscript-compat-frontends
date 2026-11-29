@@ -576,6 +576,19 @@ impl<'a> Emitter<'a> {
                             )?;
                             self.push_ignored(expr, self.line(span)?)?;
                             self.instructions += 1;
+                            // The fourth marker retires the fresh owner root
+                            // frame after the sealed completion. It reuses the
+                            // shared ignored slot, so no local or binding is
+                            // created here.
+                            if let Some((retire, retire_span)) = fresh.retire {
+                                let expr = self.call_expr(
+                                    self.call(retire)?,
+                                    vec![binding_literal(fresh.local)],
+                                    None,
+                                )?;
+                                self.push_ignored(expr, self.line(retire_span)?)?;
+                                self.instructions += 1;
+                            }
                         }
                     }
                 }
