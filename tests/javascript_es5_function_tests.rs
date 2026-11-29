@@ -1828,6 +1828,118 @@ fn json_parse_top_level_bounded_exponents_match_pinned_micro() {
     json_parse_top_level_bounded_exponents();
 }
 
+const JSON_PARSE_LEADING_ZERO_INTEGERS: &str = r#"
+var p0 = JSON.parse('01'); p0;
+var p1 = JSON.parse('00'); p1;
+var p2 = JSON.parse('\t\v00' + '01\f\r'); p2;
+var p3 = JSON.parse('010'); p3;
+JSON.parse('0002147483647');
+"#;
+
+const JSON_PARSE_LEADING_ZERO_BITS: [u64; 5] = [
+    0x3ff0_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x3ff0_0000_0000_0000,
+    0x4024_0000_0000_0000,
+    0x41df_ffff_ffc0_0000,
+];
+
+#[test]
+fn json_parse_top_level_bounded_leading_zero_integers() {
+    assert_json_parse_number_bits(
+        JSON_PARSE_LEADING_ZERO_INTEGERS,
+        &JSON_PARSE_LEADING_ZERO_BITS,
+    );
+}
+
+const JSON_PARSE_TRAILING_DOT_INTEGERS: &str = r#"
+var p0 = JSON.parse('1.'); p0;
+var p1 = JSON.parse('-1.'); p1;
+var p2 = JSON.parse(' \t\r\n\v\f-0' + '.\f\v\n\r\t '); p2;
+var p3 = JSON.parse('0.'); p3;
+var p4 = JSON.parse('2147483647.'); p4;
+JSON.parse('-2147483648.');
+"#;
+
+const JSON_PARSE_TRAILING_DOT_BITS: [u64; 6] = [
+    0x3ff0_0000_0000_0000,
+    0xbff0_0000_0000_0000,
+    0x8000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x41df_ffff_ffc0_0000,
+    0xc1e0_0000_0000_0000,
+];
+
+#[test]
+fn json_parse_top_level_bounded_trailing_dot_integers() {
+    assert_json_parse_number_bits(
+        JSON_PARSE_TRAILING_DOT_INTEGERS,
+        &JSON_PARSE_TRAILING_DOT_BITS,
+    );
+}
+
+#[test]
+#[ignore = "requires bellard/mquickjs at 6d4d7eb6 (MQJS)"]
+fn json_parse_top_level_bounded_micro_lexemes_match_pinned_micro() {
+    assert_json_parse_micro_bits(
+        JSON_PARSE_LEADING_ZERO_INTEGERS,
+        "p0,p1,p2,p3,",
+        &JSON_PARSE_LEADING_ZERO_BITS,
+    );
+    assert_json_parse_micro_bits(
+        JSON_PARSE_TRAILING_DOT_INTEGERS,
+        "p0,p1,p2,p3,p4,",
+        &JSON_PARSE_TRAILING_DOT_BITS,
+    );
+    json_parse_top_level_bounded_leading_zero_integers();
+    json_parse_top_level_bounded_trailing_dot_integers();
+}
+
+#[test]
+fn json_parse_top_level_bounded_micro_lexeme_collection() {
+    let baseline = r#"
+        var leading = '0' + '10';
+        var trailing = '-0' + '.';
+        JSON.parse(leading) === 10 && 1 / JSON.parse(trailing) === -Infinity;
+    "#;
+    let churn = r#"
+        var leading = '0' + '10';
+        var trailing = '-0' + '.';
+        function churn() {
+            var i = 0;
+            while (i < 64) { var t = {v:i}; i = i + 1; }
+            return 0;
+        }
+        churn();
+        JSON.parse(leading) === 10 && 1 / JSON.parse(trailing) === -Infinity;
+    "#;
+    let (base_ok, base_collections) = json_scalar_gc_run(baseline);
+    let (churn_ok, churn_collections) = json_scalar_gc_run(churn);
+    assert!(
+        base_ok && churn_ok,
+        "both dynamic inputs must retain their values"
+    );
+    eprintln!("JSON_MICRO_LEXEME_GC base={base_collections} churn={churn_collections}");
+    assert!(churn_collections > base_collections, "churn must collect");
+}
+
+#[test]
+fn json_parse_top_level_bounded_micro_lexeme_limits() {
+    let source = r#"
+var inputs=['-01','-00','00.','00.5','01e2','1.e2',
+    '0002147483648','2147483648.','-2147483649.'];
+for(var i=0;i<inputs.length;i=i+1){
+    var rejected=false;
+    try{JSON.parse(inputs[i]);}
+    catch(e){rejected=e.name==='TypeError';}
+    if(!rejected) throw inputs[i];
+}
+true;
+"#;
+    // These valid Micro numbers are outside the frontend's bounded slice.
+    assert_json_parse_box(source, 2, Some(true), 10_000_000);
+}
+
 #[test]
 fn json_parse_top_level_exponent_collection() {
     let baseline = "var s='-0'+'e+3';1 / JSON.parse(s) === -Infinity;";
@@ -1867,17 +1979,18 @@ hits===9;
 }
 
 const JSON_PARSE_MALFORMED_NUMBERS: &str = r#"
-var inputs=[' - ', '1e', '1e+', '1x', '1e2x', '1e2\u0000', '1e+ 2'];
+var inputs=[' - ', '1e', '1e+', '1x', '1e2x', '1e2\u0000', '1e+ 2', '.5', '+1', '0x1'];
 var hits=0;var i=0;
 while(i<inputs.length){
     try{JSON.parse(inputs[i]);}
     catch(e){
-        var message=i>=3&&i<=5?'unexpected character':'invalid number literal';
+        var malformed=i<3||i===6;
+        var message=malformed?'invalid number literal':'unexpected character';
         if(e.name==='SyntaxError'&&e.message===message){hits=hits+1;}
     }
     i=i+1;
 }
-hits===7;
+hits===inputs.length;
 "#;
 
 #[test]
@@ -1889,7 +2002,7 @@ fn json_parse_malformed_numeric_prefix_throws_syntax_error() {
 fn json_parse_preserves_exact_object_and_call_boundaries() {
     let source = r#"
 var s='{"a":'+7+'}';var a=JSON.parse(s);var b=JSON.parse(s);
-var inputs=['01','1.','-.5','01e2','1.e2','-.5e2','1e00','1e-10','1e309',
+var inputs=['-.5','-.5e2','1e00','1e-10','1e309',
     '2.147483648e9','-2.147483649e9','21474836470e-1','0.1234567890e1',
     '2147483648','-2147483649','2147483647.000000000000000001','-2147483648.000000000000000001',
     '[1]',' {"a":7}','"true"'];
