@@ -54,6 +54,17 @@ fn install_production(registry: &mut HostFunctionRegistry, catalog: &vm::HostApi
     registry
         .allow_builtin("math::floor")
         .expect("math::floor should be allow-listable");
+    // JSON selection bootstraps ASCII keys and links the existing Number
+    // formatter, even when the observed call takes the String arm.
+    for builtin in [
+        "bytes::from_utf8",
+        "math::copysign",
+        "math::is_finite",
+        "math::trunc",
+        "math::powf",
+    ] {
+        registry.allow_builtin(builtin).expect("JSON realm builtin");
+    }
 }
 
 fn realm_vm(
@@ -562,6 +573,58 @@ fn assert_observed(source: &str, expected_units: &[u16]) {
             .map(|unit| Value::Float(f64::from(*unit))),
     );
     assert_eq!(tail, expected, "direct UTF-16 observation for {source:?}");
+}
+
+#[test]
+fn json_stringify_top_level_string_escapes() {
+    // All C0 controls, both quote escapes and unchanged slash, apostrophe,
+    // space and DEL. Check the actual completion tag and every stored unit.
+    let source = r#"var s = JSON.stringify('A\x00\x01\x02\x03\x04\x05\x06\x07\b\t\n\x0b\f\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f"\\/\' \x7fZ'); s;"#;
+    let expected = concat!(
+        r#""A\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\t\n\u000b\f\r\u000e\u000f"#,
+        r#"\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f\"\\/' "#,
+        "\x7fZ\"",
+    );
+    assert_json_stringify_units(source, expected);
+}
+
+fn assert_json_stringify_units(source: &str, expected: &str) {
+    let units: Vec<u16> = expected.encode_utf16().collect();
+    let (machine, tail) = observe_string_units(source, units.len(), false);
+    let completions = &machine.stack()[..machine.stack().len() - tail.len()];
+    assert_eq!(
+        field(completions.last().expect("String completion"), "tag"),
+        Value::Int(4),
+    );
+    let mut expected_cells = vec![Value::Float(units.len() as f64)];
+    expected_cells.extend(units.iter().map(|unit| Value::Float(f64::from(*unit))));
+    assert_eq!(tail, expected_cells, "exact JSON String UTF-16");
+    eprintln!("JSON_STRINGIFY_UTF16 tag=4 cells={tail:?}");
+}
+
+#[test]
+fn json_stringify_top_level_string_preserves_bmp_units() {
+    let source = r#"var s=JSON.stringify('\x7f\x80\xe9\u2028\u2029\uffff'); s;"#;
+    assert_json_stringify_units(source, "\"\u{7f}\u{80}\u{e9}\u{2028}\u{2029}\u{ffff}\"");
+}
+
+#[test]
+fn json_stringify_top_level_string_preserves_adjacent_pairs() {
+    let source = r#"var s=JSON.stringify('\ud83d\ude00\ud800\udc00\udbff\udfff'); s;"#;
+    assert_json_stringify_units(source, "\"\u{1f600}\u{10000}\u{10ffff}\"");
+}
+
+#[test]
+fn json_stringify_top_level_string_escapes_unpaired_surrogates() {
+    let source = r#"var quote=JSON.stringify; var s=quote('\udc00\ud800A\udc00\ud800\udbff\udfff\udfff\n"\\\udbff'); s;"#;
+    assert_json_stringify_units(
+        source,
+        concat!(
+            r#""\udc00\ud800A\udc00\ud800"#,
+            "\u{10ffff}",
+            r#"\udfff\n\"\\\udbff""#
+        ),
+    );
 }
 
 // ---------------------------------------------------------------------------

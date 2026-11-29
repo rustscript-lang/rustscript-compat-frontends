@@ -9795,21 +9795,245 @@ fn append_api(
     Ok(())
 }
 
+/// Quote a primitive UTF-16 String. The caller roots the argument at entry 1;
+/// this arm publishes the completed node at entry 2.
+fn json_quote_utf16(
+    e: &mut Emit<'_, '_>,
+    argument: u16,
+    frame: u16,
+    out: u16,
+) -> Result<Vec<S>, ParseError> {
+    let heap = e.lower.heap_ref(e.span)?.helpers;
+    let l = e.line;
+    let sp = e.lower.ir_span(e.span);
+    let input = e.integer()?;
+    let length = e.integer()?;
+    let i = e.integer()?;
+    let unit = e.integer()?;
+    let tail = e.integer()?;
+    let suffix = e.integer()?;
+    let width = e.integer()?;
+    let quoted_length = e.integer()?;
+    let alloc = e.temp(
+        value::allocation_schema(),
+        value::allocation(int(0), int(0), int(0)),
+    )?;
+    let base = e.integer()?;
+    let dst = e.integer()?;
+    let result = e.boxed()?;
+    let mut escape = int(0);
+    for (byte, suffix) in [
+        (b'"', b'"'),
+        (b'\\', b'\\'),
+        (8, b'b'),
+        (9, b't'),
+        (10, b'n'),
+        (12, b'f'),
+        (13, b'r'),
+    ] {
+        escape = choose(
+            eq(var(unit), int(i64::from(byte))),
+            int(i64::from(suffix)),
+            escape,
+        );
+    }
+    let read_unit = |offset: E| {
+        e.decoded(add(
+            add(var(input), int(layout::STRING_HEADER_CELLS)),
+            offset,
+        ))
+    };
+    let in_range = |v: E, first, end| and(not(lt(v.clone(), int(first))), lt(v, int(end)));
+    let short = not(eq(var(suffix), int(0)));
+    let pair = not(eq(var(tail), int(0)));
+    // Classify the same span in both passes. A high surrogate consumes its
+    // successor only when it is a low surrogate in bounds. A low surrogate
+    // reached by the scan was not consumed by a pair, so it must be escaped.
+    let classify = vec![
+        assign(unit, read_unit(var(i)), l),
+        assign(tail, int(0), l),
+        branch(
+            and(
+                in_range(var(unit), 0xd800, 0xdc00),
+                lt(add(var(i), int(1)), var(length)),
+            ),
+            vec![
+                assign(tail, read_unit(add(var(i), int(1))), l),
+                branch(
+                    not(in_range(var(tail), 0xdc00, 0xe000)),
+                    vec![assign(tail, int(0), l)],
+                    vec![],
+                    l,
+                ),
+            ],
+            vec![],
+            l,
+        ),
+        assign(suffix, escape, l),
+        assign(
+            width,
+            choose(
+                or(short.clone(), pair.clone()),
+                int(2),
+                choose(
+                    or(lt(var(unit), int(32)), in_range(var(unit), 0xd800, 0xe000)),
+                    int(6),
+                    int(1),
+                ),
+            ),
+            l,
+        ),
+    ];
+    let advance = assign(i, add(var(i), choose(pair.clone(), int(2), int(1))), l);
+    let cells = add(int(layout::STRING_HEADER_CELLS), var(quoted_length));
+    let mut render = vec![
+        // Reject an impossible raw extent before opening a node. The allocator
+        // still enforces the actual shared-heap limit; exhaustion remains fatal.
+        assert_stmt(
+            not(lt(
+                int(layout::PHYSICAL_CEILING),
+                add(cells.clone(), int(layout::RAW_HEADER_CELLS)),
+            )),
+            l,
+        ),
+        assign(
+            alloc,
+            call(
+                heap.node_begin,
+                vec![var(e.carrier), cells, int(layout::KIND_STRING)],
+            ),
+            l,
+        ),
+        // `node_begin` can collect. Resolve the rooted input again afterwards.
+        assign(input, e.base(var(argument)), l),
+        assign(base, field(var(alloc), "base"), l),
+        e.write(add(var(base), int(2)), var(quoted_length))?,
+        assign(dst, add(var(base), int(layout::STRING_HEADER_CELLS)), l),
+    ];
+    let mut put = |payload: E| -> Result<Vec<S>, ParseError> {
+        Ok(vec![
+            e.write(var(dst), payload)?,
+            assign(dst, add(var(dst), int(1)), l),
+        ])
+    };
+    let quote = put(int(i64::from(b'"')))?;
+    render.extend(quote.clone());
+    let backslash = put(int(i64::from(b'\\')))?;
+    let mut short_text = backslash.clone();
+    short_text.extend(put(var(suffix))?);
+    let mut hex_text = backslash;
+    hex_text.extend(put(int(i64::from(b'u')))?);
+    for place in [4096, 256, 16, 1] {
+        let quotient = if place == 1 {
+            var(unit)
+        } else {
+            E::Div(Box::new(var(unit)), Box::new(int(place)))
+        };
+        let nibble = E::Mod(Box::new(quotient), Box::new(int(16)));
+        hex_text.extend(put(choose(
+            lt(nibble.clone(), int(10)),
+            add(nibble.clone(), int(i64::from(b'0'))),
+            add(nibble, int(i64::from(b'a') - 10)),
+        ))?);
+    }
+    let mut literal_text = put(var(unit))?;
+    literal_text.push(branch(pair, put(var(tail))?, vec![], l));
+    let mut emit_unit = classify.clone();
+    emit_unit.push(branch(
+        short,
+        short_text,
+        vec![branch(eq(var(width), int(6)), hex_text, literal_text, l)],
+        l,
+    ));
+    emit_unit.push(advance.clone());
+    render.push(assign(i, int(0), l));
+    render.push(S::While {
+        condition: lt(var(i), var(length)),
+        body: emit_unit,
+        line: l,
+    });
+    render.extend(quote);
+    render.push(assert_stmt(
+        eq(
+            var(dst),
+            add(
+                add(var(base), int(layout::STRING_HEADER_CELLS)),
+                var(quoted_length),
+            ),
+        ),
+        l,
+    ));
+    render.push(assign(
+        result,
+        call(
+            heap.node_publish,
+            vec![
+                var(e.carrier),
+                field(var(alloc), "slot"),
+                field(var(alloc), "generation"),
+                var(base),
+                var(frame),
+                int(2),
+            ],
+        ),
+        l,
+    ));
+    render.push(assign(
+        out,
+        value::result_ok(value::completion_return(var(result)), sp),
+        l,
+    ));
+
+    // Preflight the whole input before opening a node. Both passes use the
+    // same width classification, and Strings are immutable between passes.
+    let mut scan = classify;
+    scan.push(assign(
+        quoted_length,
+        add(var(quoted_length), var(width)),
+        l,
+    ));
+    scan.push(advance);
+    let mut body = vec![
+        assign(input, e.base(var(argument)), l),
+        assert_stmt(eq(e.decoded(var(input)), int(layout::KIND_STRING)), l),
+        assign(length, e.decoded(add(var(input), int(2))), l),
+        assign(quoted_length, int(2), l),
+        S::While {
+            condition: lt(var(i), var(length)),
+            body: scan,
+            line: l,
+        },
+    ];
+    body.extend(render);
+    Ok(body)
+}
+
 /// Admitted `JSON.stringify` behind dispatch code 271.
 ///
 /// `JSON` is an ordinary global object and `stringify` its one own data
 /// property, so the unchanged ordinary Get finds this function on the real
-/// object. Only the admitted shape succeeds: a callable function value, the
-/// ordinary `JSON` object as receiver, exactly one argument, and that argument
-/// an ordinary Object node or the admitted `/a/` RegExp node whose whole own
-/// row set is either empty (the result is the guest String `{}`) or one data
-/// property whose key is the one-unit String `a` and whose value is the
-/// Number 1 (the result is the guest String `{"a":1}` with no spaces).
+/// object. Two shapes are admitted:
 ///
-/// Everything else — `JSON.parse`, other arities (replacer/space), primitives,
-/// arrays, functions, accessor or exotic rows, other keys, nested objects and
-/// values — keeps the existing TypeError instead of growing the method. Array
-/// elements are never enumerated and no Core array is rooted here.
+/// * an ordinary Object node or the admitted `/a/` RegExp node whose whole own
+///   row set is empty (the guest String `{}`) or one data property whose key
+///   is the one-unit String `a` and whose value is the Number 1 (the guest
+///   String `{"a":1}` with no spaces). This shape still requires the ordinary
+///   `JSON` object receiver and exactly one argument.
+/// * a top-level scalar: `null`, a Boolean, Undefined (including a missing
+///   argument), a non-finite Number, either zero sign, or a signed i32. The
+///   text is `null`, `true`, `false`, `0`, or the decimal integer produced by
+///   the accepted managed Number-to-String producer. A primitive UTF-16
+///   String is quoted with escapes for double quote, backslash, C0 controls
+///   and unpaired surrogates; paired surrogates are preserved. Scalar calls
+///   read only the first argument, ignore trailing values (already evaluated
+///   by call lowering) and do not read the receiver brand, so an extracted
+///   `var s=JSON.stringify; s(x)` reaches the same runtime tags.
+///
+/// Everything else — Array, other finite numbers,
+/// functions, general objects, accessor or exotic rows, other keys, nested
+/// objects and values, replacer/space — keeps the existing TypeError instead
+/// of growing the method. Array elements are never enumerated and no Core
+/// array is rooted here.
 fn append_json_stringify(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -9824,6 +10048,7 @@ fn append_json_stringify(
     let args = lower.slot(span)?;
     let heap = lower.heap_ref(span)?.helpers;
     let intrinsic = lower.intrinsics.expect("intrinsics");
+    let number_string = lower.number_string_managed();
     let mut e = Emit::new(lower, span, c)?;
     let l = e.line;
     let sp = e.lower.ir_span(span);
@@ -9840,6 +10065,7 @@ fn append_json_stringify(
     let key_length = e.temp(T::Number, E::Float(0.0))?;
     let unit = e.integer()?;
     let error = e.boxed()?;
+    let formatted = e.boxed()?;
     let mut body = vec![
         assert_stmt(
             eq(var(code), int(super::intrinsics::JSON_STRINGIFY_CODE)),
@@ -9862,6 +10088,107 @@ fn append_json_stringify(
         value::result_ok(value::completion_return(var(text)), sp),
         l,
     ));
+    // Top-level scalar lexemes are real guest Strings published into the same
+    // root entry. The dispatch is by runtime tag, so a parameter, conditional
+    // or alias reaches these arms exactly like a source literal.
+    let mut null_text = Vec::new();
+    let null_string = super::intrinsics::string(&mut e, "null", frame, 2, &mut null_text)?;
+    null_text.push(assign(
+        out,
+        value::result_ok(value::completion_return(var(null_string)), sp),
+        l,
+    ));
+    let mut true_text = Vec::new();
+    let true_string = super::intrinsics::string(&mut e, "true", frame, 2, &mut true_text)?;
+    true_text.push(assign(
+        out,
+        value::result_ok(value::completion_return(var(true_string)), sp),
+        l,
+    ));
+    let mut false_text = Vec::new();
+    let false_string = super::intrinsics::string(&mut e, "false", frame, 2, &mut false_text)?;
+    false_text.push(assign(
+        out,
+        value::result_ok(value::completion_return(var(false_string)), sp),
+        l,
+    ));
+    // A Number is formatted by the accepted managed 9.8.1 producer, so the
+    // guest text of an admitted integer is derived at runtime instead of being
+    // hard-coded per test value. Non-finite Numbers are the JSON token `null`.
+    let number_text = vec![
+        assign(
+            formatted,
+            call(
+                number_string,
+                vec![
+                    var(c),
+                    num(field(var(argument), "number")),
+                    var(frame),
+                    int(2),
+                ],
+            ),
+            l,
+        ),
+        assign(
+            out,
+            value::result_ok(value::completion_return(var(formatted)), sp),
+            l,
+        ),
+    ];
+    let number = num(field(var(argument), "number"));
+    let integer_in_i32 = and(
+        eq(
+            number.clone(),
+            call(B::MathFloor.call_index(), vec![number.clone()]),
+        ),
+        and(
+            not(lt(number.clone(), E::Float(-2_147_483_648.0))),
+            not(lt(E::Float(2_147_483_647.0), number.clone())),
+        ),
+    );
+    let number_arm = vec![branch(
+        or(
+            not(eq(number.clone(), number.clone())),
+            or(
+                eq(number.clone(), E::Float(f64::INFINITY)),
+                eq(number.clone(), E::Float(f64::NEG_INFINITY)),
+            ),
+        ),
+        null_text.clone(),
+        vec![branch(
+            integer_in_i32,
+            number_text,
+            fail.clone(),
+            l,
+        )],
+        l,
+    )];
+    let scalar = vec![branch(
+        tag_is(var(argument), value::NULL),
+        null_text.clone(),
+        vec![branch(
+            tag_is(var(argument), value::UNDEFINED),
+            null_text.clone(),
+            vec![branch(
+                tag_is(var(argument), value::BOOLEAN),
+                vec![branch(
+                    field(var(argument), "flag"),
+                    true_text,
+                    false_text,
+                    l,
+                )],
+                vec![branch(
+                    tag_is(var(argument), value::NUMBER),
+                    number_arm,
+                    fail.clone(),
+                    l,
+                )],
+                l,
+            )],
+            l,
+        )],
+        l,
+    )];
     // Only two own row sets are admitted: the empty set and the single data
     // row `a` with the Number 1. The header is decoded once and the row set is
     // never read before its exact count is known.
@@ -9934,10 +10261,13 @@ fn append_json_stringify(
         call(B::Len.call_index(), vec![E::Borrow(Box::new(var(args)))]),
         l,
     ));
+    // A scalar call reads its first argument even when trailing argument
+    // expressions were supplied; only the object shape keeps exact arity.
+    // A missing argument stays Undefined and therefore serializes as `null`.
     body.push(assign(
         argument,
         choose(
-            eq(var(count), int(1)),
+            lt(int(0), var(count)),
             call(
                 B::Get.call_index(),
                 vec![E::Borrow(Box::new(var(args))), int(0)],
@@ -9965,40 +10295,59 @@ fn append_json_stringify(
             l,
         ),
     ];
-    // The receiver must be the very `JSON` object installed at its permanent
-    // root entry, not merely some Object: a borrowed `JSON.stringify` called
-    // on any other object keeps the existing throw. Both the ref slot and the
-    // generation are compared, exactly like the `Math` identity check, so a
-    // stale root never matches either.
+    // The legacy object path requires the exact installed JSON receiver.
+    // Compare both slot and generation for object identity.
     if e.lower.json_used.get() {
+        let quote = json_quote_utf16(&mut e, argument, frame, out)?;
         let json = e.boxed()?;
-        body.push(assign(
+        let mut non_string = vec![assign(
             json,
             call(
                 intrinsic.root,
                 vec![var(c), int(super::intrinsics::json_root(e.lower))],
             ),
             l,
-        ));
-        body.push(branch(
+        )];
+        non_string.push(branch(
             and(
                 tag_is(var(receiver), value::OBJECT),
                 and(
-                    and(
-                        eq(
-                            num(field(var(receiver), "ref_slot")),
-                            num(field(var(json), "ref_slot")),
-                        ),
-                        eq(
-                            num(field(var(receiver), "generation")),
-                            num(field(var(json), "generation")),
-                        ),
+                    eq(
+                        num(field(var(receiver), "ref_slot")),
+                        num(field(var(json), "ref_slot")),
                     ),
-                    and(eq(var(count), int(1)), tag_is(var(argument), value::OBJECT)),
+                    eq(
+                        num(field(var(receiver), "generation")),
+                        num(field(var(json), "generation")),
+                    ),
                 ),
             ),
-            admitted,
-            fail,
+            // The object path keeps its brand, exact arity and shape checks.
+            // A scalar argument never reads the receiver brand, so an extracted
+            // `var s=JSON.stringify; s(x)` reaches the same runtime tags.
+            vec![branch(
+                and(eq(var(count), int(1)), tag_is(var(argument), value::OBJECT)),
+                admitted,
+                vec![branch(
+                    tag_is(var(argument), value::OBJECT),
+                    fail.clone(),
+                    scalar.clone(),
+                    l,
+                )],
+                l,
+            )],
+            vec![branch(
+                tag_is(var(argument), value::OBJECT),
+                fail,
+                scalar,
+                l,
+            )],
+            l,
+        ));
+        body.push(branch(
+            tag_is(var(argument), value::STRING),
+            quote,
+            non_string,
             l,
         ));
     } else {
