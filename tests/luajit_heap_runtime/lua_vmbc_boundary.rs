@@ -20,6 +20,8 @@ mod userdata_bool_callable;
 mod userdata_completion;
 #[path = "userdata_finalizer_install.rs"]
 mod userdata_finalizer_install;
+#[path = "userdata_finalizer_publish.rs"]
+mod userdata_finalizer_publish;
 
 const FIRST_IMPORT: &str = "lua_internal::new_table";
 const PLAN_A_IMPORTS: [(&str, &[&str], ValueType, HostTypeSchema); 6] = [

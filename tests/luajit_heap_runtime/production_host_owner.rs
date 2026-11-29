@@ -12,7 +12,7 @@ use vm::{
     OpCode, OwnedHostCall, Program, Value, ValueType, Vm, VmError,
 };
 
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 14] = [
     "lua_internal::new_table",
     "lua_internal::set_edge",
     "lua_internal::set_metatable",
@@ -25,6 +25,8 @@ const NAMES: [&str; 12] = [
     "lua_internal::set_number_userdata",
     "lua_internal::userdata_rawequal_number",
     "lua_internal::install_userdata_gc",
+    "lua_internal::alloc_finalizable_userdata_local",
+    "lua_internal::collect_pending_finalizers",
 ];
 const NEW_TABLE: u16 = 0;
 const EDGE: u16 = 1;
@@ -38,7 +40,9 @@ const ALLOC_USERDATA: u16 = 8;
 const STORE_USERDATA: u16 = 9;
 const EQUAL_USERDATA: u16 = 10;
 const INSTALL_GC: u16 = 11;
-const ARITIES: [u8; 12] = [0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3];
+const ALLOC_FINALIZABLE: u16 = 12;
+const COLLECT_PENDING: u16 = 13;
+const ARITIES: [u8; 14] = [0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3, 1, 1];
 
 fn manifest() -> HostApiCatalog {
     use HostTypeSchema::{Bool, Bytes, Callable, Float, Null, Unknown};
@@ -46,6 +50,10 @@ fn manifest() -> HostApiCatalog {
     builder.resource(vm::ResourceTypeSchema::new(
         vm::ResourceTypeKey::new("lua.table").unwrap(),
         "Lua table",
+    ));
+    builder.resource(vm::ResourceTypeSchema::new(
+        vm::ResourceTypeKey::new("lua.userdata").unwrap(),
+        "Lua userdata",
     ));
     for (i, (params, result)) in [
         (&[][..], Unknown),
@@ -96,6 +104,8 @@ fn manifest() -> HostApiCatalog {
             ][..],
             Null,
         ),
+        (ALLOC_FINALIZABLE, &[("id", Float)][..], Null),
+        (COLLECT_PENDING, &[("id", Float)][..], Float),
     ] {
         builder.function(HostFunctionSchema::with_return(
             NAMES[usize::from(index)],
@@ -366,6 +376,7 @@ fn sealed_catalog_inventory_matches_manifest() {
         "the owner must reuse its canonical catalog"
     );
     assert_eq!(actual.functions(), expected.functions());
+    assert_eq!(actual.resources(), expected.resources());
     assert_eq!(actual.fingerprint(), expected.fingerprint());
     assert_eq!(
         actual
@@ -409,7 +420,7 @@ fn sealed_catalog_inventory_matches_manifest() {
     assert!(pd_vm_compat_frontends::register_lua_hosts(&mut registry).is_err());
     registry
         .bind_vm_cached(&mut exact)
-        .expect("bind all twelve independently declared schemas");
+        .expect("bind all fourteen independently declared schemas");
     let mut changed = Code::default().program(true);
     let mut schemas = changed
         .host_import_schemas()

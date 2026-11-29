@@ -4014,6 +4014,57 @@ impl LuaHeap {
             .map(|(slot, generation)| TableRef::table(self.domain, slot, generation)))
     }
 
+    /// Reads the exact live graph installed by the production userdata seal.
+    pub(super) fn installed_userdata_gc(
+        &self,
+        userdata: UserdataRef,
+    ) -> Result<(TableRef, ClosureRef), HeapError> {
+        let metatable = self
+            .userdata_metatable(userdata)?
+            .ok_or(HeapError::StaleHandle)?;
+        self.require_live(metatable)?;
+        let Some(EdgeValue::Closure { slot, generation }) =
+            self.raw_named_value(metatable.slot(), "__gc")
+        else {
+            return Err(HeapError::WrongKind);
+        };
+        let closure = ClosureRef::closure(self.domain, *slot, *generation);
+        self.require_closure(closure)?;
+        Ok((metatable, closure))
+    }
+
+    pub(super) fn finalizer_flags(&self, userdata: UserdataRef) -> Result<(bool, bool), HeapError> {
+        self.require_userdata(userdata)?;
+        let slot = &self.slots[userdata.slot() as usize];
+        Ok((slot.pending_finalizer, slot.finalizer_settled))
+    }
+
+    pub(super) fn require_unstarted_release(&self) -> Result<(), HeapError> {
+        let tail = self.sweep_tail.as_ref().ok_or(HeapError::SweepDenied)?;
+        if tail.phase() != sweep::TailPhase::Release || tail.cursor() != 0 {
+            return Err(HeapError::SweepPending);
+        }
+        Ok(())
+    }
+
+    /// A physical slot may still be awaiting release. Check mark retention
+    /// separately, after the exact typed generations have been checked.
+    pub(super) fn require_retained_finalizer_graph(
+        &self,
+        userdata: UserdataRef,
+        metatable: TableRef,
+        closure: ClosureRef,
+    ) -> Result<(), HeapError> {
+        if [userdata.slot(), metatable.slot(), closure.slot()]
+            .into_iter()
+            .all(|slot| Self::slot_marked(&self.slots[slot as usize].state))
+        {
+            Ok(())
+        } else {
+            Err(HeapError::StaleHandle)
+        }
+    }
+
     /// Clones the slot's issued carrier for a field read. This does not add a root.
     pub fn issued_value(&self, table: TableRef) -> Result<Value, HeapError> {
         self.require_live(table)?;

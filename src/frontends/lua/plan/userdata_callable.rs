@@ -40,6 +40,13 @@ pub(crate) struct FinalizerInstall {
     pub metatable: BindingId,
     pub write: HostCallId,
     pub write_span: Span,
+    pub publish: Option<FinalizerPublish>,
+}
+
+#[derive(Debug)]
+pub(crate) struct FinalizerPublish {
+    pub call: HostCallId,
+    pub span: Span,
 }
 
 /// Compiler-owned Result for the only protected exit in this seal.
@@ -127,8 +134,7 @@ pub(super) fn seal<'a>(
     profile: &'a Profile,
 ) -> Result<PlannedUnit, PlanError> {
     let root = &unit.chunk().body;
-    let mut host = Planner::new(unit, catalog, profile, 0);
-    scan_shadowed_builtin_calls(unit, profile)?;
+    let host = Planner::new(unit, catalog, profile, 0);
     let (init, function, finish, install) = match root.stmts.as_slice() {
         [init, function, finish] => (init, function, finish, None),
         [
@@ -143,6 +149,92 @@ pub(super) fn seal<'a>(
             "one userdata initializer, callable and terminal invocation or finalizer installation",
         )),
     };
+    seal_callable(
+        host,
+        CallableRoot {
+            init,
+            function,
+            finish,
+            install,
+            publication: None,
+        },
+    )
+}
+
+pub(super) fn seal_publication<'a>(
+    unit: &'a Unit<'a>,
+    catalog: &'a HostApiCatalog,
+    profile: &'a Profile,
+) -> Result<PlannedUnit, PlanError> {
+    let root = &unit.chunk().body;
+    let mut host = Planner::new(unit, catalog, profile, 0);
+    let [
+        Stmt::Do { span, body },
+        Stmt::Call { span: stmt, call },
+        finish @ Stmt::Return { values, .. },
+    ] = root.stmts.as_slice()
+    else {
+        return Err(host.unsupported_stmt(
+            root.span,
+            "one scoped finalizer installation and terminal collection",
+        ));
+    };
+    let [
+        init,
+        function,
+        mt @ Stmt::Local { .. },
+        write @ Stmt::Assign { .. },
+    ] = body.stmts.as_slice()
+    else {
+        return Err(host.unsupported_stmt(body.span, "one finalizer installation"));
+    };
+    if !values.exprs.is_empty() {
+        return Err(host.unsupported_stmt(stmt_span(finish), "empty return after publication"));
+    }
+    let Some((callee, [mode @ Expr::String { bytes, .. }], call_span)) = direct_call(call) else {
+        return Err(host.unsupported_expr(call.span(), "collectgarbage with literal collect mode"));
+    };
+    if bytes != b"collect" {
+        return Err(host.unsupported_expr(mode.span(), "literal collect mode"));
+    }
+    host.budget.add_block(profile.caps, body.span, unit)?;
+    for at in [*span, *stmt, call_span, callee.span(), mode.span()] {
+        node(&mut host, at)?;
+    }
+    host.budget.add_call_site(profile.caps, call_span, unit)?;
+    seal_callable(
+        host,
+        CallableRoot {
+            init,
+            function,
+            finish,
+            install: Some((mt, write)),
+            publication: Some((callee, call_span, *span)),
+        },
+    )
+}
+
+struct CallableRoot<'a> {
+    init: &'a Stmt,
+    function: &'a Stmt,
+    finish: &'a Stmt,
+    install: Option<(&'a Stmt, &'a Stmt)>,
+    publication: Option<(&'a Expr, Span, Span)>,
+}
+
+fn seal_callable<'a>(
+    mut host: Planner<'a, 'a>,
+    CallableRoot {
+        init,
+        function,
+        finish,
+        install,
+        publication,
+    }: CallableRoot<'a>,
+) -> Result<PlannedUnit, PlanError> {
+    let (unit, catalog, profile) = (host.unit, host.catalog, host.profile);
+    let root = &unit.chunk().body;
+    scan_shadowed_builtin_calls(unit, profile)?;
     let Stmt::LocalFunction {
         span,
         name,
@@ -201,7 +293,7 @@ pub(super) fn seal<'a>(
         spans: Vec::new(),
     };
     let (caller, init) = if install.is_some() {
-        finalizer_userdata(&mut host, &mut uses, init)?
+        finalizer_userdata(&mut host, &mut uses, init, publication.is_some())?
     } else {
         local(&mut host, &mut uses, init, 0, true)?
     };
@@ -323,9 +415,32 @@ pub(super) fn seal<'a>(
         {
             return Err(host.unsupported_stmt(child.span, "exact userdata finalizer error payload"));
         }
-        Some(finalizer_install(
-            &mut host, &mut uses, metatable, write, caller, binding,
-        )?)
+        let mut install =
+            finalizer_install(&mut host, &mut uses, metatable, write, caller, binding)?;
+        if let Some((callee, span, scope)) = publication {
+            uses.global(&host, callee, 0, b"collectgarbage")?;
+            let bindings = &unit.resolution().bindings;
+            let scope_id = bindings[caller].scope_id;
+            if ![caller, binding, install.metatable].into_iter().all(|id| {
+                let binding = &bindings[id];
+                binding.scope_id == scope_id
+                    && binding.visible_to == scope.end
+                    && binding.visible_to <= callee.span().start
+            }) {
+                return Err(host.unsupported_stmt(
+                    scope,
+                    "finalizer locals must leave scope before collection",
+                ));
+            }
+            host.add_instruction(span)?;
+            host.add_instruction(span)?;
+            host.budget.add_local(profile.caps, span, unit)?;
+            install.publish = Some(FinalizerPublish {
+                call: host.compiler_call(CompilerOp::CollectPendingFinalizers, span)?,
+                span,
+            });
+        }
+        Some(install)
     } else {
         None
     };
@@ -453,6 +568,7 @@ fn finalizer_userdata(
     host: &mut Planner<'_, '_>,
     uses: &mut Uses<'_>,
     stmt: &Stmt,
+    finalizable: bool,
 ) -> Result<(BindingId, PlanStmt), PlanError> {
     let (span, name, value) = finalizer_local(host, stmt)?;
     let Some((callee, [arg @ Expr::Bool { value: true, .. }], call_span)) = direct_call(value)
@@ -465,7 +581,12 @@ fn finalizer_userdata(
     for at in [span, call_span, callee.span(), arg.span()] {
         node(host, at)?;
     }
-    let alloc = host.compiler_call(CompilerOp::AllocUserdataLocal, call_span)?;
+    let op = if finalizable {
+        CompilerOp::AllocFinalizableUserdataLocal
+    } else {
+        CompilerOp::AllocUserdataLocal
+    };
+    let alloc = host.compiler_call(op, call_span)?;
     host.add_instruction(span)?;
     let binding = declare(host, name, 0, BindingKind::Local)?;
     Ok((
@@ -479,6 +600,7 @@ fn finalizer_userdata(
                 callee_span: callee.span(),
                 arg_span: arg.span(),
                 with_metatable: true,
+                finalizable,
                 alloc,
             },
         },
@@ -590,6 +712,7 @@ fn finalizer_install(
         metatable,
         write,
         write_span: *write_span,
+        publish: None,
     })
 }
 

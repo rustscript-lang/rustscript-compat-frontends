@@ -63,8 +63,8 @@
 //! reverse allocation inside one cohort, appended after any older published
 //! records; it is not a slot-index sort and not a guest callback order. The
 //! test-only retirement control remains a historical fixture with the same
-//! prefix invariant. No callback, resurrection, guest step, or production
-//! entry is added here.
+//! prefix invariant. The production seal observes publication without invoking
+//! either handoff or resuming the saved tail.
 //!
 //! The private action handoff [`take_published_pending_finalizer_action`]
 //! resolves the current raw `__gc` of that same published head in the exclusive
@@ -498,6 +498,18 @@ pub fn publish_userdata(host: &mut HostContext) -> Result<UserdataRef, HeapError
         return rollback_registered_userdata(host, userdata, handle, error);
     }
     Ok(userdata)
+}
+
+pub(super) fn require_no_userdata_reservation(host: &HostContext) -> Result<(), HeapError> {
+    let heap = host
+        .scope_state::<LuaHeap>()
+        .ok_or(HeapError::SweepDenied)?;
+    if heap.pending_userdata_reservation()?.is_some() {
+        return Err(HeapError::Scope(
+            "userdata reservation is already staged".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Recovers a reservation left by a refused registered rollback before the
@@ -942,10 +954,8 @@ fn close_then_halt_at_publish(
 ///    pending finalizer, and no live settled userdata finishes and returns
 ///    [`PublishedBoundary::Completed`].
 ///
-/// Release and Roots do not run here. The caller finishes them with
-/// [`resume_published_sweep`]. No callback, resurrection, guest step, or
-/// production entry is added. The records are retained by later ordinary
-/// collections until the test-only explicit retirement control consumes one.
+/// Release and Roots do not run here. The production seal halts at this
+/// boundary. Private callers can finish the tail with [`resume_published_sweep`].
 pub(crate) fn collect_pending_finalizers(
     host: &mut HostContext,
 ) -> Result<PublishedBoundary, HeapError> {
@@ -989,6 +999,88 @@ pub(crate) fn collect_pending_finalizers(
         Ok(())
     })?;
     Ok(boundary)
+}
+
+/// Identity-only snapshot: holding it cannot keep any heap object alive.
+pub(super) struct FinalizerPublication {
+    userdata: UserdataRef,
+    raw: u64,
+    metatable: TableRef,
+    closure: ClosureRef,
+}
+
+impl FinalizerPublication {
+    pub(super) fn preflight(host: &HostContext, userdata: UserdataRef) -> Result<Self, HeapError> {
+        let heap = host
+            .scope_state::<LuaHeap>()
+            .ok_or(HeapError::SweepDenied)?;
+        if heap.has_sweep_tail() {
+            return Err(HeapError::SweepPending);
+        }
+        if heap.has_saved_mark() {
+            return Err(HeapError::MarkActive);
+        }
+        if heap.current_frame().is_some()
+            || heap.pending_userdata_reservation()?.is_some()
+            || heap.pending_finalizer_count() != 0
+            || heap.pending_finalizer_published_count() != 0
+            || heap.finalizer_flags(userdata)? != (false, false)
+        {
+            return Err(HeapError::Scope(
+                "finalizer collection requires an unrooted, idle heap".into(),
+            ));
+        }
+        borrow_published_userdata(host, userdata)?;
+        let raw = heap.published_userdata_token(userdata)?;
+        let (metatable, closure) = heap.installed_userdata_gc(userdata)?;
+        admit_open_table_token(host, metatable, heap.published_token(metatable)?)?;
+        Ok(Self {
+            userdata,
+            raw,
+            metatable,
+            closure,
+        })
+    }
+
+    pub(super) fn closure(&self) -> ClosureRef {
+        self.closure
+    }
+
+    /// Verify the retained record and graph without resolving a dequeue or
+    /// moving a root. The already-saved release tail stays parked.
+    pub(super) fn observe(&self, host: &HostContext) -> Result<usize, HeapError> {
+        let heap = host
+            .scope_state::<LuaHeap>()
+            .ok_or(HeapError::SweepDenied)?;
+        let count = heap.pending_finalizer_published_count();
+        heap.require_unstarted_release()?;
+        if heap.has_saved_mark()
+            || heap.current_frame().is_some()
+            || (heap.pending_finalizer_count(), count) != (1, 1)
+        {
+            return Err(HeapError::Scope(
+                "expected one published finalizer and a parked sweep".into(),
+            ));
+        }
+        let head = heap.pending_finalizer_published_front()?;
+        if (head.slot, head.generation, head.raw)
+            != (self.userdata.slot(), self.userdata.generation(), self.raw)
+            || heap.published_userdata_token(self.userdata)? != self.raw
+            || heap.finalizer_flags(self.userdata)? != (true, false)
+        {
+            return Err(HeapError::TokenMismatch);
+        }
+        borrow_published_userdata(host, self.userdata)?;
+        if heap.installed_userdata_gc(self.userdata)? != (self.metatable, self.closure)
+            || heap.pending_finalizer_action(self.userdata)
+                != PendingFinalizerAction::Closure(self.closure)
+        {
+            return Err(HeapError::Scope("published finalizer graph changed".into()));
+        }
+        heap.require_retained_finalizer_graph(self.userdata, self.metatable, self.closure)?;
+        admit_open_table_token(host, self.metatable, heap.published_token(self.metatable)?)?;
+        Ok(count)
+    }
 }
 
 /// Borrows each pending record with its concrete `lua.userdata` key and

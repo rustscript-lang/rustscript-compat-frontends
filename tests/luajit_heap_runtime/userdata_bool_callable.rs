@@ -155,7 +155,7 @@ fn audit(p: &Program, stores_param: bool) -> Seal {
         let schema = schema.as_ref().unwrap();
         assert_eq!(schema.name, name);
         assert_eq!(schema.return_type, result);
-        assert_eq!(schema.fingerprint.as_u64(), 0xe5cd_5eac_ca75_11ed);
+        assert_eq!(schema.fingerprint.as_u64(), 0x7c08_d346_a515_f80a);
         assert_eq!(schema.params.len(), params.len());
         for (param, (name, ty)) in schema.params.iter().zip(params) {
             assert_eq!(

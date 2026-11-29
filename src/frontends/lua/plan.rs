@@ -282,6 +282,8 @@ pub enum CompilerOp {
     AllocUserdataLocal,
     SetNumberUserdata,
     InstallUserdataGc,
+    AllocFinalizableUserdataLocal,
+    CollectPendingFinalizers,
 }
 
 impl CompilerOp {
@@ -293,6 +295,8 @@ impl CompilerOp {
             Self::AllocUserdataLocal => "alloc_userdata_local",
             Self::SetNumberUserdata => "set_number_userdata",
             Self::InstallUserdataGc => "install_userdata_gc",
+            Self::AllocFinalizableUserdataLocal => "alloc_finalizable_userdata_local",
+            Self::CollectPendingFinalizers => "collect_pending_finalizers",
         }
     }
 }
@@ -475,6 +479,22 @@ pub fn s1a_profile() -> &'static Profile {
                     HostTypeSchema::Float,
                 ),
             ),
+            (
+                CompilerOp::AllocFinalizableUserdataLocal,
+                spec(
+                    "lua_internal::alloc_finalizable_userdata_local",
+                    &[("id", HostTypeSchema::Float)],
+                    HostTypeSchema::Null,
+                ),
+            ),
+            (
+                CompilerOp::CollectPendingFinalizers,
+                spec(
+                    "lua_internal::collect_pending_finalizers",
+                    &[("id", HostTypeSchema::Float)],
+                    HostTypeSchema::Float,
+                ),
+            ),
         ],
     })
 }
@@ -584,6 +604,7 @@ pub enum ExprPlan {
         callee_span: ast::Span,
         arg_span: ast::Span,
         with_metatable: bool,
+        finalizable: bool,
         alloc: HostCallId,
     },
     UserdataLocal {
@@ -1582,6 +1603,11 @@ pub(super) fn seal_source(
 ) -> Result<PlannedUnit, PlanError> {
     let profile = s1a_profile();
     let unit = analyze_with_caps(source, profile.caps)?;
+    if matches!(unit.chunk().body.stmts.first(), Some(ast::Stmt::Do { body, .. })
+        if body.stmts.iter().any(|stmt| matches!(stmt, ast::Stmt::LocalFunction { .. })))
+    {
+        return userdata_callable::seal_publication(&unit, catalog, profile);
+    }
     if let Some(ast::Stmt::LocalFunction { func, .. }) = unit
         .chunk()
         .body
@@ -2019,6 +2045,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             callee_span: *callee_span,
             arg_span: *false_span,
             with_metatable: false,
+            finalizable: false,
             alloc,
         })
     }
@@ -3562,6 +3589,16 @@ fn validate_sites_and_calls(
                 HostOrigin::Compiler(CompilerOp::InstallUserdataGc),
                 install.write_span,
             )?;
+            if let Some(publish) = &install.publish {
+                mark_call(
+                    unit,
+                    draft,
+                    &mut referenced,
+                    publish.call,
+                    HostOrigin::Compiler(CompilerOp::CollectPendingFinalizers),
+                    publish.span,
+                )?;
+            }
         }
         None => {}
     }
@@ -3860,7 +3897,13 @@ fn mark_block_calls(
                 )?;
             }
             PlanStmt::Local {
-                value: ExprPlan::AllocUserdataLocal { alloc, span, .. },
+                value:
+                    ExprPlan::AllocUserdataLocal {
+                        alloc,
+                        span,
+                        finalizable,
+                        ..
+                    },
                 ..
             } => {
                 mark_call(
@@ -3868,7 +3911,11 @@ fn mark_block_calls(
                     draft,
                     next,
                     *alloc,
-                    HostOrigin::Compiler(CompilerOp::AllocUserdataLocal),
+                    HostOrigin::Compiler(if *finalizable {
+                        CompilerOp::AllocFinalizableUserdataLocal
+                    } else {
+                        CompilerOp::AllocUserdataLocal
+                    }),
                     *span,
                 )?;
             }

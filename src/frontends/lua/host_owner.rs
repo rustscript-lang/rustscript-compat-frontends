@@ -7,10 +7,10 @@ use heap::{GuestClass, HeapError, HeapLimits, LuaHeap, TableRef, UserdataRef};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use vm::{
-    CallOutcome, CallReturn, CallableKind, CallableTarget, HostApiBuilder, HostApiCatalog,
-    HostContext, HostFunctionRegistry, HostFunctionSchema, HostImportSchema, HostOwnedFunction,
-    HostParamSchema, HostTypeSchema, OwnedHostCall, ResourceTypeSchema, TypeSchema, Value, Vm,
-    VmError,
+    CallOutcome, CallReturn, CallableKind, CallableTarget, CallableValue, HostApiBuilder,
+    HostApiCatalog, HostContext, HostFunctionRegistry, HostFunctionSchema, HostImportSchema,
+    HostOwnedFunction, HostParamSchema, HostTypeSchema, OwnedHostCall, ResourceTypeSchema,
+    TypeSchema, Value, Vm, VmError,
 };
 
 pub(crate) const ROOT_LIMIT: u32 = 16;
@@ -38,6 +38,10 @@ fn build_catalog() -> Result<Arc<HostApiCatalog>, String> {
     builder.resource(ResourceTypeSchema::new(
         heap::LuaTableResource::key(),
         "Lua table",
+    ));
+    builder.resource(ResourceTypeSchema::new(
+        heap::LuaUserdataResource::key(),
+        "Lua userdata",
     ));
     for op in Op::ALL {
         builder.function(op.schema());
@@ -134,10 +138,12 @@ enum Op {
     SetNumberUserdata,
     UserdataRawEqualNumber,
     InstallUserdataGc,
+    AllocFinalizableUserdataLocal,
+    CollectPendingFinalizers,
 }
 
 impl Op {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 14] = [
         Self::NewTable,
         Self::SetEdge,
         Self::SetMetatable,
@@ -150,6 +156,8 @@ impl Op {
         Self::SetNumberUserdata,
         Self::UserdataRawEqualNumber,
         Self::InstallUserdataGc,
+        Self::AllocFinalizableUserdataLocal,
+        Self::CollectPendingFinalizers,
     ];
 
     fn name(self) -> &'static str {
@@ -166,6 +174,8 @@ impl Op {
             Self::SetNumberUserdata => "lua_internal::set_number_userdata",
             Self::UserdataRawEqualNumber => "lua_internal::userdata_rawequal_number",
             Self::InstallUserdataGc => "lua_internal::install_userdata_gc",
+            Self::AllocFinalizableUserdataLocal => "lua_internal::alloc_finalizable_userdata_local",
+            Self::CollectPendingFinalizers => "lua_internal::collect_pending_finalizers",
         }
     }
 
@@ -197,7 +207,10 @@ impl Op {
             Self::ReturnScalar => (&[("value", Unknown)], Unknown),
             Self::RawGetObject => (&[("owner", Unknown), ("key", Unknown)], Unknown),
             Self::NextIsEmpty => (&[("owner", Unknown)], Bool),
-            Self::AllocUserdataLocal => (&[("id", Float)], Null),
+            Self::AllocUserdataLocal | Self::AllocFinalizableUserdataLocal => {
+                (&[("id", Float)], Null)
+            }
+            Self::CollectPendingFinalizers => (&[("id", Float)], Float),
             Self::SetNumberUserdata => (userdata_access, Null),
             Self::UserdataRawEqualNumber => (userdata_access, Bool),
             Self::InstallUserdataGc => (finalizer, Null),
@@ -225,6 +238,10 @@ impl HostOwnedFunction for Adapter {
             install_userdata_gc(vm, id, metatable, finalizer)?;
             return Ok(CallOutcome::Return(CallReturn::one(Value::Null)));
         }
+        if let (Op::CollectPendingFinalizers, [id]) = (self.op, args.as_slice()) {
+            let value = collect_pending_finalizers(vm, id)?;
+            return Ok(CallOutcome::Return(CallReturn::one(value)));
+        }
         let mut host = vm.host_context();
         let collection = runtime_collection(&mut host)?;
         let value = match (self.op, args.as_slice()) {
@@ -236,6 +253,9 @@ impl HostOwnedFunction for Adapter {
             (Op::RawGetObject, [owner, key]) => raw_get_object(&host, owner, key)?,
             (Op::NextIsEmpty, [owner]) => next_is_empty(&host, owner)?,
             (Op::AllocUserdataLocal, [id]) => alloc_userdata_local(&mut host, id)?,
+            (Op::AllocFinalizableUserdataLocal, [id]) => {
+                alloc_finalizable_userdata_local(&mut host, id)?
+            }
             (Op::SetNumberUserdata, [table, Value::Float(key), id]) => {
                 set_number_userdata(&mut host, table, *key, id)?
             }
@@ -297,16 +317,35 @@ pub(crate) fn userdata_local_tokens<'a>(
 }
 
 fn alloc_userdata_local(host: &mut HostContext<'_>, id: &Value) -> Result<Value, VmError> {
+    alloc_userdata(host, id, |host| {
+        heap::with_heap(host, |heap| {
+            let token = heap.alloc_userdata()?;
+            heap.require_userdata(token)?;
+            Ok(token)
+        })
+    })
+}
+
+fn alloc_finalizable_userdata_local(
+    host: &mut HostContext<'_>,
+    id: &Value,
+) -> Result<Value, VmError> {
+    alloc_userdata(host, id, |host| {
+        heap::require_no_userdata_reservation(host)?;
+        heap::publish_userdata(host)
+    })
+}
+
+fn alloc_userdata(
+    host: &mut HostContext<'_>,
+    id: &Value,
+    issue: impl FnOnce(&mut HostContext<'_>) -> Result<UserdataRef, HeapError>,
+) -> Result<Value, VmError> {
     let id = userdata_id(id)?;
     if userdata_locals(host)?.0.contains_key(&id) {
         return Err(fault("duplicate userdata local allocation"));
     }
-    let token = heap::with_heap(host, |heap| {
-        let token = heap.alloc_userdata()?;
-        heap.require_userdata(token)?;
-        Ok(token)
-    })
-    .map_err(heap_fault)?;
+    let token = issue(host).map_err(heap_fault)?;
     host.scope_state_mut::<UserdataLocals>()
         .ok_or_else(|| fault("Lua userdata locals are not installed"))?
         .0
@@ -337,6 +376,22 @@ fn install_userdata_gc(
     let Value::Callable(callable) = finalizer else {
         return Err(fault("userdata finalizer requires a callable"));
     };
+    require_issued_finalizer(vm, callable)?;
+    let mut host = vm.host_context();
+    let heap = checked_heap(&host)?;
+    let userdata = checked_userdata_local(&host, heap, id)?;
+    let metatable = checked_table(
+        heap,
+        metatable,
+        "userdata finalizer requires an issued Lua metatable",
+    )?;
+    heap::with_heap(&mut host, |heap| {
+        heap.install_userdata_gc(userdata, metatable, Arc::clone(callable))
+    })
+    .map_err(heap_fault)
+}
+
+fn require_issued_finalizer(vm: &Vm, callable: &Arc<CallableValue>) -> Result<(), VmError> {
     let program = vm.program();
     let valid = callable.kind == CallableKind::FunctionItem
         && callable.env.is_none()
@@ -362,18 +417,41 @@ fn install_userdata_gc(
             "userdata finalizer requires the VM-issued zero-capture function",
         ));
     }
+    Ok(())
+}
+
+fn collect_pending_finalizers(vm: &mut Vm, id: &Value) -> Result<Value, VmError> {
+    let (publication, callable) = {
+        let mut host = vm.host_context();
+        if matches!(runtime_collection(&mut host)?, Collection::Disabled) {
+            return Err(fault("finalizer collection is disabled"));
+        }
+        let heap = checked_heap(&host)?;
+        let userdata = checked_userdata_local(&host, heap, id)?;
+        if userdata_locals(&host)?.0.len() != 1 {
+            return Err(fault(
+                "finalizer collection requires one issued userdata local",
+            ));
+        }
+        let publication =
+            heap::FinalizerPublication::preflight(&host, userdata).map_err(heap_fault)?;
+        let callable = heap
+            .closure_callable(publication.closure())
+            .map_err(heap_fault)?;
+        (publication, callable)
+    };
+    require_issued_finalizer(vm, &callable)?;
+    drop(callable);
+
     let mut host = vm.host_context();
-    let heap = checked_heap(&host)?;
-    let userdata = checked_userdata_local(&host, heap, id)?;
-    let metatable = checked_table(
-        heap,
-        metatable,
-        "userdata finalizer requires an issued Lua metatable",
-    )?;
-    heap::with_heap(&mut host, |heap| {
-        heap.install_userdata_gc(userdata, metatable, Arc::clone(callable))
-    })
-    .map_err(heap_fault)
+    if !matches!(
+        heap::collect_pending_finalizers(&mut host).map_err(heap_fault)?,
+        heap::PublishedBoundary::Published { .. }
+    ) {
+        return Err(fault("finalizer collection did not stop at Published"));
+    }
+    let count = publication.observe(&host).map_err(heap_fault)?;
+    Ok(Value::Float(count as f64))
 }
 
 fn set_number_userdata(

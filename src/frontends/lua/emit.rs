@@ -344,6 +344,25 @@ impl<'a> Emitter<'a> {
                     None,
                 )?;
                 self.push_ignored(expr, self.line(install.write_span)?)?;
+                if let Some(publish) = &install.publish {
+                    let line = self.line(publish.span)?;
+                    let count = self
+                        .builder
+                        .alloc_local_named("__published_count")
+                        .map_err(|e| EmitError::Builder(e.message))?;
+                    let expr = self.call_expr(
+                        self.call(publish.call)?,
+                        vec![binding_literal(plan.caller)],
+                        None,
+                    )?;
+                    self.stmts
+                        .push(bind(count, Some(TypeSchema::Float), expr, line));
+                    self.stmts.push(require(
+                        Expr::Eq(Box::new(Expr::Var(count)), Box::new(Expr::Float(1.0))),
+                        line,
+                    ));
+                    self.instructions += 2;
+                }
             }
         }
 
