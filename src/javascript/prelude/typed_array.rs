@@ -64,6 +64,7 @@ impl Element {
         match self {
             Self::Uint8 => Some("JavaScript Uint8Array quota handling"),
             Self::Int8 => Some("JavaScript Int8Array quota handling"),
+            Element::Uint8Clamped => Some("JavaScript Uint8ClampedArray quota handling"),
             _ => None,
         }
     }

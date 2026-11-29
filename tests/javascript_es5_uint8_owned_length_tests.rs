@@ -1,4 +1,4 @@
-//! Owned-length `new Uint8Array(length)` and `new Int8Array(length)` interpreter receipts.
+//! Owned-length interpreter receipts for `Uint8Array`, `Int8Array` and `Uint8ClampedArray`.
 //!
 //! The admitted route allocates a fresh kind-7 byte backing and a kind-8 view
 //! directly from the typed-array helper: the ArrayBuffer constructor entry is
@@ -133,6 +133,155 @@ fn u8_owned_length_basic_interpreter() {
         zeros && attributes && identity && independent && shared && prototype;
     "#,
     ));
+}
+
+#[test]
+fn u8clamped_owned_length_storage() {
+    assert_eq!(run_number("new Uint8ClampedArray(4).length;"), 4.0);
+    assert!(run_bool(
+        r#"
+        var a = new Uint8ClampedArray(4);
+        var b = new Uint8ClampedArray(4);
+        var backing = a.buffer;
+        if (a.length !== 4 || a.byteLength !== 4 || a.byteOffset !== 0) throw "view bounds";
+        if (backing.byteLength !== 4 || a.buffer !== backing || b.buffer === backing) throw "owned backing";
+        if (Object.getPrototypeOf(a) !== Uint8ClampedArray.prototype) throw "prototype";
+        if (a.constructor !== Uint8ClampedArray) throw "constructor";
+        if (a[0] !== 0 || a[1] !== 0 || a[2] !== 0 || a[3] !== 0) throw "zero fill";
+        a[0] = 128.5;
+        a[1] = 127.5;
+        a[2] = -1;
+        a[3] = 256;
+        if (a[0] !== 128 || a[1] !== 128 || a[2] !== 0 || a[3] !== 255) throw "clamped write";
+        var bytes = new Uint8Array(backing);
+        if (bytes[0] !== 128 || bytes[3] !== 255 || b[3] !== 0) throw "shared versus owned bytes";
+        var window = new Uint8ClampedArray(backing, 1, 2);
+        if (window[0] !== 128 || window.byteOffset !== 1 || window.length !== 2) throw "shared window";
+        bytes[2] = 73;
+        window[1] === 73 && a[2] === 73;
+    "#,
+    ));
+}
+
+#[test]
+fn u8clamped_owned_length_conversion() {
+    assert!(run_bool(
+        r#"
+        function len(x) { return new Uint8ClampedArray(x).length; }
+        if (new Uint8ClampedArray().length !== 0 || len(undefined) !== 0) throw "missing or undefined";
+        if (len(null) !== 0 || len(NaN) !== 0) throw "null or NaN";
+        if (len(true) !== 1 || len(false) !== 0) throw "boolean";
+        if (len(" 4 ") !== 4 || len("junk") !== 0) throw "string";
+        if (len(2.9) !== 2 || len(-0.9) !== 0) throw "truncate";
+        var C = Uint8ClampedArray;
+        var tail = {n: 0, valueOf: function() { "use strict"; this.n = this.n + 1; return 32769; }};
+        var order = 0;
+        var v = new C((order = order * 10 + 2), (order = order * 10 + 3, tail));
+        if (v.buffer.byteLength !== 2 || order !== 23 || tail.n !== 0) throw "actual order";
+        var hit = 0;
+        try { new C(1073741824); } catch (wide) {
+            if (wide.name === "RangeError" && wide.message === "invalid array index") hit = hit + 1;
+        }
+        try { new C(tail); } catch (object) {
+            if (object.name === "TypeError" && object.message === "unsupported object class") hit = hit + 2;
+        }
+        var callable = function(){};
+        try { new C(callable); } catch (error) {
+            if (error.name === "TypeError" && error.message === "unsupported object class") hit = hit + 4;
+        }
+        hit === 7 && tail.n === 0;
+    "#,
+    ));
+}
+
+const U8CLAMPED_CATCH_QUOTA: &str = r#"
+    function f() {
+        var C = Uint8ClampedArray;
+        try { throw 32769; }
+        catch (NaN) {
+            try { return new C(NaN, 0).length; } catch (e) { return -1; }
+        }
+    }
+"#;
+
+#[test]
+fn u8clamped_owned_length_quota_catalog() {
+    for source in [
+        U8CLAMPED_CATCH_QUOTA,
+        "function f(x){ return new Uint8ClampedArray(32769, x); }",
+        "function f(x){ return new Uint8ClampedArray(x); }",
+    ] {
+        let error = compile_without_throw_adapter(source)
+            .expect_err("reachable Uint8ClampedArray owned quota must require the fatal adapter");
+        assert!(
+            error.contains("typescript::throw_error"),
+            "{source}: {error}"
+        );
+        assert!(
+            error.contains("JavaScript Uint8ClampedArray quota handling"),
+            "{source}: {error}"
+        );
+    }
+    let safe_unknown_tail =
+        "function f(x){ return new Uint8ClampedArray(4, x).buffer.byteLength; }";
+    for source in [
+        safe_unknown_tail,
+        "function f(x){ return new Uint8ClampedArray(32768.9, x).length; }",
+        "function f(){ return new Uint8ClampedArray(1073741824).length; }",
+        "function f(Uint8ClampedArray, x){ try { new Uint8ClampedArray(x); } catch (e) { return e.name; } }",
+    ] {
+        parse_without_throw_adapter(source)
+            .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
+    }
+    compile_without_throw_adapter(safe_unknown_tail).unwrap();
+}
+
+#[test]
+fn u8clamped_owned_length_quota_runtime() {
+    // The pinned MicroQuickJS accepts 32769; Compat's byte cap is intentional.
+    assert_host_quota(&format!("{U8CLAMPED_CATCH_QUOTA}\nf();"));
+    assert!(run_bool(
+        r#"
+        var v = new Uint8ClampedArray(32768);
+        if (v.length !== 32768 || v.byteLength !== 32768) throw "view limit";
+        if (v.buffer.byteLength !== 32768 || v.byteOffset !== 0) throw "backing limit";
+        v[0] === 0 && v[32767] === 0;
+    "#,
+    ));
+    owned_quota_observer_probe("new Uint8ClampedArray(32769);");
+}
+
+#[test]
+fn u8clamped_owned_length_gc() {
+    static OBS: OwnedGcObserver = OwnedGcObserver { element: 3 };
+    let source = r#"
+        var v = new Uint8ClampedArray(4);
+        Object.setPrototypeOf(v, Object.create(Uint8ClampedArray.prototype));
+        Object.getPrototypeOf(v).inherited = {value: 13};
+        v["01"] = {value: 14};
+        v[0] = 168.9;
+        var n = v.length;
+        if (v.inherited.value !== 13) throw "view prototype lost after collection";
+        if (v["01"].value !== 14) throw "view named value lost after collection";
+        v[1] = 256;
+        n === 4 && v[0] === 169 && v[1] === 255 &&
+            v[2] === 0 && v[3] === 0 && v.buffer.byteLength === 4;
+    "#;
+    with_big_stack(|| {
+        let mut machine = probe_vm_with_observer(source, &OBS, "owned-length-gc");
+        assert_eq!(
+            machine.run().expect("Uint8ClampedArray GC probe must halt"),
+            vm::VmStatus::Halted
+        );
+        let Some(vm::Value::Map(map)) = machine.stack().last() else {
+            panic!("missing Boolean box");
+        };
+        assert_eq!(
+            map.get(&vm::Value::string("flag")),
+            Some(&vm::Value::Bool(true))
+        );
+        owned_broken_root_probe(source);
+    });
 }
 
 const I8_OWNED_STORAGE: &str = r#"
