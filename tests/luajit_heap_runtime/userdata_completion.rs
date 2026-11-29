@@ -57,7 +57,7 @@ fn audit_imports(p: &Program) {
         let schema = schema.as_ref().unwrap();
         assert_eq!(schema.name, name);
         assert_eq!(schema.return_type, result);
-        assert_eq!(schema.fingerprint.as_u64(), 0x7061_6440_ef1f_5866);
+        assert_eq!(schema.fingerprint.as_u64(), 0x90e8_2e98_c4dc_f083);
         assert_eq!(schema.params.len(), params.len());
         for (param, (label, ty)) in schema.params.iter().zip(params) {
             assert_eq!(

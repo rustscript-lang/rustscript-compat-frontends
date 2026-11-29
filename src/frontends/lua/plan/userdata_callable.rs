@@ -61,12 +61,14 @@ pub(crate) struct FinalizerHandoff {
 pub(crate) struct FinalizerInvoke {
     pub issue: HostCallId,
     pub span: Span,
+    pub complete: Option<(HostCallId, Span)>,
 }
 
 #[derive(Clone, Copy)]
 struct FinalizerMarkers {
     handoff: Span,
     invoke: Option<Span>,
+    complete: Option<Span>,
 }
 
 /// Compiler-owned Result for the only protected exit in this seal.
@@ -277,6 +279,7 @@ pub(super) fn seal_handoff<'a>(
         Some(FinalizerMarkers {
             handoff: *marker,
             invoke: None,
+            complete: None,
         }),
     )
 }
@@ -286,55 +289,110 @@ pub(super) fn seal_invocation<'a>(
     catalog: &'a HostApiCatalog,
     profile: &'a Profile,
 ) -> Result<PlannedUnit, PlanError> {
+    seal_invocation_stage(unit, catalog, profile, false)
+}
+
+pub(super) fn seal_finalizer_completion<'a>(
+    unit: &'a Unit<'a>,
+    catalog: &'a HostApiCatalog,
+    profile: &'a Profile,
+) -> Result<PlannedUnit, PlanError> {
+    seal_invocation_stage(unit, catalog, profile, true)
+}
+
+#[cfg(test)]
+#[test]
+fn completion_seal_is_distinct_from_earlier_seals() {
+    let profile = s1a_profile();
+    let catalog = Default::default();
+    let completion = analyze_with_caps(
+        include_str!("../../../../tests/fixtures/luajit/strict-userdata/finalizer-complete.lua"),
+        profile.caps,
+    )
+    .unwrap();
+    for error in [
+        seal_publication(&completion, &catalog, profile).unwrap_err(),
+        seal_handoff(&completion, &catalog, profile).unwrap_err(),
+        seal_invocation(&completion, &catalog, profile).unwrap_err(),
+    ] {
+        assert!(matches!(
+            error.kind,
+            PlanErrorKind::UnsupportedStatement { .. }
+        ));
+    }
+    for earlier in [
+        include_str!("../../../../tests/fixtures/luajit/strict-userdata/finalizer-publish.lua"),
+        include_str!("../../../../tests/fixtures/luajit/strict-userdata/finalizer-handoff.lua"),
+        include_str!("../../../../tests/fixtures/luajit/strict-userdata/finalizer-invoke.lua"),
+    ] {
+        let unit = analyze_with_caps(earlier, profile.caps).unwrap();
+        let error = seal_finalizer_completion(&unit, &catalog, profile).unwrap_err();
+        assert!(matches!(
+            error.kind,
+            PlanErrorKind::UnsupportedStatement { .. }
+        ));
+    }
+}
+
+fn seal_invocation_stage<'a>(
+    unit: &'a Unit<'a>,
+    catalog: &'a HostApiCatalog,
+    profile: &'a Profile,
+    completion: bool,
+) -> Result<PlannedUnit, PlanError> {
     let root = &unit.chunk().body;
     let mut host = Planner::new(unit, catalog, profile, 0);
     let [
         Stmt::Do { span, body },
         Stmt::Call { span: stmt, call },
-        Stmt::Do {
-            span: handoff,
-            body: empty,
-        },
-        Stmt::Do {
-            span: invoke,
-            body: nested,
-        },
+        handoff,
+        invoke,
+        rest @ ..,
         finish @ Stmt::Return { .. },
     ] = root.stmts.as_slice()
     else {
         return Err(host.unsupported_stmt(root.span, "scoped finalizer invocation"));
     };
-    if !empty.stmts.is_empty() {
-        return Err(host.unsupported_stmt(*handoff, "empty finalizer handoff marker"));
-    }
-    let [
-        Stmt::Do {
-            span: inner,
-            body: inner_empty,
-        },
-    ] = nested.stmts.as_slice()
-    else {
-        return Err(host.unsupported_stmt(*invoke, "nested finalizer invocation marker"));
+    let handoff = empty_do_marker(&mut host, handoff, 1)?;
+    let invoke = empty_do_marker(&mut host, invoke, 2)?;
+    let complete = match (completion, rest) {
+        (false, []) => None,
+        (true, [marker]) => Some(empty_do_marker(&mut host, marker, 3)?),
+        _ => return Err(host.unsupported_stmt(root.span, "exact finalizer continuation")),
     };
-    if !inner_empty.stmts.is_empty() {
-        return Err(host.unsupported_stmt(*inner, "empty nested invocation marker"));
-    }
-    for block in [empty, nested, inner_empty] {
-        host.budget.add_block(profile.caps, block.span, unit)?;
-    }
-    for span in [*handoff, *invoke, *inner] {
-        node(&mut host, span)?;
-    }
     seal_scoped_finalizer(
         host,
         (*span, body),
         (*stmt, call),
         finish,
         Some(FinalizerMarkers {
-            handoff: *handoff,
-            invoke: Some(*invoke),
+            handoff,
+            invoke: Some(invoke),
+            complete,
         }),
     )
+}
+
+fn empty_do_marker(
+    host: &mut Planner<'_, '_>,
+    stmt: &Stmt,
+    depth: usize,
+) -> Result<Span, PlanError> {
+    let here = stmt_span(stmt);
+    let Stmt::Do { span, body } = stmt else {
+        return Err(host.unsupported_stmt(here, "nested empty finalizer marker"));
+    };
+    match (depth, body.stmts.as_slice()) {
+        (1, []) => {}
+        (2.., [inner]) => {
+            empty_do_marker(host, inner, depth - 1)?;
+        }
+        _ => return Err(host.unsupported_stmt(here, "nested empty finalizer marker")),
+    }
+    host.budget
+        .add_block(host.profile.caps, body.span, host.unit)?;
+    node(host, *span)?;
+    Ok(*span)
 }
 
 fn seal_scoped_finalizer<'a>(
@@ -608,6 +666,7 @@ fn seal_callable<'a>(
             let handoff = if let Some(FinalizerMarkers {
                 handoff: span,
                 invoke,
+                complete,
             }) = handoff
             {
                 host.budget.add_call_site(profile.caps, span, unit)?;
@@ -619,9 +678,21 @@ fn seal_callable<'a>(
                         host.add_instruction(span)?;
                         host.budget.add_local(profile.caps, span, unit)?;
                     }
+                    let issue = host.compiler_call(CompilerOp::IssueRootedFinalizer, span)?;
+                    let complete = if let Some(at) = complete {
+                        host.budget.add_call_site(profile.caps, at, unit)?;
+                        host.add_instruction(at)?;
+                        Some((
+                            host.compiler_call(CompilerOp::CompleteRootedFinalizer, at)?,
+                            at,
+                        ))
+                    } else {
+                        None
+                    };
                     Some(FinalizerInvoke {
-                        issue: host.compiler_call(CompilerOp::IssueRootedFinalizer, span)?,
+                        issue,
                         span,
+                        complete,
                     })
                 } else {
                     None

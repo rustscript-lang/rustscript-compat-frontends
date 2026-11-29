@@ -91,6 +91,24 @@ enum FinalizerState {
         frame: heap::RootFrameId,
     },
     DispatchIssued,
+    CompletionIssued {
+        local: u32,
+        publication: heap::FinalizerPublication,
+        action: heap::TakenPendingFinalizer,
+        frame: heap::RootFrameId,
+        site: CompletionSite,
+    },
+    Completed,
+}
+
+#[derive(Clone, Copy)]
+struct CompletionSite {
+    // The proof ties these to the completion call when issuing the loan.
+    _callable_slot: u8,
+    _call_value_ip: usize,
+    result_slot: u8,
+    _import: u16,
+    return_ip: usize,
 }
 
 // Neither the parent nor the sibling heap can mint construction authority.
@@ -159,10 +177,11 @@ enum Op {
     CollectPendingFinalizers,
     FinishFinalizerHandoff,
     IssueRootedFinalizer,
+    CompleteRootedFinalizer,
 }
 
 impl Op {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::NewTable,
         Self::SetEdge,
         Self::SetMetatable,
@@ -179,6 +198,7 @@ impl Op {
         Self::CollectPendingFinalizers,
         Self::FinishFinalizerHandoff,
         Self::IssueRootedFinalizer,
+        Self::CompleteRootedFinalizer,
     ];
 
     fn name(self) -> &'static str {
@@ -199,6 +219,7 @@ impl Op {
             Self::CollectPendingFinalizers => "lua_internal::collect_pending_finalizers",
             Self::FinishFinalizerHandoff => "lua_internal::finish_finalizer_handoff",
             Self::IssueRootedFinalizer => "lua_internal::issue_rooted_finalizer",
+            Self::CompleteRootedFinalizer => "lua_internal::complete_rooted_finalizer",
         }
     }
 
@@ -241,6 +262,7 @@ impl Op {
                     result: Box::new(Bytes),
                 },
             ),
+            Self::CompleteRootedFinalizer => (&[("id", Float), ("result", Bytes)], Null),
             Self::SetNumberUserdata => (userdata_access, Null),
             Self::UserdataRawEqualNumber => (userdata_access, Bool),
             Self::InstallUserdataGc => (finalizer, Null),
@@ -281,6 +303,10 @@ impl HostOwnedFunction for Adapter {
             return Ok(CallOutcome::Return(CallReturn::one(Value::Callable(
                 callable,
             ))));
+        }
+        if let (Op::CompleteRootedFinalizer, [id, result]) = (self.op, args.as_slice()) {
+            complete_rooted_finalizer(vm, id, result)?;
+            return Ok(CallOutcome::Return(CallReturn::one(Value::Null)));
         }
         let mut host = vm.host_context();
         let collection = runtime_collection(&mut host)?;
@@ -510,7 +536,12 @@ fn finish_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
             {
                 (expected, publication)
             }
-            Some(FinalizerState::HandedOff { .. } | FinalizerState::DispatchIssued) => {
+            Some(
+                FinalizerState::HandedOff { .. }
+                | FinalizerState::DispatchIssued
+                | FinalizerState::CompletionIssued { .. }
+                | FinalizerState::Completed,
+            ) => {
                 return Err(fault("finalizer already handed off"));
             }
             _ => return Err(fault("handoff requires a matching publication")),
@@ -556,7 +587,7 @@ fn finish_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
 
 fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>, VmError> {
     let id_local = userdata_id(id)?;
-    let callable = {
+    let (callable, local, publication, action, frame) = {
         let host = vm.host_context();
         let (local, publication, action, frame) = match host
             .scope_state::<RuntimeState>()
@@ -568,7 +599,11 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
                 action,
                 frame,
             }) => (local, publication, action, frame),
-            Some(FinalizerState::DispatchIssued) => {
+            Some(
+                FinalizerState::DispatchIssued
+                | FinalizerState::CompletionIssued { .. }
+                | FinalizerState::Completed,
+            ) => {
                 return Err(fault("finalizer dispatch already issued"));
             }
             _ => return Err(fault("dispatch requires a finalizer handoff")),
@@ -583,19 +618,38 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
         {
             return Err(fault("dispatch requires the handed-off closure action"));
         }
-        publication
+        let callable = publication
             .rooted_callable(&host, frame)
-            .map_err(heap_fault)?
+            .map_err(heap_fault)?;
+        (callable, local, publication, action, frame)
     };
     if vm.program().root_callable_bindings.len() != 1 {
         return Err(fault("dispatch requires one VM-issued root callable"));
     }
     require_issued_finalizer(vm, &callable)?;
     require_finalizer_dispatch(vm, id)?;
+    let state = if let Some(import) = vm
+        .program()
+        .imports
+        .iter()
+        .position(|import| import.name == Op::CompleteRootedFinalizer.name())
+    {
+        let site = completion_site(vm, id, import)
+            .ok_or_else(|| fault("dispatch requires the sealed finalizer result consumer"))?;
+        FinalizerState::CompletionIssued {
+            local,
+            publication,
+            action,
+            frame,
+            site,
+        }
+    } else {
+        FinalizerState::DispatchIssued
+    };
     vm.host_context()
         .scope_state_mut::<RuntimeState>()
         .expect("dispatch requires an installed owner")
-        .finalizer = FinalizerState::DispatchIssued;
+        .finalizer = state;
     Ok(callable)
 }
 
@@ -624,6 +678,145 @@ fn require_finalizer_dispatch(vm: &Vm, id: &Value) -> Result<(), VmError> {
         return Ok(());
     }
     Err(fault("dispatch requires the staged rooted CallValue"))
+}
+
+// Called after the existing dispatch-prefix check. In the completion
+// artifact, certify the straight-line dataflow from that CallValue to the
+// owned consumer. Core may schedule synthetic local clears between uses.
+fn completion_site(vm: &Vm, id: &Value, import: usize) -> Option<CompletionSite> {
+    let program = vm.program();
+    let [child] = program.script_functions.as_slice() else {
+        return None;
+    };
+    let import = u16::try_from(import).ok()?;
+    let start = vm.ip();
+    let code = program.code.get(start..child.entry_ip as usize)?;
+    let callable_slot = *code.get(1)?;
+    let mut tail = code.get(11..)?;
+    skip_finalizer_clears(program, &mut tail, None)?;
+    let [store, result_slot, rest @ ..] = tail else {
+        return None;
+    };
+    if *store != OpCode::Stloc as u8 {
+        return None;
+    }
+    let result_slot = *result_slot;
+    tail = rest;
+    skip_finalizer_clears(program, &mut tail, Some(result_slot))?;
+    let [ldc, a, b, c, d, rest @ ..] = tail else {
+        return None;
+    };
+    if *ldc != OpCode::Ldc as u8
+        || program
+            .constants
+            .get(u32::from_le_bytes([*a, *b, *c, *d]) as usize)
+            != Some(id)
+    {
+        return None;
+    }
+    tail = rest;
+    skip_finalizer_clears(program, &mut tail, Some(result_slot))?;
+    let [load, src, rest @ ..] = tail else {
+        return None;
+    };
+    if *load != OpCode::Ldloc as u8 || *src != result_slot {
+        return None;
+    }
+    tail = rest;
+    skip_finalizer_clears(program, &mut tail, Some(result_slot))?;
+    let [call, lo, hi, argc, rest @ ..] = tail else {
+        return None;
+    };
+    if *call != OpCode::Call as u8 || u16::from_le_bytes([*lo, *hi]) != import || *argc != 2 {
+        return None;
+    }
+    Some(CompletionSite {
+        _callable_slot: callable_slot,
+        _call_value_ip: start + 9,
+        result_slot,
+        _import: import,
+        return_ip: start + (code.len() - rest.len()),
+    })
+}
+
+fn skip_finalizer_clears(
+    program: &vm::Program,
+    tail: &mut &[u8],
+    protected_slot: Option<u8>,
+) -> Option<()> {
+    while let [ldc, a, b, c, d, store, dst, rest @ ..] = *tail {
+        if *ldc != OpCode::Ldc as u8
+            || *store != OpCode::Stloc as u8
+            || program
+                .constants
+                .get(u32::from_le_bytes([*a, *b, *c, *d]) as usize)
+                != Some(&Value::Null)
+        {
+            break;
+        }
+        if Some(*dst) == protected_slot {
+            return None;
+        }
+        *tail = rest;
+    }
+    Some(())
+}
+
+fn complete_rooted_finalizer(vm: &mut Vm, id: &Value, result: &Value) -> Result<(), VmError> {
+    let (local, publication, action, frame, site) = match vm
+        .host_context()
+        .scope_state::<RuntimeState>()
+        .map(|state| state.finalizer)
+    {
+        Some(FinalizerState::CompletionIssued {
+            local,
+            publication,
+            action,
+            frame,
+            site,
+        }) => (local, publication, action, frame, site),
+        Some(FinalizerState::Completed) => return Err(fault("finalizer already completed")),
+        _ => return Err(fault("completion requires a finalizer dispatch")),
+    };
+    if vm.call_depth() != 1 || vm.ip() != site.return_ip {
+        return Err(fault("completion requires the recorded root call site"));
+    }
+    if userdata_id(id)? != local {
+        return Err(fault("completion requires the dispatched userdata ID"));
+    }
+    if !matches!(result, Value::Bytes(bytes) if bytes.as_slice() == [1, 2, 2, 0, 0, 255]) {
+        return Err(fault("completion requires the sealed finalizer envelope"));
+    }
+    if vm.locals().get(usize::from(site.result_slot)) != Some(result) {
+        return Err(fault("completion requires the recorded result slot"));
+    }
+    let mut host = vm.host_context();
+    let heap = checked_heap(&host)?;
+    if checked_userdata_local(&host, heap, id)? != action.userdata
+        || action.userdata != publication.userdata()
+        || action.action != heap::PendingFinalizerAction::Closure(publication.closure())
+        || action.roots_written != 2
+    {
+        return Err(fault("completion requires the dispatched closure action"));
+    }
+    publication
+        .rooted_callable(&host, frame)
+        .map_err(heap_fault)?;
+    // Only the record changes. The frame and its open userdata token are
+    // still owned by the heap; retiring them is a separate operation.
+    host.scope_state_mut::<RuntimeState>()
+        .expect("completion requires an installed owner")
+        .finalizer = FinalizerState::Completed;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn finalizer_completion_state(host: &HostContext<'_>) -> Option<&'static str> {
+    match host.scope_state::<RuntimeState>()?.finalizer {
+        FinalizerState::CompletionIssued { .. } => Some("CompletionIssued"),
+        FinalizerState::Completed => Some("Completed"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

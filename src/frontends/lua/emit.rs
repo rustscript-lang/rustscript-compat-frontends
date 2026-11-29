@@ -376,9 +376,13 @@ impl<'a> Emitter<'a> {
                                 .builder
                                 .alloc_local_named("__rooted_finalizer")
                                 .map_err(|e| EmitError::Builder(e.message))?;
-                            let discarded = self
+                            let result = self
                                 .builder
-                                .alloc_local_named("__finalizer_discard")
+                                .alloc_local_named(if invoke.complete.is_some() {
+                                    "__finalizer_result"
+                                } else {
+                                    "__finalizer_discard"
+                                })
                                 .map_err(|e| EmitError::Builder(e.message))?;
                             let expr = self.call_expr(
                                 self.call(invoke.issue)?,
@@ -395,7 +399,7 @@ impl<'a> Emitter<'a> {
                                 line,
                             ));
                             self.stmts.push(bind(
-                                discarded,
+                                result,
                                 Some(TypeSchema::Bytes),
                                 Expr::LocalCall(
                                     callable,
@@ -406,6 +410,15 @@ impl<'a> Emitter<'a> {
                                 line,
                             ));
                             self.instructions += 2;
+                            if let Some((complete, span)) = invoke.complete {
+                                let expr = self.call_expr(
+                                    self.call(complete)?,
+                                    vec![binding_literal(plan.caller), Expr::Var(result)],
+                                    None,
+                                )?;
+                                self.push_ignored(expr, self.line(span)?)?;
+                                self.instructions += 1;
+                            }
                         }
                     }
                 }

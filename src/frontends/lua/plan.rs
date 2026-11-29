@@ -286,6 +286,7 @@ pub enum CompilerOp {
     CollectPendingFinalizers,
     FinishFinalizerHandoff,
     IssueRootedFinalizer,
+    CompleteRootedFinalizer,
 }
 
 impl CompilerOp {
@@ -301,6 +302,7 @@ impl CompilerOp {
             Self::CollectPendingFinalizers => "collect_pending_finalizers",
             Self::FinishFinalizerHandoff => "finish_finalizer_handoff",
             Self::IssueRootedFinalizer => "issue_rooted_finalizer",
+            Self::CompleteRootedFinalizer => "complete_rooted_finalizer",
         }
     }
 }
@@ -516,6 +518,17 @@ pub fn s1a_profile() -> &'static Profile {
                         params: vec![HostTypeSchema::Float],
                         result: Box::new(HostTypeSchema::Bytes),
                     },
+                ),
+            ),
+            (
+                CompilerOp::CompleteRootedFinalizer,
+                spec(
+                    "lua_internal::complete_rooted_finalizer",
+                    &[
+                        ("id", HostTypeSchema::Float),
+                        ("result", HostTypeSchema::Bytes),
+                    ],
+                    HostTypeSchema::Null,
                 ),
             ),
         ],
@@ -1629,6 +1642,9 @@ pub(super) fn seal_source(
     if matches!(unit.chunk().body.stmts.first(), Some(ast::Stmt::Do { body, .. })
         if body.stmts.iter().any(|stmt| matches!(stmt, ast::Stmt::LocalFunction { .. })))
     {
+        if unit.chunk().body.stmts.len() == 6 {
+            return userdata_callable::seal_finalizer_completion(&unit, catalog, profile);
+        }
         if matches!(unit.chunk().body.stmts.as_slice(), [ast::Stmt::Do { .. }, ast::Stmt::Call { .. }, ast::Stmt::Do { body, .. }, ast::Stmt::Return { .. }] if body.stmts.is_empty())
         {
             return userdata_callable::seal_handoff(&unit, catalog, profile);
@@ -3655,6 +3671,16 @@ fn validate_sites_and_calls(
                             HostOrigin::Compiler(CompilerOp::IssueRootedFinalizer),
                             invoke.span,
                         )?;
+                        if let Some((complete, span)) = invoke.complete {
+                            mark_call(
+                                unit,
+                                draft,
+                                &mut referenced,
+                                complete,
+                                HostOrigin::Compiler(CompilerOp::CompleteRootedFinalizer),
+                                span,
+                            )?;
+                        }
                     }
                 }
             }

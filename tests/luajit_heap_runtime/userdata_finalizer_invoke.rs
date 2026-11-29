@@ -7,7 +7,7 @@ use vm::{BuiltinFunction, CallableValue, JitConfig, OpCode, TypeSchema, VmYieldR
 const ISSUE: &str = "lua_internal::issue_rooted_finalizer";
 const ERR_BYTES: &[u8] = &[1, 2, 2, 0, 0, 255];
 
-fn fixture() -> PathBuf {
+pub(super) fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/luajit/strict-userdata/finalizer-invoke.lua")
 }
@@ -65,7 +65,7 @@ fn invocation_vmbc_has_one_root_callvalue() {
     );
     let schema = program.host_import_schemas()[8].as_ref().unwrap();
     assert_eq!(schema.name, ISSUE);
-    assert_eq!(schema.fingerprint.as_u64(), 0x7061_6440_ef1f_5866);
+    assert_eq!(schema.fingerprint.as_u64(), 0x90e8_2e98_c4dc_f083);
     let [id] = schema.params.as_slice() else {
         panic!("one input")
     };
@@ -219,7 +219,10 @@ fn invocation_vmbc_has_one_root_callvalue() {
     );
 }
 
-fn without_local_clears<'a, 'b>(mut code: &'a [Insn<'b>], program: &Program) -> Vec<&'a Insn<'b>> {
+pub(super) fn without_local_clears<'a, 'b>(
+    mut code: &'a [Insn<'b>],
+    program: &Program,
+) -> Vec<&'a Insn<'b>> {
     let mut out = Vec::new();
     while let [first, rest @ ..] = code {
         if first.op == OpCode::Ldc
@@ -236,7 +239,7 @@ fn without_local_clears<'a, 'b>(mut code: &'a [Insn<'b>], program: &Program) -> 
     out
 }
 
-fn bind(program: Program) -> Vm {
+pub(super) fn bind(program: Program) -> Vm {
     let mut vm = Vm::new_with_jit_config(
         program,
         JitConfig {
@@ -252,7 +255,7 @@ fn bind(program: Program) -> Vm {
     vm
 }
 
-fn pause(vm: &mut Vm, ip: usize, depth: usize) {
+pub(super) fn pause(vm: &mut Vm, ip: usize, depth: usize) {
     for _ in 0..256 {
         assert_eq!(vm.run().unwrap(), VmStatus::Yielded, "target IP {ip:#x}");
         assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
@@ -265,15 +268,15 @@ fn pause(vm: &mut Vm, ip: usize, depth: usize) {
     panic!("no Fuel yield at IP {ip:#x}");
 }
 
-struct Handoff {
-    action: heap::TakenPendingFinalizer,
-    frame: heap::RootFrameId,
+pub(super) struct Handoff {
+    pub(super) action: heap::TakenPendingFinalizer,
+    pub(super) frame: heap::RootFrameId,
     raw: u64,
     closure: heap::ClosureRef,
-    issued: Weak<CallableValue>,
+    pub(super) issued: Weak<CallableValue>,
 }
 
-fn snapshot(vm: &mut Vm) -> Handoff {
+pub(super) fn snapshot(vm: &mut Vm) -> Handoff {
     let slot = vm.program().root_callable_bindings[0].local_slot as usize;
     let Value::Callable(value) = &vm.locals()[slot] else {
         panic!("VM-issued callable")
@@ -295,7 +298,7 @@ fn snapshot(vm: &mut Vm) -> Handoff {
     }
 }
 
-fn assert_rooted(vm: &mut Vm, before: &Handoff, locals: usize) {
+pub(super) fn assert_rooted(vm: &mut Vm, before: &Handoff, locals: usize) {
     let mut host = vm.host_context();
     let userdata = before.action.userdata;
     assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
@@ -457,7 +460,7 @@ fn invocation_seal_refuses_adjacent_source() {
     }
 }
 
-fn checked_program(program: &Program) -> Program {
+pub(super) fn checked_program(program: &Program) -> Program {
     let program = decode_program(&vm::encode_program(program).unwrap()).unwrap();
     validate_program(&program, 0).unwrap();
     program
