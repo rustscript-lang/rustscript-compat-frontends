@@ -1,4 +1,4 @@
-//! Owned-length interpreter receipts for `Uint8Array`, `Int8Array` and `Uint8ClampedArray`.
+//! Owned-length interpreter receipts for the admitted one-byte classes and `Int16Array`.
 //!
 //! The admitted route allocates a fresh kind-7 byte backing and a kind-8 view
 //! directly from the typed-array helper: the ArrayBuffer constructor entry is
@@ -135,6 +135,154 @@ fn u8_owned_length_basic_interpreter() {
     ));
 }
 
+const I16_OWNED_STORAGE: &str = r#"
+    var a = new Int16Array(4);
+    var b = new Int16Array(4);
+    if (a.length !== 4 || a.byteLength !== 8 || a.byteOffset !== 0) throw "view bounds";
+    var backing = a.buffer;
+    if (backing.byteLength !== 8 || backing === b.buffer || a.buffer !== backing) throw "owned backing";
+    if (Object.getPrototypeOf(a) !== Int16Array.prototype || a.constructor !== Int16Array) throw "prototype";
+    if (Object.getPrototypeOf(backing) !== ArrayBuffer.prototype) throw "backing prototype";
+    if (a[0] !== 0 || a[3] !== 0) throw "zero fill";
+    var bytes = new Uint8Array(backing);
+    a[0] = 32768.9;
+    a[1] = -32769.9;
+    if (a[0] !== -32768 || a[1] !== 32767 || b[0] !== 0) throw "signed write";
+    if (bytes[0] !== 0 || bytes[1] !== 128 || bytes[2] !== 255 || bytes[3] !== 127) throw "byte order";
+    var window = new Int16Array(backing, 2, 2);
+    if (window[0] !== 32767 || window.byteOffset !== 2 || window.length !== 2) throw "shared window";
+    bytes[5] = 255;
+    window[1] === -256 && a[2] === -256;
+"#;
+
+#[test]
+fn i16_owned_length_storage() {
+    assert!(run_bool(I16_OWNED_STORAGE));
+}
+
+const I16_OWNED_CONVERSION: &str = r#"
+    function len(x) { return new Int16Array(x).length; }
+    if (new Int16Array().byteLength !== 0 || len(undefined) !== 0) throw "missing or undefined";
+    if (len(null) !== 0 || len(NaN) !== 0) throw "null or NaN";
+    if (len(true) !== 1 || len(false) !== 0) throw "boolean";
+    if (len("4") !== 4 || len("junk") !== 0) throw "string";
+    if (len(2.9) !== 2 || len(-0.9) !== 0) throw "truncate";
+    var C = Int16Array;
+    var tail = {n: 0, valueOf: function() { "use strict"; this.n++; return 16385; }};
+    var order = 0;
+    var v = new C((order = order * 10 + 2), (order = order * 10 + 3, tail));
+    if (v.buffer.byteLength !== 4 || order !== 23 || tail.n !== 0) throw "actual order";
+    var hit = 0;
+    try { new Int16Array(-1); } catch (negative) {
+        if (negative.name === "RangeError" && negative.message === "invalid array index") hit++;
+    }
+    try { new Int16Array(1073741824); } catch (wide) {
+        if (wide.name === "RangeError" && wide.message === "invalid array index") hit++;
+    }
+    hit === 2;
+"#;
+
+#[test]
+fn i16_owned_length_conversion() {
+    assert!(run_bool(I16_OWNED_CONVERSION));
+}
+
+const I16_OWNED_CATCH_QUOTA: &str = r#"
+    function f() {
+        var C = Int16Array;
+        try { throw 16385; }
+        catch (NaN) {
+            try { return new C(NaN, 0).length; } catch (e) { return -1; }
+        }
+    }
+"#;
+
+#[test]
+fn i16_owned_length_quota_catalog() {
+    for source in [
+        "function f(x){ return new Int16Array(16385, x); }",
+        "function f(x){ return new Int16Array(x); }",
+        I16_OWNED_CATCH_QUOTA,
+    ] {
+        let error = parse_without_throw_adapter(source)
+            .expect_err("reachable Int16 owned quota must require the fatal adapter");
+        assert!(
+            error.contains("typescript::throw_error"),
+            "{source}: {error}"
+        );
+        assert!(
+            error.contains("JavaScript Int16Array quota handling"),
+            "{source}: {error}"
+        );
+    }
+    let safe_unknown_tail = "function f(x){ return new Int16Array(16384.9, x).buffer.byteLength; }";
+    for source in [
+        safe_unknown_tail,
+        "function f(){ return new Int16Array(1073741824); }",
+        "function f(){ return new Int16Array(-1); }",
+        "function f(Int16Array, x){ try { new Int16Array(x); } catch (e) { return e.name; } }",
+        "function f(x){ return new Uint16Array(x); }",
+    ] {
+        parse_without_throw_adapter(source)
+            .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
+    }
+    compile_without_throw_adapter(safe_unknown_tail).unwrap();
+}
+
+const I16_OWNED_LIMIT: &str = r#"
+    var v = new Int16Array(16384.9);
+    if (v.length !== 16384 || v.byteLength !== 32768) throw "view limit";
+    if (v.buffer.byteLength !== 32768 || v.byteOffset !== 0) throw "backing limit";
+    if (v[16383] !== 0) throw "zero fill";
+    v[16383] = 65535;
+    v[0] === 0 && v[16383] === -1;
+"#;
+
+#[test]
+fn i16_owned_length_quota_runtime() {
+    // Compat's fatal byte cap is intentional; pinned MicroQuickJS accepts 16385.
+    assert_host_quota(&format!("{I16_OWNED_CATCH_QUOTA}\nf();"));
+    assert!(run_bool(I16_OWNED_LIMIT));
+    owned_quota_observer_probe("new Int16Array(16385);");
+}
+
+const I16_OWNED_GC: &str = r#"
+    var v = new Int16Array(4);
+    Object.setPrototypeOf(v, Object.create(Int16Array.prototype));
+    Object.getPrototypeOf(v).inherited = {value: 13};
+    v["01"] = {value: 14};
+    v[0] = -32599;
+    var n = v.length;
+    if (v.inherited.value !== 13) throw "view prototype lost after collection";
+    if (v["01"].value !== 14) throw "view named value lost after collection";
+    v[1] = 65535;
+    n === 4 && v[0] === -32599 && v[1] === -1 &&
+        v[2] === 0 && v[3] === 0 && v.buffer.byteLength === 8;
+"#;
+
+#[test]
+fn i16_owned_length_gc() {
+    static OBS: OwnedGcObserver = OwnedGcObserver {
+        element: 4,
+        width: 2,
+    };
+    with_big_stack(|| {
+        let mut machine = probe_vm_with_observer(I16_OWNED_GC, &OBS, "owned-length-gc");
+        assert_eq!(
+            machine.run().expect("Int16 GC probe must halt"),
+            vm::VmStatus::Halted
+        );
+        let Some(vm::Value::Map(map)) = machine.stack().last() else {
+            panic!("missing Boolean box");
+        };
+        assert_eq!(
+            map.get(&vm::Value::string("flag")),
+            Some(&vm::Value::Bool(true))
+        );
+        owned_broken_root_probe(I16_OWNED_GC);
+    });
+}
+
 #[test]
 fn u8clamped_owned_length_storage() {
     assert_eq!(run_number("new Uint8ClampedArray(4).length;"), 4.0);
@@ -253,7 +401,10 @@ fn u8clamped_owned_length_quota_runtime() {
 
 #[test]
 fn u8clamped_owned_length_gc() {
-    static OBS: OwnedGcObserver = OwnedGcObserver { element: 3 };
+    static OBS: OwnedGcObserver = OwnedGcObserver {
+        element: 3,
+        width: 1,
+    };
     let source = r#"
         var v = new Uint8ClampedArray(4);
         Object.setPrototypeOf(v, Object.create(Uint8ClampedArray.prototype));
@@ -413,7 +564,10 @@ const I8_OWNED_GC: &str = r#"
 
 #[test]
 fn i8_owned_length_gc() {
-    static OBS: OwnedGcObserver = OwnedGcObserver { element: 2 };
+    static OBS: OwnedGcObserver = OwnedGcObserver {
+        element: 2,
+        width: 1,
+    };
     with_big_stack(|| {
         let mut machine = probe_vm_with_observer(I8_OWNED_GC, &OBS, "owned-length-gc");
         assert_eq!(
@@ -639,6 +793,7 @@ fn reset_machine(machine: &mut vm::Vm) {
 /// allocation exists. A lost backing root fails here, not in a later read.
 struct OwnedGcObserver {
     element: i64,
+    width: i64,
 }
 
 impl vm::SourcePlugin for OwnedGcObserver {
@@ -739,11 +894,17 @@ impl vm::SourcePlugin for OwnedGcObserver {
             check(eq(read_cell(view, 7), E::Int(0))),
             check(eq(read_cell(view, 8), E::Int(4))),
             check(eq(read_cell(view, 9), E::Int(self.element))),
-            check(eq(read_cell(view, 10), E::Int(1))),
-            check(eq(read_cell(backing, 5), E::Int(4))),
+            check(eq(read_cell(view, 10), E::Int(self.width))),
+            check(eq(read_cell(backing, 5), E::Int(4 * self.width))),
             check(eq(read_cell(backing, 6), E::Int(169))),
         ];
-        for offset in 7..10 {
+        // -32599 is 0x80a9; the one-byte fixtures have only the low byte.
+        let mut zero_start = 7;
+        if self.width == 2 {
+            assertions.push(check(eq(read_cell(backing, 7), E::Int(128))));
+            zero_start += 1;
+        }
+        for offset in zero_start..6 + 4 * self.width {
             assertions.push(check(eq(read_cell(backing, offset), E::Float(0.0))));
         }
         implementation.body_stmts.insert(
@@ -872,7 +1033,10 @@ impl vm::SourcePlugin for BrokenRootObserver {
 
 #[test]
 fn u8_owned_length_gc_and_budget() {
-    static OBS: OwnedGcObserver = OwnedGcObserver { element: 1 };
+    static OBS: OwnedGcObserver = OwnedGcObserver {
+        element: 1,
+        width: 1,
+    };
     // The original prototype stays in the chain so the length getter triggers
     // the second measured collection. Only the view retains the new prototype,
     // its named-row storage and its backing. Do not keep guest aliases to them.

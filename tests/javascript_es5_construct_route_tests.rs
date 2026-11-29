@@ -262,11 +262,12 @@ fn a5_caught_array_buffer_length_is_the_guest_range_error() {
 
 #[test]
 fn a6_caught_typed_array_argument_is_the_guest_error() {
-    // All three one-byte owned-length routes reject -1 with the catchable
-    // RangeError "invalid array index". Float64Array still requires a buffer.
+    // Owned-length routes reject -1 with the catchable RangeError
+    // "invalid array index". Float64Array still requires a buffer.
     assert_catch_mask("new Uint8Array(-1);", 5.0);
     assert_catch_mask("new Int8Array(-1);", 5.0);
     assert_catch_mask("new Uint8ClampedArray(-1);", 5.0);
+    assert_catch_mask("new Int16Array(-1);", 5.0);
     assert_catch_mask("new Float64Array(4);", 24.0);
 }
 
@@ -456,6 +457,7 @@ fn c1_typed_array_constructs_use_the_script_throw_channel() {
     for (source, mask) in [
         ("new Uint8Array(-1);", 5.0),
         ("new Int8Array(-1);", 5.0),
+        ("new Int16Array(-1);", 5.0),
         ("new Float64Array(4);", 24.0),
     ] {
         let error = run_error(source);

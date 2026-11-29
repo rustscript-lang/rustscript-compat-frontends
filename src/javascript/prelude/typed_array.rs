@@ -59,17 +59,18 @@ impl Element {
         Self::ALL.into_iter().find(|element| element.name() == name)
     }
 
-    /// Only the two admitted one-byte classes have the owned-length route.
+    /// The explicit set of classes with the owned-length route.
     pub(crate) const fn owned_length_quota_site(self) -> Option<&'static str> {
         match self {
             Self::Uint8 => Some("JavaScript Uint8Array quota handling"),
             Self::Int8 => Some("JavaScript Int8Array quota handling"),
-            Element::Uint8Clamped => Some("JavaScript Uint8ClampedArray quota handling"),
+            Self::Uint8Clamped => Some("JavaScript Uint8ClampedArray quota handling"),
+            Self::Int16 => Some("JavaScript Int16Array quota handling"),
             _ => None,
         }
     }
 
-    const fn width(self) -> i64 {
+    pub(crate) const fn width(self) -> i64 {
         match self {
             Self::Uint8 | Self::Int8 | Self::Uint8Clamped => 1,
             Self::Int16 | Self::Uint16 => 2,
@@ -821,15 +822,13 @@ pub(crate) fn append(
             vec![thrown(var(err)), assign(failed, E::Bool(true), l)],
         )?,
     ];
-    // --- Owned-length `new Uint8Array(length)` / `new Int8Array(length)` ---
     // The first actual is converted exactly once, after every actual
     // expression already evaluated in JS order. Trailing actuals are never
     // read by this path, so their valueOf/toString hooks never run.
     //
-    // Order is load-bearing: the guest index domain is decided before the
-    // host byte quota, so 1073741824 is the catchable RangeError while 32769
-    // is the fatal host error. Both decisions happen before any root frame
-    // or node is reserved.
+    // Check the guest index domain before the width-aware host byte quota.
+    // Both checks precede any root frame or node reservation.
+    let byte_len = e.integer()?;
     let quota_sink = e.temp(T::Null, E::Null)?;
     let quota_failure = match quota_error_host {
         Some(adapter) => vec![assign(
@@ -900,7 +899,12 @@ pub(crate) fn append(
             l,
         ));
         let bytes = super::array_buffer::emit_bytes_allocation(
-            &mut e, len, proto, frame, 0, &mut allocate,
+            &mut e,
+            byte_len,
+            proto,
+            frame,
+            0,
+            &mut allocate,
         )?;
         // The publication committed the backing into frame[0]: it is rooted
         // before the view reservation can collect.
@@ -979,10 +983,17 @@ pub(crate) fn append(
         ),
         invalid_index.clone(),
         vec![branch(
-            lt(E::Float(layout::BYTES_MAX_LENGTH as f64), var(n)),
+            lt(
+                divide(E::Float(layout::BYTES_MAX_LENGTH as f64), num(var(width))),
+                var(n),
+            ),
             quota_failure,
             {
-                let mut success = vec![assign(len, call(e.decode, vec![num(var(n))]), l)];
+                // len counts elements; the backing allocator counts bytes.
+                let mut success = vec![
+                    assign(len, call(e.decode, vec![num(var(n))]), l),
+                    assign(byte_len, mul(var(len), var(width)), l),
+                ];
                 success.extend(allocate);
                 success
             },

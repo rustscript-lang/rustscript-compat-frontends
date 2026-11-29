@@ -1247,7 +1247,7 @@ impl SourceScan<'_> {
         // `NaN`/`ArrayBuffer` must never keep the enclosing builtin answer.
         if self.lower.is_some()
             && self.scope.is_none()
-            && first_actual_may_reach_byte_quota(construct, None, None)
+            && first_actual_may_reach_byte_quota(construct, 1, None, None)
         {
             self.array_buffer_quota_reachable = true;
         }
@@ -6629,9 +6629,9 @@ enum ConstructQuota {
 /// converted by either quota branch, so they never participate here.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LengthDomain {
-    /// The converted length stays inside `BYTES_MAX_LENGTH`.
+    /// The converted length fits the byte budget at the route's element width.
     WithinBudget,
-    /// The converted length can land in `32_769..=2^30-1`.
+    /// The converted length is in the guest index domain but exceeds the byte budget.
     Quota,
     /// The converted length stays outside the non-negative index domain, so
     /// the guest `RangeError` wins before the quota branch.
@@ -6651,12 +6651,15 @@ fn construct_quota(
     lower: Option<&Lowerer<'_>>,
     scope: Option<ScopeId>,
 ) -> ConstructQuota {
-    let reachable = || first_actual_may_reach_byte_quota(construct, lower, scope);
     match route {
-        ConstructRoute::ArrayBuffer(_) if reachable() => ConstructQuota::PublicArrayBuffer,
+        ConstructRoute::ArrayBuffer(_)
+            if first_actual_may_reach_byte_quota(construct, 1, lower, scope) =>
+        {
+            ConstructQuota::PublicArrayBuffer
+        }
         ConstructRoute::TypedArray { element, .. } => element
             .owned_length_quota_site()
-            .filter(|_| reachable())
+            .filter(|_| first_actual_may_reach_byte_quota(construct, element.width(), lower, scope))
             .map_or(ConstructQuota::None, ConstructQuota::OwnedTypedArray),
         _ => ConstructQuota::None,
     }
@@ -6669,6 +6672,7 @@ fn construct_quota(
 /// available cannot prove identifier actuals (`undefined`/`NaN`).
 fn first_actual_may_reach_byte_quota(
     construct: &ast::NewExpr,
+    width: i64,
     lower: Option<&Lowerer<'_>>,
     scope: Option<ScopeId>,
 ) -> bool {
@@ -6678,7 +6682,7 @@ fn first_actual_may_reach_byte_quota(
     if first.spread.is_some() {
         return true;
     }
-    match length_domain(&first.expr, lower, scope) {
+    match length_domain(&first.expr, width, lower, scope) {
         Some(LengthDomain::Quota) => true,
         Some(LengthDomain::WithinBudget | LengthDomain::GuestIndex) => false,
         None => true,
@@ -6691,11 +6695,12 @@ fn first_actual_may_reach_byte_quota(
 /// caller can resolve them in the real lexical scope.
 fn length_domain(
     expression: &ast::Expr,
+    width: i64,
     lower: Option<&Lowerer<'_>>,
     scope: Option<ScopeId>,
 ) -> Option<LengthDomain> {
     match unwrap_parens(expression) {
-        ast::Expr::Lit(ast::Lit::Num(number)) => Some(number_length_domain(number.value)),
+        ast::Expr::Lit(ast::Lit::Num(number)) => Some(number_length_domain(number.value, width)),
         ast::Expr::Lit(ast::Lit::Null(_)) | ast::Expr::Lit(ast::Lit::Bool(_)) => {
             Some(LengthDomain::WithinBudget)
         }
@@ -6718,7 +6723,7 @@ fn length_domain(
                     } else {
                         number.value
                     };
-                    Some(number_length_domain(value))
+                    Some(number_length_domain(value, width))
                 }
                 // +/-Infinity and +/-NaN keep their non-quota domain: the
                 // sign never turns an out-of-domain value into a quota value.
@@ -6767,11 +6772,11 @@ fn length_domain(
 
 /// `JS_ToInt32Sat`/`math.trunc` domain: NaN becomes +0, values truncate toward
 /// zero, and `-0.9` therefore keeps -0 (not below zero).
-fn number_length_domain(value: f64) -> LengthDomain {
+fn number_length_domain(value: f64, width: i64) -> LengthDomain {
     let truncated = if value.is_nan() { 0.0 } else { value.trunc() };
     if truncated < 0.0 || truncated > INDEX_MAX {
         LengthDomain::GuestIndex
-    } else if truncated > layout::BYTES_MAX_LENGTH as f64 {
+    } else if truncated > (layout::BYTES_MAX_LENGTH / width) as f64 {
         LengthDomain::Quota
     } else {
         LengthDomain::WithinBudget
