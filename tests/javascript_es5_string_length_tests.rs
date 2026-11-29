@@ -1896,13 +1896,15 @@ fn typed_array_float_errors() {
 fn typed_array_float_scope_refusals() {
     guest_flag(r#"
         var v = new Float64Array(new ArrayBuffer(8));
+        var owned = new Float32Array(2);
         var errors = 0;
-        try { new Float32Array(2); } catch (a) { if (a.message === "unsupported object class") errors++; }
+        try { new Float64Array(2); } catch (a) { if (a.message === "unsupported object class") errors++; }
         try { new Float64Array([1]); } catch (b) { if (b.message === "unsupported object class") errors++; }
         try { new Float32Array(v); } catch (c) { if (c.message === "unsupported object class") errors++; }
         try { v.fill; } catch (h) { if (h.message === "unsupported object class") errors++; }
-        try { v.extra = 7; } catch (i) { if (i.message === "unsupported object class") errors++; }
-        errors === 5;
+        v.extra = 7;
+        owned.length === 2 && owned.byteLength === 8 &&
+            errors === 4 && v.extra === 7;
     "#);
 }
 
@@ -2089,7 +2091,7 @@ fn typed_array176_refusals_and_brand() {
         var four = new Uint8Array(4);
         var bad = [function(){new Uint8Array([1]);}, function(x){new Uint8Array(x);},
             function(){new Uint8Array({});}, function(){Uint8Array.prototype.length;},
-            function(x){x.extra = 3;}, function(x){x.fill(0);},
+            function(x){x.fill(0);},
             function(){Object.getPrototypeOf(Uint8Array)();},
             function(){new Uint8Array(new ArrayBuffer(1), 0, 1, 0);}];
         var i = 0;
@@ -2098,8 +2100,9 @@ fn typed_array176_refusals_and_brand() {
             try { attempt(v); } catch (e) { if (e.name === "TypeError" && e.message === "unsupported object class") count = count + 1; }
             i = i + 1;
         }
-        n === 1 && count === 9 && zero.length === 0 &&
-            four.length === 4 && four.byteLength === 4;
+        v.extra = 3;
+        n === 1 && count === 8 && zero.length === 0 &&
+            four.length === 4 && four.byteLength === 4 && v.extra === 3;
     "#);
 }
 

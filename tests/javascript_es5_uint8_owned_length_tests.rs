@@ -1,4 +1,6 @@
-//! Owned-length interpreter receipts for the admitted integer classes.
+//! Owned-length interpreter receipts for the admitted one-, two-, and
+//! four-byte classes: Uint8/Int8/Uint8Clamped, Int16/Uint16, and
+//! Int32/Float32.
 //!
 //! The admitted route allocates a fresh kind-7 byte backing and a kind-8 view
 //! directly from the typed-array helper: the ArrayBuffer constructor entry is
@@ -693,6 +695,48 @@ fn i16_owned_length_gc() {
     });
 }
 
+const F32_OWNED_GC: &str = r#"
+    var v = new Float32Array(4);
+    Object.setPrototypeOf(v, Object.create(Float32Array.prototype));
+    Object.getPrototypeOf(v).inherited = {value: 13};
+    v["01"] = {value: 14};
+    v[0] = 1;
+    var n = v.length;
+    if (v.inherited.value !== 13) throw "view prototype lost after collection";
+    if (v["01"].value !== 14) throw "view named value lost after collection";
+    v[1] = -0;
+    n === 4 && v[0] === 1 && 1 / v[1] === -Infinity &&
+        v[2] === 0 && 1 / v[2] === Infinity && v[3] === 0 &&
+        v.buffer.byteLength === 16;
+"#;
+
+#[test]
+fn f32_owned_length_gc() {
+    static OBS: OwnedGcObserver = OwnedGcObserver {
+        element: 8,
+        width: 4,
+    };
+    with_big_stack(|| {
+        let mut machine = probe_vm_with_observer(F32_OWNED_GC, &OBS, "owned-length-gc");
+        assert_eq!(
+            machine.run().expect("Float32 GC probe must halt"),
+            vm::VmStatus::Halted
+        );
+        let Some(vm::Value::Map(map)) = machine.stack().last() else {
+            panic!("missing Boolean box");
+        };
+        assert_eq!(
+            map.get(&vm::Value::string("tag")),
+            Some(&vm::Value::Int(2))
+        );
+        assert_eq!(
+            map.get(&vm::Value::string("flag")),
+            Some(&vm::Value::Bool(true))
+        );
+        owned_broken_root_probe(F32_OWNED_GC);
+    });
+}
+
 #[test]
 fn u8clamped_owned_length_storage() {
     assert_eq!(run_number("new Uint8ClampedArray(4).length;"), 4.0);
@@ -1307,11 +1351,17 @@ impl vm::SourcePlugin for OwnedGcObserver {
             check(eq(read_cell(view, 10), E::Int(self.width))),
             check(eq(read_cell(backing, 5), E::Int(4 * self.width))),
         ];
-        let first_element: &[i64] = match self.width {
-            1 => &[169],
-            2 => &[169, 128],
-            4 => &[4, 3, 2, 129],
-            _ => unreachable!("no owned GC fixture for this width"),
+        // Signed -32599 and unsigned 32937 both encode 0x80a9, so the
+        // one-byte and two-byte fixtures share a 0xa9 low byte and the
+        // two-byte fixture adds 0x80. The four-byte fixtures differ per
+        // class: Int32 stores 0x81020304 and Float32 stores 1.0
+        // (0x3f800000), so each pins its own raw little-endian bytes.
+        let first_element: &[i64] = match (self.element, self.width) {
+            (_, 1) => &[169],
+            (_, 2) => &[169, 128],
+            (6, 4) => &[4, 3, 2, 129],
+            (8, 4) => &[0, 0, 128, 63],
+            _ => unreachable!("no owned GC fixture for this element and width"),
         };
         for (index, &byte) in first_element.iter().enumerate() {
             assertions.push(check(eq(

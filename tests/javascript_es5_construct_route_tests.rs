@@ -270,6 +270,7 @@ fn a6_caught_typed_array_argument_is_the_guest_error() {
     assert_catch_mask("new Int16Array(-1);", 5.0);
     assert_catch_mask("new Uint16Array(-1);", 5.0);
     assert_catch_mask("new Int32Array(-1);", 5.0);
+    assert_catch_mask("new Float32Array(-1);", 5.0);
     assert_catch_mask("new Float64Array(4);", 24.0);
 }
 
@@ -462,6 +463,7 @@ fn c1_typed_array_constructs_use_the_script_throw_channel() {
         ("new Int16Array(-1);", 5.0),
         ("new Uint16Array(-1);", 5.0),
         ("new Int32Array(-1);", 5.0),
+        ("new Float32Array(-1);", 5.0),
         ("new Float64Array(4);", 24.0),
     ] {
         let error = run_error(source);
