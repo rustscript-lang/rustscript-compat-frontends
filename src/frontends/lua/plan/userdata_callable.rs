@@ -43,6 +43,7 @@ pub(crate) struct FinalizerInstall {
     pub shared_table: Option<BlockPlan>,
     pub publish: Option<FinalizerPublish>,
     pub child_metatable_write: Option<(HostCallId, Span)>,
+    pub retained_metatable: Option<(BindingId, Span)>,
 }
 
 #[derive(Debug)]
@@ -89,6 +90,7 @@ struct FinalizerMarkers<'a> {
     collect: Option<(&'a Expr, Span)>,
     table_exclusion: bool,
     child_metatable_write: bool,
+    retained_metatable: Option<(&'a Stmt, &'a Stmt)>,
 }
 
 /// Compiler-owned Result for the only protected exit in this seal.
@@ -322,6 +324,7 @@ fn seal_handoff_shape<'a>(
             collect: None,
             table_exclusion,
             child_metatable_write: false,
+            retained_metatable: None,
         }),
     )
 }
@@ -344,8 +347,12 @@ pub(super) fn seal_finalizer_completion<'a>(
 
 pub(super) fn has_child_metatable_write_shape(unit: &Unit<'_>) -> bool {
     matches!(unit.chunk().body.stmts.first(), Some(Stmt::Do { body, .. })
-        if matches!(body.stmts.get(1), Some(Stmt::LocalFunction { func, .. })
-            if matches!(func.body.stmts.as_slice(), [_, _, _, _, Stmt::Assign { .. }, Stmt::Call { .. }])))
+        if has_child_metatable_write_body(body))
+}
+
+fn has_child_metatable_write_body(body: &ast::Block) -> bool {
+    matches!(body.stmts.get(1), Some(Stmt::LocalFunction { func, .. })
+        if matches!(func.body.stmts.as_slice(), [_, _, _, _, Stmt::Assign { .. }, Stmt::Call { .. }]))
 }
 
 pub(super) fn seal_child_metatable_write<'a>(
@@ -370,6 +377,19 @@ pub(super) fn seal_finalizer_reclaim<'a>(
     profile: &'a Profile,
 ) -> Result<PlannedUnit, PlanError> {
     seal_invocation_stage(unit, catalog, profile, FinalizerStage::Reclaim)
+}
+
+pub(super) fn has_metatable_root_shape(unit: &Unit<'_>) -> bool {
+    matches!(unit.chunk().body.stmts.as_slice(), [Stmt::Local { .. }, Stmt::Do { body, .. }, ..]
+        if matches!(body.stmts.get(1), Some(Stmt::LocalFunction { .. })))
+}
+
+pub(super) fn seal_metatable_root<'a>(
+    unit: &'a Unit<'a>,
+    catalog: &'a HostApiCatalog,
+    profile: &'a Profile,
+) -> Result<PlannedUnit, PlanError> {
+    seal_invocation_stage(unit, catalog, profile, FinalizerStage::MetatableRoot)
 }
 
 #[cfg(test)]
@@ -412,6 +432,7 @@ enum FinalizerStage {
     ChildMetatableWrite,
     Retire,
     Reclaim,
+    MetatableRoot,
 }
 
 fn seal_invocation_stage<'a>(
@@ -422,6 +443,14 @@ fn seal_invocation_stage<'a>(
 ) -> Result<PlannedUnit, PlanError> {
     let root = &unit.chunk().body;
     let mut host = Planner::new(unit, catalog, profile, 0);
+    let (keep, stmts) = if matches!(stage, FinalizerStage::MetatableRoot) {
+        let [keep, stmts @ ..] = root.stmts.as_slice() else {
+            return Err(host.unsupported_stmt(root.span, "outer metatable root declaration"));
+        };
+        (Some(keep), stmts)
+    } else {
+        (None, root.stmts.as_slice())
+    };
     let [
         Stmt::Do { span, body },
         Stmt::Call { span: stmt, call },
@@ -429,13 +458,22 @@ fn seal_invocation_stage<'a>(
         invoke,
         rest @ ..,
         finish @ Stmt::Return { .. },
-    ] = root.stmts.as_slice()
+    ] = stmts
     else {
         return Err(host.unsupported_stmt(root.span, "scoped finalizer invocation"));
     };
     let handoff = empty_do_marker(&mut host, handoff, 1)?;
     let invoke = empty_do_marker(&mut host, invoke, 2)?;
-    let child_metatable_write = matches!(stage, FinalizerStage::ChildMetatableWrite);
+    let child_metatable_write = matches!(stage, FinalizerStage::ChildMetatableWrite)
+        || (keep.is_some() && has_child_metatable_write_body(body));
+    let retained_metatable = if let Some(keep) = keep {
+        let [_, _, _, _, alias @ Stmt::Assign { .. }] = body.stmts.as_slice() else {
+            return Err(host.unsupported_stmt(body.span, "exact metatable root assignment"));
+        };
+        Some((keep, alias))
+    } else {
+        None
+    };
     let (complete, retire, collect) = match (stage, rest) {
         (FinalizerStage::Invoke, []) => (None, None, None),
         (FinalizerStage::Complete | FinalizerStage::ChildMetatableWrite, [marker]) => {
@@ -446,7 +484,10 @@ fn seal_invocation_stage<'a>(
             Some(empty_do_marker(&mut host, retire, 4)?),
             None,
         ),
-        (FinalizerStage::Reclaim, [complete, retire, Stmt::Call { span, call }]) => (
+        (
+            FinalizerStage::Reclaim | FinalizerStage::MetatableRoot,
+            [complete, retire, Stmt::Call { span, call }],
+        ) => (
             Some(empty_do_marker(&mut host, complete, 3)?),
             Some(empty_do_marker(&mut host, retire, 4)?),
             Some(literal_collection(&mut host, *span, call)?),
@@ -466,6 +507,7 @@ fn seal_invocation_stage<'a>(
             collect,
             table_exclusion: false,
             child_metatable_write,
+            retained_metatable,
         }),
     )
 }
@@ -501,7 +543,12 @@ fn seal_scoped_finalizer<'a>(
 ) -> Result<PlannedUnit, PlanError> {
     let (unit, profile) = (host.unit, host.profile);
     let table_exclusion = handoff.is_some_and(|markers| markers.table_exclusion);
-    let (init, function, mt, write, shared_table) = match (table_exclusion, body.stmts.as_slice()) {
+    let stmts = if handoff.is_some_and(|markers| markers.retained_metatable.is_some()) {
+        &body.stmts[..body.stmts.len() - 1]
+    } else {
+        body.stmts.as_slice()
+    };
+    let (init, function, mt, write, shared_table) = match (table_exclusion, stmts) {
         (
             false,
             [
@@ -626,6 +673,10 @@ fn seal_callable<'a>(
         unit,
         spans: Vec::new(),
     };
+    let retained = handoff
+        .and_then(|markers| markers.retained_metatable)
+        .map(|(keep, alias)| declare_metatable_root(&mut host, keep).map(|id| (id, alias)))
+        .transpose()?;
     let (caller, init) = if install.is_some() {
         finalizer_userdata(&mut host, &mut uses, init, publication.is_some())?
     } else {
@@ -753,6 +804,12 @@ fn seal_callable<'a>(
         }
         let mut install =
             finalizer_install(&mut host, &mut uses, metatable, write, caller, binding)?;
+        if let Some((keep, alias)) = retained {
+            install.retained_metatable = Some((
+                keep,
+                plan_metatable_alias(&mut host, &mut uses, alias, keep, install.metatable)?,
+            ));
+        }
         if let Some((callee, span, scope)) = publication {
             uses.global(&host, callee, 0, b"collectgarbage")?;
             let bindings = &unit.resolution().bindings;
@@ -1162,7 +1219,57 @@ fn finalizer_install(
         shared_table: None,
         publish: None,
         child_metatable_write: None,
+        retained_metatable: None,
     })
+}
+
+fn declare_metatable_root(host: &mut Planner<'_, '_>, stmt: &Stmt) -> Result<BindingId, PlanError> {
+    if let Stmt::Local {
+        span,
+        names,
+        values,
+    } = stmt
+        && let [name] = names.as_slice()
+        && !name.const_binding
+        && values.exprs.is_empty()
+    {
+        node(host, *span)?;
+        return declare(host, &name.name, 0, BindingKind::Local);
+    }
+    Err(host.unsupported_stmt(stmt_span(stmt), "one uninitialized outer metatable local"))
+}
+
+fn plan_metatable_alias(
+    host: &mut Planner<'_, '_>,
+    uses: &mut Uses<'_>,
+    stmt: &Stmt,
+    keep: BindingId,
+    metatable: BindingId,
+) -> Result<Span, PlanError> {
+    if let Stmt::Assign {
+        span,
+        targets,
+        values,
+    } = stmt
+        && let ([ast::AssignTarget::Name(name)], [value]) =
+            (targets.as_slice(), values.exprs.as_slice())
+        && host
+            .unit
+            .use_at(name.span)
+            .is_some_and(|site| site.binding == Some(keep) && site.function_id == 0)
+    {
+        uses.record(host, name.span)?;
+        uses.binding(host, value, 0, metatable)?;
+        for at in [*span, name.span, value.span()] {
+            node(host, at)?;
+        }
+        host.add_instruction(*span)?;
+        return Ok(*span);
+    }
+    Err(host.unsupported_stmt(
+        stmt_span(stmt),
+        "retain the installed metatable in the outer local",
+    ))
 }
 
 fn plan_child_metatable_write(

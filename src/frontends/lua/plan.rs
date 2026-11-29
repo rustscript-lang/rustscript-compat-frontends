@@ -1669,6 +1669,9 @@ pub(super) fn seal_source(
 ) -> Result<PlannedUnit, PlanError> {
     let profile = s1a_profile();
     let unit = analyze_with_caps(source, profile.caps)?;
+    if userdata_callable::has_metatable_root_shape(&unit) {
+        return userdata_callable::seal_metatable_root(&unit, catalog, profile);
+    }
     if matches!(unit.chunk().body.stmts.first(), Some(ast::Stmt::Do { body, .. })
         if body.stmts.iter().any(|stmt| matches!(stmt, ast::Stmt::LocalFunction { .. })))
     {

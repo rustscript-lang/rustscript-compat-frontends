@@ -125,7 +125,8 @@ struct CompletionSite {
     _import: u16,
     return_ip: usize,
     retirement_ip: Option<usize>,
-    reclaims: bool,
+    reclaim_peer: Option<u32>,
+    metatable_root_slot: Option<u8>,
     child_metatable: Option<ChildMetatableSite>,
 }
 
@@ -362,13 +363,13 @@ impl HostOwnedFunction for Adapter {
             let value = store_number_userdata(vm, table, *key, id)?;
             return Ok(CallOutcome::Return(CallReturn::one(value)));
         }
-        if let (Op::AllocUserdataLocal, [id @ Value::Float(4.0)]) = (self.op, args.as_slice())
+        if let (Op::AllocUserdataLocal, [id @ Value::Float(number)]) = (self.op, args.as_slice())
             && vm.call_depth() == 2
         {
             let mut host = vm.host_context();
             if matches!(host.scope_state::<RuntimeState>(),
                 Some(RuntimeState { finalizer: FinalizerState::CompletionIssued { site, .. }, .. })
-                if site.reclaims)
+                if site.reclaim_peer.is_some_and(|peer| *number == f64::from(peer)))
             {
                 // Preserve the child call and binding. This peer has a typed
                 // token, while newproxy(false) still has no finalizer.
@@ -702,11 +703,23 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
     let collect = import_index(Op::Collect);
     let getter = import_index(Op::GetRootedFinalizerMetatable);
     let state = if let Some(import) = import_index(Op::CompleteRootedFinalizer) {
-        let mut site = completion_site(vm, id, import, retirement, collect)
+        let mut site = completion_site(vm, id, import, retirement, collect, getter)
             .ok_or_else(|| fault("dispatch requires the sealed finalizer result consumer"))?;
+        if let Some(slot) = site.metatable_root_slot {
+            let issued = publication
+                .rooted_metatable(&vm.host_context(), frame)
+                .map_err(heap_fault)?;
+            if !matches!((&issued, vm.locals().get(usize::from(slot))),
+                (Value::Array(expected), Some(Value::Array(retained))) if Arc::ptr_eq(expected, retained))
+            {
+                return Err(fault(
+                    "dispatch requires the retained finalizer metatable carrier",
+                ));
+            }
+        }
         if let Some(getter) = getter {
             site.child_metatable = Some(
-                child_metatable_site(vm.program(), import, getter, site.return_ip)
+                child_metatable_site(vm.program(), import, getter, site)
                     .ok_or_else(|| fault("dispatch requires the sealed child metatable write"))?,
             );
         }
@@ -767,6 +780,7 @@ fn completion_site(
     import: usize,
     retirement: Option<usize>,
     collect: Option<usize>,
+    getter: Option<usize>,
 ) -> Option<CompletionSite> {
     let program = vm.program();
     let [child] = program.script_functions.as_slice() else {
@@ -815,14 +829,29 @@ fn completion_site(
         return None;
     }
     let return_ip = start + (code.len() - rest.len());
-    let retirement_ip = match (retirement, collect) {
-        (None, None) => None,
-        (Some(10), None) => Some(return_ip + retirement_offset(program, id, rest, false)?),
-        (Some(10), Some(11)) => {
-            check_reclaim_import(program)?;
-            Some(return_ip + retirement_offset(program, id, rest, true)?)
+    // The new outer binding precedes the scoped userdata (ID 1 instead
+    // of 0). Each source layout must supply its own exact root packing.
+    let collection_roots = match (retirement, collect, getter, id) {
+        (None, None, _, _) | (Some(10), None, None, _) => None,
+        (Some(10), Some(11), None, Value::Float(0.0)) => Some(CollectionRoots::Empty),
+        (Some(10), Some(11), None | Some(12), Value::Float(1.0)) => {
+            Some(CollectionRoots::Metatable)
         }
         _ => return None,
+    };
+    if collection_roots.is_some() {
+        check_reclaim_import(program, getter.is_some())?;
+    }
+    let mut metatable_root_slot = None;
+    let retirement_ip = if retirement.is_some() {
+        let (offset, root) = retirement_offset(program, id, rest, collection_roots)?;
+        if let Some(root) = root {
+            check_metatable_alias(program, start, return_ip + root.offset, root.slot)?;
+            metatable_root_slot = Some(root.slot);
+        }
+        Some(return_ip + offset)
+    } else {
+        None
     };
     Some(CompletionSite {
         _callable_slot: callable_slot,
@@ -831,7 +860,13 @@ fn completion_site(
         _import: import,
         return_ip,
         retirement_ip,
-        reclaims: collect.is_some(),
+        // Child peer declaration follows the four prior bindings, plus
+        // the outer local in the metatable-root comparison.
+        reclaim_peer: collection_roots.map(|roots| match roots {
+            CollectionRoots::Empty => 4,
+            CollectionRoots::Metatable => 5,
+        }),
+        metatable_root_slot,
         child_metatable: None,
     })
 }
@@ -840,10 +875,15 @@ fn child_metatable_site(
     program: &vm::Program,
     complete: usize,
     getter: usize,
-    completion_return_ip: usize,
+    completion: CompletionSite,
 ) -> Option<ChildMetatableSite> {
     const STORE: usize = 3;
-    if (complete, getter, program.imports.len()) != (9, 10, 11)
+    let expected_getter = if completion.metatable_root_slot.is_some() {
+        12
+    } else {
+        10
+    };
+    if (complete, getter, program.imports.len()) != (9, expected_getter, expected_getter + 1)
         || program.imports.get(STORE)?.name != Op::SetNumberUserdata.name()
     {
         return None;
@@ -859,15 +899,17 @@ fn child_metatable_site(
     };
     let param_slot = u8::try_from(*param_slot).ok()?;
     let entry = child.entry_ip as usize;
-    let mut root_tail = program.code.get(completion_return_ip..entry)?;
-    skip_finalizer_clears(program, &mut root_tail, None)?;
-    let [discard, _, rest @ ..] = root_tail else {
-        return None;
-    };
-    let mut root_tail = rest;
-    skip_finalizer_clears(program, &mut root_tail, None)?;
-    if *discard != OpCode::Stloc as u8 || root_tail != [OpCode::Ret as u8] {
-        return None;
+    if completion.metatable_root_slot.is_none() {
+        let mut root_tail = program.code.get(completion.return_ip..entry)?;
+        skip_finalizer_clears(program, &mut root_tail, None)?;
+        let [discard, _, rest @ ..] = root_tail else {
+            return None;
+        };
+        let mut root_tail = rest;
+        skip_finalizer_clears(program, &mut root_tail, None)?;
+        if *discard != OpCode::Stloc as u8 || root_tail != [OpCode::Ret as u8] {
+            return None;
+        }
     }
 
     // Walk decoded instruction boundaries; do not match immediates as opcodes.
@@ -878,7 +920,7 @@ fn child_metatable_site(
         let op = OpCode::try_from(byte).ok()?;
         let (insn, rest) = tail.split_at_checked(1 + op.operand_len())?;
         tail = rest;
-        if op != OpCode::Call || insn[1..] != [10, 0, 1] {
+        if op != OpCode::Call || insn[1..] != [u8::try_from(getter).ok()?, 0, 1] {
             previous = Some(insn);
             continue;
         }
@@ -945,15 +987,78 @@ fn child_metatable_site(
     None
 }
 
+#[derive(Clone, Copy)]
+enum CollectionRoots {
+    Empty,
+    Metatable,
+}
+
+struct GuestRootLoad {
+    slot: u8,
+    offset: usize,
+}
+
+// Tie the collection operand to the copy of the metatable passed to the
+// installer. The retained slot must not be written again before packing.
+fn check_metatable_alias(
+    program: &vm::Program,
+    dispatch_ip: usize,
+    load_ip: usize,
+    keep: u8,
+) -> Option<()> {
+    let mut prefix = program.code.get(..dispatch_ip)?;
+    let (mut previous, mut metatable_arg) = (None, None);
+    while !prefix.is_empty() {
+        skip_finalizer_clears(program, &mut prefix, None)?;
+        let op = OpCode::try_from(*prefix.first()?).ok()?;
+        let (insn, rest) = prefix.split_at_checked(1 + op.operand_len())?;
+        prefix = rest;
+        if insn != [OpCode::Call as u8, 5, 0, 3] {
+            metatable_arg = previous;
+            previous = Some(insn);
+            continue;
+        }
+        let [load, metatable] = metatable_arg? else {
+            return None;
+        };
+        if *load != OpCode::Ldloc as u8 || *metatable == keep {
+            return None;
+        }
+        skip_finalizer_clears(program, &mut prefix, Some(*metatable))?;
+        let [discard, slot, rest @ ..] = prefix else {
+            return None;
+        };
+        if *discard != OpCode::Stloc as u8 || slot == metatable {
+            return None;
+        }
+        prefix = rest;
+        skip_finalizer_clears(program, &mut prefix, Some(*metatable))?;
+        prefix = prefix.strip_prefix(&[OpCode::Ldloc as u8, *metatable])?;
+        skip_finalizer_clears(program, &mut prefix, None)?;
+        prefix = prefix.strip_prefix(&[OpCode::Stloc as u8, keep])?;
+        let mut live = program.code.get(dispatch_ip - prefix.len()..load_ip)?;
+        while let Some(&byte) = live.first() {
+            let op = OpCode::try_from(byte).ok()?;
+            let (insn, next) = live.split_at_checked(1 + op.operand_len())?;
+            if op == OpCode::Stloc && insn[1] == keep {
+                return None;
+            }
+            live = next;
+        }
+        return Some(());
+    }
+    None
+}
+
 // Certify the rest of the root before issuing the callable. Retirement must
-// follow the real completion and discard both Nulls. The reclaim seal adds
-// exactly one ordinary empty-root collection before the otherwise empty Ret.
+// follow completion and discard both Nulls. A collection, when present,
+// has exactly the certified root packing before the empty Ret.
 fn retirement_offset(
     program: &vm::Program,
     id: &Value,
     code: &[u8],
-    reclaim: bool,
-) -> Option<usize> {
+    roots: Option<CollectionRoots>,
+) -> Option<(usize, Option<GuestRootLoad>)> {
     let mut tail = code;
     skip_finalizer_clears(program, &mut tail, None)?;
     let [store, discard, rest @ ..] = tail else {
@@ -994,16 +1099,24 @@ fn retirement_offset(
     }
     tail = rest;
     skip_finalizer_clears(program, &mut tail, None)?;
-    if reclaim {
-        tail = reclaim_suffix(program, tail, *discard)?;
-    }
-    (tail == [OpCode::Ret as u8]).then_some(offset)
+    let root = if let Some(roots) = roots {
+        let (rest, root) = reclaim_suffix(program, tail, *discard, roots)?;
+        let suffix_start = code.len() - tail.len();
+        tail = rest;
+        root.map(|root| GuestRootLoad {
+            offset: suffix_start + root.offset,
+            ..root
+        })
+    } else {
+        None
+    };
+    (tail == [OpCode::Ret as u8]).then_some((offset, root))
 }
 
-fn check_reclaim_import(program: &vm::Program) -> Option<()> {
+fn check_reclaim_import(program: &vm::Program, with_getter: bool) -> Option<()> {
     const COLLECT: usize = 11;
     let import = program.imports.get(COLLECT)?;
-    if program.imports.len() != COLLECT + 1
+    if program.imports.len() != COLLECT + 1 + usize::from(with_getter)
         || import.name != Op::Collect.name()
         || import.arity != 1
         || import.return_type != vm::ValueType::Float
@@ -1015,7 +1128,13 @@ fn check_reclaim_import(program: &vm::Program) -> Option<()> {
     (program.host_import_schemas().get(COLLECT)?.as_ref()? == &expected).then_some(())
 }
 
-fn reclaim_suffix<'a>(program: &vm::Program, mut tail: &'a [u8], discard: u8) -> Option<&'a [u8]> {
+fn reclaim_suffix<'a>(
+    program: &vm::Program,
+    mut tail: &'a [u8],
+    discard: u8,
+    roots: CollectionRoots,
+) -> Option<(&'a [u8], Option<GuestRootLoad>)> {
+    let len = tail.len();
     let [array, lo, hi, 0, rest @ ..] = tail else {
         return None;
     };
@@ -1026,6 +1145,33 @@ fn reclaim_suffix<'a>(program: &vm::Program, mut tail: &'a [u8], discard: u8) ->
     }
     tail = rest;
     skip_finalizer_clears(program, &mut tail, None)?;
+    let root = if matches!(roots, CollectionRoots::Metatable) {
+        let [load, slot, rest @ ..] = tail else {
+            return None;
+        };
+        if *load != OpCode::Ldloc as u8 {
+            return None;
+        }
+        let root = GuestRootLoad {
+            slot: *slot,
+            offset: len - tail.len(),
+        };
+        tail = rest;
+        skip_finalizer_clears(program, &mut tail, None)?;
+        let [push, lo, hi, 2, rest @ ..] = tail else {
+            return None;
+        };
+        if *push != OpCode::Call as u8
+            || u16::from_le_bytes([*lo, *hi]) != vm::BuiltinFunction::ArrayPush.call_index()
+        {
+            return None;
+        }
+        tail = rest;
+        skip_finalizer_clears(program, &mut tail, None)?;
+        Some(root)
+    } else {
+        None
+    };
     let [collect, 11, 0, 1, rest @ ..] = tail else {
         return None;
     };
@@ -1042,7 +1188,7 @@ fn reclaim_suffix<'a>(program: &vm::Program, mut tail: &'a [u8], discard: u8) ->
     }
     tail = rest;
     skip_finalizer_clears(program, &mut tail, None)?;
-    Some(tail)
+    Some((tail, root))
 }
 
 fn skip_finalizer_clears(

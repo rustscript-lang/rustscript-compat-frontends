@@ -344,6 +344,21 @@ impl<'a> Emitter<'a> {
                     None,
                 )?;
                 self.push_ignored(expr, self.line(install.write_span)?)?;
+                let retained_metatable = if let Some((keep, span)) = install.retained_metatable {
+                    // The source declares an uninitialized local. Its first and only
+                    // assignment is dominated by installation, so no nil store is needed.
+                    let slot = self.declare_slot(keep)?;
+                    self.stmts.push(bind(
+                        slot,
+                        None,
+                        Expr::Var(self.binding_slot(install.metatable)?),
+                        self.line(span)?,
+                    ));
+                    self.instructions += 1;
+                    Some(slot)
+                } else {
+                    None
+                };
                 if let Some(setup) = &install.shared_table {
                     self.emit_block(setup)?;
                 }
@@ -432,7 +447,12 @@ impl<'a> Emitter<'a> {
                                     if let Some((call, span)) = retire.collect {
                                         let expr = self.call_expr(
                                             self.call(call)?,
-                                            vec![pack_array(Vec::new())],
+                                            vec![pack_array(
+                                                retained_metatable
+                                                    .into_iter()
+                                                    .map(Expr::Var)
+                                                    .collect(),
+                                            )],
                                             None,
                                         )?;
                                         self.push_ignored(expr, self.line(span)?)?;
