@@ -1796,6 +1796,23 @@ fn date_value_of_is_inherited_and_checks_the_actual_receiver() {
     );
 }
 
+#[test]
+fn date_prevent_extensions_preserves_brand() {
+    assert_date_value_of_zero(
+        r#"
+        var date = new Date(0);
+        var method = Object.getPrototypeOf(date).valueOf;
+        Object.preventExtensions(date);
+        if (Object.isExtensible(date) !== false) throw "Date is still extensible";
+        var caught = false;
+        try { method.call(Object.create(Object.getPrototypeOf(date))); }
+        catch (err) { caught = err.name === "TypeError"; }
+        if (!caught) throw "prototype inheritance conferred Date brand";
+        method.call(date);
+    "#,
+    );
+}
+
 fn assert_date_value_of_zero(source: &str) {
     let mut machine =
         pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(source)
