@@ -10378,22 +10378,199 @@ fn append_json_stringify(
     Ok(())
 }
 
+const JSON_DECIMAL_UNSUPPORTED: i64 = 0;
+const JSON_DECIMAL_ACCEPTED: i64 = 1;
+const JSON_UNEXPECTED_CHARACTER: i64 = 2;
+const JSON_INVALID_NUMBER_LITERAL: i64 = 3;
+
+/// Emit the lexical and exact source-range gate for the admitted decimal subset.
+/// The first unit is already loaded; `end` excludes trailing JSON whitespace.
+fn json_decimal_scan(
+    e: &mut Emit<'_, '_>,
+    base: u16,
+    start: u16,
+    end: u16,
+    unit: u16,
+) -> Result<E, ParseError> {
+    let l = e.line;
+    let cursor = e.integer()?;
+    let whole = e.temp(T::Float, E::Float(0.0))?;
+    let limit = e.temp(T::Float, E::Float(0.0))?;
+    let nonzero_fraction = e.boolean()?;
+    let valid = e.boolean()?;
+    let result = e.integer()?;
+    let zero = E::Float(48.0);
+    let digit = || {
+        and(
+            not(lt(var(unit), zero.clone())),
+            lt(var(unit), E::Float(58.0)),
+        )
+    };
+    // A sentinel outside the grammar lets each loop test the current unit
+    // without ever reading past the span.
+    let advance = || {
+        vec![
+            assign(cursor, add(var(cursor), int(1)), l),
+            assign(
+                unit,
+                choose(
+                    lt(var(cursor), var(end)),
+                    e.read(add(
+                        add(var(base), int(layout::STRING_HEADER_CELLS)),
+                        var(cursor),
+                    )),
+                    E::Float(0.0),
+                ),
+                l,
+            ),
+        ]
+    };
+    let positive_digits = vec![S::While {
+        condition: and(digit(), not(lt(var(limit), var(whole)))),
+        body: [
+            vec![assign(
+                whole,
+                add(
+                    mul(var(whole), E::Float(10.0)),
+                    sub(var(unit), zero.clone()),
+                ),
+                l,
+            )],
+            advance(),
+        ]
+        .concat(),
+        line: l,
+    }];
+    let fraction = [
+        advance(),
+        vec![
+            assign(valid, digit(), l),
+            S::While {
+                condition: digit(),
+                body: [
+                    vec![assign(
+                        nonzero_fraction,
+                        or(var(nonzero_fraction), not(eq(var(unit), zero.clone()))),
+                        l,
+                    )],
+                    advance(),
+                ]
+                .concat(),
+                line: l,
+            },
+        ],
+    ]
+    .concat();
+    let mut stmts = vec![
+        assign(cursor, var(start), l),
+        assign(limit, E::Float(2_147_483_647.0), l),
+        branch(
+            eq(var(unit), E::Float(45.0)),
+            [vec![assign(limit, E::Float(2_147_483_648.0), l)], advance()].concat(),
+            vec![],
+            l,
+        ),
+        assign(valid, digit(), l),
+        branch(
+            var(valid),
+            vec![
+                branch(eq(var(unit), zero.clone()), advance(), positive_digits, l),
+                branch(eq(var(unit), E::Float(46.0)), fraction, vec![], l),
+            ],
+            vec![],
+            l,
+        ),
+    ];
+    let exponent = [
+        advance(),
+        vec![
+            branch(
+                or(eq(var(unit), E::Float(43.0)), eq(var(unit), E::Float(45.0))),
+                advance(),
+                vec![],
+                l,
+            ),
+            branch(
+                not(digit()),
+                vec![assign(result, int(JSON_INVALID_NUMBER_LITERAL), l)],
+                vec![],
+                l,
+            ),
+        ],
+    ]
+    .concat();
+    // Every whole-part intermediate is exact in binary64: the loop can
+    // exceed the i32 bound by at most one digit. A nonzero fractional unit
+    // at the bound is out of range even if conversion would round it away.
+    let in_range = or(
+        lt(var(whole), var(limit)),
+        and(eq(var(whole), var(limit)), not(var(nonzero_fraction))),
+    );
+    stmts.push(assign(result, int(JSON_DECIMAL_UNSUPPORTED), l));
+    stmts.push(branch(
+        var(valid),
+        vec![branch(
+            eq(var(cursor), var(end)),
+            vec![branch(
+                in_range,
+                vec![assign(result, int(JSON_DECIMAL_ACCEPTED), l)],
+                vec![],
+                l,
+            )],
+            vec![branch(
+                or(
+                    eq(var(unit), E::Float(69.0)),
+                    eq(var(unit), E::Float(101.0)),
+                ),
+                exponent,
+                // Another digit can be a leading-zero extension or the rest
+                // of an out-of-range integer. Neither is a syntax error.
+                vec![branch(
+                    not(digit()),
+                    vec![assign(result, int(JSON_UNEXPECTED_CHARACTER), l)],
+                    vec![],
+                    l,
+                )],
+                l,
+            )],
+            l,
+        )],
+        // A lone minus sign, not a failed mantissa such as `1.` or `-.5`
+        // (both valid in MicroQuickJS).
+        vec![branch(
+            and(
+                eq(var(cursor), var(end)),
+                eq(var(cursor), add(var(start), int(1))),
+            ),
+            vec![assign(result, int(JSON_INVALID_NUMBER_LITERAL), l)],
+            vec![],
+            l,
+        )],
+        l,
+    ));
+    Ok(E::Block {
+        stmts,
+        expr: Box::new(var(result)),
+    })
+}
+
 /// Admitted `JSON.parse` behind dispatch code 272.
 ///
 /// `JSON` is an ordinary global object and `parse` its second own data
 /// property, so the unchanged ordinary Get finds this function on the real
 /// object. With the real `JSON` receiver and exactly one String argument,
-/// accept the exact object text `{"a":7}` or a top-level keyword surrounded
-/// by MicroQuickJS whitespace. Other JSON value categories and invalid call
-/// shapes retain the existing TypeError. Invalid keyword text throws via the
-/// managed guest error path without installing a SyntaxError intrinsic.
+/// accept the exact object text `{"a":7}`, or a top-level keyword or canonical
+/// decimal in the signed i32 source range, surrounded by MicroQuickJS
+/// whitespace. Other JSON value categories and invalid call shapes retain the
+/// existing TypeError. Invalid keywords and selected malformed numeric
+/// prefixes use the managed guest SyntaxError path.
 fn append_json_parse(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
     carrier_schema: &T,
     span: swc_common::Span,
     stmts: &mut Vec<S>,
-    index: u16,
+    helpers: ObjectHelpers,
 ) -> Result<(), ParseError> {
     let c = lower.slot(span)?;
     let code = lower.slot(span)?;
@@ -10416,8 +10593,10 @@ fn append_json_parse(
     let start = e.integer()?;
     let end = e.integer()?;
     let unit = e.temp(T::Number, E::Float(0.0))?;
+    let trailing_unit = e.temp(T::Number, E::Float(0.0))?;
     let error = e.boxed()?;
     let parsed = e.boxed()?;
+    let parse_state = e.integer()?;
     let mut body = vec![
         assert_stmt(eq(var(code), int(super::intrinsics::JSON_PARSE_CODE)), l),
         assign(frame, call(heap.root_enter, vec![var(c), int(5)]), l),
@@ -10484,7 +10663,7 @@ fn append_json_parse(
                 )
             })
     };
-    let whitespace = || {
+    let whitespace = |unit| {
         or(
             eq(var(unit), E::Float(32.0)),
             and(
@@ -10514,12 +10693,26 @@ fn append_json_parse(
         ),
         l,
     )];
-    for (row, (key, text)) in [("name", "SyntaxError"), ("message", "unexpected character")]
-        .into_iter()
-        .enumerate()
-    {
+    for (row, key) in ["name", "message"].into_iter().enumerate() {
         let key = super::intrinsics::string(&mut e, key, frame, 3, &mut syntax_error)?;
-        let text = super::intrinsics::string(&mut e, text, frame, 4, &mut syntax_error)?;
+        let text = if row == 0 {
+            super::intrinsics::string(&mut e, "SyntaxError", frame, 4, &mut syntax_error)?
+        } else {
+            let text = e.boxed()?;
+            let mut message_arm = |message| -> Result<Vec<S>, ParseError> {
+                let mut arm = Vec::new();
+                let message = super::intrinsics::string(&mut e, message, frame, 4, &mut arm)?;
+                arm.push(assign(text, var(message), l));
+                Ok(arm)
+            };
+            syntax_error.push(branch(
+                eq(var(parse_state), int(JSON_INVALID_NUMBER_LITERAL)),
+                message_arm("invalid number literal")?,
+                message_arm("unexpected character")?,
+                l,
+            ));
+            text
+        };
         super::intrinsics::trusted_data(
             &mut e,
             var(error),
@@ -10544,19 +10737,24 @@ fn append_json_parse(
     }
     syntax_error.push(assign(out, value::result_err(var(error), sp), l));
 
-    let mut keywords = vec![
+    let trim_end = [
         assign(end, var(length), l),
         S::While {
             condition: lt(var(start), var(end)),
             body: vec![
-                assign(unit, read_unit(&e, sub(var(end), int(1))), l),
-                branch(not(whitespace()), vec![S::Break { line: l }], vec![], l),
+                assign(trailing_unit, read_unit(&e, sub(var(end), int(1))), l),
+                branch(
+                    not(whitespace(trailing_unit)),
+                    vec![S::Break { line: l }],
+                    vec![],
+                    l,
+                ),
                 assign(end, sub(var(end), int(1)), l),
             ],
             line: l,
         },
     ];
-    let mut keyword_result = syntax_error;
+    let mut keyword_result = vec![assign(parse_state, int(JSON_UNEXPECTED_CHARACTER), l)];
     for (text, parsed) in [
         (b"null".as_slice(), value::null()),
         (b"true".as_slice(), value::boolean(E::Bool(true))),
@@ -10573,30 +10771,63 @@ fn append_json_parse(
             l,
         )];
     }
-    keywords.extend(keyword_result);
-
-    // Numeric, quoted-string, array, and object grammars stay out of scope.
-    // Everything else goes through the exact keyword matcher; NUL is a unit
-    // in the input, never an end marker.
-    let other_category = [b'"', b'{', b'[', b'-'].into_iter().fold(
+    // Quoted strings, arrays and other objects stay out of scope. NUL is a
+    // real input unit and does not pass the whole-span decimal check.
+    let number_category = or(
+        eq(var(unit), E::Float(45.0)),
         and(
             not(lt(var(unit), E::Float(48.0))),
             lt(var(unit), E::Float(58.0)),
         ),
-        |other, byte| or(other, eq(var(unit), E::Float(f64::from(byte)))),
     );
-    let classify = vec![
-        S::While {
-            condition: lt(var(start), var(length)),
-            body: vec![
-                assign(unit, read_unit(&e, var(start)), l),
-                branch(not(whitespace()), vec![S::Break { line: l }], vec![], l),
-                assign(start, add(var(start), int(1)), l),
-            ],
-            line: l,
-        },
-        branch(other_category, fail.clone(), keywords, l),
+    let other_category = [b'"', b'{', b'[']
+        .into_iter()
+        .map(|byte| eq(var(unit), E::Float(f64::from(byte))))
+        .reduce(or)
+        .expect("unsupported JSON categories");
+    let scan = json_decimal_scan(&mut e, base, start, end, unit)?;
+    let numeric = vec![
+        assign(parse_state, scan, l),
+        branch(
+            eq(var(parse_state), int(JSON_DECIMAL_ACCEPTED)),
+            vec![assign(
+                out,
+                value::result_ok(
+                    value::completion_return(value::number(call(
+                        helpers.number_parser(),
+                        vec![var(c), var(argument), int(0), E::Float(0.0)],
+                    ))),
+                    sp,
+                ),
+                l,
+            )],
+            vec![branch(
+                eq(var(parse_state), int(JSON_DECIMAL_UNSUPPORTED)),
+                fail.clone(),
+                vec![],
+                l,
+            )],
+            l,
+        ),
     ];
+    let mut classify = vec![S::While {
+        condition: lt(var(start), var(length)),
+        body: vec![
+            assign(unit, read_unit(&e, var(start)), l),
+            branch(not(whitespace(unit)), vec![S::Break { line: l }], vec![], l),
+            assign(start, add(var(start), int(1)), l),
+        ],
+        line: l,
+    }];
+    let mut scalar = Vec::from(trim_end);
+    scalar.push(branch(number_category, numeric, keyword_result, l));
+    classify.push(branch(other_category, fail.clone(), scalar, l));
+    classify.push(branch(
+        lt(int(JSON_DECIMAL_ACCEPTED), var(parse_state)),
+        syntax_error,
+        vec![],
+        l,
+    ));
     let admitted = vec![
         assign(base, e.base(var(argument)), l),
         assign(length, e.decoded(add(var(base), int(2))), l),
@@ -10678,7 +10909,7 @@ fn append_json_parse(
         ir,
         stmts,
         "__compat_es5_json_parse",
-        index,
+        helpers.json_parse,
         vec![c, code, receiver, args],
         vec![
             carrier_schema.clone(),
@@ -12467,7 +12698,7 @@ pub(crate) fn append(
         dispatch,
     )?;
     append_json_stringify(lower, ir, carrier_schema, span, stmts, h.json_stringify)?;
-    append_json_parse(lower, ir, carrier_schema, span, stmts, h.json_parse)?;
+    append_json_parse(lower, ir, carrier_schema, span, stmts, h)?;
     append_date_epoch(lower, ir, carrier_schema, span, stmts, h.date_epoch)?;
     append_date_gettime(lower, ir, carrier_schema, span, stmts, h.date_gettime)?;
     // The admitted `/a/` literal publishes its own `test` method row, so this
