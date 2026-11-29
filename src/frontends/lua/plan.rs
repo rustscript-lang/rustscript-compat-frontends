@@ -3904,6 +3904,29 @@ fn validate_sites_and_calls(
                         span,
                     )?;
                 }
+                if let Some(reclaim) = &fresh.reclaim {
+                    for (call, span, op) in [
+                        (
+                            reclaim.clear.0,
+                            reclaim.clear.1,
+                            CompilerOp::ClearRetainedFinalizerEdge,
+                        ),
+                        (
+                            reclaim.collect.0,
+                            reclaim.collect.1,
+                            CompilerOp::CollectAfterFinalizerRetirement,
+                        ),
+                    ] {
+                        mark_call(
+                            unit,
+                            draft,
+                            &mut referenced,
+                            call,
+                            HostOrigin::Compiler(op),
+                            span,
+                        )?;
+                    }
+                }
             }
         }
         None => {}

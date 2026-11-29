@@ -588,6 +588,26 @@ impl<'a> Emitter<'a> {
                                 )?;
                                 self.push_ignored(expr, self.line(retire_span)?)?;
                                 self.instructions += 1;
+                                // The fifth group clears the second round's
+                                // back edge and runs one ordinary collection
+                                // on the same retained metatable root the
+                                // first-round reclaim already packs.
+                                if let Some(reclaim) = &fresh.reclaim {
+                                    let clear = self.call_expr(
+                                        self.call(reclaim.clear.0)?,
+                                        vec![Expr::Var(keep), Expr::Float(1.0)],
+                                        None,
+                                    )?;
+                                    self.push_ignored(clear, self.line(reclaim.clear.1)?)?;
+                                    self.instructions += 1;
+                                    let expr = self.call_expr(
+                                        self.call(reclaim.collect.0)?,
+                                        vec![pack_array(vec![Expr::Var(keep)])],
+                                        None,
+                                    )?;
+                                    self.push_ignored(expr, self.line(reclaim.collect.1)?)?;
+                                    self.instructions += 1;
+                                }
                             }
                         }
                     }

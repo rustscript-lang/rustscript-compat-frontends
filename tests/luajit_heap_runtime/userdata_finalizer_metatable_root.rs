@@ -3842,3 +3842,518 @@ fn fresh_completion_replay_after_retirement_keeps_its_dedicated_refusal() {
         "the replay changed the owner observation"
     );
 }
+
+const FRESH_RECLAIM_IMPORT: usize = 11;
+
+fn fifth_group_fixture() -> PathBuf {
+    fixture(true).with_file_name("finalizer-settled-fresh-reclaim.lua")
+}
+
+struct FreshReclaimCode {
+    clear: usize,
+    collect: usize,
+}
+
+// The certified reclamation tail after the fresh retirement store:
+// `Ldloc keep; Ldc Float(1.0); Call [14,0,2]`, then
+// `ArrayNew; Ldloc keep; ArrayPush; Call [11,0,1]`. Both calls store into the
+// shared ignored slot the retirement already used.
+fn fresh_reclaim_call(
+    code: &[super::float_producer::Insn<'_>],
+    program: &Program,
+) -> FreshReclaimCode {
+    let clears: Vec<usize> = code
+        .iter()
+        .enumerate()
+        .filter(|(_, insn)| insn.op == OpCode::Call && insn.args == [14, 0, 2])
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(clears.len(), 2, "one edge clear per round");
+    let clear = clears[1];
+    let collect = code
+        .iter()
+        .enumerate()
+        .find(|(index, insn)| *index > clear && insn.op == OpCode::Call && insn.args == [11, 0, 1])
+        .map(|(index, _)| index)
+        .expect("the reclaim collection");
+    assert_eq!(
+        program.imports[FRESH_RECLAIM_IMPORT].name,
+        "lua_internal::collect"
+    );
+    FreshReclaimCode { clear, collect }
+}
+
+// The positive witness for the ordinary reclamation: once the fresh owner
+// root frame is retired and the second round's back edge is cleared, one
+// ordinary collection sweeps the settled object, closes its typed resource,
+// releases its slot, and leaves the original settled object untouched.
+#[test]
+fn fresh_reclaim_closes_the_settled_fresh_resource() {
+    let source = fifth_group_fixture();
+    let output = Command::new(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, b"vm halted\nstack: []\n");
+
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    assert_eq!(
+        program.imports.len(),
+        16,
+        "both imports are already projected"
+    );
+    let code = decode(&program);
+    let completion = fresh_completion(&code, &program);
+    let retirement = fresh_retirement(&code, &program, &completion);
+    let reclaim = fresh_reclaim_call(&code, &program);
+    assert!(
+        retirement.store < reclaim.clear,
+        "the reclamation follows the fresh retirement"
+    );
+    assert_eq!(
+        code[reclaim.clear].args,
+        [14, 0, 2],
+        "the second clear reuses the retained-edge import"
+    );
+    assert_eq!(
+        program.constants[code[reclaim.clear - 1].addr()],
+        Value::Float(1.0),
+        "the second clear targets slot 1 like the first"
+    );
+    assert_eq!(
+        code[reclaim.collect].args,
+        [FRESH_RECLAIM_IMPORT as u8, 0, 1],
+        "the ordinary collection takes the packed metatable root"
+    );
+    assert_eq!(
+        code.iter()
+            .filter(|insn| insn.op == OpCode::Call && insn.args == [10, 0, 1])
+            .count(),
+        2,
+        "one retirement per round"
+    );
+    assert_eq!(
+        code.iter()
+            .filter(|insn| insn.op == OpCode::Call && insn.args == [11, 0, 1])
+            .count(),
+        2,
+        "the first-round reclaim and the fresh reclamation only"
+    );
+    assert_eq!(
+        code.iter()
+            .filter(|insn| insn.op == OpCode::CallValue)
+            .count(),
+        2,
+        "one dispatch per round"
+    );
+
+    let mut vm = bind(program.clone());
+    pause(&mut vm, code[issue_calls(&code)[0]].ip, 0);
+    let first = snapshot(&mut vm);
+    let original = first.action.userdata;
+    let (original_raw, original_frame) = {
+        let host = vm.host_context();
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        (
+            graph.published_userdata_token(original).unwrap(),
+            first.frame,
+        )
+    };
+    pause(&mut vm, code[reclaim.clear - 1].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshRetired"));
+    let (fresh, fresh_raw, metatable, owner_frame) = {
+        let host = vm.host_context();
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        let fresh = host_owner::userdata_local_tokens(&host)[&7];
+        let metatable = graph.userdata_metatable(fresh).unwrap().unwrap();
+        let (_, _, _, owner_frame) =
+            host_owner::finalizer_fresh_retirement(&host).expect("the fresh retirement identity");
+        assert_eq!(
+            graph.number_userdata(metatable, 1.0).unwrap(),
+            Some(fresh),
+            "the second child's back edge is still installed here"
+        );
+        assert_eq!(graph.stats().collections, 3);
+        assert_eq!((graph.stats().root_slots, graph.stats().live_roots), (0, 0));
+        assert!(graph.current_frame().is_none());
+        let raw = graph.published_userdata_token(fresh).unwrap();
+        assert!(!heap::typed_userdata_closed(&host, raw).unwrap());
+        (fresh, raw, metatable, owner_frame)
+    };
+    {
+        let host = vm.host_context();
+        assert!(heap::typed_userdata_closed(&host, original_raw).unwrap());
+        assert!(matches!(
+            host.scope_state::<heap::LuaHeap>()
+                .unwrap()
+                .rooted_userdata(original_frame, 0),
+            Err(heap::HeapError::StaleFrame)
+        ));
+    }
+
+    vm.recharge_fuel(256).unwrap();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(state(&mut vm), Some("FreshReclaimed"));
+    assert_eq!(vm.call_depth(), 0);
+    assert!(vm.stack().is_empty());
+
+    let mut host = vm.host_context();
+    assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+    assert_eq!(
+        heap::pending_finalizer_published_count(&mut host).unwrap(),
+        0,
+        "no second __gc selection is left behind"
+    );
+    assert_eq!(
+        host_owner::userdata_local_tokens(&host).get(&7),
+        Some(&fresh),
+        "the identity token survives the release; it never retained liveness"
+    );
+    let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+    assert_eq!(graph.stats().collections, 4, "one ordinary collection ran");
+    assert_eq!((graph.stats().root_slots, graph.stats().live_roots), (0, 0));
+    assert_eq!(graph.current_frame(), None);
+    assert!(matches!(
+        graph.rooted_userdata(owner_frame, 0),
+        Err(heap::HeapError::StaleFrame)
+    ));
+    assert!(matches!(
+        graph.rooted_closure(owner_frame, 1),
+        Err(heap::HeapError::StaleFrame)
+    ));
+    assert!(!graph.userdata_alive(fresh), "the fresh slot was released");
+    assert_eq!(
+        graph.slot_generation(fresh.slot()),
+        Some(fresh.generation() + 1),
+        "the released slot advanced its generation"
+    );
+    assert!(
+        heap::typed_userdata_closed(&host, fresh_raw).unwrap(),
+        "the collector closed the fresh resource"
+    );
+    assert!(
+        host.borrow_resource_with_key::<heap::LuaUserdataResource>(
+            ResourceHandle::from_raw(fresh_raw).unwrap(),
+            &heap::LuaUserdataResource::key(),
+        )
+        .is_err(),
+        "the closed fresh resource is no longer borrowable"
+    );
+    // The second child's back edge stays gone. The ordinary collection never
+    // selects new finalizer candidates, so the settled object cannot run a
+    // second `__gc` and reinstall the edge; the slot is simply released.
+    assert_eq!(
+        graph.number_userdata(metatable, 1.0).unwrap(),
+        None,
+        "the fresh back edge is cleared and never reinstalled"
+    );
+    assert_eq!(
+        graph.finalizer_flags(fresh).unwrap_err(),
+        heap::HeapError::StaleHandle
+    );
+    assert!(!graph.userdata_alive(original));
+    assert!(heap::typed_userdata_closed(&host, original_raw).unwrap());
+    let (local, publication, action, frame) =
+        host_owner::finalizer_fresh_reclamation(&host).expect("the reclamation identity");
+    assert_eq!(local, 7);
+    assert_eq!(publication.userdata(), fresh);
+    assert_eq!(publication.raw(), fresh_raw);
+    assert_eq!(action.userdata, fresh, "the fresh action, not the original");
+    assert_eq!(action.roots_written, 2);
+    assert_eq!(
+        frame, owner_frame,
+        "the retired frame stays the same identity"
+    );
+}
+
+// Everything the reclamation tail certifies is refused before the first
+// dispatch can publish: no queue, root or token change is possible.
+#[test]
+fn fresh_reclamation_certification_refuses_altered_tail() {
+    const SUFFIX: &str = "dispatch requires the sealed finalizer result consumer";
+    let source = fifth_group_fixture();
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    let code = decode(&program);
+    let reclaim = fresh_reclaim_call(&code, &program);
+    let hidden = u8::try_from(program.root_callable_bindings[0].local_slot).unwrap();
+    let clear_ip = code[reclaim.clear].ip;
+    let collect_ip = code[reclaim.collect].ip;
+    let keep_load_ip = code[reclaim.clear - 2].ip;
+    let array_ip = code[reclaim.collect - 3].ip;
+    let collect_store_ip = code[reclaim.collect + 1].ip;
+    assert_eq!(code[reclaim.clear - 2].op, OpCode::Ldloc);
+    assert_eq!(code[reclaim.collect - 3].op, OpCode::Call);
+
+    let mut cases: Vec<(&str, Program)> = Vec::new();
+    cases.push(("missing collection", remove_code(&program, collect_ip, 4)));
+    cases.push((
+        "shifted reclamation",
+        splice_code(&program, keep_load_ip, &[OpCode::Nop as u8]),
+    ));
+    for (label, at, bytes) in [
+        (
+            "clear import changed",
+            clear_ip,
+            [OpCode::Call as u8, 13, 0, 3],
+        ),
+        ("clear argc one", clear_ip, [OpCode::Call as u8, 14, 0, 1]),
+        (
+            "collect import changed",
+            collect_ip,
+            [OpCode::Call as u8, 12, 0, 1],
+        ),
+        (
+            "collect argc two",
+            collect_ip,
+            [OpCode::Call as u8, 11, 0, 2],
+        ),
+        (
+            "collect argc zero",
+            collect_ip,
+            [OpCode::Call as u8, 11, 0, 0],
+        ),
+    ] {
+        let mut changed = program.clone();
+        changed.code[at..at + 4].copy_from_slice(&bytes);
+        cases.push((label, changed));
+    }
+    // A destination that would overwrite the issued callable binding.
+    for (label, at) in [
+        (
+            "clear stores into a root binding",
+            code[reclaim.clear + 1].ip + 1,
+        ),
+        ("collect stores into a root binding", collect_store_ip + 1),
+    ] {
+        let mut changed = program.clone();
+        changed.code[at] = hidden;
+        cases.push((label, changed));
+    }
+    // The whole clear-and-collect injected twice before the certified one.
+    let duplicate = program.code[keep_load_ip..collect_store_ip + 2].to_vec();
+    cases.push((
+        "injected second collection",
+        splice_code(&program, keep_load_ip, &duplicate),
+    ));
+    // A collection whose packed root is not the retained metatable.
+    let mut changed = program.clone();
+    let other_builtin = u32::from(vm::BuiltinFunction::ArrayPush.call_index()).to_le_bytes();
+    changed.code[array_ip + 1..array_ip + 4].copy_from_slice(&other_builtin[..3]);
+    cases.push(("collection is not the metatable pack", changed));
+
+    assert_eq!(program.imports.len(), 16, "no import is added");
+    assert!(collect_store_ip > collect_ip);
+    for (label, hacked) in cases {
+        if let Err(error) = validate_program(&hacked, 0) {
+            println!("{label}: refused by VMBC validation: {error:?}");
+            continue;
+        }
+        let checked = checked_program(&hacked);
+        let first = {
+            let hacked_code = decode(&checked);
+            hacked_code[issue_calls(&hacked_code)[0]].ip
+        };
+        let mut vm = bind(checked);
+        pause(&mut vm, first, 0);
+        let before = snapshot(&mut vm);
+        expect_fault(&mut vm, SUFFIX);
+        println!("{label}: refused at certification");
+        assert_ne!(state(&mut vm), Some("FreshPublished"), "{label}");
+        assert_eq!(
+            host_owner::finalizer_handoff(&vm.host_context()),
+            Some((before.action, before.frame)),
+            "{label}: the accepted handoff watermark moved"
+        );
+        let mut host = vm.host_context();
+        assert_eq!(
+            heap::pending_finalizer_count(&mut host).unwrap(),
+            0,
+            "{label}"
+        );
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            0,
+            "{label}"
+        );
+        assert_eq!(
+            host_owner::userdata_local_tokens(&host).len(),
+            1,
+            "{label}: one userdata local token"
+        );
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(graph.stats().collections, 1, "{label}");
+        assert_eq!(graph.stats().live_roots, 2, "{label}");
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FreshReclaimObservation {
+    queue: (usize, usize),
+    collections: u32,
+    root_slots: u32,
+    live_roots: u32,
+    frame: Option<heap::RootFrameId>,
+    locals: std::collections::HashMap<u32, heap::UserdataRef>,
+    resources: usize,
+    scan: heap::ScanMeter,
+    tail: bool,
+    mark: bool,
+}
+
+fn observe_fresh_reclaim(vm: &mut Vm) -> FreshReclaimObservation {
+    let mut host = vm.host_context();
+    let resources = host.resource_count();
+    let queue = (
+        heap::pending_finalizer_count(&mut host).unwrap(),
+        heap::pending_finalizer_published_count(&mut host).unwrap(),
+    );
+    let tail = heap::saved_tail_state(&mut host).unwrap().is_some();
+    let mark = heap::saved_mark_query(&host).is_some();
+    let locals = host_owner::userdata_local_tokens(&host).clone();
+    let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+    let stats = graph.stats();
+    FreshReclaimObservation {
+        queue,
+        collections: stats.collections,
+        root_slots: stats.root_slots,
+        live_roots: stats.live_roots,
+        frame: graph.current_frame(),
+        locals,
+        resources,
+        scan: graph.scan_meter(),
+        tail,
+        mark,
+    }
+}
+
+fn reclamation_roots() -> Value {
+    Value::array(Vec::new())
+}
+
+// The reclamation entry point is only reachable for a retired fresh round at
+// its recorded site. Every other caller is refused before any state or heap
+// write.
+#[test]
+fn fresh_reclamation_refuses_out_of_state_calls() {
+    let source = fifth_group_fixture();
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    let code = decode(&program);
+    let completion = fresh_completion(&code, &program);
+    let retirement = fresh_retirement(&code, &program, &completion);
+    let reclaim = fresh_reclaim_call(&code, &program);
+    let roots = reclamation_roots();
+
+    let expect_probe = |vm: &mut Vm, expected: &str| {
+        let error = host_owner::probe_fresh_reclamation(vm, &roots).unwrap_err();
+        assert!(
+            matches!(&error, VmError::HostError(message) if message == expected),
+            "expected {expected:?}, got {error:?}"
+        );
+        println!("refused: {expected}");
+    };
+
+    // A completed round has not retired yet.
+    let mut vm = bind(program.clone());
+    drive_to_completion(&mut vm, &code, &completion);
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[retirement.ldc].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshCompleted"));
+    let before = observe_fresh_reclaim(&mut vm);
+    assert_eq!(before.live_roots, 2);
+    expect_probe(&mut vm, "fresh reclamation requires retired fresh roots");
+    assert_eq!(state(&mut vm), Some("FreshCompleted"));
+    assert_eq!(observe_fresh_reclaim(&mut vm), before);
+
+    // A retired round suspended at the retirement store has the right state
+    // but not the collection's post-operand IP.
+    let mut vm = bind(program.clone());
+    drive_to_completion(&mut vm, &code, &completion);
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[retirement.store].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshRetired"));
+    assert_ne!(vm.ip(), code[reclaim.collect].ip + 4);
+    let before = observe_fresh_reclaim(&mut vm);
+    assert_eq!((before.collections, before.live_roots), (3, 0));
+    expect_probe(
+        &mut vm,
+        "fresh reclamation requires the recorded root call site",
+    );
+    assert_eq!(state(&mut vm), Some("FreshRetired"));
+    assert_eq!(observe_fresh_reclaim(&mut vm), before);
+
+    // A retired round refuses a replay with its own message.
+    let mut vm = bind(program.clone());
+    drive_to_completion(&mut vm, &code, &completion);
+    vm.recharge_fuel(1024).unwrap();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(state(&mut vm), Some("FreshReclaimed"));
+    let before = observe_fresh_reclaim(&mut vm);
+    assert_eq!(before.collections, 4);
+    expect_probe(&mut vm, "fresh finalizer already reclaimed");
+    assert_eq!(state(&mut vm), Some("FreshReclaimed"));
+    assert_eq!(observe_fresh_reclaim(&mut vm), before);
+
+    // The retirement artifact keeps no reclamation site, so the same entry
+    // point refuses it before any collection can run.
+    let retire_program = checked_program(&emit(&Scratch::new(), &fourth_marker_fixture()));
+    let mut vm = bind(retire_program);
+    vm.recharge_fuel(1024).unwrap();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(state(&mut vm), Some("FreshRetired"));
+    let before = observe_fresh_reclaim(&mut vm);
+    assert_eq!((before.collections, before.live_roots), (3, 0));
+    expect_probe(
+        &mut vm,
+        "fresh reclamation requires the certified reclaim site",
+    );
+    assert_eq!(state(&mut vm), Some("FreshRetired"));
+    assert_eq!(observe_fresh_reclaim(&mut vm), before);
+
+    // A collection that cannot close the fresh resource refuses after it ran:
+    // the object is still reachable through another edge of the retained
+    // metatable, so the ordinary mark keeps it alive.
+    let mut vm = bind(program.clone());
+    pause(&mut vm, code[reclaim.collect - 3].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshRetired"));
+    let (fresh, metatable) = {
+        let host = vm.host_context();
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        let fresh = host_owner::userdata_local_tokens(&host)[&7];
+        (fresh, graph.userdata_metatable(fresh).unwrap().unwrap())
+    };
+    heap::with_heap(&mut vm.host_context(), |graph| {
+        graph.set_number_userdata(metatable, 2.0, fresh)
+    })
+    .unwrap();
+    let before = observe_fresh_reclaim(&mut vm);
+    assert_eq!(before.collections, 3);
+    vm.recharge_fuel(256).unwrap();
+    let error = vm.run().unwrap_err();
+    assert!(
+        matches!(&error, VmError::HostError(message)
+            if message == "fresh reclamation requires the closed fresh resource"),
+        "expected the closed-resource refusal, got {error:?}"
+    );
+    assert_eq!(
+        state(&mut vm),
+        Some("FreshRetired"),
+        "the state write is last"
+    );
+    let after = observe_fresh_reclaim(&mut vm);
+    assert_eq!(after.collections, 4, "the ordinary collection really ran");
+    assert_eq!(after.frame, None);
+    let host = vm.host_context();
+    let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+    assert!(graph.userdata_alive(fresh));
+    assert!(
+        !heap::typed_userdata_closed(&host, graph.published_userdata_token(fresh).unwrap())
+            .unwrap()
+    );
+}

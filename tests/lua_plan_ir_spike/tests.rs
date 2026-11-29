@@ -1499,3 +1499,160 @@ fn settled_fresh_retire_source_seal_requires_the_fourth_marker() {
         "nested empty finalizer marker",
     );
 }
+
+/// The reclamation suffix is the retirement artifact plus the guest's second
+/// edge clear and one plain collection. Neither statement opens a block, so
+/// the sealed source keeps the retirement artifact's twenty-three blocks and
+/// lands exactly on the shipped cap; only nodes, instructions, call sites and
+/// host calls move.
+#[test]
+fn settled_fresh_reclaim_marker_budget_is_pinned_to_twenty_three_blocks() {
+    let retire =
+        include_str!("../fixtures/luajit/strict-userdata/finalizer-settled-fresh-retire.lua");
+    let reclaim =
+        include_str!("../fixtures/luajit/strict-userdata/finalizer-settled-fresh-reclaim.lua");
+    let sealed = |source: &str| plan::seal_source(source, &catalog()).expect("sealed source");
+    assert_eq!(
+        plan::analyze_with_caps(reclaim, S1A_CAPS)
+            .unwrap()
+            .chunk()
+            .body
+            .stmts
+            .len(),
+        18,
+        "the fifth group adds exactly two top-level statements"
+    );
+    assert_eq!(
+        sealed(reclaim).budget().blocks,
+        23,
+        "neither appended statement opens a block"
+    );
+    assert_eq!(sealed(reclaim).budget().blocks, S1A_CAPS.blocks);
+    let (base, next) = (sealed(retire).budget(), sealed(reclaim).budget());
+    assert_eq!(next.blocks, base.blocks, "no block is added");
+    assert_eq!(
+        (next.ast_nodes, next.plan_nodes),
+        (base.ast_nodes + 9, base.plan_nodes + 9),
+        "five clear operands and four collection operands"
+    );
+    assert_eq!(next.instructions, base.instructions + 2);
+    assert_eq!(next.call_sites, base.call_sites + 1, "one guest collection");
+    assert_eq!(next.host_calls, base.host_calls + 2);
+    assert_eq!(
+        (next.locals, next.bindings),
+        (base.locals, base.bindings),
+        "the clear and the collection declare nothing"
+    );
+    for (name, used, limit) in [
+        ("ast_nodes", next.ast_nodes, S1A_CAPS.ast_nodes),
+        ("plan_nodes", next.plan_nodes, S1A_CAPS.plan_nodes),
+        ("instructions", next.instructions, S1A_CAPS.instructions),
+        ("call_sites", next.call_sites, S1A_CAPS.call_sites),
+        ("host_calls", next.host_calls, S1A_CAPS.host_calls_absolute),
+        ("locals", next.locals, S1A_CAPS.locals),
+        ("bindings", next.bindings, S1A_CAPS.bindings),
+        ("source_bytes", next.source_bytes, S1A_CAPS.source_bytes),
+    ] {
+        assert!(used <= limit, "{name}: {used} > {limit}");
+    }
+}
+
+/// Every other shape of the fifth group is refused by the planner, before any
+/// VM exists. The statement-count router admits the exact eighteen-statement
+/// prefix only, the trailing clear must be slot one, and the marker group
+/// must still be the exact four-level nesting.
+#[test]
+fn settled_fresh_reclaim_source_seal_requires_the_fifth_group() {
+    let reclaim =
+        include_str!("../fixtures/luajit/strict-userdata/finalizer-settled-fresh-reclaim.lua");
+    let seal = |source: &str| plan::seal_source(source, &catalog());
+    let count = |source: &str| {
+        plan::analyze_with_caps(source, S1A_CAPS)
+            .unwrap()
+            .chunk()
+            .body
+            .stmts
+            .len()
+    };
+    let refuse = |from: &'static str, to: &'static str, statements: usize, shape: &'static str| {
+        let changed = reclaim.replacen(from, to, 1);
+        assert_ne!(reclaim, changed, "{from:?} -> {to:?}");
+        assert_eq!(count(&changed), statements, "{to:?}");
+        match seal(&changed) {
+            Err(error) => assert_eq!(
+                error.kind,
+                PlanErrorKind::UnsupportedStatement { shape },
+                "{to:?}"
+            ),
+            Ok(_) => panic!("{to:?} was sealed"),
+        }
+    };
+    let group = "keep[1] = nil\ncollectgarbage(\"collect\")\nreturn";
+    // The trailing collection is gone: seventeen statements fall back to the
+    // retirement router, which refuses the extra clear.
+    refuse(
+        group,
+        "keep[1] = nil\nreturn",
+        17,
+        "exact finalizer continuation",
+    );
+    // The pair is swapped: eighteen statements, wrong shape.
+    refuse(
+        group,
+        "collectgarbage(\"collect\")\nkeep[1] = nil\nreturn",
+        18,
+        "exact finalizer continuation",
+    );
+    // A non-empty return is not the empty terminal statement.
+    refuse(
+        group,
+        "keep[1] = nil\ncollectgarbage(\"collect\")\nreturn true",
+        18,
+        "exact finalizer continuation",
+    );
+    // The trailing clear must target literal slot one.
+    let wrong_slot = reclaim.replacen(
+        "end\nkeep[1] = nil\ncollectgarbage(\"collect\")\nreturn",
+        "end\nkeep[2] = nil\ncollectgarbage(\"collect\")\nreturn",
+        1,
+    );
+    assert_eq!(count(&wrong_slot), 18);
+    match seal(&wrong_slot) {
+        Err(error) => assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedTarget {
+                shape: "literal integer slot 1"
+            }
+        ),
+        Ok(_) => panic!("the wrong-slot clear was sealed"),
+    }
+    // The trailing clear must store nil.
+    refuse(
+        "end\nkeep[1] = nil\ncollectgarbage(\"collect\")\nreturn",
+        "end\nkeep[1] = 1\ncollectgarbage(\"collect\")\nreturn",
+        18,
+        "keep[1] = nil",
+    );
+    // A five-level marker where the group expects four refuses at its body.
+    refuse(
+        "do do do do end end end end\nkeep[1] = nil",
+        "do do do do do end end end end end\nkeep[1] = nil",
+        18,
+        "nested empty finalizer marker",
+    );
+    // The trailing collection must still be the literal collect mode.
+    let stepped = reclaim.replacen(
+        "keep[1] = nil\ncollectgarbage(\"collect\")\nreturn",
+        "keep[1] = nil\ncollectgarbage(\"step\")\nreturn",
+        1,
+    );
+    assert_eq!(count(&stepped), 18);
+    match seal(&stepped) {
+        Err(error) => assert!(
+            matches!(error.kind, PlanErrorKind::UnsupportedExpression { .. }),
+            "{:?}",
+            error.kind
+        ),
+        Ok(_) => panic!("the stepped collection was sealed"),
+    }
+}

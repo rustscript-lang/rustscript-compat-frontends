@@ -174,6 +174,7 @@ struct FreshSite {
     dispatch: Option<FreshDispatchOffset>,
     completion: Option<FreshCompletionOffset>,
     retirement: Option<FreshRetirementOffset>,
+    reclaim: Option<FreshReclaimOffset>,
     peer: Option<u32>,
     child: Option<ChildMetatableSite>,
     /// Certified post-call IP of the second round's peer allocation.
@@ -247,6 +248,24 @@ impl FreshRetirementOffset {
     }
 }
 
+/// One certified post-retirement reclamation: the guest cleared the second
+/// round's back edge and then ran one ordinary collection on the retained
+/// metatable. `clear_ip` is the post-call IP of the clear, exactly like the
+/// first edge clear; `call_ip` is the ordinary collection `Call`.
+#[derive(Clone, Copy)]
+struct FreshReclaimOffset {
+    clear_ip: usize,
+    call_ip: usize,
+}
+
+impl FreshReclaimOffset {
+    const CALL_LEN: usize = 4;
+
+    fn return_ip(self) -> usize {
+        self.call_ip + Self::CALL_LEN
+    }
+}
+
 /// Identity-only proof that the first published object completed, was
 /// released from its owner frame, and still holds its original slot
 /// generation. It retains no heap authority.
@@ -271,6 +290,7 @@ struct FreshHandoffSite {
     dispatch: Option<FreshDispatchOffset>,
     completion: Option<FreshCompletionOffset>,
     retirement: Option<FreshRetirementOffset>,
+    reclaim: Option<FreshReclaimOffset>,
     peer: Option<u32>,
     child: Option<ChildMetatableSite>,
     /// Certified post-call IP of the second round's peer allocation.
@@ -367,6 +387,17 @@ enum FinalizerState {
         publication: heap::FinalizerPublication,
         action: heap::TakenPendingFinalizer,
         frame: heap::RootFrameId,
+        /// The certified clear-and-collect tail, when the artifact has one.
+        reclaim: Option<FreshReclaimOffset>,
+    },
+    /// The ordinary collection swept the settled fresh userdata: its typed
+    /// resource is closed, its slot is released, and the back edge is gone.
+    /// This state carries no root or frame authority.
+    FreshReclaimed {
+        local: u32,
+        publication: heap::FinalizerPublication,
+        action: heap::TakenPendingFinalizer,
+        frame: heap::RootFrameId,
     },
 }
 
@@ -402,6 +433,7 @@ struct FreshOffsets {
     dispatch: Option<FreshDispatchOffset>,
     completion: Option<FreshCompletionOffset>,
     retirement: Option<FreshRetirementOffset>,
+    reclaim: Option<FreshReclaimOffset>,
     peer: Option<u32>,
     local: u32,
 }
@@ -678,6 +710,27 @@ impl HostOwnedFunction for Adapter {
         if let (Op::SelectFreshFinalizer, [id]) = (self.op, args.as_slice()) {
             let count = select_fresh_finalizer(vm, id)?;
             return Ok(CallOutcome::Return(CallReturn::one(count)));
+        }
+        if let (Op::Collect, [roots]) = (self.op, args.as_slice()) {
+            // The certified post-retirement reclamation owns the ordinary
+            // collection at its recorded site. Every other collection keeps
+            // the generic path below.
+            let reclaiming = vm
+                .host_context()
+                .scope_state::<RuntimeState>()
+                .is_some_and(|state| {
+                    matches!(
+                        state.finalizer,
+                        FinalizerState::FreshRetired {
+                            reclaim: Some(_),
+                            ..
+                        }
+                    )
+                });
+            if reclaiming {
+                let value = reclaim_fresh_rooted_finalizer(vm, roots)?;
+                return Ok(CallOutcome::Return(CallReturn::one(value)));
+            }
         }
         if let (Op::SetNumberUserdata, [table, Value::Float(key), id]) = (self.op, args.as_slice())
         {
@@ -1015,6 +1068,9 @@ fn finish_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
         Some(FinalizerState::FreshCompleted { .. } | FinalizerState::FreshRetired { .. }) => {
             return Err(fault("fresh finalizer already completed"));
         }
+        Some(FinalizerState::FreshReclaimed { .. }) => {
+            return Err(fault("fresh finalizer already reclaimed"));
+        }
         _ => {}
     }
     let (local, publication, callable) = {
@@ -1297,6 +1353,9 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
             ) => {
                 return Err(fault("finalizer dispatch already issued"));
             }
+            Some(FinalizerState::FreshReclaimed { .. }) => {
+                return Err(fault("fresh finalizer already reclaimed"));
+            }
             _ => return Err(fault("dispatch requires a finalizer handoff")),
         };
         let heap = checked_heap(&host)?;
@@ -1390,6 +1449,7 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
             dispatch: fresh.dispatch,
             completion: fresh.completion,
             retirement: fresh.retirement,
+            reclaim: fresh.reclaim,
             peer: fresh.peer,
             child: site.child_metatable,
             peer_alloc_post_ip: site
@@ -1649,6 +1709,10 @@ fn completion_site(
             }),
             retirement: fresh.retirement.map(|retirement| FreshRetirementOffset {
                 call_ip: return_ip + retirement.call_ip,
+            }),
+            reclaim: fresh.reclaim.map(|reclaim| FreshReclaimOffset {
+                clear_ip: return_ip + reclaim.clear_ip,
+                call_ip: return_ip + reclaim.call_ip,
             }),
             peer: reclaim_peer,
             local: fresh.local,
@@ -2364,6 +2428,82 @@ fn fresh_suffix<'a>(
     } else {
         None
     };
+    // The optional fifth group clears the second round's back edge and then
+    // runs one ordinary collection. The retirement artifact ends here, so an
+    // absent probe is not fatal; once the second clear's `keep` load is seen
+    // every following byte must match strictly and any mismatch refuses the
+    // whole suffix.
+    let reclaim = if let (Some(_), Some(destination), Some(staged)) =
+        (retirement, completion_destination, staged_copy)
+    {
+        let mut probe = tail;
+        let marked = skip_reclaim_clears(program, &mut probe, destination, staged, None).is_some()
+            && probe.first() == Some(&(OpCode::Ldloc as u8))
+            && probe.get(1) == Some(&keep);
+        if marked {
+            let after = fresh_constant(program, &probe[2..], &Value::Float(1.0))?;
+            let after = after.strip_prefix(&[OpCode::Call as u8, 14, 0, 2])?;
+            let clear_ip = code_len - after.len();
+            let [store, dst, rest @ ..] = after else {
+                return None;
+            };
+            if *store != OpCode::Stloc as u8 || *dst != destination {
+                return None;
+            }
+            let mut after = rest;
+            skip_reclaim_clears(program, &mut after, destination, staged, None)?;
+            let [array, lo, hi, 0, rest @ ..] = after else {
+                return None;
+            };
+            if *array != OpCode::Call as u8
+                || u16::from_le_bytes([*lo, *hi]) != vm::BuiltinFunction::ArrayNew.call_index()
+            {
+                return None;
+            }
+            let mut after = rest;
+            skip_reclaim_clears(program, &mut after, destination, staged, None)?;
+            let [load, slot, rest @ ..] = after else {
+                return None;
+            };
+            if *load != OpCode::Ldloc as u8 || *slot != keep {
+                return None;
+            }
+            let mut after = rest;
+            skip_reclaim_clears(program, &mut after, destination, staged, None)?;
+            let [push, lo, hi, 2, rest @ ..] = after else {
+                return None;
+            };
+            if *push != OpCode::Call as u8
+                || u16::from_le_bytes([*lo, *hi]) != vm::BuiltinFunction::ArrayPush.call_index()
+            {
+                return None;
+            }
+            let mut after = rest;
+            skip_reclaim_clears(program, &mut after, destination, staged, None)?;
+            let [collect, 11, 0, 1, rest @ ..] = after else {
+                return None;
+            };
+            if *collect != OpCode::Call as u8 {
+                return None;
+            }
+            check_reclaim_import(program, true, false, true)?;
+            let call_ip = code_len - rest.len() - FreshReclaimOffset::CALL_LEN;
+            let [store, dst, rest @ ..] = rest else {
+                return None;
+            };
+            if *store != OpCode::Stloc as u8 || *dst != destination {
+                return None;
+            }
+            let mut after = rest;
+            skip_reclaim_clears(program, &mut after, destination, staged, Some(keep))?;
+            tail = after;
+            Some(FreshReclaimOffset { clear_ip, call_ip })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Some((
         tail,
         FreshOffsets {
@@ -2374,6 +2514,7 @@ fn fresh_suffix<'a>(
             dispatch,
             completion,
             retirement,
+            reclaim,
             peer: None,
             local: 7,
         },
@@ -2672,6 +2813,27 @@ fn skip_retirement_clears(
     })
 }
 
+// After the fresh retirement store the two dispatch results and the staged
+// callable copy are dead: the completion consumer already read the result,
+// the retirement overwrote the shared ignored slot, and the certified tail
+// itself proves nothing else can read them. `keep` is still live until the
+// second edge clear consumes it, and every root callable binding stays
+// protected until the function exits, so the clears before that `keep` load
+// may target exactly the shared ignored destination and the staged copy.
+// The clear+collect store reuses the same destination, so the clears after it
+// may additionally target `keep`, whose last use the packing load just spent.
+fn skip_reclaim_clears(
+    program: &vm::Program,
+    tail: &mut &[u8],
+    destination: u8,
+    staged: u8,
+    keep: Option<u8>,
+) -> Option<()> {
+    skip_finalizer_clears_where(program, tail, |dst| {
+        dst != destination && dst != staged && Some(dst) != keep
+    })
+}
+
 // A stored result is the same hazard as a synthetic clear: once the store
 // names a protected slot, the issued callable is gone before the second
 // handoff rechecks the root binding, and the parked fresh record is stranded
@@ -2735,6 +2897,9 @@ fn complete_rooted_finalizer(vm: &mut Vm, id: &Value, result: &Value) -> Result<
         ) => return Err(fault("finalizer already completed")),
         Some(FinalizerState::FreshCompleted { .. } | FinalizerState::FreshRetired { .. }) => {
             return Err(fault("fresh finalizer already completed"));
+        }
+        Some(FinalizerState::FreshReclaimed { .. }) => {
+            return Err(fault("fresh finalizer already reclaimed"));
         }
         _ => return Err(fault("completion requires a finalizer dispatch")),
     };
@@ -2885,6 +3050,13 @@ fn retire_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
     {
         return retire_fresh_rooted_finalizer(vm, id, state);
     }
+    if let Some(FinalizerState::FreshReclaimed { .. }) = vm
+        .host_context()
+        .scope_state::<RuntimeState>()
+        .map(|state| state.finalizer)
+    {
+        return Err(fault("fresh finalizer already reclaimed"));
+    }
     let (local, publication, action, frame, return_ip, read_return_ip) = match vm
         .host_context()
         .scope_state::<RuntimeState>()
@@ -2981,6 +3153,7 @@ fn retire_fresh_rooted_finalizer(
         publication,
         action,
         frame,
+        reclaim: site.reclaim,
     };
     Ok(())
 }
@@ -3060,6 +3233,21 @@ fn alloc_fresh_finalizer_userdata(
 }
 
 fn clear_retained_finalizer_edge(vm: &mut Vm, table: &Value, key: f64) -> Result<(), VmError> {
+    let state = vm
+        .host_context()
+        .scope_state::<RuntimeState>()
+        .map(|state| state.finalizer);
+    if let Some(FinalizerState::FreshRetired {
+        publication,
+        reclaim,
+        ..
+    }) = state
+    {
+        return clear_fresh_reclaim_edge(vm, table, key, publication, reclaim);
+    }
+    if let Some(FinalizerState::FreshReclaimed { .. }) = state {
+        return Err(fault("fresh finalizer already reclaimed"));
+    }
     let (site, _) = checked_fresh_site(vm)?;
     if vm.ip() != site.clear_ip || key != 1.0 || site.userdata.is_none() || site.cleared {
         return Err(fault("fresh edge deletion requires the recorded site"));
@@ -3085,6 +3273,116 @@ fn clear_retained_finalizer_edge(vm: &mut Vm, table: &Value, key: f64) -> Result
         .unwrap()
         .cleared = true;
     Ok(())
+}
+
+// The second certified edge clear, after the fresh owner root frame is gone.
+// The first clear removed the original back edge before selection; this one
+// removes the edge the second round's child installed, and it may only target
+// the fresh typed object on the issued metatable at the recorded post-call IP.
+fn clear_fresh_reclaim_edge(
+    vm: &mut Vm,
+    table: &Value,
+    key: f64,
+    publication: heap::FinalizerPublication,
+    reclaim: Option<FreshReclaimOffset>,
+) -> Result<(), VmError> {
+    let reclaim =
+        reclaim.ok_or_else(|| fault("fresh reclamation requires the certified reclaim site"))?;
+    if vm.call_depth() != 1 || vm.ip() != reclaim.clear_ip || key != 1.0 {
+        return Err(fault("fresh reclamation requires the recorded clear site"));
+    }
+    let fresh = publication.userdata();
+    let metatable = publication.metatable();
+    let mut host = vm.host_context();
+    let heap = checked_heap(&host)?;
+    if checked_table(
+        heap,
+        table,
+        "fresh reclamation requires the issued metatable",
+    )? != metatable
+        || heap.number_userdata(metatable, key).map_err(heap_fault)? != Some(fresh)
+    {
+        return Err(fault("fresh reclamation requires the fresh back edge"));
+    }
+    heap::with_heap(&mut host, |heap| heap.clear_number_edge(metatable, key))
+        .map_err(heap_fault)?;
+    Ok(())
+}
+
+// The ordinary reclamation of the fresh object. The retirement already proved
+// the frame is gone and left the typed token open; this path proves the frame
+// generation is stale, the back edge is cleared and the publication still
+// names the recorded raw token, then runs one ordinary collection through the
+// shared helper. Only the post-collection proof writes the new state.
+fn reclaim_fresh_rooted_finalizer(vm: &mut Vm, roots: &Value) -> Result<Value, VmError> {
+    let state = vm
+        .host_context()
+        .scope_state::<RuntimeState>()
+        .map(|state| state.finalizer);
+    let (local, publication, action, frame, reclaim) = match state {
+        Some(FinalizerState::FreshRetired {
+            local,
+            publication,
+            action,
+            frame,
+            reclaim,
+        }) => (local, publication, action, frame, reclaim),
+        Some(FinalizerState::FreshReclaimed { .. }) => {
+            return Err(fault("fresh finalizer already reclaimed"));
+        }
+        Some(FinalizerState::FreshCompleted { .. }) => {
+            return Err(fault("fresh reclamation requires retired fresh roots"));
+        }
+        _ => {
+            return Err(fault(
+                "fresh reclamation requires the certified fresh retirement",
+            ));
+        }
+    };
+    let reclaim =
+        reclaim.ok_or_else(|| fault("fresh reclamation requires the certified reclaim site"))?;
+    if vm.call_depth() != 1 || vm.ip() != reclaim.return_ip() {
+        return Err(fault(
+            "fresh reclamation requires the recorded root call site",
+        ));
+    }
+    let fresh = publication.userdata();
+    let mut host = vm.host_context();
+    let heap = checked_heap(&host)?;
+    if heap.stats().root_slots != 0
+        || heap.stats().live_roots != 0
+        || heap.current_frame().is_some()
+        || !matches!(heap.rooted_userdata(frame, 0), Err(HeapError::StaleFrame))
+        || !matches!(heap.rooted_closure(frame, 1), Err(HeapError::StaleFrame))
+        || !heap.userdata_alive(fresh)
+        || heap.finalizer_flags(fresh).map_err(heap_fault)? != (false, true)
+        || heap
+            .number_userdata(publication.metatable(), 1.0)
+            .map_err(heap_fault)?
+            .is_some()
+        || heap.published_userdata_token(fresh).map_err(heap_fault)? != publication.raw()
+        || heap::typed_userdata_closed(&host, publication.raw()).map_err(heap_fault)?
+    {
+        return Err(fault(
+            "fresh reclamation requires the cleared edge and stale frame",
+        ));
+    }
+    let collection = runtime_collection(&mut host)?;
+    let value = collect(&mut host, roots, collection)?;
+    if !heap::typed_userdata_closed(&host, publication.raw()).map_err(heap_fault)? {
+        return Err(fault(
+            "fresh reclamation requires the closed fresh resource",
+        ));
+    }
+    host.scope_state_mut::<RuntimeState>()
+        .expect("reclamation requires an installed owner")
+        .finalizer = FinalizerState::FreshReclaimed {
+        local,
+        publication,
+        action,
+        frame,
+    };
+    Ok(value)
 }
 
 fn select_fresh_finalizer(vm: &mut Vm, id: &Value) -> Result<Value, VmError> {
@@ -3149,6 +3447,7 @@ fn select_fresh_finalizer(vm: &mut Vm, id: &Value) -> Result<Value, VmError> {
                 dispatch: site.dispatch,
                 completion: site.completion,
                 retirement: site.retirement,
+                reclaim: site.reclaim,
                 peer: site.peer,
                 child: site.child,
                 peer_alloc_post_ip: site.peer_alloc_post_ip,
@@ -3224,6 +3523,11 @@ pub(crate) fn probe_finalizer_completion(
 }
 
 #[cfg(test)]
+pub(crate) fn probe_fresh_reclamation(vm: &mut Vm, roots: &Value) -> Result<Value, VmError> {
+    reclaim_fresh_rooted_finalizer(vm, roots)
+}
+
+#[cfg(test)]
 pub(crate) fn finalizer_completion_state(host: &HostContext<'_>) -> Option<&'static str> {
     match host.scope_state::<RuntimeState>()?.finalizer {
         FinalizerState::CompletionIssued { .. } => Some("CompletionIssued"),
@@ -3236,6 +3540,7 @@ pub(crate) fn finalizer_completion_state(host: &HostContext<'_>) -> Option<&'sta
         FinalizerState::FreshDispatchIssued { .. } => Some("FreshDispatchIssued"),
         FinalizerState::FreshCompleted { .. } => Some("FreshCompleted"),
         FinalizerState::FreshRetired { .. } => Some("FreshRetired"),
+        FinalizerState::FreshReclaimed { .. } => Some("FreshReclaimed"),
         _ => None,
     }
 }
@@ -3264,6 +3569,29 @@ pub(crate) fn finalizer_fresh_retirement(
 )> {
     match host.scope_state::<RuntimeState>()?.finalizer {
         FinalizerState::FreshRetired {
+            local,
+            publication,
+            action,
+            frame,
+            ..
+        } => Some((local, publication, action, frame)),
+        _ => None,
+    }
+}
+
+/// The identity the reclamation state retains after the ordinary collection
+/// closed the fresh resource. The frame it names is already stale.
+#[cfg(test)]
+pub(crate) fn finalizer_fresh_reclamation(
+    host: &HostContext<'_>,
+) -> Option<(
+    u32,
+    heap::FinalizerPublication,
+    heap::TakenPendingFinalizer,
+    heap::RootFrameId,
+)> {
+    match host.scope_state::<RuntimeState>()?.finalizer {
+        FinalizerState::FreshReclaimed {
             local,
             publication,
             action,

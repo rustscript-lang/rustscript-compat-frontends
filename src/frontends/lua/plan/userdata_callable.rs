@@ -58,6 +58,15 @@ pub(crate) struct FinalizerFresh {
     pub invoke: Option<(HostCallId, Span)>,
     pub complete: Option<(HostCallId, Span)>,
     pub retire: Option<(HostCallId, Span)>,
+    pub reclaim: Option<Box<FreshReclaim>>,
+}
+
+/// The post-retirement clear and the ordinary collection that closes the
+/// settled fresh resource. Both reuse imports the artifact already projects.
+#[derive(Debug)]
+pub(crate) struct FreshReclaim {
+    pub clear: (HostCallId, Span),
+    pub collect: (HostCallId, Span),
 }
 
 #[derive(Debug)]
@@ -110,6 +119,8 @@ struct FinalizerMarkers<'a> {
     fresh_invoke: Option<Span>,
     fresh_complete: Option<Span>,
     fresh_retire: Option<Span>,
+    /// The post-retirement `keep[1] = nil` and literal collection statements.
+    fresh_reclaim: Option<(&'a Stmt, &'a Expr, Span)>,
 }
 
 /// Compiler-owned Result for the only protected exit in this seal.
@@ -349,6 +360,7 @@ fn seal_handoff_shape<'a>(
             fresh_invoke: None,
             fresh_complete: None,
             fresh_retire: None,
+            fresh_reclaim: None,
         }),
     )
 }
@@ -422,6 +434,7 @@ pub(super) fn seal_metatable_root<'a>(
         _ if unit.chunk().body.stmts.len() == 14 => FinalizerStage::SettledFreshInvoke,
         _ if unit.chunk().body.stmts.len() == 15 => FinalizerStage::SettledFreshComplete,
         _ if unit.chunk().body.stmts.len() == 16 => FinalizerStage::SettledFreshRetire,
+        _ if unit.chunk().body.stmts.len() == 18 => FinalizerStage::SettledFreshReclaim,
         _ => FinalizerStage::MetatableRoot,
     };
     seal_invocation_stage(unit, catalog, profile, stage)
@@ -474,6 +487,7 @@ enum FinalizerStage {
     SettledFreshInvoke,
     SettledFreshComplete,
     SettledFreshRetire,
+    SettledFreshReclaim,
 }
 
 fn seal_invocation_stage<'a>(
@@ -493,6 +507,7 @@ fn seal_invocation_stage<'a>(
             | FinalizerStage::SettledFreshInvoke
             | FinalizerStage::SettledFreshComplete
             | FinalizerStage::SettledFreshRetire
+            | FinalizerStage::SettledFreshReclaim
     ) {
         let [keep, stmts @ ..] = root.stmts.as_slice() else {
             return Err(host.unsupported_stmt(root.span, "outer metatable root declaration"));
@@ -525,6 +540,7 @@ fn seal_invocation_stage<'a>(
             | FinalizerStage::SettledFreshInvoke
             | FinalizerStage::SettledFreshComplete
             | FinalizerStage::SettledFreshRetire
+            | FinalizerStage::SettledFreshReclaim
     ) && !body_writes_child_metatable
     {
         let at = body.stmts.get(1).map_or(body.span, stmt_span);
@@ -540,6 +556,7 @@ fn seal_invocation_stage<'a>(
     } else {
         None
     };
+    let mut fresh_reclaim = None;
     let (
         complete,
         retire,
@@ -712,6 +729,47 @@ fn seal_invocation_stage<'a>(
             Some(empty_do_marker(&mut host, complete_marker, 3)?),
             None,
         ),
+        // The fifth group appends the ordinary reclamation of the fresh
+        // object: after the fourth marker, the guest clears the back edge the
+        // second child installed and runs one plain collection. Both
+        // statements reuse imports the artifact already projects.
+        (
+            FinalizerStage::SettledFreshReclaim,
+            [
+                complete,
+                retire,
+                Stmt::Call { span, call },
+                fresh @ Stmt::Do { .. },
+                clear @ Stmt::Assign { .. },
+                Stmt::Call {
+                    span: last,
+                    call: select,
+                },
+                marker @ Stmt::Do { .. },
+                invoke_marker @ Stmt::Do { .. },
+                complete_marker @ Stmt::Do { .. },
+                retire_marker @ Stmt::Do { .. },
+                reclaim_clear @ Stmt::Assign { .. },
+                Stmt::Call {
+                    span: reclaim_span,
+                    call: reclaim_call,
+                },
+            ],
+        ) => {
+            let (reclaim_callee, reclaim_call_span) =
+                literal_collection(&mut host, *reclaim_span, reclaim_call)?;
+            fresh_reclaim = Some((reclaim_clear, reclaim_callee, reclaim_call_span));
+            (
+                Some(empty_do_marker(&mut host, complete, 3)?),
+                Some(empty_do_marker(&mut host, retire, 4)?),
+                Some(literal_collection(&mut host, *span, call)?),
+                Some((fresh, clear, literal_collection(&mut host, *last, select)?)),
+                Some(empty_do_marker(&mut host, marker, 1)?),
+                Some(empty_do_marker(&mut host, invoke_marker, 2)?),
+                Some(empty_do_marker(&mut host, complete_marker, 3)?),
+                Some(empty_do_marker(&mut host, retire_marker, 4)?),
+            )
+        }
         _ => return Err(host.unsupported_stmt(root.span, "exact finalizer continuation")),
     };
     seal_scoped_finalizer(
@@ -733,6 +791,7 @@ fn seal_invocation_stage<'a>(
             fresh_invoke,
             fresh_complete,
             fresh_retire,
+            fresh_reclaim,
         }),
     )
 }
@@ -905,6 +964,7 @@ fn seal_callable<'a>(
     let fresh_invoke = handoff.and_then(|markers| markers.fresh_invoke);
     let fresh_complete = handoff.and_then(|markers| markers.fresh_complete);
     let fresh_retire = handoff.and_then(|markers| markers.fresh_retire);
+    let fresh_reclaim = handoff.and_then(|markers| markers.fresh_reclaim);
     let retained = handoff
         .and_then(|markers| markers.retained_metatable)
         .map(|(keep, alias)| declare_metatable_root(&mut host, keep).map(|id| (id, alias)))
@@ -1182,6 +1242,7 @@ fn seal_callable<'a>(
                             invoke: fresh_invoke,
                             complete: fresh_complete,
                             retire: fresh_retire,
+                            reclaim: fresh_reclaim,
                         },
                     )?);
                 }
@@ -1605,57 +1666,12 @@ fn retained_slot(
     Ok(())
 }
 
-/// The exact empty terminal markers that become the two sealed handoffs.
-#[derive(Clone, Copy)]
-struct FreshSuffixMarkers {
-    handoff: Option<Span>,
-    invoke: Option<Span>,
-    complete: Option<Span>,
-    retire: Option<Span>,
-}
-
-fn plan_settled_fresh(
-    host: &mut Planner<'_, '_>,
-    uses: &mut Uses<'_>,
+fn plan_retained_edge_clear<'a>(
+    host: &mut Planner<'a, '_>,
+    uses: &mut Uses<'a>,
     keep: BindingId,
-    block: &Stmt,
-    clear: &Stmt,
-    (callee, select_span): (&Expr, Span),
-    markers: FreshSuffixMarkers,
-) -> Result<FinalizerFresh, PlanError> {
-    let FreshSuffixMarkers {
-        handoff: handoff_marker,
-        invoke: invoke_marker,
-        complete: complete_marker,
-        retire: retire_marker,
-    } = markers;
-    let Stmt::Do { span, body } = block else {
-        unreachable!()
-    };
-    let [stmt] = body.stmts.as_slice() else {
-        return Err(host.unsupported_stmt(*span, "one scoped fresh userdata"));
-    };
-    let (local_span, name, value) = finalizer_local(host, stmt)?;
-    let Some((newproxy, [argument], call_span)) = direct_call(value) else {
-        return Err(host.unsupported_stmt(local_span, "newproxy(keep[1])"));
-    };
-    uses.global(host, newproxy, 0, b"newproxy")?;
-    retained_slot(host, uses, argument, keep)?;
-    host.budget
-        .add_block(host.profile.caps, body.span, host.unit)?;
-    host.budget
-        .add_call_site(host.profile.caps, call_span, host.unit)?;
-    for at in [*span, local_span, call_span, newproxy.span()] {
-        node(host, at)?;
-    }
-    let local = declare(host, name, 0, BindingKind::Local)?;
-    host.budget
-        .add_local(host.profile.caps, local_span, host.unit)?;
-    host.add_instruction(local_span)?;
-    let alloc = (
-        host.compiler_call(CompilerOp::AllocFreshFinalizerUserdata, call_span)?,
-        call_span,
-    );
+    clear: &'a Stmt,
+) -> Result<(HostCallId, Span), PlanError> {
     let Stmt::Assign {
         span: clear_span,
         targets,
@@ -1693,10 +1709,66 @@ fn plan_settled_fresh(
         node(host, at)?;
     }
     host.add_instruction(*clear_span)?;
-    let clear = (
+    Ok((
         host.compiler_call(CompilerOp::ClearRetainedFinalizerEdge, *clear_span)?,
         *clear_span,
+    ))
+}
+
+/// The exact empty terminal markers that become the two sealed handoffs.
+#[derive(Clone, Copy)]
+struct FreshSuffixMarkers<'a> {
+    handoff: Option<Span>,
+    invoke: Option<Span>,
+    complete: Option<Span>,
+    retire: Option<Span>,
+    reclaim: Option<(&'a Stmt, &'a Expr, Span)>,
+}
+
+fn plan_settled_fresh<'a>(
+    host: &mut Planner<'a, 'a>,
+    uses: &mut Uses<'a>,
+    keep: BindingId,
+    block: &'a Stmt,
+    clear: &'a Stmt,
+    (callee, select_span): (&'a Expr, Span),
+    markers: FreshSuffixMarkers<'a>,
+) -> Result<FinalizerFresh, PlanError> {
+    let FreshSuffixMarkers {
+        handoff: handoff_marker,
+        invoke: invoke_marker,
+        complete: complete_marker,
+        retire: retire_marker,
+        reclaim: reclaim_marker,
+    } = markers;
+    let Stmt::Do { span, body } = block else {
+        unreachable!()
+    };
+    let [stmt] = body.stmts.as_slice() else {
+        return Err(host.unsupported_stmt(*span, "one scoped fresh userdata"));
+    };
+    let (local_span, name, value) = finalizer_local(host, stmt)?;
+    let Some((newproxy, [argument], call_span)) = direct_call(value) else {
+        return Err(host.unsupported_stmt(local_span, "newproxy(keep[1])"));
+    };
+    uses.global(host, newproxy, 0, b"newproxy")?;
+    retained_slot(host, uses, argument, keep)?;
+    host.budget
+        .add_block(host.profile.caps, body.span, host.unit)?;
+    host.budget
+        .add_call_site(host.profile.caps, call_span, host.unit)?;
+    for at in [*span, local_span, call_span, newproxy.span()] {
+        node(host, at)?;
+    }
+    let local = declare(host, name, 0, BindingKind::Local)?;
+    host.budget
+        .add_local(host.profile.caps, local_span, host.unit)?;
+    host.add_instruction(local_span)?;
+    let alloc = (
+        host.compiler_call(CompilerOp::AllocFreshFinalizerUserdata, call_span)?,
+        call_span,
     );
+    let clear = plan_retained_edge_clear(host, uses, keep, clear)?;
     uses.global(host, callee, 0, b"collectgarbage")?;
     host.add_instruction(select_span)?;
     host.add_instruction(select_span)?;
@@ -1764,6 +1836,23 @@ fn plan_settled_fresh(
     } else {
         None
     };
+    // The fifth group clears the back edge the second round's child installed
+    // and then runs one ordinary collection. The clear reuses the canonical
+    // retained-edge import; the collection reuses the ordinary collection
+    // import, so nothing is added to the artifact's import table.
+    let reclaim = match (reclaim_marker, retire.is_some()) {
+        (Some((clear_stmt, callee, span)), true) => {
+            let clear = plan_retained_edge_clear(host, uses, keep, clear_stmt)?;
+            uses.global(host, callee, 0, b"collectgarbage")?;
+            host.add_instruction(span)?;
+            let collect = (
+                host.compiler_call(CompilerOp::CollectAfterFinalizerRetirement, span)?,
+                span,
+            );
+            Some(Box::new(FreshReclaim { clear, collect }))
+        }
+        _ => None,
+    };
     Ok(FinalizerFresh {
         local,
         alloc,
@@ -1773,6 +1862,7 @@ fn plan_settled_fresh(
         invoke,
         complete,
         retire,
+        reclaim,
     })
 }
 
