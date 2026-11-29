@@ -1,4 +1,4 @@
-//! Owned-length interpreter receipts for the admitted one-byte classes and `Int16Array`.
+//! Owned-length interpreter receipts for the admitted one- and two-byte classes.
 //!
 //! The admitted route allocates a fresh kind-7 byte backing and a kind-8 view
 //! directly from the typed-array helper: the ArrayBuffer constructor entry is
@@ -59,10 +59,13 @@ fn run_number(source: &str) -> f64 {
 
 fn run_bool(source: &str) -> bool {
     match run_outcome(source) {
-        Ok(vm::Value::Map(map)) => match map.get(&vm::Value::string("flag")) {
-            Some(vm::Value::Bool(flag)) => *flag,
-            other => panic!("source={source:?} non-boolean box {other:?}"),
-        },
+        Ok(vm::Value::Map(map)) => {
+            assert_eq!(map.get(&vm::Value::string("tag")), Some(&vm::Value::Int(2)));
+            match map.get(&vm::Value::string("flag")) {
+                Some(vm::Value::Bool(flag)) => *flag,
+                other => panic!("source={source:?} non-boolean box {other:?}"),
+            }
+        }
         Ok(other) => panic!("source={source:?} non-box value {other:?}"),
         Err(error) => panic!("source={source:?} must halt with a Boolean: {error}"),
     }
@@ -133,6 +136,165 @@ fn u8_owned_length_basic_interpreter() {
         zeros && attributes && identity && independent && shared && prototype;
     "#,
     ));
+}
+
+const U16_OWNED_STORAGE: &str = r#"
+    var a = new Uint16Array(4);
+    var b = new Uint16Array(4);
+    if (a.length !== 4 || a.byteLength !== 8 || a.byteOffset !== 0) throw "view bounds";
+    var backing = a.buffer;
+    if (backing.byteLength !== 8 || backing === b.buffer || a.buffer !== backing) throw "owned backing";
+    if (Object.getPrototypeOf(a) !== Uint16Array.prototype || a.constructor !== Uint16Array) throw "prototype";
+    if (Object.getPrototypeOf(backing) !== ArrayBuffer.prototype) throw "backing prototype";
+    if (a[0] !== 0 || a[1] !== 0 || a[2] !== 0 || a[3] !== 0) throw "zero fill";
+    var bytes = new Uint8Array(backing);
+    a[0] = -1;
+    a[1] = 65536.9;
+    if (a[0] !== 65535 || a[1] !== 0 || b[0] !== 0) throw "unsigned write";
+    if (bytes[0] !== 255 || bytes[1] !== 255 || bytes[2] !== 0 || bytes[3] !== 0) throw "byte order";
+    var window = new Uint16Array(backing, 2, 2);
+    if (window.buffer !== backing || window.byteOffset !== 2 || window.length !== 2) throw "shared window";
+    bytes[2] = 52;
+    bytes[3] = 128;
+    if (window[0] !== 32820 || a[1] !== 32820) throw "byte alias";
+    window[1] = 4660;
+    a[2] === 4660 && bytes[4] === 52 && bytes[5] === 18;
+"#;
+
+#[test]
+fn u16_owned_length_storage() {
+    assert!(run_bool(U16_OWNED_STORAGE));
+}
+
+const U16_OWNED_CONVERSION: &str = r#"
+    function len(x) { return new Uint16Array(x).length; }
+    if (new Uint16Array().byteLength !== 0 || len(undefined) !== 0) throw "missing or undefined";
+    if (len(null) !== 0 || len(NaN) !== 0) throw "null or NaN";
+    if (len(true) !== 1 || len(false) !== 0) throw "boolean";
+    if (len("4") !== 4 || len("junk") !== 0) throw "string";
+    if (len(2.9) !== 2 || len(-0.9) !== 0) throw "truncate";
+    var C = Uint16Array;
+    var tail = {n: 0, valueOf: function() { "use strict"; this.n++; return 16385; }};
+    var order = 0;
+    var v = new C((order = order * 10 + 2), (order = order * 10 + 3, tail));
+    v.buffer.byteLength === 4 && order === 23 && tail.n === 0;
+"#;
+
+const U16_OWNED_INDEX_ERRORS: &str = r#"
+    function invalid(x) {
+        try { new Uint16Array(x); } catch (e) {
+            return e.name === "RangeError" && e.message === "invalid array index";
+        }
+        return false;
+    }
+    if (!invalid(-1)) throw "negative";
+    if (!invalid(Infinity)) throw "infinite";
+    invalid(1073741824);
+"#;
+
+#[test]
+fn u16_owned_length_conversion() {
+    assert!(run_bool(U16_OWNED_CONVERSION));
+    assert!(run_bool(U16_OWNED_INDEX_ERRORS));
+}
+
+const U16_OWNED_CATCH_QUOTA: &str = r#"
+    function f() {
+        var C = Uint16Array;
+        try { throw 16385; }
+        catch (NaN) {
+            try { return new C(NaN, 0).length; } catch (e) { return -1; }
+        }
+    }
+"#;
+
+#[test]
+fn u16_owned_length_quota_catalog() {
+    for source in [
+        "function f(x){ return new Uint16Array(16385, x); }",
+        "function f(x){ return new Uint16Array(x); }",
+        U16_OWNED_CATCH_QUOTA,
+    ] {
+        let error = parse_without_throw_adapter(source)
+            .expect_err("reachable Uint16 owned quota must require the fatal adapter");
+        assert!(
+            error.contains("typescript::throw_error"),
+            "{source}: {error}"
+        );
+        assert!(
+            error.contains("JavaScript Uint16Array quota handling"),
+            "{source}: {error}"
+        );
+    }
+    let safe_unknown_tail =
+        "function f(x){ return new Uint16Array(16384.9, x).buffer.byteLength; }";
+    for source in [
+        safe_unknown_tail,
+        "function f(){ return new Uint16Array(1073741824); }",
+        "function f(){ return new Uint16Array(-1); }",
+        "function f(){ return new Uint16Array(Infinity); }",
+        "function f(Uint16Array, x){ try { new Uint16Array(x); } catch (e) { return e.name; } }",
+        "function f(x){ return new Int32Array(x); }",
+    ] {
+        parse_without_throw_adapter(source)
+            .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
+    }
+    compile_without_throw_adapter(safe_unknown_tail).unwrap();
+}
+
+const U16_OWNED_LIMIT: &str = r#"
+    var v = new Uint16Array(16384.9);
+    if (v.length !== 16384 || v.byteLength !== 32768) throw "view limit";
+    if (v.buffer.byteLength !== 32768 || v.byteOffset !== 0) throw "backing limit";
+    if (v[16383] !== 0) throw "zero fill";
+    v[16383] = -1;
+    v[0] === 0 && v[16383] === 65535;
+"#;
+
+#[test]
+fn u16_owned_length_quota_runtime() {
+    // Pinned MicroQuickJS accepts 16385; Compat caps the backing at 32768 bytes.
+    assert_host_quota(&format!("{U16_OWNED_CATCH_QUOTA}\nf();"));
+    assert!(run_bool(U16_OWNED_LIMIT));
+    owned_quota_observer_probe("new Uint16Array(16385);");
+}
+
+const U16_OWNED_GC: &str = r#"
+    var v = new Uint16Array(4);
+    Object.setPrototypeOf(v, Object.create(Uint16Array.prototype));
+    Object.getPrototypeOf(v).inherited = {value: 13};
+    v["01"] = {value: 14};
+    v[0] = 32937;
+    var n = v.length;
+    if (v.inherited.value !== 13) throw "view prototype lost after collection";
+    if (v["01"].value !== 14) throw "view named value lost after collection";
+    v[1] = -1;
+    n === 4 && v[0] === 32937 && v[1] === 65535 &&
+        v[2] === 0 && v[3] === 0 && v.buffer.byteLength === 8;
+"#;
+
+#[test]
+fn u16_owned_length_gc() {
+    static OBS: OwnedGcObserver = OwnedGcObserver {
+        element: 5,
+        width: 2,
+    };
+    with_big_stack(|| {
+        let mut machine = probe_vm_with_observer(U16_OWNED_GC, &OBS, "owned-length-gc");
+        assert_eq!(
+            machine.run().expect("Uint16 GC probe must halt"),
+            vm::VmStatus::Halted
+        );
+        let Some(vm::Value::Map(map)) = machine.stack().last() else {
+            panic!("missing Boolean box");
+        };
+        assert_eq!(map.get(&vm::Value::string("tag")), Some(&vm::Value::Int(2)));
+        assert_eq!(
+            map.get(&vm::Value::string("flag")),
+            Some(&vm::Value::Bool(true))
+        );
+        owned_broken_root_probe(U16_OWNED_GC);
+    });
 }
 
 const I16_OWNED_STORAGE: &str = r#"
@@ -221,7 +383,7 @@ fn i16_owned_length_quota_catalog() {
         "function f(){ return new Int16Array(1073741824); }",
         "function f(){ return new Int16Array(-1); }",
         "function f(Int16Array, x){ try { new Int16Array(x); } catch (e) { return e.name; } }",
-        "function f(x){ return new Uint16Array(x); }",
+        "function f(x){ return new Int32Array(x); }",
     ] {
         parse_without_throw_adapter(source)
             .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
@@ -898,7 +1060,8 @@ impl vm::SourcePlugin for OwnedGcObserver {
             check(eq(read_cell(backing, 5), E::Int(4 * self.width))),
             check(eq(read_cell(backing, 6), E::Int(169))),
         ];
-        // -32599 is 0x80a9; the one-byte fixtures have only the low byte.
+        // Signed -32599 and unsigned 32937 both encode 0x80a9;
+        // the one-byte fixtures have only the low byte.
         let mut zero_start = 7;
         if self.width == 2 {
             assertions.push(check(eq(read_cell(backing, 7), E::Int(128))));
