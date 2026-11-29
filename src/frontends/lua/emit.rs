@@ -529,6 +529,43 @@ impl<'a> Emitter<'a> {
                         self.push_ignored(expr, self.line(span)?)?;
                         self.instructions += 1;
                     }
+                    if let Some((call, span)) = fresh.invoke {
+                        let line = self.line(span)?;
+                        let callable = self
+                            .builder
+                            .alloc_local_named("__fresh_finalizer")
+                            .map_err(|e| EmitError::Builder(e.message))?;
+                        let discard = self
+                            .builder
+                            .alloc_local_named("__fresh_dispatch_discard")
+                            .map_err(|e| EmitError::Builder(e.message))?;
+                        let expr = self.call_expr(
+                            self.call(call)?,
+                            vec![binding_literal(fresh.local)],
+                            None,
+                        )?;
+                        self.stmts.push(bind(
+                            callable,
+                            Some(TypeSchema::Callable {
+                                params: vec![TypeSchema::Float],
+                                result: Box::new(TypeSchema::Bytes),
+                            }),
+                            expr,
+                            line,
+                        ));
+                        self.stmts.push(bind(
+                            discard,
+                            Some(TypeSchema::Bytes),
+                            Expr::LocalCall(
+                                callable,
+                                vec![],
+                                vec![binding_literal(fresh.local)],
+                                None,
+                            ),
+                            line,
+                        ));
+                        self.instructions += 2;
+                    }
                 }
             }
         }

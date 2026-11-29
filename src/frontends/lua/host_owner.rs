@@ -171,6 +171,9 @@ struct FreshSite {
     clear_ip: usize,
     select_ip: usize,
     handoff: Option<FreshHandoffOffset>,
+    dispatch: Option<FreshDispatchOffset>,
+    peer: Option<u32>,
+    child: Option<ChildMetatableSite>,
     metatable: TableRef,
     original: UserdataRef,
     local: u32,
@@ -182,6 +185,29 @@ struct FreshSite {
 #[derive(Clone, Copy)]
 struct FreshHandoffOffset {
     post_ip: usize,
+}
+
+/// One certified second-issuance site after the handoff. `tail_ip` is the
+/// `Call` instruction; the checked eleven-byte dispatch follows it.
+#[derive(Clone, Copy)]
+struct FreshDispatchOffset {
+    tail_ip: usize,
+}
+
+impl FreshDispatchOffset {
+    const CALL_LEN: usize = 4;
+
+    fn post_ip(self) -> usize {
+        self.tail_ip + Self::CALL_LEN
+    }
+
+    fn call_value_ip(self) -> usize {
+        self.post_ip() + 9
+    }
+
+    fn return_ip(self) -> usize {
+        self.call_value_ip() + 2
+    }
 }
 
 /// Identity-only proof that the first published object completed, was
@@ -205,6 +231,9 @@ struct FreshHandoffSite {
     original: UserdataRef,
     fresh: UserdataRef,
     original_frame_generation: u32,
+    dispatch: Option<FreshDispatchOffset>,
+    peer: Option<u32>,
+    child: Option<ChildMetatableSite>,
 }
 
 #[derive(Clone, Copy)]
@@ -256,12 +285,24 @@ enum FinalizerState {
         site: FreshHandoffSite,
     },
     /// The fresh action owns a two-slot frame. A callback is not authorized.
-    #[allow(dead_code)]
     FreshHandedOff {
         local: u32,
         publication: heap::FinalizerPublication,
         action: heap::TakenPendingFinalizer,
         frame: heap::RootFrameId,
+        site: FreshHandoffSite,
+    },
+    /// The fresh action's second issuance is staged, including its own
+    /// one-use child metatable loan. The token stays open and no completion
+    /// is written; this milestone ends here.
+    FreshDispatchIssued {
+        local: u32,
+        publication: heap::FinalizerPublication,
+        action: heap::TakenPendingFinalizer,
+        frame: heap::RootFrameId,
+        site: FreshHandoffSite,
+        peer: Option<u32>,
+        metatable_stage: Option<ChildMetatableStage>,
     },
 }
 
@@ -294,6 +335,8 @@ struct FreshOffsets {
     clear_ip: usize,
     select_ip: usize,
     handoff: Option<FreshHandoffOffset>,
+    dispatch: Option<FreshDispatchOffset>,
+    peer: Option<u32>,
     local: u32,
 }
 
@@ -575,12 +618,29 @@ impl HostOwnedFunction for Adapter {
             && vm.call_depth() == 2
         {
             let mut host = vm.host_context();
-            if matches!(host.scope_state::<RuntimeState>(),
-                Some(RuntimeState { finalizer: FinalizerState::CompletionIssued { site, .. }, .. })
-                if site.reclaim_peer.is_some_and(|peer| *number == f64::from(peer)))
+            let (peer, replay) = match host
+                .scope_state::<RuntimeState>()
+                .map(|state| state.finalizer)
             {
+                // The peer binding is certified with the completion site and
+                // travels with the fresh dispatch instead of becoming a new
+                // constant.
+                Some(FinalizerState::CompletionIssued { site, .. }) => (site.reclaim_peer, false),
+                Some(FinalizerState::FreshDispatchIssued { peer, .. }) => (peer, true),
+                _ => (None, false),
+            };
+            if peer.is_some_and(|peer| *number == f64::from(peer)) {
                 // Preserve the child call and binding. This peer has a typed
                 // token, while newproxy(false) still has no finalizer.
+                if replay {
+                    // The second child rebinds the same guest peer local to a
+                    // new typed, non-finalizable userdata.
+                    let local = userdata_id(id)?;
+                    host.scope_state_mut::<UserdataLocals>()
+                        .ok_or_else(|| fault("Lua userdata locals are not installed"))?
+                        .0
+                        .remove(&local);
+                }
                 let value = alloc_typed_userdata_local(&mut host, id)?;
                 return Ok(CallOutcome::Return(CallReturn::one(value)));
             }
@@ -808,6 +868,9 @@ fn finish_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
         Some(FinalizerState::FreshHandedOff { .. }) => {
             return Err(fault("fresh finalizer already handed off"));
         }
+        Some(FinalizerState::FreshDispatchIssued { .. }) => {
+            return Err(fault("fresh finalizer already handed off"));
+        }
         _ => {}
     }
     let (local, publication, callable) = {
@@ -962,6 +1025,7 @@ fn finish_fresh_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError
                 publication,
                 action,
                 frame,
+                site,
             };
             let (pending, published) =
                 heap::pending_finalizer_watermark(&host).map_err(heap_fault)?;
@@ -1048,6 +1112,20 @@ fn fresh_handoff_rooted(
 
 fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>, VmError> {
     let id_local = userdata_id(id)?;
+    if let Some(FinalizerState::FreshHandedOff {
+        local,
+        publication,
+        action,
+        frame,
+        site,
+    }) = vm
+        .host_context()
+        .scope_state::<RuntimeState>()
+        .map(|state| state.finalizer)
+        && local == site.local
+    {
+        return issue_fresh_finalizer_dispatch(vm, id, id_local, publication, action, frame, site);
+    }
     let (callable, local, publication, action, frame) = {
         let host = vm.host_context();
         let (local, publication, action, frame) = match host
@@ -1068,7 +1146,8 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
                 | FinalizerState::Retired { .. }
                 | FinalizerState::FreshPublished { .. }
                 | FinalizerState::FreshResumedPending { .. }
-                | FinalizerState::FreshHandedOff { .. },
+                | FinalizerState::FreshHandedOff { .. }
+                | FinalizerState::FreshDispatchIssued { .. },
             ) => {
                 return Err(fault("finalizer dispatch already issued"));
             }
@@ -1151,12 +1230,8 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
         .scope_state_mut::<RuntimeState>()
         .expect("dispatch requires an installed owner")
         .finalizer = state;
-    if let FinalizerState::CompletionIssued {
-        site: CompletionSite {
-            fresh: Some(fresh), ..
-        },
-        ..
-    } = state
+    if let FinalizerState::CompletionIssued { site, .. } = state
+        && let Some(fresh) = site.fresh
     {
         vm.host_context()
             .scope_state_mut::<RuntimeState>()
@@ -1166,6 +1241,9 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
             clear_ip: fresh.clear_ip,
             select_ip: fresh.select_ip,
             handoff: fresh.handoff,
+            dispatch: fresh.dispatch,
+            peer: fresh.peer,
+            child: site.child_metatable,
             metatable: publication.metatable(),
             original: action.userdata,
             local: fresh.local,
@@ -1201,6 +1279,67 @@ fn require_finalizer_dispatch(vm: &Vm, id: &Value) -> Result<(), VmError> {
         return Ok(());
     }
     Err(fault("dispatch requires the staged rooted CallValue"))
+}
+
+// The second issuance reuses the same canonical import and the same staged
+// dispatch shape as the first round, but the certified site and the fresh
+// owner state replace the original handoff. Nothing is completed or retired.
+fn issue_fresh_finalizer_dispatch(
+    vm: &mut Vm,
+    id: &Value,
+    id_local: u32,
+    publication: heap::FinalizerPublication,
+    action: heap::TakenPendingFinalizer,
+    frame: heap::RootFrameId,
+    site: FreshHandoffSite,
+) -> Result<Arc<CallableValue>, VmError> {
+    let dispatch = site
+        .dispatch
+        .ok_or_else(|| fault("fresh dispatch requires the sealed second issuance"))?;
+    let callable = {
+        let host = vm.host_context();
+        let heap = checked_heap(&host)?;
+        if id_local != site.local || checked_userdata_local(&host, heap, id)? != action.userdata {
+            return Err(fault("dispatch requires the handed-off userdata ID"));
+        }
+        if action.userdata != publication.userdata()
+            || action.action != heap::PendingFinalizerAction::Closure(publication.closure())
+            || action.roots_written != 2
+            || publication.userdata() != site.fresh
+        {
+            return Err(fault("dispatch requires the handed-off closure action"));
+        }
+        // Empty queue, no saved tail or mark, the exact two-slot frame at its
+        // current generation, the fresh slot, the closure slot, the raw token,
+        // the settled flags and the installed gc graph all travel with this
+        // proof.
+        publication
+            .rooted_callable(&host, frame)
+            .map_err(heap_fault)?
+    };
+    if vm.program().root_callable_bindings.len() != 1 {
+        return Err(fault("dispatch requires one VM-issued root callable"));
+    }
+    require_issued_finalizer(vm, &callable)?;
+    require_finalizer_dispatch(vm, id)?;
+    if vm.ip() != dispatch.post_ip() {
+        return Err(fault(
+            "fresh dispatch requires the recorded second issuance site",
+        ));
+    }
+    vm.host_context()
+        .scope_state_mut::<RuntimeState>()
+        .expect("dispatch requires an installed owner")
+        .finalizer = FinalizerState::FreshDispatchIssued {
+        local: site.local,
+        publication,
+        action,
+        frame,
+        site,
+        peer: site.peer,
+        metatable_stage: site.child.map(|_| ChildMetatableStage::Getter),
+    };
+    Ok(callable)
 }
 
 // Called after the existing dispatch-prefix check. In the completion
@@ -1308,6 +1447,12 @@ fn completion_site(
     if collection_roots.is_some() {
         check_reclaim_import(program, getter.is_some(), read.is_some(), fresh.is_some())?;
     }
+    // Child peer declaration follows the four prior bindings, plus the outer
+    // local in the metatable-root comparison.
+    let reclaim_peer = collection_roots.map(|roots| match roots {
+        CollectionRoots::Empty => 4,
+        CollectionRoots::Metatable => 5,
+    });
     let mut metatable_root_slot = None;
     let mut read_return_ip = None;
     let mut fresh_offsets = None;
@@ -1343,6 +1488,10 @@ fn completion_site(
             handoff: fresh.handoff.map(|handoff| FreshHandoffOffset {
                 post_ip: return_ip + handoff.post_ip,
             }),
+            dispatch: fresh.dispatch.map(|dispatch| FreshDispatchOffset {
+                tail_ip: return_ip + dispatch.tail_ip,
+            }),
+            peer: reclaim_peer,
             local: fresh.local,
         });
         Some(return_ip + suffix.return_offset)
@@ -1357,12 +1506,7 @@ fn completion_site(
         return_ip,
         retirement_ip,
         read_return_ip,
-        // Child peer declaration follows the four prior bindings, plus
-        // the outer local in the metatable-root comparison.
-        reclaim_peer: collection_roots.map(|roots| match roots {
-            CollectionRoots::Empty => 4,
-            CollectionRoots::Metatable => 5,
-        }),
+        reclaim_peer,
         metatable_root_slot,
         child_metatable: None,
         fresh: fresh_offsets,
@@ -1668,7 +1812,11 @@ fn retirement_offset(
         None
     };
     if read.is_some() || fresh.is_some() {
-        skip_callable_clears(program, &mut tail, None, callable_guard)?;
+        // Past the last recheck only the staged copies may die. Core clears
+        // them at function exit; the issued callable's binding slots stay
+        // protected.
+        let exit_guard = callable_guard.map(|_| IssuedCallableGuard::binding_only());
+        skip_callable_clears(program, &mut tail, None, exit_guard)?;
     }
     (tail == [OpCode::Ret as u8]).then_some(RetirementSuffix {
         return_offset: offset,
@@ -1762,6 +1910,51 @@ fn fresh_suffix<'a>(
         }
         None => None,
     };
+    // The second sealed issuance and its callable-local dispatch, certified
+    // verbatim before the first dispatch can publish a fresh record. The
+    // staged copy and the result may not name any protected slot.
+    let mut probe = tail;
+    skip_callable_clears(program, &mut probe, None, Some(guard))?;
+    let dispatch = match fresh_constant(program, probe, &local) {
+        Some(after) => {
+            let after = after.strip_prefix(&[OpCode::Call as u8, 8, 0, 1])?;
+            check_issue_import(program)?;
+            let tail_ip = code_len - after.len() - FreshDispatchOffset::CALL_LEN;
+            let [store, staged, rest @ ..] = after else {
+                return None;
+            };
+            if *store != OpCode::Stloc as u8
+                || store_overwrites_issued_callable(program, Some(guard), *staged)
+            {
+                return None;
+            }
+            let [load, loaded, rest @ ..] = rest else {
+                return None;
+            };
+            if *load != OpCode::Ldloc as u8 || *loaded != *staged {
+                return None;
+            }
+            let rest = fresh_constant(program, rest, &local)?;
+            let [call, argc, rest @ ..] = rest else {
+                return None;
+            };
+            if *call != OpCode::CallValue as u8 || *argc != 1 {
+                return None;
+            }
+            let [result, discarded, rest @ ..] = rest else {
+                return None;
+            };
+            if *result != OpCode::Stloc as u8
+                || *discarded == *staged
+                || store_overwrites_issued_callable(program, Some(guard), *discarded)
+            {
+                return None;
+            }
+            tail = rest;
+            Some(FreshDispatchOffset { tail_ip })
+        }
+        None => None,
+    };
     Some((
         tail,
         FreshOffsets {
@@ -1769,6 +1962,8 @@ fn fresh_suffix<'a>(
             clear_ip,
             select_ip,
             handoff,
+            dispatch,
+            peer: None,
             local: 7,
         },
     ))
@@ -1788,6 +1983,22 @@ fn check_handoff_import(program: &vm::Program) -> Option<()> {
         catalog.function(Op::FinishFinalizerHandoff.name())?,
     );
     (program.host_import_schemas().get(7)?.as_ref()? == &expected).then_some(())
+}
+
+fn check_issue_import(program: &vm::Program) -> Option<()> {
+    if program.imports.len() != 16 {
+        return None;
+    }
+    let import = program.imports.get(8)?;
+    if import.name != Op::IssueRootedFinalizer.name() || import.arity != 1 {
+        return None;
+    }
+    let catalog = catalog().ok()?;
+    let expected = HostImportSchema::from_function(
+        &catalog,
+        catalog.function(Op::IssueRootedFinalizer.name())?,
+    );
+    (program.host_import_schemas().get(8)?.as_ref()? == &expected).then_some(())
 }
 
 fn read_suffix<'a>(
@@ -2327,6 +2538,9 @@ fn select_fresh_finalizer(vm: &mut Vm, id: &Value) -> Result<Value, VmError> {
                 original: site.original,
                 fresh,
                 original_frame_generation: original.frame.parts().1,
+                dispatch: site.dispatch,
+                peer: site.peer,
+                child: site.child,
             },
         };
     }
@@ -2399,6 +2613,7 @@ pub(crate) fn finalizer_completion_state(host: &HostContext<'_>) -> Option<&'sta
         FinalizerState::FreshPublished { .. } => Some("FreshPublished"),
         FinalizerState::FreshResumedPending { .. } => Some("FreshResumedPending"),
         FinalizerState::FreshHandedOff { .. } => Some("FreshHandedOff"),
+        FinalizerState::FreshDispatchIssued { .. } => Some("FreshDispatchIssued"),
         _ => None,
     }
 }
@@ -2416,15 +2631,15 @@ pub(crate) fn finalizer_handoff(
 fn require_child_metatable_frame(
     vm: &Vm,
     id: &Value,
-    site: CompletionSite,
     slot: u8,
+    return_ip: usize,
 ) -> Result<(), VmError> {
     let frames = vm.execution_frames();
     let valid = vm.call_depth() == 2
         && frames.last().is_some_and(|child| {
             child.prototype_id == Some(vm.program().root_callable_bindings[0].prototype_id)
-                && matches!(child.continuation, vm::vm::VmFrameContinuation::ResumeBytecode { return_ip }
-                    if return_ip == site.call_value_ip + 2)
+                && matches!(child.continuation, vm::vm::VmFrameContinuation::ResumeBytecode { return_ip: actual }
+                    if actual == return_ip)
                 && vm.locals().get(child.local_base + usize::from(slot)) == Some(id)
         });
     if !valid {
@@ -2435,30 +2650,84 @@ fn require_child_metatable_frame(
     Ok(())
 }
 
+// One child metatable loan: the certified child site, the state that spends
+// it and the return IP the child frame must resume at. The first completion
+// round and the fresh dispatch round each own a separate, one-use loan.
+fn metatable_loan(
+    state: FinalizerState,
+) -> Option<(
+    u32,
+    heap::FinalizerPublication,
+    heap::TakenPendingFinalizer,
+    heap::RootFrameId,
+    ChildMetatableSite,
+    usize,
+)> {
+    match state {
+        FinalizerState::CompletionIssued {
+            local,
+            publication,
+            action,
+            frame,
+            site,
+        } => {
+            let child = site.child_metatable?;
+            Some((
+                local,
+                publication,
+                action,
+                frame,
+                child,
+                site.call_value_ip + 2,
+            ))
+        }
+        FinalizerState::FreshDispatchIssued {
+            local,
+            publication,
+            action,
+            frame,
+            site,
+            metatable_stage,
+            ..
+        } => {
+            let child = site.child?;
+            Some((
+                local,
+                publication,
+                action,
+                frame,
+                ChildMetatableSite {
+                    stage: metatable_stage?,
+                    ..child
+                },
+                site.dispatch?.return_ip(),
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn get_rooted_finalizer_metatable(vm: &mut Vm, id: &Value) -> Result<Value, VmError> {
-    let host = vm.host_context();
-    let Some(FinalizerState::CompletionIssued {
-        local,
-        publication,
-        action,
-        frame,
-        site,
-    }) = host
+    let state = vm
+        .host_context()
         .scope_state::<RuntimeState>()
-        .map(|state| state.finalizer)
+        .map(|state| state.finalizer);
+    let Some((local, publication, action, frame, child, return_ip)) =
+        state.and_then(metatable_loan)
     else {
         return Err(fault("metatable getter requires a finalizer child loan"));
     };
-    let child = site
-        .child_metatable
-        .filter(|child| child.stage == ChildMetatableStage::Getter)
-        .ok_or_else(|| fault("metatable getter requires an unused finalizer child loan"))?;
+    if child.stage != ChildMetatableStage::Getter {
+        return Err(fault(
+            "metatable getter requires an unused finalizer child loan",
+        ));
+    }
     if vm.ip() != child.getter_return_ip || userdata_id(id)? != local {
         return Err(fault(
             "metatable getter requires the recorded child site and userdata ID",
         ));
     }
-    require_child_metatable_frame(vm, id, site, child.param_slot)?;
+    require_child_metatable_frame(vm, id, child.param_slot, return_ip)?;
     let mut host = vm.host_context();
     check_finalizer_action(&host, id, publication, action)?;
     let metatable = publication
@@ -2472,13 +2741,20 @@ fn advance_metatable_loan(host: &mut HostContext<'_>, stage: ChildMetatableStage
     let state = host
         .scope_state_mut::<RuntimeState>()
         .expect("checked owner");
-    let FinalizerState::CompletionIssued { site, .. } = &mut state.finalizer else {
-        unreachable!("checked finalizer state");
-    };
-    site.child_metatable
-        .as_mut()
-        .expect("checked child loan")
-        .stage = stage;
+    match &mut state.finalizer {
+        FinalizerState::CompletionIssued { site, .. } => {
+            site.child_metatable
+                .as_mut()
+                .expect("checked child loan")
+                .stage = stage;
+        }
+        FinalizerState::FreshDispatchIssued {
+            metatable_stage, ..
+        } => {
+            *metatable_stage.as_mut().expect("checked fresh child loan") = stage;
+        }
+        _ => unreachable!("checked finalizer state"),
+    }
 }
 
 #[cfg(test)]
@@ -2574,14 +2850,7 @@ fn store_number_userdata(
         )
     };
     let mut spends_loan = false;
-    if let FinalizerState::CompletionIssued {
-        local,
-        publication,
-        action,
-        frame,
-        site,
-    } = state
-        && let Some(child) = site.child_metatable
+    if let Some((local, publication, action, frame, child, return_ip)) = metatable_loan(state)
         && (vm.ip() == child.store_return_ip
             || target == publication.metatable()
             || child.stage != ChildMetatableStage::Getter)
@@ -2596,7 +2865,7 @@ fn store_number_userdata(
                 "metatable store requires the one-use child site, key, ID and carrier",
             ));
         }
-        require_child_metatable_frame(vm, id, site, child.param_slot)?;
+        require_child_metatable_frame(vm, id, child.param_slot, return_ip)?;
         let host = vm.host_context();
         check_finalizer_action(&host, id, publication, action)?;
         publication

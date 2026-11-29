@@ -1552,3 +1552,601 @@ fn altered_second_handoff_suffix_is_refused_before_the_first_callback() {
         Some((before.action, before.frame))
     );
 }
+
+fn second_dispatch_fixture() -> PathBuf {
+    fixture(true).with_file_name("finalizer-settled-fresh-invoke.lua")
+}
+
+fn issue_calls(code: &[super::float_producer::Insn<'_>]) -> Vec<usize> {
+    code.iter()
+        .enumerate()
+        .filter_map(|(index, insn)| {
+            (insn.op == OpCode::Call && insn.args == [8, 0, 1]).then_some(index)
+        })
+        .collect()
+}
+
+#[test]
+fn second_dispatch_issues_and_calls_the_handed_off_fresh_finalizer() {
+    let source = second_dispatch_fixture();
+    let output = Command::new(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, b"vm halted\nstack: []\n");
+
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    assert_eq!(program.imports.len(), 16, "the issuance import is reused");
+    assert_eq!(
+        program.imports[8].name,
+        "lua_internal::issue_rooted_finalizer"
+    );
+    assert_eq!(
+        (program.imports[8].arity, program.imports[8].return_type),
+        (1, ValueType::Callable)
+    );
+    let code = decode(&program);
+    let issues = issue_calls(&code);
+    let [first_issue, dispatch] = issues.as_slice() else {
+        panic!("one issuance per round: {issues:?}")
+    };
+    let (first_issue, dispatch) = (*first_issue, *dispatch);
+    let alloc = exact_call(&code, [13, 0, 3]);
+    let clear = exact_call(&code, [14, 0, 2]);
+    let select = exact_call(&code, [15, 0, 1]);
+    let handoff = second_handoff_call(&code, select);
+    assert!(first_issue < alloc && alloc < clear && clear < select);
+    assert!(select < handoff && handoff < dispatch);
+
+    // The new suffix is the certified two-step dispatch: the fresh binding
+    // constant, the reused issuance import, the staged callable copy, the
+    // callable-local CallValue and its single result store.
+    let issue_arg = &code[dispatch - 1];
+    assert_eq!(issue_arg.op, OpCode::Ldc);
+    assert_eq!(program.constants[issue_arg.addr()], Value::Float(7.0));
+    let staged = &code[dispatch + 1];
+    let load = &code[dispatch + 2];
+    let call_arg = &code[dispatch + 3];
+    let call_value = &code[dispatch + 4];
+    let result = &code[dispatch + 5];
+    assert_eq!((staged.op, staged.args.len()), (OpCode::Stloc, 1));
+    assert_eq!((load.op, load.args.len()), (OpCode::Ldloc, 1));
+    assert_eq!(load.args[0], staged.args[0], "the copy is loaded back");
+    assert_eq!(call_arg.op, OpCode::Ldc);
+    assert_eq!(program.constants[call_arg.addr()], Value::Float(7.0));
+    assert_eq!(
+        (call_value.op, call_value.args),
+        (OpCode::CallValue, &[1][..])
+    );
+    assert_eq!((result.op, result.args.len()), (OpCode::Stloc, 1));
+    assert_ne!(result.args[0], staged.args[0]);
+    assert_eq!(program.root_callable_bindings.len(), 1);
+    let hidden = usize::from(program.root_callable_bindings[0].local_slot as u8);
+    assert_ne!(
+        usize::from(staged.args[0]),
+        hidden,
+        "the staged callable is not the hidden root binding"
+    );
+    assert_eq!(
+        code.iter().filter(|i| i.op == OpCode::CallValue).count(),
+        2,
+        "the first round and this round only"
+    );
+    let mut at = dispatch + 6;
+    while code[at].op != OpCode::Ret {
+        assert_eq!(code[at].op, OpCode::Ldc, "unexpected instruction");
+        assert_eq!(program.constants[code[at].addr()], Value::Null);
+        assert_eq!(code[at + 1].op, OpCode::Stloc);
+        at += 2;
+    }
+    assert_eq!(
+        code[at + 1].ip,
+        program.script_functions[0].entry_ip as usize
+    );
+
+    // The second dispatch follows the accepted handoff store directly: no
+    // instruction sits between the discard and the issuance argument.
+    assert_eq!(
+        code[dispatch - 1].ip,
+        code[handoff + 1].ip + 1 + code[handoff + 1].args.len()
+    );
+
+    let mut vm = bind(program.clone());
+    pause(&mut vm, code[first_issue].ip, 0);
+    let first = snapshot(&mut vm);
+    let original = first.action.userdata;
+    let old_frame = first.frame;
+    let closure = match first.action.action {
+        heap::PendingFinalizerAction::Closure(closure) => closure,
+        _ => panic!("the first publication is a direct closure"),
+    };
+
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[alloc].ip, 0);
+    assert_eq!(state(&mut vm), Some("Retired"));
+
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[clear].ip, 0);
+    let (fresh, fresh_raw) = {
+        let host = vm.host_context();
+        let fresh = host_owner::userdata_local_tokens(&host)[&7];
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        (fresh, graph.published_userdata_token(fresh).unwrap())
+    };
+    assert_ne!(fresh, original);
+
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[handoff].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshPublished"));
+
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[handoff + 1].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshHandedOff"));
+
+    // Before the second issuance: the certified site, the fresh stack
+    // argument, the empty queue, the two-slot owner frame and the open token.
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[dispatch].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshHandedOff"), "no issuance yet");
+    assert_eq!(vm.call_depth(), 0);
+    assert_eq!(vm.stack().len(), 1);
+    assert_eq!(vm.stack()[0], Value::Float(7.0));
+    {
+        let mut host = vm.host_context();
+        assert!(heap::saved_tail_state(&mut host).unwrap().is_none());
+        assert!(heap::saved_mark_query(&host).is_none());
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            0
+        );
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(graph.stats().collections, 3);
+        assert_eq!((graph.stats().root_slots, graph.stats().live_roots), (2, 2));
+        assert_eq!(graph.finalizer_flags(fresh).unwrap(), (false, true));
+        let frame = graph.current_frame().expect("the handed-off owner frame");
+        assert_ne!(frame.parts().1, old_frame.parts().1);
+        assert_eq!(graph.rooted_userdata(frame, 0).unwrap(), Some(fresh));
+        assert_eq!(graph.rooted_closure(frame, 1).unwrap(), Some(closure));
+        assert!(
+            host.borrow_resource_with_key::<heap::LuaUserdataResource>(
+                ResourceHandle::from_raw(fresh_raw).unwrap(),
+                &heap::LuaUserdataResource::key(),
+            )
+            .is_ok(),
+            "the fresh typed token is still open"
+        );
+    }
+
+    // After issuance and before the call: the staged copy is the hidden root
+    // callable and the callable-local call has one Float argument.
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, call_value.ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshDispatchIssued"));
+    assert_ne!(state(&mut vm), Some("Completed"));
+    assert_eq!(vm.call_depth(), 0);
+    let staged_slot = usize::from(staged.args[0]);
+    let (Value::Callable(issued), Value::Callable(root)) =
+        (&vm.locals()[staged_slot], &vm.locals()[hidden])
+    else {
+        panic!("the staged copy and the hidden binding are callables");
+    };
+    assert!(
+        Arc::ptr_eq(issued, root),
+        "the staged callable is the hidden root binding"
+    );
+    assert_eq!(vm.stack().len(), 2);
+    assert!(matches!(&vm.stack()[0], Value::Callable(value) if Arc::ptr_eq(value, root)));
+    assert_eq!(vm.stack()[1], Value::Float(7.0));
+
+    // The child runs again from the same prototype and receives the fresh ID.
+    let entry = program.script_functions[0].entry_ip as usize;
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, entry, 1);
+    assert_eq!(vm.call_depth(), 1);
+    let param_slot = usize::from(program.callable_prototypes[0].parameter_slots[0]);
+    let frames = vm.execution_frames();
+    let child = frames.last().expect("the second child frame");
+    assert_eq!(
+        child.prototype_id,
+        Some(program.root_callable_bindings[0].prototype_id)
+    );
+    match child.continuation {
+        vm::vm::VmFrameContinuation::ResumeBytecode { return_ip } => {
+            assert_eq!(return_ip, call_value.ip + 2);
+        }
+        ref other => panic!("unexpected child continuation {other:?}"),
+    }
+    assert_eq!(
+        vm.locals()[child.local_base + param_slot],
+        Value::Float(7.0)
+    );
+
+    // The root resumes with exactly the child result, before the discard.
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, result.ip, 0);
+    assert_eq!(vm.call_depth(), 0);
+    match vm.stack() {
+        [Value::Bytes(bytes)] => assert_eq!(bytes.as_slice(), [1, 2, 2, 0, 0, 255]),
+        other => panic!("expected the sealed child result, got {other:?}"),
+    }
+
+    vm.recharge_fuel(64).unwrap();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.call_depth(), 0);
+    assert!(vm.stack().is_empty());
+    assert_eq!(state(&mut vm), Some("FreshDispatchIssued"));
+    {
+        let mut host = vm.host_context();
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            0
+        );
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(graph.stats().collections, 3);
+        assert_eq!((graph.stats().root_slots, graph.stats().live_roots), (2, 2));
+        assert_eq!(graph.finalizer_flags(fresh).unwrap(), (false, true));
+        let frame = graph
+            .current_frame()
+            .expect("the owner frame is still open");
+        assert_eq!(graph.rooted_userdata(frame, 0).unwrap(), Some(fresh));
+        assert_eq!(graph.rooted_closure(frame, 1).unwrap(), Some(closure));
+        assert!(
+            host.borrow_resource_with_key::<heap::LuaUserdataResource>(
+                ResourceHandle::from_raw(fresh_raw).unwrap(),
+                &heap::LuaUserdataResource::key(),
+            )
+            .is_ok(),
+            "the milestone ends with the fresh token open and no completion"
+        );
+    }
+}
+
+// Insert bytes at one IP and keep the script-function and region metadata
+// consistent. `debug` is dropped because it names the old offsets.
+fn splice_code(program: &Program, at: usize, bytes: &[u8]) -> Program {
+    let mut changed = program.clone();
+    let delta = u32::try_from(bytes.len()).unwrap();
+    changed.code.splice(at..at, bytes.iter().copied());
+    changed.debug = None;
+    if at <= changed.script_functions[0].entry_ip as usize {
+        changed.script_functions[0].entry_ip += delta;
+    }
+    changed.script_functions[0].end_ip += delta;
+    for region in &mut changed.function_regions {
+        if region.start_ip as usize >= at {
+            region.start_ip += delta;
+        }
+        if region.end_ip as usize >= at {
+            region.end_ip += delta;
+        }
+    }
+    changed
+}
+
+fn second_dispatch_site(
+    code: &[super::float_producer::Insn<'_>],
+    program: &Program,
+) -> (usize, usize, usize) {
+    let issues = issue_calls(code);
+    let [_, dispatch] = issues.as_slice() else {
+        panic!("one issuance per round: {issues:?}")
+    };
+    let alloc = exact_call(code, [13, 0, 3]);
+    let select = exact_call(code, [15, 0, 1]);
+    let handoff = second_handoff_call(code, select);
+    assert!(alloc < select && select < handoff && handoff < *dispatch);
+    assert_eq!(
+        code[*dispatch - 1].ip,
+        code[handoff + 1].ip + 1 + code[handoff + 1].args.len()
+    );
+    assert_eq!(
+        program.constants[code[*dispatch - 1].addr()],
+        Value::Float(7.0)
+    );
+    (*dispatch, handoff, alloc)
+}
+
+#[test]
+fn settled_fresh_invoke_source_seal_requires_the_second_marker() {
+    let original = fs::read_to_string(second_dispatch_fixture()).unwrap();
+    let handoff = fs::read_to_string(second_handoff_fixture()).unwrap();
+    // Dropping the second marker restores the accepted handoff source exactly.
+    assert_eq!(
+        original.replacen("do do end end\nreturn", "return", 1),
+        handoff
+    );
+    let scratch = Scratch::new();
+    let path = scratch.0.join("off-seal-invoke.lua");
+    let marker = "do end\ndo do end end\nreturn";
+    for (from, to) in [
+        (marker, "do end\ndo do do end end end\nreturn"),
+        (marker, "do end\ndo local extra = 0 end\nreturn"),
+        (marker, "do end\ndo do end end\nreturn true"),
+        (marker, "do end\ndo do end end\ndo end\nreturn"),
+        (marker, "do end\ndo do end end\nassert(true)\nreturn"),
+        (marker, "do do end end\nreturn"),
+        (marker, "do end\ndo end\nreturn"),
+    ] {
+        let changed = original.replacen(from, to, 1);
+        assert_ne!(original, changed);
+        fs::write(&path, changed).unwrap();
+        let error = compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+            .err()
+            .expect("off-seal second dispatch source was accepted");
+        assert!(
+            error.to_string().contains("Plan refusal"),
+            "{from:?} -> {to:?}: {error}"
+        );
+    }
+}
+
+// Everything the second dispatch certifies is refused before the first
+// dispatch can publish: no queue, root or token change is possible.
+#[test]
+fn fresh_dispatch_certification_refuses_altered_suffix_and_injected_calls() {
+    let source = second_dispatch_fixture();
+    let program = emit(&Scratch::new(), &source);
+    let code = decode(&program);
+    let (dispatch, handoff, _) = second_dispatch_site(&code, &program);
+    let arg = &code[dispatch - 1];
+    let staged = &code[dispatch + 1];
+    let load = &code[dispatch + 2];
+    let call_arg = &code[dispatch + 3];
+    let result = &code[dispatch + 5];
+    let block = &program.code[arg.ip..result.ip + 1 + result.args.len()];
+    let other_id = u32::try_from(
+        program
+            .constants
+            .iter()
+            .position(|value| *value == Value::Float(1.0))
+            .unwrap(),
+    )
+    .unwrap();
+
+    const SUFFIX: &str = "dispatch requires the sealed finalizer result consumer";
+    const CHILD: &str = "dispatch requires the sealed child metatable write";
+    let mut cases: Vec<(&str, Program, &str)> = Vec::new();
+    // A second issuance and CallValue in the same suffix.
+    cases.push((
+        "duplicated issuance",
+        splice_code(&program, arg.ip, block),
+        SUFFIX,
+    ));
+    // The certified call site moved by one instruction.
+    let nop = [OpCode::Nop as u8];
+    cases.push((
+        "shifted dispatch site",
+        splice_code(&program, staged.ip + 1 + staged.args.len(), &nop),
+        SUFFIX,
+    ));
+    // A different constant for the issuance argument.
+    let mut changed = program.clone();
+    changed.code[arg.ip + 1..arg.ip + 5].copy_from_slice(&other_id.to_le_bytes());
+    cases.push(("changed issuance constant", changed, SUFFIX));
+    // An injected completion or retirement call after the handoff.
+    for (label, bytes) in [
+        (
+            "injected completion",
+            [
+                &program.code[arg.ip..arg.ip + 5],
+                &program.code[call_arg.ip..call_arg.ip + 5],
+                &[OpCode::Call as u8, 9, 0, 2],
+                &[OpCode::Stloc as u8, staged.args[0]],
+            ]
+            .concat(),
+        ),
+        (
+            "injected retirement",
+            [
+                &program.code[arg.ip..arg.ip + 5],
+                &[OpCode::Call as u8, 10, 0, 1],
+                &[OpCode::Stloc as u8, staged.args[0]],
+            ]
+            .concat(),
+        ),
+    ] {
+        cases.push((label, splice_code(&program, arg.ip, &bytes), SUFFIX));
+    }
+    // A replayed child metatable getter or store.
+    let getter = exact_call(&code, [12, 0, 1]);
+    let getter_seq = &program.code[code[getter - 1].ip..code[getter].ip + 4];
+    let child = program.script_functions[0].entry_ip as usize;
+    cases.push((
+        "replayed child getter",
+        splice_code(&program, code[getter].ip + 4, getter_seq),
+        CHILD,
+    ));
+    let store = code
+        .iter()
+        .enumerate()
+        .filter(|(_, insn)| insn.ip > child && insn.op == OpCode::Call && insn.args == [3, 0, 3])
+        .map(|(index, _)| index)
+        .next_back()
+        .expect("the child metatable store");
+    let store_seq = &program.code[code[store - 2].ip..code[store].ip + 4];
+    cases.push((
+        "replayed child store",
+        splice_code(
+            &program,
+            code[store + 1].ip + 1 + code[store + 1].args.len(),
+            store_seq,
+        ),
+        CHILD,
+    ));
+
+    // The literal second handoff is the last certified call before the
+    // dispatch; all these programs still reach the first issuance.
+    assert!(code[handoff].ip < arg.ip && load.args[0] == staged.args[0]);
+    assert_eq!(program.imports.len(), 16, "no import is added");
+    for (label, hacked, expected) in cases {
+        let checked = checked_program(&hacked);
+        let first_issue = {
+            let hacked_code = decode(&checked);
+            hacked_code[issue_calls(&hacked_code)[0]].ip
+        };
+        let mut vm = bind(checked);
+        pause(&mut vm, first_issue, 0);
+        let before = snapshot(&mut vm);
+        expect_fault(&mut vm, expected);
+        assert_ne!(state(&mut vm), Some("FreshPublished"), "{label}");
+        assert_eq!(
+            host_owner::finalizer_handoff(&vm.host_context()),
+            Some((before.action, before.frame)),
+            "{label}"
+        );
+        let mut host = vm.host_context();
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            0
+        );
+        assert_eq!(host_owner::userdata_local_tokens(&host).len(), 1);
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(graph.stats().collections, 1, "{label}");
+        assert_eq!(graph.stats().live_roots, 2, "{label}");
+    }
+}
+
+// A forged owner state at the second issuance is refused before it can stage
+// a dispatch or move any root.
+#[test]
+fn fresh_dispatch_refuses_forged_fresh_owner_state() {
+    let source = second_dispatch_fixture();
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    let code = decode(&program);
+    let (dispatch, _, alloc) = second_dispatch_site(&code, &program);
+    let select = exact_call(&code, [15, 0, 1]);
+    let handoff = second_handoff_call(&code, select);
+    let hidden = u8::try_from(program.root_callable_bindings[0].local_slot).unwrap();
+
+    type Observed = (
+        usize,
+        usize,
+        u32,
+        u32,
+        u32,
+        Option<heap::RootFrameId>,
+        Option<heap::UserdataRef>,
+        Option<heap::ClosureRef>,
+        (bool, bool),
+        usize,
+    );
+    fn observe(vm: &mut Vm) -> Observed {
+        let mut host = vm.host_context();
+        let resources = host.resource_count();
+        let pending = heap::pending_finalizer_count(&mut host).unwrap();
+        let published = heap::pending_finalizer_published_count(&mut host).unwrap();
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        let frame = graph.current_frame();
+        let (fresh, closure, flags) = match frame {
+            Some(frame) => (
+                graph.rooted_userdata(frame, 0).unwrap(),
+                graph.rooted_closure(frame, 1).unwrap(),
+                graph
+                    .rooted_userdata(frame, 0)
+                    .unwrap()
+                    .map(|userdata| graph.finalizer_flags(userdata).unwrap())
+                    .unwrap_or((false, false)),
+            ),
+            None => (None, None, (false, false)),
+        };
+        let stats = graph.stats();
+        (
+            pending,
+            published,
+            stats.collections,
+            stats.root_slots,
+            stats.live_roots,
+            frame,
+            fresh,
+            closure,
+            flags,
+            resources,
+        )
+    }
+
+    for case in [
+        "token",
+        "cleared closure",
+        "stale closure",
+        "cloned callable",
+    ] {
+        let artifact = program.clone();
+        let mut vm = bind(artifact);
+        pause(&mut vm, code[alloc].ip, 0);
+        vm.recharge_fuel(1).unwrap();
+        pause(&mut vm, code[handoff].ip, 0);
+        vm.recharge_fuel(1).unwrap();
+        pause(&mut vm, code[handoff + 1].ip, 0);
+        assert_eq!(state(&mut vm), Some("FreshHandedOff"));
+        vm.recharge_fuel(1).unwrap();
+        pause(&mut vm, code[dispatch].ip, 0);
+        assert_eq!(state(&mut vm), Some("FreshHandedOff"));
+        let expected = match case {
+            "token" => {
+                let mut host = vm.host_context();
+                let fresh = host.scope_state::<heap::LuaHeap>().unwrap();
+                let frame = fresh.current_frame().unwrap();
+                let userdata = fresh.rooted_userdata(frame, 0).unwrap().unwrap();
+                let metatable = fresh.userdata_metatable(userdata).unwrap().unwrap();
+                heap::with_heap(&mut host, |heap| {
+                    let raw = heap.published_token(metatable)?;
+                    heap.unbind_userdata_token(userdata)?;
+                    heap.bind_userdata_token(userdata, raw)
+                })
+                .unwrap();
+                heap::HeapError::TokenMismatch.to_string()
+            }
+            "cleared closure" => {
+                let mut host = vm.host_context();
+                let frame = host
+                    .scope_state::<heap::LuaHeap>()
+                    .unwrap()
+                    .current_frame()
+                    .unwrap();
+                heap::with_heap(&mut host, |heap| heap.clear_root(frame, 1)).unwrap();
+                heap::HeapError::Scope("dispatch requires the exact finalizer roots".into())
+                    .to_string()
+            }
+            "stale closure" => {
+                let mut host = vm.host_context();
+                let frame = host
+                    .scope_state::<heap::LuaHeap>()
+                    .unwrap()
+                    .current_frame()
+                    .unwrap();
+                heap::with_heap(&mut host, |heap| {
+                    heap.stale_finalizer_closure_root(frame, 1);
+                    Ok(())
+                })
+                .unwrap();
+                heap::HeapError::StaleHandle.to_string()
+            }
+            "cloned callable" => {
+                let Value::Callable(original) = &vm.locals()[usize::from(hidden)] else {
+                    panic!("the hidden root binding is a callable");
+                };
+                let replacement = Arc::new((**original).clone());
+                assert_eq!(replacement.prototype_id, original.prototype_id);
+                assert!(!Arc::ptr_eq(&replacement, original));
+                vm.set_local(hidden, Value::Callable(replacement)).unwrap();
+                "userdata finalizer requires the VM-issued zero-capture function".into()
+            }
+            _ => unreachable!(),
+        };
+        let before = observe(&mut vm);
+        expect_fault(&mut vm, &expected);
+        assert_eq!(state(&mut vm), Some("FreshHandedOff"), "{case}");
+        assert_eq!(observe(&mut vm), before, "{case}: refusal changed the heap");
+        println!("{case}: {expected}; fresh state unchanged");
+    }
+}

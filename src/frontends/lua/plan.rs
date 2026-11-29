@@ -3874,6 +3874,16 @@ fn validate_sites_and_calls(
                         span,
                     )?;
                 }
+                if let Some((call, span)) = fresh.invoke {
+                    mark_call(
+                        unit,
+                        draft,
+                        &mut referenced,
+                        call,
+                        HostOrigin::Compiler(CompilerOp::IssueRootedFinalizer),
+                        span,
+                    )?;
+                }
             }
         }
         None => {}
