@@ -696,7 +696,7 @@ fn limits_accept_exact_cap_and_reject_first_overflow() {
         }
     );
 
-    // blocks: 16 nested `do` accepted, 17 refused.
+    // blocks: 19 nested `do` accepted, 20 refused.
     let nested = |depth: usize| {
         format!(
             "local weak = {{}}\n{}{}weak[1] = weak\n{}\n",
@@ -1333,4 +1333,43 @@ fn collection_root_capacity_matches_real_heap_at_16_and_refuses_17() {
     assert_eq!(error.phase, Phase::Plan);
     assert_eq!(error.kind, expected);
     assert_eq!((error.line, error.column), (18, 1));
+}
+
+/// The exact marker nesting decides the block budget. The second handoff
+/// artifact spends the whole shipped block limit and the third marker adds
+/// three levels, so the sealed source lands exactly on that cap.
+#[test]
+fn settled_fresh_marker_budget_is_pinned_to_nineteen_blocks() {
+    let invoke =
+        include_str!("../fixtures/luajit/strict-userdata/finalizer-settled-fresh-invoke.lua");
+    let complete =
+        include_str!("../fixtures/luajit/strict-userdata/finalizer-settled-fresh-complete.lua");
+    let sealed = |source: &str| plan::seal_source(source, &catalog()).expect("sealed source");
+    assert_eq!(
+        sealed(invoke).budget().blocks,
+        16,
+        "the second handoff artifact"
+    );
+    assert_eq!(
+        sealed(complete).budget().blocks,
+        19,
+        "the third marker adds three levels"
+    );
+    assert_eq!(sealed(complete).budget().blocks, S1A_CAPS.blocks);
+
+    // One more top-level statement is refused by the sealed shape, not by a
+    // cap: the statement-count router only admits the exact marker prefixes.
+    // The cap boundary itself is the generic `blocks` case above: 19 nested
+    // scopes are accepted and the 20th is the first overflow.
+    let sixteen = complete.replacen(
+        "do do do end end end\nreturn",
+        "do do do end end end\ndo end\nreturn",
+        1,
+    );
+    assert_ne!(sixteen, complete);
+    let error = plan::seal_source(&sixteen, &catalog()).unwrap_err();
+    assert!(matches!(
+        error.kind,
+        PlanErrorKind::UnsupportedStatement { .. }
+    ));
 }

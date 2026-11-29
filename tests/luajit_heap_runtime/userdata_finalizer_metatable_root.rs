@@ -2421,3 +2421,653 @@ fn second_peer_reallocation_refuses_forged_site_depth_and_repeat() {
         println!("{control:?}: refused with {expected}");
     }
 }
+
+const COMPLETE_IMPORT: &str = "lua_internal::complete_rooted_finalizer";
+const FRESH_ENVELOPE: &[u8] = &[1, 2, 2, 0, 0, 255];
+
+fn third_completion_fixture() -> PathBuf {
+    fixture(true).with_file_name("finalizer-settled-fresh-complete.lua")
+}
+
+// The last meaningful instruction strictly before `at`, skipping the synthetic
+// `Ldc Null; Stloc` clears Core schedules between uses.
+fn previous_meaningful(
+    code: &[super::float_producer::Insn<'_>],
+    mut at: usize,
+    program: &Program,
+) -> usize {
+    loop {
+        let candidate = at - 1;
+        if at >= 2
+            && code[candidate].op == OpCode::Stloc
+            && code[at - 2].op == OpCode::Ldc
+            && program.constants[code[at - 2].addr()] == Value::Null
+        {
+            at -= 2;
+        } else {
+            return candidate;
+        }
+    }
+}
+
+struct FreshCompletion {
+    dispatch: usize,
+    staged: u8,
+    result: u8,
+    result_store: usize,
+    ldc: usize,
+    load: usize,
+    call: usize,
+    store: usize,
+    destination: u8,
+}
+
+// The certified completion tail after the second dispatch result store:
+// `Ldc Float(7)`, `Ldloc result`, `Call [9,0,2]`, `Stloc destination`.
+fn fresh_completion(
+    code: &[super::float_producer::Insn<'_>],
+    program: &Program,
+) -> FreshCompletion {
+    let issues = issue_calls(code);
+    let [_, dispatch] = issues.as_slice() else {
+        panic!("one issuance per round: {issues:?}")
+    };
+    let dispatch = *dispatch;
+    let completions: Vec<usize> = code
+        .iter()
+        .enumerate()
+        .filter(|(_, insn)| insn.op == OpCode::Call && insn.args == [9, 0, 2])
+        .map(|(index, _)| index)
+        .collect();
+    let [first, call] = completions.as_slice() else {
+        panic!("one completion per round: {completions:?}")
+    };
+    assert!(*first < dispatch && dispatch < *call);
+    let call = *call;
+    let load = previous_meaningful(code, call, program);
+    let ldc = previous_meaningful(code, load, program);
+    let store = code
+        .iter()
+        .position(|insn| insn.ip == code[call].ip + 4)
+        .expect("the completion result store");
+    let staged = &code[dispatch + 1];
+    let result = &code[dispatch + 5];
+    assert_eq!((staged.op, staged.args.len()), (OpCode::Stloc, 1));
+    assert_eq!((result.op, result.args.len()), (OpCode::Stloc, 1));
+    let result_store = dispatch + 5;
+    FreshCompletion {
+        dispatch,
+        staged: staged.args[0],
+        result: result.args[0],
+        result_store,
+        ldc,
+        load,
+        call,
+        store,
+        destination: code[store].args[0],
+    }
+}
+
+// The positive witness for the second, value-level completion: the fresh
+// dispatch result is consumed exactly once, the two root slots and the open
+// typed token survive, and retirement never runs.
+#[test]
+fn second_completion_consumes_the_fresh_dispatch_result() {
+    let source = third_completion_fixture();
+    let output = Command::new(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, b"vm halted\nstack: []\n");
+
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    assert_eq!(program.imports.len(), 16, "no import is added");
+    assert_eq!(
+        (
+            program.imports[9].name.as_str(),
+            program.imports[9].arity,
+            program.imports[9].return_type
+        ),
+        (COMPLETE_IMPORT, 2, ValueType::Null)
+    );
+    let schema = program.host_import_schemas()[9].as_ref().unwrap();
+    assert_eq!(schema.name, COMPLETE_IMPORT);
+    assert_eq!(schema.return_type, HostTypeSchema::Null);
+    let code = decode(&program);
+    let site = fresh_completion(&code, &program);
+    assert_eq!(
+        code.iter()
+            .filter(|insn| insn.op == OpCode::Call && insn.args == [9, 0, 2])
+            .count(),
+        2,
+        "one completion per round"
+    );
+    assert_eq!(
+        code.iter()
+            .filter(|insn| insn.op == OpCode::CallValue)
+            .count(),
+        2,
+        "the first round and the second dispatch only"
+    );
+    assert_eq!(program.root_callable_bindings.len(), 1);
+
+    // The tail is exactly the fresh binding constant, the dispatched result
+    // local, the canonical completion import and one non-root destination.
+    assert_eq!(code[site.ldc].op, OpCode::Ldc);
+    assert_eq!(program.constants[code[site.ldc].addr()], Value::Float(7.0));
+    assert_eq!(
+        (code[site.load].op, code[site.load].args[0]),
+        (OpCode::Ldloc, site.result)
+    );
+    assert_eq!(
+        (code[site.call].op, code[site.call].args),
+        (OpCode::Call, &[9, 0, 2][..])
+    );
+    assert_eq!(
+        (code[site.store].op, code[site.store].args.len()),
+        (OpCode::Stloc, 1)
+    );
+    assert_ne!(site.destination, site.result);
+    assert_ne!(site.destination, site.staged);
+    let hidden = usize::from(program.root_callable_bindings[0].local_slot as u8);
+    assert_ne!(usize::from(site.destination), hidden);
+    // The four completion instructions are contiguous: the operand load is
+    // seven bytes past the constant and the recorded return IP is the store.
+    assert_eq!(code[site.load].ip, code[site.ldc].ip + 5);
+    assert_eq!(code[site.call].ip, code[site.ldc].ip + 7);
+    assert_eq!(code[site.store].ip, code[site.call].ip + 4);
+    // After the completion only Null clears and the terminal Ret remain.
+    let mut at = site.store + 1;
+    while code[at].op != OpCode::Ret {
+        assert_eq!(code[at].op, OpCode::Ldc, "unexpected instruction");
+        assert_eq!(program.constants[code[at].addr()], Value::Null);
+        assert_eq!(code[at + 1].op, OpCode::Stloc);
+        at += 2;
+    }
+    assert_eq!(
+        code[at + 1].ip,
+        program.script_functions[0].entry_ip as usize
+    );
+
+    let alloc = exact_call(&code, [13, 0, 3]);
+    let clear = exact_call(&code, [14, 0, 2]);
+    let select = exact_call(&code, [15, 0, 1]);
+    let handoff = second_handoff_call(&code, select);
+    let issues = issue_calls(&code);
+    let [first_issue, dispatch] = issues.as_slice() else {
+        panic!("one issuance per round: {issues:?}")
+    };
+    let (first_issue, dispatch) = (*first_issue, *dispatch);
+    assert!(alloc < clear && clear < select && select < handoff && handoff < dispatch);
+    assert!(dispatch < site.call);
+
+    let mut vm = bind(program.clone());
+    pause(&mut vm, code[first_issue].ip, 0);
+    let first = snapshot(&mut vm);
+    let original = first.action.userdata;
+    let original_raw = {
+        let host = vm.host_context();
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        graph.published_userdata_token(original).unwrap()
+    };
+    let old_frame = first.frame;
+    let closure = match first.action.action {
+        heap::PendingFinalizerAction::Closure(closure) => closure,
+        _ => panic!("the first publication is a direct closure"),
+    };
+
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[alloc].ip, 0);
+    assert_eq!(state(&mut vm), Some("Retired"));
+
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[clear].ip, 0);
+    let (fresh, fresh_raw) = {
+        let host = vm.host_context();
+        let fresh = host_owner::userdata_local_tokens(&host)[&7];
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        (fresh, graph.published_userdata_token(fresh).unwrap())
+    };
+    assert_ne!(fresh, original);
+
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[handoff].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshPublished"));
+
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[handoff + 1].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshHandedOff"));
+
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[dispatch].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshHandedOff"), "no issuance yet");
+    assert_eq!(vm.call_depth(), 0);
+    assert_eq!(vm.stack(), [Value::Float(7.0)]);
+    {
+        let mut host = vm.host_context();
+        assert!(heap::saved_tail_state(&mut host).unwrap().is_none());
+        assert!(heap::saved_mark_query(&host).is_none());
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            0
+        );
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(graph.stats().collections, 3);
+        assert_eq!((graph.stats().root_slots, graph.stats().live_roots), (2, 2));
+        assert_eq!(graph.finalizer_flags(fresh).unwrap(), (false, true));
+        let frame = graph.current_frame().expect("the handed-off owner frame");
+        assert_ne!(frame.parts().1, old_frame.parts().1);
+        assert_eq!(graph.rooted_userdata(frame, 0).unwrap(), Some(fresh));
+        assert_eq!(graph.rooted_closure(frame, 1).unwrap(), Some(closure));
+        assert!(
+            host.borrow_resource_with_key::<heap::LuaUserdataResource>(
+                ResourceHandle::from_raw(fresh_raw).unwrap(),
+                &heap::LuaUserdataResource::key(),
+            )
+            .is_ok(),
+            "the fresh typed token is still open"
+        );
+    }
+
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[dispatch + 4].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshDispatchIssued"));
+    let staged_slot = usize::from(site.staged);
+    let hidden_binding = usize::from(program.root_callable_bindings[0].local_slot as u8);
+    let (Value::Callable(issued), Value::Callable(root)) =
+        (&vm.locals()[staged_slot], &vm.locals()[hidden_binding])
+    else {
+        panic!("the staged copy and the hidden binding are callables");
+    };
+    assert!(Arc::ptr_eq(issued, root));
+
+    let entry = program.script_functions[0].entry_ip as usize;
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, entry, 1);
+    assert_eq!(vm.call_depth(), 1);
+    let param_slot = usize::from(program.callable_prototypes[0].parameter_slots[0]);
+    let frames = vm.execution_frames();
+    let child = frames.last().expect("the second child frame");
+    assert_eq!(
+        child.prototype_id,
+        Some(program.root_callable_bindings[0].prototype_id)
+    );
+    match child.continuation {
+        vm::vm::VmFrameContinuation::ResumeBytecode { return_ip } => {
+            assert_eq!(return_ip, code[dispatch + 4].ip + 2);
+        }
+        ref other => panic!("unexpected child continuation {other:?}"),
+    }
+    assert_eq!(
+        vm.locals()[child.local_base + param_slot],
+        Value::Float(7.0)
+    );
+
+    // The root resumes with exactly the child result, before the discard.
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[site.result_store].ip, 0);
+    assert_eq!(vm.call_depth(), 0);
+    assert!(matches!(vm.stack(), [Value::Bytes(bytes)] if bytes.as_slice() == FRESH_ENVELOPE));
+
+    // The completion call boundary: both operands are on the stack and the
+    // next instruction is the certified return IP the host will observe.
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[site.call].ip, 0);
+    assert_eq!(
+        state(&mut vm),
+        Some("FreshDispatchIssued"),
+        "not completed yet"
+    );
+    assert_eq!(vm.call_depth(), 0);
+    match vm.stack() {
+        [Value::Float(id), Value::Bytes(bytes)] => {
+            assert_eq!(*id, 7.0);
+            assert_eq!(bytes.as_slice(), FRESH_ENVELOPE);
+        }
+        other => panic!("expected the completion operands, got {other:?}"),
+    }
+    assert_eq!(code[site.store].ip, code[site.call].ip + 4);
+
+    vm.recharge_fuel(64).unwrap();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(state(&mut vm), Some("FreshCompleted"));
+    assert_eq!(vm.call_depth(), 0);
+    assert!(vm.stack().is_empty());
+    {
+        let mut host = vm.host_context();
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            0
+        );
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(graph.stats().collections, 3);
+        assert_eq!((graph.stats().root_slots, graph.stats().live_roots), (2, 2));
+        assert_eq!(graph.finalizer_flags(fresh).unwrap(), (false, true));
+        let frame = graph
+            .current_frame()
+            .expect("the owner frame is still open");
+        assert_ne!(frame.parts().1, old_frame.parts().1);
+        assert_eq!(graph.rooted_userdata(frame, 0).unwrap(), Some(fresh));
+        assert_eq!(graph.rooted_closure(frame, 1).unwrap(), Some(closure));
+        let metatable = graph.userdata_metatable(fresh).unwrap().unwrap();
+        assert_eq!(graph.number_userdata(metatable, 1.0).unwrap(), Some(fresh));
+        assert!(
+            host.borrow_resource_with_key::<heap::LuaUserdataResource>(
+                ResourceHandle::from_raw(fresh_raw).unwrap(),
+                &heap::LuaUserdataResource::key(),
+            )
+            .is_ok(),
+            "completion leaves the fresh typed token open"
+        );
+        assert!(!graph.userdata_alive(original), "the original stays dead");
+        assert!(
+            heap::typed_userdata_closed(&host, original_raw).unwrap(),
+            "the original token stays closed"
+        );
+        // Retirement runs in a later stage; the two roots are untouched here.
+        assert_eq!(graph.stats().live_roots, 2);
+    }
+}
+
+// The third marker is what makes the new source distinct from the accepted
+// invoke artifact. Every other empty-marker shape is refused by the planner,
+// before any VM exists.
+#[test]
+fn settled_fresh_complete_source_seal_requires_the_third_marker() {
+    let invoke = fs::read_to_string(second_dispatch_fixture()).unwrap();
+    let complete = fs::read_to_string(third_completion_fixture()).unwrap();
+    // Without its own marker the new source is the accepted invoke artifact.
+    assert_eq!(
+        complete.replacen(
+            "do do end end\ndo do do end end end\nreturn",
+            "do do end end\nreturn",
+            1
+        ),
+        invoke
+    );
+    let scratch = Scratch::new();
+    let path = scratch.0.join("off-seal-complete.lua");
+    let marker = "do end\ndo do end end\ndo do do end end end\nreturn";
+    for (from, to) in [
+        (marker, "do end\ndo do end end\ndo end\nreturn"),
+        (marker, "do end\ndo do end end\ndo do end end\nreturn"),
+        (
+            marker,
+            "do end\ndo do end end\ndo do do do end end end end\nreturn",
+        ),
+        (
+            marker,
+            "do end\ndo do end end\ndo local extra = 0 end\nreturn",
+        ),
+        (
+            marker,
+            "do end\ndo do end end\ndo do do end end end\nreturn true",
+        ),
+        (
+            marker,
+            "do end\ndo do end end\ndo do do end end end\ndo end\nreturn",
+        ),
+        (marker, "do end\ndo do end end\ndo ; end\nreturn"),
+    ] {
+        let changed = complete.replacen(from, to, 1);
+        assert_ne!(complete, changed, "{from:?} -> {to:?}");
+        fs::write(&path, changed).unwrap();
+        let error = compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+            .err()
+            .expect("off-seal completion source was accepted");
+        assert!(
+            error.to_string().contains("Plan refusal"),
+            "{from:?} -> {to:?}: {error}"
+        );
+    }
+}
+
+// Delete `len` bytes at `at` with the same metadata upkeep as `splice_code`.
+fn remove_code(program: &Program, at: usize, len: usize) -> Program {
+    let mut changed = program.clone();
+    let delta = u32::try_from(len).unwrap();
+    changed.code.drain(at..at + len);
+    changed.debug = None;
+    if at <= changed.script_functions[0].entry_ip as usize {
+        changed.script_functions[0].entry_ip -= delta;
+    }
+    changed.script_functions[0].end_ip -= delta;
+    for region in &mut changed.function_regions {
+        if region.start_ip as usize >= at {
+            region.start_ip -= delta;
+        }
+        if region.end_ip as usize >= at {
+            region.end_ip -= delta;
+        }
+    }
+    changed
+}
+
+// Everything the second completion certifies is refused before the first
+// dispatch can publish: no queue, root or token change is possible.
+#[test]
+fn fresh_completion_certification_refuses_altered_tail() {
+    const SUFFIX: &str = "dispatch requires the sealed finalizer result consumer";
+    let source = third_completion_fixture();
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    let code = decode(&program);
+    let site = fresh_completion(&code, &program);
+    let hidden = u8::try_from(program.root_callable_bindings[0].local_slot).unwrap();
+    let issues = issue_calls(&code);
+    let first_issue = issues[0];
+    let dispatch_copy = code[first_issue + 1].args[0];
+    let other_id = u32::try_from(
+        program
+            .constants
+            .iter()
+            .position(|value| *value == Value::Float(1.0))
+            .unwrap(),
+    )
+    .unwrap();
+    let call_ip = code[site.call].ip;
+    let ldc_ip = code[site.ldc].ip;
+    let load_ip = code[site.load].ip;
+    let store_ip = code[site.store].ip;
+
+    let mut cases: Vec<(&str, Program)> = Vec::new();
+    // The completion call itself is gone but its operands remain.
+    cases.push(("missing completion", remove_code(&program, call_ip, 4)));
+    // One instruction of padding before the certified constant.
+    cases.push((
+        "shifted completion",
+        splice_code(&program, ldc_ip, &[OpCode::Nop as u8]),
+    ));
+    // A different import, arity or identity constant.
+    for (label, at, bytes) in [
+        ("import changed", call_ip, [OpCode::Call as u8, 10, 0, 2]),
+        ("argc one", call_ip, [OpCode::Call as u8, 9, 0, 1]),
+        ("argc three", call_ip, [OpCode::Call as u8, 9, 0, 3]),
+    ] {
+        let mut changed = program.clone();
+        changed.code[at..at + 4].copy_from_slice(&bytes);
+        cases.push((label, changed));
+    }
+    let mut changed = program.clone();
+    changed.code[ldc_ip + 1..ldc_ip + 5].copy_from_slice(&other_id.to_le_bytes());
+    cases.push(("changed identity constant", changed));
+    // The consumed value must be the dispatch result, not the staged copy.
+    let mut changed = program.clone();
+    changed.code[load_ip + 1] = site.staged;
+    cases.push(("result operand is the staged copy", changed));
+    // A destination that would overwrite a protected binding.
+    for (label, slot) in [
+        ("destination is a root binding", hidden),
+        ("destination is the dispatch copy", dispatch_copy),
+    ] {
+        let mut changed = program.clone();
+        changed.code[store_ip + 1] = slot;
+        cases.push((label, changed));
+    }
+    // A whole second completion injected before the certified one.
+    let duplicate = program.code[ldc_ip..store_ip + 2].to_vec();
+    cases.push((
+        "injected second completion",
+        splice_code(&program, ldc_ip, &duplicate),
+    ));
+
+    assert_eq!(program.imports.len(), 16, "no import is added");
+    assert_eq!(code[site.load].args[0], site.result);
+    for (label, hacked) in cases {
+        // Some mutations break the VMBC contract itself (an import arity or a
+        // slot that no longer exists), so the artifact never reaches the owner.
+        if let Err(error) = validate_program(&hacked, 0) {
+            println!("{label}: refused by VMBC validation: {error:?}");
+            continue;
+        }
+        let checked = checked_program(&hacked);
+        let first_issue = {
+            let hacked_code = decode(&checked);
+            hacked_code[issue_calls(&hacked_code)[0]].ip
+        };
+        let mut vm = bind(checked);
+        pause(&mut vm, first_issue, 0);
+        let before = snapshot(&mut vm);
+        expect_fault(&mut vm, SUFFIX);
+        assert_ne!(state(&mut vm), Some("FreshPublished"), "{label}");
+        assert_eq!(
+            host_owner::finalizer_handoff(&vm.host_context()),
+            Some((before.action, before.frame)),
+            "{label}"
+        );
+        let mut host = vm.host_context();
+        assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).unwrap(),
+            0
+        );
+        assert_eq!(host_owner::userdata_local_tokens(&host).len(), 1);
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        assert_eq!(graph.stats().collections, 1, "{label}");
+        assert_eq!(graph.stats().live_roots, 2, "{label}");
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FreshCompletionObservation {
+    pending: usize,
+    published: usize,
+    collections: u32,
+    root_slots: u32,
+    live_roots: u32,
+    frame: Option<heap::RootFrameId>,
+    fresh: Option<heap::UserdataRef>,
+    closure: Option<heap::ClosureRef>,
+    flags: (bool, bool),
+    resources: usize,
+}
+
+fn observe_fresh_completion(vm: &mut Vm) -> FreshCompletionObservation {
+    let mut host = vm.host_context();
+    let resources = host.resource_count();
+    let pending = heap::pending_finalizer_count(&mut host).unwrap();
+    let published = heap::pending_finalizer_published_count(&mut host).unwrap();
+    let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+    let frame = graph.current_frame();
+    let (fresh, closure, flags) = match frame {
+        Some(frame) => (
+            graph.rooted_userdata(frame, 0).unwrap(),
+            graph.rooted_closure(frame, 1).unwrap(),
+            graph
+                .rooted_userdata(frame, 0)
+                .unwrap()
+                .map(|userdata| graph.finalizer_flags(userdata).unwrap())
+                .unwrap_or((false, false)),
+        ),
+        None => (None, None, (false, false)),
+    };
+    let stats = graph.stats();
+    FreshCompletionObservation {
+        pending,
+        published,
+        collections: stats.collections,
+        root_slots: stats.root_slots,
+        live_roots: stats.live_roots,
+        frame,
+        fresh,
+        closure,
+        flags,
+        resources,
+    }
+}
+
+// The completion entry point is only reachable for a staged fresh dispatch at
+// its recorded site. Every other caller is refused before any state write.
+#[test]
+fn fresh_completion_refuses_out_of_state_calls() {
+    let source = third_completion_fixture();
+    let program = checked_program(&emit(&Scratch::new(), &source));
+    let code = decode(&program);
+    let site = fresh_completion(&code, &program);
+    let id = Value::Float(7.0);
+    let result = Value::bytes(FRESH_ENVELOPE.to_vec());
+    let alloc = exact_call(&code, [13, 0, 3]);
+    let handoff = second_handoff_call(&code, exact_call(&code, [15, 0, 1]));
+
+    let expect_probe = |vm: &mut Vm, expected: &str| {
+        let error = host_owner::probe_finalizer_completion(vm, &id, &result).unwrap_err();
+        assert!(
+            matches!(&error, VmError::HostError(message) if message == expected),
+            "expected {expected:?}, got {error:?}"
+        );
+        println!("refused: {expected}");
+    };
+
+    // A staged handoff has no dispatch to complete.
+    let mut vm = bind(program.clone());
+    pause(&mut vm, code[alloc].ip, 0);
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[handoff].ip, 0);
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[handoff + 1].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshHandedOff"));
+    let before = observe_fresh_completion(&mut vm);
+    expect_probe(&mut vm, "completion requires a finalizer dispatch");
+    assert_eq!(state(&mut vm), Some("FreshHandedOff"));
+    assert_eq!(observe_fresh_completion(&mut vm), before);
+
+    // A staged dispatch at the wrong IP is refused on the recorded site.
+    let mut vm = bind(program.clone());
+    pause(&mut vm, code[handoff].ip, 0);
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[handoff + 1].ip, 0);
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[site.dispatch].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshHandedOff"));
+    vm.recharge_fuel(1).unwrap();
+    let dispatch_post_ip = code[site.dispatch + 1].ip;
+    pause(&mut vm, dispatch_post_ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshDispatchIssued"));
+    assert_ne!(vm.ip(), code[site.store].ip);
+    let before = observe_fresh_completion(&mut vm);
+    expect_probe(
+        &mut vm,
+        "fresh completion requires the recorded root call site",
+    );
+    assert_eq!(state(&mut vm), Some("FreshDispatchIssued"));
+    assert_eq!(observe_fresh_completion(&mut vm), before);
+
+    // A completed round refuses a replay with the dedicated message.
+    let mut vm = bind(program.clone());
+    vm.recharge_fuel(1024).unwrap();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(state(&mut vm), Some("FreshCompleted"));
+    let before = observe_fresh_completion(&mut vm);
+    expect_probe(&mut vm, "fresh finalizer already completed");
+    assert_eq!(state(&mut vm), Some("FreshCompleted"));
+    assert_eq!(observe_fresh_completion(&mut vm), before);
+    assert_eq!(before.live_roots, 2, "retirement never ran");
+}

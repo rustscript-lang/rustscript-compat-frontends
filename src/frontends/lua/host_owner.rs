@@ -172,6 +172,7 @@ struct FreshSite {
     select_ip: usize,
     handoff: Option<FreshHandoffOffset>,
     dispatch: Option<FreshDispatchOffset>,
+    completion: Option<FreshCompletionOffset>,
     peer: Option<u32>,
     child: Option<ChildMetatableSite>,
     /// Certified post-call IP of the second round's peer allocation.
@@ -212,6 +213,23 @@ impl FreshDispatchOffset {
     }
 }
 
+/// One certified value-level completion after the second dispatch result
+/// store. `call_ip` is the completion `Call`; its two operands are the fresh
+/// binding constant and the dispatched result local.
+#[derive(Clone, Copy)]
+struct FreshCompletionOffset {
+    call_ip: usize,
+    result_slot: u8,
+}
+
+impl FreshCompletionOffset {
+    const CALL_LEN: usize = 4;
+
+    fn return_ip(self) -> usize {
+        self.call_ip + Self::CALL_LEN
+    }
+}
+
 /// Identity-only proof that the first published object completed, was
 /// released from its owner frame, and still holds its original slot
 /// generation. It retains no heap authority.
@@ -234,6 +252,7 @@ struct FreshHandoffSite {
     fresh: UserdataRef,
     original_frame_generation: u32,
     dispatch: Option<FreshDispatchOffset>,
+    completion: Option<FreshCompletionOffset>,
     peer: Option<u32>,
     child: Option<ChildMetatableSite>,
     /// Certified post-call IP of the second round's peer allocation.
@@ -310,6 +329,19 @@ enum FinalizerState {
         /// One use only: the second round may replace the peer binding once.
         peer_reallocated: bool,
     },
+    /// The fresh dispatch result was validated against the certified
+    /// completion site and the post-completion state was written once. The
+    /// two-slot root frame and the open typed token are untouched; a later
+    /// retirement stage is the only consumer of the retained site.
+    #[allow(dead_code)]
+    FreshCompleted {
+        local: u32,
+        publication: heap::FinalizerPublication,
+        action: heap::TakenPendingFinalizer,
+        frame: heap::RootFrameId,
+        site: FreshHandoffSite,
+        completion: FreshCompletionOffset,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -342,6 +374,7 @@ struct FreshOffsets {
     select_ip: usize,
     handoff: Option<FreshHandoffOffset>,
     dispatch: Option<FreshDispatchOffset>,
+    completion: Option<FreshCompletionOffset>,
     peer: Option<u32>,
     local: u32,
 }
@@ -952,6 +985,9 @@ fn finish_finalizer_handoff(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
         Some(FinalizerState::FreshDispatchIssued { .. }) => {
             return Err(fault("fresh finalizer already handed off"));
         }
+        Some(FinalizerState::FreshCompleted { .. }) => {
+            return Err(fault("fresh finalizer already completed"));
+        }
         _ => {}
     }
     let (local, publication, callable) = {
@@ -1228,7 +1264,8 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
                 | FinalizerState::FreshPublished { .. }
                 | FinalizerState::FreshResumedPending { .. }
                 | FinalizerState::FreshHandedOff { .. }
-                | FinalizerState::FreshDispatchIssued { .. },
+                | FinalizerState::FreshDispatchIssued { .. }
+                | FinalizerState::FreshCompleted { .. },
             ) => {
                 return Err(fault("finalizer dispatch already issued"));
             }
@@ -1323,6 +1360,7 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
             select_ip: fresh.select_ip,
             handoff: fresh.handoff,
             dispatch: fresh.dispatch,
+            completion: fresh.completion,
             peer: fresh.peer,
             child: site.child_metatable,
             peer_alloc_post_ip: site
@@ -1576,6 +1614,10 @@ fn completion_site(
             dispatch: fresh.dispatch.map(|dispatch| FreshDispatchOffset {
                 tail_ip: return_ip + dispatch.tail_ip,
             }),
+            completion: fresh.completion.map(|complete| FreshCompletionOffset {
+                call_ip: return_ip + complete.call_ip,
+                result_slot: complete.result_slot,
+            }),
             peer: reclaim_peer,
             local: fresh.local,
         });
@@ -1675,38 +1717,45 @@ fn certify_fresh_child_body(
     let one = Number(1.0);
     let peer = Number(f64::from(peer));
     let getter = u16::try_from(getter).ok()?;
+    // The child frame is `proxy`, `t`, `other` and nothing else. Core may place
+    // that frame at any base, so the three slots are pinned relative to the
+    // parameter slot the prototype reports. The discarded store results land in
+    // the last declared local's slot, exactly as in the earlier artifact.
+    let table = param_slot.checked_add(1)?;
+    let other = param_slot.checked_add(2)?;
+    let discard = other;
     let expected = [
         ChildInsn::Call(1, 0), // new_table
-        ChildInsn::Stloc(4),
+        ChildInsn::Stloc(table),
         ChildInsn::Ldc(peer),  // newproxy(false) binding ID
         ChildInsn::Call(2, 1), // alloc_userdata_local: the peer
-        ChildInsn::Stloc(5),
+        ChildInsn::Stloc(other),
         ChildInsn::Ldc(Null),
-        ChildInsn::Stloc(5),
-        ChildInsn::Ldloc(4),
+        ChildInsn::Stloc(other),
+        ChildInsn::Ldloc(table),
         ChildInsn::Ldc(one),
         ChildInsn::Ldloc(param_slot),
         ChildInsn::Call(3, 3), // set_number_userdata: t[1] = proxy
-        ChildInsn::Stloc(5),
+        ChildInsn::Stloc(discard),
         ChildInsn::Ldc(Null),
-        ChildInsn::Stloc(5),
-        ChildInsn::Ldloc(4),
+        ChildInsn::Stloc(discard),
+        ChildInsn::Ldloc(table),
         ChildInsn::Ldc(one),
         ChildInsn::Ldloc(param_slot),
         ChildInsn::Call(4, 3),      // userdata_rawequal_number
         ChildInsn::Call(0xffa1, 1), // builtin assert
         ChildInsn::Ldc(Null),
-        ChildInsn::Stloc(4),
+        ChildInsn::Stloc(table),
         ChildInsn::Ldloc(param_slot),
         ChildInsn::Call(getter, 1), // get_rooted_finalizer_metatable
         ChildInsn::Ldc(one),
         ChildInsn::Ldloc(param_slot),
         ChildInsn::Call(3, 3), // set_number_userdata: metatable[1] = proxy
-        ChildInsn::Stloc(5),
+        ChildInsn::Stloc(discard),
         ChildInsn::Ldc(Null),
-        ChildInsn::Stloc(3),
+        ChildInsn::Stloc(param_slot),
         ChildInsn::Ldc(Null),
-        ChildInsn::Stloc(5),
+        ChildInsn::Stloc(discard),
         ChildInsn::Ldc(Envelope),
         ChildInsn::Ret,
     ];
@@ -2149,7 +2198,7 @@ fn fresh_suffix<'a>(
     // staged copy and the result may not name any protected slot.
     let mut probe = tail;
     skip_callable_clears(program, &mut probe, None, Some(guard))?;
-    let dispatch = match fresh_constant(program, probe, &local) {
+    let (dispatch, completion) = match fresh_constant(program, probe, &local) {
         Some(after) => {
             let after = after.strip_prefix(&[OpCode::Call as u8, 8, 0, 1])?;
             check_issue_import(program)?;
@@ -2185,9 +2234,68 @@ fn fresh_suffix<'a>(
                 return None;
             }
             tail = rest;
-            Some(FreshDispatchOffset { tail_ip })
+            // The optional third marker turns the dispatch result into the
+            // same canonical completion call the first round uses. The value
+            // is consumed by name, so the destination may be neither the
+            // staged copy, the result local, nor any protected slot.
+            //
+            // The second handoff has already been certified at this point, so
+            // the round-one dispatch copy may die here exactly as it does on
+            // the plain exit path. Each empty trailing marker closes a scope
+            // and Core clears the root locals it opened, so those clears must
+            // be skipped with the binding-only guard. The destination is still
+            // checked against the strict guard below.
+            let clear_guard = IssuedCallableGuard::binding_only();
+            // The earlier invoke artifact ends in the plain exit convention, so
+            // a failed probe is not fatal: it only means this suffix has no
+            // completion. Once the marker's own constant is present the rest
+            // of the shape is strict.
+            let mut probe = tail;
+            let marked =
+                skip_callable_clears(program, &mut probe, Some(*discarded), Some(clear_guard))
+                    .is_some()
+                    && fresh_constant(program, probe, &local).is_some();
+            let completion = if marked {
+                let mut after = fresh_constant(program, probe, &local)?;
+                skip_callable_clears(program, &mut after, Some(*discarded), Some(clear_guard))?;
+                let [load, src, rest @ ..] = after else {
+                    return None;
+                };
+                if *load != OpCode::Ldloc as u8 || *src != *discarded {
+                    return None;
+                }
+                after = rest;
+                skip_callable_clears(program, &mut after, Some(*discarded), Some(clear_guard))?;
+                let [call, lo, hi, argc, rest @ ..] = after else {
+                    return None;
+                };
+                if *call != OpCode::Call as u8 || u16::from_le_bytes([*lo, *hi]) != 9 || *argc != 2
+                {
+                    return None;
+                }
+                let call_ip = code_len - rest.len() - FreshCompletionOffset::CALL_LEN;
+                let [store, dst, rest @ ..] = rest else {
+                    return None;
+                };
+                if *store != OpCode::Stloc as u8
+                    || *dst == *discarded
+                    || *dst == *staged
+                    || store_overwrites_issued_callable(program, Some(guard), *dst)
+                {
+                    return None;
+                }
+                check_completion_import(program)?;
+                tail = rest;
+                Some(FreshCompletionOffset {
+                    call_ip,
+                    result_slot: *discarded,
+                })
+            } else {
+                None
+            };
+            (Some(FreshDispatchOffset { tail_ip }), completion)
         }
-        None => None,
+        None => (None, None),
     };
     Some((
         tail,
@@ -2197,10 +2305,27 @@ fn fresh_suffix<'a>(
             select_ip,
             handoff,
             dispatch,
+            completion,
             peer: None,
             local: 7,
         },
     ))
+}
+
+fn check_completion_import(program: &vm::Program) -> Option<()> {
+    if program.imports.len() != 16 {
+        return None;
+    }
+    let import = program.imports.get(9)?;
+    if import.name != Op::CompleteRootedFinalizer.name() || import.arity != 2 {
+        return None;
+    }
+    let catalog = catalog().ok()?;
+    let expected = HostImportSchema::from_function(
+        &catalog,
+        catalog.function(Op::CompleteRootedFinalizer.name())?,
+    );
+    (program.host_import_schemas().get(9)?.as_ref()? == &expected).then_some(())
 }
 
 fn check_handoff_import(program: &vm::Program) -> Option<()> {
@@ -2475,6 +2600,14 @@ fn skip_finalizer_clears_where(
 }
 
 fn complete_rooted_finalizer(vm: &mut Vm, id: &Value, result: &Value) -> Result<(), VmError> {
+    if let Some(state @ FinalizerState::FreshDispatchIssued { local, site, .. }) = vm
+        .host_context()
+        .scope_state::<RuntimeState>()
+        .map(|state| state.finalizer)
+        && local == site.local
+    {
+        return complete_fresh_rooted_finalizer(vm, id, result, state);
+    }
     let (local, publication, action, frame, site) = match vm
         .host_context()
         .scope_state::<RuntimeState>()
@@ -2492,6 +2625,9 @@ fn complete_rooted_finalizer(vm: &mut Vm, id: &Value, result: &Value) -> Result<
             | FinalizerState::RetirementReady { .. }
             | FinalizerState::Retired { .. },
         ) => return Err(fault("finalizer already completed")),
+        Some(FinalizerState::FreshCompleted { .. }) => {
+            return Err(fault("fresh finalizer already completed"));
+        }
         _ => return Err(fault("completion requires a finalizer dispatch")),
     };
     if vm.call_depth() != 1 || vm.ip() != site.return_ip {
@@ -2530,6 +2666,72 @@ fn complete_rooted_finalizer(vm: &mut Vm, id: &Value, result: &Value) -> Result<
             read_return_ip: site.read_return_ip,
         },
         None => FinalizerState::Completed,
+    };
+    Ok(())
+}
+
+// The second round's completion: the same sealed consumer, applied to the
+// result of the second `CallValue`. Everything is proven before the single
+// infallible write, and the write retires nothing: the two root slots and the
+// open typed token stay exactly as the dispatch left them.
+fn complete_fresh_rooted_finalizer(
+    vm: &mut Vm,
+    id: &Value,
+    result: &Value,
+    state: FinalizerState,
+) -> Result<(), VmError> {
+    let FinalizerState::FreshDispatchIssued {
+        local,
+        publication,
+        action,
+        frame,
+        site,
+        metatable_stage,
+        ..
+    } = state
+    else {
+        return Err(fault("completion requires a finalizer dispatch"));
+    };
+    let completion = site
+        .completion
+        .ok_or_else(|| fault("fresh completion requires the certified completion site"))?;
+    if vm.call_depth() != 1 || vm.ip() != completion.return_ip() {
+        return Err(fault(
+            "fresh completion requires the recorded root call site",
+        ));
+    }
+    if metatable_stage != Some(ChildMetatableStage::Written) {
+        return Err(fault(
+            "fresh completion requires the sealed child metatable write",
+        ));
+    }
+    if userdata_id(id)? != local {
+        return Err(fault(
+            "fresh completion requires the dispatched userdata ID",
+        ));
+    }
+    if !matches!(result, Value::Bytes(bytes) if bytes.as_slice() == [1, 2, 2, 0, 0, 255]) {
+        return Err(fault(
+            "fresh completion requires the sealed finalizer envelope",
+        ));
+    }
+    if vm.locals().get(usize::from(completion.result_slot)) != Some(result) {
+        return Err(fault("fresh completion requires the recorded result slot"));
+    }
+    let mut host = vm.host_context();
+    check_rooted_finalizer(&host, id, publication, action, frame)?;
+    if heap::typed_userdata_closed(&host, publication.raw()).map_err(heap_fault)? {
+        return Err(fault("fresh completion requires the open typed token"));
+    }
+    host.scope_state_mut::<RuntimeState>()
+        .expect("completion requires an installed owner")
+        .finalizer = FinalizerState::FreshCompleted {
+        local,
+        publication,
+        action,
+        frame,
+        site,
+        completion,
     };
     Ok(())
 }
@@ -2773,6 +2975,7 @@ fn select_fresh_finalizer(vm: &mut Vm, id: &Value) -> Result<Value, VmError> {
                 fresh,
                 original_frame_generation: original.frame.parts().1,
                 dispatch: site.dispatch,
+                completion: site.completion,
                 peer: site.peer,
                 child: site.child,
                 peer_alloc_post_ip: site.peer_alloc_post_ip,
@@ -2839,6 +3042,15 @@ pub(crate) fn probe_finalizer_retirement(vm: &mut Vm, id: &Value) -> Result<(), 
 }
 
 #[cfg(test)]
+pub(crate) fn probe_finalizer_completion(
+    vm: &mut Vm,
+    id: &Value,
+    result: &Value,
+) -> Result<(), VmError> {
+    complete_rooted_finalizer(vm, id, result)
+}
+
+#[cfg(test)]
 pub(crate) fn finalizer_completion_state(host: &HostContext<'_>) -> Option<&'static str> {
     match host.scope_state::<RuntimeState>()?.finalizer {
         FinalizerState::CompletionIssued { .. } => Some("CompletionIssued"),
@@ -2849,6 +3061,7 @@ pub(crate) fn finalizer_completion_state(host: &HostContext<'_>) -> Option<&'sta
         FinalizerState::FreshResumedPending { .. } => Some("FreshResumedPending"),
         FinalizerState::FreshHandedOff { .. } => Some("FreshHandedOff"),
         FinalizerState::FreshDispatchIssued { .. } => Some("FreshDispatchIssued"),
+        FinalizerState::FreshCompleted { .. } => Some("FreshCompleted"),
         _ => None,
     }
 }

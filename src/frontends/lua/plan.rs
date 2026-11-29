@@ -212,7 +212,7 @@ impl Caps {
 /// `plan_nodes` to exercise that counter independently.
 pub const S1A_CAPS: Caps = Caps {
     source_bytes: 8192,
-    blocks: 16,
+    blocks: 19,
     bindings: 80,
     call_sites: 64,
     host_calls_absolute: 1024,
@@ -3881,6 +3881,16 @@ fn validate_sites_and_calls(
                         &mut referenced,
                         call,
                         HostOrigin::Compiler(CompilerOp::IssueRootedFinalizer),
+                        span,
+                    )?;
+                }
+                if let Some((call, span)) = fresh.complete {
+                    mark_call(
+                        unit,
+                        draft,
+                        &mut referenced,
+                        call,
+                        HostOrigin::Compiler(CompilerOp::CompleteRootedFinalizer),
                         span,
                     )?;
                 }

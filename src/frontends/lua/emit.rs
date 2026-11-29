@@ -565,6 +565,18 @@ impl<'a> Emitter<'a> {
                             line,
                         ));
                         self.instructions += 2;
+                        // The sealed completion consumes the dispatch result
+                        // by name, exactly like the first round. It is the last
+                        // guest statement, so the shared discard slot is free.
+                        if let Some((complete, span)) = fresh.complete {
+                            let expr = self.call_expr(
+                                self.call(complete)?,
+                                vec![binding_literal(fresh.local), Expr::Var(discard)],
+                                None,
+                            )?;
+                            self.push_ignored(expr, self.line(span)?)?;
+                            self.instructions += 1;
+                        }
                     }
                 }
             }
