@@ -249,6 +249,62 @@ pub(crate) fn decode_header_known_kind(
     decode_header_impl(e, base, body, Some(known_kind))
 }
 
+// A view's lazily allocated named-property object sits on the already traced
+// prototype edge; its own prototype is the view's original prototype. The
+// flag uses the view's previously zero property header, not a new root.
+const VIEW_NAMED_ROWS: i64 = 1;
+
+fn prototype_edge(e: &Emit<'_, '_>, base: u16) -> E {
+    value::dynamic_value(
+        int(value::OBJECT),
+        E::Float(0.0),
+        E::Bool(false),
+        e.decoded(add(var(base), int(3))),
+        e.generation(add(var(base), int(4))),
+    )
+}
+
+fn has_view_rows(e: &Emit<'_, '_>, base: u16) -> E {
+    and(
+        eq(e.decoded(var(base)), int(layout::KIND_VIEW)),
+        eq(e.decoded(add(var(base), int(2))), int(VIEW_NAMED_ROWS)),
+    )
+}
+
+fn view_rows_base(e: &Emit<'_, '_>, base: u16) -> S {
+    branch(
+        has_view_rows(e, base),
+        vec![assign(base, e.base(prototype_edge(e, base)), e.line)],
+        Vec::new(),
+        e.line,
+    )
+}
+
+fn prepare_view_rows(e: &mut Emit<'_, '_>, object: u16, frame: u16) -> Result<Vec<S>, ParseError> {
+    let l = e.line;
+    let base = e.integer()?;
+    let rows = e.boxed()?;
+    let allocate = e.lower.intrinsics.expect("intrinsics").allocate;
+    let attach = vec![
+        assign(rows, call(allocate, vec![
+            var(e.carrier), int(layout::KIND_OBJECT), prototype_edge(e, base),
+            int(0), int(0), int(0), int(0), var(frame), int(6),
+        ]), l),
+        // Allocation can collect. The original view is already in entry 0.
+        assign(base, e.base(var(object)), l),
+        e.write(add(var(base), int(3)), field(var(rows), "ref_slot"))?,
+        e.write(add(var(base), int(4)), field(var(rows), "generation"))?,
+        e.write(add(var(base), int(2)), int(VIEW_NAMED_ROWS))?,
+    ];
+    Ok(vec![
+        assign(base, e.base(var(object)), l),
+        branch(eq(e.decoded(var(base)), int(layout::KIND_VIEW)), vec![
+            branch(not(has_view_rows(e, base)), attach, Vec::new(), l),
+            assign(object, prototype_edge(e, base), l),
+        ], Vec::new(), l),
+    ])
+}
+
 fn property_header(e: &mut Emit<'_, '_>, base: u16, body: &mut Vec<S>) -> Result<Header, ParseError> {
     if !(e.lower.array_buffer_used.get() || e.lower.typed_array_used()) {
         return decode_header(e, base, body);
@@ -259,7 +315,7 @@ fn property_header(e: &mut Emit<'_, '_>, base: u16, body: &mut Vec<S>) -> Result
     let mut ordinary = Vec::new();
     let header = decode_header_known_kind(e, base, &mut ordinary, kind)?;
     body.push(branch(or(eq(var(kind), int(layout::KIND_BYTES)), eq(var(kind), int(layout::KIND_VIEW))), vec![
-        assert_stmt(eq(e.decoded(add(var(base), int(2))), int(0)), l),
+        assert_stmt(or(eq(e.decoded(add(var(base), int(2))), int(0)), has_view_rows(e, base)), l),
         assign(header.count, int(0), l),
         assign(header.extensible, E::Bool(false), l),
         assign(header.error, E::Bool(false), l),
@@ -1135,7 +1191,6 @@ fn append_own(
         assert_stmt(eq(e.decoded(var(key_base)), int(layout::KIND_STRING)), l),
         assign(key_length, e.read(add(var(key_base), int(2))), l),
     ];
-    let header = property_header(&mut e, base, &mut body)?;
     if e.lower.typed_array_used() {
         use super::typed_array as view;
         let index = e.integer()?;
@@ -1145,11 +1200,13 @@ fn append_own(
             assign(out, data_descriptor(value::number(element), E::Bool(true), E::Bool(true), E::Bool(false)), l),
             assign(found, E::Bool(true), l),
         ]);
-        body.push(branch(eq(var(header.kind), int(layout::KIND_VIEW)), vec![
+        body.push(branch(eq(e.decoded(var(base)), int(layout::KIND_VIEW)), vec![
             assign(index, call(h.index_key, vec![var(carrier), var(key)]), l),
             branch(view::in_range(&e, base, index), own_index, Vec::new(), l),
+            view_rows_base(&e, base),
         ], Vec::new(), l));
     }
+    let header = property_header(&mut e, base, &mut body)?;
     let mut scan = vec![assign(
         row,
         add(add(var(base), var(header.header)), mul(int(7), var(cursor))),
@@ -1240,13 +1297,13 @@ fn append_has(
     ];
     let load_base = assign(base, e.base(var(current)), l);
     let mut step = if e.lower.typed_array_used() {
-        // Views have no ordinary own rows. Ignore their virtual indices for
-        // `in`, but still follow the prototype just like for other objects.
+        // Ignore virtual indices for `in`, but follow the named rows and
+        // prototype chain just like for other objects.
         vec![
             load_base,
             branch(
                 eq(e.decoded(var(base)), int(layout::KIND_VIEW)),
-                vec![assert_stmt(eq(e.decoded(add(var(base), int(2))), int(0)), l)],
+                Vec::new(),
                 lookup,
                 l,
             ),
@@ -1649,6 +1706,11 @@ fn append_define(
     {
         body.push(e.root(var(frame), int(i as i64), payload)?);
     }
+    if e.lower.typed_array_used() {
+        // Only reference Put admits view targets. The explicit descriptor
+        // operations retain their class check before calling this helper.
+        body.extend(prepare_view_rows(&mut e, object, frame)?);
+    }
     body.extend([
         assign(
             previous,
@@ -1823,15 +1885,7 @@ fn append_define(
         l,
     ));
     fail.push(branch(var(throw), thrown, Vec::new(), l));
-    if e.lower.typed_array_used() {
-        let unsupported = super::typed_array::error(&mut e, "unsupported object class", false, payload)?;
-        let mut refused = unsupported;
-        refused.push(assign(out, result(schema.clone(), false, var(payload), source_span), l));
-        body.push(branch(eq(var(header.kind), int(layout::KIND_VIEW)), refused,
-            vec![branch(var(reject), fail, commit, l)], l));
-    } else {
-        body.push(branch(var(reject), fail, commit, l));
-    }
+    body.push(branch(var(reject), fail, commit, l));
     body.push(e.effect(heap.root_leave, vec![var(carrier), var(frame)])?);
     let body = e.finish(body);
     declare(
@@ -2206,8 +2260,8 @@ fn append_get(
         ]);
         let unsupported_method = key_is_ascii(&e, key_base, "fill");
         let normal = loop_body.pop().expect("ordinary Get branch");
-        let mut view_body = view_index(&mut e, h.index_key, key, index_value)?;
-        view_body.push(branch(not(eq(var(index_value), int(-1))), vec![
+        let mut view_body = view_index(&mut e, ir, h, key, index_value)?;
+        view_body.push(branch(not(eq(var(index_value), int(VIEW_ORDINARY_KEY))), vec![
             branch(view::in_range(&e, base, index_value), indexed,
                 vec![assign(out, result(schema.clone(), true, value::undefined(), source_span), l)], l),
             assign(found, E::Bool(true), l),
@@ -2402,6 +2456,9 @@ fn append_delete(
         assign(d, call(h.own, vec![var(carrier), var(object), var(key)]), l),
         assign(base, e.base(var(object)), l),
     ];
+    if e.lower.typed_array_used() {
+        ordinary.push(view_rows_base(&e, base));
+    }
     let header = property_header(&mut e, base, &mut ordinary)?;
     let mut remove = vec![
         assign(
@@ -2580,6 +2637,11 @@ fn append_put(
         assign(base, e.base(var(object)), l),
     ];
     let header = property_header(&mut e, base, &mut ordinary)?;
+    let extensible = if e.lower.typed_array_used() {
+        or(var(header.extensible), eq(var(header.kind), int(layout::KIND_VIEW)))
+    } else {
+        var(header.extensible)
+    };
     let walk = vec![
         assign(
             d,
@@ -2636,7 +2698,7 @@ fn append_put(
                 tag_is(field(var(desc), "set"), value::UNDEFINED),
                 or(
                     and(var(found), not(field(var(desc), "writable"))),
-                    and(not(var(is_own)), not(var(header.extensible))),
+                    and(not(var(is_own)), not(extensible)),
                 ),
             ),
             l,
@@ -2719,12 +2781,15 @@ fn append_put(
         Vec::new(),
         l,
     )];
-    ordinary.push(branch(
-        var(reject),
-        rejection,
-        vec![branch(var(setter), set, data, l)],
-        l,
-    ));
+    let rejection = if e.lower.typed_array_used() {
+        let mut missing_setter = super::typed_array::error(&mut e, "not a function", false, err)?;
+        missing_setter.push(assign(out, result(schema.clone(), false, var(err), source_span), l));
+        vec![branch(and(var(setter), eq(var(header.kind), int(layout::KIND_VIEW))),
+            missing_setter, rejection, l)]
+    } else {
+        rejection
+    };
+    ordinary.push(branch(var(reject), rejection, vec![branch(var(setter), set, data, l)], l));
     let failure = vec![assign(out, result(schema.clone(), false, call(error, vec![var(carrier)]), source_span), l)];
     let ordinary = if e.lower.array_buffer_used.get() {
         vec![branch(
@@ -2742,21 +2807,26 @@ fn append_put(
             Ok(body)
         };
         let invalid = failure(&mut e, "invalid array subscript")?;
-        let unsupported = failure(&mut e, "unsupported object class")?;
+
         let mut write = Vec::new();
         view::write_element(&mut e, base, index, n, &mut write)?;
         let converted = vec![assign(n, view::number(&e, h.number_parser(), value_ok), l),
             assign(base, e.base(var(object)), l),
-            branch(view::in_range(&e, base, index), write, invalid, l)];
+            branch(view::in_range(&e, base, index), write, invalid.clone(), l)];
         let numeric = h.numeric_default_value;
         let put = vec![
             assign(called, call(numeric, vec![var(carrier), var(rhs), E::Bool(false)]), l),
             matched(&mut e, called, values, value_ok, err, converted,
                 vec![assign(out, result(schema.clone(), false, var(err), source_span), l)])?,
         ];
-        let mut indexed = view_index(&mut e, h.index_key, key, index)?;
-        indexed.push(branch(not(eq(var(index), int(-1))), put, unsupported, l));
-        vec![branch(eq(e.decoded(e.base(var(object))), int(layout::KIND_VIEW)), indexed, ordinary, l)]
+        let handled = e.boolean()?;
+        let mut indexed = view_index(&mut e, ir, h, key, index)?;
+        indexed.extend([
+            assign(handled, not(eq(var(index), int(VIEW_ORDINARY_KEY))), l),
+            branch(var(handled), vec![branch(eq(var(index), int(VIEW_NUMERIC_KEY)), invalid, put, l)], Vec::new(), l),
+        ]);
+        vec![branch(eq(e.decoded(e.base(var(object))), int(layout::KIND_VIEW)), indexed, Vec::new(), l),
+            branch(not(var(handled)), ordinary, Vec::new(), l)]
     } else { ordinary };
     body.push(branch(
         tag_is(var(object), value::OBJECT),
@@ -3390,6 +3460,24 @@ pub(crate) fn pair_declaration() -> vm::compiler::ir::StructDecl {
     }
 }
 
+fn explicit_define(
+    e: &mut Emit<'_, '_>,
+    target: u16,
+    output: u16,
+    error: u16,
+    define: S,
+) -> Result<S, ParseError> {
+    if !e.lower.typed_array_used() {
+        return Ok(define);
+    }
+    let mut refused = super::typed_array::error(e, "unsupported object class", false, error)?;
+    refused.push(assign(output, result(result_schema(T::Bool), false, var(error), e.lower.ir_span(e.span)), e.line));
+    Ok(branch(
+        eq(e.decoded(e.base(var(target))), int(layout::KIND_VIEW)),
+        refused, vec![define], e.line,
+    ))
+}
+
 fn append_define_properties(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -3625,20 +3713,9 @@ fn append_define_properties(
         assign(item, get_item, l),
         assign(key, field(var(item), "key"), l),
         assign(desc, field(var(item), "descriptor"), l),
-        assign(
-            define_raw,
-            call(
-                h.define,
-                vec![
-                    var(carrier),
-                    var(target),
-                    var(key),
-                    var(desc),
-                    E::Bool(true),
-                ],
-            ),
-            l,
-        ),
+        explicit_define(&mut e, target, define_raw, error, assign(
+            define_raw, call(h.define, vec![var(carrier), var(target), var(key), var(desc), E::Bool(true)]), l,
+        ))?,
     ];
     let failure = fail(&mut e)?;
     define.push(matched(
@@ -4139,36 +4216,70 @@ fn key_is_length(e: &Emit<'_, '_>, key_base: u16) -> E {
     key_is_ascii(e, key_base, "length")
 }
 
-/// Canonical signed decimal names are index attempts too. A negative name or
-/// a decimal too large for the ordinary index parser cannot address a byte.
-fn view_index(e: &mut Emit<'_, '_>, index_key: u16, key: u16, index: u16) -> Result<Vec<S>, ParseError> {
+const VIEW_ORDINARY_KEY: i64 = -(1 << 30) - 1;
+const VIEW_NUMERIC_KEY: i64 = VIEW_ORDINARY_KEY - 1;
+
+/// Match Micro's short-integer / canonical numeric name / ordinary name split.
+/// Compare the exact Number-to-String spelling, not just whether parsing works.
+fn view_index(
+    e: &mut Emit<'_, '_>,
+    ir: &FrontendIr,
+    h: ObjectHelpers,
+    key: u16,
+    index: u16,
+) -> Result<Vec<S>, ParseError> {
+    const SHORT_MIN: i64 = -(1 << 30);
+    const SHORT_MAX: i64 = (1 << 30) - 1;
     let l = e.line;
     let base = e.integer()?;
     let len = e.integer()?;
     let pos = e.integer()?;
-    let digit = e.integer()?;
-    let valid = e.boolean()?;
-    let unit = |pos| call(e.decode, vec![read_string_unit(e.read, e.carrier, base, pos)]);
-    let scan = vec![
-        assign(pos, choose(eq(e.decoded(add(var(base), int(layout::STRING_HEADER_CELLS))), int(45)), int(1), int(0)), l),
-        assign(valid, lt(var(pos), var(len)), l),
-        branch(and(var(valid), lt(add(var(pos), int(1)), var(len))),
-            vec![assign(valid, not(eq(unit(pos), int(48))), l)], Vec::new(), l),
+    let first = e.integer()?;
+    let matches = e.boolean()?;
+    let number = e.temp(T::Number, E::Float(0.0))?;
+    let units = e.lower.slot(e.span)?;
+    let format = ir.functions.iter().find(|f| f.name == "__compat_es5_number_string_units")
+        .expect("ordinary realm Number-to-String units").index;
+    let c = e.carrier;
+    let unit = |pos| call(e.decode, vec![read_string_unit(e.read, c, base, pos)]);
+    let canonical = vec![
+        assign(number, call(h.number_parser(), vec![var(c), var(key), int(0), E::Float(0.0)]), l),
+        S::Let { index: units, declared_schema: Some(T::Array(Box::new(T::Int))),
+            expr: call(format, vec![var(number)]), line: l },
+        assign(matches, eq(var(len), call(B::Len.call_index(), vec![E::Borrow(Box::new(var(units)))])), l),
+        assign(pos, int(0), l),
         S::While {
-            condition: and(var(valid), lt(var(pos), var(len))),
-            body: vec![assign(digit, unit(pos), l),
-                assign(valid, and(not(lt(var(digit), int(48))), not(lt(int(57), var(digit)))), l),
-                assign(pos, add(var(pos), int(1)), l)],
+            condition: and(var(matches), lt(var(pos), var(len))),
+            body: vec![
+                assign(matches, eq(unit(pos), call(B::Get.call_index(), vec![E::Borrow(Box::new(var(units))), var(pos)])), l),
+                assign(pos, add(var(pos), int(1)), l),
+            ],
             line: l,
         },
-        branch(var(valid), vec![assign(index, int(-2), l)], Vec::new(), l),
+        branch(var(matches), vec![branch(
+            and(and(not(lt(var(number), E::Float(SHORT_MIN as f64))), not(lt(E::Float(SHORT_MAX as f64), var(number)))),
+                eq(var(number), call(B::MathTrunc.call_index(), vec![var(number)]))),
+            vec![assign(index, call(B::CheckedIntFromNumber.call_index(), vec![var(number)]), l)],
+            vec![assign(index, int(VIEW_NUMERIC_KEY), l)], l,
+        )], Vec::new(), l),
     ];
-    Ok(vec![assign(index, call(index_key, vec![var(e.carrier), var(key)]), l),
-        branch(eq(var(index), int(-1)), vec![
+    Ok(vec![
+        assign(index, call(h.index_key, vec![var(c), var(key)]), l),
+        branch(or(lt(var(index), int(0)), lt(int(SHORT_MAX), var(index))), vec![
+            assign(index, int(VIEW_ORDINARY_KEY), l),
             assign(base, e.base(var(key)), l),
             assign(len, e.decoded(add(var(base), int(2))), l),
-            branch(lt(int(0), var(len)), scan, Vec::new(), l),
-        ], Vec::new(), l)])
+            // The longest canonical finite spelling is shorter than 32 units.
+            branch(and(lt(int(0), var(len)), lt(var(len), int(32))), vec![
+                assign(first, e.decoded(add(var(base), int(layout::STRING_HEADER_CELLS))), l),
+                branch(or(or(key_is_ascii(e, base, "NaN"), key_is_ascii(e, base, "Infinity")), key_is_ascii(e, base, "-Infinity")),
+                    vec![assign(index, int(VIEW_NUMERIC_KEY), l)], vec![branch(
+                        or(eq(var(first), int(45)), and(not(lt(var(first), int(48))), not(lt(int(57), var(first))))),
+                        canonical, Vec::new(), l,
+                    )], l),
+            ], Vec::new(), l),
+        ], Vec::new(), l),
+    ])
 }
 
 fn key_is_ascii(e: &Emit<'_, '_>, key_base: u16, name: &str) -> E {
@@ -9367,20 +9478,9 @@ fn append_api(
     for (i, name) in ["value", "get", "set"].into_iter().enumerate() {
         converted.push(e.root(var(frame), int(3 + i as i64), field(var(desc), name))?);
     }
-    converted.push(assign(
-        bool_raw,
-        call(
-            h.define,
-            vec![
-                var(carrier),
-                var(target),
-                var(key),
-                var(desc),
-                E::Bool(true),
-            ],
-        ),
-        l,
-    ));
+    converted.push(explicit_define(&mut e, target, bool_raw, error, assign(
+        bool_raw, call(h.define, vec![var(carrier), var(target), var(key), var(desc), E::Bool(true)]), l,
+    ))?);
     let failure = fail(&mut e)?;
     converted.push(matched(
         &mut e,
@@ -9431,8 +9531,11 @@ fn append_api(
         failure,
     )?);
     branches.push((261, own));
-    let proto = vec![
-        assign(base, e.base(var(target)), l),
+    let mut proto = vec![assign(base, e.base(var(target)), l)];
+    if e.lower.typed_array_used() {
+        proto.push(view_rows_base(&e, base));
+    }
+    proto.extend([
         assign(slot, e.decoded(add(var(base), int(3))), l),
         assign(generation, e.generation(add(var(base), int(4))), l),
         assert_stmt(
@@ -9454,14 +9557,17 @@ fn append_api(
             ),
             l,
         ),
-    ];
+    ]);
     branches.push((262, proto));
     let mut prevent = vec![assign(base, e.base(var(target)), l)];
     let header = property_header(&mut e, base, &mut prevent)?;
-    prevent.push(e.write(
+    let clear_extensible = e.write(
         add(var(base), int(2)),
         pack_object_header(var(header.count), E::Bool(false), var(header.error), var(header.error_instance)),
-    )?);
+    )?;
+    prevent.push(if e.lower.typed_array_used() {
+        branch(not(eq(var(header.kind), int(layout::KIND_VIEW))), vec![clear_extensible], Vec::new(), l)
+    } else { clear_extensible });
     prevent.push(assign(answer, var(target), l));
     branches.push((263, prevent));
     let mut extensible = vec![assign(base, e.base(var(target)), l)];
@@ -9475,13 +9581,20 @@ fn append_api(
         assign(base, e.base(var(target)), l),
         assign(kind, e.decoded(var(base)), l),
         assert_stmt(object_like(var(kind)), l),
-        assign(slot, e.decoded(add(var(base), int(3))), l),
-        assign(generation, e.generation(add(var(base), int(4))), l),
+    ];
+    let logical_base = if e.lower.typed_array_used() {
+        let logical = e.integer()?;
+        set_proto.extend([assign(logical, var(base), l), view_rows_base(&e, logical)]);
+        logical
+    } else { base };
+    set_proto.extend([
+        assign(slot, e.decoded(add(var(logical_base), int(3))), l),
+        assign(generation, e.generation(add(var(logical_base), int(4))), l),
         assert_stmt(
             or(not(eq(var(generation), int(0))), eq(var(slot), int(0))),
             l,
         ),
-    ];
+    ]);
     set_proto.push(branch(
         tag_is(var(key), value::NULL),
         vec![assign(new_slot, int(0), l), assign(new_gen, int(0), l)],
