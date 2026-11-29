@@ -71,6 +71,29 @@ fn run_bool(source: &str) -> bool {
     }
 }
 
+/// Strict host boxing for a halted Number: `tag == 3` plus a `Value::Float`
+/// payload. Integral guest numbers must still arrive as `Float`; an `Int`
+/// payload here would be an unauthorised Int→f64 shortcut on the host bridge.
+fn run_number_box(source: &str) -> f64 {
+    match run_outcome(source) {
+        Ok(vm::Value::Map(map)) => {
+            assert_eq!(
+                map.get(&vm::Value::string("tag")),
+                Some(&vm::Value::Int(3)),
+                "source={source:?} Number box tag"
+            );
+            match map.get(&vm::Value::string("number")) {
+                Some(vm::Value::Float(number)) => *number,
+                other => {
+                    panic!("source={source:?} Number box must carry a strict Float: {other:?}")
+                }
+            }
+        }
+        Ok(other) => panic!("source={source:?} non-box value {other:?}"),
+        Err(error) => panic!("source={source:?} must halt with a Number: {error}"),
+    }
+}
+
 /// The catalog this suite must stay independent of: it carries no
 /// `typescript::throw_error` adapter.
 fn base_catalog() -> std::sync::Arc<vm::HostApiCatalog> {
@@ -178,6 +201,52 @@ fn i32_owned_length_storage() {
     assert!(run_bool(I32_OWNED_STORAGE));
     assert!(run_bool(I32_OWNED_BYTES));
     assert!(run_bool(I32_OWNED_ALIAS));
+}
+
+/// Host-side reads of a signed 32-bit slot must box the exact f64 bits of the
+/// stored value: `tag == 3` and a strict `Float` payload, never an `Int`.
+#[test]
+fn i32_owned_length_host_float_box() {
+    // 0x81020304 reinterpreted as int32 is exactly -2130574588.
+    let wrapped = "var a = new Int32Array(4); a[0] = 0x81020304; a[0];";
+    assert_eq!(
+        run_number_box(wrapped).to_bits(),
+        (-2130574588.0_f64).to_bits()
+    );
+
+    // ToInt32 truncates and then wraps across the 2^31 boundary both ways.
+    let above = "var a = new Int32Array(4); a[0] = 2147483648.9; a[0];";
+    assert_eq!(
+        run_number_box(above).to_bits(),
+        (-2147483648.0_f64).to_bits()
+    );
+    let below = "var a = new Int32Array(4); a[1] = -2147483649.9; a[1];";
+    assert_eq!(
+        run_number_box(below).to_bits(),
+        (2147483647.0_f64).to_bits()
+    );
+
+    // A negative fraction truncates to -0 and the int32 slot holds +0, so the
+    // read must box positive zero, not the negative-zero IEEE pattern.
+    let zero = "var a = new Int32Array(4); a[2] = -0.9; a[2];";
+    let zero_bits = run_number_box(zero).to_bits();
+    assert_eq!(zero_bits, 0.0_f64.to_bits(), "int32 read must box +0.0");
+    assert_ne!(
+        zero_bits,
+        (-0.0_f64).to_bits(),
+        "int32 read must not box -0.0"
+    );
+
+    // NaN is not storable: it converts to +0 on write and reads back as a
+    // finite Float, while a genuine NaN guest value still boxes as NaN.
+    let nan_slot = "var a = new Int32Array(4); a[3] = NaN; a[3];";
+    let nan_slot_value = run_number_box(nan_slot);
+    assert_eq!(nan_slot_value.to_bits(), 0.0_f64.to_bits());
+    assert!(nan_slot_value.is_finite());
+    assert!(
+        run_number_box("NaN;").is_nan(),
+        "NaN must box in the NaN category"
+    );
 }
 
 const I32_OWNED_CONVERSION: &str = r#"
