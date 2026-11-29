@@ -1771,7 +1771,7 @@ fn typed_array_integer_refusals() {
         try { C(v.buffer); } catch (a) {
             if (a.name === "TypeError" && a.message === "must be called with new") errors = errors + 1;
         }
-        try { new Int32Array(2); } catch (b) {
+        try { new Uint32Array(2); } catch (b) {
             if (b.name === "TypeError" && b.message === "unsupported object class") errors = errors + 1;
         }
         try { new Int16Array([1]); } catch (c) {

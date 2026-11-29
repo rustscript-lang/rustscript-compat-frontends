@@ -67,6 +67,7 @@ impl Element {
             Self::Uint8Clamped => Some("JavaScript Uint8ClampedArray quota handling"),
             Self::Int16 => Some("JavaScript Int16Array quota handling"),
             Self::Uint16 => Some("JavaScript Uint16Array quota handling"),
+            Self::Int32 => Some("JavaScript Int32Array quota handling"),
             _ => None,
         }
     }
