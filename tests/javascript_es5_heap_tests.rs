@@ -1674,6 +1674,30 @@ fn regexp_test_private_owner_survives_real_collection() {
 }
 
 #[test]
+fn date_value_of_inherited_method_survives_real_collection() {
+    let baseline = "var d=new Date(0);var time=d.valueOf();";
+    let pressure = "var d=new Date(0);var i=0;while(i<20){({a:1});i++;}var time=d.valueOf();";
+    // Only d retains the prototype and method across the pressure region.
+    let (baseline_values, baseline_gc, _, _) = heap_readback_run(baseline, vec!["time".into()]);
+    let (pressure_values, pressure_gc, _, _) = heap_readback_run(pressure, vec!["time".into()]);
+    assert!(
+        pressure_gc > baseline_gc,
+        "baseline GC={baseline_gc}, pressure GC={pressure_gc}"
+    );
+    for values in [&baseline_values, &pressure_values] {
+        let [Value::Map(fields)] = values.as_slice() else {
+            panic!("expected one boxed Number, got {values:?}");
+        };
+        assert_eq!(fields.get(&Value::string("tag")), Some(&Value::Int(3)));
+        let Some(Value::Float(number)) = fields.get(&Value::string("number")) else {
+            panic!("expected Float payload, got {fields:?}");
+        };
+        assert_eq!(number.to_bits(), 0.0_f64.to_bits());
+    }
+    eprintln!("DATE_VALUE_OF_GC baseline={baseline_gc} pressure={pressure_gc}");
+}
+
+#[test]
 fn new_error_after_callee_throw_does_not_allocate() {
     let baseline = "var keep=new Error(\"boom\");var caught=0;function fail(){throw 7;}try{fail();0;}catch(e){caught=e;}keep.message;";
     let skipped = "var keep=new Error(\"boom\");var caught=0;function fail(){throw 7;}try{fail();new Error(\"boom\");}catch(e){caught=e;}keep.message;";

@@ -1151,6 +1151,8 @@ fn object_get_own_property_descriptor_inventory_value_returns_one() {
 
 #[test]
 fn date_constructor_inventory_epoch_time_returns_zero() {
+    // D: Compat preserves this extension. Fixed Micro has no getTime and
+    // throws TypeError for the identical source; this is not a shared case.
     let source = "new Date(0).getTime();";
     let mut machine = pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(source)
         .unwrap_or_else(|error| {
@@ -1170,6 +1172,59 @@ fn date_constructor_inventory_epoch_time_returns_zero() {
     };
     assert_eq!(fields.get(&Value::string("tag")), Some(&Value::Int(3)));
     assert_eq!(fields.get(&Value::string("number")), Some(&Value::Float(0.0)));
+}
+
+#[test]
+fn date_value_of_epoch_returns_positive_zero() {
+    assert_date_value_of_zero("new Date(0).valueOf();");
+}
+
+#[test]
+fn date_value_of_is_inherited_and_checks_the_actual_receiver() {
+    assert_date_value_of_zero(
+        r#"
+        var date = new Date(0);
+        var proto = Object.getPrototypeOf(date);
+        var method = proto.valueOf;
+        if (!proto.hasOwnProperty("valueOf")) throw "prototype row missing";
+        if (date.hasOwnProperty("valueOf")) throw "unexpected own row";
+        if (typeof method !== "function") throw "not a method";
+        if (method.length !== 0) throw "wrong length";
+        var fake = Object.create(proto);
+        var caught = false;
+        try { method.call(fake); } catch (err) { caught = err.name === "TypeError"; }
+        if (!caught) throw "prototype inheritance conferred Date brand";
+        date.valueOf = function () { return 7; };
+        if (date.valueOf() !== 7) throw "own property did not shadow method";
+        method.call(date, 42);
+    "#,
+    );
+}
+
+fn assert_date_value_of_zero(source: &str) {
+    let mut machine =
+        pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(source)
+            .expect("compile the Date valueOf script through the production entry");
+    machine.set_jit_config(vm::JitConfig {
+        enabled: false,
+        ..*machine.jit_config()
+    });
+    machine.set_fuel(10_000_000);
+    assert_eq!(
+        machine.run().expect("run the Date valueOf script"),
+        VmStatus::Halted
+    );
+    let Some(Value::Map(fields)) = machine.stack().last() else {
+        panic!(
+            "expected boxed Number completion, got {:?}",
+            machine.stack()
+        );
+    };
+    assert_eq!(fields.get(&Value::string("tag")), Some(&Value::Int(3)));
+    let Some(Value::Float(number)) = fields.get(&Value::string("number")) else {
+        panic!("expected Float payload, got {fields:?}");
+    };
+    assert_eq!(number.to_bits(), 0.0_f64.to_bits());
 }
 
 #[test]
