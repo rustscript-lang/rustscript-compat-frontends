@@ -68,15 +68,23 @@ pub(crate) struct FinalizerInvoke {
 pub(crate) struct FinalizerComplete {
     pub call: HostCallId,
     pub span: Span,
-    pub retire: Option<(HostCallId, Span)>,
+    pub retire: Option<FinalizerRetire>,
+}
+
+#[derive(Debug)]
+pub(crate) struct FinalizerRetire {
+    pub call: HostCallId,
+    pub span: Span,
+    pub collect: Option<(HostCallId, Span)>,
 }
 
 #[derive(Clone, Copy)]
-struct FinalizerMarkers {
+struct FinalizerMarkers<'a> {
     handoff: Span,
     invoke: Option<Span>,
     complete: Option<Span>,
     retire: Option<Span>,
+    collect: Option<(&'a Expr, Span)>,
 }
 
 /// Compiler-owned Result for the only protected exit in this seal.
@@ -289,6 +297,7 @@ pub(super) fn seal_handoff<'a>(
             invoke: None,
             complete: None,
             retire: None,
+            collect: None,
         }),
     )
 }
@@ -315,6 +324,14 @@ pub(super) fn seal_finalizer_retirement<'a>(
     profile: &'a Profile,
 ) -> Result<PlannedUnit, PlanError> {
     seal_invocation_stage(unit, catalog, profile, FinalizerStage::Retire)
+}
+
+pub(super) fn seal_finalizer_reclaim<'a>(
+    unit: &'a Unit<'a>,
+    catalog: &'a HostApiCatalog,
+    profile: &'a Profile,
+) -> Result<PlannedUnit, PlanError> {
+    seal_invocation_stage(unit, catalog, profile, FinalizerStage::Reclaim)
 }
 
 #[cfg(test)]
@@ -355,6 +372,7 @@ enum FinalizerStage {
     Invoke,
     Complete,
     Retire,
+    Reclaim,
 }
 
 fn seal_invocation_stage<'a>(
@@ -378,14 +396,20 @@ fn seal_invocation_stage<'a>(
     };
     let handoff = empty_do_marker(&mut host, handoff, 1)?;
     let invoke = empty_do_marker(&mut host, invoke, 2)?;
-    let (complete, retire) = match (stage, rest) {
-        (FinalizerStage::Invoke, []) => (None, None),
+    let (complete, retire, collect) = match (stage, rest) {
+        (FinalizerStage::Invoke, []) => (None, None, None),
         (FinalizerStage::Complete, [marker]) => {
-            (Some(empty_do_marker(&mut host, marker, 3)?), None)
+            (Some(empty_do_marker(&mut host, marker, 3)?), None, None)
         }
         (FinalizerStage::Retire, [complete, retire]) => (
             Some(empty_do_marker(&mut host, complete, 3)?),
             Some(empty_do_marker(&mut host, retire, 4)?),
+            None,
+        ),
+        (FinalizerStage::Reclaim, [complete, retire, Stmt::Call { span, call }]) => (
+            Some(empty_do_marker(&mut host, complete, 3)?),
+            Some(empty_do_marker(&mut host, retire, 4)?),
+            Some(literal_collection(&mut host, *span, call)?),
         ),
         _ => return Err(host.unsupported_stmt(root.span, "exact finalizer continuation")),
     };
@@ -399,6 +423,7 @@ fn seal_invocation_stage<'a>(
             invoke: Some(invoke),
             complete,
             retire,
+            collect,
         }),
     )
 }
@@ -430,7 +455,7 @@ fn seal_scoped_finalizer<'a>(
     (span, body): (Span, &'a ast::Block),
     (stmt, call): (Span, &'a Expr),
     finish: &'a Stmt,
-    handoff: Option<FinalizerMarkers>,
+    handoff: Option<FinalizerMarkers<'a>>,
 ) -> Result<PlannedUnit, PlanError> {
     let (unit, profile) = (host.unit, host.profile);
     let [
@@ -445,17 +470,9 @@ fn seal_scoped_finalizer<'a>(
     if !matches!(finish, Stmt::Return { values, .. } if values.exprs.is_empty()) {
         return Err(host.unsupported_stmt(stmt_span(finish), "empty return after publication"));
     }
-    let Some((callee, [mode @ Expr::String { bytes, .. }], call_span)) = direct_call(call) else {
-        return Err(host.unsupported_expr(call.span(), "collectgarbage with literal collect mode"));
-    };
-    if bytes != b"collect" {
-        return Err(host.unsupported_expr(mode.span(), "literal collect mode"));
-    }
     host.budget.add_block(profile.caps, body.span, unit)?;
-    for at in [span, stmt, call_span, callee.span(), mode.span()] {
-        node(&mut host, at)?;
-    }
-    host.budget.add_call_site(profile.caps, call_span, unit)?;
+    node(&mut host, span)?;
+    let (callee, call_span) = literal_collection(&mut host, stmt, call)?;
     seal_callable(
         host,
         CallableRoot {
@@ -469,13 +486,32 @@ fn seal_scoped_finalizer<'a>(
     )
 }
 
+fn literal_collection<'a>(
+    host: &mut Planner<'a, '_>,
+    stmt: Span,
+    call: &'a Expr,
+) -> Result<(&'a Expr, Span), PlanError> {
+    let Some((callee, [mode @ Expr::String { bytes, .. }], call_span)) = direct_call(call) else {
+        return Err(host.unsupported_expr(call.span(), "collectgarbage with literal collect mode"));
+    };
+    if bytes != b"collect" {
+        return Err(host.unsupported_expr(mode.span(), "literal collect mode"));
+    }
+    for at in [stmt, call_span, callee.span(), mode.span()] {
+        node(host, at)?;
+    }
+    host.budget
+        .add_call_site(host.profile.caps, call_span, host.unit)?;
+    Ok((callee, call_span))
+}
+
 struct CallableRoot<'a> {
     init: &'a Stmt,
     function: &'a Stmt,
     finish: &'a Stmt,
     install: Option<(&'a Stmt, &'a Stmt)>,
     publication: Option<(&'a Expr, Span, Span)>,
-    handoff: Option<FinalizerMarkers>,
+    handoff: Option<FinalizerMarkers<'a>>,
 }
 
 fn seal_callable<'a>(
@@ -698,6 +734,7 @@ fn seal_callable<'a>(
                 invoke,
                 complete,
                 retire,
+                collect,
             }) = handoff
             {
                 host.budget.add_call_site(profile.caps, span, unit)?;
@@ -717,10 +754,27 @@ fn seal_callable<'a>(
                         let retire = if let Some(span) = retire {
                             host.budget.add_call_site(profile.caps, span, unit)?;
                             host.add_instruction(span)?;
-                            Some((
-                                host.compiler_call(CompilerOp::RetireRootedFinalizer, span)?,
+                            let call =
+                                host.compiler_call(CompilerOp::RetireRootedFinalizer, span)?;
+                            // The exact root shape has no binding in scope here.
+                            let collect = if let Some((callee, span)) = collect {
+                                uses.global(&host, callee, 0, b"collectgarbage")?;
+                                host.add_instruction(span)?;
+                                Some((
+                                    host.compiler_call(
+                                        CompilerOp::CollectAfterFinalizerRetirement,
+                                        span,
+                                    )?,
+                                    span,
+                                ))
+                            } else {
+                                None
+                            };
+                            Some(FinalizerRetire {
+                                call,
                                 span,
-                            ))
+                                collect,
+                            })
                         } else {
                             None
                         };

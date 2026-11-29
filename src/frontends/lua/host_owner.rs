@@ -118,6 +118,7 @@ struct CompletionSite {
     _import: u16,
     return_ip: usize,
     retirement_ip: Option<usize>,
+    reclaims: bool,
 }
 
 // Neither the parent nor the sibling heap can mint construction authority.
@@ -325,6 +326,20 @@ impl HostOwnedFunction for Adapter {
             retire_rooted_finalizer(vm, id)?;
             return Ok(CallOutcome::Return(CallReturn::one(Value::Null)));
         }
+        if let (Op::AllocUserdataLocal, [id @ Value::Float(4.0)]) = (self.op, args.as_slice())
+            && vm.call_depth() == 2
+        {
+            let mut host = vm.host_context();
+            if matches!(host.scope_state::<RuntimeState>(),
+                Some(RuntimeState { finalizer: FinalizerState::CompletionIssued { site, .. }, .. })
+                if site.reclaims)
+            {
+                // Preserve the child call and binding. This peer has a typed
+                // token, while newproxy(false) still has no finalizer.
+                let value = alloc_typed_userdata_local(&mut host, id)?;
+                return Ok(CallOutcome::Return(CallReturn::one(value)));
+            }
+        }
         let mut host = vm.host_context();
         let collection = runtime_collection(&mut host)?;
         let value = match (self.op, args.as_slice()) {
@@ -336,9 +351,7 @@ impl HostOwnedFunction for Adapter {
             (Op::RawGetObject, [owner, key]) => raw_get_object(&host, owner, key)?,
             (Op::NextIsEmpty, [owner]) => next_is_empty(&host, owner)?,
             (Op::AllocUserdataLocal, [id]) => alloc_userdata_local(&mut host, id)?,
-            (Op::AllocFinalizableUserdataLocal, [id]) => {
-                alloc_finalizable_userdata_local(&mut host, id)?
-            }
+            (Op::AllocFinalizableUserdataLocal, [id]) => alloc_typed_userdata_local(&mut host, id)?,
             (Op::SetNumberUserdata, [table, Value::Float(key), id]) => {
                 set_number_userdata(&mut host, table, *key, id)?
             }
@@ -409,10 +422,7 @@ fn alloc_userdata_local(host: &mut HostContext<'_>, id: &Value) -> Result<Value,
     })
 }
 
-fn alloc_finalizable_userdata_local(
-    host: &mut HostContext<'_>,
-    id: &Value,
-) -> Result<Value, VmError> {
+fn alloc_typed_userdata_local(host: &mut HostContext<'_>, id: &Value) -> Result<Value, VmError> {
     alloc_userdata(host, id, |host| {
         heap::require_no_userdata_reservation(host)?;
         heap::publish_userdata(host)
@@ -656,8 +666,9 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
             .position(|import| import.name == op.name())
     };
     let retirement = import_index(Op::RetireRootedFinalizer);
+    let collect = import_index(Op::Collect);
     let state = if let Some(import) = import_index(Op::CompleteRootedFinalizer) {
-        let site = completion_site(vm, id, import, retirement)
+        let site = completion_site(vm, id, import, retirement, collect)
             .ok_or_else(|| fault("dispatch requires the sealed finalizer result consumer"))?;
         FinalizerState::CompletionIssued {
             local,
@@ -666,7 +677,7 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
             frame,
             site,
         }
-    } else if retirement.is_none() {
+    } else if retirement.is_none() && collect.is_none() {
         FinalizerState::DispatchIssued
     } else {
         return Err(fault(
@@ -715,6 +726,7 @@ fn completion_site(
     id: &Value,
     import: usize,
     retirement: Option<usize>,
+    collect: Option<usize>,
 ) -> Option<CompletionSite> {
     let program = vm.program();
     let [child] = program.script_functions.as_slice() else {
@@ -763,10 +775,14 @@ fn completion_site(
         return None;
     }
     let return_ip = start + (code.len() - rest.len());
-    let retirement_ip = match retirement {
-        None => None,
-        Some(10) => Some(return_ip + retirement_offset(program, id, rest)?),
-        Some(_) => return None,
+    let retirement_ip = match (retirement, collect) {
+        (None, None) => None,
+        (Some(10), None) => Some(return_ip + retirement_offset(program, id, rest, false)?),
+        (Some(10), Some(11)) => {
+            check_reclaim_import(program)?;
+            Some(return_ip + retirement_offset(program, id, rest, true)?)
+        }
+        _ => return None,
     };
     Some(CompletionSite {
         _callable_slot: callable_slot,
@@ -775,12 +791,19 @@ fn completion_site(
         _import: import,
         return_ip,
         retirement_ip,
+        reclaims: collect.is_some(),
     })
 }
 
 // Certify the rest of the root before issuing the callable. Retirement must
-// follow the real completion, discard both Nulls and end at the empty Ret.
-fn retirement_offset(program: &vm::Program, id: &Value, code: &[u8]) -> Option<usize> {
+// follow the real completion and discard both Nulls. The reclaim seal adds
+// exactly one ordinary empty-root collection before the otherwise empty Ret.
+fn retirement_offset(
+    program: &vm::Program,
+    id: &Value,
+    code: &[u8],
+    reclaim: bool,
+) -> Option<usize> {
     let mut tail = code;
     skip_finalizer_clears(program, &mut tail, None)?;
     let [store, discard, rest @ ..] = tail else {
@@ -821,7 +844,55 @@ fn retirement_offset(program: &vm::Program, id: &Value, code: &[u8]) -> Option<u
     }
     tail = rest;
     skip_finalizer_clears(program, &mut tail, None)?;
+    if reclaim {
+        tail = reclaim_suffix(program, tail, *discard)?;
+    }
     (tail == [OpCode::Ret as u8]).then_some(offset)
+}
+
+fn check_reclaim_import(program: &vm::Program) -> Option<()> {
+    const COLLECT: usize = 11;
+    let import = program.imports.get(COLLECT)?;
+    if program.imports.len() != COLLECT + 1
+        || import.name != Op::Collect.name()
+        || import.arity != 1
+        || import.return_type != vm::ValueType::Float
+    {
+        return None;
+    }
+    let catalog = catalog().ok()?;
+    let expected = HostImportSchema::from_function(&catalog, catalog.function(Op::Collect.name())?);
+    (program.host_import_schemas().get(COLLECT)?.as_ref()? == &expected).then_some(())
+}
+
+fn reclaim_suffix<'a>(program: &vm::Program, mut tail: &'a [u8], discard: u8) -> Option<&'a [u8]> {
+    let [array, lo, hi, 0, rest @ ..] = tail else {
+        return None;
+    };
+    if *array != OpCode::Call as u8
+        || u16::from_le_bytes([*lo, *hi]) != vm::BuiltinFunction::ArrayNew.call_index()
+    {
+        return None;
+    }
+    tail = rest;
+    skip_finalizer_clears(program, &mut tail, None)?;
+    let [collect, 11, 0, 1, rest @ ..] = tail else {
+        return None;
+    };
+    if *collect != OpCode::Call as u8 {
+        return None;
+    }
+    tail = rest;
+    skip_finalizer_clears(program, &mut tail, None)?;
+    let [store, slot, rest @ ..] = tail else {
+        return None;
+    };
+    if *store != OpCode::Stloc as u8 || *slot != discard {
+        return None;
+    }
+    tail = rest;
+    skip_finalizer_clears(program, &mut tail, None)?;
+    Some(tail)
 }
 
 fn skip_finalizer_clears(

@@ -288,6 +288,7 @@ pub enum CompilerOp {
     IssueRootedFinalizer,
     CompleteRootedFinalizer,
     RetireRootedFinalizer,
+    CollectAfterFinalizerRetirement,
 }
 
 impl CompilerOp {
@@ -305,6 +306,7 @@ impl CompilerOp {
             Self::IssueRootedFinalizer => "issue_rooted_finalizer",
             Self::CompleteRootedFinalizer => "complete_rooted_finalizer",
             Self::RetireRootedFinalizer => "retire_rooted_finalizer",
+            Self::CollectAfterFinalizerRetirement => "collect",
         }
     }
 }
@@ -370,11 +372,7 @@ pub fn s1a_profile() -> &'static Profile {
             BuiltinRule {
                 spelling: "collectgarbage",
                 op: BuiltinOp::CollectGarbageCollect,
-                target: spec(
-                    "lua_internal::collect",
-                    &[("roots", unknown())],
-                    HostTypeSchema::Float,
-                ),
+                target: ordinary_collection_spec(),
             },
             BuiltinRule {
                 spelling: "rawlen",
@@ -541,8 +539,20 @@ pub fn s1a_profile() -> &'static Profile {
                     HostTypeSchema::Null,
                 ),
             ),
+            (
+                CompilerOp::CollectAfterFinalizerRetirement,
+                ordinary_collection_spec(),
+            ),
         ],
     })
+}
+
+fn ordinary_collection_spec() -> HostTargetSpec {
+    spec(
+        "lua_internal::collect",
+        &[("roots", unknown())],
+        HostTypeSchema::Float,
+    )
 }
 
 impl Profile {
@@ -1652,6 +1662,9 @@ pub(super) fn seal_source(
     if matches!(unit.chunk().body.stmts.first(), Some(ast::Stmt::Do { body, .. })
         if body.stmts.iter().any(|stmt| matches!(stmt, ast::Stmt::LocalFunction { .. })))
     {
+        if unit.chunk().body.stmts.len() == 8 {
+            return userdata_callable::seal_finalizer_reclaim(&unit, catalog, profile);
+        }
         if unit.chunk().body.stmts.len() == 7 {
             return userdata_callable::seal_finalizer_retirement(&unit, catalog, profile);
         }
@@ -3693,15 +3706,27 @@ fn validate_sites_and_calls(
                                 HostOrigin::Compiler(CompilerOp::CompleteRootedFinalizer),
                                 complete.span,
                             )?;
-                            if let Some((retire, span)) = complete.retire {
+                            if let Some(retire) = &complete.retire {
                                 mark_call(
                                     unit,
                                     draft,
                                     &mut referenced,
-                                    retire,
+                                    retire.call,
                                     HostOrigin::Compiler(CompilerOp::RetireRootedFinalizer),
-                                    span,
+                                    retire.span,
                                 )?;
+                                if let Some((call, span)) = retire.collect {
+                                    mark_call(
+                                        unit,
+                                        draft,
+                                        &mut referenced,
+                                        call,
+                                        HostOrigin::Compiler(
+                                            CompilerOp::CollectAfterFinalizerRetirement,
+                                        ),
+                                        span,
+                                    )?;
+                                }
                             }
                         }
                     }
