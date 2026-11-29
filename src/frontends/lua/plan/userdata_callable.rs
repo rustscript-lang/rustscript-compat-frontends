@@ -42,6 +42,7 @@ pub(crate) struct FinalizerInstall {
     pub write_span: Span,
     pub shared_table: Option<BlockPlan>,
     pub publish: Option<FinalizerPublish>,
+    pub child_metatable_write: Option<(HostCallId, Span)>,
 }
 
 #[derive(Debug)]
@@ -87,6 +88,7 @@ struct FinalizerMarkers<'a> {
     retire: Option<Span>,
     collect: Option<(&'a Expr, Span)>,
     table_exclusion: bool,
+    child_metatable_write: bool,
 }
 
 /// Compiler-owned Result for the only protected exit in this seal.
@@ -319,6 +321,7 @@ fn seal_handoff_shape<'a>(
             retire: None,
             collect: None,
             table_exclusion,
+            child_metatable_write: false,
         }),
     )
 }
@@ -337,6 +340,20 @@ pub(super) fn seal_finalizer_completion<'a>(
     profile: &'a Profile,
 ) -> Result<PlannedUnit, PlanError> {
     seal_invocation_stage(unit, catalog, profile, FinalizerStage::Complete)
+}
+
+pub(super) fn has_child_metatable_write_shape(unit: &Unit<'_>) -> bool {
+    matches!(unit.chunk().body.stmts.first(), Some(Stmt::Do { body, .. })
+        if matches!(body.stmts.get(1), Some(Stmt::LocalFunction { func, .. })
+            if matches!(func.body.stmts.as_slice(), [_, _, _, _, Stmt::Assign { .. }, Stmt::Call { .. }])))
+}
+
+pub(super) fn seal_child_metatable_write<'a>(
+    unit: &'a Unit<'a>,
+    catalog: &'a HostApiCatalog,
+    profile: &'a Profile,
+) -> Result<PlannedUnit, PlanError> {
+    seal_invocation_stage(unit, catalog, profile, FinalizerStage::ChildMetatableWrite)
 }
 
 pub(super) fn seal_finalizer_retirement<'a>(
@@ -392,6 +409,7 @@ fn completion_seal_is_distinct_from_earlier_seals() {
 enum FinalizerStage {
     Invoke,
     Complete,
+    ChildMetatableWrite,
     Retire,
     Reclaim,
 }
@@ -417,9 +435,10 @@ fn seal_invocation_stage<'a>(
     };
     let handoff = empty_do_marker(&mut host, handoff, 1)?;
     let invoke = empty_do_marker(&mut host, invoke, 2)?;
+    let child_metatable_write = matches!(stage, FinalizerStage::ChildMetatableWrite);
     let (complete, retire, collect) = match (stage, rest) {
         (FinalizerStage::Invoke, []) => (None, None, None),
-        (FinalizerStage::Complete, [marker]) => {
+        (FinalizerStage::Complete | FinalizerStage::ChildMetatableWrite, [marker]) => {
             (Some(empty_do_marker(&mut host, marker, 3)?), None, None)
         }
         (FinalizerStage::Retire, [complete, retire]) => (
@@ -446,6 +465,7 @@ fn seal_invocation_stage<'a>(
             retire,
             collect,
             table_exclusion: false,
+            child_metatable_write,
         }),
     )
 }
@@ -587,36 +607,17 @@ fn seal_callable<'a>(
         return Err(host.unsupported_stmt(*span, "one fixed userdata parameter"));
     }
     let child = &func.body;
+    let [new_table, new_other, store, compare, tail @ ..] = child.stmts.as_slice() else {
+        return Err(host.unsupported_stmt(child.span, "userdata callable body"));
+    };
     // Each terminal form seals its own observer and root invocation below.
-    let (new_table, new_other, store, compare, terminal) = match child.stmts.as_slice() {
-        [
-            new_table @ Stmt::Local { .. },
-            new_other @ Stmt::Local { .. },
-            store @ Stmt::Assign { .. },
-            assertion @ Stmt::Call { .. },
-            result @ Stmt::Return { .. },
-        ] => (
-            new_table,
-            new_other,
-            store,
-            assertion,
-            Terminal::Normal(result),
-        ),
-        [
-            new_table @ Stmt::Local { .. },
-            new_other @ Stmt::Local { .. },
-            store @ Stmt::Assign { .. },
-            assertion @ Stmt::Call { .. },
-            stmt @ Stmt::Call { call, .. },
-        ] => (
-            new_table,
-            new_other,
-            store,
-            assertion,
-            Terminal::Error(stmt, call),
-        ),
-        [new_table, new_other, store, compare] => {
-            (new_table, new_other, store, compare, Terminal::Bool)
+    let writes_metatable = handoff.is_some_and(|markers| markers.child_metatable_write);
+    let (terminal, metatable_write) = match (writes_metatable, tail) {
+        (false, []) => (Terminal::Bool, None),
+        (false, [result @ Stmt::Return { .. }]) => (Terminal::Normal(result), None),
+        (false, [stmt @ Stmt::Call { call, .. }]) => (Terminal::Error(stmt, call), None),
+        (true, [write @ Stmt::Assign { .. }, stmt @ Stmt::Call { call, .. }]) => {
+            (Terminal::Error(stmt, call), Some(write))
         }
         _ => return Err(host.unsupported_stmt(child.span, "userdata callable body")),
     };
@@ -677,7 +678,7 @@ fn seal_callable<'a>(
 
     let (observer, [observed, operand], compare_span) = if has_assertion {
         let Stmt::Call { span, call } = compare else {
-            unreachable!("the terminal shape has an assertion statement")
+            return Err(host.unsupported_stmt(stmt_span(compare), "userdata assertion"));
         };
         let (assertion, [condition], assert_span) = direct_call(call)
             .ok_or_else(|| host.unsupported_stmt(*span, "assert(rawequal(t[1], userdata))"))?;
@@ -867,6 +868,12 @@ fn seal_callable<'a>(
                     ));
                 }
                 install.shared_table = Some(setup);
+            }
+            // The child runs first, but the getter import follows the completion prefix.
+            if let Some(write) = metatable_write {
+                install.child_metatable_write = Some(plan_child_metatable_write(
+                    &mut host, &mut uses, write, param,
+                )?);
             }
         }
         Some(install)
@@ -1154,7 +1161,65 @@ fn finalizer_install(
         write_span: *write_span,
         shared_table: None,
         publish: None,
+        child_metatable_write: None,
     })
+}
+
+fn plan_child_metatable_write(
+    host: &mut Planner<'_, '_>,
+    uses: &mut Uses<'_>,
+    write: &Stmt,
+    param: BindingId,
+) -> Result<(HostCallId, Span), PlanError> {
+    let refuse = || host.unsupported_stmt(stmt_span(write), "getmetatable(proxy)[1] = proxy");
+    let Stmt::Assign {
+        span,
+        targets,
+        values,
+    } = write
+    else {
+        return Err(refuse());
+    };
+    let (
+        [
+            ast::AssignTarget::Index {
+                span: index,
+                table,
+                key,
+                nav: false,
+            },
+        ],
+        [value],
+    ) = (targets.as_slice(), values.exprs.as_slice())
+    else {
+        return Err(refuse());
+    };
+    let Some((callee, [arg], call_span)) = direct_call(table) else {
+        return Err(refuse());
+    };
+    if !matches!(key.as_ref(), Expr::Number { raw, kind: ast::NumberKind::Integer, .. } if raw == "1")
+    {
+        return Err(refuse());
+    }
+    uses.global(host, callee, 1, b"getmetatable")?;
+    uses.binding(host, arg, 1, param)?;
+    uses.binding(host, value, 1, param)?;
+    for at in [
+        *span,
+        *index,
+        call_span,
+        callee.span(),
+        arg.span(),
+        key.span(),
+        value.span(),
+    ] {
+        node(host, at)?;
+    }
+    host.budget
+        .add_call_site(host.profile.caps, call_span, host.unit)?;
+    host.add_instruction(*span)?;
+    let call = host.compiler_call(CompilerOp::GetRootedFinalizerMetatable, call_span)?;
+    Ok((call, call_span))
 }
 
 fn plan_shared_table(

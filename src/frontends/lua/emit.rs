@@ -516,6 +516,20 @@ impl<'a> Emitter<'a> {
                 self.stmts
                     .push(require(body_expr, self.line(*assert_span)?));
                 self.instructions += 1;
+                if let UserdataExit::Finalizer(_, install) = exit
+                    && let Some((getter, span)) = install.child_metatable_write
+                {
+                    let arg = self.userdata_operand(UserdataOperand::UserdataParam(plan.param))?;
+                    let metatable = self.call_expr(self.call(getter)?, vec![arg.clone()], None)?;
+                    let write = self.call_expr(
+                        self.call(plan.store)?,
+                        vec![metatable, Expr::Float(1.0), arg],
+                        None,
+                    )?;
+                    self.stmts
+                        .push(bind(ignored, None, write, self.line(span)?));
+                    self.instructions += 1;
+                }
                 // The source error is an ordinary typed return. Faults in the
                 // setup or identity assertion are never converted to Results.
                 (

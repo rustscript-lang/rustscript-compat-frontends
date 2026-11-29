@@ -12,7 +12,7 @@ use vm::{
     OpCode, OwnedHostCall, Program, Value, ValueType, Vm, VmError,
 };
 
-const NAMES: [&str; 18] = [
+const NAMES: [&str; 19] = [
     "lua_internal::new_table",
     "lua_internal::set_edge",
     "lua_internal::set_metatable",
@@ -31,6 +31,7 @@ const NAMES: [&str; 18] = [
     "lua_internal::issue_rooted_finalizer",
     "lua_internal::complete_rooted_finalizer",
     "lua_internal::retire_rooted_finalizer",
+    "lua_internal::get_rooted_finalizer_metatable",
 ];
 const NEW_TABLE: u16 = 0;
 const EDGE: u16 = 1;
@@ -50,7 +51,8 @@ const FINISH_HANDOFF: u16 = 14;
 const ISSUE_ROOTED: u16 = 15;
 const COMPLETE_ROOTED: u16 = 16;
 const RETIRE_ROOTED: u16 = 17;
-const ARITIES: [u8; 18] = [0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3, 1, 1, 1, 1, 2, 1];
+const GET_ROOTED_METATABLE: u16 = 18;
+const ARITIES: [u8; 19] = [0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3, 1, 1, 1, 1, 2, 1, 1];
 
 fn manifest() -> HostApiCatalog {
     use HostTypeSchema::{Bool, Bytes, Callable, Float, Null, Unknown};
@@ -129,6 +131,7 @@ fn manifest() -> HostApiCatalog {
             Null,
         ),
         (RETIRE_ROOTED, &[("id", Float)][..], Null),
+        (GET_ROOTED_METATABLE, &[("id", Float)][..], Unknown),
     ] {
         builder.function(HostFunctionSchema::with_return(
             NAMES[usize::from(index)],
@@ -391,6 +394,18 @@ fn userdata_calls_reject_duplicate_missing_and_stale_ids() {
 }
 
 #[test]
+fn rooted_metatable_getter_refuses_root_without_dispatch() {
+    let mut code = Code::default();
+    code.constant(Value::Float(0.0));
+    code.host(GET_ROOTED_METATABLE);
+    code.ignore();
+    let mut vm = bind(code.program(true), Collection::Enabled);
+    let before = snapshot(&mut vm);
+    assert_host_error(&mut vm, "metatable getter requires a finalizer child loan");
+    assert_eq!(snapshot(&mut vm), before);
+}
+
+#[test]
 fn sealed_catalog_inventory_matches_manifest() {
     let expected = manifest();
     let actual = &catalog().unwrap();
@@ -402,7 +417,7 @@ fn sealed_catalog_inventory_matches_manifest() {
     assert_eq!(actual.functions(), expected.functions());
     assert_eq!(actual.resources(), expected.resources());
     assert_eq!(actual.fingerprint(), expected.fingerprint());
-    assert_eq!(actual.fingerprint().as_u64(), 0x7472_4e69_af4e_a253);
+    assert_eq!(actual.fingerprint().as_u64(), 0x2f89_4b61_23e0_0750);
     assert_eq!(
         actual
             .functions()
@@ -445,7 +460,7 @@ fn sealed_catalog_inventory_matches_manifest() {
     assert!(pd_vm_compat_frontends::register_lua_hosts(&mut registry).is_err());
     registry
         .bind_vm_cached(&mut exact)
-        .expect("bind all fifteen independently declared schemas");
+        .expect("bind all nineteen independently declared schemas");
     let mut changed = Code::default().program(true);
     let mut schemas = changed
         .host_import_schemas()

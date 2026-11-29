@@ -1142,6 +1142,23 @@ impl FinalizerPublication {
         Ok(callable)
     }
 
+    pub(super) fn rooted_metatable(
+        &self,
+        host: &HostContext,
+        frame: RootFrameId,
+    ) -> Result<Value, HeapError> {
+        self.rooted_callable(host, frame)?;
+        let heap = host
+            .scope_state::<LuaHeap>()
+            .ok_or(HeapError::SweepDenied)?;
+        admit_open_table_token(host, self.metatable, heap.published_token(self.metatable)?)?;
+        heap.issued_value(self.metatable)
+    }
+
+    pub(super) fn metatable(&self) -> TableRef {
+        self.metatable
+    }
+
     /// Revalidate in the idle phase, then give the exact direct closure a
     /// two-slot owner frame. On refusal the queue stays intact.
     pub(super) fn take_into_new_roots(

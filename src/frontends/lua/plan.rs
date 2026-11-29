@@ -289,6 +289,7 @@ pub enum CompilerOp {
     CompleteRootedFinalizer,
     RetireRootedFinalizer,
     CollectAfterFinalizerRetirement,
+    GetRootedFinalizerMetatable,
 }
 
 impl CompilerOp {
@@ -307,6 +308,7 @@ impl CompilerOp {
             Self::CompleteRootedFinalizer => "complete_rooted_finalizer",
             Self::RetireRootedFinalizer => "retire_rooted_finalizer",
             Self::CollectAfterFinalizerRetirement => "collect",
+            Self::GetRootedFinalizerMetatable => "get_rooted_finalizer_metatable",
         }
     }
 }
@@ -542,6 +544,14 @@ pub fn s1a_profile() -> &'static Profile {
             (
                 CompilerOp::CollectAfterFinalizerRetirement,
                 ordinary_collection_spec(),
+            ),
+            (
+                CompilerOp::GetRootedFinalizerMetatable,
+                spec(
+                    "lua_internal::get_rooted_finalizer_metatable",
+                    &[("id", HostTypeSchema::Float)],
+                    unknown(),
+                ),
             ),
         ],
     })
@@ -1669,6 +1679,9 @@ pub(super) fn seal_source(
             return userdata_callable::seal_finalizer_retirement(&unit, catalog, profile);
         }
         if unit.chunk().body.stmts.len() == 6 {
+            if userdata_callable::has_child_metatable_write_shape(&unit) {
+                return userdata_callable::seal_child_metatable_write(&unit, catalog, profile);
+            }
             return userdata_callable::seal_finalizer_completion(&unit, catalog, profile);
         }
         if matches!(unit.chunk().body.stmts.as_slice(), [ast::Stmt::Do { .. }, ast::Stmt::Call { .. }, ast::Stmt::Do { body, .. }, ast::Stmt::Return { .. }] if body.stmts.is_empty())
@@ -3740,6 +3753,16 @@ fn validate_sites_and_calls(
                 // The attachment's import follows the unchanged handoff prefix.
                 mark_block_calls(unit, draft, setup, &mut referenced)?;
                 validate_block_exprs(unit, draft, setup)?;
+            }
+            if let Some((call, span)) = install.child_metatable_write {
+                mark_call(
+                    unit,
+                    draft,
+                    &mut referenced,
+                    call,
+                    HostOrigin::Compiler(CompilerOp::GetRootedFinalizerMetatable),
+                    span,
+                )?;
             }
         }
         None => {}

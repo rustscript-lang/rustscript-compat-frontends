@@ -56,6 +56,13 @@ pub use register as register_lua_hosts;
 
 /// Appends Lua's exact host adapters to Core's registry without binding a VM.
 pub fn register(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
+    register_adapters(registry, |op| Box::new(Adapter { op }))
+}
+
+fn register_adapters(
+    registry: &mut HostFunctionRegistry,
+    make: impl Fn(Op) -> Box<dyn HostOwnedFunction> + Copy + Send + Sync + 'static,
+) -> Result<(), VmError> {
     let catalog = catalog()?;
     for op in Op::ALL {
         let name = op.name();
@@ -64,7 +71,7 @@ pub fn register(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
             .ok_or_else(|| fault("missing Lua host schema"))?;
         let schema = HostImportSchema::from_function(&catalog, function);
         let arity = u8::try_from(schema.arity()).map_err(|_| fault("Lua host arity overflow"))?;
-        registry.register_exact_owned(name, arity, schema, move |_| Box::new(Adapter { op }))?;
+        registry.register_exact_owned(name, arity, schema, move |_| make(op))?;
         registry.authorize_registered_builtin_import(name);
     }
     Ok(())
@@ -113,12 +120,28 @@ enum FinalizerState {
 struct CompletionSite {
     // The proof ties these to the completion call when issuing the loan.
     _callable_slot: u8,
-    _call_value_ip: usize,
+    call_value_ip: usize,
     result_slot: u8,
     _import: u16,
     return_ip: usize,
     retirement_ip: Option<usize>,
     reclaims: bool,
+    child_metatable: Option<ChildMetatableSite>,
+}
+
+#[derive(Clone, Copy)]
+struct ChildMetatableSite {
+    getter_return_ip: usize,
+    store_return_ip: usize,
+    param_slot: u8,
+    stage: ChildMetatableStage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildMetatableStage {
+    Getter,
+    Store,
+    Written,
 }
 
 // Neither the parent nor the sibling heap can mint construction authority.
@@ -189,10 +212,11 @@ enum Op {
     IssueRootedFinalizer,
     CompleteRootedFinalizer,
     RetireRootedFinalizer,
+    GetRootedFinalizerMetatable,
 }
 
 impl Op {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::NewTable,
         Self::SetEdge,
         Self::SetMetatable,
@@ -211,6 +235,7 @@ impl Op {
         Self::IssueRootedFinalizer,
         Self::CompleteRootedFinalizer,
         Self::RetireRootedFinalizer,
+        Self::GetRootedFinalizerMetatable,
     ];
 
     fn name(self) -> &'static str {
@@ -233,6 +258,7 @@ impl Op {
             Self::IssueRootedFinalizer => "lua_internal::issue_rooted_finalizer",
             Self::CompleteRootedFinalizer => "lua_internal::complete_rooted_finalizer",
             Self::RetireRootedFinalizer => "lua_internal::retire_rooted_finalizer",
+            Self::GetRootedFinalizerMetatable => "lua_internal::get_rooted_finalizer_metatable",
         }
     }
 
@@ -277,6 +303,7 @@ impl Op {
                 },
             ),
             Self::CompleteRootedFinalizer => (&[("id", Float), ("result", Bytes)], Null),
+            Self::GetRootedFinalizerMetatable => (&[("id", Float)], Unknown),
             Self::SetNumberUserdata => (userdata_access, Null),
             Self::UserdataRawEqualNumber => (userdata_access, Bool),
             Self::InstallUserdataGc => (finalizer, Null),
@@ -326,6 +353,15 @@ impl HostOwnedFunction for Adapter {
             retire_rooted_finalizer(vm, id)?;
             return Ok(CallOutcome::Return(CallReturn::one(Value::Null)));
         }
+        if let (Op::GetRootedFinalizerMetatable, [id]) = (self.op, args.as_slice()) {
+            let value = get_rooted_finalizer_metatable(vm, id)?;
+            return Ok(CallOutcome::Return(CallReturn::one(value)));
+        }
+        if let (Op::SetNumberUserdata, [table, Value::Float(key), id]) = (self.op, args.as_slice())
+        {
+            let value = store_number_userdata(vm, table, *key, id)?;
+            return Ok(CallOutcome::Return(CallReturn::one(value)));
+        }
         if let (Op::AllocUserdataLocal, [id @ Value::Float(4.0)]) = (self.op, args.as_slice())
             && vm.call_depth() == 2
         {
@@ -352,9 +388,6 @@ impl HostOwnedFunction for Adapter {
             (Op::NextIsEmpty, [owner]) => next_is_empty(&host, owner)?,
             (Op::AllocUserdataLocal, [id]) => alloc_userdata_local(&mut host, id)?,
             (Op::AllocFinalizableUserdataLocal, [id]) => alloc_typed_userdata_local(&mut host, id)?,
-            (Op::SetNumberUserdata, [table, Value::Float(key), id]) => {
-                set_number_userdata(&mut host, table, *key, id)?
-            }
             (Op::UserdataRawEqualNumber, [table, Value::Float(key), id]) => {
                 userdata_rawequal_number(&host, table, *key, id)?
             }
@@ -667,9 +700,16 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
     };
     let retirement = import_index(Op::RetireRootedFinalizer);
     let collect = import_index(Op::Collect);
+    let getter = import_index(Op::GetRootedFinalizerMetatable);
     let state = if let Some(import) = import_index(Op::CompleteRootedFinalizer) {
-        let site = completion_site(vm, id, import, retirement, collect)
+        let mut site = completion_site(vm, id, import, retirement, collect)
             .ok_or_else(|| fault("dispatch requires the sealed finalizer result consumer"))?;
+        if let Some(getter) = getter {
+            site.child_metatable = Some(
+                child_metatable_site(vm.program(), import, getter, site.return_ip)
+                    .ok_or_else(|| fault("dispatch requires the sealed child metatable write"))?,
+            );
+        }
         FinalizerState::CompletionIssued {
             local,
             publication,
@@ -677,7 +717,7 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
             frame,
             site,
         }
-    } else if retirement.is_none() && collect.is_none() {
+    } else if retirement.is_none() && collect.is_none() && getter.is_none() {
         FinalizerState::DispatchIssued
     } else {
         return Err(fault(
@@ -786,13 +826,123 @@ fn completion_site(
     };
     Some(CompletionSite {
         _callable_slot: callable_slot,
-        _call_value_ip: start + 9,
+        call_value_ip: start + 9,
         result_slot,
         _import: import,
         return_ip,
         retirement_ip,
         reclaims: collect.is_some(),
+        child_metatable: None,
     })
+}
+
+fn child_metatable_site(
+    program: &vm::Program,
+    complete: usize,
+    getter: usize,
+    completion_return_ip: usize,
+) -> Option<ChildMetatableSite> {
+    const STORE: usize = 3;
+    if (complete, getter, program.imports.len()) != (9, 10, 11)
+        || program.imports.get(STORE)?.name != Op::SetNumberUserdata.name()
+    {
+        return None;
+    }
+    let [child] = program.script_functions.as_slice() else {
+        return None;
+    };
+    let [prototype] = program.callable_prototypes.as_slice() else {
+        return None;
+    };
+    let [param_slot] = prototype.parameter_slots.as_slice() else {
+        return None;
+    };
+    let param_slot = u8::try_from(*param_slot).ok()?;
+    let entry = child.entry_ip as usize;
+    let mut root_tail = program.code.get(completion_return_ip..entry)?;
+    skip_finalizer_clears(program, &mut root_tail, None)?;
+    let [discard, _, rest @ ..] = root_tail else {
+        return None;
+    };
+    let mut root_tail = rest;
+    skip_finalizer_clears(program, &mut root_tail, None)?;
+    if *discard != OpCode::Stloc as u8 || root_tail != [OpCode::Ret as u8] {
+        return None;
+    }
+
+    // Walk decoded instruction boundaries; do not match immediates as opcodes.
+    let code = program.code.get(entry..child.end_ip as usize)?;
+    let mut tail = code;
+    let mut previous = None;
+    while let Some(&byte) = tail.first() {
+        let op = OpCode::try_from(byte).ok()?;
+        let (insn, rest) = tail.split_at_checked(1 + op.operand_len())?;
+        tail = rest;
+        if op != OpCode::Call || insn[1..] != [10, 0, 1] {
+            previous = Some(insn);
+            continue;
+        }
+        if previous? != [OpCode::Ldloc as u8, param_slot] {
+            return None;
+        }
+        let getter_return_ip = entry + code.len() - tail.len();
+        skip_finalizer_clears(program, &mut tail, Some(param_slot))?;
+        let [ldc, a, b, c, d, rest @ ..] = tail else {
+            return None;
+        };
+        if *ldc != OpCode::Ldc as u8
+            || program
+                .constants
+                .get(u32::from_le_bytes([*a, *b, *c, *d]) as usize)
+                != Some(&Value::Float(1.0))
+        {
+            return None;
+        }
+        tail = rest;
+        skip_finalizer_clears(program, &mut tail, Some(param_slot))?;
+        let [load, slot, rest @ ..] = tail else {
+            return None;
+        };
+        if *load != OpCode::Ldloc as u8 || *slot != param_slot {
+            return None;
+        }
+        tail = rest;
+        skip_finalizer_clears(program, &mut tail, Some(param_slot))?;
+        let [call, 3, 0, 3, rest @ ..] = tail else {
+            return None;
+        };
+        if *call != OpCode::Call as u8 {
+            return None;
+        }
+        let store_return_ip = entry + code.len() - rest.len();
+        tail = rest;
+        skip_finalizer_clears(program, &mut tail, None)?;
+        let [store, _, rest @ ..] = tail else {
+            return None;
+        };
+        if *store != OpCode::Stloc as u8 {
+            return None;
+        }
+        tail = rest;
+        skip_finalizer_clears(program, &mut tail, None)?;
+        let [ldc, a, b, c, d, ret] = tail else {
+            return None;
+        };
+        if *ldc != OpCode::Ldc as u8
+            || *ret != OpCode::Ret as u8
+            || !matches!(program.constants.get(u32::from_le_bytes([*a, *b, *c, *d]) as usize),
+                Some(Value::Bytes(bytes)) if bytes.as_slice() == [1, 2, 2, 0, 0, 255])
+        {
+            return None;
+        }
+        return Some(ChildMetatableSite {
+            getter_return_ip,
+            store_return_ip,
+            param_slot,
+            stage: ChildMetatableStage::Getter,
+        });
+    }
+    None
 }
 
 // Certify the rest of the root before issuing the callable. Retirement must
@@ -941,6 +1091,14 @@ fn complete_rooted_finalizer(vm: &mut Vm, id: &Value, result: &Value) -> Result<
     if vm.call_depth() != 1 || vm.ip() != site.return_ip {
         return Err(fault("completion requires the recorded root call site"));
     }
+    if site
+        .child_metatable
+        .is_some_and(|child| child.stage != ChildMetatableStage::Written)
+    {
+        return Err(fault(
+            "completion requires the sealed child metatable write",
+        ));
+    }
     if userdata_id(id)? != local {
         return Err(fault("completion requires the dispatched userdata ID"));
     }
@@ -976,6 +1134,19 @@ fn check_rooted_finalizer(
     action: heap::TakenPendingFinalizer,
     frame: heap::RootFrameId,
 ) -> Result<(), VmError> {
+    check_finalizer_action(host, id, publication, action)?;
+    publication
+        .rooted_callable(host, frame)
+        .map(|_| ())
+        .map_err(heap_fault)
+}
+
+fn check_finalizer_action(
+    host: &HostContext<'_>,
+    id: &Value,
+    publication: heap::FinalizerPublication,
+    action: heap::TakenPendingFinalizer,
+) -> Result<(), VmError> {
     let heap = checked_heap(host)?;
     if checked_userdata_local(host, heap, id)? != action.userdata
         || action.userdata != publication.userdata()
@@ -984,10 +1155,7 @@ fn check_rooted_finalizer(
     {
         return Err(fault("completion requires the dispatched closure action"));
     }
-    publication
-        .rooted_callable(host, frame)
-        .map(|_| ())
-        .map_err(heap_fault)
+    Ok(())
 }
 
 fn retire_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<(), VmError> {
@@ -1047,17 +1215,205 @@ pub(crate) fn finalizer_handoff(
     }
 }
 
-fn set_number_userdata(
-    host: &mut HostContext<'_>,
+fn require_child_metatable_frame(
+    vm: &Vm,
+    id: &Value,
+    site: CompletionSite,
+    slot: u8,
+) -> Result<(), VmError> {
+    let frames = vm.execution_frames();
+    let valid = vm.call_depth() == 2
+        && frames.last().is_some_and(|child| {
+            child.prototype_id == Some(vm.program().root_callable_bindings[0].prototype_id)
+                && matches!(child.continuation, vm::vm::VmFrameContinuation::ResumeBytecode { return_ip }
+                    if return_ip == site.call_value_ip + 2)
+                && vm.locals().get(child.local_base + usize::from(slot)) == Some(id)
+        });
+    if !valid {
+        return Err(fault(
+            "metatable write requires the recorded finalizer child frame",
+        ));
+    }
+    Ok(())
+}
+
+fn get_rooted_finalizer_metatable(vm: &mut Vm, id: &Value) -> Result<Value, VmError> {
+    let host = vm.host_context();
+    let Some(FinalizerState::CompletionIssued {
+        local,
+        publication,
+        action,
+        frame,
+        site,
+    }) = host
+        .scope_state::<RuntimeState>()
+        .map(|state| state.finalizer)
+    else {
+        return Err(fault("metatable getter requires a finalizer child loan"));
+    };
+    let child = site
+        .child_metatable
+        .filter(|child| child.stage == ChildMetatableStage::Getter)
+        .ok_or_else(|| fault("metatable getter requires an unused finalizer child loan"))?;
+    if vm.ip() != child.getter_return_ip || userdata_id(id)? != local {
+        return Err(fault(
+            "metatable getter requires the recorded child site and userdata ID",
+        ));
+    }
+    require_child_metatable_frame(vm, id, site, child.param_slot)?;
+    let mut host = vm.host_context();
+    check_finalizer_action(&host, id, publication, action)?;
+    let metatable = publication
+        .rooted_metatable(&host, frame)
+        .map_err(heap_fault)?;
+    advance_metatable_loan(&mut host, ChildMetatableStage::Store);
+    Ok(metatable)
+}
+
+fn advance_metatable_loan(host: &mut HostContext<'_>, stage: ChildMetatableStage) {
+    let state = host
+        .scope_state_mut::<RuntimeState>()
+        .expect("checked owner");
+    let FinalizerState::CompletionIssued { site, .. } = &mut state.finalizer else {
+        unreachable!("checked finalizer state");
+    };
+    site.child_metatable
+        .as_mut()
+        .expect("checked child loan")
+        .stage = stage;
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum ChildMetatableControl {
+    EarlyGetter,
+    WrongGetterId,
+    WrongStoreId,
+    WrongKey,
+    WrongCarrier,
+    Replay,
+}
+
+#[cfg(test)]
+pub(crate) fn register_child_metatable_control(
+    registry: &mut HostFunctionRegistry,
+    control: ChildMetatableControl,
+) -> Result<(), VmError> {
+    struct Control {
+        op: Op,
+        control: ChildMetatableControl,
+        first_table: Option<Value>,
+    }
+    impl HostOwnedFunction for Control {
+        fn call(&mut self, call: &mut OwnedHostCall<'_>) -> Result<CallOutcome, VmError> {
+            use ChildMetatableControl::*;
+            match (self.op, self.control) {
+                (Op::GetRootedFinalizerMetatable, WrongGetterId) => {
+                    get_rooted_finalizer_metatable(call.vm(), &Value::Float(4.0))?;
+                    panic!("getter accepted the peer ID");
+                }
+                (Op::SetNumberUserdata, control) => {
+                    let [table, Value::Float(key), id] = call.args() else {
+                        panic!("sealed numeric store arguments");
+                    };
+                    let (table, key, id) = (table.clone(), *key, id.clone());
+                    if let Some(first) = &self.first_table {
+                        let vm = call.vm();
+                        match control {
+                            WrongStoreId => {
+                                store_number_userdata(vm, &table, key, &Value::Float(4.0))?;
+                            }
+                            WrongKey => {
+                                store_number_userdata(vm, &table, 2.0, &id)?;
+                            }
+                            WrongCarrier => {
+                                store_number_userdata(vm, first, key, &id)?;
+                            }
+                            Replay => {
+                                store_number_userdata(vm, &table, key, &id)?;
+                                store_number_userdata(vm, &table, key, &id)?;
+                            }
+                            EarlyGetter | WrongGetterId => unreachable!(),
+                        }
+                        panic!("store accepted invalid child metatable authority");
+                    }
+                    if matches!(control, EarlyGetter) {
+                        get_rooted_finalizer_metatable(call.vm(), &id)?;
+                        panic!("getter accepted another child call site");
+                    }
+                    self.first_table = Some(table);
+                }
+                _ => {}
+            }
+            Adapter { op: self.op }.call(call)
+        }
+    }
+    register_adapters(registry, move |op| {
+        Box::new(Control {
+            op,
+            control,
+            first_table: None,
+        })
+    })
+}
+
+fn store_number_userdata(
+    vm: &mut Vm,
     table: &Value,
     key: f64,
     id: &Value,
 ) -> Result<Value, VmError> {
-    let heap = checked_heap(host)?;
-    let table = checked_table(heap, table, "userdata store requires a live Lua table")?;
-    let token = checked_userdata_local(host, heap, id)?;
-    heap::with_heap(host, |heap| heap.set_number_userdata(table, key, token))
-        .map_err(heap_fault)?;
+    let (target, token, state) = {
+        let mut host = vm.host_context();
+        runtime_collection(&mut host)?;
+        let heap = checked_heap(&host)?;
+        (
+            checked_table(heap, table, "userdata store requires a live Lua table")?,
+            checked_userdata_local(&host, heap, id)?,
+            host.scope_state::<RuntimeState>()
+                .expect("checked owner")
+                .finalizer,
+        )
+    };
+    let mut spends_loan = false;
+    if let FinalizerState::CompletionIssued {
+        local,
+        publication,
+        action,
+        frame,
+        site,
+    } = state
+        && let Some(child) = site.child_metatable
+        && (vm.ip() == child.store_return_ip
+            || target == publication.metatable()
+            || child.stage != ChildMetatableStage::Getter)
+    {
+        if child.stage != ChildMetatableStage::Store
+            || vm.ip() != child.store_return_ip
+            || target != publication.metatable()
+            || key != 1.0
+            || userdata_id(id)? != local
+        {
+            return Err(fault(
+                "metatable store requires the one-use child site, key, ID and carrier",
+            ));
+        }
+        require_child_metatable_frame(vm, id, site, child.param_slot)?;
+        let host = vm.host_context();
+        check_finalizer_action(&host, id, publication, action)?;
+        publication
+            .rooted_metatable(&host, frame)
+            .map_err(heap_fault)?;
+        spends_loan = true;
+    }
+    let mut host = vm.host_context();
+    heap::with_heap(&mut host, |heap| {
+        heap.set_number_userdata(target, key, token)
+    })
+    .map_err(heap_fault)?;
+    if spends_loan {
+        advance_metatable_loan(&mut host, ChildMetatableStage::Written);
+    }
     Ok(Value::Null)
 }
 
@@ -1297,11 +1653,14 @@ mod tests {
             .insert(1, foreign);
         let wrong_domain = HeapError::WrongDomain.to_string();
         for error in [
-            set_number_userdata(&mut host, &table, 1.0, &id).unwrap_err(),
-            userdata_rawequal_number(&host, &table, 1.0, &id).unwrap_err(),
+            store_number_userdata(&mut b, &table, 1.0, &id).unwrap_err(),
+            userdata_rawequal_number(&b.host_context(), &table, 1.0, &id).unwrap_err(),
         ] {
             assert!(matches!(error, VmError::HostError(message) if message == wrong_domain));
         }
-        assert_eq!(checked_heap(&host).unwrap().stats().live_edges, 0);
+        assert_eq!(
+            checked_heap(&b.host_context()).unwrap().stats().live_edges,
+            0
+        );
     }
 }
