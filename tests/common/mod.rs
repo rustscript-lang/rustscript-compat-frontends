@@ -1,5 +1,4 @@
 #![allow(unused_imports)]
-#![allow(dead_code)]
 
 use std::fs;
 use std::path::PathBuf;
@@ -43,7 +42,7 @@ pub fn run_runtime_case_with_bindings(case: &RuntimeCase<'_>, bindings: &[HostBi
     let compiled = compile_source_with_flavor_and_options(
         case.source,
         case.flavor,
-        legacy_lua_compile_options(),
+        compile_options_for(case.flavor),
     )
     .expect("compile should succeed");
     if let Some(expected_locals) = case.expected_locals {
@@ -273,7 +272,7 @@ pub fn expect_source_error_case(case: &SourceErrorCase<'_>) {
     let err = match compile_source_with_flavor_and_options(
         case.source,
         case.flavor,
-        legacy_lua_compile_options(),
+        compile_options_for(case.flavor),
     ) {
         Ok(_) => panic!("case '{}' should fail to compile", case.name),
         Err(err) => unwrap_source_error(err, case.name),
@@ -363,11 +362,8 @@ pub fn expect_parse_error_contains_any_case(
     flavor: SourceFlavor,
     expected_any: &[&str],
 ) {
-    let err = match compile_source_with_flavor_and_options(
-        source,
-        flavor,
-        legacy_lua_compile_options(),
-    ) {
+    let options = compile_options_for(flavor);
+    let err = match compile_source_with_flavor_and_options(source, flavor, options) {
         Ok(_) => panic!("case '{case_name}' should fail to compile"),
         Err(err) => unwrap_source_error(err, case_name),
     };
@@ -515,6 +511,7 @@ fn common_helpers_are_referenced() {
         run_runtime_case_with_bindings as for<'a, 'b> fn(&RuntimeCase<'a>, &[HostBindingCase<'b>]);
     let _ = run_runtime_cases as for<'a> fn(&[RuntimeCase<'a>]);
     let _ = compile_error_kind as fn(&vm::CompileError) -> CompileErrorKind;
+    let _ = compile_options_for as fn(SourceFlavor) -> CompileSourceFileOptions;
     let _ = expect_source_error_case as for<'a> fn(&SourceErrorCase<'a>);
     let _ = expect_parse_error_case as for<'a> fn(&ParseErrorCase<'a>);
     let _ = expect_parse_error_contains_any_with_flavor as fn(&str, SourceFlavor, &[&str]);
@@ -535,6 +532,19 @@ fn common_helpers_are_referenced() {
     let _ = EchoString;
     let _ = PrintBuiltin;
     let _ = AlwaysAllow;
+}
+
+/// Select options by the flavour a case actually is, never by which module
+/// happens to call the helper.
+///
+/// JavaScript and RustScript keep the public `compile_options()` entry so the
+/// shared helpers still cover public plugin registration; only the retiring
+/// Lua dialect goes through the stage-one harness.
+pub fn compile_options_for(flavor: SourceFlavor) -> CompileSourceFileOptions {
+    match flavor {
+        SourceFlavor::Lua => legacy_lua_compile_options(),
+        _ => pd_vm_compat_frontends::compile_options(),
+    }
 }
 
 /// Legacy permissive Lua dialect, built without any public entry point.

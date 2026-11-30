@@ -4,6 +4,7 @@
 //! edges. The parity adapter below only serves fixture profiles that exercise
 //! early Core linking or the test-only control lowerer.
 
+#[allow(dead_code)]
 #[path = "../common/mod.rs"]
 mod common;
 use common::*;

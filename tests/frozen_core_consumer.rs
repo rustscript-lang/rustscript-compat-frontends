@@ -137,8 +137,15 @@ fn legacy_lua_compile_options() -> CompileSourceFileOptions {
         .with_source_plugin(&LEGACY_LUA_PLUGIN)
 }
 
+/// Options for one corpus example, chosen by its extension: `.js` examples run
+/// through the public `compile_options()` so the corpus keeps covering plugin
+/// registration, `.lua` examples through the stage-one harness.
 fn compile_example(path: &Path) -> vm::CompiledProgram {
-    compile_source_file_with_options(path, legacy_lua_compile_options())
+    let options = match path.extension().and_then(|ext| ext.to_str()) {
+        Some("lua") => legacy_lua_compile_options(),
+        _ => pd_vm_compat_frontends::compile_options(),
+    };
+    compile_source_file_with_options(path, options)
         .unwrap_or_else(|error| panic!("{} failed to compile: {error}", path.display()))
 }
 
@@ -962,7 +969,10 @@ fn unsupported_language_and_invalid_sources_produce_portable_diagnostics() {
     let python = tmp.join("probe.py");
     fs::write(&python, "print(1)\n").expect("write unsupported source");
     let error = expect_err(
-        compile_source_file_with_options(python.as_path(), legacy_lua_compile_options()),
+        compile_source_file_with_options(
+            python.as_path(),
+            pd_vm_compat_frontends::compile_options(),
+        ),
         "Python is not a compatibility frontend",
     );
     let message = error.to_string();
@@ -1012,6 +1022,32 @@ fn unsupported_language_and_invalid_sources_produce_portable_diagnostics() {
     let rss_error = expect_err(compile_source("fn broken("), "invalid RSS should fail");
     let rss_message = rss_error.to_string();
     assert!(!rss_message.is_empty());
+}
+
+#[test]
+fn public_entry_rejects_a_lua_path_with_missing_lua_frontend() {
+    let tmp = diagnostic_scratch();
+    let lua = tmp.join("withdrawn.lua");
+    let source = "local value = 41\nvalue + 1\n";
+    fs::write(&lua, source).expect("write lua source");
+
+    // The file itself is well formed: the stage-one harness still lowers it.
+    compile_source_file_with_options(&lua, legacy_lua_compile_options())
+        .expect("the legacy harness must still lower this source");
+
+    // The public entry serves JavaScript only, so the frozen Core recognises
+    // `.lua`, reads the file, and rejects it before any frontend runs.
+    let error = expect_err(
+        compile_source_file_with_options(&lua, pd_vm_compat_frontends::compile_options()),
+        "the public entry must not serve Lua",
+    );
+    assert!(
+        matches!(
+            error,
+            SourcePathError::MissingFrontendPlugin(SourceFlavor::Lua)
+        ),
+        "a .lua path through compile_options() must fail with MissingFrontendPlugin(Lua): {error:?}"
+    );
 }
 
 #[test]

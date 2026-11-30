@@ -8,6 +8,7 @@
 //! that cannot start is an infrastructure failure, not a differential result.
 //! An unset variable is not differential evidence.
 
+#[allow(dead_code)]
 #[path = "../common/mod.rs"]
 mod common;
 use common::*;

@@ -7,7 +7,7 @@ JavaScript and Lua compatibility frontends for `pd-vm`.
 This crate owns the compatibility-language pieces that are intentionally outside the core `rustscript` repository:
 
 - JavaScript parser dialect, span-preserving parser compatibility fold for file-module `alias.member()` calls, and IR lowering onto qualified `alias::member` names
-- a sealed strict Lua planner/emitter, plus a test-only legacy compatibility lowering slated for removal
+- a sealed strict Lua planner/emitter, plus a deprecated and hidden legacy compatibility lowering slated for removal
 - JavaScript and Lua module-import projection for source-file loading; the strict Lua planner publishes no edges at all
 - compatibility frontend tests and fixtures
 

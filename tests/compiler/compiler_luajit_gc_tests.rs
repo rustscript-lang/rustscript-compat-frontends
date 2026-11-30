@@ -118,18 +118,21 @@ fn assert_production_is_not_candidate(path: &Path) {
         }
         Err(error) => {
             // The legacy lowerer refuses this weak-table syntax before it emits
-            // any import. That refusal must come from the Lua frontend itself: a
-            // loader rejection means the harness lost its plugin selection and
-            // this assertion would otherwise test nothing.
-            assert!(
-                !matches!(
-                    error,
-                    vm::SourcePathError::MissingFrontendPlugin(_)
-                        | vm::SourcePathError::UnsupportedExtension(_)
+            // any import. That refusal must be the Lua frontend's own parse
+            // error: a loader rejection means the harness lost its plugin
+            // selection, and an I/O failure means the fixture never reached the
+            // lowerer, so either would make this assertion test nothing.
+            match error {
+                vm::SourcePathError::Source(vm::SourceError::Parse(_))
+                | vm::SourcePathError::SourceWithMap {
+                    error: vm::SourceError::Parse(_),
+                    ..
+                } => {}
+                other => panic!(
+                    "the legacy dialect entry must refuse {} with a Lua parse error, got {other:?}",
+                    path.display()
                 ),
-                "the legacy dialect entry was not selected for {}: {error}",
-                path.display()
-            );
+            }
         }
     }
 }
