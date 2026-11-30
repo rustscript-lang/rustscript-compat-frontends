@@ -1,0 +1,104 @@
+//! `API:Error.prototype.message`: the pinned MicroQuickJS reference has one
+//! getter-only own row on `Error.prototype`. The Error instance holds the
+//! message internally. Subclass prototypes inherit the accessor; a receiver
+//! without the Error instance brand gets a guest TypeError when the getter runs.
+
+const PROBE_FUEL: u64 = 40_000_000;
+
+fn with_big_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(33_554_432)
+        .spawn(body)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn run_mask(source: &str) -> u32 {
+    let source = source.to_owned();
+    with_big_stack(move || {
+        let mut machine =
+            pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(&source)
+                .unwrap_or_else(|error| panic!("source={source:?} {error:?}"));
+        machine.set_jit_config(vm::JitConfig {
+            enabled: false,
+            ..*machine.jit_config()
+        });
+        machine.set_fuel(PROBE_FUEL);
+        let status = machine.run();
+        assert!(
+            matches!(status, Ok(vm::VmStatus::Halted)),
+            "source={source:?} must halt: {status:?} stack={:?}",
+            machine.stack()
+        );
+        let Some(vm::Value::Map(map)) = machine.stack().last() else {
+            panic!(
+                "source={source:?} must return a Number box: {:?}",
+                machine.stack()
+            );
+        };
+        assert_eq!(map.get(&vm::Value::string("tag")), Some(&vm::Value::Int(3)));
+        let Some(vm::Value::Float(number)) = map.get(&vm::Value::string("number")) else {
+            panic!("source={source:?} must return a Float payload");
+        };
+        assert!((0.0..=f64::from(u32::MAX)).contains(number) && number.fract() == 0.0);
+        *number as u32
+    })
+}
+
+// Each addition is an independent witness. Bit numbers below are zero-based.
+// The `instanceof` admission probe is separate so a rejected operator cannot
+// hide any runtime result. Setter and prototype keys have separate receipts.
+const MESSAGE_ACCESSOR_PROGRAM: &str = r#"
+var hits = 0;
+var e = new Error("boom");
+if (e.message === "boom") { hits = hits + 1; }
+if (e.hasOwnProperty("message") === false) { hits = hits + 2; }
+if (Object.keys(e).length === 0) { hits = hits + 4; }
+if (e.toString() === "Error: boom") { hits = hits + 8; }
+var removed = delete e.message;
+if (removed === true) { hits = hits + 16; }
+if (e.message === "boom") { hits = hits + 32; }
+var p = Object.getPrototypeOf(e);
+if (p.hasOwnProperty("message") === true) { hits = hits + 64; }
+try { var q = p.message; } catch (x) {
+    hits = hits + 128;
+    if (x.name === "TypeError") { hits = hits + 256; }
+    if (x.message === "not an Error object") { hits = hits + 512; }
+}
+if (TypeError.prototype.hasOwnProperty("message") === false) { hits = hits + 1024; }
+var o = { a: 1 };
+if (o.message === undefined) { hits = hits + 2048; }
+hits;
+"#;
+
+const LABELS: [&str; 12] = [
+    "instance reads the constructor message", // bit 0
+    "instance has no own message row",        // bit 1
+    "Object.keys(instance) is empty",         // bit 2
+    "toString() composes name and message",   // bit 3
+    "delete e.message returns true",          // bit 4
+    "instance still reads the original message after delete", // bit 5
+    "Object.getPrototypeOf(e) owns the message row", // bit 6
+    "reading the prototype's message throws", // bit 7
+    "prototype read exception has name TypeError", // bit 8
+    "prototype read exception has message not an Error object", // bit 9
+    "TypeError.prototype has no own message row", // bit 10
+    "a plain object's message is undefined",  // bit 11
+];
+
+#[test]
+fn error_message_is_a_getter_only_prototype_accessor() {
+    let mask = run_mask(MESSAGE_ACCESSOR_PROGRAM);
+    // Literal oracle from the pinned Micro run, independent of LABELS.len().
+    let expected = 4095;
+    eprintln!("mask={mask} expected={expected}");
+    for (bit, label) in LABELS.iter().enumerate() {
+        let weight = 1 << bit;
+        eprintln!(
+            "bit {bit:2} ({weight:4}) {} {label}",
+            if mask & weight != 0 { "PASS" } else { "FAIL" }
+        );
+    }
+    assert_eq!(mask, expected, "guest message accessor witnesses");
+}
