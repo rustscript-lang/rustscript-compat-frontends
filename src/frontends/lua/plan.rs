@@ -1916,7 +1916,15 @@ pub(super) fn seal_source(
         }
         return userdata_callable::seal_publication(&unit, catalog, profile);
     }
-    if let Some(ast::Stmt::LocalFunction { func, .. }) = unit
+    // A userdata callable chunk begins with the userdata initializer, and the
+    // callable that consumes it follows. Gate on that initializer rather than
+    // on "some local function exists", so a plain function definition reaches
+    // `plan_stmt` and is refused as `local function` instead of being told it
+    // is not a userdata initializer.
+    if matches!(
+        unit.chunk().body.stmts.first(),
+        Some(ast::Stmt::Local { .. })
+    ) && let Some(ast::Stmt::LocalFunction { func, .. }) = unit
         .chunk()
         .body
         .stmts
