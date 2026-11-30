@@ -2108,6 +2108,51 @@ fn date_constructor_inventory_epoch_time_returns_zero() {
 }
 
 #[test]
+fn date_number_value_of_receiver_and_shadow() {
+    assert_eq!(date_number_completion(r#"
+        var a = new Date(1.9), b = new Date(-2.5);
+        var proto = Object.getPrototypeOf(a), method = proto.valueOf;
+        if (method.length !== 0) throw "wrong length";
+        if (typeof method.call(a) !== "number") throw "wrong result type";
+        if (method.call(a, 7, 8) !== 1.9) throw "wrong first receiver";
+        if (method.call(b) !== -2.5) throw "wrong second receiver";
+        if (typeof a.getTime !== "undefined") throw "legacy method on numeric Date";
+        if (a.hasOwnProperty("\u0000")) throw "named time slot";
+        var error = new Error("boom");
+        if (error.message !== "boom") throw "message before call";
+        var caught = false;
+        try { method.call(error); } catch (err) { caught = err.name === "TypeError"; }
+        if (!caught) throw "Error receiver accepted";
+        if (error.message !== "boom") throw "message after call";
+        caught = false;
+        try { method.call({}); } catch (err) { caught = err.name === "TypeError"; }
+        if (!caught) throw "ordinary receiver accepted";
+        caught = false;
+        try { method.call(Object.create(proto)); } catch (err) { caught = err.name === "TypeError"; }
+        if (!caught) throw "inherited Date brand";
+        a.valueOf = function () { return 7; };
+        if (a.valueOf() !== 7) throw "own property did not shadow method";
+        method.call(a);
+    "#).to_bits(), 1.9_f64.to_bits());
+}
+
+#[test]
+fn date_number_actual_once_and_abrupt() {
+    assert_eq!(date_number_completion(r#"
+        var count = 0, value = 3.5;
+        var d = new Date((count += 1, value + count));
+        if (count !== 1) throw "actual evaluated more than once";
+        if (d.valueOf() !== 4.5) throw "actual value not used";
+        var original = {}, seen = false, result = d;
+        function fail(value) { throw value; }
+        try { result = new Date((fail(original), 3.5)); } catch (err) { seen = err === original; }
+        if (!seen) throw "lost original abrupt value";
+        if (result !== d) throw "committed abrupt result";
+        result.valueOf();
+    "#).to_bits(), 4.5_f64.to_bits());
+}
+
+#[test]
 fn date_value_of_epoch_returns_positive_zero() {
     assert_date_value_of_zero("new Date(0).valueOf();");
 }
@@ -2152,9 +2197,13 @@ fn date_prevent_extensions_preserves_brand() {
 }
 
 fn assert_date_value_of_zero(source: &str) {
+    assert_eq!(date_number_completion(source).to_bits(), 0.0_f64.to_bits());
+}
+
+fn date_number_completion(source: &str) -> f64 {
     let mut machine =
         pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(source)
-            .expect("compile the Date valueOf script through the production entry");
+            .unwrap_or_else(|error| panic!("Date source {source:?} refused: {error:?}"));
     machine.set_jit_config(vm::JitConfig {
         enabled: false,
         ..*machine.jit_config()
@@ -2174,7 +2223,7 @@ fn assert_date_value_of_zero(source: &str) {
     let Some(Value::Float(number)) = fields.get(&Value::string("number")) else {
         panic!("expected Float payload, got {fields:?}");
     };
-    assert_eq!(number.to_bits(), 0.0_f64.to_bits());
+    *number
 }
 
 #[test]

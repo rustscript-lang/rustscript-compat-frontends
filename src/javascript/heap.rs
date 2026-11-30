@@ -127,6 +127,9 @@ pub(super) const ARRAY_PROTO_OFFSET: i64 = 3;
 pub(super) const ARRAY_PRESENT_OFFSET: i64 = 5;
 pub(super) const STRING_HEADER_CELLS: i64 = 3;
 pub(super) const OBJECT_HEADER_CELLS: i64 = 5;
+/// Branded Dates extend the Object header with a scalar, not a GC edge.
+pub(super) const DATE_VALUE_OFFSET: i64 = OBJECT_HEADER_CELLS;
+pub(super) const DATE_HEADER_CELLS: i64 = OBJECT_HEADER_CELLS + 1;
 /// Only branded Error instances extend the Object header with a String pair.
 pub(super) const ERROR_MESSAGE_OFFSET: i64 = OBJECT_HEADER_CELLS;
 pub(super) const ERROR_HEADER_CELLS: i64 = OBJECT_HEADER_CELLS + 2;
@@ -143,8 +146,7 @@ pub(super) const OBJECT_LEGACY_ERROR_FLAG: i64 = 2;
 pub(super) const OBJECT_ERROR_INSTANCE_FLAG: i64 = 4;
 pub(super) const OBJECT_ERROR_INSTANCE_BRAND: i64 =
     OBJECT_LEGACY_ERROR_FLAG | OBJECT_ERROR_INSTANCE_FLAG;
-/// The high bit alone was not an Error brand. A Date keeps the ordinary
-/// five-cell header and stores no extra GC edges.
+/// The high bit alone is the Date brand, not the Error instance brand.
 pub(super) const OBJECT_DATE_BRAND: i64 = OBJECT_ERROR_INSTANCE_FLAG;
 pub(super) const OBJECT_TAG_FACTOR: i64 = 16;
 pub(super) const OBJECT_MAX_PACKED_HEADER: i64 = 256 * OBJECT_COUNT_FACTOR + 7;

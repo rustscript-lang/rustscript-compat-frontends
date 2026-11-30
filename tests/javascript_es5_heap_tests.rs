@@ -1698,6 +1698,69 @@ fn date_value_of_inherited_method_survives_real_collection() {
 }
 
 #[test]
+fn date_number_value_of_exact_binary64() {
+    let cases = [
+        ("1000", 1000.0), ("0", 0.0), ("-1", -1.0),
+        ("1.9", 1.9), ("-1.9", -1.9), ("0.9", 0.9), ("-0.9", -0.9),
+        ("-0", -0.0),
+        ("8639999999999999", 8639999999999999.0),
+        ("8640000000000000", 8640000000000000.0),
+        ("8640000000000001", 8640000000000001.0),
+        ("-8639999999999999", -8639999999999999.0),
+        ("-8640000000000000", -8640000000000000.0),
+        ("-8640000000000001", -8640000000000001.0),
+        ("NaN", f64::NAN), ("Infinity", f64::INFINITY), ("-Infinity", f64::NEG_INFINITY),
+        ("5e-324", f64::from_bits(1)),
+    ];
+    let mut source = String::new();
+    let mut reads = Vec::new();
+    for (i, (actual, _)) in cases.iter().enumerate() {
+        let binding = format!("n{i}");
+        source.push_str(&format!("var {binding} = new Date({actual}).valueOf();\n"));
+        reads.push(binding);
+    }
+    let (values, _, _, _) = heap_readback_run(&source, reads);
+    assert_eq!(values.len(), cases.len());
+    for (value, (actual, expected)) in values.iter().zip(cases) {
+        assert_eq!(heap_box_tag(value), 3, "Date({actual})");
+        let Value::Map(fields) = value else { unreachable!() };
+        let Some(Value::Float(number)) = fields.get(&Value::string("number")) else {
+            panic!("Date({actual}) did not return a boxed Float: {value:?}");
+        };
+        if expected.is_nan() {
+            assert!(number.is_nan(), "Date({actual}): {number}");
+        } else {
+            assert_eq!(number.to_bits(), expected.to_bits(), "Date({actual})");
+        }
+    }
+}
+
+#[test]
+fn date_number_slot_survives_growth_and_collection() {
+    let script = |iterations| format!(r#"
+        var d = new Date(-0), method = d.valueOf;
+        d.first = 7; d.second = 8;
+        delete d.first;
+        d.second = 9;
+        var error = new Error("boom"), view = new Uint8Array(1);
+        view.named = 11;
+        var i = 0; while (i < {iterations}) {{ ({{a:1}}); i++; }}
+        if (d.second !== 9) throw "relocated Date row lost";
+        if (error.message !== "boom") throw "Error String edge lost";
+        if (view.named !== 11) throw "view row lost";
+        Object.setPrototypeOf(d, {{}});
+        Object.preventExtensions(d);
+        var time = method.call(d);
+    "#);
+    let (base, base_gc, _, _) = heap_readback_run(&script(0), vec!["time".into()]);
+    let (pressure, pressure_gc, _, _) = heap_readback_run(&script(30), vec!["time".into()]);
+    assert!(pressure_gc > base_gc, "baseline GC={base_gc}, pressure GC={pressure_gc}");
+    for values in [base, pressure] {
+        assert_eq!(heap_box_number(&values[0]).to_bits(), (-0.0_f64).to_bits());
+    }
+}
+
+#[test]
 fn new_error_after_callee_throw_does_not_allocate() {
     let baseline = "var keep=new Error(\"boom\");var caught=0;function fail(){throw 7;}try{fail();0;}catch(e){caught=e;}keep.message;";
     let skipped = "var keep=new Error(\"boom\");var caught=0;function fail(){throw 7;}try{fail();new Error(\"boom\");}catch(e){caught=e;}keep.message;";

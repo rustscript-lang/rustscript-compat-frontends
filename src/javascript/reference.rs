@@ -6513,7 +6513,7 @@ pub(super) enum ConstructRoute {
     },
     /// `new URIError()` and the other optional error spellings.
     OptionalError(OptionalError),
-    /// `new Date(0)`.
+    /// `new Date(number)`.
     Date,
     /// `new Number/String/Boolean(...)`: the one upstream runtime TypeError.
     Unsupported,
@@ -6954,7 +6954,7 @@ pub(super) fn construct_route_in_scope(
     if unsupported {
         return ConstructRoute::Unsupported;
     }
-    // `new Date(0)` keeps its one admitted epoch construction; a bound local
+    // `new Date(number)` takes the numeric built-in route; a bound local
     // Date spelling is an ordinary source construction instead.
     let builtin_date = matches!(
         unwrap_parens(&construct.callee),
@@ -7121,7 +7121,7 @@ fn validate_new_expr(
             lower.needs_ordinary_realm.set(true);
             Ok(ProfileFact::scalar(Kind::Object))
         }
-        ConstructRoute::Date => validate_new_date(lower, construct),
+        ConstructRoute::Date => validate_new_date(lower, construct, facts),
         ConstructRoute::Source => validate_source_construct(lower, construct, facts),
     }
 }
@@ -7289,16 +7289,11 @@ fn validate_new_error(
     Ok(ProfileFact::scalar(Kind::Object))
 }
 
-/// The one admitted construction, `new Date(0)`.
-///
-/// `Date` is not a global binding, so a shadowed `Date`, any other callee, any
-/// other arity and any other argument keep the existing refusal: there is no
-/// general `new` expression and no constructor object. The admitted value is
-/// an ordinary object whose epoch millisecond value is the Number 0; no live
-/// clock, `Date.now`, `Date.parse` or `toString` is admitted.
+/// The unbound Date spelling admits a single proved Number, without coercion.
 fn validate_new_date(
     lower: &Lowerer<'_>,
     construct: &ast::NewExpr,
+    facts: &mut ProfileFacts,
 ) -> Result<ProfileFact, ParseError> {
     let refused = || {
         lower.error(
@@ -7321,10 +7316,7 @@ fn validate_new_date(
     if argument.spread.is_some() {
         return Err(refused());
     }
-    let ast::Expr::Lit(ast::Lit::Num(number)) = unwrap_parens(&argument.expr) else {
-        return Err(refused());
-    };
-    if number.value != 0.0 {
+    if validate_expr(lower, &argument.expr, facts)?.kind != Kind::Number {
         return Err(refused());
     }
     // The constructed value is an ordinary realm object, so the object runtime

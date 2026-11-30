@@ -105,6 +105,7 @@ pub(crate) fn append(
                     int(0),
                     var(frame),
                     int(3),
+                    vm::Expr::Float(0.0),
                 ],
             ),
             l,

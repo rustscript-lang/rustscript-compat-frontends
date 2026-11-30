@@ -295,6 +295,53 @@ fn a7_object_error_date_need_no_throw_error_entry() {
     }
 }
 
+#[test]
+fn date_number_proven_actual_needs_no_throw_error() {
+    with_big_stack(|| {
+        let catalog = base_catalog();
+        assert!(catalog.functions_named("typescript::throw_error").is_empty());
+        let compilation = vm::compile_source_with_flavor_and_options_with_capture_certification(
+            "new Date(1.9);", javascript_es5_flavor(), base_options(),
+        ).expect("a proved Number construction needs no guest throw adapter");
+        let mut machine = compilation.into_vm().unwrap();
+        pd_vm_compat_frontends::runtime::array::initialize_typescript_owned_arrays(
+            &mut machine, pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
+        ).unwrap();
+        let mut registry = vm::HostFunctionRegistry::new();
+        use pd_vm_compat_frontends::runtime::array::*;
+        typescript_array_host_module().install_from_catalog(&mut registry, &catalog).unwrap();
+        typescript_owned_array_host_module().install_from_catalog(&mut registry, &catalog).unwrap();
+        typescript_array_snapshot_host_module().install_from_catalog(&mut registry, &catalog).unwrap();
+        registry.bind_vm_cached(&mut machine).unwrap();
+        machine.set_jit_config(vm::JitConfig { enabled: false, ..*machine.jit_config() });
+        machine.set_fuel(PROBE_FUEL);
+        assert_eq!(machine.run().unwrap(), vm::VmStatus::Halted);
+    });
+    assert!(parse_without_throw_error("new Date(1.9).valueOf();").unwrap_err().contains("typescript::throw_error"));
+}
+
+#[test]
+fn date_number_admission_respects_lexical_resolution() {
+    for source in [
+        "new Date();", "new Date(1, 2);", "new Date('5');", "new Date({});",
+        "function f(x) { return new Date(x); }", "Date(1);",
+        "var NaN='x'; new Date(NaN);",
+        "function f() { var Infinity='x'; return new Date(Infinity); }",
+        "try { throw 0; } catch (Date) { new Date(1); }",
+        "try { throw 'x'; } catch (NaN) { new Date(NaN); }",
+    ] {
+        assert!(parse_with_catalog(source, &pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog()).is_err(), "{source}");
+    }
+    for source in [
+        "function F(){ 'use strict'; this.x=7; } var Date=F; new Date(1).x;",
+        "function f(){ function Date(){ 'use strict'; this.x=7; } return new Date(1).x; } f();",
+        "var NaN=7; new Date(NaN).valueOf();",
+        "var Infinity=7; new Date(Infinity).valueOf();",
+    ] {
+        assert_eq!(run_number(source), 7.0, "{source}");
+    }
+}
+
 // ------------------------------------------------------- proven values --
 
 #[test]

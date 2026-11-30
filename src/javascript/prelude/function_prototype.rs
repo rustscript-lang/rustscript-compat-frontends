@@ -153,6 +153,7 @@ pub(crate) fn append(
                 int(0),
                 var(frame),
                 int(3),
+                E::Float(0.0),
             ],
         ),
         l,

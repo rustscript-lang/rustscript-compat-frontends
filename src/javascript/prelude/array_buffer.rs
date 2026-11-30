@@ -81,6 +81,7 @@ pub(super) fn bootstrap(
                     int(arity), int(0),
                     var(frame),
                     int(entry),
+                    E::Float(0.0),
                 ],
             ),
             l,

@@ -2306,6 +2306,7 @@ impl Lowerer<'_> {
                     Expr::Int(layout::OBJECT_LEGACY_ERROR_FLAG | layout::OBJECT_ERROR_INSTANCE_FLAG),
                     Expr::Var(frame),
                     Expr::Int(i64::from(entry)),
+                    Expr::Float(0.0),
                 ],
             ),
             line,
@@ -6305,30 +6306,66 @@ impl Lowerer<'_> {
         })
     }
 
-    /// The one admitted construction, `new Date(0)`.
-    ///
-    /// `Date` is not a global binding: the profile layer proved the exact
-    /// callee, arity and argument before this site is reached, so no name is
-    /// looked up, no source constructor runs and no argument is evaluated
-    /// here. The value is a real ordinary object built by the object runtime
-    /// whose own `getTime` row the unchanged ordinary Get later finds. Its
-    /// epoch millisecond value is the Number 0; no host clock is read.
+    /// The profile proved the single actual is a primitive Number. Keep
+    /// the historical own rows only for the original literal-zero site.
     fn lower_new_date(&mut self, construct: &ast::NewExpr) -> Result<Lowered, ParseError> {
         let span = construct.span;
         let helper = self
             .objects
             .ok_or_else(|| {
-                self.error(
-                    span,
-                    "the admitted Date construction requires the object runtime",
-                )
+                self.error(span, "the admitted Date construction requires the object runtime")
             })?
-            .date_epoch;
+            .date_number;
         let carrier = self.active_carrier(span)?;
-        let (slot, stmts) = self.bind_temp(
-            Self::guest_call(helper, vec![Expr::Var(carrier)]),
-            span,
-        )?;
+        let argument = &construct.args.as_ref().expect("validated Date actuals")[0];
+        let legacy_epoch = matches!(Self::unwrap_parens(&argument.expr),
+            ast::Expr::Lit(ast::Lit::Num(number)) if number.value == 0.0);
+        let make = |number| Self::guest_call(helper,
+            vec![Expr::Var(carrier), number, Expr::Bool(legacy_epoch)]);
+        let (slot, stmts, mut owned_roots) = if legacy_epoch {
+            let (slot, stmts) = self.bind_temp(make(Expr::Float(0.0)), span)?;
+            (slot, stmts, Vec::new())
+        } else {
+            let actual = self.expr(&argument.expr)?;
+            let (arg, saved) = self.bind_temp_bare(actual.expr, argument.span())?;
+            // Payload requests in publication order: key, method, prototype,
+            // Date. charge_node_request accounts for raw headers and pages.
+            for cells in [layout::STRING_HEADER_CELLS + 7, layout::FUNCTION_CELLS,
+                layout::OBJECT_HEADER_CELLS + layout::OBJECT_CELLS_PER_PROPERTY,
+                layout::DATE_HEADER_CELLS] {
+                self.charge_node_request(cells, span)?;
+            }
+            let make_date = make(Self::as_number(value::field(arg, "number")));
+            let (slot, stmts) = if let Some(normal) = self.pending_normal {
+                let (slot, mut stmts) = self.bind_temp(value::undefined(), span)?;
+                let line = self.line(span);
+                let mut publish = vec![Stmt::Assign {
+                    kind: vm::AssignmentKind::Set,
+                    index: slot,
+                    expr: make_date,
+                    line,
+                }];
+                self.refresh_root(slot, span, &mut publish)?;
+                stmts.push(Stmt::IfElse {
+                    condition: Expr::Var(normal),
+                    then_branch: vec![saved, Stmt::IfElse {
+                        condition: Expr::Var(normal),
+                        then_branch: publish,
+                        else_branch: Vec::new(),
+                        line,
+                    }],
+                    else_branch: Vec::new(),
+                    line,
+                });
+                (slot, stmts)
+            } else {
+                let (slot, mut stmts) = self.bind_temp(make_date, span)?;
+                stmts.insert(0, saved);
+                (slot, stmts)
+            };
+            (slot, stmts, actual.owned_roots)
+        };
+        owned_roots.push(slot);
         Ok(Lowered {
             expr: Expr::Block {
                 stmts,
@@ -6336,7 +6373,7 @@ impl Lowerer<'_> {
             },
             kind: Kind::Object,
             array_length: None,
-            owned_roots: vec![slot],
+            owned_roots,
         })
     }
 

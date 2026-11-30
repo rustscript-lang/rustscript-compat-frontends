@@ -6039,7 +6039,7 @@ fn number_namespace_roots(ir: &vm::FrontendIr) -> Vec<i64> {
     ir.function_impls[&bootstrap].body_stmts.iter()
         .filter_map(|stmt| match stmt {
             vm::Stmt::Assign { expr: vm::Expr::Call(id, _, args, _, _), .. } if *id == allocate => match args.as_slice() {
-                [_, vm::Expr::Int(4), _, vm::Expr::Int(11), vm::Expr::Int(299), _, _, _, vm::Expr::Int(root)] => Some(*root),
+                [_, vm::Expr::Int(4), _, vm::Expr::Int(11), vm::Expr::Int(299), _, _, _, vm::Expr::Int(root), _] => Some(*root),
                 _ => None,
             },
             _ => None,
@@ -6236,7 +6236,7 @@ fn number_parse_layout(ir: &vm::FrontendIr) -> (i64, Vec<(i64, i64, bool)>) {
                 return None;
             }
             match args.as_slice() {
-                [_, vm::Expr::Int(4), _, vm::Expr::Int(rows), vm::Expr::Int(code), _, _, vm::Expr::Var(frame), _]
+                [_, vm::Expr::Int(4), _, vm::Expr::Int(rows), vm::Expr::Int(code), _, _, vm::Expr::Var(frame), _, _]
                     if *code == 530 || *code == 531 =>
                 {
                     Some((*code, *rows, *frame == permanent))
@@ -6385,7 +6385,7 @@ fn boolean_call_roots(ir: &vm::FrontendIr) -> Vec<i64> {
         .filter_map(|stmt| match stmt {
             vm::Stmt::Assign { expr: vm::Expr::Call(id, _, args, _, _), .. } if *id == allocate.index => {
                 match args.as_slice() {
-                    [_, vm::Expr::Int(4), _, vm::Expr::Int(1), vm::Expr::Int(305), _, _, _, vm::Expr::Int(root)] => {
+                    [_, vm::Expr::Int(4), _, vm::Expr::Int(1), vm::Expr::Int(305), _, _, _, vm::Expr::Int(root), _] => {
                         Some(*root)
                     }
                     _ => None,
@@ -6852,7 +6852,7 @@ fn range_error_roots(ir: &vm::FrontendIr) -> Vec<(i64, i64, i64, i64)> {
         .filter_map(|stmt| match stmt {
             vm::Stmt::Assign { expr: vm::Expr::Call(id, _, args, _, _), .. } if *id == allocate.index => {
                 match args.as_slice() {
-                    [_, vm::Expr::Int(kind), _, vm::Expr::Int(rows), vm::Expr::Int(code), _, _, vm::Expr::Var(frame), vm::Expr::Int(root)]
+                    [_, vm::Expr::Int(kind), _, vm::Expr::Int(rows), vm::Expr::Int(code), _, _, vm::Expr::Var(frame), vm::Expr::Int(root), _]
                         if *frame == permanent && (*code == 308 || (*kind == 3 && *rows == 2 && *root > 3)) =>
                     {
                         Some((*root, *kind, *rows, *code))
@@ -7156,7 +7156,7 @@ fn string_ns_carrier_roots(ir: &vm::FrontendIr) -> Vec<i64> {
         .filter_map(|stmt| match stmt {
             vm::Stmt::Assign { expr: vm::Expr::Call(fn_id, _, args, _, _), .. } if *fn_id == allocate => {
                 match args.as_slice() {
-                    [_, vm::Expr::Int(4), _, vm::Expr::Int(3), vm::Expr::Int(312), _, _, _, vm::Expr::Int(root)] => Some(*root),
+                    [_, vm::Expr::Int(4), _, vm::Expr::Int(3), vm::Expr::Int(312), _, _, _, vm::Expr::Int(root), _] => Some(*root),
                     _ => None,
                 }
             }
@@ -7391,7 +7391,7 @@ fn array_ns_allocations(ir: &vm::FrontendIr) -> Vec<(i64, i64, i64)> {
         .filter_map(|stmt| match stmt {
             vm::Stmt::Assign { expr: vm::Expr::Call(id, _, args, _, _), .. } if *id == allocate => {
                 match args.as_slice() {
-                    [_, vm::Expr::Int(4), _, vm::Expr::Int(rows), vm::Expr::Int(code @ (315 | 316)), _, _, _, vm::Expr::Int(entry)] => {
+                    [_, vm::Expr::Int(4), _, vm::Expr::Int(rows), vm::Expr::Int(code @ (315 | 316)), _, _, _, vm::Expr::Int(entry), _] => {
                         Some((*code, *rows, *entry))
                     }
                     _ => None,

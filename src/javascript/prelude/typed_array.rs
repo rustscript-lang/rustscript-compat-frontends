@@ -169,6 +169,7 @@ pub(super) fn bootstrap(
                 int(0),
                 var(frame),
                 int(entry),
+                E::Float(0.0),
             ],
         )
     };

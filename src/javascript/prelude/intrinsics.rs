@@ -855,6 +855,7 @@ pub(super) fn text_error(
     body.push(assign(out, call(intrinsic.allocate, vec![
         c, int(layout::KIND_OBJECT), proto, int(0), int(0), int(0),
         int(layout::OBJECT_ERROR_INSTANCE_BRAND), var(frame), int(entry),
+        E::Float(0.0),
     ]), e.line));
     trusted_error_message(e, out, text, body)
 }
@@ -880,10 +881,11 @@ pub(crate) fn trusted_data(
         add(var(base), int(if position < 0 { 0 } else { position * 7 })),
         l,
     ));
-    // Bootstrap contains no branded Error instances. At runtime the
-    // ordinary object prefix also depends on the Error instance brand.
-    let object_header = if e.bootstrap_row_suffix.is_some() {
-        int(layout::OBJECT_HEADER_CELLS)
+    let kind = e.decoded(var(base));
+    let header = if e.bootstrap_row_suffix.is_some() {
+        // Bootstrap only publishes Function and ordinary five-cell headers.
+        choose(eq(kind, int(layout::KIND_FUNCTION)),
+            int(layout::FUNCTION_CELLS), int(layout::OBJECT_HEADER_CELLS))
     } else {
         let flags = e.integer()?;
         body.push(assign(
@@ -894,24 +896,10 @@ pub(crate) fn trusted_data(
             ),
             l,
         ));
-        choose(
-            not(lt(var(flags), int(layout::OBJECT_ERROR_INSTANCE_BRAND))),
-            int(layout::ERROR_HEADER_CELLS),
-            int(layout::OBJECT_HEADER_CELLS),
-        )
+        super::object::row_header_width(kind, sub(var(flags),
+            E::Mod(Box::new(var(flags)), Box::new(int(2)))))
     };
-    body.push(assign(
-        row,
-        add(
-            var(row),
-            choose(
-                eq(e.decoded(var(base)), int(layout::KIND_FUNCTION)),
-                int(layout::FUNCTION_CELLS),
-                object_header,
-            ),
-        ),
-        l,
-    ));
+    body.push(assign(row, add(var(row), header), l));
     if let Some(suffix) = e.bootstrap_row_suffix {
         body.push(e.write(add(var(row), int(0)), field(key.clone(), "ref_slot"))?);
         body.push(e.write(add(var(row), int(1)), field(key, "generation"))?);
@@ -1687,6 +1675,7 @@ fn publish_error_constructor(
                 int(1), int(0),
                 var(permanent),
                 int(constructor_root),
+                E::Float(0.0),
             ],
         ),
         e.line,
@@ -1983,14 +1972,10 @@ pub(crate) fn append(
     }
     // Trusted shell allocation uses an existing caller-owned root entry.
     // No helper frame and no extra logical node identity are introduced.
-    // The seventh argument is the object brand, not a boolean: plain objects,
-    // prototype shells and functions pass 0, and guest-visible Error instances
-    // pass legacy|instance. Only the instance brand extends the ordinary
-    // five-cell header with the internal message String pair, so the physical
-    // node grows by two cells and the first own row moves to
-    // `ERROR_HEADER_CELLS`.
+    // The brand selects the header prefix. Only Date consumes the final
+    // Number argument; the Error message uses its own absent String pair.
     {
-        let params = (0..9)
+        let params = (0..10)
             .map(|_| lower.slot(span))
             .collect::<Result<Vec<_>, _>>()?;
         let [
@@ -2003,6 +1988,7 @@ pub(crate) fn append(
             brand,
             frame,
             entry,
+            date_value,
         ] = params.as_slice()
         else {
             unreachable!()
@@ -2037,7 +2023,7 @@ pub(crate) fn append(
             ),
             assert_stmt(
                 or(
-                    not(or(instance.clone(), date)),
+                    not(or(instance.clone(), date.clone())),
                     eq(var(*kind), int(layout::KIND_OBJECT)),
                 ),
                 line,
@@ -2049,16 +2035,8 @@ pub(crate) fn append(
                     vec![
                         var(*carrier),
                         add(
-                            choose(
-                                eq(var(*kind), int(4)),
-                                int(10),
-                                choose(
-                                    instance.clone(),
-                                    int(layout::ERROR_HEADER_CELLS),
-                                    int(layout::OBJECT_HEADER_CELLS),
-                                ),
-                            ),
-                            mul(int(7), var(*capacity)),
+                            super::object::row_header_width(var(*kind), var(*brand)),
+                            mul(int(layout::OBJECT_CELLS_PER_PROPERTY), var(*capacity)),
                         ),
                         var(*kind),
                     ],
@@ -2087,6 +2065,12 @@ pub(crate) fn append(
                     int(0),
                 )?,
             ],
+            Vec::new(),
+            line,
+        ));
+        body.push(branch(
+            date,
+            vec![e.write(add(var(base), int(layout::DATE_VALUE_OFFSET)), var(*date_value))?],
             Vec::new(),
             line,
         ));
@@ -2133,6 +2117,7 @@ pub(crate) fn append(
                 T::Int,
                 T::Int,
                 T::Int,
+                T::Number,
             ],
             value::schema(),
             body,
@@ -2225,6 +2210,7 @@ pub(crate) fn append(
                         int(0),
                         var(permanent),
                         int(i as i64),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -2295,6 +2281,7 @@ pub(crate) fn append(
         body.push(assign(getter, call(allocate, vec![
             var(carrier), int(layout::KIND_FUNCTION), var(objects[1]), int(1),
             int(ERROR_MESSAGE_GET_CODE), int(0), int(0), var(stage), int(1),
+            E::Float(0.0),
         ]), line));
         trusted_data(&mut e, var(getter), 0, var(length_key),
             value::number(E::Float(0.0)), (false, false, false), &mut body)?;
@@ -2320,6 +2307,7 @@ pub(crate) fn append(
                     int(1), int(0),
                     var(permanent),
                     int(type_error_constructor_root(e.lower)),
+                    E::Float(0.0),
                 ],
             ),
             line,
@@ -2371,6 +2359,7 @@ pub(crate) fn append(
                         int(0), int(0),
                         var(stage),
                         int(RANGE_ERROR_STAGE_ENTRY),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -2406,6 +2395,7 @@ pub(crate) fn append(
                         int(0), int(0),
                         var(permanent),
                         int(proto_entry),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -2446,6 +2436,7 @@ pub(crate) fn append(
                             int(1), int(0),
                             var(permanent),
                             int(entry),
+                            E::Float(0.0),
                         ],
                     ),
                     line,
@@ -2477,6 +2468,7 @@ pub(crate) fn append(
                         int(*length), int(0),
                         var(stage),
                         int(1),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -2533,6 +2525,7 @@ pub(crate) fn append(
                         int(if code == HAS_OWN_PROPERTY_CODE { 1 } else { 0 }), int(0),
                         var(stage),
                         int(1),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -2584,6 +2577,7 @@ pub(crate) fn append(
                         int(1), int(0),
                         var(stage),
                         int(1),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -2628,6 +2622,7 @@ pub(crate) fn append(
                         int(2), int(0),
                         var(stage),
                         int(1),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -2672,6 +2667,7 @@ pub(crate) fn append(
                         int(1), int(0),
                         var(stage),
                         int(1),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -2715,6 +2711,7 @@ pub(crate) fn append(
                         int(0), int(0),
                         var(stage),
                         int(2),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -2756,6 +2753,7 @@ pub(crate) fn append(
                         int(0), int(0),
                         var(stage),
                         int(3),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -2803,6 +2801,7 @@ pub(crate) fn append(
                         int(0), int(0),
                         var(stage),
                         int(4),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -2830,6 +2829,7 @@ pub(crate) fn append(
                         int(0), int(0),
                         var(stage),
                         int(5),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -2912,11 +2912,11 @@ pub(crate) fn append(
         // neither packed payload offsets nor the Array length cell move.
         {
             let table = e.boxed()?;
-            body.push(assign(table, call(allocate, vec![var(carrier), int(3), value::null(), int(ARRAY_PROTOTYPE_METHODS.len() as i64 + i64::from(function_prototype && e.lower.array_namespace_used.get())), int(0), int(0), int(0), var(permanent), int(array_method_table_root(e.lower))]), line));
+            body.push(assign(table, call(allocate, vec![var(carrier), int(3), value::null(), int(ARRAY_PROTOTYPE_METHODS.len() as i64 + i64::from(function_prototype && e.lower.array_namespace_used.get())), int(0), int(0), int(0), var(permanent), int(array_method_table_root(e.lower)), E::Float(0.0)]), line));
             body.push(assign(array_table, var(table), line));
             for (row, (name, code, arity)) in ARRAY_PROTOTYPE_METHODS.into_iter().enumerate() {
                 let key = string(&mut e, name, stage, 0, &mut body)?;
-                body.push(assign(function, call(allocate, vec![var(carrier), int(4), var(objects[1]), int(1), int(code), int(arity), int(0), var(stage), int(1)]), line));
+                body.push(assign(function, call(allocate, vec![var(carrier), int(4), var(objects[1]), int(1), int(code), int(arity), int(0), var(stage), int(1), E::Float(0.0)]), line));
                 trusted_data(&mut e, var(function), 0, var(length_key), value::number(E::Float(arity as f64)), (false, false, false), &mut body)?;
                 trusted_data(&mut e, var(table), row as i64, var(key), var(function), (true, false, true), &mut body)?;
             }
@@ -2992,6 +2992,7 @@ pub(crate) fn append(
                         int(0), int(0),
                         var(permanent),
                         int(entry),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -3025,6 +3026,7 @@ pub(crate) fn append(
                     int(1), int(0),
                     var(stage),
                     int(1),
+                    E::Float(0.0),
                 ],
             ),
             line,
@@ -3064,6 +3066,7 @@ pub(crate) fn append(
                     int(1), int(0),
                     var(stage),
                     int(1),
+                    E::Float(0.0),
                 ],
             ),
             line,
@@ -3103,6 +3106,7 @@ pub(crate) fn append(
                     int(1), int(0),
                     var(stage),
                     int(1),
+                    E::Float(0.0),
                 ],
             ),
             line,
@@ -3144,6 +3148,7 @@ pub(crate) fn append(
                     int(1), int(0),
                     var(stage),
                     int(1),
+                    E::Float(0.0),
                 ],
             ),
             line,
@@ -3185,6 +3190,7 @@ pub(crate) fn append(
                     int(2), int(0),
                     var(stage),
                     int(1),
+                    E::Float(0.0),
                 ],
             ),
             line,
@@ -3226,6 +3232,7 @@ pub(crate) fn append(
                     int(2), int(0),
                     var(stage),
                     int(1),
+                    E::Float(0.0),
                 ],
             ),
             line,
@@ -3266,6 +3273,7 @@ pub(crate) fn append(
                     int(2), int(0),
                     var(stage),
                     int(1),
+                    E::Float(0.0),
                 ],
             ),
             line,
@@ -3306,6 +3314,7 @@ pub(crate) fn append(
                     int(2), int(0),
                     var(stage),
                     int(1),
+                    E::Float(0.0),
                 ],
             ),
             line,
@@ -3347,6 +3356,7 @@ pub(crate) fn append(
                     int(0), int(0),
                     var(stage),
                     int(1),
+                    E::Float(0.0),
                 ],
             ),
             line,
@@ -3389,6 +3399,7 @@ pub(crate) fn append(
                     int(0), int(0),
                     var(stage),
                     int(1),
+                    E::Float(0.0),
                 ],
             ),
             line,
@@ -3433,6 +3444,7 @@ pub(crate) fn append(
                         int(0), int(0),
                         var(stage),
                         int(1),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -3474,6 +3486,7 @@ pub(crate) fn append(
                     int(0), int(0),
                     var(stage),
                     int(1),
+                    E::Float(0.0),
                 ],
             ),
             line,
@@ -3512,6 +3525,7 @@ pub(crate) fn append(
                     int(0), int(0),
                     var(stage),
                     int(1),
+                    E::Float(0.0),
                 ],
             ),
             line,
@@ -3564,6 +3578,7 @@ pub(crate) fn append(
                         }), int(0),
                         var(stage),
                         int(1),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -3613,6 +3628,7 @@ pub(crate) fn append(
                         int(2), int(0),
                         var(stage),
                         int(1),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -3658,6 +3674,7 @@ pub(crate) fn append(
                         int(1), int(0),
                         var(stage),
                         int(1),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -3705,6 +3722,7 @@ pub(crate) fn append(
                         int(1), int(0),
                         var(stage),
                         int(1),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -3750,6 +3768,7 @@ pub(crate) fn append(
                         int(0), int(0),
                         var(permanent),
                         int(json_root(e.lower)),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -3768,6 +3787,7 @@ pub(crate) fn append(
                         int(1), int(0),
                         var(stage),
                         int(1),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -3808,6 +3828,7 @@ pub(crate) fn append(
                         int(1), int(0),
                         var(stage),
                         int(2),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -3881,6 +3902,7 @@ pub(crate) fn append(
                         } else {
                             PRIMITIVE_CARRIER_STAGE_SLOT
                         }),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -3948,6 +3970,7 @@ pub(crate) fn append(
                                 int(*length), int(0),
                                 var(stage),
                                 int(2),
+                                E::Float(0.0),
                             ],
                         ),
                         line,
@@ -4028,6 +4051,7 @@ pub(crate) fn append(
                         } else {
                             PRIMITIVE_CARRIER_STAGE_SLOT
                         }),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -4064,6 +4088,7 @@ pub(crate) fn append(
                             int(1), int(0),
                             var(stage),
                             int(1),
+                            E::Float(0.0),
                         ],
                     ),
                     line,
@@ -4141,6 +4166,7 @@ pub(crate) fn append(
                         int(1), int(0),
                         var(permanent),
                         int(array_namespace_root(e.lower)),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -4184,6 +4210,7 @@ pub(crate) fn append(
                         int(1), int(0),
                         var(stage),
                         int(1),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -4246,6 +4273,7 @@ pub(crate) fn append(
                         } else {
                             PRIMITIVE_CARRIER_STAGE_SLOT
                         }),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -4558,6 +4586,7 @@ pub(crate) fn append(
                         int(0), int(6),
                         var(frame),
                         int(0),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -4673,6 +4702,7 @@ pub(crate) fn append(
                         int(0), int(6),
                         var(frame),
                         int(0),
+                        E::Float(0.0),
                     ],
                 ),
                 line,
@@ -6010,7 +6040,7 @@ mod budget_tests {
                 let S::Assign { expr: E::Call(id, _, args, _, _), .. } = stmt else { return None };
                 if *id != allocate { return None; }
                 match args.as_slice() {
-                    [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry)] if frame == permanent => {
+                    [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry), _] if frame == permanent => {
                         Some((*entry, *kind, *rows, *code))
                     }
                     _ => None,
@@ -6141,6 +6171,53 @@ mod budget_tests {
             (lo, hi)
         };
         test(&measure, &boundary);
+    }
+
+    #[test]
+    fn date_number_catalog_and_cell_budget() {
+        use crate::javascript::lowerer::realm_budget_witness;
+
+        let catalog = crate::reference_array_effective_catalog();
+        assert!(catalog.functions_named("typescript::throw_error").is_empty());
+        let context = vm::SourceFrontendContext {
+            source_id: 0,
+            original_path: None,
+            phase: vm::ParsePhase::Standalone,
+            host_api_catalog: Some(&catalog),
+            imports: &[],
+        };
+        let lower = |source: &str| vm::SourcePlugin::parse_source(
+            &crate::JAVASCRIPT_ES5_PLUGIN, source, &context,
+        );
+        for (prefix, manifest, delta, n) in [
+            ("Object;", (3874, 126), 501, 7640),
+            ("RangeError;", (4386, 129), 50, 7632),
+        ] {
+            let measure = |expr| {
+                lower(&format!("{prefix}{expr};")).unwrap();
+                assert_eq!(intrinsic_budget(), manifest);
+                let (cells, refused) = realm_budget_witness();
+                assert!(!refused);
+                cells
+            };
+            let base = measure("0");
+            // Construction and the expression completion add two root
+            // entries (6 cells), separate from node and directory fees.
+            assert_eq!(measure("new Date(0)"), base + 6);
+            assert_eq!(measure("new Date(1.9)"), base + 6 + delta);
+            let tagged = |count| {
+                let entries = std::iter::repeat_n("o", count).collect::<Vec<_>>().join(",");
+                format!("{prefix}var o={{}};new Date(1.9);[{entries}];")
+            };
+            lower(&tagged(n)).unwrap();
+            let (within, refused) = realm_budget_witness();
+            assert!(!refused && within <= 65536);
+            let error = lower(&tagged(n + 1)).expect_err("one more tagged element exceeds budget");
+            assert!(format!("{error:?}").contains("65536 cell budget"), "{error:?}");
+            let (over, refused) = realm_budget_witness();
+            assert!(refused && over > 65536);
+            eprintln!("DATE_BUDGET {prefix} manifest={manifest:?} delta={delta} edge={n}/{} cells={within}/{over}", n + 1);
+        }
     }
 
     // These buffer and view selections already require RangeError. Its removed
@@ -6447,7 +6524,7 @@ mod budget_tests {
                 let S::Assign { expr: E::Call(id, _, args, _, _), .. } = stmt else { return None };
                 if *id != allocate { return None; }
                 match args.as_slice() {
-                    [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry)] if frame == permanent => {
+                    [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry), _] if frame == permanent => {
                         Some((*entry, *kind, *rows, *code))
                     }
                     _ => None,
@@ -6500,7 +6577,7 @@ mod budget_tests {
                 let S::Assign { expr: E::Call(id, _, args, _, _), .. } = stmt else { return None };
                 if *id != allocate { return None; }
                 match args.as_slice() {
-                    [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry)] if frame == permanent => {
+                    [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry), _] if frame == permanent => {
                         Some((*entry, *kind, *rows, *code))
                     }
                     _ => None,
@@ -6545,7 +6622,7 @@ mod budget_tests {
             let S::Assign { expr: E::Call(id, _, args, _, _), .. } = stmt else { return None };
             if *id != allocate { return None; }
             match args.as_slice() {
-                [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry)] if *frame == stage_frame && *kind == 3 && *rows == 1 && *code == 0 => {
+                [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry), _] if *frame == stage_frame && *kind == 3 && *rows == 1 && *code == 0 => {
                     Some((*entry, *kind, *rows, *code))
                 }
                 _ => None,
@@ -6984,7 +7061,7 @@ mod function_name_budget_tests {
                         return None;
                     }
                     match args.as_slice() {
-                        [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry)] => {
+                        [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry), _] => {
                             Some((*kind, *rows, *code, *entry, *frame))
                         }
                         _ => None,

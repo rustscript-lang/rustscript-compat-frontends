@@ -300,6 +300,7 @@ fn prepare_view_rows(e: &mut Emit<'_, '_>, object: u16, frame: u16) -> Result<Ve
                     int(0),
                     var(frame),
                     int(6),
+                    E::Float(0.0),
                 ],
             ),
             l,
@@ -385,6 +386,27 @@ fn property_header(e: &mut Emit<'_, '_>, base: u16, body: &mut Vec<S>) -> Result
     Ok(header)
 }
 
+/// Object-like row prefixes depend on both kind and the exact private brand.
+pub(crate) fn row_header_width(kind: E, brand: E) -> E {
+    choose(
+        eq(kind.clone(), int(layout::KIND_FUNCTION)),
+        int(layout::FUNCTION_CELLS),
+        choose(
+            eq(kind, int(layout::KIND_OBJECT)),
+            choose(
+                eq(brand.clone(), int(layout::OBJECT_ERROR_INSTANCE_BRAND)),
+                int(layout::ERROR_HEADER_CELLS),
+                choose(
+                    eq(brand, int(layout::OBJECT_DATE_BRAND)),
+                    int(layout::DATE_HEADER_CELLS),
+                    int(layout::OBJECT_HEADER_CELLS),
+                ),
+            ),
+            int(layout::OBJECT_HEADER_CELLS),
+        ),
+    )
+}
+
 fn decode_header_impl(
     e: &mut Emit<'_, '_>,
     base: u16,
@@ -444,7 +466,10 @@ fn decode_header_impl(
         assign(brand, sub(var(packed), choose(var(ext), int(1), int(0))), l),
         assign(
             error_instance,
-            eq(var(brand), int(layout::OBJECT_ERROR_INSTANCE_BRAND)),
+            and(
+                eq(var(kind), int(layout::KIND_OBJECT)),
+                eq(var(brand), int(layout::OBJECT_ERROR_INSTANCE_BRAND)),
+            ),
             l,
         ),
         assign(
@@ -457,7 +482,8 @@ fn decode_header_impl(
         ),
         assert_stmt(
             and(
-                not(and(eq(var(kind), int(layout::KIND_FUNCTION)), var(error))),
+                not(and(eq(var(kind), int(layout::KIND_FUNCTION)),
+                    or(var(error), eq(var(brand), int(layout::OBJECT_ERROR_INSTANCE_BRAND))))),
                 or(
                     not(eq(var(brand), int(layout::OBJECT_DATE_BRAND))),
                     eq(var(kind), int(layout::KIND_OBJECT)),
@@ -467,11 +493,7 @@ fn decode_header_impl(
         ),
         assign(
             header,
-            choose(
-                eq(var(kind), int(layout::KIND_FUNCTION)),
-                int(layout::FUNCTION_CELLS),
-                choose(var(error_instance), int(layout::ERROR_HEADER_CELLS), int(layout::OBJECT_HEADER_CELLS)),
-            ),
+            row_header_width(var(kind), var(brand)),
             l,
         ),
         assign(
@@ -1084,10 +1106,8 @@ pub(crate) struct ObjectHelpers {
     /// Admitted `JSON.parse` adapter (code 272). It receives the real `JSON`
     /// object as receiver and the real argument container.
     pub json_parse: u16,
-    /// The one admitted `new Date(0)` construction. It receives only the
-    /// carrier and returns the real ordinary object whose own rows are the
-    /// `getTime` method and the private epoch value Number 0.
-    pub date_epoch: u16,
+    /// Construct a branded Date from a private Number payload.
+    pub date_number: u16,
     /// Admitted `Date.prototype.getTime` adapter (code 273). It receives the
     /// epoch object as receiver and the real argument container.
     pub date_gettime: u16,
@@ -1188,7 +1208,7 @@ impl ObjectHelpers {
             function_bind: start + 20,
             json_stringify: start + 21,
             json_parse: start + 22,
-            date_epoch: start + 23,
+            date_number: start + 23,
             date_gettime: start + 24,
             // The completed-IR matcher pair (`fold` then `kernel`) takes the
             // next two indices when it is appended first, so the two literal
@@ -3483,6 +3503,7 @@ fn append_from_descriptor(
                 int(0), int(0),
                 var(frame),
                 int(0),
+                E::Float(0.0),
             ],
         ),
         l,
@@ -9445,6 +9466,7 @@ fn append_api(
                 int(0), int(0),
                 var(frame),
                 int(6),
+                E::Float(0.0),
             ],
         ),
         l,
@@ -9482,6 +9504,7 @@ fn append_api(
                 int(0), int(0),
                 var(frame),
                 int(6),
+                E::Float(0.0),
             ],
         ),
         l,
@@ -10733,6 +10756,7 @@ fn append_json_parse(
                 int(0), int(0),
                 var(frame),
                 int(4),
+                E::Float(0.0),
             ],
         ),
         l,
@@ -10796,6 +10820,7 @@ fn append_json_parse(
                 int(layout::OBJECT_LEGACY_ERROR_FLAG | layout::OBJECT_ERROR_INSTANCE_FLAG),
                 var(frame),
                 int(2),
+                E::Float(0.0),
             ],
         ),
         l,
@@ -11310,10 +11335,8 @@ fn json_unquote_utf16(
 
 const DATE_EPOCH_MILLIS: f64 = 0.0;
 
-/// The one admitted `new Date(0)` construction. The branded object inherits
-/// `valueOf` from a private prototype shell. The existing two own rows stay
-/// in place for the Compat-only `getTime` extension.
-fn append_date_epoch(
+/// Build the per-instance method and prototype, then publish the Date.
+fn append_date_number(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
     carrier_schema: &T,
@@ -11322,13 +11345,15 @@ fn append_date_epoch(
     index: u16,
 ) -> Result<(), ParseError> {
     let c = lower.slot(span)?;
+    let date_value = lower.slot(span)?;
+    let legacy_epoch = lower.slot(span)?;
     let heap = lower.heap_ref(span)?.helpers;
     let intrinsic = lower.intrinsics.expect("intrinsics");
     let mut e = Emit::new(lower, span, c)?;
     let l = e.line;
     let object_proto = call(intrinsic.root, vec![var(c), int(0)]);
     let function_proto = call(intrinsic.root, vec![var(c), int(1)]);
-    let epoch = e.boxed()?;
+    let date = e.boxed()?;
     let method = e.boxed()?;
     let date_proto = e.boxed()?;
     let frame = e.integer()?;
@@ -11353,6 +11378,7 @@ fn append_date_epoch(
                 int(0),
                 var(frame),
                 int(1),
+                E::Float(0.0),
             ],
         ),
         l,
@@ -11371,6 +11397,7 @@ fn append_date_epoch(
                 int(0),
                 var(frame),
                 int(2),
+                E::Float(0.0),
             ],
         ),
         l,
@@ -11384,9 +11411,11 @@ fn append_date_epoch(
         (true, true, true),
         &mut body,
     )?;
-    // Root 2 now traces the key and function; reuse roots 0 and 1.
-    let get_time = super::intrinsics::string(&mut e, "getTime", frame, 0, &mut body)?;
-    body.push(assign(
+    // Root 2 traces valueOf's key and function; the legacy branch can reuse
+    // roots 0 and 1 for its two compatibility rows.
+    let mut legacy = Vec::new();
+    let get_time = super::intrinsics::string(&mut e, "getTime", frame, 0, &mut legacy)?;
+    legacy.push(assign(
         method,
         call(
             intrinsic.allocate,
@@ -11399,12 +11428,13 @@ fn append_date_epoch(
                 int(0), int(0),
                 var(frame),
                 int(1),
+                E::Float(0.0),
             ],
         ),
         l,
     ));
-    body.push(assign(
-        epoch,
+    legacy.push(assign(
+        date,
         call(
             intrinsic.allocate,
             vec![
@@ -11417,39 +11447,50 @@ fn append_date_epoch(
                 int(layout::OBJECT_DATE_BRAND),
                 var(frame),
                 int(3),
+                var(date_value),
             ],
         ),
         l,
     ));
     super::intrinsics::trusted_data(
         &mut e,
-        var(epoch),
+        var(date),
         0,
         var(get_time),
         var(method),
         (true, false, true),
-        &mut body,
+        &mut legacy,
     )?;
-    let time_key = super::intrinsics::string(&mut e, "\u{0}", frame, 0, &mut body)?;
+    let time_key = super::intrinsics::string(&mut e, "\u{0}", frame, 0, &mut legacy)?;
     super::intrinsics::trusted_data(
         &mut e,
-        var(epoch),
+        var(date),
         1,
         var(time_key),
         value::number(E::Float(DATE_EPOCH_MILLIS)),
         (false, false, false),
-        &mut body,
+        &mut legacy,
     )?;
-    body.push(assign(out, var(epoch), l));
+    let numeric = vec![assign(
+        date,
+        call(intrinsic.allocate, vec![
+            var(c), int(layout::KIND_OBJECT), var(date_proto), int(0),
+            int(0), int(0), int(layout::OBJECT_DATE_BRAND), var(frame), int(3),
+            var(date_value),
+        ]),
+        l,
+    )];
+    body.push(branch(var(legacy_epoch), legacy, numeric, l));
+    body.push(assign(out, var(date), l));
     body.push(e.effect(heap.root_leave, vec![var(c), var(frame)])?);
     let body = e.finish(body);
     declare(
         ir,
         stmts,
-        "__compat_es5_date_epoch",
+        "__compat_es5_date_number",
         index,
-        vec![c],
-        vec![carrier_schema.clone()],
+        vec![c, date_value, legacy_epoch],
+        vec![carrier_schema.clone(), T::Number, T::Bool],
         value::schema(),
         body,
         var(out),
@@ -11459,7 +11500,7 @@ fn append_date_epoch(
 }
 
 /// Check the receiver's private brand, without consulting mutable properties
-/// or its current prototype. The only supported Date holds the epoch time.
+/// or its current prototype.
 fn append_date_value_of(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -11485,6 +11526,20 @@ fn append_date_value_of(
         value::result_err(call(type_error, vec![var(c)]), sp),
         l,
     )];
+    let mut branded = Vec::new();
+    // Validate the block width (including named rows) before reading the
+    // scalar. A malformed published Date is an internal invariant failure.
+    decode_header(&mut e, base, &mut branded)?;
+    branded.push(assign(
+        out,
+        value::result_ok(
+            value::completion_return(value::number(e.read(add(
+                var(base), int(layout::DATE_VALUE_OFFSET),
+            )))),
+            sp,
+        ),
+        l,
+    ));
     let ordinary = vec![
         assign(
             flags,
@@ -11502,14 +11557,7 @@ fn append_date_value_of(
                     int(layout::OBJECT_DATE_BRAND | layout::OBJECT_EXTENSIBLE_FLAG),
                 ),
             ),
-            vec![assign(
-                out,
-                value::result_ok(
-                    value::completion_return(value::number(E::Float(DATE_EPOCH_MILLIS))),
-                    sp,
-                ),
-                l,
-            )],
+            branded,
             fail.clone(),
             l,
         ),
@@ -13072,7 +13120,7 @@ pub(crate) fn append(
     )?;
     append_json_stringify(lower, ir, carrier_schema, span, stmts, h.json_stringify)?;
     append_json_parse(lower, ir, carrier_schema, span, stmts, h)?;
-    append_date_epoch(lower, ir, carrier_schema, span, stmts, h.date_epoch)?;
+    append_date_number(lower, ir, carrier_schema, span, stmts, h.date_number)?;
     append_date_gettime(lower, ir, carrier_schema, span, stmts, h.date_gettime)?;
     // The admitted `/a/` literal publishes its own `test` method row, so this
     // appends the real guest matcher kernel plus the two private helpers that
