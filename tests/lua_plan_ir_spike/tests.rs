@@ -1033,6 +1033,170 @@ fn numeric_table_read_binds_a_number() {
     assert_eq!(run_value(source), Value::Float(6.0));
 }
 
+const NUMBER_READ_ARITHMETIC: &str = include_str!("../fixtures/luajit/strict-number-read/arithmetic.lua");
+const NUMBER_READ_FORWARDING: &str = include_str!("../fixtures/luajit/strict-number-read/anti-forwarding.lua");
+const NUMBER_READ_HOST: &str = "lua_internal::read_number";
+
+#[test]
+fn numeric_table_read_after_native_loop_preserves_values_and_call_order() {
+    let source = NUMBER_READ_ARITHMETIC;
+    let plan = planned(source);
+    let control = planned(&source.replace("t[1]", "11").replace("t[3]", "15"));
+    assert_eq!(plan.budget().host_calls, control.budget().host_calls + 2);
+    assert_eq!(plan.budget().call_sites, control.budget().call_sites + 2);
+    assert_eq!(plan.budget().locals, control.budget().locals);
+    assert_eq!(plan.budget().instructions, control.budget().instructions);
+    let read_spans = plan.calls().iter().filter(|call| call.target.name == NUMBER_READ_HOST)
+        .map(|call| (call.span.start, call.span.end)).collect::<Vec<_>>();
+    assert_eq!(read_spans, ["t[1]", "t[3]"].map(|at| (span_of(source, at), span_of(source, at) + 4)));
+
+    let program = compile_source(source);
+    let imports = program.imports.iter().map(|import| import.name.as_str()).collect::<Vec<_>>();
+    assert_eq!(imports, [catalogs::NEW_TABLE, catalogs::SET_EDGE, NUMBER_READ_HOST, catalogs::RETURN_SCALAR]);
+    assert_eq!(program.imports[2].return_type, vm::ValueType::Float);
+    assert_eq!(program.imports[2].arity, 2);
+    let instructions = decode_vmbc(&program.code);
+    let calls = instructions.iter().filter(|(_, op, _)| *op == vm::OpCode::Call)
+        .map(|(ip, _, operands)| (*ip, call_import(operands), operands[2])).collect::<Vec<_>>();
+    assert_eq!(calls.iter().map(|(_, import, argc)| (*import, *argc)).collect::<Vec<_>>(),
+        [(0, 0), (1, 3), (2, 2), (2, 2), (3, 1)]);
+    let (back_ip, _, back_operands) = instructions.iter().find(|(ip, op, operands)| {
+        *op == vm::OpCode::Br && jump_target(operands) < *ip
+    }).expect("native backward branch");
+    assert!(jump_target(back_operands) < calls[1].0 && calls[1].0 < *back_ip && *back_ip < calls[2].0);
+    assert!(!program.constants.iter().any(|value| matches!(value, Value::Float(4.0 | 11.0 | 15.0))));
+    let mut vm = bind_program(program, LuaCollection::Enabled);
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.stack(), &[Value::Float(4.0)]);
+}
+
+#[test]
+fn numeric_table_read_observes_a_heap_write_after_the_source_store() {
+    use crate::heap::{GuestClass, LuaHeap};
+
+    let program = compile_source(NUMBER_READ_FORWARDING);
+    let read = import_index(&program, NUMBER_READ_HOST);
+    let instructions = decode_vmbc(&program.code);
+    let [(ip, _, args)] = instructions.iter().filter(|(_, op, args)| {
+        *op == vm::OpCode::Call && call_import(args) == read
+    }).collect::<Vec<_>>()[..] else { panic!("expected exactly one read call") };
+    assert_eq!(args[2], 2);
+    assert!(!program.constants.iter().any(|value| matches!(value, Value::Float(11.0 | 37.5))));
+    assert_eq!(run_value(NUMBER_READ_FORWARDING), Value::Float(11.0));
+
+    // Bind the included production owner so the test can access its private
+    // heap type; the library's separately compiled type has a different TypeId.
+    let mut registry = HostFunctionRegistry::empty();
+    host_owner::register(&mut registry).unwrap();
+    let mut paused = (1..=64).find_map(|fuel| {
+        let mut vm = Vm::new(program.clone());
+        registry.bind_vm_cached(&mut vm).unwrap();
+        host_owner::install(&mut vm, host_owner::Collection::Enabled).unwrap();
+        vm.set_fuel_check_interval(1).unwrap();
+        vm.set_fuel(fuel);
+        if vm.run().unwrap() == VmStatus::Yielded && vm.ip() == *ip {
+            assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+            Some(vm)
+        } else {
+            None
+        }
+    }).expect("yield immediately before the read call");
+    assert_eq!(paused.call_depth(), 0);
+    let [owner, Value::Float(1.0)] = paused.stack() else { panic!("read operands not staged") };
+    let owner = owner.clone();
+    {
+        let mut host = paused.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        let GuestClass::Table(table) = heap.guest_class(&owner) else { panic!("expected issued table") };
+        assert_eq!(heap.number_value(table, 1.0).unwrap(), Value::Float(11.0));
+        heap.set_number_scalar(table, 1.0, Value::Float(37.5)).unwrap();
+    }
+    paused.set_fuel(1_000);
+    assert_eq!(paused.run().unwrap(), VmStatus::Halted);
+    assert_eq!(paused.stack(), &[Value::Float(37.5)]);
+}
+
+#[test]
+fn numeric_table_read_seal_rederives_the_written_key() {
+    let source = NUMBER_READ_FORWARDING;
+    let unit = analyzed(source);
+    let draft = plan::plan(&unit, &catalog(), profile()).unwrap();
+    let draft = plan::corrupt_draft(draft, plan::DraftCorruption::NumberReadMovesWriteToAnotherKey);
+    let error = plan::validate_plan(&unit, &catalog(), profile(), draft).unwrap_err();
+    let start = span_of(source, "local x = ") + 10;
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!((error.span.start, error.span.end), (start, start + 4));
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression { shape: "this key is missing at the read" });
+}
+
+#[test]
+fn numeric_table_read_refuses_unproved_values_at_the_read() {
+    let missing = "this key is missing at the read";
+    let other = "this key holds a non-number at the read";
+    let mixed = "not every path establishes a number at this key";
+    for (prefix, key, shape) in [
+        ("", "1", missing),
+        ("t[1] = 3\nt[1] = nil\n", "1", missing),
+        ("local i = 1\nwhile i < 1 do t[1] = i; i = i + 1 end\n", "1", missing),
+        ("local i = 0\nwhile i < 3 do t[i] = i; i = i + 1 end\n", "3", missing),
+        ("t[1] = 3\nlocal s = 'x'\nt[1] = s\n", "1", other),
+        ("local u = newproxy(false)\nt[1] = u\n", "1", other),
+        ("t[1] = {}\n", "1", other),
+        ("if 0 < 1 then t[1] = 3 end\n", "1", mixed),
+        ("t[1] = 3\nlocal i = 1\nt[i] = nil\n", "1", mixed),
+        ("t[1] = 3\nlocal i = 1\n", "i", "a numeric table read requires a finite decimal literal key"),
+        ("t[1] = 3\n", "1e999", "a numeric table read requires a finite decimal literal key"),
+        ("t[1] = 3\n", "0x1", "a numeric table read requires a finite decimal literal key"),
+        ("t[1] = 3\nlocal m = {}\nif 0 < 1 then setmetatable(t,m) end\n", "1", "the read table may have had a metatable set"),
+        ("t[1] = 3\nlocal m = {}\nsetmetatable(t,m)\nsetmetatable(t,nil)\n", "1", "the read table may have had a metatable set"),
+    ] {
+        let read = format!("t[{key}]");
+        let stem = format!("local t = {{}}\n{prefix}local x = ");
+        let source = format!("{stem}{read}\nreturn x\n");
+        let err = plan_error(&source);
+        assert_eq!(err.phase, Phase::Plan);
+        assert_eq!(err.kind, PlanErrorKind::UnsupportedExpression { shape }, "{source}");
+        assert_eq!((err.span.start, err.span.end), (stem.len() as u32, (stem.len() + read.len()) as u32), "{source}");
+    }
+}
+
+#[test]
+fn numeric_table_read_refuses_other_positions_and_non_number_targets() {
+    let position = "numeric table reads are only admitted in a local initializer or number-local assignment";
+    for (tail, needle, expected) in [
+        ("return t[1]", "t[1]", PlanErrorKind::UnsupportedExpression { shape: position }),
+        ("return t[1] + 1", "t[1]", PlanErrorKind::UnsupportedExpression { shape: position }),
+        ("local x = (t[1])", "t[1]", PlanErrorKind::UnsupportedExpression { shape: position }),
+        ("if t[1] then end", "t[1]", PlanErrorKind::UnsupportedExpression { shape: position }),
+        ("while t[1] < 2 do end", "t[1]", PlanErrorKind::UnsupportedExpression { shape: position }),
+        ("local x = t[1] + 1", "t[1]", PlanErrorKind::UnsupportedExpression { shape: position }),
+        ("return rawlen(t[1])", "t[1]", PlanErrorKind::UnsupportedExpression { shape: position }),
+        ("t[2] = t[1]", "t[1]", PlanErrorKind::UnsupportedExpression { shape: position }),
+        ("local x = g[1]", "g[1]", PlanErrorKind::UnsupportedExpression { shape: "a numeric table read requires a local initialized with {}" }),
+        ("local s = 'x'\ns = t[1]", "s = t[1]", PlanErrorKind::UnsupportedTarget { shape: "string local is not a number assignment target" }),
+    ] {
+        let prefix = "local t = {}\nt[1] = 1\n";
+        let source = format!("{prefix}{tail}\n");
+        let err = plan_error(&source);
+        assert_eq!(err.kind, expected, "{source}");
+        let start = prefix.len() as u32 + span_of(tail, needle);
+        let width = if needle.starts_with("s = ") { 1 } else { needle.len() as u32 };
+        assert_eq!((err.span.start, err.span.end), (start, start + width), "{source}");
+    }
+}
+
+#[test]
+fn numeric_table_read_keeps_identity_and_definite_overwrites() {
+    let source = "local t = {}\nlocal u = {}\nt[0] = 'old'\ndo t[0.0] = 7 end\nt[1] = 'other key'\nu[0] = 'other owner'\nlocal x = t[-0]\nreturn x\n";
+    assert_eq!(run_value(source), Value::Float(7.0));
+    let source = "local t = {}\nt[1] = 2\nlocal x = t[1]\nt[2] = x\nlocal y = t[2]\nreturn y\n";
+    assert_eq!(run_value(source), Value::Float(2.0));
+    let source = "local t = {}\nt[1] = 7\nlocal i = 3\nwhile i < 3 do t[1] = 'unreached'; i = i + 1 end\nlocal x = t[1]\nreturn x\n";
+    assert_eq!(run_value(source), Value::Float(7.0));
+    let source = "local t = {}\nt[1] = 7\nif 0 < 1 then t[1] = 8 end\nlocal x = 0\nif 1 < 0 then x = 2 else x = t[1] end\nreturn x\n";
+    assert_eq!(run_value(source), Value::Float(8.0));
+}
+
 #[test]
 fn bounded_while_rawget_summary_applies_only_executed_writes() {
     let source = "local o = {}\nlocal k = {}\nlocal v = {}\nlocal n = 0\nwhile n < 1 do\n  o[k] = v\n  n = n + 1\nend\nreturn rawget(o, k)\n";
@@ -1259,7 +1423,12 @@ fn numeric_less_than_refuses_non_number_operands_at_their_spans() {
                 let PlanErrorKind::UnsupportedExpression { shape } = error.kind else {
                     panic!("{source}: {error}");
                 };
-                assert_eq!(shape, format!("number operand is {description}"), "{source}");
+                let expected = if operand == "t[1]" {
+                    "numeric table reads are only admitted in a local initializer or number-local assignment".to_owned()
+                } else {
+                    format!("number operand is {description}")
+                };
+                assert_eq!(shape, expected, "{source}");
                 let start = span_of(&source, &guard) + if rhs { 4 } else { 0 };
                 assert_eq!((error.span.start, error.span.end), (start, start + operand.len() as u32), "{source}");
             });

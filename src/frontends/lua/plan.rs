@@ -2462,6 +2462,9 @@ impl<'a, 'u> Planner<'a, 'u> {
                     return Err(self.unsupported_stmt(*span, "second while in chunk"));
                 }
                 self.while_seen = true;
+                if let Some(index) = number_read::index_in_value(cond) {
+                    return Err(self.unsupported_expr(index, number_read::POSITION));
+                }
                 let Some((cond_span, lhs, rhs)) = less_than_comparison(cond) else {
                     return Err(self.unsupported_expr(cond.span(), WHILE_CONDITION_SHAPE));
                 };
@@ -2642,6 +2645,9 @@ impl<'a, 'u> Planner<'a, 'u> {
     /// local is refused too: the emitter would turn its handle into
     /// `Expr::Float` and this subset must not leak that identity.
     fn plan_number_operand(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        if let Some(index) = number_read::index_in_value(expr) {
+            return Err(self.unsupported_expr(index, number_read::POSITION));
+        }
         match expr {
             ast::Expr::Number { .. } => self.plan_value(expr),
             ast::Expr::Name { span, name } => {
@@ -2708,7 +2714,6 @@ impl<'a, 'u> Planner<'a, 'u> {
                         "number operand is a call"
                     }
                     Some(ast::Suffix::Field { .. }) => "number operand is a field expression",
-                    _ if number_read::index(expr).is_some() => number_read::POSITION,
                     _ => "number operand is an index",
                 };
                 Err(self.unsupported_expr(*span, shape))
@@ -2727,6 +2732,9 @@ impl<'a, 'u> Planner<'a, 'u> {
 
     fn plan_number_read(&mut self, expr: &ast::Expr) -> Result<Option<ExprPlan>, PlanError> {
         let Some((base, key)) = number_read::index(expr) else {
+            if let Some(index) = number_read::index_in_value(expr) {
+                return Err(self.unsupported_expr(index, number_read::POSITION));
+            }
             return Ok(None);
         };
         let span = expr.span();
@@ -2945,6 +2953,9 @@ impl<'a, 'u> Planner<'a, 'u> {
     }
 
     fn plan_value(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        if let Some(index) = number_read::index_in_value(expr) {
+            return Err(self.unsupported_expr(index, number_read::POSITION));
+        }
         match expr {
             ast::Expr::Table { .. } => self.plan_table_literal(expr),
             ast::Expr::String { span, bytes } => {
@@ -2979,9 +2990,6 @@ impl<'a, 'u> Planner<'a, 'u> {
                 Ok(ExprPlan::Nil { span: *span })
             }
             ast::Expr::Name { span, name } => self.plan_local_name(*span, name),
-            other if number_read::index(other).is_some() => {
-                Err(self.unsupported_expr(other.span(), number_read::POSITION))
-            }
             other => Err(self.unsupported_expr(other.span(), "value expression")),
         }
     }
@@ -3270,8 +3278,8 @@ impl<'a, 'u> Planner<'a, 'u> {
         expr: &ast::Expr,
         origin: SiteOrigin,
     ) -> Result<ExprPlan, PlanError> {
-        if number_read::index(expr).is_some() {
-            return Err(self.unsupported_expr(expr.span(), number_read::POSITION));
+        if let Some(index) = number_read::index_in_value(expr) {
+            return Err(self.unsupported_expr(index, number_read::POSITION));
         }
         let ast::Expr::SuffixChain { span, base, steps } = expr else {
             return Err(self.unsupported_call(expr.span(), "non-chain call expression"));
@@ -3562,6 +3570,9 @@ impl<'a, 'u> Planner<'a, 'u> {
     }
 
     fn plan_if_condition(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        if let Some(index) = number_read::index_in_value(expr) {
+            return Err(self.unsupported_expr(index, number_read::POSITION));
+        }
         if let Some((span, lhs, rhs)) = less_than_comparison(expr) {
             return self.plan_numeric_lt(span, lhs, rhs);
         }
@@ -3588,6 +3599,9 @@ impl<'a, 'u> Planner<'a, 'u> {
     }
 
     fn plan_return_value(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        if let Some(index) = number_read::index_in_value(expr) {
+            return Err(self.unsupported_expr(index, number_read::POSITION));
+        }
         if let Some((span, lhs, nil_span)) = nil_comparison(expr) {
             self.add_ast(span)?;
             self.add_plan_node(span)?;
@@ -7346,6 +7360,7 @@ pub enum DraftCorruption {
     NumericLtOperandBinding(BindingId),
     WhileIncrementZero,
     WhileNested,
+    NumberReadMovesWriteToAnotherKey,
     // Point a declaration's initializer at an earlier local, keeping the
     // literal's span and the node count. The declaration walk reaches the
     // initializer classifier with a shape no planner admission builds, so only
@@ -7720,6 +7735,24 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                 })
                 .expect("fixture numeric comparison with a local operand");
             *binding = new;
+        }
+        DraftCorruption::NumberReadMovesWriteToAnotherKey => {
+            let key = draft
+                .chunk
+                .stmts
+                .iter_mut()
+                .find_map(|stmt| match stmt {
+                    PlanStmt::Assign {
+                        target: TargetPlan::Index { key, .. },
+                        ..
+                    } => Some(key),
+                    _ => None,
+                })
+                .expect("fixture indexed assignment");
+            let ExprPlan::Number { value, .. } = key.as_mut() else {
+                panic!("literal key")
+            };
+            *value = 2.0;
         }
         DraftCorruption::WhileIncrementZero => {
             let body = draft

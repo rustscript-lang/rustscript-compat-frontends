@@ -28,6 +28,26 @@ pub(super) fn index(expr: &ast::Expr) -> Option<(&ast::Expr, &ast::Expr)> {
     Some((base, key))
 }
 
+/// An index used as part of a larger operator expression is not a whole
+/// local initializer/rebinding. Keep its own span when reporting that error.
+/// Do not look inside calls here; the call planner owns those operands.
+pub(super) fn index_in_value(expr: &ast::Expr) -> Option<ast::Span> {
+    if index(expr).is_some() {
+        return Some(expr.span());
+    }
+    match expr {
+        ast::Expr::Paren { inner, .. } | ast::Expr::Unary { expr: inner, .. } => {
+            index_in_value(inner)
+        }
+        ast::Expr::Binary { left, right, .. } => {
+            index_in_value(left).or_else(|| index_in_value(right))
+        }
+        ast::Expr::BinaryChain { base, steps, .. } => index_in_value(base)
+            .or_else(|| steps.iter().find_map(|step| index_in_value(&step.expr))),
+        _ => None,
+    }
+}
+
 pub(super) fn decimal_key(expr: &ast::Expr) -> Option<f64> {
     let (literal, sign) = match expr {
         ast::Expr::Unary {

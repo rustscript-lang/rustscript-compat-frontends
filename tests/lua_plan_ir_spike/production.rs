@@ -327,7 +327,9 @@ fn strict_heap_count_statement_requires_terminal_return() {
 
 #[test]
 fn strict_heap_count_is_not_admitted_in_producer_float_expressions() {
-    let source = "local function produce(state, phase)\n  return state - phase, 99\nend\nlocal observed = produce(collectgarbage('count'), 2)\nreturn 'producer'\n";
+    // Enter the producer path with its required prefix; a bare function at
+    // chunk start is refused before it can reach the Float expression check.
+    let source = "local t = {}\nlocal function produce(state, phase)\n  return state - phase, 99\nend\nlocal observed = produce(collectgarbage('count'), 2)\nreturn 'producer'\n";
     let error = super::plan::seal_source(source, &super::catalog())
         .expect_err("count must be refused in a producer Float expression");
     assert_eq!(error.phase, super::Phase::Plan);
