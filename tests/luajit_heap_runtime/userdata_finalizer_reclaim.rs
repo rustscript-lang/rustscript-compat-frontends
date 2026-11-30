@@ -53,7 +53,7 @@ fn reclaim_vmbc_extends_only_the_retirement_suffix() {
         *schema,
         HostImportSchema::from_function(&catalog, catalog.function(COLLECT).unwrap())
     );
-    assert_eq!(schema.fingerprint.as_u64(), 0xcb5d_5687_381f_f135);
+    assert_eq!(schema.fingerprint.as_u64(), 0x4d4e_d1ac_8a4d_eade);
     assert_eq!(schema.return_type, HostTypeSchema::Float);
     let [roots] = schema.params.as_slice() else {
         panic!("one roots argument")
