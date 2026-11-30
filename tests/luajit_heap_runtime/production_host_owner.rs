@@ -1367,6 +1367,57 @@ fn register_appends_to_core_registry_without_binding_or_replacing_hosts() {
     assert_eq!(binds.load(Ordering::Relaxed), 1);
 }
 
+#[test]
+fn concat_host_checks_byte_limit_and_allocates_a_fresh_string() {
+    const NAME: &str = "lua_internal::concat_strings";
+    let mut builder = HostApiBuilder::new();
+    builder.function(HostFunctionSchema::with_return(
+        NAME,
+        vec![
+            HostParamSchema::value("left", HostTypeSchema::String),
+            HostParamSchema::value("right", HostTypeSchema::String),
+        ],
+        HostTypeSchema::String,
+    ));
+    let catalog = builder.build().unwrap();
+    let schema = HostImportSchema::from_function(&catalog, catalog.function(NAME).unwrap());
+    let run = |right: Value| {
+        let left = Value::string("é".repeat(2048));
+        let mut code = Code::default();
+        code.constant(left.clone());
+        code.constant(right);
+        code.call(0, 2);
+        let mut program = code.program(false);
+        program.imports = vec![HostImport {
+            name: NAME.into(),
+            arity: 2,
+            return_type: ValueType::String,
+        }];
+        let mut vm = Vm::new(
+            program
+                .with_host_import_schemas(vec![schema.clone()])
+                .unwrap(),
+        );
+        registry().bind_vm_cached(&mut vm).unwrap();
+        vm.run()?;
+        let ([Value::String(result)], Value::String(left)) = (vm.stack(), left) else {
+            panic!("expected exactly one string")
+        };
+        assert!(!Arc::ptr_eq(result, &left));
+        Ok::<_, VmError>((**result).clone())
+    };
+
+    assert_eq!(
+        run(Value::string("é".repeat(2048))).unwrap(),
+        "é".repeat(4096)
+    );
+    assert_eq!(run(Value::string("")).unwrap(), "é".repeat(2048));
+    assert!(matches!(
+        run(Value::string("é".repeat(2049))),
+        Err(VmError::HostError(message)) if message.contains("8192 bytes")
+    ));
+}
+
 struct Control;
 
 impl HostOwnedFunction for Control {

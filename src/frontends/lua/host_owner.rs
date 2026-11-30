@@ -104,6 +104,24 @@ pub(crate) fn finalizer_read_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
         .map_err(|message| fault(message.clone()))
 }
 
+pub(crate) const CONCAT_STRINGS: &str = "lua_internal::concat_strings";
+pub(crate) const CONCAT_MAX_BYTES: usize = 8192;
+
+// Use an independent schema identity so programs without this operator retain
+// exactly the same catalog fingerprints and import operands.
+pub(crate) fn string_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
+    static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            builder.function(Op::ConcatStrings.schema());
+            builder.build().map(Arc::new).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|message| fault(message.clone()))
+}
+
 pub use register as register_lua_hosts;
 
 /// Appends Lua's exact host adapters to Core's registry without binding a VM.
@@ -134,7 +152,8 @@ fn register_adapters(
     ] {
         register_adapter(registry, &fresh_catalog, op, make)?;
     }
-    Ok(())
+    let strings = string_catalog()?;
+    register_adapter(registry, &strings, Op::ConcatStrings, make)
 }
 
 fn register_adapter(
@@ -542,6 +561,7 @@ enum Op {
     SelectFreshFinalizer,
     CollectCount,
     ReadNumber,
+    ConcatStrings,
 }
 
 impl Op {
@@ -596,11 +616,12 @@ impl Op {
             Self::SelectFreshFinalizer => FINALIZER_FRESH_SELECT,
             Self::CollectCount => "lua_internal::count",
             Self::ReadNumber => "lua_internal::read_number",
+            Self::ConcatStrings => CONCAT_STRINGS,
         }
     }
 
     fn schema(self) -> HostFunctionSchema {
-        use HostTypeSchema::{Bool, Bytes, Float, Null, Unknown};
+        use HostTypeSchema::{Bool, Bytes, Float, Null, String, Unknown};
         // Core has no schema for an identity-checked issued Lua array. The
         // private table carriers keep their existing dispatch checks.
         let userdata_access = &[("table", Unknown), ("key", Float), ("id", Float)];
@@ -625,6 +646,7 @@ impl Op {
             Self::Collect => (&[("roots", Unknown)], Float),
             Self::CollectCount => (&[], Float),
             Self::ReadNumber => (&[("owner", Unknown), ("key", Float)], Float),
+            Self::ConcatStrings => (&[("left", String), ("right", String)], String),
             Self::RawLen => (&[("value", Unknown)], Float),
             Self::ReturnScalar => (&[("value", Unknown)], Unknown),
             Self::RawGetObject => (&[("owner", Unknown), ("key", Unknown)], Unknown),
@@ -675,6 +697,24 @@ struct Adapter {
 impl HostOwnedFunction for Adapter {
     fn call(&mut self, call: &mut OwnedHostCall<'_>) -> Result<CallOutcome, VmError> {
         let args = call.args().to_vec();
+        if matches!(self.op, Op::ConcatStrings) {
+            let [Value::String(left), Value::String(right)] = args.as_slice() else {
+                return Err(fault("concat_strings requires two Lua strings"));
+            };
+            let len = left
+                .len()
+                .checked_add(right.len())
+                .filter(|len| *len <= CONCAT_MAX_BYTES)
+                .ok_or_else(|| {
+                    fault(format!(
+                        "Lua string concatenation exceeds {CONCAT_MAX_BYTES} bytes"
+                    ))
+                })?;
+            let mut result = String::with_capacity(len);
+            result.push_str(left);
+            result.push_str(right);
+            return Ok(CallOutcome::Return(CallReturn::one(Value::string(result))));
+        }
         let vm = call.vm();
         if let (Op::InstallUserdataGc, [id, metatable, finalizer]) = (self.op, args.as_slice()) {
             install_userdata_gc(vm, id, metatable, finalizer)?;
