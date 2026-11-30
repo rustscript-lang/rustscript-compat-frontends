@@ -12,7 +12,7 @@ use vm::{
     OpCode, OwnedHostCall, Program, Value, ValueType, Vm, VmError,
 };
 
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 21] = [
     "lua_internal::new_table",
     "lua_internal::set_edge",
     "lua_internal::set_metatable",
@@ -33,6 +33,7 @@ const NAMES: [&str; 20] = [
     "lua_internal::retire_rooted_finalizer",
     "lua_internal::get_rooted_finalizer_metatable",
     "lua_internal::count",
+    "lua_internal::read_number",
 ];
 const NEW_TABLE: u16 = 0;
 const EDGE: u16 = 1;
@@ -54,7 +55,10 @@ const COMPLETE_ROOTED: u16 = 16;
 const RETIRE_ROOTED: u16 = 17;
 const GET_ROOTED_METATABLE: u16 = 18;
 const COUNT: u16 = 19;
-const ARITIES: [u8; 20] = [0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3, 1, 1, 1, 1, 2, 1, 1, 0];
+const READ_NUMBER: u16 = 20;
+const ARITIES: [u8; 21] = [
+    0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3, 1, 1, 1, 1, 2, 1, 1, 0, 2,
+];
 
 fn manifest() -> HostApiCatalog {
     use HostTypeSchema::{Bool, Bytes, Callable, Float, Null, Unknown};
@@ -135,6 +139,11 @@ fn manifest() -> HostApiCatalog {
         (RETIRE_ROOTED, &[("id", Float)][..], Null),
         (GET_ROOTED_METATABLE, &[("id", Float)][..], Unknown),
         (COUNT, &[][..], Float),
+        (
+            READ_NUMBER,
+            &[("owner", Unknown), ("key", Float)][..],
+            Float,
+        ),
     ] {
         builder.function(HostFunctionSchema::with_return(
             NAMES[usize::from(index)],
@@ -219,7 +228,7 @@ impl Code {
                     name: (*name).into(),
                     arity: ARITIES[i],
                     return_type: match i as u16 {
-                        COLLECT | LEN | COLLECT_PENDING | COUNT => ValueType::Float,
+                        COLLECT | LEN | COLLECT_PENDING | COUNT | READ_NUMBER => ValueType::Float,
                         NEXT_IS_EMPTY | EQUAL_USERDATA => ValueType::Bool,
                         ALLOC_USERDATA | STORE_USERDATA | INSTALL_GC | ALLOC_FINALIZABLE
                         | FINISH_HANDOFF => ValueType::Null,
@@ -592,6 +601,44 @@ fn count_reads_logical_kib_without_collecting() {
 }
 
 #[test]
+fn read_number_requires_a_live_table_and_numeric_entry() {
+    let mut prefix = Code::default();
+    prefix.table(0);
+    for (key, value) in [(0.0, Value::Float(17.0)), (1.0, Value::string("text"))] {
+        prefix.load(0);
+        prefix.constant(Value::Float(key));
+        prefix.constant(value);
+        prefix.host(EDGE);
+        prefix.ignore();
+    }
+    let mut valid = prefix.clone();
+    valid.load(0);
+    valid.constant(Value::Float(-0.0));
+    valid.host(READ_NUMBER);
+    let mut vm = run(valid);
+    assert_eq!(vm.stack(), &[Value::Float(17.0)]);
+    assert_eq!(snapshot(&mut vm), snapshot(&mut run(prefix.clone())));
+    for (owner, key, diagnostic) in [
+        (true, 1.0, "numeric table read requires a stored number"),
+        (true, 2.0, "numeric table read requires a stored number"),
+        (false, 0.0, "numeric read owner is not a live Lua table"),
+    ] {
+        let mut invalid = prefix.clone();
+        if owner {
+            invalid.load(0);
+        } else {
+            invalid.constant(Value::Null);
+        }
+        invalid.constant(Value::Float(key));
+        invalid.host(READ_NUMBER);
+        assert_host_error(
+            &mut bind(invalid.program(true), Collection::Enabled),
+            diagnostic,
+        );
+    }
+}
+
+#[test]
 fn sealed_catalog_inventory_matches_manifest() {
     let expected = manifest();
     let actual = &catalog().unwrap();
@@ -603,7 +650,7 @@ fn sealed_catalog_inventory_matches_manifest() {
     assert_eq!(actual.functions(), expected.functions());
     assert_eq!(actual.resources(), expected.resources());
     assert_eq!(actual.fingerprint(), expected.fingerprint());
-    assert_eq!(actual.fingerprint().as_u64(), 0xcb5d_5687_381f_f135);
+    assert_eq!(actual.fingerprint().as_u64(), 0x4d4e_d1ac_8a4d_eade);
     assert_eq!(
         actual
             .functions()

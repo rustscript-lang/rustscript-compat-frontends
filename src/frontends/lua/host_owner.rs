@@ -541,10 +541,11 @@ enum Op {
     ClearRetainedFinalizerEdge,
     SelectFreshFinalizer,
     CollectCount,
+    ReadNumber,
 }
 
 impl Op {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
         Self::NewTable,
         Self::SetEdge,
         Self::SetMetatable,
@@ -565,6 +566,7 @@ impl Op {
         Self::RetireRootedFinalizer,
         Self::GetRootedFinalizerMetatable,
         Self::CollectCount,
+        Self::ReadNumber,
     ];
 
     fn name(self) -> &'static str {
@@ -593,6 +595,7 @@ impl Op {
             Self::ClearRetainedFinalizerEdge => FINALIZER_FRESH_CLEAR,
             Self::SelectFreshFinalizer => FINALIZER_FRESH_SELECT,
             Self::CollectCount => "lua_internal::count",
+            Self::ReadNumber => "lua_internal::read_number",
         }
     }
 
@@ -621,6 +624,7 @@ impl Op {
             Self::SetMetatable => (&[("owner", Unknown), ("metatable", Unknown)], Unknown),
             Self::Collect => (&[("roots", Unknown)], Float),
             Self::CollectCount => (&[], Float),
+            Self::ReadNumber => (&[("owner", Unknown), ("key", Float)], Float),
             Self::RawLen => (&[("value", Unknown)], Float),
             Self::ReturnScalar => (&[("value", Unknown)], Unknown),
             Self::RawGetObject => (&[("owner", Unknown), ("key", Unknown)], Unknown),
@@ -786,6 +790,7 @@ impl HostOwnedFunction for Adapter {
             (Op::SetMetatable, [owner, metatable]) => set_metatable(&mut host, owner, metatable)?,
             (Op::Collect, [roots]) => collect(&mut host, roots, collection)?,
             (Op::CollectCount, []) => collect_count(&host)?,
+            (Op::ReadNumber, [owner, Value::Float(key)]) => read_number(&host, owner, *key)?,
             (Op::RawLen, [value]) => raw_len(&host, value)?,
             (Op::RawGetObject, [owner, key]) => raw_get_object(&host, owner, key)?,
             (Op::NextIsEmpty, [owner]) => next_is_empty(&host, owner)?,
@@ -4085,6 +4090,15 @@ fn checked_object_operand(heap: &LuaHeap, value: &Value, role: &str) -> Result<T
             Err(fault(format!("{role} is not a live issued Lua table")))
         }
         _ => Err(fault(format!("{role} requires a Lua table"))),
+    }
+}
+
+fn read_number(host: &HostContext<'_>, owner: &Value, key: f64) -> Result<Value, VmError> {
+    let heap = checked_heap(host)?;
+    let owner = checked_table(heap, owner, "numeric read owner is not a live Lua table")?;
+    match heap.number_value(owner, key).map_err(heap_fault)? {
+        value @ Value::Float(_) => Ok(value),
+        _ => Err(fault("numeric table read requires a stored number")),
     }
 }
 
