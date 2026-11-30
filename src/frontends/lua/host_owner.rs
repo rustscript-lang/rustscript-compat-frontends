@@ -4112,6 +4112,20 @@ fn set_metatable(
             "metatable target is not a live Lua table",
         )?),
     };
+    // Lua 5.2 checks both operand types before the protection guard. The
+    // current metatable and its `__metatable` field are read raw: no
+    // `__index`, no metatable-of-the-metatable. A nil field is absent, while
+    // every other value, including false, protects the binding. The guard does
+    // not look at the new value, so clearing a protected binding is refused.
+    if let Some(current) = heap.metatable(owner).map_err(heap_fault)?
+        && !matches!(
+            heap.named_value(current, "__metatable")
+                .map_err(heap_fault)?,
+            Value::Null
+        )
+    {
+        return Err(fault("cannot change a protected metatable"));
+    }
     let issued = heap.issued_value(owner).map_err(heap_fault)?;
     heap::with_heap(host, |heap| heap.set_metatable(owner, metatable)).map_err(heap_fault)?;
     Ok(issued)

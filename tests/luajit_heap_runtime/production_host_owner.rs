@@ -273,6 +273,28 @@ fn assert_host_error(vm: &mut Vm, expected: &str) {
     );
 }
 
+fn assert_host_fault(vm: &mut Vm, expected: &str) {
+    let error = vm.run().expect_err("invalid host call was accepted");
+    assert!(
+        matches!(&error, VmError::HostError(message) if message == expected),
+        "{error:?}"
+    );
+}
+
+/// The metatable ref stored on the table held by `local`, as a slot and
+/// generation pair so two issued tables compare by identity.
+fn metatable_ref(vm: &mut Vm, local: usize) -> Option<(u32, u32)> {
+    let value = vm.locals()[local].clone();
+    let host = vm.host_context();
+    let heap = host.scope_state::<LuaHeap>().unwrap();
+    let GuestClass::Table(table) = heap.guest_class(&value) else {
+        panic!("expected an issued table in local {local}")
+    };
+    heap.metatable(table)
+        .unwrap()
+        .map(|metatable| (metatable.slot(), metatable.generation()))
+}
+
 #[test]
 fn userdata_identity_survives_fuel_and_reallocates_after_reset() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -357,16 +379,6 @@ fn userdata_calls_reject_duplicate_missing_and_stale_ids() {
     assert_host_error(&mut vm, "missing userdata local");
     assert_eq!(snapshot(&mut vm).0.live_edges, 0);
 
-    let mut wrong_kind = code.clone();
-    wrong_kind.table(1);
-    wrong_kind.table_edge(0, Value::Float(1.0), 1);
-    wrong_kind.load(0);
-    wrong_kind.constant(Value::Float(1.0));
-    wrong_kind.constant(Value::Float(1.0));
-    wrong_kind.host(EQUAL_USERDATA);
-    let mut vm = bind(wrong_kind.program(true), Collection::Enabled);
-    assert_host_error(&mut vm, &super::heap::HeapError::WrongKind.to_string());
-
     // Only the table is rooted. The bare registry token becomes stale.
     code.roots(&[0]);
     code.host(COLLECT);
@@ -391,6 +403,141 @@ fn userdata_calls_reject_duplicate_missing_and_stale_ids() {
         meter.pending_finalizer_scan_slots, 0,
         "ordinary collector must not run finalizer selection"
     );
+}
+
+#[test]
+fn userdata_rawequal_treats_a_table_valued_edge_as_a_value() {
+    let mut code = Code::default();
+    code.table(0);
+    code.constant(Value::Float(1.0));
+    code.host(ALLOC_USERDATA);
+    code.ignore();
+    code.table(1);
+    code.table_edge(0, Value::Float(1.0), 1);
+    code.load(0);
+    code.constant(Value::Float(1.0));
+    code.constant(Value::Float(1.0));
+    code.host(EQUAL_USERDATA);
+    let vm = run(code);
+    // Lua compares identity: a table under the numeric index is a value of a
+    // different type, so it is unequal rather than a malformed userdata ID.
+    assert_eq!(vm.stack(), &[Value::Bool(false)]);
+}
+
+fn guarded_tables() -> Code {
+    let mut code = Code::default();
+    for local in 0..4 {
+        code.table(local);
+    }
+    code
+}
+
+fn named_scalar(code: &mut Code, owner: u8, key: &str, value: Value) {
+    code.load(owner);
+    code.constant(Value::string(key));
+    code.constant(value);
+    code.host(EDGE);
+    code.ignore();
+}
+
+fn attach_metatable(code: &mut Code, owner: u8, metatable: u8) {
+    code.load(owner);
+    code.load(metatable);
+    code.host(METATABLE);
+    code.ignore();
+}
+
+#[test]
+fn setmetatable_refuses_a_protected_metatable() {
+    let mut code = guarded_tables();
+    named_scalar(&mut code, 1, "__metatable", Value::string("sealed"));
+    attach_metatable(&mut code, 0, 1);
+    attach_metatable(&mut code, 0, 2);
+    let mut vm = bind(code.program(true), Collection::Enabled);
+    assert_host_fault(&mut vm, "cannot change a protected metatable");
+    assert_eq!(metatable_ref(&mut vm, 0), Some((1, 1)));
+}
+
+#[test]
+fn setmetatable_refuses_a_false_guard() {
+    let mut code = guarded_tables();
+    named_scalar(&mut code, 1, "__metatable", Value::Bool(false));
+    attach_metatable(&mut code, 0, 1);
+    attach_metatable(&mut code, 0, 2);
+    let mut vm = bind(code.program(true), Collection::Enabled);
+    // A false guard is a value, not an absent field.
+    assert_host_fault(&mut vm, "cannot change a protected metatable");
+    assert_eq!(metatable_ref(&mut vm, 0), Some((1, 1)));
+}
+
+#[test]
+fn setmetatable_allows_a_nil_guard() {
+    let mut code = guarded_tables();
+    named_scalar(&mut code, 1, "__metatable", Value::Bool(false));
+    named_scalar(&mut code, 1, "__metatable", Value::Null);
+    attach_metatable(&mut code, 0, 1);
+    attach_metatable(&mut code, 0, 2);
+    let mut vm = run(code);
+    assert_eq!(metatable_ref(&mut vm, 0), Some((2, 1)));
+}
+
+#[test]
+fn setmetatable_allows_an_unprotected_target() {
+    let mut code = guarded_tables();
+    attach_metatable(&mut code, 0, 1);
+    let mut vm = run(code);
+    assert_eq!(metatable_ref(&mut vm, 0), Some((1, 1)));
+}
+
+#[test]
+fn setmetatable_refuses_clearing_a_protected_metatable() {
+    let mut code = guarded_tables();
+    named_scalar(&mut code, 1, "__metatable", Value::string("sealed"));
+    attach_metatable(&mut code, 0, 1);
+    code.load(0);
+    code.constant(Value::Null);
+    code.host(METATABLE);
+    let mut vm = bind(code.program(true), Collection::Enabled);
+    // The guard does not look at the new value, so clearing is protected too.
+    assert_host_fault(&mut vm, "cannot change a protected metatable");
+    assert_eq!(metatable_ref(&mut vm, 0), Some((1, 1)));
+}
+
+#[test]
+fn setmetatable_reads_the_guard_raw() {
+    let mut code = guarded_tables();
+    // Table 2 is the metatable of table 1 and carries the only guard, reachable
+    // only through table 1's own metatable. A raw read of table 1 sees nothing.
+    named_scalar(&mut code, 2, "__metatable", Value::string("inherited"));
+    attach_metatable(&mut code, 1, 2);
+    attach_metatable(&mut code, 0, 1);
+    attach_metatable(&mut code, 0, 3);
+    let mut vm = run(code);
+    assert_eq!(metatable_ref(&mut vm, 0), Some((3, 1)));
+    assert_eq!(metatable_ref(&mut vm, 1), Some((2, 1)));
+}
+
+#[test]
+fn setmetatable_checks_types_before_the_guard() {
+    let mut code = guarded_tables();
+    named_scalar(&mut code, 1, "__metatable", Value::string("sealed"));
+    attach_metatable(&mut code, 0, 1);
+
+    let mut bad_metatable = code.clone();
+    bad_metatable.load(0);
+    bad_metatable.constant(Value::Float(5.0));
+    bad_metatable.host(METATABLE);
+    let mut vm = bind(bad_metatable.program(true), Collection::Enabled);
+    assert_host_fault(&mut vm, "metatable target is not a live Lua table");
+    assert_eq!(metatable_ref(&mut vm, 0), Some((1, 1)));
+
+    let mut bad_owner = code;
+    bad_owner.constant(Value::Float(5.0));
+    bad_owner.load(1);
+    bad_owner.host(METATABLE);
+    let mut vm = bind(bad_owner.program(true), Collection::Enabled);
+    assert_host_fault(&mut vm, "metatable owner is not a live Lua table");
+    assert_eq!(metatable_ref(&mut vm, 0), Some((1, 1)));
 }
 
 #[test]
