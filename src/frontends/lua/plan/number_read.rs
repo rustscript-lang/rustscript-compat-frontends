@@ -1,11 +1,11 @@
-//! Must-analysis for numeric table reads and exact table lengths. Nothing
+//! Must-analysis for typed table reads and exact table lengths. Nothing
 //! from this walk is stored in the draft: sealing repeats it on the plan.
 
 use std::collections::HashMap;
 
 use super::{
     BindingId, BlockPlan, BuiltinOp, CompilerOp, ExprClass, ExprPlan, HostOrigin, NumericForProof,
-    Phase, PlanDraft, PlanError, PlanErrorKind, PlanStmt, TargetPlan, Unit, ast, error,
+    Phase, PlanDraft, PlanError, PlanErrorKind, PlanStmt, SiteOrigin, TargetPlan, Unit, ast, error,
     for_limit_receiver, loop_literal, numeric_for_header,
 };
 
@@ -105,6 +105,8 @@ fn deletion(class: u8, before: u8) -> u8 {
 #[derive(Clone)]
 struct Table {
     entries: HashMap<u64, u8>,
+    object_entries: HashMap<BindingId, u8>,
+    empty_constructor: bool,
     // Unknown-key writes may hit any key, including one we have not seen yet.
     default: u8,
     metatable: bool,
@@ -114,6 +116,8 @@ impl Default for Table {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            object_entries: HashMap::new(),
+            empty_constructor: false,
             default: MISSING,
             metatable: false,
         }
@@ -134,6 +138,17 @@ impl Table {
                 .entry(key)
                 .or_insert(self.default | possibilities);
         }
+        // Object keys are resolved table identities; a numeric unknown-key
+        // write cannot reach them. Missing is their only default.
+        for (key, possibilities) in &mut self.object_entries {
+            *possibilities |= rhs.object_entries.get(key).copied().unwrap_or(MISSING);
+        }
+        for (&key, &possibilities) in &rhs.object_entries {
+            self.object_entries
+                .entry(key)
+                .or_insert(MISSING | possibilities);
+        }
+        self.empty_constructor &= rhs.empty_constructor;
         self.default |= rhs.default;
         self.metatable |= rhs.metatable;
     }
@@ -189,7 +204,10 @@ impl State {
         self.locals[binding] = self.class(value);
         // Rebinding kills the previous table's facts. A numeric list then
         // establishes only its own one-based keys on the fresh table.
-        let mut table = Table::default();
+        let mut table = Table {
+            empty_constructor: matches!(value, ExprPlan::Table { .. }),
+            ..Table::default()
+        };
         if let ExprPlan::NumericList { items, .. } = value {
             for (key, _) in super::numeric_list_entries(items) {
                 table.entries.insert(key_bits(key), NUMBER);
@@ -216,6 +234,10 @@ pub(super) fn prove(
         .iter()
         .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNumber));
     if !has_reads
+        && !draft
+            .sites
+            .iter()
+            .any(|site| site.origin == SiteOrigin::LocalInitializer)
         && !draft
             .chunk
             .stmts
@@ -286,6 +308,56 @@ impl Proof<'_, '_> {
         ))
     }
 
+    fn check_rawget(&self, expr: &ExprPlan, state: &State) -> Result<bool, PlanError> {
+        let ExprPlan::Call { span, site } = expr else {
+            return Ok(false);
+        };
+        let site = &self.draft.sites[*site as usize];
+        if site.origin != SiteOrigin::LocalInitializer
+            || site.decision.op() != BuiltinOp::RawGetObject
+        {
+            return Ok(false);
+        }
+        let [ExprPlan::Local { binding, .. }, key] = site.args.as_slice() else {
+            unreachable!("checked rawget operands")
+        };
+        let table = &state.tables[*binding];
+        let possibilities = match key {
+            ExprPlan::Number { value, .. } => table.at(key_bits(*value)),
+            ExprPlan::Local { binding, .. } => table
+                .object_entries
+                .get(binding)
+                .copied()
+                .unwrap_or(MISSING),
+            _ => unreachable!("checked rawget key"),
+        };
+        let (at, shape) = if !table.empty_constructor {
+            (
+                site.args[0].span(),
+                "rawget string read requires a local initialized with {}",
+            )
+        } else if table.metatable {
+            (*span, "the read table may have had a metatable set")
+        } else {
+            (
+                *span,
+                match possibilities {
+                    STRING => return Ok(true),
+                    absent if absent & PRESENT == 0 => "this key is missing at the read",
+                    NUMBER => "this key holds a number at the read",
+                    OTHER => "this key holds a non-string, non-number at the read",
+                    _ => "not every path establishes a string at this key",
+                },
+            )
+        };
+        Err(error(
+            self.unit,
+            self.phase,
+            at,
+            PlanErrorKind::UnsupportedCall { shape },
+        ))
+    }
+
     fn for_limit(&self, limit: &ExprPlan, state: &State) -> Result<Option<u32>, PlanError> {
         let ExprPlan::Call { span, site } = limit else {
             return Ok(None);
@@ -309,7 +381,11 @@ impl Proof<'_, '_> {
             match stmt {
                 PlanStmt::Local { binding, value, .. } => {
                     self.check(value, state)?;
+                    let string_read = self.check_rawget(value, state)?;
                     state.bind(*binding, value);
+                    if string_read {
+                        state.locals[*binding] = Some(ExprClass::String);
+                    }
                 }
                 PlanStmt::SetLocal {
                     target: TargetPlan::Name { binding, .. },
@@ -369,6 +445,14 @@ impl Proof<'_, '_> {
                         state.tables[*owner].write(key_bits(key), class);
                     } else if state.class(key) == Some(ExprClass::Number) {
                         state.tables[*owner].maybe_write(class);
+                    } else if let ExprPlan::Local { binding, .. } = key.as_ref()
+                        && state.class(key) == Some(ExprClass::Table)
+                    {
+                        let entry = state.tables[*owner]
+                            .object_entries
+                            .entry(*binding)
+                            .or_insert(MISSING);
+                        *entry = deletion(class, *entry);
                     }
                 }
                 PlanStmt::Call {

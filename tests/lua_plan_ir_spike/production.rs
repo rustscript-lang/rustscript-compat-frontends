@@ -407,7 +407,7 @@ fn terminal_only_calls_name_their_rule_in_local_initializers() {
             "collectgarbage('count') requires a terminal return",
         ),
         (
-            "local t = {}; local k = {}; ",
+            "local t = {}; local k = 1; ",
             "rawget(t, k)",
             "rawget requires a terminal return",
         ),

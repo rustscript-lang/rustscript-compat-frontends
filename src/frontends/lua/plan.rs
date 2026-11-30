@@ -297,6 +297,7 @@ impl BuiltinOp {
             SiteOrigin::ReturnNilComparison | SiteOrigin::IfCondition => self == Self::NextIsEmpty,
             SiteOrigin::ProducerFloat => matches!(self, Self::RawLen | Self::CollectGarbageCollect),
             SiteOrigin::ForLimit => self == Self::RawLen,
+            SiteOrigin::LocalInitializer => self == Self::RawGetObject,
         }
     }
 }
@@ -757,6 +758,8 @@ pub enum SiteOrigin {
     ProducerFloat,
     /// A `rawlen(table)` site whose exact result is required at a for header.
     ForLimit,
+    /// A raw lookup whose result must be proved to be a string.
+    LocalInitializer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1100,6 +1103,7 @@ pub enum BindingKindPlan {
     TableLocal,
     UserdataLocal,
     ScalarLocal(ScalarClass),
+    RawGetStringLocal,
 }
 
 /// The scalar value classes a local may hold. A scalar local is a guest value
@@ -1121,7 +1125,10 @@ impl BindingKindPlan {
 
     /// A binding that can be read as an ordinary Lua value.
     pub fn is_guest_value(self) -> bool {
-        matches!(self, Self::TableLocal | Self::ScalarLocal(_))
+        matches!(
+            self,
+            Self::TableLocal | Self::ScalarLocal(_) | Self::RawGetStringLocal
+        )
     }
 }
 
@@ -1857,7 +1864,7 @@ struct Planner<'a, 'u> {
     /// need a lowering certification does not model yet.
     if_depth: u32,
     loop_seen: Option<LoopKind>,
-    allow_number_read: bool,
+    allow_typed_table_reads: bool,
     max_roots: u32,
     ignored_slot_charged: bool,
 }
@@ -2122,7 +2129,7 @@ fn build_draft<'u>(
     let max_roots = profile.caps.collection_roots.min(S1A_ROOT_SLOTS);
     scan_shadowed_builtin_calls(unit, profile)?;
     let mut planner = Planner::new(unit, catalog, profile, max_roots);
-    planner.allow_number_read = true;
+    planner.allow_typed_table_reads = true;
     let chunk = planner.plan_block(&unit.chunk().body, true)?;
     let trips = prove_bounded_while(unit, &chunk, Phase::Plan)?;
     validate_ignored_slot_declaration(unit, &chunk, Phase::Plan)?;
@@ -2250,7 +2257,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             block_depth: 0,
             if_depth: 0,
             loop_seen: None,
-            allow_number_read: false,
+            allow_typed_table_reads: false,
             max_roots,
             ignored_slot_charged: false,
         }
@@ -2399,7 +2406,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                     _ => self.plan_local_initializer(initializer)?,
                 };
                 self.add_plan_node(*span)?;
-                let kind = binding_kind_for(&value).ok_or_else(|| {
+                let kind = binding_kind_for(&value, &self.sites).ok_or_else(|| {
                     // No planner admission reaches here: `plan_local_initializer`
                     // refuses every non-fresh shape first. The refusal exists so
                     // that widening the initializer set, or a forged draft, gets
@@ -2886,7 +2893,8 @@ impl<'a, 'u> Planner<'a, 'u> {
                     BindingKindPlan::ScalarLocal(ScalarClass::Number) => {
                         self.plan_local_name(*span, name)
                     }
-                    BindingKindPlan::ScalarLocal(ScalarClass::String) => {
+                    BindingKindPlan::ScalarLocal(ScalarClass::String)
+                    | BindingKindPlan::RawGetStringLocal => {
                         Err(self.unsupported_expr(*span, "number operand is a string local"))
                     }
                     BindingKindPlan::ScalarLocal(ScalarClass::Bool) => {
@@ -2952,7 +2960,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             return Ok(None);
         };
         let span = expr.span();
-        if !self.allow_number_read {
+        if !self.allow_typed_table_reads {
             return Err(self.unsupported_expr(span, number_read::POSITION));
         }
         let ast::Expr::Name {
@@ -3040,8 +3048,8 @@ impl<'a, 'u> Planner<'a, 'u> {
             return self.plan_table_literal(expr);
         };
         if name.bytes != b"newproxy" {
-            // Only refine the refusal for these direct builtin calls. Do not
-            // plan them or run the terminal-return operand checks here.
+            // Select the checked rawget form here; other direct builtin
+            // calls keep their existing initializer refusals.
             if let [
                 ast::Suffix::Call {
                     args: ast::Args::List(list),
@@ -3058,7 +3066,20 @@ impl<'a, 'u> Planner<'a, 'u> {
                     (b"collectgarbage", [ast::Expr::String { bytes, .. }]) if bytes == b"count" => {
                         Some(COUNT_TERMINAL_RETURN)
                     }
-                    (b"rawget", [_, _]) => Some(RAWGET_TERMINAL_RETURN),
+                    (b"rawget", [_, key]) => {
+                        let object_local = self
+                            .unit
+                            .use_at(key.span())
+                            .and_then(|site| site.binding)
+                            .and_then(|id| self.bindings.get(id))
+                            .is_some_and(|local| local.kind.is_table());
+                        if self.allow_typed_table_reads
+                            && (number_read::decimal_key(key).is_some() || object_local)
+                        {
+                            return self.plan_call_expr(expr, SiteOrigin::LocalInitializer);
+                        }
+                        Some(RAWGET_TERMINAL_RETURN)
+                    }
                     (b"rawequal", [_, _]) => Some(RAWEQUAL_TERMINAL_RETURN),
                     _ => None,
                 };
@@ -3366,7 +3387,8 @@ impl<'a, 'u> Planner<'a, 'u> {
                     "userdata local is not a number assignment target",
                 ));
             }
-            BindingKindPlan::ScalarLocal(ScalarClass::String) => {
+            BindingKindPlan::ScalarLocal(ScalarClass::String)
+            | BindingKindPlan::RawGetStringLocal => {
                 return Err(self.unsupported_target(
                     target_span,
                     "string local is not a number assignment target",
@@ -3436,7 +3458,8 @@ impl<'a, 'u> Planner<'a, 'u> {
                     Some(BindingKindPlan::ScalarLocal(ScalarClass::Number)) => {
                         "number local assignment value must be a decimal number literal, not a number local"
                     }
-                    Some(BindingKindPlan::ScalarLocal(ScalarClass::String)) => {
+                    Some(BindingKindPlan::ScalarLocal(ScalarClass::String))
+                    | Some(BindingKindPlan::RawGetStringLocal) => {
                         "number local assignment value must be a decimal number literal, not a string local"
                     }
                     Some(BindingKindPlan::ScalarLocal(ScalarClass::Bool)) => {
@@ -3686,7 +3709,16 @@ impl<'a, 'u> Planner<'a, 'u> {
             span: *callee_span,
             name: spelling.clone(),
         };
-        let args = if rule.op == BuiltinOp::UserdataRawEqualNumber {
+        let args = if origin == SiteOrigin::LocalInitializer
+            && let [owner, key] = list.exprs.as_slice()
+            && let Some(value) = number_read::decimal_key(key)
+        {
+            let owner = self.plan_value(owner)?;
+            let span = key.span();
+            self.add_ast(span)?;
+            self.add_plan_node(span)?;
+            vec![owner, ExprPlan::Number { span, value }]
+        } else if rule.op == BuiltinOp::UserdataRawEqualNumber {
             let [index, userdata] = list.exprs.as_slice() else {
                 return Err(self.err(
                     *span,
@@ -3740,7 +3772,7 @@ impl<'a, 'u> Planner<'a, 'u> {
         // naming it.
         if origin != SiteOrigin::ForLimit
             && let Some((operand_span, shape)) =
-                site_receiver_refusal(&self.bindings, rule.op, &args)
+                site_receiver_refusal(&self.bindings, rule.op, origin, &args)
         {
             return Err(self.unsupported_call(operand_span, shape));
         }
@@ -3774,7 +3806,9 @@ impl<'a, 'u> Planner<'a, 'u> {
                         },
                     ));
                 }
-                if !args.iter().all(|arg| is_table_local(&self.bindings, arg)) {
+                if !is_table_local(&self.bindings, &args[0])
+                    || !rawget_key_admitted(&self.bindings, origin, &args[1])
+                {
                     return Err(self.unsupported_call(*span, "rawget requires two table locals"));
                 }
             }
@@ -3932,15 +3966,11 @@ impl<'a, 'u> Planner<'a, 'u> {
                 site,
             });
         }
-        // A bare number local is the one non-call return the subset admits.
-        // `ReturnScalar` accepts a `Float`, and this is the only observable
-        // channel a number has here, so without this branch an assignment to a
-        // number local would be invisible. Every other name class installs a
-        // value `ReturnScalar` must not observe, so the return rule refuses it
-        // here rather than letting `plan_call_expr`'s call-shaped diagnostic
-        // stand in for the class the name actually carries.
+        // Only number locals and checked rawget string locals can be
+        // observed through a bare name. General string returns stay outside
+        // this subset.
         if let ast::Expr::Name { span, name } = expr {
-            let number_local = self
+            let returnable = self
                 .unit
                 .use_at(*span)
                 .and_then(|use_site| use_site.binding)
@@ -3949,9 +3979,10 @@ impl<'a, 'u> Planner<'a, 'u> {
                     matches!(
                         binding.kind,
                         BindingKindPlan::ScalarLocal(ScalarClass::Number)
+                            | BindingKindPlan::RawGetStringLocal
                     )
                 });
-            if number_local {
+            if returnable {
                 let value = self.plan_local_name(*span, name)?;
                 // The seal rereads the same predicate in `mark_block_calls`,
                 // so the planner's own admission and the draft's re-derivation
@@ -4928,8 +4959,16 @@ fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
                 },
             ] = steps.as_slice()
             {
-                for arg in &list.exprs {
-                    ast_expr_shape(arg, out);
+                for (index, arg) in list.exprs.iter().enumerate() {
+                    if index == 1
+                        && matches!(base.as_ref(), ast::Expr::Name { name, .. } if name.bytes == b"rawget")
+                        && matches!(arg, ast::Expr::Unary { .. })
+                        && let Some(value) = number_read::decimal_key(arg)
+                    {
+                        out.push((NodeKind::ExprNumber(value.to_bits()), arg.span()));
+                    } else {
+                        ast_expr_shape(arg, out);
+                    }
                 }
             }
         }
@@ -5295,13 +5334,19 @@ fn validate_bindings(
 ///
 /// Both the planning pass and the seal re-derivation call this, so the two
 /// cannot drift. The admitted initializers are the empty constructor,
-/// `newproxy(false)` and the four scalar literals plus one `+` over numbers.
-/// Every other shape installs no fresh value — an alias copies a binding, and
-/// a call result is not a declaration value — so it answers `None` and the
-/// caller refuses. The per-variant enumeration is deliberate: a new `ExprPlan`
-/// variant must be classified here, not fall into a wildcard.
-fn binding_kind_for(value: &ExprPlan) -> Option<BindingKindPlan> {
+/// `newproxy(false)`, scalar literals, admitted arithmetic, and checked table
+/// reads. Only the rawget initializer call has a proved scalar class; other
+/// call results and binding aliases are not admitted here.
+fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindPlan> {
     match value {
+        ExprPlan::Call { site, .. }
+            if sites.get(*site as usize).is_some_and(|site| {
+                site.origin == SiteOrigin::LocalInitializer
+                    && site.decision.op() == BuiltinOp::RawGetObject
+            }) =>
+        {
+            Some(BindingKindPlan::RawGetStringLocal)
+        }
         ExprPlan::Table { .. } | ExprPlan::NumericList { .. } => Some(BindingKindPlan::TableLocal),
         ExprPlan::AllocUserdataLocal { .. } => Some(BindingKindPlan::UserdataLocal),
         ExprPlan::Number { .. }
@@ -5351,28 +5396,18 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
     }
 }
 
-/// The one return rule: `ReturnScalar` observes a number local or a call.
-///
-/// The host answers `Float`, `String`, `Bool` and `Null` from `return_scalar`
-/// and its schema for the operand is `Unknown`, so schema validation cannot
-/// tell those classes apart. This rule therefore constrains the *operand form*,
-/// not the class of the value that reaches the stack: a call or a nil
-/// comparison is admitted without inspecting what it returns, so
-/// `return rawget(t, k)` yields a string and `return rawequal(...)` a boolean,
-/// and neither is a defect — no part of the system consumes a promise about a
-/// chunk's return class. Only the local form is class-checked, because a
-/// local's class is known and the subset's single promised observable is a
-/// number local's value; without that check a forged draft could return a
-/// string local through the number-local arm.
-///
-/// Both walks call this: the planner after `plan_local_name`, and the seal's
-/// `mark_block_calls` before it marks the finishing `ReturnScalar`.
+/// `ReturnScalar` transports several scalar classes. For a bare local,
+/// admission is narrower: a number or a string from a checked raw lookup.
+/// The planner and `mark_block_calls` both use this rule.
 fn return_value_admitted(bindings: &[BindingPlan], value: &ExprPlan) -> bool {
     match value {
         ExprPlan::NextIsEmpty { .. } | ExprPlan::Call { .. } => true,
         ExprPlan::Local { binding, .. } => matches!(
             bindings.get(*binding).map(|binding| binding.kind),
-            Some(BindingKindPlan::ScalarLocal(ScalarClass::Number))
+            Some(
+                BindingKindPlan::ScalarLocal(ScalarClass::Number)
+                    | BindingKindPlan::RawGetStringLocal
+            )
         ),
         _ => false,
     }
@@ -5397,7 +5432,7 @@ fn declare_walk(
                         },
                     ));
                 }
-                let expected = binding_kind_for(value);
+                let expected = binding_kind_for(value, &draft.sites);
                 if expected != Some(draft.bindings[*binding].kind)
                     || draft.unit.resolution().bindings[*binding].kind
                         != resolve::BindingKind::Local
@@ -5727,7 +5762,8 @@ fn expr_class(bindings: &[BindingPlan], expr: &ExprPlan) -> Option<ExprClass> {
             BindingKindPlan::TableLocal => ExprClass::Table,
             BindingKindPlan::UserdataLocal => ExprClass::Userdata,
             BindingKindPlan::ScalarLocal(ScalarClass::Number) => ExprClass::Number,
-            BindingKindPlan::ScalarLocal(ScalarClass::String) => ExprClass::String,
+            BindingKindPlan::ScalarLocal(ScalarClass::String)
+            | BindingKindPlan::RawGetStringLocal => ExprClass::String,
             BindingKindPlan::ScalarLocal(ScalarClass::Bool) => ExprClass::Bool,
             BindingKindPlan::ScalarLocal(ScalarClass::Nil) => ExprClass::Nil,
         }),
@@ -5883,6 +5919,7 @@ fn value_scalar_class(bindings: &[BindingPlan], value: &ExprPlan) -> Option<Scal
         ExprPlan::Nil { .. } => Some(ScalarClass::Nil),
         ExprPlan::Local { binding, .. } => match bindings.get(*binding)?.kind {
             BindingKindPlan::ScalarLocal(class) => Some(class),
+            BindingKindPlan::RawGetStringLocal => Some(ScalarClass::String),
             BindingKindPlan::TableLocal | BindingKindPlan::UserdataLocal => None,
         },
         _ => None,
@@ -5953,7 +5990,8 @@ fn receiver_class(bindings: &[BindingPlan], operand: &ExprPlan) -> Option<Receiv
             BindingKindPlan::TableLocal => ReceiverClass::Table,
             BindingKindPlan::UserdataLocal => ReceiverClass::Userdata,
             BindingKindPlan::ScalarLocal(ScalarClass::Number) => ReceiverClass::Number,
-            BindingKindPlan::ScalarLocal(ScalarClass::String) => ReceiverClass::String,
+            BindingKindPlan::ScalarLocal(ScalarClass::String)
+            | BindingKindPlan::RawGetStringLocal => ReceiverClass::String,
             BindingKindPlan::ScalarLocal(ScalarClass::Bool) => ReceiverClass::Bool,
             BindingKindPlan::ScalarLocal(ScalarClass::Nil) => ReceiverClass::Nil,
         }),
@@ -6033,6 +6071,12 @@ fn for_limit_receiver(
     })
 }
 
+fn rawget_key_admitted(bindings: &[BindingPlan], origin: SiteOrigin, key: &ExprPlan) -> bool {
+    is_table_local(bindings, key)
+        || (origin == SiteOrigin::LocalInitializer
+            && matches!(key, ExprPlan::Number { value, .. } if value.is_finite()))
+}
+
 fn literal_mode(args: &[ExprPlan]) -> Option<&str> {
     match args.first() {
         Some(ExprPlan::String { value, .. }) => Some(value),
@@ -6048,6 +6092,7 @@ fn literal_mode(args: &[ExprPlan]) -> Option<&str> {
 fn site_receiver_refusal(
     bindings: &[BindingPlan],
     op: BuiltinOp,
+    origin: SiteOrigin,
     args: &[ExprPlan],
 ) -> Option<(ast::Span, &'static str)> {
     let positions: &[(TablePosition, &ExprPlan)] = match (op, args) {
@@ -6056,6 +6101,9 @@ fn site_receiver_refusal(
             (TablePosition::MetatableTarget, target),
         ],
         (BuiltinOp::RawLen, [value]) => &[(TablePosition::RawLenOperand, value)],
+        (BuiltinOp::RawGetObject, [owner, _]) if origin == SiteOrigin::LocalInitializer => {
+            &[(TablePosition::RawGetOwner, owner)]
+        }
         (BuiltinOp::RawGetObject, [owner, key]) => &[
             (TablePosition::RawGetOwner, owner),
             (TablePosition::RawGetKey, key),
@@ -7102,7 +7150,7 @@ fn validate_sites_and_calls(
         // reaching the host or surfacing as a whole-site shape mismatch.
         if site.origin != SiteOrigin::ForLimit
             && let Some((operand_span, shape)) =
-                site_receiver_refusal(&draft.bindings, op, &site.args)
+                site_receiver_refusal(&draft.bindings, op, site.origin, &site.args)
         {
             return Err(error(
                 unit,
@@ -7129,7 +7177,8 @@ fn validate_sites_and_calls(
             (BuiltinOp::RawLen, [_]) if site.origin == SiteOrigin::ForLimit => true,
             (BuiltinOp::RawLen, [ExprPlan::Local { .. }]) => true,
             (BuiltinOp::RawGetObject, [owner, key]) => {
-                is_table_local(&draft.bindings, owner) && is_table_local(&draft.bindings, key)
+                is_table_local(&draft.bindings, owner)
+                    && rawget_key_admitted(&draft.bindings, site.origin, key)
             }
             (BuiltinOp::NextIsEmpty, [owner]) => is_table_local(&draft.bindings, owner),
             (
@@ -7404,6 +7453,19 @@ fn mark_block_calls(
                     *call,
                     HostOrigin::Compiler(CompilerOp::ReadNumber),
                     *span,
+                )?;
+            }
+            PlanStmt::Local {
+                value: ExprPlan::Call { site, span },
+                ..
+            } => {
+                mark_source_call(
+                    unit,
+                    draft,
+                    next,
+                    *site,
+                    *span,
+                    SiteOrigin::LocalInitializer,
                 )?;
             }
             // A scalar initializer installs a guest value with no host call, so

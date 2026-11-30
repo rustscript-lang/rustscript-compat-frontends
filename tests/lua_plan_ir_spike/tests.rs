@@ -1471,6 +1471,110 @@ const NUMBER_READ_ARITHMETIC: &str = include_str!("../fixtures/luajit/strict-num
 const NUMBER_READ_FORWARDING: &str = include_str!("../fixtures/luajit/strict-number-read/anti-forwarding.lua");
 const NUMBER_READ_HOST: &str = "lua_internal::read_number";
 
+const RAWGET_STRING_WITNESS: &str = "local t = {}\nlocal k1 = {}\nlocal k2 = {}\nt[k1] = 'left'\nt[k2] = 'tail'\nlocal a = rawget(t, k1)\nlocal b = rawget(t, k2)\nreturn a\n";
+
+#[test]
+fn rawget_string_local_returns_the_first_object_key_value() {
+    assert_eq!(run_value(RAWGET_STRING_WITNESS), Value::string("left"));
+}
+
+#[test]
+fn rawget_string_local_proves_numeric_key_writes_in_order() {
+    for (body, value) in [
+        ("t[1] = {}; local s = 'ok'; t[1] = s", "ok"),
+        ("t[1] = 'zero'; for i = 2, 1 do t[1] = 5 end", "zero"),
+        ("for i = 1, 2 do t[i] = 'loop' end", "loop"),
+        ("t[1] = 'before'; local n = 0; if n < 1 then t[1] = 'after' end", "after"),
+    ] {
+        let source = format!("local t = {{}}; {body}; local s = rawget(t, 1); return s");
+        assert_eq!(run_value(&source), Value::string(value));
+    }
+}
+
+#[test]
+fn rawget_string_local_refuses_unproved_keys_at_the_lookup() {
+    for (body, key, shape) in [
+        ("", "1", "this key is missing at the read"),
+        ("t[1] = 'old'; t[1] = nil", "1", "this key is missing at the read"),
+        ("t[1] = 5", "1", "this key holds a number at the read"),
+        ("t[1] = {}", "1", "this key holds a non-string, non-number at the read"),
+        ("local u = newproxy(false); t[1] = u", "1", "this key holds a non-string, non-number at the read"),
+        ("local n = 0; if n < 1 then t[1] = 'maybe' end", "1", "not every path establishes a string at this key"),
+        ("t[1] = 'old'; local n = 1; t[n] = nil", "1", "not every path establishes a string at this key"),
+        ("local n = 1; t[1] = 'old'", "n", "rawget requires a terminal return"),
+        ("local m = {}; setmetatable(t, m); t[1] = 'old'", "1", "the read table may have had a metatable set"),
+        ("local k = {}; local v = {}; t[k] = 'old'; t[k] = v", "k", "this key holds a non-string, non-number at the read"),
+    ] {
+        let call = format!("rawget(t, {key})");
+        let source = format!("local t = {{}}; {body}; local s = {call}; return s");
+        let error = seal_refusal(&source);
+        let start = span_of(&source, &call);
+        assert_eq!(error.phase, Phase::Plan, "{source}");
+        assert_eq!((error.span.start, error.span.end), (start, start + call.len() as u32), "{source}");
+        assert_eq!(error.kind, PlanErrorKind::UnsupportedCall { shape }, "{source}");
+    }
+}
+
+#[test]
+fn rawget_string_local_seal_rederives_the_written_key() {
+    let source = "local t = {}; t[1] = 's'; local s = rawget(t, 1); return s";
+    let error = corruption_error(source, plan::DraftCorruption::NumberReadMovesWriteToAnotherKey);
+    let start = span_of(source, "rawget(t, 1)");
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!((error.span.start, error.span.end), (start, start + 12));
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedCall { shape: "this key is missing at the read" });
+}
+
+#[test]
+fn rawget_string_local_reads_the_replacement_from_the_heap() {
+    use crate::heap::{GuestClass, LuaHeap};
+
+    let source = RAWGET_STRING_WITNESS.replace("return a", "return b");
+    let program = compile_source(&source);
+    let read = import_index(&program, "lua_internal::raw_get_object");
+    let instruction = decode_vmbc(&program.code);
+    let calls = instruction.iter().filter(|(_, op, args)| {
+        *op == vm::OpCode::Call && call_import(args) == read
+    }).collect::<Vec<_>>();
+    let [(_, _, first_args), (ip, _, second_args)] = calls[..] else {
+        panic!("expected two rawget calls")
+    };
+    assert_eq!((first_args[2], second_args[2]), (2, 2));
+    assert_eq!(run_value(&source), Value::string("tail"));
+
+    let mut registry = HostFunctionRegistry::empty();
+    host_owner::register(&mut registry).unwrap();
+    let mut paused = (1..=96).find_map(|fuel| {
+        let mut vm = Vm::new(program.clone());
+        registry.bind_vm_cached(&mut vm).unwrap();
+        host_owner::install(&mut vm, host_owner::Collection::Enabled).unwrap();
+        vm.set_fuel_check_interval(1).unwrap();
+        vm.set_fuel(fuel);
+        if vm.run().unwrap() == VmStatus::Yielded && vm.ip() == *ip {
+            assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+            Some(vm)
+        } else {
+            None
+        }
+    }).expect("yield immediately before the second rawget");
+    assert_eq!(paused.call_depth(), 0);
+    let [owner, key] = paused.stack() else { panic!("rawget operands not staged") };
+    let (owner, key) = (owner.clone(), key.clone());
+    {
+        let mut host = paused.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        let (GuestClass::Table(owner), GuestClass::Table(key)) =
+            (heap.guest_class(&owner), heap.guest_class(&key)) else {
+            panic!("rawget operands must be issued tables")
+        };
+        assert_eq!(heap.object_value(owner, key).unwrap(), Value::string("tail"));
+        heap.set_object_scalar(owner, key, Value::string("swap")).unwrap();
+    }
+    paused.set_fuel(1_000);
+    assert_eq!(paused.run().unwrap(), VmStatus::Halted);
+    assert_eq!(paused.stack(), &[Value::string("swap")]);
+}
+
 #[test]
 fn numeric_table_read_after_native_loop_preserves_values_and_call_order() {
     let source = NUMBER_READ_ARITHMETIC;

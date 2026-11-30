@@ -4105,6 +4105,17 @@ fn read_number(host: &HostContext<'_>, owner: &Value, key: f64) -> Result<Value,
 fn raw_get_object(host: &HostContext<'_>, owner: &Value, key: &Value) -> Result<Value, VmError> {
     let heap = checked_heap(host)?;
     let owner = checked_object_operand(heap, owner, "rawget owner")?;
+    // Only the proven initializer path dispatches a numeric operand. Keep
+    // the established object-key string-or-nil contract and import schema.
+    if let Value::Float(key) = key {
+        if !key.is_finite() {
+            return Err(fault("numeric rawget requires a finite key"));
+        }
+        return match heap.number_value(owner, *key).map_err(heap_fault)? {
+            result @ Value::String(_) => Ok(result),
+            _ => Err(fault("numeric rawget requires a stored string")),
+        };
+    }
     let key = checked_object_operand(heap, key, "rawget key")?;
     match heap.object_value(owner, key).map_err(heap_fault)? {
         result @ (Value::String(_) | Value::Null) => Ok(result),
