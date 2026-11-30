@@ -3794,18 +3794,13 @@ fn prove_bounded_while(unit: &Unit<'_>, chunk: &BlockPlan, phase: Phase) -> Resu
     };
     let mut loop_parts = None;
     for (index, stmt) in chunk.stmts.iter().enumerate() {
-        match stmt {
-            PlanStmt::While { span, cond, body } => {
-                if loop_parts.replace((index, *span, cond, body)).is_some() {
-                    return Err(stmt_error(*span, "second while in chunk"));
-                }
-            }
-            PlanStmt::Do { block, .. } | PlanStmt::If { body: block, .. } => {
-                if let Some(span) = nested_while(block) {
-                    return Err(stmt_error(span, "while must be at chunk top level"));
-                }
-            }
-            _ => {}
+        if let Some(span) = nested_while(stmt) {
+            return Err(stmt_error(span, "while must be at chunk top level"));
+        }
+        if let PlanStmt::While { span, cond, body } = stmt
+            && loop_parts.replace((index, *span, cond, body)).is_some()
+        {
+            return Err(stmt_error(*span, "second while in chunk"));
         }
     }
     let Some((index, span, cond, body)) = loop_parts else {
@@ -3868,11 +3863,17 @@ fn prove_bounded_while(unit: &Unit<'_>, chunk: &BlockPlan, phase: Phase) -> Resu
     Ok(())
 }
 
-fn nested_while(block: &BlockPlan) -> Option<ast::Span> {
-    block.stmts.iter().find_map(|stmt| match stmt {
+/// Find the first while below this statement, excluding the statement itself.
+fn nested_while(stmt: &PlanStmt) -> Option<ast::Span> {
+    let block = match stmt {
+        PlanStmt::Do { block, .. }
+        | PlanStmt::If { body: block, .. }
+        | PlanStmt::While { body: block, .. } => block,
+        _ => return None,
+    };
+    block.stmts.iter().find_map(|child| match child {
         PlanStmt::While { span, .. } => Some(*span),
-        PlanStmt::Do { block, .. } | PlanStmt::If { body: block, .. } => nested_while(block),
-        _ => None,
+        _ => nested_while(child),
     })
 }
 
@@ -6966,6 +6967,7 @@ pub enum DraftCorruption {
     ReturnLocalClass(BindingId),
     NumericLtOperandBinding(BindingId),
     WhileIncrementZero,
+    WhileNested,
     // Point a declaration's initializer at an earlier local, keeping the
     // literal's span and the node count. The declaration walk reaches the
     // initializer classifier with a shape no planner admission builds, so only
@@ -7353,6 +7355,23 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                 panic!("fixture step literal");
             };
             *value = 0.0;
+        }
+        DraftCorruption::WhileNested => {
+            let outer = draft
+                .chunk
+                .stmts
+                .iter_mut()
+                .find(|stmt| matches!(stmt, PlanStmt::While { .. }))
+                .expect("fixture while");
+            let mut inner = outer.clone();
+            let PlanStmt::While { body, .. } = outer else {
+                unreachable!();
+            };
+            let PlanStmt::While { span, .. } = &mut inner else {
+                unreachable!();
+            };
+            *span = body.stmts[0].span();
+            body.stmts.push(inner);
         }
         DraftCorruption::AliasInitializer => {
             // The first declaration's binding is the alias target; the second

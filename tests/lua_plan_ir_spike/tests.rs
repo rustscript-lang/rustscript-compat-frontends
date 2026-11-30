@@ -883,6 +883,21 @@ fn bounded_while_seal_rejects_a_forged_nonprogressing_increment() {
 }
 
 #[test]
+fn bounded_while_seal_refuses_a_forged_inner_loop_at_its_span() {
+    let source = "local n = 0\nwhile n < 3 do n = n + 1 end\nreturn n\n";
+    let error = corruption_error(source, plan::DraftCorruption::WhileNested);
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedStatement {
+            shape: "while must be at chunk top level"
+        },
+    );
+    let nested = span_of(source, "n = n + 1");
+    assert_eq!((error.span.start, error.span.end), (nested, nested + 9));
+}
+
+#[test]
 fn ignored_slot_seal_names_the_while_owner_at_the_later_discard() {
     let source = "local t = {}\nlocal n = 0\nwhile n < 3 do n = n + 1 end\nsetmetatable(t, t)\nrawlen(t)\nreturn n\n";
     assert_eq!(run_value(source), Value::Float(3.0));
