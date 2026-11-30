@@ -1648,7 +1648,7 @@ fn pkey151_object_key_get_converts_once() {
 #[test]
 fn primitive_key151_call_common_cleanup_guest_regressions() {
     public_true(
-        r#"var key={n:0,toString:function(){"use strict";this.n=this.n+1;return "m";}};var o={m:function(){"use strict";return this.tag;},tag:5};var r=o[key]();r===5&&o.tag===5&&key.n===1;"#,
+        r#"var key={n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "m";},valueOf:function(){"use strict";this.n=9;return "other";}};var o={m:function(){"use strict";return this.tag;},tag:5,other:function(){return 9;}};var r=o[key]();r===5&&o.tag===5&&key.n===1;"#,
     );
     public_true(
         r#"function f(){var key={toString:function(){throw "k";}};var o={m:function(){return 1;}};var x="s";var seen="";var n=0;try{o[key](x="a");}catch(e){seen=e;}finally{n=n+1;}return x==="s"&&seen==="k"&&n===1;}f();"#,
@@ -1668,21 +1668,21 @@ fn primitive_key151_known_throw_initializer_guest_regressions() {
 #[test]
 fn pkey151_object_key_put_value_once() {
     public_true(
-        r#"var key={n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}};var o={};var r=(o[key]=7);var s=o.x;r===7&&s===7&&key.n===1;"#,
+        r#"var key={n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}};var o={other:11};var r=(o[key]=7);var s=o.x;r===7&&s===7&&o.other===11&&key.n===1;"#,
     );
 }
 
 #[test]
 fn pkey151_object_key_delete_once() {
     public_true(
-        r#"var key={n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}};var o={x:7};var r=delete o[key];r===true&&o.x===void 0&&key.n===1;"#,
+        r#"var key={n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}};var o={x:7,other:11};var r=delete o[key];r===true&&o.x===void 0&&o.other===11&&key.n===1;"#,
     );
 }
 
 #[test]
 fn pkey151_object_key_in_once() {
     public_true(
-        r#"var key={n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}};var o={x:1};var r=key in o;r===true&&o.x===1&&key.n===1;"#,
+        r#"var key={n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}};var o={x:1};var r=key in o;r===true&&o.x===1&&key.n===1;"#,
     );
 }
 
@@ -1695,21 +1695,21 @@ fn pkey151_object_key_unsupported_keys_still_refused() {
 #[test]
 fn pkey151_object_key_compound_once() {
     public_true(
-        r#"var key={n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}};var o={x:7};var r=(o[key]+=2);r===9&&o.x===9&&key.n===1;"#,
+        r#"var key={n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}};var o={x:7,other:11};var r=(o[key]+=2);r===9&&o.x===9&&o.other===11&&key.n===1;"#,
     );
 }
 
 #[test]
 fn pkey151_object_key_postfix_update_once() {
     public_true(
-        r#"var key={n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}};var o={x:7};var r=o[key]++;r===7&&o.x===8&&key.n===1;"#,
+        r#"var key={n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}};var o={x:7,other:11};var r=o[key]++;r===7&&o.x===8&&o.other===11&&key.n===1;"#,
     );
 }
 
 #[test]
 fn pkey151_object_key_prefix_update_once() {
     public_true(
-        r#"var key={n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}};var o={x:7};var r=++o[key];r===8&&o.x===8&&key.n===1;"#,
+        r#"var key={n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}};var o={x:7,other:11};var r=++o[key];r===8&&o.x===8&&o.other===11&&key.n===1;"#,
     );
 }
 
@@ -1763,21 +1763,21 @@ fn pkey151_object_key_method_throw_no_fallback() {
 #[test]
 fn pkey151_object_key_nullish_put_no_conversion_rhs() {
     public_true(
-        r#"function f(){var key={n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}};var x="s";var seen=false;try{null[key]=(x="a");}catch(e){seen=e.name==="TypeError";}return seen&&key.n===0&&x==="s";}f();"#,
+        r#"function f(){var key={n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}};var x="s";var seen=false;try{null[key]=(x="a");}catch(e){seen=e.name==="TypeError";}return seen&&key.n===0&&x==="s";}f();"#,
     );
 }
 
 #[test]
 fn pkey151_object_key_in_number_rhs_no_conversion() {
     public_true(
-        r#"function f(){var key={n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}};var seen=false;try{key in 5;}catch(e){seen=e.name==="TypeError";}return seen&&key.n===0;}f();"#,
+        r#"function f(){var key={n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}};var seen=false;try{key in 5;}catch(e){seen=e.name==="TypeError";}return seen&&key.n===0;}f();"#,
     );
 }
 
 #[test]
 fn pkey151_object_key_in_null_rhs_no_conversion() {
     public_true(
-        r#"function f(){var key={n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}};var seen=false;try{key in null;}catch(e){seen=e.name==="TypeError";}return seen&&key.n===0;}f();"#,
+        r#"function f(){var key={n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}};var seen=false;try{key in null;}catch(e){seen=e.name==="TypeError";}return seen&&key.n===0;}f();"#,
     );
 }
 
@@ -1819,14 +1819,14 @@ fn pkey151_object_key_undefined_get_no_conversion() {
 #[test]
 fn pkey151_object_key_base_getter_call_skips_args() {
     public_true(
-        r#"function f(){var key={n:0,toString:function(){"use strict";this.n=this.n+1;return "m";}};var o={n:0,get m(){"use strict";this.n=this.n+1;throw "g";}};var x="s";var seen=false;var fin=0;try{o[key](x="a");}catch(e){seen=e==="g";}finally{fin=fin+1;}return seen&&key.n===1&&o.n===1&&x==="s"&&fin===1;}f();"#,
+        r#"function f(){var key={n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "m";},valueOf:function(){"use strict";this.n=9;return "other";}};var o={n:0,get m(){"use strict";this.n=this.n+1;throw "g";}};var x="s";var seen=false;var fin=0;try{o[key](x="a");}catch(e){seen=e==="g";}finally{fin=fin+1;}return seen&&key.n===1&&o.n===1&&x==="s"&&fin===1;}f();"#,
     );
 }
 
 #[test]
 fn pkey151_object_key_base_getter_compound_skips_rhs() {
     public_true(
-        r#"function f(){var key={n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}};var o={n:0,get x(){"use strict";this.n=this.n+1;throw "g";}};var x="s";var seen=false;var fin=0;try{o[key]+=(x="a");}catch(e){seen=e==="g";}finally{fin=fin+1;}return seen&&key.n===1&&o.n===1&&x==="s"&&fin===1;}f();"#,
+        r#"function f(){var key={n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}};var o={n:0,get x(){"use strict";this.n=this.n+1;throw "g";}};var x="s";var seen=false;var fin=0;try{o[key]+=(x="a");}catch(e){seen=e==="g";}finally{fin=fin+1;}return seen&&key.n===1&&o.n===1&&x==="s"&&fin===1;}f();"#,
     );
 }
 
@@ -1838,7 +1838,7 @@ fn pkey151_object_key_sloppy_original_default_get_is_undefined() {
 #[test]
 fn pkey151_dynamic_object_key_get_converts_once() {
     public_true(
-        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}});var o={x:7};var r=o[key];r===7&&key.n===1;"#,
+        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}});var o={x:7,other:9};var r=o[key];r===7&&key.n===1;"#,
     );
 }
 
@@ -1883,55 +1883,55 @@ fn pkey151_catch_object_key_get_is_undefined() {
 #[test]
 fn pkey151_dynamic_object_key_a_put_once() {
     public_true(
-        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}});var o={};var r=(o[key]=7);r===7&&o.x===7&&key.n===1;"#,
+        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}});var o={other:11};var r=(o[key]=7);r===7&&o.x===7&&o.other===11&&key.n===1;"#,
     );
 }
 
 #[test]
 fn pkey151_dynamic_object_key_a_call_once() {
     public_true(
-        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n+1;return "m";}});var o={m:function(){"use strict";return this.mark;},mark:5};var r=o[key]();r===5&&o.mark===5&&key.n===1;"#,
+        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "m";},valueOf:function(){"use strict";this.n=9;return "other";}});var o={m:function(){"use strict";return this.mark;},mark:5,other:function(){return 9;}};var r=o[key]();r===5&&o.mark===5&&key.n===1;"#,
     );
 }
 
 #[test]
 fn pkey151_dynamic_object_key_a_delete_once() {
     public_true(
-        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}});var o={x:7};var r=delete o[key];r===true&&o.x===void 0&&!("x" in o)&&key.n===1;"#,
+        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}});var o={x:7,other:11};var r=delete o[key];r===true&&o.x===void 0&&!("x" in o)&&o.other===11&&key.n===1;"#,
     );
 }
 
 #[test]
 fn pkey151_dynamic_object_key_a_in_once() {
     public_true(
-        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}});var o={x:1};var r=key in o;r===true&&o.x===1&&key.n===1;"#,
+        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}});var o={x:1};var r=key in o;r===true&&o.x===1&&key.n===1;"#,
     );
 }
 
 #[test]
 fn pkey151_dynamic_object_key_b_compound_once() {
     public_true(
-        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}});var o={x:7};var r=(o[key]+=2);r===9&&o.x===9&&key.n===1;"#,
+        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}});var o={x:7,other:11};var r=(o[key]+=2);r===9&&o.x===9&&o.other===11&&key.n===1;"#,
     );
 }
 
 #[test]
 fn pkey151_dynamic_object_key_b_postfix_once() {
     public_true(
-        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}});var o={x:7};var r=o[key]++;r===7&&o.x===8&&key.n===1;"#,
+        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}});var o={x:7,other:11};var r=o[key]++;r===7&&o.x===8&&o.other===11&&key.n===1;"#,
     );
 }
 
 #[test]
 fn pkey151_dynamic_object_key_b_prefix_once() {
     public_true(
-        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}});var o={x:7};var r=++o[key];r===8&&o.x===8&&key.n===1;"#,
+        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}});var o={x:7,other:11};var r=++o[key];r===8&&o.x===8&&o.other===11&&key.n===1;"#,
     );
 }
 
 #[test]
 fn pkey151_dynamic_object_key_in_dynamic_primitive_rhs_once() {
     public_true(
-        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n+1;return "x";}});var rhs=0;var after=false;var seen=false;var fin=0;try{key in id(rhs=rhs+1);after=true;}catch(e){seen=e.name==="TypeError";}finally{fin=fin+1;}seen&&rhs===1&&key.n===0&&after===false&&fin===1;"#,
+        r#"function id(x){return x;}var key=id({n:0,toString:function(){"use strict";this.n=this.n===0?1:2;return "x";},valueOf:function(){"use strict";this.n=9;return "other";}});var rhs=0;var after=false;var seen=false;var fin=0;try{key in id(rhs=rhs+1);after=true;}catch(e){seen=e.name==="TypeError";}finally{fin=fin+1;}seen&&rhs===1&&key.n===0&&after===false&&fin===1;"#,
     );
 }
