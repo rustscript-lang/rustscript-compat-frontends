@@ -1065,6 +1065,12 @@ impl<'a> Emitter<'a> {
             }
             ExprPlan::String { value, .. } => Ok(Expr::String(value.clone())),
             ExprPlan::Number { value, .. } => Ok(Expr::Float(*value)),
+            // Native Core IR: `Add` over two numbers, no host call and no
+            // folding, so two literal operands stay two constants and one add.
+            ExprPlan::BinaryAdd { lhs, rhs, .. } => Ok(Expr::Add(
+                Box::new(self.emit_expr(lhs)?),
+                Box::new(self.emit_expr(rhs)?),
+            )),
             ExprPlan::Bool { value, .. } => Ok(Expr::Bool(*value)),
             ExprPlan::Nil { .. } => Ok(Expr::Null),
             ExprPlan::Local { binding, .. } => Ok(Expr::Var(self.binding_slot(*binding)?)),

@@ -755,6 +755,14 @@ pub enum ExprPlan {
         span: ast::Span,
         value: f64,
     },
+    /// One `+` over two numbers. The span is the whole `BinaryChain`, so the
+    /// operator node and the two operands stay three separate ledger entries:
+    /// a literal at the chain span could not name this node.
+    BinaryAdd {
+        span: ast::Span,
+        lhs: Box<ExprPlan>,
+        rhs: Box<ExprPlan>,
+    },
     Bool {
         span: ast::Span,
         value: bool,
@@ -794,6 +802,7 @@ impl ExprPlan {
             | Self::Table { span, .. }
             | Self::String { span, .. }
             | Self::Number { span, .. }
+            | Self::BinaryAdd { span, .. }
             | Self::Bool { span, .. }
             | Self::Nil { span }
             | Self::Local { span, .. }
@@ -808,6 +817,7 @@ impl ExprPlan {
             Self::Table { .. } => NodeKind::ExprTable,
             Self::String { value, .. } => NodeKind::ExprString(value.as_bytes().to_vec()),
             Self::Number { value, .. } => NodeKind::ExprNumber(value.to_bits()),
+            Self::BinaryAdd { .. } => NodeKind::ExprBinaryAdd,
             Self::Bool { value, .. } => NodeKind::ExprBool(*value),
             Self::Nil { .. } => NodeKind::ExprNil,
             Self::Local { .. } | Self::GlobalName { .. } => NodeKind::ExprName,
@@ -1891,6 +1901,24 @@ pub(super) fn validate_plan(
     seal_draft(unit, catalog, profile, draft.0)
 }
 
+/// Shape-ledger probe: the exact entries `ast_block_shape` pushes for a chunk,
+/// rendered as `(kind, start, end)`.
+///
+/// The seal compares this walk against the plan walk one-to-one, so a test can
+/// read the ledger directly and prove that an operator node is a distinct entry
+/// rather than something a literal at the same span could stand in for.
+#[cfg(test)]
+pub(super) fn ast_chunk_shape(source: &str) -> Result<Vec<(String, u32, u32)>, PlanError> {
+    let profile = s1a_profile();
+    let unit = analyze_with_caps(source, profile.caps)?;
+    let mut shape = Vec::new();
+    ast_block_shape(&unit.chunk().body, &mut shape);
+    Ok(shape
+        .into_iter()
+        .map(|(kind, span)| (format!("{kind:?}"), span.start, span.end))
+        .collect())
+}
+
 fn build_draft<'u>(
     unit: &'u Unit<'u>,
     catalog: &HostApiCatalog,
@@ -2342,6 +2370,151 @@ impl<'a, 'u> Planner<'a, 'u> {
         }
     }
 
+    /// Plan one number value: a decimal literal, or exactly one `+` over two
+    /// number operands.
+    ///
+    /// This is the only admission point for the addition operator. It is
+    /// deliberately not wired into `plan_value`: that function has seven call
+    /// sites, and widening it would silently admit `t.x = 1 + 2` and
+    /// `t[1 + 2] = x`, which no current test observes. Only the local
+    /// initializer and the local rebinding call this, because those are the two
+    /// positions where a fresh number is observable.
+    ///
+    /// Nothing here folds. Literal operands stay two `Number` plans under one
+    /// `BinaryAdd`, so the seal sees the operator, and a regression that drops
+    /// it fails the shape ledger instead of only a value test.
+    fn plan_number_value(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        match expr {
+            ast::Expr::Number { .. } => self.plan_value(expr),
+            ast::Expr::BinaryChain { span, base, steps } => {
+                // A longer chain has no prefix span to put an operator node at,
+                // so it is refused rather than regrouped. Inventing a span for
+                // `1 + 2` inside `1 + 2 + 3` would break span uniqueness.
+                let [ast::BinStep { op, expr: rhs }] = steps.as_slice() else {
+                    return Err(
+                        self.unsupported_expr(*span, "binary chain with more than one operator")
+                    );
+                };
+                if *op != ast::BinOp::Add {
+                    return Err(
+                        self.unsupported_expr(*span, "binary chain operator is not addition")
+                    );
+                }
+                self.add_ast(*span)?;
+                self.add_plan_node(*span)?;
+                let lhs = self.plan_number_operand(base)?;
+                let rhs = self.plan_number_operand(rhs)?;
+                Ok(ExprPlan::BinaryAdd {
+                    span: *span,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                })
+            }
+            // The right-associative spine (`^`, `..`) spends a syntax level per
+            // operator, so it is not a `BinaryChain` and cannot share the chain
+            // refusal. It keeps its own name here.
+            ast::Expr::Binary { span, .. } => {
+                Err(self.unsupported_expr(*span, "right-associative binary operator"))
+            }
+            other => Err(self.unsupported_expr(
+                other.span(),
+                "number initializer is not a decimal number literal or an addition",
+            )),
+        }
+    }
+
+    /// Plan one operand of the single admitted `+`, refusing every other
+    /// expression at its own span with the class it carries.
+    ///
+    /// A `String` operand is the one that matters most: Core's
+    /// `binary_add_op` has a `(String, String)` arm that concatenates, so
+    /// `"1" + "2"` would produce `"12"` where Lua produces 3. That is worse
+    /// than a type error because it succeeds with a wrong value. A userdata
+    /// local is refused too: the emitter would turn its handle into
+    /// `Expr::Float` and this subset must not leak that identity.
+    fn plan_number_operand(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        match expr {
+            ast::Expr::Number { .. } => self.plan_value(expr),
+            ast::Expr::Name { span, name } => {
+                let Some(use_site) = self.unit.use_at(*span) else {
+                    return Err(self.err(
+                        *span,
+                        PlanErrorKind::ForeignBinding {
+                            binding: usize::MAX,
+                        },
+                    ));
+                };
+                let Some(binding) = use_site.binding else {
+                    return Err(self.unsupported_expr(*span, "number operand is a global name"));
+                };
+                if use_site.function_id != 0 {
+                    return Err(self.unsupported_expr(*span, "number operand is a captured name"));
+                }
+                let Some(local) = self.bindings.get(binding) else {
+                    return Err(self.err(*span, PlanErrorKind::ForeignBinding { binding }));
+                };
+                match local.kind {
+                    BindingKindPlan::ScalarLocal(ScalarClass::Number) => {
+                        self.plan_local_name(*span, name)
+                    }
+                    BindingKindPlan::ScalarLocal(ScalarClass::String) => {
+                        Err(self.unsupported_expr(*span, "number operand is a string local"))
+                    }
+                    BindingKindPlan::ScalarLocal(ScalarClass::Bool) => {
+                        Err(self.unsupported_expr(*span, "number operand is a boolean local"))
+                    }
+                    BindingKindPlan::ScalarLocal(ScalarClass::Nil) => {
+                        Err(self.unsupported_expr(*span, "number operand is a nil local"))
+                    }
+                    BindingKindPlan::TableLocal => {
+                        Err(self.unsupported_expr(*span, "number operand is a table local"))
+                    }
+                    BindingKindPlan::UserdataLocal => {
+                        Err(self.unsupported_expr(*span, "number operand is a userdata local"))
+                    }
+                }
+            }
+            ast::Expr::String { span, .. } => {
+                Err(self.unsupported_expr(*span, "number operand is a string"))
+            }
+            ast::Expr::Bool { span, .. } => {
+                Err(self.unsupported_expr(*span, "number operand is a boolean"))
+            }
+            ast::Expr::Nil { span } => Err(self.unsupported_expr(*span, "number operand is nil")),
+            ast::Expr::Table { span, .. } => {
+                Err(self.unsupported_expr(*span, "number operand is a table constructor"))
+            }
+            ast::Expr::Paren { span, .. } => {
+                Err(self.unsupported_expr(*span, "number operand is a parenthesized expression"))
+            }
+            ast::Expr::Unary { span, .. } => {
+                Err(self.unsupported_expr(*span, "number operand is a unary expression"))
+            }
+            ast::Expr::Binary { span, .. } | ast::Expr::BinaryChain { span, .. } => {
+                Err(self.unsupported_expr(*span, "number operand is a nested binary expression"))
+            }
+            ast::Expr::SuffixChain { span, steps, .. } => {
+                let shape = match steps.last() {
+                    Some(ast::Suffix::Call { .. } | ast::Suffix::Method { .. }) => {
+                        "number operand is a call"
+                    }
+                    Some(ast::Suffix::Field { .. }) => "number operand is a field expression",
+                    _ => "number operand is an index",
+                };
+                Err(self.unsupported_expr(*span, shape))
+            }
+            ast::Expr::Ternary { span, .. } => {
+                Err(self.unsupported_expr(*span, "number operand is a conditional expression"))
+            }
+            ast::Expr::Vararg { span } => {
+                Err(self.unsupported_expr(*span, "number operand is a vararg"))
+            }
+            ast::Expr::Function { span, .. } | ast::Expr::ShortFunction { span, .. } => {
+                Err(self.unsupported_expr(*span, "number operand is a function"))
+            }
+        }
+    }
+
     fn plan_local_initializer(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
         // A fresh value is a whole initializer on its own: the four scalar
         // literals and the table constructor go through `plan_value`, which
@@ -2359,6 +2532,16 @@ impl<'a, 'u> Planner<'a, 'u> {
                 | ast::Expr::Nil { .. }
         ) {
             return self.plan_value(expr);
+        }
+        // A single `+` installs a fresh number, so it is the one compound
+        // initializer shape this subset admits. Every other chain reaches
+        // `plan_number_value`'s own refusal instead of the table path's, so the
+        // diagnostic names the chain's shape rather than the storage slot's.
+        if matches!(
+            expr,
+            ast::Expr::BinaryChain { .. } | ast::Expr::Binary { .. }
+        ) {
+            return self.plan_number_value(expr);
         }
         let ast::Expr::SuffixChain { span, base, steps } = expr else {
             return self.plan_table_literal(expr);
@@ -2574,13 +2757,15 @@ impl<'a, 'u> Planner<'a, 'u> {
         })
     }
 
-    /// Plan a rebinding of a number local from a decimal number literal.
+    /// Plan a rebinding of a number local from a decimal number literal or a
+    /// single `+` over number operands.
     ///
     /// The subset admits only a number-to-number store: the target binding must
-    /// be a `ScalarLocal(Number)` and the value must be a decimal number
-    /// literal. Each target class other than number is named in the refusal,
-    /// because a table, userdata, string, boolean or nil local is a distinct
-    /// declared kind and the diagnostic should say which one was seen.
+    /// be a `ScalarLocal(Number)` and the value must be a number, which here
+    /// means a decimal literal or the one admitted addition. Each target class
+    /// other than number is named in the refusal, because a table, userdata,
+    /// string, boolean or nil local is a distinct declared kind and the
+    /// diagnostic should say which one was seen.
     ///
     /// Core does **not** require the classes to match. With
     /// `declared_schema: None` its compiler re-infers the slot type from the
@@ -2630,7 +2815,7 @@ impl<'a, 'u> Planner<'a, 'u> {
         if let Some(shape) = self.set_local_value_refusal(rhs) {
             return Err(self.unsupported_expr(rhs.span(), shape));
         }
-        let value = self.plan_value(rhs)?;
+        let value = self.plan_number_value(rhs)?;
         self.add_plan_node(span)?;
         self.add_instruction(span)?;
         Ok(PlanStmt::SetLocal {
@@ -2645,7 +2830,9 @@ impl<'a, 'u> Planner<'a, 'u> {
 
     /// Why `rhs` cannot be stored into a number local, naming the class the
     /// value carries. `None` admits a decimal number literal; a non-decimal
-    /// number spelling still reaches `plan_value`'s own refusal.
+    /// number spelling still reaches `plan_value`'s own refusal, and a binary
+    /// chain is left to `plan_number_value`, which judges its operator and
+    /// operands. Every other expression keeps this guard's own naming.
     fn set_local_value_refusal(&self, rhs: &ast::Expr) -> Option<&'static str> {
         match rhs {
             ast::Expr::Number { .. } => None,
@@ -2692,6 +2879,11 @@ impl<'a, 'u> Planner<'a, 'u> {
                     }
                 })
             }
+            // A chain is judged by `plan_number_value`, which names a longer
+            // chain, a non-add operator and each operand class. Keeping it out
+            // of this literal-only guard is what makes `n = n + 1` reachable
+            // while `n = n` keeps its own refusal above.
+            ast::Expr::BinaryChain { .. } | ast::Expr::Binary { .. } => None,
             _ => Some(
                 "number local assignment value must be a decimal number literal, not a compound expression",
             ),
@@ -3139,6 +3331,13 @@ impl<'a, 'u> Planner<'a, 'u> {
                 return self.plan_local_name(*span, name);
             }
         }
+        // An addition is not a return value here: `ReturnScalar` observes a
+        // number local or a call, and a chain is neither. Refusing it before
+        // `plan_call_expr` keeps this diagnostic instead of the call-shaped one
+        // that function would produce for a non-chain expression.
+        if matches!(expr, ast::Expr::BinaryChain { .. }) {
+            return Err(self.unsupported_expr(expr.span(), "non-call return value"));
+        }
         let value = self.plan_call_expr(expr, SiteOrigin::ReturnValue)?;
         let ExprPlan::Call { site, .. } = value else {
             return Err(self.unsupported_expr(expr.span(), "non-call return value"));
@@ -3243,6 +3442,10 @@ enum NodeKind {
     ExprCall,
     ExprIndex,
     ExprEqualsNil,
+    /// One left-associative `+`. It is its own kind because the AST fallback
+    /// `AstOther("expr")` would make `1 + 2` and `1 .. 2` identical at the same
+    /// span, and the ledger must see the operator the plan emits.
+    ExprBinaryAdd,
     TargetName,
     TargetField(Vec<u8>),
     TargetIndex,
@@ -3606,6 +3809,27 @@ fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
             ast_expr_shape(base, out);
             ast_expr_shape(key, out);
         }
+        // One left-associative `+` over two operands. The match is on the exact
+        // chain shape: more than one step has no prefix span to name, and every
+        // other operator keeps the fallback. The operator node is pushed at the
+        // chain span before the operands, in source order, so the plan walk and
+        // this walk agree one-to-one.
+        ast::Expr::BinaryChain { span, base, steps }
+            if matches!(
+                steps.as_slice(),
+                [ast::BinStep {
+                    op: ast::BinOp::Add,
+                    ..
+                }]
+            ) =>
+        {
+            let [ast::BinStep { expr, .. }] = steps.as_slice() else {
+                unreachable!()
+            };
+            out.push((NodeKind::ExprBinaryAdd, *span));
+            ast_expr_shape(base, out);
+            ast_expr_shape(expr, out);
+        }
         other => {
             if let Some((span, lhs, nil_span)) = nil_comparison(other) {
                 out.push((NodeKind::ExprEqualsNil, span));
@@ -3686,6 +3910,12 @@ fn plan_expr_shape(
         ExprPlan::UserdataNumberIndex { table, key, .. } => {
             plan_expr_shape(table, draft, out)?;
             plan_expr_shape(key, draft, out)?;
+        }
+        // The operator node is already pushed above; the operands follow in
+        // source order, matching `ast_expr_shape`'s `base`/step order.
+        ExprPlan::BinaryAdd { lhs, rhs, .. } => {
+            plan_expr_shape(lhs, draft, out)?;
+            plan_expr_shape(rhs, draft, out)?;
         }
         _ => {}
     }
@@ -3863,6 +4093,7 @@ fn binding_kind_for(value: &ExprPlan) -> BindingKindPlan {
         ExprPlan::Table { .. } => BindingKindPlan::TableLocal,
         ExprPlan::AllocUserdataLocal { .. } => BindingKindPlan::UserdataLocal,
         ExprPlan::Number { .. } => BindingKindPlan::ScalarLocal(ScalarClass::Number),
+        ExprPlan::BinaryAdd { .. } => BindingKindPlan::ScalarLocal(ScalarClass::Number),
         ExprPlan::String { .. } => BindingKindPlan::ScalarLocal(ScalarClass::String),
         ExprPlan::Bool { .. } => BindingKindPlan::ScalarLocal(ScalarClass::Bool),
         ExprPlan::Nil { .. } => BindingKindPlan::ScalarLocal(ScalarClass::Nil),
@@ -4080,6 +4311,37 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
                 validate_expr(unit, draft, arg)?;
             }
             Ok(())
+        }
+        ExprPlan::BinaryAdd { lhs, rhs, .. } => {
+            // The class is re-derived here rather than read from the planner.
+            // `is_guest_value()` is too loose: it admits a string local, and
+            // Core's `binary_add_op` has a `(String, String)` arm that would
+            // concatenate instead of type-error. An out-of-range binding is
+            // left to the recursion below so it keeps its index diagnostic.
+            for operand in [lhs.as_ref(), rhs.as_ref()] {
+                let admitted = match operand {
+                    ExprPlan::Number { .. } => Some(true),
+                    ExprPlan::Local { binding, .. } => draft.bindings.get(*binding).map(|local| {
+                        matches!(
+                            local.kind,
+                            BindingKindPlan::ScalarLocal(ScalarClass::Number)
+                        )
+                    }),
+                    _ => Some(false),
+                };
+                if admitted == Some(false) {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        operand.span(),
+                        PlanErrorKind::UnsupportedExpression {
+                            shape: "addition operand is not a number literal or a number local",
+                        },
+                    ));
+                }
+            }
+            validate_expr(unit, draft, lhs)?;
+            validate_expr(unit, draft, rhs)
         }
         ExprPlan::Table { .. }
         | ExprPlan::String { .. }
@@ -4511,7 +4773,10 @@ fn validate_block_exprs(
                 };
                 // Re-derive the subset's number-to-number rule from the draft
                 // instead of trusting the planner: the declared class and the
-                // literal shape are the two facts the store depends on.
+                // value's number shape are the two facts the store depends on.
+                // An addition carries a number too, and `validate_expr` below
+                // re-checks its two operands, so admitting it here does not
+                // widen what the store can hold.
                 let number_local = draft.bindings.get(*binding).is_some_and(|binding| {
                     matches!(
                         binding.kind,
@@ -4528,7 +4793,7 @@ fn validate_block_exprs(
                         },
                     ));
                 }
-                if !matches!(value, ExprPlan::Number { .. }) {
+                if !matches!(value, ExprPlan::Number { .. } | ExprPlan::BinaryAdd { .. }) {
                     return Err(error(
                         unit,
                         Phase::Validate,
@@ -4791,6 +5056,12 @@ fn validate_site_references(
                     ));
                 }
                 Ok(())
+            }
+            // Descend into the operands so a corrupted plan that hides a call
+            // under `+` still has its site counted and checked.
+            ExprPlan::BinaryAdd { lhs, rhs, .. } => {
+                visit(unit, draft, lhs, counts)?;
+                visit(unit, draft, rhs, counts)
             }
             ExprPlan::Table { .. }
             | ExprPlan::String { .. }
@@ -5554,15 +5825,18 @@ fn mark_block_calls(
                 )?;
             }
             // A scalar initializer installs a guest value with no host call, so
-            // it marks nothing and consumes no call ordinal. The seal requires
-            // the marked records to appear in plan order; a scalar statement
-            // simply sits between the calls it does mark.
+            // it marks nothing and consumes no call ordinal. An addition is
+            // native Core IR too: its operands are constants or slot reads and
+            // it emits no host call either. The seal requires the marked
+            // records to appear in plan order; a scalar statement simply sits
+            // between the calls it does mark.
             PlanStmt::Local {
                 value:
                     ExprPlan::Number { .. }
                     | ExprPlan::String { .. }
                     | ExprPlan::Bool { .. }
-                    | ExprPlan::Nil { .. },
+                    | ExprPlan::Nil { .. }
+                    | ExprPlan::BinaryAdd { .. },
                 ..
             } => {}
             PlanStmt::Assign {

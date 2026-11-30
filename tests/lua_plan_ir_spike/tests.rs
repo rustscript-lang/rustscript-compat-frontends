@@ -608,23 +608,10 @@ fn unsupported_statement_refuses_at_planned_span() {
 
 #[test]
 fn unsupported_expression_refuses_at_planned_span() {
-    // Arithmetic stays refused: a compound expression is not a value the
-    // subset installs from an initializer.
-    let source = "local weak = {}\nlocal total = 1 + 2\nreturn rawlen(weak)\n";
-    assert_refusal(source, |error| {
-        assert_eq!(
-            error.kind,
-            PlanErrorKind::UnsupportedExpression {
-                shape: "non-table local initializer"
-            },
-            "{error}"
-        );
-        assert_eq!(error.span.start, span_of(source, "1 + 2"));
-    });
-
     // The alias is the sibling refusal that stays forever: `local b = a` copies
     // a binding instead of installing a fresh value, so the next commit that
-    // widens the value set must not touch this case.
+    // widens the value set must not touch this case. Arithmetic is planned now,
+    // so it moved to the addition admission tests.
     let alias = "local weak = {}\nlocal a = 1\nlocal b = a\nreturn rawlen(weak)\n";
     assert_refusal(alias, |error| {
         assert_eq!(
@@ -2154,6 +2141,452 @@ fn name_assignment_only_admits_a_decimal_number_literal_into_a_number_local() {
         );
         assert_eq!(error.span.start, span_of(returns_string, "s\n"), "{error}");
     });
+}
+
+/// A single `+` over two number literals is a real operator node, not a folded
+/// constant: the ledger counts statement, operator and both literals, and the
+/// IR keeps `Expr::Add` over two constants.
+#[test]
+fn literal_addition_plans_an_operator_node_and_runs() {
+    // The delta is exactly the operator: a lone literal is (2,2).
+    let literal = planned("local total = 1\n");
+    assert_eq!(
+        (literal.budget().ast_nodes, literal.budget().plan_nodes),
+        (2, 2)
+    );
+    assert_eq!(literal.budget().instructions, 1);
+
+    let bare = "local total = 1 + 2\n";
+    let plan = planned(bare);
+    assert_eq!(
+        (plan.budget().ast_nodes, plan.budget().plan_nodes),
+        (4, 4),
+        "statement, operator and both literals descend one-to-one"
+    );
+    assert_eq!(plan.budget().instructions, 1, "one local declaration");
+    assert_eq!(plan.budget().host_calls, 0, "an addition is native IR");
+    assert_eq!(plan.budget().call_sites, 0);
+
+    let source = "local total = 1 + 2\nreturn total\n";
+    let plan = planned(source);
+    assert_eq!((plan.budget().ast_nodes, plan.budget().plan_nodes), (6, 6));
+    assert_eq!(plan.budget().instructions, 2);
+    assert_eq!(
+        plan.budget().host_calls,
+        1,
+        "the only host call is the return's ReturnScalar"
+    );
+
+    let [plan::PlanStmt::Local { value, .. }, plan::PlanStmt::Return { .. }] =
+        plan.chunk().stmts.as_slice()
+    else {
+        panic!("unexpected plan for `local total = 1 + 2`: {:?}", plan.chunk());
+    };
+    let plan::ExprPlan::BinaryAdd { span, lhs, rhs } = value else {
+        panic!("a literal folded over the operator: {value:?}");
+    };
+    let start = span_of(source, "1 + 2");
+    assert_eq!((span.start, span.end), (start, start + 5), "the chain span");
+    assert!(
+        matches!(lhs.as_ref(), plan::ExprPlan::Number { span, value } if *value == 1.0 && span.start == start),
+        "{lhs:?}"
+    );
+    assert!(
+        matches!(rhs.as_ref(), plan::ExprPlan::Number { span, value } if *value == 2.0 && span.start == start + 4),
+        "{rhs:?}"
+    );
+
+    let ir = emit::emit(&plan).expect("emit the addition");
+    let vm::Stmt::Let { expr, .. } = &ir.stmts[0] else {
+        panic!("unexpected IR: {:?}", ir.stmts);
+    };
+    let vm::Expr::Add(lhs, rhs) = expr else {
+        panic!("expected one Expr::Add, got {expr:?}");
+    };
+    assert!(
+        matches!(**lhs, vm::Expr::Float(value) if value == 1.0)
+            && matches!(**rhs, vm::Expr::Float(value) if value == 2.0),
+        "literal operands stay two constants: {expr:?}"
+    );
+
+    assert_eq!(run_value(source), Value::Float(3.0));
+}
+
+/// The rebinding counts are pinned: the operator adds one AST node and one plan
+/// node and no instruction, no host call and no binding.
+#[test]
+fn addition_rebinds_a_number_local_with_the_pinned_counts() {
+    let source = "local n = 1\nn = n + 1\nreturn n\n";
+    let plan = planned(source);
+    assert_eq!(
+        (plan.budget().ast_nodes, plan.budget().plan_nodes),
+        (9, 9),
+        "declaration, target, operator, both operands and the return name"
+    );
+    assert_eq!(plan.budget().instructions, 3);
+    assert_eq!(plan.budget().bindings, 1);
+    assert_eq!(plan.budget().locals, 1);
+    assert_eq!(plan.budget().host_calls, 1, "only ReturnScalar");
+    assert_eq!(plan.budget().call_sites, 0);
+    assert_eq!(plan.budget().blocks, 0);
+
+    let [plan::PlanStmt::Local { .. }, set, plan::PlanStmt::Return { .. }] =
+        plan.chunk().stmts.as_slice()
+    else {
+        panic!("unexpected plan for `n = n + 1`: {:?}", plan.chunk());
+    };
+    let plan::PlanStmt::SetLocal { value, .. } = set else {
+        panic!("the rebinding is not a SetLocal: {set:?}");
+    };
+    let plan::ExprPlan::BinaryAdd { lhs, rhs, .. } = value else {
+        panic!("the rebinding lost its operator: {value:?}");
+    };
+    assert!(
+        matches!(lhs.as_ref(), plan::ExprPlan::Local { .. }),
+        "the left operand is the number local: {lhs:?}"
+    );
+    assert!(
+        matches!(rhs.as_ref(), plan::ExprPlan::Number { value, .. } if *value == 1.0),
+        "{rhs:?}"
+    );
+
+    let ir = emit::emit(&plan).expect("emit the rebinding");
+    let [
+        vm::Stmt::Let { .. },
+        vm::Stmt::Assign {
+            kind: vm::AssignmentKind::Set,
+            expr: vm::Expr::Add(..),
+            ..
+        },
+        vm::Stmt::Expr { .. },
+    ] = ir.stmts.as_slice()
+    else {
+        panic!("unexpected IR for `n = n + 1`: {:?}", ir.stmts);
+    };
+
+    assert_eq!(run_value(source), Value::Float(2.0));
+}
+
+/// Every operand class other than a decimal literal or a number local is
+/// refused at the operand's own span, naming the class it carries.
+///
+/// A `String` operand is the one that matters most: Core's `binary_add_op` has
+/// a `(String, String)` arm that concatenates, so `"1" + "2"` would succeed
+/// with `"12"`. The userdata local is refused because the emitter would turn
+/// its handle into a float.
+#[test]
+fn addition_refuses_every_operand_class_at_the_operand_span() {
+    let cases: [(&str, &str, &str); 13] = [
+        (
+            "local total = \"x\" + 1\n",
+            "\"x\" + 1",
+            "number operand is a string",
+        ),
+        (
+            "local s = \"x\"\nlocal total = s + 1\n",
+            "s + 1",
+            "number operand is a string local",
+        ),
+        (
+            "local total = true + 1\n",
+            "true + 1",
+            "number operand is a boolean",
+        ),
+        (
+            "local b = true\nlocal total = b + 1\n",
+            "b + 1",
+            "number operand is a boolean local",
+        ),
+        (
+            "local total = nil + 1\n",
+            "nil + 1",
+            "number operand is nil",
+        ),
+        (
+            "local z = nil\nlocal total = z + 1\n",
+            "z + 1",
+            "number operand is a nil local",
+        ),
+        (
+            "local total = {} + 1\n",
+            "{} + 1",
+            "number operand is a table constructor",
+        ),
+        (
+            "local t = {}\nlocal total = t + 1\n",
+            "t + 1",
+            "number operand is a table local",
+        ),
+        (
+            "local u = newproxy(false)\nlocal total = u + 1\n",
+            "u + 1",
+            "number operand is a userdata local",
+        ),
+        (
+            "local total = g + 1\n",
+            "g + 1",
+            "number operand is a global name",
+        ),
+        (
+            "local weak = {}\nlocal total = rawlen(weak) + 1\n",
+            "rawlen(weak) + 1",
+            "number operand is a call",
+        ),
+        (
+            "local t = {}\nlocal total = t[1] + 1\n",
+            "t[1] + 1",
+            "number operand is an index",
+        ),
+        (
+            "local total = -1 + 1\n",
+            "-1 + 1",
+            "number operand is a unary expression",
+        ),
+    ];
+    for (source, needle, shape) in cases {
+        assert_refusal(source, |error| {
+            assert_eq!(
+                error.kind,
+                PlanErrorKind::UnsupportedExpression { shape },
+                "{source}: {error}"
+            );
+            assert_eq!(
+                error.span.start,
+                span_of(source, needle),
+                "{source}: the refusal must sit at the operand"
+            );
+        });
+    }
+
+    // A captured name needs a function body, and this planner never plans one:
+    // the function expression is refused where it is installed, before the `+`
+    // inside it can be planned. The operand arm still names it for the seal,
+    // which re-derives the class from a draft it did not build.
+    let captured = "local n = 1\nlocal f = function() return n + 1 end\n";
+    assert_refusal(captured, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "non-table local initializer"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(captured, "function()"), "{error}");
+    });
+}
+
+/// Only the exact single-`+` chain is a chain. A longer chain has no prefix
+/// span, every other operator is a different operator, and the
+/// right-associative spine is a different node.
+#[test]
+fn addition_refuses_every_other_chain_shape() {
+    for (source, needle, shape) in [
+        (
+            "local total = 1 + 2 + 3\nreturn total\n",
+            "1 + 2 + 3",
+            "binary chain with more than one operator",
+        ),
+        (
+            "local total = 1 - 2\nreturn total\n",
+            "1 - 2",
+            "binary chain operator is not addition",
+        ),
+        (
+            "local total = 1 + 2 * 3\nreturn total\n",
+            "2 * 3",
+            "number operand is a nested binary expression",
+        ),
+        (
+            "local total = (1) + 2\nreturn total\n",
+            "(1) + 2",
+            "number operand is a parenthesized expression",
+        ),
+    ] {
+        assert_refusal(source, |error| {
+            assert_eq!(
+                error.kind,
+                PlanErrorKind::UnsupportedExpression { shape },
+                "{source}: {error}"
+            );
+            assert_eq!(error.span.start, span_of(source, needle), "{source}");
+        });
+    }
+
+    // `..` and `^` are the right-associative spine, not a `BinaryChain`.
+    let concat = "local total = 1 .. 2\nreturn total\n";
+    assert_refusal(concat, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "right-associative binary operator"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(concat, "1 .. 2"), "{error}");
+    });
+    let pow = "local total = 1 ^ 2\nreturn total\n";
+    assert_refusal(pow, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "right-associative binary operator"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(pow, "1 ^ 2"), "{error}");
+    });
+}
+
+/// The operator is native Core IR: it marks no host call and projects no
+/// import, so the same program with and without `+` has the same call and
+/// import lists while the IR differs by exactly one `Expr::Add`.
+#[test]
+fn addition_adds_no_call_and_no_import() {
+    let with = planned("local n = 1\nn = n + 1\nreturn n\n");
+    let without = planned("local n = 1\nn = 2\nreturn n\n");
+    assert_eq!(with.budget().host_calls, without.budget().host_calls);
+    assert_eq!(with.budget().call_sites, without.budget().call_sites);
+    assert_eq!(
+        with.calls().len(),
+        without.calls().len(),
+        "an addition must not append a host call"
+    );
+    assert_eq!(
+        with.calls()
+            .iter()
+            .map(|call| call.target.name.clone())
+            .collect::<Vec<_>>(),
+        without
+            .calls()
+            .iter()
+            .map(|call| call.target.name.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        with.project_imports().expect("imports"),
+        without.project_imports().expect("imports")
+    );
+
+    let ir = emit::emit(&with).expect("emit the addition");
+    assert_eq!(
+        count_add_exprs(&ir.stmts),
+        1,
+        "the IR carries exactly one Expr::Add"
+    );
+    assert_eq!(
+        count_add_exprs(&emit::emit(&without).expect("emit the literal").stmts),
+        0
+    );
+}
+
+/// The ledger must be able to tell the operator from a literal at the same
+/// span, because the AST fallback `AstOther("expr")` could not.
+#[test]
+fn a_literal_cannot_impersonate_the_operator_node() {
+    let source = "local n = 1 + 2\nreturn n\n";
+    let shape = plan::ast_chunk_shape(source).expect("ast shape");
+    let operator = span_of(source, "1 + 2");
+    assert_eq!(
+        shape[1],
+        (
+            "ExprBinaryAdd".to_string(),
+            operator,
+            operator + "1 + 2".len() as u32
+        ),
+        "the operator is its own ledger entry at the chain span: {shape:?}"
+    );
+    assert!(
+        !shape
+            .iter()
+            .any(|(kind, start, _)| kind.starts_with("ExprNumber") && *start == operator + 2),
+        "the right operand keeps its own span and kind: {shape:?}"
+    );
+    assert!(
+        shape[2].0.starts_with("ExprNumber("),
+        "the left operand follows the operator: {shape:?}"
+    );
+    assert_eq!(shape[2].1, operator);
+    assert!(shape[3].0.starts_with("ExprNumber("));
+    assert!(shape[3].1 > operator, "the operands stay in source order");
+
+    // A literal-only program never produces an operator entry at any span, so
+    // no literal shape can stand in for one.
+    assert!(
+        plan::ast_chunk_shape("local n = 1\nreturn n\n")
+            .expect("ast shape")
+            .iter()
+            .all(|(kind, ..)| kind != "ExprBinaryAdd")
+    );
+}
+
+/// A return observes a number local or a call; an addition is neither.
+#[test]
+fn returning_an_addition_is_refused_as_a_non_call_return_value() {
+    let source = "local n = 1\nreturn n + 1\n";
+    assert_refusal(source, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "non-call return value"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(source, "n + 1"), "{error}");
+    });
+}
+
+/// The witness cannot be folded: 42 appears nowhere in the source, and dropping
+/// either operator leaves 41. The artifact therefore carries two real `Add`
+/// instructions, one per operator.
+#[test]
+fn repeated_addition_halts_with_42_and_two_real_add_instructions() {
+    let source = "local n = 1\nn = n + 1\nn = n + 40\nreturn n\n";
+    assert!(
+        !source.contains("42"),
+        "the expected value must not appear in the source"
+    );
+    assert_eq!(run_value(source), Value::Float(42.0));
+
+    let plan = planned(source);
+    assert_eq!(
+        (plan.budget().ast_nodes, plan.budget().plan_nodes),
+        (14, 14),
+        "two statements' worth of operator nodes, no folding"
+    );
+    assert_eq!(plan.budget().instructions, 4);
+    assert_eq!(plan.budget().host_calls, 1);
+
+    let program = compile_source(source);
+    let adds = decode_vmbc(&program.code)
+        .into_iter()
+        .filter(|(_, op, _)| *op == vm::OpCode::Add)
+        .count();
+    assert_eq!(adds, 2, "one real add per written operator");
+}
+
+/// Count `Expr::Add` nodes anywhere in a statement tree.
+fn count_add_exprs(stmts: &[vm::Stmt]) -> usize {
+    fn in_expr(expr: &vm::Expr) -> usize {
+        match expr {
+            vm::Expr::Add(lhs, rhs) => 1 + in_expr(lhs) + in_expr(rhs),
+            _ => 0,
+        }
+    }
+    stmts
+        .iter()
+        .map(|stmt| match stmt {
+            vm::Stmt::Let { expr, .. }
+            | vm::Stmt::Assign { expr, .. }
+            | vm::Stmt::Expr { expr, .. } => in_expr(expr),
+            vm::Stmt::IfElse {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => in_expr(condition) + count_add_exprs(then_branch) + count_add_exprs(else_branch),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// The exact marker nesting decides the block budget. The second handoff
