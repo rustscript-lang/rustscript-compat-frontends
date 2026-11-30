@@ -2378,3 +2378,220 @@ fn admission_refusal_pins_the_global_require_message() {
         }
     );
 }
+
+// ---------------------------------------------------------------------------
+// I. The write forms and receivers the runtime would fault on.
+// ---------------------------------------------------------------------------
+
+/// `host_owner::set_edge` dispatches on the runtime key and value classes. A
+/// named key accepts a string, bool, nil or live table target; a number there
+/// reaches the dispatcher's last arm and faults with "edge target is not an
+/// admitted Lua value". A sealed program the runtime rejects contradicts
+/// certification, so the planner refuses the write and names its shape at the
+/// write's own span.
+#[test]
+fn named_key_number_write_is_refused_at_the_write_span() {
+    let field = "local t = {}\nt.k = 1\nreturn rawlen(t)\n";
+    assert_refusal(field, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedTarget {
+                shape: "named key write does not admit a number"
+            },
+            "{error}"
+        );
+        assert_eq!((error.span.start, error.span.end), (13, 16), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "Plan refusal at bytes 13..16 (line 2, column 1): UnsupportedTarget { shape: \"named key write does not admit a number\" }"
+        );
+    });
+
+    // The bracket spelling reaches the same named-key arm of the dispatcher, so
+    // it must reach the same refusal.
+    let bracket = "local t = {}\nt[\"k\"] = 1\nreturn rawlen(t)\n";
+    assert_refusal(bracket, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedTarget {
+                shape: "named key write does not admit a number"
+            },
+            "{error}"
+        );
+        assert_eq!((error.span.start, error.span.end), (13, 19), "{error}");
+    });
+
+    // The neighbouring value classes the dispatcher does accept still seal, so
+    // the refusal is about the value class and not about named writes. `__mode`
+    // is the one named key `set_edge` admits a number under, and the heap types
+    // that field as a scalar on purpose.
+    for accepted in [
+        "local t = {}\nt.k = \"v\"\nreturn rawlen(t)\n",
+        "local t = {}\nt.k = true\nreturn rawlen(t)\n",
+        "local t = {}\nt.k = nil\nreturn rawlen(t)\n",
+        "local t = {}\nlocal v = {}\nt.k = v\nreturn rawlen(t)\n",
+        "local t = {}\nt.__mode = 1\nreturn rawlen(t)\n",
+    ] {
+        assert!(
+            plan::seal_source(accepted, &catalog()).is_ok(),
+            "an accepted named-key write was refused:\n{accepted}"
+        );
+    }
+}
+
+/// The numeric key is the other dispatched form. It accepts a string, nil or
+/// live table target and faults on a number or a bool.
+#[test]
+fn numeric_key_number_and_bool_writes_are_refused_at_the_write_span() {
+    let number = "local t = {}\nt[1] = 1\nreturn rawlen(t)\n";
+    assert_refusal(number, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedTarget {
+                shape: "numeric key write does not admit a number"
+            },
+            "{error}"
+        );
+        assert_eq!((error.span.start, error.span.end), (13, 17), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "Plan refusal at bytes 13..17 (line 2, column 1): UnsupportedTarget { shape: \"numeric key write does not admit a number\" }"
+        );
+    });
+
+    let boolean = "local t = {}\nt[1] = true\nreturn rawlen(t)\n";
+    assert_refusal(boolean, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedTarget {
+                shape: "numeric key write does not admit a boolean"
+            },
+            "{error}"
+        );
+        assert_eq!((error.span.start, error.span.end), (13, 17), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "Plan refusal at bytes 13..17 (line 2, column 1): UnsupportedTarget { shape: \"numeric key write does not admit a boolean\" }"
+        );
+    });
+
+    for accepted in [
+        "local t = {}\nt[1] = \"v\"\nreturn rawlen(t)\n",
+        "local t = {}\nt[1] = nil\nreturn rawlen(t)\n",
+        "local t = {}\nlocal v = {}\nt[1] = v\nreturn rawlen(t)\n",
+    ] {
+        assert!(
+            plan::seal_source(accepted, &catalog()).is_ok(),
+            "an accepted numeric-key write was refused:\n{accepted}"
+        );
+    }
+}
+
+/// The structure walk runs on the AST, so it must descend into every block a
+/// statement owns, not only the blocks the planner can plan today. A `while`
+/// or a function body the planner refuses is still walked, so an `else` inside
+/// it cannot hide behind an unplanned statement.
+#[test]
+fn branch_structure_walk_descends_into_every_block_owning_statement() {
+    let prelude = "local t = {}\n";
+    let arm = "  if next(t) == nil then\n    local a = {}\n  else\n    local b = {}\n  end\n";
+    let cases = [
+        format!("{prelude}do\n{arm}end\n"),
+        format!("{prelude}while true do\n{arm}end\n"),
+        format!("{prelude}repeat\n{arm}until true\n"),
+        format!("{prelude}for i = 1, 2 do\n{arm}end\n"),
+        format!("{prelude}for k in t do\n{arm}end\n"),
+        format!("{prelude}local function f()\n{arm}end\n"),
+        format!("{prelude}function g()\n{arm}end\n"),
+    ];
+    for source in cases {
+        let error = plan::seal_branch_structure(&analyzed(&source))
+            .expect_err("the walk skipped a nested else");
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::BranchElseBody,
+            "source:\n{source}\n{error}"
+        );
+        assert_eq!(
+            error.span.start,
+            span_of(&source, "if next(t)"),
+            "source:\n{source}\n{error}"
+        );
+    }
+}
+
+/// No source-level program reaches the userdata-receiver hole the predicate
+/// used to allow: the planner refuses a userdata local as an operand, and as a
+/// target receiver, before any predicate sees it. This pins that anchor so the
+/// "not reachable from source" claim is a test rather than a reading.
+#[test]
+fn userdata_local_is_not_a_source_level_table_receiver() {
+    let next_owner = "local t = {}\nlocal ud = newproxy(false)\nif next(ud) == nil then\n  local mode = {}\nend\nreturn rawlen(t)\n";
+    assert_refusal(next_owner, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "userdata local is not a guest value"
+            },
+            "{error}"
+        );
+        assert_eq!(
+            error.span.start,
+            span_of(next_owner, "ud) == nil"),
+            "{error}"
+        );
+    });
+
+    let receiver = "local ud = newproxy(false)\nud[1] = \"v\"\nreturn";
+    assert_refusal(receiver, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "userdata local is not a guest value"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(receiver, "ud[1]"), "{error}");
+    });
+
+    let key = "local t = {}\nlocal ud = newproxy(false)\nt[ud] = \"v\"\nreturn rawlen(t)\n";
+    assert_refusal(key, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "userdata local is not a guest value"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(key, "ud] ="), "{error}");
+    });
+}
+
+/// The predicate that stood in for "this operand is a table" matched any local,
+/// so a draft whose receiver names a userdata binding was vouched for. The
+/// runtime rejects that handle, so the seal must refuse it as a receiver rather
+/// than let an unrelated binding check happen to catch it first.
+#[test]
+fn userdata_write_receiver_is_refused_by_the_table_predicate() {
+    let source = include_str!("../fixtures/luajit/strict-userdata/identity-distinct.lua");
+
+    // Control: the untouched fixture still plans, seals and runs to its
+    // terminal observer.
+    let unit = analyzed(source);
+    let draft = plan::plan(&unit, &catalog(), profile()).expect("control draft");
+    plan::validate_plan(&unit, &catalog(), profile(), draft).expect("control seals");
+
+    let error = corruption_error(source, plan::DraftCorruption::UserdataWriteReceiver);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedTarget {
+            shape: "write receiver is a userdata local"
+        },
+        "{error}"
+    );
+    assert_eq!(
+        error.span.start,
+        span_of(source, "t[1] = original"),
+        "{error}"
+    );
+}

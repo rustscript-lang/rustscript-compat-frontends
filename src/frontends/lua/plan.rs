@@ -2082,7 +2082,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 let target = self.plan_target(&targets[0])?;
                 let rhs = &values.exprs[0];
                 if let TargetPlan::Index { key, .. } = &target
-                    && is_table_local(key)
+                    && is_table_local(&self.bindings, key)
                     && !matches!(
                         rhs,
                         ast::Expr::String { .. } | ast::Expr::Nil { .. } | ast::Expr::Name { .. }
@@ -2094,7 +2094,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                     ));
                 }
                 let (value, op) = if self.userdata_binding(rhs).is_some() {
-                    if !is_numeric_target(&target) {
+                    if !is_numeric_target(&self.bindings, &target) {
                         return Err(self.unsupported_target(
                             target.span(),
                             "userdata store requires a numeric literal key",
@@ -2107,6 +2107,12 @@ impl<'a, 'u> Planner<'a, 'u> {
                 } else {
                     (self.plan_value(rhs)?, CompilerOp::SetEdge)
                 };
+                // Refuse the write forms `host_owner::set_edge` would fault on
+                // while the shape can still be named. `validate_block_exprs`
+                // re-derives the same rule from the draft.
+                if let Some(shape) = edge_value_refusal(&target, &value) {
+                    return Err(self.unsupported_target(target.span(), shape));
+                }
                 self.add_plan_node(*span)?;
                 self.charge_ignored_slot(*span)?;
                 let edge = self.compiler_call(op, target.span())?;
@@ -2728,7 +2734,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                         },
                     ));
                 }
-                if !args.iter().all(is_table_local) {
+                if !args.iter().all(|arg| is_table_local(&self.bindings, arg)) {
                     return Err(self.unsupported_call(*span, "rawget requires two table locals"));
                 }
             }
@@ -2747,7 +2753,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 }
             }
             BuiltinOp::NextIsEmpty => {
-                if !is_table_local(&args[0]) {
+                if !is_table_local(&self.bindings, &args[0]) {
                     return Err(self.unsupported_call(*span, "next requires one table local"));
                 }
             }
@@ -3208,6 +3214,13 @@ fn validate_branch_structure(
                     for arm in arms {
                         walk(unit, &arm.body.stmts, policy)?;
                     }
+                    // `else` owns a block as well. Both policies refuse an
+                    // `else` above, so this descent only runs if a policy
+                    // starts admitting one; it is here so the classification
+                    // stays complete instead of leaving the block unvisited.
+                    if let Some(body) = else_body {
+                        walk(unit, &body.stmts, policy)?;
+                    }
                 }
                 ast::Stmt::Do { body, .. }
                 | ast::Stmt::While { body, .. }
@@ -3217,7 +3230,22 @@ fn validate_branch_structure(
                 ast::Stmt::LocalFunction { func, .. } | ast::Stmt::Function { body: func, .. } => {
                     walk(unit, &func.body.stmts, policy)?
                 }
-                _ => {}
+                // Every leaf variant is named. A wildcard here would silently
+                // accept a future statement that owns a block: the planner
+                // would learn to plan it while this pass skipped it, and any
+                // `if` inside it would escape the arm check. Naming the leaves
+                // makes a new `ast::Stmt` variant a compile error here until
+                // it has been classified.
+                ast::Stmt::Empty { .. }
+                | ast::Stmt::Local { .. }
+                | ast::Stmt::Assign { .. }
+                | ast::Stmt::CompoundAssign { .. }
+                | ast::Stmt::Call { .. }
+                | ast::Stmt::Label { .. }
+                | ast::Stmt::Goto { .. }
+                | ast::Stmt::Break { .. }
+                | ast::Stmt::Continue { .. }
+                | ast::Stmt::Return { .. } => {}
             }
         }
         Ok(())
@@ -3665,7 +3693,9 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
             Ok(())
         }
         ExprPlan::UserdataNumberIndex { span, table, key } => {
-            if !is_table_local(table) || !matches!(key.as_ref(), ExprPlan::Number { .. }) {
+            if !is_table_local(&draft.bindings, table)
+                || !matches!(key.as_ref(), ExprPlan::Number { .. })
+            {
                 return Err(error(
                     unit,
                     Phase::Validate,
@@ -3742,15 +3772,86 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
     }
 }
 
-// Ordinary local operands only refer to table declarations. Userdata
-// references have their own plan variant and are never loaded as values.
-fn is_table_local(expr: &ExprPlan) -> bool {
-    matches!(expr, ExprPlan::Local { .. })
+/// True only when the draft says the binding holds a table the runtime can key.
+///
+/// `declare_walk` derives the binding kinds from the declaration's initializer,
+/// so this reads the provenance the seal already re-derives instead of
+/// inventing a second one: a `UserdataLocal` binding is a handle, and the
+/// `host_owner` object operations reject it with "requires a Lua table". A
+/// binding the draft does not contain is left to `validate_expr`, which reports
+/// the index itself, so an out-of-range binding keeps its own diagnostic
+/// instead of being reported as a shape refusal.
+fn is_table_local(bindings: &[BindingPlan], expr: &ExprPlan) -> bool {
+    match expr {
+        ExprPlan::Local { binding, .. } => bindings
+            .get(*binding)
+            .is_none_or(|local| local.kind == BindingKindPlan::Local),
+        _ => false,
+    }
 }
 
-fn is_numeric_target(target: &TargetPlan) -> bool {
+fn is_numeric_target(bindings: &[BindingPlan], target: &TargetPlan) -> bool {
     matches!(target, TargetPlan::Index { table, key, .. }
-        if is_table_local(table) && matches!(key.as_ref(), ExprPlan::Number { .. }))
+        if is_table_local(bindings, table) && matches!(key.as_ref(), ExprPlan::Number { .. }))
+}
+
+/// The one named key `host_owner::set_edge` admits a number under.
+///
+/// The dispatcher's `__mode` arm and `LuaHeap::set_named_scalar`'s typed
+/// assertion both exist so a weak-mode field can hold a number. Refusing that
+/// write at plan time would refuse a form the runtime accepts, so the planner
+/// mirrors the exception instead of narrowing it.
+const WEAK_MODE_FIELD: &str = "__mode";
+
+/// The write forms `host_owner::set_edge` would fault on.
+///
+/// The dispatcher keys a write by the runtime key value: a `Value::String`
+/// named key, a `Value::Float` numeric key, or an issued table object. A named
+/// key accepts a string, bool, nil or live table target, and a number only
+/// under `__mode`; a numeric key accepts a string, nil or live table target.
+/// A number or bool outside that set falls through to the dispatcher's last arm
+/// and faults with "edge target is not an admitted Lua value", so a plan that
+/// admitted it would be a sealed program the runtime rejects.
+///
+/// A table-local index key is the object form and keeps the object arm's own
+/// rule, which the planner checks where it plans the key.
+fn edge_value_refusal(target: &TargetPlan, value: &ExprPlan) -> Option<&'static str> {
+    let number = matches!(value, ExprPlan::Number { .. });
+    let boolean = matches!(value, ExprPlan::Bool { .. });
+    fn named_key(name: &str, number: bool) -> Option<&'static str> {
+        (number && name != WEAK_MODE_FIELD).then_some("named key write does not admit a number")
+    }
+    match target {
+        TargetPlan::Field { name, .. } => named_key(name, number),
+        TargetPlan::Index { key, .. } => match key.as_ref() {
+            ExprPlan::String { value: name, .. } => named_key(name, number),
+            ExprPlan::Number { .. } if number => Some("numeric key write does not admit a number"),
+            ExprPlan::Number { .. } if boolean => {
+                Some("numeric key write does not admit a boolean")
+            }
+            _ => None,
+        },
+    }
+}
+
+/// A write receiver the runtime would fault on.
+///
+/// `set_edge` and the object operations check the receiver with `checked_table`
+/// and `checked_object_operand`, which fault on a userdata handle. The generic
+/// index-operand shape names the operands and leaves the handle unnamed, so a
+/// userdata receiver gets its own refusal.
+fn receiver_refusal(bindings: &[BindingPlan], target: &TargetPlan) -> Option<&'static str> {
+    let table = match target {
+        TargetPlan::Field { table, .. } | TargetPlan::Index { table, .. } => table,
+    };
+    matches!(
+        table.as_ref(),
+        ExprPlan::Local { binding, .. }
+            if bindings
+                .get(*binding)
+                .is_some_and(|local| local.kind == BindingKindPlan::UserdataLocal)
+    )
+    .then_some("write receiver is a userdata local")
 }
 
 fn validate_block_exprs(
@@ -3762,7 +3863,19 @@ fn validate_block_exprs(
         match stmt {
             PlanStmt::Local { value, .. } => validate_expr(unit, draft, value)?,
             PlanStmt::Assign { target, value, .. } => {
-                if matches!(value, ExprPlan::UserdataLocal { .. }) && !is_numeric_target(target) {
+                // The receiver first: a userdata handle faults before the key
+                // or the value is looked at, so it is the shape to name.
+                if let Some(shape) = receiver_refusal(&draft.bindings, target) {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        target.span(),
+                        PlanErrorKind::UnsupportedTarget { shape },
+                    ));
+                }
+                if matches!(value, ExprPlan::UserdataLocal { .. })
+                    && !is_numeric_target(&draft.bindings, target)
+                {
                     return Err(error(
                         unit,
                         Phase::Validate,
@@ -3772,14 +3885,26 @@ fn validate_block_exprs(
                         },
                     ));
                 }
+                // The value classes `host_owner::set_edge` accepts, re-derived
+                // from the draft rather than trusted from the planner. The
+                // object-key rule below is the third target form and keeps its
+                // own shape.
+                if let Some(shape) = edge_value_refusal(target, value) {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        target.span(),
+                        PlanErrorKind::UnsupportedTarget { shape },
+                    ));
+                }
                 match target {
                     TargetPlan::Field { table, .. } => validate_expr(unit, draft, table)?,
                     TargetPlan::Index { table, key, .. } => {
-                        let admitted = is_table_local(table)
+                        let admitted = is_table_local(&draft.bindings, table)
                             && match key.as_ref() {
                                 ExprPlan::String { .. } | ExprPlan::Number { .. } => true,
-                                key if is_table_local(key) => {
-                                    is_table_local(value)
+                                key if is_table_local(&draft.bindings, key) => {
+                                    is_table_local(&draft.bindings, value)
                                         || matches!(
                                             value,
                                             ExprPlan::String { .. } | ExprPlan::Nil { .. }
@@ -4375,8 +4500,10 @@ fn validate_sites_and_calls(
                 value == "collect"
             }
             (BuiltinOp::RawLen, [ExprPlan::Local { .. }]) => true,
-            (BuiltinOp::RawGetObject, [owner, key]) => is_table_local(owner) && is_table_local(key),
-            (BuiltinOp::NextIsEmpty, [owner]) => is_table_local(owner),
+            (BuiltinOp::RawGetObject, [owner, key]) => {
+                is_table_local(&draft.bindings, owner) && is_table_local(&draft.bindings, key)
+            }
+            (BuiltinOp::NextIsEmpty, [owner]) => is_table_local(&draft.bindings, owner),
             (
                 BuiltinOp::UserdataRawEqualNumber,
                 [
@@ -5148,6 +5275,10 @@ pub enum DraftCorruption {
     FutureRoot,
     ExpiredRoot,
     OutOfRangeCall,
+    // Point a userdata store's receiver at the userdata local its value
+    // already names. Every span, binding and node kind stays as planned, so
+    // only the receiver's provenance changes: a handle where a table was.
+    UserdataWriteReceiver,
     // Move the `if` body's last statement to immediately after the `if`, with
     // every declaration left where it was. Node kinds, spans, call order and
     // every budget counter are unchanged; only the statement's position
@@ -5348,6 +5479,38 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                 let len = u32::try_from(draft.calls.len()).unwrap_or(u32::MAX);
                 assert!(site.call < len);
                 site.call = len;
+            }
+        }
+        DraftCorruption::UserdataWriteReceiver => {
+            let (span, handle) = draft
+                .chunk
+                .stmts
+                .iter()
+                .find_map(|stmt| match stmt {
+                    PlanStmt::Assign {
+                        value: ExprPlan::UserdataLocal { span, binding },
+                        ..
+                    } => Some((*span, *binding)),
+                    _ => None,
+                })
+                .expect("fixture userdata store");
+            let target = draft
+                .chunk
+                .stmts
+                .iter_mut()
+                .find_map(|stmt| match stmt {
+                    PlanStmt::Assign { target, .. } => Some(target),
+                    _ => None,
+                })
+                .expect("fixture userdata store target");
+            match target {
+                TargetPlan::Field { table, .. } | TargetPlan::Index { table, .. } => {
+                    **table = ExprPlan::Local {
+                        span,
+                        binding: handle,
+                        use_span: span,
+                    };
+                }
             }
         }
         DraftCorruption::MoveIfBodyTailAfterIf => {
