@@ -311,9 +311,10 @@ fn object_key_scope_admitted_read_converts_once() {
         r#"
             var key = {
                 n: 0,
-                toString: function() { "use strict"; this.n = this.n === 0 ? 1 : 2; return "hit"; }
+                toString: function() { "use strict"; this.n = this.n === 0 ? 1 : 2; return "hit"; },
+                valueOf: function() { "use strict"; this.n = 9; return "other"; }
             };
-            var o = {hit: 7};
+            var o = {hit: 7, other: 9};
             var result = o[key];
             result === 7 && key.n === 1;
         "#,
