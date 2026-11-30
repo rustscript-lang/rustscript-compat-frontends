@@ -1938,26 +1938,29 @@ pub(super) fn seal_source(
         }
         return userdata_callable::seal_publication(&unit, catalog, profile);
     }
-    // A userdata callable chunk begins with the userdata initializer, and the
-    // callable that consumes it follows. Gate on that initializer rather than
-    // on "some local function exists", so a plain function definition reaches
-    // `plan_stmt` and is refused as `local function` instead of being told it
-    // is not a userdata initializer.
-    if matches!(
+    // A chunk that opens with the userdata initializer and then defines a
+    // single-parameter function is the userdata callable shape; the callable
+    // seal owns it. A two-parameter function belongs to the float producer,
+    // which does not require that initializer. Anything else falls through so
+    // `plan_stmt` refuses it as `local function` rather than handing a plain
+    // definition to a path that will name the wrong reason.
+    let userdata_initializer = matches!(
         unit.chunk().body.stmts.first(),
         Some(ast::Stmt::Local { .. })
-    ) && let Some(ast::Stmt::LocalFunction { func, .. }) = unit
+    );
+    if let Some(ast::Stmt::LocalFunction { func, .. }) = unit
         .chunk()
         .body
         .stmts
         .iter()
         .find(|stmt| matches!(stmt, ast::Stmt::LocalFunction { .. }))
     {
-        return if func.params.len() == 1 {
-            userdata_callable::seal(&unit, catalog, profile)
-        } else {
-            producer::seal(&unit, catalog, profile)
-        };
+        if userdata_initializer && func.params.len() == 1 {
+            return userdata_callable::seal(&unit, catalog, profile);
+        }
+        if func.params.len() != 1 {
+            return producer::seal(&unit, catalog, profile);
+        }
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)

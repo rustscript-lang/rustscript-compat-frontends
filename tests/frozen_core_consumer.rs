@@ -352,7 +352,7 @@ mod lua_cli {
             (
                 "read",
                 "local t = {}; local p = newproxy(false); t[2] = t[1]",
-                "value expression",
+                "numeric table reads are only admitted",
             ),
             (
                 "statement-read",
