@@ -1076,6 +1076,33 @@ fn one_armed_if_seal_checks_arm_structure_on_the_ast() {
     plan::seal_branch_structure(&analyzed(witness)).expect("the witness keeps its arm");
 }
 
+/// The producer is a second sealing entry: `producer::seal` plans the chunk
+/// prefix through `plan_stmt` and then builds a `PlannedUnit` directly, never
+/// entering `seal_draft`. A two-parameter local function selects this path, so
+/// the chunk-wide arm check that `seal_draft` runs does not cover the prefix.
+/// `PlanStmt::If` carries one then body and no `else`, so an AST `if` with an
+/// `else` in the prefix cannot be represented and its false-arm writes would be
+/// dropped. The seal must refuse that from the AST alone, at the `if` span,
+/// instead of relying on the planner's own `if with else` refusal.
+#[test]
+fn producer_prefix_else_is_refused_by_the_seal_not_the_planner() {
+    // Two parameters route `seal_source` to `producer::seal`, not the
+    // one-parameter userdata seal.
+    let source = "local t = {}\nlocal held = {}\nif next(t) == nil then\n  t[1] = held\nelse\n  t[2] = held\nend\nlocal function produce(state, phase)\n  return state - phase, 99\nend\nlocal observed = produce(1, 2)\nreturn \"producer-prefix\"\n";
+    let error = seal_refusal(source);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::BranchElseBody,
+        "the seal must refuse the unrepresented else instead of deferring to the planner: {error}"
+    );
+    assert_eq!(error.span.start, span_of(source, "if next(t)"), "{error}");
+
+    // Control: the same prefix with one then arm and no else is representable
+    // and seals, so the refusal is about the unrepresented else, not the `if`.
+    let then_only = "local t = {}\nlocal held = {}\nif next(t) == nil then\n  t[1] = held\nend\nlocal function produce(state, phase)\n  return state - phase, 99\nend\nlocal observed = produce(1, 2)\nreturn \"producer-prefix\"\n";
+    plan::seal_source(then_only, &catalog()).expect("the then-only prefix arm must seal");
+}
+
 /// The admitted neighbour of the refusal above: a table-local key with a
 /// table-local value plans and validates as one indexed assignment whose three
 /// operands are local references, and whose edge is the set-edge compiler call.

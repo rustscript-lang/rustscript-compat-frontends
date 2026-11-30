@@ -188,6 +188,13 @@ pub(super) fn seal<'a>(
         declaration_id(unit, left, 1, BindingKind::Param)?,
         declaration_id(unit, right, 1, BindingKind::Param)?,
     ];
+    // This path builds its `PlannedUnit` directly and never enters
+    // `seal_draft`, so it runs the seal's arm check itself. The prefix is
+    // planned as `PlanStmt` statements, whose `If` carries one then body and
+    // no `else`, so an AST `if` with an `else` has no representation. The check
+    // runs before the prefix planner so the refusal is the seal's own and does
+    // not depend on `plan_stmt` catching the `else`.
+    validate_branch_structure(unit, prefix_ast, BranchPolicy::ArmAgreement)?;
     // The already sealed table grammar owns the table setup. No scalar or
     // callable symbol is installed in its roots or table operand namespace.
     host.scopes.push(Vec::new());

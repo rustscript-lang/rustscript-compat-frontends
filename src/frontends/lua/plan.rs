@@ -3079,17 +3079,47 @@ fn nil_comparison(expr: &ast::Expr) -> Option<(ast::Span, &ast::Expr, ast::Span)
     Some((*span, base, *nil_span))
 }
 
-/// The seal's own branch-structure pass.
+/// Which branch rules a statement slice must satisfy.
+///
+/// The arm *agreement* rule is a seal invariant: it refuses any AST `if` whose
+/// false arm the plan form cannot represent. [`PlanStmt::If`] carries exactly
+/// one then body and no `else`, so an AST `if` with an `else` body has no
+/// representation; sealing it would silently drop the false arm's statements.
+/// This rule runs for every statement slice a seal turns into a [`BlockPlan`],
+/// including the producer prefix, because that path builds its `PlannedUnit`
+/// directly and never enters `seal_draft`.
+///
+/// The general chunk additionally applies a planner policy: exactly one arm
+/// (no `elseif`) and the sealed `call == nil` condition. Those are admission
+/// choices, not representability facts, so they stay on the general path and
+/// keep their existing diagnostics and spans. The producer prefix is planned by
+/// `plan_stmt`, which already refuses `elseif` as `if with elseif`, so the
+/// invariant here only has to catch an `else` the planner might have dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BranchPolicy {
+    /// General chunk: one arm, no `else`, sealed `call == nil`.
+    SealedChunk,
+    /// Producer prefix: the plan form has one then body and no `else`, so an
+    /// AST `else_body` cannot be represented. Arm count and condition shape
+    /// are the prefix planner's business, not this invariant.
+    ArmAgreement,
+}
+
+/// The seal's own branch-structure pass over one statement slice.
 ///
 /// `validate_shape` is the wrong layer for this decision. It compares two
 /// already-flattened `(NodeKind, Span)` vectors position by position and never
-/// sees `else_body`, so "exactly one arm and no else" cannot be expressed
-/// there without inventing nodes the plan does not have. Arm count is a
-/// property of the AST alone, so the check belongs to the seal walk that still
-/// holds the AST. `seal_draft` runs it before building the shape vectors; the
-/// planner's own `else`/`elseif` refusals stay exactly where they are, which
-/// makes this an addition and not a replacement.
-fn validate_branch_structure(unit: &Unit<'_>) -> Result<(), PlanError> {
+/// sees `else_body`, so "one arm and no else" cannot be expressed there without
+/// inventing nodes the plan does not have. Arm structure is a property of the
+/// AST alone, so the check belongs to the seal walk that still holds the AST.
+/// It descends through `do` bodies, loop bodies and `if` arms, and is called
+/// with the chunk statements on the general path and with the producer prefix
+/// on the producer path.
+fn validate_branch_structure(
+    unit: &Unit<'_>,
+    stmts: &[ast::Stmt],
+    policy: BranchPolicy,
+) -> Result<(), PlanError> {
     /// The sealed condition form: one direct `call` compared `==` against
     /// `nil`. The call's identity (that it is the admitted `next` builtin and
     /// not a shadowing name) is the site check's business; this pass proves
@@ -3115,54 +3145,77 @@ fn validate_branch_structure(unit: &Unit<'_>) -> Result<(), PlanError> {
         }
     }
 
-    fn walk_block(unit: &Unit<'_>, block: &ast::Block) -> Result<(), PlanError> {
-        for stmt in &block.stmts {
+    fn walk(unit: &Unit<'_>, stmts: &[ast::Stmt], policy: BranchPolicy) -> Result<(), PlanError> {
+        for stmt in stmts {
             match stmt {
                 ast::Stmt::If {
                     span,
                     arms,
                     else_body,
                 } => {
-                    // `elseif` is an extra arm in this AST, not a nested `if`
-                    // inside an `else`; the parser's `if_stmt` loop appends it
-                    // to `arms`. One arm therefore means "then and nothing
-                    // else", and any `else` must be reported separately.
-                    if arms.len() != 1 {
-                        return Err(error(
-                            unit,
-                            Phase::Validate,
-                            *span,
-                            PlanErrorKind::BranchArmCount { arms: arms.len() },
-                        ));
+                    match policy {
+                        BranchPolicy::SealedChunk => {
+                            // `elseif` is an extra arm in this AST, not a
+                            // nested `if` inside an `else`; the parser's
+                            // `if_stmt` loop appends it to `arms`. One arm
+                            // therefore means "then and nothing else", and any
+                            // `else` must be reported separately. The order is
+                            // the one the general path has always used.
+                            if arms.len() != 1 {
+                                return Err(error(
+                                    unit,
+                                    Phase::Validate,
+                                    *span,
+                                    PlanErrorKind::BranchArmCount { arms: arms.len() },
+                                ));
+                            }
+                            if else_body.is_some() {
+                                return Err(error(
+                                    unit,
+                                    Phase::Validate,
+                                    *span,
+                                    PlanErrorKind::BranchElseBody,
+                                ));
+                            }
+                            let [arm] = arms.as_slice() else {
+                                unreachable!("arm count checked above")
+                            };
+                            if let Some(shape) = condition_refusal(&arm.cond) {
+                                return Err(error(
+                                    unit,
+                                    Phase::Validate,
+                                    arm.cond.span(),
+                                    PlanErrorKind::BranchCondition { shape },
+                                ));
+                            }
+                        }
+                        // The plan form has no false arm. Any `else` is an
+                        // unrepresented branch and must be refused here, from
+                        // the AST, without consulting the plan.
+                        BranchPolicy::ArmAgreement => {
+                            if else_body.is_some() {
+                                return Err(error(
+                                    unit,
+                                    Phase::Validate,
+                                    *span,
+                                    PlanErrorKind::BranchElseBody,
+                                ));
+                            }
+                        }
                     }
-                    if else_body.is_some() {
-                        return Err(error(
-                            unit,
-                            Phase::Validate,
-                            *span,
-                            PlanErrorKind::BranchElseBody,
-                        ));
+                    // Descend into every arm body so a nested `if` in a `do`
+                    // arm, or an arm inside a nested block, is covered too.
+                    for arm in arms {
+                        walk(unit, &arm.body.stmts, policy)?;
                     }
-                    let [arm] = arms.as_slice() else {
-                        unreachable!("arm count checked above")
-                    };
-                    if let Some(shape) = condition_refusal(&arm.cond) {
-                        return Err(error(
-                            unit,
-                            Phase::Validate,
-                            arm.cond.span(),
-                            PlanErrorKind::BranchCondition { shape },
-                        ));
-                    }
-                    walk_block(unit, &arm.body)?;
                 }
                 ast::Stmt::Do { body, .. }
                 | ast::Stmt::While { body, .. }
                 | ast::Stmt::Repeat { body, .. }
                 | ast::Stmt::NumericFor { body, .. }
-                | ast::Stmt::GenericFor { body, .. } => walk_block(unit, body)?,
+                | ast::Stmt::GenericFor { body, .. } => walk(unit, &body.stmts, policy)?,
                 ast::Stmt::LocalFunction { func, .. } | ast::Stmt::Function { body: func, .. } => {
-                    walk_block(unit, &func.body)?
+                    walk(unit, &func.body.stmts, policy)?
                 }
                 _ => {}
             }
@@ -3170,7 +3223,7 @@ fn validate_branch_structure(unit: &Unit<'_>) -> Result<(), PlanError> {
         Ok(())
     }
 
-    walk_block(unit, &unit.chunk().body)
+    walk(unit, stmts, policy)
 }
 
 #[cfg(test)]
@@ -3178,7 +3231,7 @@ fn validate_branch_structure(unit: &Unit<'_>) -> Result<(), PlanError> {
 /// `else`/`elseif` before a draft exists, so the seal's independent check can
 /// only be exercised on the unit it actually inspects.
 pub(super) fn seal_branch_structure(unit: &Unit<'_>) -> Result<(), PlanError> {
-    validate_branch_structure(unit)
+    validate_branch_structure(unit, &unit.chunk().body.stmts, BranchPolicy::SealedChunk)
 }
 
 fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
@@ -4949,7 +5002,7 @@ fn seal_draft(
     validate_site_references(unit, &draft, &[])?;
     validate_bindings(unit, &draft)?;
     validate_sites_and_calls(unit, catalog, profile, &draft, None)?;
-    validate_branch_structure(unit)?;
+    validate_branch_structure(unit, &unit.chunk().body.stmts, BranchPolicy::SealedChunk)?;
 
     let mut ast_shape = Vec::new();
     ast_block_shape(&unit.chunk().body, &mut ast_shape);
