@@ -287,10 +287,6 @@ fn execute(source: &str) -> vm::Value {
         .unwrap()
 }
 fn public_true(source: &str) {
-    public_true_with_node_source(source, source);
-}
-
-fn public_true_with_node_source(source: &str, node_source: &str) {
     let result = execute(source);
     let vm::Value::Map(map) = result else {
         panic!("boxed {result:?}")
@@ -315,14 +311,14 @@ fn public_true_with_node_source(source: &str, node_source: &str) {
         .unwrap();
     let script = format!(
         "const source={};const value=eval(source);console.log(JSON.stringify({{value}}));",
-        serde_json::to_string(node_source).unwrap()
+        serde_json::to_string(source).unwrap()
     );
     let output = std::process::Command::new("timeout")
         .args(["15", "node", "-e", &script])
         .output()
         .unwrap();
     eprintln!(
-        "URI101_NODE source={node_source:?} version_rc={:?} version={:?} argv={:?} rc={:?} stdout={:?} stderr={:?}",
+        "URI101_NODE source={source:?} version_rc={:?} version={:?} argv={:?} rc={:?} stdout={:?} stderr={:?}",
         version.status.code(),
         String::from_utf8_lossy(&version.stdout),
         ["timeout", "15", "node", "-e", &script],
@@ -364,15 +360,10 @@ fn uri_public_component_malformed_urierror_encode() {
 }
 #[test]
 fn uri_public_component_malformed_urierror_prototype() {
-    const COMMON: &str = "var a;var b;var t;try{decodeURIComponent('%');}catch(e){a=e;}try{encodeURIComponent('\\uD800');}catch(e){b=e;}try{var n=null;n.x;}catch(e){t=e;}var p=Object.getPrototypeOf(a);a!==b&&p===Object.getPrototypeOf(b)&&p!==Object.getPrototypeOf(t)&&Object.getPrototypeOf(p)===Object.getPrototypeOf(Object.getPrototypeOf(t))&&p.name==='URIError'";
-    // Node retains the ES5 data property on its URIError prototype; Compat
-    // inherits the MicroQuickJS-style accessor and preserves empty adapter messages.
-    public_true_with_node_source(
-        &format!("{COMMON}&&!p.hasOwnProperty('message')&&a.message===''&&b.message==='';"),
-        &format!("{COMMON}&&p.hasOwnProperty('message')&&p.message==='';"),
+    public_true(
+        "var a;var b;var t;try{decodeURIComponent('%');}catch(e){a=e;}try{encodeURIComponent('\\uD800');}catch(e){b=e;}try{var n=null;n.x;}catch(e){t=e;}var p=Object.getPrototypeOf(a);a!==b&&p===Object.getPrototypeOf(b)&&p!==Object.getPrototypeOf(t)&&Object.getPrototypeOf(p)===Object.getPrototypeOf(Object.getPrototypeOf(t))&&p.name==='URIError'&&p.message==='';",
     );
 }
-
 #[test]
 fn uri_public_first_class_bindings_alias_member() {
     public_true(
@@ -641,19 +632,6 @@ fn walk_expr(e: &mut vm::Expr, f: &mut impl FnMut(&mut Vec<vm::Stmt>)) {
         E::ResultQuery { value, .. }
         | E::ResultTry { value, .. }
         | E::ResultConvert { value, .. } => walk_expr(value, f),
-        E::ResultMethod { receiver, argument, .. }
-        | E::OptionMethod { receiver, argument, .. } => {
-            walk_expr(receiver, f);
-            walk_expr(argument, f);
-        }
-        E::OptionConstruct { payload, .. } => {
-            if let Some(payload) = payload { walk_expr(payload, f); }
-        }
-        E::OptionMatch { value, some_expr, none_expr, .. } => {
-            walk_expr(value, f);
-            walk_expr(some_expr, f);
-            walk_expr(none_expr, f);
-        }
         E::ResultMatch {
             value,
             ok_expr,
@@ -693,8 +671,32 @@ fn walk_expr(e: &mut vm::Expr, f: &mut impl FnMut(&mut Vec<vm::Stmt>)) {
                 walk_expr(a, f);
             }
         }
-        E::Null
-        | E::Unit
+        E::ResultMethod {
+            receiver, argument, ..
+        }
+        | E::OptionMethod {
+            receiver, argument, ..
+        } => {
+            walk_expr(receiver, f);
+            walk_expr(argument, f);
+        }
+        E::OptionConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                walk_expr(payload, f);
+            }
+        }
+        E::OptionMatch {
+            value,
+            some_expr,
+            none_expr,
+            ..
+        } => {
+            walk_expr(value, f);
+            walk_expr(some_expr, f);
+            walk_expr(none_expr, f);
+        }
+        E::Unit
+        | E::Null
         | E::Int(_)
         | E::Bool(_)
         | E::Float(_)
@@ -1431,19 +1433,6 @@ fn snapshot(ir: &vm::FrontendIr) -> String {
                 expr(e, &format!("{path}/tail"), out);
             }
             E::ResultConstruct { payload, .. } => expr(payload, &format!("{path}/payload"), out),
-            E::ResultMethod { receiver, argument, .. }
-            | E::OptionMethod { receiver, argument, .. } => {
-                expr(receiver, &format!("{path}/receiver"), out);
-                expr(argument, &format!("{path}/argument"), out);
-            }
-            E::OptionConstruct { payload, .. } => {
-                if let Some(payload) = payload { expr(payload, &format!("{path}/payload"), out); }
-            }
-            E::OptionMatch { value, some_expr, none_expr, .. } => {
-                expr(value, &format!("{path}/value"), out);
-                expr(some_expr, &format!("{path}/some"), out);
-                expr(none_expr, &format!("{path}/none"), out);
-            }
             E::ResultQuery { value, .. }
             | E::ResultTry { value, .. }
             | E::ResultConvert { value, .. } => {
@@ -1481,8 +1470,32 @@ fn snapshot(ir: &vm::FrontendIr) -> String {
                 }
                 expr(default, &format!("{path}/default"), out);
             }
-            E::Null
-            | E::Unit
+            E::ResultMethod {
+                receiver, argument, ..
+            }
+            | E::OptionMethod {
+                receiver, argument, ..
+            } => {
+                expr(receiver, &format!("{path}/receiver"), out);
+                expr(argument, &format!("{path}/argument"), out);
+            }
+            E::OptionConstruct { payload, .. } => {
+                if let Some(payload) = payload {
+                    expr(payload, &format!("{path}/payload"), out);
+                }
+            }
+            E::OptionMatch {
+                value,
+                some_expr,
+                none_expr,
+                ..
+            } => {
+                expr(value, &format!("{path}/value"), out);
+                expr(some_expr, &format!("{path}/some"), out);
+                expr(none_expr, &format!("{path}/none"), out);
+            }
+            E::Unit
+            | E::Null
             | E::Int(_)
             | E::Bool(_)
             | E::String(_)

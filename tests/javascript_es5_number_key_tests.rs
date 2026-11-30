@@ -139,30 +139,45 @@ fn number_key_function_retired_refusals_are_undefined() {
 
 #[test]
 fn number_key_function_unproved_refusals() {
-    // Free capture and object keys stay outside the profile. The other six
-    // shapes in the old table are admitted and executed below.
-    let cases = [
-        "function f(){'use strict';var key=1.5;function g(){var o={};return o[key];}return g();}f();",
-        "function f(){'use strict';var key={};var o={};return o[key];}f();",
-    ];
+    // Free capture stays outside the closed-function profile.
+    let source = "function f(){'use strict';var key=1.5;function g(){var o={};return o[key];}return g();}f();";
     for prefix in ["", "var key=1.5;var o={\"1.5\":7};o[key];"] {
-        for source in cases {
-            let source = format!("{prefix}{source}");
-            let error = match pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(
-                &source,
-            ) {
-                Ok(_) => panic!("unproved function must refuse: {source}"),
-                Err(error) => error,
+        let source = format!("{prefix}{source}");
+        let error = match pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(
+            &source,
+        ) {
+            Ok(_) => panic!("unproved function must refuse: {source}"),
+            Err(error) => error,
+        };
+        eprintln!(
+            "NUMBER96_UNPROVED source={source:?} diagnostic={error:?} guest_invocations=0"
+        );
+        let text = format!("{error:?}");
+        assert!(
+            text.contains("key") || text.contains("capture") || text.contains("outer"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn object_key_function_admitted_read_converts_once() {
+    let source = r#"
+        function f() {
+            "use strict";
+            var key = {
+                n: 0,
+                toString: function() { this.n = this.n === 0 ? 1 : 2; return "hit"; },
+                valueOf: function() { this.n = 9; return "other"; }
             };
-            eprintln!(
-                "NUMBER96_UNPROVED source={source:?} diagnostic={error:?} guest_invocations=0"
-            );
-            let text = format!("{error:?}");
-            assert!(
-                text.contains("key") || text.contains("capture") || text.contains("outer"),
-                "{text}"
-            );
+            var o = {hit: 7, other: 9};
+            var result = o[key];
+            return result === 7 && key.n === 1;
         }
+        f();
+    "#;
+    for prefix in ["", "var key=1.5;var o={\"1.5\":7};o[key];"] {
+        public_true(&format!("{prefix}{source}"));
     }
 }
 
@@ -280,23 +295,35 @@ fn number_key_abrupt_cleanup_and_collection() {
 }
 #[test]
 fn number_key_scope_refusals() {
-    let cases = ["var key={};var o={};o[key];", "var key=0;var a=[7];a[key];"];
-    for (i, source) in cases.iter().enumerate() {
-        let error = match parse(source) {
-            Err(error) => error,
-            Ok(_) => panic!("must refuse {source}"),
-        };
-        eprintln!(
-            "NUMBER88_REFUSAL subcase={i} source={source:?} diagnostic={error:?} guest_invocations=0"
-        );
-        assert!(
-            error.message.contains("key")
-                || error.message.contains("receiver")
-                || error.message.contains("indexed")
-                || error.message.contains("subscript"),
-            "{error:?}"
-        );
+    let cases = [
+        "var key=[];var o={};o[key];",
+        "function key(){return 0;}var o={};o[key];",
+    ];
+    for source in cases {
+        let error = parse(source).expect_err(source);
+        assert!(error.message.contains("key"), "{source}: {error:?}");
     }
+}
+
+#[test]
+fn object_key_scope_admitted_read_converts_once() {
+    public_true(
+        r#"
+            var key = {
+                n: 0,
+                toString: function() { "use strict"; this.n = this.n === 0 ? 1 : 2; return "hit"; },
+                valueOf: function() { "use strict"; this.n = 9; return "other"; }
+            };
+            var o = {hit: 7, other: 9};
+            var result = o[key];
+            result === 7 && key.n === 1;
+        "#,
+    );
+}
+
+#[test]
+fn number_key_array_variable_index_reads_element() {
+    public_number("var key=1;var a=[9,7];a[key];", 7.0);
 }
 
 #[test]
@@ -509,7 +536,9 @@ fn walk_expr(e: &mut vm::Expr, f: &mut impl FnMut(&mut Vec<vm::Stmt>)) {
             walk_expr(else_expr, f);
         }
         E::ResultConstruct { payload, .. } => walk_expr(payload, f),
-        E::ResultQuery { value, .. } | E::ResultTry { value, .. } => walk_expr(value, f),
+        E::ResultQuery { value, .. }
+        | E::ResultTry { value, .. }
+        | E::ResultConvert { value, .. } => walk_expr(value, f),
         E::ResultMatch {
             value,
             ok_expr,
@@ -549,7 +578,32 @@ fn walk_expr(e: &mut vm::Expr, f: &mut impl FnMut(&mut Vec<vm::Stmt>)) {
                 walk_expr(a, f);
             }
         }
-        E::Null
+        E::ResultMethod {
+            receiver, argument, ..
+        }
+        | E::OptionMethod {
+            receiver, argument, ..
+        } => {
+            walk_expr(receiver, f);
+            walk_expr(argument, f);
+        }
+        E::OptionConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                walk_expr(payload, f);
+            }
+        }
+        E::OptionMatch {
+            value,
+            some_expr,
+            none_expr,
+            ..
+        } => {
+            walk_expr(value, f);
+            walk_expr(some_expr, f);
+            walk_expr(none_expr, f);
+        }
+        E::Unit
+        | E::Null
         | E::Int(_)
         | E::Bool(_)
         | E::Float(_)
@@ -1208,7 +1262,9 @@ fn snapshot(ir: &vm::FrontendIr) -> String {
                 expr(e, &format!("{path}/tail"), out);
             }
             E::ResultConstruct { payload, .. } => expr(payload, &format!("{path}/payload"), out),
-            E::ResultQuery { value, .. } | E::ResultTry { value, .. } => {
+            E::ResultQuery { value, .. }
+            | E::ResultTry { value, .. }
+            | E::ResultConvert { value, .. } => {
                 expr(value, &format!("{path}/value"), out)
             }
             E::ResultMatch {
@@ -1243,7 +1299,32 @@ fn snapshot(ir: &vm::FrontendIr) -> String {
                 }
                 expr(default, &format!("{path}/default"), out);
             }
-            E::Null
+            E::ResultMethod {
+                receiver, argument, ..
+            }
+            | E::OptionMethod {
+                receiver, argument, ..
+            } => {
+                expr(receiver, &format!("{path}/receiver"), out);
+                expr(argument, &format!("{path}/argument"), out);
+            }
+            E::OptionConstruct { payload, .. } => {
+                if let Some(payload) = payload {
+                    expr(payload, &format!("{path}/payload"), out);
+                }
+            }
+            E::OptionMatch {
+                value,
+                some_expr,
+                none_expr,
+                ..
+            } => {
+                expr(value, &format!("{path}/value"), out);
+                expr(some_expr, &format!("{path}/some"), out);
+                expr(none_expr, &format!("{path}/none"), out);
+            }
+            E::Unit
+            | E::Null
             | E::Int(_)
             | E::Bool(_)
             | E::String(_)

@@ -85,32 +85,7 @@ fn compile_halted(source: &str) -> (Value, vm::Program) {
         pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
     )
     .expect("owned arrays");
-    let mut registry = HostFunctionRegistry::restricted();
-    pd_vm_compat_frontends::runtime::array::typescript_array_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("arrays");
-    pd_vm_compat_frontends::runtime::array::typescript_owned_array_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("owners");
-    pd_vm_compat_frontends::runtime::array::typescript_array_snapshot_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("snapshots");
-    pd_vm_compat_frontends::runtime::scalar_math::typescript_scalar_math_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("math");
-    pd_vm_compat_frontends::runtime::scalar_error::typescript_error_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("error adapter");
-    registry.allow_builtin("math::floor").expect("floor");
-    // The ordinary realm's bootstrap publishes its fixed ASCII strings through
-    // the Core bytes initializer, so this capability is part of every emitted
-    // realm program (the Object.keys harness allows the same builtin).
-    registry
-        .allow_builtin("bytes::from_utf8")
-        .expect("bootstrap strings");
-    registry
-        .bind_vm_cached(&mut machine)
-        .expect("production adapters should bind");
+    bind_exception_registry(&mut machine, &catalog);
     machine.set_fuel(10_000_000);
     assert_eq!(
         machine.run().unwrap_or_else(|error| panic!(
@@ -5552,7 +5527,9 @@ mod finally_window_ir {
                 E::ResultConstruct { payload, .. } => {
                     expr(payload, &format!("{path}/payload"), out)
                 }
-                E::ResultQuery { value, .. } | E::ResultTry { value, .. } => {
+                E::ResultQuery { value, .. }
+                | E::ResultTry { value, .. }
+                | E::ResultConvert { value, .. } => {
                     expr(value, &format!("{path}/value"), out)
                 }
                 E::ResultMatch {
@@ -5587,7 +5564,32 @@ mod finally_window_ir {
                     }
                     expr(default, &format!("{path}/default"), out);
                 }
-                E::Null
+                E::ResultMethod {
+                    receiver, argument, ..
+                }
+                | E::OptionMethod {
+                    receiver, argument, ..
+                } => {
+                    expr(receiver, &format!("{path}/receiver"), out);
+                    expr(argument, &format!("{path}/argument"), out);
+                }
+                E::OptionConstruct { payload, .. } => {
+                    if let Some(payload) = payload {
+                        expr(payload, &format!("{path}/payload"), out);
+                    }
+                }
+                E::OptionMatch {
+                    value,
+                    some_expr,
+                    none_expr,
+                    ..
+                } => {
+                    expr(value, &format!("{path}/value"), out);
+                    expr(some_expr, &format!("{path}/some"), out);
+                    expr(none_expr, &format!("{path}/none"), out);
+                }
+                E::Unit
+                | E::Null
                 | E::Int(_)
                 | E::Bool(_)
                 | E::String(_)

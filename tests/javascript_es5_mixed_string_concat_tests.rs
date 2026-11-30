@@ -651,7 +651,9 @@ fn walk_expr(e: &mut vm::Expr, f: &mut impl FnMut(&mut Vec<vm::Stmt>)) {
             walk_expr(else_expr, f);
         }
         E::ResultConstruct { payload, .. } => walk_expr(payload, f),
-        E::ResultQuery { value, .. } | E::ResultTry { value, .. } => walk_expr(value, f),
+        E::ResultQuery { value, .. }
+        | E::ResultTry { value, .. }
+        | E::ResultConvert { value, .. } => walk_expr(value, f),
         E::ResultMatch {
             value,
             ok_expr,
@@ -691,7 +693,32 @@ fn walk_expr(e: &mut vm::Expr, f: &mut impl FnMut(&mut Vec<vm::Stmt>)) {
                 walk_expr(a, f);
             }
         }
-        E::Null
+        E::ResultMethod {
+            receiver, argument, ..
+        }
+        | E::OptionMethod {
+            receiver, argument, ..
+        } => {
+            walk_expr(receiver, f);
+            walk_expr(argument, f);
+        }
+        E::OptionConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                walk_expr(payload, f);
+            }
+        }
+        E::OptionMatch {
+            value,
+            some_expr,
+            none_expr,
+            ..
+        } => {
+            walk_expr(value, f);
+            walk_expr(some_expr, f);
+            walk_expr(none_expr, f);
+        }
+        E::Unit
+        | E::Null
         | E::Int(_)
         | E::Bool(_)
         | E::Float(_)
