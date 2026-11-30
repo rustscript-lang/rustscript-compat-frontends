@@ -161,10 +161,23 @@ fn number_key_function_unproved_refusals() {
 }
 
 #[test]
-fn object_key_function_admitted_read_is_undefined() {
-    let source = "function f(){'use strict';var key={};var o={};return o[key];}f();";
+fn object_key_function_admitted_read_converts_once() {
+    let source = r#"
+        function f() {
+            "use strict";
+            var key = {
+                n: 0,
+                toString: function() { this.n = this.n === 0 ? 1 : 2; return "hit"; },
+                valueOf: function() { this.n = 9; return "other"; }
+            };
+            var o = {hit: 7, other: 9};
+            var result = o[key];
+            return result === 7 && key.n === 1;
+        }
+        f();
+    "#;
     for prefix in ["", "var key=1.5;var o={\"1.5\":7};o[key];"] {
-        assert_undefined(&format!("{prefix}{source}"));
+        public_true(&format!("{prefix}{source}"));
     }
 }
 
@@ -294,15 +307,22 @@ fn number_key_scope_refusals() {
 
 #[test]
 fn object_key_scope_admitted_read_converts_once() {
-    assert_undefined("var key={};var o={};o[key];");
     public_true(
-        r#"var key={n:0,toString:function(){"use strict";this.n=this.n+1;return "missing";}};var o={};var result=o[key];result===void 0&&key.n===1;"#,
+        r#"
+            var key = {
+                n: 0,
+                toString: function() { "use strict"; this.n = this.n === 0 ? 1 : 2; return "hit"; }
+            };
+            var o = {hit: 7};
+            var result = o[key];
+            result === 7 && key.n === 1;
+        "#,
     );
 }
 
 #[test]
 fn number_key_array_variable_index_reads_element() {
-    public_number("var key=0;var a=[7];a[key];", 7.0);
+    public_number("var key=1;var a=[9,7];a[key];", 7.0);
 }
 
 #[test]
