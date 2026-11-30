@@ -1089,6 +1089,10 @@ impl<'a> Emitter<'a> {
                 Box::new(self.emit_expr(lhs)?),
                 Box::new(self.emit_expr(rhs)?),
             )),
+            ExprPlan::BinarySub { lhs, rhs, .. } => Ok(Expr::Sub(
+                Box::new(self.emit_expr(lhs)?),
+                Box::new(self.emit_expr(rhs)?),
+            )),
             ExprPlan::NumericLt { lhs, rhs, .. } => Ok(Expr::Lt(
                 Box::new(self.emit_expr(lhs)?),
                 Box::new(self.emit_expr(rhs)?),

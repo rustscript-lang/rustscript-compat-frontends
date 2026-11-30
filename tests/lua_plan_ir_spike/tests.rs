@@ -1056,6 +1056,11 @@ fn bounded_while_refuses_unproved_loops_at_the_offending_span() {
             "increment",
         ),
         (
+            format!("{prefix}while n < 3 do n = n - 1 end"),
+            "n - 1",
+            "increment",
+        ),
+        (
             format!("{prefix}while n < 3 do n = n + 0 end"),
             "0 end",
             "increment",
@@ -2949,11 +2954,10 @@ fn addition_refuses_every_operand_class_at_the_operand_span() {
     });
 }
 
-/// Only the exact single-`+` chain is a chain. A longer chain has no prefix
-/// span, every other operator is a different operator, and the
-/// right-associative spine is a different node.
+/// A longer chain has no prefix span, unadmitted operators still fail,
+/// and the right-associative spine is a different node.
 #[test]
-fn addition_refuses_every_other_chain_shape() {
+fn numeric_arithmetic_refuses_other_chain_shapes() {
     for (source, needle, shape) in [
         (
             "local total = 1 + 2 + 3\nreturn total\n",
@@ -2961,9 +2965,14 @@ fn addition_refuses_every_other_chain_shape() {
             "binary chain with more than one operator",
         ),
         (
-            "local total = 1 - 2\nreturn total\n",
-            "1 - 2",
+            "local total = 1 * 2\nreturn total\n",
+            "1 * 2",
             "binary chain operator is not addition",
+        ),
+        (
+            "local total = 1 - 2 + 3\nreturn total\n",
+            "1 - 2 + 3",
+            "binary chain with more than one operator",
         ),
         (
             "local total = 1 + 2 * 3\nreturn total\n",
@@ -3242,6 +3251,54 @@ fn repeated_addition_halts_with_42_and_two_real_add_instructions() {
         .filter(|(_, op, _)| *op == vm::OpCode::Add)
         .count();
     assert_eq!(adds, 2, "one real add per written operator");
+}
+
+#[test]
+fn subtraction_runs_as_native_bytecode_inside_and_outside_while() {
+    let source = "local base = 11\nlocal total = base - 1\nlocal n = 0\nwhile n < 3 do\n  n = n + 1\n  total = total - 1.5\nend\nreturn total\n";
+    let zero_trip = source.replace("local n = 0", "local n = 3");
+    for (source, expected) in [(source, 5.5), (zero_trip.as_str(), 10.0)] {
+        assert_eq!(run_value(source), Value::Float(expected), "{source}");
+
+        let plan = planned(source);
+        let budget = plan.budget();
+        assert_eq!(budget.source_bytes, 117);
+        assert_eq!((budget.ast_nodes, budget.plan_nodes), (24, 24));
+        assert_eq!((budget.blocks, budget.bindings, budget.locals), (1, 3, 3));
+        assert_eq!(
+            (budget.instructions, budget.call_sites, budget.host_calls),
+            (7, 0, 1)
+        );
+        let shape = plan::ast_chunk_shape(source).unwrap();
+        for expr in ["base - 1", "total - 1.5"] {
+            let start = span_of(source, expr);
+            assert!(shape.contains(&("ExprBinarySub".into(), start, start + expr.len() as u32)));
+        }
+
+        let program = compile_source(source);
+        assert_eq!(
+            program.imports.iter().map(|import| import.name.as_str()).collect::<Vec<_>>(),
+            ["lua_internal::return_scalar"]
+        );
+        let instructions = decode_vmbc(&program.code);
+        let subs = instructions
+            .iter()
+            .filter_map(|(ip, op, _)| (*op == vm::OpCode::Sub).then_some(*ip))
+            .collect::<Vec<_>>();
+        let [init_sub, loop_sub] = subs[..] else {
+            panic!("expected two native Sub instructions: {}", vm::disassemble_program(&program));
+        };
+        let back_edges = instructions
+            .iter()
+            .filter(|(_, op, _)| *op == vm::OpCode::Br)
+            .map(|(ip, _, operands)| (jump_target(operands), *ip))
+            .filter(|(target, ip)| target < ip)
+            .collect::<Vec<_>>();
+        let [(head, back)] = back_edges[..] else {
+            panic!("expected one loop back edge: {}", vm::disassemble_program(&program));
+        };
+        assert!(init_sub < head && head < loop_sub && loop_sub < back);
+    }
 }
 
 /// Count `Expr::Add` nodes anywhere in a statement tree.

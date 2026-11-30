@@ -428,9 +428,9 @@ fn strict_file_executes_exact_weak_table_one_or_two() {
 
 #[test]
 fn strict_hooks_refuse_compatibility_source_at_same_span() {
-    // This test is about routing equivalence, not arithmetic: `-` is still
-    // refused, so it keeps a strict refusal for the plugin to locate.
-    let source = "-- first\r\nlocal result = 1 - 2\r\n";
+    // Multiplication is accepted by the compatibility frontend and refused by
+    // both strict hooks, giving the span comparison a shared rejection.
+    let source = "-- first\r\nlocal result = 1 * 2\r\n";
     let strict = STRICT_LUA_PLUGIN
         .parse_source(source)
         .expect_err("strict admission");
@@ -443,7 +443,7 @@ fn strict_hooks_refuse_compatibility_source_at_same_span() {
     );
     assert!(LuaPlugin.parse_source(source).is_ok());
     let span = strict.span.unwrap();
-    assert_eq!(&source[span.lo..span.hi], "1 - 2");
+    assert_eq!(&source[span.lo..span.hi], "1 * 2");
 
     for spec in ["'./missing.rss'", "'lua_internal'"] {
         let source = format!("local m = require({spec})\nlocal t = {{}}\n");

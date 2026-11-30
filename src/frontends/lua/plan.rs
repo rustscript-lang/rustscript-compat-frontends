@@ -793,6 +793,12 @@ pub enum ExprPlan {
         lhs: Box<ExprPlan>,
         rhs: Box<ExprPlan>,
     },
+    /// One `-` over two numbers, at the full chain span.
+    BinarySub {
+        span: ast::Span,
+        lhs: Box<ExprPlan>,
+        rhs: Box<ExprPlan>,
+    },
     /// One `<` over two numbers, used only as a branch condition.
     NumericLt {
         span: ast::Span,
@@ -839,6 +845,7 @@ impl ExprPlan {
             | Self::String { span, .. }
             | Self::Number { span, .. }
             | Self::BinaryAdd { span, .. }
+            | Self::BinarySub { span, .. }
             | Self::NumericLt { span, .. }
             | Self::Bool { span, .. }
             | Self::Nil { span }
@@ -855,6 +862,7 @@ impl ExprPlan {
             Self::String { value, .. } => NodeKind::ExprString(value.as_bytes().to_vec()),
             Self::Number { value, .. } => NodeKind::ExprNumber(value.to_bits()),
             Self::BinaryAdd { .. } => NodeKind::ExprBinaryAdd,
+            Self::BinarySub { .. } => NodeKind::ExprBinarySub,
             Self::NumericLt { .. } => NodeKind::ExprNumericLt,
             Self::Bool { value, .. } => NodeKind::ExprBool(*value),
             Self::Nil { .. } => NodeKind::ExprNil,
@@ -2515,19 +2523,11 @@ impl<'a, 'u> Planner<'a, 'u> {
         }
     }
 
-    /// Plan one number value: a decimal literal, or exactly one `+` over two
-    /// number operands.
+    /// Plan a decimal literal or a single `+` or `-` over two numbers.
     ///
-    /// This is the only admission point for the addition operator. It is
-    /// deliberately not wired into `plan_value`: that function has seven call
-    /// sites, and widening it would silently admit `t.x = 1 + 2` and
-    /// `t[1 + 2] = x`, which no current test observes. Only the local
-    /// initializer and the local rebinding call this, because those are the two
-    /// positions where a fresh number is observable.
-    ///
-    /// Nothing here folds. Literal operands stay two `Number` plans under one
-    /// `BinaryAdd`, so the seal sees the operator, and a regression that drops
-    /// it fails the shape ledger instead of only a value test.
+    /// Only local initializers and number-local rebindings use this path;
+    /// `plan_value` does not admit arithmetic into table values or keys.
+    /// The plan keeps the operator and its operands distinct for the seal.
     fn plan_number_value(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
         match expr {
             ast::Expr::Number { .. } => self.plan_value(expr),
@@ -2540,20 +2540,20 @@ impl<'a, 'u> Planner<'a, 'u> {
                         self.unsupported_expr(*span, "binary chain with more than one operator")
                     );
                 };
-                if *op != ast::BinOp::Add {
-                    return Err(
-                        self.unsupported_expr(*span, "binary chain operator is not addition")
-                    );
-                }
+                let build = match op {
+                    ast::BinOp::Add => |span, lhs, rhs| ExprPlan::BinaryAdd { span, lhs, rhs },
+                    ast::BinOp::Sub => |span, lhs, rhs| ExprPlan::BinarySub { span, lhs, rhs },
+                    _ => {
+                        return Err(
+                            self.unsupported_expr(*span, "binary chain operator is not addition")
+                        );
+                    }
+                };
                 self.add_ast(*span)?;
                 self.add_plan_node(*span)?;
-                let lhs = self.plan_number_operand(base)?;
-                let rhs = self.plan_number_operand(rhs)?;
-                Ok(ExprPlan::BinaryAdd {
-                    span: *span,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                })
+                let lhs = Box::new(self.plan_number_operand(base)?);
+                let rhs = Box::new(self.plan_number_operand(rhs)?);
+                Ok(build(*span, lhs, rhs))
             }
             // The right-associative spine (`^`, `..`) spends a syntax level per
             // operator, so it is not a `BinaryChain` and cannot share the chain
@@ -2568,7 +2568,7 @@ impl<'a, 'u> Planner<'a, 'u> {
         }
     }
 
-    /// Plan an operand of `+` or `<`, refusing every other
+    /// Plan an operand of `+`, `-`, or `<`, refusing every other
     /// expression at its own span with the class it carries.
     ///
     /// A `String` operand is the one that matters most: Core's
@@ -2678,10 +2678,8 @@ impl<'a, 'u> Planner<'a, 'u> {
         ) {
             return self.plan_value(expr);
         }
-        // A single `+` installs a fresh number, so it is the one compound
-        // initializer shape this subset admits. Every other chain reaches
-        // `plan_number_value`'s own refusal instead of the table path's, so the
-        // diagnostic names the chain's shape rather than the storage slot's.
+        // A single `+` or `-` installs a fresh number. Route other chains here
+        // too so the refusal names the chain shape rather than the slot.
         if matches!(
             expr,
             ast::Expr::BinaryChain { .. } | ast::Expr::Binary { .. }
@@ -2903,11 +2901,11 @@ impl<'a, 'u> Planner<'a, 'u> {
     }
 
     /// Plan a rebinding of a number local from a decimal number literal or a
-    /// single `+` over number operands.
+    /// single `+` or `-` over number operands.
     ///
     /// The subset admits only a number-to-number store: the target binding must
     /// be a `ScalarLocal(Number)` and the value must be a number, which here
-    /// means a decimal literal or the one admitted addition. Each target class
+    /// means a decimal literal, addition, or subtraction. Each target class
     /// other than number is named in the refusal, because a table, userdata,
     /// string, boolean or nil local is a distinct declared kind and the
     /// diagnostic should say which one was seen.
@@ -3626,10 +3624,9 @@ enum NodeKind {
     ExprCall,
     ExprIndex,
     ExprEqualsNil,
-    /// One left-associative `+`. It is its own kind because the AST fallback
-    /// `AstOther("expr")` would make `1 + 2` and `1 .. 2` identical at the same
-    /// span, and the ledger must see the operator the plan emits.
+    // Distinct kinds keep the shape ledger from conflating `+` and `-`.
     ExprBinaryAdd,
+    ExprBinarySub,
     ExprNumericLt,
     TargetName,
     TargetField(Vec<u8>),
@@ -4240,24 +4237,26 @@ fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
             ast_expr_shape(base, out);
             ast_expr_shape(key, out);
         }
-        // One left-associative `+` over two operands. The match is on the exact
-        // chain shape: more than one step has no prefix span to name, and every
-        // other operator keeps the fallback. The operator node is pushed at the
-        // chain span before the operands, in source order, so the plan walk and
-        // this walk agree one-to-one.
+        // A single `+` or `-` gets its own node at the full chain span,
+        // followed by the two operands in source order.
         ast::Expr::BinaryChain { span, base, steps }
             if matches!(
                 steps.as_slice(),
                 [ast::BinStep {
-                    op: ast::BinOp::Add,
+                    op: ast::BinOp::Add | ast::BinOp::Sub,
                     ..
                 }]
             ) =>
         {
-            let [ast::BinStep { expr, .. }] = steps.as_slice() else {
+            let [ast::BinStep { op, expr }] = steps.as_slice() else {
                 unreachable!()
             };
-            out.push((NodeKind::ExprBinaryAdd, *span));
+            let kind = match op {
+                ast::BinOp::Add => NodeKind::ExprBinaryAdd,
+                ast::BinOp::Sub => NodeKind::ExprBinarySub,
+                _ => unreachable!(),
+            };
+            out.push((kind, *span));
             ast_expr_shape(base, out);
             ast_expr_shape(expr, out);
         }
@@ -4348,7 +4347,9 @@ fn plan_expr_shape(
         }
         // The operator node is already pushed above; the operands follow in
         // source order, matching `ast_expr_shape`'s `base`/step order.
-        ExprPlan::BinaryAdd { lhs, rhs, .. } | ExprPlan::NumericLt { lhs, rhs, .. } => {
+        ExprPlan::BinaryAdd { lhs, rhs, .. }
+        | ExprPlan::BinarySub { lhs, rhs, .. }
+        | ExprPlan::NumericLt { lhs, rhs, .. } => {
             plan_expr_shape(lhs, draft, out)?;
             plan_expr_shape(rhs, draft, out)?;
         }
@@ -4557,8 +4558,9 @@ fn binding_kind_for(value: &ExprPlan) -> Option<BindingKindPlan> {
     match value {
         ExprPlan::Table { .. } => Some(BindingKindPlan::TableLocal),
         ExprPlan::AllocUserdataLocal { .. } => Some(BindingKindPlan::UserdataLocal),
-        ExprPlan::Number { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Number)),
-        ExprPlan::BinaryAdd { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Number)),
+        ExprPlan::Number { .. } | ExprPlan::BinaryAdd { .. } | ExprPlan::BinarySub { .. } => {
+            Some(BindingKindPlan::ScalarLocal(ScalarClass::Number))
+        }
         ExprPlan::String { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::String)),
         ExprPlan::Bool { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Bool)),
         ExprPlan::Nil { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Nil)),
@@ -4594,6 +4596,7 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
         | ExprPlan::String { .. }
         | ExprPlan::Number { .. }
         | ExprPlan::BinaryAdd { .. }
+        | ExprPlan::BinarySub { .. }
         | ExprPlan::Bool { .. }
         | ExprPlan::Nil { .. } => "local initializer is not a fresh value",
     }
@@ -4834,7 +4837,9 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
             }
             Ok(())
         }
-        ExprPlan::BinaryAdd { lhs, rhs, .. } | ExprPlan::NumericLt { lhs, rhs, .. } => {
+        ExprPlan::BinaryAdd { lhs, rhs, .. }
+        | ExprPlan::BinarySub { lhs, rhs, .. }
+        | ExprPlan::NumericLt { lhs, rhs, .. } => {
             // Re-derive the numeric class rather than accepting all guest
             // values. Leave an out-of-range binding to the recursive check
             // below so it keeps its index diagnostic.
@@ -5324,7 +5329,12 @@ fn validate_block_exprs(
                         },
                     ));
                 }
-                if !matches!(value, ExprPlan::Number { .. } | ExprPlan::BinaryAdd { .. }) {
+                if !matches!(
+                    value,
+                    ExprPlan::Number { .. }
+                        | ExprPlan::BinaryAdd { .. }
+                        | ExprPlan::BinarySub { .. }
+                ) {
                     return Err(error(
                         unit,
                         Phase::Validate,
@@ -5611,7 +5621,9 @@ fn validate_site_references(
             }
             // Descend into the operands so a corrupted plan that hides a call
             // under a native numeric operator still has its site checked.
-            ExprPlan::BinaryAdd { lhs, rhs, .. } | ExprPlan::NumericLt { lhs, rhs, .. } => {
+            ExprPlan::BinaryAdd { lhs, rhs, .. }
+            | ExprPlan::BinarySub { lhs, rhs, .. }
+            | ExprPlan::NumericLt { lhs, rhs, .. } => {
                 visit(unit, draft, lhs, counts)?;
                 visit(unit, draft, rhs, counts)
             }
@@ -6396,7 +6408,8 @@ fn mark_block_calls(
                     | ExprPlan::String { .. }
                     | ExprPlan::Bool { .. }
                     | ExprPlan::Nil { .. }
-                    | ExprPlan::BinaryAdd { .. },
+                    | ExprPlan::BinaryAdd { .. }
+                    | ExprPlan::BinarySub { .. },
                 ..
             } => {}
             PlanStmt::Assign {
