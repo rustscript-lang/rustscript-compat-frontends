@@ -878,6 +878,95 @@ fn numeric_for_decodes_to_one_native_back_edge_with_static_budget() {
 }
 
 #[test]
+fn numeric_for_exact_rawlen_halts_and_snapshots_the_limit() {
+    let prefix = "local t = {1, 2}; t[3] = 3;";
+    for (edit, body, want) in [
+        ("", "n = n + 1", 3.0),
+        ("t[1] = nil;", "n = n + 1", 0.0),
+        ("t[2] = nil;", "n = n + 1", 1.0),
+        ("", "n = n + 1; t[3] = nil", 3.0),
+        ("t[4] = 'x';", "n = n + 1", 4.0),
+        ("t[\"4\"] = 'x';", "n = n + 1", 3.0),
+    ] {
+        let source = format!("{prefix} {edit} local n = 0; for i = 1, rawlen(t) do {body} end; return n");
+        assert_eq!(run_value(&source), Value::Float(want), "{source}");
+    }
+    // The exact trip count also drives post-loop numeric reads, including
+    // writes keyed by the visible index.
+    assert_eq!(run_value("local t = {1, 2}; local dst = {}; for i = 1, rawlen(t) do dst[i] = i end; local n = dst[2]; return n"), Value::Float(2.0));
+}
+
+#[test]
+fn numeric_for_exact_rawlen_is_one_call_before_the_back_edge_target() {
+    use vm::OpCode::*;
+
+    let source = "local t = {1, 2}; t[3] = 3; local n = 0; for i = 1, rawlen(t) do n = n + 1 end; return n";
+    let program = compile_source(source);
+    let code = decode_vmbc(&program.code);
+    let raw_len = import_index(&program, "lua_internal::raw_len");
+    let calls = code.iter().enumerate().filter(|(_, (_, op, operand))| {
+        *op == Call && call_import(operand) == raw_len
+    }).collect::<Vec<_>>();
+    let [(call, (_, _, operands))] = calls.as_slice() else { panic!("expected exactly one rawlen call") };
+    assert_eq!(operands[2], 1);
+    let back_edges = code.iter().filter(|(ip, op, operands)| {
+        matches!(op, Br | Brfalse) && jump_target(operands) < *ip
+    }).collect::<Vec<_>>();
+    let [back] = back_edges.as_slice() else { panic!("expected one back edge") };
+    assert_eq!(back.1, Br);
+    let test = code.iter().position(|(ip, _, _)| *ip == jump_target(&back.2)).unwrap();
+    assert!(*call < test, "the back edge must not execute rawlen again");
+    assert_eq!(code[*call + 1].1, Stloc);
+    assert_eq!(code[test].1, Ldloc);
+    assert_eq!(code[test].2, code[*call + 1].2, "the condition reads the saved limit");
+    assert_eq!(code[test + 2].1, Clt);
+}
+
+#[test]
+fn numeric_for_exact_rawlen_refusals_name_the_unproved_fact() {
+    for (prefix, offending, reason) in [
+        ("local t = {}; local n = 0; if n < 1 then t[1] = 1 end;", "rawlen(t)", "the next key may be present"),
+        ("local t = {1, 2}; local n = 0; if n < 1 then t[1] = nil end;", "rawlen(t)", "a key below the prefix may be missing"),
+        ("local t = {}; local m = {}; setmetatable(t, m); setmetatable(t, nil);", "rawlen(t)", "the table may have had a metatable set"),
+        ("local t = 'abc';", "rawlen(t)", "string local"),
+        ("local t = 7;", "rawlen(t)", "number local"),
+        ("local original = {1}; local t = original;", "original;", "local initializer aliases another local"),
+    ] {
+        let source = format!("{prefix} local total = 0; for i = 1, rawlen(t) do total = total + 1 end; return total");
+        let error = plan::seal_source(&source, &catalog()).unwrap_err();
+        assert_eq!(error.phase, Phase::Plan);
+        let start = if offending == "original;" { source.find(offending).unwrap() as u32 } else { span_of(&source, offending) };
+        assert_eq!((error.span.start, error.span.end), (start, start + offending.trim_end_matches(';').len() as u32), "{error}");
+        assert!(error.to_string().contains(reason), "{error}");
+        if offending == "rawlen(t)" {
+            assert!(error.to_string().contains("numeric for rawlen bound requires an exact length"), "{error}");
+        }
+    }
+
+    let loop_stmt = "for i = -32, rawlen(t) do total = total + 1 end";
+    let source = format!("local t = {{1}}; local total = 0; {loop_stmt}; return total");
+    let error = plan::seal_source(&source, &catalog()).unwrap_err();
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedStatement { shape: "numeric for exceeds 32 trips" });
+    let start = span_of(&source, loop_stmt);
+    assert_eq!((error.span.start, error.span.end), (start, start + loop_stmt.len() as u32));
+}
+
+#[test]
+fn numeric_for_exact_rawlen_is_reproved_at_seal() {
+    // Moving the write from key 3 to key 2 makes key 2 conditionally absent.
+    // The length proof must refuse at the header before the shape comparison
+    // can notice that the draft's literal write key differs from source.
+    let source = "local t = {1}; t[3] = 3; local n = 0; if n < 1 then t[2] = nil end; for i = 1, rawlen(t) do n = n + 1 end; return n";
+    let error = corruption_error(source, plan::DraftCorruption::NumberReadMovesWriteToAnotherKey);
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression {
+        shape: "numeric for rawlen bound requires an exact length: a key below the prefix may be missing",
+    });
+    let start = span_of(source, "rawlen(t)");
+    assert_eq!((error.span.start, error.span.end), (start, start + 9));
+}
+
+#[test]
 fn numeric_for_binds_its_own_read_only_index() {
     let source = "local i = 20; local n = 0; for i = -1.5, 1 do n = n + i end; n = n + i; return n";
     let plan = planned(source);

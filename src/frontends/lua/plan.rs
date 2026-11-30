@@ -296,6 +296,7 @@ impl BuiltinOp {
             ),
             SiteOrigin::ReturnNilComparison | SiteOrigin::IfCondition => self == Self::NextIsEmpty,
             SiteOrigin::ProducerFloat => matches!(self, Self::RawLen | Self::CollectGarbageCollect),
+            SiteOrigin::ForLimit => self == Self::RawLen,
         }
     }
 }
@@ -754,6 +755,8 @@ pub enum SiteOrigin {
     /// no return-only path can claim a branch condition.
     IfCondition,
     ProducerFloat,
+    /// A `rawlen(table)` site whose exact result is required at a for header.
+    ForLimit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2058,8 +2061,8 @@ pub(super) fn validate_plan(
 pub(super) fn validate_number_reads(draft: &TestDraft<'_>) -> Result<(), PlanError> {
     let draft = &draft.0;
     let trips = prove_bounded_while(draft.unit, &draft.chunk, Phase::Validate)?;
-    let numeric_for = prove_numeric_for(draft, Phase::Validate)?;
-    number_read::prove(draft.unit, draft, trips, numeric_for, Phase::Validate)
+    validate_numeric_for_structure(draft, Phase::Validate)?;
+    number_read::prove(draft, trips, Phase::Validate).map(|_| ())
 }
 
 /// Shape-ledger probe: the exact entries `ast_block_shape` pushes for a chunk,
@@ -2102,8 +2105,8 @@ fn build_draft<'u>(
     let trips = prove_bounded_while(unit, &chunk, Phase::Plan)?;
     validate_ignored_slot_declaration(unit, &chunk, Phase::Plan)?;
     let draft = planner.into_draft(chunk);
-    let numeric_for = prove_numeric_for(&draft, Phase::Plan)?;
-    number_read::prove(unit, &draft, trips, numeric_for, Phase::Plan)?;
+    validate_numeric_for_structure(&draft, Phase::Plan)?;
+    number_read::prove(&draft, trips, Phase::Plan)?;
     Ok(draft)
 }
 
@@ -2674,7 +2677,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 }
                 self.add_plan_node(*span)?;
                 let start = self.plan_for_literal(start, false)?;
-                let limit = self.plan_for_literal(limit, false)?;
+                let limit = self.plan_for_limit(limit)?;
                 let step = step
                     .as_ref()
                     .map(|expr| self.plan_for_literal(expr, true))
@@ -2749,8 +2752,20 @@ impl<'a, 'u> Planner<'a, 'u> {
         self.plan_block(body, false)
     }
 
-    /// Plan a decimal literal or a single `+` or `-` over two numbers.
-    ///
+    fn plan_for_limit(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        if matches!(expr, ast::Expr::SuffixChain { base, .. }
+            if matches!(base.as_ref(), ast::Expr::Name { name, .. } if name.bytes == b"rawlen"))
+        {
+            let limit = self.plan_call_expr(expr, SiteOrigin::ForLimit)?;
+            self.budget
+                .add_local(self.profile.caps, expr.span(), self.unit)?;
+            self.add_instruction(expr.span())?;
+            Ok(limit)
+        } else {
+            self.plan_for_literal(expr, false)
+        }
+    }
+
     fn plan_for_literal(&mut self, expr: &ast::Expr, step: bool) -> Result<ExprPlan, PlanError> {
         let span = expr.span();
         let value = number_read::decimal_key(expr).ok_or_else(|| {
@@ -3601,6 +3616,9 @@ impl<'a, 'u> Planner<'a, 'u> {
             }
             return Err(self.unsupported_call(*callee_span, "unknown callee"));
         };
+        if origin == SiteOrigin::ForLimit && !rule.op.admits_origin(origin) {
+            return Err(self.unsupported_expr(*span, FOR_BOUND_SHAPE));
+        }
         if origin == SiteOrigin::ProducerFloat && !rule.op.admits_origin(origin) {
             return Err(self.unsupported_call(*span, "producer Float host expression"));
         }
@@ -3698,7 +3716,10 @@ impl<'a, 'u> Planner<'a, 'u> {
         // knows is judged by the shared predicate, at the operand's own span.
         // A literal operand has no class here, so the shape guards below keep
         // naming it.
-        if let Some((operand_span, shape)) = site_receiver_refusal(&self.bindings, rule.op, &args) {
+        if origin != SiteOrigin::ForLimit
+            && let Some((operand_span, shape)) =
+                site_receiver_refusal(&self.bindings, rule.op, &args)
+        {
             return Err(self.unsupported_call(operand_span, shape));
         }
         let position = diagnostic_position(self.unit, *callee_span);
@@ -3745,7 +3766,10 @@ impl<'a, 'u> Planner<'a, 'u> {
                         },
                     ));
                 }
-                if !matches!(args[0], ExprPlan::Local { .. }) {
+                if origin == SiteOrigin::ForLimit {
+                    for_limit_receiver(&self.bindings, &args[0])
+                        .map_err(|shape| self.unsupported_expr(*span, shape))?;
+                } else if !matches!(args[0], ExprPlan::Local { .. }) {
                     return Err(self.unsupported_call(*span, "rawlen argument shape"));
                 }
             }
@@ -4193,6 +4217,7 @@ fn numeric_for_header(
     start: &ExprPlan,
     limit: &ExprPlan,
     step: Option<&ExprPlan>,
+    exact_length: Option<u32>,
     phase: Phase,
 ) -> Result<NumericForProof, PlanError> {
     let expr_error = |span, shape| {
@@ -4209,7 +4234,10 @@ fn numeric_for_header(
     };
     let start = bound(start)?;
     let mut index = start;
-    let limit = bound(limit)?;
+    let limit = match exact_length {
+        Some(length) => f64::from(length),
+        None => bound(limit)?,
+    };
     let step = match step {
         None => 1.0,
         Some(ExprPlan::Number { span, value })
@@ -4290,12 +4318,9 @@ fn check_numeric_for_body(
     }
 }
 
-// Re-derive the proof from the draft during sealing; the shape ledger separately
-// ties each operand and the read-only index declaration to the resolved source.
-fn prove_numeric_for(
-    draft: &PlanDraft<'_>,
-    phase: Phase,
-) -> Result<Option<NumericForProof>, PlanError> {
+// Both phases check the loop structure before the numeric-key walk uses it.
+// The seal's shape ledger separately ties each operand and the index to source.
+fn validate_numeric_for_structure(draft: &PlanDraft<'_>, phase: Phase) -> Result<(), PlanError> {
     let unit = draft.unit;
     let stmt_error = |span, shape| {
         error(
@@ -4306,7 +4331,6 @@ fn prove_numeric_for(
         )
     };
     let mut seen_loop = None;
-    let mut proof = None;
     for stmt in &draft.chunk.stmts {
         if let Some(span) = nested_loop(stmt, |stmt| matches!(stmt, PlanStmt::NumericFor { .. })) {
             return Err(stmt_error(span, "numeric for must be at chunk top level"));
@@ -4320,10 +4344,8 @@ fn prove_numeric_for(
             PlanStmt::NumericFor {
                 span,
                 binding,
-                start,
-                limit,
-                step,
                 body,
+                ..
             } => {
                 if let Some(previous) = seen_loop.replace(LoopKind::NumericFor) {
                     return Err(stmt_error(
@@ -4331,14 +4353,6 @@ fn prove_numeric_for(
                         LoopKind::NumericFor.quota_refusal(previous),
                     ));
                 }
-                proof = Some(numeric_for_header(
-                    unit,
-                    *span,
-                    start,
-                    limit,
-                    step.as_ref(),
-                    phase,
-                )?);
                 for stmt in &body.stmts {
                     match stmt {
                         PlanStmt::SetLocal {
@@ -4382,7 +4396,7 @@ fn prove_numeric_for(
             _ => {}
         }
     }
-    Ok(proof)
+    Ok(())
 }
 
 const WHILE_CONDITION_SHAPE: &str = "while condition must be counter < limit";
@@ -5971,6 +5985,32 @@ fn receiver_refusal(
     }
 }
 
+fn for_limit_receiver(
+    bindings: &[BindingPlan],
+    value: &ExprPlan,
+) -> Result<BindingId, &'static str> {
+    if let ExprPlan::Local { binding, .. } = value
+        && is_table_local(bindings, value)
+    {
+        return Ok(*binding);
+    }
+    Err(match receiver_class(bindings, value) {
+        Some(ReceiverClass::String) => {
+            "numeric for rawlen bound requires an exact length of a table local, not a string local"
+        }
+        Some(ReceiverClass::Number) => {
+            "numeric for rawlen bound requires an exact length of a table local, not a number local"
+        }
+        Some(ReceiverClass::Bool) => {
+            "numeric for rawlen bound requires an exact length of a table local, not a boolean local"
+        }
+        Some(ReceiverClass::Nil) => {
+            "numeric for rawlen bound requires an exact length of a table local, not nil"
+        }
+        _ => "numeric for rawlen bound requires an exact length of a fresh table local",
+    })
+}
+
 fn literal_mode(args: &[ExprPlan]) -> Option<&str> {
     match args.first() {
         Some(ExprPlan::String { value, .. }) => Some(value),
@@ -6227,7 +6267,10 @@ fn validate_block_exprs(
                 validate_expr(unit, draft, cond)?;
                 validate_block_exprs(unit, draft, body)?;
             }
-            PlanStmt::NumericFor { body, .. } => validate_block_exprs(unit, draft, body)?,
+            PlanStmt::NumericFor { limit, body, .. } => {
+                validate_expr(unit, draft, limit)?;
+                validate_block_exprs(unit, draft, body)?;
+            }
             PlanStmt::Skipped { .. } => {}
         }
     }
@@ -6563,7 +6606,10 @@ fn validate_site_references(
                     visit(unit, draft, cond, counts)?;
                     walk(unit, draft, body, counts)?;
                 }
-                PlanStmt::NumericFor { body, .. } => walk(unit, draft, body, counts)?,
+                PlanStmt::NumericFor { limit, body, .. } => {
+                    visit(unit, draft, limit, counts)?;
+                    walk(unit, draft, body, counts)?;
+                }
                 PlanStmt::Skipped { .. } => {}
             }
         }
@@ -7032,7 +7078,9 @@ fn validate_sites_and_calls(
         // The shared class rule, re-derived from the draft. An operand whose
         // class the plan knows is refused here, at its own span, instead of
         // reaching the host or surfacing as a whole-site shape mismatch.
-        if let Some((operand_span, shape)) = site_receiver_refusal(&draft.bindings, op, &site.args)
+        if site.origin != SiteOrigin::ForLimit
+            && let Some((operand_span, shape)) =
+                site_receiver_refusal(&draft.bindings, op, &site.args)
         {
             return Err(error(
                 unit,
@@ -7054,6 +7102,9 @@ fn validate_sites_and_calls(
                 BuiltinOp::CollectGarbageCollect | BuiltinOp::CollectGarbageCount,
                 [ExprPlan::String { .. }],
             ) => true,
+            // The numeric-key proof will independently check the ForLimit
+            // operand's class and length at the header, after this site is sealed.
+            (BuiltinOp::RawLen, [_]) if site.origin == SiteOrigin::ForLimit => true,
             (BuiltinOp::RawLen, [ExprPlan::Local { .. }]) => true,
             (BuiltinOp::RawGetObject, [owner, key]) => {
                 is_table_local(&draft.bindings, owner) && is_table_local(&draft.bindings, key)
@@ -7483,9 +7534,12 @@ fn mark_block_calls(
                     mark_block_calls(unit, draft, arm, next)?;
                 }
             }
-            // The condition is native. Visit each body call in source order
-            // once; the ledger is static regardless of the trip count.
-            PlanStmt::While { body, .. } | PlanStmt::NumericFor { body, .. } => {
+            PlanStmt::While { body, .. } => mark_block_calls(unit, draft, body, next)?,
+            PlanStmt::NumericFor { limit, body, .. } => {
+                if let ExprPlan::Call { span, site } = limit {
+                    mark_source_call(unit, draft, next, *site, *span, SiteOrigin::ForLimit)?;
+                }
+                // Visit the body once, independently of the runtime trip count.
                 mark_block_calls(unit, draft, body, next)?;
             }
             PlanStmt::Skipped { .. } => {}
@@ -7604,7 +7658,16 @@ fn count_budget(
                 .stmts
                 .iter()
                 .any(|stmt| matches!(stmt, PlanStmt::NumericFor { .. })),
-        ));
+        ))
+        .saturating_add(u32::from(draft.chunk.stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                PlanStmt::NumericFor {
+                    limit: ExprPlan::Call { .. },
+                    ..
+                }
+            )
+        })));
     budget
 }
 
@@ -7659,8 +7722,10 @@ fn count_instructions(block: &BlockPlan, sites: &[SitePlan]) -> u32 {
                     .sum::<u32>()
             }
             PlanStmt::While { body, .. } => 1 + count_instructions(body, sites),
-            PlanStmt::NumericFor { body, .. } => {
-                NUMERIC_FOR_INSTRUCTIONS + count_instructions(body, sites)
+            PlanStmt::NumericFor { limit, body, .. } => {
+                NUMERIC_FOR_INSTRUCTIONS
+                    + u32::from(matches!(limit, ExprPlan::Call { .. }))
+                    + count_instructions(body, sites)
             }
             PlanStmt::Skipped { .. } => 0,
         })
@@ -7850,16 +7915,16 @@ fn seal_draft(
     // statements the source planner would refuse in a while body.
     validate_ignored_slot_declaration(unit, &draft.chunk, Phase::Validate)?;
     let while_trips = prove_bounded_while(unit, &draft.chunk, Phase::Validate)?;
-    let numeric_for = prove_numeric_for(&draft, Phase::Validate)?;
+    validate_numeric_for_structure(&draft, Phase::Validate)?;
     validate_site_references(unit, &draft, &[])?;
     validate_bindings(unit, &draft, BindingCoverage::WholeChunk)?;
+    validate_sites_and_calls(unit, catalog, profile, &draft, None)?;
+    let numeric_for = number_read::prove(&draft, while_trips, Phase::Validate)?;
     validate_rawget_values(
         unit,
         &draft,
         while_trips.or(numeric_for.map(|proof| proof.trips)),
     )?;
-    validate_sites_and_calls(unit, catalog, profile, &draft, None)?;
-    number_read::prove(unit, &draft, while_trips, numeric_for, Phase::Validate)?;
     validate_branch_structure(unit, &unit.chunk().body.stmts, BranchPolicy::SealedChunk)?;
 
     let mut ast_shape = Vec::new();

@@ -1114,7 +1114,22 @@ impl<'a> Emitter<'a> {
             } => {
                 let line = self.line(*span)?;
                 let start = self.emit_expr(start)?;
+                let limit_span = limit.span();
+                let snapshot = matches!(limit, ExprPlan::Call { .. });
                 let limit = self.emit_expr(limit)?;
+                let limit = if snapshot {
+                    let slot = self
+                        .builder
+                        .alloc_local_named("$lua.for.limit")
+                        .map_err(|error| EmitError::Builder(error.message))?;
+                    let limit_line = self.line(limit_span)?;
+                    self.stmts
+                        .push(bind(slot, Some(TypeSchema::Float), limit, limit_line));
+                    self.instructions = self.instructions.saturating_add(1);
+                    Expr::Var(slot)
+                } else {
+                    limit
+                };
                 let step = step
                     .as_ref()
                     .map(|step| self.emit_expr(step))

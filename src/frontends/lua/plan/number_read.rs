@@ -1,12 +1,12 @@
-//! Must-analysis for the private numeric table read. Nothing from this walk
-//! is stored in the draft: sealing repeats it on the validated plan tree.
+//! Must-analysis for numeric table reads and exact table lengths. Nothing
+//! from this walk is stored in the draft: sealing repeats it on the plan.
 
 use std::collections::HashMap;
 
 use super::{
     BindingId, BlockPlan, BuiltinOp, CompilerOp, ExprClass, ExprPlan, HostOrigin, NumericForProof,
     Phase, PlanDraft, PlanError, PlanErrorKind, PlanStmt, TargetPlan, Unit, ast, error,
-    loop_literal,
+    for_limit_receiver, loop_literal, numeric_for_header,
 };
 
 pub(super) const POSITION: &str =
@@ -90,7 +90,6 @@ const OTHER: u8 = 4;
 // Like MISSING, but records the loss of a possibly present key. This lets
 // the length diagnostic distinguish a hole from a possible extension.
 const DELETED: u8 = 8;
-#[cfg(test)]
 const ABSENT: u8 = MISSING | DELETED;
 const PRESENT: u8 = NUMBER | OTHER;
 
@@ -149,10 +148,11 @@ impl Table {
         }
     }
 
-    #[cfg(test)] // Wired into numeric for bounds in the next change.
     fn exact_length(&self) -> Result<u32, &'static str> {
         if self.metatable {
-            return Err("the table may have had a metatable set");
+            return Err(
+                "numeric for rawlen bound requires an exact length: the table may have had a metatable set",
+            );
         }
         // A non-nil value of any class counts. Untracked keys always have
         // MISSING in their possibilities, so the scan stops at or before
@@ -164,9 +164,9 @@ impl Table {
             }
             if possibilities & ABSENT != 0 {
                 return Err(if possibilities & DELETED != 0 {
-                    "a key below the prefix may be missing"
+                    "numeric for rawlen bound requires an exact length: a key below the prefix may be missing"
                 } else {
-                    "the next key may be present"
+                    "numeric for rawlen bound requires an exact length: the next key may be present"
                 });
             }
         }
@@ -206,32 +206,38 @@ impl State {
 }
 
 pub(super) fn prove(
-    unit: &Unit<'_>,
     draft: &PlanDraft<'_>,
     trips: Option<u32>,
-    numeric_for: Option<NumericForProof>,
     phase: Phase,
-) -> Result<(), PlanError> {
-    if !draft
+) -> Result<Option<NumericForProof>, PlanError> {
+    let has_reads = draft
         .calls
         .iter()
-        .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNumber))
+        .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNumber));
+    if !has_reads
+        && !draft
+            .chunk
+            .stmts
+            .iter()
+            .any(|stmt| matches!(stmt, PlanStmt::NumericFor { .. }))
     {
-        return Ok(());
+        return Ok(None);
     }
     let mut state = State {
         tables: vec![Table::default(); draft.bindings.len()],
         locals: vec![None; draft.bindings.len()],
         counter: None,
     };
-    Proof {
-        unit,
+    let mut proof = Proof {
+        unit: draft.unit,
         draft,
         trips,
-        numeric_for,
+        numeric_for: None,
+        has_reads,
         phase,
-    }
-    .block(&draft.chunk, &mut state)
+    };
+    proof.block(&draft.chunk, &mut state)?;
+    Ok(proof.numeric_for)
 }
 
 struct Proof<'a, 'u> {
@@ -239,6 +245,7 @@ struct Proof<'a, 'u> {
     draft: &'a PlanDraft<'u>,
     trips: Option<u32>,
     numeric_for: Option<NumericForProof>,
+    has_reads: bool,
     phase: Phase,
 }
 
@@ -276,7 +283,25 @@ impl Proof<'_, '_> {
         ))
     }
 
-    fn block(&self, block: &BlockPlan, state: &mut State) -> Result<(), PlanError> {
+    fn for_limit(&self, limit: &ExprPlan, state: &State) -> Result<Option<u32>, PlanError> {
+        let ExprPlan::Call { span, site } = limit else {
+            return Ok(None);
+        };
+        // The planner and seal checked the call's identity, arity and order.
+        let site = &self.draft.sites[*site as usize];
+        let length = for_limit_receiver(&self.draft.bindings, &site.args[0])
+            .and_then(|binding| state.tables[binding].exact_length());
+        length.map(Some).map_err(|shape| {
+            error(
+                self.unit,
+                self.phase,
+                *span,
+                PlanErrorKind::UnsupportedExpression { shape },
+            )
+        })
+    }
+
+    fn block(&mut self, block: &BlockPlan, state: &mut State) -> Result<(), PlanError> {
         for stmt in &block.stmts {
             match stmt {
                 PlanStmt::Local { binding, value, .. } => {
@@ -310,7 +335,8 @@ impl Proof<'_, '_> {
                     // as Number edges, even for identical text. Reject this
                     // ambiguous spelling here so a later lowering change
                     // cannot turn a skipped named write into a numeric one.
-                    if let ExprPlan::String { span, value } = key.as_ref()
+                    if self.has_reads
+                        && let ExprPlan::String { span, value } = key.as_ref()
                         && numeric_looking_key(value)
                     {
                         return Err(error(
@@ -384,8 +410,25 @@ impl Proof<'_, '_> {
                     }
                     state.counter = None;
                 }
-                PlanStmt::NumericFor { binding, body, .. } => {
-                    let proof = self.numeric_for.expect("checked numeric for header");
+                PlanStmt::NumericFor {
+                    span,
+                    binding,
+                    start,
+                    limit,
+                    step,
+                    body,
+                } => {
+                    let exact_length = self.for_limit(limit, state)?;
+                    let proof = numeric_for_header(
+                        self.unit,
+                        *span,
+                        start,
+                        limit,
+                        step.as_ref(),
+                        exact_length,
+                        self.phase,
+                    )?;
+                    self.numeric_for = Some(proof);
                     state.locals[*binding] = Some(ExprClass::Number);
                     let mut index = proof.start;
                     for _ in 0..proof.trips {
@@ -427,19 +470,19 @@ mod tests {
         for (body, why) in [
             (
                 "local t = {}; local n = 0; if n < 1 then t[1] = 1 end",
-                "the next key may be present",
+                "numeric for rawlen bound requires an exact length: the next key may be present",
             ),
             (
                 "local t = {1, 2}; local n = 0; if n < 1 then t[1] = nil end",
-                "a key below the prefix may be missing",
+                "numeric for rawlen bound requires an exact length: a key below the prefix may be missing",
             ),
             (
                 "local t = {1, 2}; local k = 1; t[k] = nil",
-                "a key below the prefix may be missing",
+                "numeric for rawlen bound requires an exact length: a key below the prefix may be missing",
             ),
             (
                 "local t = {1}; local m = {}; setmetatable(t, m); setmetatable(t, nil)",
-                "the table may have had a metatable set",
+                "numeric for rawlen bound requires an exact length: the table may have had a metatable set",
             ),
         ] {
             assert_eq!(length(body), Err(why), "{body}");
@@ -462,6 +505,7 @@ mod tests {
             draft: &draft,
             trips: None,
             numeric_for: None,
+            has_reads: false,
             phase: Phase::Validate,
         }
         .block(&draft.chunk, &mut state)
