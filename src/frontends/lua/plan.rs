@@ -961,6 +961,7 @@ pub enum PlanStmt {
         span: ast::Span,
         cond: ExprPlan,
         body: BlockPlan,
+        else_body: Option<BlockPlan>,
     },
     While {
         span: ast::Span,
@@ -1998,7 +1999,8 @@ fn build_draft<'u>(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IgnoredSlotOwner {
-    If(ast::Span),
+    Then(ast::Span),
+    Else(ast::Span),
     While(ast::Span),
 }
 
@@ -2011,7 +2013,10 @@ fn validate_ignored_slot_declaration(
         return Ok(());
     };
     let shape = match owner {
-        IgnoredSlotOwner::If(_) => "discarded value after an if body that owns the ignored slot",
+        IgnoredSlotOwner::Then(_) => "discarded value after an if body that owns the ignored slot",
+        IgnoredSlotOwner::Else(_) => {
+            "discarded value after an else body that owns the ignored slot"
+        }
         IgnoredSlotOwner::While(_) => {
             "discarded value after a while body that owns the ignored slot"
         }
@@ -2050,8 +2055,16 @@ fn conditional_ignored_slot_declaration(
                 }
                 PlanStmt::SetLocal { .. } => {}
                 PlanStmt::Do { block, .. } => collect(block, owner, out),
-                PlanStmt::If { span, body, .. } => {
-                    collect(body, Some(IgnoredSlotOwner::If(*span)), out);
+                PlanStmt::If {
+                    span,
+                    body,
+                    else_body,
+                    ..
+                } => {
+                    collect(body, Some(IgnoredSlotOwner::Then(*span)), out);
+                    if let Some(else_body) = else_body {
+                        collect(else_body, Some(IgnoredSlotOwner::Else(*span)), out);
+                    }
                 }
                 PlanStmt::While { span, body, .. } => {
                     collect(body, Some(IgnoredSlotOwner::While(*span)), out);
@@ -2506,6 +2519,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                     span: *span,
                     cond,
                     body,
+                    else_body: None,
                 })
             }
             ast::Stmt::NumericFor { span, .. } => Err(self.unsupported_stmt(*span, "numeric for")),
@@ -3885,18 +3899,28 @@ fn prove_bounded_while(
     Ok(Some(limit.saturating_sub(start)))
 }
 
+fn if_blocks<'a>(
+    body: &'a BlockPlan,
+    else_body: &'a Option<BlockPlan>,
+) -> impl Iterator<Item = &'a BlockPlan> {
+    std::iter::once(body).chain(else_body)
+}
+
 /// Find the first while below this statement, excluding the statement itself.
 fn nested_while(stmt: &PlanStmt) -> Option<ast::Span> {
-    let block = match stmt {
-        PlanStmt::Do { block, .. }
-        | PlanStmt::If { body: block, .. }
-        | PlanStmt::While { body: block, .. } => block,
-        _ => return None,
-    };
-    block.stmts.iter().find_map(|child| match child {
-        PlanStmt::While { span, .. } => Some(*span),
-        _ => nested_while(child),
-    })
+    fn in_block(block: &BlockPlan) -> Option<ast::Span> {
+        block.stmts.iter().find_map(|child| match child {
+            PlanStmt::While { span, .. } => Some(*span),
+            _ => nested_while(child),
+        })
+    }
+    match stmt {
+        PlanStmt::If {
+            body, else_body, ..
+        } => if_blocks(body, else_body).find_map(in_block),
+        PlanStmt::Do { block, .. } | PlanStmt::While { body: block, .. } => in_block(block),
+        _ => None,
+    }
 }
 
 fn other_counter_write(
@@ -3917,9 +3941,11 @@ fn other_counter_write(
                 Some(*span)
             }
         }
-        PlanStmt::Do { block, .. }
-        | PlanStmt::If { body: block, .. }
-        | PlanStmt::While { body: block, .. } => {
+        PlanStmt::If {
+            body, else_body, ..
+        } => if_blocks(body, else_body)
+            .find_map(|block| other_counter_write(&block.stmts, counter, certified_write)),
+        PlanStmt::Do { block, .. } | PlanStmt::While { body: block, .. } => {
             other_counter_write(&block.stmts, counter, certified_write)
         }
         _ => None,
@@ -4295,7 +4321,19 @@ fn plan_block_shape(
                 plan_block_shape(block, draft, out)?;
                 out.push((NodeKind::BlockEnd, stmt.span()));
             }
-            PlanStmt::If { cond, body, .. } | PlanStmt::While { cond, body, .. } => {
+            PlanStmt::If {
+                cond,
+                body,
+                else_body,
+                ..
+            } => {
+                plan_expr_shape(cond, draft, out)?;
+                for arm in if_blocks(body, else_body) {
+                    plan_block_shape(arm, draft, out)?;
+                    out.push((NodeKind::BlockEnd, stmt.span()));
+                }
+            }
+            PlanStmt::While { cond, body, .. } => {
                 plan_expr_shape(cond, draft, out)?;
                 plan_block_shape(body, draft, out)?;
                 out.push((NodeKind::BlockEnd, stmt.span()));
@@ -4660,9 +4698,14 @@ fn declare_walk(
                 out.push(*binding);
             }
             PlanStmt::Do { block, .. } => declare_walk(block, draft, out)?,
-            PlanStmt::If { body, .. } | PlanStmt::While { body, .. } => {
-                declare_walk(body, draft, out)?;
+            PlanStmt::If {
+                body, else_body, ..
+            } => {
+                for arm in if_blocks(body, else_body) {
+                    declare_walk(arm, draft, out)?;
+                }
             }
+            PlanStmt::While { body, .. } => declare_walk(body, draft, out)?,
             _ => {}
         }
     }
@@ -5349,7 +5392,18 @@ fn validate_block_exprs(
             PlanStmt::Call { call, .. } => validate_expr(unit, draft, call)?,
             PlanStmt::Return { value, .. } => validate_expr(unit, draft, value)?,
             PlanStmt::Do { block, .. } => validate_block_exprs(unit, draft, block)?,
-            PlanStmt::If { cond, body, .. } | PlanStmt::While { cond, body, .. } => {
+            PlanStmt::If {
+                cond,
+                body,
+                else_body,
+                ..
+            } => {
+                validate_expr(unit, draft, cond)?;
+                for arm in if_blocks(body, else_body) {
+                    validate_block_exprs(unit, draft, arm)?;
+                }
+            }
+            PlanStmt::While { cond, body, .. } => {
                 validate_expr(unit, draft, cond)?;
                 validate_block_exprs(unit, draft, body)?;
             }
@@ -5546,8 +5600,12 @@ fn scan_rawget_block(
             PlanStmt::Do { block, .. } => {
                 scan_rawget_block(unit, draft, block, conditional, None, held, holds)?;
             }
-            PlanStmt::If { body, .. } => {
-                scan_rawget_block(unit, draft, body, true, None, held, holds)?;
+            PlanStmt::If {
+                body, else_body, ..
+            } => {
+                for arm in if_blocks(body, else_body) {
+                    scan_rawget_block(unit, draft, arm, true, None, held, holds)?;
+                }
             }
             PlanStmt::While { body, .. } => {
                 // Sealing re-proved the trip count. Object keys and value
@@ -5663,7 +5721,18 @@ fn validate_site_references(
                 PlanStmt::Call { call, .. } => visit(unit, draft, call, counts)?,
                 PlanStmt::Return { value, .. } => visit(unit, draft, value, counts)?,
                 PlanStmt::Do { block, .. } => walk(unit, draft, block, counts)?,
-                PlanStmt::If { cond, body, .. } | PlanStmt::While { cond, body, .. } => {
+                PlanStmt::If {
+                    cond,
+                    body,
+                    else_body,
+                    ..
+                } => {
+                    visit(unit, draft, cond, counts)?;
+                    for arm in if_blocks(body, else_body) {
+                        walk(unit, draft, arm, counts)?;
+                    }
+                }
+                PlanStmt::While { cond, body, .. } => {
                     visit(unit, draft, cond, counts)?;
                     walk(unit, draft, body, counts)?;
                 }
@@ -6512,7 +6581,12 @@ fn mark_block_calls(
                 )?;
             }
             PlanStmt::Do { block, .. } => mark_block_calls(unit, draft, block, next)?,
-            PlanStmt::If { cond, body, .. } => {
+            PlanStmt::If {
+                cond,
+                body,
+                else_body,
+                ..
+            } => {
                 match cond {
                     ExprPlan::NextIsEmpty {
                         call_span, site, ..
@@ -6537,7 +6611,9 @@ fn mark_block_calls(
                         ));
                     }
                 }
-                mark_block_calls(unit, draft, body, next)?;
+                for arm in if_blocks(body, else_body) {
+                    mark_block_calls(unit, draft, arm, next)?;
+                }
             }
             // The condition is native. Visit each body call in source order
             // once; the ledger is static regardless of the trip count.
@@ -6651,7 +6727,12 @@ fn count_blocks(block: &BlockPlan) -> u32 {
         .iter()
         .map(|stmt| match stmt {
             PlanStmt::Do { block, .. } => 1 + count_blocks(block),
-            PlanStmt::If { body, .. } | PlanStmt::While { body, .. } => 1 + count_blocks(body),
+            PlanStmt::If {
+                body, else_body, ..
+            } => if_blocks(body, else_body)
+                .map(|arm| 1 + count_blocks(arm))
+                .sum(),
+            PlanStmt::While { body, .. } => 1 + count_blocks(body),
             _ => 0,
         })
         .sum()
@@ -6673,9 +6754,14 @@ fn count_instructions(block: &BlockPlan, sites: &[SitePlan]) -> u32 {
             | PlanStmt::Call { .. } => 1,
             PlanStmt::Return { value, .. } => 1 + u32::from(is_count_return(value, sites)),
             PlanStmt::Do { block, .. } => count_instructions(block, sites),
-            PlanStmt::If { body, .. } | PlanStmt::While { body, .. } => {
-                1 + count_instructions(body, sites)
+            PlanStmt::If {
+                body, else_body, ..
+            } => {
+                1 + if_blocks(body, else_body)
+                    .map(|arm| count_instructions(arm, sites))
+                    .sum::<u32>()
             }
+            PlanStmt::While { body, .. } => 1 + count_instructions(body, sites),
             PlanStmt::Skipped { .. } => 0,
         })
         .sum()
@@ -6685,7 +6771,10 @@ fn has_ignored_slot(block: &BlockPlan) -> bool {
     block.stmts.iter().any(|stmt| match stmt {
         PlanStmt::Assign { .. } | PlanStmt::Call { .. } => true,
         PlanStmt::Do { block, .. } => has_ignored_slot(block),
-        PlanStmt::If { body, .. } | PlanStmt::While { body, .. } => has_ignored_slot(body),
+        PlanStmt::If {
+            body, else_body, ..
+        } => if_blocks(body, else_body).any(has_ignored_slot),
+        PlanStmt::While { body, .. } => has_ignored_slot(body),
         _ => false,
     })
 }
@@ -7024,6 +7113,7 @@ pub enum DraftCorruption {
     // every budget counter are unchanged; only the statement's position
     // relative to the branch end moves.
     MoveIfBodyTailAfterIf,
+    AddEmptyElse,
     // Move the first discard after the while into its body, leaving the
     // second discard on the fall-through path.
     MoveDiscardIntoWhile,
@@ -7071,8 +7161,13 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                         return Some(found);
                     }
                 }
-                PlanStmt::If { body, .. } => {
-                    if let Some(found) = first_call_expr_mut(body) {
+                PlanStmt::If {
+                    body, else_body, ..
+                } => {
+                    if let Some(found) = std::iter::once(body)
+                        .chain(else_body)
+                        .find_map(first_call_expr_mut)
+                    {
                         return Some(found);
                     }
                 }
@@ -7090,8 +7185,13 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                         return Some(found);
                     }
                 }
-                PlanStmt::If { body, .. } => {
-                    if let Some(found) = first_local_mut(body) {
+                PlanStmt::If {
+                    body, else_body, ..
+                } => {
+                    if let Some(found) = std::iter::once(body)
+                        .chain(else_body)
+                        .find_map(first_local_mut)
+                    {
                         return Some(found);
                     }
                 }
@@ -7391,6 +7491,7 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                 .find_map(|stmt| {
                     let PlanStmt::If {
                         cond: ExprPlan::NumericLt { lhs, .. },
+                        else_body: None,
                         ..
                     } = stmt
                     else {
@@ -7478,15 +7579,45 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
             };
             body.stmts.push(moved);
         }
+        DraftCorruption::AddEmptyElse => {
+            let (span, else_body) = draft
+                .chunk
+                .stmts
+                .iter_mut()
+                .find_map(|stmt| match stmt {
+                    PlanStmt::If {
+                        span, else_body, ..
+                    } => Some((*span, else_body)),
+                    _ => None,
+                })
+                .expect("fixture if statement");
+            assert!(else_body.is_none());
+            *else_body = Some(BlockPlan {
+                span,
+                stmts: Vec::new(),
+            });
+        }
         DraftCorruption::MoveIfBodyTailAfterIf => {
             let index = draft
                 .chunk
                 .stmts
                 .iter()
-                .position(|stmt| matches!(stmt, PlanStmt::If { .. }))
+                .position(|stmt| {
+                    matches!(
+                        stmt,
+                        PlanStmt::If {
+                            else_body: None,
+                            ..
+                        }
+                    )
+                })
                 .expect("fixture if statement");
             let moved = match &mut draft.chunk.stmts[index] {
-                PlanStmt::If { body, .. } => body.stmts.pop().expect("fixture if body statement"),
+                PlanStmt::If {
+                    body,
+                    else_body: None,
+                    ..
+                } => body.stmts.pop().expect("fixture if body statement"),
                 _ => unreachable!(),
             };
             assert!(

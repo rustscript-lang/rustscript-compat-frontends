@@ -1532,6 +1532,14 @@ fn one_armed_if_break_is_refused_before_planning() {
     );
 }
 
+#[test]
+fn one_armed_if_seal_refuses_a_forged_else() {
+    let source = "local n = 0\nif n < 1 then n = 1 end\nreturn n\n";
+    let error = corruption_error(source, plan::DraftCorruption::AddEmptyElse);
+    assert!(matches!(error.kind, PlanErrorKind::ShapeMismatch { .. }), "{error}");
+    assert_eq!(error.span.start, span_of(source, "return n"));
+}
+
 /// The seal owns the branch boundary independently of the planner. This draft
 /// moves the body's last statement to immediately after the `if` while every
 /// declaration stays outside the branch, so node kinds, spans, call order and

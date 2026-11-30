@@ -1044,7 +1044,12 @@ impl<'a> Emitter<'a> {
                 self.instructions = self.instructions.saturating_add(1);
             }
             PlanStmt::Do { block, .. } => self.emit_block(block)?,
-            PlanStmt::If { span, cond, body } => {
+            PlanStmt::If {
+                span,
+                cond,
+                body,
+                else_body: _,
+            } => {
                 // The condition emits no statement, and the body buffer
                 // stays branch-local.
                 let condition = self.emit_expr(cond)?;
