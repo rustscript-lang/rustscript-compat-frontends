@@ -321,7 +321,7 @@ pub(super) fn seal<'a>(
     plan_block_shape(&draft.chunk, &draft, &mut plan_shape)?;
     validate_shape(unit, &ast_shape, &plan_shape)?;
     validate_site_references(unit, &draft, &producer.host_exprs())?;
-    validate_bindings(unit, &draft)?;
+    validate_bindings(unit, &draft, super::BindingCoverage::Prefix)?;
     let callable = CallablePlan::FloatProducer(producer);
     validate_sites_and_calls(unit, catalog, profile, &draft, Some(&callable))?;
     validate_imports(unit, catalog, profile, &draft)?;

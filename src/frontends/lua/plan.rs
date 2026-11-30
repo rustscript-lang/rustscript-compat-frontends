@@ -2152,7 +2152,13 @@ impl<'a, 'u> Planner<'a, 'u> {
                 }
                 let value = self.plan_local_initializer(&values.exprs[0])?;
                 self.add_plan_node(*span)?;
-                let kind = binding_kind_for(&value);
+                let kind = binding_kind_for(&value).ok_or_else(|| {
+                    // No planner admission reaches here: `plan_local_initializer`
+                    // refuses every non-fresh shape first. The refusal exists so
+                    // that widening the initializer set, or a forged draft, gets
+                    // a diagnostic instead of the `unreachable!` this used to be.
+                    self.unsupported_expr(value.span(), non_fresh_initializer(&value))
+                })?;
                 let binding = self.declare_binding(&name.name, kind)?;
                 self.add_instruction(*span)?;
                 Ok(PlanStmt::Local {
@@ -3313,8 +3319,10 @@ impl<'a, 'u> Planner<'a, 'u> {
         // A bare number local is the one non-call return the subset admits.
         // `ReturnScalar` accepts a `Float`, and this is the only observable
         // channel a number has here, so without this branch an assignment to a
-        // number local would be invisible. A name of any other class keeps the
-        // call path's refusal.
+        // number local would be invisible. Every other name class installs a
+        // value `ReturnScalar` must not observe, so the return rule refuses it
+        // here rather than letting `plan_call_expr`'s call-shaped diagnostic
+        // stand in for the class the name actually carries.
         if let ast::Expr::Name { span, name } = expr {
             let number_local = self
                 .unit
@@ -3328,8 +3336,17 @@ impl<'a, 'u> Planner<'a, 'u> {
                     )
                 });
             if number_local {
-                return self.plan_local_name(*span, name);
+                let value = self.plan_local_name(*span, name)?;
+                // The seal rereads the same predicate in `mark_block_calls`,
+                // so the planner's own admission and the draft's re-derivation
+                // cannot disagree without failing here in a debug build.
+                debug_assert!(
+                    return_value_admitted(&self.bindings, &value),
+                    "the number-local return branch built {value:?}"
+                );
+                return Ok(value);
             }
+            return Err(self.unsupported_expr(*span, "non-call return value"));
         }
         // An addition is not a return value here: `ReturnScalar` observes a
         // number local or a call, and a chain is neither. Refusing it before
@@ -4006,15 +4023,40 @@ fn validate_shape(
     Ok(())
 }
 
-fn validate_bindings(unit: &Unit<'_>, draft: &PlanDraft<'_>) -> Result<(), PlanError> {
-    if draft.bindings.len() > unit.resolution().bindings.len() {
+/// How much of the resolver's binding inventory a draft is required to cover.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindingCoverage {
+    /// A whole-chunk draft: every resolver binding must be declared. A draft
+    /// with fewer declarations can still leave the missing local's statement in
+    /// the AST for the shape walk, but the seal must refuse it on its own
+    /// instead of relying on that walk.
+    WholeChunk,
+    /// The producer's prefix draft. It plans a chunk prefix only, so the rest
+    /// of the resolver's inventory is other functions' bindings and statements
+    /// the producer seals itself; the producer checks that inventory against
+    /// its own instruction budget before building the draft. Only the bound is
+    /// enforced here.
+    Prefix,
+}
+
+fn validate_bindings(
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
+    coverage: BindingCoverage,
+) -> Result<(), PlanError> {
+    let resolved = unit.resolution().bindings.len();
+    let out_of_range = match coverage {
+        BindingCoverage::WholeChunk => draft.bindings.len() != resolved,
+        BindingCoverage::Prefix => draft.bindings.len() > resolved,
+    };
+    if out_of_range {
         return Err(error(
             unit,
             Phase::Validate,
             draft.chunk.span,
             PlanErrorKind::BindingOutOfRange {
                 binding: draft.bindings.len(),
-                len: u32::try_from(unit.resolution().bindings.len()).unwrap_or(u32::MAX),
+                len: u32::try_from(resolved).unwrap_or(u32::MAX),
             },
         ));
     }
@@ -4086,23 +4128,71 @@ fn validate_bindings(unit: &Unit<'_>, draft: &PlanDraft<'_>) -> Result<(), PlanE
 ///
 /// Both the planning pass and the seal re-derivation call this, so the two
 /// cannot drift. The admitted initializers are the empty constructor,
-/// `newproxy(false)` and the four scalar literals, so every other expression
-/// shape is unreachable here by the planner's own admission rule.
-fn binding_kind_for(value: &ExprPlan) -> BindingKindPlan {
+/// `newproxy(false)` and the four scalar literals plus one `+` over numbers.
+/// Every other shape installs no fresh value — an alias copies a binding, and
+/// a call result is not a declaration value — so it answers `None` and the
+/// caller refuses. The per-variant enumeration is deliberate: a new `ExprPlan`
+/// variant must be classified here, not fall into a wildcard.
+fn binding_kind_for(value: &ExprPlan) -> Option<BindingKindPlan> {
     match value {
-        ExprPlan::Table { .. } => BindingKindPlan::TableLocal,
-        ExprPlan::AllocUserdataLocal { .. } => BindingKindPlan::UserdataLocal,
-        ExprPlan::Number { .. } => BindingKindPlan::ScalarLocal(ScalarClass::Number),
-        ExprPlan::BinaryAdd { .. } => BindingKindPlan::ScalarLocal(ScalarClass::Number),
-        ExprPlan::String { .. } => BindingKindPlan::ScalarLocal(ScalarClass::String),
-        ExprPlan::Bool { .. } => BindingKindPlan::ScalarLocal(ScalarClass::Bool),
-        ExprPlan::Nil { .. } => BindingKindPlan::ScalarLocal(ScalarClass::Nil),
+        ExprPlan::Table { .. } => Some(BindingKindPlan::TableLocal),
+        ExprPlan::AllocUserdataLocal { .. } => Some(BindingKindPlan::UserdataLocal),
+        ExprPlan::Number { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Number)),
+        ExprPlan::BinaryAdd { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Number)),
+        ExprPlan::String { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::String)),
+        ExprPlan::Bool { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Bool)),
+        ExprPlan::Nil { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Nil)),
         ExprPlan::UserdataLocal { .. }
         | ExprPlan::UserdataNumberIndex { .. }
         | ExprPlan::Local { .. }
         | ExprPlan::GlobalName { .. }
         | ExprPlan::Call { .. }
-        | ExprPlan::NextIsEmpty { .. } => unreachable!("local initializer is {value:?}"),
+        | ExprPlan::NextIsEmpty { .. } => None,
+    }
+}
+
+/// Name the class of an initializer [`binding_kind_for`] refuses.
+///
+/// Only the planner's defensive `None` arm calls this: no source reaches it,
+/// because `plan_local_initializer` refuses every non-fresh shape first. The
+/// match stays exhaustive so a new `ExprPlan` variant is classified rather
+/// than admitted silently.
+fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
+    match value {
+        ExprPlan::Local { .. } => "local initializer aliases another local",
+        ExprPlan::Call { .. } => "local initializer is a call result",
+        ExprPlan::NextIsEmpty { .. } => "local initializer is a call comparison",
+        ExprPlan::GlobalName { .. } => "local initializer is a global name",
+        ExprPlan::UserdataLocal { .. } => "local initializer is a userdata handle",
+        ExprPlan::UserdataNumberIndex { .. } => "local initializer is an index",
+        // `binding_kind_for` answers `Some` for these, so the planner never
+        // asks for a refusal. They are listed to keep the match total.
+        ExprPlan::Table { .. }
+        | ExprPlan::AllocUserdataLocal { .. }
+        | ExprPlan::String { .. }
+        | ExprPlan::Number { .. }
+        | ExprPlan::BinaryAdd { .. }
+        | ExprPlan::Bool { .. }
+        | ExprPlan::Nil { .. } => "local initializer is not a fresh value",
+    }
+}
+
+/// The one return rule: `ReturnScalar` observes a number local or a call.
+///
+/// The host answers `Float`, `String`, `Bool` and `Null` from `return_scalar`
+/// and its schema for the operand is `Unknown`, so schema validation cannot
+/// tell those classes apart. A return plan whose value is any other class
+/// would therefore seal a chunk that returns a value the sealed shape never
+/// names. Both walks call this: the planner after `plan_local_name`, and the
+/// seal's `mark_block_calls` before it marks the finishing `ReturnScalar`.
+fn return_value_admitted(bindings: &[BindingPlan], value: &ExprPlan) -> bool {
+    match value {
+        ExprPlan::NextIsEmpty { .. } | ExprPlan::Call { .. } => true,
+        ExprPlan::Local { binding, .. } => matches!(
+            bindings.get(*binding).map(|binding| binding.kind),
+            Some(BindingKindPlan::ScalarLocal(ScalarClass::Number))
+        ),
+        _ => false,
     }
 }
 
@@ -4126,7 +4216,7 @@ fn declare_walk(
                     ));
                 }
                 let expected = binding_kind_for(value);
-                if draft.bindings[*binding].kind != expected {
+                if expected != Some(draft.bindings[*binding].kind) {
                     return Err(error_from_lines(
                         &draft.positions,
                         stmt.span(),
@@ -5885,8 +5975,27 @@ fn mark_block_calls(
                 match value {
                     // A number local is returned through `ReturnScalar` alone:
                     // the value already lives in its slot, so there is no
-                    // source call to mark, only the compiler call below.
-                    ExprPlan::Local { .. } => {}
+                    // source call to mark, only the compiler call below. The
+                    // class is re-derived from the declared binding because
+                    // `ReturnScalar` also answers a string, boolean or null,
+                    // and the operand's schema is `Unknown`.
+                    ExprPlan::Local { binding, .. } => {
+                        if !return_value_admitted(&draft.bindings, value) {
+                            let class = match draft.bindings.get(*binding) {
+                                Some(local) => format!("{:?}", local.kind),
+                                None => format!("out-of-range binding {binding}"),
+                            };
+                            return Err(error(
+                                unit,
+                                Phase::Validate,
+                                value.span(),
+                                PlanErrorKind::ShapeMismatch {
+                                    ast_shape: "number local or call return value".into(),
+                                    plan_shape: class,
+                                },
+                            ));
+                        }
+                    }
                     _ => {
                         let (site, span, origin) = match value {
                             ExprPlan::Call { span, site } => {
@@ -6253,7 +6362,7 @@ fn seal_draft(
     }
 
     validate_site_references(unit, &draft, &[])?;
-    validate_bindings(unit, &draft)?;
+    validate_bindings(unit, &draft, BindingCoverage::WholeChunk)?;
     validate_rawget_values(unit, &draft)?;
     validate_sites_and_calls(unit, catalog, profile, &draft, None)?;
     validate_branch_structure(unit, &unit.chunk().body.stmts, BranchPolicy::SealedChunk)?;
@@ -6420,6 +6529,16 @@ pub enum DraftCorruption {
     // table was. The planner refuses this shape at source time, so only a
     // forged draft reaches the validator's own check.
     VisibleUserdataRoot,
+    // Point a return's number-local value at another binding, with every span
+    // and node kind left as planned. `Local` is still a name, so the AST-shape
+    // ledger and the call order agree; the returned class is the only thing
+    // that changed, and `ReturnScalar` would answer it.
+    ReturnLocalClass(BindingId),
+    // Point a declaration's initializer at an earlier local, keeping the
+    // literal's span and the node count. The declaration walk reaches the
+    // initializer classifier with a shape no planner admission builds, so only
+    // the seal's own `Option` arm refuses it.
+    AliasInitializer,
 }
 
 #[cfg(test)]
@@ -6735,6 +6854,48 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                     *call_span = span;
                 }
             }
+        }
+        DraftCorruption::ReturnLocalClass(new) => {
+            let value = draft
+                .chunk
+                .stmts
+                .iter_mut()
+                .find_map(|stmt| match stmt {
+                    PlanStmt::Return {
+                        value: value @ ExprPlan::Local { .. },
+                        ..
+                    } => Some(value),
+                    _ => None,
+                })
+                .expect("fixture number-local return");
+            let span = value.span();
+            // Keep the returned name's own span so the shape ledger still sees
+            // an `ExprName` where the AST has one; only the class changes.
+            *value = ExprPlan::Local {
+                span,
+                binding: new,
+                use_span: span,
+            };
+        }
+        DraftCorruption::AliasInitializer => {
+            // The first declaration's binding is the alias target; the second
+            // declaration's literal becomes a `Local` at that literal's span,
+            // so the statement still carries exactly two planned nodes.
+            let mut declarations = draft.chunk.stmts.iter_mut().filter_map(|stmt| match stmt {
+                PlanStmt::Local { binding, value, .. } => Some((*binding, value)),
+                _ => None,
+            });
+            let target = declarations
+                .next()
+                .expect("fixture alias target declaration")
+                .0;
+            let value = declarations.next().expect("fixture aliased declaration").1;
+            let span = value.span();
+            *value = ExprPlan::Local {
+                span,
+                binding: target,
+                use_span: span,
+            };
         }
         DraftCorruption::MoveIfBodyTailAfterIf => {
             let index = draft

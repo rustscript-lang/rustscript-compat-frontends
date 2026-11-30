@@ -2129,13 +2129,14 @@ fn name_assignment_only_admits_a_decimal_number_literal_into_a_number_local() {
         });
     }
 
-    // A string local is still not a return value: only a number local is.
+    // A string local is still not a return value: only a number local is. The
+    // return rule names the position instead of reaching the call path.
     let returns_string = "local s = \"x\"\nreturn s\n";
     assert_refusal(returns_string, |error| {
         assert_eq!(
             error.kind,
-            PlanErrorKind::UnsupportedCall {
-                shape: "non-chain call expression"
+            PlanErrorKind::UnsupportedExpression {
+                shape: "non-call return value"
             },
             "{error}"
         );
@@ -2533,6 +2534,112 @@ fn returning_an_addition_is_refused_as_a_non_call_return_value() {
         );
         assert_eq!(error.span.start, span_of(source, "n + 1"), "{error}");
     });
+}
+
+/// A return observes a number local or a call. Every other name class is
+/// refused at the returned name itself, without reaching the call path's
+/// diagnostic.
+#[test]
+fn returning_a_non_number_local_is_refused_as_a_non_call_return_value() {
+    let cases = [
+        ("local s = \"x\"\nreturn s\n", "return s"),
+        ("local b = true\nreturn b\n", "return b"),
+        ("local z = nil\nreturn z\n", "return z"),
+        ("local u = newproxy(false)\nreturn u\n", "return u"),
+    ];
+    for (source, needle) in cases {
+        assert_refusal(source, |error| {
+            assert_eq!(
+                error.kind,
+                PlanErrorKind::UnsupportedExpression {
+                    shape: "non-call return value"
+                },
+                "{source}: {error}"
+            );
+            assert_eq!(
+                error.span.start,
+                span_of(source, needle) + "return ".len() as u32,
+                "{source}: the refusal must sit on the returned name"
+            );
+        });
+    }
+}
+
+/// The seal must not read a `Local` return value as a number just because the
+/// planner only ever builds one from a number local. The host's
+/// `return_scalar` answers a string too and the operand's schema is `Unknown`,
+/// so nothing outside the plan says which class came back: the seal needs its
+/// own class check, not just the use-site identity check that follows it.
+#[test]
+fn forged_return_of_a_string_local_is_refused_by_the_seal() {
+    use plan::DraftCorruption::ReturnLocalClass;
+
+    let source = "local s = \"x\"\nlocal n = 1\nreturn n\n";
+    assert!(
+        plan::seal_source(source, &catalog()).is_ok(),
+        "the control returns the number local"
+    );
+    let unit = analyzed(source);
+    let draft = plan::plan(&unit, &catalog(), profile()).expect("the control plans");
+    let forged = plan::corrupt_draft(draft, ReturnLocalClass(0));
+    let error = plan::validate_plan(&unit, &catalog(), profile(), forged)
+        .expect_err("a string local must not seal as a return value");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::ShapeMismatch {
+            ast_shape: "number local or call return value".into(),
+            plan_shape: "ScalarLocal(String)".into(),
+        },
+        "{error}"
+    );
+    let returned = span_of(source, "return n") + 7;
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (returned, returned + 1),
+        "the refusal sits on the returned value: {error}"
+    );
+}
+
+/// `local b = a` copies a binding instead of installing a fresh value, and the
+/// public path refuses it at the alias before any draft exists.
+#[test]
+fn local_alias_initializer_is_refused_at_the_alias() {
+    let source = "local a = 1\nlocal b = a\n";
+    assert_refusal(source, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "non-table local initializer"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(source, "a\n"), "{error}");
+    });
+}
+
+/// The seal must refuse the same initializer shape without trusting the
+/// planner to have done so: the declaration walk re-derives the class from the
+/// initializer and reports the declaration mismatch at the aliasing statement.
+#[test]
+fn forged_alias_initializer_is_refused_by_the_seal() {
+    let control = "local a = 1\nlocal b = 2\nreturn b\n";
+    let unit = analyzed(control);
+    let draft = plan::plan(&unit, &catalog(), profile()).expect("the control plans");
+    let forged = plan::corrupt_draft(draft, plan::DraftCorruption::AliasInitializer);
+    let error = plan::validate_plan(&unit, &catalog(), profile(), forged)
+        .expect_err("an alias initializer must not validate");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::LocalDeclarationMismatch { binding: 1 },
+        "{error}"
+    );
+    assert_eq!(
+        error.span.start,
+        span_of(control, "local b = 2"),
+        "the refusal sits on the declaration that aliases: {error}"
+    );
 }
 
 /// The witness cannot be folded: 42 appears nowhere in the source, and dropping

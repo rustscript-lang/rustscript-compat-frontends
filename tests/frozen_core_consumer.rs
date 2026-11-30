@@ -372,7 +372,7 @@ mod lua_cli {
             (
                 "return-proxy",
                 "local p = newproxy(false); return p",
-                "non-chain call expression",
+                "non-call return value",
             ),
             (
                 "scope",
