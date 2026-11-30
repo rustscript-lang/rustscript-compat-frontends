@@ -4653,12 +4653,9 @@ enum BindingCoverage {
     /// instead of relying on that walk.
     WholeChunk,
     /// The producer's prefix draft. It plans a chunk prefix only, so the rest
-    /// of the resolver's inventory is other functions' bindings and statements
-    /// the producer seals itself. The producer separately requires its charged
-    /// binding count to equal the resolver's inventory before building the
-    /// draft; that is a cardinality check, not a set check, so it cannot notice
-    /// one binding omitted and another counted twice, and it says nothing about
-    /// the kind of the bindings it covers. Only the bound is enforced here.
+    /// of the resolver's inventory belongs to the producer. Its separate
+    /// inventory check joins these verified prefix bindings with its own
+    /// declaration claims and requires exact coverage.
     Prefix,
 }
 

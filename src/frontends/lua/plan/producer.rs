@@ -141,6 +141,7 @@ impl Producer {
 struct Check<'a> {
     host: Planner<'a, 'a>,
     floats: HashMap<BindingId, u32>,
+    claims: Vec<BindingClaim>,
     callable: BindingId,
     call: Option<(Span, usize)>,
     loop_seen: bool,
@@ -203,6 +204,12 @@ pub(super) fn seal<'a>(
     let mut check = Check {
         host,
         floats: HashMap::new(),
+        claims: vec![BindingClaim {
+            id: callable,
+            name: name.clone(),
+            owner: 0,
+            kind: BindingKind::Function,
+        }],
         callable,
         call: None,
         loop_seen: false,
@@ -212,8 +219,8 @@ pub(super) fn seal<'a>(
     check.node(span)?;
     check.host.add_instruction(span)?;
     check.host.budget.add_binding(profile.caps, span, unit)?; // lexical callable
-    for id in params {
-        check.register(id, 1, span)?;
+    for (id, param) in params.into_iter().zip([left, right]) {
+        check.register(id, param, 1, BindingKind::Param, span)?;
     }
     let (last, body_ast) = rest[1..].split_last().ok_or_else(|| {
         check
@@ -268,11 +275,6 @@ pub(super) fn seal<'a>(
     })?;
     check.temp(span)?; // declared merge carrier
     check.temp(span)?; // Core's one hidden callable slot
-    if check.host.budget.bindings as usize != unit.resolution().bindings.len() {
-        return Err(check
-            .host
-            .unsupported_stmt(span, "producer binding inventory"));
-    }
     let producer = Producer {
         binding: callable,
         params,
@@ -303,7 +305,7 @@ pub(super) fn seal<'a>(
     plan_block_shape(&draft.chunk, &draft, &mut plan_shape)?;
     validate_shape(unit, &ast_shape, &plan_shape)?;
     validate_site_references(unit, &draft, &producer.host_exprs())?;
-    validate_bindings(unit, &draft, super::BindingCoverage::Prefix)?;
+    validate_binding_inventory(unit, &draft, &check.claims)?;
     let callable = CallablePlan::FloatProducer(producer);
     validate_sites_and_calls(unit, catalog, profile, &draft, Some(&callable))?;
     validate_imports(unit, catalog, profile, &draft)?;
@@ -322,6 +324,175 @@ pub(super) fn seal<'a>(
         callable: Some(callable),
         _seal: Seal,
     })
+}
+
+#[derive(Clone)]
+struct BindingClaim {
+    id: BindingId,
+    name: ast::Name,
+    owner: u32,
+    kind: BindingKind,
+}
+
+fn validate_binding_inventory(
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
+    claims: &[BindingClaim],
+) -> Result<(), PlanError> {
+    validate_bindings(unit, draft, super::BindingCoverage::Prefix)?;
+    let resolved = &unit.resolution().bindings;
+    let mut seen = vec![false; resolved.len()];
+    // The prefix validator verified each of these declaration identities.
+    for binding in &draft.bindings {
+        seen[binding.id] = true;
+    }
+    for claim in claims {
+        let Some(binding) = resolved.get(claim.id) else {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                claim.name.span,
+                PlanErrorKind::BindingOutOfRange {
+                    binding: claim.id,
+                    len: u32::try_from(resolved.len()).unwrap_or(u32::MAX),
+                },
+            ));
+        };
+        if !matches_declaration(binding, &claim.name, claim.owner, claim.kind) {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                claim.name.span,
+                PlanErrorKind::ForeignBinding { binding: claim.id },
+            ));
+        }
+        if std::mem::replace(&mut seen[claim.id], true) {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                claim.name.span,
+                PlanErrorKind::LocalDeclarationMismatch { binding: claim.id },
+            ));
+        }
+    }
+    if let Some(binding) = seen.iter().position(|covered| !covered) {
+        return Err(error(
+            unit,
+            Phase::Validate,
+            resolved[binding].span,
+            PlanErrorKind::LocalDeclarationMismatch { binding },
+        ));
+    }
+    if draft.budget.bindings as usize != resolved.len() {
+        return Err(error(
+            unit,
+            Phase::Validate,
+            draft.chunk.span,
+            PlanErrorKind::BudgetMismatch {
+                counter: "bindings",
+                planned: draft.budget.bindings,
+                actual: u32::try_from(resolved.len()).unwrap_or(u32::MAX),
+            },
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn producer_binding_inventory_checks_identity() {
+    let unit = analyze(
+        "local t = {}\nlocal function f(a, b) return a, b end\nlocal x = f(1, 2)\nreturn 'ok'\n",
+    )
+    .unwrap();
+    let catalog = crate::host_owner::catalog().unwrap();
+    let profile = s1a_profile();
+    let mut host = Planner::new(&unit, &catalog, profile, S1A_ROOT_SLOTS);
+    host.scopes.push(Vec::new());
+    let chunk = &unit.chunk().body;
+    let stmt = host.plan_stmt(&chunk.stmts[0], false, false).unwrap();
+    let mut draft = host.into_draft(BlockPlan {
+        span: chunk.span,
+        stmts: vec![stmt],
+    });
+    draft.budget.bindings = 5;
+    let Stmt::LocalFunction { name, func, .. } = &chunk.stmts[1] else {
+        panic!("function fixture");
+    };
+    let Stmt::Local { names, .. } = &chunk.stmts[2] else {
+        panic!("call fixture");
+    };
+    let claims = [
+        BindingClaim {
+            id: 1,
+            name: name.clone(),
+            owner: 0,
+            kind: BindingKind::Function,
+        },
+        BindingClaim {
+            id: 2,
+            name: func.params[0].clone(),
+            owner: 1,
+            kind: BindingKind::Param,
+        },
+        BindingClaim {
+            id: 3,
+            name: func.params[1].clone(),
+            owner: 1,
+            kind: BindingKind::Param,
+        },
+        BindingClaim {
+            id: 4,
+            name: names[0].name.clone(),
+            owner: 0,
+            kind: BindingKind::Local,
+        },
+    ];
+    validate_binding_inventory(&unit, &draft, &claims).unwrap();
+
+    let mut duplicate = claims.clone();
+    duplicate[3] = claims[2].clone(); // one omitted, one counted twice
+    let error = validate_binding_inventory(&unit, &draft, &duplicate).unwrap_err();
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::LocalDeclarationMismatch { binding: 3 }
+    );
+    for claim in [
+        BindingClaim {
+            owner: 0,
+            ..claims[2].clone()
+        },
+        BindingClaim {
+            kind: BindingKind::Local,
+            ..claims[2].clone()
+        },
+        BindingClaim {
+            name: ast::Name {
+                bytes: b"other".to_vec(),
+                ..claims[2].name.clone()
+            },
+            ..claims[2].clone()
+        },
+        BindingClaim {
+            name: ast::Name {
+                span: claims[1].name.span,
+                ..claims[2].name.clone()
+            },
+            ..claims[2].clone()
+        },
+    ] {
+        let mut wrong = claims.clone();
+        wrong[2] = claim;
+        let error = validate_binding_inventory(&unit, &draft, &wrong).unwrap_err();
+        assert_eq!(error.phase, Phase::Validate);
+        assert_eq!(error.kind, PlanErrorKind::ForeignBinding { binding: 3 });
+    }
+    let error = validate_binding_inventory(&unit, &draft, &claims[..3]).unwrap_err();
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::LocalDeclarationMismatch { binding: 4 }
+    );
 }
 
 fn validate_callable_uses(
@@ -393,13 +564,7 @@ pub(super) fn declaration_id(
     unit.resolution()
         .bindings
         .iter()
-        .position(|b| {
-            b.span == name.span
-                && b.name == name.bytes
-                && b.function_id == owner
-                && b.kind == kind
-                && !b.const_binding
-        })
+        .position(|b| matches_declaration(b, name, owner, kind))
         .ok_or_else(|| {
             error(
                 unit,
@@ -410,6 +575,19 @@ pub(super) fn declaration_id(
                 },
             )
         })
+}
+
+fn matches_declaration(
+    binding: &resolve::Binding,
+    name: &ast::Name,
+    owner: u32,
+    kind: BindingKind,
+) -> bool {
+    binding.span == name.span
+        && binding.name == name.bytes
+        && binding.function_id == owner
+        && binding.kind == kind
+        && !binding.const_binding
 }
 
 impl Check<'_> {
@@ -430,13 +608,27 @@ impl Check<'_> {
             .add_block(self.host.profile.caps, span, self.host.unit)
     }
 
-    fn register(&mut self, binding: BindingId, owner: u32, span: Span) -> Result<(), PlanError> {
+    fn register(
+        &mut self,
+        binding: BindingId,
+        name: &ast::Name,
+        owner: u32,
+        kind: BindingKind,
+        span: Span,
+    ) -> Result<(), PlanError> {
         if self.floats.insert(binding, owner).is_some() {
             return Err(self.host.unsupported_stmt(span, "unique Float declaration"));
         }
         self.host
             .budget
-            .add_binding(self.host.profile.caps, span, self.host.unit)
+            .add_binding(self.host.profile.caps, span, self.host.unit)?;
+        self.claims.push(BindingClaim {
+            id: binding,
+            name: name.clone(),
+            owner,
+            kind,
+        });
+        Ok(())
     }
 
     fn local(&self, span: Span, owner: u32) -> Result<BindingId, PlanError> {
@@ -557,7 +749,7 @@ impl Check<'_> {
         {
             let value = self.float(value, owner)?;
             let id = declaration_id(self.host.unit, &name.name, owner, BindingKind::Local)?;
-            self.register(id, owner, name.name.span)?;
+            self.register(id, &name.name, owner, BindingKind::Local, name.name.span)?;
             Ok((id, value))
         } else {
             Err(self
@@ -629,7 +821,7 @@ impl Check<'_> {
                         for name in names {
                             let id =
                                 declaration_id(self.host.unit, &name.name, 0, BindingKind::Local)?;
-                            self.register(id, 0, name.name.span)?;
+                            self.register(id, &name.name, 0, BindingKind::Local, name.name.span)?;
                             self.host.add_instruction(span)?;
                             ids.push(id);
                         }
