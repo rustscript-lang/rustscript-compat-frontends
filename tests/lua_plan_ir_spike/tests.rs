@@ -602,7 +602,10 @@ fn unsupported_call_shape_refuses_at_planned_span() {
 
 #[test]
 fn unsupported_target_refuses_at_planned_span() {
-    let source = "local weak = {}\nlocal other = {}\nweak[other] = weak\n";
+    // A table-local key with a table-local value is an admitted object-key
+    // store, so the refusal must come from a key the planner cannot name at
+    // all: a suffixed key expression reaches `plan_index_key` and stops there.
+    let source = "local weak = {}\nlocal other = {}\nweak[other.field] = weak\n";
     assert_refusal(source, |error| {
         assert_eq!(
             error.kind,
@@ -611,8 +614,72 @@ fn unsupported_target_refuses_at_planned_span() {
             },
             "{error}"
         );
-        assert_eq!(error.span.start, span_of(source, "other]"));
+        assert_eq!(error.span.start, span_of(source, "other.field"));
     });
+}
+
+/// The admitted neighbour of the refusal above: a table-local key with a
+/// table-local value plans and validates as one indexed assignment whose three
+/// operands are local references, and whose edge is the set-edge compiler call.
+/// Nothing here goes through a RawGetObject site, so this pins the store shape
+/// itself rather than a later rawget witness.
+#[test]
+fn table_keyed_store_with_a_table_value_plans_a_local_index_assign() {
+    fn local_at(expr: &plan::ExprPlan, source: &str, needle: &str, binding: usize) {
+        let plan::ExprPlan::Local {
+            binding: actual,
+            use_span,
+            ..
+        } = expr
+        else {
+            panic!("{needle}: not a local reference");
+        };
+        assert_eq!(*actual, binding, "{needle}: binding");
+        assert_eq!(
+            use_span.start,
+            span_of(source, needle),
+            "{needle}: use site"
+        );
+    }
+
+    let source = "local weak = {}\nlocal other = {}\nweak[other] = weak\n";
+    let plan = planned(source);
+    let mut stores = plan.chunk().stmts.iter().filter_map(|stmt| match stmt {
+        plan::PlanStmt::Assign {
+            span,
+            target,
+            value,
+            edge,
+        } => Some((*span, target, value, *edge)),
+        _ => None,
+    });
+    let (span, target, value, edge) = stores.next().expect("one indexed assignment");
+    assert!(stores.next().is_none(), "exactly one indexed assignment");
+    assert_eq!(span.start, span_of(source, "weak[other]"), "the store");
+
+    let plan::TargetPlan::Index {
+        span: target_span,
+        table,
+        key,
+    } = target
+    else {
+        panic!("the store target is not an index");
+    };
+    assert_eq!(target_span.start, span_of(source, "weak[other]"));
+    local_at(table, source, "weak[other]", 0);
+    local_at(key, source, "other]", 1);
+    local_at(value, source, "weak\n", 0);
+
+    let call = plan
+        .calls()
+        .iter()
+        .find(|call| call.id == edge)
+        .expect("the store edge is a planned host call");
+    assert_eq!(
+        call.origin,
+        plan::HostOrigin::Compiler(plan::CompilerOp::SetEdge),
+        "the store is one set-edge call"
+    );
 }
 
 #[test]
@@ -1678,11 +1745,35 @@ fn plan_error_display_pins_the_phase_bytes_and_kind() {
         PlanErrorKind::UnsupportedStatement { shape: "if" },
         "{error}"
     );
+    assert_eq!(error.phase, Phase::Plan, "{error}");
     assert_eq!((error.span.start, error.span.end), (16, 49), "{error}");
     assert_eq!((error.line, error.column), (2, 1), "{error}");
     assert_eq!(
         error.to_string(),
         "Plan refusal at bytes 16..49 (line 2, column 1): UnsupportedStatement { shape: \"if\" }"
+    );
+
+    // The same statement position with the neighbouring unsupported shape. Both
+    // cases share the phase word, byte framing and position, so only the shape
+    // differs: together they show the shape travels through the diagnostic
+    // instead of being a literal every refusal would render as `if`.
+    let looping = "local weak = {}\nwhile true do\n  weak[1] = weak\nend\n";
+    let loop_error = plan_error(looping);
+    assert_eq!(
+        loop_error.kind,
+        PlanErrorKind::UnsupportedStatement { shape: "while" },
+        "{loop_error}"
+    );
+    assert_eq!(loop_error.phase, Phase::Plan, "{loop_error}");
+    assert_eq!(
+        (loop_error.span.start, loop_error.span.end),
+        (16, 50),
+        "{loop_error}"
+    );
+    assert_eq!((loop_error.line, loop_error.column), (2, 1), "{loop_error}");
+    assert_eq!(
+        loop_error.to_string(),
+        "Plan refusal at bytes 16..50 (line 2, column 1): UnsupportedStatement { shape: \"while\" }"
     );
 }
 

@@ -332,8 +332,10 @@ fn refused_at_first_dispatch(label: &str, artifact: Program) {
 }
 
 /// The unchanged artifact still certifies and reaches its existing halt. The
-/// child's peer allocation is observed as the child produces it: alive, and a
-/// bare userdata with no typed token, before any later collection reclaims it.
+/// child's peer allocation is observed as the child produces it, before any
+/// later collection reclaims it: bare for the child-metatable-write stage, and
+/// holding the typed token at the `reclaim_peer` ordinal for the four
+/// retirement stages, whose host allocation is typed for the same ordinal.
 fn accepted_control(stage: &Stage) {
     let program = emitted(stage);
     let shape = child(&program, stage);
@@ -394,8 +396,13 @@ fn accepted_control(stage: &Stage) {
         }
     }
     assert_eq!(state(&mut vm), Some(stage.halt), "{}", stage.file);
+    let token = if stage.reclaims_peer {
+        "the typed token at the reclaim_peer ordinal"
+    } else {
+        "no typed token"
+    };
     println!(
-        "{}: certified and halted in {}; peer {:?} was alive without a typed token",
+        "{}: certified and halted in {}; peer {:?} was alive with {token}",
         stage.file, stage.halt, peer
     );
 }
