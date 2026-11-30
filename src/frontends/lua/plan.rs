@@ -1959,9 +1959,7 @@ pub(super) fn seal_source(
     if userdata_callable::has_metatable_root_shape(&unit) {
         return userdata_callable::seal_metatable_root(&unit, catalog, profile);
     }
-    if matches!(unit.chunk().body.stmts.first(), Some(ast::Stmt::Do { body, .. })
-        if body.stmts.iter().any(|stmt| matches!(stmt, ast::Stmt::LocalFunction { .. })))
-    {
+    if userdata_callable::has_scoped_finalizer_shape(&unit) {
         if unit.chunk().body.stmts.len() == 8 {
             return userdata_callable::seal_finalizer_reclaim(&unit, catalog, profile);
         }
@@ -1996,29 +1994,13 @@ pub(super) fn seal_source(
         }
         return userdata_callable::seal_publication(&unit, catalog, profile);
     }
-    // A chunk that opens with the userdata initializer and then defines a
-    // single-parameter function is the userdata callable shape; the callable
-    // seal owns it. A two-parameter function belongs to the float producer,
-    // which does not require that initializer. Anything else falls through so
-    // `plan_stmt` refuses it as `local function` rather than handing a plain
-    // definition to a path that will name the wrong reason.
-    let userdata_initializer = matches!(
-        unit.chunk().body.stmts.first(),
-        Some(ast::Stmt::Local { .. })
-    );
-    if let Some(ast::Stmt::LocalFunction { func, .. }) = unit
-        .chunk()
-        .body
-        .stmts
-        .iter()
-        .find(|stmt| matches!(stmt, ast::Stmt::LocalFunction { .. }))
-    {
-        if userdata_initializer && func.params.len() == 1 {
-            return userdata_callable::seal(&unit, catalog, profile);
-        }
-        if func.params.len() != 1 {
-            return producer::seal(&unit, catalog, profile);
-        }
+    // A declaration without the surrounding callable shape belongs to the
+    // ordinary planner, which reports the local function at its own span.
+    if userdata_callable::has_callable_root_shape(&unit) {
+        return userdata_callable::seal(&unit, catalog, profile);
+    }
+    if producer::has_producer_shape(&unit) {
+        return producer::seal(&unit, catalog, profile);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)

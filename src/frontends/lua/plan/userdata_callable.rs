@@ -415,9 +415,52 @@ pub(super) fn seal_finalizer_reclaim<'a>(
     seal_invocation_stage(unit, catalog, profile, FinalizerStage::Reclaim)
 }
 
+fn fixed_callable(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::LocalFunction { const_binding: false, func, .. }
+        if func.params.len() == 1 && !func.vararg && !func.self_param)
+}
+
+fn proxy_initializer(unit: &Unit<'_>, stmt: &Stmt, with_metatable: bool) -> bool {
+    let Stmt::Local { names, values, .. } = stmt else {
+        return false;
+    };
+    let ([name], [value]) = (names.as_slice(), values.exprs.as_slice()) else {
+        return false;
+    };
+    (!with_metatable || !name.const_binding)
+        && matches!(direct_call(value), Some((Expr::Name { span, name }, [Expr::Bool { value, .. }], _))
+            if name.bytes == b"newproxy" && *value == with_metatable
+                && unit.use_at(*span).is_some_and(|site| site.binding.is_none()))
+}
+
+fn finalizer_installation_prefix(unit: &Unit<'_>, stmts: &[Stmt]) -> bool {
+    matches!(stmts, [init, function, Stmt::Local { .. }, Stmt::Assign { .. }, ..]
+        if proxy_initializer(unit, init, true) && fixed_callable(function))
+}
+
+pub(super) fn has_scoped_finalizer_shape(unit: &Unit<'_>) -> bool {
+    matches!(unit.chunk().body.stmts.first(), Some(Stmt::Do { body, .. })
+        if finalizer_installation_prefix(unit, &body.stmts))
+}
+
 pub(super) fn has_metatable_root_shape(unit: &Unit<'_>) -> bool {
-    matches!(unit.chunk().body.stmts.as_slice(), [Stmt::Local { .. }, Stmt::Do { body, .. }, ..]
-        if matches!(body.stmts.get(1), Some(Stmt::LocalFunction { .. })))
+    matches!(unit.chunk().body.stmts.as_slice(),
+        [Stmt::Local { names, values, .. }, Stmt::Do { body, .. }, ..]
+        if matches!(names.as_slice(), [name] if !name.const_binding)
+            && values.exprs.is_empty()
+            && finalizer_installation_prefix(unit, &body.stmts))
+}
+
+pub(super) fn has_callable_root_shape(unit: &Unit<'_>) -> bool {
+    match unit.chunk().body.stmts.as_slice() {
+        [init, function, Stmt::Return { .. }] => {
+            proxy_initializer(unit, init, false) && fixed_callable(function)
+        }
+        stmts @ [_, _, _, _, Stmt::Return { values, .. }] => {
+            values.exprs.is_empty() && finalizer_installation_prefix(unit, stmts)
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn seal_metatable_root<'a>(

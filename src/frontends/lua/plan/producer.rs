@@ -149,6 +149,65 @@ struct Check<'a> {
     sealed_counter: Option<BindingId>,
 }
 
+pub(super) fn has_producer_shape(unit: &Unit<'_>) -> bool {
+    let stmts = &unit.chunk().body.stmts;
+    let Some((
+        declaration,
+        Stmt::LocalFunction {
+            name,
+            func,
+            const_binding: false,
+            ..
+        },
+    )) = stmts
+        .iter()
+        .enumerate()
+        .find(|(_, stmt)| matches!(stmt, Stmt::LocalFunction { .. }))
+    else {
+        return false;
+    };
+    if func.params.len() != 2 || func.vararg || func.self_param {
+        return false;
+    }
+    let Ok(binding) = declaration_id(unit, name, 0, BindingKind::Function) else {
+        return false;
+    };
+    let invokes = |stmt: &Stmt| {
+        matches!(stmt, Stmt::Local { values, .. }
+            if matches!(values.exprs.as_slice(), [value]
+                if producer_call_parts(unit, binding, value).is_some()))
+    };
+    stmts[declaration + 1..].iter().any(|stmt| {
+        invokes(stmt) || matches!(stmt, Stmt::While { body, .. } if body.stmts.iter().any(invokes))
+    })
+}
+
+fn producer_call_parts<'a>(
+    unit: &Unit<'_>,
+    callable: BindingId,
+    expr: &'a Expr,
+) -> Option<(Span, &'a [Expr])> {
+    let Expr::SuffixChain { base, steps, .. } = expr else {
+        return None;
+    };
+    let Expr::Name { span, .. } = base.as_ref() else {
+        return None;
+    };
+    let [
+        ast::Suffix::Call {
+            args: ast::Args::List(list),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    unit.use_at(*span)
+        .filter(|site| site.function_id == 0 && site.binding == Some(callable))?;
+    Some((*span, &list.exprs))
+}
+
 pub(super) fn seal<'a>(
     unit: &'a Unit<'a>,
     catalog: &'a HostApiCatalog,
@@ -759,27 +818,7 @@ impl Check<'_> {
     }
 
     fn call_parts<'b>(&self, expr: &'b Expr) -> Option<(Span, &'b [Expr])> {
-        let Expr::SuffixChain { base, steps, .. } = expr else {
-            return None;
-        };
-        let Expr::Name { span, .. } = base.as_ref() else {
-            return None;
-        };
-        let [
-            ast::Suffix::Call {
-                args: ast::Args::List(list),
-                nav: false,
-                ..
-            },
-        ] = steps.as_slice()
-        else {
-            return None;
-        };
-        self.host
-            .unit
-            .use_at(*span)
-            .filter(|site| site.function_id == 0 && site.binding == Some(self.callable))?;
-        Some((*span, &list.exprs))
+        producer_call_parts(self.host.unit, self.callable, expr)
     }
 
     fn root(

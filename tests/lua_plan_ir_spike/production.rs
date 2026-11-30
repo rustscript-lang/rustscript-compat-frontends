@@ -5,6 +5,55 @@ use pd_vm_compat_frontends::{
 };
 use vm::{SourcePlugin, VmError, VmStatus};
 
+fn assert_plain_local_function_refusal(source: &str, function: &str) {
+    use super::{Phase, PlanErrorKind, catalog, plan};
+
+    let error = plan::seal_source(source, &catalog()).unwrap_err();
+    assert_eq!(error.phase, Phase::Plan);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedStatement {
+            shape: "local function"
+        }
+    );
+    let start = super::span_of(source, function);
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (start, start + function.len() as u32)
+    );
+}
+
+#[test]
+fn plain_scoped_function_is_not_a_finalizer_installation() {
+    assert_plain_local_function_refusal("do local function f() end end", "local function f() end");
+}
+
+#[test]
+fn plain_scoped_function_after_a_local_is_not_a_metatable_root() {
+    assert_plain_local_function_refusal(
+        "local n = 1; do local x = 1; local function f() end end; return n",
+        "local function f() end",
+    );
+}
+
+#[test]
+fn plain_function_after_a_number_is_not_a_userdata_callable() {
+    assert_plain_local_function_refusal(
+        "local n = 1; local function f(x) return x end; return n",
+        "local function f(x) return x end",
+    );
+}
+
+#[test]
+fn plain_function_without_an_invocation_is_not_a_producer() {
+    for function in [
+        "local function f() end",
+        "local function f(x, y) return x, y end",
+    ] {
+        assert_plain_local_function_refusal(function, function);
+    }
+}
+
 #[test]
 fn typed_userdata_plan_seals_binding_literals_and_collection_roots() {
     use super::{
