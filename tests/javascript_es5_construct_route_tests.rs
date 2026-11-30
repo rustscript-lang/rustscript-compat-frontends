@@ -13,8 +13,9 @@
 //! * `new Object()`, `new Error("boom")` and `new Date(0)` keep the
 //!   catalog-free compile: no `typescript::throw_error` entry is required.
 //! * TypedArray construction keeps the Script channel conservatively. All
-//!   nine classes admit an owned length and copy a real array. They still
-//!   reject invalid indices, views, and ordinary array-like objects.
+//!   nine classes admit an owned length and copy a real array or a single
+//!   branded view. They still reject invalid indices and ordinary array-like
+//!   objects.
 //! * A proven Array literal (`new Array()`, `new Array(1,2)`) and a proven
 //!   ArrayBuffer length (`new ArrayBuffer(8)`) keep the catalog-free compile,
 //!   because the route's `Err` branch is unreachable for them. A variable,

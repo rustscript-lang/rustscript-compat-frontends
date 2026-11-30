@@ -7,7 +7,8 @@
 //! length cell once and takes one raw packed/tagged slot per index through the
 //! shared array reader (the reader `Array.prototype` iteration uses), then runs
 //! the same element conversion. The copy lands in a fresh owned backing; the
-//! source is never aliased. A view or array-like first actual stays refused.
+//! source is never aliased. Branded view copies have a separate numeric
+//! route; ordinary array-like objects remain unsupported.
 //!
 //! The 32_768-byte per-backing cap below is Compat's own resource limit (D),
 //! not Micro behaviour: Micro copies 40_000 Float32 elements and 200_000
@@ -610,22 +611,18 @@ fn array_copy_quota_precedes_reservations() {
     array_copy_quota_observer_probe("new Uint32Array(new Array(8193));");
 }
 
-/// Compat regression, not Micro evidence: only the two checked array brands
-/// take the copy route. A view copy, a plain array-like object, an empty object
-/// and a String first actual keep their existing refusal, and the String form
-/// still reaches the owned-length route.
+/// Branded views have their own copy route, while ordinary objects remain
+/// unsupported and a primitive String still uses the owned-length route.
 #[test]
 fn array_copy_non_array_objects_refused() {
     assert!(run_bool(
         r#"
-        var view = new Uint8Array(2);
+        var view = new Uint8Array([7, 9]);
+        var same = new Uint8Array(view);
+        if (same.length !== 2 || same[1] !== 9 || same.buffer === view.buffer) throw "same view copy";
+        var cross = new Float32Array(view);
+        if (cross.length !== 2 || cross[0] !== 7 || cross.buffer === view.buffer) throw "cross view copy";
         var errors = 0;
-        try { new Uint8Array(view); } catch (e) {
-            if (e.name === "TypeError" && e.message === "unsupported object class") errors = errors + 1;
-        }
-        try { new Float32Array(view); } catch (e) {
-            if (e.name === "TypeError" && e.message === "unsupported object class") errors = errors + 1;
-        }
         try { new Uint8Array({length: 2, 0: 1, 1: 2}); } catch (e) {
             if (e.name === "TypeError" && e.message === "unsupported object class") errors = errors + 1;
         }
@@ -635,7 +632,7 @@ fn array_copy_non_array_objects_refused() {
         try { new Uint32Array({length: 1}); } catch (e) {
             if (e.name === "TypeError" && e.message === "unsupported object class") errors = errors + 1;
         }
-        if (errors !== 5) throw "object refusals";
+        if (errors !== 3) throw "object refusals";
         var text = new Uint8Array("12");
         text.length === 12 && text.byteLength === 12 && text[0] === 0;
     "#,

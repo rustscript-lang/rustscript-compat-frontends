@@ -1168,11 +1168,9 @@ fn u8_owned_length_conversion_and_order_interpreter() {
         var array = new Uint8Array([1]);
         var array_copied = array.length === 1 && array[0] === 1;
         var view = new Uint8Array(2);
-        var copy_error = 0;
-        try { new Uint8Array(view); } catch (e) {
-            if (e.name === "TypeError" && e.message === "unsupported object class") copy_error = 1;
-        }
-        var copy_refused = array_copied && copy_error === 1;
+        view[1] = 29;
+        var copy = new Uint8Array(view);
+        var view_copied = copy.buffer !== view.buffer && copy.length === 2 && copy[1] === 29;
 
         var C = Uint8Array;
         var aliased = new C(2);
@@ -1186,7 +1184,7 @@ fn u8_owned_length_conversion_and_order_interpreter() {
         var shadowed = shadow({}) === "TypeError";
 
         conversions && trailing && evaluation && stopped && later_stopped &&
-            no_hooks && copy_refused && alias_ok && plain_refused && shadowed;
+            no_hooks && array_copied && view_copied && alias_ok && plain_refused && shadowed;
     "#,
     ));
 }

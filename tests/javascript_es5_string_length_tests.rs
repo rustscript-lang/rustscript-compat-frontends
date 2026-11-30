@@ -1776,10 +1776,10 @@ fn typed_array_integer_refusals() {
         if (owned.byteOffset !== 0 || owned.buffer.byteLength !== 8) throw "owned backing";
         var copied = new Int16Array([1]);
         if (copied.length !== 1 || copied[0] !== 1) throw "array copy";
-        try { new Int16Array(v); } catch (d) {
-            if (d.name === "TypeError" && d.message === "unsupported object class") errors = errors + 1;
-        }
-        if (errors !== 2) throw "constructor refusals";
+        v[1] = -19;
+        var copy = new Int16Array(v);
+        if (copy.length !== 2 || copy[1] !== -19 || copy.buffer === v.buffer) throw "view copy";
+        if (errors !== 1) throw "constructor refusals";
         v.extra = 1;
         v.extra === 1 && v[0] === 0;
     "#);
@@ -1893,12 +1893,9 @@ fn typed_array_float_errors() {
 
 #[test]
 fn typed_array_float_scope_refusals() {
-    // D: every counted row is Compat's own surface. Micro accepts both the
-    // array copy and the cross-class view copy; here the array copy succeeds
-    // and the view copy stays refused. Micro does not install `fill`, so
-    // `v.fill` reads undefined there while Compat refuses it. The owned
-    // length/byteLength rows and the v.extra = 7 named-property control do
-    // agree with Micro (P).
+    // Array and cross-class view copies, owned lengths and named rows agree
+    // with Micro. The remaining D row is `fill`: Micro reads undefined and
+    // Compat refuses the property.
     guest_flag(r#"
         var v = new Float64Array(new ArrayBuffer(8));
         var owned = new Float32Array(2);
@@ -1906,12 +1903,15 @@ fn typed_array_float_scope_refusals() {
         var errors = 0;
         var copied = new Float64Array([1]);
         if (copied.length !== 1 || copied[0] !== 1) throw "array copy";
-        try { new Float32Array(v); } catch (c) { if (c.message === "unsupported object class") errors++; }
+        v[0] = 1.5;
+        var copy = new Float32Array(v);
+        if (copy.length !== 1 || copy.byteLength !== 4 || copy[0] !== 1.5) throw "cross view copy";
+        if (copy.buffer === v.buffer) throw "aliased backing";
         try { v.fill; } catch (h) { if (h.message === "unsupported object class") errors++; }
         v.extra = 7;
         owned.length === 2 && owned.byteLength === 8 &&
             wide.length === 2 && wide.byteLength === 16 &&
-            errors === 2 && v.extra === 7;
+            errors === 1 && v.extra === 7;
     "#);
 }
 
@@ -2096,8 +2096,11 @@ fn typed_array176_refusals_and_brand() {
         try { Uint8Array((n = 1)); } catch (e) { if (e.name === "TypeError" && e.message === "must be called with new") count = count + 1; }
         var zero = new Uint8Array();
         var four = new Uint8Array(4);
-        var bad = [function(x){new Uint8Array(x);},
-            function(){new Uint8Array({});}, function(){Uint8Array.prototype.length;},
+        function copyOf(x) { return new Uint8Array(x); }
+        v[0] = 31;
+        var copy = copyOf(v);
+        if (copy.length !== 4 || copy[0] !== 31 || copy.buffer === b) throw "dynamic view copy";
+        var bad = [function(){new Uint8Array({});}, function(){Uint8Array.prototype.length;},
             function(x){x.fill(0);},
             function(){Object.getPrototypeOf(Uint8Array)();},
             function(){new Uint8Array(new ArrayBuffer(1), 0, 1, 0);}];
@@ -2108,7 +2111,7 @@ fn typed_array176_refusals_and_brand() {
             i = i + 1;
         }
         v.extra = 3;
-        n === 1 && count === 7 && zero.length === 0 &&
+        n === 1 && count === 6 && zero.length === 0 &&
             four.length === 4 && four.byteLength === 4 && v.extra === 3;
     "#);
 }

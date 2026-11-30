@@ -585,6 +585,76 @@ pub(super) fn error(
     Ok(body)
 }
 
+#[derive(Clone, Copy)]
+struct OwnedView {
+    length: u16,
+    byte_length: u16,
+    element: u16,
+    width: u16,
+    constructor_root: u16,
+}
+
+/// Emit only the owned backing and view publications. The caller has checked
+/// the byte quota and opened `frame`, and owns result publication and cleanup.
+fn emit_owned_view(
+    e: &mut Emit<'_, '_>,
+    frame: u16,
+    target: OwnedView,
+    body: &mut Vec<S>,
+) -> Result<u16, ParseError> {
+    let l = e.line;
+    let c = e.carrier;
+    let heap = e.lower.heap_ref(e.span)?.helpers;
+    let intr = e.lower.intrinsics.expect("intrinsics");
+    let buffer_root = intrinsics::array_buffer_constructor_root(e.lower);
+    let base = e.integer()?;
+    let proto = e.boxed()?;
+    let view = e.boxed()?;
+    let allocation = e.temp(value::allocation_schema(), value::allocation(int(0), int(0), int(0)))?;
+    let select_prototype = |e: &Emit<'_, '_>, root| {
+        let row = layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY;
+        [
+            assign(base, e.base(call(intr.root, vec![var(c), root])), l),
+            assign(proto, value::dynamic_value(
+                int(value::OBJECT), E::Float(0.0), E::Bool(false),
+                e.decoded(add(var(base), int(row + 5))),
+                e.generation(add(var(base), int(row + 6))),
+            ), l),
+        ]
+    };
+    // Both prototypes are held by the corresponding constructor's immutable
+    // row. Backing publication roots its handle before the view reservation,
+    // which may collect; the view stores the handle, not the backing address.
+    body.extend(select_prototype(e, int(buffer_root)));
+    let bytes = super::array_buffer::emit_bytes_allocation(e, target.byte_length, proto, frame, 0, body)?;
+    body.extend(select_prototype(e, var(target.constructor_root)));
+    body.extend([
+        assign(allocation, call(heap.node_begin,
+            vec![var(c), int(layout::VIEW_CELLS), int(layout::KIND_VIEW)]), l),
+        assign(base, field(var(allocation), "base"), l),
+    ]);
+    for (offset, payload) in [
+        (layout::VIEW_FLAGS, int(layout::OBJECT_EXTENSIBLE_FLAG)),
+        (3, field(var(proto), "ref_slot")),
+        (4, field(var(proto), "generation")),
+        (layout::VIEW_BUFFER, field(var(bytes), "ref_slot")),
+        (layout::VIEW_BUFFER + 1, field(var(bytes), "generation")),
+        (layout::VIEW_OFFSET, int(0)),
+        (layout::VIEW_LENGTH, var(target.length)),
+        (layout::VIEW_ELEMENT, var(target.element)),
+        (layout::VIEW_WIDTH, var(target.width)),
+        (layout::VIEW_ROWS, int(0)),
+        (layout::VIEW_ROWS + 1, int(0)),
+    ] {
+        body.push(e.write(add(var(base), int(offset)), payload)?);
+    }
+    body.push(assign(view, call(heap.node_publish, vec![
+        var(c), field(var(allocation), "slot"), field(var(allocation), "generation"),
+        var(base), var(frame), int(1),
+    ]), l));
+    Ok(view)
+}
+
 pub(crate) fn append(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -864,123 +934,11 @@ pub(crate) fn append(
             l,
         ),
     ];
-    let mut allocate = Vec::new();
-    {
-        // The ArrayBuffer prototype is permanently reachable from the
-        // constructor's immutable `prototype` row; read it as a slot/generation
-        // handle so a collection during the backing reservation cannot stale it.
-        allocate.push(assign(
-            frame,
-            call(heap.root_enter, vec![var(c), int(2)]),
-            l,
-        ));
-        allocate.push(assign(
-            proto,
-            call(
-                intr.root,
-                vec![
-                    var(c),
-                    int(intrinsics::array_buffer_constructor_root(e.lower)),
-                ],
-            ),
-            l,
-        ));
-        allocate.push(assign(base, e.base(var(proto)), l));
-        allocate.push(assign(
-            proto,
-            value::dynamic_value(
-                int(value::OBJECT),
-                E::Float(0.0),
-                E::Bool(false),
-                e.decoded(add(
-                    var(base),
-                    int(layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY + 5),
-                )),
-                e.generation(add(
-                    var(base),
-                    int(layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY + 6),
-                )),
-            ),
-            l,
-        ));
-        let bytes = super::array_buffer::emit_bytes_allocation(
-            &mut e,
-            byte_len,
-            proto,
-            frame,
-            0,
-            &mut allocate,
-        )?;
-        // The publication committed the backing into frame[0]: it is rooted
-        // before the view reservation can collect.
-        allocate.push(assign(buffer, var(bytes), l));
-        // Resolve the selected concrete prototype from its constructor root.
-        allocate.push(assign(
-            base,
-            e.base(call(intr.root, vec![var(c), var(root)])),
-            l,
-        ));
-        allocate.push(assign(
-            proto,
-            value::dynamic_value(
-                int(value::OBJECT),
-                E::Float(0.0),
-                E::Bool(false),
-                e.decoded(add(
-                    var(base),
-                    int(layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY + 5),
-                )),
-                e.generation(add(
-                    var(base),
-                    int(layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY + 6),
-                )),
-            ),
-            l,
-        ));
-        // Reservation may collect. The backing slot/generation are read back
-        // from the rooted publication handle, never from a stale base local.
-        allocate.push(assign(
-            alloc,
-            call(
-                heap.node_begin,
-                vec![var(c), int(layout::VIEW_CELLS), int(layout::KIND_VIEW)],
-            ),
-            l,
-        ));
-        allocate.push(assign(base, field(var(alloc), "base"), l));
-        for (off, cell) in [
-            (layout::VIEW_FLAGS, int(layout::OBJECT_EXTENSIBLE_FLAG)),
-            (3, field(var(proto), "ref_slot")),
-            (4, field(var(proto), "generation")),
-            (layout::VIEW_BUFFER, field(var(buffer), "ref_slot")),
-            (layout::VIEW_BUFFER + 1, field(var(buffer), "generation")),
-            (layout::VIEW_OFFSET, int(0)),
-            (layout::VIEW_LENGTH, var(len)),
-            (layout::VIEW_ELEMENT, var(element)),
-            (layout::VIEW_WIDTH, var(width)),
-            (layout::VIEW_ROWS, int(0)),
-            (layout::VIEW_ROWS + 1, int(0)),
-        ] {
-            allocate.push(e.write(add(var(base), int(off)), cell)?);
-        }
-        allocate.push(assign(
-            view,
-            call(
-                heap.node_publish,
-                vec![
-                    var(c),
-                    field(var(alloc), "slot"),
-                    field(var(alloc), "generation"),
-                    var(base),
-                    var(frame),
-                    int(1),
-                ],
-            ),
-            l,
-        ));
-        allocate.push(ret(var(view)));
-        allocate.push(e.effect(heap.root_leave, vec![var(c), var(frame)])?);
-    }
+    let target = OwnedView { length: len, byte_length: byte_len, element, width, constructor_root: root };
+    let mut allocate = vec![assign(frame, call(heap.root_enter, vec![var(c), int(2)]), l)];
+    let owned_view = emit_owned_view(&mut e, frame, target, &mut allocate)?;
+    allocate.push(ret(var(owned_view)));
+    allocate.push(e.effect(heap.root_leave, vec![var(c), var(frame)])?);
     owned.push(branch(
         or(
             lt(var(n), E::Float(0.0)),
@@ -1074,108 +1032,7 @@ pub(crate) fn append(
             l,
         ));
         copy.push(assign(byte_len, mul(var(len), var(width)), l));
-        copy.push(assign(
-            proto,
-            call(
-                intr.root,
-                vec![
-                    var(c),
-                    int(intrinsics::array_buffer_constructor_root(e.lower)),
-                ],
-            ),
-            l,
-        ));
-        copy.push(assign(base, e.base(var(proto)), l));
-        copy.push(assign(
-            proto,
-            value::dynamic_value(
-                int(value::OBJECT),
-                E::Float(0.0),
-                E::Bool(false),
-                e.decoded(add(
-                    var(base),
-                    int(layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY + 5),
-                )),
-                e.generation(add(
-                    var(base),
-                    int(layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY + 6),
-                )),
-            ),
-            l,
-        ));
-        // The publication roots the backing into frame[0] before the view
-        // reservation can collect; the view then roots into frame[1]. The
-        // backing keeps its own handle (`bytes`): `buffer` stays the source
-        // array handle, which every copy round re-resolves.
-        let bytes = super::array_buffer::emit_bytes_allocation(
-            &mut e,
-            byte_len,
-            proto,
-            frame,
-            0,
-            &mut copy,
-        )?;
-        copy.push(assign(
-            base,
-            e.base(call(intr.root, vec![var(c), var(root)])),
-            l,
-        ));
-        copy.push(assign(
-            proto,
-            value::dynamic_value(
-                int(value::OBJECT),
-                E::Float(0.0),
-                E::Bool(false),
-                e.decoded(add(
-                    var(base),
-                    int(layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY + 5),
-                )),
-                e.generation(add(
-                    var(base),
-                    int(layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY + 6),
-                )),
-            ),
-            l,
-        ));
-        copy.push(assign(
-            alloc,
-            call(
-                heap.node_begin,
-                vec![var(c), int(layout::VIEW_CELLS), int(layout::KIND_VIEW)],
-            ),
-            l,
-        ));
-        copy.push(assign(view_base, field(var(alloc), "base"), l));
-        for (off, cell) in [
-            (layout::VIEW_FLAGS, int(layout::OBJECT_EXTENSIBLE_FLAG)),
-            (3, field(var(proto), "ref_slot")),
-            (4, field(var(proto), "generation")),
-            (layout::VIEW_BUFFER, field(var(bytes), "ref_slot")),
-            (layout::VIEW_BUFFER + 1, field(var(bytes), "generation")),
-            (layout::VIEW_OFFSET, int(0)),
-            (layout::VIEW_LENGTH, var(len)),
-            (layout::VIEW_ELEMENT, var(element)),
-            (layout::VIEW_WIDTH, var(width)),
-            (layout::VIEW_ROWS, int(0)),
-            (layout::VIEW_ROWS + 1, int(0)),
-        ] {
-            copy.push(e.write(add(var(view_base), int(off)), cell)?);
-        }
-        copy.push(assign(
-            view,
-            call(
-                heap.node_publish,
-                vec![
-                    var(c),
-                    field(var(alloc), "slot"),
-                    field(var(alloc), "generation"),
-                    var(view_base),
-                    var(frame),
-                    int(1),
-                ],
-            ),
-            l,
-        ));
+        let view = emit_owned_view(&mut e, frame, target, &mut copy)?;
         copy.push(assign(cursor, int(0), l));
         // Each round reads one raw array slot (no index accessor and no
         // prototype lookup), converts the value with the managed Number hint
@@ -1248,13 +1105,47 @@ pub(crate) fn append(
                     divide(E::Float(layout::BYTES_MAX_LENGTH as f64), num(var(width))),
                     var(len),
                 ),
-                quota_failure,
+                quota_failure.clone(),
                 copy,
                 l,
             )],
             l,
         ));
     }
+    let mut view_copy = Vec::new();
+    let source = checked_window(&mut e, base, &mut view_copy)?;
+    view_copy.push(assign(len, var(source.length), l));
+    let source_base = e.integer()?;
+    let destination_base = e.integer()?;
+    let cursor = e.integer()?;
+    let mut copy = vec![
+        assign(byte_len, mul(var(len), var(width)), l),
+        assign(frame, call(heap.root_enter, vec![var(c), int(2)]), l),
+    ];
+    let destination = emit_owned_view(&mut e, frame, target, &mut copy)?;
+    // The caller roots the first actual across both reservations. Resolve
+    // both bases after publication. The loop only accesses the carrier's
+    // byte cells and runs scalar arithmetic/pure builtins (e.g. MathTrunc);
+    // it neither allocates managed nodes nor invokes guest conversion.
+    copy.extend([
+        assign(source_base, e.base(var(buffer)), l),
+        assign(destination_base, e.base(var(destination)), l),
+        assign(cursor, int(0), l),
+    ]);
+    let mut step = Vec::new();
+    let decoded = read_element(&mut e, source_base, cursor, &mut step)?;
+    step.push(assign(n, decoded, l));
+    write_element(&mut e, destination_base, cursor, n, &mut step)?;
+    step.push(assign(cursor, add(var(cursor), int(1)), l));
+    copy.push(S::While { condition: lt(var(cursor), var(len)), body: step, line: l });
+    copy.push(ret(var(destination)));
+    copy.push(e.effect(heap.root_leave, vec![var(c), var(frame)])?);
+    view_copy.push(branch(
+        lt(divide(E::Float(layout::BYTES_MAX_LENGTH as f64), num(var(width))), var(len)),
+        quota_failure,
+        copy,
+        l,
+    ));
     // Only emit constructor roots for identifiers selected by the program.
     for element_kind in elements {
         construct.push(branch(eq(var(mode), int(element_kind.construct_mode())), vec![
@@ -1278,15 +1169,10 @@ pub(crate) fn append(
             l,
         ),
     ]);
-    // A non-object first actual takes the owned-length route. An object first
-    // actual is dispatched by its checked brand alone: the real kind-7 backing
-    // stays on the shared window path, a real array is copied element by
-    // element, and every other object (including a view) still answers the
-    // guest TypeError. The window path is the only one that reads the offset
-    // and length actuals, so it alone keeps the three-actual bound; the copy
-    // path never looks past the first actual, so a fourth (or sixty-fourth)
-    // actual is evaluated by the call path and then ignored, never converted
-    // and never truncating the copy.
+    // Non-objects take the owned-length route. Checked ArrayBuffers alone
+    // support the shared window and offset/length actuals. Real arrays keep
+    // ignoring trailing actuals, while the view copy accepts one actual.
+    // The call path evaluates all actuals before these branches run.
     construct.push(branch(
         and(owned_element, not(tag_is(var(buffer), value::OBJECT))),
         owned,
@@ -1311,7 +1197,12 @@ pub(crate) fn append(
                             ),
                         ),
                         array_copy,
-                        unsupported.clone(),
+                        vec![branch(
+                            and(eq(e.decoded(var(base)), int(layout::KIND_VIEW)), eq(var(argc), int(1))),
+                            view_copy,
+                            unsupported.clone(),
+                            l,
+                        )],
                         l,
                     )],
                     l,
