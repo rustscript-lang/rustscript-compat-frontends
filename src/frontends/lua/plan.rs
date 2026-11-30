@@ -2457,13 +2457,16 @@ impl<'a, 'u> Planner<'a, 'u> {
                 if targets.len() != 1 || values.exprs.len() != 1 {
                     return Err(self.unsupported_stmt(*span, "assignment width"));
                 }
+                // Concatenation is refused in an assignment regardless of the target.
+                let rhs = &values.exprs[0];
+                self.reject_concat_position(rhs)?;
                 let target = self.plan_target(&targets[0])?;
                 if let TargetPlan::Name {
                     span: name_span,
                     binding,
                 } = &target
                 {
-                    return self.plan_set_local(*span, *name_span, *binding, &values.exprs[0]);
+                    return self.plan_set_local(*span, *name_span, *binding, rhs);
                 }
                 // The receiver first: `set_edge` checks the table before it
                 // reads the key or the value, so a scalar receiver is the shape
@@ -2486,7 +2489,6 @@ impl<'a, 'u> Planner<'a, 'u> {
                 {
                     return Err(self.unsupported_target(key.span(), shape));
                 }
-                let rhs = &values.exprs[0];
                 let (value, op) = if self.userdata_binding(rhs).is_some() {
                     if !is_numeric_target(&self.bindings, &target) {
                         return Err(self.unsupported_target(
@@ -2809,6 +2811,7 @@ impl<'a, 'u> Planner<'a, 'u> {
     }
 
     fn plan_for_limit(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        self.reject_concat_position(expr)?;
         if matches!(expr, ast::Expr::SuffixChain { base, .. }
             if matches!(base.as_ref(), ast::Expr::Name { name, .. } if name.bytes == b"rawlen"))
         {
@@ -3031,6 +3034,19 @@ impl<'a, 'u> Planner<'a, 'u> {
         }))
     }
 
+    fn reject_concat_position(&self, expr: &ast::Expr) -> Result<(), PlanError> {
+        if matches!(
+            expr,
+            ast::Expr::Binary {
+                op: ast::BinOp::Concat,
+                ..
+            }
+        ) {
+            return Err(self.unsupported_expr(expr.span(), CONCAT_POSITION));
+        }
+        Ok(())
+    }
+
     fn plan_concat(&mut self, expr: &ast::Expr) -> Result<Option<ExprPlan>, PlanError> {
         let ast::Expr::Binary {
             span,
@@ -3043,6 +3059,15 @@ impl<'a, 'u> Planner<'a, 'u> {
         };
         let operand = |planner: &mut Self, expr: &ast::Expr| {
             let class = match expr {
+                ast::Expr::Paren { .. } => {
+                    return Err(planner.unsupported_expr(expr.span(), CONCAT_PARENTHESIZED));
+                }
+                ast::Expr::Binary {
+                    op: ast::BinOp::Concat,
+                    ..
+                } => {
+                    return Err(planner.unsupported_expr(expr.span(), CONCAT_CHAIN));
+                }
                 ast::Expr::String { .. } => Some(ExprClass::String),
                 ast::Expr::Number { .. } => Some(ExprClass::Number),
                 ast::Expr::Name { span, .. } => planner
@@ -3988,6 +4013,7 @@ impl<'a, 'u> Planner<'a, 'u> {
     }
 
     fn plan_if_condition(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        self.reject_concat_position(expr)?;
         if let Some(index) = number_read::index_in_value(expr) {
             return Err(self.unsupported_expr(index, number_read::POSITION));
         }
@@ -5850,6 +5876,9 @@ const CONCAT_NUMBER: &str =
     "string concatenation requires two proven strings; numeric coercion is not admitted";
 const CONCAT_POSITION: &str =
     "string concatenation is only admitted as a local initializer or terminal return value";
+const CONCAT_PARENTHESIZED: &str = "string concatenation does not admit parenthesized operands";
+const CONCAT_CHAIN: &str =
+    "string concatenation chains are not admitted; bind an inner result to a local first";
 
 fn local_expr_class(bindings: &[BindingPlan], binding: BindingId) -> Option<ExprClass> {
     Some(match bindings.get(binding)?.kind {

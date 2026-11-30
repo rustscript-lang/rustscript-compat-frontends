@@ -1505,27 +1505,105 @@ fn concat_self_is_bounded_in_utf8_bytes_and_does_not_overwrite_its_operand() {
     });
 }
 
+fn assert_concat_refusal(source: &str, at: &str, shape: &'static str) {
+    let error = seal_refusal(source);
+    let start = source.rfind(at).unwrap() as u32;
+    assert_eq!(error.phase, Phase::Plan, "{source}: {error}");
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (start, start + at.len() as u32),
+        "{source}: {error}"
+    );
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedExpression { shape },
+        "{source}: {error}"
+    );
+}
+
 #[test]
-fn concat_refuses_unproved_operands_and_other_positions() {
-    for (source, first, shape) in [
-        ("return 's' .. false", "false", Some("string concatenation requires a string literal or a proven string local")),
-        ("local t = {}; return t .. 's'", "t ..", Some("string concatenation requires a string literal or a proven string local")),
-        ("local n = 2; return 's' .. n", "n", Some("string concatenation requires two proven strings; numeric coercion is not admitted")),
-        ("return 'a' .. 'b' .. 'c'", "'b' .. 'c'", Some("string concatenation requires a string literal or a proven string local")),
-        ("local t = {}; t.field = 'a' .. 'b'", "'a' .. 'b'", None),
-        ("local t = {}; t[1] = 'a' .. 'b'", "'a' .. 'b'", None),
-        ("local n = 1 + ('a' .. 'b')", "('a' .. 'b')", None),
-        ("for i = 1, 'a' .. 'b' do end", "'a' .. 'b'", None),
-        ("if 'a' .. 'b' then end", "'a' .. 'b'", None),
+fn concat_refuses_unproved_operands() {
+    for (source, at, shape) in [
+        (
+            "return 's' .. false",
+            "false",
+            "string concatenation requires a string literal or a proven string local",
+        ),
+        (
+            "local t = {}; return t .. 's'",
+            "t",
+            "string concatenation requires a string literal or a proven string local",
+        ),
+        (
+            "local n = 2; return 's' .. n",
+            "n",
+            "string concatenation requires two proven strings; numeric coercion is not admitted",
+        ),
     ] {
-        let error = seal_refusal(source);
-        let needle = if first == "t .." { "t" } else { first };
-        let start = source.rfind(first).unwrap() as u32;
-        assert_eq!((error.span.start, error.span.end), (start, start + needle.len() as u32), "{source}: {error}");
-        if let Some(shape) = shape {
-            assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression { shape }, "{source}");
-        }
+        assert_concat_refusal(source, at, shape);
     }
+}
+
+#[test]
+fn concat_refusals_name_the_position_rule() {
+    for (source, at) in [
+        ("local t = {}; t.field = 'a' .. 'b'", "'a' .. 'b'"),
+        ("local t = {}; t[1] = 'a' .. 'b'", "'a' .. 'b'"),
+        ("local s = 'a'; s = s .. 'b'", "s .. 'b'"),
+        ("if 'a' .. 'b' then end", "'a' .. 'b'"),
+        ("for i = 1, 'a' .. 'b' do end", "'a' .. 'b'"),
+    ] {
+        assert_concat_refusal(
+            source,
+            at,
+            "string concatenation is only admitted as a local initializer or terminal return value",
+        );
+    }
+}
+
+#[test]
+fn concat_refuses_parenthesized_operands_at_the_operand() {
+    assert_concat_refusal(
+        "return ('a') .. ('b')",
+        "('a')",
+        "string concatenation does not admit parenthesized operands",
+    );
+}
+
+#[test]
+fn concat_refuses_chains_at_the_inner_expression() {
+    assert_concat_refusal(
+        "return 'a' .. 'b' .. 'c'",
+        "'b' .. 'c'",
+        "string concatenation chains are not admitted; bind an inner result to a local first",
+    );
+}
+
+#[test]
+fn concat_keeps_unrelated_refusals() {
+    assert_concat_refusal(
+        "local n = 1 + ('a' .. 'b')",
+        "('a' .. 'b')",
+        "number operand is a parenthesized expression",
+    );
+
+    let source = "local s = 'a'; s ..= 'b'";
+    let error = seal_refusal(source);
+    let at = "s ..= 'b'";
+    let start = span_of(source, at);
+    assert_eq!(error.phase, Phase::Plan, "{error}");
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (start, start + at.len() as u32),
+        "{error}"
+    );
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedStatement {
+            shape: "compound assignment",
+        },
+        "{error}"
+    );
 }
 
 #[test]
