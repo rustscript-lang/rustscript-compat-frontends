@@ -224,20 +224,7 @@ pub(super) fn seal<'a>(
     let (call_span, width) = check
         .call
         .ok_or_else(|| check.host.unsupported_stmt(span, "one producer call site"))?;
-    // Check every resolver use, independently of expression classification.
-    // This excludes aliases, writes, recursion and nested owner captures.
-    let mut uses = unit
-        .resolution()
-        .uses
-        .iter()
-        .filter(|site| site.binding == Some(callable));
-    if !matches!(uses.next(), Some(site) if site.span == call_span && site.function_id == 0)
-        || uses.next().is_some()
-    {
-        return Err(check
-            .host
-            .unsupported_stmt(span, "one lexical callable use"));
-    }
+    validate_callable_uses(unit, &unit.resolution().uses, callable, call_span, span)?;
     let finish_span = stmt_span(last);
     let result = check.terminal(last, 0, &mut |this, values| match values {
         [Expr::String { span, bytes }] => {
@@ -335,6 +322,66 @@ pub(super) fn seal<'a>(
         callable: Some(callable),
         _seal: Seal,
     })
+}
+
+fn validate_callable_uses(
+    unit: &Unit<'_>,
+    uses: &[resolve::NameUse],
+    callable: BindingId,
+    call_span: Span,
+    decl_span: Span,
+) -> Result<(), PlanError> {
+    // Account for the whole resolver inventory, independent of traversal order
+    // and of the call-shape checks that selected the invocation.
+    let matching: Vec<_> = uses
+        .iter()
+        .filter(|site| site.binding == Some(callable))
+        .collect();
+    if !matches!(matching.as_slice(), [site] if site.span == call_span && site.function_id == 0) {
+        return Err(error(
+            unit,
+            Phase::Plan,
+            decl_span,
+            PlanErrorKind::ProducerCallableUses {
+                count: matching.len(),
+            },
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn callable_use_inventory_reports_all_matches() {
+    let unit = analyze("local function f(a, b) return a, b, f(a, b), f(b, a) end\nlocal x = f(1, 2)\nreturn 'ok'\n").unwrap();
+    let resolution = unit.resolution();
+    let decl = resolution.bindings[0].span;
+    let call_span = resolution
+        .uses
+        .iter()
+        .find(|site| site.binding == Some(0) && site.function_id == 0)
+        .unwrap()
+        .span;
+    let mut uses = resolution.uses.clone();
+    for _ in 0..2 {
+        let error = validate_callable_uses(&unit, &uses, 0, call_span, decl).unwrap_err();
+        assert_eq!(error.span, decl);
+        assert_eq!(error.phase, Phase::Plan);
+        assert_eq!(error.kind, PlanErrorKind::ProducerCallableUses { count: 3 });
+        uses.reverse();
+    }
+    uses.retain(|site| site.binding != Some(0) || site.function_id == 0);
+    validate_callable_uses(&unit, &uses, 0, call_span, decl).unwrap();
+    let only = uses
+        .iter_mut()
+        .find(|site| site.binding == Some(0))
+        .unwrap();
+    only.function_id = 1;
+    let error = validate_callable_uses(&unit, &uses, 0, call_span, decl).unwrap_err();
+    assert_eq!(error.kind, PlanErrorKind::ProducerCallableUses { count: 1 });
+    uses.retain(|site| site.binding != Some(0));
+    let error = validate_callable_uses(&unit, &uses, 0, call_span, decl).unwrap_err();
+    assert_eq!(error.kind, PlanErrorKind::ProducerCallableUses { count: 0 });
 }
 
 pub(super) fn declaration_id(

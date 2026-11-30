@@ -68,6 +68,10 @@ pub enum PlanErrorKind {
     UnsupportedTarget {
         shape: &'static str,
     },
+    /// The producer requires one root use at the selected call span.
+    ProducerCallableUses {
+        count: usize,
+    },
     WrongArity {
         expected: u8,
         actual: usize,
