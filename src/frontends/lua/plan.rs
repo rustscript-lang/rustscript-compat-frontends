@@ -2509,16 +2509,11 @@ impl<'a, 'u> Planner<'a, 'u> {
                         *span,
                     ));
                 }
-                self.budget.add_block(self.profile.caps, *span, self.unit)?;
                 self.if_depth += 1;
-                let body = self.plan_block(&arm.body, false)?;
+                let body = self.plan_if_block(&arm.body, *span)?;
                 let else_body = else_body
                     .as_ref()
-                    .map(|arm| {
-                        self.budget
-                            .add_block(self.profile.caps, arm.span, self.unit)?;
-                        self.plan_block(arm, false)
-                    })
+                    .map(|arm| self.plan_if_block(arm, arm.span))
                     .transpose()?;
                 self.if_depth -= 1;
                 self.block_depth -= 1;
@@ -2543,6 +2538,18 @@ impl<'a, 'u> Planner<'a, 'u> {
             ast::Stmt::Break { .. } => Err(self.unsupported_stmt(span, "break")),
             ast::Stmt::Continue { .. } => Err(self.unsupported_stmt(span, "continue")),
         }
+    }
+
+    fn plan_if_block(
+        &mut self,
+        body: &ast::Block,
+        cap_span: ast::Span,
+    ) -> Result<BlockPlan, PlanError> {
+        // Each arm is charged once, even when empty. Its statements charge
+        // their own instructions, independently of the sibling arm.
+        self.budget
+            .add_block(self.profile.caps, cap_span, self.unit)?;
+        self.plan_block(body, false)
     }
 
     /// Plan a decimal literal or a single `+` or `-` over two numbers.

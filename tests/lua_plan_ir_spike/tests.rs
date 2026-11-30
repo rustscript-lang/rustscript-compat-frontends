@@ -759,6 +759,63 @@ fn numeric_less_than_executes_only_the_taken_body() {
 }
 
 #[test]
+fn two_armed_if_charges_both_arms_to_the_static_budget() {
+    let source = "local n = 0\nif n < 1 then\n n = 1\nelse\n n = 10\n n = n - 1\nend\nreturn n\n";
+    let plan = planned(source);
+    let budget = plan.budget();
+    assert_eq!(budget.instructions, 6, "branch plus all three arm stores");
+    assert_eq!(budget.blocks, 2);
+    assert_eq!((budget.ast_nodes, budget.plan_nodes), (19, 19));
+    assert_eq!((budget.bindings, budget.locals, budget.call_sites, budget.host_calls), (1, 1, 0, 1));
+    emit::emit(&plan).expect("emitter agrees with the static instruction budget");
+
+    let plan = planned("local n = 0\nif n < 1 then else end\nreturn n\n");
+    assert_eq!(plan.budget().blocks, 2, "even an empty else is a block");
+    assert_eq!(plan.budget().instructions, 3, "one branch, no arm instructions");
+    assert_eq!((plan.budget().ast_nodes, plan.budget().plan_nodes), (8, 8));
+}
+
+#[test]
+fn two_armed_if_emits_disjoint_native_paths_and_runs_both() {
+    for (initial, expected) in [(0, 1.0), (2, 10.0)] {
+        let source = format!("local n = {initial}\nif n < 1 then n = 1 else n = 10 end\nreturn n\n");
+        let program = compile_source(&source);
+        if initial == 0 {
+            let ops = decode_vmbc(&program.code);
+            let [branch] = ops.iter().filter(|(_, op, _)| *op == vm::OpCode::Brfalse).collect::<Vec<_>>()[..] else {
+                panic!("expected exactly one false branch: {}", vm::disassemble_program(&program));
+            };
+            let [skip_else] = ops.iter().filter(|(_, op, _)| *op == vm::OpCode::Br).collect::<Vec<_>>()[..] else {
+                panic!("expected exactly one jump over else: {}", vm::disassemble_program(&program));
+            };
+            let false_target = jump_target(&branch.2);
+            let join = jump_target(&skip_else.2);
+            assert!(branch.0 < skip_else.0 && skip_else.0 < false_target && false_target < join);
+            let arm_loads = ops.iter()
+                .filter(|(ip, op, _)| *op == vm::OpCode::Ldc && *ip > branch.0 && *ip < join)
+                .map(|(ip, _, operand)| {
+                    let index = u32::from_le_bytes(operand.as_slice().try_into().unwrap());
+                    (*ip, &program.constants[index as usize])
+                })
+                .collect::<Vec<_>>();
+            let [(then_ip, then_value), (else_ip, else_value)] = arm_loads.as_slice() else {
+                panic!("expected exactly one literal load per arm: {arm_loads:?}");
+            };
+            assert_eq!(*then_value, &Value::Float(1.0));
+            assert!(*then_ip < skip_else.0);
+            assert_eq!(*else_value, &Value::Float(10.0));
+            assert_eq!(*else_ip, false_target);
+            for value in [Value::Float(1.0), Value::Float(10.0)] {
+                assert_eq!(program.constants.iter().filter(|constant| **constant == value).count(), 1);
+            }
+        }
+        let mut vm = bind_program(program, LuaCollection::Enabled);
+        assert_eq!(vm.run().expect("vm run"), VmStatus::Halted);
+        assert_eq!(vm.stack(), &[Value::Float(expected)]);
+    }
+}
+
+#[test]
 fn bounded_while_runs_as_a_native_loop_and_charges_static_budget() {
     let witness = "local n = 0\nwhile n < 3 do\n  n = n + 1\nend\nreturn n\n";
     let plan = planned(witness);
