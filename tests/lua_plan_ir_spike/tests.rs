@@ -816,6 +816,48 @@ fn two_armed_if_emits_disjoint_native_paths_and_runs_both() {
 }
 
 #[test]
+fn numeric_for_binds_its_own_read_only_index() {
+    let source = "local i = 20; local n = 0; for i = -1.5, 1 do n = n + i end; n = n + i; return n";
+    let plan = planned(source);
+    let ir = emit::emit(&plan).expect("emit numeric for");
+    assert_eq!(ir.stmts.iter().filter(|stmt| matches!(stmt, vm::Stmt::For { .. })).count(), 1);
+    assert_eq!(run_value(source), Value::Float(18.5));
+}
+
+#[test]
+fn numeric_for_rejects_unproved_headers_and_bodies_at_their_spans() {
+    for (loop_source, offending, shape) in [
+        ("for i = n, 2 do end", "n,", "numeric for bound must be a finite decimal literal in -32..=32"),
+        ("for i = 1, 1e999 do end", "1e999", "numeric for bound must be a finite decimal literal in -32..=32"),
+        ("for i = -33, 1 do end", "-33", "numeric for bound must be a finite decimal literal in -32..=32"),
+        ("for i = 1, 2, 0 do end", "0 do", "numeric for step must be the literal 1 or -1"),
+        ("for i = 1, 2, 1.0 do end", "1.0", "numeric for step must be the literal 1 or -1"),
+        ("for i = 0, 32 do end", "for i", "numeric for exceeds 32 trips"),
+        ("for i = 1, 2 do i = 9 end", "i = 9", "numeric for index is read-only"),
+        ("for i = 1, 2 do break end", "break", "break in numeric for body"),
+        ("for i = 1, 2 do continue end", "continue", "continue in numeric for body"),
+        ("for i = 1, 2 do return n end", "return n end", "return in numeric for body"),
+        ("for i = 1, 2 do local x = 1 end", "local x", "non-assignment statement in numeric for body"),
+        ("for i = 1, 2 do for j = 1, 2 do end end", "for j", "nested loop in numeric for body"),
+        ("do for i = 1, 2 do end end", "for i", "numeric for must be at chunk top level"),
+        ("for i = 1, 2 do end; for j = 1, 2 do end", "for j", "second numeric for in chunk"),
+        ("while n < 1 do n = n + 1 end; for i = 1, 2 do end", "for i", "second numeric for in chunk"),
+        ("for i = 1, 2 do end; while n < 1 do n = n + 1 end", "while n", "second while in chunk"),
+    ] {
+        let source = format!("local n = 0; {loop_source}; return n");
+        assert_refusal(&source, |error| {
+            assert_eq!(error.span.start, span_of(&source, offending), "{source}: {error}");
+            match error.kind {
+                PlanErrorKind::UnsupportedStatement { shape: actual }
+                | PlanErrorKind::UnsupportedExpression { shape: actual }
+                | PlanErrorKind::UnsupportedTarget { shape: actual } => assert_eq!(actual, shape, "{source}"),
+                _ => panic!("{source}: {error}"),
+            }
+        });
+    }
+}
+
+#[test]
 fn bounded_while_runs_as_a_native_loop_and_charges_static_budget() {
     let witness = "local n = 0\nwhile n < 3 do\n  n = n + 1\nend\nreturn n\n";
     let plan = planned(witness);

@@ -1037,6 +1037,14 @@ pub enum PlanStmt {
         cond: ExprPlan,
         body: BlockPlan,
     },
+    NumericFor {
+        span: ast::Span,
+        binding: BindingId,
+        start: ExprPlan,
+        limit: ExprPlan,
+        step: Option<ExprPlan>,
+        body: BlockPlan,
+    },
     Skipped {
         span: ast::Span,
         reason: SkipReason,
@@ -1054,6 +1062,7 @@ impl PlanStmt {
             | Self::Do { span, .. }
             | Self::If { span, .. }
             | Self::While { span, .. }
+            | Self::NumericFor { span, .. }
             | Self::Skipped { span, .. } => *span,
         }
     }
@@ -1067,6 +1076,7 @@ impl PlanStmt {
             Self::Do { .. } => NodeKind::StmtDo,
             Self::If { .. } => NodeKind::StmtIf,
             Self::While { .. } => NodeKind::StmtWhile,
+            Self::NumericFor { .. } => NodeKind::StmtNumericFor,
             Self::Skipped { .. } => NodeKind::StmtEmpty,
         }
     }
@@ -1819,7 +1829,7 @@ struct Planner<'a, 'u> {
     /// One-armed `if` bodies do not nest: a second `if` inside a body would
     /// need a lowering certification does not model yet.
     if_depth: u32,
-    while_seen: bool,
+    loop_seen: bool,
     allow_number_read: bool,
     max_roots: u32,
     ignored_slot_charged: bool,
@@ -2085,6 +2095,9 @@ fn build_draft<'u>(
     let trips = prove_bounded_while(unit, &chunk, Phase::Plan)?;
     validate_ignored_slot_declaration(unit, &chunk, Phase::Plan)?;
     let draft = planner.into_draft(chunk);
+    if prove_numeric_for(&draft, Phase::Plan)?.is_some_and(|proof| proof.trips > 0) {
+        validate_numeric_for_reads(&draft, Phase::Plan)?;
+    }
     number_read::prove(unit, &draft, trips, Phase::Plan)?;
     Ok(draft)
 }
@@ -2094,6 +2107,7 @@ enum IgnoredSlotOwner {
     Then(ast::Span),
     Else(ast::Span),
     While(ast::Span),
+    NumericFor(ast::Span),
 }
 
 fn validate_ignored_slot_declaration(
@@ -2108,6 +2122,9 @@ fn validate_ignored_slot_declaration(
         IgnoredSlotOwner::Then(_) => "discarded value after an if body that owns the ignored slot",
         IgnoredSlotOwner::Else(_) => {
             "discarded value after an else body that owns the ignored slot"
+        }
+        IgnoredSlotOwner::NumericFor(_) => {
+            "discarded value after a numeric for body that owns the ignored slot"
         }
         IgnoredSlotOwner::While(_) => {
             "discarded value after a while body that owns the ignored slot"
@@ -2161,6 +2178,9 @@ fn conditional_ignored_slot_declaration(
                 PlanStmt::While { span, body, .. } => {
                     collect(body, Some(IgnoredSlotOwner::While(*span)), out);
                 }
+                PlanStmt::NumericFor { span, body, .. } => {
+                    collect(body, Some(IgnoredSlotOwner::NumericFor(*span)), out);
+                }
                 PlanStmt::Local { .. } | PlanStmt::Return { .. } | PlanStmt::Skipped { .. } => {}
             }
         }
@@ -2199,7 +2219,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             scopes: Vec::new(),
             block_depth: 0,
             if_depth: 0,
-            while_seen: false,
+            loop_seen: false,
             allow_number_read: false,
             max_roots,
             ignored_slot_charged: false,
@@ -2356,7 +2376,8 @@ impl<'a, 'u> Planner<'a, 'u> {
                     // a diagnostic instead of the `unreachable!` this used to be.
                     self.unsupported_expr(value.span(), non_fresh_initializer(&value))
                 })?;
-                let binding = self.declare_binding(&name.name, kind)?;
+                let binding =
+                    self.declare_binding(&name.name, kind, resolve::BindingKind::Local)?;
                 self.add_instruction(*span)?;
                 Ok(PlanStmt::Local {
                     span: *span,
@@ -2523,10 +2544,10 @@ impl<'a, 'u> Planner<'a, 'u> {
                 if !top {
                     return Err(self.unsupported_stmt(*span, "while must be at chunk top level"));
                 }
-                if self.while_seen {
+                if self.loop_seen {
                     return Err(self.unsupported_stmt(*span, "second while in chunk"));
                 }
-                self.while_seen = true;
+                self.loop_seen = true;
                 if let Some(index) = number_read::index_in_value(cond) {
                     return Err(self.unsupported_expr(index, number_read::POSITION));
                 }
@@ -2627,7 +2648,59 @@ impl<'a, 'u> Planner<'a, 'u> {
                     else_body,
                 })
             }
-            ast::Stmt::NumericFor { span, .. } => Err(self.unsupported_stmt(*span, "numeric for")),
+            ast::Stmt::NumericFor {
+                span,
+                name,
+                start,
+                limit,
+                step,
+                body,
+            } => {
+                if !top {
+                    return Err(
+                        self.unsupported_stmt(*span, "numeric for must be at chunk top level")
+                    );
+                }
+                if self.loop_seen {
+                    return Err(self.unsupported_stmt(*span, "second numeric for in chunk"));
+                }
+                self.loop_seen = true;
+                self.add_plan_node(*span)?;
+                let start = self.plan_for_literal(start, false)?;
+                let limit = self.plan_for_literal(limit, false)?;
+                let step = step
+                    .as_ref()
+                    .map(|expr| self.plan_for_literal(expr, true))
+                    .transpose()?;
+                for stmt in &body.stmts {
+                    check_numeric_for_body(self.unit, stmt, Phase::Plan)?;
+                }
+                self.add_ast(name.span)?;
+                self.add_plan_node(name.span)?;
+                self.budget.add_block(self.profile.caps, *span, self.unit)?;
+                self.scopes.push(Vec::new());
+                let binding = self.declare_binding(
+                    name,
+                    BindingKindPlan::ScalarLocal(ScalarClass::Number),
+                    resolve::BindingKind::ForIndex,
+                )?;
+                let body = self.plan_block(body, false)?;
+                self.scopes.pop();
+                // One extra local for the hidden counter. Count its init and
+                // post, the native loop, and the visible index copy once each.
+                self.budget.add_local(self.profile.caps, *span, self.unit)?;
+                for _ in 0..NUMERIC_FOR_INSTRUCTIONS {
+                    self.add_instruction(*span)?;
+                }
+                Ok(PlanStmt::NumericFor {
+                    span: *span,
+                    binding,
+                    start,
+                    limit,
+                    step,
+                    body,
+                })
+            }
             ast::Stmt::GenericFor { span, .. } => Err(self.unsupported_stmt(*span, "generic for")),
             ast::Stmt::LocalFunction { span, .. } => {
                 Err(self.unsupported_stmt(*span, "local function"))
@@ -2656,6 +2729,23 @@ impl<'a, 'u> Planner<'a, 'u> {
 
     /// Plan a decimal literal or a single `+` or `-` over two numbers.
     ///
+    fn plan_for_literal(&mut self, expr: &ast::Expr, step: bool) -> Result<ExprPlan, PlanError> {
+        let span = expr.span();
+        let value = number_read::decimal_key(expr).ok_or_else(|| {
+            self.unsupported_expr(
+                span,
+                if step {
+                    FOR_STEP_SHAPE
+                } else {
+                    FOR_BOUND_SHAPE
+                },
+            )
+        })?;
+        self.add_ast(span)?;
+        self.add_plan_node(span)?;
+        Ok(ExprPlan::Number { span, value })
+    }
+
     /// Only local initializers and number-local rebindings use this path;
     /// `plan_value` does not admit arithmetic into table values or keys.
     /// The plan keeps the operator and its operands distinct for the seal.
@@ -3170,6 +3260,9 @@ impl<'a, 'u> Planner<'a, 'u> {
         binding: BindingId,
         rhs: &ast::Expr,
     ) -> Result<PlanStmt, PlanError> {
+        if self.unit.resolution().bindings[binding].kind == resolve::BindingKind::ForIndex {
+            return Err(self.unsupported_target(target_span, "numeric for index is read-only"));
+        }
         match self.bindings[binding].kind {
             BindingKindPlan::ScalarLocal(ScalarClass::Number) => {}
             BindingKindPlan::TableLocal => {
@@ -3797,6 +3890,7 @@ impl<'a, 'u> Planner<'a, 'u> {
         &mut self,
         name: &ast::Name,
         kind: BindingKindPlan,
+        expected: resolve::BindingKind,
     ) -> Result<BindingId, PlanError> {
         let Some(binding) = self
             .unit
@@ -3813,7 +3907,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             ));
         };
         let resolved = &self.unit.resolution().bindings[binding];
-        if resolved.function_id != 0 || resolved.kind != resolve::BindingKind::Local {
+        if resolved.function_id != 0 || resolved.kind != expected {
             return Err(self.unsupported_stmt(name.span, "non-chunk local binding"));
         }
         if binding != self.bindings.len() {
@@ -3876,6 +3970,8 @@ enum NodeKind {
     StmtDo,
     StmtIf,
     StmtWhile,
+    StmtNumericFor,
+    ForIndex,
     ExprNil,
     ExprBool(bool),
     ExprNumber(u64),
@@ -3982,6 +4078,26 @@ fn ast_block_shape(block: &ast::Block, out: &mut Vec<(NodeKind, ast::Span)>) {
                 ast_block_shape(body, out);
                 out.push((NodeKind::BlockEnd, *span));
             }
+            ast::Stmt::NumericFor {
+                span,
+                name,
+                start,
+                limit,
+                step,
+                body,
+            } => {
+                out.push((NodeKind::StmtNumericFor, *span));
+                for expr in [start, limit].into_iter().chain(step) {
+                    if let Some(value) = number_read::decimal_key(expr) {
+                        out.push((NodeKind::ExprNumber(value.to_bits()), expr.span()));
+                    } else {
+                        ast_expr_shape(expr, out);
+                    }
+                }
+                out.push((NodeKind::ForIndex, name.span));
+                ast_block_shape(body, out);
+                out.push((NodeKind::BlockEnd, *span));
+            }
             other => out.push((NodeKind::AstOther("stmt"), stmt_span(other))),
         }
     }
@@ -4007,6 +4123,243 @@ fn ast_target_shape(target: &ast::AssignTarget, out: &mut Vec<(NodeKind, ast::Sp
 }
 
 const IF_CONDITION_SHAPE: &str = "if condition must be a numeric < or an == against nil";
+
+pub(super) const NUMERIC_FOR_INSTRUCTIONS: u32 = 4;
+const FOR_BOUND_SHAPE: &str = "numeric for bound must be a finite decimal literal in -32..=32";
+const FOR_STEP_SHAPE: &str = "numeric for step must be the literal 1 or -1";
+
+#[derive(Clone, Copy)]
+struct NumericForProof {
+    trips: u32,
+}
+
+fn numeric_for_header(
+    unit: &Unit<'_>,
+    span: ast::Span,
+    start: &ExprPlan,
+    limit: &ExprPlan,
+    step: Option<&ExprPlan>,
+    phase: Phase,
+) -> Result<NumericForProof, PlanError> {
+    let expr_error = |span, shape| {
+        error(
+            unit,
+            phase,
+            span,
+            PlanErrorKind::UnsupportedExpression { shape },
+        )
+    };
+    let bound = |expr: &ExprPlan| match expr {
+        ExprPlan::Number { value, .. } if (-32.0..=32.0).contains(value) => Ok(*value),
+        _ => Err(expr_error(expr.span(), FOR_BOUND_SHAPE)),
+    };
+    let mut index = bound(start)?;
+    let limit = bound(limit)?;
+    let step = match step {
+        None => 1.0,
+        Some(ExprPlan::Number { span, value })
+            if matches!((unit.text(*span), *value), ("1", 1.0) | ("-1", -1.0)) =>
+        {
+            *value
+        }
+        Some(expr) => return Err(expr_error(expr.span(), FOR_STEP_SHAPE)),
+    };
+    // Mirror Lua and the native loop: repeatedly add in binary64, rather
+    // than deriving a count from a rounded subtraction of the bounds.
+    let mut trips = 0;
+    while if step > 0.0 {
+        index <= limit
+    } else {
+        index >= limit
+    } {
+        if trips == 32 {
+            return Err(error(
+                unit,
+                phase,
+                span,
+                PlanErrorKind::UnsupportedStatement {
+                    shape: "numeric for exceeds 32 trips",
+                },
+            ));
+        }
+        trips += 1;
+        index += step;
+    }
+    Ok(NumericForProof { trips })
+}
+
+fn check_numeric_for_body(
+    unit: &Unit<'_>,
+    stmt: &ast::Stmt,
+    phase: Phase,
+) -> Result<(), PlanError> {
+    let stmt_error = |shape| {
+        error(
+            unit,
+            phase,
+            stmt_span(stmt),
+            PlanErrorKind::UnsupportedStatement { shape },
+        )
+    };
+    match stmt {
+        ast::Stmt::Empty { .. } => Ok(()),
+        ast::Stmt::Assign {
+            targets, values, ..
+        } => {
+            let ([target], [_]) = (targets.as_slice(), values.exprs.as_slice()) else {
+                return Err(stmt_error("assignment width in numeric for body"));
+            };
+            if !matches!(
+                target,
+                ast::AssignTarget::Name(_) | ast::AssignTarget::Index { .. }
+            ) {
+                return Err(error(
+                    unit,
+                    phase,
+                    target.span(),
+                    PlanErrorKind::UnsupportedTarget {
+                        shape: "field target in numeric for body",
+                    },
+                ));
+            }
+            Ok(())
+        }
+        ast::Stmt::Break { .. } => Err(stmt_error("break in numeric for body")),
+        ast::Stmt::Continue { .. } => Err(stmt_error("continue in numeric for body")),
+        ast::Stmt::Return { .. } => Err(stmt_error("return in numeric for body")),
+        ast::Stmt::NumericFor { .. }
+        | ast::Stmt::GenericFor { .. }
+        | ast::Stmt::While { .. }
+        | ast::Stmt::Repeat { .. } => Err(stmt_error("nested loop in numeric for body")),
+        _ => Err(stmt_error("non-assignment statement in numeric for body")),
+    }
+}
+
+// Re-derive the proof from the draft during sealing; the shape ledger separately
+// ties each operand and the read-only index declaration to the resolved source.
+fn prove_numeric_for(
+    draft: &PlanDraft<'_>,
+    phase: Phase,
+) -> Result<Option<NumericForProof>, PlanError> {
+    let unit = draft.unit;
+    let stmt_error = |span, shape| {
+        error(
+            unit,
+            phase,
+            span,
+            PlanErrorKind::UnsupportedStatement { shape },
+        )
+    };
+    let mut seen_loop = false;
+    let mut proof = None;
+    for stmt in &draft.chunk.stmts {
+        if let Some(span) = nested_loop(stmt, |stmt| matches!(stmt, PlanStmt::NumericFor { .. })) {
+            return Err(stmt_error(span, "numeric for must be at chunk top level"));
+        }
+        match stmt {
+            PlanStmt::While { span, .. } => {
+                if seen_loop {
+                    return Err(stmt_error(*span, "second while in chunk"));
+                }
+                seen_loop = true;
+            }
+            PlanStmt::NumericFor {
+                span,
+                binding,
+                start,
+                limit,
+                step,
+                body,
+            } => {
+                if seen_loop {
+                    return Err(stmt_error(*span, "second numeric for in chunk"));
+                }
+                seen_loop = true;
+                proof = Some(numeric_for_header(
+                    unit,
+                    *span,
+                    start,
+                    limit,
+                    step.as_ref(),
+                    phase,
+                )?);
+                for stmt in &body.stmts {
+                    match stmt {
+                        PlanStmt::SetLocal {
+                            target:
+                                TargetPlan::Name {
+                                    binding: target,
+                                    span,
+                                },
+                            ..
+                        } if target == binding => {
+                            return Err(error(
+                                unit,
+                                phase,
+                                *span,
+                                PlanErrorKind::UnsupportedTarget {
+                                    shape: "numeric for index is read-only",
+                                },
+                            ));
+                        }
+                        PlanStmt::SetLocal {
+                            target: TargetPlan::Name { .. },
+                            ..
+                        }
+                        | PlanStmt::Skipped { .. } => {}
+                        PlanStmt::Assign {
+                            target: TargetPlan::Index { .. },
+                            edge,
+                            ..
+                        } if draft.calls.get(*edge as usize).is_some_and(|call| {
+                            call.origin == HostOrigin::Compiler(CompilerOp::SetEdge)
+                        }) => {}
+                        _ => {
+                            return Err(stmt_error(
+                                stmt.span(),
+                                "non-assignment statement in numeric for body",
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(proof)
+}
+
+fn validate_numeric_for_reads(draft: &PlanDraft<'_>, phase: Phase) -> Result<(), PlanError> {
+    if let Some(call) = draft
+        .calls
+        .iter()
+        .find(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNumber))
+    {
+        return Err(error(
+            draft.unit,
+            phase,
+            call.span,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "numeric table read with numeric for",
+            },
+        ));
+    }
+    if let Some(site) = draft
+        .sites
+        .iter()
+        .find(|site| site.decision.op() == BuiltinOp::RawGetObject)
+    {
+        return Err(error(
+            draft.unit,
+            phase,
+            site.span,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "object-key rawget with numeric for",
+            },
+        ));
+    }
+    Ok(())
+}
 
 const WHILE_CONDITION_SHAPE: &str = "while condition must be counter < limit";
 const WHILE_COUNTER_SHAPE: &str = "while counter must be an earlier local in the same block";
@@ -4072,7 +4425,7 @@ fn prove_bounded_while(
     };
     let mut loop_parts = None;
     for (index, stmt) in chunk.stmts.iter().enumerate() {
-        if let Some(span) = nested_while(stmt) {
+        if let Some(span) = nested_loop(stmt, |stmt| matches!(stmt, PlanStmt::While { .. })) {
             return Err(stmt_error(span, "while must be at chunk top level"));
         }
         if let PlanStmt::While { span, cond, body } = stmt
@@ -4161,19 +4514,24 @@ fn if_blocks<'a>(
     std::iter::once(body).chain(else_body)
 }
 
-/// Find the first while below this statement, excluding the statement itself.
-fn nested_while(stmt: &PlanStmt) -> Option<ast::Span> {
-    fn in_block(block: &BlockPlan) -> Option<ast::Span> {
-        block.stmts.iter().find_map(|child| match child {
-            PlanStmt::While { span, .. } => Some(*span),
-            _ => nested_while(child),
+/// Find the first loop of the requested kind below this statement.
+fn nested_loop(stmt: &PlanStmt, is_loop: fn(&PlanStmt) -> bool) -> Option<ast::Span> {
+    let in_block = |block: &BlockPlan| {
+        block.stmts.iter().find_map(|child| {
+            if is_loop(child) {
+                Some(child.span())
+            } else {
+                nested_loop(child, is_loop)
+            }
         })
-    }
+    };
     match stmt {
         PlanStmt::If {
             body, else_body, ..
         } => if_blocks(body, else_body).find_map(in_block),
-        PlanStmt::Do { block, .. } | PlanStmt::While { body: block, .. } => in_block(block),
+        PlanStmt::Do { block, .. }
+        | PlanStmt::While { body: block, .. }
+        | PlanStmt::NumericFor { body: block, .. } => in_block(block),
         _ => None,
     }
 }
@@ -4606,6 +4964,21 @@ fn plan_block_shape(
                 plan_block_shape(body, draft, out)?;
                 out.push((NodeKind::BlockEnd, stmt.span()));
             }
+            PlanStmt::NumericFor {
+                binding,
+                start,
+                limit,
+                step,
+                body,
+                ..
+            } => {
+                for expr in [start, limit].into_iter().chain(step) {
+                    plan_expr_shape(expr, draft, out)?;
+                }
+                out.push((NodeKind::ForIndex, draft.bindings[*binding].decl_span));
+                plan_block_shape(body, draft, out)?;
+                out.push((NodeKind::BlockEnd, stmt.span()));
+            }
             PlanStmt::Skipped { .. } => {}
         }
     }
@@ -4806,7 +5179,10 @@ fn validate_bindings(
         if resolved.span != binding.decl_span
             || resolved.name != binding.name.as_bytes()
             || resolved.function_id != 0
-            || resolved.kind != resolve::BindingKind::Local
+            || !matches!(
+                resolved.kind,
+                resolve::BindingKind::Local | resolve::BindingKind::ForIndex
+            )
             || resolved.const_binding
             || resolved.scope_id != binding.scope_id
             || resolved.visible_from != binding.visible_from
@@ -4962,7 +5338,10 @@ fn declare_walk(
                     ));
                 }
                 let expected = binding_kind_for(value);
-                if expected != Some(draft.bindings[*binding].kind) {
+                if expected != Some(draft.bindings[*binding].kind)
+                    || draft.unit.resolution().bindings[*binding].kind
+                        != resolve::BindingKind::Local
+                {
                     return Err(error_from_lines(
                         &draft.positions,
                         stmt.span(),
@@ -4981,6 +5360,23 @@ fn declare_walk(
                 }
             }
             PlanStmt::While { body, .. } => declare_walk(body, draft, out)?,
+            PlanStmt::NumericFor { binding, body, .. } => {
+                let is_index = draft.bindings.get(*binding).is_some_and(|binding| {
+                    binding.kind == BindingKindPlan::ScalarLocal(ScalarClass::Number)
+                        && draft.unit.resolution().bindings[binding.id].kind
+                            == resolve::BindingKind::ForIndex
+                });
+                if !is_index {
+                    return Err(error(
+                        draft.unit,
+                        Phase::Validate,
+                        stmt.span(),
+                        PlanErrorKind::LocalDeclarationMismatch { binding: *binding },
+                    ));
+                }
+                out.push(*binding);
+                declare_walk(body, draft, out)?;
+            }
             _ => {}
         }
     }
@@ -5807,6 +6203,7 @@ fn validate_block_exprs(
                 validate_expr(unit, draft, cond)?;
                 validate_block_exprs(unit, draft, body)?;
             }
+            PlanStmt::NumericFor { body, .. } => validate_block_exprs(unit, draft, body)?,
             PlanStmt::Skipped { .. } => {}
         }
     }
@@ -6019,7 +6416,7 @@ fn scan_rawget_block(
                     scan_rawget_block(unit, draft, body, conditional, None, held, holds)?;
                 }
             }
-            PlanStmt::Call { .. } | PlanStmt::Skipped { .. } => {}
+            PlanStmt::Call { .. } | PlanStmt::Skipped { .. } | PlanStmt::NumericFor { .. } => {}
         }
     }
     Ok(())
@@ -6142,6 +6539,7 @@ fn validate_site_references(
                     visit(unit, draft, cond, counts)?;
                     walk(unit, draft, body, counts)?;
                 }
+                PlanStmt::NumericFor { body, .. } => walk(unit, draft, body, counts)?,
                 PlanStmt::Skipped { .. } => {}
             }
         }
@@ -7063,7 +7461,9 @@ fn mark_block_calls(
             }
             // The condition is native. Visit each body call in source order
             // once; the ledger is static regardless of the trip count.
-            PlanStmt::While { body, .. } => mark_block_calls(unit, draft, body, next)?,
+            PlanStmt::While { body, .. } | PlanStmt::NumericFor { body, .. } => {
+                mark_block_calls(unit, draft, body, next)?;
+            }
             PlanStmt::Skipped { .. } => {}
             _ => {
                 return Err(error(
@@ -7173,7 +7573,14 @@ fn count_budget(
     budget.locals = budget
         .bindings
         .saturating_add(u32::from(has_ignored_slot(&draft.chunk)))
-        .saturating_add(u32::from(has_count_result));
+        .saturating_add(u32::from(has_count_result))
+        .saturating_add(u32::from(
+            draft
+                .chunk
+                .stmts
+                .iter()
+                .any(|stmt| matches!(stmt, PlanStmt::NumericFor { .. })),
+        ));
     budget
 }
 
@@ -7192,7 +7599,9 @@ fn count_blocks(block: &BlockPlan) -> u32 {
             } => if_blocks(body, else_body)
                 .map(|arm| 1 + count_blocks(arm))
                 .sum(),
-            PlanStmt::While { body, .. } => 1 + count_blocks(body),
+            PlanStmt::While { body, .. } | PlanStmt::NumericFor { body, .. } => {
+                1 + count_blocks(body)
+            }
             _ => 0,
         })
         .sum()
@@ -7226,6 +7635,9 @@ fn count_instructions(block: &BlockPlan, sites: &[SitePlan]) -> u32 {
                     .sum::<u32>()
             }
             PlanStmt::While { body, .. } => 1 + count_instructions(body, sites),
+            PlanStmt::NumericFor { body, .. } => {
+                NUMERIC_FOR_INSTRUCTIONS + count_instructions(body, sites)
+            }
             PlanStmt::Skipped { .. } => 0,
         })
         .sum()
@@ -7238,7 +7650,7 @@ fn has_ignored_slot(block: &BlockPlan) -> bool {
         PlanStmt::If {
             body, else_body, ..
         } => if_blocks(body, else_body).any(has_ignored_slot),
-        PlanStmt::While { body, .. } => has_ignored_slot(body),
+        PlanStmt::While { body, .. } | PlanStmt::NumericFor { body, .. } => has_ignored_slot(body),
         _ => false,
     })
 }
@@ -7414,6 +7826,9 @@ fn seal_draft(
     // statements the source planner would refuse in a while body.
     validate_ignored_slot_declaration(unit, &draft.chunk, Phase::Validate)?;
     let while_trips = prove_bounded_while(unit, &draft.chunk, Phase::Validate)?;
+    if prove_numeric_for(&draft, Phase::Validate)?.is_some_and(|proof| proof.trips > 0) {
+        validate_numeric_for_reads(&draft, Phase::Validate)?;
+    }
     validate_site_references(unit, &draft, &[])?;
     validate_bindings(unit, &draft, BindingCoverage::WholeChunk)?;
     validate_rawget_values(unit, &draft, while_trips)?;

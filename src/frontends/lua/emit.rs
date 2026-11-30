@@ -1104,6 +1104,57 @@ impl<'a> Emitter<'a> {
                 });
                 self.instructions = self.instructions.saturating_add(1);
             }
+            PlanStmt::NumericFor {
+                span,
+                binding,
+                start,
+                limit,
+                step,
+                body,
+            } => {
+                let line = self.line(*span)?;
+                let start = self.emit_expr(start)?;
+                let limit = self.emit_expr(limit)?;
+                let step = step
+                    .as_ref()
+                    .map(|step| self.emit_expr(step))
+                    .transpose()?
+                    .unwrap_or(Expr::Float(1.0));
+                let hidden = self
+                    .builder
+                    .alloc_local_named("$lua.for.index")
+                    .map_err(|error| EmitError::Builder(error.message))?;
+                let visible = self.declare_slot(*binding)?;
+                // With finite bounded operands, !(limit < index) is index <=
+                // limit, and !(index < limit) is index >= limit.
+                let (lhs, rhs) = if matches!(step, Expr::Float(-1.0)) {
+                    (Expr::Var(hidden), limit)
+                } else {
+                    (limit, Expr::Var(hidden))
+                };
+                let mut body_stmts = vec![bind(
+                    visible,
+                    Some(TypeSchema::Float),
+                    Expr::Var(hidden),
+                    line,
+                )];
+                body_stmts.extend(self.capture_block(body)?);
+                self.stmts.push(Stmt::For {
+                    init: Box::new(bind(hidden, Some(TypeSchema::Float), start, line)),
+                    condition: Expr::Not(Box::new(Expr::Lt(Box::new(lhs), Box::new(rhs)))),
+                    post: Box::new(Stmt::Assign {
+                        kind: AssignmentKind::Set,
+                        index: hidden,
+                        expr: Expr::Add(Box::new(Expr::Var(hidden)), Box::new(step)),
+                        line,
+                    }),
+                    body: body_stmts,
+                    line,
+                });
+                self.instructions = self
+                    .instructions
+                    .saturating_add(super::plan::NUMERIC_FOR_INSTRUCTIONS);
+            }
             PlanStmt::Skipped { .. } => {}
         }
         Ok(())
