@@ -4009,16 +4009,29 @@ fn set_edge(
     let issued = heap.issued_value(from).map_err(heap_fault)?;
     // Determine the full write before entering the mutation. The heap's
     // number-key operations preflight NaN and the storage/phase limits.
+    //
+    // The value classes here are the ones the heap stores. A number is an
+    // ordinary scalar field under a named key and an ordinary scalar record
+    // under a numeric key: `write_edge` keeps it as `EdgeValue::Scalar`, and
+    // `named_value` / `number_value` return it unchanged. A bool at a numeric
+    // key has no arm, because there is no numeric-key bool writer to call.
     let write = match (key, class, to) {
         (Value::String(name), GuestClass::Table(target), _) => EdgeWrite::NamedTable(name, target),
         (Value::String(name), _, Value::Bool(_) | Value::String(_) | Value::Null) => {
             EdgeWrite::NamedScalar(name, to)
         }
+        // The reserved mode field keeps its own arm. The heap parses a string
+        // mode and nothing else, so a number stored here is inert: the arm is
+        // the heap's own storage typing, not permission for a source form, and
+        // the planner refuses `t.__mode = <number>` for that reason.
         (Value::String(name), _, Value::Float(_)) if name.as_ref() == "__mode" => {
             EdgeWrite::NamedScalar(name, to)
         }
+        (Value::String(name), _, Value::Float(_)) => EdgeWrite::NamedScalar(name, to),
         (Value::Float(key), GuestClass::Table(target), _) => EdgeWrite::NumberTable(*key, target),
-        (Value::Float(key), _, Value::String(_)) => EdgeWrite::NumberString(*key, to),
+        (Value::Float(key), _, Value::String(_) | Value::Float(_)) => {
+            EdgeWrite::NumberScalar(*key, to)
+        }
         (Value::Float(key), _, Value::Null) => EdgeWrite::NumberClear(*key),
         (Value::String(_) | Value::Float(_), _, _) => {
             return Err(fault("edge target is not an admitted Lua value"));
@@ -4041,7 +4054,7 @@ fn set_edge(
         EdgeWrite::NamedTable(name, target) => heap.set_named_edge(from, name, target),
         EdgeWrite::NamedScalar(name, value) => heap.set_named_scalar(from, name, value.clone()),
         EdgeWrite::NumberTable(key, target) => heap.set_number_edge(from, key, target),
-        EdgeWrite::NumberString(key, value) => heap.set_number_scalar(from, key, value.clone()),
+        EdgeWrite::NumberScalar(key, value) => heap.set_number_scalar(from, key, value.clone()),
         EdgeWrite::NumberClear(key) => heap.clear_number_edge(from, key),
         EdgeWrite::ObjectTable(key, target) => heap.set_object_edge(from, key, target),
         EdgeWrite::ObjectString(key, value) => heap.set_object_scalar(from, key, value.clone()),
@@ -4055,7 +4068,7 @@ enum EdgeWrite<'a> {
     NamedTable(&'a str, TableRef),
     NamedScalar(&'a str, &'a Value),
     NumberTable(f64, TableRef),
-    NumberString(f64, &'a Value),
+    NumberScalar(f64, &'a Value),
     NumberClear(f64),
     ObjectTable(TableRef, TableRef),
     ObjectString(TableRef, &'a Value),

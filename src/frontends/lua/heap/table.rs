@@ -3033,27 +3033,28 @@ impl LuaHeap {
 
     /// Writes a scalar under a Lua string key, or deletes that record on nil.
     ///
-    /// A boolean may occupy any raw named field. A number remains only the
-    /// reserved mode field. The direct numeric field API stays available for
-    /// heap tests.
+    /// A nil, a boolean, a string or a number may occupy any raw named field.
+    /// The record is `EdgeValue::Scalar` and the readers return it unchanged,
+    /// so the value class is not part of the key. A number under the reserved
+    /// mode field is stored like any other scalar and is *not* a weak mode: the
+    /// mode reader parses a string only, which is why the planner refuses
+    /// `t.__mode = <number>` even though this writer stores it.
     pub fn set_named_scalar(
         &mut self,
         from: TableRef,
         name: &str,
         value: Value,
     ) -> Result<(), HeapError> {
-        let key = EdgeKey::named(name);
-        let mode = matches!(key, EdgeKey::Field(Self::MODE_FIELD));
-        debug_assert!(
-            matches!(value, Value::Null | Value::String(_) | Value::Bool(_))
-                || (mode && matches!(value, Value::Float(_)))
-        );
+        debug_assert!(matches!(
+            value,
+            Value::Null | Value::String(_) | Value::Bool(_) | Value::Float(_)
+        ));
         self.require_live(from)?;
         if matches!(value, Value::Null) {
-            self.clear_edge(from, &key)?;
+            self.clear_edge(from, &EdgeKey::named(name))?;
             Ok(())
         } else {
-            self.write_edge(from, key, EdgeValue::Scalar(value))
+            self.write_edge(from, EdgeKey::named(name), EdgeValue::Scalar(value))
         }
     }
 
@@ -3471,15 +3472,19 @@ impl LuaHeap {
         }
     }
 
-    /// Writes one string under a binary64 key. Nil removal stays on
+    /// Writes one string or number under a binary64 key. Nil removal stays on
     /// [`Self::clear_number_edge`].
+    ///
+    /// The record is `EdgeValue::Scalar`, so the value class is not part of
+    /// the key: the sequence border and the readers see the key and the stored
+    /// value, never the class that produced it.
     pub fn set_number_scalar(
         &mut self,
         from: TableRef,
         key: f64,
         value: Value,
     ) -> Result<(), HeapError> {
-        debug_assert!(matches!(value, Value::String(_)));
+        debug_assert!(matches!(value, Value::String(_) | Value::Float(_)));
         let key = Self::number_key(key)?;
         self.require_live(from)?;
         self.write_edge(from, key, EdgeValue::Scalar(value))

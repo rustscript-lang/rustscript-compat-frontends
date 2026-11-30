@@ -1091,8 +1091,12 @@ fn weak_table_contents(vm: &mut Vm) -> (Option<(u32, u32)>, [Value; 2]) {
     )
 }
 
+/// A `Value::Float` is a stored scalar, so `set_edge` stores it under a named
+/// key and under a numeric key. Only a broken call faults: a missing receiver,
+/// and a numeric class the dispatcher does not admit (`Value::Int`, which the
+/// Lua plan never emits — a source number is a `Value::Float`).
 #[test]
-fn float_target_requires_exact_mode_key_before_mutation() {
+fn float_target_is_stored_at_a_named_or_numeric_key() {
     let mut prefix = self_cycles();
     prefix.load(0);
     prefix.constant(Value::string("ordinary"));
@@ -1105,25 +1109,18 @@ fn float_target_requires_exact_mode_key_before_mutation() {
 
     for (valid_owner, key, target, expected) in [
         (
-            true,
-            Value::string("ordinary"),
-            Value::Float(8.0),
-            "edge target",
-        ),
-        (
-            true,
-            Value::string("__mode\0"),
-            Value::Float(8.0),
-            "edge target",
-        ),
-        (true, Value::Float(1.0), Value::Float(8.0), "edge target"),
-        (
             false,
             Value::string("__mode"),
             Value::Float(8.0),
             "edge source",
         ),
         (true, Value::string("__mode"), Value::Int(8), "edge target"),
+        (
+            true,
+            Value::string("__mode\0"),
+            Value::Int(8),
+            "edge target",
+        ),
     ] {
         let mut code = prefix.clone();
         if valid_owner {
@@ -1139,7 +1136,6 @@ fn float_target_requires_exact_mode_key_before_mutation() {
         assert_eq!(snapshot(&mut vm), before);
         assert_eq!(weak_table_contents(&mut vm), graph);
         assert_eq!(named_value(&mut vm, 0, "ordinary"), Value::string("keep"));
-        assert_eq!(named_value(&mut vm, 0, "__mode"), Value::Null);
         let owner = vm.locals()[0].clone();
         let target = vm.locals()[2].clone();
         let (domain, slot, generation) = table_identity(&mut vm, &owner).unwrap();
@@ -1147,12 +1143,40 @@ fn float_target_requires_exact_mode_key_before_mutation() {
         assert_eq!(table_identity(&mut vm, &target), Some((domain, 2, 1)));
     }
 
-    prefix.load(1);
-    prefix.constant(Value::string("__mode"));
+    // Each accepted form is read back through the reader the heap already has.
+    // The named field the weak metatable parses is not one of them: the write to
+    // `__mode\0` is an ordinary UTF-8 field, and the reserved mode field itself
+    // is not touched by any of the three writes.
+    prefix.load(0);
+    prefix.constant(Value::string("ordinary"));
+    prefix.constant(Value::Float(9.0));
+    prefix.host(EDGE);
+    prefix.ignore();
+    prefix.load(0);
+    prefix.constant(Value::string("__mode\0"));
     prefix.constant(Value::Float(8.0));
     prefix.host(EDGE);
+    prefix.ignore();
+    prefix.load(0);
+    prefix.constant(Value::Float(1.0));
+    prefix.constant(Value::Float(8.0));
+    prefix.host(EDGE);
+    prefix.ignore();
     let mut vm = run(prefix);
-    assert_eq!(named_value(&mut vm, 1, "__mode"), Value::Float(8.0));
+    assert_eq!(named_value(&mut vm, 0, "ordinary"), Value::Float(9.0));
+    assert_eq!(named_value(&mut vm, 0, "__mode\0"), Value::Float(8.0));
+    assert_eq!(number_value(&mut vm, 0, 1.0), Value::Float(8.0));
+    assert_eq!(named_value(&mut vm, 0, "__mode"), Value::Null);
+}
+
+fn number_value(vm: &mut Vm, local: usize, key: f64) -> Value {
+    let value = vm.locals()[local].clone();
+    let host = vm.host_context();
+    let heap = host.scope_state::<LuaHeap>().unwrap();
+    let GuestClass::Table(table) = heap.guest_class(&value) else {
+        panic!("expected live table");
+    };
+    heap.number_value(table, key).unwrap()
 }
 
 fn named_value(vm: &mut Vm, local: usize, name: &str) -> Value {

@@ -11,6 +11,8 @@ mod heap;
 mod host_owner;
 #[path = "luajit_heap_runtime/lua_vmbc_boundary.rs"]
 mod lua_vmbc_boundary;
+#[path = "luajit_heap_runtime/number_scalar_field.rs"]
+mod number_scalar_field;
 #[path = "luajit_heap_runtime/owner_adjacency.rs"]
 mod owner_adjacency;
 #[path = "luajit_heap_runtime/pending_finalizer.rs"]

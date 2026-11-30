@@ -2383,48 +2383,32 @@ fn admission_refusal_pins_the_global_require_message() {
 // I. The write forms and receivers the runtime would fault on.
 // ---------------------------------------------------------------------------
 
-/// `host_owner::set_edge` dispatches on the runtime key and value classes. A
-/// named key accepts a string, bool, nil or live table target; a number there
-/// reaches the dispatcher's last arm and faults with "edge target is not an
-/// admitted Lua value". A sealed program the runtime rejects contradicts
-/// certification, so the planner refuses the write and names its shape at the
-/// write's own span.
+/// `host_owner::set_edge` stores a `Value::Float` under a named key. The heap
+/// already held a scalar there — `write_edge` stores `EdgeValue::Scalar` and
+/// `named_value` returns it unchanged — so only the dispatcher and the heap's
+/// typed assertion were narrower than the store. A named key is not a sequence
+/// index, so `rawlen` stays 0 while the entry is still a key `next` reports.
 #[test]
-fn named_key_number_write_is_refused_at_the_write_span() {
-    let field = "local t = {}\nt.k = 1\nreturn rawlen(t)\n";
-    assert_refusal(field, |error| {
-        assert_eq!(
-            error.kind,
-            PlanErrorKind::UnsupportedTarget {
-                shape: "named key write does not admit a number"
-            },
-            "{error}"
-        );
-        assert_eq!((error.span.start, error.span.end), (13, 16), "{error}");
-        assert_eq!(
-            error.to_string(),
-            "Plan refusal at bytes 13..16 (line 2, column 1): UnsupportedTarget { shape: \"named key write does not admit a number\" }"
-        );
-    });
-
-    // The bracket spelling reaches the same named-key arm of the dispatcher, so
-    // it must reach the same refusal.
-    let bracket = "local t = {}\nt[\"k\"] = 1\nreturn rawlen(t)\n";
-    assert_refusal(bracket, |error| {
-        assert_eq!(
-            error.kind,
-            PlanErrorKind::UnsupportedTarget {
-                shape: "named key write does not admit a number"
-            },
-            "{error}"
-        );
-        assert_eq!((error.span.start, error.span.end), (13, 19), "{error}");
-    });
-
-    // The neighbouring value classes the dispatcher does accept still seal, so
-    // the refusal is about the value class and not about named writes. The one
-    // value the heap's mode parser reads, a string, stays accepted; a number
-    // under `__mode` is refused by the same rule as every other named key.
+fn named_key_number_write_is_stored_and_observed() {
+    assert_eq!(
+        run_value("local t = {}\nt.k = 1\nreturn rawlen(t)\n"),
+        Value::Float(0.0),
+        "a named key is not a sequence index"
+    );
+    // The bracket spelling reaches the same named-key arm of the dispatcher.
+    assert_eq!(
+        run_value("local t = {}\nt[\"k\"] = 1\nreturn rawlen(t)\n"),
+        Value::Float(0.0)
+    );
+    // A named entry is a key whatever class of value sits under it.
+    assert_run_bool("local t = {}\nt.k = 1\nreturn next(t) == nil\n", false);
+    // A later nil write removes the record again, so the table is empty.
+    assert_run_bool(
+        "local t = {}\nt.k = 1\nt.k = nil\nreturn next(t) == nil\n",
+        true,
+    );
+    // The neighbouring value classes the dispatcher accepts still seal, and the
+    // one value the heap's mode parser reads, a string, stays accepted there.
     for accepted in [
         "local t = {}\nt.k = \"v\"\nreturn rawlen(t)\n",
         "local t = {}\nt.k = true\nreturn rawlen(t)\n",
@@ -2439,25 +2423,29 @@ fn named_key_number_write_is_refused_at_the_write_span() {
     }
 }
 
-/// The numeric key is the other dispatched form. It accepts a string, nil or
-/// live table target and faults on a number or a bool.
+/// The numeric key is the other dispatched form. It stores a string, nil, a
+/// live table target or a number. A bool is still a class the dispatcher has no
+/// arm for: `set_edge` keys the write by the runtime value, and there is no
+/// numeric-key bool arm to widen the planner to.
 #[test]
-fn numeric_key_number_and_bool_writes_are_refused_at_the_write_span() {
-    let number = "local t = {}\nt[1] = 1\nreturn rawlen(t)\n";
-    assert_refusal(number, |error| {
-        assert_eq!(
-            error.kind,
-            PlanErrorKind::UnsupportedTarget {
-                shape: "numeric key write does not admit a number"
-            },
-            "{error}"
-        );
-        assert_eq!((error.span.start, error.span.end), (13, 17), "{error}");
-        assert_eq!(
-            error.to_string(),
-            "Plan refusal at bytes 13..17 (line 2, column 1): UnsupportedTarget { shape: \"numeric key write does not admit a number\" }"
-        );
-    });
+fn numeric_key_number_write_is_stored_and_bool_stays_refused() {
+    assert_eq!(
+        run_value("local t = {}\nt[1] = 2\nreturn rawlen(t)\n"),
+        Value::Float(1.0),
+        "the numeric record is a sequence border"
+    );
+    assert_run_bool("local t = {}\nt[1] = 2\nreturn next(t) == nil\n", false);
+    // Removing the numeric record returns the border to 0.
+    assert_eq!(
+        run_value("local t = {}\nt[1] = 2\nt[1] = nil\nreturn rawlen(t)\n"),
+        Value::Float(0.0)
+    );
+    // A number under the numeric key is a different type from the userdata, so
+    // the identity comparison answers false rather than faulting.
+    assert_run_bool(
+        "local t = {}\nlocal u = newproxy(false)\nt[1] = 2\nreturn rawequal(t[1], u)\n",
+        false,
+    );
 
     let boolean = "local t = {}\nt[1] = true\nreturn rawlen(t)\n";
     assert_refusal(boolean, |error| {
@@ -2739,6 +2727,46 @@ if next(e) == nil then o[k] = v end\nreturn rawget(o, k)\n";
     }
 }
 
+/// The `rawget` value summary is keyed by one owner binding and one key binding,
+/// and only a write with an object key can put a table at such a pair. A numeric
+/// key is an `ExprPlan::Number`, so `scan_rawget_block` skips that write, and the
+/// object-key value rule still refuses a number under an *object* key. A
+/// numeric-valued write therefore neither marks nor clears the pair a `rawget`
+/// reads: it is a different key, not a second way to store a scalar there. This
+/// pins that a numeric key and a table-valued key are never confused.
+#[test]
+fn numeric_number_write_does_not_disturb_the_rawget_value_summary() {
+    // A numeric entry elsewhere does not make the rawget site refuse.
+    assert_eq!(
+        run_value("local o = {}\nlocal k = {}\no[1] = 2\nreturn rawget(o, k)\n"),
+        Value::Null
+    );
+
+    // A table at the object key marks the pair. The later numeric write is
+    // another key, so it does not clear that mark and the site stays refused.
+    let error = seal_refusal(
+        "local o = {}\nlocal k = {}\nlocal v = {}\no[k] = v\no[1] = 2\nreturn rawget(o, k)\n",
+    );
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedCall {
+            shape: "rawget key may hold a table value"
+        },
+        "{error}"
+    );
+
+    // A number under the object key is still the object-key value rule's own
+    // refusal, so a numeric value cannot be mistaken for a table at that pair.
+    let error = seal_refusal("local o = {}\nlocal k = {}\no[k] = 2\nreturn rawget(o, k)\n");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedExpression {
+            shape: "object-key value requires a string, nil or table local"
+        },
+        "{error}"
+    );
+}
+
 /// `rawequal` compares identity. A table value stored under the numeric index is
 /// simply a different value from the userdata, so the answer is `false`; the
 /// runtime rejected the program because it assumed a userdata edge.
@@ -2776,10 +2804,12 @@ fn rawequal_of_a_non_userdata_edge_answers_false() {
     }
 }
 
-/// The one named key the dispatcher carried a number under. The heap reads a
-/// string there and nothing else, so a numeric `__mode` was stored and never
-/// parsed: the write asked for a weak mode and silently did not get one. The
-/// named-key value rule now covers every named key, `__mode` included.
+/// The one named key a number is still refused under. A number at any other
+/// named key is now stored and read back unchanged; `__mode` is different
+/// because the heap parses a string mode and nothing else, so `t.__mode = 1`
+/// would store a number that no reader ever parses. The write asks for a weak
+/// mode and silently does not get one, and the pinned message stays the one the
+/// named-key rule used before numbers were admitted elsewhere.
 #[test]
 fn numeric_mode_write_is_refused_at_the_write_span() {
     let source = "local t = {}\nt.__mode = 1\nreturn rawlen(t)\n";
@@ -2820,32 +2850,32 @@ fn numeric_mode_write_is_refused_at_the_write_span() {
     }
 }
 
-/// The six shapes the audit found, plus the inert numeric mode, in one place.
+/// The audit shapes in one place, now that a table can hold a number.
 ///
 /// Every admitted shape must either be refused at plan time or answered with a
-/// value: a `.lua` file the CLI accepts may not fault for these reasons.
+/// value: a `.lua` file the CLI accepts may not fault for these reasons. The two
+/// write shapes that used to be refused because the dispatcher had no arm now
+/// carry a positive witness — the value they store, read back through the one
+/// observation the subset has for it — instead of a changed expectation.
 #[test]
 fn admitted_surface_has_no_source_reachable_runtime_fault() {
     #[derive(Clone, Copy)]
     enum Expected {
         Refused(&'static str),
         Bool(bool),
+        Float(f64),
     }
 
-    let cases: [(&str, &str, Expected); 7] = [
+    let cases: [(&str, &str, Expected); 10] = [
         (
             "F1 named key writes a number",
             "local t = {}\nt.k = 1\nreturn rawlen(t)\n",
-            Expected::Refused(
-                "UnsupportedTarget { shape: \"named key write does not admit a number\" }",
-            ),
+            Expected::Float(0.0),
         ),
         (
             "F2 numeric key writes a number",
             "local t = {}\nt[1] = 2\nreturn rawlen(t)\n",
-            Expected::Refused(
-                "UnsupportedTarget { shape: \"numeric key write does not admit a number\" }",
-            ),
+            Expected::Float(1.0),
         ),
         (
             "F3 numeric key writes a boolean",
@@ -2876,6 +2906,24 @@ fn admitted_surface_has_no_source_reachable_runtime_fault() {
                 "UnsupportedTarget { shape: \"named key write does not admit a number\" }",
             ),
         ),
+        // The numeric record is a key, not a value class the key count skips.
+        (
+            "a numeric key holding a number is an entry",
+            "local t = {}\nt[1] = 2\nreturn next(t) == nil\n",
+            Expected::Bool(false),
+        ),
+        (
+            "a named key holding a number is an entry",
+            "local t = {}\nt.k = 1\nreturn next(t) == nil\n",
+            Expected::Bool(false),
+        ),
+        // A number under the numeric index is not the userdata, so identity
+        // answers false instead of a userdata-only read faulting.
+        (
+            "F6 rawequal meets a number",
+            "local t = {}\nlocal u = newproxy(false)\nt[1] = 2\nreturn rawequal(t[1], u)\n",
+            Expected::Bool(false),
+        ),
     ];
 
     for (name, source, expected) in cases {
@@ -2892,6 +2940,13 @@ fn admitted_surface_has_no_source_reachable_runtime_fault() {
             }
             Expected::Bool(value) => {
                 assert_eq!(run_value(source), Value::Bool(value), "{name}");
+            }
+            Expected::Float(value) => {
+                assert!(
+                    plan::seal_source(source, &catalog()).is_ok(),
+                    "{name}: the source was refused"
+                );
+                assert_eq!(run_value(source), Value::Float(value), "{name}");
             }
         }
     }
