@@ -60,9 +60,7 @@ impl Element {
         Self::ALL.into_iter().find(|element| element.name() == name)
     }
 
-    /// The explicit set of classes with the owned-length route. `Uint32Array`
-    /// is deliberately absent: a numeric first actual keeps its guest refusal
-    /// and only a real array is copied.
+    /// Explicit admission and diagnostic sites for owned-length construction.
     pub(crate) const fn owned_length_quota_site(self) -> Option<&'static str> {
         match self {
             Self::Uint8 => Some("JavaScript Uint8Array quota handling"),
@@ -71,20 +69,9 @@ impl Element {
             Self::Int16 => Some("JavaScript Int16Array quota handling"),
             Self::Uint16 => Some("JavaScript Uint16Array quota handling"),
             Self::Int32 => Some("JavaScript Int32Array quota handling"),
+            Self::Uint32 => Some("JavaScript Uint32Array quota handling"),
             Self::Float32 => Some("JavaScript Float32Array quota handling"),
             Self::Float64 => Some("JavaScript Float64Array quota handling"),
-            _ => None,
-        }
-    }
-
-    /// The array-copy route's fatal quota site for a class without an
-    /// owned-length route. `Uint32Array` is the only one: its numeric first
-    /// actual keeps the existing guest TypeError, while an array first actual
-    /// can still exceed the per-backing byte budget.
-    pub(crate) const fn array_copy_quota_site(self) -> Option<&'static str> {
-        match self {
-            Self::Uint32 => Some("JavaScript Uint32Array quota handling"),
-            _ => None,
         }
     }
 

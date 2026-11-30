@@ -224,7 +224,7 @@ fn f64_owned_length_quota_catalog() {
     }
     // The Float32 class is admitted on this line too, so its unknown-length
     // form is a reachable quota for the Float32 site, not a catalog-free
-    // refusal. Uint32Array stays unadmitted and is the counterexample below.
+    // refusal.
     let float32_unknown = "function f(x){ return new Float32Array(x); }";
     let error = parse_without_throw_adapter(float32_unknown)
         .expect_err("reachable Float32 owned quota must require the fatal adapter");
@@ -254,8 +254,8 @@ fn f64_owned_length_quota_catalog() {
     }
     compile_without_throw_adapter(safe_unknown_tail).unwrap();
     compile_without_throw_adapter("function f(){ return new Float64Array(4096); }").unwrap();
-    // Uint32Array has no owned-length route, so only an unproven first actual
-    // needs the copy route's fatal quota adapter.
+    // An unproven Uint32Array first actual can reach the fatal quota through
+    // either owned-length allocation or real-array copy.
     let uint32_unknown = "function f(x){ return new Uint32Array(x); }";
     let error = parse_without_throw_adapter(uint32_unknown)
         .expect_err("an unproven Uint32Array actual needs the fatal quota adapter");

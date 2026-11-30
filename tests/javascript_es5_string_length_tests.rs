@@ -1771,15 +1771,15 @@ fn typed_array_integer_refusals() {
         try { C(v.buffer); } catch (a) {
             if (a.name === "TypeError" && a.message === "must be called with new") errors = errors + 1;
         }
-        try { new Uint32Array(2); } catch (b) {
-            if (b.name === "TypeError" && b.message === "unsupported object class") errors = errors + 1;
-        }
+        var owned = new Uint32Array(2);
+        if (owned.length !== 2 || owned.byteLength !== 8) throw "owned size";
+        if (owned.byteOffset !== 0 || owned.buffer.byteLength !== 8) throw "owned backing";
         var copied = new Int16Array([1]);
         if (copied.length !== 1 || copied[0] !== 1) throw "array copy";
         try { new Int16Array(v); } catch (d) {
             if (d.name === "TypeError" && d.message === "unsupported object class") errors = errors + 1;
         }
-        if (errors !== 3) throw "constructor refusals";
+        if (errors !== 2) throw "constructor refusals";
         v.extra = 1;
         v.extra === 1 && v[0] === 0;
     "#);

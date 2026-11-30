@@ -6569,13 +6569,9 @@ impl ConstructRoute {
                 [arg] => proven_count(&arg.expr).is_some(),
                 _ => false,
             },
-            // The admitted TypedArray constructor still answers a guest `Err`
-            // for some actuals: the eight owned-length classes reject a
-            // negative or oversized owned length, Uint32Array rejects every
-            // numeric actual, and every class refuses a view or array-like
-            // object first actual (prelude/typed_array.rs). No shape makes the
-            // `Err` branch unreachable, so the nine element classes always keep
-            // the channel.
+            // All nine TypedArray classes can return guest `Err` for invalid
+            // indices or unsupported object brands. Keep the Script channel
+            // conservatively; fatal backing quota is classified separately.
             Self::TypedArray { .. } => false,
             Self::Object { .. }
             | Self::Error
@@ -6589,10 +6585,8 @@ impl ConstructRoute {
 
 /// The largest element count every guest construction route admits: the Array
 /// length bound (1_073_741_823) and the ArrayBuffer byte budget
-/// (`BYTES_MAX_LENGTH`, 32_768) are both above it. TypedArray does not use
-/// this proof: its first actual is either an array that is copied element by
-/// element or an object the class refuses, so no literal count makes its `Err`
-/// branch unreachable.
+/// (`BYTES_MAX_LENGTH`, 32_768) are both above it. TypedArray keeps the
+/// Script error channel independently of the byte-quota proof.
 const PROVEN_COUNT_MAX: f64 = 4_096.0;
 
 /// A parenthesized non-negative integer numeric literal inside every guest
@@ -6662,24 +6656,14 @@ fn construct_quota(
         {
             ConstructQuota::PublicArrayBuffer
         }
-        ConstructRoute::TypedArray { element, .. } => {
-            // Two independent fatal-quota demands. The owned-length route
-            // measures its numeric first actual at the class width; a class
-            // without that route can still reach the same budget through an
-            // array first actual, whose own length the copy route converts.
-            let owned = element
-                .owned_length_quota_site()
-                .filter(|_| {
-                    first_actual_may_reach_byte_quota(construct, element.width(), lower, scope)
-                });
-            match (owned, element.array_copy_quota_site()) {
-                (Some(site), _) => ConstructQuota::OwnedTypedArray(site),
-                (None, Some(site)) if first_actual_may_be_array(construct, lower, scope) => {
-                    ConstructQuota::OwnedTypedArray(site)
-                }
-                _ => ConstructQuota::None,
-            }
-        }
+        ConstructRoute::TypedArray { element, .. } => element
+            .owned_length_quota_site()
+            // Unknown actuals include real arrays, whose copied length is
+            // subject to the same byte budget as an owned numeric length.
+            .filter(|_| {
+                first_actual_may_reach_byte_quota(construct, element.width(), lower, scope)
+            })
+            .map_or(ConstructQuota::None, ConstructQuota::OwnedTypedArray),
         _ => ConstructQuota::None,
     }
 }
@@ -6705,58 +6689,6 @@ fn first_actual_may_reach_byte_quota(
         Some(LengthDomain::Quota) => true,
         Some(LengthDomain::WithinBudget | LengthDomain::GuestIndex) => false,
         None => true,
-    }
-}
-
-/// True when the first actual can be a real array object, the only value shape
-/// that reaches the copy route (the runtime dispatches on the checked brand).
-/// Omitted actuals and every expression whose value is provably a primitive
-/// stay false, so `new Uint32Array("12")` neither installs the ArrayBuffer
-/// realm nor demands the fatal adapter for a length it can never copy. A
-/// spread or any expression that may produce an object stays conservative.
-fn first_actual_may_be_array(
-    construct: &ast::NewExpr,
-    lower: Option<&Lowerer<'_>>,
-    scope: Option<ScopeId>,
-) -> bool {
-    let Some(first) = construct.args.as_deref().unwrap_or_default().first() else {
-        return false;
-    };
-    if first.spread.is_some() {
-        return true;
-    }
-    !provably_primitive(&first.expr, lower, scope)
-}
-
-/// The first-actual shapes whose value is provably not an object: every
-/// literal at this ES5 surface, every unary operator (each yields a number,
-/// boolean, string or undefined primitive whatever its operand is), and the
-/// builtin `undefined`/`NaN`/`Infinity` names when the caller can resolve them
-/// in the real lexical scope. Array, object and function literals, calls,
-/// member reads, assignments, ternaries and unpinned identifiers stay
-/// unproven.
-fn provably_primitive(
-    expression: &ast::Expr,
-    lower: Option<&Lowerer<'_>>,
-    scope: Option<ScopeId>,
-) -> bool {
-    match unwrap_parens(expression) {
-        ast::Expr::Lit(
-            ast::Lit::Num(_) | ast::Lit::Str(_) | ast::Lit::Bool(_) | ast::Lit::Null(_),
-        ) => true,
-        ast::Expr::Unary(_) => true,
-        ast::Expr::Ident(ident)
-            if ident.sym == *"undefined" || ident.sym == *"NaN" || ident.sym == *"Infinity" =>
-        {
-            let (Some(lower), Some(scope)) = (lower, scope) else {
-                return false;
-            };
-            matches!(
-                resolve_from(lower, ident.sym.as_str(), scope),
-                NameHit::BuiltinNumber(_) | NameHit::BuiltinUndefined
-            )
-        }
-        _ => false,
     }
 }
 
@@ -7132,15 +7064,9 @@ fn validate_new_expr(
             // Owned-length allocation needs the ArrayBuffer realm for
             // the backing prototype pair and its `byteLength` getter, even
             // when the source never spells `ArrayBuffer` itself. Merely
-            // reading the constructor name does not reach this walk. The
-            // array-copy route allocates the same pair, so a class without an
-            // owned route installs the realm only when its first actual can
-            // actually be an array.
-            let scope = lower.catch_overlay.get().unwrap_or(lower.active_scope);
-            if element.owned_length_quota_site().is_some()
-                || (element.array_copy_quota_site().is_some()
-                    && first_actual_may_be_array(construct, Some(lower), Some(scope)))
-            {
+            // reading the constructor name does not reach this walk.
+            // Real-array copies allocate backing with the same prototype.
+            if element.owned_length_quota_site().is_some() {
                 lower.needs_ordinary_realm.set(true);
                 lower.array_buffer_used.set(true);
             }

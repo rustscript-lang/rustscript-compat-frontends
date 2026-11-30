@@ -12,13 +12,9 @@
 //!   ordinary guest error value.
 //! * `new Object()`, `new Error("boom")` and `new Date(0)` keep the
 //!   catalog-free compile: no `typescript::throw_error` entry is required.
-//! * No TypedArray construction is provable. Uint8Array, Int8Array,
-//!   Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Float32Array and
-//!   Float64Array all admit an owned numeric length; only Uint32Array still
-//!   answers a numeric actual with the guest TypeError "unsupported object
-//!   class". A real array is copied by every class, but a view or an
-//!   array-like object is still refused, so every one of the nine routes keeps
-//!   the channel.
+//! * TypedArray construction keeps the Script channel conservatively. All
+//!   nine classes admit an owned length and copy a real array. They still
+//!   reject invalid indices, views, and ordinary array-like objects.
 //! * A proven Array literal (`new Array()`, `new Array(1,2)`) and a proven
 //!   ArrayBuffer length (`new ArrayBuffer(8)`) keep the catalog-free compile,
 //!   because the route's `Err` branch is unreachable for them. A variable,
@@ -266,11 +262,9 @@ fn a5_caught_array_buffer_length_is_the_guest_range_error() {
 #[test]
 fn a6_caught_typed_array_argument_is_the_guest_error() {
     // Owned-length routes reject -1 with the catchable RangeError
-    // "invalid array index"; every class from Uint8Array through Float64Array
-    // has one, and only Uint32Array stays buffer-only. A real array takes the
-    // copy route; a view or an array-like object first actual stays on the
-    // shared window path and is still refused with TypeError "unsupported
-    // object class".
+    // "invalid array index" for all nine classes. A real array takes the
+    // copy route; a view or an array-like object first actual is refused with
+    // TypeError "unsupported object class".
     assert_catch_mask("new Uint8Array(-1);", 5.0);
     assert_catch_mask("new Int8Array(-1);", 5.0);
     assert_catch_mask("new Uint8ClampedArray(-1);", 5.0);
@@ -280,6 +274,8 @@ fn a6_caught_typed_array_argument_is_the_guest_error() {
     assert_catch_mask("new Float32Array(-1);", 5.0);
     assert_catch_mask("new Float64Array(-1);", 5.0);
     assert_catch_mask("new Float64Array({});", 24.0);
+    assert_catch_mask("new Uint32Array(-1);", 5.0);
+    assert_catch_mask("new Uint32Array({length:2});", 24.0);
 }
 
 #[test]
@@ -462,9 +458,7 @@ fn b9_function_local_direct_array_buffer_quota_is_fatal() {
 fn c1_typed_array_constructs_use_the_script_throw_channel() {
     // With the adapter installed, a negative owned length publishes the
     // ordinary uncaught guest RangeError and is catchable as "invalid array
-    // index" (1 + 4). Eight classes carry that owned route (Uint8Array through
-    // Float64Array); Uint32Array stays buffer-only for numeric actuals but
-    // copies a real array. A view or array-like object first actual keeps the
+    // index" (1 + 4) for all nine classes. A view or array-like object keeps the
     // guest TypeError "unsupported object class" (8 + 16) for every class.
     // Without the route's channel both would abort with a host assertion
     // instead.
@@ -477,6 +471,8 @@ fn c1_typed_array_constructs_use_the_script_throw_channel() {
         ("new Float32Array(-1);", 5.0),
         ("new Float64Array(-1);", 5.0),
         ("new Float64Array({});", 24.0),
+        ("new Uint32Array(-1);", 5.0),
+        ("new Uint32Array({length:2});", 24.0),
     ] {
         let error = run_error(source);
         assert!(

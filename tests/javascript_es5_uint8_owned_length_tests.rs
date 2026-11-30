@@ -355,9 +355,8 @@ fn i32_owned_length_quota_catalog() {
             .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
     }
     compile_without_throw_adapter(safe_unknown_tail).unwrap();
-    // Uint32Array has no owned-length route: a known numeric first actual
-    // keeps its guest refusal and stays catalog-free, while an unproven one may
-    // be a real array whose length reaches the copy route's fatal quota.
+    // A safe Uint32Array length stays catalog-free. An unproven actual can
+    // reach the fatal quota through either owned-length or real-array copy.
     let uint32_unknown = "function f(x){ return new Uint32Array(x); }";
     let error = parse_without_throw_adapter(uint32_unknown)
         .expect_err("an unproven Uint32Array actual needs the fatal quota adapter");
@@ -423,6 +422,38 @@ fn i32_owned_length_gc() {
             Some(&vm::Value::Bool(true))
         );
         owned_broken_root_probe(I32_OWNED_GC);
+    });
+}
+
+#[test]
+fn u32_owned_length_gc() {
+    static OBS: OwnedGcObserver = OwnedGcObserver {
+        element: 7,
+        width: 4,
+    };
+    let source = r#"
+        var v = new Uint32Array(4);
+        if (Object.getPrototypeOf(v) !== Uint32Array.prototype) throw "view prototype";
+        Object.setPrototypeOf(v, Object.create(Uint32Array.prototype));
+        Object.getPrototypeOf(v).inherited = {value: 13};
+        v["01"] = {value: 14};
+        v[0] = 0x81020304;
+        var n = v.length;
+        if (v.inherited.value !== 13) throw "view prototype lost after collection";
+        if (v["01"].value !== 14) throw "view named value lost after collection";
+        v[1] = 4294967295;
+        n === 4 && v[0] === 2164392708 && v[1] === 4294967295 &&
+            v[2] === 0 && v[3] === 0 && v.buffer.byteLength === 16;
+    "#;
+    with_big_stack(move || {
+        let mut machine = probe_vm_with_observer(source, &OBS, "owned-length-gc");
+        assert_eq!(machine.run().unwrap(), vm::VmStatus::Halted);
+        let Some(vm::Value::Map(map)) = machine.stack().last() else {
+            panic!("missing Boolean box");
+        };
+        assert_eq!(map.get(&vm::Value::string("tag")), Some(&vm::Value::Int(2)));
+        assert_eq!(map.get(&vm::Value::string("flag")), Some(&vm::Value::Bool(true)));
+        owned_broken_root_probe(source);
     });
 }
 
@@ -1390,12 +1421,12 @@ impl vm::SourcePlugin for OwnedGcObserver {
         // Signed -32599 and unsigned 32937 both encode 0x80a9, so the
         // one-byte and two-byte fixtures share a 0xa9 low byte and the
         // two-byte fixture adds 0x80. The four-byte fixtures differ per
-        // class: Int32 stores 0x81020304 and Float32 stores 1.0
-        // (0x3f800000), so each pins its own raw little-endian bytes.
+        // class: Int32 and Uint32 store 0x81020304 and Float32 stores
+        // 1.0 (0x3f800000), so each pins its raw little-endian bytes.
         let first_element: &[i64] = match (self.element, self.width) {
             (_, 1) => &[169],
             (_, 2) => &[169, 128],
-            (6, 4) => &[4, 3, 2, 129],
+            (6 | 7, 4) => &[4, 3, 2, 129],
             (8, 4) => &[0, 0, 128, 63],
             _ => unreachable!("no owned GC fixture for this element and width"),
         };

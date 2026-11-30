@@ -205,8 +205,8 @@ fn array_copy_float64_bits() {
     ));
 }
 
-/// `Uint32Array` has no owned-length route, so the backing realm here comes
-/// from the copy route alone: this source spells no other class.
+/// The copy route installs the backing realm without an owned-length
+/// construction or an explicit ArrayBuffer constructor reference.
 #[test]
 fn array_copy_uint32_realm() {
     assert!(run_bool(
@@ -220,8 +220,8 @@ fn array_copy_uint32_realm() {
         v[0] === 1 && v[1] === 4294967295;
     "#,
     ));
-    // The copy route owns this class's only fatal byte quota: 8_192 elements
-    // fill the 32_768-byte budget exactly and one more overruns it.
+    // The copy route fills the 32_768-byte budget at 8_192 elements and
+    // overruns it by one element at 8_193.
     assert!(run_bool(
         r#"
         var v = new Uint32Array(new Array(8192));
@@ -607,6 +607,7 @@ fn array_copy_quota_observer_probe(source: &'static str) {
 fn array_copy_quota_precedes_reservations() {
     array_copy_quota_observer_probe("new Uint8Array(new Array(32769));");
     array_copy_quota_observer_probe("new Float64Array(new Array(4097));");
+    array_copy_quota_observer_probe("new Uint32Array(new Array(8193));");
 }
 
 /// Compat regression, not Micro evidence: only the two checked array brands
