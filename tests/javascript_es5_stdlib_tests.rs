@@ -4,11 +4,8 @@ use vm::{HostFunctionRegistry, Value, VmStatus};
 
 const P8_HISTORICAL_PREFIX: &str =
     "/mnt/TEMP/workspace/rustscript-compat-frontends/tmp/es51-frontend-7a1db979";
-const P8_RETAINED_RELATIVE_PATHS: [&str; 3] = [
-    "fix20-reissued/OUT/baseline-ordered874.effect",
-    "fix20-reissued/rounder-factor10/OUT/proof/candidate-all-implementations.debug",
-    "fix20-reissued/address07/OUT/proof/candidate-all-implementations.debug",
-];
+const P8_RETAINED_RELATIVE_PATHS: [&str; 1] =
+    ["fix20-reissued/address07/OUT/proof/candidate-all-implementations.debug"];
 
 fn p8_map_retained_evidence_path(
     original: &std::path::Path,
@@ -87,6 +84,10 @@ fn p8_retained_evidence_resolver_controls() {
         assert!(p8_map_retained_evidence_path(&original, Some(&mapped)).is_err());
     }
     for foreign in [
+        format!("{P8_HISTORICAL_PREFIX}/fix20-reissued/OUT/baseline-ordered874.effect"),
+        format!(
+            "{P8_HISTORICAL_PREFIX}/fix20-reissued/rounder-factor10/OUT/proof/candidate-all-implementations.debug"
+        ),
         format!("/foreign/{}", P8_RETAINED_RELATIVE_PATHS[0]),
         format!("{P8_HISTORICAL_PREFIX}/foreign.effect"),
         format!(
@@ -106,8 +107,31 @@ fn p8_retained_evidence_resolver_controls() {
         );
     }
     eprintln!(
-        "P8_RETAINED_RESOLVER_CONTROLS actual_inputs=3 fallback=true exact_binding=true foreign_prefix_suffix_traversal_rejected=true missing_root_input_rejected=true global_environment_mutated=false"
+        "P8_RETAINED_RESOLVER_CONTROLS actual_inputs=1 fallback=true exact_binding=true retired_and_foreign_paths_rejected=true missing_root_input_rejected=true global_environment_mutated=false"
     );
+}
+
+fn assert_p8_frozen_snapshot(relative: &str, actual: &str) {
+    use std::io::Read as _;
+    use std::path::Path;
+
+    // Cargo runs integration tests from the package root.
+    let path = Path::new("tests/fixtures/p8").join(relative);
+    let mut file = std::fs::File::open(&path)
+        .unwrap_or_else(|error| panic!("read-only frozen fixture {}: {error}", path.display()));
+    let before = file.metadata().unwrap();
+    assert!(before.is_file(), "frozen fixture must be a regular file");
+    let mut text = String::new();
+    file.read_to_string(&mut text).unwrap();
+    let after = std::fs::metadata(&path).expect("frozen fixture still exists");
+    assert_eq!(
+        (after.len(), after.modified().unwrap()),
+        (before.len(), before.modified().unwrap())
+    );
+    let (_, expected) = text
+        .split_once("\n\n")
+        .expect("frozen fixture provenance header");
+    assert_eq!(actual, expected, "frozen P8 fixture {relative}");
 }
 
 fn field(value: &Value, name: &str) -> Value {
@@ -4578,44 +4602,16 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
         vm::SourcePlugin::parse_source(&JAVASCRIPT_ES5_PLUGIN, source, &context)
             .expect("actual plugin and effective catalog")
     };
-    let ir = parse("Math.random();");
-    let bootstrap_id = id(&ir, "__compat_es5_intrinsic_bootstrap");
-    let bootstrap = &ir.function_impls[&bootstrap_id];
-    let bn = nodes(bootstrap);
-    let bc = bn.iter().filter(|e| matches!(e, E::Call(..))).count();
-    let evidence = std::path::PathBuf::from(std::env::var("TMPDIR").expect("assigned TMPDIR"))
-        .join("fix20-reissued/rounder-factor10/bootstrap-constant-attributes18/address21/OUT/captures");
-    let stage = if ir
-        .functions
-        .iter()
-        .any(|f| f.name == "__compat_es5_bootstrap_row_suffix")
-    {
-        "outlined"
-    } else {
-        "baseline"
-    };
-    // Preserve actual baseline IR before the intended missing-helper RED.
-    std::fs::write(
-        evidence.join(format!("fix17-{stage}-bootstrap.debug")),
-        format!("{bootstrap:#?}"),
-    )
-    .unwrap();
-    let mut schemas: Vec<_> = ir.struct_schemas.iter().collect();
-    schemas.sort_by_key(|(k, _)| *k);
-    std::fs::write(
-        evidence.join(format!("fix17-{stage}-metadata.debug")),
-        format!(
-            "{:?}\n{schemas:?}\n{:?}\n{:?}",
-            ir.host_api_metadata, ir.use_declarations, ir.implicit_extern_names
-        ),
-    )
-    .unwrap();
-    eprintln!(
-        "P8_SUFFIX_ACTUAL stage={stage} bootstrap_expr={} bootstrap_calls={bc}",
-        bn.len()
+    let actual_ir = parse("Math.random();");
+    let bootstrap_id = id(&actual_ir, "__compat_es5_intrinsic_bootstrap");
+    let actual_nodes = nodes(&actual_ir.function_impls[&bootstrap_id]);
+    let actual_counts = (
+        actual_nodes.len(),
+        actual_nodes
+            .iter()
+            .filter(|e| matches!(e, E::Call(..)))
+            .count(),
     );
-    let actual_counts = (bn.len(), bc);
-    let actual_ir = ir;
     let ir = p8_inverse_bootstrap_attributes(&actual_ir);
     let bootstrap = &ir.function_impls[&bootstrap_id];
     let bn = nodes(bootstrap);
@@ -5034,11 +5030,6 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
         (32257, 5957),
         "expanded inline AST inventory; helper ABI and ordered effects are checked separately"
     );
-    std::fs::write(
-        evidence.join("fix17-outlined-helper.debug"),
-        format!("{helper:#?}"),
-    )
-    .unwrap();
     let descriptor = parse("Object.getOwnPropertyDescriptor(Math,'PI');");
     let from = id(&descriptor, "__compat_es5_from_property_descriptor");
     let ds = id(&descriptor, "__compat_es5_bootstrap_row_suffix");
@@ -5065,8 +5056,12 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
 }
 
 mod p8_ascii_proof {
-    use super::p8_suffix_ir::{args, assign, get, id, unnum};
+    use super::{
+        assert_p8_frozen_snapshot,
+        p8_suffix_ir::{args, assign, get, id, same, unnum},
+    };
     use std::collections::BTreeMap;
+    use std::fmt::Write as _;
     use vm::{Expr as E, FrontendIr, Stmt as S};
 
     #[derive(Clone, Debug, PartialEq)]
@@ -5329,6 +5324,24 @@ mod p8_ascii_proof {
         let enter = id(ir, "__compat_es5_root_enter");
         let leave = id(ir, "__compat_es5_root_leave");
         let write = id(ir, "__compat_ref_write");
+        let frames: Vec<_> = body
+            .body_stmts
+            .iter()
+            .filter_map(|stmt| {
+                let S::Assign {
+                    index,
+                    expr: E::Call(target, ..),
+                    ..
+                } = stmt
+                else {
+                    return None;
+                };
+                (*target == enter).then_some(*index)
+            })
+            .collect();
+        let [_, stage] = frames.as_slice() else {
+            panic!("permanent and staging root frames")
+        };
         let mut actual = Trace::new(ir, *carrier);
         let mut inline = Trace::new(ir, *carrier);
         let mut sites = 0;
@@ -5374,6 +5387,13 @@ mod p8_ascii_proof {
             for (field, operand) in [("slot", &a[1]), ("generation", &a[2])] {
                 assert!(allocation_field(operand, field));
             }
+            same(&a[4], &E::Var(*stage));
+            // Error and TypeError names and the shared empty value use the
+            // secondary staging root. All other ASCII sites use entry zero.
+            same(
+                &a[5],
+                &E::Int(i64::from(matches!(text, "Error" | "TypeError" | ""))),
+            );
 
             // Replay the existing scalar UTF-16 layout, independently of the
             // Bytes helper's loop, index, Len and Get operands.
@@ -5437,6 +5457,23 @@ mod p8_ascii_proof {
         {
             assert_eq!(actual, expected, "ordered bootstrap event {ordinal}");
         }
+        // Keep lifecycle targets and all operands in order, including any
+        // direct root_write calls. node_publish carries the frame, entry, slot
+        // and generation for its inline root commit; the attribute snapshot
+        // also pins the order and operands of the writes inside that helper.
+        let mut ordered = String::new();
+        let mut seen_write = false;
+        for effect in &actual.effects {
+            if matches!(effect, Effect::Write { .. }) && std::mem::replace(&mut seen_write, true) {
+                ordered.push('\n');
+            } else if !ordered.is_empty() {
+                ordered.push_str(" | ");
+            }
+            write!(ordered, "{effect:?}").unwrap();
+        }
+        ordered.push('\n');
+        assert_eq!(ordered.lines().count(), 2114);
+        assert_p8_frozen_snapshot("bootstrap-ordered.effect", &ordered);
     }
 }
 
@@ -5920,335 +5957,6 @@ fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
     historical
 }
 
-mod p8_attribute_proof {
-    use vm::compiler::{ClosureExpr, MatchPattern};
-    use vm::{Expr as E, FrontendIr, Stmt as S};
-
-    // Core IR does not implement PartialEq. Compare its fields, not Debug
-    // output, and fail closed on any new shape in this source's implementations.
-    fn same_expr(a: &E, b: &E) {
-        match (a, b) {
-            (E::Null, E::Null) | (E::Unit, E::Unit) => {}
-            (E::Int(x), E::Int(y)) => assert_eq!(x, y),
-            (E::Float(x), E::Float(y)) => assert_eq!(x.to_bits(), y.to_bits()),
-            (E::Bool(x), E::Bool(y)) => assert_eq!(x, y),
-            (E::String(x), E::String(y)) => assert_eq!(x, y),
-            (E::Bytes(x), E::Bytes(y)) => assert_eq!(x, y),
-            (E::Var(x), E::Var(y)) | (E::MoveVar(x), E::MoveVar(y)) => assert_eq!(x, y),
-            (E::FunctionRef(x, s), E::FunctionRef(y, t)) => assert_eq!((x, s), (y, t)),
-            (E::Call(i, t, x, m, s), E::Call(j, u, y, n, r)) => {
-                assert_eq!((i, t, m, s), (j, u, n, r));
-                same_args(x, y);
-            }
-            (E::LocalCall(i, t, x, s), E::LocalCall(j, u, y, r)) => {
-                assert_eq!((i, t, s), (j, u, r));
-                same_args(x, y);
-            }
-            (E::Add(a, b), E::Add(x, y))
-            | (E::Sub(a, b), E::Sub(x, y))
-            | (E::Mul(a, b), E::Mul(x, y))
-            | (E::Div(a, b), E::Div(x, y))
-            | (E::Mod(a, b), E::Mod(x, y))
-            | (E::And(a, b), E::And(x, y))
-            | (E::Or(a, b), E::Or(x, y))
-            | (E::Eq(a, b), E::Eq(x, y))
-            | (E::Lt(a, b), E::Lt(x, y))
-            | (E::Gt(a, b), E::Gt(x, y)) => {
-                same_expr(a, x);
-                same_expr(b, y);
-            }
-            (E::Neg(x), E::Neg(y))
-            | (E::Not(x), E::Not(y))
-            | (E::Borrow(x), E::Borrow(y))
-            | (E::BorrowMut(x), E::BorrowMut(y))
-            | (E::ToOwned(x), E::ToOwned(y)) => same_expr(x, y),
-            (
-                E::IfElse {
-                    condition: c,
-                    then_expr: a,
-                    else_expr: b,
-                },
-                E::IfElse {
-                    condition: d,
-                    then_expr: x,
-                    else_expr: y,
-                },
-            ) => {
-                same_expr(c, d);
-                same_expr(a, x);
-                same_expr(b, y);
-            }
-            (E::Block { stmts: a, expr: x }, E::Block { stmts: b, expr: y }) => {
-                same_stmts(a, b);
-                same_expr(x, y);
-            }
-            (E::Closure(a), E::Closure(b)) => same_closure(a, b),
-            (
-                E::Match {
-                    value_slot: i,
-                    result_slot: j,
-                    value: v,
-                    arms: a,
-                    default: d,
-                },
-                E::Match {
-                    value_slot: k,
-                    result_slot: l,
-                    value: w,
-                    arms: b,
-                    default: e,
-                },
-            ) => {
-                assert_eq!((i, j, a.len()), (k, l, b.len()));
-                same_expr(v, w);
-                same_expr(d, e);
-                for ((p, x), (q, y)) in a.iter().zip(b) {
-                    use MatchPattern as P;
-                    match (p, q) {
-                        (P::Null, P::Null) | (P::None, P::None) => {}
-                        (P::Int(x), P::Int(y)) => assert_eq!(x, y),
-                        (P::String(x), P::String(y)) => assert_eq!(x, y),
-                        (P::Bytes(x), P::Bytes(y)) => assert_eq!(x, y),
-                        (P::SomeBinding(x), P::SomeBinding(y)) => assert_eq!(x, y),
-                        (P::Type(x), P::Type(y)) => {
-                            assert_eq!(std::mem::discriminant(x), std::mem::discriminant(y))
-                        }
-                        _ => panic!("changed match pattern: {p:?} vs {q:?}"),
-                    }
-                    same_expr(x, y);
-                }
-            }
-            (
-                E::ResultConstruct {
-                    ok: a,
-                    payload: x,
-                    result_schema: t,
-                    span: l,
-                    semantic_id: s,
-                },
-                E::ResultConstruct {
-                    ok: b,
-                    payload: y,
-                    result_schema: u,
-                    span: m,
-                    semantic_id: r,
-                },
-            ) => {
-                assert_eq!((a, t, l, s), (b, u, m, r));
-                same_expr(x, y);
-            }
-            (
-                E::ResultMatch {
-                    value: v,
-                    value_slot: i,
-                    ok_binding: o,
-                    ok_expr: a,
-                    err_binding: e,
-                    err_expr: b,
-                    scrutinee_schema: t,
-                    span: l,
-                    semantic_id: s,
-                },
-                E::ResultMatch {
-                    value: w,
-                    value_slot: j,
-                    ok_binding: p,
-                    ok_expr: x,
-                    err_binding: f,
-                    err_expr: y,
-                    scrutinee_schema: u,
-                    span: m,
-                    semantic_id: r,
-                },
-            ) => {
-                assert_eq!((i, o, e, t, l, s), (j, p, f, u, m, r));
-                same_expr(v, w);
-                same_expr(a, x);
-                same_expr(b, y);
-            }
-            _ => panic!("unproved expression pair: {a:?} vs {b:?}"),
-        }
-    }
-
-    fn same_args(a: &[E], b: &[E]) {
-        assert_eq!(a.len(), b.len());
-        for (a, b) in a.iter().zip(b) {
-            same_expr(a, b);
-        }
-    }
-
-    fn same_closure(a: &ClosureExpr, b: &ClosureExpr) {
-        assert_eq!(a.param_slots, b.param_slots);
-        assert_eq!(a.capture_copies, b.capture_copies);
-        same_expr(&a.body, &b.body);
-    }
-
-    fn same_stmts(a: &[S], b: &[S]) {
-        assert_eq!(a.len(), b.len());
-        for (a, b) in a.iter().zip(b) {
-            match (a, b) {
-                (
-                    S::Let {
-                        index: i,
-                        declared_schema: t,
-                        expr: a,
-                        line: l,
-                    },
-                    S::Let {
-                        index: j,
-                        declared_schema: u,
-                        expr: b,
-                        line: m,
-                    },
-                ) => {
-                    assert_eq!((i, t, l), (j, u, m));
-                    same_expr(a, b);
-                }
-                (
-                    S::Assign {
-                        index: i,
-                        kind: k,
-                        expr: a,
-                        line: l,
-                    },
-                    S::Assign {
-                        index: j,
-                        kind: h,
-                        expr: b,
-                        line: m,
-                    },
-                ) => {
-                    assert_eq!(
-                        (i, std::mem::discriminant(k), l),
-                        (j, std::mem::discriminant(h), m)
-                    );
-                    same_expr(a, b);
-                }
-                (S::Expr { expr: a, line: l }, S::Expr { expr: b, line: m }) => {
-                    assert_eq!(l, m);
-                    same_expr(a, b);
-                }
-                (
-                    S::While {
-                        condition: a,
-                        body: x,
-                        line: l,
-                    },
-                    S::While {
-                        condition: b,
-                        body: y,
-                        line: m,
-                    },
-                ) => {
-                    assert_eq!(l, m);
-                    same_expr(a, b);
-                    same_stmts(x, y);
-                }
-                (
-                    S::IfElse {
-                        condition: c,
-                        then_branch: a,
-                        else_branch: b,
-                        line: l,
-                    },
-                    S::IfElse {
-                        condition: d,
-                        then_branch: x,
-                        else_branch: y,
-                        line: m,
-                    },
-                ) => {
-                    assert_eq!(l, m);
-                    same_expr(c, d);
-                    same_stmts(a, x);
-                    same_stmts(b, y);
-                }
-                (
-                    S::ClosureLet {
-                        closure: a,
-                        expected_schema: t,
-                        line: l,
-                    },
-                    S::ClosureLet {
-                        closure: b,
-                        expected_schema: u,
-                        line: m,
-                    },
-                ) => {
-                    assert_eq!((t, l), (u, m));
-                    same_closure(a, b);
-                }
-                (S::Break { line: l }, S::Break { line: m }) => assert_eq!(l, m),
-                _ => panic!("unproved statement pair: {a:?} vs {b:?}"),
-            }
-        }
-    }
-
-    pub fn assert_only_attribute_leaves_restored(
-        actual: &FrontendIr,
-        historical: &mut FrontendIr,
-        bootstrap: u16,
-        suffix: u16,
-    ) {
-        // Refold exactly the three restored paths on each bootstrap suffix
-        // call. Any other inverse edit survives and must fail the comparison.
-        let body = historical.function_impls.get_mut(&bootstrap).unwrap();
-        let mut leaves = 0;
-        for stmt in &mut body.body_stmts {
-            let S::Assign {
-                expr: E::Call(i, _, args, _, _),
-                ..
-            } = stmt
-            else {
-                continue;
-            };
-            if *i != suffix {
-                continue;
-            }
-            let E::Div(packed, _) = &mut args[4] else {
-                panic!("packed Number")
-            };
-            let E::Add(_, flags) = packed.as_mut() else {
-                panic!("packed attributes")
-            };
-            let E::Add(w, tail) = flags.as_mut() else {
-                panic!("writable attribute")
-            };
-            let E::Add(en, c) = tail.as_mut() else {
-                panic!("enumerable/configurable attributes")
-            };
-            for (leaf, weight) in [(w, 1), (en, 2), (c, 4)] {
-                let E::IfElse {
-                    condition,
-                    then_expr,
-                    else_expr,
-                } = leaf.as_ref()
-                else {
-                    panic!("restored attribute leaf {leaves}");
-                };
-                let E::Bool(selected) = condition.as_ref() else {
-                    panic!("literal attribute guard")
-                };
-                assert!(matches!(then_expr.as_ref(), E::Int(n) if *n == weight));
-                assert!(matches!(else_expr.as_ref(), E::Int(0)));
-                **leaf = E::Int(if *selected { weight } else { 0 });
-                leaves += 1;
-            }
-        }
-        assert_eq!(leaves, 531);
-        assert_eq!(actual.functions, historical.functions);
-        assert_eq!(actual.function_impls.len(), historical.function_impls.len());
-        for (i, a) in &actual.function_impls {
-            let b = &historical.function_impls[i];
-            assert_eq!(a.param_slots, b.param_slots);
-            assert_eq!(a.capture_copies, b.capture_copies);
-            assert_eq!(a.body_expr_line, b.body_expr_line);
-            same_stmts(&a.body_stmts, &b.body_stmts);
-            same_expr(&a.body_expr, &b.body_expr);
-        }
-    }
-}
-
 #[test]
 fn p8_bootstrap_literal_attribute_flags_static_ir() {
     use p8_suffix_ir::*;
@@ -6339,13 +6047,15 @@ fn p8_bootstrap_literal_attribute_flags_static_ir() {
         ns.iter().filter(|e| matches!(e, E::IfElse { .. })).count(),
         354
     );
-    let mut historical = p8_inverse_bootstrap_attributes(&ir);
-    p8_attribute_proof::assert_only_attribute_leaves_restored(
-        &ir,
-        &mut historical,
-        bootstrap,
-        suffix,
-    );
+    use std::fmt::Write as _;
+    let historical = p8_inverse_bootstrap_attributes(&ir);
+    let implementations: std::collections::BTreeMap<_, _> =
+        historical.function_impls.iter().collect();
+    let mut snapshot = String::new();
+    for (id, body) in implementations {
+        writeln!(snapshot, "{id}: {body:?}").unwrap();
+    }
+    assert_p8_frozen_snapshot("attribute-implementations.debug", &snapshot);
     assert_eq!(
         nodes(&ir.function_impls[&bootstrap]).len(),
         25520,
