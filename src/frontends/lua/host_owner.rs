@@ -3961,6 +3961,22 @@ fn store_number_userdata(
     Ok(Value::Null)
 }
 
+/// `rawequal(table[key], id)` for one numeric key and one userdata local.
+///
+/// Lua compares identity, so two values of different types are unequal rather
+/// than an error. The admitted operand pair is one numeric index of a table
+/// local and one userdata local, and an admitted write can leave nil, a string,
+/// a table, or another userdata under that index. Each pair answers:
+///
+/// - no entry, a string, a table, a closure or a cell: `false`;
+/// - the same userdata identity: `true`;
+/// - a different userdata identity: `false`.
+///
+/// `LuaHeap::number_userdata` reports a stored table, closure or cell as
+/// `WrongKind` because it is a userdata-only reader. That error is the answer
+/// here and not a fault. A missing table handle, a stale generation or an
+/// out-of-range userdata local still faults: those are broken calls, not
+/// different values.
 fn userdata_rawequal_number(
     host: &HostContext<'_>,
     table: &Value,
@@ -3974,11 +3990,11 @@ fn userdata_rawequal_number(
         "userdata observation requires a live Lua table",
     )?;
     let local = checked_userdata_local(host, heap, id)?;
-    let edge = heap.number_userdata(table, key).map_err(heap_fault)?;
-    if let Some(edge) = edge {
-        heap.require_userdata(edge).map_err(heap_fault)?;
+    match heap.number_userdata(table, key) {
+        Ok(edge) => Ok(Value::Bool(edge == Some(local))),
+        Err(HeapError::WrongKind) => Ok(Value::Bool(false)),
+        Err(error) => Err(heap_fault(error)),
     }
-    Ok(Value::Bool(edge == Some(local)))
 }
 
 fn set_edge(
@@ -4066,13 +4082,18 @@ fn raw_get_object(host: &HostContext<'_>, owner: &Value, key: &Value) -> Result<
     }
 }
 
+/// `next(owner) == nil`, answered from the edge chain.
+///
+/// The question is about keys only: a table is empty exactly when it has no
+/// guest key, whatever class of value sits under those keys. Asking
+/// `next_guest` would decode the stored value, and a userdata, closure or cell
+/// edge faults that decode with `NextUnsupported`, "next key is not a guest
+/// key". This asks the heap's emptiness query instead, which walks the same
+/// chain and decodes nothing.
 fn next_is_empty(host: &HostContext<'_>, owner: &Value) -> Result<Value, VmError> {
     let heap = checked_heap(host)?;
     let owner = checked_object_operand(heap, owner, "next owner")?;
-    let empty = heap
-        .next_guest(owner, &Value::Null)
-        .map_err(heap_fault)?
-        .is_none();
+    let empty = heap.next_guest_empty(owner).map_err(heap_fault)?;
     Ok(Value::Bool(empty))
 }
 

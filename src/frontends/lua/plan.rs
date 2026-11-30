@@ -3795,36 +3795,34 @@ fn is_numeric_target(bindings: &[BindingPlan], target: &TargetPlan) -> bool {
         if is_table_local(bindings, table) && matches!(key.as_ref(), ExprPlan::Number { .. }))
 }
 
-/// The one named key `host_owner::set_edge` admits a number under.
-///
-/// The dispatcher's `__mode` arm and `LuaHeap::set_named_scalar`'s typed
-/// assertion both exist so a weak-mode field can hold a number. Refusing that
-/// write at plan time would refuse a form the runtime accepts, so the planner
-/// mirrors the exception instead of narrowing it.
-const WEAK_MODE_FIELD: &str = "__mode";
-
 /// The write forms `host_owner::set_edge` would fault on.
 ///
 /// The dispatcher keys a write by the runtime key value: a `Value::String`
 /// named key, a `Value::Float` numeric key, or an issued table object. A named
-/// key accepts a string, bool, nil or live table target, and a number only
-/// under `__mode`; a numeric key accepts a string, nil or live table target.
-/// A number or bool outside that set falls through to the dispatcher's last arm
-/// and faults with "edge target is not an admitted Lua value", so a plan that
-/// admitted it would be a sealed program the runtime rejects.
+/// key accepts a string, bool, nil or live table target; a numeric key accepts
+/// a string, nil or live table target. A number outside that set falls through
+/// to the dispatcher's last arm and faults with "edge target is not an admitted
+/// Lua value", and a bool at a numeric key faults the same way, so a plan that
+/// admitted either would be a sealed program the runtime rejects.
+///
+/// Every named key shares one rule, `__mode` included. The dispatcher still
+/// carries a float under `__mode`, but only so a *stored* numeric field 0 has a
+/// legal encoding: `LuaHeap::set_named_scalar` types that field as a scalar.
+/// The heap's mode parser reads a string and nothing else, so a guest write
+/// that stored a number there asked for a weak mode and silently did not get
+/// one. The write is refused by the ordinary named-key value rule, and the one
+/// value the parser reads, a string, stays admitted. The storage arm is the
+/// runtime's own typing, not permission for a guest form.
 ///
 /// A table-local index key is the object form and keeps the object arm's own
 /// rule, which the planner checks where it plans the key.
 fn edge_value_refusal(target: &TargetPlan, value: &ExprPlan) -> Option<&'static str> {
     let number = matches!(value, ExprPlan::Number { .. });
     let boolean = matches!(value, ExprPlan::Bool { .. });
-    fn named_key(name: &str, number: bool) -> Option<&'static str> {
-        (number && name != WEAK_MODE_FIELD).then_some("named key write does not admit a number")
-    }
     match target {
-        TargetPlan::Field { name, .. } => named_key(name, number),
+        TargetPlan::Field { .. } => number.then_some("named key write does not admit a number"),
         TargetPlan::Index { key, .. } => match key.as_ref() {
-            ExprPlan::String { value: name, .. } => named_key(name, number),
+            ExprPlan::String { .. } => number.then_some("named key write does not admit a number"),
             ExprPlan::Number { .. } if number => Some("numeric key write does not admit a number"),
             ExprPlan::Number { .. } if boolean => {
                 Some("numeric key write does not admit a boolean")
@@ -3936,6 +3934,184 @@ fn validate_block_exprs(
                 validate_block_exprs(unit, draft, body)?;
             }
             PlanStmt::Skipped { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+/// The value one binding can hold across this straight-line chunk.
+///
+/// The subset declares every local once, never reassigns a local name, and
+/// never copies a binding: `local b = a` is refused as a non-table initializer.
+/// A binding's class is therefore fixed by the initializer that declared it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldValue {
+    Table,
+    Scalar,
+}
+
+fn initializer_class(value: &ExprPlan) -> HeldValue {
+    match value {
+        ExprPlan::Table { .. } => HeldValue::Table,
+        _ => HeldValue::Scalar,
+    }
+}
+
+/// What the walk knows about one `owner[key]` object-key pair.
+#[derive(Clone, Copy)]
+struct ObjectKeyHold {
+    owner: BindingId,
+    key: BindingId,
+    /// The last write that is known to have run stored a table there.
+    may_hold_table: bool,
+}
+
+impl ObjectKeyHold {
+    /// Fold one write into the summary.
+    ///
+    /// A write that definitely ran replaces the pair's class: a table marks the
+    /// pair and a scalar clears it. A write inside the single-armed `if` body
+    /// may not have run, so a table there marks the pair and a scalar there
+    /// cannot clear an earlier table.
+    fn record(&mut self, table_value: bool, conditional: bool) {
+        if table_value {
+            self.may_hold_table = true;
+        } else if !conditional {
+            self.may_hold_table = false;
+        }
+    }
+}
+
+/// The value `owner[key]` may hold at one `rawget` site.
+///
+/// `host_owner::raw_get_object` can only return a Lua string or nil. A table
+/// stored under the object key reaches that match as an issued array and faults
+/// with "object rawget requires a Lua string or nil result". Relaxing the host
+/// would not help: the value still has to come back through
+/// `CompilerOp::ReturnScalar`, which accepts a scalar and nothing else. So the
+/// plan is refused here, where the write that put the table there is still
+/// visible.
+///
+/// One ordered walk of the chunk carries a summary of the object-key writes seen
+/// so far, keyed by the owner and key bindings. The summary records the last
+/// write at a pair, so it does tell a table value from a scalar at the same key:
+///
+/// - an unconditional write sets the pair to its value class, so
+///   `o[k] = v; o[k] = "s"` accepts the later `rawget(o, k)`;
+/// - a write inside the single-armed `if` body runs on one path only, so a
+///   table written there marks the pair and a scalar written there cannot clear
+///   it;
+/// - a write under another owner or another key binding is another object
+///   identity, and this subset cannot alias either: one binding is one table
+///   for its whole scope, and `local b = a` is refused. Such a write therefore
+///   neither marks nor clears the pair the rawget reads.
+///
+/// What it refuses conservatively: a table written at the pair inside an `if`
+/// body, even when the branch cannot be taken, because the summary does not
+/// evaluate the condition. Any write shape the summary does not model, such as
+/// a future aliasing form, would have to be added for it to stay exact. It is
+/// also a whole-pair refusal rather than a proof about the one execution that
+/// runs.
+fn validate_rawget_values(unit: &Unit<'_>, draft: &PlanDraft<'_>) -> Result<(), PlanError> {
+    let mut held = vec![HeldValue::Scalar; draft.bindings.len()];
+    let mut holds: Vec<ObjectKeyHold> = Vec::new();
+    scan_rawget_block(unit, draft, &draft.chunk, false, &mut held, &mut holds)
+}
+
+fn scan_rawget_block(
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
+    block: &BlockPlan,
+    conditional: bool,
+    held: &mut [HeldValue],
+    holds: &mut Vec<ObjectKeyHold>,
+) -> Result<(), PlanError> {
+    for stmt in &block.stmts {
+        match stmt {
+            PlanStmt::Local { binding, value, .. } => {
+                if let Some(slot) = held.get_mut(*binding) {
+                    *slot = initializer_class(value);
+                }
+            }
+            PlanStmt::Assign { target, value, .. } => {
+                let TargetPlan::Index { table, key, .. } = target else {
+                    continue;
+                };
+                let (
+                    ExprPlan::Local { binding: owner, .. },
+                    ExprPlan::Local {
+                        binding: key_binding,
+                        ..
+                    },
+                ) = (table.as_ref(), key.as_ref())
+                else {
+                    continue;
+                };
+                if !is_table_local(&draft.bindings, table) || !is_table_local(&draft.bindings, key)
+                {
+                    continue;
+                }
+                let table_value = match value {
+                    ExprPlan::Local { binding, .. } => {
+                        held.get(*binding) == Some(&HeldValue::Table)
+                    }
+                    // A table constructor cannot reach here: the object-key
+                    // value rule refuses it at the write. The arm keeps the
+                    // summary correct if that rule ever widens.
+                    value => initializer_class(value) == HeldValue::Table,
+                };
+                match holds
+                    .iter_mut()
+                    .find(|hold| hold.owner == *owner && hold.key == *key_binding)
+                {
+                    Some(hold) => hold.record(table_value, conditional),
+                    None => holds.push(ObjectKeyHold {
+                        owner: *owner,
+                        key: *key_binding,
+                        may_hold_table: table_value,
+                    }),
+                }
+            }
+            PlanStmt::Return { value, .. } => {
+                let ExprPlan::Call { span, site } = value else {
+                    continue;
+                };
+                let Some(planned) = draft.sites.get(*site as usize) else {
+                    continue;
+                };
+                if planned.decision.op() != BuiltinOp::RawGetObject {
+                    continue;
+                }
+                let [
+                    ExprPlan::Local { binding: owner, .. },
+                    ExprPlan::Local {
+                        binding: key_binding,
+                        ..
+                    },
+                ] = planned.args.as_slice()
+                else {
+                    continue;
+                };
+                if holds.iter().any(|hold| {
+                    hold.owner == *owner && hold.key == *key_binding && hold.may_hold_table
+                }) {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        *span,
+                        PlanErrorKind::UnsupportedCall {
+                            shape: "rawget key may hold a table value",
+                        },
+                    ));
+                }
+            }
+            PlanStmt::Do { block, .. } => {
+                scan_rawget_block(unit, draft, block, conditional, held, holds)?;
+            }
+            PlanStmt::If { body, .. } => {
+                scan_rawget_block(unit, draft, body, true, held, holds)?;
+            }
+            PlanStmt::Call { .. } | PlanStmt::Skipped { .. } => {}
         }
     }
     Ok(())
@@ -5128,6 +5304,7 @@ fn seal_draft(
 
     validate_site_references(unit, &draft, &[])?;
     validate_bindings(unit, &draft)?;
+    validate_rawget_values(unit, &draft)?;
     validate_sites_and_calls(unit, catalog, profile, &draft, None)?;
     validate_branch_structure(unit, &unit.chunk().body.stmts, BranchPolicy::SealedChunk)?;
 

@@ -2422,15 +2422,15 @@ fn named_key_number_write_is_refused_at_the_write_span() {
     });
 
     // The neighbouring value classes the dispatcher does accept still seal, so
-    // the refusal is about the value class and not about named writes. `__mode`
-    // is the one named key `set_edge` admits a number under, and the heap types
-    // that field as a scalar on purpose.
+    // the refusal is about the value class and not about named writes. The one
+    // value the heap's mode parser reads, a string, stays accepted; a number
+    // under `__mode` is refused by the same rule as every other named key.
     for accepted in [
         "local t = {}\nt.k = \"v\"\nreturn rawlen(t)\n",
         "local t = {}\nt.k = true\nreturn rawlen(t)\n",
         "local t = {}\nt.k = nil\nreturn rawlen(t)\n",
         "local t = {}\nlocal v = {}\nt.k = v\nreturn rawlen(t)\n",
-        "local t = {}\nt.__mode = 1\nreturn rawlen(t)\n",
+        "local t = {}\nt.__mode = \"k\"\nreturn rawlen(t)\n",
     ] {
         assert!(
             plan::seal_source(accepted, &catalog()).is_ok(),
@@ -2594,4 +2594,305 @@ fn userdata_write_receiver_is_refused_by_the_table_predicate() {
         span_of(source, "t[1] = original"),
         "{error}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// L. The three remaining source-reachable runtime faults.
+// ---------------------------------------------------------------------------
+
+/// Compile one strict program and run it to its single return value.
+fn run_value(source: &str) -> Value {
+    let program = compile_source(source);
+    let mut vm = bind_program(program, LuaCollection::Enabled);
+    assert_eq!(vm.run().expect("vm run"), VmStatus::Halted);
+    let [result] = vm.stack() else {
+        panic!("unexpected stack: {:?}", vm.stack());
+    };
+    result.clone()
+}
+
+fn assert_run_bool(source: &str, expected: bool) {
+    assert_eq!(run_value(source), Value::Bool(expected), "{source}");
+}
+
+/// `next(t) == nil` asks a question about keys. The runtime answered it by
+/// decoding the stored value too, and a userdata, closure or cell edge made that
+/// decode fail with "next key is not a guest key" — a sealed program the runtime
+/// rejected. Table and string values already decoded, so they are controls here.
+#[test]
+fn next_is_empty_does_not_decode_the_stored_value() {
+    let cases: [(&str, bool); 6] = [
+        // No entry at all.
+        ("local t = {}\nreturn next(t) == nil\n", true),
+        // One numeric entry whose value is a userdata handle.
+        (
+            "local t = {}\nlocal u = newproxy(false)\nt[1] = u\nreturn next(t) == nil\n",
+            false,
+        ),
+        // One numeric entry whose value is a table.
+        (
+            "local t = {}\nlocal h = {}\nt[1] = h\nreturn next(t) == nil\n",
+            false,
+        ),
+        // One numeric entry whose value is a string.
+        ("local t = {}\nt[1] = \"a\"\nreturn next(t) == nil\n", false),
+        // One named entry whose value is a string.
+        ("local t = {}\nt.k = \"a\"\nreturn next(t) == nil\n", false),
+        // The only key was cleared, so the table is empty again.
+        (
+            "local t = {}\nt[1] = \"a\"\nt[1] = nil\nreturn next(t) == nil\n",
+            true,
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_run_bool(source, expected);
+    }
+}
+
+/// `rawget(o, k)` can only carry a Lua string or nil back. A table stored under
+/// an object key makes the host fault, and relaxing the host would only move
+/// the failure into `ReturnScalar`, which accepts scalars. The planner refuses
+/// it instead, keyed on the one pair the runtime would read.
+#[test]
+fn rawget_of_a_table_value_is_refused_at_the_rawget_site() {
+    let source = "local o = {}\nlocal k = {}\nlocal v = {}\no[k] = v\nreturn rawget(o, k)\n";
+    let error = seal_refusal(source);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedCall {
+            shape: "rawget key may hold a table value"
+        },
+        "{error}"
+    );
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    let call = span_of(source, "rawget(o, k)");
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (call, call + 12),
+        "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "Validate refusal at bytes 55..67 (line 5, column 8): UnsupportedCall { shape: \"rawget key may hold a table value\" }"
+    );
+
+    // A table constructor at the object key never reaches this pass: the
+    // object-key value rule refuses the write itself, so a table *local* is the
+    // only way an admitted write can store a table there.
+    let literal = "local o = {}\nlocal k = {}\no[k] = {}\nreturn rawget(o, k)\n";
+    let error = seal_refusal(literal);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedExpression {
+            shape: "object-key value requires a string, nil or table local"
+        },
+        "{error}"
+    );
+
+    // A write inside the single-armed `if` body may or may not have run, so the
+    // pair may hold a table at the return and the summary keeps it refused.
+    let conditional = "local o = {}\nlocal k = {}\nlocal v = {}\nlocal e = {}\n\
+if next(e) == nil then o[k] = v end\nreturn rawget(o, k)\n";
+    let error = seal_refusal(conditional);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedCall {
+            shape: "rawget key may hold a table value"
+        },
+        "{error}"
+    );
+
+    // Neighbouring controls: the shapes whose stored value cannot be a table
+    // stay accepted at the same site, and each answers the value it stored.
+    for (accepted, expected) in [
+        // No write at the key at all.
+        (
+            "local o = {}\nlocal k = {}\nreturn rawget(o, k)\n",
+            Value::Null,
+        ),
+        // A string at the key.
+        (
+            "local o = {}\nlocal k = {}\no[k] = \"s\"\nreturn rawget(o, k)\n",
+            Value::string("s"),
+        ),
+        // A nil write removes the record.
+        (
+            "local o = {}\nlocal k = {}\no[k] = nil\nreturn rawget(o, k)\n",
+            Value::Null,
+        ),
+        // A table at a different object key.
+        (
+            "local o = {}\nlocal k = {}\nlocal j = {}\nlocal v = {}\no[j] = v\nreturn rawget(o, k)\n",
+            Value::Null,
+        ),
+        // A table later displaced by an unconditional string at the same key.
+        (
+            "local o = {}\nlocal k = {}\nlocal v = {}\no[k] = v\no[k] = \"s\"\nreturn rawget(o, k)\n",
+            Value::string("s"),
+        ),
+    ] {
+        assert!(
+            plan::seal_source(accepted, &catalog()).is_ok(),
+            "an accepted rawget was refused:\n{accepted}"
+        );
+        assert_eq!(run_value(accepted), expected, "{accepted}");
+    }
+}
+
+/// `rawequal` compares identity. A table value stored under the numeric index is
+/// simply a different value from the userdata, so the answer is `false`; the
+/// runtime rejected the program because it assumed a userdata edge.
+#[test]
+fn rawequal_of_a_non_userdata_edge_answers_false() {
+    let cases: [(&str, bool); 5] = [
+        // A table edge.
+        (
+            "local t = {}\nlocal h = {}\nlocal u = newproxy(false)\nt[1] = h\nreturn rawequal(t[1], u)\n",
+            false,
+        ),
+        // A string edge.
+        (
+            "local t = {}\nlocal u = newproxy(false)\nt[1] = \"s\"\nreturn rawequal(t[1], u)\n",
+            false,
+        ),
+        // No edge at all: nil is not the userdata.
+        (
+            "local t = {}\nlocal u = newproxy(false)\nreturn rawequal(t[1], u)\n",
+            false,
+        ),
+        // The same userdata.
+        (
+            "local t = {}\nlocal u = newproxy(false)\nt[1] = u\nreturn rawequal(t[1], u)\n",
+            true,
+        ),
+        // A different userdata.
+        (
+            "local t = {}\nlocal u = newproxy(false)\nlocal w = newproxy(false)\nt[1] = w\nreturn rawequal(t[1], u)\n",
+            false,
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_run_bool(source, expected);
+    }
+}
+
+/// The one named key the dispatcher carried a number under. The heap reads a
+/// string there and nothing else, so a numeric `__mode` was stored and never
+/// parsed: the write asked for a weak mode and silently did not get one. The
+/// named-key value rule now covers every named key, `__mode` included.
+#[test]
+fn numeric_mode_write_is_refused_at_the_write_span() {
+    let source = "local t = {}\nt.__mode = 1\nreturn rawlen(t)\n";
+    let error = seal_refusal(source);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedTarget {
+            shape: "named key write does not admit a number"
+        },
+        "{error}"
+    );
+    assert_eq!((error.span.start, error.span.end), (13, 21), "{error}");
+    assert_eq!(
+        error.to_string(),
+        "Plan refusal at bytes 13..21 (line 2, column 1): UnsupportedTarget { shape: \"named key write does not admit a number\" }"
+    );
+
+    // The bracket spelling names the same reserved field.
+    let bracket = "local t = {}\nt[\"__mode\"] = 1\nreturn rawlen(t)\n";
+    let error = seal_refusal(bracket);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedTarget {
+            shape: "named key write does not admit a number"
+        },
+        "{error}"
+    );
+
+    // The neighbouring mode values the heap does parse stay accepted.
+    for accepted in [
+        "local t = {}\nt.__mode = \"k\"\nreturn rawlen(t)\n",
+        "local t = {}\nt.__mode = \"\"\nreturn rawlen(t)\n",
+    ] {
+        assert!(
+            plan::seal_source(accepted, &catalog()).is_ok(),
+            "an accepted mode write was refused:\n{accepted}"
+        );
+    }
+}
+
+/// The six shapes the audit found, plus the inert numeric mode, in one place.
+///
+/// Every admitted shape must either be refused at plan time or answered with a
+/// value: a `.lua` file the CLI accepts may not fault for these reasons.
+#[test]
+fn admitted_surface_has_no_source_reachable_runtime_fault() {
+    #[derive(Clone, Copy)]
+    enum Expected {
+        Refused(&'static str),
+        Bool(bool),
+    }
+
+    let cases: [(&str, &str, Expected); 7] = [
+        (
+            "F1 named key writes a number",
+            "local t = {}\nt.k = 1\nreturn rawlen(t)\n",
+            Expected::Refused(
+                "UnsupportedTarget { shape: \"named key write does not admit a number\" }",
+            ),
+        ),
+        (
+            "F2 numeric key writes a number",
+            "local t = {}\nt[1] = 2\nreturn rawlen(t)\n",
+            Expected::Refused(
+                "UnsupportedTarget { shape: \"numeric key write does not admit a number\" }",
+            ),
+        ),
+        (
+            "F3 numeric key writes a boolean",
+            "local t = {}\nt[1] = true\nreturn rawlen(t)\n",
+            Expected::Refused(
+                "UnsupportedTarget { shape: \"numeric key write does not admit a boolean\" }",
+            ),
+        ),
+        (
+            "F4 next decodes a userdata value",
+            "local t = {}\nlocal u = newproxy(false)\nt[1] = u\nreturn next(t) == nil\n",
+            Expected::Bool(false),
+        ),
+        (
+            "F5 rawget returns a table value",
+            "local o = {}\nlocal k = {}\nlocal v = {}\no[k] = v\nreturn rawget(o, k)\n",
+            Expected::Refused("UnsupportedCall { shape: \"rawget key may hold a table value\" }"),
+        ),
+        (
+            "F6 rawequal meets a table value",
+            "local t = {}\nlocal h = {}\nlocal u = newproxy(false)\nt[1] = h\nreturn rawequal(t[1], u)\n",
+            Expected::Bool(false),
+        ),
+        (
+            "numeric __mode is stored but never parsed",
+            "local t = {}\nt.__mode = 1\nreturn rawlen(t)\n",
+            Expected::Refused(
+                "UnsupportedTarget { shape: \"named key write does not admit a number\" }",
+            ),
+        ),
+    ];
+
+    for (name, source, expected) in cases {
+        match expected {
+            Expected::Refused(kind) => {
+                let error = plan::seal_source(source, &catalog())
+                    .err()
+                    .unwrap_or_else(|| panic!("{name}: the source was sealed"));
+                let rendered = error.to_string();
+                assert!(
+                    rendered.ends_with(&format!(": {kind}")),
+                    "{name}: expected {kind}, got {rendered}"
+                );
+            }
+            Expected::Bool(value) => {
+                assert_eq!(run_value(source), Value::Bool(value), "{name}");
+            }
+        }
+    }
 }

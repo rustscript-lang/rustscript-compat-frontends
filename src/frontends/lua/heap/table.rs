@@ -863,6 +863,25 @@ impl EdgeKey {
             matches!(self, Self::Utf8(stored) if stored == name)
         }
     }
+
+    /// True when `next` can report this key as a guest key.
+    ///
+    /// This is the shape test behind [`LuaHeap::next_guest_empty`]: the mode
+    /// field, one UTF-8 name, one binary64 number, or one live table identity.
+    /// A reserved field, a closure or a userdata object key is not a guest
+    /// key. Nothing is decoded and no handle is read, so a stale key slot
+    /// answers from the recorded identity instead of erroring.
+    fn is_guest_key(&self) -> bool {
+        match self {
+            Self::Field(field) => *field == LuaHeap::MODE_FIELD,
+            Self::Utf8(_) | Self::Number(_) => true,
+            Self::Object {
+                kind: HandleKind::Table,
+                ..
+            } => true,
+            Self::Object { .. } => false,
+        }
+    }
 }
 
 /// Cursor for [`LuaHeap::next_guest`]. `None` at the call site means start.
@@ -3729,6 +3748,56 @@ impl LuaHeap {
         slot: u32,
         cursor: Option<NextCursor<'_>>,
     ) -> Result<Option<(Value, Value)>, HeapError> {
+        let Some(index) = self.scan_after(slot, cursor, |edge| !edge.value.is_cursor_gap())? else {
+            return Ok(None);
+        };
+        let edge = self.edge_slots[index as usize]
+            .edge
+            .as_ref()
+            .expect("owner chain holds an occupied record");
+        Ok(Some((
+            self.guest_key(&edge.key)?,
+            self.guest_edge_value(&edge.value)?,
+        )))
+    }
+
+    /// True when no entry `next` would report exists on this table.
+    ///
+    /// This is the emptiness half of [`Self::next_guest`], and it answers the
+    /// one question `next(t) == nil` asks: is there a guest key at all. It
+    /// reuses the same owner-chain walk and stops at the first record whose key
+    /// is a guest key and whose value is not a weak-cleared cursor gap. Neither
+    /// the key nor the value is decoded, so a userdata, table, closure or cell
+    /// value cannot decide the answer and cannot make it an error.
+    ///
+    /// A reserved field, a closure key, or a userdata key is not a guest key,
+    /// so a table that carries only those is empty: a guest program cannot
+    /// name them and Lua would not report them. The handle and its generation
+    /// are checked first, so a stale table is [`HeapError::StaleHandle`] rather
+    /// than empty.
+    pub fn next_guest_empty(&self, table: TableRef) -> Result<bool, HeapError> {
+        self.require_live(table)?;
+        Ok(self
+            .scan_after(table.slot(), None, |edge| {
+                edge.key.is_guest_key() && !edge.value.is_cursor_gap()
+            })?
+            .is_none())
+    }
+
+    /// The first record on `slot`'s owner chain, in chain order, that survives
+    /// the cursor and satisfies `keep`.
+    ///
+    /// One owner-chain walk. `cursor` names the record whose successors are
+    /// considered: `None` starts at the head, and a cursor that never matches
+    /// is [`HeapError::NextCursorMissing`]. `keep` sees the record and is the
+    /// only part of the query that differs between `next` and emptiness; no key
+    /// or value is decoded here.
+    fn scan_after(
+        &self,
+        slot: u32,
+        cursor: Option<NextCursor<'_>>,
+        keep: impl Fn(&Edge) -> bool,
+    ) -> Result<Option<u32>, HeapError> {
         let mut passed = cursor.is_none();
         let mut index = self
             .slots
@@ -3750,13 +3819,9 @@ impl LuaHeap {
                 }
                 continue;
             }
-            if edge.value.is_cursor_gap() {
-                continue;
+            if keep(edge) {
+                return Ok(Some(current));
             }
-            return Ok(Some((
-                self.guest_key(&edge.key)?,
-                self.guest_edge_value(&edge.value)?,
-            )));
         }
         if !passed {
             return Err(HeapError::NextCursorMissing);
