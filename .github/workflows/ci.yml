@@ -20,20 +20,68 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.99.1"
           components: rustfmt, clippy
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --workspace -- --test-threads=1
+        run: cargo test --locked --workspace -- --test-threads=1
       - name: CLI smoke
         run: |
-          cargo run --bin pd-vm-compat-run -- examples/example.js
-          cargo run --bin pd-vm-compat-run -- examples/example.lua
-          cargo run --bin pd-vm-compat-run -- --version
+          cargo run --locked --bin pd-vm-compat-run -- examples/example.js
+          cargo run --locked --bin pd-vm-compat-run -- --version
+
+  strict-cli:
+    name: Strict Lua CLI contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+      - name: Strict Lua file reaches the halt stack
+        run: |
+          set -euo pipefail
+          output="$(cargo run --locked --bin pd-vm-compat-run -- tests/fixtures/luajit/file-entry-weak-self-cycle.lua)"
+          printf '%s\n' "$output"
+          expected=$'vm halted\nstack: [Float(1.0)]'
+          if [[ "$output" != "$expected" ]]; then
+            echo "::error::strict fixture must print 'vm halted' followed by 'stack: [Float(1.0)]'" >&2
+            exit 1
+          fi
+      - name: Legacy Lua dialect is refused
+        run: |
+          set -uo pipefail
+          dir="$(mktemp -d)"
+          status=0
+          cargo run --locked --bin pd-vm-compat-run -- examples/example.lua >"$dir/stdout" 2>"$dir/stderr" || status=$?
+          if [[ "$status" -eq 0 ]]; then
+            echo "::error::examples/example.lua must be refused: it ends in a bare expression statement, which the strict planner rejects as a non-chain call expression" >&2
+            exit 1
+          fi
+          if [[ "$status" -ne 1 ]]; then
+            echo "::error::examples/example.lua exited with $status, expected 1" >&2
+            exit 1
+          fi
+          if [[ -s "$dir/stdout" ]]; then
+            echo "::error::a refused run must not write to stdout" >&2
+            cat "$dir/stdout" >&2
+            exit 1
+          fi
+          if ! grep -q "non-chain call expression" "$dir/stderr"; then
+            echo "::error::refusal is not the strict planner rejection of the bare expression statement" >&2
+            cat "$dir/stderr" >&2
+            exit 1
+          fi
+          if ! grep -q "examples/example.lua:" "$dir/stderr"; then
+            echo "::error::refusal diagnostic does not name examples/example.lua" >&2
+            cat "$dir/stderr" >&2
+            exit 1
+          fi
 
   binaries:
     name: pd-vm-compat-run (${{ matrix.os }})
