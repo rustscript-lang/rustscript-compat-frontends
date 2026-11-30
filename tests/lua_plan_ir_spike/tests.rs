@@ -881,6 +881,41 @@ fn bounded_while_seal_rejects_a_forged_nonprogressing_increment() {
 }
 
 #[test]
+fn ignored_slot_seal_names_the_while_owner_at_the_later_discard() {
+    let source = "local t = {}\nlocal n = 0\nwhile n < 3 do n = n + 1 end\nsetmetatable(t, t)\nrawlen(t)\nreturn n\n";
+    assert_eq!(run_value(source), Value::Float(3.0));
+    let error = corruption_error(source, plan::DraftCorruption::MoveDiscardIntoWhile);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedStatement {
+            shape: "discarded value after a while body that owns the ignored slot"
+        },
+        "{error}"
+    );
+    let later_discard = span_of(source, "rawlen(t)");
+    assert_eq!((error.span.start, error.span.end), (later_discard, later_discard + 9));
+}
+
+#[test]
+fn ignored_slot_while_source_still_refuses_the_body_shape_first() {
+    let source = "local t = {}\nlocal n = 0\nwhile n < 3 do\n  n = n + 1\n  setmetatable(t, t)\nend\nrawlen(t)\nreturn n\n";
+    // Until the loop body widens, only a forged draft can reach the ignored-slot
+    // rule for this layout. Source admission refuses the extra call first.
+    assert_refusal(source, |error| {
+        assert_eq!(error.phase, Phase::Plan, "{error}");
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedStatement {
+                shape: "call in while body"
+            },
+            "{error}"
+        );
+        let extra_call = span_of(source, "setmetatable(t, t)");
+        assert_eq!((error.span.start, error.span.end), (extra_call, extra_call + 18));
+    });
+}
+
+#[test]
 fn bounded_while_refuses_unproved_loops_at_the_offending_span() {
     let prefix = "local n = 0\n";
     let loop_stmt = "while n < 3 do n = n + 1 end";
@@ -1354,6 +1389,16 @@ fn one_armed_if_refuses_a_body_that_owns_the_shared_ignored_slot() {
         "two bindings plus one ignored slot"
     );
     run_program(compile_source(sealed), LuaCollection::Enabled, 0);
+}
+
+#[test]
+fn ignored_slot_admits_discards_dominated_by_the_first() {
+    for source in [
+        "local t = {}\nif 1 < 2 then\n  rawlen(t)\n  rawlen(t)\nend\nreturn rawlen(t)\n",
+        "local t = {}\nrawlen(t)\nif 1 < 2 then\n  rawlen(t)\nend\nreturn rawlen(t)\n",
+    ] {
+        assert_eq!(run_value(source), Value::Float(0.0), "{source}");
+    }
 }
 
 /// `break` never reaches the planner: the analysis stage already refuses a

@@ -1984,25 +1984,49 @@ fn build_draft<'u>(
     let mut planner = Planner::new(unit, catalog, profile, max_roots);
     let chunk = planner.plan_block(&unit.chunk().body, true)?;
     prove_bounded_while(unit, &chunk, Phase::Plan)?;
-    // The shared ignored slot is declared where the first discarded value is
-    // emitted. A branch body owns its own statement buffer, so a declaration
-    // inside that buffer is not definite on the fall-through path: a later
-    // discarded value would assign a slot the outer path never declared.
-    // Refuse that shape here instead of sealing a plan the Core compiler must
-    // reject with a definite-declaration error.
-    if let Some(span) = conditional_ignored_slot_declaration(&chunk) {
-        return Err(planner.unsupported_stmt(
-            span,
-            "discarded value after an if body that owns the ignored slot",
-        ));
-    }
+    validate_ignored_slot_declaration(unit, &chunk, Phase::Plan)?;
     Ok(planner.into_draft(chunk))
 }
 
-/// `Some(span)` when the first discarded value is declared inside an `if` body
-/// and a later discarded value lands on a different control-flow path.
-fn conditional_ignored_slot_declaration(block: &BlockPlan) -> Option<ast::Span> {
-    fn collect(block: &BlockPlan, branch: Option<u32>, out: &mut Vec<(ast::Span, Option<u32>)>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IgnoredSlotOwner {
+    If(ast::Span),
+    While(ast::Span),
+}
+
+fn validate_ignored_slot_declaration(
+    unit: &Unit<'_>,
+    block: &BlockPlan,
+    phase: Phase,
+) -> Result<(), PlanError> {
+    let Some((span, owner)) = conditional_ignored_slot_declaration(block) else {
+        return Ok(());
+    };
+    let shape = match owner {
+        IgnoredSlotOwner::If(_) => "discarded value after an if body that owns the ignored slot",
+        IgnoredSlotOwner::While(_) => {
+            "discarded value after a while body that owns the ignored slot"
+        }
+    };
+    Err(error(
+        unit,
+        phase,
+        span,
+        PlanErrorKind::UnsupportedStatement { shape },
+    ))
+}
+
+/// The first discard declares the shared slot; later discards assign it.
+/// A declaration inside a conditional body is not definite on fall-through.
+/// Report the first discard on a different path and the body that owns the slot.
+fn conditional_ignored_slot_declaration(
+    block: &BlockPlan,
+) -> Option<(ast::Span, IgnoredSlotOwner)> {
+    fn collect(
+        block: &BlockPlan,
+        owner: Option<IgnoredSlotOwner>,
+        out: &mut Vec<(ast::Span, Option<IgnoredSlotOwner>)>,
+    ) {
         for stmt in &block.stmts {
             match stmt {
                 // Every `Assign` carries a host call edge (`SetEdge` or
@@ -2014,12 +2038,15 @@ fn conditional_ignored_slot_declaration(block: &BlockPlan) -> Option<ast::Span> 
                 // assign variants would silently claim the ignored slot here,
                 // which is why they stay separate.
                 PlanStmt::Assign { span, .. } | PlanStmt::Call { span, .. } => {
-                    out.push((*span, branch));
+                    out.push((*span, owner));
                 }
                 PlanStmt::SetLocal { .. } => {}
-                PlanStmt::Do { block, .. } => collect(block, branch, out),
-                PlanStmt::If { span, body, .. } | PlanStmt::While { span, body, .. } => {
-                    collect(body, Some(span.start), out);
+                PlanStmt::Do { block, .. } => collect(block, owner, out),
+                PlanStmt::If { span, body, .. } => {
+                    collect(body, Some(IgnoredSlotOwner::If(*span)), out);
+                }
+                PlanStmt::While { span, body, .. } => {
+                    collect(body, Some(IgnoredSlotOwner::While(*span)), out);
                 }
                 PlanStmt::Local { .. } | PlanStmt::Return { .. } | PlanStmt::Skipped { .. } => {}
             }
@@ -2034,8 +2061,8 @@ fn conditional_ignored_slot_declaration(block: &BlockPlan) -> Option<ast::Span> 
     discards
         .iter()
         .skip(1)
-        .find(|(_, branch)| *branch != Some(declared_in))
-        .map(|(span, _)| *span)
+        .find(|(_, owner)| *owner != Some(declared_in))
+        .map(|(span, _)| (*span, declared_in))
 }
 
 impl<'a, 'u> Planner<'a, 'u> {
@@ -6757,6 +6784,9 @@ fn seal_draft(
         ));
     }
 
+    // Check slot definiteness independently, before the current loop-body
+    // restriction can mask a cross-path discard in a draft.
+    validate_ignored_slot_declaration(unit, &draft.chunk, Phase::Validate)?;
     prove_bounded_while(unit, &draft.chunk, Phase::Validate)?;
     validate_site_references(unit, &draft, &[])?;
     validate_bindings(unit, &draft, BindingCoverage::WholeChunk)?;
@@ -6921,6 +6951,9 @@ pub enum DraftCorruption {
     // every budget counter are unchanged; only the statement's position
     // relative to the branch end moves.
     MoveIfBodyTailAfterIf,
+    // Move the first discard after the while into its body, leaving the
+    // second discard on the fall-through path.
+    MoveDiscardIntoWhile,
     // Give one live collection root the userdata class, with its span,
     // visibility and the site's root array left as planned: a handle where a
     // table was. The planner refuses this shape at source time, so only a
@@ -7340,6 +7373,19 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                 binding: target,
                 use_span: span,
             };
+        }
+        DraftCorruption::MoveDiscardIntoWhile => {
+            let stmts = &mut draft.chunk.stmts;
+            let index = stmts
+                .iter()
+                .position(|stmt| matches!(stmt, PlanStmt::While { .. }))
+                .expect("fixture while statement");
+            let moved = stmts.remove(index + 1);
+            assert!(matches!(moved, PlanStmt::Call { .. }));
+            let PlanStmt::While { body, .. } = &mut stmts[index] else {
+                unreachable!();
+            };
+            body.stmts.push(moved);
         }
         DraftCorruption::MoveIfBodyTailAfterIf => {
             let index = draft
