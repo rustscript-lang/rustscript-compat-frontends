@@ -100,6 +100,18 @@ pub enum PlanErrorKind {
         ast_shape: String,
         plan_shape: String,
     },
+    /// An `if` reached the seal with more than one arm. The parser folds every
+    /// `elseif` into `arms`, so this covers both a second `then` and any
+    /// `elseif`; the plan form carries exactly one arm.
+    BranchArmCount {
+        arms: usize,
+    },
+    /// An `if` reached the seal with an `else` body. The plan form has none.
+    BranchElseBody,
+    /// An arm's condition is not the sealed `call == nil` form.
+    BranchCondition {
+        shape: &'static str,
+    },
     DuplicateSite {
         site: SiteId,
     },
@@ -2954,7 +2966,25 @@ enum NodeKind {
     FieldIndex,
     FieldName,
     FieldItem,
+    /// Shape-only boundary closing a nested statement block. Both walkers push
+    /// it after the block's last node, so a statement's position relative to
+    /// the block end is compared instead of a flat, boundary-free node list.
+    /// It is not a planned node (`counted_nodes` excludes it), so the
+    /// `ast_nodes`/`plan_nodes` cap arithmetic is unchanged, and it never
+    /// reaches `emit.rs` or the VMBC.
+    ///
+    /// The mechanism is per-block, not per-`if`: the next admitted nested form
+    /// (`while`) pushes the same sentinel after its body without a new rule.
+    BlockEnd,
     AstOther(&'static str),
+}
+
+impl NodeKind {
+    /// Boundary entries delimit a block in the shape vectors but are not AST
+    /// or plan nodes. Everything that counts nodes must skip them.
+    fn is_block_end(&self) -> bool {
+        matches!(self, Self::BlockEnd)
+    }
 }
 
 fn ast_block_shape(block: &ast::Block, out: &mut Vec<(NodeKind, ast::Span)>) {
@@ -2994,15 +3024,19 @@ fn ast_block_shape(block: &ast::Block, out: &mut Vec<(NodeKind, ast::Span)>) {
             ast::Stmt::Do { span, body } => {
                 out.push((NodeKind::StmtDo, *span));
                 ast_block_shape(body, out);
+                out.push((NodeKind::BlockEnd, *span));
             }
             // The descent through an `if` is the whole point of this stage: a
             // flat statement list that skips the body would still match a plan
             // walk that skips it too, leaving the sealer blind to the branch.
+            // The `BlockEnd` entry closes each arm so a statement moved past
+            // the end of the arm cannot match a plan that kept it inside.
             ast::Stmt::If { span, arms, .. } => {
                 out.push((NodeKind::StmtIf, *span));
                 for arm in arms {
                     ast_expr_shape(&arm.cond, out);
                     ast_block_shape(&arm.body, out);
+                    out.push((NodeKind::BlockEnd, *span));
                 }
             }
             other => out.push((NodeKind::AstOther("stmt"), stmt_span(other))),
@@ -3043,6 +3077,108 @@ fn nil_comparison(expr: &ast::Expr) -> Option<(ast::Span, &ast::Expr, ast::Span)
         return None;
     };
     Some((*span, base, *nil_span))
+}
+
+/// The seal's own branch-structure pass.
+///
+/// `validate_shape` is the wrong layer for this decision. It compares two
+/// already-flattened `(NodeKind, Span)` vectors position by position and never
+/// sees `else_body`, so "exactly one arm and no else" cannot be expressed
+/// there without inventing nodes the plan does not have. Arm count is a
+/// property of the AST alone, so the check belongs to the seal walk that still
+/// holds the AST. `seal_draft` runs it before building the shape vectors; the
+/// planner's own `else`/`elseif` refusals stay exactly where they are, which
+/// makes this an addition and not a replacement.
+fn validate_branch_structure(unit: &Unit<'_>) -> Result<(), PlanError> {
+    /// The sealed condition form: one direct `call` compared `==` against
+    /// `nil`. The call's identity (that it is the admitted `next` builtin and
+    /// not a shadowing name) is the site check's business; this pass proves
+    /// the syntactic shape survives independently of the plan.
+    fn condition_refusal(cond: &ast::Expr) -> Option<&'static str> {
+        let Some((_, lhs, _)) = nil_comparison(cond) else {
+            return Some("if condition is not an == against nil");
+        };
+        let ast::Expr::SuffixChain { steps, .. } = lhs else {
+            return Some("if condition is not a single direct call");
+        };
+        if matches!(
+            steps.as_slice(),
+            [ast::Suffix::Call {
+                args: ast::Args::List(_),
+                nav: false,
+                ..
+            }]
+        ) {
+            None
+        } else {
+            Some("if condition is not a single direct call")
+        }
+    }
+
+    fn walk_block(unit: &Unit<'_>, block: &ast::Block) -> Result<(), PlanError> {
+        for stmt in &block.stmts {
+            match stmt {
+                ast::Stmt::If {
+                    span,
+                    arms,
+                    else_body,
+                } => {
+                    // `elseif` is an extra arm in this AST, not a nested `if`
+                    // inside an `else`; the parser's `if_stmt` loop appends it
+                    // to `arms`. One arm therefore means "then and nothing
+                    // else", and any `else` must be reported separately.
+                    if arms.len() != 1 {
+                        return Err(error(
+                            unit,
+                            Phase::Validate,
+                            *span,
+                            PlanErrorKind::BranchArmCount { arms: arms.len() },
+                        ));
+                    }
+                    if else_body.is_some() {
+                        return Err(error(
+                            unit,
+                            Phase::Validate,
+                            *span,
+                            PlanErrorKind::BranchElseBody,
+                        ));
+                    }
+                    let [arm] = arms.as_slice() else {
+                        unreachable!("arm count checked above")
+                    };
+                    if let Some(shape) = condition_refusal(&arm.cond) {
+                        return Err(error(
+                            unit,
+                            Phase::Validate,
+                            arm.cond.span(),
+                            PlanErrorKind::BranchCondition { shape },
+                        ));
+                    }
+                    walk_block(unit, &arm.body)?;
+                }
+                ast::Stmt::Do { body, .. }
+                | ast::Stmt::While { body, .. }
+                | ast::Stmt::Repeat { body, .. }
+                | ast::Stmt::NumericFor { body, .. }
+                | ast::Stmt::GenericFor { body, .. } => walk_block(unit, body)?,
+                ast::Stmt::LocalFunction { func, .. } | ast::Stmt::Function { body: func, .. } => {
+                    walk_block(unit, &func.body)?
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    walk_block(unit, &unit.chunk().body)
+}
+
+#[cfg(test)]
+/// Test-only door to the exact pass `seal_draft` runs. `build_draft` refuses
+/// `else`/`elseif` before a draft exists, so the seal's independent check can
+/// only be exercised on the unit it actually inspects.
+pub(super) fn seal_branch_structure(unit: &Unit<'_>) -> Result<(), PlanError> {
+    validate_branch_structure(unit)
 }
 
 fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
@@ -3139,10 +3275,14 @@ fn plan_block_shape(
             }
             PlanStmt::Call { call, .. } => plan_expr_shape(call, draft, out)?,
             PlanStmt::Return { value, .. } => plan_expr_shape(value, draft, out)?,
-            PlanStmt::Do { block, .. } => plan_block_shape(block, draft, out)?,
+            PlanStmt::Do { block, .. } => {
+                plan_block_shape(block, draft, out)?;
+                out.push((NodeKind::BlockEnd, stmt.span()));
+            }
             PlanStmt::If { cond, body, .. } => {
                 plan_expr_shape(cond, draft, out)?;
                 plan_block_shape(body, draft, out)?;
+                out.push((NodeKind::BlockEnd, stmt.span()));
             }
             PlanStmt::Skipped { .. } => {}
         }
@@ -4568,6 +4708,17 @@ fn project_imports(
     Ok(imports)
 }
 
+/// Count the entries that are real AST or plan nodes. `BlockEnd` entries exist
+/// only in the shape vectors; charging them would drift `ast_nodes` and
+/// `plan_nodes` away from the planner's one-per-node counters, which are what
+/// the recount compares against.
+fn counted_nodes(shape: &[(NodeKind, ast::Span)]) -> usize {
+    shape
+        .iter()
+        .filter(|(kind, _)| !kind.is_block_end())
+        .count()
+}
+
 fn count_budget(
     unit: &Unit<'_>,
     draft: &PlanDraft<'_>,
@@ -4798,6 +4949,7 @@ fn seal_draft(
     validate_site_references(unit, &draft, &[])?;
     validate_bindings(unit, &draft)?;
     validate_sites_and_calls(unit, catalog, profile, &draft, None)?;
+    validate_branch_structure(unit)?;
 
     let mut ast_shape = Vec::new();
     ast_block_shape(&unit.chunk().body, &mut ast_shape);
@@ -4805,7 +4957,12 @@ fn seal_draft(
     plan_block_shape(&draft.chunk, &draft, &mut plan_shape)?;
     validate_shape(unit, &ast_shape, &plan_shape)?;
 
-    let actual = count_budget(unit, &draft, ast_shape.len(), plan_shape.len());
+    let actual = count_budget(
+        unit,
+        &draft,
+        counted_nodes(&ast_shape),
+        counted_nodes(&plan_shape),
+    );
     for (counter, planned, recounted) in [
         (
             "source_bytes",
@@ -4938,6 +5095,11 @@ pub enum DraftCorruption {
     FutureRoot,
     ExpiredRoot,
     OutOfRangeCall,
+    // Move the `if` body's last statement to immediately after the `if`, with
+    // every declaration left where it was. Node kinds, spans, call order and
+    // every budget counter are unchanged; only the statement's position
+    // relative to the branch end moves.
+    MoveIfBodyTailAfterIf,
 }
 
 #[cfg(test)]
@@ -5134,6 +5296,23 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                 assert!(site.call < len);
                 site.call = len;
             }
+        }
+        DraftCorruption::MoveIfBodyTailAfterIf => {
+            let index = draft
+                .chunk
+                .stmts
+                .iter()
+                .position(|stmt| matches!(stmt, PlanStmt::If { .. }))
+                .expect("fixture if statement");
+            let moved = match &mut draft.chunk.stmts[index] {
+                PlanStmt::If { body, .. } => body.stmts.pop().expect("fixture if body statement"),
+                _ => unreachable!(),
+            };
+            assert!(
+                matches!(moved, PlanStmt::Assign { .. }),
+                "fixture moves an assignment out of the branch"
+            );
+            draft.chunk.stmts.insert(index + 1, moved);
         }
     }
     TestDraft(draft)

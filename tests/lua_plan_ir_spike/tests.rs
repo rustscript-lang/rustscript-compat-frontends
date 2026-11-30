@@ -768,6 +768,25 @@ fn one_armed_if_emits_the_body_inside_the_branch() {
         "the body call is emitted exactly once"
     );
 
+    // The body's allocation (`local mode = {}`) must also sit inside the
+    // branch: `t`'s allocation precedes the condition, `mode`'s is the only
+    // table construction between the branch and its target.
+    let new_table = import_index(&program, catalogs::NEW_TABLE);
+    let allocations = sites(new_table);
+    assert_eq!(
+        allocations
+            .iter()
+            .filter(|ip| **ip > branch_ip && **ip < target)
+            .count(),
+        1,
+        "the body's allocation is inside the branch: {allocations:?}"
+    );
+    assert_eq!(
+        allocations.len(),
+        2,
+        "t and mode are the only tables constructed"
+    );
+
     // The condition and the terminal stay outside the branch.
     let next = import_index(&program, catalogs::NEXT);
     assert_eq!(
@@ -776,6 +795,11 @@ fn one_armed_if_emits_the_body_inside_the_branch() {
         "the condition is the last host call before the branch"
     );
     let raw_len = import_index(&program, catalogs::RAW_LEN);
+    assert_eq!(
+        sites(raw_len).len(),
+        1,
+        "the terminal raw_len call is emitted exactly once"
+    );
     assert!(
         sites(raw_len).into_iter().all(|ip| ip > target),
         "the terminal call follows the whole branch"
@@ -939,6 +963,117 @@ fn one_armed_if_break_is_refused_before_planning() {
         message,
         "resolve error: BreakOutsideLoop { span: Span { start: 38, end: 43 } }"
     );
+}
+
+/// The seal owns the branch boundary independently of the planner. This draft
+/// moves the body's last statement to immediately after the `if` while every
+/// declaration stays outside the branch, so node kinds, spans, call order and
+/// every budget counter are unchanged. `build_draft` never produces this
+/// draft; the test moves the statement through the same `DraftCorruption`
+/// seam as the other negative controls. Only a boundary in the shape vectors
+/// can tell the two positions apart.
+#[test]
+fn one_armed_if_seal_refuses_a_statement_moved_out_of_the_branch() {
+    let source = "local t = {}\nlocal held = {}\nt[1] = held\nif next(t) == nil then\n  local mode = {}\n  setmetatable(t, mode)\n  t[2] = held\nend\nreturn rawlen(t)\n";
+
+    // Control: untouched, the same source plans and seals.
+    let unit = analyzed(source);
+    let draft = plan::plan(&unit, &catalog(), profile()).expect("control draft");
+    plan::validate_plan(&unit, &catalog(), profile(), draft).expect("control seals");
+
+    let error = corruption_error(source, plan::DraftCorruption::MoveIfBodyTailAfterIf);
+    let PlanErrorKind::ShapeMismatch {
+        ast_shape,
+        plan_shape,
+    } = &error.kind
+    else {
+        panic!("expected the boundary to break the shape, got {error}");
+    };
+    assert!(
+        ast_shape.starts_with("StmtAssign@"),
+        "the AST still has the store inside the arm: {error}"
+    );
+    assert!(
+        plan_shape.starts_with("BlockEnd@"),
+        "the plan reports the branch end where the store now sits: {error}"
+    );
+    assert_eq!(
+        error.span.start,
+        span_of(source, "t[2] = held"),
+        "the refusal points at the moved statement: {error}"
+    );
+}
+
+/// The seal checks the arm structure from the AST alone. `build_draft` refuses
+/// `else` and `elseif` before a draft exists, so the only way to exercise the
+/// seal's own pass is to run the exact function `seal_draft` calls on the unit
+/// it inspects. The planner's refusals keep their own messages; this proves
+/// the seal would refuse the same shape without them.
+#[test]
+fn one_armed_if_seal_checks_arm_structure_on_the_ast() {
+    let prelude = "local t = {}\n";
+
+    // `elseif` is folded into the arm vector by the parser, so a second arm is
+    // how the seal sees it.
+    let with_elseif = format!(
+        "{prelude}if next(t) == nil then\n  local mode = {{}}\nelseif next(t) == nil then\n  local other = {{}}\nend\n"
+    );
+    let error = plan::seal_branch_structure(&analyzed(&with_elseif))
+        .expect_err("the seal accepted an elseif");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::BranchArmCount { arms: 2 },
+        "{error}"
+    );
+    assert_eq!(
+        error.span.start,
+        span_of(&with_elseif, "if next(t)"),
+        "{error}"
+    );
+
+    let with_else = format!(
+        "{prelude}if next(t) == nil then\n  local mode = {{}}\nelse\n  local other = {{}}\nend\n"
+    );
+    let error =
+        plan::seal_branch_structure(&analyzed(&with_else)).expect_err("the seal accepted an else");
+    assert_eq!(error.kind, PlanErrorKind::BranchElseBody, "{error}");
+    assert_eq!(
+        error.span.start,
+        span_of(&with_else, "if next(t)"),
+        "{error}"
+    );
+
+    // The pass descends into nested blocks, not just the chunk body.
+    let nested = format!(
+        "{prelude}do\n  if next(t) == nil then\n    local mode = {{}}\n  else\n    local other = {{}}\n  end\nend\n"
+    );
+    let error = plan::seal_branch_structure(&analyzed(&nested))
+        .expect_err("the seal accepted a nested else");
+    assert_eq!(error.kind, PlanErrorKind::BranchElseBody, "{error}");
+    assert_eq!(error.span.start, span_of(&nested, "if next(t)"), "{error}");
+
+    // A condition that is not a nil comparison and one that is not a direct
+    // call are distinct refusals. `rawlen(t) == nil` is syntactically a call
+    // compared against nil, so this form check admits it on purpose: proving
+    // `rawlen` is not `next` is the site decision's job.
+    for (condition, shape) in [
+        ("true", "if condition is not an == against nil"),
+        ("t == nil", "if condition is not a single direct call"),
+    ] {
+        let source = format!("{prelude}if {condition} then\n  local mode = {{}}\nend\n");
+        let error = plan::seal_branch_structure(&analyzed(&source)).unwrap_err();
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::BranchCondition { shape },
+            "{condition}: {error}"
+        );
+        assert_eq!(error.span.start, span_of(&source, condition), "{error}");
+    }
+
+    // The admitted witness passes the same pass unchanged.
+    let witness = "local t = {}\nif next(t) == nil then\n  local mode = {}\n  setmetatable(t, mode)\nend\nreturn rawlen(t)\n";
+    plan::seal_branch_structure(&analyzed(witness)).expect("the witness keeps its arm");
 }
 
 /// The admitted neighbour of the refusal above: a table-local key with a
