@@ -1656,3 +1656,149 @@ fn settled_fresh_reclaim_source_seal_requires_the_fifth_group() {
         Ok(_) => panic!("the stepped collection was sealed"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// K. User-visible diagnostics: one rendered shape, named planner seals, and
+// one admission message. Each assertion pins whole text, not a substring.
+// ---------------------------------------------------------------------------
+
+fn seal_refusal(source: &str) -> PlanError {
+    plan::seal_source(source, &catalog()).expect_err("the source was sealed")
+}
+
+/// `PlanError`'s Display is the only surface every planning refusal shares.
+/// Pin its phase word, exact byte range and kind once so a format change
+/// cannot ripple silently across every planning diagnostic.
+#[test]
+fn plan_error_display_pins_the_phase_bytes_and_kind() {
+    let source = "local weak = {}\nif true then\n  weak[1] = weak\nend\n";
+    let error = plan_error(source);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedStatement { shape: "if" },
+        "{error}"
+    );
+    assert_eq!((error.span.start, error.span.end), (16, 49), "{error}");
+    assert_eq!((error.line, error.column), (2, 1), "{error}");
+    assert_eq!(
+        error.to_string(),
+        "Plan refusal at bytes 16..49 (line 2, column 1): UnsupportedStatement { shape: \"if\" }"
+    );
+}
+
+/// The install path admits only a child body that ends in the `error(byte
+/// string, 0)` Result. A plain return reaches the finalizer check itself and
+/// must not be mistaken for the neighbouring payload refusal.
+#[test]
+fn finalizer_install_requires_the_sealed_result_error_body() {
+    let source = "local u = newproxy(true)\nlocal function check(proxy)\n    local t = {}\n    local other = newproxy(false)\n    t[1] = proxy\n    assert(rawequal(t[1], proxy))\n    return check\nend\nlocal mt = getmetatable(u)\nmt.__gc = check\nreturn";
+    let error = seal_refusal(source);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedStatement {
+            shape: "sealed userdata Result-error body"
+        },
+        "{error}"
+    );
+    assert_eq!((error.span.start, error.span.end), (57, 171), "{error}");
+    assert_eq!((error.line, error.column), (3, 5), "{error}");
+    assert_eq!(
+        error.to_string(),
+        "Plan refusal at bytes 57..171 (line 3, column 5): UnsupportedStatement { shape: \"sealed userdata Result-error body\" }"
+    );
+
+    // The neighbouring terminal check is a different message: the same body
+    // ending in `error` reaches the exact-payload refusal, not this one.
+    let payload = source.replace("    return check", "    error(\"boom\", 0)");
+    assert_ne!(payload, source);
+    let neighbouring = seal_refusal(&payload);
+    assert_eq!(
+        neighbouring.kind,
+        PlanErrorKind::UnsupportedStatement {
+            shape: "exact userdata finalizer error payload"
+        },
+        "{neighbouring}"
+    );
+}
+
+/// With the install present the child's Result payload must be exactly
+/// `[0, 255]`. Both a printable payload and the adjacent `\000\254` reach
+/// this check; only `\000\255` seals.
+#[test]
+fn finalizer_install_requires_the_exact_error_payload() {
+    let source = "local u = newproxy(true)\nlocal function check(proxy)\n    local t = {}\n    local other = newproxy(false)\n    t[1] = proxy\n    assert(rawequal(t[1], proxy))\n    error(\"boom\", 0)\nend\nlocal mt = getmetatable(u)\nmt.__gc = check\nreturn";
+    let error = seal_refusal(source);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedStatement {
+            shape: "exact userdata finalizer error payload"
+        },
+        "{error}"
+    );
+    assert_eq!((error.span.start, error.span.end), (57, 175), "{error}");
+    assert_eq!((error.line, error.column), (3, 5), "{error}");
+    assert_eq!(
+        error.to_string(),
+        "Plan refusal at bytes 57..175 (line 3, column 5): UnsupportedStatement { shape: \"exact userdata finalizer error payload\" }"
+    );
+
+    let adjacent = source.replace("error(\"boom\", 0)", "error(\"\\000\\254\", 0)");
+    assert_ne!(adjacent, source);
+    assert_eq!(
+        seal_refusal(&adjacent).kind,
+        PlanErrorKind::UnsupportedStatement {
+            shape: "exact userdata finalizer error payload"
+        }
+    );
+
+    // The accepted payload seals, so the refusal above is about the bytes and
+    // not about the terminal shape. A plain return is the different message.
+    let accepted = source.replace("error(\"boom\", 0)", "error(\"\\000\\255\", 0)");
+    assert_ne!(accepted, source);
+    assert!(
+        plan::seal_source(&accepted, &catalog()).is_ok(),
+        "the exact [0, 255] payload must seal"
+    );
+    let body = source.replace("    error(\"boom\", 0)", "    return check");
+    assert_ne!(body, source);
+    assert_eq!(
+        seal_refusal(&body).kind,
+        PlanErrorKind::UnsupportedStatement {
+            shape: "sealed userdata Result-error body"
+        }
+    );
+}
+
+/// An unclassified global `require` is refused by the natural-language
+/// admission table, before any plan exists. Pin its whole message and span.
+#[test]
+fn admission_refusal_pins_the_global_require_message() {
+    let source = "local spec = \"x\"\nrequire(spec)\n";
+    let error = plan::analyze(source).expect_err("the global require was admitted");
+    assert_eq!(error.phase, Phase::Analyze, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::Admission {
+            message: "global require call is not an import".to_string()
+        },
+        "{error}"
+    );
+    assert_eq!((error.span.start, error.span.end), (17, 30), "{error}");
+    assert_eq!((error.line, error.column), (2, 1), "{error}");
+    assert_eq!(
+        error.to_string(),
+        "Analyze refusal at bytes 17..30 (line 2, column 1): Admission { message: \"global require call is not an import\" }"
+    );
+
+    // A declared static import takes the earlier ImportRefused path, so this
+    // admission anchor is not satisfied by any import-shaped source.
+    let declared = "local probe = require(\"two words\")\n";
+    assert_eq!(
+        plan::analyze(declared)
+            .expect_err("the static import was admitted")
+            .kind,
+        PlanErrorKind::ImportRefused {
+            spec: "two words".to_string()
+        }
+    );
+}

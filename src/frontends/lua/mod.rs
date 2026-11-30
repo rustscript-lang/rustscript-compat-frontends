@@ -53,7 +53,7 @@ fn strict_plan(source: &str) -> Result<plan::PlannedUnit, ParseError> {
 #[cfg(not(test))]
 pub(super) fn lower_strict(source: &str) -> Result<FrontendIr, ParseError> {
     let plan = strict_plan(source)?;
-    emit::emit(&plan).map_err(|error| ParseError::at_line(1, error.to_string()))
+    emit::emit(&plan).map_err(|error| ParseError::new(error.to_string()))
 }
 
 #[cfg(not(test))]

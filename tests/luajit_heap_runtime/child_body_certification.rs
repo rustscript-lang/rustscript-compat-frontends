@@ -32,6 +32,9 @@ struct Stage {
     peer: u32,
     /// The `get_rooted_finalizer_metatable` import the child calls.
     getter: u16,
+    /// Whether this stage's certified completion site records a reclaim peer,
+    /// which the host allocates typed instead of as a bare child peer.
+    reclaims_peer: bool,
     /// The state the unchanged artifact already halts in.
     halt: &'static str,
     stack: HaltStack,
@@ -50,6 +53,7 @@ const CHILD_METATABLE_WRITE: Stage = Stage {
     param_slot: 2,
     peer: 4,
     getter: 10,
+    reclaims_peer: false,
     halt: "Completed",
     stack: HaltStack::Empty,
 };
@@ -59,6 +63,7 @@ const METATABLE_ROOT: Stage = Stage {
     param_slot: 3,
     peer: 5,
     getter: 12,
+    reclaims_peer: true,
     halt: "Retired",
     stack: HaltStack::Empty,
 };
@@ -68,6 +73,7 @@ const METATABLE_READ: Stage = Stage {
     param_slot: 3,
     peer: 5,
     getter: 12,
+    reclaims_peer: true,
     halt: "Retired",
     stack: HaltStack::RetainedUserdata,
 };
@@ -77,6 +83,7 @@ const SETTLED_FRESH_SELECT: Stage = Stage {
     param_slot: 3,
     peer: 5,
     getter: 12,
+    reclaims_peer: true,
     halt: "Retired",
     stack: HaltStack::Empty,
 };
@@ -86,6 +93,7 @@ const SETTLED_FRESH_HANDOFF: Stage = Stage {
     param_slot: 3,
     peer: 5,
     getter: 12,
+    reclaims_peer: true,
     halt: "FreshHandedOff",
     stack: HaltStack::Empty,
 };
@@ -323,7 +331,9 @@ fn refused_at_first_dispatch(label: &str, artifact: Program) {
     println!("{label}: refused at certification with {CHILD}");
 }
 
-/// The unchanged artifact still certifies and reaches its existing halt.
+/// The unchanged artifact still certifies and reaches its existing halt. The
+/// child's peer allocation is observed as the child produces it: alive, and a
+/// bare userdata with no typed token, before any later collection reclaims it.
 fn accepted_control(stage: &Stage) {
     let program = emitted(stage);
     let shape = child(&program, stage);
@@ -331,7 +341,33 @@ fn accepted_control(stage: &Stage) {
         program.constants[decode(&program)[shape.peer_ldc].addr()],
         Value::Float(f64::from(stage.peer))
     );
+    let peer_ip = decode(&program)[shape.peer + 1].ip;
     let mut vm = bind(program);
+    pause(&mut vm, peer_ip, 1);
+    let peer = {
+        let host = vm.host_context();
+        let peer = *host_owner::userdata_local_tokens(&host)
+            .get(&stage.peer)
+            .unwrap_or_else(|| panic!("{}: the child allocated its peer", stage.file));
+        let graph = host
+            .scope_state::<heap::LuaHeap>()
+            .expect("the child frame owns a heap");
+        assert!(
+            graph.userdata_alive(peer),
+            "{}: the child peer allocation came out alive",
+            stage.file
+        );
+        // A stage without a retirement suffix records only the certified
+        // `child_peer`; its allocation stays bare. A retirement stage records
+        // the same ordinal as `reclaim_peer`, which the host allocates typed.
+        assert_eq!(
+            graph.published_userdata_token(peer).is_ok(),
+            stage.reclaims_peer,
+            "{}: child_peer stays bare and reclaim_peer is typed",
+            stage.file
+        );
+        peer
+    };
     vm.recharge_fuel(4096).unwrap();
     assert_eq!(
         vm.run().unwrap(),
@@ -358,7 +394,10 @@ fn accepted_control(stage: &Stage) {
         }
     }
     assert_eq!(state(&mut vm), Some(stage.halt), "{}", stage.file);
-    println!("{}: certified and halted in {}", stage.file, stage.halt);
+    println!(
+        "{}: certified and halted in {}; peer {:?} was alive without a typed token",
+        stage.file, stage.halt, peer
+    );
 }
 
 #[test]
