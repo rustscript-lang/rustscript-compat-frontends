@@ -1048,16 +1048,19 @@ impl<'a> Emitter<'a> {
                 span,
                 cond,
                 body,
-                else_body: _,
+                else_body,
             } => {
-                // The condition emits no statement, and the body buffer
-                // stays branch-local.
                 let condition = self.emit_expr(cond)?;
                 let then_branch = self.capture_block(body)?;
+                let else_branch = else_body
+                    .as_ref()
+                    .map(|body| self.capture_block(body))
+                    .transpose()?
+                    .unwrap_or_default();
                 self.stmts.push(Stmt::IfElse {
                     condition,
                     then_branch,
-                    else_branch: Vec::new(),
+                    else_branch,
                     line: self.line(*span)?,
                 });
                 self.instructions = self.instructions.saturating_add(1);

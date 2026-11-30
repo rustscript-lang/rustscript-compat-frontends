@@ -1367,28 +1367,66 @@ fn one_armed_if_emits_the_body_inside_the_branch() {
     );
 }
 
-/// Every unmodelled shape is refused at plan time, before a plan exists.
 #[test]
-fn one_armed_if_refuses_else_and_elseif() {
-    let prelude = "local t = {}\n";
-    let with_else = format!(
-        "{prelude}if next(t) == nil then\n  local mode = {{}}\nelse\n  local other = {{}}\nend\n"
-    );
-    assert_refusal(&with_else, |error| {
-        assert_eq!(
-            error.kind,
-            PlanErrorKind::UnsupportedStatement {
-                shape: "if with else"
-            },
-            "{error}"
-        );
-        assert_eq!(error.span.start, span_of(&with_else, "if next(t)"));
-    });
+fn two_armed_if_accepts_empty_arms_and_a_next_condition() {
+    let source = "local t = {}\nlocal n = 0\nif next(t) == nil then n = n + 1 else end\nreturn n\n";
+    let plan = planned(source);
+    assert_eq!(plan.budget().call_sites, 1, "next is the only source call");
+    run_program(compile_source(source), LuaCollection::Enabled, 1);
 
-    let with_elseif = format!(
-        "{prelude}if next(t) == nil then\n  local mode = {{}}\nelseif next(t) == nil then\n  local other = {{}}\nend\n"
-    );
-    assert_refusal(&with_elseif, |error| {
+    let source = "local n = 0\nif n < 1 then else n = 1 end\nreturn n\n";
+    run_program(compile_source(source), LuaCollection::Enabled, 0);
+}
+
+#[test]
+fn two_armed_if_refuses_non_numeric_arm_statements() {
+    for (stmt, shape) in [
+        ("local other = {}", "local declaration in if/else arm"),
+        ("setmetatable(t, t)", "call in if/else arm"),
+        ("t[1] = t", "indexed assignment in if/else arm"),
+        ("t.key = t", "field assignment in if/else arm"),
+        ("if n < 1 then end", "nested if in if/else arm"),
+        ("return n", "return in if/else arm"),
+        ("n, n = 1, 2", "assignment width in if/else arm"),
+    ] {
+        for (then_arm, else_arm) in [(stmt, ""), ("", stmt)] {
+            let source = format!("local t = {{}}\nlocal n = 0\nif n < 1 then\n{then_arm}\nelse\n{else_arm}\nend\nreturn n\n");
+            assert_refusal(&source, |error| {
+                assert_eq!(error.kind, PlanErrorKind::UnsupportedStatement { shape }, "{error}");
+                assert_eq!(error.span.start, span_of(&source, stmt));
+            });
+        }
+    }
+
+    // Even a dominating discard does not permit calls in two-armed branches.
+    let source = "local t = {}\nsetmetatable(t, t)\nif next(t) == nil then\nsetmetatable(t, t)\nelse\nsetmetatable(t, t)\nend\n";
+    assert_refusal(source, |error| {
+        assert_eq!(error.kind, PlanErrorKind::UnsupportedStatement { shape: "call in if/else arm" });
+        assert_eq!(error.line, 4);
+    });
+}
+
+#[test]
+fn two_armed_if_seal_keeps_discard_ownership_arm_local() {
+    let source = "local t = {}\nif next(t) == nil then\nsetmetatable(t, t)\nsetmetatable(t, nil)\nend\n";
+    let error = corruption_error(source, plan::DraftCorruption::MoveIfDiscardToElse);
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedStatement { shape: "discarded value after an if body that owns the ignored slot" }, "{error}");
+    assert_eq!(error.span.start, span_of(source, "setmetatable(t, nil)"));
+}
+
+#[test]
+fn while_refuses_a_counter_write_in_else() {
+    let source = "local n = 0\nif n < 0 then else n = 2 end\nwhile n < 3 do n = n + 1 end\nreturn n\n";
+    assert_refusal(source, |error| {
+        assert_eq!(error.kind, PlanErrorKind::UnsupportedStatement { shape: "while counter permits no other write" }, "{error}");
+        assert_eq!(error.span.start, span_of(source, "n = 2"));
+    });
+}
+
+#[test]
+fn one_armed_if_refuses_elseif() {
+    let with_elseif = "local t = {}\nif next(t) == nil then\n  local mode = {}\nelseif next(t) == nil then\n  local other = {}\nend\n";
+    assert_refusal(with_elseif, |error| {
         assert_eq!(
             error.kind,
             PlanErrorKind::UnsupportedStatement {
@@ -1396,7 +1434,7 @@ fn one_armed_if_refuses_else_and_elseif() {
             },
             "{error}"
         );
-        assert_eq!(error.span.start, span_of(&with_elseif, "if next(t)"));
+        assert_eq!(error.span.start, span_of(with_elseif, "if next(t)"));
     });
 }
 
@@ -1607,26 +1645,15 @@ fn one_armed_if_seal_checks_arm_structure_on_the_ast() {
         "{error}"
     );
 
-    let with_else = format!(
-        "{prelude}if next(t) == nil then\n  local mode = {{}}\nelse\n  local other = {{}}\nend\n"
-    );
-    let error =
-        plan::seal_branch_structure(&analyzed(&with_else)).expect_err("the seal accepted an else");
-    assert_eq!(error.kind, PlanErrorKind::BranchElseBody, "{error}");
-    assert_eq!(
-        error.span.start,
-        span_of(&with_else, "if next(t)"),
-        "{error}"
-    );
-
-    // The pass descends into nested blocks, not just the chunk body.
-    let nested = format!(
-        "{prelude}do\n  if next(t) == nil then\n    local mode = {{}}\n  else\n    local other = {{}}\n  end\nend\n"
-    );
-    let error = plan::seal_branch_structure(&analyzed(&nested))
-        .expect_err("the seal accepted a nested else");
-    assert_eq!(error.kind, PlanErrorKind::BranchElseBody, "{error}");
-    assert_eq!(error.span.start, span_of(&nested, "if next(t)"), "{error}");
+    for prefix in ["", "do\n"] {
+        let suffix = if prefix.is_empty() { "" } else { "end\n" };
+        let source = format!("{prelude}{prefix}if next(t) == nil then else\nlocal other = {{}}\nend\n{suffix}");
+        let error = plan::seal_branch_structure(&analyzed(&source))
+            .expect_err("the seal admitted a local declaration in an else arm");
+        assert_eq!(error.phase, Phase::Validate, "{error}");
+        assert_eq!(error.kind, PlanErrorKind::UnsupportedStatement { shape: "local declaration in if/else arm" }, "{error}");
+        assert_eq!(error.span.start, span_of(&source, "local other"), "{error}");
+    }
 
     // A condition that is not a nil comparison and one that is not a direct
     // call are distinct refusals. `rawlen(t) == nil` is syntactically a call
@@ -1647,38 +1674,29 @@ fn one_armed_if_seal_checks_arm_structure_on_the_ast() {
         assert_eq!(error.span.start, span_of(&source, condition), "{error}");
     }
 
-    // Both admitted condition forms must pass the same structural check and
-    // neither may bypass it when the AST gains an unrepresented arm.
+    // Either admitted condition may have an empty else, but not an elseif.
     for condition in ["next(t) == nil", "0 < 3"] {
         let witness = format!("{prelude}if {condition} then\nend\n");
         plan::seal_branch_structure(&analyzed(&witness)).expect("the witness keeps its arm");
 
-        for (extra, kind) in [
-            ("else".to_string(), PlanErrorKind::BranchElseBody),
-            (format!("elseif {condition} then"), PlanErrorKind::BranchArmCount { arms: 2 }),
-        ] {
-            let source = format!("{prelude}if {condition} then\n{extra}\nend\n");
-            let error = plan::seal_branch_structure(&analyzed(&source)).unwrap_err();
-            assert_eq!(error.phase, Phase::Validate);
-            assert_eq!(error.kind, kind, "{source}");
-            assert_eq!(error.span.start, span_of(&source, "if "));
-        }
+        let source = format!("{prelude}if {condition} then else end\n");
+        plan::seal_branch_structure(&analyzed(&source)).expect("empty else is admitted");
+
+        let source = format!("{prelude}if {condition} then elseif {condition} then end\n");
+        let error = plan::seal_branch_structure(&analyzed(&source)).unwrap_err();
+        assert_eq!(error.phase, Phase::Validate);
+        assert_eq!(error.kind, PlanErrorKind::BranchArmCount { arms: 2 }, "{source}");
+        assert_eq!(error.span.start, span_of(&source, "if "));
     }
 }
 
-/// The producer is a second sealing entry: `producer::seal` plans the chunk
-/// prefix through `plan_stmt` and then builds a `PlannedUnit` directly, never
-/// entering `seal_draft`. A two-parameter local function selects this path, so
-/// the chunk-wide arm check that `seal_draft` runs does not cover the prefix.
-/// `PlanStmt::If` carries one then body and no `else`, so an AST `if` with an
-/// `else` in the prefix cannot be represented and its false-arm writes would be
-/// dropped. The seal must refuse that from the AST alone, at the `if` span,
-/// instead of relying on the planner's own `if with else` refusal.
+/// The producer bypasses `seal_draft` and keeps its own one-armed policy,
+/// even for a prefix that would be admitted as an ordinary strict chunk.
 #[test]
 fn producer_prefix_else_is_refused_by_the_seal_not_the_planner() {
     // Two parameters route `seal_source` to `producer::seal`, not the
     // one-parameter userdata seal.
-    let source = "local t = {}\nlocal held = {}\nif next(t) == nil then\n  t[1] = held\nelse\n  t[2] = held\nend\nlocal function produce(state, phase)\n  return state - phase, 99\nend\nlocal observed = produce(1, 2)\nreturn \"producer-prefix\"\n";
+    let source = "local t = {}\nif next(t) == nil then else end\nlocal function produce(state, phase)\n  return state - phase, 99\nend\nlocal observed = produce(1, 2)\nreturn \"producer-prefix\"\n";
     let error = seal_refusal(source);
     assert_eq!(
         error.kind,
@@ -3949,7 +3967,7 @@ fn numeric_key_number_write_is_stored_and_bool_stays_refused() {
 #[test]
 fn branch_structure_walk_descends_into_every_block_owning_statement() {
     let prelude = "local t = {}\n";
-    let arm = "  if next(t) == nil then\n    local a = {}\n  else\n    local b = {}\n  end\n";
+    let arm = "  if next(t) == nil then\n  else\n    local b = {}\n  end\n";
     let cases = [
         format!("{prelude}do\n{arm}end\n"),
         format!("{prelude}while true do\n{arm}end\n"),
@@ -3964,12 +3982,12 @@ fn branch_structure_walk_descends_into_every_block_owning_statement() {
             .expect_err("the walk skipped a nested else");
         assert_eq!(
             error.kind,
-            PlanErrorKind::BranchElseBody,
+            PlanErrorKind::UnsupportedStatement { shape: "local declaration in if/else arm" },
             "source:\n{source}\n{error}"
         );
         assert_eq!(
             error.span.start,
-            span_of(&source, "if next(t)"),
+            span_of(&source, "local b"),
             "source:\n{source}\n{error}"
         );
     }

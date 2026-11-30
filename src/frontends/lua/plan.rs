@@ -2485,14 +2485,14 @@ impl<'a, 'u> Planner<'a, 'u> {
                 arms,
                 else_body,
             } => {
-                if else_body.is_some() {
-                    return Err(self.unsupported_stmt(*span, "if with else"));
-                }
                 let [arm] = arms.as_slice() else {
                     return Err(self.unsupported_stmt(*span, "if with elseif"));
                 };
                 if self.if_depth > 0 {
                     return Err(self.unsupported_stmt(*span, "nested if"));
+                }
+                if let Some(else_body) = else_body {
+                    check_two_arm_statements(self.unit, &arm.body, else_body, Phase::Plan)?;
                 }
                 self.add_plan_node(*span)?;
                 // Plan the condition before the body's scope opens: the
@@ -2512,6 +2512,14 @@ impl<'a, 'u> Planner<'a, 'u> {
                 self.budget.add_block(self.profile.caps, *span, self.unit)?;
                 self.if_depth += 1;
                 let body = self.plan_block(&arm.body, false)?;
+                let else_body = else_body
+                    .as_ref()
+                    .map(|arm| {
+                        self.budget
+                            .add_block(self.profile.caps, arm.span, self.unit)?;
+                        self.plan_block(arm, false)
+                    })
+                    .transpose()?;
                 self.if_depth -= 1;
                 self.block_depth -= 1;
                 self.add_instruction(*span)?;
@@ -2519,7 +2527,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                     span: *span,
                     cond,
                     body,
-                    else_body: None,
+                    else_body,
                 })
             }
             ast::Stmt::NumericFor { span, .. } => Err(self.unsupported_stmt(*span, "numeric for")),
@@ -3713,11 +3721,19 @@ fn ast_block_shape(block: &ast::Block, out: &mut Vec<(NodeKind, ast::Span)>) {
             // walk that skips it too, leaving the sealer blind to the branch.
             // The `BlockEnd` entry closes each arm so a statement moved past
             // the end of the arm cannot match a plan that kept it inside.
-            ast::Stmt::If { span, arms, .. } => {
+            ast::Stmt::If {
+                span,
+                arms,
+                else_body,
+            } => {
                 out.push((NodeKind::StmtIf, *span));
                 for arm in arms {
                     ast_expr_shape(&arm.cond, out);
                     ast_block_shape(&arm.body, out);
+                    out.push((NodeKind::BlockEnd, *span));
+                }
+                if let Some(body) = else_body {
+                    ast_block_shape(body, out);
                     out.push((NodeKind::BlockEnd, *span));
                 }
             }
@@ -4018,42 +4034,62 @@ fn nil_comparison(expr: &ast::Expr) -> Option<(ast::Span, &ast::Expr, ast::Span)
     Some((*span, base, *nil_span))
 }
 
-/// Which branch rules a statement slice must satisfy.
-///
-/// The arm *agreement* rule is a seal invariant: it refuses any AST `if` whose
-/// false arm the plan form cannot represent. [`PlanStmt::If`] carries exactly
-/// one then body and no `else`, so an AST `if` with an `else` body has no
-/// representation; sealing it would silently drop the false arm's statements.
-/// This rule runs for every statement slice a seal turns into a [`BlockPlan`],
-/// including the producer prefix, because that path builds its `PlannedUnit`
-/// directly and never enters `seal_draft`.
-///
-/// The general chunk additionally applies a planner policy: exactly one arm
-/// (no `elseif`) and the sealed condition forms. Those are admission
-/// choices, not representability facts, so they stay on the general path and
-/// keep their existing diagnostics and spans. The producer prefix is planned by
-/// `plan_stmt`, which already refuses `elseif` as `if with elseif`, so the
-/// invariant here only has to catch an `else` the planner might have dropped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BranchPolicy {
-    /// General chunk: one arm, no `else`, numeric `<` or `call == nil`.
-    SealedChunk,
-    /// Producer prefix: the plan form has one then body and no `else`, so an
-    /// AST `else_body` cannot be represented. Arm count and condition shape
-    /// are the prefix planner's business, not this invariant.
-    ArmAgreement,
+/// Both arms may only store numbers in existing number locals. The normal
+/// assignment planner and seal check the target binding and operand classes.
+fn check_two_arm_statements(
+    unit: &Unit<'_>,
+    then_body: &ast::Block,
+    else_body: &ast::Block,
+    phase: Phase,
+) -> Result<(), PlanError> {
+    for stmt in then_body.stmts.iter().chain(&else_body.stmts) {
+        let shape = match stmt {
+            ast::Stmt::Assign {
+                targets, values, ..
+            } => match (targets.as_slice(), values.exprs.as_slice()) {
+                ([ast::AssignTarget::Name(_)], [_]) => continue,
+                ([ast::AssignTarget::Index { .. }], [_]) => "indexed assignment in if/else arm",
+                ([ast::AssignTarget::Field { .. }], [_]) => "field assignment in if/else arm",
+                _ => "assignment width in if/else arm",
+            },
+            ast::Stmt::Call { .. } => "call in if/else arm",
+            ast::Stmt::Return { .. } => "return in if/else arm",
+            ast::Stmt::If { .. } => "nested if in if/else arm",
+            ast::Stmt::Local { .. } | ast::Stmt::LocalFunction { .. } => {
+                "local declaration in if/else arm"
+            }
+            ast::Stmt::Do { .. } => "do block in if/else arm",
+            ast::Stmt::While { .. } => "while in if/else arm",
+            ast::Stmt::Repeat { .. } => "repeat in if/else arm",
+            ast::Stmt::NumericFor { .. } | ast::Stmt::GenericFor { .. } => "for in if/else arm",
+            ast::Stmt::Function { .. } => "function declaration in if/else arm",
+            ast::Stmt::CompoundAssign { .. } => "compound assignment in if/else arm",
+            ast::Stmt::Label { .. } => "label in if/else arm",
+            ast::Stmt::Goto { .. } => "goto in if/else arm",
+            ast::Stmt::Break { .. } => "break in if/else arm",
+            ast::Stmt::Continue { .. } => "continue in if/else arm",
+            ast::Stmt::Empty { .. } => "empty statement in if/else arm",
+        };
+        return Err(error(
+            unit,
+            phase,
+            stmt_span(stmt),
+            PlanErrorKind::UnsupportedStatement { shape },
+        ));
+    }
+    Ok(())
 }
 
-/// The seal's own branch-structure pass over one statement slice.
-///
-/// `validate_shape` is the wrong layer for this decision. It compares two
-/// already-flattened `(NodeKind, Span)` vectors position by position and never
-/// sees `else_body`, so "one arm and no else" cannot be expressed there without
-/// inventing nodes the plan does not have. Arm structure is a property of the
-/// AST alone, so the check belongs to the seal walk that still holds the AST.
-/// It descends through `do` bodies, loop bodies and `if` arms, and is called
-/// with the chunk statements on the general path and with the producer prefix
-/// on the producer path.
+/// Which source branch rules a sealing path admits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BranchPolicy {
+    /// General chunk: one condition, with an optional numeric-only false arm.
+    SealedChunk,
+    /// The producer prefix retains its existing one-armed subset.
+    ProducerPrefix,
+}
+
+/// Walk source blocks before comparing the AST and plan shape ledgers.
 fn validate_branch_structure(
     unit: &Unit<'_>,
     stmts: &[ast::Stmt],
@@ -4095,12 +4131,7 @@ fn validate_branch_structure(
                 } => {
                     match policy {
                         BranchPolicy::SealedChunk => {
-                            // `elseif` is an extra arm in this AST, not a
-                            // nested `if` inside an `else`; the parser's
-                            // `if_stmt` loop appends it to `arms`. One arm
-                            // therefore means "then and nothing else", and any
-                            // `else` must be reported separately. The order is
-                            // the one the general path has always used.
+                            // The parser appends each `elseif` to `arms`.
                             if arms.len() != 1 {
                                 return Err(error(
                                     unit,
@@ -4109,17 +4140,17 @@ fn validate_branch_structure(
                                     PlanErrorKind::BranchArmCount { arms: arms.len() },
                                 ));
                             }
-                            if else_body.is_some() {
-                                return Err(error(
-                                    unit,
-                                    Phase::Validate,
-                                    *span,
-                                    PlanErrorKind::BranchElseBody,
-                                ));
-                            }
                             let [arm] = arms.as_slice() else {
                                 unreachable!("arm count checked above")
                             };
+                            if let Some(else_body) = else_body {
+                                check_two_arm_statements(
+                                    unit,
+                                    &arm.body,
+                                    else_body,
+                                    Phase::Validate,
+                                )?;
+                            }
                             if let Some(shape) = condition_refusal(&arm.cond) {
                                 return Err(error(
                                     unit,
@@ -4129,10 +4160,7 @@ fn validate_branch_structure(
                                 ));
                             }
                         }
-                        // The plan form has no false arm. Any `else` is an
-                        // unrepresented branch and must be refused here, from
-                        // the AST, without consulting the plan.
-                        BranchPolicy::ArmAgreement => {
+                        BranchPolicy::ProducerPrefix => {
                             if else_body.is_some() {
                                 return Err(error(
                                     unit,
@@ -4148,10 +4176,6 @@ fn validate_branch_structure(
                     for arm in arms {
                         walk(unit, &arm.body.stmts, policy)?;
                     }
-                    // `else` owns a block as well. Both policies refuse an
-                    // `else` above, so this descent only runs if a policy
-                    // starts admitting one; it is here so the classification
-                    // stays complete instead of leaving the block unvisited.
                     if let Some(body) = else_body {
                         walk(unit, &body.stmts, policy)?;
                     }
@@ -4189,9 +4213,8 @@ fn validate_branch_structure(
 }
 
 #[cfg(test)]
-/// Test-only door to the exact pass `seal_draft` runs. `build_draft` refuses
-/// `else`/`elseif` before a draft exists, so the seal's independent check can
-/// only be exercised on the unit it actually inspects.
+/// Test-only door to the source structure pass `seal_draft` runs, including
+/// refusals that prevent `build_draft` from producing a draft.
 pub(super) fn seal_branch_structure(unit: &Unit<'_>) -> Result<(), PlanError> {
     validate_branch_structure(unit, &unit.chunk().body.stmts, BranchPolicy::SealedChunk)
 }
@@ -5603,6 +5626,8 @@ fn scan_rawget_block(
             PlanStmt::If {
                 body, else_body, ..
             } => {
+                // Two-armed source is numeric-only, so its stores cannot
+                // change table state or require joining two table summaries.
                 for arm in if_blocks(body, else_body) {
                     scan_rawget_block(unit, draft, arm, true, None, held, holds)?;
                 }
@@ -7114,6 +7139,7 @@ pub enum DraftCorruption {
     // relative to the branch end moves.
     MoveIfBodyTailAfterIf,
     AddEmptyElse,
+    MoveIfDiscardToElse,
     // Move the first discard after the while into its body, leaving the
     // second discard on the fall-through path.
     MoveDiscardIntoWhile,
@@ -7595,6 +7621,26 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
             *else_body = Some(BlockPlan {
                 span,
                 stmts: Vec::new(),
+            });
+        }
+        DraftCorruption::MoveIfDiscardToElse => {
+            let (body, else_body) = draft
+                .chunk
+                .stmts
+                .iter_mut()
+                .find_map(|stmt| match stmt {
+                    PlanStmt::If {
+                        body, else_body, ..
+                    } => Some((body, else_body)),
+                    _ => None,
+                })
+                .expect("fixture if statement");
+            assert!(else_body.is_none());
+            let moved = body.stmts.pop().expect("fixture then discard");
+            assert!(matches!(moved, PlanStmt::Call { .. }));
+            *else_body = Some(BlockPlan {
+                span: moved.span(),
+                stmts: vec![moved],
             });
         }
         DraftCorruption::MoveIfBodyTailAfterIf => {
