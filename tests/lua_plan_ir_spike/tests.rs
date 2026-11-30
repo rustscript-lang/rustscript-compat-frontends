@@ -762,6 +762,8 @@ fn numeric_less_than_executes_only_the_taken_body() {
 fn bounded_while_runs_as_a_native_loop_and_charges_static_budget() {
     let witness = "local n = 0\nwhile n < 3 do\n  n = n + 1\nend\nreturn n\n";
     let plan = planned(witness);
+    let ir = emit::emit(&plan).expect("emit bounded while");
+    assert_eq!(count_add_exprs(&ir.stmts), 1);
     let budget = plan.budget();
     assert_eq!(budget.source_bytes, 52);
     assert_eq!((budget.ast_nodes, budget.plan_nodes), (13, 13));
@@ -3158,6 +3160,7 @@ fn count_add_exprs(stmts: &[vm::Stmt]) -> usize {
                 else_branch,
                 ..
             } => in_expr(condition) + count_add_exprs(then_branch) + count_add_exprs(else_branch),
+            vm::Stmt::While { condition, body, .. } => in_expr(condition) + count_add_exprs(body),
             _ => 0,
         })
         .sum()
