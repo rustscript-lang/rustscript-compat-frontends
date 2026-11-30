@@ -87,6 +87,20 @@ fn numeric_looking_key(key: &str) -> bool {
 const MISSING: u8 = 1;
 const NUMBER: u8 = 2;
 const OTHER: u8 = 4;
+// Like MISSING, but records the loss of a possibly present key. This lets
+// the length diagnostic distinguish a hole from a possible extension.
+const DELETED: u8 = 8;
+#[cfg(test)]
+const ABSENT: u8 = MISSING | DELETED;
+const PRESENT: u8 = NUMBER | OTHER;
+
+fn deletion(class: u8, before: u8) -> u8 {
+    if class == MISSING && before & PRESENT != 0 {
+        DELETED
+    } else {
+        class
+    }
+}
 
 #[derive(Clone)]
 struct Table {
@@ -124,11 +138,39 @@ impl Table {
         self.metatable |= rhs.metatable;
     }
 
+    fn write(&mut self, key: u64, class: u8) {
+        self.entries.insert(key, deletion(class, self.at(key)));
+    }
+
     fn maybe_write(&mut self, class: u8) {
-        self.default |= class;
+        self.default |= deletion(class, self.default);
         for possibilities in self.entries.values_mut() {
-            *possibilities |= class;
+            *possibilities |= deletion(class, *possibilities);
         }
+    }
+
+    #[cfg(test)] // Wired into numeric for bounds in the next change.
+    fn exact_length(&self) -> Result<u32, &'static str> {
+        if self.metatable {
+            return Err("the table may have had a metatable set");
+        }
+        // A non-nil value of any class counts. Untracked keys always have
+        // MISSING in their possibilities, so the scan stops at or before
+        // the first untracked key, even after an unknown-key write.
+        for key in 1.. {
+            let possibilities = self.at(key_bits(f64::from(key)));
+            if possibilities & PRESENT == 0 {
+                return Ok(key - 1);
+            }
+            if possibilities & ABSENT != 0 {
+                return Err(if possibilities & DELETED != 0 {
+                    "a key below the prefix may be missing"
+                } else {
+                    "the next key may be present"
+                });
+            }
+        }
+        unreachable!("the table has finitely many tracked keys")
     }
 }
 
@@ -221,7 +263,7 @@ impl Proof<'_, '_> {
         } else {
             match table.at(key_bits(*value)) {
                 NUMBER => return Ok(()),
-                MISSING => "this key is missing at the read",
+                absent if absent & PRESENT == 0 => "this key is missing at the read",
                 OTHER => "this key holds a non-number at the read",
                 _ => "not every path establishes a number at this key",
             }
@@ -294,7 +336,7 @@ impl Proof<'_, '_> {
                         _ => None,
                     };
                     if let Some(key) = concrete_key {
-                        state.tables[*owner].entries.insert(key_bits(key), class);
+                        state.tables[*owner].write(key_bits(key), class);
                     } else if state.class(key) == Some(ExprClass::Number) {
                         state.tables[*owner].maybe_write(class);
                     }
@@ -358,5 +400,72 @@ impl Proof<'_, '_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_length_follows_presence_and_first_gap() {
+        for (body, want) in [
+            ("local t = {1, 2, 3}", Ok(3)),
+            ("local t = {1, 2, 3}; t[2] = nil", Ok(1)),
+            ("local t = {}; t[3] = 'x'", Ok(0)),
+            ("local t = {}; t[1] = 'x'", Ok(1)),
+            ("local t = {}; t[1] = {}; t[2] = 'x'", Ok(2)),
+            ("local t = {}; local k = 4; t[k] = nil", Ok(0)),
+            ("local t = {1}; local k = 4; t[k] = 1; t[2] = nil", Ok(1)),
+        ] {
+            assert_eq!(length(body), want, "{body}");
+        }
+    }
+
+    #[test]
+    fn exact_length_refuses_uncertainty_and_metatables() {
+        for (body, why) in [
+            (
+                "local t = {}; local n = 0; if n < 1 then t[1] = 1 end",
+                "the next key may be present",
+            ),
+            (
+                "local t = {1, 2}; local n = 0; if n < 1 then t[1] = nil end",
+                "a key below the prefix may be missing",
+            ),
+            (
+                "local t = {1, 2}; local k = 1; t[k] = nil",
+                "a key below the prefix may be missing",
+            ),
+            (
+                "local t = {1}; local m = {}; setmetatable(t, m); setmetatable(t, nil)",
+                "the table may have had a metatable set",
+            ),
+        ] {
+            assert_eq!(length(body), Err(why), "{body}");
+        }
+    }
+
+    fn length(body: &str) -> Result<u32, &'static str> {
+        let source = format!("{body}; return rawlen(t)");
+        let catalog = super::super::super::host_owner::catalog().unwrap();
+        let unit = super::super::analyze(&source).unwrap();
+        let draft =
+            super::super::build_draft(&unit, &catalog, super::super::s1a_profile()).unwrap();
+        let mut state = State {
+            tables: vec![Table::default(); draft.bindings.len()],
+            locals: vec![None; draft.bindings.len()],
+            counter: None,
+        };
+        Proof {
+            unit: &unit,
+            draft: &draft,
+            trips: None,
+            numeric_for: None,
+            phase: Phase::Validate,
+        }
+        .block(&draft.chunk, &mut state)
+        .unwrap();
+        state.tables[0].exact_length()
     }
 }
