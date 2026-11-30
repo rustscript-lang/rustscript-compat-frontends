@@ -6708,10 +6708,12 @@ fn first_actual_may_reach_byte_quota(
     }
 }
 
-/// True when the first actual is not a provably convertible primitive, so the
-/// runtime may take the array-copy route instead of the numeric-length one.
-/// Omitted actuals and every proven literal stay false; a spread or any
-/// unproven expression stays conservative.
+/// True when the first actual can be a real array object, the only value shape
+/// that reaches the copy route (the runtime dispatches on the checked brand).
+/// Omitted actuals and every expression whose value is provably a primitive
+/// stay false, so `new Uint32Array("12")` neither installs the ArrayBuffer
+/// realm nor demands the fatal adapter for a length it can never copy. A
+/// spread or any expression that may produce an object stays conservative.
 fn first_actual_may_be_array(
     construct: &ast::NewExpr,
     lower: Option<&Lowerer<'_>>,
@@ -6720,7 +6722,42 @@ fn first_actual_may_be_array(
     let Some(first) = construct.args.as_deref().unwrap_or_default().first() else {
         return false;
     };
-    first.spread.is_some() || length_domain(&first.expr, 1, lower, scope).is_none()
+    if first.spread.is_some() {
+        return true;
+    }
+    !provably_primitive(&first.expr, lower, scope)
+}
+
+/// The first-actual shapes whose value is provably not an object: every
+/// literal at this ES5 surface, every unary operator (each yields a number,
+/// boolean, string or undefined primitive whatever its operand is), and the
+/// builtin `undefined`/`NaN`/`Infinity` names when the caller can resolve them
+/// in the real lexical scope. Array, object and function literals, calls,
+/// member reads, assignments, ternaries and unpinned identifiers stay
+/// unproven.
+fn provably_primitive(
+    expression: &ast::Expr,
+    lower: Option<&Lowerer<'_>>,
+    scope: Option<ScopeId>,
+) -> bool {
+    match unwrap_parens(expression) {
+        ast::Expr::Lit(
+            ast::Lit::Num(_) | ast::Lit::Str(_) | ast::Lit::Bool(_) | ast::Lit::Null(_),
+        ) => true,
+        ast::Expr::Unary(_) => true,
+        ast::Expr::Ident(ident)
+            if ident.sym == *"undefined" || ident.sym == *"NaN" || ident.sym == *"Infinity" =>
+        {
+            let (Some(lower), Some(scope)) = (lower, scope) else {
+                return false;
+            };
+            matches!(
+                resolve_from(lower, ident.sym.as_str(), scope),
+                NameHit::BuiltinNumber(_) | NameHit::BuiltinUndefined
+            )
+        }
+        _ => false,
+    }
 }
 
 /// The convertible first-actual shapes: numeric literals (with an optional

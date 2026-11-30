@@ -145,6 +145,9 @@ fn array_copy_nine_classes() {
         if (u32.length !== 2 || u32.byteLength !== 8 || u32.byteOffset !== 0) throw "u32 layout";
         if (u32.buffer.byteLength !== 8) throw "u32 backing";
         if (u32[0] !== 1 || u32[1] !== 4294967295) throw "u32 values";
+        var bu32 = new Uint8Array(u32.buffer);
+        if (bu32[0] !== 1 || bu32[1] !== 0 || bu32[2] !== 0 || bu32[3] !== 0) throw "u32 low word";
+        if (bu32[4] !== 255 || bu32[5] !== 255 || bu32[6] !== 255 || bu32[7] !== 255) throw "u32 high word";
 
         var f32 = new Float32Array([1.5, -0]);
         if (f32.length !== 2 || f32.byteLength !== 8 || f32.byteOffset !== 0) throw "f32 layout";
@@ -217,6 +220,16 @@ fn array_copy_uint32_realm() {
         v[0] === 1 && v[1] === 4294967295;
     "#,
     ));
+    // The copy route owns this class's only fatal byte quota: 8_192 elements
+    // fill the 32_768-byte budget exactly and one more overruns it.
+    assert!(run_bool(
+        r#"
+        var v = new Uint32Array(new Array(8192));
+        v.length === 8192 && v.byteLength === 32768 &&
+            v.buffer.byteLength === 32768 && v[8191] === 0;
+    "#,
+    ));
+    assert_host_quota("try { new Uint32Array(new Array(8193)); } catch (e) { }");
 }
 
 /// An empty array copies to a zero-length owned backing, and every copy gets a
@@ -624,6 +637,81 @@ fn array_copy_non_array_objects_refused() {
         if (errors !== 5) throw "object refusals";
         var text = new Uint8Array("12");
         text.length === 12 && text.byteLength === 12 && text[0] === 0;
+    "#,
+    ));
+}
+
+/// The copy route is selected by the first actual's checked brand alone. The
+/// three-actual bound belongs to the ArrayBuffer window route, which is the
+/// only one that reads offset and length; a fourth (or eighth) actual is
+/// evaluated by the call path, never converted, and never truncates the copy.
+#[test]
+fn array_copy_trailing_actuals_any_count() {
+    assert!(run_bool(
+        r#"
+        var hook = {valueOf: function(){ throw "converted"; }};
+        var v = new Uint8Array([7], hook, hook, hook);
+        if (v.length !== 1 || v.byteLength !== 1) throw "four actuals bounded the copy";
+        if (v[0] !== 7 || v.buffer.byteLength !== 1) throw "four actuals truncated the copy";
+
+        var w = new Int16Array([1, 2], 0, 0, 0, 0, 0, 0, 0);
+        if (w.length !== 2 || w.byteLength !== 4 || w[1] !== 2) throw "eight actuals";
+
+        var u = new Float64Array([1.5, -0], hook, hook);
+        u.length === 2 && u[0] === 1.5 && 1 / u[1] === -Infinity;
+    "#,
+    ));
+}
+
+/// The captured length decodes through the full UInt32 domain, so a legal but
+/// holey length above the 17-bit slot window reaches the exact checks instead
+/// of an internal assertion: the guest index domain first, then the fatal byte
+/// quota. A length at the legal index upper bound is still a quota failure.
+#[test]
+fn array_copy_large_length_quota() {
+    // 65_536 and 65_537 are legal, holey array lengths past the slot decoder.
+    assert_host_quota("try { new Uint8Array(new Array(65536)); } catch (e) { }");
+    assert_host_quota("try { new Uint32Array(new Array(65537)); } catch (e) { }");
+    // The largest legal array length (2^30-1) stays inside the guest index
+    // domain, so the quota — not a RangeError — must be the answer.
+    assert_host_quota("try { new Float64Array(new Array(1073741823)); } catch (e) { }");
+    // The budget boundary itself still copies exactly.
+    assert!(run_bool(
+        r#"
+        var v = new Uint8Array(new Array(32768));
+        if (v.length !== 32768 || v.byteLength !== 32768) throw "boundary length";
+        v.buffer.byteLength === 32768 && v[0] === 0 && v[32767] === 0;
+    "#,
+    ));
+}
+
+/// A `valueOf` that aliases the source and pushes to it reallocates the
+/// source's backing. The copy keeps the first-round length snapshot and reads
+/// every later slot through an address re-resolved from the caller-rooted
+/// source handle, so it sees the moved directory row.
+#[test]
+fn array_copy_source_reallocation() {
+    assert!(run_bool(
+        r#"
+        var box = {moved: 0, valueOf: function () {
+            "use strict";
+            if (this.moved === 0) {
+                this.moved = 1;
+                for (var k = 0; k < 40; k = k + 1) { this.src.push(100 + k); }
+                this.src[1] = 42;
+            }
+            return 5;
+        }};
+        box.src = new Array(3);
+        box.src[0] = box;
+        box.src[1] = 2;
+        box.src[2] = 3;
+        var v = new Uint8Array(box.src);
+        if (box.src.length !== 43) throw "source did not grow";
+        if (v.length !== 3 || v.byteLength !== 3) throw "copy length not the snapshot";
+        if (v[0] !== 5) throw "converted element";
+        if (v[1] !== 42) throw "stale source address";
+        v[2] === 3;
     "#,
     ));
 }

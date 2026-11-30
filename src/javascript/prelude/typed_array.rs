@@ -1066,15 +1066,17 @@ pub(crate) fn append(
         let cursor = e.integer()?;
         let item = e.boxed()?;
         let view_base = e.integer()?;
-        array_copy.push(assign(array_base, var(base), l));
+        // The captured length is an ordinary guest number that may legitimately
+        // exceed the 17-bit slot domain (`new Array(65_537)` is a legal, holey
+        // array needing no per-element reservation), so it decodes through the
+        // UInt32 decoder and keeps its full value until the index-domain and
+        // byte-quota checks below decide it. No backing, root frame or view
+        // reservation is made before those two checks.
         array_copy.push(assign(
             len,
             call(
-                e.decode,
-                vec![num(call(
-                    heap.array_length,
-                    vec![var(c), var(array_base)],
-                ))],
+                e.decode_u32,
+                vec![num(call(heap.array_length, vec![var(c), var(base)]))],
             ),
             l,
         ));
@@ -1115,7 +1117,9 @@ pub(crate) fn append(
             l,
         ));
         // The publication roots the backing into frame[0] before the view
-        // reservation can collect; the view then roots into frame[1].
+        // reservation can collect; the view then roots into frame[1]. The
+        // backing keeps its own handle (`bytes`): `buffer` stays the source
+        // array handle, which every copy round re-resolves.
         let bytes = super::array_buffer::emit_bytes_allocation(
             &mut e,
             byte_len,
@@ -1124,7 +1128,6 @@ pub(crate) fn append(
             0,
             &mut copy,
         )?;
-        copy.push(assign(buffer, var(bytes), l));
         copy.push(assign(
             base,
             e.base(call(intr.root, vec![var(c), var(root)])),
@@ -1160,8 +1163,8 @@ pub(crate) fn append(
             (layout::VIEW_FLAGS, int(layout::OBJECT_EXTENSIBLE_FLAG)),
             (3, field(var(proto), "ref_slot")),
             (4, field(var(proto), "generation")),
-            (layout::VIEW_BUFFER, field(var(buffer), "ref_slot")),
-            (layout::VIEW_BUFFER + 1, field(var(buffer), "generation")),
+            (layout::VIEW_BUFFER, field(var(bytes), "ref_slot")),
+            (layout::VIEW_BUFFER + 1, field(var(bytes), "generation")),
             (layout::VIEW_OFFSET, int(0)),
             (layout::VIEW_LENGTH, var(len)),
             (layout::VIEW_ELEMENT, var(element)),
@@ -1193,7 +1196,15 @@ pub(crate) fn append(
         // and does run the full ToNumber on each value. The source element is
         // published into frame[2] and the converted primitive into frame[3]
         // before either can be lost to a collection inside the conversion.
+        //
+        // The source address is re-resolved from the caller-rooted handle
+        // before every slot read: a `valueOf` that aliases the source and
+        // pushes to it runs `array_expand`, which rewrites the directory row's
+        // physical base and frees the old segment. The caller's root keeps the
+        // source object alive, not its old address, so the first round's
+        // address must not be reused.
         let mut step = vec![
+            assign(array_base, e.base(var(buffer)), l),
             assign(
                 item,
                 call(
@@ -1281,39 +1292,44 @@ pub(crate) fn append(
         ),
     ]);
     // A non-object first actual takes the owned-length route. An object first
-    // actual is dispatched by its checked brand: the real kind-7 backing stays
-    // on the shared window path, a real array is copied element by element, and
-    // every other object (including a view) still answers the guest TypeError.
+    // actual is dispatched by its checked brand alone: the real kind-7 backing
+    // stays on the shared window path, a real array is copied element by
+    // element, and every other object (including a view) still answers the
+    // guest TypeError. The window path is the only one that reads the offset
+    // and length actuals, so it alone keeps the three-actual bound; the copy
+    // path never looks past the first actual, so a fourth (or sixty-fourth)
+    // actual is evaluated by the call path and then ignored, never converted
+    // and never truncating the copy.
     construct.push(branch(
         and(owned_element, not(tag_is(var(buffer), value::OBJECT))),
         owned,
         vec![branch(
-            and(lt(int(0), var(argc)), lt(var(argc), int(4))),
-            vec![branch(
-                tag_is(var(buffer), value::OBJECT),
-                vec![
-                    assign(base, e.base(var(buffer)), l),
-                    branch(
-                        eq(e.decoded(var(base)), int(layout::KIND_BYTES)),
+            tag_is(var(buffer), value::OBJECT),
+            vec![
+                assign(base, e.base(var(buffer)), l),
+                branch(
+                    eq(e.decoded(var(base)), int(layout::KIND_BYTES)),
+                    vec![branch(
+                        and(lt(int(0), var(argc)), lt(var(argc), int(4))),
                         build,
-                        vec![branch(
-                            or(
-                                eq(e.decoded(var(base)), int(layout::KIND_ARRAY)),
-                                eq(
-                                    e.decoded(var(base)),
-                                    int(layout::KIND_TAGGED_ARRAY),
-                                ),
-                            ),
-                            array_copy,
-                            unsupported.clone(),
-                            l,
-                        )],
+                        unsupported.clone(),
                         l,
-                    ),
-                ],
-                unsupported.clone(),
-                l,
-            )],
+                    )],
+                    vec![branch(
+                        or(
+                            eq(e.decoded(var(base)), int(layout::KIND_ARRAY)),
+                            eq(
+                                e.decoded(var(base)),
+                                int(layout::KIND_TAGGED_ARRAY),
+                            ),
+                        ),
+                        array_copy,
+                        unsupported.clone(),
+                        l,
+                    )],
+                    l,
+                ),
+            ],
             unsupported.clone(),
             l,
         )],
