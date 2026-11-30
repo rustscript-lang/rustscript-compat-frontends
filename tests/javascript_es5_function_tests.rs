@@ -2013,10 +2013,18 @@ fn json_parse_malformed_numeric_prefix_throws_syntax_error() {
 fn json_parse_preserves_exact_object_and_call_boundaries() {
     let source = r#"
 var s='{"a":'+7+'}';var a=JSON.parse(s);var b=JSON.parse(s);
+var text='"true"';var parsed=JSON.parse(text);
+if(parsed!=='true')throw 'top-level JSON string';
+if(typeof parsed!=='string')throw 'top-level JSON string type';
+if(parsed.length!==4)throw 'top-level JSON string length';
+if(parsed.charCodeAt(0)!==0x0074)throw 'top-level JSON string unit 0';
+if(parsed.charCodeAt(1)!==0x0072)throw 'top-level JSON string unit 1';
+if(parsed.charCodeAt(2)!==0x0075)throw 'top-level JSON string unit 2';
+if(parsed.charCodeAt(3)!==0x0065)throw 'top-level JSON string unit 3';
 var inputs=['-.5','-.5e2','1e00','1e-10','1e309',
     '2.147483648e9','-2.147483649e9','21474836470e-1','0.1234567890e1',
     '2147483648','-2147483649','2147483647.000000000000000001','-2147483648.000000000000000001',
-    '[1]',' {"a":7}','"true"'];
+    '[1]',' {"a":7}'];
 var hits=0;var i=0;
 while(i<inputs.length){
     try{JSON.parse(inputs[i]);}
@@ -2024,10 +2032,10 @@ while(i<inputs.length){
     i=i+1;
 }
 var other={parse:JSON.parse};
-try{JSON.parse('true',null);}catch(extra){if(extra.name==='TypeError'&&extra.message===''){hits=hits+1;}}
+try{JSON.parse(text,null);}catch(extra){if(extra.name==='TypeError'&&extra.message===''){hits=hits+1;}}
 try{JSON.parse(true);}catch(type){if(type.name==='TypeError'&&type.message===''){hits=hits+1;}}
 try{JSON.parse();}catch(missing){if(missing.name==='TypeError'&&missing.message===''){hits=hits+1;}}
-try{other.parse('true');}catch(receiver){if(receiver.name==='TypeError'&&receiver.message===''){hits=hits+1;}}
+try{other.parse(text);}catch(receiver){if(receiver.name==='TypeError'&&receiver.message===''){hits=hits+1;}}
 a!==b&&a.a===7&&b.a===7&&hits===inputs.length+4;
 "#;
     // This fixture constructs and catches a managed error for each refusal.

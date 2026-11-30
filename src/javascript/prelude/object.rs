@@ -10372,6 +10372,8 @@ const JSON_DECIMAL_UNSUPPORTED: i64 = 0;
 const JSON_DECIMAL_ACCEPTED: i64 = 1;
 const JSON_UNEXPECTED_CHARACTER: i64 = 2;
 const JSON_INVALID_NUMBER_LITERAL: i64 = 3;
+const JSON_UNEXPECTED_END_OF_STRING: i64 = 4;
+const JSON_INVALID_ESCAPE_SEQUENCE: i64 = 5;
 
 /// Emit the lexical and exact source-range gate for the admitted decimal subset.
 /// The first unit is already loaded; `end` excludes trailing JSON whitespace.
@@ -10661,9 +10663,9 @@ fn json_decimal_scan(
 /// `JSON` is an ordinary global object and `parse` its second own data
 /// property, so the unchanged ordinary Get finds this function on the real
 /// object. With the real `JSON` receiver and exactly one String argument,
-/// accept the exact object text `{"a":7}`, or a top-level keyword or canonical
-/// decimal in the signed i32 source range, surrounded by MicroQuickJS
-/// whitespace. Exponent form allows up to ten mantissa digits and exactly
+/// accept the exact object text `{"a":7}`, or a top-level string, keyword or
+/// canonical decimal in the signed i32 source range, surrounded by
+/// MicroQuickJS whitespace. Exponent form allows up to ten mantissa digits and exactly
 /// one exponent digit with an optional sign. Also admit unsigned integers
 /// with leading zeros and canonical signed integers with a final dot, in
 /// the same source range and without any combined extensions. Other JSON
@@ -10809,10 +10811,20 @@ fn append_json_parse(
         arm.push(assign(text, var(message), l));
         Ok(arm)
     };
-    syntax_error.push(branch(
-        eq(var(parse_state), int(JSON_INVALID_NUMBER_LITERAL)),
-        message_arm("invalid number literal")?, message_arm("unexpected character")?, l,
-    ));
+    let mut messages = message_arm("unexpected character")?;
+    for (state, message) in [
+        (JSON_INVALID_NUMBER_LITERAL, "invalid number literal"),
+        (JSON_UNEXPECTED_END_OF_STRING, "unexpected end of string"),
+        (JSON_INVALID_ESCAPE_SEQUENCE, "invalid escape sequence"),
+    ] {
+        messages = vec![branch(
+            eq(var(parse_state), int(state)),
+            message_arm(message)?,
+            messages,
+            l,
+        )];
+    }
+    syntax_error.extend(messages);
     super::intrinsics::trusted_error_message(&mut e, error, text, &mut syntax_error)?;
     syntax_error.push(assign(out, value::result_err(var(error), sp), l));
 
@@ -10850,8 +10862,8 @@ fn append_json_parse(
             l,
         )];
     }
-    // Quoted strings, arrays and other objects stay out of scope. NUL is a
-    // real input unit and does not pass the whole-span decimal check.
+    // Arrays and other objects stay out of scope. NUL is a real input unit
+    // and does not pass the whole-span decimal check.
     let number_category = or(
         eq(var(unit), E::Float(45.0)),
         and(
@@ -10859,11 +10871,10 @@ fn append_json_parse(
             lt(var(unit), E::Float(58.0)),
         ),
     );
-    let other_category = [b'"', b'{', b'[']
-        .into_iter()
-        .map(|byte| eq(var(unit), E::Float(f64::from(byte))))
-        .reduce(or)
-        .expect("unsupported JSON categories");
+    let other_category = or(
+        eq(var(unit), E::Float(123.0)),
+        eq(var(unit), E::Float(91.0)),
+    );
     let scan = json_decimal_scan(&mut e, base, start, end, unit)?;
     let numeric = vec![
         assign(parse_state, scan, l),
@@ -10900,7 +10911,13 @@ fn append_json_parse(
     }];
     let mut scalar = Vec::from(trim_end);
     scalar.push(branch(number_category, numeric, keyword_result, l));
-    classify.push(branch(other_category, fail.clone(), scalar, l));
+    let string = json_unquote_utf16(&mut e, argument, length, start, frame, parse_state, out)?;
+    classify.push(branch(
+        eq(var(unit), E::Float(f64::from(b'"'))),
+        string,
+        vec![branch(other_category, fail.clone(), scalar, l)],
+        l,
+    ));
     classify.push(branch(
         lt(int(JSON_DECIMAL_ACCEPTED), var(parse_state)),
         syntax_error,
@@ -11002,6 +11019,293 @@ fn append_json_parse(
         l,
     );
     Ok(())
+}
+
+/// Preflight and render with the same UTF-16 scanner. The two passes share
+/// code as well as rules; only the second pass writes to a managed node.
+fn json_unquote_utf16(
+    e: &mut Emit<'_, '_>,
+    argument: u16,
+    length: u16,
+    start: u16,
+    frame: u16,
+    parse_state: u16,
+    out: u16,
+) -> Result<Vec<S>, ParseError> {
+    let heap = e.lower.heap_ref(e.span)?.helpers;
+    let l = e.line;
+    let sp = e.lower.ir_span(e.span);
+    let input = e.integer()?;
+    let cursor = e.integer()?;
+    let unit = e.integer()?;
+    let next = e.integer()?;
+    let hex = e.integer()?;
+    let remaining = e.integer()?;
+    let braced = e.boolean()?;
+    let render = e.boolean()?;
+    let written = e.integer()?;
+    let size = e.integer()?;
+    let closed = e.integer()?;
+    let alloc = e.temp(
+        value::allocation_schema(),
+        value::allocation(int(0), int(0), int(0)),
+    )?;
+    let base = e.integer()?;
+    let result = e.boxed()?;
+
+    let read = e.decoded(add(
+        add(var(input), int(layout::STRING_HEADER_CELLS)),
+        var(cursor),
+    ));
+    let in_bounds = lt(var(cursor), var(length));
+    let step = assign(cursor, add(var(cursor), int(1)), l);
+    let stop = S::Break { line: l };
+    let skip = S::Continue { line: l };
+    let is = |slot, byte: u8| eq(var(slot), int(i64::from(byte)));
+    let range = |slot, first: u8, last: u8| {
+        and(
+            not(lt(var(slot), int(i64::from(first)))),
+            lt(var(slot), int(i64::from(last) + 1)),
+        )
+    };
+    let bad_escape = vec![
+        assign(parse_state, int(JSON_INVALID_ESCAPE_SEQUENCE), l),
+        stop.clone(),
+    ];
+    let unclosed = vec![
+        assign(parse_state, int(JSON_UNEXPECTED_END_OF_STRING), l),
+        stop.clone(),
+    ];
+    let has_error = lt(int(JSON_DECIMAL_ACCEPTED), var(parse_state));
+
+    // Once x or u is recognized, each required digit must be in bounds and
+    // ASCII hex. Braces require a first digit even when the next unit is '}'.
+    let mut hexadecimal = vec![
+        assign(remaining, choose(is(next, b'x'), int(2), int(4)), l),
+        assign(braced, E::Bool(false), l),
+        branch(
+            and(is(next, b'u'), in_bounds.clone()),
+            vec![assign(braced, eq(read.clone(), int(i64::from(b'{'))), l)],
+            vec![],
+            l,
+        ),
+        branch(var(braced), vec![step.clone()], vec![], l),
+        assign(unit, int(0), l),
+    ];
+    let mut nibble = int(-1);
+    for (first, last, bias) in [(b'0', b'9', 0), (b'A', b'F', 10), (b'a', b'f', 10)] {
+        nibble = choose(
+            range(next, first, last),
+            sub(var(next), int(i64::from(first) - bias)),
+            nibble,
+        );
+    }
+    hexadecimal.push(S::While {
+        condition: E::Bool(true),
+        body: vec![
+            branch(not(in_bounds.clone()), bad_escape.clone(), vec![], l),
+            assign(next, read.clone(), l),
+            step.clone(),
+            assign(hex, nibble, l),
+            branch(lt(var(hex), int(0)), bad_escape.clone(), vec![], l),
+            // The previous iteration checked the bound before another multiply.
+            assign(unit, add(mul(var(unit), int(16)), var(hex)), l),
+            branch(lt(int(0x10ffff), var(unit)), bad_escape.clone(), vec![], l),
+            branch(
+                var(braced),
+                vec![branch(
+                    and(in_bounds.clone(), eq(read.clone(), int(i64::from(b'}')))),
+                    vec![step.clone(), stop.clone()],
+                    vec![],
+                    l,
+                )],
+                vec![
+                    assign(remaining, sub(var(remaining), int(1)), l),
+                    branch(eq(var(remaining), int(0)), vec![stop.clone()], vec![], l),
+                ],
+                l,
+            ),
+        ],
+        line: l,
+    });
+    hexadecimal.push(branch(has_error.clone(), vec![stop.clone()], vec![], l));
+
+    // Unknown escapes leave the following unit for the ordinary scan. This
+    // includes slash, non-ASCII, and NUL/CR (which then report unclosed).
+    let mut short = int(-1);
+    for (byte, decoded) in [
+        (b'b', 8),
+        (b'f', 12),
+        (b'n', 10),
+        (b'r', 13),
+        (b't', 9),
+        (b'v', 11),
+        (b'\'', 39),
+        (b'"', 34),
+        (b'\\', 92),
+        (b'0', 0),
+    ] {
+        short = choose(is(next, byte), int(decoded), short);
+    }
+    let escape = vec![
+        branch(not(in_bounds.clone()), unclosed.clone(), vec![], l),
+        assign(next, read.clone(), l),
+        branch(is(next, b'\n'), vec![step.clone(), skip.clone()], vec![], l),
+        branch(
+            or(is(next, b'x'), is(next, b'u')),
+            [vec![step.clone()], hexadecimal].concat(),
+            vec![
+                assign(unit, short, l),
+                branch(lt(var(unit), int(0)), vec![skip], vec![], l),
+                step.clone(),
+                branch(
+                    and(is(next, b'0'), in_bounds.clone()),
+                    vec![
+                        assign(next, read.clone(), l),
+                        branch(range(next, b'0', b'9'), bad_escape, vec![], l),
+                    ],
+                    vec![],
+                    l,
+                ),
+            ],
+            l,
+        ),
+    ];
+    let mut put = |value| -> Result<Vec<S>, ParseError> {
+        Ok(vec![
+            branch(
+                var(render),
+                vec![e.write(
+                    add(
+                        add(var(base), int(layout::STRING_HEADER_CELLS)),
+                        var(written),
+                    ),
+                    value,
+                )?],
+                vec![],
+                l,
+            ),
+            assign(written, add(var(written), int(1)), l),
+        ])
+    };
+    let emit_pair = [
+        vec![assign(unit, sub(var(unit), int(0x10000)), l)],
+        put(add(
+            int(0xd800),
+            E::Div(Box::new(var(unit)), Box::new(int(1024))),
+        ))?,
+        put(add(
+            int(0xdc00),
+            E::Mod(Box::new(var(unit)), Box::new(int(1024))),
+        ))?,
+    ]
+    .concat();
+    let scan = S::While {
+        condition: E::Bool(true),
+        body: vec![
+            branch(not(in_bounds.clone()), unclosed.clone(), vec![], l),
+            assign(unit, read.clone(), l),
+            step.clone(),
+            branch(
+                or(is(unit, 0), or(is(unit, b'\n'), is(unit, b'\r'))),
+                unclosed,
+                vec![],
+                l,
+            ),
+            branch(is(unit, b'"'), vec![stop.clone()], vec![], l),
+            branch(is(unit, b'\\'), escape, vec![], l),
+            branch(lt(int(0xffff), var(unit)), emit_pair, put(var(unit))?, l),
+        ],
+        line: l,
+    };
+
+    let cells = add(int(layout::STRING_HEADER_CELLS), var(size));
+    let reserve = vec![
+        assign(closed, var(cursor), l),
+        S::While {
+            condition: in_bounds,
+            body: vec![
+                assign(next, read, l),
+                branch(
+                    not(or(is(next, b' '), range(next, 9, 13))),
+                    vec![
+                        assign(parse_state, int(JSON_UNEXPECTED_CHARACTER), l),
+                        stop.clone(),
+                    ],
+                    vec![],
+                    l,
+                ),
+                step,
+            ],
+            line: l,
+        },
+        branch(has_error.clone(), vec![stop.clone()], vec![], l),
+        assign(size, var(written), l),
+        assert_stmt(not(lt(sub(var(length), int(2)), var(size))), l),
+        assert_stmt(
+            not(lt(
+                int(layout::PHYSICAL_CEILING),
+                add(cells.clone(), int(layout::RAW_HEADER_CELLS)),
+            )),
+            l,
+        ),
+        assign(
+            alloc,
+            call(
+                heap.node_begin,
+                vec![var(e.carrier), cells, int(layout::KIND_STRING)],
+            ),
+            l,
+        ),
+        // `node_begin` can collect. Reload from the rooted argument, not the
+        // old base. The immutable input cannot change between the two passes.
+        assign(input, e.base(var(argument)), l),
+        assign(base, field(var(alloc), "base"), l),
+        e.write(add(var(base), int(2)), var(size))?,
+        assign(render, E::Bool(true), l),
+    ];
+    let publish = vec![
+        assert_stmt(
+            and(eq(var(written), var(size)), eq(var(cursor), var(closed))),
+            l,
+        ),
+        assign(
+            result,
+            call(
+                heap.node_publish,
+                vec![
+                    var(e.carrier),
+                    field(var(alloc), "slot"),
+                    field(var(alloc), "generation"),
+                    var(base),
+                    var(frame),
+                    int(2),
+                ],
+            ),
+            l,
+        ),
+        assign(
+            out,
+            value::result_ok(value::completion_return(var(result)), sp),
+            l,
+        ),
+        stop.clone(),
+    ];
+    Ok(vec![
+        assign(input, e.base(var(argument)), l),
+        S::While {
+            condition: E::Bool(true),
+            body: vec![
+                assign(cursor, add(var(start), int(1)), l),
+                assign(written, int(0), l),
+                scan,
+                assert_stmt(not(and(var(render), has_error.clone())), l),
+                branch(has_error, vec![stop], vec![], l),
+                branch(var(render), publish, reserve, l),
+            ],
+            line: l,
+        },
+    ])
 }
 
 const DATE_EPOCH_MILLIS: f64 = 0.0;
