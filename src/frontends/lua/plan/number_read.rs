@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 
 use super::{
-    BindingId, BlockPlan, BuiltinOp, CompilerOp, ExprClass, ExprPlan, HostOrigin, Phase, PlanDraft,
-    PlanError, PlanErrorKind, PlanStmt, TargetPlan, Unit, ast, error, loop_literal,
+    BindingId, BlockPlan, BuiltinOp, CompilerOp, ExprClass, ExprPlan, HostOrigin, NumericForProof,
+    Phase, PlanDraft, PlanError, PlanErrorKind, PlanStmt, TargetPlan, Unit, ast, error,
+    loop_literal,
 };
 
 pub(super) const POSITION: &str =
@@ -135,9 +136,9 @@ impl Table {
 struct State {
     tables: Vec<Table>,
     locals: Vec<Option<ExprClass>>,
-    // The bounded-while proof gives this particular key an exact value at
-    // every statement of an iteration. Other dynamic keys remain unknown.
-    counter: Option<(BindingId, u32)>,
+    // A certified loop gives this index an exact value at each statement.
+    // Other dynamic keys remain unknown.
+    counter: Option<(BindingId, f64)>,
 }
 
 impl State {
@@ -166,6 +167,7 @@ pub(super) fn prove(
     unit: &Unit<'_>,
     draft: &PlanDraft<'_>,
     trips: Option<u32>,
+    numeric_for: Option<NumericForProof>,
     phase: Phase,
 ) -> Result<(), PlanError> {
     if !draft
@@ -184,6 +186,7 @@ pub(super) fn prove(
         unit,
         draft,
         trips,
+        numeric_for,
         phase,
     }
     .block(&draft.chunk, &mut state)
@@ -193,6 +196,7 @@ struct Proof<'a, 'u> {
     unit: &'a Unit<'u>,
     draft: &'a PlanDraft<'u>,
     trips: Option<u32>,
+    numeric_for: Option<NumericForProof>,
     phase: Phase,
 }
 
@@ -249,7 +253,7 @@ impl Proof<'_, '_> {
                     {
                         // prove_bounded_while checked the unique counter store
                         // is an increment by exactly one.
-                        *n += 1;
+                        *n += 1.0;
                     }
                 }
                 PlanStmt::Assign {
@@ -286,7 +290,7 @@ impl Proof<'_, '_> {
                         ExprPlan::Local { binding, .. } => state
                             .counter
                             .filter(|(counter, _)| counter == binding)
-                            .map(|(_, n)| f64::from(n)),
+                            .map(|(_, n)| n),
                         _ => None,
                     };
                     if let Some(key) = concrete_key {
@@ -332,11 +336,23 @@ impl Proof<'_, '_> {
                         unreachable!("checked loop counter")
                     };
                     let limit = loop_literal(self.unit, rhs).expect("checked loop limit");
-                    state.counter = Some((*binding, limit - trips));
+                    state.counter = Some((*binding, f64::from(limit - trips)));
                     for _ in 0..trips {
                         self.block(body, state)?;
                     }
                     state.counter = None;
+                }
+                PlanStmt::NumericFor { binding, body, .. } => {
+                    let proof = self.numeric_for.expect("checked numeric for header");
+                    state.locals[*binding] = Some(ExprClass::Number);
+                    let mut index = proof.start;
+                    for _ in 0..proof.trips {
+                        state.counter = Some((*binding, index));
+                        self.block(body, state)?;
+                        index += proof.step;
+                    }
+                    state.counter = None;
+                    state.locals[*binding] = None;
                 }
                 _ => {}
             }

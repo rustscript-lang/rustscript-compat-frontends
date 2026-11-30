@@ -2052,7 +2052,8 @@ pub(super) fn validate_plan(
 pub(super) fn validate_number_reads(draft: &TestDraft<'_>) -> Result<(), PlanError> {
     let draft = &draft.0;
     let trips = prove_bounded_while(draft.unit, &draft.chunk, Phase::Validate)?;
-    number_read::prove(draft.unit, draft, trips, Phase::Validate)
+    let numeric_for = prove_numeric_for(draft, Phase::Validate)?;
+    number_read::prove(draft.unit, draft, trips, numeric_for, Phase::Validate)
 }
 
 /// Shape-ledger probe: the exact entries `ast_block_shape` pushes for a chunk,
@@ -2095,10 +2096,8 @@ fn build_draft<'u>(
     let trips = prove_bounded_while(unit, &chunk, Phase::Plan)?;
     validate_ignored_slot_declaration(unit, &chunk, Phase::Plan)?;
     let draft = planner.into_draft(chunk);
-    if prove_numeric_for(&draft, Phase::Plan)?.is_some_and(|proof| proof.trips > 0) {
-        validate_numeric_for_reads(&draft, Phase::Plan)?;
-    }
-    number_read::prove(unit, &draft, trips, Phase::Plan)?;
+    let numeric_for = prove_numeric_for(&draft, Phase::Plan)?;
+    number_read::prove(unit, &draft, trips, numeric_for, Phase::Plan)?;
     Ok(draft)
 }
 
@@ -4130,6 +4129,8 @@ const FOR_STEP_SHAPE: &str = "numeric for step must be the literal 1 or -1";
 
 #[derive(Clone, Copy)]
 struct NumericForProof {
+    start: f64,
+    step: f64,
     trips: u32,
 }
 
@@ -4153,7 +4154,8 @@ fn numeric_for_header(
         ExprPlan::Number { value, .. } if (-32.0..=32.0).contains(value) => Ok(*value),
         _ => Err(expr_error(expr.span(), FOR_BOUND_SHAPE)),
     };
-    let mut index = bound(start)?;
+    let start = bound(start)?;
+    let mut index = start;
     let limit = bound(limit)?;
     let step = match step {
         None => 1.0,
@@ -4185,7 +4187,7 @@ fn numeric_for_header(
         trips += 1;
         index += step;
     }
-    Ok(NumericForProof { trips })
+    Ok(NumericForProof { start, step, trips })
 }
 
 fn check_numeric_for_body(
@@ -4327,38 +4329,6 @@ fn prove_numeric_for(
         }
     }
     Ok(proof)
-}
-
-fn validate_numeric_for_reads(draft: &PlanDraft<'_>, phase: Phase) -> Result<(), PlanError> {
-    if let Some(call) = draft
-        .calls
-        .iter()
-        .find(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNumber))
-    {
-        return Err(error(
-            draft.unit,
-            phase,
-            call.span,
-            PlanErrorKind::UnsupportedExpression {
-                shape: "numeric table read with numeric for",
-            },
-        ));
-    }
-    if let Some(site) = draft
-        .sites
-        .iter()
-        .find(|site| site.decision.op() == BuiltinOp::RawGetObject)
-    {
-        return Err(error(
-            draft.unit,
-            phase,
-            site.span,
-            PlanErrorKind::UnsupportedExpression {
-                shape: "object-key rawget with numeric for",
-            },
-        ));
-    }
-    Ok(())
 }
 
 const WHILE_CONDITION_SHAPE: &str = "while condition must be counter < limit";
@@ -6290,7 +6260,7 @@ impl ObjectKeyHold {
 fn validate_rawget_values(
     unit: &Unit<'_>,
     draft: &PlanDraft<'_>,
-    while_trips: Option<u32>,
+    loop_trips: Option<u32>,
 ) -> Result<(), PlanError> {
     let mut held = vec![HeldValue::Scalar; draft.bindings.len()];
     let mut holds: Vec<ObjectKeyHold> = Vec::new();
@@ -6299,7 +6269,7 @@ fn validate_rawget_values(
         draft,
         &draft.chunk,
         false,
-        while_trips,
+        loop_trips,
         &mut held,
         &mut holds,
     )
@@ -6310,7 +6280,7 @@ fn scan_rawget_block(
     draft: &PlanDraft<'_>,
     block: &BlockPlan,
     conditional: bool,
-    while_trips: Option<u32>,
+    loop_trips: Option<u32>,
     held: &mut [HeldValue],
     holds: &mut Vec<ObjectKeyHold>,
 ) -> Result<(), PlanError> {
@@ -6408,15 +6378,15 @@ fn scan_rawget_block(
                     scan_rawget_block(unit, draft, arm, true, None, held, holds)?;
                 }
             }
-            PlanStmt::While { body, .. } => {
+            PlanStmt::While { body, .. } | PlanStmt::NumericFor { body, .. } => {
                 // Sealing re-proved the trip count. Object keys and value
                 // classes are invariant, so the last trip has the same effects
                 // as one pass over the writes in source order.
-                if while_trips.is_some_and(|trips| trips > 0) {
+                if loop_trips.is_some_and(|trips| trips > 0) {
                     scan_rawget_block(unit, draft, body, conditional, None, held, holds)?;
                 }
             }
-            PlanStmt::Call { .. } | PlanStmt::Skipped { .. } | PlanStmt::NumericFor { .. } => {}
+            PlanStmt::Call { .. } | PlanStmt::Skipped { .. } => {}
         }
     }
     Ok(())
@@ -7826,14 +7796,16 @@ fn seal_draft(
     // statements the source planner would refuse in a while body.
     validate_ignored_slot_declaration(unit, &draft.chunk, Phase::Validate)?;
     let while_trips = prove_bounded_while(unit, &draft.chunk, Phase::Validate)?;
-    if prove_numeric_for(&draft, Phase::Validate)?.is_some_and(|proof| proof.trips > 0) {
-        validate_numeric_for_reads(&draft, Phase::Validate)?;
-    }
+    let numeric_for = prove_numeric_for(&draft, Phase::Validate)?;
     validate_site_references(unit, &draft, &[])?;
     validate_bindings(unit, &draft, BindingCoverage::WholeChunk)?;
-    validate_rawget_values(unit, &draft, while_trips)?;
+    validate_rawget_values(
+        unit,
+        &draft,
+        while_trips.or(numeric_for.map(|proof| proof.trips)),
+    )?;
     validate_sites_and_calls(unit, catalog, profile, &draft, None)?;
-    number_read::prove(unit, &draft, while_trips, Phase::Validate)?;
+    number_read::prove(unit, &draft, while_trips, numeric_for, Phase::Validate)?;
     validate_branch_structure(unit, &unit.chunk().body.stmts, BranchPolicy::SealedChunk)?;
 
     let mut ast_shape = Vec::new();

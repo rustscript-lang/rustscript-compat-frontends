@@ -1429,6 +1429,30 @@ fn numeric_table_read_keeps_identity_and_definite_overwrites() {
 }
 
 #[test]
+fn numeric_for_tracks_exact_numeric_keys() {
+    let source = "local t = {}; for i = 3, 1, -1 do t[i] = i end; local x = t[2]; return x";
+    assert_eq!(run_value(source), Value::Float(2.0));
+    let zero = source.replace("3, 1, -1", "1, 3, -1");
+    assert_refusal(&zero, |error| {
+        assert_eq!(error.span.start, span_of(&zero, "t[2]"));
+        assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression { shape: "this key is missing at the read" });
+    });
+}
+
+#[test]
+fn numeric_for_summarizes_only_taken_object_key_writes() {
+    let source = "local o = {}; local k = {}; local v = {}; for i = 1, 2 do o[k] = v end; return rawget(o, k)";
+    let zero = source.replace("1, 2", "2, 1");
+    assert_eq!(run_value(&zero), Value::Null);
+    let error = seal_refusal(source);
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!(error.span.start, span_of(source, "rawget(o, k)"));
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedCall { shape: "rawget key may hold a table value" });
+    let overwritten = source.replace("o[k] = v", "o[k] = v; o[k] = \"text\"");
+    assert_eq!(run_value(&overwritten), Value::string("text"));
+}
+
+#[test]
 fn bounded_while_rawget_summary_applies_only_executed_writes() {
     let source = "local o = {}\nlocal k = {}\nlocal v = {}\nlocal n = 0\nwhile n < 1 do\n  o[k] = v\n  n = n + 1\nend\nreturn rawget(o, k)\n";
     let zero = source.replace("local n = 0", "local n = 1");
