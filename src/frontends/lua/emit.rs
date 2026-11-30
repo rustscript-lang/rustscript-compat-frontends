@@ -1037,8 +1037,8 @@ impl<'a> Emitter<'a> {
             }
             PlanStmt::Do { block, .. } => self.emit_block(block)?,
             PlanStmt::If { span, cond, body } => {
-                // The condition is a pure host expression, so no statement is
-                // emitted for it and the body buffer stays branch-local.
+                // The condition emits no statement, and the body buffer
+                // stays branch-local.
                 let condition = self.emit_expr(cond)?;
                 let then_branch = self.capture_block(body)?;
                 self.stmts.push(Stmt::IfElse {
@@ -1068,6 +1068,10 @@ impl<'a> Emitter<'a> {
             // Native Core IR: `Add` over two numbers, no host call and no
             // folding, so two literal operands stay two constants and one add.
             ExprPlan::BinaryAdd { lhs, rhs, .. } => Ok(Expr::Add(
+                Box::new(self.emit_expr(lhs)?),
+                Box::new(self.emit_expr(rhs)?),
+            )),
+            ExprPlan::NumericLt { lhs, rhs, .. } => Ok(Expr::Lt(
                 Box::new(self.emit_expr(lhs)?),
                 Box::new(self.emit_expr(rhs)?),
             )),

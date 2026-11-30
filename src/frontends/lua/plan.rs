@@ -763,6 +763,12 @@ pub enum ExprPlan {
         lhs: Box<ExprPlan>,
         rhs: Box<ExprPlan>,
     },
+    /// One `<` over two numbers, used only as a branch condition.
+    NumericLt {
+        span: ast::Span,
+        lhs: Box<ExprPlan>,
+        rhs: Box<ExprPlan>,
+    },
     Bool {
         span: ast::Span,
         value: bool,
@@ -803,6 +809,7 @@ impl ExprPlan {
             | Self::String { span, .. }
             | Self::Number { span, .. }
             | Self::BinaryAdd { span, .. }
+            | Self::NumericLt { span, .. }
             | Self::Bool { span, .. }
             | Self::Nil { span }
             | Self::Local { span, .. }
@@ -818,6 +825,7 @@ impl ExprPlan {
             Self::String { value, .. } => NodeKind::ExprString(value.as_bytes().to_vec()),
             Self::Number { value, .. } => NodeKind::ExprNumber(value.to_bits()),
             Self::BinaryAdd { .. } => NodeKind::ExprBinaryAdd,
+            Self::NumericLt { .. } => NodeKind::ExprNumericLt,
             Self::Bool { value, .. } => NodeKind::ExprBool(*value),
             Self::Nil { .. } => NodeKind::ExprNil,
             Self::Local { .. } | Self::GlobalName { .. } => NodeKind::ExprName,
@@ -2336,7 +2344,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 }
                 self.add_plan_node(*span)?;
                 // Plan the condition before the body's scope opens: the
-                // condition's table local belongs to the enclosing block, and
+                // condition's operands belong to the enclosing block, and
                 // `plan_block` pushes a fresh scope for the body.
                 let cond = self.plan_if_condition(&arm.cond)?;
                 self.block_depth += 1;
@@ -2429,7 +2437,7 @@ impl<'a, 'u> Planner<'a, 'u> {
         }
     }
 
-    /// Plan one operand of the single admitted `+`, refusing every other
+    /// Plan an operand of `+` or `<`, refusing every other
     /// expression at its own span with the class it carries.
     ///
     /// A `String` operand is the one that matters most: Core's
@@ -3270,12 +3278,18 @@ impl<'a, 'u> Planner<'a, 'u> {
         })
     }
 
-    /// The one-armed `if` condition. This mirrors the `nil_comparison` branch
-    /// of [`Self::plan_return_value`] exactly, so the AST-shape descent and the
-    /// plan-shape descent count the same five nodes at the same spans.
     fn plan_if_condition(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        if let Some((span, lhs, rhs)) = less_than_comparison(expr) {
+            self.add_ast(span)?;
+            self.add_plan_node(span)?;
+            return Ok(ExprPlan::NumericLt {
+                span,
+                lhs: Box::new(self.plan_number_operand(lhs)?),
+                rhs: Box::new(self.plan_number_operand(rhs)?),
+            });
+        }
         let Some((span, lhs, nil_span)) = nil_comparison(expr) else {
-            return Err(self.unsupported_expr(expr.span(), "if condition is not an == against nil"));
+            return Err(self.unsupported_expr(expr.span(), if_condition_shape_refusal(expr)));
         };
         self.add_ast(span)?;
         self.add_plan_node(span)?;
@@ -3463,6 +3477,7 @@ enum NodeKind {
     /// `AstOther("expr")` would make `1 + 2` and `1 .. 2` identical at the same
     /// span, and the ledger must see the operator the plan emits.
     ExprBinaryAdd,
+    ExprNumericLt,
     TargetName,
     TargetField(Vec<u8>),
     TargetIndex,
@@ -3566,6 +3581,34 @@ fn ast_target_shape(target: &ast::AssignTarget, out: &mut Vec<(NodeKind, ast::Sp
     }
 }
 
+const IF_CONDITION_SHAPE: &str = "if condition must be a numeric < or an == against nil";
+
+fn if_condition_shape_refusal(expr: &ast::Expr) -> &'static str {
+    match expr {
+        // Keep the existing diagnostic for unsupported binary operators or chains.
+        ast::Expr::Binary { .. } | ast::Expr::BinaryChain { .. } => {
+            "if condition is not an == against nil"
+        }
+        _ => IF_CONDITION_SHAPE,
+    }
+}
+
+fn less_than_comparison(expr: &ast::Expr) -> Option<(ast::Span, &ast::Expr, &ast::Expr)> {
+    let ast::Expr::BinaryChain { span, base, steps } = expr else {
+        return None;
+    };
+    let [
+        ast::BinStep {
+            op: ast::BinOp::Lt,
+            expr: rhs,
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    Some((*span, base, rhs))
+}
+
 fn nil_comparison(expr: &ast::Expr) -> Option<(ast::Span, &ast::Expr, ast::Span)> {
     let ast::Expr::BinaryChain { span, base, steps } = expr else {
         return None;
@@ -3593,14 +3636,14 @@ fn nil_comparison(expr: &ast::Expr) -> Option<(ast::Span, &ast::Expr, ast::Span)
 /// directly and never enters `seal_draft`.
 ///
 /// The general chunk additionally applies a planner policy: exactly one arm
-/// (no `elseif`) and the sealed `call == nil` condition. Those are admission
+/// (no `elseif`) and the sealed condition forms. Those are admission
 /// choices, not representability facts, so they stay on the general path and
 /// keep their existing diagnostics and spans. The producer prefix is planned by
 /// `plan_stmt`, which already refuses `elseif` as `if with elseif`, so the
 /// invariant here only has to catch an `else` the planner might have dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BranchPolicy {
-    /// General chunk: one arm, no `else`, sealed `call == nil`.
+    /// General chunk: one arm, no `else`, numeric `<` or `call == nil`.
     SealedChunk,
     /// Producer prefix: the plan form has one then body and no `else`, so an
     /// AST `else_body` cannot be represented. Arm count and condition shape
@@ -3623,13 +3666,14 @@ fn validate_branch_structure(
     stmts: &[ast::Stmt],
     policy: BranchPolicy,
 ) -> Result<(), PlanError> {
-    /// The sealed condition form: one direct `call` compared `==` against
-    /// `nil`. The call's identity (that it is the admitted `next` builtin and
-    /// not a shadowing name) is the site check's business; this pass proves
-    /// the syntactic shape survives independently of the plan.
+    /// Check the syntax independently of the plan. Operand classes for `<`
+    /// and the builtin identity for `call == nil` are checked separately.
     fn condition_refusal(cond: &ast::Expr) -> Option<&'static str> {
+        if less_than_comparison(cond).is_some() {
+            return None;
+        }
         let Some((_, lhs, _)) = nil_comparison(cond) else {
-            return Some("if condition is not an == against nil");
+            return Some(if_condition_shape_refusal(cond));
         };
         let ast::Expr::SuffixChain { steps, .. } = lhs else {
             return Some("if condition is not a single direct call");
@@ -3848,7 +3892,11 @@ fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
             ast_expr_shape(expr, out);
         }
         other => {
-            if let Some((span, lhs, nil_span)) = nil_comparison(other) {
+            if let Some((span, lhs, rhs)) = less_than_comparison(other) {
+                out.push((NodeKind::ExprNumericLt, span));
+                ast_expr_shape(lhs, out);
+                ast_expr_shape(rhs, out);
+            } else if let Some((span, lhs, nil_span)) = nil_comparison(other) {
                 out.push((NodeKind::ExprEqualsNil, span));
                 ast_expr_shape(lhs, out);
                 out.push((NodeKind::ExprNil, nil_span));
@@ -3930,7 +3978,7 @@ fn plan_expr_shape(
         }
         // The operator node is already pushed above; the operands follow in
         // source order, matching `ast_expr_shape`'s `base`/step order.
-        ExprPlan::BinaryAdd { lhs, rhs, .. } => {
+        ExprPlan::BinaryAdd { lhs, rhs, .. } | ExprPlan::NumericLt { lhs, rhs, .. } => {
             plan_expr_shape(lhs, draft, out)?;
             plan_expr_shape(rhs, draft, out)?;
         }
@@ -4147,6 +4195,7 @@ fn binding_kind_for(value: &ExprPlan) -> Option<BindingKindPlan> {
         | ExprPlan::Local { .. }
         | ExprPlan::GlobalName { .. }
         | ExprPlan::Call { .. }
+        | ExprPlan::NumericLt { .. }
         | ExprPlan::NextIsEmpty { .. } => None,
     }
 }
@@ -4162,6 +4211,7 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
         ExprPlan::Local { .. } => "local initializer aliases another local",
         ExprPlan::Call { .. } => "local initializer is a call result",
         ExprPlan::NextIsEmpty { .. } => "local initializer is a call comparison",
+        ExprPlan::NumericLt { .. } => "local initializer is a numeric comparison",
         ExprPlan::GlobalName { .. } => "local initializer is a global name",
         ExprPlan::UserdataLocal { .. } => "local initializer is a userdata handle",
         ExprPlan::UserdataNumberIndex { .. } => "local initializer is an index",
@@ -4402,12 +4452,10 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
             }
             Ok(())
         }
-        ExprPlan::BinaryAdd { lhs, rhs, .. } => {
-            // The class is re-derived here rather than read from the planner.
-            // `is_guest_value()` is too loose: it admits a string local, and
-            // Core's `binary_add_op` has a `(String, String)` arm that would
-            // concatenate instead of type-error. An out-of-range binding is
-            // left to the recursion below so it keeps its index diagnostic.
+        ExprPlan::BinaryAdd { lhs, rhs, .. } | ExprPlan::NumericLt { lhs, rhs, .. } => {
+            // Re-derive the numeric class rather than accepting all guest
+            // values. Leave an out-of-range binding to the recursive check
+            // below so it keeps its index diagnostic.
             for operand in [lhs.as_ref(), rhs.as_ref()] {
                 let admitted = match operand {
                     ExprPlan::Number { .. } => Some(true),
@@ -4425,7 +4473,11 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
                         Phase::Validate,
                         operand.span(),
                         PlanErrorKind::UnsupportedExpression {
-                            shape: "addition operand is not a number literal or a number local",
+                            shape: if matches!(expr, ExprPlan::NumericLt { .. }) {
+                                "comparison operand is not a number literal or a number local"
+                            } else {
+                                "addition operand is not a number literal or a number local"
+                            },
                         },
                     ));
                 }
@@ -5148,8 +5200,8 @@ fn validate_site_references(
                 Ok(())
             }
             // Descend into the operands so a corrupted plan that hides a call
-            // under `+` still has its site counted and checked.
-            ExprPlan::BinaryAdd { lhs, rhs, .. } => {
+            // under a native numeric operator still has its site checked.
+            ExprPlan::BinaryAdd { lhs, rhs, .. } | ExprPlan::NumericLt { lhs, rhs, .. } => {
                 visit(unit, draft, lhs, counts)?;
                 visit(unit, draft, rhs, counts)
             }
@@ -6030,31 +6082,30 @@ fn mark_block_calls(
             }
             PlanStmt::Do { block, .. } => mark_block_calls(unit, draft, block, next)?,
             PlanStmt::If { cond, body, .. } => {
-                let ExprPlan::NextIsEmpty {
-                    call_span, site, ..
-                } = cond
-                else {
-                    // Only the sealed `next(owner) == nil` condition carries a
-                    // source call; any other shape would leave the branch
-                    // condition uncertified.
-                    return Err(error(
+                match cond {
+                    ExprPlan::NextIsEmpty {
+                        call_span, site, ..
+                    } => mark_source_call(
                         unit,
-                        Phase::Validate,
-                        cond.span(),
-                        PlanErrorKind::ShapeMismatch {
-                            ast_shape: "next(owner) == nil condition".into(),
-                            plan_shape: format!("{:?}", cond.kind()),
-                        },
-                    ));
-                };
-                mark_source_call(
-                    unit,
-                    draft,
-                    next,
-                    *site,
-                    *call_span,
-                    SiteOrigin::IfCondition,
-                )?;
+                        draft,
+                        next,
+                        *site,
+                        *call_span,
+                        SiteOrigin::IfCondition,
+                    )?,
+                    ExprPlan::NumericLt { .. } => {}
+                    _ => {
+                        return Err(error(
+                            unit,
+                            Phase::Validate,
+                            cond.span(),
+                            PlanErrorKind::ShapeMismatch {
+                                ast_shape: IF_CONDITION_SHAPE.into(),
+                                plan_shape: format!("{:?}", cond.kind()),
+                            },
+                        ));
+                    }
+                }
                 mark_block_calls(unit, draft, body, next)?;
             }
             PlanStmt::Skipped { .. } => {}
@@ -6534,6 +6585,7 @@ pub enum DraftCorruption {
     // ledger and the call order agree; the returned class is the only thing
     // that changed, and `ReturnScalar` would answer it.
     ReturnLocalClass(BindingId),
+    NumericLtOperandBinding(BindingId),
     // Point a declaration's initializer at an earlier local, keeping the
     // literal's span and the node count. The declaration walk reaches the
     // initializer classifier with a shape no planner admission builds, so only
@@ -6876,6 +6928,27 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                 binding: new,
                 use_span: span,
             };
+        }
+        DraftCorruption::NumericLtOperandBinding(new) => {
+            let binding = draft
+                .chunk
+                .stmts
+                .iter_mut()
+                .find_map(|stmt| {
+                    let PlanStmt::If {
+                        cond: ExprPlan::NumericLt { lhs, .. },
+                        ..
+                    } = stmt
+                    else {
+                        return None;
+                    };
+                    let ExprPlan::Local { binding, .. } = lhs.as_mut() else {
+                        return None;
+                    };
+                    Some(binding)
+                })
+                .expect("fixture numeric comparison with a local operand");
+            *binding = new;
         }
         DraftCorruption::AliasInitializer => {
             // The first declaration's binding is the alias target; the second

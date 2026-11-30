@@ -728,6 +728,142 @@ fn one_armed_if_plans_seals_emits_and_runs() {
     run_program(compile_source(skipped), LuaCollection::Enabled, 1);
 }
 
+#[test]
+fn numeric_less_than_executes_only_the_taken_body() {
+    for (initial, expected) in [(0, 1.0), (3, 3.0)] {
+        let source = format!("local n = {initial}\nif n < 3 then\n  n = n + 1\nend\nreturn n\n");
+        assert_eq!(run_value(&source), Value::Float(expected), "{source}");
+        let plan = planned(&source);
+        let budget = plan.budget();
+        assert_eq!((budget.ast_nodes, budget.plan_nodes), (13, 13));
+        assert_eq!(budget.instructions, 4);
+        assert_eq!(budget.blocks, 1);
+        assert_eq!(budget.locals, 1);
+        assert_eq!(budget.bindings, 1);
+        assert_eq!(budget.call_sites, 0);
+        assert_eq!(budget.host_calls, 1, "only ReturnScalar");
+
+        let program = compile_source(&source);
+        let instructions = decode_vmbc(&program.code);
+        let [comparison] = instructions
+            .windows(2)
+            .filter(|pair| pair[0].1 == vm::OpCode::Clt)
+            .collect::<Vec<_>>()[..] else {
+            panic!("expected one comparison: {}", vm::disassemble_program(&program));
+        };
+        let (_, branch, operands) = &comparison[1];
+        assert_eq!(*branch, vm::OpCode::Brfalse);
+        let increment_ip = instructions.iter().find(|(_, op, _)| *op == vm::OpCode::Add).unwrap().0;
+        assert!(jump_target(operands) > increment_ip, "{}", vm::disassemble_program(&program));
+    }
+}
+
+#[test]
+fn numeric_less_than_refuses_non_number_operands_at_their_spans() {
+    for (prelude, operand, description) in [
+        ("", "\"3\"", "a string"),
+        ("local s = \"3\"\n", "s", "a string local"),
+        ("", "true", "a boolean"),
+        ("local b = true\n", "b", "a boolean local"),
+        ("", "nil", "nil"),
+        ("local z = nil\n", "z", "a nil local"),
+        ("", "{}", "a table constructor"),
+        ("local t = {}\n", "t", "a table local"),
+        ("local u = newproxy(false)\n", "u", "a userdata local"),
+        ("", "g", "a global name"),
+        ("local t = {}\n", "rawlen(t)", "a call"),
+        ("local t = {}\n", "t[1]", "an index"),
+        ("local t = {}\n", "t.x", "a field expression"),
+        ("", "-1", "a unary expression"),
+        ("local n = 1\n", "(n)", "a parenthesized expression"),
+        ("local n = 1\n", "n + 1", "a nested binary expression"),
+    ] {
+        for rhs in [false, true] {
+            let guard = if rhs { format!("1 < {operand}") } else { format!("{operand} < 1") };
+            let source = format!("{prelude}if {guard} then end\n");
+            assert_refusal(&source, |error| {
+                let PlanErrorKind::UnsupportedExpression { shape } = error.kind else {
+                    panic!("{source}: {error}");
+                };
+                assert_eq!(shape, format!("number operand is {description}"), "{source}");
+                let start = span_of(&source, &guard) + if rhs { 4 } else { 0 };
+                assert_eq!((error.span.start, error.span.end), (start, start + operand.len() as u32), "{source}");
+            });
+        }
+    }
+
+    // The strict chunk refuses an ordinary function initializer before it
+    // can plan the captured operand in that function's body.
+    let captured = "local n = 1\nlocal f = function() if n < 3 then end end\n";
+    assert_refusal(captured, |error| {
+        assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression { shape: "non-table local initializer" });
+        assert_eq!(error.span.start, span_of(captured, "function()"));
+    });
+}
+
+#[test]
+fn numeric_less_than_admits_only_one_comparison_step() {
+    for guard in ["n < 3 < 4", "n <= 3", "n > 3", "n == 3"] {
+        let source = format!("local n = 2\nif {guard} then end\nreturn n\n");
+        assert_refusal(&source, |error| {
+            assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression {
+                shape: "if condition is not an == against nil",
+            });
+            assert_eq!(error.span.start, span_of(&source, guard));
+        });
+    }
+    for (guard, expected) in [("n < n", 4.0), ("3 < n", 5.0), ("2.5 < 4.1", 5.0)] {
+        let source = format!("local n = 4\nif {guard} then n = n + 1 end\nreturn n\n");
+        assert_eq!(run_value(&source), Value::Float(expected), "{source}");
+    }
+}
+
+#[test]
+fn numeric_less_than_is_not_a_value_expression() {
+    for source in [
+        "local n = 1 < 2\n",
+        "local n = 1\nn = 1 < 2\n",
+        "local t = {}\nt[1 < 2] = 3\n",
+        "return 1 < 2\n",
+    ] {
+        assert_refusal(source, |error| {
+            let start = span_of(source, "1 < 2");
+            assert_eq!((error.span.start, error.span.end), (start, start + 5), "{source}: {error}");
+        });
+    }
+}
+
+#[test]
+fn numeric_less_than_seal_checks_the_operand_class() {
+    let source = "local s = \"x\"\nlocal n = 0\nif n < 3 then n = n + 1 end\nreturn n\n";
+    let unit = analyzed(source);
+    let draft = plan::plan(&unit, &catalog(), profile()).expect("the numeric control plans");
+    let forged = plan::corrupt_draft(draft, plan::DraftCorruption::NumericLtOperandBinding(0));
+    let error = plan::validate_plan(&unit, &catalog(), profile(), forged)
+        .expect_err("a string local is not a numeric comparison operand");
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression {
+        shape: "comparison operand is not a number literal or a number local",
+    });
+    let start = span_of(source, "n < 3");
+    assert_eq!((error.span.start, error.span.end), (start, start + 1));
+}
+
+#[test]
+fn numeric_less_than_preserves_the_branch_body_call_site() {
+    let source = "local t = {}\nif 0 < 3 then rawlen(t) end\nreturn next(t) == nil\n";
+    let plan = planned(source);
+    let [body_site, return_site] = plan.sites() else {
+        panic!("expected only the body and return sites: {:?}", plan.sites());
+    };
+    assert_eq!(body_site.decision, plan::SiteDecision::Admit(BuiltinOp::RawLen));
+    assert_eq!(body_site.span.start, span_of(source, "rawlen(t)"));
+    assert_eq!(return_site.decision, plan::SiteDecision::Admit(BuiltinOp::NextIsEmpty));
+    assert!(body_site.call < return_site.call);
+    assert_eq!(plan.budget().host_calls, 4, "NewTable, RawLen, NextIsEmpty, ReturnScalar");
+    assert_eq!(run_value(source), Value::Bool(true));
+}
+
 /// The body must live inside the branch, not be flattened into the parent
 /// statement list: `emit_block`/`emit_stmt` append straight into `self.stmts`,
 /// so a naive copy would emit an empty branch whose body runs unconditionally.
@@ -846,21 +982,15 @@ fn one_armed_if_refuses_else_and_elseif() {
 #[test]
 fn one_armed_if_refuses_a_condition_that_is_not_next_equals_nil() {
     let prelude = "local t = {}\n";
-    for (body, needle) in [
-        ("if true then", "true"),
-        ("if t ~= nil then", "t ~= nil"),
-        ("if next(t) then", "next(t)"),
+    for (condition, shape) in [
+        ("true", "if condition must be a numeric < or an == against nil"),
+        ("t ~= nil", "if condition is not an == against nil"),
+        ("next(t)", "if condition must be a numeric < or an == against nil"),
     ] {
-        let source = format!("{prelude}{body}\n  local mode = {{}}\nend\n");
+        let source = format!("{prelude}if {condition} then\n  local mode = {{}}\nend\n");
         assert_refusal(&source, |error| {
-            assert_eq!(
-                error.kind,
-                PlanErrorKind::UnsupportedExpression {
-                    shape: "if condition is not an == against nil"
-                },
-                "{error}"
-            );
-            assert_eq!(error.span.start, span_of(&source, needle), "{body}");
+            assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression { shape }, "{error}");
+            assert_eq!(error.span.start, span_of(&source, condition), "{error}");
         });
     }
 
@@ -1062,8 +1192,9 @@ fn one_armed_if_seal_checks_arm_structure_on_the_ast() {
     // compared against nil, so this form check admits it on purpose: proving
     // `rawlen` is not `next` is the site decision's job.
     for (condition, shape) in [
-        ("true", "if condition is not an == against nil"),
+        ("true", "if condition must be a numeric < or an == against nil"),
         ("t == nil", "if condition is not a single direct call"),
+        ("0 <= 3", "if condition is not an == against nil"),
     ] {
         let source = format!("{prelude}if {condition} then\n  local mode = {{}}\nend\n");
         let error = plan::seal_branch_structure(&analyzed(&source)).unwrap_err();
@@ -1075,9 +1206,23 @@ fn one_armed_if_seal_checks_arm_structure_on_the_ast() {
         assert_eq!(error.span.start, span_of(&source, condition), "{error}");
     }
 
-    // The admitted witness passes the same pass unchanged.
-    let witness = "local t = {}\nif next(t) == nil then\n  local mode = {}\n  setmetatable(t, mode)\nend\nreturn rawlen(t)\n";
-    plan::seal_branch_structure(&analyzed(witness)).expect("the witness keeps its arm");
+    // Both admitted condition forms must pass the same structural check and
+    // neither may bypass it when the AST gains an unrepresented arm.
+    for condition in ["next(t) == nil", "0 < 3"] {
+        let witness = format!("{prelude}if {condition} then\nend\n");
+        plan::seal_branch_structure(&analyzed(&witness)).expect("the witness keeps its arm");
+
+        for (extra, kind) in [
+            ("else".to_string(), PlanErrorKind::BranchElseBody),
+            (format!("elseif {condition} then"), PlanErrorKind::BranchArmCount { arms: 2 }),
+        ] {
+            let source = format!("{prelude}if {condition} then\n{extra}\nend\n");
+            let error = plan::seal_branch_structure(&analyzed(&source)).unwrap_err();
+            assert_eq!(error.phase, Phase::Validate);
+            assert_eq!(error.kind, kind, "{source}");
+            assert_eq!(error.span.start, span_of(&source, "if "));
+        }
+    }
 }
 
 /// The producer is a second sealing entry: `producer::seal` plans the chunk
