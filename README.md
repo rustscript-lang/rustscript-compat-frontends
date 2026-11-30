@@ -7,7 +7,7 @@ JavaScript and Lua compatibility frontends for `pd-vm`.
 This crate owns the compatibility-language pieces that are intentionally outside the core `rustscript` repository:
 
 - JavaScript parser dialect, span-preserving parser compatibility fold for file-module `alias.member()` calls, and IR lowering onto qualified `alias::member` names
-- two Lua frontends: a compatibility lowering and a sealed strict planner/emitter
+- a sealed strict Lua planner/emitter, plus a test-only legacy compatibility lowering slated for removal
 - JavaScript and Lua module-import projection for source-file loading; the strict Lua planner publishes no edges at all
 - compatibility frontend tests and fixtures
 
@@ -21,9 +21,9 @@ pd-vm-compat-frontends = "0.1.0"
 ```rust
 use vm::compile_source_file_with_options;
 
-// `compile_options()` serves a legacy compatibility dialect — Lua extended with
-// `?.`, `??`, `?:`, `pub fn`, and bare expression statements. It is neither
-// Lua 5.2 nor what `pd-vm-compat-run` accepts.
+// `compile_options()` selects JavaScript only. The legacy Lua compatibility
+// dialect is withdrawn from the public API, so a `.lua` path is rejected by
+// the loader before any frontend runs.
 let options = pd_vm_compat_frontends::compile_options();
 let compatible = compile_source_file_with_options("examples/example.js", options)?;
 
@@ -66,7 +66,7 @@ restate them.
 ## Supported extensions
 
 - `.js` -> JavaScript compatibility frontend
-- `.lua` -> two plugins: `LuaPlugin` (compatibility lowering, selected by `compile_options()`) and `StrictLuaPlugin` (sealed strict planner/emitter); `strict_lua_compile_options()` is the entry that matches the CLI
+- `.lua` -> `StrictLuaPlugin` (sealed strict planner/emitter); `strict_lua_compile_options()` is the entry that matches the CLI
 
 Core RustScript (`.rss`) remains in the `pd-vm` crate.
 

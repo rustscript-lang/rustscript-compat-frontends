@@ -25,13 +25,21 @@ use vm::{
 };
 
 pub struct JavaScriptPlugin;
+
+/// Legacy permissive Lua dialect: Lua extended with `?.`, `??`, `?:`, `pub fn`,
+/// and bare expression statements.
+///
+/// Withdrawn from the documented API in stage one of the compatibility-lowering
+/// retirement. No public entry point selects this plugin; it stays reachable
+/// only so the integration-test harness can keep covering the legacy dialect.
+/// It is deleted together with that harness at switchover.
+#[doc(hidden)]
 pub struct LuaPlugin;
 
 pub static JAVASCRIPT_PLUGIN: JavaScriptPlugin = JavaScriptPlugin;
-pub static LUA_PLUGIN: LuaPlugin = LuaPlugin;
 
-pub fn plugins() -> [&'static dyn SourcePlugin; 2] {
-    [&JAVASCRIPT_PLUGIN, &LUA_PLUGIN]
+pub fn plugins() -> [&'static dyn SourcePlugin; 1] {
+    [&JAVASCRIPT_PLUGIN]
 }
 
 impl SourcePlugin for JavaScriptPlugin {
@@ -90,6 +98,11 @@ impl SourcePlugin for LuaPlugin {
     }
 }
 
+/// JavaScript-only compile options.
+///
+/// This entry no longer selects any Lua plugin, so a `.lua` path is rejected
+/// by the loader before any frontend runs. Lua is served exclusively by
+/// `strict_lua_compile_options()`.
 pub fn compile_options() -> vm::CompileSourceFileOptions {
     plugins()
         .into_iter()

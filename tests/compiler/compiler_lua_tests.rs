@@ -8,7 +8,7 @@ use vm::disassemble_program;
 #[test]
 fn lua_production_typed_external_declaration() {
     let source = "pub fn add_one(value);\nadd_one(41)\n";
-    let ir = pd_vm_compat_frontends::LUA_PLUGIN
+    let ir = pd_vm_compat_frontends::LuaPlugin
         .parse_source(source)
         .unwrap();
     assert_eq!(ir.functions.len(), 1);
@@ -27,7 +27,7 @@ fn lua_production_hooks_refuse_before_module_io() {
     let root = namespace_case_root("lua_production_atomic");
     let path = root.join("main.lua");
     fs::write(&path, source).unwrap();
-    let plugin = &pd_vm_compat_frontends::LUA_PLUGIN;
+    let plugin = &pd_vm_compat_frontends::LuaPlugin;
     let lower = plugin.parse_source(source).unwrap_err();
     let Err(vm::SourcePathError::Source(vm::SourceError::Parse(scan))) =
         plugin.parse_module_imports(source, &path)
@@ -47,7 +47,7 @@ fn lua_production_hooks_refuse_before_module_io() {
     let Err(vm::SourcePathError::SourceWithMap {
         error: vm::SourceError::Parse(mapped),
         sources,
-    }) = compile_source_file_with_options(&path, pd_vm_compat_frontends::compile_options())
+    }) = compile_source_file_with_options(&path, legacy_lua_compile_options())
     else {
         panic!("file entry must refuse admission before reading the absent module");
     };
@@ -332,7 +332,7 @@ fn lua_do_block_lowers_without_synthetic_true_guard() {
             value
         "#,
         SourceFlavor::Lua,
-        pd_vm_compat_frontends::compile_options(),
+        legacy_lua_compile_options(),
     )
     .expect("lua source should compile");
 
@@ -366,9 +366,8 @@ fn lua_rejection_cases_work() {
 #[test]
 fn lua_complex_fixture_runs() {
     let path = staged_example_path("example_complex.lua");
-    let compiled =
-        compile_source_file_with_options(path.as_path(), pd_vm_compat_frontends::compile_options())
-            .expect("compile should succeed");
+    let compiled = compile_source_file_with_options(path.as_path(), legacy_lua_compile_options())
+        .expect("compile should succeed");
     let mut vm = Vm::new(compiled.program);
     for func in &compiled.functions {
         match func.name.as_str() {
@@ -479,11 +478,9 @@ fn lua_file_module_namespace_calls_keep_qualified_provenance() {
     )
     .expect("lua source");
 
-    let compiled = compile_source_file_with_options(
-        main_path.as_path(),
-        pd_vm_compat_frontends::compile_options(),
-    )
-    .expect("qualified lua namespace fixture should compile");
+    let compiled =
+        compile_source_file_with_options(main_path.as_path(), legacy_lua_compile_options())
+            .expect("qualified lua namespace fixture should compile");
     let mut vm = Vm::new(compiled.program);
     let status = vm.run().expect("vm should run");
     assert_eq!(status, VmStatus::Halted);
@@ -510,13 +507,11 @@ fn lua_file_module_unknown_member_keeps_mapped_span() {
     );
     fs::write(&main_path, source).expect("lua source");
 
-    let error = match compile_source_file_with_options(
-        main_path.as_path(),
-        pd_vm_compat_frontends::compile_options(),
-    ) {
-        Ok(_) => panic!("unknown file-module member should fail"),
-        Err(error) => error,
-    };
+    let error =
+        match compile_source_file_with_options(main_path.as_path(), legacy_lua_compile_options()) {
+            Ok(_) => panic!("unknown file-module member should fail"),
+            Err(error) => error,
+        };
     match error {
         vm::SourcePathError::SourceWithMap { error, sources } => {
             let message = error.to_string();

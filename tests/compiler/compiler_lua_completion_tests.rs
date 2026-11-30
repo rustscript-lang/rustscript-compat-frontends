@@ -172,23 +172,37 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Records the first layer at which the default entry refuses each real input.
+fn legacy_lua_compile_options() -> CompileSourceFileOptions {
+    static LEGACY_LUA_PLUGIN: pd_vm_compat_frontends::LuaPlugin = pd_vm_compat_frontends::LuaPlugin;
+    CompileSourceFileOptions::new()
+        .with_source_plugin(&pd_vm_compat_frontends::JAVASCRIPT_PLUGIN)
+        .with_source_plugin(&LEGACY_LUA_PLUGIN)
+}
+
+/// Records the first layer at which the legacy dialect entry refuses each real
+/// input.
 ///
-/// The assertion is only that the default entry refuses the file; the message
-/// text is printed, never matched, so this control does not freeze a legacy
-/// diagnostic.
+/// The public `compile_options()` entry no longer serves Lua, so the file
+/// loader refuses a `.lua` path before any frontend runs. This harness entry
+/// keeps the legacy lowerer reachable and records the layer it actually fails
+/// at. The assertion is only that the legacy entry refuses the file; the
+/// message text is printed, never matched, so this control does not freeze a
+/// legacy diagnostic.
 #[test]
-fn default_entry_records_first_unsupported_layer() {
+fn legacy_entry_records_first_unsupported_layer() {
     for name in DEFAULT_ENTRY_FIXTURES {
         let path = fixture_path(name);
-        let result =
-            vm::compile_source_file_with_options(&path, pd_vm_compat_frontends::compile_options());
+        let result = vm::compile_source_file_with_options(&path, legacy_lua_compile_options());
         match result {
-            Ok(_) => panic!("default entry must not support the completion fixture {name}"),
+            Ok(_) => panic!("legacy dialect entry must not support the completion fixture {name}"),
             Err(error) => {
                 let layer = default_entry_layer(&error);
+                assert_eq!(
+                    layer, "parse",
+                    "the legacy dialect entry must refuse these chunks in its own lowerer, not at the loader, for {name}: {error:?}"
+                );
                 eprintln!(
-                    "LUA_COMPLETION default-entry fixture={name} first-layer={layer} error={error:?}"
+                    "LUA_COMPLETION legacy-entry fixture={name} first-layer={layer} error={error:?}"
                 );
             }
         }

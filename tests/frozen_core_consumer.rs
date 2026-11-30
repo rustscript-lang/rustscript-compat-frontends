@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 use vm::{
-    SourceFlavor, SourcePathError, Value, Vm, VmStatus, compile_source,
+    CompileSourceFileOptions, SourceFlavor, SourcePathError, Value, Vm, VmStatus, compile_source,
     compile_source_file_with_options, compile_source_with_flavor_and_options, encode_program,
 };
 
@@ -130,8 +130,15 @@ fn prepare_runnable_corpus() -> PathBuf {
     examples_dir
 }
 
+fn legacy_lua_compile_options() -> CompileSourceFileOptions {
+    static LEGACY_LUA_PLUGIN: pd_vm_compat_frontends::LuaPlugin = pd_vm_compat_frontends::LuaPlugin;
+    CompileSourceFileOptions::new()
+        .with_source_plugin(&pd_vm_compat_frontends::JAVASCRIPT_PLUGIN)
+        .with_source_plugin(&LEGACY_LUA_PLUGIN)
+}
+
 fn compile_example(path: &Path) -> vm::CompiledProgram {
-    compile_source_file_with_options(path, pd_vm_compat_frontends::compile_options())
+    compile_source_file_with_options(path, legacy_lua_compile_options())
         .unwrap_or_else(|error| panic!("{} failed to compile: {error}", path.display()))
 }
 
@@ -852,7 +859,7 @@ fn lua_map_array_and_callable_semantics_survive_the_frozen_core() {
             add(obj.score, arr[2])
         "#,
         SourceFlavor::Lua,
-        pd_vm_compat_frontends::compile_options(),
+        legacy_lua_compile_options(),
     )
     .expect("lua map/array/callable fixture should compile");
     assert!(
@@ -955,10 +962,7 @@ fn unsupported_language_and_invalid_sources_produce_portable_diagnostics() {
     let python = tmp.join("probe.py");
     fs::write(&python, "print(1)\n").expect("write unsupported source");
     let error = expect_err(
-        compile_source_file_with_options(
-            python.as_path(),
-            pd_vm_compat_frontends::compile_options(),
-        ),
+        compile_source_file_with_options(python.as_path(), legacy_lua_compile_options()),
         "Python is not a compatibility frontend",
     );
     let message = error.to_string();
@@ -994,7 +998,7 @@ fn unsupported_language_and_invalid_sources_produce_portable_diagnostics() {
         compile_source_with_flavor_and_options(
             "function (",
             SourceFlavor::Lua,
-            pd_vm_compat_frontends::compile_options(),
+            legacy_lua_compile_options(),
         ),
         "invalid Lua should fail",
     );

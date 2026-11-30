@@ -1,4 +1,5 @@
 #![allow(unused_imports)]
+#![allow(dead_code)]
 
 use std::fs;
 use std::path::PathBuf;
@@ -42,7 +43,7 @@ pub fn run_runtime_case_with_bindings(case: &RuntimeCase<'_>, bindings: &[HostBi
     let compiled = compile_source_with_flavor_and_options(
         case.source,
         case.flavor,
-        pd_vm_compat_frontends::compile_options(),
+        legacy_lua_compile_options(),
     )
     .expect("compile should succeed");
     if let Some(expected_locals) = case.expected_locals {
@@ -272,7 +273,7 @@ pub fn expect_source_error_case(case: &SourceErrorCase<'_>) {
     let err = match compile_source_with_flavor_and_options(
         case.source,
         case.flavor,
-        pd_vm_compat_frontends::compile_options(),
+        legacy_lua_compile_options(),
     ) {
         Ok(_) => panic!("case '{}' should fail to compile", case.name),
         Err(err) => unwrap_source_error(err, case.name),
@@ -365,7 +366,7 @@ pub fn expect_parse_error_contains_any_case(
     let err = match compile_source_with_flavor_and_options(
         source,
         flavor,
-        pd_vm_compat_frontends::compile_options(),
+        legacy_lua_compile_options(),
     ) {
         Ok(_) => panic!("case '{case_name}' should fail to compile"),
         Err(err) => unwrap_source_error(err, case_name),
@@ -534,4 +535,13 @@ fn common_helpers_are_referenced() {
     let _ = EchoString;
     let _ = PrintBuiltin;
     let _ = AlwaysAllow;
+}
+
+/// Legacy permissive Lua dialect, built without any public entry point.
+/// Stage-one harness only: deleted together with `LuaPlugin` at switchover.
+pub fn legacy_lua_compile_options() -> CompileSourceFileOptions {
+    static LEGACY_LUA_PLUGIN: pd_vm_compat_frontends::LuaPlugin = pd_vm_compat_frontends::LuaPlugin;
+    CompileSourceFileOptions::new()
+        .with_source_plugin(&pd_vm_compat_frontends::JAVASCRIPT_PLUGIN)
+        .with_source_plugin(&LEGACY_LUA_PLUGIN)
 }

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use pd_vm_compat_frontends::{
-    LUA_PLUGIN, LuaCollection, STRICT_LUA_PLUGIN, install_lua_runtime, strict_lua_compile_options,
+    LuaCollection, LuaPlugin, STRICT_LUA_PLUGIN, install_lua_runtime, strict_lua_compile_options,
 };
 use vm::{SourcePlugin, VmError, VmStatus};
 
@@ -194,7 +194,7 @@ fn strict_file_executes_exact_weak_table_one_or_two() {
 
     let source = std::fs::read_to_string(path).unwrap();
     assert!(
-        LUA_PLUGIN.parse_source(&source).is_err(),
+        LuaPlugin.parse_source(&source).is_err(),
         "compatibility must not route to strict planning"
     );
 }
@@ -212,7 +212,7 @@ fn strict_hooks_refuse_compatibility_source_at_same_span() {
     assert!(
         matches!(discovery, vm::SourcePathError::Source(vm::SourceError::Parse(err)) if err.span == strict.span && err.message == strict.message)
     );
-    assert!(LUA_PLUGIN.parse_source(source).is_ok());
+    assert!(LuaPlugin.parse_source(source).is_ok());
     let span = strict.span.unwrap();
     assert_eq!(&source[span.lo..span.hi], "1 + 2");
 

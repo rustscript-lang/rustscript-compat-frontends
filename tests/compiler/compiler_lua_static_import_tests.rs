@@ -4,7 +4,6 @@
 //! edges. The parity adapter below only serves fixture profiles that exercise
 //! early Core linking or the test-only control lowerer.
 
-#[allow(dead_code)]
 #[path = "../common/mod.rs"]
 mod common;
 use common::*;
@@ -276,7 +275,7 @@ fn production_reanalysis_keeps_order_and_binding_identities() {
         assert_eq!(site.binding, candidate.decl.binding);
     }
 
-    let plugin = &pd_vm_compat_frontends::LUA_PLUGIN;
+    let plugin = &pd_vm_compat_frontends::LuaPlugin;
     for _ in 0..2 {
         let edges = plugin
             .parse_module_imports(source, Path::new("main.lua"))
@@ -314,7 +313,7 @@ fn production_refusals_precede_file_io_for_a_valid_prefix() {
     ] {
         let source = format!("{prefix}{suffix}");
         let path = write_source(&root, &format!("{label}.lua"), &source);
-        let plugin = &pd_vm_compat_frontends::LUA_PLUGIN;
+        let plugin = &pd_vm_compat_frontends::LuaPlugin;
         let first = analysis::admit_production(&source).err().expect(label);
         let second = analysis::admit_production(&source).err().expect(label);
         assert_eq!(first, second);
@@ -341,7 +340,7 @@ fn compile_control_link_fixture(path: &Path) -> Result<vm::CompiledProgram, Sour
 }
 
 fn compile_production(path: &Path) -> Result<vm::CompiledProgram, SourcePathError> {
-    compile_source_file_with_options(path, pd_vm_compat_frontends::compile_options())
+    compile_source_file_with_options(path, legacy_lua_compile_options())
 }
 
 fn expect_load_error(
@@ -464,7 +463,7 @@ fn production_runs_present_rss_and_ignores_string_require() {
     let source = "local m = require(\"./present.rss\")\nlocal quoted = \"require('./absent.rss')\"\nm.tag()\n";
     let main_path = write_source(&root, "main.lua", source);
 
-    let imports = pd_vm_compat_frontends::LUA_PLUGIN
+    let imports = pd_vm_compat_frontends::LuaPlugin
         .parse_module_imports(source, &main_path)
         .unwrap();
     assert_eq!(specs(&imports), vec!["./present.rss"]);

@@ -1,6 +1,6 @@
 //! Candidate file entry for weak-value collection.
 //!
-//! Production `compile_options()` stays a separate plugin. These tests do not
+//! The legacy dialect entry stays a separate plugin. These tests do not
 //! lock its current result. They read frozen `.lua` bytes from disk through
 //! `compile_source_file_with_options`, lower with the verified candidate, and
 //! bind that same typed catalog's exact bodies. `HostFunctionRegistry::empty()`
@@ -83,6 +83,13 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+fn legacy_lua_compile_options() -> CompileSourceFileOptions {
+    static LEGACY_LUA_PLUGIN: pd_vm_compat_frontends::LuaPlugin = pd_vm_compat_frontends::LuaPlugin;
+    CompileSourceFileOptions::new()
+        .with_source_plugin(&pd_vm_compat_frontends::JAVASCRIPT_PLUGIN)
+        .with_source_plugin(&LEGACY_LUA_PLUGIN)
+}
+
 fn import_names(program: &vm::Program) -> Vec<String> {
     program
         .imports
@@ -101,14 +108,29 @@ fn compile_file(path: &Path) -> vm::CompiledProgram {
 }
 
 fn assert_production_is_not_candidate(path: &Path) {
-    if let Ok(compiled) =
-        vm::compile_source_file_with_options(path, pd_vm_compat_frontends::compile_options())
-    {
-        let names = import_names(&compiled.program);
-        assert!(
-            !names.iter().any(|name| name == candidate::COLLECT),
-            "production file entry emitted the candidate collect import: {names:?}"
-        );
+    match vm::compile_source_file_with_options(path, legacy_lua_compile_options()) {
+        Ok(compiled) => {
+            let names = import_names(&compiled.program);
+            assert!(
+                !names.iter().any(|name| name == candidate::COLLECT),
+                "the legacy dialect entry emitted the candidate collect import: {names:?}"
+            );
+        }
+        Err(error) => {
+            // The legacy lowerer refuses this weak-table syntax before it emits
+            // any import. That refusal must come from the Lua frontend itself: a
+            // loader rejection means the harness lost its plugin selection and
+            // this assertion would otherwise test nothing.
+            assert!(
+                !matches!(
+                    error,
+                    vm::SourcePathError::MissingFrontendPlugin(_)
+                        | vm::SourcePathError::UnsupportedExtension(_)
+                ),
+                "the legacy dialect entry was not selected for {}: {error}",
+                path.display()
+            );
+        }
     }
 }
 
