@@ -918,9 +918,37 @@ pub struct BlockPlan {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// The shared `Local` postfix is the point: every variant names a local's value
+// class, and the call sites read as `is_table`/`is_guest_value` rather than a
+// bare `Table`.
+#[allow(clippy::enum_variant_names)]
 pub enum BindingKindPlan {
-    Local,
+    TableLocal,
     UserdataLocal,
+    ScalarLocal(ScalarClass),
+}
+
+/// The scalar value classes a local may hold once scalar initializers are
+/// admitted. Only one plan reads these today; the class is recorded now so the
+/// admission commit changes no declaration site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarClass {
+    Number,
+    String,
+    Bool,
+    Nil,
+}
+
+impl BindingKindPlan {
+    /// A binding a host object operation can key or collect as a root.
+    pub fn is_table(self) -> bool {
+        matches!(self, Self::TableLocal)
+    }
+
+    /// A binding that can be read as an ordinary Lua value.
+    pub fn is_guest_value(self) -> bool {
+        matches!(self, Self::TableLocal | Self::ScalarLocal(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2059,10 +2087,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 }
                 let value = self.plan_local_initializer(&values.exprs[0])?;
                 self.add_plan_node(*span)?;
-                let kind = match value {
-                    ExprPlan::AllocUserdataLocal { .. } => BindingKindPlan::UserdataLocal,
-                    _ => BindingKindPlan::Local,
-                };
+                let kind = binding_kind_for(&value);
                 let binding = self.declare_binding(&name.name, kind)?;
                 self.add_instruction(*span)?;
                 Ok(PlanStmt::Local {
@@ -2453,7 +2478,7 @@ impl<'a, 'u> Planner<'a, 'u> {
         if binding >= self.bindings.len() {
             return Err(self.err(span, PlanErrorKind::ForeignBinding { binding }));
         }
-        if self.bindings[binding].kind != BindingKindPlan::Local {
+        if !self.bindings[binding].kind.is_guest_value() {
             return Err(self.unsupported_expr(span, "userdata local is not a guest value"));
         }
         self.add_ast(span)?;
@@ -3574,6 +3599,29 @@ fn validate_bindings(unit: &Unit<'_>, draft: &PlanDraft<'_>) -> Result<(), PlanE
     Ok(())
 }
 
+/// Derive the value class a local declaration binds from its initializer.
+///
+/// Both the planning pass and the seal re-derivation call this, so the two
+/// cannot drift. Only empty constructors and `newproxy(false)` are admitted as
+/// initializers today: the scalar classes are written now for the commit that
+/// admits them, not because any source can reach them here.
+fn binding_kind_for(value: &ExprPlan) -> BindingKindPlan {
+    match value {
+        ExprPlan::Table { .. } => BindingKindPlan::TableLocal,
+        ExprPlan::AllocUserdataLocal { .. } => BindingKindPlan::UserdataLocal,
+        ExprPlan::Number { .. } => BindingKindPlan::ScalarLocal(ScalarClass::Number),
+        ExprPlan::String { .. } => BindingKindPlan::ScalarLocal(ScalarClass::String),
+        ExprPlan::Bool { .. } => BindingKindPlan::ScalarLocal(ScalarClass::Bool),
+        ExprPlan::Nil { .. } => BindingKindPlan::ScalarLocal(ScalarClass::Nil),
+        ExprPlan::UserdataLocal { .. }
+        | ExprPlan::UserdataNumberIndex { .. }
+        | ExprPlan::Local { .. }
+        | ExprPlan::GlobalName { .. }
+        | ExprPlan::Call { .. }
+        | ExprPlan::NextIsEmpty { .. } => unreachable!("local initializer is {value:?}"),
+    }
+}
+
 fn declare_walk(
     block: &BlockPlan,
     draft: &PlanDraft<'_>,
@@ -3593,10 +3641,7 @@ fn declare_walk(
                         },
                     ));
                 }
-                let expected = match value {
-                    ExprPlan::AllocUserdataLocal { .. } => BindingKindPlan::UserdataLocal,
-                    _ => BindingKindPlan::Local,
-                };
+                let expected = binding_kind_for(value);
                 if draft.bindings[*binding].kind != expected {
                     return Err(error_from_lines(
                         &draft.positions,
@@ -3633,9 +3678,9 @@ fn binding_visible_at(unit: &Unit<'_>, binding: BindingId, at: u32) -> Result<bo
 fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Result<(), PlanError> {
     match expr {
         ExprPlan::Local { span, binding, .. } | ExprPlan::UserdataLocal { span, binding } => {
-            let (use_span, kind) = match expr {
-                ExprPlan::Local { use_span, .. } => (*use_span, BindingKindPlan::Local),
-                _ => (*span, BindingKindPlan::UserdataLocal),
+            let use_span = match expr {
+                ExprPlan::Local { use_span, .. } => *use_span,
+                _ => *span,
             };
             if *binding >= draft.bindings.len() {
                 return Err(error(
@@ -3656,9 +3701,16 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
                     PlanErrorKind::ForeignBinding { binding: *binding },
                 ));
             };
+            // A `Local` expression is an ordinary guest value, so any binding
+            // that may hold one is admitted. The handle operand names the
+            // userdata reference exactly.
+            let admitted = match expr {
+                ExprPlan::Local { .. } => draft.bindings[*binding].kind.is_guest_value(),
+                _ => draft.bindings[*binding].kind == BindingKindPlan::UserdataLocal,
+            };
             if use_site.binding != Some(*binding)
                 || use_span != *span
-                || draft.bindings[*binding].kind != kind
+                || !admitted
                 || use_site.function_id != 0
                 || !binding_visible_at(unit, *binding, span.start)?
             {
@@ -3778,14 +3830,15 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
 /// so this reads the provenance the seal already re-derives instead of
 /// inventing a second one: a `UserdataLocal` binding is a handle, and the
 /// `host_owner` object operations reject it with "requires a Lua table". A
-/// binding the draft does not contain is left to `validate_expr`, which reports
-/// the index itself, so an out-of-range binding keeps its own diagnostic
-/// instead of being reported as a shape refusal.
+/// scalar local is not a table either. A binding the draft does not contain is
+/// left to `validate_expr`, which reports the index itself, so an out-of-range
+/// binding keeps its own diagnostic instead of being reported as a shape
+/// refusal.
 fn is_table_local(bindings: &[BindingPlan], expr: &ExprPlan) -> bool {
     match expr {
         ExprPlan::Local { binding, .. } => bindings
             .get(*binding)
-            .is_none_or(|local| local.kind == BindingKindPlan::Local),
+            .is_none_or(|local| local.kind.is_table()),
         _ => false,
     }
 }

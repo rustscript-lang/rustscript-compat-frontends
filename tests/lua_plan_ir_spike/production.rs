@@ -22,7 +22,7 @@ fn typed_userdata_plan_seals_binding_literals_and_collection_roots() {
             .map(|binding| (binding.id, binding.kind))
             .collect::<Vec<_>>(),
         [
-            (0, BindingKindPlan::Local),
+            (0, BindingKindPlan::TableLocal),
             (1, BindingKindPlan::UserdataLocal),
             (2, BindingKindPlan::UserdataLocal)
         ]

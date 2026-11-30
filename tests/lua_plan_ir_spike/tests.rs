@@ -1887,6 +1887,53 @@ fn collection_root_capacity_matches_real_heap_at_16_and_refuses_17() {
     assert_eq!((error.line, error.column), (18, 1));
 }
 
+/// The value-class split has to be a fact, not a coincidence: a scalar local
+/// must never reach the `collectgarbage` root array, whose entries
+/// `host_owner::collect` requires to be live tables and faults on otherwise.
+/// Today the scalar initializer is refused at plan time. If a future commit
+/// admits it, planning must still produce exactly the sixteen table bindings as
+/// roots, so the omission cannot land by success alone either.
+#[test]
+fn scalar_local_never_enters_the_collection_roots() {
+    let mut source = (0..16)
+        .map(|id| format!("local t{id} = {{}}\n"))
+        .collect::<String>();
+    source.push_str("local n = 1\ncollectgarbage('collect')\nreturn rawlen(t0)\n");
+
+    let unit = analyzed(&source);
+    match plan::plan(&unit, &catalog(), profile()) {
+        Err(error) => {
+            assert_eq!(error.phase, Phase::Plan);
+            assert_eq!(
+                error.kind,
+                PlanErrorKind::UnsupportedExpression {
+                    shape: "non-table local initializer"
+                }
+            );
+        }
+        Ok(draft) => {
+            let planned = plan::validate_plan(&unit, &catalog(), profile(), draft)
+                .expect("a scalar admission must still seal");
+            let site = planned
+                .sites()
+                .iter()
+                .find(|site| site.decision.op() == BuiltinOp::CollectGarbageCollect)
+                .expect("the collection site is planned");
+            assert_eq!(site.roots, (0..16).collect::<Vec<_>>());
+            assert!(
+                site.roots
+                    .iter()
+                    .all(|&id| planned.bindings()[id].kind.is_table()),
+                "{:?}",
+                site.roots
+                    .iter()
+                    .map(|&id| planned.bindings()[id].kind)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
 /// The exact marker nesting decides the block budget. The second handoff
 /// artifact spends the whole shipped block limit and the third marker adds
 /// three levels. The fourth marker owns the remaining four levels, so the

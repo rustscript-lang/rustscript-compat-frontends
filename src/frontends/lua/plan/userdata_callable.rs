@@ -1957,7 +1957,7 @@ fn plan_shared_table(
             kind: if userdata.contains(&id) {
                 BindingKindPlan::UserdataLocal
             } else {
-                BindingKindPlan::Local
+                BindingKindPlan::TableLocal
             },
             visible_from: binding.visible_from,
             visible_to: binding.visible_to,
