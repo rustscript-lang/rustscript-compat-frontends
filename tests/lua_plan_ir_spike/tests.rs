@@ -1887,12 +1887,49 @@ fn collection_root_capacity_matches_real_heap_at_16_and_refuses_17() {
     assert_eq!((error.line, error.column), (18, 1));
 }
 
+/// The cap is the heap's real root capacity, so after the table filter it counts
+/// tables only. A scalar local beside sixteen tables neither consumes a slot nor
+/// appears in the array, and a seventeenth table still lands on the same
+/// `CapExceeded` that the no-scalar program gets.
+#[test]
+fn collection_root_capacity_counts_tables_only() {
+    let with_scalar = |count: usize| {
+        let mut text = (0..count)
+            .map(|id| format!("local a{id} = {{}}\n"))
+            .collect::<String>();
+        text.push_str("local s = \"x\"\ncollectgarbage('collect')\nreturn rawlen(a0)\n");
+        text
+    };
+
+    let at_cap = with_scalar(16);
+    let sealed = planned(&at_cap);
+    assert_eq!(sealed.sites()[0].roots, (0..16).collect::<Vec<_>>());
+    let scalar = sealed
+        .bindings()
+        .iter()
+        .find(|binding| !binding.kind.is_table())
+        .expect("the scalar local is declared");
+    assert_eq!(scalar.name, "s");
+    assert!(scalar.kind.is_guest_value());
+
+    // Eighteen live bindings, seventeen of them tables: the count is 17, not 18.
+    let too_many = with_scalar(17);
+    assert_eq!(
+        plan_error(&too_many).kind,
+        PlanErrorKind::CapExceeded {
+            cap: "collection_roots",
+            used: 17,
+            limit: 16,
+        }
+    );
+}
+
 /// The value-class split has to be a fact, not a coincidence: a scalar local
 /// must never reach the `collectgarbage` root array, whose entries
 /// `host_owner::collect` requires to be live tables and faults on otherwise.
-/// Today the scalar initializer is refused at plan time. If a future commit
-/// admits it, planning must still produce exactly the sixteen table bindings as
-/// roots, so the omission cannot land by success alone either.
+/// The scalar initializer is admitted now, so this is the success arm: the
+/// roots are exactly the sixteen table bindings and nothing else. Both halves
+/// matter — the omission cannot land by the count alone either.
 #[test]
 fn scalar_local_never_enters_the_collection_roots() {
     let mut source = (0..16)
@@ -1901,37 +1938,37 @@ fn scalar_local_never_enters_the_collection_roots() {
     source.push_str("local n = 1\ncollectgarbage('collect')\nreturn rawlen(t0)\n");
 
     let unit = analyzed(&source);
-    match plan::plan(&unit, &catalog(), profile()) {
-        Err(error) => {
-            assert_eq!(error.phase, Phase::Plan);
-            assert_eq!(
-                error.kind,
-                PlanErrorKind::UnsupportedExpression {
-                    shape: "non-table local initializer"
-                }
-            );
-        }
-        Ok(draft) => {
-            let planned = plan::validate_plan(&unit, &catalog(), profile(), draft)
-                .expect("a scalar admission must still seal");
-            let site = planned
-                .sites()
-                .iter()
-                .find(|site| site.decision.op() == BuiltinOp::CollectGarbageCollect)
-                .expect("the collection site is planned");
-            assert_eq!(site.roots, (0..16).collect::<Vec<_>>());
-            assert!(
-                site.roots
-                    .iter()
-                    .all(|&id| planned.bindings()[id].kind.is_table()),
-                "{:?}",
-                site.roots
-                    .iter()
-                    .map(|&id| planned.bindings()[id].kind)
-                    .collect::<Vec<_>>()
-            );
-        }
-    }
+    let draft = plan::plan(&unit, &catalog(), profile())
+        .expect("a scalar local initializer is admitted");
+    let planned = plan::validate_plan(&unit, &catalog(), profile(), draft)
+        .expect("a scalar admission must still seal");
+    let site = planned
+        .sites()
+        .iter()
+        .find(|site| site.decision.op() == BuiltinOp::CollectGarbageCollect)
+        .expect("the collection site is planned");
+    assert_eq!(site.roots, (0..16).collect::<Vec<_>>());
+    assert!(
+        site.roots
+            .iter()
+            .all(|&id| planned.bindings()[id].kind.is_table()),
+        "{:?}",
+        site.roots
+            .iter()
+            .map(|&id| planned.bindings()[id].kind)
+            .collect::<Vec<_>>()
+    );
+    let scalar = planned
+        .bindings()
+        .iter()
+        .find(|binding| !binding.kind.is_table())
+        .expect("the scalar local is declared");
+    assert_eq!(scalar.name, "n");
+    assert!(
+        !site.roots.contains(&scalar.id),
+        "the scalar local entered the collection roots: {:?}",
+        site.roots
+    );
 }
 
 /// The exact marker nesting decides the block budget. The second handoff
@@ -2507,6 +2544,25 @@ fn numeric_key_number_write_is_stored_and_bool_stays_refused() {
         assert_eq!(
             error.to_string(),
             "Plan refusal at bytes 13..17 (line 2, column 1): UnsupportedTarget { shape: \"numeric key write does not admit a boolean\" }"
+        );
+    });
+
+    // The same decision follows a binding: the class is what the runtime
+    // dispatcher keys on, so a boolean held in a local must be refused exactly
+    // where the literal is, at the target's span.
+    let indirect = "local t = {}\nlocal b = true\nt[1] = b\nreturn rawlen(t)\n";
+    assert_refusal(indirect, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedTarget {
+                shape: "numeric key write does not admit a boolean"
+            },
+            "{error}"
+        );
+        assert_eq!(
+            (error.span.start, error.span.end),
+            (span_of(indirect, "t[1]"), span_of(indirect, "t[1]") + 4),
+            "{error}"
         );
     });
 

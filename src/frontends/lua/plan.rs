@@ -928,9 +928,9 @@ pub enum BindingKindPlan {
     ScalarLocal(ScalarClass),
 }
 
-/// The scalar value classes a local may hold once scalar initializers are
-/// admitted. Only one plan reads these today; the class is recorded now so the
-/// admission commit changes no declaration site.
+/// The scalar value classes a local may hold. A scalar local is a guest value
+/// but not a heap object, so it is never a collection root and never a table
+/// operand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScalarClass {
     Number,
@@ -1902,6 +1902,13 @@ fn conditional_ignored_slot_declaration(block: &BlockPlan) -> Option<ast::Span> 
     fn collect(block: &BlockPlan, branch: Option<u32>, out: &mut Vec<(ast::Span, Option<u32>)>) {
         for stmt in &block.stmts {
             match stmt {
+                // Every `Assign` carries a host call edge (`SetEdge` or
+                // `SetNumberUserdata`) and every `Call` a source call, so both
+                // are discarded values today. That identity is about to loosen:
+                // once a local name can be assigned, an `Assign` may have no
+                // host call and this arm will no longer be exactly "a value was
+                // discarded". Keeping it here until that commit lands is a
+                // statement of the current invariant, not a permanent one.
                 PlanStmt::Assign { span, .. } | PlanStmt::Call { span, .. } => {
                     out.push((*span, branch));
                 }
@@ -2135,7 +2142,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 // Refuse the write forms `host_owner::set_edge` would fault on
                 // while the shape can still be named. `validate_block_exprs`
                 // re-derives the same rule from the draft.
-                if let Some(shape) = edge_value_refusal(&target, &value) {
+                if let Some(shape) = edge_value_refusal(&self.bindings, &target, &value) {
                     return Err(self.unsupported_target(target.span(), shape));
                 }
                 self.add_plan_node(*span)?;
@@ -2285,6 +2292,23 @@ impl<'a, 'u> Planner<'a, 'u> {
     }
 
     fn plan_local_initializer(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        // A fresh value is a whole initializer on its own: the four scalar
+        // literals and the table constructor go through `plan_value`, which
+        // owns the UTF-8 check, the decimal-literal check and the `f64`
+        // parse. A `Name` is deliberately not in this set: it would alias an
+        // existing binding instead of installing a fresh value, and a `Paren`
+        // collapses to `AstOther("expr")` in `ast_expr_shape`, so no plan node
+        // can name either. Both keep the table path's refusal.
+        if matches!(
+            expr,
+            ast::Expr::Table { .. }
+                | ast::Expr::String { .. }
+                | ast::Expr::Number { .. }
+                | ast::Expr::Bool { .. }
+                | ast::Expr::Nil { .. }
+        ) {
+            return self.plan_value(expr);
+        }
         let ast::Expr::SuffixChain { span, base, steps } = expr else {
             return self.plan_table_literal(expr);
         };
@@ -2798,7 +2822,8 @@ impl<'a, 'u> Planner<'a, 'u> {
             let live = self.scopes.iter().flatten().copied();
             // This slice only supports collection after userdata locals expire.
             // Passing their Null slots or silently omitting a live local would
-            // not preserve guest liveness.
+            // not preserve guest liveness. The refusal runs on the unfiltered
+            // scope before any class filter can hide the handle.
             if live
                 .clone()
                 .any(|id| self.bindings[id].kind == BindingKindPlan::UserdataLocal)
@@ -2808,7 +2833,12 @@ impl<'a, 'u> Planner<'a, 'u> {
                     "collection requires userdata locals to be out of scope",
                 ));
             }
-            live.collect()
+            // The root array is tables only: `host_owner::collect` requires
+            // every entry to be a live table. A scalar local is a guest value
+            // with no heap object to root, so it neither enters the array nor
+            // counts against its capacity.
+            live.filter(|id| self.bindings[*id].kind.is_table())
+                .collect()
         } else {
             Vec::new()
         };
@@ -3602,9 +3632,9 @@ fn validate_bindings(unit: &Unit<'_>, draft: &PlanDraft<'_>) -> Result<(), PlanE
 /// Derive the value class a local declaration binds from its initializer.
 ///
 /// Both the planning pass and the seal re-derivation call this, so the two
-/// cannot drift. Only empty constructors and `newproxy(false)` are admitted as
-/// initializers today: the scalar classes are written now for the commit that
-/// admits them, not because any source can reach them here.
+/// cannot drift. The admitted initializers are the empty constructor,
+/// `newproxy(false)` and the four scalar literals, so every other expression
+/// shape is unreachable here by the planner's own admission rule.
 fn binding_kind_for(value: &ExprPlan) -> BindingKindPlan {
     match value {
         ExprPlan::Table { .. } => BindingKindPlan::TableLocal,
@@ -3865,17 +3895,45 @@ fn is_numeric_target(bindings: &[BindingPlan], target: &TargetPlan) -> bool {
 ///
 /// A table-local index key is the object form and keeps the object arm's own
 /// rule, which the planner checks where it plans the key.
-fn edge_value_refusal(target: &TargetPlan, value: &ExprPlan) -> Option<&'static str> {
-    let boolean = matches!(value, ExprPlan::Bool { .. });
+///
+/// The decision is the value's class, not the expression shape that spells it:
+/// once a local can hold a scalar, `t[1] = b` presents `ExprPlan::Local` and
+/// must reach the same refusal as `t[1] = true`, because the runtime dispatcher
+/// has no numeric-key bool writer for either. Resolving a `Local` through its
+/// binding keeps the two spellings in one decision instead of two.
+fn edge_value_refusal(
+    bindings: &[BindingPlan],
+    target: &TargetPlan,
+    value: &ExprPlan,
+) -> Option<&'static str> {
     match target {
         TargetPlan::Field { .. } => None,
         TargetPlan::Index { key, .. } => match key.as_ref() {
             ExprPlan::String { .. } => None,
-            ExprPlan::Number { .. } if boolean => {
+            ExprPlan::Number { .. }
+                if value_scalar_class(bindings, value) == Some(ScalarClass::Bool) =>
+            {
                 Some("numeric key write does not admit a boolean")
             }
             _ => None,
         },
+    }
+}
+
+/// The scalar class a value expression carries, reading a `Local` through the
+/// class its binding was declared with. `None` for a table-class value and for
+/// every expression that is not a scalar guest value.
+fn value_scalar_class(bindings: &[BindingPlan], value: &ExprPlan) -> Option<ScalarClass> {
+    match value {
+        ExprPlan::Number { .. } => Some(ScalarClass::Number),
+        ExprPlan::String { .. } => Some(ScalarClass::String),
+        ExprPlan::Bool { .. } => Some(ScalarClass::Bool),
+        ExprPlan::Nil { .. } => Some(ScalarClass::Nil),
+        ExprPlan::Local { binding, .. } => match bindings.get(*binding)?.kind {
+            BindingKindPlan::ScalarLocal(class) => Some(class),
+            BindingKindPlan::TableLocal | BindingKindPlan::UserdataLocal => None,
+        },
+        _ => None,
     }
 }
 
@@ -3934,7 +3992,7 @@ fn validate_block_exprs(
                 // from the draft rather than trusted from the planner. The
                 // object-key rule below is the third target form and keeps its
                 // own shape.
-                if let Some(shape) = edge_value_refusal(target, value) {
+                if let Some(shape) = edge_value_refusal(&draft.bindings, target, value) {
                     return Err(error(
                         unit,
                         Phase::Validate,
@@ -4304,9 +4362,14 @@ fn validate_site_references(
     Ok(())
 }
 
+/// The live bindings the planner's root array may hold at `at`.
+///
+/// The record must equal the collection site's roots, which are tables only, so
+/// the table-class filter is part of the re-derivation and not a convenience:
+/// a scalar local is live but has no heap object to root.
 fn live_binding_ids(
     unit: &Unit<'_>,
-    plan_binding_count: usize,
+    bindings: &[BindingPlan],
     at: u32,
 ) -> Result<Vec<BindingId>, PlanError> {
     let mut live = Vec::new();
@@ -4318,18 +4381,20 @@ fn live_binding_ids(
             continue;
         }
         if resolved.visible_from <= at && at < resolved.visible_to {
-            if index >= plan_binding_count {
+            if index >= bindings.len() {
                 return Err(error(
                     unit,
                     Phase::Validate,
                     resolved.span,
                     PlanErrorKind::BindingOutOfRange {
                         binding: index,
-                        len: u32::try_from(plan_binding_count).unwrap_or(u32::MAX),
+                        len: u32::try_from(bindings.len()).unwrap_or(u32::MAX),
                     },
                 ));
             }
-            live.push(index);
+            if bindings[index].kind.is_table() {
+                live.push(index);
+            }
         }
     }
     Ok(live)
@@ -4791,18 +4856,22 @@ fn validate_sites_and_calls(
         }
 
         if op == BuiltinOp::CollectGarbageCollect {
+            // The producer path builds its roots from the plan's bindings rather
+            // than from the resolution, so the table-class filter is applied
+            // here too: the two derivations must produce the same array.
             let live = if matches!(callable, Some(CallablePlan::FloatProducer(_))) {
                 draft
                     .bindings
                     .iter()
                     .filter(|binding| {
-                        binding.visible_from <= site.span.start
+                        binding.kind.is_table()
+                            && binding.visible_from <= site.span.start
                             && site.span.start < binding.visible_to
                     })
                     .map(|binding| binding.id)
                     .collect()
             } else {
-                live_binding_ids(unit, draft.bindings.len(), site.span.start)?
+                live_binding_ids(unit, &draft.bindings, site.span.start)?
             };
             if live
                 .iter()
@@ -4950,6 +5019,18 @@ fn mark_block_calls(
                     *span,
                 )?;
             }
+            // A scalar initializer installs a guest value with no host call, so
+            // it marks nothing and consumes no call ordinal. The seal requires
+            // the marked records to appear in plan order; a scalar statement
+            // simply sits between the calls it does mark.
+            PlanStmt::Local {
+                value:
+                    ExprPlan::Number { .. }
+                    | ExprPlan::String { .. }
+                    | ExprPlan::Bool { .. }
+                    | ExprPlan::Nil { .. },
+                ..
+            } => {}
             PlanStmt::Assign {
                 target,
                 value,
