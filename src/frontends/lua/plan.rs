@@ -4324,13 +4324,13 @@ fn prove_numeric_for(
                             ..
                         }
                         | PlanStmt::Skipped { .. } => {}
+                        // Like while, admit indexed writes of either kind.
+                        // Read proofs track the stored value's class, and
+                        // call validation checks the exact store operation.
                         PlanStmt::Assign {
                             target: TargetPlan::Index { .. },
-                            edge,
                             ..
-                        } if draft.calls.get(*edge as usize).is_some_and(|call| {
-                            call.origin == HostOrigin::Compiler(CompilerOp::SetEdge)
-                        }) => {}
+                        } => {}
                         _ => {
                             return Err(stmt_error(
                                 stmt.span(),

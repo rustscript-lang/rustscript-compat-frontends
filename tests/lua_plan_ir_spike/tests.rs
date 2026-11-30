@@ -969,6 +969,34 @@ fn numeric_for_rejects_unproved_headers_and_bodies_at_their_spans() {
 }
 
 #[test]
+fn bounded_loops_admit_numeric_key_userdata_stores() {
+    for body in [
+        "for i = 1, 2 do t[1] = u end",
+        "local i = 1; while i < 3 do t[1] = u; i = i + 1 end",
+    ] {
+        let source = format!("local t = {{}}; local u = newproxy(false); {body}; return rawequal(t[1], u)");
+        assert_eq!(run_value(&source), Value::Bool(true), "{source}");
+    }
+}
+
+#[test]
+fn numeric_for_userdata_writes_invalidate_a_number_proof_on_taken_trips() {
+    let source = "local t = {42}; local u = newproxy(false); for i = 1, 2 do t[1] = u end; local n = t[1]; return n";
+    let start = span_of(source, "t[1]; return n");
+    assert_refusal(source, |error| {
+        assert_eq!(error.span, ast::Span { start, end: start + 4 });
+        assert!(matches!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "this key holds a non-number at the read"
+            }
+        ));
+    });
+    let source = source.replace("i = 1, 2", "i = 2, 1");
+    assert_eq!(run_value(&source), Value::Float(42.0));
+}
+
+#[test]
 fn bounded_while_runs_as_a_native_loop_and_charges_static_budget() {
     let witness = "local n = 0\nwhile n < 3 do\n  n = n + 1\nend\nreturn n\n";
     let plan = planned(witness);
