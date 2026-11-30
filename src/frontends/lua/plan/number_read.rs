@@ -74,6 +74,15 @@ fn key_bits(key: f64) -> u64 {
     if key == 0.0 { 0 } else { key.to_bits() }
 }
 
+fn numeric_looking_key(key: &str) -> bool {
+    let key = key.trim();
+    let unsigned = key.strip_prefix(['+', '-']).unwrap_or(key);
+    key.parse::<f64>().is_ok()
+        || ["0x", "0X", "0b", "0B"]
+            .iter()
+            .any(|prefix| unsigned.starts_with(prefix))
+}
+
 const MISSING: u8 = 1;
 const NUMBER: u8 = 2;
 const OTHER: u8 = 4;
@@ -132,6 +141,13 @@ struct State {
 }
 
 impl State {
+    fn bind(&mut self, binding: BindingId, value: &ExprPlan) {
+        self.locals[binding] = self.class(value);
+        // Facts belong to the previous table, not to the slot. A new table
+        // starts empty, and replacing it with a scalar also kills the facts.
+        self.tables[binding] = Table::default();
+    }
+
     fn class(&self, expr: &ExprPlan) -> Option<ExprClass> {
         match expr {
             ExprPlan::Local { binding, .. } => self.locals[*binding],
@@ -216,11 +232,7 @@ impl Proof<'_, '_> {
             match stmt {
                 PlanStmt::Local { binding, value, .. } => {
                     self.check(value, state)?;
-                    let class = state.class(value);
-                    state.locals[*binding] = class;
-                    if class == Some(ExprClass::Table) {
-                        state.tables[*binding] = Table::default();
-                    }
+                    state.bind(*binding, value);
                 }
                 PlanStmt::SetLocal {
                     target: TargetPlan::Name { binding, .. },
@@ -228,7 +240,7 @@ impl Proof<'_, '_> {
                     ..
                 } => {
                     self.check(value, state)?;
-                    state.locals[*binding] = state.class(value);
+                    state.bind(*binding, value);
                     if let Some((counter, n)) = &mut state.counter
                         && binding == counter
                     {
@@ -245,6 +257,22 @@ impl Proof<'_, '_> {
                     let ExprPlan::Local { binding: owner, .. } = table.as_ref() else {
                         continue;
                     };
+                    // The heap stores names as Utf8/Field edges and numbers
+                    // as Number edges, even for identical text. Reject this
+                    // ambiguous spelling here so a later lowering change
+                    // cannot turn a skipped named write into a numeric one.
+                    if let ExprPlan::String { span, value } = key.as_ref()
+                        && numeric_looking_key(value)
+                    {
+                        return Err(error(
+                            self.unit,
+                            self.phase,
+                            *span,
+                            PlanErrorKind::UnsupportedExpression {
+                                shape: "numeric-looking string write key is not admitted with numeric table reads",
+                            },
+                        ));
+                    }
                     let class = match state.class(value) {
                         Some(ExprClass::Number) => NUMBER,
                         Some(ExprClass::Nil) => MISSING,

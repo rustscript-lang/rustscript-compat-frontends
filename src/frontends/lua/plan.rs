@@ -1989,6 +1989,14 @@ pub(super) fn validate_plan(
     seal_draft(unit, catalog, profile, draft.0)
 }
 
+/// Exercise the read proof on a forged draft without an earlier seal guard.
+#[cfg(test)]
+pub(super) fn validate_number_reads(draft: &TestDraft<'_>) -> Result<(), PlanError> {
+    let draft = &draft.0;
+    let trips = prove_bounded_while(draft.unit, &draft.chunk, Phase::Validate)?;
+    number_read::prove(draft.unit, draft, trips, Phase::Validate)
+}
+
 /// Shape-ledger probe: the exact entries `ast_block_shape` pushes for a chunk,
 /// rendered as `(kind, start, end)`.
 ///
@@ -7364,6 +7372,7 @@ pub enum DraftCorruption {
     WhileIncrementZero,
     WhileNested,
     NumberReadMovesWriteToAnotherKey,
+    NumberReadRebindsTable { fresh_table: bool },
     // Point a declaration's initializer at an earlier local, keeping the
     // literal's span and the node count. The declaration walk reaches the
     // initializer classifier with a shape no planner admission builds, so only
@@ -7756,6 +7765,33 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                 panic!("literal key")
             };
             *value = 2.0;
+        }
+        DraftCorruption::NumberReadRebindsTable { fresh_table } => {
+            let [
+                PlanStmt::Local {
+                    binding: table,
+                    value: ExprPlan::Table { alloc, .. },
+                    ..
+                },
+                _,
+                _,
+                PlanStmt::SetLocal {
+                    target: TargetPlan::Name { binding, .. },
+                    value,
+                    ..
+                },
+                ..,
+            ] = draft.chunk.stmts.as_mut_slice()
+            else {
+                panic!("fixture table declaration and local assignment")
+            };
+            *binding = *table;
+            if fresh_table {
+                *value = ExprPlan::Table {
+                    span: value.span(),
+                    alloc: *alloc,
+                };
+            }
         }
         DraftCorruption::WhileIncrementZero => {
             let body = draft

@@ -1130,6 +1130,46 @@ fn numeric_table_read_seal_rederives_the_written_key() {
 }
 
 #[test]
+fn numeric_table_read_proof_rejects_a_rebinding_in_a_corrupted_draft() {
+    let source = "local t = {}\nt[1] = 1\nlocal n = 0\nn = 1\nlocal x = t[1]\nreturn x\n";
+    let unit = analyzed(source);
+    let read = span_of(source, "local x = ") + 10;
+    for fresh_table in [false, true] {
+        let draft = plan::plan(&unit, &catalog(), profile()).unwrap();
+        plan::validate_number_reads(&draft).unwrap();
+        let draft = plan::corrupt_draft(
+            draft,
+            plan::DraftCorruption::NumberReadRebindsTable { fresh_table },
+        );
+        let error = plan::validate_number_reads(&draft).expect_err("the read lost its table entry");
+        assert_eq!(error.phase, Phase::Validate);
+        assert_eq!((error.span.start, error.span.end), (read, read + 4));
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "this key is missing at the read",
+            }
+        );
+    }
+}
+
+#[test]
+fn numeric_table_read_proof_refuses_numeric_looking_string_keys() {
+    let source = "local t = {}\nt[1] = 1\nt[\"1\"] = 'x'\nlocal x = t[1]\nreturn x\n";
+    let error = plan_error(source);
+    let key = span_of(source, "\"1\"");
+    assert_eq!(error.phase, Phase::Plan);
+    assert_eq!((error.span.start, error.span.end), (key, key + 3));
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedExpression {
+            shape: "numeric-looking string write key is not admitted with numeric table reads",
+        }
+    );
+    assert_eq!(run_value(&source.replace("\"1\"", "\"name\"")), Value::Float(1.0));
+}
+
+#[test]
 fn numeric_table_read_refuses_unproved_values_at_the_read() {
     let missing = "this key is missing at the read";
     let other = "this key holds a non-number at the read";
