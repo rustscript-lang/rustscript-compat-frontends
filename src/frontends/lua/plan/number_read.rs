@@ -90,8 +90,9 @@ const OTHER: u8 = 4;
 // Like MISSING, but records the loss of a possibly present key. This lets
 // the length diagnostic distinguish a hole from a possible extension.
 const DELETED: u8 = 8;
+const STRING: u8 = 16;
 const ABSENT: u8 = MISSING | DELETED;
-const PRESENT: u8 = NUMBER | OTHER;
+const PRESENT: u8 = NUMBER | STRING | OTHER;
 
 fn deletion(class: u8, before: u8) -> u8 {
     if class == MISSING && before & PRESENT != 0 {
@@ -271,7 +272,9 @@ impl Proof<'_, '_> {
             match table.at(key_bits(*value)) {
                 NUMBER => return Ok(()),
                 absent if absent & PRESENT == 0 => "this key is missing at the read",
-                OTHER => "this key holds a non-number at the read",
+                non_number if non_number & !(STRING | OTHER) == 0 => {
+                    "this key holds a non-number at the read"
+                }
                 _ => "not every path establishes a number at this key",
             }
         };
@@ -350,6 +353,7 @@ impl Proof<'_, '_> {
                     }
                     let class = match state.class(value) {
                         Some(ExprClass::Number) => NUMBER,
+                        Some(ExprClass::String) => STRING,
                         Some(ExprClass::Nil) => MISSING,
                         _ => OTHER,
                     };
