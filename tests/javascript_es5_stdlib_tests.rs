@@ -1425,7 +1425,35 @@ fn count_rounder_while_expr(
         vm::Expr::ResultTry { value, .. } => {
             count_rounder_while_expr(value, depth, count, max_depth)
         }
-        vm::Expr::Null
+        vm::Expr::ResultConvert { value, .. } => {
+            count_rounder_while_expr(value, depth, count, max_depth)
+        }
+        vm::Expr::ResultMethod {
+            receiver, argument, ..
+        }
+        | vm::Expr::OptionMethod {
+            receiver, argument, ..
+        } => {
+            count_rounder_while_expr(receiver, depth, count, max_depth);
+            count_rounder_while_expr(argument, depth, count, max_depth);
+        }
+        vm::Expr::OptionConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                count_rounder_while_expr(payload, depth, count, max_depth);
+            }
+        }
+        vm::Expr::OptionMatch {
+            value,
+            some_expr,
+            none_expr,
+            ..
+        } => {
+            count_rounder_while_expr(value, depth, count, max_depth);
+            count_rounder_while_expr(some_expr, depth, count, max_depth);
+            count_rounder_while_expr(none_expr, depth, count, max_depth);
+        }
+        vm::Expr::Unit
+        | vm::Expr::Null
         | vm::Expr::Int(_)
         | vm::Expr::Float(_)
         | vm::Expr::Bool(_)
@@ -1851,6 +1879,7 @@ fn p8_f09_norm_slot(slot: u16, sinks: &[u16], map: &mut Vec<u16>) -> String {
 fn p8_f09_alpha(expr: &vm::Expr, sinks: &[u16], map: &mut Vec<u16>) -> String {
     match expr {
         vm::Expr::Null => "Null".to_owned(),
+        vm::Expr::Unit => "Unit".to_owned(),
         vm::Expr::Int(value) => format!("Int({value})"),
         vm::Expr::Float(value) => format!("Float({value:?})"),
         vm::Expr::Bool(value) => format!("Bool({value})"),
@@ -2033,6 +2062,56 @@ fn p8_f09_alpha(expr: &vm::Expr, sinks: &[u16], map: &mut Vec<u16>) -> String {
         vm::Expr::ResultTry { value, .. } => {
             format!("ResultTry({})", p8_f09_alpha(value, sinks, map))
         }
+        vm::Expr::ResultConvert {
+            ok,
+            value,
+            value_slot,
+            ..
+        } => format!(
+            "ResultConvert({ok},{},{})",
+            p8_f09_norm_slot(*value_slot, sinks, map),
+            p8_f09_alpha(value, sinks, map)
+        ),
+        vm::Expr::ResultMethod {
+            method,
+            receiver,
+            argument,
+            ..
+        } => format!(
+            "ResultMethod({:?},{},{})",
+            method,
+            p8_f09_alpha(receiver, sinks, map),
+            p8_f09_alpha(argument, sinks, map)
+        ),
+        vm::Expr::OptionMethod {
+            method,
+            receiver,
+            argument,
+            ..
+        } => format!(
+            "OptionMethod({:?},{},{})",
+            method,
+            p8_f09_alpha(receiver, sinks, map),
+            p8_f09_alpha(argument, sinks, map)
+        ),
+        vm::Expr::OptionConstruct { some, payload, .. } => format!(
+            "OptionConstruct({some},{})",
+            payload
+                .as_ref()
+                .map(|payload| p8_f09_alpha(payload, sinks, map))
+                .unwrap_or_else(|| "none".to_owned())
+        ),
+        vm::Expr::OptionMatch {
+            value,
+            some_expr,
+            none_expr,
+            ..
+        } => format!(
+            "OptionMatch({},{},{})",
+            p8_f09_alpha(value, sinks, map),
+            p8_f09_alpha(some_expr, sinks, map),
+            p8_f09_alpha(none_expr, sinks, map)
+        ),
     }
 }
 
@@ -2185,7 +2264,68 @@ fn p8_f09_note_reads(expr: &vm::Expr, reads: &mut Vec<u16>, clobbers: &mut Vec<u
             reads.push(*payload_slot);
             p8_f09_note_reads(value, reads, clobbers);
         }
-        vm::Expr::Null
+        vm::Expr::ResultConvert {
+            value,
+            value_slot,
+            ok_binding,
+            err_binding,
+            ..
+        } => {
+            reads.push(*value_slot);
+            reads.push(*ok_binding);
+            reads.push(*err_binding);
+            p8_f09_note_reads(value, reads, clobbers);
+        }
+        vm::Expr::ResultMethod {
+            receiver,
+            argument,
+            slots,
+            ..
+        } => {
+            reads.push(slots.receiver);
+            reads.push(slots.argument);
+            reads.push(slots.ok_binding);
+            if let Some(slot) = slots.err_binding {
+                reads.push(slot);
+            }
+            p8_f09_note_reads(receiver, reads, clobbers);
+            p8_f09_note_reads(argument, reads, clobbers);
+        }
+        vm::Expr::OptionMethod {
+            receiver,
+            argument,
+            slots,
+            ..
+        } => {
+            reads.push(slots.receiver);
+            reads.push(slots.argument);
+            reads.push(slots.some_binding);
+            p8_f09_note_reads(receiver, reads, clobbers);
+            p8_f09_note_reads(argument, reads, clobbers);
+        }
+        vm::Expr::OptionConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                p8_f09_note_reads(payload, reads, clobbers);
+            }
+        }
+        vm::Expr::OptionMatch {
+            value,
+            value_slot,
+            some_binding,
+            some_expr,
+            none_expr,
+            ..
+        } => {
+            reads.push(*value_slot);
+            if let Some(slot) = some_binding {
+                reads.push(*slot);
+            }
+            p8_f09_note_reads(value, reads, clobbers);
+            p8_f09_note_reads(some_expr, reads, clobbers);
+            p8_f09_note_reads(none_expr, reads, clobbers);
+        }
+        vm::Expr::Unit
+        | vm::Expr::Null
         | vm::Expr::Int(_)
         | vm::Expr::Float(_)
         | vm::Expr::Bool(_)
@@ -2657,7 +2797,7 @@ fn p8_f09_discarded_number_write_sink_static_ir() {
         .filter(|item| item.function == "__compat_es5_intrinsic_bootstrap")
         .count();
     assert_eq!(
-        bootstrap_writes, 141,
+        bootstrap_writes, 359,
         "bootstrap direct carrier-write call count"
     );
     let mut shared = Vec::new();
@@ -3415,7 +3555,91 @@ fn walk_expr(
                 walk_schema(arg);
             }
         }
-        vm::Expr::Null
+        vm::Expr::ResultConvert { value, .. } => {
+            walk_expr(
+                value,
+                map_new,
+                set,
+                get,
+                counts,
+                bindings,
+                inside_bound_initializer,
+            );
+        }
+        vm::Expr::ResultMethod {
+            receiver, argument, ..
+        }
+        | vm::Expr::OptionMethod {
+            receiver, argument, ..
+        } => {
+            walk_expr(
+                receiver,
+                map_new,
+                set,
+                get,
+                counts,
+                bindings,
+                inside_bound_initializer,
+            );
+            walk_expr(
+                argument,
+                map_new,
+                set,
+                get,
+                counts,
+                bindings,
+                inside_bound_initializer,
+            );
+        }
+        vm::Expr::OptionConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                walk_expr(
+                    payload,
+                    map_new,
+                    set,
+                    get,
+                    counts,
+                    bindings,
+                    inside_bound_initializer,
+                );
+            }
+        }
+        vm::Expr::OptionMatch {
+            value,
+            some_expr,
+            none_expr,
+            ..
+        } => {
+            walk_expr(
+                value,
+                map_new,
+                set,
+                get,
+                counts,
+                bindings,
+                inside_bound_initializer,
+            );
+            walk_expr(
+                some_expr,
+                map_new,
+                set,
+                get,
+                counts,
+                bindings,
+                inside_bound_initializer,
+            );
+            walk_expr(
+                none_expr,
+                map_new,
+                set,
+                get,
+                counts,
+                bindings,
+                inside_bound_initializer,
+            );
+        }
+        vm::Expr::Unit
+        | vm::Expr::Null
         | vm::Expr::Int(_)
         | vm::Expr::Float(_)
         | vm::Expr::Bool(_)
@@ -3858,6 +4082,7 @@ fn ser_expr(
     }
     match expr {
         vm::Expr::Null => "null".to_string(),
+        vm::Expr::Unit => "unit".to_string(),
         vm::Expr::Int(n) => format!("i{n}"),
         vm::Expr::Float(n) => format!("f{:x}", n.to_bits()),
         vm::Expr::Bool(b) => format!("b{b}"),
@@ -3973,6 +4198,50 @@ fn ser_expr(
             ser_expr(value, bindings, ids),
             ser_expr(ok_expr, bindings, ids),
             ser_expr(err_expr, bindings, ids)
+        ),
+        vm::Expr::ResultConvert { ok, value, .. } => format!(
+            "resultconvert{ok}{}",
+            ser_expr(value, bindings, ids)
+        ),
+        vm::Expr::ResultMethod {
+            method,
+            receiver,
+            argument,
+            ..
+        } => format!(
+            "resultmethod{:?}({},{})",
+            method,
+            ser_expr(receiver, bindings, ids),
+            ser_expr(argument, bindings, ids)
+        ),
+        vm::Expr::OptionMethod {
+            method,
+            receiver,
+            argument,
+            ..
+        } => format!(
+            "optionmethod{:?}({},{})",
+            method,
+            ser_expr(receiver, bindings, ids),
+            ser_expr(argument, bindings, ids)
+        ),
+        vm::Expr::OptionConstruct { some, payload, .. } => format!(
+            "optionconstruct{some}{}",
+            payload
+                .as_ref()
+                .map(|payload| ser_expr(payload, bindings, ids))
+                .unwrap_or_default()
+        ),
+        vm::Expr::OptionMatch {
+            value,
+            some_expr,
+            none_expr,
+            ..
+        } => format!(
+            "optionmatch({},{},{})",
+            ser_expr(value, bindings, ids),
+            ser_expr(some_expr, bindings, ids),
+            ser_expr(none_expr, bindings, ids)
         ),
     }
 }
@@ -4179,7 +4448,33 @@ mod p8_suffix_ir {
                 exprs(ok_expr, out);
                 exprs(err_expr, out);
             }
-            E::Null
+            E::ResultConvert { value, .. } => exprs(value, out),
+            E::ResultMethod {
+                receiver, argument, ..
+            }
+            | E::OptionMethod {
+                receiver, argument, ..
+            } => {
+                exprs(receiver, out);
+                exprs(argument, out);
+            }
+            E::OptionConstruct { payload, .. } => {
+                if let Some(payload) = payload {
+                    exprs(payload, out);
+                }
+            }
+            E::OptionMatch {
+                value,
+                some_expr,
+                none_expr,
+                ..
+            } => {
+                exprs(value, out);
+                exprs(some_expr, out);
+                exprs(none_expr, out);
+            }
+            E::Unit
+            | E::Null
             | E::Int(_)
             | E::Float(_)
             | E::Bool(_)
@@ -4375,8 +4670,8 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
     let identity = id(&ir, "__compat_es5_int_identity");
     let hn = nodes(helper);
     assert_eq!(count(&hn, write_id), 6);
-    assert_eq!(count(&bn, write_id), 141);
-    assert_eq!(count(&bn, suffix), 70);
+    assert_eq!(count(&bn, write_id), 359);
+    assert_eq!(count(&bn, suffix), 177);
     let ascii = id(&ir, "__compat_es5_bootstrap_ascii_init");
     let mut ascii_calls = 0;
     let mut ascii_units = 0;
@@ -4406,7 +4701,8 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
         exprs(dispatch, &mut ns);
         // The outlined call also adds one Int(0) effect-sink initializer.
         outlined_exprs += ns.len() + 1;
-        // Reconstruct the unchanged inline length/unit expression inventory.
+        // Reconstruct the inline length/unit writes using the same bare Int
+        // address shape as Emit::write. Only the payload is projected to Number.
         for (offset, payload) in std::iter::once((2, bytes.len() as i64)).chain(
             bytes
                 .iter()
@@ -4417,7 +4713,7 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
                 write_id,
                 vec![
                     a[0].clone(),
-                    num(add(call(identity, vec![a[1].clone()]), E::Int(offset))),
+                    add(a[1].clone(), E::Int(offset)),
                     num(E::Int(payload)),
                 ],
             );
@@ -4429,11 +4725,11 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
         ascii_calls += 1;
         ascii_units += bytes.len();
     }
-    assert_eq!((ascii_calls, ascii_units), (43, 270));
+    assert_eq!((ascii_calls, ascii_units), (93, 600));
     let expanded_writes =
-        count(&bn, write_id) + 70 * count(&hn, write_id) + ascii_calls + ascii_units;
+        count(&bn, write_id) + 177 * count(&hn, write_id) + ascii_calls + ascii_units;
     assert_eq!(
-        expanded_writes, 874,
+        expanded_writes, 2114,
         "expanded manifest, not timed runtime counter"
     );
     assert_eq!(count(&hn, read_id), 1);
@@ -4492,7 +4788,7 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
         let (destination, a) = write(s, write_id);
         assert_eq!(destination, sink);
         same(&a[0], &E::Var(p[0]));
-        same(&a[1], &num(add(E::Var(p[1]), E::Int(ordinal as i64 + 2))));
+        same(&a[1], &add(E::Var(p[1]), E::Int(ordinal as i64 + 2)));
         same(&a[2], &num(E::Var(p[ordinal + 4])));
     }
     let (f, decode) = assign(&body[7]);
@@ -4503,7 +4799,7 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
             decoder,
             vec![num(call(
                 read_id,
-                vec![E::Var(p[0]), num(add(E::Var(p[2]), E::Int(2)))],
+                vec![E::Var(p[0]), add(E::Var(p[2]), E::Int(2))],
             ))],
         ),
     );
@@ -4511,12 +4807,12 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
     assert_eq!(f, flags);
     same(
         remainder,
-        &E::Mod(Box::new(E::Var(flags)), Box::new(E::Int(4))),
+        &E::Mod(Box::new(E::Var(flags)), Box::new(E::Int(8))),
     );
     let (destination, a) = write(&body[9], write_id);
     assert_eq!(destination, sink);
     same(&a[0], &E::Var(p[0]));
-    same(&a[1], &num(add(E::Var(p[2]), E::Int(2))));
+    same(&a[1], &add(E::Var(p[2]), E::Int(2)));
     same(
         &a[2],
         &num(add(E::Var(p[3]), call(identity, vec![E::Var(flags)]))),
@@ -4562,7 +4858,7 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
             }
         }
     }
-    // All seventy rows retain the checked base/kind prefix and their two key writes.
+    // Every row retains the checked base/kind prefix and its two key writes.
     let mut rows = 0;
     let mut literal_bindings = 0;
     for (at, s) in bootstrap.body_stmts.iter().enumerate() {
@@ -4597,8 +4893,8 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
         let (_, key1) = write(&bootstrap.body_stmts[key_at + 1], write_id);
         same(&key0[0], &a[0]);
         same(&key1[0], &a[0]);
-        same(&key0[1], &num(add(E::Var(row), E::Int(0))));
-        same(&key1[1], &num(add(E::Var(row), E::Int(1))));
+        same(&key0[1], &add(E::Var(row), E::Int(0)));
+        same(&key1[1], &add(E::Var(row), E::Int(1)));
         same(
             get(unnum(&key0[2]), "ref_slot"),
             get(unnum(&key1[2]), "generation"),
@@ -4613,10 +4909,10 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
         let E::Int(count_bits) = a[3] else {
             unreachable!()
         };
-        same(offset, &add(E::Var(base), E::Int((count_bits / 4 - 1) * 7)));
+        same(offset, &add(E::Var(base), E::Int((count_bits / 8 - 1) * 7)));
         let (r, kind) = assign(&bootstrap.body_stmts[key_at - 1]);
         assert_eq!(r, row);
-        let kind_read = call(read_id, vec![a[0].clone(), num(E::Var(base))]);
+        let kind_read = call(read_id, vec![a[0].clone(), E::Var(base)]);
         let kind_decode = call(decoder, vec![num(kind_read)]);
         same(
             kind,
@@ -4657,12 +4953,13 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
                 vec![receivers[0].clone(), E::String(key.into())],
             )
         };
-        let attributes =
-            if rows == 2 || (4..8).contains(&rows) || ((8..62).contains(&rows) && rows % 2 == 1) {
-                (true, false, true)
-            } else {
-                (false, false, false)
-            };
+        let attributes = match rows {
+            3 => (true, true, true),
+            2 | 4..=7 | 79..=82 => (true, false, true),
+            n if (11..=78).contains(&n) && n % 2 == 1 => (true, false, true),
+            n if (84..=168).contains(&n) && n % 2 == 0 => (true, false, true),
+            _ => (false, false, false),
+        };
         let choose = |b: bool, n: i64| E::IfElse {
             condition: Box::new(E::Bool(b)),
             then_expr: Box::new(E::Int(n)),
@@ -4716,8 +5013,8 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
         }
         rows += 1;
     }
-    assert_eq!(rows, 70);
-    assert_eq!(literal_bindings, 11);
+    assert_eq!(rows, 177);
+    assert_eq!(literal_bindings, 56);
     let hc = hn.iter().filter(|e| matches!(e, E::Call(..))).count();
     eprintln!(
         "P8_SUFFIX_ACTUAL bootstrap_expr={} bootstrap_calls={} helper_expr={} helper_calls={hc} pair_expr={} pair_calls={} expanded_writes={}",
@@ -4728,13 +5025,13 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
         actual_counts.1 + hc,
         expanded_writes
     );
-    assert_eq!((hn.len(), hc), (79, 9));
+    assert_eq!((hn.len(), hc), (65, 9));
     assert_eq!(
         (
             bn.len() + hn.len() + inline_exprs - outlined_exprs,
             bc + hc + inline_calls - ascii_calls,
         ),
-        (15504, 3088),
+        (32257, 5957),
         "expanded inline AST inventory; helper ABI and ordered effects are checked separately"
     );
     std::fs::write(
@@ -5000,9 +5297,9 @@ mod p8_ascii_proof {
         let h = &ir.function_impls[&b];
         let mut actual_trace = Trace::new(ir, h.param_slots[0]);
         actual_trace.stmts(&h.body_stmts);
-        assert_eq!(actual_trace.writes, 874, "actual complete ordered manifest");
+        assert_eq!(actual_trace.writes, 2114, "actual complete ordered manifest");
         std::fs::write(
-            out.join(format!("{stage}-actual-ordered874.effect")),
+            out.join(format!("{stage}-actual-ordered2114.effect")),
             actual_trace.effects.join("\n") + "\n",
         )
         .unwrap();
@@ -5014,10 +5311,10 @@ mod p8_ascii_proof {
         let historical_body = &historical.function_impls[&b];
         let mut trace = Trace::new(&historical, historical_body.param_slots[0]);
         trace.stmts(&historical_body.body_stmts);
-        assert_eq!(trace.writes, 874, "complete ordered manifest");
+        assert_eq!(trace.writes, 2114, "complete ordered manifest");
         let text = trace.effects.join("\n") + "\n";
         std::fs::write(
-            out.join(format!("{stage}-inverse-attributes-ordered874.effect")),
+            out.join(format!("{stage}-inverse-attributes-ordered2114.effect")),
             &text,
         )
         .unwrap();
@@ -5099,7 +5396,7 @@ fn p8_bootstrap_ascii_bytes_initializer_ordered874_static_ir() {
     let bootstrap = id(&ir, "__compat_es5_intrinsic_bootstrap");
     let bn = nodes(&ir.function_impls[&bootstrap]);
     let hn = nodes(helper);
-    assert_eq!(count(&bn, decl.index), 43);
+    assert_eq!(count(&bn, decl.index), 93);
     assert_eq!(count(&hn, id(&ir, "__compat_ref_write")), 2);
     let mut units = 0;
     for (owner, body) in &ir.function_impls {
@@ -5118,7 +5415,7 @@ fn p8_bootstrap_ascii_bytes_initializer_ordered874_static_ir() {
             assert!(!matches!(e,E::FunctionRef(i,_) if *i==decl.index));
         }
     }
-    assert_eq!(units, 270);
+    assert_eq!(units, 600);
     let mut root = vec![];
     stmts(&ir.stmts, &mut root);
     assert_eq!(count(&root, decl.index), 0);
@@ -5133,7 +5430,7 @@ fn p8_bootstrap_ascii_bytes_initializer_ordered874_static_ir() {
             .all(|e| !matches!(e,E::Call(i,_,_,_,_) if !allowed.contains(i)))
     );
     eprintln!(
-        "FIX20_ASCII strings=43 units={units} helper_expr={} helper_calls={}",
+        "FIX20_ASCII strings=93 units={units} helper_expr={} helper_calls={}",
         hn.len(),
         hn.iter().filter(|e| matches!(e, E::Call(..))).count()
     );
@@ -5397,13 +5694,16 @@ fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
         }
         let a = args(dispatch, suffix, 9);
         let ordinal = validated.len();
-        let attributes = if ordinal == 2
-            || (4..8).contains(&ordinal)
-            || ((8..62).contains(&ordinal) && ordinal % 2 == 1)
-        {
-            (true, false, true)
-        } else {
-            (false, false, false)
+        // 177-row manifest: primitive/Object/Function rows first, then the
+        // Math/JSON/global blocks; only the packed `constructor` row is
+        // enumerable. Rows are emitted in pairs, so the parity flips once at
+        // the Math block boundary (ordinal 83).
+        let attributes = match ordinal {
+            3 => (true, true, true),
+            2 | 4..=7 | 79..=82 => (true, false, true),
+            n if (11..=78).contains(&n) && n % 2 == 1 => (true, false, true),
+            n if (84..=168).contains(&n) && n % 2 == 0 => (true, false, true),
+            _ => (false, false, false),
         };
         let (row, base, count_bits) = match (&a[1], &a[2], &a[3]) {
             (E::Var(r), E::Var(b), E::Int(n)) if *n > 0 && *n % 4 == 0 => (*r, *b, *n),
@@ -5415,8 +5715,8 @@ fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
         let (_, key1) = write(&b.body_stmts[key_at + 1], write_id);
         same(&key0[0], &a[0]);
         same(&key1[0], &a[0]);
-        same(&key0[1], &num(add(E::Var(row), E::Int(0))));
-        same(&key1[1], &num(add(E::Var(row), E::Int(1))));
+        same(&key0[1], &add(E::Var(row), E::Int(0)));
+        same(&key1[1], &add(E::Var(row), E::Int(1)));
         same(
             get(unnum(&key0[2]), "ref_slot"),
             get(unnum(&key1[2]), "generation"),
@@ -5426,7 +5726,7 @@ fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
         args(checked, checked_base, 3);
         let (slot, offset) = assign(&b.body_stmts[key_at - 2]);
         assert_eq!(slot, row);
-        same(offset, &add(E::Var(base), E::Int((count_bits / 4 - 1) * 7)));
+        same(offset, &add(E::Var(base), E::Int((count_bits / 8 - 1) * 7)));
         let E::Add(tag, flags) = unnum(&a[4]) else {
             panic!("attribute inverse packed Add")
         };
@@ -5478,7 +5778,7 @@ fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
         }
         validated.push((at, attributes));
     }
-    assert_eq!(validated.len(), 70);
+    assert_eq!(validated.len(), 177);
     let mut total_calls = 0;
     for (owner, body) in &actual.function_impls {
         for e in nodes(body) {
@@ -5489,7 +5789,7 @@ fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
             assert!(!matches!(e, E::FunctionRef(i, _) if *i == suffix));
         }
     }
-    assert_eq!(total_calls, 70);
+    assert_eq!(total_calls, 177);
     let mut root = vec![];
     stmts(&actual.stmts, &mut root);
     assert_eq!(count(&root, suffix), 0);
@@ -5534,7 +5834,7 @@ fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
             restored += 1;
         }
     }
-    assert_eq!(restored, 210);
+    assert_eq!(restored, 531);
     eprintln!(
         "BOOTSTRAP_ATTRIBUTES_INVERSE suffix_calls={total_calls} restored_leaves={restored} before_comparison_and_trace=true"
     );
@@ -5572,7 +5872,7 @@ fn p8_bootstrap_literal_attribute_flags_static_ir() {
         .iter()
         .filter(|e| matches!(e, E::Call(i, _, _, _, _) if *i == suffix))
         .collect();
-    assert_eq!(calls.len(), 70);
+    assert_eq!(calls.len(), 177);
     let choices = calls.iter().map(|e| {
         let mut packed = vec![];
         exprs(&args(e, suffix, 9)[4], &mut packed);
@@ -5633,11 +5933,11 @@ fn p8_bootstrap_literal_attribute_flags_static_ir() {
             lets.len(),
             slots.len()
         ),
-        (1036, 11567, 2496, 405, 406)
+        (2524, 25520, 5348, 983, 984)
     );
     assert_eq!(
         ns.iter().filter(|e| matches!(e, E::IfElse { .. })).count(),
-        140
+        354
     );
     let historical = p8_inverse_bootstrap_attributes(&ir);
     let implementations: std::collections::BTreeMap<_, _> =
@@ -5658,7 +5958,7 @@ fn p8_bootstrap_literal_attribute_flags_static_ir() {
     );
     assert_eq!(
         nodes(&ir.function_impls[&bootstrap]).len(),
-        11567,
+        25520,
         "actual view remains unchanged"
     );
     eprintln!("BOOTSTRAP_ATTRIBUTES_FACTOR10_FULL_MAP_EQUAL true");
