@@ -6143,6 +6143,9 @@ mod budget_tests {
         test(&measure, &boundary);
     }
 
+    // These buffer and view selections already require RangeError. Its removed
+    // prototype row (-7 cells) offsets the default Error accessor change (+7),
+    // leaving their absolute Phase B manifests and admission edges unchanged.
     #[test]
     fn typed_array176_budget() {
         heritage_buffer_budget(|measure, boundary| {
@@ -6182,10 +6185,17 @@ mod budget_tests {
             let shadowed = measure(&format!("{views} var EvalError = 1; var ReferenceError = 2; EvalError; ReferenceError;"));
             let dead_control = measure(&format!("{views} function f() {{ return 1; }}"));
             let dead = measure(&format!("{views} function f() {{ return 1; EvalError; ReferenceError(\"x\"); new EvalError(\"x\"); }}"));
+            let plain_eval = measure("EvalError;");
+            let plain_reference = measure("ReferenceError;");
+            let plain_both = measure("EvalError; ReferenceError;");
             eprintln!("OPTIONAL_ERROR_BUDGET base={base:?} eval={eval:?} reference={reference:?} both={both:?} shadowed={shadowed:?} dead={dead:?} dead_control={dead_control:?}");
-            // Per error: 27-cell Function + 15-cell prototype + a 6-cell
-            // String header and its code units + a 3-cell permanent root.
-            // All four cases occupy the same number of directory pages.
+            eprintln!("OPTIONAL_ERROR_WITHOUT_VIEWS eval={plain_eval:?} reference={plain_reference:?} both={plain_both:?}");
+            // Each optional prototype saves one 7-cell row. Without the views,
+            // one selection offsets the default +7 and two save 7 net. With
+            // views, RangeError already offsets the +7, so both savings stack.
+            assert_eq!(plain_eval, (4385, 129, 12));
+            assert_eq!(plain_reference, (4390, 129, 12));
+            assert_eq!(plain_both, (4450, 132, 13));
             assert_eq!(base, (5377, 169, 22));
             assert_eq!(eval, (5437, 172, 23));
             assert_eq!(reference, (5442, 172, 23));
@@ -6214,8 +6224,20 @@ mod budget_tests {
             let dead_control = m("function f() { return 1; }");
             let dead = m("function f() { return 1; SyntaxError; InternalError(\"x\"); new URIError(\"x\"); }");
             let delta = |a: (u64, u64, i64), b: (u64, u64, i64)| (a.0 - b.0, a.1 - b.1, a.2 - b.2);
-            eprintln!("PUBLIC_ERROR_348_BUDGET base={base:?} syntax={syntax:?} internal={internal:?} uri={uri:?} all={all:?} both_old={both_old:?} decode={decode:?} mixed={mixed:?} text={text:?}");
+            let plain_uri = measure("URIError;");
+            let plain_decode = measure("decodeURIComponent;");
+            let plain_mixed = measure("decodeURIComponent; URIError;");
+            eprintln!("PUBLIC_ERROR_348_BUDGET base={base:?} syntax={syntax:?} internal={internal:?} uri={uri:?} new_errors={new_errors:?} all={all:?} both_old={both_old:?} decode={decode:?} mixed={mixed:?} text={text:?}");
+            eprintln!("URI_WITHOUT_VIEWS uri={plain_uri:?} decode={plain_decode:?} mixed={plain_mixed:?}");
+            // Without RangeError the shared URI prototype saves the default
+            // +7 once, even when both the public constructor and adapter use it.
+            assert_eq!(plain_uri, (4387, 129, 13));
+            assert_eq!(plain_decode, (4397, 129, 13));
+            assert_eq!(plain_mixed, (4427, 130, 14));
             assert_eq!(base, (5377, 169, 22));
+            assert_eq!(uri, (5439, 172, 24));
+            assert_eq!(decode, (5449, 172, 24));
+            assert_eq!(mixed, (5479, 173, 25));
             assert_eq!(delta(syntax, base), (27 + 15 + 6 + 11 + 3, 3, 1));
             assert_eq!(delta(internal, base), (27 + 15 + 6 + 13 + 3, 3, 1));
             assert_eq!(delta(uri, base), (27 + 15 + 6 + 8 + 2 * 3, 3, 2));
@@ -6255,23 +6277,27 @@ mod budget_tests {
     #[test]
     fn array_buffer_budget() {
         heritage_buffer_budget(|measure, boundary| {
-        let base = measure("Object;");
-        let range = measure("RangeError;");
-        let buffer = measure("ArrayBuffer;");
-        let both = measure("RangeError; ArrayBuffer;");
-        let array = measure("Array(1);");
-        let arrays = measure("Array(1); ArrayBuffer;");
-        let pages = |nodes| (nodes - 1) / layout::PAGE_ROWS as u64;
-        for (old, new) in [(range, buffer), (range, both), (array, arrays)] {
-            let dir = (pages(new.1) - pages(old.1)) * layout::DIR_PAGE_CELLS as u64;
-            assert_eq!((new.0 - old.0, new.1 - old.1, new.2 - old.2), (85 + 3 + dir, 4, 1));
-        }
-        assert_eq!((buffer.1 - base.1, buffer.2 - base.2), (7, 2));
-        let (base_limit, buffer_limit) = (boundary("Object"), boundary("ArrayBuffer"));
-        assert_eq!(base_limit, (7703, 7704));
-        assert!(buffer_limit.0 < base_limit.0);
-        eprintln!("ARRAY_BUFFER176_ACCEPTS base={base_limit:?} buffer={buffer_limit:?}");
-        eprintln!("ARRAY_BUFFER176_BUDGET base={base:?} range={range:?} buffer={buffer:?} both={both:?} array={array:?} arrays={arrays:?}");
+            let base = measure("Object;");
+            let range = measure("RangeError;");
+            let buffer = measure("ArrayBuffer;");
+            let both = measure("RangeError; ArrayBuffer;");
+            let array = measure("Array(1);");
+            let arrays = measure("Array(1); ArrayBuffer;");
+            let (base_limit, buffer_limit) = (boundary("Object"), boundary("ArrayBuffer"));
+            eprintln!("ARRAY_BUFFER176_ACCEPTS base={base_limit:?} buffer={buffer_limit:?}");
+            eprintln!("ARRAY_BUFFER176_BUDGET base={base:?} range={range:?} buffer={buffer:?} both={both:?} array={array:?} arrays={arrays:?}");
+            assert_eq!(base, (3874, 126, 11));
+            assert_eq!(buffer, (4474, 133, 13));
+            assert_eq!(both, buffer);
+            let pages = |nodes| (nodes - 1) / layout::PAGE_ROWS as u64;
+            for (old, new) in [(range, buffer), (range, both), (array, arrays)] {
+                let dir = (pages(new.1) - pages(old.1)) * layout::DIR_PAGE_CELLS as u64;
+                assert_eq!((new.0 - old.0, new.1 - old.1, new.2 - old.2), (85 + 3 + dir, 4, 1));
+            }
+            assert_eq!((buffer.1 - base.1, buffer.2 - base.2), (7, 2));
+            assert_eq!(base_limit, (7703, 7704));
+            assert_eq!(buffer_limit, (7628, 7629));
+            assert!(buffer_limit.0 < base_limit.0);
         });
     }
 
@@ -6488,6 +6514,10 @@ mod budget_tests {
         let (cells, nodes) = intrinsic_budget();
         let (base_capacity, mut base_roots) = allocations(&base);
         let (capacity, roots) = allocations(&selected);
+        assert_eq!((base_cells, base_nodes, base_capacity), (3874, 126, 11));
+        // The saved prototype row cancels the default +7 without moving
+        // this selection across a different directory page boundary.
+        assert_eq!((cells, nodes, capacity), (4386, 129, 12));
         assert_eq!(capacity, base_capacity + 1);
         base_roots.push((base_capacity, 4, 2, RANGE_ERROR_CODE));
         base_roots.sort();
