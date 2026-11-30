@@ -1425,7 +1425,35 @@ fn count_rounder_while_expr(
         vm::Expr::ResultTry { value, .. } => {
             count_rounder_while_expr(value, depth, count, max_depth)
         }
-        vm::Expr::Null
+        vm::Expr::ResultConvert { value, .. } => {
+            count_rounder_while_expr(value, depth, count, max_depth)
+        }
+        vm::Expr::ResultMethod {
+            receiver, argument, ..
+        }
+        | vm::Expr::OptionMethod {
+            receiver, argument, ..
+        } => {
+            count_rounder_while_expr(receiver, depth, count, max_depth);
+            count_rounder_while_expr(argument, depth, count, max_depth);
+        }
+        vm::Expr::OptionConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                count_rounder_while_expr(payload, depth, count, max_depth);
+            }
+        }
+        vm::Expr::OptionMatch {
+            value,
+            some_expr,
+            none_expr,
+            ..
+        } => {
+            count_rounder_while_expr(value, depth, count, max_depth);
+            count_rounder_while_expr(some_expr, depth, count, max_depth);
+            count_rounder_while_expr(none_expr, depth, count, max_depth);
+        }
+        vm::Expr::Unit
+        | vm::Expr::Null
         | vm::Expr::Int(_)
         | vm::Expr::Float(_)
         | vm::Expr::Bool(_)
@@ -1851,6 +1879,7 @@ fn p8_f09_norm_slot(slot: u16, sinks: &[u16], map: &mut Vec<u16>) -> String {
 fn p8_f09_alpha(expr: &vm::Expr, sinks: &[u16], map: &mut Vec<u16>) -> String {
     match expr {
         vm::Expr::Null => "Null".to_owned(),
+        vm::Expr::Unit => "Unit".to_owned(),
         vm::Expr::Int(value) => format!("Int({value})"),
         vm::Expr::Float(value) => format!("Float({value:?})"),
         vm::Expr::Bool(value) => format!("Bool({value})"),
@@ -2033,6 +2062,56 @@ fn p8_f09_alpha(expr: &vm::Expr, sinks: &[u16], map: &mut Vec<u16>) -> String {
         vm::Expr::ResultTry { value, .. } => {
             format!("ResultTry({})", p8_f09_alpha(value, sinks, map))
         }
+        vm::Expr::ResultConvert {
+            ok,
+            value,
+            value_slot,
+            ..
+        } => format!(
+            "ResultConvert({ok},{},{})",
+            p8_f09_norm_slot(*value_slot, sinks, map),
+            p8_f09_alpha(value, sinks, map)
+        ),
+        vm::Expr::ResultMethod {
+            method,
+            receiver,
+            argument,
+            ..
+        } => format!(
+            "ResultMethod({:?},{},{})",
+            method,
+            p8_f09_alpha(receiver, sinks, map),
+            p8_f09_alpha(argument, sinks, map)
+        ),
+        vm::Expr::OptionMethod {
+            method,
+            receiver,
+            argument,
+            ..
+        } => format!(
+            "OptionMethod({:?},{},{})",
+            method,
+            p8_f09_alpha(receiver, sinks, map),
+            p8_f09_alpha(argument, sinks, map)
+        ),
+        vm::Expr::OptionConstruct { some, payload, .. } => format!(
+            "OptionConstruct({some},{})",
+            payload
+                .as_ref()
+                .map(|payload| p8_f09_alpha(payload, sinks, map))
+                .unwrap_or_else(|| "none".to_owned())
+        ),
+        vm::Expr::OptionMatch {
+            value,
+            some_expr,
+            none_expr,
+            ..
+        } => format!(
+            "OptionMatch({},{},{})",
+            p8_f09_alpha(value, sinks, map),
+            p8_f09_alpha(some_expr, sinks, map),
+            p8_f09_alpha(none_expr, sinks, map)
+        ),
     }
 }
 
@@ -2185,7 +2264,68 @@ fn p8_f09_note_reads(expr: &vm::Expr, reads: &mut Vec<u16>, clobbers: &mut Vec<u
             reads.push(*payload_slot);
             p8_f09_note_reads(value, reads, clobbers);
         }
-        vm::Expr::Null
+        vm::Expr::ResultConvert {
+            value,
+            value_slot,
+            ok_binding,
+            err_binding,
+            ..
+        } => {
+            reads.push(*value_slot);
+            reads.push(*ok_binding);
+            reads.push(*err_binding);
+            p8_f09_note_reads(value, reads, clobbers);
+        }
+        vm::Expr::ResultMethod {
+            receiver,
+            argument,
+            slots,
+            ..
+        } => {
+            reads.push(slots.receiver);
+            reads.push(slots.argument);
+            reads.push(slots.ok_binding);
+            if let Some(slot) = slots.err_binding {
+                reads.push(slot);
+            }
+            p8_f09_note_reads(receiver, reads, clobbers);
+            p8_f09_note_reads(argument, reads, clobbers);
+        }
+        vm::Expr::OptionMethod {
+            receiver,
+            argument,
+            slots,
+            ..
+        } => {
+            reads.push(slots.receiver);
+            reads.push(slots.argument);
+            reads.push(slots.some_binding);
+            p8_f09_note_reads(receiver, reads, clobbers);
+            p8_f09_note_reads(argument, reads, clobbers);
+        }
+        vm::Expr::OptionConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                p8_f09_note_reads(payload, reads, clobbers);
+            }
+        }
+        vm::Expr::OptionMatch {
+            value,
+            value_slot,
+            some_binding,
+            some_expr,
+            none_expr,
+            ..
+        } => {
+            reads.push(*value_slot);
+            if let Some(slot) = some_binding {
+                reads.push(*slot);
+            }
+            p8_f09_note_reads(value, reads, clobbers);
+            p8_f09_note_reads(some_expr, reads, clobbers);
+            p8_f09_note_reads(none_expr, reads, clobbers);
+        }
+        vm::Expr::Unit
+        | vm::Expr::Null
         | vm::Expr::Int(_)
         | vm::Expr::Float(_)
         | vm::Expr::Bool(_)
@@ -3415,7 +3555,91 @@ fn walk_expr(
                 walk_schema(arg);
             }
         }
-        vm::Expr::Null
+        vm::Expr::ResultConvert { value, .. } => {
+            walk_expr(
+                value,
+                map_new,
+                set,
+                get,
+                counts,
+                bindings,
+                inside_bound_initializer,
+            );
+        }
+        vm::Expr::ResultMethod {
+            receiver, argument, ..
+        }
+        | vm::Expr::OptionMethod {
+            receiver, argument, ..
+        } => {
+            walk_expr(
+                receiver,
+                map_new,
+                set,
+                get,
+                counts,
+                bindings,
+                inside_bound_initializer,
+            );
+            walk_expr(
+                argument,
+                map_new,
+                set,
+                get,
+                counts,
+                bindings,
+                inside_bound_initializer,
+            );
+        }
+        vm::Expr::OptionConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                walk_expr(
+                    payload,
+                    map_new,
+                    set,
+                    get,
+                    counts,
+                    bindings,
+                    inside_bound_initializer,
+                );
+            }
+        }
+        vm::Expr::OptionMatch {
+            value,
+            some_expr,
+            none_expr,
+            ..
+        } => {
+            walk_expr(
+                value,
+                map_new,
+                set,
+                get,
+                counts,
+                bindings,
+                inside_bound_initializer,
+            );
+            walk_expr(
+                some_expr,
+                map_new,
+                set,
+                get,
+                counts,
+                bindings,
+                inside_bound_initializer,
+            );
+            walk_expr(
+                none_expr,
+                map_new,
+                set,
+                get,
+                counts,
+                bindings,
+                inside_bound_initializer,
+            );
+        }
+        vm::Expr::Unit
+        | vm::Expr::Null
         | vm::Expr::Int(_)
         | vm::Expr::Float(_)
         | vm::Expr::Bool(_)
@@ -3858,6 +4082,7 @@ fn ser_expr(
     }
     match expr {
         vm::Expr::Null => "null".to_string(),
+        vm::Expr::Unit => "unit".to_string(),
         vm::Expr::Int(n) => format!("i{n}"),
         vm::Expr::Float(n) => format!("f{:x}", n.to_bits()),
         vm::Expr::Bool(b) => format!("b{b}"),
@@ -3973,6 +4198,50 @@ fn ser_expr(
             ser_expr(value, bindings, ids),
             ser_expr(ok_expr, bindings, ids),
             ser_expr(err_expr, bindings, ids)
+        ),
+        vm::Expr::ResultConvert { ok, value, .. } => format!(
+            "resultconvert{ok}{}",
+            ser_expr(value, bindings, ids)
+        ),
+        vm::Expr::ResultMethod {
+            method,
+            receiver,
+            argument,
+            ..
+        } => format!(
+            "resultmethod{:?}({},{})",
+            method,
+            ser_expr(receiver, bindings, ids),
+            ser_expr(argument, bindings, ids)
+        ),
+        vm::Expr::OptionMethod {
+            method,
+            receiver,
+            argument,
+            ..
+        } => format!(
+            "optionmethod{:?}({},{})",
+            method,
+            ser_expr(receiver, bindings, ids),
+            ser_expr(argument, bindings, ids)
+        ),
+        vm::Expr::OptionConstruct { some, payload, .. } => format!(
+            "optionconstruct{some}{}",
+            payload
+                .as_ref()
+                .map(|payload| ser_expr(payload, bindings, ids))
+                .unwrap_or_default()
+        ),
+        vm::Expr::OptionMatch {
+            value,
+            some_expr,
+            none_expr,
+            ..
+        } => format!(
+            "optionmatch({},{},{})",
+            ser_expr(value, bindings, ids),
+            ser_expr(some_expr, bindings, ids),
+            ser_expr(none_expr, bindings, ids)
         ),
     }
 }
@@ -4179,7 +4448,33 @@ mod p8_suffix_ir {
                 exprs(ok_expr, out);
                 exprs(err_expr, out);
             }
-            E::Null
+            E::ResultConvert { value, .. } => exprs(value, out),
+            E::ResultMethod {
+                receiver, argument, ..
+            }
+            | E::OptionMethod {
+                receiver, argument, ..
+            } => {
+                exprs(receiver, out);
+                exprs(argument, out);
+            }
+            E::OptionConstruct { payload, .. } => {
+                if let Some(payload) = payload {
+                    exprs(payload, out);
+                }
+            }
+            E::OptionMatch {
+                value,
+                some_expr,
+                none_expr,
+                ..
+            } => {
+                exprs(value, out);
+                exprs(some_expr, out);
+                exprs(none_expr, out);
+            }
+            E::Unit
+            | E::Null
             | E::Int(_)
             | E::Float(_)
             | E::Bool(_)
