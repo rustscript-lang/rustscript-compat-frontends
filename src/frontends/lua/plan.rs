@@ -2424,21 +2424,28 @@ impl<'a, 'u> Planner<'a, 'u> {
                 }
                 self.add_plan_node(*span)?;
                 let cond = self.plan_numeric_lt(cond_span, lhs, rhs)?;
-                match body.stmts.as_slice() {
-                    [] => return Err(self.unsupported_stmt(*span, WHILE_BODY_SHAPE)),
-                    [ast::Stmt::Assign { targets, .. }] => {
-                        if let [target] = targets.as_slice()
-                            && !matches!(target, ast::AssignTarget::Name(_))
-                        {
-                            return Err(self.unsupported_target(
-                                target.span(),
-                                "while body must write the counter, not a table entry",
-                            ));
-                        }
-                    }
-                    [ast::Stmt::Assign { .. }, extra, ..] | [extra, ..] => {
+                if body.stmts.is_empty() {
+                    return Err(self.unsupported_stmt(*span, WHILE_BODY_SHAPE));
+                }
+                for stmt in &body.stmts {
+                    let ast::Stmt::Assign {
+                        targets, values, ..
+                    } = stmt
+                    else {
                         return Err(
-                            self.unsupported_stmt(stmt_span(extra), while_body_refusal(extra))
+                            self.unsupported_stmt(stmt_span(stmt), while_body_refusal(stmt))
+                        );
+                    };
+                    let ([target], [_]) = (targets.as_slice(), values.exprs.as_slice()) else {
+                        return Err(self
+                            .unsupported_stmt(stmt_span(stmt), "assignment width in while body"));
+                    };
+                    if !matches!(
+                        target,
+                        ast::AssignTarget::Name(_) | ast::AssignTarget::Index { .. }
+                    ) {
+                        return Err(
+                            self.unsupported_target(target.span(), "field target in while body")
                         );
                     }
                 }
@@ -3748,12 +3755,13 @@ fn while_body_refusal(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::Continue { .. } => "continue in while body",
         ast::Stmt::Return { .. } => "return in while body",
         ast::Stmt::Call { .. } => "call in while body",
+        ast::Stmt::Local { .. } => "local declaration in while body",
         ast::Stmt::While { .. }
         | ast::Stmt::Repeat { .. }
         | ast::Stmt::NumericFor { .. }
         | ast::Stmt::GenericFor { .. } => "nested loop in while body",
         ast::Stmt::Do { .. } | ast::Stmt::If { .. } => "nested block in while body",
-        _ => WHILE_BODY_SHAPE,
+        _ => "non-assignment statement in while body",
     }
 }
 
@@ -3775,7 +3783,11 @@ fn loop_literal(unit: &Unit<'_>, expr: &ExprPlan) -> Option<u32> {
 /// Re-run the termination proof on the draft during sealing. The other seal
 /// passes tie name uses and literal spans to the resolved source; none of the
 /// proof's premises are recorded as trusted metadata in `PlanStmt::While`.
-fn prove_bounded_while(unit: &Unit<'_>, chunk: &BlockPlan, phase: Phase) -> Result<(), PlanError> {
+fn prove_bounded_while(
+    unit: &Unit<'_>,
+    chunk: &BlockPlan,
+    phase: Phase,
+) -> Result<Option<u32>, PlanError> {
     let stmt_error = |span, shape| {
         error(
             unit,
@@ -3804,7 +3816,7 @@ fn prove_bounded_while(unit: &Unit<'_>, chunk: &BlockPlan, phase: Phase) -> Resu
         }
     }
     let Some((index, span, cond, body)) = loop_parts else {
-        return Ok(());
+        return Ok(None);
     };
     let ExprPlan::NumericLt { lhs, rhs, .. } = cond else {
         return Err(expr_error(cond.span(), WHILE_CONDITION_SHAPE));
@@ -3822,22 +3834,37 @@ fn prove_bounded_while(unit: &Unit<'_>, chunk: &BlockPlan, phase: Phase) -> Resu
             _ => None,
         })
         .ok_or_else(|| expr_error(lhs.span(), WHILE_COUNTER_SHAPE))?;
-    if loop_literal(unit, start).is_none() {
-        return Err(expr_error(start.span(), WHILE_START_SHAPE));
-    }
-    if loop_literal(unit, rhs).is_none() {
-        return Err(expr_error(rhs.span(), WHILE_LIMIT_SHAPE));
-    }
-    let (target, value) = match body.stmts.as_slice() {
-        [PlanStmt::SetLocal { target, value, .. }] => (target, value),
-        [PlanStmt::SetLocal { .. }, extra, ..] | [extra, ..] => {
-            return Err(stmt_error(extra.span(), WHILE_BODY_SHAPE));
+    let start =
+        loop_literal(unit, start).ok_or_else(|| expr_error(start.span(), WHILE_START_SHAPE))?;
+    let limit = loop_literal(unit, rhs).ok_or_else(|| expr_error(rhs.span(), WHILE_LIMIT_SHAPE))?;
+    let mut update = None;
+    for stmt in &body.stmts {
+        match stmt {
+            PlanStmt::SetLocal {
+                span,
+                target: target @ TargetPlan::Name { binding, .. },
+                value,
+            } if binding == counter => {
+                update.get_or_insert((*span, target, value));
+            }
+            PlanStmt::SetLocal {
+                target: TargetPlan::Name { .. },
+                ..
+            }
+            | PlanStmt::Assign {
+                target: TargetPlan::Index { .. },
+                ..
+            } => {}
+            _ => {
+                return Err(stmt_error(
+                    stmt.span(),
+                    "non-assignment statement in while body",
+                ));
+            }
         }
-        [] => return Err(stmt_error(span, WHILE_BODY_SHAPE)),
-    };
-    if !matches!(target, TargetPlan::Name { binding, .. } if binding == counter)
-        || unit.use_at(target.span()).and_then(|site| site.binding) != Some(*counter)
-    {
+    }
+    let (update_span, target, value) = update.ok_or_else(|| stmt_error(span, WHILE_BODY_SHAPE))?;
+    if unit.use_at(target.span()).and_then(|site| site.binding) != Some(*counter) {
         return Err(stmt_error(
             target.span(),
             "while assignment must target the counter",
@@ -3852,15 +3879,13 @@ fn prove_bounded_while(unit: &Unit<'_>, chunk: &BlockPlan, phase: Phase) -> Resu
     if loop_literal(unit, rhs) != Some(1) {
         return Err(expr_error(rhs.span(), WHILE_STEP_SHAPE));
     }
-    if let Some(write) = other_counter_write(&chunk.stmts[..index], *counter)
-        .or_else(|| other_counter_write(&chunk.stmts[index + 1..], *counter))
-    {
+    if let Some(write) = other_counter_write(&chunk.stmts, *counter, &mut Some(update_span)) {
         return Err(stmt_error(write, "while counter permits no other write"));
     }
-    // The only update advances an integer by one. Every value stays in 0..=32,
-    // where f64 addition and comparison are exact. Thus the trip count is
-    // max(0, limit - start), at most 32, with no runtime guard beyond `<`.
-    Ok(())
+    // The straight-line body advances the counter exactly once per iteration.
+    // Every value stays in 0..=32, where f64 addition and comparison are exact.
+    // The position of the update does not affect the next test at the head.
+    Ok(Some(limit.saturating_sub(start)))
 }
 
 /// Find the first while below this statement, excluding the statement itself.
@@ -3877,15 +3902,28 @@ fn nested_while(stmt: &PlanStmt) -> Option<ast::Span> {
     })
 }
 
-fn other_counter_write(stmts: &[PlanStmt], counter: BindingId) -> Option<ast::Span> {
+fn other_counter_write(
+    stmts: &[PlanStmt],
+    counter: BindingId,
+    certified_write: &mut Option<ast::Span>,
+) -> Option<ast::Span> {
     stmts.iter().find_map(|stmt| match stmt {
         PlanStmt::SetLocal {
             span,
             target: TargetPlan::Name { binding, .. },
             ..
-        } if *binding == counter => Some(*span),
-        PlanStmt::Do { block, .. } | PlanStmt::If { body: block, .. } => {
-            other_counter_write(&block.stmts, counter)
+        } if *binding == counter => {
+            if *certified_write == Some(*span) {
+                certified_write.take();
+                None
+            } else {
+                Some(*span)
+            }
+        }
+        PlanStmt::Do { block, .. }
+        | PlanStmt::If { body: block, .. }
+        | PlanStmt::While { body: block, .. } => {
+            other_counter_write(&block.stmts, counter, certified_write)
         }
         _ => None,
     })
@@ -5386,10 +5424,22 @@ impl ObjectKeyHold {
 /// a future aliasing form, would have to be added for it to stay exact. It is
 /// also a whole-pair refusal rather than a proof about the one execution that
 /// runs.
-fn validate_rawget_values(unit: &Unit<'_>, draft: &PlanDraft<'_>) -> Result<(), PlanError> {
+fn validate_rawget_values(
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
+    while_trips: Option<u32>,
+) -> Result<(), PlanError> {
     let mut held = vec![HeldValue::Scalar; draft.bindings.len()];
     let mut holds: Vec<ObjectKeyHold> = Vec::new();
-    scan_rawget_block(unit, draft, &draft.chunk, false, &mut held, &mut holds)
+    scan_rawget_block(
+        unit,
+        draft,
+        &draft.chunk,
+        false,
+        while_trips,
+        &mut held,
+        &mut holds,
+    )
 }
 
 fn scan_rawget_block(
@@ -5397,6 +5447,7 @@ fn scan_rawget_block(
     draft: &PlanDraft<'_>,
     block: &BlockPlan,
     conditional: bool,
+    while_trips: Option<u32>,
     held: &mut [HeldValue],
     holds: &mut Vec<ObjectKeyHold>,
 ) -> Result<(), PlanError> {
@@ -5483,10 +5534,18 @@ fn scan_rawget_block(
                 }
             }
             PlanStmt::Do { block, .. } => {
-                scan_rawget_block(unit, draft, block, conditional, held, holds)?;
+                scan_rawget_block(unit, draft, block, conditional, None, held, holds)?;
             }
-            PlanStmt::If { body, .. } | PlanStmt::While { body, .. } => {
-                scan_rawget_block(unit, draft, body, true, held, holds)?;
+            PlanStmt::If { body, .. } => {
+                scan_rawget_block(unit, draft, body, true, None, held, holds)?;
+            }
+            PlanStmt::While { body, .. } => {
+                // Sealing re-proved the trip count. Object keys and value
+                // classes are invariant, so the last trip has the same effects
+                // as one pass over the writes in source order.
+                if while_trips.is_some_and(|trips| trips > 0) {
+                    scan_rawget_block(unit, draft, body, conditional, None, held, holds)?;
+                }
             }
             PlanStmt::Call { .. } | PlanStmt::Skipped { .. } => {}
         }
@@ -6467,8 +6526,8 @@ fn mark_block_calls(
                 }
                 mark_block_calls(unit, draft, body, next)?;
             }
-            // A bounded loop has no host-bearing condition or body. The proof
-            // checks the exact shape; descending here keeps ordering explicit.
+            // The condition is native. Visit each body call in source order
+            // once; the ledger is static regardless of the trip count.
             PlanStmt::While { body, .. } => mark_block_calls(unit, draft, body, next)?,
             PlanStmt::Skipped { .. } => {}
             _ => {
@@ -6785,13 +6844,13 @@ fn seal_draft(
         ));
     }
 
-    // Check slot definiteness independently, before the current loop-body
-    // restriction can mask a cross-path discard in a draft.
+    // Check slot definiteness independently, including in forged drafts with
+    // statements the source planner would refuse in a while body.
     validate_ignored_slot_declaration(unit, &draft.chunk, Phase::Validate)?;
-    prove_bounded_while(unit, &draft.chunk, Phase::Validate)?;
+    let while_trips = prove_bounded_while(unit, &draft.chunk, Phase::Validate)?;
     validate_site_references(unit, &draft, &[])?;
     validate_bindings(unit, &draft, BindingCoverage::WholeChunk)?;
-    validate_rawget_values(unit, &draft)?;
+    validate_rawget_values(unit, &draft, while_trips)?;
     validate_sites_and_calls(unit, catalog, profile, &draft, None)?;
     validate_branch_structure(unit, &unit.chunk().body.stmts, BranchPolicy::SealedChunk)?;
 

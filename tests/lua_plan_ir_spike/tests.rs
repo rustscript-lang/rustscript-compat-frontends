@@ -914,21 +914,85 @@ fn ignored_slot_seal_names_the_while_owner_at_the_later_discard() {
 }
 
 #[test]
-fn ignored_slot_while_source_still_refuses_the_body_shape_first() {
-    let source = "local t = {}\nlocal n = 0\nwhile n < 3 do\n  n = n + 1\n  setmetatable(t, t)\nend\nrawlen(t)\nreturn n\n";
-    // Until the loop body widens, only a forged draft can reach the ignored-slot
-    // rule for this layout. Source admission refuses the extra call first.
+fn ignored_slot_while_source_names_the_while_owner_at_the_later_discard() {
+    let source = "local t = {}\nlocal n = 0\nwhile n < 3 do\n  n = n + 1\n  t[n] = n\nend\nrawlen(t)\nreturn n\n";
     assert_refusal(source, |error| {
         assert_eq!(error.phase, Phase::Plan, "{error}");
         assert_eq!(
             error.kind,
             PlanErrorKind::UnsupportedStatement {
-                shape: "call in while body"
+                shape: "discarded value after a while body that owns the ignored slot"
             },
             "{error}"
         );
-        let extra_call = span_of(source, "setmetatable(t, t)");
-        assert_eq!((error.span.start, error.span.end), (extra_call, extra_call + 18));
+        let later_discard = span_of(source, "rawlen(t)");
+        assert_eq!((error.span.start, error.span.end), (later_discard, later_discard + 9));
+    });
+}
+
+#[test]
+fn bounded_while_index_write_runs_in_source_order() {
+    let source = "local t = {}\nlocal n = 0\nwhile n < 3 do\n  n = n + 1\n  t[n] = n\nend\nreturn rawlen(t)\n";
+    let plan = planned(source);
+    let budget = plan.budget();
+    assert_eq!((budget.ast_nodes, budget.plan_nodes), (22, 22));
+    assert_eq!((budget.blocks, budget.bindings, budget.locals), (1, 2, 3));
+    assert_eq!((budget.instructions, budget.call_sites, budget.host_calls), (6, 1, 4));
+    let target = span_of(source, "t[n]");
+    let calls = plan.calls();
+    assert_eq!(calls[0].origin, plan::HostOrigin::Compiler(plan::CompilerOp::NewTable));
+    assert_eq!(calls[1].origin, plan::HostOrigin::Compiler(plan::CompilerOp::SetEdge));
+    assert_eq!((calls[1].span.start, calls[1].span.end), (target, target + 4));
+    assert_eq!(calls[2].origin, plan::HostOrigin::Source(0));
+    assert_eq!(plan.sites()[0].decision.op(), BuiltinOp::RawLen);
+    assert_eq!(calls[3].origin, plan::HostOrigin::Compiler(plan::CompilerOp::ReturnScalar));
+
+    let program = compile_source(source);
+    let instructions = decode_vmbc(&program.code);
+    let compare = instructions.iter().position(|(_, op, _)| *op == vm::OpCode::Clt).unwrap();
+    let (_, branch, operands) = &instructions[compare + 1];
+    assert_eq!(*branch, vm::OpCode::Brfalse);
+    let exit = jump_target(operands);
+    let edge_import = import_index(&program, "lua_internal::set_edge");
+    let edges = instructions.iter().filter(|(_, op, operands)| *op == vm::OpCode::Call && call_import(operands) == edge_import).collect::<Vec<_>>();
+    let [edge] = edges.as_slice() else { panic!("expected one edge call: {edges:?}") };
+    let back_edges = instructions.iter().filter(|(ip, op, operands)| matches!(op, vm::OpCode::Br | vm::OpCode::Brfalse) && jump_target(operands) < *ip).collect::<Vec<_>>();
+    let [back] = back_edges.as_slice() else { panic!("expected one back edge: {back_edges:?}") };
+    assert_eq!(back.1, vm::OpCode::Br);
+    assert_eq!(jump_target(&back.2), instructions[compare - 2].0);
+    assert!(instructions[compare + 1].0 < edge.0 && edge.0 < back.0 && back.0 < exit);
+
+    assert_eq!(run_value(source), Value::Float(3.0));
+    let zero = source.replace("local n = 0", "local n = 3");
+    assert_eq!(run_value(&zero), Value::Float(0.0));
+    let swapped = source.replace("n = n + 1\n  t[n] = n", "t[n] = n\n  n = n + 1");
+    assert_eq!(run_value(&swapped), Value::Float(2.0));
+    assert_eq!(run_value(&swapped.replace("rawlen(t)", "n")), Value::Float(3.0));
+}
+
+#[test]
+fn bounded_while_rawget_summary_applies_only_executed_writes() {
+    let source = "local o = {}\nlocal k = {}\nlocal v = {}\nlocal n = 0\nwhile n < 1 do\n  o[k] = v\n  n = n + 1\nend\nreturn rawget(o, k)\n";
+    let zero = source.replace("local n = 0", "local n = 1");
+    assert_eq!(run_value(&zero), Value::Null);
+    let error = seal_refusal(source);
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedCall { shape: "rawget key may hold a table value" });
+    let call = span_of(source, "rawget(o, k)");
+    assert_eq!((error.span.start, error.span.end), (call, call + 12));
+
+    let overwritten = source.replace("o[k] = v", "o[k] = v\n  o[k] = \"s\"");
+    assert_eq!(run_value(&overwritten), Value::string("s"));
+}
+
+#[test]
+fn bounded_while_refuses_a_second_counter_write_at_the_second_span() {
+    let source = "local n = 0\nwhile n < 3 do n = n + 1\n  n = n + 1 end\nreturn n\n";
+    assert_refusal(source, |error| {
+        assert_eq!(error.phase, Phase::Plan);
+        assert_eq!(error.kind, PlanErrorKind::UnsupportedStatement { shape: "while counter permits no other write" });
+        let second = source.rfind("n = n + 1").unwrap() as u32;
+        assert_eq!((error.span.start, error.span.end), (second, second + 9));
     });
 }
 
@@ -1003,8 +1067,8 @@ fn bounded_while_refuses_unproved_loops_at_the_offending_span() {
         ),
         (
             format!("{prefix}local m = 0\nwhile n < 3 do m = n + 1 end"),
-            "m = n",
-            "counter",
+            "while n < 3 do m = n + 1 end",
+            "while body must contain exactly one counter assignment",
         ),
         (
             format!("{prefix}local m = 0\nwhile n < 3 do n = m + 1 end"),
@@ -1012,9 +1076,9 @@ fn bounded_while_refuses_unproved_loops_at_the_offending_span() {
             "counter",
         ),
         (
-            format!("{prefix}while n < 3 do n = n + 1; local m = 1 end"),
+            format!("{prefix}while n < 3 do n = n + 1\nlocal m = 1 end"),
             "local m = 1",
-            "body",
+            "local declaration in while body",
         ),
         (
             format!("{prefix}local t = {{}}\nwhile n < 3 do rawlen(t) end"),
@@ -1023,8 +1087,33 @@ fn bounded_while_refuses_unproved_loops_at_the_offending_span() {
         ),
         (
             format!("{prefix}local t = {{}}\nwhile n < 3 do t[1] = n end"),
-            "t[1]",
-            "not a table entry",
+            "while n < 3 do t[1] = n end",
+            "while body must contain exactly one counter assignment",
+        ),
+        (
+            format!("{prefix}local t = {{}}\nwhile n < 3 do t.x = n end"),
+            "t.x",
+            "field target in while body",
+        ),
+        (
+            format!("{prefix}local m = 0\nwhile n < 3 do n, m = 1, 2 end"),
+            "n, m = 1, 2",
+            "assignment width in while body",
+        ),
+        (
+            format!("{prefix}while n < 3 do do n = n + 1 end end"),
+            "do n = n + 1 end",
+            "nested block in while body",
+        ),
+        (
+            format!("{prefix}while n < 3 do if n < 2 then n = n + 1 end end"),
+            "if n < 2 then n = n + 1 end",
+            "nested block in while body",
+        ),
+        (
+            format!("{prefix}while n < 3 do goto exit end\n::exit::"),
+            "goto exit",
+            "non-assignment statement in while body",
         ),
         (
             format!("{prefix}while n < 3 do break end"),
