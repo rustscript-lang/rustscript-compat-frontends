@@ -3254,7 +3254,13 @@ impl<'a, 'u> Planner<'a, 'u> {
             rule
         };
         if rule.op == BuiltinOp::CollectGarbageCount && !rule.op.admits_origin(origin) {
-            return Err(self.unsupported_call(*span, "collectgarbage mode"));
+            let shape = match origin {
+                SiteOrigin::ProducerFloat => {
+                    "producer Float expressions do not admit collectgarbage('count')"
+                }
+                _ => "collectgarbage('count') requires a terminal return",
+            };
+            return Err(self.unsupported_call(*span, shape));
         }
         // The class rule before the shape rule: an operand whose class the plan
         // knows is judged by the shared predicate, at the operand's own span.

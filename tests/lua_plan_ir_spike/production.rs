@@ -239,7 +239,6 @@ fn strict_heap_count_preserves_mode_and_context_refusals() {
     for (source, expected) in [
         ("collectgarbage(1)", "non-literal collectgarbage mode"),
         ("collectgarbage('restart')", "collectgarbage mode"),
-        ("collectgarbage('count')", "collectgarbage mode"),
         ("return collectgarbage('restart')", "collectgarbage mode"),
     ] {
         assert!(
@@ -312,6 +311,32 @@ fn strict_heap_count_preserves_mode_and_context_refusals() {
         assert_eq!(error.phase, super::Phase::Plan, "{source}: {error}");
         assert_eq!(error.kind, expected, "{source}");
     }
+}
+
+#[test]
+fn strict_heap_count_statement_requires_terminal_return() {
+    let error = super::plan_error("collectgarbage('count')");
+    assert_eq!(error.phase, super::Phase::Plan);
+    assert_eq!(
+        error.kind,
+        super::PlanErrorKind::UnsupportedCall {
+            shape: "collectgarbage('count') requires a terminal return",
+        },
+    );
+}
+
+#[test]
+fn strict_heap_count_is_not_admitted_in_producer_float_expressions() {
+    let source = "local function produce(state, phase)\n  return state - phase, 99\nend\nlocal observed = produce(collectgarbage('count'), 2)\nreturn 'producer'\n";
+    let error = super::plan::seal_source(source, &super::catalog())
+        .expect_err("count must be refused in a producer Float expression");
+    assert_eq!(error.phase, super::Phase::Plan);
+    assert_eq!(
+        error.kind,
+        super::PlanErrorKind::UnsupportedCall {
+            shape: "producer Float expressions do not admit collectgarbage('count')",
+        },
+    );
 }
 
 #[test]
