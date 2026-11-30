@@ -13,6 +13,19 @@ use super::heap::{decode_int_call, fresh_index, read_cell};
 use vm::compiler::ir::{FunctionDecl, FunctionImpl};
 use vm::{BuiltinFunction as B, Expr, FrontendIr, ParseError, Stmt, TypeSchema, ValueType};
 
+// One two-entry frame, one zero-row Error, and at most one directory page.
+const TYPE_ERROR_STRING_CELLS: i64 = (layout::FRAME_FIXED_CELLS + 2 * layout::FRAME_CELLS_PER_ENTRY)
+    + (layout::ERROR_HEADER_CELLS + layout::RAW_HEADER_CELLS)
+    + layout::DIR_PAGE_CELLS;
+
+#[cfg(test)]
+#[test]
+fn type_error_string_physical_preflight() {
+    assert_eq!(TYPE_ERROR_STRING_CELLS, 471);
+    assert_eq!(65065 + TYPE_ERROR_STRING_CELLS, layout::PHYSICAL_CEILING);
+    assert_eq!(65066 + TYPE_ERROR_STRING_CELLS, layout::PHYSICAL_CEILING + 1);
+}
+
 /// Read one stored UTF-16 unit through an already-checked base: physical
 /// cell `base + 3 + index`, normalized to Number like every other read.
 pub(crate) fn read_string_unit(helper_read: u16, carrier: u16, base: u16, index: u16) -> Expr {
@@ -400,33 +413,71 @@ pub(crate) fn append_dispatch(
             line,
         )];
     }
-    // Public TypeError's code uses the private zero-row allocator only after
-    // verifying that the actual argument vector is empty.
+    // Arity precedes Get: an empty vector must not be indexed, and a
+    // leading String does not make a multi-argument call valid.
+    let argc = e.integer()?;
+    let message = e.boxed()?;
+    let error = e.boxed()?;
+    let frame = e.integer()?;
+    let heap = e.lower.heap_ref(e.span)?.helpers;
+    let rejected = assign(
+        out,
+        value::result_err(call(intrinsic.type_error, vec![var(carrier)]), source_span),
+        line,
+    );
+    // The caller roots the input across root_enter. Budget only this arm's
+    // frame and Error, allowing for one new directory page. Check before
+    // changing the active roots, since a fatal cannot run root_leave.
+    let mut string_arm = vec![
+        assert_stmt(
+            not(lt(
+                int(layout::PHYSICAL_CEILING),
+                add(e.decoded(int(layout::HDR_HEAP_END)), int(TYPE_ERROR_STRING_CELLS)),
+            )),
+            line,
+        ),
+        assign(frame, call(heap.root_enter, vec![var(carrier), int(2)]), line),
+        e.root(var(frame), int(0), var(message))?,
+    ];
+    super::intrinsics::text_error(&mut e, message, false, error, frame, 1, &mut string_arm)?;
+    string_arm.push(assign(
+        out,
+        value::result_ok(value::completion_return(var(error)), source_span),
+        line,
+    ));
+    string_arm.push(e.effect(heap.root_leave, vec![var(carrier), var(frame)])?);
+    let args_ref = || Expr::Borrow(Box::new(var(args)));
     tail = vec![branch(
         eq(var(code), int(super::intrinsics::TYPE_ERROR_CODE)),
-        vec![branch(
-            eq(
-                call(
-                    vm::BuiltinFunction::Len.call_index(),
-                    vec![Expr::Borrow(Box::new(var(args)))],
-                ),
-                int(0),
+        vec![
+            assign(argc, call(B::Len.call_index(), vec![args_ref()]), line),
+            branch(
+                eq(var(argc), int(0)),
+                vec![assign(
+                    out,
+                    value::result_ok(
+                        value::completion_return(call(intrinsic.type_error, vec![var(carrier)])),
+                        source_span,
+                    ),
+                    line,
+                )],
+                vec![branch(
+                    eq(var(argc), int(1)),
+                    vec![
+                        assign(message, call(B::Get.call_index(), vec![args_ref(), int(0)]), line),
+                        branch(
+                            tag_is(var(message), value::STRING),
+                            string_arm,
+                            vec![rejected.clone()],
+                            line,
+                        ),
+                    ],
+                    vec![rejected],
+                    line,
+                )],
+                line,
             ),
-            vec![assign(
-                out,
-                value::result_ok(
-                    value::completion_return(call(intrinsic.type_error, vec![var(carrier)])),
-                    source_span,
-                ),
-                line,
-            )],
-            vec![assign(
-                out,
-                value::result_err(call(intrinsic.type_error, vec![var(carrier)]), source_span),
-                line,
-            )],
-            line,
-        )],
+        ],
         tail,
         line,
     )];

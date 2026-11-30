@@ -6202,11 +6202,11 @@ fn validate_expr(
             admit_call_callee(lower, call)?;
             if let ast::Callee::Expr(callee) = &call.callee
                 && let ast::Expr::Ident(ident) = unwrap_parens(callee)
-                && matches!(
-                    resolve(lower, ident.sym.as_str()),
-                    NameHit::BuiltinTypeError | NameHit::BuiltinRangeError
-                )
-                && !call.args.is_empty()
+                && match resolve(lower, ident.sym.as_str()) {
+                    NameHit::BuiltinTypeError => !call.args.is_empty() && !one_plain_actual(&call.args),
+                    NameHit::BuiltinRangeError => !call.args.is_empty(),
+                    _ => false,
+                }
             {
                 return Err(lower.error(call.span, "unsupported JavaScript ES5 P0 primitive expression"));
             }
@@ -6504,6 +6504,8 @@ pub(super) enum ConstructRoute {
     },
     /// `new Error("boom")`.
     Error,
+    /// Direct `new TypeError(actual)` using ordinary call dispatch.
+    TypeErrorOne { call: ast::CallExpr },
     /// `new TypeError()`/`new RangeError()` and their aliases.
     NativeError {
         kind: NativeErrorKind,
@@ -6536,6 +6538,7 @@ impl ConstructRoute {
             Self::Array(_)
                 | Self::ArrayBuffer(_)
                 | Self::TypedArray { .. }
+                | Self::TypeErrorOne { .. }
                 | Self::Unsupported
                 | Self::Source
         )
@@ -6573,6 +6576,8 @@ impl ConstructRoute {
             // indices or unsupported object brands. Keep the Script channel
             // conservatively; fatal backing quota is classified separately.
             Self::TypedArray { .. } => false,
+            Self::TypeErrorOne { .. } => matches!(args, [arg]
+                if matches!(unwrap_parens(&arg.expr), ast::Expr::Lit(ast::Lit::Str(_)))),
             Self::Object { .. }
             | Self::Error
             | Self::NativeError { .. }
@@ -6799,6 +6804,18 @@ fn construct_call(construct: &ast::NewExpr) -> ast::CallExpr {
     }
 }
 
+fn one_plain_actual(args: &[ast::ExprOrSpread]) -> bool {
+    matches!(args, [arg] if arg.spread.is_none())
+}
+
+fn type_error_construct_route(construct: &ast::NewExpr) -> ConstructRoute {
+    if construct.args.as_deref().is_some_and(one_plain_actual) && construct.type_args.is_none() {
+        ConstructRoute::TypeErrorOne { call: construct_call(construct) }
+    } else {
+        ConstructRoute::NativeError { kind: NativeErrorKind::TypeError, alias: None }
+    }
+}
+
 /// Parser-stage route: no scope graph, so only the spelling is knowable. These
 /// callers never provision the Script channel; they consume the route's
 /// spelling classification exactly as the old spelling predicate did.
@@ -6812,10 +6829,7 @@ fn spelling_construct_route(construct: &ast::NewExpr) -> ConstructRoute {
         "ArrayBuffer" => ConstructRoute::ArrayBuffer(construct_call(construct)),
         "Object" => ConstructRoute::Object { alias: None },
         "Error" => ConstructRoute::Error,
-        "TypeError" => ConstructRoute::NativeError {
-            kind: NativeErrorKind::TypeError,
-            alias: None,
-        },
+        "TypeError" => type_error_construct_route(construct),
         "RangeError" => ConstructRoute::NativeError {
             kind: NativeErrorKind::RangeError,
             alias: None,
@@ -6896,7 +6910,7 @@ pub(super) fn construct_route_in_scope(
     };
     let native_kind = match unwrap_parens(&construct.callee) {
         ast::Expr::Ident(callee) => match resolve_at(lower, callee.sym.as_str(), scope) {
-            NameHit::BuiltinTypeError => Some(NativeErrorKind::TypeError),
+            NameHit::BuiltinTypeError => return type_error_construct_route(construct),
             NameHit::BuiltinRangeError => Some(NativeErrorKind::RangeError),
             _ => None,
         },
@@ -7077,6 +7091,11 @@ fn validate_new_expr(
         }
         ConstructRoute::Object { .. } => validate_new_object(lower, construct),
         ConstructRoute::Error => validate_new_error(lower, construct),
+        ConstructRoute::TypeErrorOne { call } => {
+            lower.needs_ordinary_realm.set(true);
+            validate_expr(lower, &ast::Expr::Call(call), facts)?;
+            Ok(ProfileFact::scalar(Kind::Object))
+        }
         ConstructRoute::NativeError { kind, .. } => {
             let Some(args) = construct.args.as_ref() else {
                 return Err(lower.error(construct.span, "unsupported JavaScript ES5 P0 primitive expression"));

@@ -5951,6 +5951,11 @@ impl Lowerer<'_> {
                 self.lower_new_object(construct)
             }
             reference::ConstructRoute::Error => self.lower_new_error(construct),
+            reference::ConstructRoute::TypeErrorOne { call } => {
+                let mut result = self.lower_call_expr(&call, CallResultRooting::Temporary)?;
+                result.kind = Kind::Object;
+                Ok(result)
+            }
             reference::ConstructRoute::NativeError { alias, .. } => {
                 self.lower_new_native_error(construct, alias)
             }
@@ -8790,6 +8795,8 @@ fn append_source_function(
         });
     }
     let lowered = reference::lower_function_body(lower, &body.stmts, &mut body_stmts);
+    #[cfg(test)]
+    type_error_kind_tests::observe(lower);
     lower.global_env = saved_global_env;
     lower.pending_normal = saved_pending.0;
     lower.pending_completion = saved_pending.1;
@@ -9268,6 +9275,47 @@ pub(super) fn lower_member_write_stmt(
         return Ok(slot);
     }
     lower.lower_array_member_write_stmt(member, right, span, statements)
+}
+
+#[cfg(test)]
+mod type_error_kind_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static WITNESS: Cell<Option<[Option<Kind>; 3]>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn observe(lower: &Lowerer<'_>) {
+        WITNESS.with(|witness| {
+            if witness.get().is_some() {
+                let bindings = &lower.graph.scope(lower.active_scope).by_name;
+                witness.set(Some(["constructed", "called", "zero"].map(|name| {
+                    bindings.get(name).and_then(|id| lower.binding_kinds.get(id)).copied()
+                })));
+            }
+        });
+    }
+
+    #[test]
+    fn type_error_string_new_binding_kind() {
+        let source = "function f(){var constructed=new TypeError('x');                      var called=TypeError('x');var zero=new TypeError();return constructed;} f();";
+        let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
+        let context = SourceFrontendContext {
+            source_id: 0,
+            original_path: None,
+            phase: vm::ParsePhase::Standalone,
+            host_api_catalog: Some(&catalog),
+            imports: &[],
+        };
+        let (script, base) = super::super::parser::parse_script(source, 0).unwrap();
+        WITNESS.with(|witness| witness.set(Some([None; 3])));
+        let result = lower_with_realm(&script, source, 0, base, &context);
+        let actual = WITNESS.with(Cell::take);
+        result.unwrap();
+        assert!(actual == Some([Some(Kind::Object), Some(Kind::Dynamic), Some(Kind::Object)]),
+            "post-store activation kinds: {actual:?}");
+    }
 }
 
 #[cfg(test)]
