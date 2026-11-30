@@ -1205,6 +1205,10 @@ impl<'a> Emitter<'a> {
                 Box::new(self.emit_expr(lhs)?),
                 Box::new(self.emit_expr(rhs)?),
             )),
+            ExprPlan::ConcatStrings { lhs, rhs, call, .. } => {
+                let args = vec![self.emit_expr(lhs)?, self.emit_expr(rhs)?];
+                self.call_expr(self.call(*call)?, args, None)
+            }
             ExprPlan::NumericLt { lhs, rhs, .. } => Ok(Expr::Lt(
                 Box::new(self.emit_expr(lhs)?),
                 Box::new(self.emit_expr(rhs)?),

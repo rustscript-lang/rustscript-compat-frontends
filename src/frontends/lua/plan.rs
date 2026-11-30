@@ -213,12 +213,16 @@ pub struct Caps {
 }
 
 impl Caps {
-    /// A write with a table RHS or a rawlen return expands to two calls;
-    /// other instructions use one. To reach any two-call instruction, a
-    /// local table declaration must precede it and costs one call.
+    /// Two-call table writes need a preceding table declaration. A
+    /// terminal concatenation, the only other two-call instruction without
+    /// that prerequisite, can stand alone and appears at most once.
     pub fn host_call_reachable_max(self) -> u32 {
-        self.instructions
-            .saturating_add(self.instructions.saturating_sub(1))
+        if self.instructions == 1 {
+            2
+        } else {
+            self.instructions
+                .saturating_add(self.instructions.saturating_sub(1))
+        }
     }
 }
 
@@ -307,6 +311,7 @@ pub enum CompilerOp {
     NewTable,
     SetEdge,
     ReadNumber,
+    ConcatStrings,
     ReturnScalar,
     AllocUserdataLocal,
     SetNumberUserdata,
@@ -331,6 +336,7 @@ impl CompilerOp {
             Self::NewTable => "new_table",
             Self::SetEdge => "set_edge",
             Self::ReadNumber => "read_number",
+            Self::ConcatStrings => super::host_owner::CONCAT_STRINGS,
             Self::ReturnScalar => "return_scalar",
             Self::AllocUserdataLocal => "alloc_userdata_local",
             Self::SetNumberUserdata => "set_number_userdata",
@@ -488,6 +494,17 @@ pub fn s1a_profile() -> &'static Profile {
                     "lua_internal::read_number",
                     &[("owner", unknown()), ("key", HostTypeSchema::Float)],
                     HostTypeSchema::Float,
+                ),
+            ),
+            (
+                CompilerOp::ConcatStrings,
+                spec(
+                    super::host_owner::CONCAT_STRINGS,
+                    &[
+                        ("left", HostTypeSchema::String),
+                        ("right", HostTypeSchema::String),
+                    ],
+                    HostTypeSchema::String,
                 ),
             ),
             (
@@ -872,6 +889,13 @@ pub enum ExprPlan {
         lhs: Box<ExprPlan>,
         rhs: Box<ExprPlan>,
     },
+    /// One `..` over two proven strings, at the full binary expression span.
+    ConcatStrings {
+        span: ast::Span,
+        lhs: Box<ExprPlan>,
+        rhs: Box<ExprPlan>,
+        call: HostCallId,
+    },
     /// One `<` over two numbers, used only as a branch condition.
     NumericLt {
         span: ast::Span,
@@ -921,6 +945,7 @@ impl ExprPlan {
             | Self::Number { span, .. }
             | Self::BinaryAdd { span, .. }
             | Self::BinarySub { span, .. }
+            | Self::ConcatStrings { span, .. }
             | Self::NumericLt { span, .. }
             | Self::Bool { span, .. }
             | Self::Nil { span }
@@ -938,6 +963,7 @@ impl ExprPlan {
             Self::Number { value, .. } => NodeKind::ExprNumber(value.to_bits()),
             Self::BinaryAdd { .. } => NodeKind::ExprBinaryAdd,
             Self::BinarySub { .. } => NodeKind::ExprBinarySub,
+            Self::ConcatStrings { .. } => NodeKind::ExprConcatStrings,
             Self::NumericLt { .. } => NodeKind::ExprNumericLt,
             Self::Bool { value, .. } => NodeKind::ExprBool(*value),
             Self::Nil { .. } => NodeKind::ExprNil,
@@ -1103,7 +1129,7 @@ pub enum BindingKindPlan {
     TableLocal,
     UserdataLocal,
     ScalarLocal(ScalarClass),
-    RawGetStringLocal,
+    ProvenStringLocal,
 }
 
 /// The scalar value classes a local may hold. A scalar local is a guest value
@@ -1127,7 +1153,7 @@ impl BindingKindPlan {
     pub fn is_guest_value(self) -> bool {
         matches!(
             self,
-            Self::TableLocal | Self::ScalarLocal(_) | Self::RawGetStringLocal
+            Self::TableLocal | Self::ScalarLocal(_) | Self::ProvenStringLocal
         )
     }
 }
@@ -1380,6 +1406,7 @@ pub fn resolve_target(
         }));
     };
     let private = match name {
+        super::host_owner::CONCAT_STRINGS => Some(super::host_owner::string_catalog()),
         super::host_owner::FINALIZER_READ => Some(super::host_owner::finalizer_read_catalog()),
         super::host_owner::FINALIZER_FRESH_ALLOC
         | super::host_owner::FINALIZER_FRESH_CLEAR
@@ -2894,7 +2921,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                         self.plan_local_name(*span, name)
                     }
                     BindingKindPlan::ScalarLocal(ScalarClass::String)
-                    | BindingKindPlan::RawGetStringLocal => {
+                    | BindingKindPlan::ProvenStringLocal => {
                         Err(self.unsupported_expr(*span, "number operand is a string local"))
                     }
                     BindingKindPlan::ScalarLocal(ScalarClass::Bool) => {
@@ -3004,7 +3031,52 @@ impl<'a, 'u> Planner<'a, 'u> {
         }))
     }
 
+    fn plan_concat(&mut self, expr: &ast::Expr) -> Result<Option<ExprPlan>, PlanError> {
+        let ast::Expr::Binary {
+            span,
+            op: ast::BinOp::Concat,
+            left,
+            right,
+        } = expr
+        else {
+            return Ok(None);
+        };
+        let operand = |planner: &mut Self, expr: &ast::Expr| {
+            let class = match expr {
+                ast::Expr::String { .. } => Some(ExprClass::String),
+                ast::Expr::Number { .. } => Some(ExprClass::Number),
+                ast::Expr::Name { span, .. } => planner
+                    .unit
+                    .use_at(*span)
+                    .and_then(|site| site.binding)
+                    .and_then(|binding| local_expr_class(&planner.bindings, binding)),
+                _ => None,
+            };
+            match class {
+                Some(ExprClass::String) => planner.plan_value(expr).map(Box::new),
+                Some(ExprClass::Number) => {
+                    Err(planner.unsupported_expr(expr.span(), CONCAT_NUMBER))
+                }
+                _ => Err(planner.unsupported_expr(expr.span(), CONCAT_OPERAND)),
+            }
+        };
+        self.add_ast(*span)?;
+        self.add_plan_node(*span)?;
+        let lhs = operand(self, left)?;
+        let rhs = operand(self, right)?;
+        let call = self.compiler_call(CompilerOp::ConcatStrings, *span)?;
+        Ok(Some(ExprPlan::ConcatStrings {
+            span: *span,
+            lhs,
+            rhs,
+            call,
+        }))
+    }
+
     fn plan_local_initializer(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        if let Some(concat) = self.plan_concat(expr)? {
+            return Ok(concat);
+        }
         if let Some(read) = self.plan_number_read(expr)? {
             return Ok(read);
         }
@@ -3388,7 +3460,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 ));
             }
             BindingKindPlan::ScalarLocal(ScalarClass::String)
-            | BindingKindPlan::RawGetStringLocal => {
+            | BindingKindPlan::ProvenStringLocal => {
                 return Err(self.unsupported_target(
                     target_span,
                     "string local is not a number assignment target",
@@ -3459,7 +3531,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                         "number local assignment value must be a decimal number literal, not a number local"
                     }
                     Some(BindingKindPlan::ScalarLocal(ScalarClass::String))
-                    | Some(BindingKindPlan::RawGetStringLocal) => {
+                    | Some(BindingKindPlan::ProvenStringLocal) => {
                         "number local assignment value must be a decimal number literal, not a string local"
                     }
                     Some(BindingKindPlan::ScalarLocal(ScalarClass::Bool)) => {
@@ -3944,6 +4016,9 @@ impl<'a, 'u> Planner<'a, 'u> {
     }
 
     fn plan_return_value(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        if let Some(concat) = self.plan_concat(expr)? {
+            return Ok(concat);
+        }
         if let Some(index) = number_read::index_in_value(expr) {
             return Err(self.unsupported_expr(index, number_read::POSITION));
         }
@@ -3966,9 +4041,8 @@ impl<'a, 'u> Planner<'a, 'u> {
                 site,
             });
         }
-        // Only number locals and checked rawget string locals can be
-        // observed through a bare name. General string returns stay outside
-        // this subset.
+        // Only number locals and checked string results can be observed
+        // through a bare name. Literal string locals do not gain that path.
         if let ast::Expr::Name { span, name } = expr {
             let returnable = self
                 .unit
@@ -3979,7 +4053,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                     matches!(
                         binding.kind,
                         BindingKindPlan::ScalarLocal(ScalarClass::Number)
-                            | BindingKindPlan::RawGetStringLocal
+                            | BindingKindPlan::ProvenStringLocal
                     )
                 });
             if returnable {
@@ -4113,6 +4187,7 @@ enum NodeKind {
     // Distinct kinds keep the shape ledger from conflating `+` and `-`.
     ExprBinaryAdd,
     ExprBinarySub,
+    ExprConcatStrings,
     ExprNumericLt,
     TargetName,
     TargetField(Vec<u8>),
@@ -4988,6 +5063,16 @@ fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
                 ast_expr_shape(key, out);
             }
         }
+        ast::Expr::Binary {
+            span,
+            op: ast::BinOp::Concat,
+            left,
+            right,
+        } => {
+            out.push((NodeKind::ExprConcatStrings, *span));
+            ast_expr_shape(left, out);
+            ast_expr_shape(right, out);
+        }
         // A single `+` or `-` gets its own node at the full chain span,
         // followed by the two operands in source order.
         ast::Expr::BinaryChain { span, base, steps }
@@ -5134,6 +5219,7 @@ fn plan_expr_shape(
         // source order, matching `ast_expr_shape`'s `base`/step order.
         ExprPlan::BinaryAdd { lhs, rhs, .. }
         | ExprPlan::BinarySub { lhs, rhs, .. }
+        | ExprPlan::ConcatStrings { lhs, rhs, .. }
         | ExprPlan::NumericLt { lhs, rhs, .. } => {
             plan_expr_shape(lhs, draft, out)?;
             plan_expr_shape(rhs, draft, out)?;
@@ -5335,8 +5421,8 @@ fn validate_bindings(
 /// Both the planning pass and the seal re-derivation call this, so the two
 /// cannot drift. The admitted initializers are the empty constructor,
 /// `newproxy(false)`, scalar literals, admitted arithmetic, and checked table
-/// reads. Only the rawget initializer call has a proved scalar class; other
-/// call results and binding aliases are not admitted here.
+/// reads or string concatenation. Other call results and binding aliases
+/// are not admitted here.
 fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindPlan> {
     match value {
         ExprPlan::Call { site, .. }
@@ -5345,8 +5431,9 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
                     && site.decision.op() == BuiltinOp::RawGetObject
             }) =>
         {
-            Some(BindingKindPlan::RawGetStringLocal)
+            Some(BindingKindPlan::ProvenStringLocal)
         }
+        ExprPlan::ConcatStrings { .. } => Some(BindingKindPlan::ProvenStringLocal),
         ExprPlan::Table { .. } | ExprPlan::NumericList { .. } => Some(BindingKindPlan::TableLocal),
         ExprPlan::AllocUserdataLocal { .. } => Some(BindingKindPlan::UserdataLocal),
         ExprPlan::Number { .. }
@@ -5391,13 +5478,14 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
         | ExprPlan::ReadNumber { .. }
         | ExprPlan::BinaryAdd { .. }
         | ExprPlan::BinarySub { .. }
+        | ExprPlan::ConcatStrings { .. }
         | ExprPlan::Bool { .. }
         | ExprPlan::Nil { .. } => "local initializer is not a fresh value",
     }
 }
 
 /// `ReturnScalar` transports several scalar classes. For a bare local,
-/// admission is narrower: a number or a string from a checked raw lookup.
+/// admission is narrower: a number or a string from a checked expression.
 /// The planner and `mark_block_calls` both use this rule.
 fn return_value_admitted(bindings: &[BindingPlan], value: &ExprPlan) -> bool {
     match value {
@@ -5406,7 +5494,7 @@ fn return_value_admitted(bindings: &[BindingPlan], value: &ExprPlan) -> bool {
             bindings.get(*binding).map(|binding| binding.kind),
             Some(
                 BindingKindPlan::ScalarLocal(ScalarClass::Number)
-                    | BindingKindPlan::RawGetStringLocal
+                    | BindingKindPlan::ProvenStringLocal
             )
         ),
         _ => false,
@@ -5562,6 +5650,14 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
             }
             Ok(())
         }
+        ExprPlan::ConcatStrings { span, .. } => Err(error(
+            unit,
+            Phase::Validate,
+            *span,
+            PlanErrorKind::UnsupportedExpression {
+                shape: CONCAT_POSITION,
+            },
+        )),
         ExprPlan::ReadNumber { span, .. } => Err(error(
             unit,
             Phase::Validate,
@@ -5747,6 +5843,26 @@ enum ExprClass {
     Nil,
 }
 
+const CONCAT_OPERAND: &str =
+    "string concatenation requires a string literal or a proven string local";
+const CONCAT_NUMBER: &str =
+    "string concatenation requires two proven strings; numeric coercion is not admitted";
+const CONCAT_POSITION: &str =
+    "string concatenation is only admitted as a local initializer or terminal return value";
+
+fn local_expr_class(bindings: &[BindingPlan], binding: BindingId) -> Option<ExprClass> {
+    Some(match bindings.get(binding)?.kind {
+        BindingKindPlan::TableLocal => ExprClass::Table,
+        BindingKindPlan::UserdataLocal => ExprClass::Userdata,
+        BindingKindPlan::ScalarLocal(ScalarClass::Number) => ExprClass::Number,
+        BindingKindPlan::ScalarLocal(ScalarClass::String) | BindingKindPlan::ProvenStringLocal => {
+            ExprClass::String
+        }
+        BindingKindPlan::ScalarLocal(ScalarClass::Bool) => ExprClass::Bool,
+        BindingKindPlan::ScalarLocal(ScalarClass::Nil) => ExprClass::Nil,
+    })
+}
+
 fn expr_class(bindings: &[BindingPlan], expr: &ExprPlan) -> Option<ExprClass> {
     match expr {
         ExprPlan::Table { .. } | ExprPlan::NumericList { .. } => Some(ExprClass::Table),
@@ -5758,15 +5874,7 @@ fn expr_class(bindings: &[BindingPlan], expr: &ExprPlan) -> Option<ExprClass> {
         ExprPlan::Bool { .. } => Some(ExprClass::Bool),
         ExprPlan::Nil { .. } => Some(ExprClass::Nil),
         ExprPlan::UserdataLocal { .. } => Some(ExprClass::Userdata),
-        ExprPlan::Local { binding, .. } => bindings.get(*binding).map(|local| match local.kind {
-            BindingKindPlan::TableLocal => ExprClass::Table,
-            BindingKindPlan::UserdataLocal => ExprClass::Userdata,
-            BindingKindPlan::ScalarLocal(ScalarClass::Number) => ExprClass::Number,
-            BindingKindPlan::ScalarLocal(ScalarClass::String)
-            | BindingKindPlan::RawGetStringLocal => ExprClass::String,
-            BindingKindPlan::ScalarLocal(ScalarClass::Bool) => ExprClass::Bool,
-            BindingKindPlan::ScalarLocal(ScalarClass::Nil) => ExprClass::Nil,
-        }),
+        ExprPlan::Local { binding, .. } => local_expr_class(bindings, *binding),
         _ => None,
     }
 }
@@ -5919,7 +6027,7 @@ fn value_scalar_class(bindings: &[BindingPlan], value: &ExprPlan) -> Option<Scal
         ExprPlan::Nil { .. } => Some(ScalarClass::Nil),
         ExprPlan::Local { binding, .. } => match bindings.get(*binding)?.kind {
             BindingKindPlan::ScalarLocal(class) => Some(class),
-            BindingKindPlan::RawGetStringLocal => Some(ScalarClass::String),
+            BindingKindPlan::ProvenStringLocal => Some(ScalarClass::String),
             BindingKindPlan::TableLocal | BindingKindPlan::UserdataLocal => None,
         },
         _ => None,
@@ -5991,7 +6099,7 @@ fn receiver_class(bindings: &[BindingPlan], operand: &ExprPlan) -> Option<Receiv
             BindingKindPlan::UserdataLocal => ReceiverClass::Userdata,
             BindingKindPlan::ScalarLocal(ScalarClass::Number) => ReceiverClass::Number,
             BindingKindPlan::ScalarLocal(ScalarClass::String)
-            | BindingKindPlan::RawGetStringLocal => ReceiverClass::String,
+            | BindingKindPlan::ProvenStringLocal => ReceiverClass::String,
             BindingKindPlan::ScalarLocal(ScalarClass::Bool) => ReceiverClass::Bool,
             BindingKindPlan::ScalarLocal(ScalarClass::Nil) => ReceiverClass::Nil,
         }),
@@ -6119,8 +6227,36 @@ fn site_receiver_refusal(
     })
 }
 
-// These are the only two statement value positions allowed to reach this
-// validator. All other expression contexts reject the read node directly.
+fn validate_concat_or_expr(
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
+    expr: &ExprPlan,
+) -> Result<(), PlanError> {
+    let ExprPlan::ConcatStrings { lhs, rhs, .. } = expr else {
+        return validate_expr(unit, draft, expr);
+    };
+    for operand in [lhs.as_ref(), rhs.as_ref()] {
+        validate_expr(unit, draft, operand)?;
+        let shape = match expr_class(&draft.bindings, operand) {
+            Some(ExprClass::String)
+                if matches!(operand, ExprPlan::String { .. } | ExprPlan::Local { .. }) =>
+            {
+                continue;
+            }
+            Some(ExprClass::Number) => CONCAT_NUMBER,
+            _ => CONCAT_OPERAND,
+        };
+        return Err(error(
+            unit,
+            Phase::Validate,
+            operand.span(),
+            PlanErrorKind::UnsupportedExpression { shape },
+        ));
+    }
+    Ok(())
+}
+
+// The remaining expression contexts reject the read node directly.
 fn validate_local_value(
     unit: &Unit<'_>,
     draft: &PlanDraft<'_>,
@@ -6187,6 +6323,12 @@ fn validate_block_exprs(
                 if let Some(separator) = trailing_list_separator(unit, last.span, *span) {
                     return Err(refuse(separator, NUMERIC_LIST_TRAILING));
                 }
+            }
+            PlanStmt::Local {
+                value: value @ ExprPlan::ConcatStrings { .. },
+                ..
+            } => {
+                validate_concat_or_expr(unit, draft, value)?;
             }
             PlanStmt::Local { value, .. } => validate_local_value(unit, draft, value)?,
             PlanStmt::Assign { target, value, .. } => {
@@ -6320,7 +6462,7 @@ fn validate_block_exprs(
                 validate_local_value(unit, draft, value)?;
             }
             PlanStmt::Call { call, .. } => validate_expr(unit, draft, call)?,
-            PlanStmt::Return { value, .. } => validate_expr(unit, draft, value)?,
+            PlanStmt::Return { value, .. } => validate_concat_or_expr(unit, draft, value)?,
             PlanStmt::Do { block, .. } => validate_block_exprs(unit, draft, block)?,
             PlanStmt::If {
                 cond,
@@ -6619,6 +6761,7 @@ fn validate_site_references(
             // under a native numeric operator still has its site checked.
             ExprPlan::BinaryAdd { lhs, rhs, .. }
             | ExprPlan::BinarySub { lhs, rhs, .. }
+            | ExprPlan::ConcatStrings { lhs, rhs, .. }
             | ExprPlan::NumericLt { lhs, rhs, .. } => {
                 visit(unit, draft, lhs, counts)?;
                 visit(unit, draft, rhs, counts)
@@ -7456,6 +7599,19 @@ fn mark_block_calls(
                 )?;
             }
             PlanStmt::Local {
+                value: ExprPlan::ConcatStrings { span, call, .. },
+                ..
+            } => {
+                mark_call(
+                    unit,
+                    draft,
+                    next,
+                    *call,
+                    HostOrigin::Compiler(CompilerOp::ConcatStrings),
+                    *span,
+                )?;
+            }
+            PlanStmt::Local {
                 value: ExprPlan::Call { site, span },
                 ..
             } => {
@@ -7528,7 +7684,17 @@ fn mark_block_calls(
                 span: return_span,
             } => {
                 match value {
-                    // A number local is returned through `ReturnScalar` alone:
+                    ExprPlan::ConcatStrings { span, call, .. } => {
+                        mark_call(
+                            unit,
+                            draft,
+                            next,
+                            *call,
+                            HostOrigin::Compiler(CompilerOp::ConcatStrings),
+                            *span,
+                        )?;
+                    }
+                    // A scalar local is returned through `ReturnScalar` alone:
                     // the value already lives in its slot, so there is no
                     // source call to mark, only the compiler call below. The
                     // class is re-derived from the declared binding because
@@ -7895,6 +8061,7 @@ fn validate_imports(
             ));
         }
         let private = match import.name.as_str() {
+            super::host_owner::CONCAT_STRINGS => Some(super::host_owner::string_catalog()),
             super::host_owner::FINALIZER_READ => Some(super::host_owner::finalizer_read_catalog()),
             super::host_owner::FINALIZER_FRESH_ALLOC
             | super::host_owner::FINALIZER_FRESH_CLEAR

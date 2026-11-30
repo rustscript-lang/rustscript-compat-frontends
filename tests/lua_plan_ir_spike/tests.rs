@@ -1474,6 +1474,76 @@ const NUMBER_READ_HOST: &str = "lua_internal::read_number";
 const RAWGET_STRING_WITNESS: &str = "local t = {}\nlocal k1 = {}\nlocal k2 = {}\nt[k1] = 'left'\nt[k2] = 'tail'\nlocal a = rawget(t, k1)\nlocal b = rawget(t, k2)\nreturn a\n";
 
 #[test]
+fn concat_admits_bounded_reads_and_preserves_the_terminal_scalar_path() {
+    assert_eq!(run_value("return 'literal' .. ''"), Value::string("literal"));
+    let source = RAWGET_STRING_WITNESS.replace("return a", "local s = a .. b\nreturn s");
+    assert_eq!(run_value(&source), Value::string("lefttail"));
+    let source = RAWGET_STRING_WITNESS.replace("return a", "return a .. b");
+    let program = compile_source(&source);
+    let concat = import_index(&program, "lua_internal::concat_strings");
+    let finish = import_index(&program, catalogs::RETURN_SCALAR);
+    assert_eq!(program.imports[concat].return_type, vm::ValueType::String);
+    let calls: Vec<_> = decode_vmbc(&program.code).into_iter()
+        .filter(|(_, op, _)| *op == vm::OpCode::Call)
+        .map(|(_, _, args)| (call_import(&args), args[2])).collect();
+    assert_eq!(calls[calls.len() - 2..], [(concat, 2), (finish, 1)]);
+    assert_eq!(run_value(&source), Value::string("lefttail"));
+}
+
+#[test]
+fn concat_self_is_bounded_in_utf8_bytes_and_does_not_overwrite_its_operand() {
+    let original = "é".repeat(1024);
+    let source = format!("local a = '{original}'; local b = a .. a; return b .. b");
+    assert_eq!(run_value(&source), Value::string("é".repeat(4096)));
+    let source = source.replace("return b .. b", "local c = b .. b; return c .. a");
+    let error = seal_refusal(&source);
+    let start = span_of(&source, "c .. a");
+    assert_eq!((error.span.start, error.span.end), (start, start + 6));
+    assert_eq!(error.phase, Phase::Plan);
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression {
+        shape: "string concatenation requires a proven result bound of at most 8192 bytes",
+    });
+}
+
+#[test]
+fn concat_refuses_unproved_operands_and_other_positions() {
+    for (source, first, shape) in [
+        ("return 's' .. false", "false", Some("string concatenation requires a string literal or a proven string local")),
+        ("local t = {}; return t .. 's'", "t ..", Some("string concatenation requires a string literal or a proven string local")),
+        ("local n = 2; return 's' .. n", "n", Some("string concatenation requires two proven strings; numeric coercion is not admitted")),
+        ("return 'a' .. 'b' .. 'c'", "'b' .. 'c'", Some("string concatenation requires a string literal or a proven string local")),
+        ("local t = {}; t.field = 'a' .. 'b'", "'a' .. 'b'", None),
+        ("local t = {}; t[1] = 'a' .. 'b'", "'a' .. 'b'", None),
+        ("local n = 1 + ('a' .. 'b')", "('a' .. 'b')", None),
+        ("for i = 1, 'a' .. 'b' do end", "'a' .. 'b'", None),
+        ("if 'a' .. 'b' then end", "'a' .. 'b'", None),
+    ] {
+        let error = seal_refusal(source);
+        let needle = if first == "t .." { "t" } else { first };
+        let start = source.rfind(first).unwrap() as u32;
+        assert_eq!((error.span.start, error.span.end), (start, start + needle.len() as u32), "{source}: {error}");
+        if let Some(shape) = shape {
+            assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression { shape }, "{source}");
+        }
+    }
+}
+
+#[test]
+fn concat_uses_the_maximum_length_of_possible_table_writes() {
+    let prefix = "local t = {}; t[1] = 'a'; local n = 1; if n < 2 then t[n] = 'long' end; local a = rawget(t, 1);";
+    assert_eq!(run_value(&format!("{prefix} return a .. a")), Value::string("longlong"));
+    let long = "é".repeat(2049);
+    let source = prefix.replace("long", &long);
+    let source = format!("{source} return a .. a");
+    let error = seal_refusal(&source);
+    let start = span_of(&source, "a .. a");
+    assert_eq!((error.span.start, error.span.end), (start, start + 6));
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression {
+        shape: "string concatenation requires a proven result bound of at most 8192 bytes",
+    });
+}
+
+#[test]
 fn rawget_string_local_returns_the_first_object_key_value() {
     assert_eq!(run_value(RAWGET_STRING_WITNESS), Value::string("left"));
 }
@@ -1529,7 +1599,7 @@ fn rawget_string_local_seal_rederives_the_written_key() {
 fn rawget_string_local_reads_the_replacement_from_the_heap() {
     use crate::heap::{GuestClass, LuaHeap};
 
-    let source = RAWGET_STRING_WITNESS.replace("return a", "return b");
+    let source = RAWGET_STRING_WITNESS.replace("return a", "local s = a .. b\nreturn s");
     let program = compile_source(&source);
     let read = import_index(&program, "lua_internal::raw_get_object");
     let instruction = decode_vmbc(&program.code);
@@ -1540,7 +1610,7 @@ fn rawget_string_local_reads_the_replacement_from_the_heap() {
         panic!("expected two rawget calls")
     };
     assert_eq!((first_args[2], second_args[2]), (2, 2));
-    assert_eq!(run_value(&source), Value::string("tail"));
+    assert_eq!(run_value(&source), Value::string("lefttail"));
 
     let mut registry = HostFunctionRegistry::empty();
     host_owner::register(&mut registry).unwrap();
@@ -1572,7 +1642,7 @@ fn rawget_string_local_reads_the_replacement_from_the_heap() {
     }
     paused.set_fuel(1_000);
     assert_eq!(paused.run().unwrap(), VmStatus::Halted);
-    assert_eq!(paused.stack(), &[Value::string("swap")]);
+    assert_eq!(paused.stack(), &[Value::string("leftswap")]);
 }
 
 #[test]
@@ -3855,17 +3925,17 @@ fn numeric_arithmetic_refuses_other_chain_shapes() {
         });
     }
 
-    // `..` and `^` are the right-associative spine, not a `BinaryChain`.
     let concat = "local total = 1 .. 2\nreturn total\n";
     assert_refusal(concat, |error| {
         assert_eq!(
             error.kind,
             PlanErrorKind::UnsupportedExpression {
-                shape: "right-associative binary operator"
+                shape: "string concatenation requires two proven strings; numeric coercion is not admitted"
             },
             "{error}"
         );
-        assert_eq!(error.span.start, span_of(concat, "1 .. 2"), "{error}");
+        let start = span_of(concat, "1 .. 2");
+        assert_eq!((error.span.start, error.span.end), (start, start + 1));
     });
     let pow = "local total = 1 ^ 2\nreturn total\n";
     assert_refusal(pow, |error| {

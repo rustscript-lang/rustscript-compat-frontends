@@ -94,21 +94,54 @@ const STRING: u8 = 16;
 const ABSENT: u8 = MISSING | DELETED;
 const PRESENT: u8 = NUMBER | STRING | OTHER;
 
-fn deletion(class: u8, before: u8) -> u8 {
-    if class == MISSING && before & PRESENT != 0 {
-        DELETED
-    } else {
-        class
+// A maximum over the string alternatives, independent of other value
+// classes. None with STRING set means an unknown string length.
+#[derive(Clone, Copy)]
+struct Entry {
+    classes: u8,
+    string_bytes: Option<usize>,
+}
+
+impl Entry {
+    fn scalar(classes: u8) -> Self {
+        Self {
+            classes,
+            string_bytes: None,
+        }
+    }
+
+    fn join(self, rhs: Self) -> Self {
+        let string_bytes = match (self.classes & STRING != 0, rhs.classes & STRING != 0) {
+            (true, true) => self
+                .string_bytes
+                .zip(rhs.string_bytes)
+                .map(|(a, b)| a.max(b)),
+            (true, false) => self.string_bytes,
+            (false, true) => rhs.string_bytes,
+            (false, false) => None,
+        };
+        Self {
+            classes: self.classes | rhs.classes,
+            string_bytes,
+        }
+    }
+
+    fn after_write(self, before: Self) -> Self {
+        if self.classes == MISSING && before.classes & PRESENT != 0 {
+            Self::scalar(DELETED)
+        } else {
+            self
+        }
     }
 }
 
 #[derive(Clone)]
 struct Table {
-    entries: HashMap<u64, u8>,
-    object_entries: HashMap<BindingId, u8>,
+    entries: HashMap<u64, Entry>,
+    object_entries: HashMap<BindingId, Entry>,
     empty_constructor: bool,
     // Unknown-key writes may hit any key, including one we have not seen yet.
-    default: u8,
+    default: Entry,
     metatable: bool,
 }
 
@@ -118,49 +151,56 @@ impl Default for Table {
             entries: HashMap::new(),
             object_entries: HashMap::new(),
             empty_constructor: false,
-            default: MISSING,
+            default: Entry::scalar(MISSING),
             metatable: false,
         }
     }
 }
 
 impl Table {
-    fn at(&self, key: u64) -> u8 {
+    fn at(&self, key: u64) -> Entry {
         self.entries.get(&key).copied().unwrap_or(self.default)
+    }
+
+    fn object_at(&self, key: BindingId) -> Entry {
+        self.object_entries
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| Entry::scalar(MISSING))
     }
 
     fn join(&mut self, rhs: &Self) {
         for (key, possibilities) in &mut self.entries {
-            *possibilities |= rhs.at(*key);
+            *possibilities = possibilities.join(rhs.at(*key));
         }
         for (&key, &possibilities) in &rhs.entries {
             self.entries
                 .entry(key)
-                .or_insert(self.default | possibilities);
+                .or_insert(self.default.join(possibilities));
         }
         // Object keys are resolved table identities; a numeric unknown-key
         // write cannot reach them. Missing is their only default.
         for (key, possibilities) in &mut self.object_entries {
-            *possibilities |= rhs.object_entries.get(key).copied().unwrap_or(MISSING);
+            *possibilities = possibilities.join(rhs.object_at(*key));
         }
         for (&key, &possibilities) in &rhs.object_entries {
             self.object_entries
                 .entry(key)
-                .or_insert(MISSING | possibilities);
+                .or_insert(Entry::scalar(MISSING).join(possibilities));
         }
         self.empty_constructor &= rhs.empty_constructor;
-        self.default |= rhs.default;
+        self.default = self.default.join(rhs.default);
         self.metatable |= rhs.metatable;
     }
 
-    fn write(&mut self, key: u64, class: u8) {
-        self.entries.insert(key, deletion(class, self.at(key)));
+    fn write(&mut self, key: u64, value: Entry) {
+        self.entries.insert(key, value.after_write(self.at(key)));
     }
 
-    fn maybe_write(&mut self, class: u8) {
-        self.default |= deletion(class, self.default);
+    fn maybe_write(&mut self, value: Entry) {
+        self.default = self.default.join(value.after_write(self.default));
         for possibilities in self.entries.values_mut() {
-            *possibilities |= deletion(class, *possibilities);
+            *possibilities = possibilities.join(value.after_write(*possibilities));
         }
     }
 
@@ -174,7 +214,7 @@ impl Table {
         // MISSING in their possibilities, so the scan stops at or before
         // the first untracked key, even after an unknown-key write.
         for key in 1.. {
-            let possibilities = self.at(key_bits(f64::from(key)));
+            let possibilities = self.at(key_bits(f64::from(key))).classes;
             if possibilities & PRESENT == 0 {
                 return Ok(key - 1);
             }
@@ -194,6 +234,7 @@ impl Table {
 struct State {
     tables: Vec<Table>,
     locals: Vec<Option<ExprClass>>,
+    string_bytes: Vec<Option<usize>>,
     // A certified loop gives this index an exact value at each statement.
     // Other dynamic keys remain unknown.
     counter: Option<(BindingId, f64)>,
@@ -202,6 +243,7 @@ struct State {
 impl State {
     fn bind(&mut self, binding: BindingId, value: &ExprPlan) {
         self.locals[binding] = self.class(value);
+        self.string_bytes[binding] = self.string_bound(value);
         // Rebinding kills the previous table's facts. A numeric list then
         // establishes only its own one-based keys on the fresh table.
         let mut table = Table {
@@ -210,10 +252,18 @@ impl State {
         };
         if let ExprPlan::NumericList { items, .. } = value {
             for (key, _) in super::numeric_list_entries(items) {
-                table.entries.insert(key_bits(key), NUMBER);
+                table.entries.insert(key_bits(key), Entry::scalar(NUMBER));
             }
         }
         self.tables[binding] = table;
+    }
+
+    fn string_bound(&self, expr: &ExprPlan) -> Option<usize> {
+        match expr {
+            ExprPlan::String { value, .. } => Some(value.len()),
+            ExprPlan::Local { binding, .. } => self.string_bytes[*binding],
+            _ => None,
+        }
     }
 
     fn class(&self, expr: &ExprPlan) -> Option<ExprClass> {
@@ -233,7 +283,12 @@ pub(super) fn prove(
         .calls
         .iter()
         .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNumber));
+    let has_concat = draft
+        .calls
+        .iter()
+        .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::ConcatStrings));
     if !has_reads
+        && !has_concat
         && !draft
             .sites
             .iter()
@@ -249,6 +304,7 @@ pub(super) fn prove(
     let mut state = State {
         tables: vec![Table::default(); draft.bindings.len()],
         locals: vec![None; draft.bindings.len()],
+        string_bytes: vec![None; draft.bindings.len()],
         counter: None,
     };
     let mut proof = Proof {
@@ -291,7 +347,7 @@ impl Proof<'_, '_> {
         let shape = if table.metatable {
             "the read table may have had a metatable set"
         } else {
-            match table.at(key_bits(*value)) {
+            match table.at(key_bits(*value)).classes {
                 NUMBER => return Ok(()),
                 absent if absent & PRESENT == 0 => "this key is missing at the read",
                 non_number if non_number & !(STRING | OTHER) == 0 => {
@@ -308,15 +364,15 @@ impl Proof<'_, '_> {
         ))
     }
 
-    fn check_rawget(&self, expr: &ExprPlan, state: &State) -> Result<bool, PlanError> {
+    fn check_rawget(&self, expr: &ExprPlan, state: &State) -> Result<Option<Entry>, PlanError> {
         let ExprPlan::Call { span, site } = expr else {
-            return Ok(false);
+            return Ok(None);
         };
         let site = &self.draft.sites[*site as usize];
         if site.origin != SiteOrigin::LocalInitializer
             || site.decision.op() != BuiltinOp::RawGetObject
         {
-            return Ok(false);
+            return Ok(None);
         }
         let [ExprPlan::Local { binding, .. }, key] = site.args.as_slice() else {
             unreachable!("checked rawget operands")
@@ -324,11 +380,7 @@ impl Proof<'_, '_> {
         let table = &state.tables[*binding];
         let possibilities = match key {
             ExprPlan::Number { value, .. } => table.at(key_bits(*value)),
-            ExprPlan::Local { binding, .. } => table
-                .object_entries
-                .get(binding)
-                .copied()
-                .unwrap_or(MISSING),
+            ExprPlan::Local { binding, .. } => table.object_at(*binding),
             _ => unreachable!("checked rawget key"),
         };
         let (at, shape) = if !table.empty_constructor {
@@ -341,8 +393,8 @@ impl Proof<'_, '_> {
         } else {
             (
                 *span,
-                match possibilities {
-                    STRING => return Ok(true),
+                match possibilities.classes {
+                    STRING => return Ok(Some(possibilities)),
                     absent if absent & PRESENT == 0 => "this key is missing at the read",
                     NUMBER => "this key holds a number at the read",
                     OTHER => "this key holds a non-string, non-number at the read",
@@ -356,6 +408,20 @@ impl Proof<'_, '_> {
             at,
             PlanErrorKind::UnsupportedCall { shape },
         ))
+    }
+
+    fn concat_bound(&self, expr: &ExprPlan, state: &State) -> Result<Option<usize>, PlanError> {
+        let ExprPlan::ConcatStrings { span, lhs, rhs, .. } = expr else {
+            return Ok(None);
+        };
+        // Neither walk stores operand contents or forwards them into the emitter.
+        state.string_bound(lhs).zip(state.string_bound(rhs))
+            .and_then(|(left, right)| left.checked_add(right))
+            .filter(|len| *len <= super::super::host_owner::CONCAT_MAX_BYTES)
+            .map(Some)
+            .ok_or_else(|| error(self.unit, self.phase, *span, PlanErrorKind::UnsupportedExpression {
+                shape: "string concatenation requires a proven result bound of at most 8192 bytes",
+            }))
     }
 
     fn for_limit(&self, limit: &ExprPlan, state: &State) -> Result<Option<u32>, PlanError> {
@@ -382,10 +448,18 @@ impl Proof<'_, '_> {
                 PlanStmt::Local { binding, value, .. } => {
                     self.check(value, state)?;
                     let string_read = self.check_rawget(value, state)?;
+                    let concat = self.concat_bound(value, state)?;
                     state.bind(*binding, value);
-                    if string_read {
+                    if let Some(read) = string_read {
                         state.locals[*binding] = Some(ExprClass::String);
+                        state.string_bytes[*binding] = read.string_bytes;
+                    } else if let Some(bytes) = concat {
+                        state.locals[*binding] = Some(ExprClass::String);
+                        state.string_bytes[*binding] = Some(bytes);
                     }
+                }
+                PlanStmt::Return { value, .. } => {
+                    self.concat_bound(value, state)?;
                 }
                 PlanStmt::SetLocal {
                     target: TargetPlan::Name { binding, .. },
@@ -427,11 +501,14 @@ impl Proof<'_, '_> {
                             },
                         ));
                     }
-                    let class = match state.class(value) {
-                        Some(ExprClass::Number) => NUMBER,
-                        Some(ExprClass::String) => STRING,
-                        Some(ExprClass::Nil) => MISSING,
-                        _ => OTHER,
+                    let entry = match state.class(value) {
+                        Some(ExprClass::Number) => Entry::scalar(NUMBER),
+                        Some(ExprClass::String) => Entry {
+                            classes: STRING,
+                            string_bytes: state.string_bound(value),
+                        },
+                        Some(ExprClass::Nil) => Entry::scalar(MISSING),
+                        _ => Entry::scalar(OTHER),
                     };
                     let concrete_key = match key.as_ref() {
                         ExprPlan::Number { value, .. } => Some(*value),
@@ -442,17 +519,16 @@ impl Proof<'_, '_> {
                         _ => None,
                     };
                     if let Some(key) = concrete_key {
-                        state.tables[*owner].write(key_bits(key), class);
+                        state.tables[*owner].write(key_bits(key), entry);
                     } else if state.class(key) == Some(ExprClass::Number) {
-                        state.tables[*owner].maybe_write(class);
+                        state.tables[*owner].maybe_write(entry);
                     } else if let ExprPlan::Local { binding, .. } = key.as_ref()
                         && state.class(key) == Some(ExprClass::Table)
                     {
-                        let entry = state.tables[*owner]
+                        let table = &mut state.tables[*owner];
+                        table
                             .object_entries
-                            .entry(*binding)
-                            .or_insert(MISSING);
-                        *entry = deletion(class, *entry);
+                            .insert(*binding, entry.after_write(table.object_at(*binding)));
                     }
                 }
                 PlanStmt::Call {
@@ -586,6 +662,7 @@ mod tests {
         let mut state = State {
             tables: vec![Table::default(); draft.bindings.len()],
             locals: vec![None; draft.bindings.len()],
+            string_bytes: vec![None; draft.bindings.len()],
             counter: None,
         };
         Proof {
