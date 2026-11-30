@@ -925,6 +925,20 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    /// Emit one nested block into its own statement buffer.
+    ///
+    /// `emit_block` and `emit_stmt` append straight into `self.stmts`, so a
+    /// branch body written through them would land in the parent list and run
+    /// unconditionally. Swapping the buffer out and back keeps the body's
+    /// statements nested, which is also the only shape a loop body can use in
+    /// the next stage.
+    fn capture_block(&mut self, block: &BlockPlan) -> Result<Vec<Stmt>, EmitError> {
+        let outer = std::mem::take(&mut self.stmts);
+        let emitted = self.emit_block(block);
+        let nested = std::mem::replace(&mut self.stmts, outer);
+        emitted.map(|()| nested)
+    }
+
     fn emit_stmt(&mut self, stmt: &PlanStmt) -> Result<(), EmitError> {
         match stmt {
             PlanStmt::Local {
@@ -992,6 +1006,19 @@ impl<'a> Emitter<'a> {
                 self.instructions = self.instructions.saturating_add(1);
             }
             PlanStmt::Do { block, .. } => self.emit_block(block)?,
+            PlanStmt::If { span, cond, body } => {
+                // The condition is a pure host expression, so no statement is
+                // emitted for it and the body buffer stays branch-local.
+                let condition = self.emit_expr(cond)?;
+                let then_branch = self.capture_block(body)?;
+                self.stmts.push(Stmt::IfElse {
+                    condition,
+                    then_branch,
+                    else_branch: Vec::new(),
+                    line: self.line(*span)?,
+                });
+                self.instructions = self.instructions.saturating_add(1);
+            }
             PlanStmt::Skipped { .. } => {}
         }
         Ok(())

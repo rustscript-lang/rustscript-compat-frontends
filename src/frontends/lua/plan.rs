@@ -268,7 +268,7 @@ impl BuiltinOp {
                 self,
                 Self::RawGetObject | Self::NextIsEmpty | Self::UserdataRawEqualNumber
             ),
-            SiteOrigin::ReturnNilComparison => self == Self::NextIsEmpty,
+            SiteOrigin::ReturnNilComparison | SiteOrigin::IfCondition => self == Self::NextIsEmpty,
             SiteOrigin::ProducerFloat => matches!(self, Self::RawLen | Self::CollectGarbageCollect),
         }
     }
@@ -691,6 +691,10 @@ pub enum SiteOrigin {
     CallStatement,
     ReturnValue,
     ReturnNilComparison,
+    /// The `next(owner) == nil` condition of the single-arm `if`. It shares
+    /// the `next` decision with the return comparison but is its own origin so
+    /// no return-only path can claim a branch condition.
+    IfCondition,
     ProducerFloat,
 }
 
@@ -858,6 +862,11 @@ pub enum PlanStmt {
         span: ast::Span,
         block: BlockPlan,
     },
+    If {
+        span: ast::Span,
+        cond: ExprPlan,
+        body: BlockPlan,
+    },
     Skipped {
         span: ast::Span,
         reason: SkipReason,
@@ -872,6 +881,7 @@ impl PlanStmt {
             | Self::Call { span, .. }
             | Self::Return { span, .. }
             | Self::Do { span, .. }
+            | Self::If { span, .. }
             | Self::Skipped { span, .. } => *span,
         }
     }
@@ -883,6 +893,7 @@ impl PlanStmt {
             Self::Call { .. } => NodeKind::StmtCall,
             Self::Return { .. } => NodeKind::StmtReturn,
             Self::Do { .. } => NodeKind::StmtDo,
+            Self::If { .. } => NodeKind::StmtIf,
             Self::Skipped { .. } => NodeKind::StmtEmpty,
         }
     }
@@ -1604,6 +1615,9 @@ struct Planner<'a, 'u> {
     calls: Vec<HostCallPlan>,
     scopes: Vec<Vec<BindingId>>,
     block_depth: u32,
+    /// One-armed `if` bodies do not nest: a second `if` inside a body would
+    /// need a lowering certification does not model yet.
+    if_depth: u32,
     max_roots: u32,
     ignored_slot_charged: bool,
 }
@@ -1827,7 +1841,47 @@ fn build_draft<'u>(
     scan_shadowed_builtin_calls(unit, profile)?;
     let mut planner = Planner::new(unit, catalog, profile, max_roots);
     let chunk = planner.plan_block(&unit.chunk().body, true)?;
+    // The shared ignored slot is declared where the first discarded value is
+    // emitted. A branch body owns its own statement buffer, so a declaration
+    // inside that buffer is not definite on the fall-through path: a later
+    // discarded value would assign a slot the outer path never declared.
+    // Refuse that shape here instead of sealing a plan the Core compiler must
+    // reject with a definite-declaration error.
+    if let Some(span) = conditional_ignored_slot_declaration(&chunk) {
+        return Err(planner.unsupported_stmt(
+            span,
+            "discarded value after an if body that owns the ignored slot",
+        ));
+    }
     Ok(planner.into_draft(chunk))
+}
+
+/// `Some(span)` when the first discarded value is declared inside an `if` body
+/// and a later discarded value lands on a different control-flow path.
+fn conditional_ignored_slot_declaration(block: &BlockPlan) -> Option<ast::Span> {
+    fn collect(block: &BlockPlan, branch: Option<u32>, out: &mut Vec<(ast::Span, Option<u32>)>) {
+        for stmt in &block.stmts {
+            match stmt {
+                PlanStmt::Assign { span, .. } | PlanStmt::Call { span, .. } => {
+                    out.push((*span, branch));
+                }
+                PlanStmt::Do { block, .. } => collect(block, branch, out),
+                PlanStmt::If { span, body, .. } => collect(body, Some(span.start), out),
+                PlanStmt::Local { .. } | PlanStmt::Return { .. } | PlanStmt::Skipped { .. } => {}
+            }
+        }
+    }
+
+    let mut discards = Vec::new();
+    collect(block, None, &mut discards);
+    // `?` also stops at a first discard declared in the outer block, where the
+    // declaration is definite on every path.
+    let declared_in = discards.first()?.1?;
+    discards
+        .iter()
+        .skip(1)
+        .find(|(_, branch)| *branch != Some(declared_in))
+        .map(|(span, _)| *span)
 }
 
 impl<'a, 'u> Planner<'a, 'u> {
@@ -1850,6 +1904,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             calls: Vec::new(),
             scopes: Vec::new(),
             block_depth: 0,
+            if_depth: 0,
             max_roots,
             ignored_slot_charged: false,
         }
@@ -2062,6 +2117,11 @@ impl<'a, 'u> Planner<'a, 'u> {
                 })
             }
             ast::Stmt::Return { span, values } => {
+                if self.if_depth > 0 {
+                    // A return would need an exit path out of the branch that
+                    // certification does not model yet.
+                    return Err(self.unsupported_stmt(*span, "return inside if"));
+                }
                 if !top || self.block_depth != 0 {
                     return Err(self.unsupported_stmt(*span, "return inside do"));
                 }
@@ -2125,7 +2185,47 @@ impl<'a, 'u> Planner<'a, 'u> {
             }
             ast::Stmt::While { span, .. } => Err(self.unsupported_stmt(*span, "while")),
             ast::Stmt::Repeat { span, .. } => Err(self.unsupported_stmt(*span, "repeat")),
-            ast::Stmt::If { span, .. } => Err(self.unsupported_stmt(*span, "if")),
+            ast::Stmt::If {
+                span,
+                arms,
+                else_body,
+            } => {
+                if else_body.is_some() {
+                    return Err(self.unsupported_stmt(*span, "if with else"));
+                }
+                let [arm] = arms.as_slice() else {
+                    return Err(self.unsupported_stmt(*span, "if with elseif"));
+                };
+                if self.if_depth > 0 {
+                    return Err(self.unsupported_stmt(*span, "nested if"));
+                }
+                self.add_plan_node(*span)?;
+                // Plan the condition before the body's scope opens: the
+                // condition's table local belongs to the enclosing block, and
+                // `plan_block` pushes a fresh scope for the body.
+                let cond = self.plan_if_condition(&arm.cond)?;
+                self.block_depth += 1;
+                if self.block_depth > self.profile.caps.blocks {
+                    return Err(cap_error(
+                        self.unit,
+                        "blocks",
+                        self.block_depth,
+                        self.profile.caps.blocks,
+                        *span,
+                    ));
+                }
+                self.budget.add_block(self.profile.caps, *span, self.unit)?;
+                self.if_depth += 1;
+                let body = self.plan_block(&arm.body, false)?;
+                self.if_depth -= 1;
+                self.block_depth -= 1;
+                self.add_instruction(*span)?;
+                Ok(PlanStmt::If {
+                    span: *span,
+                    cond,
+                    body,
+                })
+            }
             ast::Stmt::NumericFor { span, .. } => Err(self.unsupported_stmt(*span, "numeric for")),
             ast::Stmt::GenericFor { span, .. } => Err(self.unsupported_stmt(*span, "generic for")),
             ast::Stmt::LocalFunction { span, .. } => {
@@ -2519,10 +2619,19 @@ impl<'a, 'u> Planner<'a, 'u> {
                 _ => {}
             }
         }
-        if (rule.op == BuiltinOp::NextIsEmpty || origin == SiteOrigin::ReturnNilComparison)
+        if (rule.op == BuiltinOp::NextIsEmpty
+            || matches!(
+                origin,
+                SiteOrigin::ReturnNilComparison | SiteOrigin::IfCondition
+            ))
             && !rule.op.admits_origin(origin)
         {
-            return Err(self.unsupported_call(*span, "requires terminal next(owner) == nil"));
+            let shape = if origin == SiteOrigin::IfCondition {
+                "requires an if condition of the form next(owner) == nil"
+            } else {
+                "requires terminal next(owner) == nil"
+            };
+            return Err(self.unsupported_call(*span, shape));
         }
         if rule.op == BuiltinOp::NextIsEmpty && list.exprs.len() != 1 {
             return Err(self.err(
@@ -2689,6 +2798,32 @@ impl<'a, 'u> Planner<'a, 'u> {
         })
     }
 
+    /// The one-armed `if` condition. This mirrors the `nil_comparison` branch
+    /// of [`Self::plan_return_value`] exactly, so the AST-shape descent and the
+    /// plan-shape descent count the same five nodes at the same spans.
+    fn plan_if_condition(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        let Some((span, lhs, nil_span)) = nil_comparison(expr) else {
+            return Err(self.unsupported_expr(expr.span(), "if condition is not an == against nil"));
+        };
+        self.add_ast(span)?;
+        self.add_plan_node(span)?;
+        let ExprPlan::Call {
+            span: call_span,
+            site,
+        } = self.plan_call_expr(lhs, SiteOrigin::IfCondition)?
+        else {
+            unreachable!("plan_call_expr only constructs calls");
+        };
+        self.add_ast(nil_span)?;
+        self.add_plan_node(nil_span)?;
+        Ok(ExprPlan::NextIsEmpty {
+            span,
+            call_span,
+            nil_span,
+            site,
+        })
+    }
+
     fn plan_return_value(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
         if let Some((span, lhs, nil_span)) = nil_comparison(expr) {
             self.add_ast(span)?;
@@ -2803,6 +2938,7 @@ enum NodeKind {
     StmtCall,
     StmtReturn,
     StmtDo,
+    StmtIf,
     ExprNil,
     ExprBool(bool),
     ExprNumber(u64),
@@ -2858,6 +2994,16 @@ fn ast_block_shape(block: &ast::Block, out: &mut Vec<(NodeKind, ast::Span)>) {
             ast::Stmt::Do { span, body } => {
                 out.push((NodeKind::StmtDo, *span));
                 ast_block_shape(body, out);
+            }
+            // The descent through an `if` is the whole point of this stage: a
+            // flat statement list that skips the body would still match a plan
+            // walk that skips it too, leaving the sealer blind to the branch.
+            ast::Stmt::If { span, arms, .. } => {
+                out.push((NodeKind::StmtIf, *span));
+                for arm in arms {
+                    ast_expr_shape(&arm.cond, out);
+                    ast_block_shape(&arm.body, out);
+                }
             }
             other => out.push((NodeKind::AstOther("stmt"), stmt_span(other))),
         }
@@ -2994,6 +3140,10 @@ fn plan_block_shape(
             PlanStmt::Call { call, .. } => plan_expr_shape(call, draft, out)?,
             PlanStmt::Return { value, .. } => plan_expr_shape(value, draft, out)?,
             PlanStmt::Do { block, .. } => plan_block_shape(block, draft, out)?,
+            PlanStmt::If { cond, body, .. } => {
+                plan_expr_shape(cond, draft, out)?;
+                plan_block_shape(body, draft, out)?;
+            }
             PlanStmt::Skipped { .. } => {}
         }
     }
@@ -3237,6 +3387,7 @@ fn declare_walk(
                 out.push(*binding);
             }
             PlanStmt::Do { block, .. } => declare_walk(block, draft, out)?,
+            PlanStmt::If { body, .. } => declare_walk(body, draft, out)?,
             _ => {}
         }
     }
@@ -3462,6 +3613,10 @@ fn validate_block_exprs(
             PlanStmt::Call { call, .. } => validate_expr(unit, draft, call)?,
             PlanStmt::Return { value, .. } => validate_expr(unit, draft, value)?,
             PlanStmt::Do { block, .. } => validate_block_exprs(unit, draft, block)?,
+            PlanStmt::If { cond, body, .. } => {
+                validate_expr(unit, draft, cond)?;
+                validate_block_exprs(unit, draft, body)?;
+            }
             PlanStmt::Skipped { .. } => {}
         }
     }
@@ -3558,6 +3713,10 @@ fn validate_site_references(
                 PlanStmt::Call { call, .. } => visit(unit, draft, call, counts)?,
                 PlanStmt::Return { value, .. } => visit(unit, draft, value, counts)?,
                 PlanStmt::Do { block, .. } => walk(unit, draft, block, counts)?,
+                PlanStmt::If { cond, body, .. } => {
+                    visit(unit, draft, cond, counts)?;
+                    walk(unit, draft, body, counts)?;
+                }
                 PlanStmt::Skipped { .. } => {}
             }
         }
@@ -4316,6 +4475,34 @@ fn mark_block_calls(
                 )?;
             }
             PlanStmt::Do { block, .. } => mark_block_calls(unit, draft, block, next)?,
+            PlanStmt::If { cond, body, .. } => {
+                let ExprPlan::NextIsEmpty {
+                    call_span, site, ..
+                } = cond
+                else {
+                    // Only the sealed `next(owner) == nil` condition carries a
+                    // source call; any other shape would leave the branch
+                    // condition uncertified.
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        cond.span(),
+                        PlanErrorKind::ShapeMismatch {
+                            ast_shape: "next(owner) == nil condition".into(),
+                            plan_shape: format!("{:?}", cond.kind()),
+                        },
+                    ));
+                };
+                mark_source_call(
+                    unit,
+                    draft,
+                    next,
+                    *site,
+                    *call_span,
+                    SiteOrigin::IfCondition,
+                )?;
+                mark_block_calls(unit, draft, body, next)?;
+            }
             PlanStmt::Skipped { .. } => {}
             _ => {
                 return Err(error(
@@ -4410,6 +4597,7 @@ fn count_blocks(block: &BlockPlan) -> u32 {
         .iter()
         .map(|stmt| match stmt {
             PlanStmt::Do { block, .. } => 1 + count_blocks(block),
+            PlanStmt::If { body, .. } => 1 + count_blocks(body),
             _ => 0,
         })
         .sum()
@@ -4425,6 +4613,7 @@ fn count_instructions(block: &BlockPlan) -> u32 {
             | PlanStmt::Call { .. }
             | PlanStmt::Return { .. } => 1,
             PlanStmt::Do { block, .. } => count_instructions(block),
+            PlanStmt::If { body, .. } => 1 + count_instructions(body),
             PlanStmt::Skipped { .. } => 0,
         })
         .sum()
@@ -4434,6 +4623,7 @@ fn has_ignored_slot(block: &BlockPlan) -> bool {
     block.stmts.iter().any(|stmt| match stmt {
         PlanStmt::Assign { .. } | PlanStmt::Call { .. } => true,
         PlanStmt::Do { block, .. } => has_ignored_slot(block),
+        PlanStmt::If { body, .. } => has_ignored_slot(body),
         _ => false,
     })
 }
@@ -4774,6 +4964,11 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                         return Some(found);
                     }
                 }
+                PlanStmt::If { body, .. } => {
+                    if let Some(found) = first_call_expr_mut(body) {
+                        return Some(found);
+                    }
+                }
                 _ => {}
             }
         }
@@ -4785,6 +4980,11 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                 PlanStmt::Local { binding, .. } => return Some(binding),
                 PlanStmt::Do { block, .. } => {
                     if let Some(found) = first_local_mut(block) {
+                        return Some(found);
+                    }
+                }
+                PlanStmt::If { body, .. } => {
+                    if let Some(found) = first_local_mut(body) {
                         return Some(found);
                     }
                 }

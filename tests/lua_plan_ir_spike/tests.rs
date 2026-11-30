@@ -77,6 +77,53 @@ fn compile_fixture() -> CompiledProgram {
         .unwrap_or_else(|error| panic!("strict compile failed: {error}"))
 }
 
+/// Compile an inline source through the production strict plugin, which is the
+/// only path that reaches `seal_source`.
+fn compile_source(source: &str) -> vm::Program {
+    vm::compile_source_with_flavor_and_options(
+        source,
+        SourceFlavor::Lua,
+        strict_lua_compile_options().unwrap(),
+    )
+    .unwrap_or_else(|error| panic!("strict compile failed: {error}"))
+    .program
+}
+
+/// One decoded VMBC instruction: absolute ip, opcode and its raw operands.
+type Decoded = (usize, vm::OpCode, Vec<u8>);
+
+fn decode_vmbc(code: &[u8]) -> Vec<Decoded> {
+    let mut ip = 0;
+    let mut out = Vec::new();
+    while ip < code.len() {
+        let op = vm::OpCode::try_from(code[ip]).expect("known opcode");
+        let next = ip + 1 + op.operand_len();
+        out.push((ip, op, code[ip + 1..next].to_vec()));
+        ip = next;
+    }
+    out
+}
+
+/// The static `Call` operand is `import:u16` little-endian then `argc:u8`.
+fn call_import(operands: &[u8]) -> usize {
+    usize::from(operands[0]) | (usize::from(operands[1]) << 8)
+}
+
+fn import_index(program: &vm::Program, name: &str) -> usize {
+    program
+        .imports
+        .iter()
+        .position(|import| import.name == name)
+        .unwrap_or_else(|| panic!("program has no {name} import"))
+}
+
+fn jump_target(operands: &[u8]) -> usize {
+    usize::try_from(u32::from_le_bytes(
+        operands.try_into().expect("u32 operand"),
+    ))
+    .expect("target fits usize")
+}
+
 fn replace_rawlen(
     unit: &plan::Unit<'_>,
     plan: PlannedUnit,
@@ -547,14 +594,15 @@ fn builtin_write_target_refuses_at_planned_span() {
 
 #[test]
 fn unsupported_statement_refuses_at_planned_span() {
-    let source = "local weak = {}\nif true then\n  weak[1] = weak\nend\n";
+    // `repeat` is still refused; the one-armed `if` is a planned statement now.
+    let source = "local weak = {}\nrepeat\n  weak[1] = weak\nuntil true\n";
     assert_refusal(source, |error| {
         assert_eq!(
             error.kind,
-            PlanErrorKind::UnsupportedStatement { shape: "if" },
+            PlanErrorKind::UnsupportedStatement { shape: "repeat" },
             "{error}"
         );
-        assert_eq!(error.span.start, span_of(source, "if true"));
+        assert_eq!(error.span.start, span_of(source, "repeat"));
     });
 }
 
@@ -616,6 +664,281 @@ fn unsupported_target_refuses_at_planned_span() {
         );
         assert_eq!(error.span.start, span_of(source, "other.field"));
     });
+}
+
+// ---------------------------------------------------------------------------
+// E. The one-armed `if`: structural descent, a nested emit buffer, a real run.
+// ---------------------------------------------------------------------------
+
+/// The accepted witness. The condition is the same `next(owner) == nil` shape
+/// the terminal return already admits, and the body is straight-line, so the
+/// plan seals, validates, emits and runs. The empty table makes the condition
+/// true; the pre-filled one makes it false, so both paths are exercised.
+#[test]
+fn one_armed_if_plans_seals_emits_and_runs() {
+    let taken = "local t = {}\nif next(t) == nil then\n  local mode = {}\n  setmetatable(t, mode)\nend\nreturn rawlen(t)\n";
+    let plan = planned(taken);
+    assert_eq!(
+        (plan.budget().ast_nodes, plan.budget().plan_nodes),
+        (19, 19),
+        "the condition and the body descend one-to-one"
+    );
+    assert_eq!(plan.budget().blocks, 1, "one body block");
+    assert_eq!(plan.budget().instructions, 5);
+    assert_eq!(plan.budget().bindings, 2);
+    assert_eq!(
+        plan.budget().locals,
+        3,
+        "two bindings plus one ignored slot"
+    );
+    assert_eq!(plan.budget().call_sites, 3, "next, setmetatable, rawlen");
+    assert_eq!(plan.budget().host_calls, 6);
+    assert_eq!(
+        plan.bindings()
+            .iter()
+            .map(|binding| binding.name.as_str())
+            .collect::<Vec<_>>(),
+        ["t", "mode"],
+        "the condition's table is declared before the body's scope opens"
+    );
+
+    let ir = emit::emit(&plan).expect("emit real Core IR");
+    assert!(
+        ir.stmts
+            .iter()
+            .any(|stmt| matches!(stmt, vm::Stmt::IfElse { .. })),
+        "the branch must survive into the IR"
+    );
+    assert!(
+        matches!(ir.stmts.last(), Some(vm::Stmt::Expr { .. })),
+        "the return stays the chunk's terminal expression"
+    );
+    run_program(compile_source(taken), LuaCollection::Enabled, 0);
+
+    // The same branch, not taken: the body must not run and the outer flow
+    // must still reach its own terminal.
+    let skipped = "local t = {}\nlocal held = {}\nt[1] = held\nif next(t) == nil then\n  local mode = {}\n  setmetatable(t, mode)\nend\nreturn rawlen(t)\n";
+    let skipped_plan = planned(skipped);
+    assert_eq!(skipped_plan.budget().blocks, 1);
+    emit::emit(&skipped_plan).expect("emit the skipped-branch IR");
+    run_program(compile_source(skipped), LuaCollection::Enabled, 1);
+}
+
+/// The body must live inside the branch, not be flattened into the parent
+/// statement list: `emit_block`/`emit_stmt` append straight into `self.stmts`,
+/// so a naive copy would emit an empty branch whose body runs unconditionally.
+#[test]
+fn one_armed_if_emits_the_body_inside_the_branch() {
+    let source = "local t = {}\nif next(t) == nil then\n  local mode = {}\n  setmetatable(t, mode)\nend\nreturn rawlen(t)\n";
+    let program = compile_source(source);
+    assert!(
+        program.script_functions.is_empty(),
+        "this witness has one root region only"
+    );
+    let ops = decode_vmbc(&program.code);
+    let brfalse = ops
+        .iter()
+        .filter(|(_, op, _)| *op == vm::OpCode::Brfalse)
+        .map(|(ip, _, operands)| (*ip, jump_target(operands)))
+        .collect::<Vec<_>>();
+    let [(branch_ip, target)] = brfalse.as_slice() else {
+        panic!("exactly one branch instruction, got {brfalse:?}");
+    };
+    let (branch_ip, target) = (*branch_ip, *target);
+    assert!(
+        target > branch_ip + 5,
+        "the branch must skip a non-empty body: {branch_ip} -> {target}"
+    );
+
+    let set_metatable = import_index(&program, catalogs::SET_METATABLE);
+    let sites = |import: usize| {
+        ops.iter()
+            .filter(|(_, op, operands)| *op == vm::OpCode::Call && call_import(operands) == import)
+            .map(|(ip, _, _)| *ip)
+            .collect::<Vec<_>>()
+    };
+    let inside = sites(set_metatable)
+        .into_iter()
+        .filter(|ip| *ip > branch_ip && *ip < target)
+        .count();
+    assert_eq!(inside, 1, "the body call is inside the branch");
+    assert_eq!(
+        sites(set_metatable).len(),
+        1,
+        "the body call is emitted exactly once"
+    );
+
+    // The condition and the terminal stay outside the branch.
+    let next = import_index(&program, catalogs::NEXT);
+    assert_eq!(
+        sites(next).into_iter().filter(|ip| *ip < branch_ip).count(),
+        1,
+        "the condition is the last host call before the branch"
+    );
+    let raw_len = import_index(&program, catalogs::RAW_LEN);
+    assert!(
+        sites(raw_len).into_iter().all(|ip| ip > target),
+        "the terminal call follows the whole branch"
+    );
+}
+
+/// Every unmodelled shape is refused at plan time, before a plan exists.
+#[test]
+fn one_armed_if_refuses_else_and_elseif() {
+    let prelude = "local t = {}\n";
+    let with_else = format!(
+        "{prelude}if next(t) == nil then\n  local mode = {{}}\nelse\n  local other = {{}}\nend\n"
+    );
+    assert_refusal(&with_else, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedStatement {
+                shape: "if with else"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(&with_else, "if next(t)"));
+    });
+
+    let with_elseif = format!(
+        "{prelude}if next(t) == nil then\n  local mode = {{}}\nelseif next(t) == nil then\n  local other = {{}}\nend\n"
+    );
+    assert_refusal(&with_elseif, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedStatement {
+                shape: "if with elseif"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(&with_elseif, "if next(t)"));
+    });
+}
+
+#[test]
+fn one_armed_if_refuses_a_condition_that_is_not_next_equals_nil() {
+    let prelude = "local t = {}\n";
+    for (body, needle) in [
+        ("if true then", "true"),
+        ("if t ~= nil then", "t ~= nil"),
+        ("if next(t) then", "next(t)"),
+    ] {
+        let source = format!("{prelude}{body}\n  local mode = {{}}\nend\n");
+        assert_refusal(&source, |error| {
+            assert_eq!(
+                error.kind,
+                PlanErrorKind::UnsupportedExpression {
+                    shape: "if condition is not an == against nil"
+                },
+                "{error}"
+            );
+            assert_eq!(error.span.start, span_of(&source, needle), "{body}");
+        });
+    }
+
+    // A comparison against nil whose left side is not `next` reaches the
+    // nil-comparison guard rather than the shape guard.
+    let rawlen = format!("{prelude}if rawlen(t) == nil then\n  local mode = {{}}\nend\n");
+    assert_refusal(&rawlen, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedCall {
+                shape: "requires an if condition of the form next(owner) == nil"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(&rawlen, "rawlen(t)"));
+    });
+
+    // `next` on something that is not a plan-local table.
+    let literal = format!("{prelude}if next({{}}) == nil then\n  local mode = {{}}\nend\n");
+    assert_refusal(&literal, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedCall {
+                shape: "next requires one table local"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(&literal, "next({})"));
+    });
+}
+
+#[test]
+fn one_armed_if_refuses_a_body_that_cannot_leave_the_branch() {
+    let prelude = "local t = {}\nif next(t) == nil then\n";
+    // (body, shape, whether the offending span is the last occurrence)
+    for (body, shape, need_last) in [
+        ("  return rawlen(t)\n", "return inside if", false),
+        ("  if next(t) == nil then\n  end\n", "nested if", true),
+    ] {
+        let source = format!("{prelude}{body}end\nreturn rawlen(t)\n");
+        assert_refusal(&source, |error| {
+            assert_eq!(
+                error.kind,
+                PlanErrorKind::UnsupportedStatement { shape },
+                "{error}"
+            );
+            let needle = if need_last {
+                source.rfind("if next(t)").expect("inner if")
+            } else {
+                source.find("return rawlen").expect("body return")
+            };
+            assert_eq!(error.span.start, u32::try_from(needle).unwrap(), "{shape}");
+        });
+    }
+}
+
+/// The shared ignored slot is declared where the first discarded value is
+/// emitted, and an `if` body owns its own emit buffer. A later discarded value
+/// on the fall-through path would then assign a slot that path never declared,
+/// which Core refuses at compile time. The planner refuses it first so every
+/// sealed plan still compiles.
+#[test]
+fn one_armed_if_refuses_a_body_that_owns_the_shared_ignored_slot() {
+    let source = "local t = {}\nif next(t) == nil then\n  setmetatable(t, t)\nend\nrawlen(t)\n";
+    assert_refusal(source, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedStatement {
+                shape: "discarded value after an if body that owns the ignored slot"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(source, "rawlen(t)"));
+    });
+
+    // The neighbouring shape seals: with no later discarded value the slot's
+    // declaration stays inside the branch, which is the only path that reads
+    // it, so the plan compiles and runs.
+    let sealed = "local t = {}\nlocal mode = {}\nif next(t) == nil then\n  setmetatable(t, mode)\nend\nreturn rawlen(t)\n";
+    let plan = planned(sealed);
+    assert_eq!(
+        plan.budget().locals,
+        3,
+        "two bindings plus one ignored slot"
+    );
+    run_program(compile_source(sealed), LuaCollection::Enabled, 0);
+}
+
+/// `break` never reaches the planner: the analysis stage already refuses a
+/// break with no enclosing loop, so `plan_stmt`'s `break` arm stays
+/// unreachable for this profile and its refusal is an admission, not a plan
+/// one. This pins that ordering rather than pretending the planner sees it.
+#[test]
+fn one_armed_if_break_is_refused_before_planning() {
+    let source = "local t = {}\nif next(t) == nil then\n  break\nend\nreturn rawlen(t)\n";
+    let error = plan::analyze(source).expect_err("a break outside a loop was admitted");
+    assert_eq!(error.phase, Phase::Analyze, "{error}");
+    assert_eq!((error.span.start, error.span.end), (38, 43), "{error}");
+    assert_eq!((error.line, error.column), (3, 3), "{error}");
+    let PlanErrorKind::Admission { message } = &error.kind else {
+        panic!("{error}");
+    };
+    assert_eq!(
+        message,
+        "resolve error: BreakOutsideLoop { span: Span { start: 38, end: 43 } }"
+    );
 }
 
 /// The admitted neighbour of the refusal above: a table-local key with a
@@ -1738,25 +2061,25 @@ fn seal_refusal(source: &str) -> PlanError {
 /// cannot ripple silently across every planning diagnostic.
 #[test]
 fn plan_error_display_pins_the_phase_bytes_and_kind() {
-    let source = "local weak = {}\nif true then\n  weak[1] = weak\nend\n";
+    let source = "local weak = {}\nrepeat\n  weak[1] = weak\nuntil true\n";
     let error = plan_error(source);
     assert_eq!(
         error.kind,
-        PlanErrorKind::UnsupportedStatement { shape: "if" },
+        PlanErrorKind::UnsupportedStatement { shape: "repeat" },
         "{error}"
     );
     assert_eq!(error.phase, Phase::Plan, "{error}");
-    assert_eq!((error.span.start, error.span.end), (16, 49), "{error}");
+    assert_eq!((error.span.start, error.span.end), (16, 50), "{error}");
     assert_eq!((error.line, error.column), (2, 1), "{error}");
     assert_eq!(
         error.to_string(),
-        "Plan refusal at bytes 16..49 (line 2, column 1): UnsupportedStatement { shape: \"if\" }"
+        "Plan refusal at bytes 16..50 (line 2, column 1): UnsupportedStatement { shape: \"repeat\" }"
     );
 
     // The same statement position with the neighbouring unsupported shape. Both
     // cases share the phase word, byte framing and position, so only the shape
     // differs: together they show the shape travels through the diagnostic
-    // instead of being a literal every refusal would render as `if`.
+    // instead of being a literal every refusal would render as `repeat`.
     let looping = "local weak = {}\nwhile true do\n  weak[1] = weak\nend\n";
     let loop_error = plan_error(looping);
     assert_eq!(

@@ -11,6 +11,7 @@ pub const COLLECT: &str = "lua_internal::collect";
 pub const RAW_LEN: &str = "lua_internal::raw_len";
 pub const RAW_LEN_ALT: &str = "lua_internal::raw_len_alt";
 pub const RETURN_SCALAR: &str = "lua_internal::return_scalar";
+pub const NEXT: &str = "lua_internal::next_is_empty";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatalogVariant {
