@@ -887,6 +887,55 @@ fn numeric_for_binds_its_own_read_only_index() {
 }
 
 #[test]
+fn numeric_for_refuses_capture_at_the_index_use() {
+    for (source, line, column) in [
+        ("for i = 1, 2 do\n  local function f() return i end\nend", 2, 29),
+        (
+            "local t = {}\nfor i = 1, 2 do\n  t[1] = function() return i end\nend",
+            3,
+            28,
+        ),
+    ] {
+        let start = span_of(source, "return i") + 7;
+        assert_refusal(source, |error| {
+            assert_eq!(error.span, ast::Span { start, end: start + 1 });
+            assert_eq!((error.line, error.column), (line, column));
+            assert!(matches!(
+                error.kind,
+                PlanErrorKind::UnsupportedExpression {
+                    shape: "numeric for index cannot be captured"
+                }
+            ));
+        });
+    }
+}
+
+#[test]
+fn numeric_for_refuses_unsupported_function_shapes_without_an_index_capture() {
+    let source = "for i = 1, 2 do local function f(i) return i end end";
+    assert_refusal(source, |error| {
+        assert_eq!(error.span.start, span_of(source, "local function"));
+        assert!(matches!(
+            error.kind,
+            PlanErrorKind::UnsupportedStatement {
+                shape: "non-assignment statement in numeric for body"
+            }
+        ));
+    });
+
+    let source = "local t = {}; for i = 1, 2 do t[1] = function(i) return i end end";
+    assert_refusal(source, |error| {
+        assert_eq!(error.span.start, span_of(source, "function(i)"));
+        assert!(matches!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "value expression"
+            }
+        ));
+    });
+}
+
+#[test]
 fn numeric_for_rejects_unproved_headers_and_bodies_at_their_spans() {
     for (loop_source, offending, shape) in [
         ("for i = n, 2 do end", "n,", "numeric for bound must be a finite decimal literal in -32..=32"),

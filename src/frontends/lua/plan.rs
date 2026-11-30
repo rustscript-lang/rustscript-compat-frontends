@@ -2671,9 +2671,6 @@ impl<'a, 'u> Planner<'a, 'u> {
                     .as_ref()
                     .map(|expr| self.plan_for_literal(expr, true))
                     .transpose()?;
-                for stmt in &body.stmts {
-                    check_numeric_for_body(self.unit, stmt, Phase::Plan)?;
-                }
                 self.add_ast(name.span)?;
                 self.add_plan_node(name.span)?;
                 self.budget.add_block(self.profile.caps, *span, self.unit)?;
@@ -2683,6 +2680,24 @@ impl<'a, 'u> Planner<'a, 'u> {
                     BindingKindPlan::ScalarLocal(ScalarClass::Number),
                     resolve::BindingKind::ForIndex,
                 )?;
+                // Lua 5.2 and 5.4 close the visible index's upvalue before the
+                // back edge. Pinned Core shares one capture cell per frame slot,
+                // so closures would read the final value instead of their own
+                // iteration's value. Check before rejecting enclosing shapes.
+                let resolution = self.unit.resolution();
+                let owner = resolution.bindings[binding].function_id;
+                if let Some(site) = resolution
+                    .uses
+                    .iter()
+                    .find(|site| site.binding == Some(binding) && site.function_id != owner)
+                {
+                    return Err(
+                        self.unsupported_expr(site.span, "numeric for index cannot be captured")
+                    );
+                }
+                for stmt in &body.stmts {
+                    check_numeric_for_body(self.unit, stmt, Phase::Plan)?;
+                }
                 let body = self.plan_block(body, false)?;
                 self.scopes.pop();
                 // One extra local for the hidden counter. Count its init and
