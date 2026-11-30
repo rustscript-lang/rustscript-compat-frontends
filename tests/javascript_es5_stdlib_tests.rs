@@ -2,115 +2,6 @@
 use pd_vm_compat_frontends::{JAVASCRIPT_ES5_PLUGIN, javascript_es5_flavor};
 use vm::{HostFunctionRegistry, Value, VmStatus};
 
-const P8_HISTORICAL_PREFIX: &str =
-    "/mnt/TEMP/workspace/rustscript-compat-frontends/tmp/es51-frontend-7a1db979";
-const P8_RETAINED_RELATIVE_PATHS: [&str; 1] =
-    ["fix20-reissued/address07/OUT/proof/candidate-all-implementations.debug"];
-
-fn p8_map_retained_evidence_path(
-    original: &std::path::Path,
-    root: Option<&std::path::Path>,
-) -> std::io::Result<std::path::PathBuf> {
-    let Some(root) = root else {
-        return Ok(original.to_path_buf());
-    };
-    let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
-    let relative = P8_RETAINED_RELATIVE_PATHS
-        .iter()
-        .find(|relative| {
-            original.as_os_str()
-                == std::path::Path::new(P8_HISTORICAL_PREFIX)
-                    .join(relative)
-                    .as_os_str()
-        })
-        .ok_or_else(|| invalid("unrecognized historical evidence path"))?;
-    if !root.is_absolute()
-        || root
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
-    {
-        return Err(invalid(
-            "retained evidence root must be absolute without traversal",
-        ));
-    }
-    let canonical_root = root.canonicalize()?;
-    if !canonical_root.is_dir() {
-        return Err(invalid(
-            "retained evidence root must be an existing directory",
-        ));
-    }
-    let mapped = root.join(relative);
-    let canonical_input = mapped.canonicalize()?;
-    if !canonical_input.starts_with(&canonical_root) || !canonical_input.is_file() {
-        return Err(invalid(
-            "retained evidence input must be a file inside its root",
-        ));
-    }
-    Ok(mapped)
-}
-
-fn p8_retained_evidence_path(original: &std::path::Path) -> std::path::PathBuf {
-    let root = std::env::var_os("P8_RETAINED_EVIDENCE_ROOT");
-    p8_map_retained_evidence_path(original, root.as_deref().map(std::path::Path::new))
-        .expect("valid retained evidence binding")
-}
-
-#[test]
-fn p8_retained_evidence_resolver_controls() {
-    use std::path::Path;
-    let root = std::env::var_os("P8_RETAINED_EVIDENCE_ROOT")
-        .expect("explicit actual retained input root for fixture controls");
-    let root = Path::new(&root);
-    let private = std::env::var_os("TMPDIR").expect("assigned private TEMP");
-    let private = Path::new(&private);
-    for relative in P8_RETAINED_RELATIVE_PATHS {
-        let original = Path::new(P8_HISTORICAL_PREFIX).join(relative);
-        assert_eq!(
-            p8_map_retained_evidence_path(&original, None).unwrap(),
-            original
-        );
-        let mapped = p8_map_retained_evidence_path(&original, Some(root)).unwrap();
-        assert_eq!(mapped, root.join(relative));
-        assert_eq!(
-            std::fs::read(&mapped).unwrap(),
-            std::fs::read(root.join(relative)).unwrap()
-        );
-        assert!(p8_map_retained_evidence_path(&original, Some(Path::new("relative"))).is_err());
-        assert!(
-            p8_map_retained_evidence_path(&original, Some(&private.join("missing-root"))).is_err()
-        );
-        assert!(p8_map_retained_evidence_path(&original, Some(private)).is_err());
-        assert!(p8_map_retained_evidence_path(&original, Some(&root.join(".."))).is_err());
-        assert!(p8_map_retained_evidence_path(&original, Some(&mapped)).is_err());
-    }
-    for foreign in [
-        format!("{P8_HISTORICAL_PREFIX}/fix20-reissued/OUT/baseline-ordered874.effect"),
-        format!(
-            "{P8_HISTORICAL_PREFIX}/fix20-reissued/rounder-factor10/OUT/proof/candidate-all-implementations.debug"
-        ),
-        format!("/foreign/{}", P8_RETAINED_RELATIVE_PATHS[0]),
-        format!("{P8_HISTORICAL_PREFIX}/foreign.effect"),
-        format!(
-            "{P8_HISTORICAL_PREFIX}/../{}",
-            P8_RETAINED_RELATIVE_PATHS[0]
-        ),
-        format!("{P8_HISTORICAL_PREFIX}/./{}", P8_RETAINED_RELATIVE_PATHS[0]),
-        format!(
-            "{P8_HISTORICAL_PREFIX}/{}/extra",
-            P8_RETAINED_RELATIVE_PATHS[0]
-        ),
-    ] {
-        assert!(p8_map_retained_evidence_path(Path::new(&foreign), Some(root)).is_err());
-        assert_eq!(
-            p8_map_retained_evidence_path(Path::new(&foreign), None).unwrap(),
-            Path::new(&foreign)
-        );
-    }
-    eprintln!(
-        "P8_RETAINED_RESOLVER_CONTROLS actual_inputs=1 fallback=true exact_binding=true retired_and_foreign_paths_rejected=true missing_root_input_rejected=true global_environment_mutated=false"
-    );
-}
-
 fn assert_p8_frozen_snapshot(relative: &str, actual: &str) {
     use std::io::Read as _;
     use std::path::Path;
@@ -5553,10 +5444,11 @@ fn p8_bootstrap_ascii_bytes_initializer_ordered874_static_ir() {
 }
 
 /// Actual post-normalization plugin IR: five preparation joins, with a lossless
-/// inverse distribution against the retained, independently captured old IR.
+/// inverse distribution checked against the frozen reconstruction of the old IR.
 #[test]
 fn p8_rounder_common_suffix_factor_static_ir() {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt::Write as _;
     use vm::{Expr as E, Stmt as S};
 
     fn inventory(ss: &[S], counts: &mut [usize; 5], slots: &mut BTreeSet<u16>) {
@@ -5691,24 +5583,6 @@ fn p8_rounder_common_suffix_factor_static_ir() {
         "ROUNDER_FACTOR10 actual={actual:?} variants={counts:?} declared_plus_params={}",
         slots.len()
     );
-    let out = std::path::PathBuf::from(std::env::var_os("TMPDIR").expect("assigned TMPDIR")).join(
-        "fix20-reissued/rounder-factor10/bootstrap-constant-attributes18/address21/OUT/proof",
-    );
-    let stage = if actual == (1067, 4250, 425) {
-        "red"
-    } else {
-        "green"
-    };
-    let mut impls: BTreeMap<_, _> = ir
-        .function_impls
-        .iter()
-        .map(|(i, h)| (*i, h.clone()))
-        .collect();
-    std::fs::write(
-        out.join(format!("{stage}-all-implementations.debug")),
-        format!("{impls:#?}"),
-    )
-    .unwrap();
     assert_eq!(
         actual,
         (940, 3474, 317),
@@ -5716,7 +5590,7 @@ fn p8_rounder_common_suffix_factor_static_ir() {
     );
     assert_eq!(counts, [57, 532, 1, 252, 98]);
     let historical = p8_inverse_bootstrap_attributes(&ir);
-    impls = historical.function_impls.into_iter().collect();
+    let mut impls: BTreeMap<_, _> = historical.function_impls.into_iter().collect();
     let expanded = impls.get_mut(&id).unwrap();
     let loop_body = expanded
         .body_stmts
@@ -5752,16 +5626,11 @@ fn p8_rounder_common_suffix_factor_static_ir() {
         ),
         (1067, 4250, 425)
     );
-    let text = format!("{impls:#?}");
-    std::fs::write(out.join("reexpanded-all-implementations.debug"), &text).unwrap();
-    let baseline = std::path::Path::new(
-        "/mnt/TEMP/workspace/rustscript-compat-frontends/tmp/es51-frontend-7a1db979/fix20-reissued/address07/OUT/proof/candidate-all-implementations.debug",
-    );
-    assert_eq!(
-        text,
-        std::fs::read_to_string(p8_retained_evidence_path(baseline)).unwrap(),
-        "full lossless old IR: every implementation, guard, destination, operand, line, parameter and capture"
-    );
+    let mut snapshot = String::new();
+    for (id, body) in impls {
+        writeln!(snapshot, "{id}: {body:?}").unwrap();
+    }
+    assert_p8_frozen_snapshot("rounder-address07-implementations.debug", &snapshot);
     eprintln!(
         "ROUNDER_FACTOR10 phases={phases:?} full_old_implementation_map_equal=true removed=(127,776,108) loops=1 lets=57 slots=65"
     );
