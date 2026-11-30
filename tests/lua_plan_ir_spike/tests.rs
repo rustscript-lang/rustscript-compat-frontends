@@ -759,6 +759,271 @@ fn numeric_less_than_executes_only_the_taken_body() {
 }
 
 #[test]
+fn bounded_while_runs_as_a_native_loop_and_charges_static_budget() {
+    let witness = "local n = 0\nwhile n < 3 do\n  n = n + 1\nend\nreturn n\n";
+    let plan = planned(witness);
+    let budget = plan.budget();
+    assert_eq!(budget.source_bytes, 52);
+    assert_eq!((budget.ast_nodes, budget.plan_nodes), (13, 13));
+    assert_eq!((budget.blocks, budget.bindings, budget.locals), (1, 1, 1));
+    assert_eq!(
+        (budget.instructions, budget.call_sites, budget.host_calls),
+        (4, 0, 1)
+    );
+    let loop_shape = plan::ast_chunk_shape(witness).unwrap();
+    assert_eq!(
+        loop_shape
+            .iter()
+            .map(|(kind, _, _)| kind.split('(').next().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "StmtLocal",
+            "ExprNumber",
+            "StmtWhile",
+            "ExprNumericLt",
+            "ExprName",
+            "ExprNumber",
+            "StmtAssign",
+            "TargetName",
+            "ExprBinaryAdd",
+            "ExprName",
+            "ExprNumber",
+            "BlockEnd",
+            "StmtReturn",
+            "ExprName"
+        ],
+    );
+    assert_eq!(loop_shape[2], ("StmtWhile".into(), 12, 42));
+    assert_eq!(loop_shape[11], ("BlockEnd".into(), 12, 42));
+
+    for (source, expected) in [
+        (witness, 3.0),
+        (
+            "local n = 3\nwhile n < 3 do\n  n = n + 1\nend\nreturn n\n",
+            3.0,
+        ),
+        (
+            "local n = 0\nwhile n < 32 do\n  n = n + 1\nend\nreturn n\n",
+            32.0,
+        ),
+        (
+            "local n = 32\nwhile n < 0 do\n  n = n + 1\nend\nreturn n\n",
+            32.0,
+        ),
+    ] {
+        let program = compile_source(source);
+        let instructions = decode_vmbc(&program.code);
+        let pos = instructions
+            .iter()
+            .position(|(_, op, _)| *op == vm::OpCode::Clt)
+            .unwrap();
+        let loop_region = &instructions[pos - 2..pos + 7];
+        assert_eq!(
+            loop_region.iter().map(|entry| entry.1).collect::<Vec<_>>(),
+            [
+                vm::OpCode::Ldloc,
+                vm::OpCode::Ldc,
+                vm::OpCode::Clt,
+                vm::OpCode::Brfalse,
+                vm::OpCode::Ldloc,
+                vm::OpCode::Ldc,
+                vm::OpCode::Add,
+                vm::OpCode::Stloc,
+                vm::OpCode::Br
+            ],
+            "{}",
+            vm::disassemble_program(&program)
+        );
+        assert_eq!(
+            loop_region[0].2, loop_region[4].2,
+            "test and update load the same slot"
+        );
+        assert_eq!(
+            loop_region[0].2, loop_region[7].2,
+            "the update stores to that slot"
+        );
+        assert_eq!(jump_target(&loop_region[3].2), instructions[pos + 7].0);
+        assert_eq!(jump_target(&loop_region[8].2), loop_region[0].0);
+        assert_eq!(
+            instructions
+                .iter()
+                .filter(|(_, op, _)| *op == vm::OpCode::Add)
+                .count(),
+            1
+        );
+        assert_eq!(
+            instructions
+                .iter()
+                .filter(|(ip, op, operands)| {
+                    matches!(op, vm::OpCode::Br | vm::OpCode::Brfalse)
+                        && jump_target(operands) < *ip
+                })
+                .count(),
+            1
+        );
+        assert_eq!(run_value(source), Value::Float(expected), "{source}");
+    }
+}
+
+#[test]
+fn bounded_while_seal_rejects_a_forged_nonprogressing_increment() {
+    let source = "local n = 0\nwhile n < 3 do n = n + 1 end\nreturn n\n";
+    let error = corruption_error(source, plan::DraftCorruption::WhileIncrementZero);
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedExpression {
+            shape: "while increment must be counter + 1"
+        },
+    );
+    let step = span_of(source, "1 end");
+    assert_eq!((error.span.start, error.span.end), (step, step + 1));
+}
+
+#[test]
+fn bounded_while_refuses_unproved_loops_at_the_offending_span() {
+    let prefix = "local n = 0\n";
+    let loop_stmt = "while n < 3 do n = n + 1 end";
+    let cases = [
+        (
+            format!("{prefix}{loop_stmt}\nwhile n < 4 do n = n + 1 end"),
+            "while n < 4 do n = n + 1 end",
+            "second while",
+        ),
+        (
+            format!("{prefix}do {loop_stmt} end"),
+            loop_stmt,
+            "top level",
+        ),
+        (
+            format!("{prefix}if n < 3 then {loop_stmt} end"),
+            loop_stmt,
+            "top level",
+        ),
+        (
+            format!("{prefix}while n <= 3 do n = n + 1 end"),
+            "n <= 3",
+            "condition",
+        ),
+        (format!("{loop_stmt}\n{prefix}"), "n", "earlier local"),
+        (
+            format!("local n = false\n{loop_stmt}"),
+            "n",
+            "boolean local",
+        ),
+        (format!("local n = 0 + 0\n{loop_stmt}"), "0 + 0", "start"),
+        (format!("local n = 0.0\n{loop_stmt}"), "0.0", "start"),
+        (format!("local n = 33\n{loop_stmt}"), "33", "start"),
+        (
+            format!("{prefix}local limit = 3\nwhile n < limit do n = n + 1 end"),
+            "limit do",
+            "limit",
+        ),
+        (
+            format!("{prefix}while n < 3e0 do n = n + 1 end"),
+            "3e0",
+            "limit",
+        ),
+        (
+            format!("{prefix}while n < 33 do n = n + 1 end"),
+            "33",
+            "limit",
+        ),
+        (
+            format!("{prefix}while n < 3 do end"),
+            "while n < 3 do end",
+            "body",
+        ),
+        (
+            format!("{prefix}while n < 3 do n = 1 end"),
+            "1 end",
+            "increment",
+        ),
+        (
+            format!("{prefix}while n < 3 do n = n + 0 end"),
+            "0 end",
+            "increment",
+        ),
+        (
+            format!("{prefix}while n < 3 do n = n + 1.0 end"),
+            "1.0",
+            "increment",
+        ),
+        (
+            format!("{prefix}local m = 0\nwhile n < 3 do m = n + 1 end"),
+            "m = n",
+            "counter",
+        ),
+        (
+            format!("{prefix}local m = 0\nwhile n < 3 do n = m + 1 end"),
+            "m + 1",
+            "counter",
+        ),
+        (
+            format!("{prefix}while n < 3 do n = n + 1; local m = 1 end"),
+            "local m = 1",
+            "body",
+        ),
+        (
+            format!("{prefix}local t = {{}}\nwhile n < 3 do rawlen(t) end"),
+            "rawlen(t)",
+            "call in while body",
+        ),
+        (
+            format!("{prefix}local t = {{}}\nwhile n < 3 do t[1] = n end"),
+            "t[1]",
+            "not a table entry",
+        ),
+        (
+            format!("{prefix}while n < 3 do break end"),
+            "break",
+            "break in while body",
+        ),
+        (
+            format!("{prefix}while n < 3 do continue end"),
+            "continue",
+            "continue in while body",
+        ),
+        (
+            format!("{prefix}while n < 3 do return n end"),
+            "return n",
+            "return in while body",
+        ),
+        (
+            format!("{prefix}while n < 3 do while n < 2 do n = n + 1 end end"),
+            "while n < 2",
+            "nested loop in while body",
+        ),
+        (
+            format!("{prefix}n = 1\n{loop_stmt}"),
+            "n = 1",
+            "other write",
+        ),
+        (
+            format!("{prefix}{loop_stmt}\nn = 1"),
+            "n = 1",
+            "other write",
+        ),
+        (
+            format!("{prefix}{loop_stmt}\nif n < 4 then do n = 1 end end"),
+            "n = 1",
+            "other write",
+        ),
+    ];
+    for (source, offending, reason) in cases {
+        assert_refusal(&source, |error| {
+            let expected_start = if offending == "n" {
+                span_of(&source, "while n") + "while ".len() as u32
+            } else {
+                span_of(&source, offending)
+            };
+            assert_eq!(error.span.start, expected_start, "{source}: {error}");
+            assert!(error.to_string().contains(reason), "{source}: {error}");
+        });
+    }
+}
+
+#[test]
 fn numeric_less_than_refuses_non_number_operands_at_their_spans() {
     for (prelude, operand, description) in [
         ("", "\"3\"", "a string"),
@@ -980,7 +1245,7 @@ fn one_armed_if_refuses_else_and_elseif() {
 }
 
 #[test]
-fn one_armed_if_refuses_a_condition_that_is_not_next_equals_nil() {
+fn one_armed_if_refuses_a_condition_that_is_neither_nil_nor_numeric_comparison() {
     let prelude = "local t = {}\n";
     for (condition, shape) in [
         ("true", "if condition must be a numeric < or an == against nil"),
@@ -3200,19 +3465,19 @@ fn plan_error_display_pins_the_phase_bytes_and_kind() {
     let loop_error = plan_error(looping);
     assert_eq!(
         loop_error.kind,
-        PlanErrorKind::UnsupportedStatement { shape: "while" },
+        PlanErrorKind::UnsupportedExpression { shape: "while condition must be counter < limit" },
         "{loop_error}"
     );
     assert_eq!(loop_error.phase, Phase::Plan, "{loop_error}");
     assert_eq!(
         (loop_error.span.start, loop_error.span.end),
-        (16, 50),
+        (22, 26),
         "{loop_error}"
     );
-    assert_eq!((loop_error.line, loop_error.column), (2, 1), "{loop_error}");
+    assert_eq!((loop_error.line, loop_error.column), (2, 7), "{loop_error}");
     assert_eq!(
         loop_error.to_string(),
-        "Plan refusal at bytes 16..50 (line 2, column 1): UnsupportedStatement { shape: \"while\" }"
+        "Plan refusal at bytes 22..26 (line 2, column 7): UnsupportedExpression { shape: \"while condition must be counter < limit\" }"
     );
 }
 

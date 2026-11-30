@@ -230,7 +230,7 @@ pub const S1A_CAPS: Caps = Caps {
     host_calls_absolute: 1024,
     ast_nodes: 634,
     plan_nodes: 634,
-    instructions: 128,
+    instructions: 128, // Static plan size, not dynamic VMBC work.
     locals: 80,
     collection_roots: S1A_ROOT_SLOTS,
 };
@@ -924,6 +924,11 @@ pub enum PlanStmt {
         cond: ExprPlan,
         body: BlockPlan,
     },
+    While {
+        span: ast::Span,
+        cond: ExprPlan,
+        body: BlockPlan,
+    },
     Skipped {
         span: ast::Span,
         reason: SkipReason,
@@ -940,6 +945,7 @@ impl PlanStmt {
             | Self::Return { span, .. }
             | Self::Do { span, .. }
             | Self::If { span, .. }
+            | Self::While { span, .. }
             | Self::Skipped { span, .. } => *span,
         }
     }
@@ -952,6 +958,7 @@ impl PlanStmt {
             Self::Return { .. } => NodeKind::StmtReturn,
             Self::Do { .. } => NodeKind::StmtDo,
             Self::If { .. } => NodeKind::StmtIf,
+            Self::While { .. } => NodeKind::StmtWhile,
             Self::Skipped { .. } => NodeKind::StmtEmpty,
         }
     }
@@ -1704,6 +1711,7 @@ struct Planner<'a, 'u> {
     /// One-armed `if` bodies do not nest: a second `if` inside a body would
     /// need a lowering certification does not model yet.
     if_depth: u32,
+    while_seen: bool,
     max_roots: u32,
     ignored_slot_charged: bool,
 }
@@ -1945,6 +1953,7 @@ fn build_draft<'u>(
     scan_shadowed_builtin_calls(unit, profile)?;
     let mut planner = Planner::new(unit, catalog, profile, max_roots);
     let chunk = planner.plan_block(&unit.chunk().body, true)?;
+    prove_bounded_while(unit, &chunk, Phase::Plan)?;
     // The shared ignored slot is declared where the first discarded value is
     // emitted. A branch body owns its own statement buffer, so a declaration
     // inside that buffer is not definite on the fall-through path: a later
@@ -1979,7 +1988,9 @@ fn conditional_ignored_slot_declaration(block: &BlockPlan) -> Option<ast::Span> 
                 }
                 PlanStmt::SetLocal { .. } => {}
                 PlanStmt::Do { block, .. } => collect(block, branch, out),
-                PlanStmt::If { span, body, .. } => collect(body, Some(span.start), out),
+                PlanStmt::If { span, body, .. } | PlanStmt::While { span, body, .. } => {
+                    collect(body, Some(span.start), out);
+                }
                 PlanStmt::Local { .. } | PlanStmt::Return { .. } | PlanStmt::Skipped { .. } => {}
             }
         }
@@ -2018,6 +2029,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             scopes: Vec::new(),
             block_depth: 0,
             if_depth: 0,
+            while_seen: false,
             max_roots,
             ignored_slot_charged: false,
         }
@@ -2326,7 +2338,58 @@ impl<'a, 'u> Planner<'a, 'u> {
                 }
                 Err(self.unsupported_stmt(*span, "function declaration"))
             }
-            ast::Stmt::While { span, .. } => Err(self.unsupported_stmt(*span, "while")),
+            ast::Stmt::While { span, cond, body } => {
+                if !top {
+                    return Err(self.unsupported_stmt(*span, "while must be at chunk top level"));
+                }
+                if self.while_seen {
+                    return Err(self.unsupported_stmt(*span, "second while in chunk"));
+                }
+                self.while_seen = true;
+                let Some((cond_span, lhs, rhs)) = less_than_comparison(cond) else {
+                    return Err(self.unsupported_expr(cond.span(), WHILE_CONDITION_SHAPE));
+                };
+                if !matches!(lhs, ast::Expr::Name { .. })
+                    || self
+                        .unit
+                        .use_at(lhs.span())
+                        .and_then(|site| site.binding)
+                        .is_none()
+                {
+                    return Err(self.unsupported_expr(lhs.span(), WHILE_COUNTER_SHAPE));
+                }
+                if decimal_loop_integer(self.unit, rhs.span()).is_none() {
+                    return Err(self.unsupported_expr(rhs.span(), WHILE_LIMIT_SHAPE));
+                }
+                self.add_plan_node(*span)?;
+                let cond = self.plan_numeric_lt(cond_span, lhs, rhs)?;
+                match body.stmts.as_slice() {
+                    [] => return Err(self.unsupported_stmt(*span, WHILE_BODY_SHAPE)),
+                    [ast::Stmt::Assign { targets, .. }] => {
+                        if let [target] = targets.as_slice()
+                            && !matches!(target, ast::AssignTarget::Name(_))
+                        {
+                            return Err(self.unsupported_target(
+                                target.span(),
+                                "while body must write the counter, not a table entry",
+                            ));
+                        }
+                    }
+                    [ast::Stmt::Assign { .. }, extra, ..] | [extra, ..] => {
+                        return Err(
+                            self.unsupported_stmt(stmt_span(extra), while_body_refusal(extra))
+                        );
+                    }
+                }
+                self.budget.add_block(self.profile.caps, *span, self.unit)?;
+                let body = self.plan_block(body, false)?;
+                self.add_instruction(*span)?;
+                Ok(PlanStmt::While {
+                    span: *span,
+                    cond,
+                    body,
+                })
+            }
             ast::Stmt::Repeat { span, .. } => Err(self.unsupported_stmt(*span, "repeat")),
             ast::Stmt::If {
                 span,
@@ -3278,15 +3341,24 @@ impl<'a, 'u> Planner<'a, 'u> {
         })
     }
 
+    fn plan_numeric_lt(
+        &mut self,
+        span: ast::Span,
+        lhs: &ast::Expr,
+        rhs: &ast::Expr,
+    ) -> Result<ExprPlan, PlanError> {
+        self.add_ast(span)?;
+        self.add_plan_node(span)?;
+        Ok(ExprPlan::NumericLt {
+            span,
+            lhs: Box::new(self.plan_number_operand(lhs)?),
+            rhs: Box::new(self.plan_number_operand(rhs)?),
+        })
+    }
+
     fn plan_if_condition(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
         if let Some((span, lhs, rhs)) = less_than_comparison(expr) {
-            self.add_ast(span)?;
-            self.add_plan_node(span)?;
-            return Ok(ExprPlan::NumericLt {
-                span,
-                lhs: Box::new(self.plan_number_operand(lhs)?),
-                rhs: Box::new(self.plan_number_operand(rhs)?),
-            });
+            return self.plan_numeric_lt(span, lhs, rhs);
         }
         let Some((span, lhs, nil_span)) = nil_comparison(expr) else {
             return Err(self.unsupported_expr(expr.span(), if_condition_shape_refusal(expr)));
@@ -3464,6 +3536,7 @@ enum NodeKind {
     StmtReturn,
     StmtDo,
     StmtIf,
+    StmtWhile,
     ExprNil,
     ExprBool(bool),
     ExprNumber(u64),
@@ -3557,6 +3630,12 @@ fn ast_block_shape(block: &ast::Block, out: &mut Vec<(NodeKind, ast::Span)>) {
                     out.push((NodeKind::BlockEnd, *span));
                 }
             }
+            ast::Stmt::While { span, cond, body } => {
+                out.push((NodeKind::StmtWhile, *span));
+                ast_expr_shape(cond, out);
+                ast_block_shape(body, out);
+                out.push((NodeKind::BlockEnd, *span));
+            }
             other => out.push((NodeKind::AstOther("stmt"), stmt_span(other))),
         }
     }
@@ -3582,6 +3661,161 @@ fn ast_target_shape(target: &ast::AssignTarget, out: &mut Vec<(NodeKind, ast::Sp
 }
 
 const IF_CONDITION_SHAPE: &str = "if condition must be a numeric < or an == against nil";
+
+const WHILE_CONDITION_SHAPE: &str = "while condition must be counter < limit";
+const WHILE_COUNTER_SHAPE: &str = "while counter must be an earlier local in the same block";
+const WHILE_START_SHAPE: &str = "while start must be a decimal integer literal in 0..=32";
+const WHILE_LIMIT_SHAPE: &str = "while limit must be a decimal integer literal in 0..=32";
+const WHILE_BODY_SHAPE: &str = "while body must contain exactly one counter assignment";
+const WHILE_STEP_SHAPE: &str = "while increment must be counter + 1";
+
+fn while_body_refusal(stmt: &ast::Stmt) -> &'static str {
+    match stmt {
+        ast::Stmt::Break { .. } => "break in while body",
+        ast::Stmt::Continue { .. } => "continue in while body",
+        ast::Stmt::Return { .. } => "return in while body",
+        ast::Stmt::Call { .. } => "call in while body",
+        ast::Stmt::While { .. }
+        | ast::Stmt::Repeat { .. }
+        | ast::Stmt::NumericFor { .. }
+        | ast::Stmt::GenericFor { .. } => "nested loop in while body",
+        ast::Stmt::Do { .. } | ast::Stmt::If { .. } => "nested block in while body",
+        _ => WHILE_BODY_SHAPE,
+    }
+}
+
+fn decimal_loop_integer(unit: &Unit<'_>, span: ast::Span) -> Option<u32> {
+    let text = unit.text(span);
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u32>().ok().filter(|value| *value <= 32)
+}
+
+fn loop_literal(unit: &Unit<'_>, expr: &ExprPlan) -> Option<u32> {
+    let ExprPlan::Number { span, value } = expr else {
+        return None;
+    };
+    decimal_loop_integer(unit, *span).filter(|integer| f64::from(*integer) == *value)
+}
+
+/// Re-run the termination proof on the draft during sealing. The other seal
+/// passes tie name uses and literal spans to the resolved source; none of the
+/// proof's premises are recorded as trusted metadata in `PlanStmt::While`.
+fn prove_bounded_while(unit: &Unit<'_>, chunk: &BlockPlan, phase: Phase) -> Result<(), PlanError> {
+    let stmt_error = |span, shape| {
+        error(
+            unit,
+            phase,
+            span,
+            PlanErrorKind::UnsupportedStatement { shape },
+        )
+    };
+    let expr_error = |span, shape| {
+        error(
+            unit,
+            phase,
+            span,
+            PlanErrorKind::UnsupportedExpression { shape },
+        )
+    };
+    let mut loop_parts = None;
+    for (index, stmt) in chunk.stmts.iter().enumerate() {
+        match stmt {
+            PlanStmt::While { span, cond, body } => {
+                if loop_parts.replace((index, *span, cond, body)).is_some() {
+                    return Err(stmt_error(*span, "second while in chunk"));
+                }
+            }
+            PlanStmt::Do { block, .. } | PlanStmt::If { body: block, .. } => {
+                if let Some(span) = nested_while(block) {
+                    return Err(stmt_error(span, "while must be at chunk top level"));
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some((index, span, cond, body)) = loop_parts else {
+        return Ok(());
+    };
+    let ExprPlan::NumericLt { lhs, rhs, .. } = cond else {
+        return Err(expr_error(cond.span(), WHILE_CONDITION_SHAPE));
+    };
+    let ExprPlan::Local {
+        binding: counter, ..
+    } = lhs.as_ref()
+    else {
+        return Err(expr_error(lhs.span(), WHILE_COUNTER_SHAPE));
+    };
+    let start = chunk.stmts[..index]
+        .iter()
+        .find_map(|stmt| match stmt {
+            PlanStmt::Local { binding, value, .. } if binding == counter => Some(value),
+            _ => None,
+        })
+        .ok_or_else(|| expr_error(lhs.span(), WHILE_COUNTER_SHAPE))?;
+    if loop_literal(unit, start).is_none() {
+        return Err(expr_error(start.span(), WHILE_START_SHAPE));
+    }
+    if loop_literal(unit, rhs).is_none() {
+        return Err(expr_error(rhs.span(), WHILE_LIMIT_SHAPE));
+    }
+    let (target, value) = match body.stmts.as_slice() {
+        [PlanStmt::SetLocal { target, value, .. }] => (target, value),
+        [PlanStmt::SetLocal { .. }, extra, ..] | [extra, ..] => {
+            return Err(stmt_error(extra.span(), WHILE_BODY_SHAPE));
+        }
+        [] => return Err(stmt_error(span, WHILE_BODY_SHAPE)),
+    };
+    if !matches!(target, TargetPlan::Name { binding, .. } if binding == counter)
+        || unit.use_at(target.span()).and_then(|site| site.binding) != Some(*counter)
+    {
+        return Err(stmt_error(
+            target.span(),
+            "while assignment must target the counter",
+        ));
+    }
+    let ExprPlan::BinaryAdd { lhs, rhs, .. } = value else {
+        return Err(expr_error(value.span(), WHILE_STEP_SHAPE));
+    };
+    if !matches!(lhs.as_ref(), ExprPlan::Local { binding, .. } if binding == counter) {
+        return Err(expr_error(lhs.span(), WHILE_STEP_SHAPE));
+    }
+    if loop_literal(unit, rhs) != Some(1) {
+        return Err(expr_error(rhs.span(), WHILE_STEP_SHAPE));
+    }
+    if let Some(write) = other_counter_write(&chunk.stmts[..index], *counter)
+        .or_else(|| other_counter_write(&chunk.stmts[index + 1..], *counter))
+    {
+        return Err(stmt_error(write, "while counter permits no other write"));
+    }
+    // The only update advances an integer by one. Every value stays in 0..=32,
+    // where f64 addition and comparison are exact. Thus the trip count is
+    // max(0, limit - start), at most 32, with no runtime guard beyond `<`.
+    Ok(())
+}
+
+fn nested_while(block: &BlockPlan) -> Option<ast::Span> {
+    block.stmts.iter().find_map(|stmt| match stmt {
+        PlanStmt::While { span, .. } => Some(*span),
+        PlanStmt::Do { block, .. } | PlanStmt::If { body: block, .. } => nested_while(block),
+        _ => None,
+    })
+}
+
+fn other_counter_write(stmts: &[PlanStmt], counter: BindingId) -> Option<ast::Span> {
+    stmts.iter().find_map(|stmt| match stmt {
+        PlanStmt::SetLocal {
+            span,
+            target: TargetPlan::Name { binding, .. },
+            ..
+        } if *binding == counter => Some(*span),
+        PlanStmt::Do { block, .. } | PlanStmt::If { body: block, .. } => {
+            other_counter_write(&block.stmts, counter)
+        }
+        _ => None,
+    })
+}
 
 fn if_condition_shape_refusal(expr: &ast::Expr) -> &'static str {
     match expr {
@@ -3926,7 +4160,7 @@ fn plan_block_shape(
                 plan_block_shape(block, draft, out)?;
                 out.push((NodeKind::BlockEnd, stmt.span()));
             }
-            PlanStmt::If { cond, body, .. } => {
+            PlanStmt::If { cond, body, .. } | PlanStmt::While { cond, body, .. } => {
                 plan_expr_shape(cond, draft, out)?;
                 plan_block_shape(body, draft, out)?;
                 out.push((NodeKind::BlockEnd, stmt.span()));
@@ -4287,7 +4521,9 @@ fn declare_walk(
                 out.push(*binding);
             }
             PlanStmt::Do { block, .. } => declare_walk(block, draft, out)?,
-            PlanStmt::If { body, .. } => declare_walk(body, draft, out)?,
+            PlanStmt::If { body, .. } | PlanStmt::While { body, .. } => {
+                declare_walk(body, draft, out)?;
+            }
             _ => {}
         }
     }
@@ -4960,7 +5196,7 @@ fn validate_block_exprs(
             PlanStmt::Call { call, .. } => validate_expr(unit, draft, call)?,
             PlanStmt::Return { value, .. } => validate_expr(unit, draft, value)?,
             PlanStmt::Do { block, .. } => validate_block_exprs(unit, draft, block)?,
-            PlanStmt::If { cond, body, .. } => {
+            PlanStmt::If { cond, body, .. } | PlanStmt::While { cond, body, .. } => {
                 validate_expr(unit, draft, cond)?;
                 validate_block_exprs(unit, draft, body)?;
             }
@@ -5144,7 +5380,7 @@ fn scan_rawget_block(
             PlanStmt::Do { block, .. } => {
                 scan_rawget_block(unit, draft, block, conditional, held, holds)?;
             }
-            PlanStmt::If { body, .. } => {
+            PlanStmt::If { body, .. } | PlanStmt::While { body, .. } => {
                 scan_rawget_block(unit, draft, body, true, held, holds)?;
             }
             PlanStmt::Call { .. } | PlanStmt::Skipped { .. } => {}
@@ -5251,7 +5487,7 @@ fn validate_site_references(
                 PlanStmt::Call { call, .. } => visit(unit, draft, call, counts)?,
                 PlanStmt::Return { value, .. } => visit(unit, draft, value, counts)?,
                 PlanStmt::Do { block, .. } => walk(unit, draft, block, counts)?,
-                PlanStmt::If { cond, body, .. } => {
+                PlanStmt::If { cond, body, .. } | PlanStmt::While { cond, body, .. } => {
                     visit(unit, draft, cond, counts)?;
                     walk(unit, draft, body, counts)?;
                 }
@@ -6118,6 +6354,9 @@ fn mark_block_calls(
                 }
                 mark_block_calls(unit, draft, body, next)?;
             }
+            // A bounded loop has no host-bearing condition or body. The proof
+            // checks the exact shape; descending here keeps ordering explicit.
+            PlanStmt::While { body, .. } => mark_block_calls(unit, draft, body, next)?,
             PlanStmt::Skipped { .. } => {}
             _ => {
                 return Err(error(
@@ -6223,7 +6462,7 @@ fn count_blocks(block: &BlockPlan) -> u32 {
         .iter()
         .map(|stmt| match stmt {
             PlanStmt::Do { block, .. } => 1 + count_blocks(block),
-            PlanStmt::If { body, .. } => 1 + count_blocks(body),
+            PlanStmt::If { body, .. } | PlanStmt::While { body, .. } => 1 + count_blocks(body),
             _ => 0,
         })
         .sum()
@@ -6240,7 +6479,9 @@ fn count_instructions(block: &BlockPlan) -> u32 {
             | PlanStmt::Call { .. }
             | PlanStmt::Return { .. } => 1,
             PlanStmt::Do { block, .. } => count_instructions(block),
-            PlanStmt::If { body, .. } => 1 + count_instructions(body),
+            PlanStmt::If { body, .. } | PlanStmt::While { body, .. } => {
+                1 + count_instructions(body)
+            }
             PlanStmt::Skipped { .. } => 0,
         })
         .sum()
@@ -6250,7 +6491,7 @@ fn has_ignored_slot(block: &BlockPlan) -> bool {
     block.stmts.iter().any(|stmt| match stmt {
         PlanStmt::Assign { .. } | PlanStmt::Call { .. } => true,
         PlanStmt::Do { block, .. } => has_ignored_slot(block),
-        PlanStmt::If { body, .. } => has_ignored_slot(body),
+        PlanStmt::If { body, .. } | PlanStmt::While { body, .. } => has_ignored_slot(body),
         _ => false,
     })
 }
@@ -6422,6 +6663,7 @@ fn seal_draft(
         ));
     }
 
+    prove_bounded_while(unit, &draft.chunk, Phase::Validate)?;
     validate_site_references(unit, &draft, &[])?;
     validate_bindings(unit, &draft, BindingCoverage::WholeChunk)?;
     validate_rawget_values(unit, &draft)?;
@@ -6596,6 +6838,7 @@ pub enum DraftCorruption {
     // that changed, and `ReturnScalar` would answer it.
     ReturnLocalClass(BindingId),
     NumericLtOperandBinding(BindingId),
+    WhileIncrementZero,
     // Point a declaration's initializer at an earlier local, keeping the
     // literal's span and the node count. The declaration walk reaches the
     // initializer classifier with a shape no planner admission builds, so only
@@ -6959,6 +7202,30 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                 })
                 .expect("fixture numeric comparison with a local operand");
             *binding = new;
+        }
+        DraftCorruption::WhileIncrementZero => {
+            let body = draft
+                .chunk
+                .stmts
+                .iter_mut()
+                .find_map(|stmt| match stmt {
+                    PlanStmt::While { body, .. } => Some(body),
+                    _ => None,
+                })
+                .expect("fixture while");
+            let [
+                PlanStmt::SetLocal {
+                    value: ExprPlan::BinaryAdd { rhs, .. },
+                    ..
+                },
+            ] = body.stmts.as_mut_slice()
+            else {
+                panic!("fixture while increment");
+            };
+            let ExprPlan::Number { value, .. } = rhs.as_mut() else {
+                panic!("fixture step literal");
+            };
+            *value = 0.0;
         }
         DraftCorruption::AliasInitializer => {
             // The first declaration's binding is the alias target; the second

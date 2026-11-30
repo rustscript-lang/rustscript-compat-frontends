@@ -930,9 +930,8 @@ impl<'a> Emitter<'a> {
     ///
     /// `emit_block` and `emit_stmt` append straight into `self.stmts`, so a
     /// branch body written through them would land in the parent list and run
-    /// unconditionally. Swapping the buffer out and back keeps the body's
-    /// statements nested, which is also the only shape a loop body can use in
-    /// the next stage.
+    /// unconditionally. Swapping the buffer out and back keeps branch and
+    /// loop bodies nested.
     fn capture_block(&mut self, block: &BlockPlan) -> Result<Vec<Stmt>, EmitError> {
         let outer = std::mem::take(&mut self.stmts);
         let emitted = self.emit_block(block);
@@ -1045,6 +1044,16 @@ impl<'a> Emitter<'a> {
                     condition,
                     then_branch,
                     else_branch: Vec::new(),
+                    line: self.line(*span)?,
+                });
+                self.instructions = self.instructions.saturating_add(1);
+            }
+            PlanStmt::While { span, cond, body } => {
+                let condition = self.emit_expr(cond)?;
+                let body = self.capture_block(body)?;
+                self.stmts.push(Stmt::While {
+                    condition,
+                    body,
                     line: self.line(*span)?,
                 });
                 self.instructions = self.instructions.saturating_add(1);
