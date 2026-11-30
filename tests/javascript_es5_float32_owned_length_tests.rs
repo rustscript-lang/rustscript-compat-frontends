@@ -308,6 +308,11 @@ fn f32_owned_length_quota_runtime() {
     owned_quota_observer_probe("new Float32Array(8193);");
 }
 
+#[test]
+fn u32_owned_length_quota_precedes_reservations() {
+    owned_quota_observer_probe("new Uint32Array(8193);");
+}
+
 fn assert_host_quota(source: &str) {
     let error = run_outcome(source).expect_err("the owned byte quota must be fatal");
     assert!(

@@ -6545,8 +6545,9 @@ impl ConstructRoute {
     /// exactly when every actual is a literal the route cannot reject, so its
     /// `Err` branch is unreachable. Anything unprovable (variable, expression,
     /// negative or out-of-range literal) keeps the channel, and TypedArray
-    /// never proves: its admitted actual domain is an ArrayBuffer object, so
-    /// even zero actuals and numeric literals answer the guest `Err`.
+    /// never proves: an object first actual may be a kind-7 backing, a real
+    /// array or an array-like, and a non-object one is an owned length or a
+    /// refusal, so even zero actuals answer the guest `Err`.
     pub(super) fn needs_guest_throw(&self, construct: &ast::NewExpr) -> bool {
         self.may_return_guest_err() && !self.actuals_are_proven_safe(construct)
     }
@@ -6568,11 +6569,9 @@ impl ConstructRoute {
                 [arg] => proven_count(&arg.expr).is_some(),
                 _ => false,
             },
-            // The admitted TypedArray constructor still answers a guest `Err`
-            // for some actuals: Uint8Array rejects a negative or oversized
-            // owned length and the other eight classes reject every numeric
-            // actual (prelude/typed_array.rs). No shape makes the `Err` branch
-            // unreachable, so the nine element classes always keep the channel.
+            // All nine TypedArray classes can return guest `Err` for invalid
+            // indices or unsupported object brands. Keep the Script channel
+            // conservatively; fatal backing quota is classified separately.
             Self::TypedArray { .. } => false,
             Self::Object { .. }
             | Self::Error
@@ -6586,8 +6585,8 @@ impl ConstructRoute {
 
 /// The largest element count every guest construction route admits: the Array
 /// length bound (1_073_741_823) and the ArrayBuffer byte budget
-/// (`BYTES_MAX_LENGTH`, 32_768) are both above it. TypedArray does not use
-/// this proof: its admitted actual is an ArrayBuffer object, never a count.
+/// (`BYTES_MAX_LENGTH`, 32_768) are both above it. TypedArray keeps the
+/// Script error channel independently of the byte-quota proof.
 const PROVEN_COUNT_MAX: f64 = 4_096.0;
 
 /// A parenthesized non-negative integer numeric literal inside every guest
@@ -6659,7 +6658,11 @@ fn construct_quota(
         }
         ConstructRoute::TypedArray { element, .. } => element
             .owned_length_quota_site()
-            .filter(|_| first_actual_may_reach_byte_quota(construct, element.width(), lower, scope))
+            // Unknown actuals include real arrays, whose copied length is
+            // subject to the same byte budget as an owned numeric length.
+            .filter(|_| {
+                first_actual_may_reach_byte_quota(construct, element.width(), lower, scope)
+            })
             .map_or(ConstructQuota::None, ConstructQuota::OwnedTypedArray),
         _ => ConstructQuota::None,
     }
@@ -7062,6 +7065,7 @@ fn validate_new_expr(
             // the backing prototype pair and its `byteLength` getter, even
             // when the source never spells `ArrayBuffer` itself. Merely
             // reading the constructor name does not reach this walk.
+            // Real-array copies allocate backing with the same prototype.
             if element.owned_length_quota_site().is_some() {
                 lower.needs_ordinary_realm.set(true);
                 lower.array_buffer_used.set(true);
