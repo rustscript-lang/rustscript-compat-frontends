@@ -7306,6 +7306,45 @@ fn seal_draft(
     })
 }
 
+#[cfg(test)]
+#[test]
+fn emission_reports_missing_retained_metatable() {
+    let catalog = crate::host_owner::catalog().expect("canonical Lua catalog");
+    for (source, fresh, missing) in [
+        (
+            include_str!(
+                "../../../tests/fixtures/luajit/strict-userdata/finalizer-metatable-read.lua"
+            ),
+            false,
+            "sealed read requires retained metatable",
+        ),
+        (
+            include_str!(
+                "../../../tests/fixtures/luajit/strict-userdata/finalizer-settled-fresh-handoff.lua"
+            ),
+            true,
+            "sealed fresh requires retained metatable",
+        ),
+    ] {
+        let mut plan = seal_source(source, &catalog).expect("original source seals");
+        let Some(CallablePlan::UserdataFinalizer(_, _, install)) = &mut plan.callable else {
+            panic!("expected a finalizer plan");
+        };
+        assert!(install.retained_metatable.take().is_some());
+        // Isolate the fresh path from the earlier read check.
+        if fresh {
+            assert!(install.fresh.is_some());
+            install.read_metatable = None;
+        } else {
+            assert!(install.read_metatable.is_some());
+        }
+        assert_eq!(
+            super::emit::emit(&plan).err(),
+            Some(super::emit::EmitError::TargetShapeMismatch(missing))
+        );
+    }
+}
+
 // Test-only mutation API. These are the only escapes, they exist only in test
 // builds, and none of them can produce a sealed plan: a corrupted draft is
 // still a draft that `emit` cannot accept.

@@ -465,7 +465,9 @@ impl<'a> Emitter<'a> {
                     }
                 }
                 if let Some((call, span)) = install.read_metatable {
-                    let keep = retained_metatable.expect("sealed read requires retained metatable");
+                    let keep = retained_metatable.ok_or(EmitError::TargetShapeMismatch(
+                        "sealed read requires retained metatable",
+                    ))?;
                     let expr = self.call_expr(
                         self.call(call)?,
                         vec![Expr::Var(keep), Expr::Float(1.0)],
@@ -478,8 +480,9 @@ impl<'a> Emitter<'a> {
                     self.instructions += 1;
                 }
                 if let Some(fresh) = &install.fresh {
-                    let keep =
-                        retained_metatable.expect("sealed fresh requires retained metatable");
+                    let keep = retained_metatable.ok_or(EmitError::TargetShapeMismatch(
+                        "sealed fresh requires retained metatable",
+                    ))?;
                     let alloc = self.call_expr(
                         self.call(fresh.alloc.0)?,
                         vec![
