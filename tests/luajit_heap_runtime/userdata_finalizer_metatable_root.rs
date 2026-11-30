@@ -80,8 +80,8 @@ fn cli_returns_original_userdata_or_nil_after_collection() {
 fn read_vmbc_uses_the_same_guest_keeper_and_a_private_typed_import() {
     let canonical = host_owner::catalog().unwrap();
     let private = host_owner::finalizer_read_catalog().unwrap();
-    assert_eq!(canonical.functions().len(), 19);
-    assert_eq!(canonical.fingerprint().as_u64(), 0x2f89_4b61_23e0_0750);
+    assert_eq!(canonical.functions().len(), 20);
+    assert_eq!(canonical.fingerprint().as_u64(), 0xcb5d_5687_381f_f135);
     assert_ne!(private.fingerprint(), canonical.fingerprint());
     let expected = HostImportSchema::from_function(
         &private,

@@ -540,10 +540,11 @@ enum Op {
     AllocFreshFinalizerUserdata,
     ClearRetainedFinalizerEdge,
     SelectFreshFinalizer,
+    CollectCount,
 }
 
 impl Op {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::NewTable,
         Self::SetEdge,
         Self::SetMetatable,
@@ -563,6 +564,7 @@ impl Op {
         Self::CompleteRootedFinalizer,
         Self::RetireRootedFinalizer,
         Self::GetRootedFinalizerMetatable,
+        Self::CollectCount,
     ];
 
     fn name(self) -> &'static str {
@@ -590,6 +592,7 @@ impl Op {
             Self::AllocFreshFinalizerUserdata => FINALIZER_FRESH_ALLOC,
             Self::ClearRetainedFinalizerEdge => FINALIZER_FRESH_CLEAR,
             Self::SelectFreshFinalizer => FINALIZER_FRESH_SELECT,
+            Self::CollectCount => "lua_internal::count",
         }
     }
 
@@ -617,6 +620,7 @@ impl Op {
             ),
             Self::SetMetatable => (&[("owner", Unknown), ("metatable", Unknown)], Unknown),
             Self::Collect => (&[("roots", Unknown)], Float),
+            Self::CollectCount => (&[], Float),
             Self::RawLen => (&[("value", Unknown)], Float),
             Self::ReturnScalar => (&[("value", Unknown)], Unknown),
             Self::RawGetObject => (&[("owner", Unknown), ("key", Unknown)], Unknown),
@@ -781,6 +785,7 @@ impl HostOwnedFunction for Adapter {
             (Op::SetEdge, [from, key, to]) => set_edge(&mut host, from, key, to)?,
             (Op::SetMetatable, [owner, metatable]) => set_metatable(&mut host, owner, metatable)?,
             (Op::Collect, [roots]) => collect(&mut host, roots, collection)?,
+            (Op::CollectCount, []) => collect_count(&host)?,
             (Op::RawLen, [value]) => raw_len(&host, value)?,
             (Op::RawGetObject, [owner, key]) => raw_get_object(&host, owner, key)?,
             (Op::NextIsEmpty, [owner]) => next_is_empty(&host, owner)?,
@@ -4153,6 +4158,10 @@ fn raw_len(host: &HostContext<'_>, value: &Value) -> Result<Value, VmError> {
         }
     };
     Ok(Value::Float(length))
+}
+
+fn collect_count(host: &HostContext<'_>) -> Result<Value, VmError> {
+    Ok(Value::Float(checked_heap(host)?.logical_kib()))
 }
 
 fn collect(

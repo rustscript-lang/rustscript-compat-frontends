@@ -12,7 +12,7 @@ use vm::{
     OpCode, OwnedHostCall, Program, Value, ValueType, Vm, VmError,
 };
 
-const NAMES: [&str; 19] = [
+const NAMES: [&str; 20] = [
     "lua_internal::new_table",
     "lua_internal::set_edge",
     "lua_internal::set_metatable",
@@ -32,6 +32,7 @@ const NAMES: [&str; 19] = [
     "lua_internal::complete_rooted_finalizer",
     "lua_internal::retire_rooted_finalizer",
     "lua_internal::get_rooted_finalizer_metatable",
+    "lua_internal::count",
 ];
 const NEW_TABLE: u16 = 0;
 const EDGE: u16 = 1;
@@ -52,7 +53,8 @@ const ISSUE_ROOTED: u16 = 15;
 const COMPLETE_ROOTED: u16 = 16;
 const RETIRE_ROOTED: u16 = 17;
 const GET_ROOTED_METATABLE: u16 = 18;
-const ARITIES: [u8; 19] = [0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3, 1, 1, 1, 1, 2, 1, 1];
+const COUNT: u16 = 19;
+const ARITIES: [u8; 20] = [0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3, 1, 1, 1, 1, 2, 1, 1, 0];
 
 fn manifest() -> HostApiCatalog {
     use HostTypeSchema::{Bool, Bytes, Callable, Float, Null, Unknown};
@@ -132,6 +134,7 @@ fn manifest() -> HostApiCatalog {
         ),
         (RETIRE_ROOTED, &[("id", Float)][..], Null),
         (GET_ROOTED_METATABLE, &[("id", Float)][..], Unknown),
+        (COUNT, &[][..], Float),
     ] {
         builder.function(HostFunctionSchema::with_return(
             NAMES[usize::from(index)],
@@ -216,7 +219,7 @@ impl Code {
                     name: (*name).into(),
                     arity: ARITIES[i],
                     return_type: match i as u16 {
-                        COLLECT | LEN | COLLECT_PENDING => ValueType::Float,
+                        COLLECT | LEN | COLLECT_PENDING | COUNT => ValueType::Float,
                         NEXT_IS_EMPTY | EQUAL_USERDATA => ValueType::Bool,
                         ALLOC_USERDATA | STORE_USERDATA | INSTALL_GC | ALLOC_FINALIZABLE
                         | FINISH_HANDOFF => ValueType::Null,
@@ -553,6 +556,42 @@ fn rooted_metatable_getter_refuses_root_without_dispatch() {
 }
 
 #[test]
+fn count_reads_logical_kib_without_collecting() {
+    let mut without_count = Code::default();
+    without_count.table(0);
+    named_scalar(&mut without_count, 0, "sample", Value::string("extra"));
+    let before = snapshot(&mut run(without_count));
+
+    let mut code = Code::default();
+    code.host(COUNT);
+    code.table(0);
+    named_scalar(&mut code, 0, "sample", Value::string("x"));
+    code.host(COUNT);
+    named_scalar(&mut code, 0, "sample", Value::string("extra"));
+    code.host(COUNT);
+
+    let mut vm = Vm::new(code.program(true));
+    registry().bind_vm_cached(&mut vm).unwrap();
+    assert!(vm.host_context().scope_state::<LuaHeap>().is_none());
+    assert_eq!(vm.run().unwrap(), vm::VmStatus::Halted);
+    let logical_bytes = vm
+        .host_context()
+        .scope_state::<LuaHeap>()
+        .unwrap()
+        .logical_bytes();
+    assert!(logical_bytes > 4);
+    assert_eq!(
+        vm.stack(),
+        &[
+            Value::Float(0.0),
+            Value::Float((logical_bytes - 4) as f64 / 1024.0),
+            Value::Float(logical_bytes as f64 / 1024.0),
+        ]
+    );
+    assert_eq!(snapshot(&mut vm), before);
+}
+
+#[test]
 fn sealed_catalog_inventory_matches_manifest() {
     let expected = manifest();
     let actual = &catalog().unwrap();
@@ -564,7 +603,7 @@ fn sealed_catalog_inventory_matches_manifest() {
     assert_eq!(actual.functions(), expected.functions());
     assert_eq!(actual.resources(), expected.resources());
     assert_eq!(actual.fingerprint(), expected.fingerprint());
-    assert_eq!(actual.fingerprint().as_u64(), 0x2f89_4b61_23e0_0750);
+    assert_eq!(actual.fingerprint().as_u64(), 0xcb5d_5687_381f_f135);
     assert_eq!(
         actual
             .functions()
@@ -607,7 +646,7 @@ fn sealed_catalog_inventory_matches_manifest() {
     assert!(pd_vm_compat_frontends::register_lua_hosts(&mut registry).is_err());
     registry
         .bind_vm_cached(&mut exact)
-        .expect("bind all nineteen independently declared schemas");
+        .expect("bind all twenty independently declared schemas");
     let mut changed = Code::default().program(true);
     let mut schemas = changed
         .host_import_schemas()

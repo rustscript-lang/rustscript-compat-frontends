@@ -48,7 +48,7 @@ fn shared_table_vmbc_preserves_handoff_imports() {
     let schema = program.host_import_schemas()[8].as_ref().unwrap();
     assert_eq!(schema.name, import.name);
     assert_eq!(schema.return_type, HostTypeSchema::Unknown);
-    assert_eq!(schema.fingerprint.as_u64(), 0x2f89_4b61_23e0_0750);
+    assert_eq!(schema.fingerprint.as_u64(), 0xcb5d_5687_381f_f135);
     assert_eq!(
         schema
             .params
