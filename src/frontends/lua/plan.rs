@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use vm::{HostApiCatalog, HostFunctionSchema, HostImportSchema, HostTypeSchema};
 
 use super::analysis::{self, AdmittedUnit, PhysicalMap};
-use super::{ast, resolve};
+use super::{ast, lexer, resolve};
 
 #[path = "plan/number_read.rs"]
 mod number_read;
@@ -770,6 +770,44 @@ impl SiteDecision {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct NumericListItem {
+    pub span: ast::Span,
+    pub value: f64,
+    pub edge: HostCallId,
+}
+
+/// The implicit key is the item's one-based position; it has the same
+/// source span as the literal and is never a separate source node.
+pub(super) fn numeric_list_entries(
+    items: &[NumericListItem],
+) -> impl Iterator<Item = (f64, &NumericListItem)> {
+    (1_u32..).map(f64::from).zip(items)
+}
+
+const NUMERIC_LIST_ITEM: &str = "numeric list item must be a finite decimal number literal";
+const NUMERIC_LIST_TRAILING: &str = "numeric list constructor has a trailing separator";
+const NUMERIC_LIST_POSITION: &str = "numeric list constructor requires a table local initializer";
+
+fn trailing_list_separator(
+    unit: &Unit<'_>,
+    last: ast::Span,
+    table: ast::Span,
+) -> Option<ast::Span> {
+    // The general parser accepts trailing separators and does not retain them.
+    // Lex the gap so a comma inside a comment is not treated as a separator.
+    let tail = unit.text(ast::Span {
+        start: last.end,
+        end: table.end,
+    });
+    let tokens = lexer::lex(tail.as_bytes()).ok()?.tokens;
+    let token = tokens.first()?;
+    matches!(token.kind, lexer::Tok::Char(b',' | b';')).then(|| ast::Span {
+        start: last.end + token.span.start,
+        end: last.end + token.span.end,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum ExprPlan {
     AllocUserdataLocal {
         span: ast::Span,
@@ -800,6 +838,11 @@ pub enum ExprPlan {
     Table {
         span: ast::Span,
         alloc: HostCallId,
+    },
+    NumericList {
+        span: ast::Span,
+        alloc: HostCallId,
+        items: Vec<NumericListItem>,
     },
     String {
         span: ast::Span,
@@ -867,6 +910,7 @@ impl ExprPlan {
             | Self::UserdataNumberIndex { span, .. }
             | Self::ReadNumber { span, .. }
             | Self::Table { span, .. }
+            | Self::NumericList { span, .. }
             | Self::String { span, .. }
             | Self::Number { span, .. }
             | Self::BinaryAdd { span, .. }
@@ -883,7 +927,7 @@ impl ExprPlan {
 
     fn kind(&self) -> NodeKind {
         match self {
-            Self::Table { .. } => NodeKind::ExprTable,
+            Self::Table { .. } | Self::NumericList { .. } => NodeKind::ExprTable,
             Self::String { value, .. } => NodeKind::ExprString(value.as_bytes().to_vec()),
             Self::Number { value, .. } => NodeKind::ExprNumber(value.to_bits()),
             Self::BinaryAdd { .. } => NodeKind::ExprBinaryAdd,
@@ -2297,7 +2341,13 @@ impl<'a, 'u> Planner<'a, 'u> {
                 if name.const_binding {
                     return Err(self.unsupported_stmt(name.name.span, "const local"));
                 }
-                let value = self.plan_local_initializer(&values.exprs[0])?;
+                let initializer = &values.exprs[0];
+                let value = match initializer {
+                    ast::Expr::Table { span, fields } if !fields.is_empty() => {
+                        self.plan_numeric_list(*span, fields)?
+                    }
+                    _ => self.plan_local_initializer(initializer)?,
+                };
                 self.add_plan_node(*span)?;
                 let kind = binding_kind_for(&value).ok_or_else(|| {
                     // No planner admission reaches here: `plan_local_initializer`
@@ -2952,6 +3002,61 @@ impl<'a, 'u> Planner<'a, 'u> {
             table: Box::new(table),
             key: Box::new(key),
         })
+    }
+
+    fn plan_numeric_list(
+        &mut self,
+        span: ast::Span,
+        fields: &[ast::Field],
+    ) -> Result<ExprPlan, PlanError> {
+        self.add_ast(span)?;
+        self.add_plan_node(span)?;
+        // Charge the expanded constructor as one setup block and one setup
+        // instruction, beyond the declaration and the individual writes.
+        self.budget.add_block(self.profile.caps, span, self.unit)?;
+        self.add_instruction(span)?;
+        let alloc = self.compiler_call(CompilerOp::NewTable, span)?;
+        let mut items = Vec::new();
+        for field in fields {
+            let (item_span, literal) = match field {
+                ast::Field::Item { span, value } => (*span, value),
+                ast::Field::Name { span, .. } | ast::Field::Index { span, .. } => {
+                    return Err(self.unsupported_expr(*span, NUMERIC_LIST_ITEM));
+                }
+            };
+            let ast::Expr::Number {
+                raw,
+                kind: ast::NumberKind::Integer | ast::NumberKind::Float,
+                ..
+            } = literal
+            else {
+                return Err(self.unsupported_expr(item_span, NUMERIC_LIST_ITEM));
+            };
+            let value = raw
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| self.unsupported_expr(item_span, NUMERIC_LIST_ITEM))?;
+            // The field wrapper and its literal both belong to the ledger.
+            for node in [item_span, literal.span()] {
+                self.add_ast(node)?;
+                self.add_plan_node(node)?;
+            }
+            self.add_instruction(item_span)?;
+            let edge = self.compiler_call(CompilerOp::SetEdge, item_span)?;
+            items.push(NumericListItem {
+                span: item_span,
+                value,
+                edge,
+            });
+        }
+        if let Some(separator) = items
+            .last()
+            .and_then(|item| trailing_list_separator(self.unit, item.span, span))
+        {
+            return Err(self.unsupported_expr(separator, NUMERIC_LIST_TRAILING));
+        }
+        Ok(ExprPlan::NumericList { span, alloc, items })
     }
 
     fn plan_table_literal(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
@@ -4533,6 +4638,12 @@ fn plan_expr_shape(
 ) -> Result<(), PlanError> {
     out.push((expr.kind(), expr.span()));
     match expr {
+        ExprPlan::NumericList { items, .. } => {
+            for item in items {
+                out.push((NodeKind::FieldItem, item.span));
+                out.push((NodeKind::ExprNumber(item.value.to_bits()), item.span));
+            }
+        }
         ExprPlan::AllocUserdataLocal {
             callee_span,
             arg_span,
@@ -4755,7 +4866,7 @@ fn validate_bindings(
 /// variant must be classified here, not fall into a wildcard.
 fn binding_kind_for(value: &ExprPlan) -> Option<BindingKindPlan> {
     match value {
-        ExprPlan::Table { .. } => Some(BindingKindPlan::TableLocal),
+        ExprPlan::Table { .. } | ExprPlan::NumericList { .. } => Some(BindingKindPlan::TableLocal),
         ExprPlan::AllocUserdataLocal { .. } => Some(BindingKindPlan::UserdataLocal),
         ExprPlan::Number { .. }
         | ExprPlan::BinaryAdd { .. }
@@ -4792,6 +4903,7 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
         // `binding_kind_for` answers `Some` for these, so the planner never
         // asks for a refusal. They are listed to keep the match total.
         ExprPlan::Table { .. }
+        | ExprPlan::NumericList { .. }
         | ExprPlan::AllocUserdataLocal { .. }
         | ExprPlan::String { .. }
         | ExprPlan::Number { .. }
@@ -5086,6 +5198,14 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
             validate_expr(unit, draft, lhs)?;
             validate_expr(unit, draft, rhs)
         }
+        ExprPlan::NumericList { span, .. } => Err(error(
+            unit,
+            Phase::Validate,
+            *span,
+            PlanErrorKind::UnsupportedExpression {
+                shape: NUMERIC_LIST_POSITION,
+            },
+        )),
         ExprPlan::Table { .. }
         | ExprPlan::String { .. }
         | ExprPlan::Number { .. }
@@ -5138,7 +5258,7 @@ enum ExprClass {
 
 fn expr_class(bindings: &[BindingPlan], expr: &ExprPlan) -> Option<ExprClass> {
     match expr {
-        ExprPlan::Table { .. } => Some(ExprClass::Table),
+        ExprPlan::Table { .. } | ExprPlan::NumericList { .. } => Some(ExprClass::Table),
         ExprPlan::Number { .. }
         | ExprPlan::BinaryAdd { .. }
         | ExprPlan::BinarySub { .. }
@@ -5514,6 +5634,30 @@ fn validate_block_exprs(
 ) -> Result<(), PlanError> {
     for stmt in &block.stmts {
         match stmt {
+            PlanStmt::Local {
+                value: ExprPlan::NumericList { span, items, .. },
+                ..
+            } => {
+                let refuse = |span, shape| {
+                    error(
+                        unit,
+                        Phase::Validate,
+                        span,
+                        PlanErrorKind::UnsupportedExpression { shape },
+                    )
+                };
+                let last = items
+                    .last()
+                    .ok_or_else(|| refuse(*span, NUMERIC_LIST_ITEM))?;
+                for item in items {
+                    if !item.value.is_finite() {
+                        return Err(refuse(item.span, NUMERIC_LIST_ITEM));
+                    }
+                }
+                if let Some(separator) = trailing_list_separator(unit, last.span, *span) {
+                    return Err(refuse(separator, NUMERIC_LIST_TRAILING));
+                }
+            }
             PlanStmt::Local { value, .. } => validate_local_value(unit, draft, value)?,
             PlanStmt::Assign { target, value, .. } => {
                 // The receiver first: a scalar or userdata handle faults before
@@ -5944,6 +6088,7 @@ fn validate_site_references(
                 visit(unit, draft, rhs, counts)
             }
             ExprPlan::Table { .. }
+            | ExprPlan::NumericList { .. }
             | ExprPlan::String { .. }
             | ExprPlan::Number { .. }
             | ExprPlan::Bool { .. }
@@ -6689,6 +6834,29 @@ fn mark_block_calls(
     for stmt in &block.stmts {
         match stmt {
             PlanStmt::Local {
+                value: ExprPlan::NumericList { alloc, span, items },
+                ..
+            } => {
+                mark_call(
+                    unit,
+                    draft,
+                    next,
+                    *alloc,
+                    HostOrigin::Compiler(CompilerOp::NewTable),
+                    *span,
+                )?;
+                for item in items {
+                    mark_call(
+                        unit,
+                        draft,
+                        next,
+                        item.edge,
+                        HostOrigin::Compiler(CompilerOp::SetEdge),
+                        item.span,
+                    )?;
+                }
+            }
+            PlanStmt::Local {
                 value: ExprPlan::Table { alloc, span },
                 ..
             } => {
@@ -7012,6 +7180,10 @@ fn count_blocks(block: &BlockPlan) -> u32 {
         .stmts
         .iter()
         .map(|stmt| match stmt {
+            PlanStmt::Local {
+                value: ExprPlan::NumericList { .. },
+                ..
+            } => 1,
             PlanStmt::Do { block, .. } => 1 + count_blocks(block),
             PlanStmt::If {
                 body, else_body, ..
@@ -7034,6 +7206,10 @@ fn count_instructions(block: &BlockPlan, sites: &[SitePlan]) -> u32 {
         .stmts
         .iter()
         .map(|stmt| match stmt {
+            PlanStmt::Local {
+                value: ExprPlan::NumericList { items, .. },
+                ..
+            } => 2_u32.saturating_add(u32::try_from(items.len()).unwrap_or(u32::MAX)),
             PlanStmt::Local { .. }
             | PlanStmt::Assign { .. }
             | PlanStmt::SetLocal { .. }

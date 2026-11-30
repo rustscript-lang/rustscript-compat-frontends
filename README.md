@@ -46,9 +46,9 @@ pd-vm-compat-run fmt --check examples/example.js  # fmt is JavaScript/RustScript
 
 The Lua CLI accepts a narrow strict subset, including the weak-table example above.
 `examples/example.lua` and `examples/example_complex.lua` use constructs outside the
-subset today — arithmetic, local reassignment, index reads, non-empty constructors,
-`else`, `while`, `repeat`, `for`, `goto`, method calls and `require` — and the strict
-CLI refuses them. Strict Lua VMBC emission is qualified:
+subset today, and the strict CLI refuses those constructs. A non-empty table
+constructor is admitted only as a local initializer containing finite decimal
+number literals, for example `local t = {1, 2, 3}`. Strict Lua VMBC emission is qualified:
 `pd-vm-compat-run --emit-vmbc <out> <source.lua>` writes a v13 artifact that keeps its
 import schemas and source metadata, and the binary's `--help` lists the flag. Replay is
 qualified only as a refusal: nothing on this binary executes a `.vmbc`, and

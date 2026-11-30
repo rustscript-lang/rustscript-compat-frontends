@@ -949,10 +949,14 @@ impl<'a> Emitter<'a> {
                 binding,
                 value,
             } => {
-                let expr = if let ExprPlan::AllocUserdataLocal { alloc, .. } = value {
-                    self.call_expr(self.call(*alloc)?, vec![binding_literal(*binding)], None)?
-                } else {
-                    self.emit_expr(value)?
+                let expr = match value {
+                    ExprPlan::AllocUserdataLocal { alloc, .. } => {
+                        self.call_expr(self.call(*alloc)?, vec![binding_literal(*binding)], None)?
+                    }
+                    ExprPlan::NumericList { alloc, .. } => {
+                        self.call_expr(self.call(*alloc)?, Vec::new(), None)?
+                    }
+                    _ => self.emit_expr(value)?,
                 };
                 let index = self.declare_slot(*binding)?;
                 self.stmts.push(Stmt::Let {
@@ -962,6 +966,28 @@ impl<'a> Emitter<'a> {
                     line: self.line(*span)?,
                 });
                 self.instructions = self.instructions.saturating_add(1);
+                if let ExprPlan::NumericList { items, .. } = value {
+                    // Match the planner's setup charge. The allocation above
+                    // already installed the table in its final source slot.
+                    self.instructions = self.instructions.saturating_add(1);
+                    for (key, item) in super::plan::numeric_list_entries(items) {
+                        let expr = self.call_expr(
+                            self.call(item.edge)?,
+                            vec![Expr::Var(index), Expr::Float(key), Expr::Float(item.value)],
+                            None,
+                        )?;
+                        // SetEdge returns the same issued table. Store it
+                        // back so no result is left on the guest stack and
+                        // the constructor needs no discard local.
+                        self.stmts.push(Stmt::Assign {
+                            kind: AssignmentKind::Set,
+                            index,
+                            expr,
+                            line: self.line(item.span)?,
+                        });
+                        self.instructions = self.instructions.saturating_add(1);
+                    }
+                }
             }
             PlanStmt::Assign {
                 span,
@@ -1094,6 +1120,9 @@ impl<'a> Emitter<'a> {
                 let args = vec![self.emit_expr(table)?, self.emit_expr(key)?];
                 self.call_expr(self.call(*call)?, args, None)
             }
+            ExprPlan::NumericList { .. } => Err(EmitError::TargetShapeMismatch(
+                "a numeric list requires a local declaration",
+            )),
             ExprPlan::Table { alloc, .. } => {
                 let call = self.call(*alloc)?;
                 self.call_expr(call, Vec::new(), None)

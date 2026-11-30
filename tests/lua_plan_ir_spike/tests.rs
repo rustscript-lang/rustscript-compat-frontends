@@ -1028,6 +1028,64 @@ fn bounded_while_index_write_runs_in_source_order() {
 }
 
 #[test]
+fn numeric_list_constructor_emits_ordered_numeric_writes() {
+    let declaration = "local t = {1, 2, 3}";
+    let plan = planned(declaration);
+    let budget = plan.budget();
+    assert_eq!((budget.blocks, budget.bindings, budget.locals), (1, 1, 1));
+    assert_eq!((budget.ast_nodes, budget.plan_nodes), (8, 8));
+    assert_eq!((budget.instructions, budget.call_sites, budget.host_calls), (5, 0, 4));
+    let [alloc, writes @ ..] = plan.calls() else { panic!("missing allocation") };
+    assert_eq!(alloc.origin, plan::HostOrigin::Compiler(plan::CompilerOp::NewTable));
+    for (write, item) in writes.iter().zip(["1", "2", "3"]) {
+        assert_eq!(write.origin, plan::HostOrigin::Compiler(plan::CompilerOp::SetEdge));
+        let start = span_of(declaration, item);
+        assert_eq!((write.span.start, write.span.end), (start, start + 1));
+    }
+    let source = format!("{declaration}\nreturn rawlen(t)");
+    let program = compile_source(&source);
+    assert_eq!(program.imports.iter().map(|import| import.name.as_str()).collect::<Vec<_>>(),
+        [catalogs::NEW_TABLE, catalogs::SET_EDGE, catalogs::RAW_LEN, catalogs::RETURN_SCALAR]);
+    let instructions = decode_vmbc(&program.code);
+    let calls = instructions.iter().filter(|(_, op, _)| *op == vm::OpCode::Call)
+        .map(|(_, _, args)| (call_import(args), args[2])).collect::<Vec<_>>();
+    assert_eq!(calls, [(0, 0), (1, 3), (1, 3), (1, 3), (2, 1), (3, 1)]);
+    let mut vm = bind_program(program, LuaCollection::Enabled);
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.stack(), &[Value::Float(3.0)]);
+}
+
+#[test]
+fn numeric_list_constructor_refuses_unsupported_fields_and_positions() {
+    for (source, refused) in [
+        ("local t = {1, field = 2}", "field = 2"),
+        ("local t = {1, [2] = 3}", "2] = 3"),
+        ("local t = {1, 'two'}", "'two'"),
+        ("local t = {1, {2}}", "{2}"),
+        ("local t = {1, f()}", "f()"),
+        ("local n = 2\nlocal t = {1, n}", "n"),
+        ("local t = {1, 1 + 1}", "1 + 1"),
+        ("local t = {1, 1e999}", "1e999"),
+        ("local t = {1, 0x2}", "0x2"),
+        ("local t = {1,}", ","),
+        ("local t = {1;}", ";"),
+        ("local t = {}\nt.field = {1, 2}", "{1, 2}"),
+        ("return {1, 2}", "{1, 2}"),
+        ("return rawlen({1, 2})", "{1, 2}"),
+    ] {
+        let error = plan_error(source);
+        let start = u32::try_from(source.rfind(refused).unwrap()).unwrap();
+        let end = start + u32::try_from(refused.len()).unwrap();
+        assert_eq!(error.phase, Phase::Plan, "{source}: {error}");
+        assert_eq!((error.span.start, error.span.end), (start, end), "{source}: {error}");
+    }
+    let hole = "local t = {1,,2}";
+    let error = plan::analyze(hole).expect_err("hole must fail parsing");
+    assert_eq!(error.phase, Phase::Analyze);
+    assert_eq!(error.span.start, span_of(hole, ",,") + 1);
+}
+
+#[test]
 fn numeric_table_read_binds_a_number() {
     let source = "local t = {}\nt[1] = 6\nlocal n = t[1.0]\nn = t[1]\nreturn n\n";
     assert_eq!(run_value(source), Value::Float(6.0));
