@@ -5138,7 +5138,10 @@ enum ExprClass {
 fn expr_class(bindings: &[BindingPlan], expr: &ExprPlan) -> Option<ExprClass> {
     match expr {
         ExprPlan::Table { .. } => Some(ExprClass::Table),
-        ExprPlan::Number { .. } => Some(ExprClass::Number),
+        ExprPlan::Number { .. }
+        | ExprPlan::BinaryAdd { .. }
+        | ExprPlan::BinarySub { .. }
+        | ExprPlan::ReadNumber { .. } => Some(ExprClass::Number),
         ExprPlan::String { .. } => Some(ExprClass::String),
         ExprPlan::Bool { .. } => Some(ExprClass::Bool),
         ExprPlan::Nil { .. } => Some(ExprClass::Nil),
@@ -5246,6 +5249,49 @@ fn edge_value_refusal(
             }
             _ => None,
         },
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn computed_numeric_keys_refuse_boolean_values() {
+    let span = ast::Span { start: 0, end: 0 };
+    let number = || Box::new(ExprPlan::Number { span, value: 1.0 });
+    let table = || {
+        Box::new(ExprPlan::Local {
+            span,
+            binding: 0,
+            use_span: span,
+        })
+    };
+    for key in [
+        ExprPlan::BinaryAdd {
+            span,
+            lhs: number(),
+            rhs: number(),
+        },
+        ExprPlan::BinarySub {
+            span,
+            lhs: number(),
+            rhs: number(),
+        },
+        ExprPlan::ReadNumber {
+            span,
+            table: table(),
+            key: number(),
+            call: 0,
+        },
+    ] {
+        let target = TargetPlan::Index {
+            span,
+            table: table(),
+            key: Box::new(key),
+        };
+        assert_eq!(
+            edge_value_refusal(&[], &target, &ExprPlan::Bool { span, value: true }),
+            Some("numeric key write does not admit a boolean"),
+            "{target:?}",
+        );
     }
 }
 

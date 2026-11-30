@@ -151,9 +151,6 @@ impl State {
     fn class(&self, expr: &ExprPlan) -> Option<ExprClass> {
         match expr {
             ExprPlan::Local { binding, .. } => self.locals[*binding],
-            ExprPlan::BinaryAdd { .. }
-            | ExprPlan::BinarySub { .. }
-            | ExprPlan::ReadNumber { .. } => Some(ExprClass::Number),
             _ => super::expr_class(&[], expr),
         }
     }
