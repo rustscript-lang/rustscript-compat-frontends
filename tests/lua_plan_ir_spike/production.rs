@@ -407,11 +407,6 @@ fn terminal_only_calls_name_their_rule_in_local_initializers() {
             "collectgarbage('count') requires a terminal return",
         ),
         (
-            "local t = {}; local k = 1; ",
-            "rawget(t, k)",
-            "rawget requires a terminal return",
-        ),
-        (
             "local t = {}; local u = newproxy(false); ",
             "rawequal(t[1], u)",
             "rawequal requires a terminal return",
@@ -427,6 +422,23 @@ fn terminal_only_calls_name_their_rule_in_local_initializers() {
             (start, start + call.len() as u32)
         );
     }
+}
+
+#[test]
+fn rawget_initializer_reports_the_unsupported_key() {
+    use super::{Phase, PlanErrorKind, catalog, plan};
+
+    let source = "local t = {}; local k = 1; local x = rawget(t, k)";
+    let error = plan::seal_source(source, &catalog()).unwrap_err();
+    let key = super::span_of(source, "k)");
+    assert_eq!(error.phase, Phase::Plan);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedCall {
+            shape: "a rawget string initializer requires a finite decimal literal key or a table local",
+        },
+    );
+    assert_eq!((error.span.start, error.span.end), (key, key + 1));
 }
 
 #[test]

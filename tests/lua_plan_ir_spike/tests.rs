@@ -1571,7 +1571,6 @@ fn rawget_string_local_refuses_unproved_keys_at_the_lookup() {
         ("local u = newproxy(false); t[1] = u", "1", "this key holds a non-string, non-number at the read"),
         ("local n = 0; if n < 1 then t[1] = 'maybe' end", "1", "not every path establishes a string at this key"),
         ("t[1] = 'old'; local n = 1; t[n] = nil", "1", "not every path establishes a string at this key"),
-        ("local n = 1; t[1] = 'old'", "n", "rawget requires a terminal return"),
         ("local m = {}; setmetatable(t, m); t[1] = 'old'", "1", "the read table may have had a metatable set"),
         ("local k = {}; local v = {}; t[k] = 'old'; t[k] = v", "k", "this key holds a non-string, non-number at the read"),
     ] {
@@ -1582,6 +1581,33 @@ fn rawget_string_local_refuses_unproved_keys_at_the_lookup() {
         assert_eq!(error.phase, Phase::Plan, "{source}");
         assert_eq!((error.span.start, error.span.end), (start, start + call.len() as u32), "{source}");
         assert_eq!(error.kind, PlanErrorKind::UnsupportedCall { shape }, "{source}");
+    }
+}
+
+#[test]
+fn rawget_string_local_refuses_a_numeric_local_key_even_with_a_string_entry() {
+    let source = "local t = {}; local n = 1; t[1] = 'old'; local s = rawget(t, n); return s";
+    let error = seal_refusal(source);
+    let key = span_of(source, "n)");
+    assert_eq!(error.phase, Phase::Plan);
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedCall {
+        shape: "a rawget string initializer requires a finite decimal literal key or a table local",
+    });
+    assert_eq!((error.span.start, error.span.end), (key, key + 1));
+}
+
+#[test]
+fn rawget_cannot_reassign_a_string_local() {
+    let prefix = "local t = {}; local k = {}; t[k] = 'old';";
+    for initializer in ["'literal'", "rawget(t, k)"] {
+        let source = format!("{prefix} local s = {initializer}\ns = rawget(t, k)");
+        let error = seal_refusal(&source);
+        let target = span_of(&source, "\ns = rawget(t, k)") + 1;
+        assert_eq!(error.phase, Phase::Plan);
+        assert_eq!(error.kind, PlanErrorKind::UnsupportedTarget {
+            shape: "string locals cannot be reassigned",
+        });
+        assert_eq!((error.span.start, error.span.end), (target, target + 1));
     }
 }
 
@@ -1821,7 +1847,7 @@ fn numeric_table_read_refuses_other_positions_and_non_number_targets() {
         ("return rawlen(t[1])", "t[1]", PlanErrorKind::UnsupportedExpression { shape: position }),
         ("t[2] = t[1]", "t[1]", PlanErrorKind::UnsupportedExpression { shape: position }),
         ("local x = g[1]", "g[1]", PlanErrorKind::UnsupportedExpression { shape: "a numeric table read requires a local initialized with {}" }),
-        ("local s = 'x'\ns = t[1]", "s = t[1]", PlanErrorKind::UnsupportedTarget { shape: "string local is not a number assignment target" }),
+        ("local s = 'x'\ns = t[1]", "s = t[1]", PlanErrorKind::UnsupportedTarget { shape: "string locals cannot be reassigned" }),
     ] {
         let prefix = "local t = {}\nt[1] = 1\n";
         let source = format!("{prefix}{tail}\n");
@@ -3617,7 +3643,7 @@ fn name_assignment_only_admits_a_decimal_number_literal_into_a_number_local() {
     for (source, shape) in [
         (
             "local s = \"x\"\ns = 1\n",
-            "string local is not a number assignment target",
+            "string locals cannot be reassigned",
         ),
         (
             "local b = true\nb = 1\n",

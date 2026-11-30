@@ -3138,20 +3138,22 @@ impl<'a, 'u> Planner<'a, 'u> {
                     (b"collectgarbage", [ast::Expr::String { bytes, .. }]) if bytes == b"count" => {
                         Some(COUNT_TERMINAL_RETURN)
                     }
-                    (b"rawget", [_, key]) => {
+                    (b"rawget", [_, key]) if self.allow_typed_table_reads => {
                         let object_local = self
                             .unit
                             .use_at(key.span())
                             .and_then(|site| site.binding)
                             .and_then(|id| self.bindings.get(id))
                             .is_some_and(|local| local.kind.is_table());
-                        if self.allow_typed_table_reads
-                            && (number_read::decimal_key(key).is_some() || object_local)
-                        {
+                        if number_read::decimal_key(key).is_some() || object_local {
                             return self.plan_call_expr(expr, SiteOrigin::LocalInitializer);
                         }
-                        Some(RAWGET_TERMINAL_RETURN)
+                        return Err(self.unsupported_call(
+                            key.span(),
+                            "a rawget string initializer requires a finite decimal literal key or a table local",
+                        ));
                     }
+                    (b"rawget", [_, _]) => Some(RAWGET_TERMINAL_RETURN),
                     (b"rawequal", [_, _]) => Some(RAWEQUAL_TERMINAL_RETURN),
                     _ => None,
                 };
@@ -3461,10 +3463,9 @@ impl<'a, 'u> Planner<'a, 'u> {
             }
             BindingKindPlan::ScalarLocal(ScalarClass::String)
             | BindingKindPlan::ProvenStringLocal => {
-                return Err(self.unsupported_target(
-                    target_span,
-                    "string local is not a number assignment target",
-                ));
+                return Err(
+                    self.unsupported_target(target_span, "string locals cannot be reassigned")
+                );
             }
             BindingKindPlan::ScalarLocal(ScalarClass::Bool) => {
                 return Err(self.unsupported_target(
