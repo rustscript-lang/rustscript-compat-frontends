@@ -5828,7 +5828,9 @@ enum HeldValue {
 
 fn initializer_class(value: &ExprPlan) -> HeldValue {
     match value {
-        ExprPlan::Table { .. } => HeldValue::Table,
+        // Both constructors establish a fresh table identity. A numeric list
+        // writes only numeric keys, so the object-key holds are unchanged.
+        ExprPlan::Table { .. } | ExprPlan::NumericList { .. } => HeldValue::Table,
         _ => HeldValue::Scalar,
     }
 }

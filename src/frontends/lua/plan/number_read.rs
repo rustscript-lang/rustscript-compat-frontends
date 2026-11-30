@@ -143,9 +143,15 @@ struct State {
 impl State {
     fn bind(&mut self, binding: BindingId, value: &ExprPlan) {
         self.locals[binding] = self.class(value);
-        // Facts belong to the previous table, not to the slot. A new table
-        // starts empty, and replacing it with a scalar also kills the facts.
-        self.tables[binding] = Table::default();
+        // Rebinding kills the previous table's facts. A numeric list then
+        // establishes only its own one-based keys on the fresh table.
+        let mut table = Table::default();
+        if let ExprPlan::NumericList { items, .. } = value {
+            for (key, _) in super::numeric_list_entries(items) {
+                table.entries.insert(key_bits(key), NUMBER);
+            }
+        }
+        self.tables[binding] = table;
     }
 
     fn class(&self, expr: &ExprPlan) -> Option<ExprClass> {

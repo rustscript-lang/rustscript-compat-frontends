@@ -1091,6 +1091,97 @@ fn numeric_table_read_binds_a_number() {
     assert_eq!(run_value(source), Value::Float(6.0));
 }
 
+#[test]
+fn numeric_list_seeds_exact_numeric_read_keys() {
+    let source = "local t = {1, 2, 3}; local x = t[2]; return x";
+    let program = compile_source(source);
+    let imports = program
+        .imports
+        .iter()
+        .map(|import| import.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        imports,
+        [
+            catalogs::NEW_TABLE,
+            catalogs::SET_EDGE,
+            NUMBER_READ_HOST,
+            catalogs::RETURN_SCALAR
+        ]
+    );
+    let instructions = decode_vmbc(&program.code);
+    let calls = instructions
+        .iter()
+        .filter(|(_, op, _)| *op == vm::OpCode::Call)
+        .map(|(_, _, args)| (call_import(args), args[2]))
+        .collect::<Vec<_>>();
+    assert_eq!(calls, [(0, 0), (1, 3), (1, 3), (1, 3), (2, 2), (3, 1)]);
+    let mut vm = bind_program(program, LuaCollection::Enabled);
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.stack(), &[Value::Float(2.0)]);
+    assert_eq!(
+        run_value(&source.replace("t[2]", "t[1]")),
+        Value::Float(1.0)
+    );
+    assert_eq!(
+        run_value(&source.replace("t[2]", "t[3]")),
+        Value::Float(3.0)
+    );
+
+    let missing = source.replace("t[2]", "t[4]");
+    let error = plan_error(&missing);
+    let start = span_of(&missing, "t[4]");
+    assert_eq!((error.span.start, error.span.end), (start, start + 4));
+    assert_eq!(error.phase, Phase::Plan);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedExpression {
+            shape: "this key is missing at the read"
+        }
+    );
+}
+
+#[test]
+fn numeric_list_constructor_read_respects_later_writes() {
+    let source = "local t = {1, 2, 3}\nt[2] = 8.5\nlocal x = t[2.0]\nreturn x";
+    assert_eq!(run_value(source), Value::Float(8.5));
+    for (write, shape) in [
+        ("nil", "this key is missing at the read"),
+        ("'x'", "this key holds a non-number at the read"),
+    ] {
+        let source = source.replace("8.5", write);
+        let error = plan_error(&source);
+        let start = span_of(&source, "t[2.0]");
+        assert_eq!((error.span.start, error.span.end), (start, start + 6));
+        assert_eq!(error.phase, Phase::Plan);
+        assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression { shape });
+    }
+}
+
+#[test]
+fn numeric_list_preserves_object_key_hold_summary() {
+    let source = "local t = {1, 2, 3}\nlocal key = {4}\nreturn rawget(t, key)";
+    assert_eq!(run_value(source), Value::Null);
+    let prefix = "local t = {1, 2, 3}\nlocal key = {}\nlocal value = {4}\nt[key] = value\n";
+    let live = format!("{prefix}return rawget(t, key)");
+    let unit = analyzed(&live);
+    let draft = plan::plan(&unit, &catalog(), profile()).unwrap();
+    let error = plan::validate_plan(&unit, &catalog(), profile(), draft).unwrap_err();
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!(error.span.start, span_of(&live, "rawget(t, key)"));
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedCall {
+            shape: "rawget key may hold a table value",
+        }
+    );
+    let overwritten = format!("{prefix}t[key] = 'visible'\nreturn rawget(t, key)");
+    assert_eq!(
+        run_value(&overwritten),
+        Value::String(Arc::new("visible".into()))
+    );
+}
+
 const NUMBER_READ_ARITHMETIC: &str = include_str!("../fixtures/luajit/strict-number-read/arithmetic.lua");
 const NUMBER_READ_FORWARDING: &str = include_str!("../fixtures/luajit/strict-number-read/anti-forwarding.lua");
 const NUMBER_READ_HOST: &str = "lua_internal::read_number";
