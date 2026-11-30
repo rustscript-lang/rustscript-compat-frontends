@@ -3965,10 +3965,11 @@ fn store_number_userdata(
 ///
 /// Lua compares identity, so two values of different types are unequal rather
 /// than an error. The admitted operand pair is one numeric index of a table
-/// local and one userdata local, and an admitted write can leave nil, a string,
-/// a table, or another userdata under that index. Each pair answers:
+/// local and one userdata local, and an admitted write can leave nil, a
+/// number, a string, a table, or another userdata under that index. Each pair
+/// answers:
 ///
-/// - no entry, a string, a table, a closure or a cell: `false`;
+/// - no entry, a number, a string, a table, a closure or a cell: `false`;
 /// - the same userdata identity: `true`;
 /// - a different userdata identity: `false`.
 ///
@@ -4017,17 +4018,14 @@ fn set_edge(
     // key has no arm, because there is no numeric-key bool writer to call.
     let write = match (key, class, to) {
         (Value::String(name), GuestClass::Table(target), _) => EdgeWrite::NamedTable(name, target),
-        (Value::String(name), _, Value::Bool(_) | Value::String(_) | Value::Null) => {
-            EdgeWrite::NamedScalar(name, to)
-        }
-        // The reserved mode field keeps its own arm. The heap parses a string
-        // mode and nothing else, so a number stored here is inert: the arm is
-        // the heap's own storage typing, not permission for a source form, and
-        // the planner refuses `t.__mode = <number>` for that reason.
-        (Value::String(name), _, Value::Float(_)) if name.as_ref() == "__mode" => {
-            EdgeWrite::NamedScalar(name, to)
-        }
-        (Value::String(name), _, Value::Float(_)) => EdgeWrite::NamedScalar(name, to),
+        // A number is an ordinary scalar at any named key. Under the reserved
+        // `__mode` name it is stored but never parsed, which disables weak
+        // mode exactly as Lua ignores a non-string mode.
+        (
+            Value::String(name),
+            _,
+            Value::Bool(_) | Value::String(_) | Value::Null | Value::Float(_),
+        ) => EdgeWrite::NamedScalar(name, to),
         (Value::Float(key), GuestClass::Table(target), _) => EdgeWrite::NumberTable(*key, target),
         (Value::Float(key), _, Value::String(_) | Value::Float(_)) => {
             EdgeWrite::NumberScalar(*key, to)

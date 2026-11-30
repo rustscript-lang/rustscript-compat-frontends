@@ -3795,16 +3795,6 @@ fn is_numeric_target(bindings: &[BindingPlan], target: &TargetPlan) -> bool {
         if is_table_local(bindings, table) && matches!(key.as_ref(), ExprPlan::Number { .. }))
 }
 
-/// The one named key a number is still refused under.
-///
-/// A number at a named key is stored and read back unchanged, so the value rule
-/// no longer refuses it anywhere. `__mode` is the exception because the heap
-/// parses a string mode and nothing else: `t.__mode = 1` stores a number some
-/// reader never parses, so the write asks for a weak mode and silently does not
-/// get one. The dispatcher keeps its arm for that field as the heap's own
-/// storage typing, not as permission for a source form.
-const WEAK_MODE_FIELD: &str = "__mode";
-
 /// The write forms `host_owner::set_edge` would fault on.
 ///
 /// The dispatcher keys a write by the runtime key value: a `Value::String`
@@ -3813,21 +3803,21 @@ const WEAK_MODE_FIELD: &str = "__mode";
 /// accepts a string, nil, number or live table target. A bool at a numeric key
 /// falls through to the dispatcher's last arm and faults with "edge target is
 /// not an admitted Lua value", so a plan that admitted it would be a sealed
-/// program the runtime rejects. The named-key rule has no such gap: it refuses
-/// only the reserved mode field, for the parser reason above.
+/// program the runtime rejects.
+///
+/// `__mode` has no exception in the value rule. A non-string mode is a legal
+/// Lua write that the mode reader ignores, which disables weak mode; refusing
+/// it would be stricter than the language, and accepting only some scalar
+/// classes there would make identical Lua semantics depend on the value class.
 ///
 /// A table-local index key is the object form and keeps the object arm's own
 /// rule, which the planner checks where it plans the key.
 fn edge_value_refusal(target: &TargetPlan, value: &ExprPlan) -> Option<&'static str> {
-    let number = matches!(value, ExprPlan::Number { .. });
     let boolean = matches!(value, ExprPlan::Bool { .. });
-    fn named_key(name: &str, number: bool) -> Option<&'static str> {
-        (number && name == WEAK_MODE_FIELD).then_some("named key write does not admit a number")
-    }
     match target {
-        TargetPlan::Field { name, .. } => named_key(name, number),
+        TargetPlan::Field { .. } => None,
         TargetPlan::Index { key, .. } => match key.as_ref() {
-            ExprPlan::String { value: name, .. } => named_key(name, number),
+            ExprPlan::String { .. } => None,
             ExprPlan::Number { .. } if boolean => {
                 Some("numeric key write does not admit a boolean")
             }

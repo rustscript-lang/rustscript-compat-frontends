@@ -2945,18 +2945,21 @@ impl LuaHeap {
 
     /// Writes a scalar into the same record and quota as a table edge.
     ///
-    /// Nil deletes that record. A string may occupy any direct field. A number
-    /// or boolean remains a field 0 value; only that key's string is `__mode`.
+    /// Nil deletes that record. Any direct field accepts the same scalar
+    /// classes as [`Self::set_named_scalar`]: nil, boolean, string or number.
+    /// The key is an internal field id, so the value class is not part of the
+    /// field; the reserved `__mode` meaning of field 0 belongs to the mode
+    /// reader, not to this writer.
     pub fn set_field_scalar(
         &mut self,
         from: TableRef,
         key: u32,
         value: Value,
     ) -> Result<(), HeapError> {
-        debug_assert!(
-            matches!(value, Value::Null | Value::String(_))
-                || (key == Self::MODE_FIELD && matches!(value, Value::Float(_) | Value::Bool(_)))
-        );
+        debug_assert!(matches!(
+            value,
+            Value::Null | Value::String(_) | Value::Bool(_) | Value::Float(_)
+        ));
         self.require_live(from)?;
         let key = EdgeKey::Field(key);
         if matches!(value, Value::Null) {
@@ -3037,8 +3040,8 @@ impl LuaHeap {
     /// The record is `EdgeValue::Scalar` and the readers return it unchanged,
     /// so the value class is not part of the key. A number under the reserved
     /// mode field is stored like any other scalar and is *not* a weak mode: the
-    /// mode reader parses a string only, which is why the planner refuses
-    /// `t.__mode = <number>` even though this writer stores it.
+    /// mode reader parses a string only, so a non-string mode is ignored as it
+    /// is in Lua. The planner admits that write for the same reason.
     pub fn set_named_scalar(
         &mut self,
         from: TableRef,

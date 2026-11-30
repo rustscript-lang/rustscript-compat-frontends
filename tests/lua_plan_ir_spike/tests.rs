@@ -2804,50 +2804,101 @@ fn rawequal_of_a_non_userdata_edge_answers_false() {
     }
 }
 
-/// The one named key a number is still refused under. A number at any other
-/// named key is now stored and read back unchanged; `__mode` is different
-/// because the heap parses a string mode and nothing else, so `t.__mode = 1`
-/// would store a number that no reader ever parses. The write asks for a weak
-/// mode and silently does not get one, and the pinned message stays the one the
-/// named-key rule used before numbers were admitted elsewhere.
+/// A weak-value table keeps a numeric entry across a real collection.
+///
+/// `sweep::value_dead` answers `false` for every `EdgeValue::Scalar`, so
+/// `sweep::decide` keeps the record: a number has no identity for the
+/// collector to lose, and `__mode = "v"` must not clear it. `rawlen` is the
+/// sequence reader this subset admits, and it skips a cursor gap, so a
+/// surviving border of 1 distinguishes a kept numeric value from a cleared
+/// one; `next` separately reports the same record as a guest key. The
+/// `rawequal` run reads the surviving number through the numeric-key reader
+/// and answers `false` instead of faulting on the scalar class.
 #[test]
-fn numeric_mode_write_is_refused_at_the_write_span() {
-    let source = "local t = {}\nt.__mode = 1\nreturn rawlen(t)\n";
-    let error = seal_refusal(source);
-    assert_eq!(
-        error.kind,
-        PlanErrorKind::UnsupportedTarget {
-            shape: "named key write does not admit a number"
-        },
-        "{error}"
-    );
-    assert_eq!((error.span.start, error.span.end), (13, 21), "{error}");
-    assert_eq!(
-        error.to_string(),
-        "Plan refusal at bytes 13..21 (line 2, column 1): UnsupportedTarget { shape: \"named key write does not admit a number\" }"
-    );
-
-    // The bracket spelling names the same reserved field.
-    let bracket = "local t = {}\nt[\"__mode\"] = 1\nreturn rawlen(t)\n";
-    let error = seal_refusal(bracket);
-    assert_eq!(
-        error.kind,
-        PlanErrorKind::UnsupportedTarget {
-            shape: "named key write does not admit a number"
-        },
-        "{error}"
+fn weak_value_table_keeps_a_numeric_value_across_collection() {
+    let source = r#"
+local mt = {}
+mt.__mode = "v"
+local t = {}
+setmetatable(t, mt)
+t[1] = 42
+collectgarbage("collect")
+return rawlen(t)
+"#;
+    assert_exact_int(&run_value(source), 1);
+    assert_run_bool(
+        &source.replace("return rawlen(t)", "return next(t) == nil"),
+        false,
     );
 
-    // The neighbouring mode values the heap does parse stay accepted.
-    for accepted in [
-        "local t = {}\nt.__mode = \"k\"\nreturn rawlen(t)\n",
-        "local t = {}\nt.__mode = \"\"\nreturn rawlen(t)\n",
-    ] {
-        assert!(
-            plan::seal_source(accepted, &catalog()).is_ok(),
-            "an accepted mode write was refused:\n{accepted}"
-        );
+    let read = r#"
+local mt = {}
+mt.__mode = "v"
+local t = {}
+setmetatable(t, mt)
+t[1] = 42
+collectgarbage("collect")
+local u = newproxy(false)
+return rawequal(t[1], u)
+"#;
+    assert_run_bool(read, false);
+}
+
+/// A weak-key table keeps a numeric key across a real collection.
+///
+/// `sweep::key_ok` is unconditionally `true` for `EdgeKey::Number`; a numeric
+/// key is not a heap node and no mark bit can drop it. The string value also
+/// keeps the record on the strong side, so only the key's survival is at
+/// issue. `rawlen` reads the numeric key back as a sequence entry, and `next`
+/// reports it as a guest key.
+#[test]
+fn weak_key_table_keeps_a_numeric_key_across_collection() {
+    let source = r#"
+local mt = {}
+mt.__mode = "k"
+local t = {}
+setmetatable(t, mt)
+t[1] = "sentinel"
+collectgarbage("collect")
+return rawlen(t)
+"#;
+    assert_exact_int(&run_value(source), 1);
+    assert_run_bool(
+        &source.replace("return rawlen(t)", "return next(t) == nil"),
+        false,
+    );
+}
+
+/// `__mode` is an ordinary named field for the value rule.
+///
+/// A non-string mode is legal Lua: the collector ignores it, which disables
+/// weak mode. The heap's mode reader parses only a string, so a number and a
+/// boolean are both stored and both leave the table strong. Refusing only the
+/// number, as the earlier parser-fault rule did, made two writes with identical
+/// Lua semantics depend on their value class; both are admitted and pinned
+/// here. `next(mt)` shows the write is a real entry, and the `"k"` control
+/// shows the same program still drops the dead key once a string mode is
+/// stored.
+#[test]
+fn non_string_mode_writes_are_stored_and_inert() {
+    assert_run_bool(
+        "local mt = {}\nmt.__mode = 1\nreturn next(mt) == nil\n",
+        false,
+    );
+    assert_run_bool(
+        "local mt = {}\nmt[\"__mode\"] = 2\nreturn next(mt) == nil\n",
+        false,
+    );
+    assert_run_bool(
+        "local mt = {}\nmt.__mode = true\nreturn next(mt) == nil\n",
+        false,
+    );
+
+    let weak_key = "local mt = {}\nmt.__mode = @mode@\nlocal t = {}\nsetmetatable(t, mt)\ndo\n  local k = {}\n  t[k] = 'sentinel'\nend\ncollectgarbage('collect')\nreturn next(t) == nil\n";
+    for mode in ["1", "true"] {
+        assert_run_bool(&weak_key.replace("@mode@", mode), false);
     }
+    assert_run_bool(&weak_key.replace("@mode@", "'k'"), true);
 }
 
 /// The audit shapes in one place, now that a table can hold a number.
@@ -2901,10 +2952,8 @@ fn admitted_surface_has_no_source_reachable_runtime_fault() {
         ),
         (
             "numeric __mode is stored but never parsed",
-            "local t = {}\nt.__mode = 1\nreturn rawlen(t)\n",
-            Expected::Refused(
-                "UnsupportedTarget { shape: \"named key write does not admit a number\" }",
-            ),
+            "local t = {}\nt.__mode = 1\nreturn next(t) == nil\n",
+            Expected::Bool(false),
         ),
         // The numeric record is a key, not a value class the key count skips.
         (

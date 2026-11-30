@@ -1371,12 +1371,12 @@ pub(crate) enum PendingFinalizerNotCallable {
 /// The no-allocation reject tag for one stored scalar, or `None` for a stored
 /// nil.
 ///
-/// The private named-field writers can store a boolean or a Lua string
-/// directly under `__gc`; a binary64 number remains limited to the reserved
-/// `__mode` field and a byte string has no named-field writer. This helper is
-/// therefore the narrowest complete classification: it maps `Int`/`Float` to
-/// [`PendingFinalizerNotCallable::Number`] and `String`/`Bytes` to
-/// [`PendingFinalizerNotCallable::String`] without copying either payload.
+/// The private named-field writers can store a boolean, a Lua string or a
+/// binary64 number under any named field; a byte string has no named-field
+/// writer. This helper is therefore the narrowest complete classification: it
+/// maps `Int`/`Float` to [`PendingFinalizerNotCallable::Number`] and
+/// `String`/`Bytes` to [`PendingFinalizerNotCallable::String`] without copying
+/// either payload.
 /// `Array`, `Map`, and `Callable` are outside this heap's named-field scalar
 /// contract and are reported as `Detached`, not as a new guest tag.
 pub(crate) fn pending_finalizer_scalar_reject(
