@@ -617,7 +617,7 @@ fn unsupported_expression_refuses_at_planned_span() {
         assert_eq!(
             error.kind,
             PlanErrorKind::UnsupportedExpression {
-                shape: "non-table local initializer"
+                shape: "local initializer aliases another local"
             },
             "{error}"
         );
@@ -952,8 +952,6 @@ fn numeric_for_rejects_unproved_headers_and_bodies_at_their_spans() {
         ("for i = 1, 2 do for j = 1, 2 do end end", "for j", "nested loop in numeric for body"),
         ("do for i = 1, 2 do end end", "for i", "numeric for must be at chunk top level"),
         ("for i = 1, 2 do end; for j = 1, 2 do end", "for j", "second numeric for in chunk"),
-        ("while n < 1 do n = n + 1 end; for i = 1, 2 do end", "for i", "second numeric for in chunk"),
-        ("for i = 1, 2 do end; while n < 1 do n = n + 1 end", "while n", "second while in chunk"),
     ] {
         let source = format!("local n = 0; {loop_source}; return n");
         assert_refusal(&source, |error| {
@@ -964,6 +962,23 @@ fn numeric_for_rejects_unproved_headers_and_bodies_at_their_spans() {
                 | PlanErrorKind::UnsupportedTarget { shape: actual } => assert_eq!(actual, shape, "{source}"),
                 _ => panic!("{source}: {error}"),
             }
+        });
+    }
+}
+
+#[test]
+fn mixed_loops_name_the_loop_that_already_occupies_the_quota() {
+    let while_loop = "while n < 1 do n = n + 1 end";
+    let for_loop = "for i = 1, 2 do end";
+    for (first, second, shape) in [
+        (while_loop, for_loop, "a while already occupies the chunk's one loop"),
+        (for_loop, while_loop, "a numeric for already occupies the chunk's one loop"),
+    ] {
+        let source = format!("local n = 0; {first}; {second}; return n");
+        let start = span_of(&source, second);
+        assert_refusal(&source, |error| {
+            assert_eq!(error.kind, PlanErrorKind::UnsupportedStatement { shape });
+            assert_eq!((error.span.start, error.span.end), (start, start + second.len() as u32));
         });
     }
 }
@@ -3844,11 +3859,12 @@ fn local_alias_initializer_is_refused_at_the_alias() {
         assert_eq!(
             error.kind,
             PlanErrorKind::UnsupportedExpression {
-                shape: "non-table local initializer"
+                shape: "local initializer aliases another local"
             },
             "{error}"
         );
-        assert_eq!(error.span.start, span_of(source, "a\n"), "{error}");
+        let start = span_of(source, "a\n");
+        assert_eq!((error.span.start, error.span.end), (start, start + 1), "{error}");
     });
 }
 

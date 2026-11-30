@@ -275,6 +275,70 @@ fn strict_heap_count_returns_logical_kib() {
 }
 
 #[test]
+fn terminal_only_calls_name_their_rule_in_local_initializers() {
+    use super::{Phase, PlanErrorKind, catalog, plan};
+
+    for (prefix, call, shape) in [
+        (
+            "",
+            "collectgarbage(\"count\")",
+            "collectgarbage('count') requires a terminal return",
+        ),
+        (
+            "local t = {}; local k = {}; ",
+            "rawget(t, k)",
+            "rawget requires a terminal return",
+        ),
+        (
+            "local t = {}; local u = newproxy(false); ",
+            "rawequal(t[1], u)",
+            "rawequal requires a terminal return",
+        ),
+    ] {
+        let source = format!("{prefix}local x = {call}");
+        let error = plan::seal_source(&source, &catalog()).unwrap_err();
+        assert_eq!(error.phase, Phase::Plan);
+        assert_eq!(error.kind, PlanErrorKind::UnsupportedCall { shape });
+        let start = super::span_of(&source, call);
+        assert_eq!(
+            (error.span.start, error.span.end),
+            (start, start + call.len() as u32)
+        );
+    }
+}
+
+#[test]
+fn other_local_initializers_keep_their_generic_refusal() {
+    use super::PlanErrorKind;
+
+    for initializer in [
+        "collectgarbage('collect')",
+        "collectgarbage('restart')",
+        "rawlen(t)",
+        "unknown(t)",
+        "global",
+        "(t)",
+        "rawget(t)",
+    ] {
+        let source = format!("local t = {{}}; local x = {initializer}");
+        let error = super::plan_error(&source);
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "non-table local initializer"
+            },
+            "{source}"
+        );
+        let start = super::span_of(&source, initializer);
+        assert_eq!(
+            (error.span.start, error.span.end),
+            (start, start + initializer.len() as u32),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn strict_heap_count_preserves_mode_and_context_refusals() {
     use super::PlanErrorKind;
 
@@ -308,8 +372,8 @@ fn strict_heap_count_preserves_mode_and_context_refusals() {
     for (source, expected) in [
         (
             "local n = collectgarbage('count')",
-            PlanErrorKind::UnsupportedExpression {
-                shape: "non-table local initializer",
+            PlanErrorKind::UnsupportedCall {
+                shape: "collectgarbage('count') requires a terminal return",
             },
         ),
         (

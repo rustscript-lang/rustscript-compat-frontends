@@ -1816,6 +1816,30 @@ fn scan_shadowed_builtin_calls(unit: &Unit<'_>, profile: &Profile) -> Result<(),
     walk_block(unit, profile, &unit.chunk().body)
 }
 
+const LOCAL_INITIALIZER_ALIAS: &str = "local initializer aliases another local";
+const COUNT_TERMINAL_RETURN: &str = "collectgarbage('count') requires a terminal return";
+const RAWGET_TERMINAL_RETURN: &str = "rawget requires a terminal return";
+const RAWEQUAL_TERMINAL_RETURN: &str = "rawequal requires a terminal return";
+
+#[derive(Clone, Copy)]
+enum LoopKind {
+    While,
+    NumericFor,
+}
+
+impl LoopKind {
+    fn quota_refusal(self, previous: Self) -> &'static str {
+        match (self, previous) {
+            (Self::While, Self::While) => "second while in chunk",
+            (Self::NumericFor, Self::NumericFor) => "second numeric for in chunk",
+            (Self::While, Self::NumericFor) => {
+                "a numeric for already occupies the chunk's one loop"
+            }
+            (Self::NumericFor, Self::While) => "a while already occupies the chunk's one loop",
+        }
+    }
+}
+
 struct Planner<'a, 'u> {
     unit: &'u Unit<'u>,
     catalog: &'a HostApiCatalog,
@@ -1829,7 +1853,7 @@ struct Planner<'a, 'u> {
     /// One-armed `if` bodies do not nest: a second `if` inside a body would
     /// need a lowering certification does not model yet.
     if_depth: u32,
-    loop_seen: bool,
+    loop_seen: Option<LoopKind>,
     allow_number_read: bool,
     max_roots: u32,
     ignored_slot_charged: bool,
@@ -2200,7 +2224,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             scopes: Vec::new(),
             block_depth: 0,
             if_depth: 0,
-            loop_seen: false,
+            loop_seen: None,
             allow_number_read: false,
             max_roots,
             ignored_slot_charged: false,
@@ -2525,10 +2549,11 @@ impl<'a, 'u> Planner<'a, 'u> {
                 if !top {
                     return Err(self.unsupported_stmt(*span, "while must be at chunk top level"));
                 }
-                if self.loop_seen {
-                    return Err(self.unsupported_stmt(*span, "second while in chunk"));
+                if let Some(previous) = self.loop_seen.replace(LoopKind::While) {
+                    return Err(
+                        self.unsupported_stmt(*span, LoopKind::While.quota_refusal(previous))
+                    );
                 }
-                self.loop_seen = true;
                 if let Some(index) = number_read::index_in_value(cond) {
                     return Err(self.unsupported_expr(index, number_read::POSITION));
                 }
@@ -2642,10 +2667,11 @@ impl<'a, 'u> Planner<'a, 'u> {
                         self.unsupported_stmt(*span, "numeric for must be at chunk top level")
                     );
                 }
-                if self.loop_seen {
-                    return Err(self.unsupported_stmt(*span, "second numeric for in chunk"));
+                if let Some(previous) = self.loop_seen.replace(LoopKind::NumericFor) {
+                    return Err(
+                        self.unsupported_stmt(*span, LoopKind::NumericFor.quota_refusal(previous))
+                    );
                 }
-                self.loop_seen = true;
                 self.add_plan_node(*span)?;
                 let start = self.plan_for_literal(start, false)?;
                 let limit = self.plan_for_literal(limit, false)?;
@@ -2937,13 +2963,17 @@ impl<'a, 'u> Planner<'a, 'u> {
         if let Some(read) = self.plan_number_read(expr)? {
             return Ok(read);
         }
+        if let ast::Expr::Name { span, .. } = expr
+            && self
+                .unit
+                .use_at(*span)
+                .is_some_and(|site| site.binding.is_some())
+        {
+            return Err(self.unsupported_expr(*span, LOCAL_INITIALIZER_ALIAS));
+        }
         // A fresh value is a whole initializer on its own: the four scalar
         // literals and the table constructor go through `plan_value`, which
-        // owns the UTF-8 check, the decimal-literal check and the `f64`
-        // parse. A `Name` is deliberately not in this set: it would alias an
-        // existing binding instead of installing a fresh value, and a `Paren`
-        // collapses to `AstOther("expr")` in `ast_expr_shape`, so no plan node
-        // can name either. Both keep the table path's refusal.
+        // owns the UTF-8 check, the decimal-literal check and the `f64` parse.
         if matches!(
             expr,
             ast::Expr::Table { .. }
@@ -2973,6 +3003,32 @@ impl<'a, 'u> Planner<'a, 'u> {
             return self.plan_table_literal(expr);
         };
         if name.bytes != b"newproxy" {
+            // Only refine the refusal for these direct builtin calls. Do not
+            // plan them or run the terminal-return operand checks here.
+            if let [
+                ast::Suffix::Call {
+                    args: ast::Args::List(list),
+                    nav: false,
+                    ..
+                },
+            ] = steps.as_slice()
+                && self
+                    .unit
+                    .use_at(*callee_span)
+                    .is_some_and(|site| site.binding.is_none())
+            {
+                let refusal = match (name.bytes.as_slice(), list.exprs.as_slice()) {
+                    (b"collectgarbage", [ast::Expr::String { bytes, .. }]) if bytes == b"count" => {
+                        Some(COUNT_TERMINAL_RETURN)
+                    }
+                    (b"rawget", [_, _]) => Some(RAWGET_TERMINAL_RETURN),
+                    (b"rawequal", [_, _]) => Some(RAWEQUAL_TERMINAL_RETURN),
+                    _ => None,
+                };
+                if let Some(shape) = refusal {
+                    return Err(self.unsupported_call(*span, shape));
+                }
+            }
             return self.plan_table_literal(expr);
         }
         if let Some(binding) = self
@@ -3551,10 +3607,10 @@ impl<'a, 'u> Planner<'a, 'u> {
         if !rule.op.admits_origin(origin) {
             match rule.op {
                 BuiltinOp::RawGetObject => {
-                    return Err(self.unsupported_call(*span, "rawget requires a terminal return"));
+                    return Err(self.unsupported_call(*span, RAWGET_TERMINAL_RETURN));
                 }
                 BuiltinOp::UserdataRawEqualNumber => {
-                    return Err(self.unsupported_call(*span, "rawequal requires a terminal return"));
+                    return Err(self.unsupported_call(*span, RAWEQUAL_TERMINAL_RETURN));
                 }
                 _ => {}
             }
@@ -3634,7 +3690,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 SiteOrigin::ProducerFloat => {
                     "producer Float expressions do not admit collectgarbage('count')"
                 }
-                _ => "collectgarbage('count') requires a terminal return",
+                _ => COUNT_TERMINAL_RETURN,
             };
             return Err(self.unsupported_call(*span, shape));
         }
@@ -4249,7 +4305,7 @@ fn prove_numeric_for(
             PlanErrorKind::UnsupportedStatement { shape },
         )
     };
-    let mut seen_loop = false;
+    let mut seen_loop = None;
     let mut proof = None;
     for stmt in &draft.chunk.stmts {
         if let Some(span) = nested_loop(stmt, |stmt| matches!(stmt, PlanStmt::NumericFor { .. })) {
@@ -4257,10 +4313,9 @@ fn prove_numeric_for(
         }
         match stmt {
             PlanStmt::While { span, .. } => {
-                if seen_loop {
-                    return Err(stmt_error(*span, "second while in chunk"));
+                if let Some(previous) = seen_loop.replace(LoopKind::While) {
+                    return Err(stmt_error(*span, LoopKind::While.quota_refusal(previous)));
                 }
-                seen_loop = true;
             }
             PlanStmt::NumericFor {
                 span,
@@ -4270,10 +4325,12 @@ fn prove_numeric_for(
                 step,
                 body,
             } => {
-                if seen_loop {
-                    return Err(stmt_error(*span, "second numeric for in chunk"));
+                if let Some(previous) = seen_loop.replace(LoopKind::NumericFor) {
+                    return Err(stmt_error(
+                        *span,
+                        LoopKind::NumericFor.quota_refusal(previous),
+                    ));
                 }
-                seen_loop = true;
                 proof = Some(numeric_for_header(
                     unit,
                     *span,
@@ -5236,7 +5293,7 @@ fn binding_kind_for(value: &ExprPlan) -> Option<BindingKindPlan> {
 /// than admitted silently.
 fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
     match value {
-        ExprPlan::Local { .. } => "local initializer aliases another local",
+        ExprPlan::Local { .. } => LOCAL_INITIALIZER_ALIAS,
         ExprPlan::Call { .. } => "local initializer is a call result",
         ExprPlan::NextIsEmpty { .. } => "local initializer is a call comparison",
         ExprPlan::NumericLt { .. } => "local initializer is a numeric comparison",
