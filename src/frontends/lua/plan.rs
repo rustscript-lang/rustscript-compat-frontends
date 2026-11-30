@@ -2573,9 +2573,10 @@ impl<'a, 'u> Planner<'a, 'u> {
                     ast::BinOp::Add => |span, lhs, rhs| ExprPlan::BinaryAdd { span, lhs, rhs },
                     ast::BinOp::Sub => |span, lhs, rhs| ExprPlan::BinarySub { span, lhs, rhs },
                     _ => {
-                        return Err(
-                            self.unsupported_expr(*span, "binary chain operator is not addition")
-                        );
+                        return Err(self.unsupported_expr(
+                            *span,
+                            "binary chain operator is not addition or subtraction",
+                        ));
                     }
                 };
                 self.add_ast(*span)?;
@@ -2592,7 +2593,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             }
             other => Err(self.unsupported_expr(
                 other.span(),
-                "number initializer is not a decimal number literal or an addition",
+                "number initializer is not a decimal number literal or an arithmetic operator",
             )),
         }
     }
@@ -4936,7 +4937,7 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
                             shape: if matches!(expr, ExprPlan::NumericLt { .. }) {
                                 "comparison operand is not a number literal or a number local"
                             } else {
-                                "addition operand is not a number literal or a number local"
+                                "arithmetic operand is not a number literal or a number local"
                             },
                         },
                     ));

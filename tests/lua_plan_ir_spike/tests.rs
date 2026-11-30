@@ -3050,7 +3050,7 @@ fn numeric_arithmetic_refuses_other_chain_shapes() {
         (
             "local total = 1 * 2\nreturn total\n",
             "1 * 2",
-            "binary chain operator is not addition",
+            "binary chain operator is not addition or subtraction",
         ),
         (
             "local total = 1 - 2 + 3\nreturn total\n",
