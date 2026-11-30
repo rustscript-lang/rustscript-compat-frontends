@@ -1068,14 +1068,24 @@ fn numeric_less_than_refuses_non_number_operands_at_their_spans() {
 
 #[test]
 fn numeric_less_than_admits_only_one_comparison_step() {
-    for guard in ["n < 3 < 4", "n <= 3", "n > 3", "n == 3"] {
+    for (guard, shape) in [
+        ("n < 3 < 4", "if condition has more than one comparison"),
+        ("n <= 3", "if condition does not support the <= operator"),
+        ("n > 3", "if condition does not support the > operator"),
+        ("n >= 3", "if condition does not support the >= operator"),
+        ("n == 3", "if condition compares against a non-nil value"),
+    ] {
         let source = format!("local n = 2\nif {guard} then end\nreturn n\n");
+        let start = span_of(&source, guard);
+        let end = start + guard.len() as u32;
         assert_refusal(&source, |error| {
-            assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression {
-                shape: "if condition is not an == against nil",
-            });
-            assert_eq!(error.span.start, span_of(&source, guard));
+            assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression { shape });
+            assert_eq!((error.span.start, error.span.end), (start, end));
         });
+        let error = plan::seal_branch_structure(&analyzed(&source)).unwrap_err();
+        assert_eq!(error.phase, Phase::Validate);
+        assert_eq!(error.kind, PlanErrorKind::BranchCondition { shape });
+        assert_eq!((error.span.start, error.span.end), (start, end));
     }
     for (guard, expected) in [("n < n", 4.0), ("3 < n", 5.0), ("2.5 < 4.1", 5.0)] {
         let source = format!("local n = 4\nif {guard} then n = n + 1 end\nreturn n\n");
@@ -1249,7 +1259,9 @@ fn one_armed_if_refuses_a_condition_that_is_neither_nil_nor_numeric_comparison()
     let prelude = "local t = {}\n";
     for (condition, shape) in [
         ("true", "if condition must be a numeric < or an == against nil"),
-        ("t ~= nil", "if condition is not an == against nil"),
+        ("t ~= nil", "if condition does not support the ~= operator"),
+        ("1 ^ 2", "if condition uses a binary operator outside the supported comparisons"),
+        ("1 + 2 + 3", "if condition has an unsupported chain of binary operators"),
         ("next(t)", "if condition must be a numeric < or an == against nil"),
     ] {
         let source = format!("{prelude}if {condition} then\n  local mode = {{}}\nend\n");
@@ -1459,7 +1471,7 @@ fn one_armed_if_seal_checks_arm_structure_on_the_ast() {
     for (condition, shape) in [
         ("true", "if condition must be a numeric < or an == against nil"),
         ("t == nil", "if condition is not a single direct call"),
-        ("0 <= 3", "if condition is not an == against nil"),
+        ("0 <= 3", "if condition does not support the <= operator"),
     ] {
         let source = format!("{prelude}if {condition} then\n  local mode = {{}}\nend\n");
         let error = plan::seal_branch_structure(&analyzed(&source)).unwrap_err();

@@ -3818,12 +3818,36 @@ fn other_counter_write(stmts: &[PlanStmt], counter: BindingId) -> Option<ast::Sp
 }
 
 fn if_condition_shape_refusal(expr: &ast::Expr) -> &'static str {
-    match expr {
-        // Keep the existing diagnostic for unsupported binary operators or chains.
-        ast::Expr::Binary { .. } | ast::Expr::BinaryChain { .. } => {
-            "if condition is not an == against nil"
-        }
-        _ => IF_CONDITION_SHAPE,
+    use ast::BinOp;
+
+    let op = match expr {
+        ast::Expr::Binary { op, .. } => *op,
+        ast::Expr::BinaryChain { steps, .. } => match steps.as_slice() {
+            [step] => step.op,
+            [first, _, ..] => {
+                // A chain holds operators at one precedence. Comparison
+                // chains and arithmetic/boolean chains fail for different reasons.
+                return match first.op {
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+                        "if condition has more than one comparison"
+                    }
+                    _ => "if condition has an unsupported chain of binary operators",
+                };
+            }
+            [] => return IF_CONDITION_SHAPE,
+        },
+        _ => return IF_CONDITION_SHAPE,
+    };
+
+    // Both callers recognize the two admitted forms before asking for a refusal.
+    match op {
+        BinOp::Eq => "if condition compares against a non-nil value",
+        BinOp::Ne => "if condition does not support the ~= operator",
+        BinOp::Le => "if condition does not support the <= operator",
+        BinOp::Ge => "if condition does not support the >= operator",
+        BinOp::Gt => "if condition does not support the > operator",
+        BinOp::Lt => unreachable!("a single < comparison is handled before shape refusal"),
+        _ => "if condition uses a binary operator outside the supported comparisons",
     }
 }
 
