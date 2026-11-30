@@ -608,6 +608,8 @@ fn unsupported_statement_refuses_at_planned_span() {
 
 #[test]
 fn unsupported_expression_refuses_at_planned_span() {
+    // Arithmetic stays refused: a compound expression is not a value the
+    // subset installs from an initializer.
     let source = "local weak = {}\nlocal total = 1 + 2\nreturn rawlen(weak)\n";
     assert_refusal(source, |error| {
         assert_eq!(
@@ -618,6 +620,21 @@ fn unsupported_expression_refuses_at_planned_span() {
             "{error}"
         );
         assert_eq!(error.span.start, span_of(source, "1 + 2"));
+    });
+
+    // The alias is the sibling refusal that stays forever: `local b = a` copies
+    // a binding instead of installing a fresh value, so the next commit that
+    // widens the value set must not touch this case.
+    let alias = "local weak = {}\nlocal a = 1\nlocal b = a\nreturn rawlen(weak)\n";
+    assert_refusal(alias, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "non-table local initializer"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(alias, "a\nreturn"), "{error}");
     });
 }
 
@@ -1796,7 +1813,7 @@ fn builtin_diagnostics_follow_binding_and_physical_coordinates() {
     assert_eq!(
         plan_error("local rawlen = {}\nrawlen = {}").kind,
         PlanErrorKind::UnsupportedTarget {
-            shape: "local name assignment target"
+            shape: "table local is not a number assignment target"
         }
     );
     assert_eq!(
@@ -1969,6 +1986,144 @@ fn scalar_local_never_enters_the_collection_roots() {
         "the scalar local entered the collection roots: {:?}",
         site.roots
     );
+}
+
+/// A number local is a variable once it can be rebound. The witness pins the
+/// eight counters, the exact three-statement IR and the halt: the rebinding is
+/// observable only through `ReturnScalar`, so `[Float(2.0)]` is what proves the
+/// slot was written rather than a second slot declared.
+#[test]
+fn number_local_assignment_rebinds_its_slot_and_returns_the_new_value() {
+    let source = "local n = 1\nn = 2\nreturn n\n";
+    let plan = planned(source);
+    assert_eq!(
+        (plan.budget().ast_nodes, plan.budget().plan_nodes),
+        (7, 7),
+        "declaration, target, value and return name descend one-to-one"
+    );
+    assert_eq!(plan.budget().instructions, 3);
+    assert_eq!(plan.budget().bindings, 1);
+    assert_eq!(
+        plan.budget().locals,
+        1,
+        "a name rebinding declares no ignored slot"
+    );
+    assert_eq!(
+        plan.budget().host_calls,
+        1,
+        "the only host call is the return's ReturnScalar"
+    );
+    assert_eq!(plan.budget().call_sites, 0);
+    assert_eq!(plan.budget().blocks, 0);
+
+    let ir = emit::emit(&plan).expect("emit the rebinding");
+    let [
+        vm::Stmt::Let { .. },
+        vm::Stmt::Assign {
+            kind: vm::AssignmentKind::Set,
+            ..
+        },
+        vm::Stmt::Expr { .. },
+    ] = ir.stmts.as_slice()
+    else {
+        panic!("unexpected IR for `n = 2`: {:?}", ir.stmts);
+    };
+
+    assert_eq!(
+        run_value(source),
+        Value::Float(2.0),
+        "the rebinding is visible through ReturnScalar"
+    );
+}
+
+/// The subset admits a number-to-number store only. Each refusal names the
+/// target's declared class, and a value that is not a decimal number literal
+/// names the class it carries; `n = n` is the alias the subset never admits.
+#[test]
+fn name_assignment_only_admits_a_decimal_number_literal_into_a_number_local() {
+    let alias = "local n = 1\nn = n\nreturn n\n";
+    assert_refusal(alias, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "number local assignment value must be a decimal number literal, not a number local"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(alias, "n\nreturn"), "{error}");
+    });
+
+    let string = "local n = 1\nn = \"s\"\nreturn n\n";
+    assert_refusal(string, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "number local assignment value must be a decimal number literal, not a string"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(string, "\"s\""), "{error}");
+    });
+
+    let table = "local t = {}\nt = 1\n";
+    assert_refusal(table, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedTarget {
+                shape: "table local is not a number assignment target"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(table, "t = 1"), "{error}");
+    });
+
+    let userdata = "local u = newproxy(false)\nu = 1\n";
+    assert_refusal(userdata, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedTarget {
+                shape: "userdata local is not a number assignment target"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(userdata, "u = 1"), "{error}");
+    });
+
+    for (source, shape) in [
+        (
+            "local s = \"x\"\ns = 1\n",
+            "string local is not a number assignment target",
+        ),
+        (
+            "local b = true\nb = 1\n",
+            "boolean local is not a number assignment target",
+        ),
+        (
+            "local z = nil\nz = 1\n",
+            "nil local is not a number assignment target",
+        ),
+    ] {
+        assert_refusal(source, |error| {
+            assert_eq!(
+                error.kind,
+                PlanErrorKind::UnsupportedTarget { shape },
+                "{error}"
+            );
+        });
+    }
+
+    // A string local is still not a return value: only a number local is.
+    let returns_string = "local s = \"x\"\nreturn s\n";
+    assert_refusal(returns_string, |error| {
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedCall {
+                shape: "non-chain call expression"
+            },
+            "{error}"
+        );
+        assert_eq!(error.span.start, span_of(returns_string, "s\n"), "{error}");
+    });
 }
 
 /// The exact marker nesting decides the block budget. The second handoff

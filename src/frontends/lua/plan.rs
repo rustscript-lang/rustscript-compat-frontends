@@ -821,6 +821,11 @@ impl ExprPlan {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TargetPlan {
+    /// A local name rebinding. It carries the name's own span, not the
+    /// declaration's: `ast_target_shape` pushes `TargetName` at the name's
+    /// span, so the shape ledger only matches when this plan uses the same
+    /// one. The binding is what makes the write find the declared slot.
+    Name { span: ast::Span, binding: BindingId },
     Field {
         span: ast::Span,
         table: Box<ExprPlan>,
@@ -836,21 +841,25 @@ pub enum TargetPlan {
 impl TargetPlan {
     pub fn span(&self) -> ast::Span {
         match self {
-            Self::Field { span, .. } | Self::Index { span, .. } => *span,
+            Self::Name { span, .. } | Self::Field { span, .. } | Self::Index { span, .. } => *span,
         }
     }
 
     fn kind(&self) -> NodeKind {
         match self {
+            Self::Name { .. } => NodeKind::TargetName,
             Self::Field { name, .. } => NodeKind::TargetField(name.as_bytes().to_vec()),
             Self::Index { .. } => NodeKind::TargetIndex,
         }
     }
 
-    /// The receiver the host keys the write on.
-    fn receiver(&self) -> &ExprPlan {
+    /// The receiver the host keys a table write on, or `None` for a name
+    /// target, which carries no receiver and belongs only to
+    /// [`PlanStmt::SetLocal`].
+    fn receiver(&self) -> Option<&ExprPlan> {
         match self {
-            Self::Field { table, .. } | Self::Index { table, .. } => table,
+            Self::Name { .. } => None,
+            Self::Field { table, .. } | Self::Index { table, .. } => Some(table),
         }
     }
 }
@@ -867,6 +876,17 @@ pub enum PlanStmt {
         target: TargetPlan,
         value: ExprPlan,
         edge: HostCallId,
+    },
+    /// A local name rebinding. It is a distinct variant from `Assign` because
+    /// the AST statement is an assign but the runtime form is a slot store, not
+    /// a host `set_edge`: it carries no `HostCallId`, no ignored slot and no
+    /// receiver, and folding it into `Assign` would force all of those to
+    /// become optional. `kind()` still answers `StmtAssign`, because the AST
+    /// node it mirrors is one.
+    SetLocal {
+        span: ast::Span,
+        target: TargetPlan,
+        value: ExprPlan,
     },
     Call {
         span: ast::Span,
@@ -897,6 +917,7 @@ impl PlanStmt {
         match self {
             Self::Local { span, .. }
             | Self::Assign { span, .. }
+            | Self::SetLocal { span, .. }
             | Self::Call { span, .. }
             | Self::Return { span, .. }
             | Self::Do { span, .. }
@@ -908,7 +929,7 @@ impl PlanStmt {
     fn kind(&self) -> NodeKind {
         match self {
             Self::Local { .. } => NodeKind::StmtLocal,
-            Self::Assign { .. } => NodeKind::StmtAssign,
+            Self::Assign { .. } | Self::SetLocal { .. } => NodeKind::StmtAssign,
             Self::Call { .. } => NodeKind::StmtCall,
             Self::Return { .. } => NodeKind::StmtReturn,
             Self::Do { .. } => NodeKind::StmtDo,
@@ -1911,14 +1932,16 @@ fn conditional_ignored_slot_declaration(block: &BlockPlan) -> Option<ast::Span> 
             match stmt {
                 // Every `Assign` carries a host call edge (`SetEdge` or
                 // `SetNumberUserdata`) and every `Call` a source call, so both
-                // are discarded values today. That identity is about to loosen:
-                // once a local name can be assigned, an `Assign` may have no
-                // host call and this arm will no longer be exactly "a value was
-                // discarded". Keeping it here until that commit lands is a
-                // statement of the current invariant, not a permanent one.
+                // are discarded values. `SetLocal` is deliberately a distinct
+                // variant for exactly this reason: a name rebinding produces a
+                // slot store, discards no value and declares no ignored slot,
+                // so it must not join this arm. A later merge of the two
+                // assign variants would silently claim the ignored slot here,
+                // which is why they stay separate.
                 PlanStmt::Assign { span, .. } | PlanStmt::Call { span, .. } => {
                     out.push((*span, branch));
                 }
+                PlanStmt::SetLocal { .. } => {}
                 PlanStmt::Do { block, .. } => collect(block, branch, out),
                 PlanStmt::If { span, body, .. } => collect(body, Some(span.start), out),
                 PlanStmt::Local { .. } | PlanStmt::Return { .. } | PlanStmt::Skipped { .. } => {}
@@ -2119,16 +2142,25 @@ impl<'a, 'u> Planner<'a, 'u> {
                     return Err(self.unsupported_stmt(*span, "assignment width"));
                 }
                 let target = self.plan_target(&targets[0])?;
+                if let TargetPlan::Name {
+                    span: name_span,
+                    binding,
+                } = &target
+                {
+                    return self.plan_set_local(*span, *name_span, *binding, &values.exprs[0]);
+                }
                 // The receiver first: `set_edge` checks the table before it
                 // reads the key or the value, so a scalar receiver is the shape
                 // to name. This is the planning half of the rule the
-                // validation walk re-derives from the draft.
-                if let Some(shape) = receiver_refusal(
-                    &self.bindings,
-                    target.receiver(),
-                    TablePosition::WriteReceiver,
-                ) {
-                    return Err(self.unsupported_target(target.receiver().span(), shape));
+                // validation walk re-derives from the draft. A name target has
+                // no receiver and returned above, so this one is a table write.
+                let receiver = target
+                    .receiver()
+                    .expect("a non-name assignment target carries a receiver");
+                if let Some(shape) =
+                    receiver_refusal(&self.bindings, receiver, TablePosition::WriteReceiver)
+                {
+                    return Err(self.unsupported_target(receiver.span(), shape));
                 }
                 let rhs = &values.exprs[0];
                 if let TargetPlan::Index { key, .. } = &target
@@ -2541,6 +2573,130 @@ impl<'a, 'u> Planner<'a, 'u> {
         })
     }
 
+    /// Plan a rebinding of a number local from a decimal number literal.
+    ///
+    /// The subset admits only a number-to-number store: the target binding must
+    /// be a `ScalarLocal(Number)` and the value must be a decimal number
+    /// literal. Each target class other than number is named in the refusal,
+    /// because a table, userdata, string, boolean or nil local is a distinct
+    /// declared kind and the diagnostic should say which one was seen.
+    ///
+    /// Core does **not** require the classes to match. With
+    /// `declared_schema: None` its compiler re-infers the slot type from the
+    /// stored value and overwrites it, so `local n = 1; n = "s"` would quietly
+    /// retype the slot. Admitting only number-to-number is therefore a choice
+    /// of this subset, not a Core constraint.
+    fn plan_set_local(
+        &mut self,
+        span: ast::Span,
+        target_span: ast::Span,
+        binding: BindingId,
+        rhs: &ast::Expr,
+    ) -> Result<PlanStmt, PlanError> {
+        match self.bindings[binding].kind {
+            BindingKindPlan::ScalarLocal(ScalarClass::Number) => {}
+            BindingKindPlan::TableLocal => {
+                return Err(self.unsupported_target(
+                    target_span,
+                    "table local is not a number assignment target",
+                ));
+            }
+            BindingKindPlan::UserdataLocal => {
+                return Err(self.unsupported_target(
+                    target_span,
+                    "userdata local is not a number assignment target",
+                ));
+            }
+            BindingKindPlan::ScalarLocal(ScalarClass::String) => {
+                return Err(self.unsupported_target(
+                    target_span,
+                    "string local is not a number assignment target",
+                ));
+            }
+            BindingKindPlan::ScalarLocal(ScalarClass::Bool) => {
+                return Err(self.unsupported_target(
+                    target_span,
+                    "boolean local is not a number assignment target",
+                ));
+            }
+            BindingKindPlan::ScalarLocal(ScalarClass::Nil) => {
+                return Err(self.unsupported_target(
+                    target_span,
+                    "nil local is not a number assignment target",
+                ));
+            }
+        }
+        if let Some(shape) = self.set_local_value_refusal(rhs) {
+            return Err(self.unsupported_expr(rhs.span(), shape));
+        }
+        let value = self.plan_value(rhs)?;
+        self.add_plan_node(span)?;
+        self.add_instruction(span)?;
+        Ok(PlanStmt::SetLocal {
+            span,
+            target: TargetPlan::Name {
+                span: target_span,
+                binding,
+            },
+            value,
+        })
+    }
+
+    /// Why `rhs` cannot be stored into a number local, naming the class the
+    /// value carries. `None` admits a decimal number literal; a non-decimal
+    /// number spelling still reaches `plan_value`'s own refusal.
+    fn set_local_value_refusal(&self, rhs: &ast::Expr) -> Option<&'static str> {
+        match rhs {
+            ast::Expr::Number { .. } => None,
+            ast::Expr::String { .. } => {
+                Some("number local assignment value must be a decimal number literal, not a string")
+            }
+            ast::Expr::Bool { .. } => Some(
+                "number local assignment value must be a decimal number literal, not a boolean",
+            ),
+            ast::Expr::Nil { .. } => {
+                Some("number local assignment value must be a decimal number literal, not nil")
+            }
+            ast::Expr::Table { .. } => {
+                Some("number local assignment value must be a decimal number literal, not a table")
+            }
+            ast::Expr::Name { span, .. } => {
+                let class = self
+                    .unit
+                    .use_at(*span)
+                    .and_then(|use_site| use_site.binding)
+                    .and_then(|binding| self.bindings.get(binding))
+                    .map(|binding| binding.kind);
+                Some(match class {
+                    Some(BindingKindPlan::ScalarLocal(ScalarClass::Number)) => {
+                        "number local assignment value must be a decimal number literal, not a number local"
+                    }
+                    Some(BindingKindPlan::ScalarLocal(ScalarClass::String)) => {
+                        "number local assignment value must be a decimal number literal, not a string local"
+                    }
+                    Some(BindingKindPlan::ScalarLocal(ScalarClass::Bool)) => {
+                        "number local assignment value must be a decimal number literal, not a boolean local"
+                    }
+                    Some(BindingKindPlan::ScalarLocal(ScalarClass::Nil)) => {
+                        "number local assignment value must be a decimal number literal, not a nil local"
+                    }
+                    Some(BindingKindPlan::TableLocal) => {
+                        "number local assignment value must be a decimal number literal, not a table local"
+                    }
+                    Some(BindingKindPlan::UserdataLocal) => {
+                        "number local assignment value must be a decimal number literal, not a userdata local"
+                    }
+                    None => {
+                        "number local assignment value must be a decimal number literal, not a global name"
+                    }
+                })
+            }
+            _ => Some(
+                "number local assignment value must be a decimal number literal, not a compound expression",
+            ),
+        }
+    }
+
     fn plan_target(&mut self, target: &ast::AssignTarget) -> Result<TargetPlan, PlanError> {
         match target {
             ast::AssignTarget::Name(name) => {
@@ -2550,8 +2706,18 @@ impl<'a, 'u> Planner<'a, 'u> {
                     .use_at(name.span)
                     .and_then(|use_site| use_site.binding)
                 {
-                    Some(_) => {
-                        Err(self.unsupported_target(name.span, "local name assignment target"))
+                    Some(binding) => {
+                        if binding >= self.bindings.len() {
+                            return Err(
+                                self.err(name.span, PlanErrorKind::ForeignBinding { binding })
+                            );
+                        }
+                        self.add_ast(name.span)?;
+                        self.add_plan_node(name.span)?;
+                        Ok(TargetPlan::Name {
+                            span: name.span,
+                            binding,
+                        })
                     }
                     None if self.profile.is_builtin_spelling(&spelling) => {
                         Err(self.err(name.span, PlanErrorKind::BuiltinWrite { spelling }))
@@ -2950,6 +3116,27 @@ impl<'a, 'u> Planner<'a, 'u> {
                 nil_span,
                 site,
             });
+        }
+        // A bare number local is the one non-call return the subset admits.
+        // `ReturnScalar` accepts a `Float`, and this is the only observable
+        // channel a number has here, so without this branch an assignment to a
+        // number local would be invisible. A name of any other class keeps the
+        // call path's refusal.
+        if let ast::Expr::Name { span, name } = expr {
+            let number_local = self
+                .unit
+                .use_at(*span)
+                .and_then(|use_site| use_site.binding)
+                .and_then(|binding| self.bindings.get(binding))
+                .is_some_and(|binding| {
+                    matches!(
+                        binding.kind,
+                        BindingKindPlan::ScalarLocal(ScalarClass::Number)
+                    )
+                });
+            if number_local {
+                return self.plan_local_name(*span, name);
+            }
         }
         let value = self.plan_call_expr(expr, SiteOrigin::ReturnValue)?;
         let ExprPlan::Call { site, .. } = value else {
@@ -3439,7 +3626,7 @@ fn plan_block_shape(
         out.push((stmt.kind(), stmt.span()));
         match stmt {
             PlanStmt::Local { value, .. } => plan_expr_shape(value, draft, out)?,
-            PlanStmt::Assign { target, value, .. } => {
+            PlanStmt::Assign { target, value, .. } | PlanStmt::SetLocal { target, value, .. } => {
                 plan_target_shape(target, draft, out)?;
                 plan_expr_shape(value, draft, out)?;
             }
@@ -3467,6 +3654,7 @@ fn plan_target_shape(
 ) -> Result<(), PlanError> {
     out.push((target.kind(), target.span()));
     match target {
+        TargetPlan::Name { .. } => Ok(()),
         TargetPlan::Field { table, .. } => plan_expr_shape(table, draft, out),
         TargetPlan::Index { table, key, .. } => {
             plan_expr_shape(table, draft, out)?;
@@ -3953,7 +4141,7 @@ fn edge_value_refusal(
     value: &ExprPlan,
 ) -> Option<&'static str> {
     match target {
-        TargetPlan::Field { .. } => None,
+        TargetPlan::Name { .. } | TargetPlan::Field { .. } => None,
         TargetPlan::Index { key, .. } => match key.as_ref() {
             ExprPlan::String { .. } => None,
             ExprPlan::Number { .. }
@@ -4143,16 +4331,25 @@ fn validate_block_exprs(
             PlanStmt::Assign { target, value, .. } => {
                 // The receiver first: a scalar or userdata handle faults before
                 // the key or the value is looked at, so it is the shape to
-                // name, at the receiver's own span.
-                if let Some(shape) = receiver_refusal(
-                    &draft.bindings,
-                    target.receiver(),
-                    TablePosition::WriteReceiver,
-                ) {
+                // name, at the receiver's own span. A name target returned in
+                // the plan path and is not a table write.
+                let Some(receiver) = target.receiver() else {
                     return Err(error(
                         unit,
                         Phase::Validate,
-                        target.receiver().span(),
+                        target.span(),
+                        PlanErrorKind::UnsupportedTarget {
+                            shape: "name target on a table write",
+                        },
+                    ));
+                };
+                if let Some(shape) =
+                    receiver_refusal(&draft.bindings, receiver, TablePosition::WriteReceiver)
+                {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        receiver.span(),
                         PlanErrorKind::UnsupportedTarget { shape },
                     ));
                 }
@@ -4181,6 +4378,7 @@ fn validate_block_exprs(
                     ));
                 }
                 match target {
+                    TargetPlan::Name { .. } => {}
                     TargetPlan::Field { table, .. } => validate_expr(unit, draft, table)?,
                     TargetPlan::Index { table, key, .. } => {
                         let admitted = is_table_local(&draft.bindings, table)
@@ -4211,6 +4409,48 @@ fn validate_block_exprs(
                 }
                 validate_expr(unit, draft, value)?;
             }
+            PlanStmt::SetLocal { target, value, .. } => {
+                let TargetPlan::Name { binding, .. } = target else {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        target.span(),
+                        PlanErrorKind::UnsupportedTarget {
+                            shape: "table target on a local write",
+                        },
+                    ));
+                };
+                // Re-derive the subset's number-to-number rule from the draft
+                // instead of trusting the planner: the declared class and the
+                // literal shape are the two facts the store depends on.
+                let number_local = draft.bindings.get(*binding).is_some_and(|binding| {
+                    matches!(
+                        binding.kind,
+                        BindingKindPlan::ScalarLocal(ScalarClass::Number)
+                    )
+                });
+                if !number_local {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        target.span(),
+                        PlanErrorKind::UnsupportedTarget {
+                            shape: "name local is not a number scalar",
+                        },
+                    ));
+                }
+                if !matches!(value, ExprPlan::Number { .. }) {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        value.span(),
+                        PlanErrorKind::UnsupportedExpression {
+                            shape: "number local assignment value is not a number literal",
+                        },
+                    ));
+                }
+                validate_expr(unit, draft, value)?;
+            }
             PlanStmt::Call { call, .. } => validate_expr(unit, draft, call)?,
             PlanStmt::Return { value, .. } => validate_expr(unit, draft, value)?,
             PlanStmt::Do { block, .. } => validate_block_exprs(unit, draft, block)?,
@@ -4226,9 +4466,11 @@ fn validate_block_exprs(
 
 /// The value one binding can hold across this straight-line chunk.
 ///
-/// The subset declares every local once, never reassigns a local name, and
-/// never copies a binding: `local b = a` is refused as a non-table initializer.
-/// A binding's class is therefore fixed by the initializer that declared it.
+/// The subset declares every local once and never copies a binding
+/// (`local b = a` is refused as a non-table initializer), and the only
+/// rebinding it admits is a number local from a number literal. A `SetLocal`
+/// therefore never changes a binding's class, so a binding's class is still
+/// fixed by the initializer that declared it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HeldValue {
     Table,
@@ -4318,6 +4560,9 @@ fn scan_rawget_block(
                     *slot = initializer_class(value);
                 }
             }
+            // A rebinding only stores a number into a number local, so the
+            // held class it could change is already `Scalar`: nothing to fold.
+            PlanStmt::SetLocal { .. } => {}
             PlanStmt::Assign { target, value, .. } => {
                 let TargetPlan::Index { table, key, .. } = target else {
                     continue;
@@ -4481,6 +4726,7 @@ fn validate_site_references(
                 PlanStmt::Local { value, .. } => visit(unit, draft, value, counts)?,
                 PlanStmt::Assign { target, value, .. } => {
                     match target {
+                        TargetPlan::Name { .. } => {}
                         TargetPlan::Field { table, .. } => visit(unit, draft, table, counts)?,
                         TargetPlan::Index { table, key, .. } => {
                             visit(unit, draft, table, counts)?;
@@ -4489,6 +4735,7 @@ fn validate_site_references(
                     }
                     visit(unit, draft, value, counts)?;
                 }
+                PlanStmt::SetLocal { value, .. } => visit(unit, draft, value, counts)?,
                 PlanStmt::Call { call, .. } => visit(unit, draft, call, counts)?,
                 PlanStmt::Return { value, .. } => visit(unit, draft, value, counts)?,
                 PlanStmt::Do { block, .. } => walk(unit, draft, block, counts)?,
@@ -5252,6 +5499,9 @@ fn mark_block_calls(
                     target.span(),
                 )?;
             }
+            // A local rebinding emits a slot store, not a host call, so it
+            // marks nothing and consumes no call ordinal.
+            PlanStmt::SetLocal { .. } => {}
             PlanStmt::Call {
                 call: ExprPlan::Call { site, span },
                 ..
@@ -5263,24 +5513,34 @@ fn mark_block_calls(
                 finish,
                 span: return_span,
             } => {
-                let (site, span, origin) = match value {
-                    ExprPlan::Call { span, site } => (*site, *span, SiteOrigin::ReturnValue),
-                    ExprPlan::NextIsEmpty {
-                        call_span, site, ..
-                    } => (*site, *call_span, SiteOrigin::ReturnNilComparison),
+                match value {
+                    // A number local is returned through `ReturnScalar` alone:
+                    // the value already lives in its slot, so there is no
+                    // source call to mark, only the compiler call below.
+                    ExprPlan::Local { .. } => {}
                     _ => {
-                        return Err(error(
-                            unit,
-                            Phase::Validate,
-                            value.span(),
-                            PlanErrorKind::ShapeMismatch {
-                                ast_shape: "host-bearing return".into(),
-                                plan_shape: format!("{:?}", value.kind()),
-                            },
-                        ));
+                        let (site, span, origin) = match value {
+                            ExprPlan::Call { span, site } => {
+                                (*site, *span, SiteOrigin::ReturnValue)
+                            }
+                            ExprPlan::NextIsEmpty {
+                                call_span, site, ..
+                            } => (*site, *call_span, SiteOrigin::ReturnNilComparison),
+                            _ => {
+                                return Err(error(
+                                    unit,
+                                    Phase::Validate,
+                                    value.span(),
+                                    PlanErrorKind::ShapeMismatch {
+                                        ast_shape: "host-bearing return".into(),
+                                        plan_shape: format!("{:?}", value.kind()),
+                                    },
+                                ));
+                            }
+                        };
+                        mark_source_call(unit, draft, next, site, span, origin)?;
                     }
-                };
-                mark_source_call(unit, draft, next, site, span, origin)?;
+                }
                 mark_call(
                     unit,
                     draft,
@@ -5437,6 +5697,7 @@ fn count_instructions(block: &BlockPlan) -> u32 {
         .map(|stmt| match stmt {
             PlanStmt::Local { .. }
             | PlanStmt::Assign { .. }
+            | PlanStmt::SetLocal { .. }
             | PlanStmt::Call { .. }
             | PlanStmt::Return { .. } => 1,
             PlanStmt::Do { block, .. } => count_instructions(block),
@@ -6012,6 +6273,7 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                         use_span: receiver_span,
                     };
                 }
+                TargetPlan::Name { .. } => {}
             }
         }
         DraftCorruption::MoveIfBodyTailAfterIf => {

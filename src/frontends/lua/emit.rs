@@ -40,6 +40,7 @@ pub enum EmitError {
     },
     GlobalCalleeEmitted(String),
     InvalidUserdataOperand,
+    TargetShapeMismatch(&'static str),
     BudgetMismatch {
         counter: &'static str,
         planned: u32,
@@ -968,6 +969,11 @@ impl<'a> Emitter<'a> {
             } => {
                 let call = self.call(*edge)?;
                 let (table, key) = match target {
+                    TargetPlan::Name { .. } => {
+                        return Err(EmitError::TargetShapeMismatch(
+                            "a table write cannot target a local name",
+                        ));
+                    }
                     TargetPlan::Field { table, name, .. } => {
                         (self.emit_expr(table)?, Expr::String(name.clone()))
                     }
@@ -982,6 +988,30 @@ impl<'a> Emitter<'a> {
                 let args = vec![table, key, value];
                 let expr = self.call_expr(call, args, None)?;
                 self.push_ignored(expr, self.line(*span)?)?;
+                self.instructions = self.instructions.saturating_add(1);
+            }
+            PlanStmt::SetLocal {
+                span,
+                target,
+                value,
+            } => {
+                let TargetPlan::Name { binding, .. } = target else {
+                    return Err(EmitError::TargetShapeMismatch(
+                        "a local write cannot target a table",
+                    ));
+                };
+                let expr = self.emit_expr(value)?;
+                // `binding_slot`, never `declare_slot`: a rebinding writes the
+                // slot the declaration already allocated. Declaring a second
+                // same-named slot would shadow the first and the return would
+                // read the stale value.
+                let index = self.binding_slot(*binding)?;
+                self.stmts.push(Stmt::Assign {
+                    kind: AssignmentKind::Set,
+                    index,
+                    expr,
+                    line: self.line(*span)?,
+                });
                 self.instructions = self.instructions.saturating_add(1);
             }
             PlanStmt::Call { span, call } => {
