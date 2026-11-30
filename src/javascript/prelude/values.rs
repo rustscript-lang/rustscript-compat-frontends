@@ -500,7 +500,7 @@ pub(crate) fn append_dispatch(
             eq(var(code), int(super::math::OBJECT_TO_STRING)),
             or(
                 eq(var(code), int(super::intrinsics::HAS_OWN_PROPERTY_CODE)),
-                eq(var(code), int(super::intrinsics::ERROR_TO_STRING_CODE)),
+                super::object::error_proto_code(code),
             ),
         ),
     );
@@ -1126,9 +1126,6 @@ pub(crate) fn append_dispatch(
     // the ordinary TypeError.
     if e.lower.number_to_string_used.get() {
         let number_to_string = number_to_string.expect("Number.prototype.toString helper");
-        let range_error = intrinsic
-            .range_error
-            .expect("Number.prototype.toString selects RangeError");
         let heap = e.lower.heap_ref(span)?.helpers;
         let number = e.temp(TypeSchema::Number, Expr::Float(0.0))?;
         let radix = e.temp(TypeSchema::Number, Expr::Float(10.0))?;
@@ -1138,34 +1135,25 @@ pub(crate) fn append_dispatch(
         let err = e.boxed()?;
         let args_borrow = Expr::Borrow(Box::new(var(args)));
         let parser = e.lower.objects.expect("object runtime").numeric_default_value - 2;
-        // The RangeError exists only on the rejection path. Its two fixed
-        // Strings are published into the fresh root frame before the instance
-        // is allocated, so neither can be collected while the message row is
-        // written; the instance reaches `out` before the frame is released.
-        //
-        // Every allocation below (this arm's own two-entry frame, the two
-        // String nodes, the private allocator's one-entry frame and the Error
-        // instance) can grow the heap. A growth that breaches the physical
+        // Root private text and the zero-row RangeError in this two-entry frame.
+        // The full request (frame, String, Error and at most one directory
+        // page) is checked before the frame is entered. Breaching the physical
         // ceiling is a host fatal, and a fatal bypasses every remaining
         // statement of this arm, so the trailing `root_leave` would never run
         // and `HDR_ACTIVE_ROOT_CAPACITY` would stay charged for a frame that no
         // longer exists. `HDR_HEAP_END` only grows, so the exact worst-case
         // extent of the whole sequence (including one directory page, since the
-        // three fresh slots can cross at most one page boundary) is compared
+        // two fresh slots can cross at most one page boundary) is compared
         // with the ceiling *before* the frame is entered. The verdict is
         // conservative the safe way: a sequence a later first-fit could still
         // have placed is refused here, but no sequence that would grow past the
         // ceiling can be admitted.
         let message_text = "radix must be between 2 and 36";
         let rejection_cells = (layout::FRAME_FIXED_CELLS + 2 * layout::FRAME_CELLS_PER_ENTRY)
-            + (layout::STRING_HEADER_CELLS + "message".len() as i64 + layout::RAW_HEADER_CELLS)
             + (layout::STRING_HEADER_CELLS
                 + message_text.len() as i64
                 + layout::RAW_HEADER_CELLS)
-            + (layout::FRAME_FIXED_CELLS + layout::FRAME_CELLS_PER_ENTRY)
-            + (layout::OBJECT_HEADER_CELLS
-                + layout::OBJECT_CELLS_PER_PROPERTY
-                + layout::RAW_HEADER_CELLS)
+            + (layout::ERROR_HEADER_CELLS + layout::RAW_HEADER_CELLS)
             + layout::DIR_PAGE_CELLS;
         let heap_end = e.decoded(int(layout::HDR_HEAP_END));
         let mut radix_failure = vec![
@@ -1182,32 +1170,8 @@ pub(crate) fn append_dispatch(
                 line,
             ),
         ];
-        let message_key = super::intrinsics::string(&mut e, "message", frame, 0, &mut radix_failure)?;
-        let message_text = super::intrinsics::string(
-            &mut e,
-            message_text,
-            frame,
-            1,
-            &mut radix_failure,
-        )?;
-        radix_failure.push(assign(
-            err,
-            call(range_error, vec![var(carrier), int(1)]),
-            line,
-        ));
-        super::intrinsics::trusted_data(
-            &mut e,
-            var(err),
-            0,
-            var(message_key),
-            var(message_text),
-            (true, false, true),
-            &mut radix_failure,
-        )?;
-        // The published row now retains its key. Reuse that entry for the
-        // instance without widening the preflight's two-entry frame.
-        radix_failure.push(e.root(var(frame), int(0), var(err))?);
-        super::intrinsics::trusted_error_message(&mut e, err, message_text, &mut radix_failure)?;
+        let message_text = super::intrinsics::string(&mut e, message_text, frame, 0, &mut radix_failure)?;
+        super::intrinsics::text_error(&mut e, message_text, true, err, frame, 1, &mut radix_failure)?;
         radix_failure.push(assign(out, value::result_err(var(err), source_span), line));
         radix_failure.push(e.effect(heap.root_leave, vec![var(carrier), var(frame)])?);
         let receiver_arm = vec![

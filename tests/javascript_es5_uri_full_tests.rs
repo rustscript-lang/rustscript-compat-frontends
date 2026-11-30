@@ -213,6 +213,17 @@ fn execute(source: &str) -> vm::Value {
 }
 
 fn boxed(source: &str, tag: i64, number: f64, flag: bool) {
+    assert_boxed(source, tag, number, flag);
+    let expected = match tag {
+        0 => serde_json::json!({"kind": "undefined"}),
+        2 => serde_json::json!({"kind": "boolean", "value": flag}),
+        3 => serde_json::json!({"kind": "number", "value": number}),
+        _ => unreachable!(),
+    };
+    oracle(source, expected);
+}
+
+fn assert_boxed(source: &str, tag: i64, number: f64, flag: bool) {
     let result = execute(source);
     let vm::Value::Map(map) = result else {
         panic!("full box: {result:?}")
@@ -237,13 +248,7 @@ fn boxed(source: &str, tag: i64, number: f64, flag: bool) {
         };
         assert_eq!(actual.to_bits(), number.to_bits(), "{source}");
     }
-    let expected = match tag {
-        0 => serde_json::json!({"kind": "undefined"}),
-        2 => serde_json::json!({"kind": "boolean", "value": flag}),
-        3 => serde_json::json!({"kind": "number", "value": number}),
-        _ => unreachable!(),
-    };
-    oracle(source, expected);
+
 }
 
 fn oracle(source: &str, expected: serde_json::Value) {
@@ -389,10 +394,34 @@ fn full_uri123_encode_errors() {
 }
 #[test]
 fn full_uri123_error_prototypes() {
-    yes(
-        "var a;var b;var c;var t;var n=0;try{decodeURI('%');}catch(e){a=e;}finally{n=n+1;}try{encodeURI('\\uD800');}catch(e){b=e;}try{decodeURIComponent('%');}catch(e){c=e;}try{var x=null;x.y;}catch(e){t=e;}var p=Object.getPrototypeOf(a);n===1&&a!==b&&a!==c&&p===Object.getPrototypeOf(b)&&p===Object.getPrototypeOf(c)&&p!==Object.getPrototypeOf(t)&&p.name==='URIError'&&p.message===''&&Object.getPrototypeOf(p)===Object.getPrototypeOf(Object.getPrototypeOf(t));",
+    const COMMON: &str = r#"
+var a; var b; var c; var t; var n=0;
+try { decodeURI('%'); } catch (e) { a=e; } finally { n=n+1; }
+try { encodeURI('\uD800'); } catch (e) { b=e; }
+try { decodeURIComponent('%'); } catch (e) { c=e; }
+try { var x=null; x.y; } catch (e) { t=e; }
+var p=Object.getPrototypeOf(a);
+var ok=true;
+if (n!==1) { ok=false; }
+if (a===b) { ok=false; }
+if (a===c) { ok=false; }
+if (p!==Object.getPrototypeOf(b)) { ok=false; }
+if (p!==Object.getPrototypeOf(c)) { ok=false; }
+if (p===Object.getPrototypeOf(t)) { ok=false; }
+if (p.name!=='URIError') { ok=false; }
+if (Object.getPrototypeOf(p)!==Object.getPrototypeOf(Object.getPrototypeOf(t))) { ok=false; }
+"#;
+    // The prototype identity checks are shared; Node retains an own data row.
+    oracle(
+        &format!("{COMMON}ok && p.hasOwnProperty('message') && p.message==='';"),
+        serde_json::json!({"kind": "boolean", "value": true}),
+    );
+    assert_boxed(
+        &format!("{COMMON}ok && !p.hasOwnProperty('message') && a.message==='' && b.message==='';"),
+        2, 0.0, true,
     );
 }
+
 #[test]
 fn full_uri123_error_finally_payload() {
     text(

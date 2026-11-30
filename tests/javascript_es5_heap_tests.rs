@@ -3638,27 +3638,39 @@ fn p2_heap_maxgen_retires_without_wrap() {
 
 const RADIX_ROOT_ID: &str = "javascript-es5-radix-root-rejection";
 const RADIX_FRAME_OBSERVATION: &str = "number-to-string radix rejection entry";
-/// `PHYSICAL_CEILING` (65536) minus a margin large enough for every
-/// allocation that precedes the rejection arm, but smaller than the arm's
-/// preflighted worst case (532 cells, one directory page included).
-const RADIX_INFLATED_HEAP_END: i64 = 65_336;
+const RADIX_PHYSICAL_CEILING: i64 = 65_536;
+const RADIX_REJECTION_CELLS: i64 = 507;
+// One cell beyond the largest frontier the preflight may admit.
+const RADIX_INFLATED_HEAP_END: i64 = RADIX_PHYSICAL_CEILING - RADIX_REJECTION_CELLS + 1;
 const RADIX_HEADER_HEAP_END: i64 = 1;
 const RADIX_HEADER_ACTIVE_ROOT_CAPACITY: i64 = 9;
 
-/// The rejection arm is the only statement vector in the dispatch helper that
-/// enters a two-entry frame; return that vector so the observation lands in
-/// front of the preflight and the frame entry.
+/// Find the bad-radix heap-end preflight immediately before its root entry.
 fn radix_rejection_block<'a>(
     stmts: &'a mut Vec<vm::Stmt>,
     root_enter: u16,
 ) -> Option<&'a mut Vec<vm::Stmt>> {
-    let is_rejection_block = stmts.iter().any(|stmt| {
-        matches!(
-            stmt,
-            vm::Stmt::Assign { expr: vm::Expr::Call(id, _, args, _, _), .. }
-                if *id == root_enter && matches!(args.get(1), Some(vm::Expr::Int(2)))
-        )
-    });
+    use vm::{Expr as E, Stmt as S};
+    fn is_preflight(check: &[E]) -> bool {
+        let [E::IfElse { condition, then_expr, else_expr }] = check else { return false };
+        let E::Lt(ceiling, requested) = condition.as_ref() else { return false };
+        let E::Add(heap_end, cells) = requested.as_ref() else { return false };
+        let E::Call(_, _, args, _, _) = heap_end.as_ref() else { return false };
+        let [E::Div(read_call, divisor)] = args.as_slice() else { return false };
+        let E::Call(_, _, read, _, _) = read_call.as_ref() else { return false };
+        matches!(then_expr.as_ref(), E::Bool(false))
+            && matches!(else_expr.as_ref(), E::Bool(true))
+            && matches!(ceiling.as_ref(), E::Int(RADIX_PHYSICAL_CEILING))
+            && matches!(cells.as_ref(), E::Int(RADIX_REJECTION_CELLS))
+            && matches!(divisor.as_ref(), E::Float(n) if *n == 1.0)
+            && matches!(read.as_slice(), [_, E::Int(RADIX_HEADER_HEAP_END)])
+    }
+    let is_rejection_block = matches!(stmts.as_slice(), [
+        S::Expr { expr: E::Call(assert, _, check, _, _), .. },
+        S::Assign { expr: E::Call(enter, _, args, _, _), .. }, ..
+    ] if *assert == vm::BuiltinFunction::Assert.call_index()
+        && *enter == root_enter && matches!(args.as_slice(), [_, E::Int(2)])
+        && is_preflight(check));
     if is_rejection_block {
         return Some(stmts);
     }
@@ -3712,7 +3724,7 @@ impl vm::SourcePlugin for RadixRootPlugin {
             .expect("dispatch implementation");
         let carrier = implementation.param_slots[0];
         let block = radix_rejection_block(&mut implementation.body_stmts, root_enter).ok_or_else(
-            || heap_rejection("radix fixture requires the two-entry rejection frame".to_owned()),
+            || heap_rejection("radix fixture requires the 507-cell preflight before the two-entry frame".to_owned()),
         )?;
         // Raise the watermark only on the rejection path, in front of the
         // preflight. Only the frontier cell moves; every page and free extent

@@ -1,7 +1,7 @@
 //! Managed implementation shared by `Array(...)` and the admitted `new Array`.
 
 use super::super::{heap as layout, lowerer::Lowerer, representation as value};
-use super::intrinsics::{self, Intrinsics};
+use super::intrinsics;
 use super::object::*;
 use vm::{BuiltinFunction as B, Expr as E, FrontendIr, ParseError, Stmt as S, TypeSchema as T};
 
@@ -103,7 +103,7 @@ pub(super) fn append(
         ]), l),
         assign(out, value::result_ok(value::completion_return(var(array)), sp), l),
     ]);
-    let range = invalid_length(&mut e, intrinsics, frame, out)?;
+    let range = invalid_length(&mut e, frame, out)?;
     body.push(branch(var(invalid), range, make, l));
     body.push(e.effect(h.root_leave, vec![var(c), var(frame)])?);
     declare(
@@ -241,21 +241,15 @@ pub(crate) fn append_from_values(
 
 fn invalid_length(
     e: &mut Emit<'_, '_>,
-    intrinsics: Intrinsics,
     frame: u16,
     out: u16,
 ) -> Result<Vec<S>, ParseError> {
     let l = e.line;
     let sp = e.lower.ir_span(e.span);
     let mut body = Vec::new();
-    let key = intrinsics::string(e, "message", frame, 0, &mut body)?;
     let message = intrinsics::string(e, "invalid array length", frame, 1, &mut body)?;
     let err = e.boxed()?;
-    let allocate = intrinsics.range_error.expect("Array selects RangeError allocator");
-    body.push(assign(err, call(allocate, vec![var(e.carrier), int(1)]), l));
-    body.push(e.root(var(frame), int(2), var(err))?);
-    intrinsics::trusted_data(e, var(err), 0, var(key), var(message), (true, false, true), &mut body)?;
-    intrinsics::trusted_error_message(e, err, message, &mut body)?;
+    intrinsics::text_error(e, message, true, err, frame, 2, &mut body)?;
     body.push(assign(out, value::result_err(var(err), sp), l));
     Ok(body)
 }

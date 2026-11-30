@@ -5293,14 +5293,15 @@ a && b && c;"#);
 }
 #[test]
 fn micro_error_prototype_to_string_message_own_row() {
-    // Documented domain divergence: this realm stores the message in the
-    // instance's own data row, so assignment succeeds and the result follows.
-    // MicroQuickJS keeps it in an internal slot behind a setter-less accessor
-    // and the assignment itself throws TypeError.
     guest_flag(r#"var e = new Error("boom");
-e.message = "z";
-e.toString() === "Error: z" && e.message === "z";"#);
+var rejected = false;
+try { e.message = "z"; } catch (err) {
+    rejected = err.name === "TypeError" && err.message === "not a function";
 }
+var ok = rejected && !e.hasOwnProperty("message");
+ok && e.message === "boom" && e.toString() === "Error: boom";"#);
+}
+
 #[test]
 fn micro_error_prototype_to_string_brand() {
     guest_flag(r#"var t = Object.getPrototypeOf(new Error("boom")).toString;
@@ -5569,7 +5570,7 @@ fn micro_reference_error_shadowed() {
 }
 #[test]
 fn micro_type_error_prototype_message() {
-    guest_flag(r#"TypeError.prototype.message==="";"#);
+    guest_flag(r#"var caught=false; try { TypeError.prototype.message; } catch (e) { caught=e.name==="TypeError"&&e.message==="not an Error object"; } caught&&!TypeError.prototype.hasOwnProperty("message");"#);
 }
 #[test]
 fn micro_type_error_new_name() {
@@ -6803,7 +6804,7 @@ fn range_error_name() {
 #[test]
 fn range_error_message_empty() {
     guest_flag(
-        r#"var e=new RangeError();e.hasOwnProperty("message")===false&&e.message===""&&RangeError.prototype.message===""&&RangeError().message==="";"#,
+        r#"var e=new RangeError();var f=RangeError();var caught=false; try { RangeError.prototype.message; } catch (err) { caught=err.name==="TypeError"&&err.message==="not an Error object"; } caught&&!e.hasOwnProperty("message")&&!f.hasOwnProperty("message")&&e.message===""&&f.message==="";"#,
     );
 }
 
@@ -6933,7 +6934,7 @@ fn range_error_prototype_chain_evidence() {
         "{instance_text}"
     );
     eprintln!(
-        "RANGE_ERROR_RESOURCE roots={roots:?} quiet={} second_parse_same_indices=true instanceof_refused=true micro_divergence=not_ERROR_DEF prototype_holds_name_and_empty_message instance_has_no_own_message code=308",
+        "RANGE_ERROR_RESOURCE roots={roots:?} quiet={} second_parse_same_indices=true instanceof_refused=true micro_divergence=not_ERROR_DEF prototype_holds_name_inherits_message_accessor instance_has_no_own_message code=308",
         quiet_roots.len()
     );
 }
@@ -6951,11 +6952,13 @@ impl vm::SourcePlugin for RangeErrorGcObserver {
         context: &vm::SourceFrontendContext<'_>,
     ) -> Result<vm::FrontendIr, vm::ParseError> {
         use vm::{Expr as E, Stmt as S};
-        let observer = object_observer::Observer {
-            force_gc: true,
-            ..Default::default()
-        };
+        let observer = object_observer::Observer::default();
         let mut ir = vm::SourcePlugin::parse_source(&observer, source, context)?;
+        // The prototype is already reachable only through its constructor when
+        // the first guest allocation triggers collection. Bootstrap allocations
+        // do not exercise that edge and need not be collected one by one.
+        let write = helper(&ir, "__compat_ref_write");
+        arm_gc_after_bootstrap(&mut ir, write);
         let observe = helper(&ir, "__compat_es5_heap_observe");
         let make = helper(&ir, "__compat_ref_make");
         let carrier = ir
@@ -6980,8 +6983,8 @@ impl vm::SourcePlugin for RangeErrorGcObserver {
     }
 }
 
-/// Force a collection on every node begin, then require the prototype that is
-/// kept only by the function's `prototype` data row to still answer `name`.
+/// Collect after bootstrap and require the prototype kept by the
+/// constructor's `prototype` data row to still answer `name`.
 #[test]
 fn range_error_gc_keeps_prototype() {
     static OBS: std::sync::LazyLock<RangeErrorGcObserver> = std::sync::LazyLock::new(|| RangeErrorGcObserver);
@@ -7545,8 +7548,8 @@ fn array_ctor_length_bounds() {
         var a=Array(1073741823);
         function invalidLength(e) {
             return e.name==="RangeError" && e.message==="invalid array length"
-                && e.hasOwnProperty("message")
-                && Object.getOwnPropertyDescriptor(e,"message").enumerable===false;
+                && !e.hasOwnProperty("message")
+                && Object.getOwnPropertyDescriptor(e,"message")===undefined;
         }
         var lo=false;var hi=false;
         try{Array(-1);}catch(e){lo=invalidLength(e);}
@@ -8678,18 +8681,13 @@ fn typed_array_methods_join_borrowed_tagged_array() {
 #[test]
 fn es51_error_brand_stage1_surface() {
     guest_flag(
-        r#"// Recorded baseline surface of `new Error("boom")`: the own message row is
-// present, `Object.keys` enumerates none of the branded rows, the realm
-// prototype still holds `name === "Error"` and `message === ""`, and `name`
-// resolves through the real prototype chain.
-var e = new Error("boom");
+        r#"var e = new Error("boom");
 var p = Object.getPrototypeOf(e);
-e.message === "boom"
-    && e.hasOwnProperty("message")
-    && Object.keys(e).length === 0
-    && p.name === "Error"
-    && p.hasOwnProperty("name")
-    && p.message === ""
-    && e.name === "Error";"#,
+var d = Object.getOwnPropertyDescriptor(p,"message");
+var caught = false;
+try { p.message; } catch (err) { caught = err.name === "TypeError" && err.message === "not an Error object"; }
+var ok = e.message === "boom" && !e.hasOwnProperty("message") && Object.keys(e).length === 0;
+ok = ok && p.name === "Error" && p.hasOwnProperty("name") && e.name === "Error";
+ok && caught && typeof d.get === "function" && d.set === undefined && !d.enumerable && d.configurable;"#,
     );
 }

@@ -541,49 +541,14 @@ pub(super) fn error(
     let l = e.line;
     let c = e.carrier;
     let heap = e.lower.heap_ref(e.span)?.helpers;
-    let intrinsic = e.lower.intrinsics.expect("intrinsics");
     let frame = e.integer()?;
     let mut body = vec![assign(
         frame,
-        call(heap.root_enter, vec![var(c), int(3)]),
+        call(heap.root_enter, vec![var(c), int(2)]),
         l,
     )];
-    let key = intrinsics::string(e, "message", frame, 0, &mut body)?;
-    let text = intrinsics::string(e, message, frame, 1, &mut body)?;
-    let alloc = if range {
-        call(
-            intrinsic.range_error.expect("view RangeError"),
-            vec![var(c), int(1)],
-        )
-    } else {
-        call(
-            intrinsic.allocate,
-            vec![
-                var(c),
-                int(layout::KIND_OBJECT),
-                call(intrinsic.root, vec![var(c), int(3)]),
-                int(1),
-                int(0),
-                int(0), int(6),
-                var(frame),
-                int(2),
-            ],
-        )
-    };
-    body.push(assign(out, alloc, l));
-    if range {
-        body.push(e.root(var(frame), int(2), var(out))?);
-    }
-    intrinsics::trusted_data(
-        e,
-        var(out),
-        0,
-        var(key),
-        var(text),
-        (true, false, true),
-        &mut body,
-    )?;
-    intrinsics::trusted_error_message(e, out, text, &mut body)?;
+    let text = intrinsics::string(e, message, frame, 0, &mut body)?;
+    intrinsics::text_error(e, text, range, out, frame, 1, &mut body)?;
     body.push(e.effect(heap.root_leave, vec![var(c), var(frame)])?);
     Ok(body)
 }

@@ -110,6 +110,9 @@ pub(crate) const JSON_PARSE_CODE: i64 = JSON_STRINGIFY_CODE + 1;
 pub(crate) const DATE_GETTIME_CODE: i64 = JSON_PARSE_CODE + 1;
 /// Inherited `valueOf` on the admitted epoch object (359).
 pub(crate) const DATE_VALUE_OF_CODE: i64 = FUNCTION_PROTOTYPE_SET_CODE + 1;
+/// Private callable identity of the getter in Error.prototype's message row.
+pub(crate) const ERROR_MESSAGE_GET_CODE: i64 = DATE_VALUE_OF_CODE + 1;
+const _: () = assert!(ERROR_MESSAGE_GET_CODE > SOURCE_FUNCTION_CODE_LIMIT);
 /// The one admitted public `RegExp.prototype.test`-shaped adapter for the
 /// admitted `/a/` literal. Code 274 follows `Date.prototype.getTime` and, like
 /// it, never overlaps a static (257..267), Math (512..546), numeric-global or
@@ -404,8 +407,8 @@ impl OptionalError {
 }
 /// Function node: header 3 + function payload 10 + two property rows.
 pub(crate) const RANGE_ERROR_FUNCTION_CELLS: u64 = 3 + 10 + 14;
-/// Ordinary error prototype: header 3 + object payload 5 + two property rows.
-pub(crate) const RANGE_ERROR_PROTO_CELLS: u64 = 3 + 5 + 14;
+/// Ordinary error prototype: header 3 + object payload 5 + one property row.
+pub(crate) const RANGE_ERROR_PROTO_CELLS: u64 = 3 + 5 + 7;
 /// Value string `"RangeError"` (10 UTF-16 units). Not a new key.
 pub(crate) const RANGE_ERROR_NAME_CELLS: u64 = 6 + 10;
 pub(crate) const RANGE_ERROR_EXTRA_CELLS: u64 =
@@ -606,12 +609,12 @@ pub(crate) fn bootstrap_node_count_gated(
         // `String.prototype.match`: one one-row function node and one
         // five-unit key String, both gated on the source naming the method.
         + u64::from(string_match_used) * 2
-        // Function names: the private name accessor getter function node.
+        // Function names: the private name getter and the private empty String.
         // There is no separate key node: the accessor reuses the fixed `name`
         // key and the source function rows recover it from that accessor row.
         // The `bound` name String is allocated by the bind adapter at
         // creation time, so it is not part of the realm manifest.
-        + u64::from(function_names_used)
+        + 2 * u64::from(function_names_used)
         // `Function.prototype.toString`: one one-row function node whose
         // `toString` key is the already charged fixed String key.
         + u64::from(function_to_string_used)
@@ -770,6 +773,90 @@ pub(crate) fn trusted_error_message(
     let base = e.integer()?;
     body.push(assign(base, e.base(var(error)), e.line));
     write_error_message_pair(e, base, text, body)
+}
+
+/// Resolve the fixed prototype row without a managed allocation or a root frame.
+fn checked_error_prototype(
+    e: &mut Emit<'_, '_>, root: u16, ctor: i64, body: &mut Vec<S>,
+) -> Result<u16, ParseError> {
+    let line = e.line;
+    let function = e.boxed()?;
+    let base = e.integer()?;
+    let row = e.integer()?;
+    let proto = e.boxed()?;
+    let proto_base = e.integer()?;
+    body.extend([
+        assign(function, call(root, vec![var(e.carrier), int(ctor)]), line),
+        assign(base, e.base(var(function)), line),
+        assert_stmt(eq(e.decoded(var(base)), int(layout::KIND_FUNCTION)), line),
+    ]);
+    let header = decode_header(e, base, body)?;
+    body.push(assert_stmt(not(lt(var(header.count), int(2))), line));
+    // Row 1 is the published non-writable, non-configurable `prototype`
+    // data row. URIError points to the same permanently rooted prototype
+    // as the private allocator; the other prototypes are retained by this edge.
+    body.push(assign(
+        row,
+        add(
+            var(base),
+            int(layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY),
+        ),
+        line,
+    ));
+    body.push(assert_stmt(
+        eq(
+            e.decoded(add(var(row), int(2))),
+            int(value::OBJECT * layout::OBJECT_TAG_FACTOR),
+        ),
+        line,
+    ));
+    body.push(assign(
+        proto,
+        value::dynamic_value(
+            int(value::OBJECT),
+            E::Float(0.0),
+            E::Bool(false),
+            e.decoded(add(var(row), int(5))),
+            e.generation(add(var(row), int(6))),
+        ),
+        line,
+    ));
+    body.push(assign(proto_base, e.base(var(proto)), line));
+    body.push(assert_stmt(
+        eq(e.decoded(var(proto_base)), int(layout::KIND_OBJECT)),
+        line,
+    ));
+    let proto_header = decode_header(e, proto_base, body)?;
+    // Every Error-family prototype is a plain object shell (brand 0).
+    // Instances, not prototypes, carry legacy|instance.
+    body.push(assert_stmt(
+        and(
+            not(var(proto_header.error)),
+            not(var(proto_header.error_instance)),
+        ),
+        line,
+    ));
+    Ok(proto)
+}
+
+/// Publish a zero-row Error in the caller's frame, then attach its rooted text.
+pub(super) fn text_error(
+    e: &mut Emit<'_, '_>, text: u16, range: bool, out: u16,
+    frame: u16, entry: i64, body: &mut Vec<S>,
+) -> Result<(), ParseError> {
+    let intrinsic = e.lower.intrinsics.expect("intrinsics");
+    let c = var(e.carrier);
+    let proto = if range {
+        let ctor = range_error_constructor_root(e.lower);
+        var(checked_error_prototype(e, intrinsic.root, ctor, body)?)
+    } else {
+        call(intrinsic.root, vec![c.clone(), int(3)])
+    };
+    body.push(assign(out, call(intrinsic.allocate, vec![
+        c, int(layout::KIND_OBJECT), proto, int(0), int(0), int(0),
+        int(layout::OBJECT_ERROR_INSTANCE_BRAND), var(frame), int(entry),
+    ]), e.line));
+    trusted_error_message(e, out, text, body)
 }
 
 /// Write a complete data row before publishing its new logical count.
@@ -1353,7 +1440,7 @@ pub(crate) fn bootstrap_function_api_request_cells(
     let prototype_rows = u64::from(function_names_used) + u64::from(function_to_string_used);
     let mut cells = 7 * prototype_rows;
     if function_names_used {
-        cells += 3 + layout::FUNCTION_CELLS as u64 + 7;
+        cells += 3 + layout::FUNCTION_CELLS as u64 + 7 + 6; // includes the anonymous name String
     }
     if function_to_string_used {
         cells += 3 + layout::FUNCTION_CELLS as u64 + 7;
@@ -1420,7 +1507,7 @@ fn bootstrap_request_cells_gated(
     let object_rows = [
         PROTO_ROWS as u64,
         4,
-        2,
+        1,
         18 + u64::from(string_replace_all_used)
             + u64::from(string_search_used)
             + u64::from(string_match_used),
@@ -1450,6 +1537,7 @@ fn bootstrap_request_cells_gated(
     // key String is already the fixed String-prototype key, and its row is
     // inside the four-row Error prototype charged above.
     function_rows.push(1);
+    function_rows.push(1); // Error.prototype.message getter, no setter node.
     // The admitted String.prototype methods through `repeat` are seventeen
     // fixed one-row nodes. The gated `replaceAll` node is charged below.
     // Their key Strings are charged below. No new root.
@@ -1510,7 +1598,6 @@ fn bootstrap_request_cells_gated(
         "message",
         "Error",
         "TypeError",
-        "",
     ];
     let strings = keys
         .into_iter()
@@ -2115,7 +2202,7 @@ pub(crate) fn append(
             // reserved rows stay as regular empty capacity so no later write
             // can overrun the node tail.
             (2, 3, 4, 0, 0),
-            (3, 3, 2, 0, 0),
+            (3, 3, 1, 0, 0),
             (4, 4, object_capacity, OBJECT_CODE, 1),
         ] {
             let proto = match i {
@@ -2204,34 +2291,19 @@ pub(crate) fn append(
             &mut body,
         )?;
         let message = string(&mut e, "message", stage, 0, &mut body)?;
-        // The shared empty String for anonymous function names is published
-        // into its own permanent root when a name gate is selected. The same
-        // node still backs the public `message` rows below, but those rows are
-        // guest-writable/configurable and never retain it exclusively.
-        let empty = if function_names {
+        let getter = e.boxed()?;
+        body.push(assign(getter, call(allocate, vec![
+            var(carrier), int(layout::KIND_FUNCTION), var(objects[1]), int(1),
+            int(ERROR_MESSAGE_GET_CODE), int(0), int(0), var(stage), int(1),
+        ]), line));
+        trusted_data(&mut e, var(getter), 0, var(length_key),
+            value::number(E::Float(0.0)), (false, false, false), &mut body)?;
+        trusted_accessor(&mut e, var(objects[2]), 1, var(message), var(getter),
+            (false, true), &mut body)?;
+        if function_names {
             let empty_entry = function_name_empty_root(e.lower);
-            string(&mut e, "", permanent, empty_entry, &mut body)?
-        } else {
-            string(&mut e, "", stage, 1, &mut body)?
-        };
-        trusted_data(
-            &mut e,
-            var(objects[2]),
-            1,
-            var(message),
-            var(empty),
-            (true, false, true),
-            &mut body,
-        )?;
-        trusted_data(
-            &mut e,
-            var(objects[3]),
-            1,
-            var(message),
-            var(empty),
-            (true, false, true),
-            &mut body,
-        )?;
+            string(&mut e, "", permanent, empty_entry, &mut body)?;
+        }
         // Public TypeError is a Function, separate from the private allocator.
         // Its keys are already retained by Function/Object constructor rows.
         let type_constructor = e.boxed()?;
@@ -2278,7 +2350,7 @@ pub(crate) fn append(
             .map(|error| (error.name(), error.code(), error.constructor_root(e.lower)))
             .collect();
         for (error_name, code, constructor_root) in range_error.into_iter().chain(optional_errors) {
-            // Reuse the length/prototype/name/message keys. The stage entry
+            // Reuse the length/prototype/name keys. The stage entry
             // holds each prototype through allocation of its constructor; the
             // constructor's data row retains it before that entry is reused.
             let proto = e.boxed()?;
@@ -2294,7 +2366,7 @@ pub(crate) fn append(
                         var(carrier),
                         int(3),
                         var(objects[2]),
-                        int(2),
+                        int(1),
                         int(0),
                         int(0), int(0),
                         var(stage),
@@ -2310,15 +2382,6 @@ pub(crate) fn append(
                 0,
                 var(name),
                 var(error_name),
-                (true, false, true),
-                &mut body,
-            )?;
-            trusted_data(
-                &mut e,
-                var(proto),
-                1,
-                var(message),
-                var(empty),
                 (true, false, true),
                 &mut body,
             )?;
@@ -2338,7 +2401,7 @@ pub(crate) fn append(
                         var(carrier),
                         int(3),
                         var(objects[2]),
-                        int(2),
+                        int(1),
                         int(0),
                         int(0), int(0),
                         var(permanent),
@@ -2347,8 +2410,6 @@ pub(crate) fn append(
                 ),
                 line,
             ));
-            // All reused keys and the empty String are retained by old permanent
-            // intrinsic property rows, even when the stage entries are reused.
             let uri_name = string(&mut e, OptionalError::Uri.name(), stage, 0, &mut body)?;
             trusted_data(
                 &mut e,
@@ -2356,15 +2417,6 @@ pub(crate) fn append(
                 0,
                 var(name),
                 var(uri_name),
-                (true, false, true),
-                &mut body,
-            )?;
-            trusted_data(
-                &mut e,
-                var(proto),
-                1,
-                var(message),
-                var(empty),
                 (true, false, true),
                 &mut body,
             )?;
@@ -4603,63 +4655,9 @@ pub(crate) fn append(
         let rows = lower.slot(span)?;
         let mut e = Emit::new(lower, span, carrier)?;
         let frame = e.integer()?;
-        let function = e.boxed()?;
-        let base = e.integer()?;
-        let row = e.integer()?;
-        let proto = e.boxed()?;
-        let proto_base = e.integer()?;
         let result = e.boxed()?;
-        let mut body = vec![
-            assign(function, call(root, vec![var(carrier), int(ctor)]), line),
-            assign(base, e.base(var(function)), line),
-            assert_stmt(eq(e.decoded(var(base)), int(layout::KIND_FUNCTION)), line),
-        ];
-        let header = decode_header(&mut e, base, &mut body)?;
-        body.push(assert_stmt(not(lt(var(header.count), int(2))), line));
-        // Row 1 is the published non-writable, non-configurable `prototype`
-        // data row. URIError points to the same permanently rooted prototype
-        // as the private allocator; the other prototypes are retained by this edge.
-        body.push(assign(
-            row,
-            add(
-                var(base),
-                int(layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY),
-            ),
-            line,
-        ));
-        body.push(assert_stmt(
-            eq(
-                e.decoded(add(var(row), int(2))),
-                int(value::OBJECT * layout::OBJECT_TAG_FACTOR),
-            ),
-            line,
-        ));
-        body.push(assign(
-            proto,
-            value::dynamic_value(
-                int(value::OBJECT),
-                E::Float(0.0),
-                E::Bool(false),
-                e.decoded(add(var(row), int(5))),
-                e.generation(add(var(row), int(6))),
-            ),
-            line,
-        ));
-        body.push(assign(proto_base, e.base(var(proto)), line));
-        body.push(assert_stmt(
-            eq(e.decoded(var(proto_base)), int(layout::KIND_OBJECT)),
-            line,
-        ));
-        let proto_header = decode_header(&mut e, proto_base, &mut body)?;
-        // Every Error-family prototype is a plain object shell (brand 0).
-        // Instances, not prototypes, carry legacy|instance.
-        body.push(assert_stmt(
-            and(
-                not(var(proto_header.error)),
-                not(var(proto_header.error_instance)),
-            ),
-            line,
-        ));
+        let mut body = Vec::new();
+        let proto = checked_error_prototype(&mut e, root, ctor, &mut body)?;
         let legacy = vec![
             assign(frame, call(h.root_enter, vec![var(carrier), int(1)]), line),
             assign(
@@ -5501,7 +5499,7 @@ mod budget_tests {
         // primitive-prototype bridges. String has 18 rows now. Forty-three
         // function nodes in the 42* header term plus the TypeError node:
         // sixteen previous String methods plus repeat.
-        let object_cells = 7 * (3 + 5) + 7 * (4 + 4 + 2 + 18 + 1 + 1 + 20);
+        let object_cells = 7 * (3 + 5) + 7 * (4 + 4 + 1 + 18 + 1 + 1 + 20);
         // Fifty-five function nodes plus TypeError: Function.prototype (4
         // rows), Object (11), the nine statics (1 each), six Object/Function
         // prototype methods, seventeen String methods, twenty Array methods
@@ -5522,7 +5520,7 @@ mod budget_tests {
             + 1
             + 1;
         let function_rows = function_rows + 6 + 20 + 1;
-        let function_cells = 55 * (3 + 10) + 7 * function_rows + (3 + 10 + 7 * 2);
+        let function_cells = 56 * (3 + 10) + 7 * (function_rows + 1) + (3 + 10 + 7 * 2);
         let string_cells = [
             "length",
             "prototype",
@@ -5531,7 +5529,6 @@ mod budget_tests {
             "message",
             "Error",
             "TypeError",
-            "",
         ]
         .into_iter()
         .chain(METHODS.iter().map(|(name, _)| *name))
@@ -5587,7 +5584,7 @@ mod budget_tests {
             + string_cells
             + layout::RAW_HEADER_CELLS
             + layout::ARRAY_HEADER_CELLS;
-        // Nine permanent roots (five realm objects plus the Array/String/
+        // Eleven permanent roots (realm objects, carriers and the Array/String/
         // Number/Boolean prototypes), the eight-entry stage frame, and the
         // first 64-row directory page. The realm prefix and fixed frame are
         // charged ahead of this request, not inside it.
@@ -5597,9 +5594,9 @@ mod budget_tests {
             + layout::DIR_PAGE_CELLS;
         assert_eq!(
             (object_cells, function_cells, string_cells, node_cells),
-            (406, 1225, 826, 2466)
+            (399, 1245, 820, 2473)
         );
-        assert_eq!(node_cells + frame_and_page_cells, 2982);
+        assert_eq!(node_cells + frame_and_page_cells, 2989);
         assert_eq!(
             bootstrap_request_cells_for(0, 11, false, false, false, false, false, false),
             (node_cells + frame_and_page_cells) as u64
@@ -5614,7 +5611,7 @@ mod budget_tests {
         // Whole default-manifest request, the number `record_intrinsic_budget`
         // reports when a default-manifest source is lowered: the realm prefix
         // and fixed frame 84, the two object-bundle DefaultValue key Strings
-        // 27, the bootstrap extents above 2982, the helper frame table 316,
+        // 27, the bootstrap extents above 2989, the helper frame table 316,
         // the stage frame 7 and the second directory page 451. Locking the
         // total keeps a quiet re-budget of any table visible here instead of
         // only in the boundary witnesses.
@@ -5626,7 +5623,7 @@ mod budget_tests {
                 + super::super::object::ObjectHelpers::helper_frame_request_cells()
                 + (layout::FRAME_FIXED_CELLS + layout::FRAME_CELLS_PER_ENTRY) as u64
                 + layout::DIR_PAGE_CELLS as u64,
-            3867
+            3874
         );
     }
     /// A `.constructor` read is the one site that selects the three primitive
@@ -5634,7 +5631,7 @@ mod budget_tests {
     /// (47 cells / 2 nodes) and the three back-link rows cost the same 21
     /// cells; the extra 81 cells / 3 nodes are the minimal two-row carriers,
     /// and at this node count their three nodes open one more directory page.
-    /// A source that never reads `constructor` keeps the exact 3867 manifest.
+    /// A source that never reads `constructor` keeps the exact 3874 manifest.
     #[test]
     fn primitive_constructor_read_budget_and_gating() {
         let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
@@ -5669,7 +5666,7 @@ mod budget_tests {
             21
         );
         let none = measure("var o={};");
-        assert_eq!(none, (3867, 126));
+        assert_eq!(none, (3874, 126));
         // `.prototype` keeps the plain accessor charge: no carrier is selected.
         let prototype_read = measure("function f(){};f.prototype;");
         assert_eq!(prototype_read.0 - none.0, 47);
@@ -5744,13 +5741,13 @@ mod budget_tests {
         // source can name `toString`; the row and its function node cost seven
         // and twenty cells. The `toString` key String is a fixed key, so it is
         // not charged twice. Naming the method also selects the RangeError realm
-        // (function, prototype and name: 65 cells, three nodes, one permanent
+        // (function, prototype and name: 58 cells, three nodes, one permanent
         // root) because an out-of-range radix throws it.
         let base_cells = bootstrap_request_cells_for(0, 11, false, false, false, false, false, false);
         let selected_cells = bootstrap_request_cells_for(0, 12, false, false, false, true, false, false);
         let nodes = bootstrap_node_count(false, false, false, true, false)
             - bootstrap_node_count(false, false, false, false, false);
-        assert_eq!((base_cells, selected_cells), (2982, 2982 + 7 + 3 + 10 + 7 + 3));
+        assert_eq!((base_cells, selected_cells), (2989, 2989 + 7 + 3 + 10 + 7 + 3));
         assert_eq!(selected_cells - base_cells, 7 + 3 + 10 + 7 + 3);
         assert_eq!(nodes, 1);
         eprintln!(
@@ -5926,7 +5923,7 @@ mod budget_tests {
         let (left, right) = number_proto;
         // Charged initial budget per selection: the three rows are independent
         // and each one pays nothing when the source never names it. Naming
-        // `toString` also buys the optional RangeError realm (65 cells, three
+        // `toString` also buys the optional RangeError realm (58 cells, three
         // nodes, one 3-cell permanent root) because an out-of-range radix
         // throws it, plus the private empty-String root entry (3 cells) for
         // anonymous function names. When those three nodes open the next
@@ -5947,32 +5944,32 @@ mod budget_tests {
         eprintln!(
             "NUMBER_PROTO_MATRIX none={none:?} number={number:?} string={text:?} row={row:?} all={all:?} number_row={number_row:?} string_row={string_row:?}"
         );
-        assert_eq!(none, (3867, 126));
-        assert_eq!(number, (4695, 141));
-        assert_eq!(text, (4439, 131));
+        assert_eq!(none, (3874, 126));
+        assert_eq!(number, (4702, 141));
+        assert_eq!(text, (4446, 131));
         // Naming `toString` also buys the Function-prototype name accessor and
-        // the `toString` row: 54 feature cells, two feature nodes and the
+        // the `toString` row: 60 feature cells, three feature nodes and the
         // 3-cell private empty-String root entry.
-        assert_eq!(row, (4470, 132));
-        assert_eq!(number_row, (4847, 147));
-        assert_eq!(string_row, (4591, 137));
-        assert_eq!(all, (4968, 152));
+        assert_eq!(row, (4476, 133));
+        assert_eq!(number_row, (4853, 148));
+        assert_eq!(string_row, (4597, 138));
+        assert_eq!(all, (4974, 153));
         let range_charge = RANGE_ERROR_EXTRA_CELLS + layout::FRAME_CELLS_PER_ENTRY as u64;
         let function_api = bootstrap_function_api_request_cells(true, true);
         let name_empty_root = layout::FRAME_CELLS_PER_ENTRY as u64;
         assert_eq!(row.0 - none.0, 27 + name_empty_root + range_charge + layout::DIR_PAGE_CELLS as u64 + function_api);
         assert_eq!(number_row.0 - number.0, 27 + name_empty_root + range_charge + function_api);
         assert_eq!(string_row.0 - text.0, 27 + name_empty_root + range_charge + function_api);
-        assert_eq!(row.1, none.1 + 1 + RANGE_ERROR_EXTRA_NODES + 2);
+        assert_eq!(row.1, none.1 + 1 + RANGE_ERROR_EXTRA_NODES + 3);
         // Node counts are additive over the three selections. Cells are not:
         // the carriers share the StringNumericLiteral parser, Number formatter
         // and dispatch helpers, so the joint sum is smaller than the parts.
         // `all` already paid the Number toString row and the RangeError realm
         // through the `Number`/`String` carriers before this feature existed:
-        // naming `toString` adds only the 54-cell Function-prototype share,
-        // its two nodes and the 3-cell private empty-String root entry.
-        assert_eq!(all.0 - 4911, 54 + name_empty_root);
-        assert_eq!(all.1 - 150, 2);
+        // naming `toString` adds only the 60-cell Function-prototype share,
+        // its three nodes and the 3-cell private empty-String root entry.
+        assert_eq!(all.0 - 4911, 60 + name_empty_root);
+        assert_eq!(all.1 - 150, 3);
         eprintln!(
             "NUMBER_TO_STRING_EMIT capacity={base_capacity}->{selected_capacity} row_entry={} kind={} rows={}->{} code300={base_code300}->{selected_code300}",
             left.0, left.1, left.2, right.2
@@ -5985,9 +5982,9 @@ mod budget_tests {
         let selected_cells = bootstrap_request_cells_for(0, 12, true, false, false, false, false, false);
         let root_cells = layout::FRAME_CELLS_PER_ENTRY as u64;
         let fixed_overhead = 2 * layout::FRAME_FIXED_CELLS as u64 + 19 * root_cells + layout::DIR_PAGE_CELLS as u64;
-        assert_eq!((base_cells, selected_cells, root_cells), (2982, 3254, 3));
-        assert_eq!((base_cells - fixed_overhead, selected_cells - fixed_overhead - root_cells), (2466, 2735));
-        eprintln!("NUMBER_MANIFEST nodes=124->135 node_cells=2446->2708 root_cells_delta={root_cells} bootstrap={base_cells}->{selected_cells}");
+        assert_eq!((base_cells, selected_cells, root_cells), (2989, 3261, 3));
+        assert_eq!((base_cells - fixed_overhead, selected_cells - fixed_overhead - root_cells), (2473, 2742));
+        eprintln!("NUMBER_MANIFEST nodes=124->135 node_cells=2473->2742 root_cells_delta={root_cells} bootstrap={base_cells}->{selected_cells}");
         let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
         let context = vm::SourceFrontendContext {
             source_id: 0,
@@ -6081,7 +6078,7 @@ mod budget_tests {
         let nodes = bootstrap_node_count(false, true, false, false, false) - bootstrap_node_count(false, false, false, false, false);
         let root_cells = layout::FRAME_CELLS_PER_ENTRY as u64;
         // Carrier 4 rows = 41, two one-row methods = 40, keys 18+19, one root = 3.
-        assert_eq!((base_cells, selected_cells - base_cells, nodes, root_cells), (2982, 121, 5, 3));
+        assert_eq!((base_cells, selected_cells - base_cells, nodes, root_cells), (2989, 121, 5, 3));
         eprintln!(
             "STRING_NS_BUDGET roots=1 property_rows=3 function_nodes=3 key_nodes=2 cells_delta={} nodes_delta={nodes} carrier_code=312 fromCharCode=310 fromCodePoint=311 root_cells={root_cells}",
             selected_cells - base_cells
@@ -6090,7 +6087,7 @@ mod budget_tests {
 
     #[test]
     fn array_callbacks_budget() {
-        let baseline = 2945;
+        let baseline = 2952;
         let rows = 7;
         let functions = 3 + 10 + 7;
         let keys = 6 + 4;
@@ -6186,13 +6183,13 @@ mod budget_tests {
             let dead_control = measure(&format!("{views} function f() {{ return 1; }}"));
             let dead = measure(&format!("{views} function f() {{ return 1; EvalError; ReferenceError(\"x\"); new EvalError(\"x\"); }}"));
             eprintln!("OPTIONAL_ERROR_BUDGET base={base:?} eval={eval:?} reference={reference:?} both={both:?} shadowed={shadowed:?} dead={dead:?} dead_control={dead_control:?}");
-            // Per error: 27-cell Function + 22-cell prototype + a 6-cell
+            // Per error: 27-cell Function + 15-cell prototype + a 6-cell
             // String header and its code units + a 3-cell permanent root.
             // All four cases occupy the same number of directory pages.
             assert_eq!(base, (5377, 169, 22));
-            assert_eq!(eval, (5444, 172, 23));
-            assert_eq!(reference, (5449, 172, 23));
-            assert_eq!(both, (5516, 175, 24));
+            assert_eq!(eval, (5437, 172, 23));
+            assert_eq!(reference, (5442, 172, 23));
+            assert_eq!(both, (5502, 175, 24));
             assert_eq!(shadowed, base);
             assert_eq!(dead, dead_control);
         });
@@ -6219,11 +6216,11 @@ mod budget_tests {
             let delta = |a: (u64, u64, i64), b: (u64, u64, i64)| (a.0 - b.0, a.1 - b.1, a.2 - b.2);
             eprintln!("PUBLIC_ERROR_348_BUDGET base={base:?} syntax={syntax:?} internal={internal:?} uri={uri:?} all={all:?} both_old={both_old:?} decode={decode:?} mixed={mixed:?} text={text:?}");
             assert_eq!(base, (5377, 169, 22));
-            assert_eq!(delta(syntax, base), (27 + 22 + 6 + 11 + 3, 3, 1));
-            assert_eq!(delta(internal, base), (27 + 22 + 6 + 13 + 3, 3, 1));
-            assert_eq!(delta(uri, base), (27 + 22 + 6 + 8 + 2 * 3, 3, 2));
-            assert_eq!(delta(new_errors, base), (69 + 71 + 69, 9, 4));
-            assert_eq!(delta(all, both_old), (69 + 71 + 69, 9, 4));
+            assert_eq!(delta(syntax, base), (27 + 15 + 6 + 11 + 3, 3, 1));
+            assert_eq!(delta(internal, base), (27 + 15 + 6 + 13 + 3, 3, 1));
+            assert_eq!(delta(uri, base), (27 + 15 + 6 + 8 + 2 * 3, 3, 2));
+            assert_eq!(delta(new_errors, base), (62 + 64 + 62, 9, 4));
+            assert_eq!(delta(all, both_old), (62 + 64 + 62, 9, 4));
             assert_eq!(delta(mixed, decode), (27 + 3, 1, 1));
             assert_eq!(text, base);
             assert_eq!(shadowed, base);
@@ -6271,7 +6268,7 @@ mod budget_tests {
         }
         assert_eq!((buffer.1 - base.1, buffer.2 - base.2), (7, 2));
         let (base_limit, buffer_limit) = (boundary("Object"), boundary("ArrayBuffer"));
-        assert_eq!(base_limit, (7704, 7705));
+        assert_eq!(base_limit, (7703, 7704));
         assert!(buffer_limit.0 < base_limit.0);
         eprintln!("ARRAY_BUFFER176_ACCEPTS base={base_limit:?} buffer={buffer_limit:?}");
         eprintln!("ARRAY_BUFFER176_BUDGET base={base:?} range={range:?} buffer={buffer:?} both={both:?} array={array:?} arrays={arrays:?}");
@@ -6286,7 +6283,7 @@ mod budget_tests {
         let root_cells = layout::FRAME_CELLS_PER_ENTRY as u64;
         // Carrier header 13 + three 7-cell rows; method header 13 + one
         // 7-cell length row; key 6 + 7 UTF-16 units; one 3-cell root entry.
-        assert_eq!((base, selected - base, nodes, root_cells), (2982, 70, 3, 3));
+        assert_eq!((base, selected - base, nodes, root_cells), (2989, 70, 3, 3));
         let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
         let context = vm::SourceFrontendContext {
             source_id: 0,
@@ -6389,7 +6386,7 @@ mod budget_tests {
         let namespace = boundary("Array.isArray()");
         let constructor = boundary("Array(1)");
         eprintln!("ARRAY_NS_ACCEPTS object={object:?} is_array={namespace:?} constructor={constructor:?}");
-        assert_eq!(object, (7704, 7705));
+        assert_eq!(object, (7703, 7704));
         // The historical 7259/7260 used a bare `Array` expression. This
         // probe includes the source-side cost of a static method call.
         assert_eq!(namespace, (7634, 7635));
@@ -6518,15 +6515,15 @@ mod budget_tests {
             let S::Assign { expr: E::Call(id, _, args, _, _), .. } = stmt else { return None };
             if *id != allocate { return None; }
             match args.as_slice() {
-                [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry)] if *frame == stage_frame && *kind == 3 && *rows == 2 && *code == 0 => {
+                [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry)] if *frame == stage_frame && *kind == 3 && *rows == 1 && *code == 0 => {
                     Some((*entry, *kind, *rows, *code))
                 }
                 _ => None,
             }
         }).collect::<Vec<_>>();
-        assert_eq!(stage, vec![(RANGE_ERROR_STAGE_ENTRY, 3, 2, 0)]);
+        assert_eq!(stage, vec![(RANGE_ERROR_STAGE_ENTRY, 3, 1, 0)]);
         eprintln!(
-            "RANGE_ERROR_BUDGET function_node={RANGE_ERROR_FUNCTION_CELLS} property_rows=14 proto_node={RANGE_ERROR_PROTO_CELLS} property_rows=14 name_string={RANGE_ERROR_NAME_CELLS} roots=1 frame_cells={frame} saved_vs_dual_root=3 dir_delta={dir_delta} cells={base_cells}->{cells} delta={} nodes={base_nodes}->{nodes} delta={} roots={base_capacity}->{capacity} code={RANGE_ERROR_CODE} micro_divergence=prototype_holds_name_and_empty_message_instance_has_no_own_message_not_ERROR_DEF",
+            "RANGE_ERROR_BUDGET function_node={RANGE_ERROR_FUNCTION_CELLS} property_rows=14 proto_node={RANGE_ERROR_PROTO_CELLS} property_rows=7 name_string={RANGE_ERROR_NAME_CELLS} roots=1 frame_cells={frame} saved_vs_dual_root=3 dir_delta={dir_delta} cells={base_cells}->{cells} delta={} nodes={base_nodes}->{nodes} delta={} roots={base_capacity}->{capacity} code={RANGE_ERROR_CODE} micro_divergence=prototype_holds_name_inherits_message_accessor",
             cells - base_cells,
             nodes - base_nodes,
         );
@@ -6574,7 +6571,7 @@ mod budget_tests {
         let both_dir_delta = directory(both_nodes) - directory(globals_nodes);
         let namespace = bootstrap_request_cells_for(0, 12, true, false, false, false, false, false) - bootstrap_request_cells_for(0, 11, false, false, false, false, false, false);
         assert_eq!(namespace - property_cells, 221, "non-parse Number namespace is unchanged");
-        assert_eq!(bootstrap_request_cells_for(0, 11, false, false, false, false, false, false), 2982, "no-Number control includes Array prototype methods");
+        assert_eq!(bootstrap_request_cells_for(0, 11, false, false, false, false, false, false), 2989, "no-Number control includes Array prototype methods");
         eprintln!(
             "NUMBER_PARSE_BUDGET property={property_cells} new_functions={fn_cells}/{fn_nodes} path_delta={path_delta} increment={increment} object_cells={object_cells} object_nodes={object_nodes} probe_number_minus_object={} nodes={} globals_plus_number={} expected_number_only={} expected_with_globals={} number_dir_delta={number_dir_delta} both_dir_delta={both_dir_delta}",
             number_cells - object_cells,
@@ -7048,36 +7045,36 @@ mod function_name_budget_tests {
         let name = measure("var o={};var v=o.name;");
         let tostring = measure("var o={};var v=o.toString;");
         let both = measure("var o={};var v=o.name;var w=o.toString;");
-        assert_eq!((none.0, none.1), (3867, 126));
+        assert_eq!((none.0, none.1), (3874, 126));
         // One Function.prototype row (7), one 20-cell one-row getter node, and
         // the private empty-String permanent root entry (3 cells) that
         // anonymous names read instead of the public `message` row.
         assert_eq!(
             name.0 - none.0,
-            7 + 20 + layout::FRAME_CELLS_PER_ENTRY as u64
+            7 + 20 + 6 + layout::FRAME_CELLS_PER_ENTRY as u64
         );
-        assert_eq!(name.1 - none.1, 1);
+        assert_eq!(name.1 - none.1, 2);
         // `toString` implies the shared name storage: the name accessor plus
         // the `toString` row (7) and its 20-cell one-row function node. The
         // same static token also selects the pre-existing
         // `Number.prototype.toString` row + function (30 cells with its root
-        // entry), the 65-cell RangeError realm (three nodes), the 3-cell
+        // entry), the 58-cell RangeError realm (three nodes), the 3-cell
         // private empty-String root entry, and one new 451-cell directory
-        // page. Its feature-specific share is still 54.
-        assert_eq!(bootstrap_function_api_request_cells(true, true), 54);
+        // page. Its feature-specific share is 60.
+        assert_eq!(bootstrap_function_api_request_cells(true, true), 60);
         assert_eq!(
             tostring.0 - none.0,
-            54 + layout::FRAME_CELLS_PER_ENTRY as u64
+            60 + layout::FRAME_CELLS_PER_ENTRY as u64
                 + 30
                 + RANGE_ERROR_EXTRA_CELLS
                 + layout::DIR_PAGE_CELLS as u64
         );
-        assert_eq!(tostring.1 - none.1, 6);
+        assert_eq!(tostring.1 - none.1, 7);
         // Both names share the one accessor: no second row or getter.
         assert_eq!(both.0, tostring.0);
         assert_eq!(both.1, tostring.1);
         eprintln!(
-            "FUNCTION_PROTO_BUDGET none={:?} name={:?} tostring={:?} both={:?} name_delta={} tostring_delta={} tostring_nodes={} feature_cells=54 empty_root_cells={} page_cells={}",
+            "FUNCTION_PROTO_BUDGET none={:?} name={:?} tostring={:?} both={:?} name_delta={} tostring_delta={} tostring_nodes={} feature_cells=60 empty_root_cells={} page_cells={}",
             none,
             name,
             tostring,
@@ -7133,16 +7130,16 @@ mod function_name_budget_tests {
         );
     }
 
-    /// The default manifest has 55 function nodes plus the TypeError node.
+    /// The default manifest has 56 function nodes plus the TypeError node.
     /// Every source-function site pays one extra row once a name gate is on.
     #[test]
     fn realm_function_counts() {
         let default_functions = bootstrap_node_count(false, false, false, false, false);
         let selected = bootstrap_node_count_for(false, false, false, false, false, false, true, true);
         assert_eq!(default_functions, 124);
-        assert_eq!(selected - default_functions, 2);
+        assert_eq!(selected - default_functions, 3);
         eprintln!(
-            "REALM_FUNCTION_COUNT default_realm_nodes={default_functions} bootstrap_function_nodes=55 plus TypeError=1 source_sites=per_source; gated_extra_nodes={}",
+            "REALM_FUNCTION_COUNT default_realm_nodes={default_functions} bootstrap_function_nodes=56 plus TypeError=1 source_sites=per_source; gated_extra_nodes={}",
             selected - default_functions
         );
     }

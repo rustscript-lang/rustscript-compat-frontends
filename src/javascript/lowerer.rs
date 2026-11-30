@@ -2278,7 +2278,6 @@ impl Lowerer<'_> {
         let carrier = self.active_carrier(span)?;
         let heap = self.heap_ref(span)?;
         let checked_base = heap.helpers.checked_base;
-        let helper_write = heap.helper_write;
         let intrinsic = self
             .intrinsics
             .ok_or_else(|| self.error(span, "ordinary runtime missing"))?;
@@ -2287,8 +2286,6 @@ impl Lowerer<'_> {
         let (error, init) = self.bind_temp_bare(value::undefined(), span)?;
         statements.push(init);
         let entry = self.entry_for(error, span)?;
-        let key_units: Vec<u16> = "message".encode_utf16().collect();
-        let key = self.emit_utf16_node(&key_units, span, statements)?;
         let text_units: Vec<u16> = message.encode_utf16().collect();
         let text = self.emit_utf16_node(&text_units, span, statements)?;
         statements.push(Stmt::Assign {
@@ -2303,7 +2300,7 @@ impl Lowerer<'_> {
                         intrinsic.root,
                         vec![Expr::Var(carrier), Expr::Int(3)],
                     ),
-                    Expr::Int(1),
+                    Expr::Int(0),
                     Expr::Int(0),
                     Expr::Int(0),
                     Expr::Int(layout::OBJECT_LEGACY_ERROR_FLAG | layout::OBJECT_ERROR_INSTANCE_FLAG),
@@ -2323,78 +2320,6 @@ impl Lowerer<'_> {
                     Expr::Var(carrier),
                     value::field(error, "ref_slot"),
                     value::field(error, "generation"),
-                ],
-            ),
-            line,
-        });
-        // The instance brand guarantees the seven-cell Error header, so the
-        // first own row sits directly at `base + ERROR_HEADER_CELLS`.
-        let row = |offset: i64| {
-            Expr::Add(
-                Box::new(Expr::Var(base)),
-                Box::new(Expr::Int(layout::ERROR_HEADER_CELLS + offset)),
-            )
-        };
-        let flag = Expr::IfElse {
-            condition: Box::new(value::field(text, "flag")),
-            then_expr: Box::new(Expr::Int(1)),
-            else_expr: Box::new(Expr::Int(0)),
-        };
-        for (offset, payload) in [
-            (0, value::field(key, "ref_slot")),
-            (1, value::field(key, "generation")),
-            (
-                2,
-                super::prelude::object::pack_data(
-                    value::field(text, "tag"),
-                    Expr::Bool(true),
-                    Expr::Bool(false),
-                    Expr::Bool(true),
-                ),
-            ),
-            (3, value::field(text, "number")),
-            (4, flag),
-            (5, value::field(text, "ref_slot")),
-            (6, value::field(text, "generation")),
-        ] {
-            let ack = self.slot(span)?;
-            statements.push(Stmt::Let {
-                index: ack,
-                declared_schema: Some(TypeSchema::Number),
-                expr: Self::guest_call(
-                    helper_write,
-                    vec![
-                        Expr::Var(carrier),
-                        Self::as_number(row(offset)),
-                        payload,
-                    ],
-                ),
-                line,
-            });
-        }
-        // Publish the row: the allocator created this instance with count 0,
-        // headers flagged extensible|legacy|instance, so the number of own
-        // rows has to move to one *after* the row cells are in place. Without
-        // this header write the `message` row is invisible and the read falls
-        // through to `Error.prototype.message` (the empty String).
-        let ack = self.slot(span)?;
-        statements.push(Stmt::Let {
-            index: ack,
-            declared_schema: Some(TypeSchema::Number),
-            expr: Self::guest_call(
-                helper_write,
-                vec![
-                    Expr::Var(carrier),
-                    Self::as_number(Expr::Add(
-                        Box::new(Expr::Var(base)),
-                        Box::new(Expr::Int(2)),
-                    )),
-                    Expr::Int(
-                        layout::OBJECT_COUNT_FACTOR
-                            + layout::OBJECT_EXTENSIBLE_FLAG
-                            + layout::OBJECT_LEGACY_ERROR_FLAG
-                            + layout::OBJECT_ERROR_INSTANCE_FLAG,
-                    ),
                 ],
             ),
             line,
@@ -6278,41 +6203,25 @@ impl Lowerer<'_> {
                 "the admitted Error construction requires the object runtime",
             )
         })?;
-        let helper_int = self.helper_int_identity.ok_or_else(|| {
-            self.error(span, "private Int identity helper missing")
-        })?;
         let carrier = self.active_carrier(span)?;
         let line = self.line(span);
         let guarded = self.pending_normal;
-        // All three reservations below (the `message` key string node, the
-        // `boom` value string node and the Error object itself) are latent
-        // allocations. After an abrupt completion the guard must suppress
-        // every one of them, so they accumulate into this single region,
-        // which is emitted either conditionally on `pending_normal` or not
-        // at all when this lowering has no pending-guard slot.
+        // Keep both allocations inside the pending-normal guard.
         let mut alloc_stmts: Vec<Stmt> = Vec::new();
         let mut owned_roots = Vec::new();
-        // The key is a real UTF-16 guest string compared by content at
-        // runtime, exactly like a literal key. It publishes into its own
-        // entry before the containing allocation.
-        let key_units: Vec<u16> = "message".encode_utf16().collect();
-        let key_box = self.emit_utf16_node(&key_units, span, &mut alloc_stmts)?;
-        owned_roots.push(key_box);
-        // The message keeps its own node: the row below stores this checked
-        // String by payload identity, never a folded host primitive.
         let value_box = self.emit_utf16_node(&units, literal.span, &mut alloc_stmts)?;
         if self.has_root(value_box) {
             owned_roots.push(value_box);
         }
         let newborn = self.begin_node(
             carrier,
-            layout::ERROR_HEADER_CELLS + layout::OBJECT_CELLS_PER_PROPERTY,
+            layout::ERROR_HEADER_CELLS,
             layout::KIND_OBJECT,
             span,
             line,
             &mut alloc_stmts,
         )?;
-        // Header: one own property, extensible, error flag set. The proto
+        // Header: extensible, branded Error with no own properties. The proto
         // pair reuses the existing realm Error prototype root (entry 2).
         self.emit_cell_write(
             carrier,
@@ -6321,8 +6230,7 @@ impl Lowerer<'_> {
                 Box::new(Expr::Int(2)),
             ),
             Self::as_number(Expr::Int(
-                layout::OBJECT_COUNT_FACTOR
-                    + layout::OBJECT_EXTENSIBLE_FLAG
+                layout::OBJECT_EXTENSIBLE_FLAG
                     + layout::OBJECT_LEGACY_ERROR_FLAG
                     + layout::OBJECT_ERROR_INSTANCE_FLAG,
             )),
@@ -6345,9 +6253,7 @@ impl Lowerer<'_> {
                 &mut alloc_stmts,
             )?;
         }
-        // One ordinary checked data row: the `message` key with the `boom`
-        // String payload, writable and configurable like the realm Error
-        // prototype's own `message` row.
+        // Keep the rooted message as a private String edge.
         for (offset, name) in [(0, "ref_slot"), (1, "generation")] {
             self.emit_cell_write(
                 carrier,
@@ -6356,51 +6262,6 @@ impl Lowerer<'_> {
                     Box::new(Expr::Int(layout::ERROR_MESSAGE_OFFSET + offset)),
                 ),
                 Self::as_number(value::field(value_box, name)),
-                span,
-                line,
-                &mut alloc_stmts,
-            )?;
-        }
-        let row = layout::ERROR_HEADER_CELLS;
-        let mut cells = vec![
-            (0, Self::as_number(value::field(key_box, "ref_slot"))),
-            (1, Self::as_number(value::field(key_box, "generation"))),
-        ];
-        let (flag, stmt) = self.bind_typed(value::field(value_box, "flag"), TypeSchema::Bool, span)?;
-        alloc_stmts.push(stmt);
-        let (yes, stmt) = self.bind_temp_bare(value::boolean(Expr::Bool(true)), span)?;
-        alloc_stmts.push(stmt);
-        let flag = Expr::IfElse {
-            condition: Box::new(Expr::Eq(
-                Box::new(Expr::Var(flag)),
-                Box::new(value::field(yes, "flag")),
-            )),
-            then_expr: Box::new(Expr::Float(1.0)),
-            else_expr: Box::new(Expr::Float(0.0)),
-        };
-        cells.extend([
-            (
-                2,
-                Self::as_number(super::prelude::object::pack_data(
-                    Self::guest_call(helper_int, vec![value::field(value_box, "tag")]),
-                    Expr::Bool(true),
-                    Expr::Bool(false),
-                    Expr::Bool(true),
-                )),
-            ),
-            (3, value::field(value_box, "number")),
-            (4, flag),
-            (5, Self::as_number(value::field(value_box, "ref_slot"))),
-            (6, Self::as_number(value::field(value_box, "generation"))),
-        ]);
-        for (offset, payload) in cells {
-            self.emit_cell_write(
-                carrier,
-                Expr::Add(
-                    Box::new(Expr::Var(newborn.base)),
-                    Box::new(Expr::Int(row + offset)),
-                ),
-                payload,
                 span,
                 line,
                 &mut alloc_stmts,
@@ -10212,7 +10073,7 @@ mod bootstrap_page_budget_tests {
 
     #[test]
     fn json_case_shift_array_admits() {
-        case_shift_array_admits("JSON;", "JSON", 7638, 38197);
+        case_shift_array_admits("JSON;", "JSON", 7637, 38192);
     }
 
     #[test]
@@ -10237,13 +10098,12 @@ mod bootstrap_page_budget_tests {
 
     #[test]
     fn default_case_shift_array_admits() {
-        case_shift_array_admits("var o={};", "o", 7705, 15421);
+        case_shift_array_admits("var o={};", "o", 7704, 15419);
     }
 
     // The cell totals quoted in the comments above are measurements, not
     // derivations, so pin each admit-side edge: every family's last admitted N
-    // must land on exactly the documented total, and the default family on
-    // exactly zero remaining cells (the new expect-to-flip tripwire).
+    // must land on exactly the documented total.
     #[test]
     fn measured_edge_totals_match_documented_cell_counts() {
         let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
@@ -10261,8 +10121,8 @@ mod bootstrap_page_budget_tests {
             let _ = lower_witness(&script, &source, 0, base, &context).unwrap();
             super::realm_budget_witness().0
         };
-        assert_eq!(array_total("var o={};", "o", 7705), 65536, "default manifest edge");
-        assert_eq!(array_total("JSON;", "JSON", 7638), 65531, "JSON manifest edge");
+        assert_eq!(array_total("var o={};", "o", 7704), 65535, "default manifest edge");
+        assert_eq!(array_total("JSON;", "JSON", 7637), 65530, "JSON manifest edge");
         assert_eq!(array_total("encodeURI;JSON;", "JSON", 7628), 65533, "one-URI-plus-JSON edge");
         assert_eq!(
             array_total(

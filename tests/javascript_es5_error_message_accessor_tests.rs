@@ -102,3 +102,100 @@ fn error_message_is_a_getter_only_prototype_accessor() {
     }
     assert_eq!(mask, expected, "guest message accessor witnesses");
 }
+
+#[test]
+fn error_message_setter_sloppy() {
+    let actual = run_mask(r#"
+var e = new Error("boom"); var hits = 0;
+try { e.message = "z"; } catch (err) {
+    hits = hits + 1;
+    if (err.name === "TypeError") { hits = hits + 2; }
+    if (err.message === "not a function") { hits = hits + 4; }
+}
+if (e.message === "boom") { hits = hits + 8; }
+if (e.hasOwnProperty("message") === false) { hits = hits + 16; }
+hits;
+"#);
+    eprintln!("setter-sloppy={actual} expected=31");
+    assert_eq!(actual, 31);
+}
+
+#[test]
+fn error_message_setter_strict() {
+    let actual = run_mask(r#"
+"use strict";
+var e = new Error("boom"); var hits = 0;
+try { e.message = "z"; } catch (err) {
+    hits = hits + 1;
+    if (err.name === "TypeError") { hits = hits + 2; }
+    if (err.message === "not a function") { hits = hits + 4; }
+}
+if (e.message === "boom") { hits = hits + 8; }
+if (e.hasOwnProperty("message") === false) { hits = hits + 16; }
+hits;
+"#);
+    eprintln!("setter-strict={actual} expected=31");
+    assert_eq!(actual, 31);
+}
+
+#[test]
+fn error_message_keys_shape() {
+    let actual = run_mask(r#"
+var e = new Error("boom"); var k = Object.keys(Object.getPrototypeOf(e)); var j = k.join(","); var hits = 0;
+if (j === "toString,name,message,stack,constructor") { hits = hits + 1; }
+if (k.length === 0) { hits = hits + 2; }
+hits;
+"#);
+    eprintln!("keys-shape={actual} expected=2");
+    assert_eq!(actual, 2);
+}
+
+#[test]
+fn error_message_own_shadow() {
+    let actual = run_mask(r#"
+var e = new Error("boom");
+Object.defineProperty(e, "message", { value: "z", writable: true, enumerable: true, configurable: true });
+e.message = "w";
+var result = e.message + "/" + e.hasOwnProperty("message") + "/" + e.toString();
+result += "/" + (delete e.message) + "/" + e.message;
+var hit = 0;
+if (result === "w/true/Error: boom/true/boom") { hit = 1; }
+hit;
+"#);
+    assert_eq!(actual, 1, "w/true/Error: boom/true/boom");
+    eprintln!("own-shadow=w/true/Error: boom/true/boom");
+}
+
+#[test]
+fn error_message_ordinary_getter_only_put() {
+    assert_eq!(run_mask(r#"
+var o = {};
+Object.defineProperty(o, "message", { get: function () { return 1; } });
+var result = 0;
+try { o.message = 2; } catch (err) { result = -1; }
+if (o.message === 1) { result = result + 1; }
+result;
+"#), 1);
+}
+
+#[test]
+fn error_message_put_catches_inherited_builtin_row() {
+    assert_eq!(run_mask(r#"
+var p = Object.getPrototypeOf(TypeError.prototype);
+var o = Object.create(p);
+var key = 'mes' + 'sage';
+var hits = 0;
+try { p.message = 1; } catch (err) {
+    if (err.name === 'TypeError') hits = hits + 1;
+    if (err.message === 'not a function') hits = hits + 2;
+    if (!err.hasOwnProperty('message')) hits = hits + 4;
+}
+try { o[key] = 1; } catch (err) {
+    if (err.name === 'TypeError') hits = hits + 8;
+    if (err.message === 'not a function') hits = hits + 16;
+    if (!err.hasOwnProperty('message')) hits = hits + 32;
+}
+if (!o.hasOwnProperty('message')) hits = hits + 64;
+hits;
+"#), 127);
+}

@@ -1,18 +1,17 @@
 //! Phase A: inspect the private header of the actual guest-caught Error,
-//! while the guest still reads and formats the legacy public message.
+//! as read by the inherited message getter.
 use pd_vm_compat_frontends::JAVASCRIPT_ES5_PLUGIN;
 use vm::{BuiltinFunction as B, Expr as E, SourcePlugin, Stmt as S, TypeSchema as T, Value};
 
 #[derive(Clone, Copy)]
 enum Pair {
-    OwnRow(i64),
+    Present,
     EmptyString,
     Absent,
 }
 
 struct Observer(Pair);
-static ROW_ZERO: Observer = Observer(Pair::OwnRow(0));
-static ROW_ONE: Observer = Observer(Pair::OwnRow(1));
+static PRESENT: Observer = Observer(Pair::Present);
 static EMPTY_STRING: Observer = Observer(Pair::EmptyString);
 static ABSENT: Observer = Observer(Pair::Absent);
 const ID: &str = "javascript-es5-error-message-pair-observer";
@@ -126,36 +125,11 @@ impl SourcePlugin for Observer {
             ),
             expected => {
                 let content = match expected {
-                    Pair::OwnRow(row) => {
-                        // The public read was checked against the expected text in
-                        // guest code. Prove it, the actual legacy row payload, and
-                        // the private edge all name the very same checked String.
-                        let row = 7 + row * 7;
-                        check(
-                            eq(at(row + 2), E::Int(4 * 16 + 5)),
-                            5,
-                            check(
-                                eq(at(row + 5), E::Var(slot)),
-                                6,
-                                check(
-                                    eq(
-                                        cell(E::Var(base), row + 6, decode_generation),
-                                        E::Var(generation),
-                                    ),
-                                    6,
-                                    check(
-                                        eq(field(visible, "ref_slot"), E::Var(slot)),
-                                        7,
-                                        check(
-                                            eq(field(visible, "generation"), E::Var(generation)),
-                                            7,
-                                            E::Int(0),
-                                        ),
-                                    ),
-                                ),
-                            ),
-                        )
-                    }
+                    Pair::Present => check(
+                        eq(field(visible, "ref_slot"), E::Var(slot)),
+                        7,
+                        check(eq(field(visible, "generation"), E::Var(generation)), 7, E::Int(0)),
+                    ),
                     Pair::EmptyString => check(eq(string_cell(2), E::Int(0)), 8, E::Int(0)),
                     Pair::Absent => unreachable!(),
                 };
@@ -195,6 +169,8 @@ fn caught_pair(
         try {{ {operation} }} catch (e) {{ caught = e; }}
         if (caught === undefined) throw 'no catch';
         if (caught.name !== '{name}') throw 'wrong name';
+        if (caught.hasOwnProperty('message')) throw 'unexpected own message';
+        if (Object.getOwnPropertyDescriptor(caught,'message') !== undefined) throw 'unexpected own descriptor';
         var visible = caught.message;
         if (visible !== '{message}') throw 'wrong public message';
         {shape}
@@ -228,12 +204,11 @@ fn caught_pair(
         assert_eq!(machine.aot_exec_count(), 0);
         assert_eq!(machine.jit_native_exec_count(), 0);
         assert_eq!(machine.stack().last(), Some(&Value::Int(0)),
-            "{source}\nobserver: 1=kind 2=brand 3=presence 4=String kind 5=row attributes 6=row pair 7=public identity 8=empty content");
+            "{source}\nobserver: 1=kind 2=brand 3=presence 4=String kind 7=getter identity 8=empty content");
     }).unwrap().join().unwrap();
 }
 
-const OWN: &str = "if (!caught.hasOwnProperty('message')) throw 'missing own message';";
-const INHERITED: &str = "if (caught.hasOwnProperty('message')) throw 'unexpected own message';";
+const INHERITED: &str = "";
 
 macro_rules! cases {
     ($($test:ident: $setup:literal, $operation:literal, $name:literal, $message:literal, $shape:expr, $observer:expr;)*) => {$ (
@@ -245,25 +220,25 @@ macro_rules! cases {
 }
 
 cases! {
-    arguments_subscript: "function f(){ arguments[5]=9; }", "f(1);", "TypeError", "invalid array subscript", OWN, &ROW_ZERO;
-    arguments_length: "function f(){ arguments.length=-1; }", "f(5,6);", "TypeError", "invalid array length", OWN, &ROW_ZERO;
-    array_negative_length: "", "new Array(-1);", "RangeError", "invalid array length", OWN, &ROW_ZERO;
-    array_above_maximum_length: "", "new Array(1073741824);", "RangeError", "invalid array length", OWN, &ROW_ZERO;
-    array_buffer_range: "", "new ArrayBuffer(-1);", "RangeError", "invalid array index", OWN, &ROW_ZERO;
-    array_buffer_call: "", "ArrayBuffer(1);", "TypeError", "must be called with new", OWN, &ROW_ZERO;
-    array_buffer_receiver: "var id=function(x){return x;};", "id(ArrayBuffer.prototype).byteLength;", "TypeError", "expected an ArrayBuffer", OWN, &ROW_ZERO;
-    typed_array_range: "var b = new ArrayBuffer(4);", "new Uint8Array(b, 3, 2);", "RangeError", "invalid length", OWN, &ROW_ZERO;
-    typed_array_type: "", "new Float64Array({byteLength: 16});", "TypeError", "unsupported object class", OWN, &ROW_ZERO;
-    typed_array_subscript: "var v = new Uint8Array(new ArrayBuffer(1));", "v[1] = 3;", "TypeError", "invalid array subscript", OWN, &ROW_ZERO;
-    typed_array_missing_setter: "var v = new Uint8Array(new ArrayBuffer(1));", "v.buffer = null;", "TypeError", "not a function", OWN, &ROW_ZERO;
-    radix: "", "(5).toString(1);", "RangeError", "radix must be between 2 and 36", OWN, &ROW_ZERO;
-    sort_comparator: "var a=[];", "a.sort(null);", "TypeError", "not a function", OWN, &ROW_ZERO;
-    callback_not_callable: "", "[1].map(1);", "TypeError", "not a function", OWN, &ROW_ZERO;
-    callback_empty_reduce: "var cb=function(){throw 42;};", "[].reduce(cb);", "TypeError", "empty array", OWN, &ROW_ZERO;
-    callback_mutates_length: "var id=function(x){return x;}; var a=id([4,5]); var count={owner:a,valueOf:function(){'use strict';this.owner.push(6);return 1;}};", "a.splice(0,count,9);", "TypeError", "array length was modified", OWN, &ROW_ZERO;
-    json_bad_number: "", "JSON.parse('1e+');", "SyntaxError", "invalid number literal", concat!("if (!caught.hasOwnProperty('name')) throw 'missing own name'; if (Object.getPrototypeOf(caught) !== Object.getPrototypeOf(TypeError.prototype)) throw 'wrong prototype'; ", "if (!caught.hasOwnProperty('message')) throw 'missing own message';"), &ROW_ONE;
-    json_bad_token: "", "JSON.parse('nul');", "SyntaxError", "unexpected character", "if (!caught.hasOwnProperty('name') || !caught.hasOwnProperty('message')) throw 'missing own row';", &ROW_ONE;
-    constructed_error: "var original = new Error(\"boom\");", "throw original;", "Error", "boom", "if (caught !== original) throw 'wrong identity'; if (Object.getPrototypeOf(caught) !== Object.getPrototypeOf(TypeError.prototype)) throw 'wrong prototype'; if (!caught.hasOwnProperty('message')) throw 'missing own message'; if (caught.toString() !== 'Error: boom') throw 'wrong formatting';", &ROW_ZERO;
+    arguments_subscript: "function f(){ arguments[5]=9; }", "f(1);", "TypeError", "invalid array subscript", INHERITED, &PRESENT;
+    arguments_length: "function f(){ arguments.length=-1; }", "f(5,6);", "TypeError", "invalid array length", INHERITED, &PRESENT;
+    array_negative_length: "", "new Array(-1);", "RangeError", "invalid array length", INHERITED, &PRESENT;
+    array_above_maximum_length: "", "new Array(1073741824);", "RangeError", "invalid array length", INHERITED, &PRESENT;
+    array_buffer_range: "", "new ArrayBuffer(-1);", "RangeError", "invalid array index", INHERITED, &PRESENT;
+    array_buffer_call: "", "ArrayBuffer(1);", "TypeError", "must be called with new", INHERITED, &PRESENT;
+    array_buffer_receiver: "var id=function(x){return x;};", "id(ArrayBuffer.prototype).byteLength;", "TypeError", "expected an ArrayBuffer", INHERITED, &PRESENT;
+    typed_array_range: "var b = new ArrayBuffer(4);", "new Uint8Array(b, 3, 2);", "RangeError", "invalid length", INHERITED, &PRESENT;
+    typed_array_type: "", "new Float64Array({byteLength: 16});", "TypeError", "unsupported object class", INHERITED, &PRESENT;
+    typed_array_subscript: "var v = new Uint8Array(new ArrayBuffer(1));", "v[1] = 3;", "TypeError", "invalid array subscript", INHERITED, &PRESENT;
+    typed_array_missing_setter: "var v = new Uint8Array(new ArrayBuffer(1));", "v.buffer = null;", "TypeError", "not a function", INHERITED, &PRESENT;
+    radix: "", "(5).toString(1);", "RangeError", "radix must be between 2 and 36", INHERITED, &PRESENT;
+    sort_comparator: "var a=[];", "a.sort(null);", "TypeError", "not a function", INHERITED, &PRESENT;
+    callback_not_callable: "", "[1].map(1);", "TypeError", "not a function", INHERITED, &PRESENT;
+    callback_empty_reduce: "var cb=function(){throw 42;};", "[].reduce(cb);", "TypeError", "empty array", INHERITED, &PRESENT;
+    callback_mutates_length: "var id=function(x){return x;}; var a=id([4,5]); var count={owner:a,valueOf:function(){'use strict';this.owner.push(6);return 1;}};", "a.splice(0,count,9);", "TypeError", "array length was modified", INHERITED, &PRESENT;
+    json_bad_number: "", "JSON.parse('1e+');", "SyntaxError", "invalid number literal", "if (!caught.hasOwnProperty('name')) throw 'missing own name'; if (Object.getPrototypeOf(caught) !== Object.getPrototypeOf(TypeError.prototype)) throw 'wrong prototype';", &PRESENT;
+    json_bad_token: "", "JSON.parse('nul');", "SyntaxError", "unexpected character", "if (!caught.hasOwnProperty('name')) throw 'missing own row';", &PRESENT;
+    constructed_error: "var original = new Error(\"boom\");", "throw original;", "Error", "boom", "if (caught !== original) throw 'wrong identity'; if (Object.getPrototypeOf(caught) !== Object.getPrototypeOf(TypeError.prototype)) throw 'wrong prototype'; if (caught.toString() !== 'Error: boom') throw 'wrong formatting';", &PRESENT;
     empty_type_error: "", "throw new TypeError();", "TypeError", "", "if (Object.getPrototypeOf(caught) !== TypeError.prototype) throw 'wrong prototype';", &EMPTY_STRING;
     empty_range_error: "", "throw new RangeError();", "RangeError", "", "if (Object.getPrototypeOf(caught) !== RangeError.prototype) throw 'wrong prototype';", &EMPTY_STRING;
     empty_optional_error: "", "throw new EvalError();", "EvalError", "", INHERITED, &ABSENT;

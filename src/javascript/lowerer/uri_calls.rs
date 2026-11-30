@@ -36,8 +36,8 @@ fn kernel_mode(code: u16, mask: u8) -> E {
         )
     }
 }
-/// Shared two-row error prototype and its eight-unit name String.
-pub(in crate::javascript) const PROTOTYPE_REQUEST: (u64, u64) = ((3 + 5 + 7 * 2) + (6 + 8), 2);
+/// Shared one-row error prototype and its eight-unit name String.
+pub(in crate::javascript) const PROTOTYPE_REQUEST: (u64, u64) = ((3 + 5 + 7) + (6 + 8), 2);
 
 pub(in crate::javascript) fn prototype_used(lower: &Lowerer<'_>) -> bool {
     lower.uri_used.get() != 0
@@ -369,11 +369,11 @@ mod tests {
     fn uri_manifest_host_costs_and_codes() {
         assert_eq!(
             [manifest(0), manifest(1), manifest(2), manifest(3)],
-            [(0, 0), (56, 3), (56, 3), (76, 4)]
+            [(0, 0), (49, 3), (49, 3), (69, 4)]
         );
         assert_eq!(
             [manifest(4), manifest(8), manifest(12), manifest(15)],
-            [(56, 3), (56, 3), (76, 4), (116, 6)]
+            [(49, 3), (49, 3), (69, 4), (109, 6)]
         );
         assert_eq!(FIRST_CODE, 536);
         assert_eq!(KIND_COUNT, 4);

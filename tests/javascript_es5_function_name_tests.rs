@@ -148,16 +148,12 @@ fn bind_product_name_length_and_tostring() {
 
 #[test]
 fn error_message_rewrite_and_delete_keep_blank_names() {
-    // `Error.prototype.message` is a writable, configurable public data row.
-    // Anonymous names read a private permanent empty String root instead, so
-    // neither a rewrite nor a delete can rename anonymous functions, and a
-    // named function's `toString()` still scans its own row (the old helper
-    // asserted on that public row before every scan).
+    // Replacing or deleting the configurable accessor cannot affect anonymous names.
     assert_true(
-        r#"Object.getPrototypeOf(TypeError.prototype).message="shadow";var f=function(){};function g(){} f.name===""&&g.toString()==="function g() {\n    [native code]\n}";"#,
+        r#"var p=Object.getPrototypeOf(TypeError.prototype);Object.defineProperty(p,"message",{value:"shadow"});var changed=p.message==="shadow";var f=function(){};function g(){} changed&&f.name===""&&g.toString()==="function g() {\n    [native code]\n}";"#,
     );
     assert_true(
-        r#"delete Object.getPrototypeOf(TypeError.prototype).message;var f=function(){};function g(){} f.name===""&&g.toString()==="function g() {\n    [native code]\n}";"#,
+        r#"var p=Object.getPrototypeOf(TypeError.prototype);var changed=delete p.message;changed=changed&&!p.hasOwnProperty("message");var f=function(){};function g(){} changed&&f.name===""&&g.toString()==="function g() {\n    [native code]\n}";"#,
     );
 }
 

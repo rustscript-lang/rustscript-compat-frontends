@@ -2859,6 +2859,38 @@ fn append_put(
     } else {
         rejection
     };
+    // A missing setter is exceptional only on the actual builtin row.
+    // Inspect the found owner and callable identity, not the receiver brand.
+    let realm_error = e.boxed()?;
+    let getter = e.boxed()?;
+    let key_base = e.integer()?;
+    let getter_base = e.integer()?;
+    let builtin = e.boolean()?;
+    let root = e.lower.intrinsics.expect("intrinsics").root;
+    let mut missing_setter = super::typed_array::error(&mut e, "not a function", false, err)?;
+    missing_setter.push(assign(out, result(schema.clone(), false, var(err), source_span), l));
+    let rejection = vec![
+        assign(builtin, E::Bool(false), l),
+        branch(var(setter), vec![
+            assign(realm_error, call(root, vec![var(carrier), int(2)]), l),
+            assign(getter, field(var(desc), "get"), l),
+            branch(and(
+                and(eq(field(var(current), "ref_slot"), field(var(realm_error), "ref_slot")),
+                    eq(field(var(current), "generation"), field(var(realm_error), "generation"))),
+                tag_is(var(getter), value::OBJECT),
+            ), vec![
+                assign(key_base, e.base(var(key)), l),
+                branch(key_is_ascii(&e, key_base, "message"), vec![
+                    assign(getter_base, e.base(var(getter)), l),
+                    branch(eq(e.decoded(var(getter_base)), int(layout::KIND_FUNCTION)), vec![
+                        assign(builtin, eq(e.decoded(add(var(getter_base), int(5))),
+                            int(super::intrinsics::ERROR_MESSAGE_GET_CODE)), l),
+                    ], Vec::new(), l),
+                ], Vec::new(), l),
+            ], Vec::new(), l),
+        ], Vec::new(), l),
+        branch(var(builtin), missing_setter, rejection, l),
+    ];
     ordinary.push(branch(var(reject), rejection, vec![branch(var(setter), set, data, l)], l));
     let failure = vec![assign(out, result(schema.clone(), false, call(error, vec![var(carrier)]), source_span), l)];
     let ordinary = if e.lower.array_buffer_used.get() {
@@ -7294,6 +7326,48 @@ fn append_string_char_code_at(
     Ok(())
 }
 
+pub(super) fn error_proto_code(code: u16) -> E {
+    or(
+        eq(var(code), int(super::intrinsics::ERROR_TO_STRING_CODE)),
+        eq(var(code), int(super::intrinsics::ERROR_MESSAGE_GET_CODE)),
+    )
+}
+
+/// Read the checked Error receiver and its private String edge. Undefined is
+/// internal-only here: it denotes exactly the absent pair (0, 0).
+fn with_error_message(
+    e: &mut Emit<'_, '_>, receiver: u16, message: u16,
+    mut success: Vec<S>, failure: &[S],
+) -> Result<Vec<S>, ParseError> {
+    let l = e.line;
+    let base = e.integer()?;
+    let slot = e.integer()?;
+    let generation = e.integer()?;
+    let mut branded = vec![
+        assign(slot, e.decoded(add(var(base), int(layout::ERROR_MESSAGE_OFFSET))), l),
+        assign(generation, e.generation(add(var(base), int(layout::ERROR_MESSAGE_OFFSET + 1))), l),
+        assign(message, value::undefined(), l),
+        branch(
+            not(and(eq(var(slot), int(0)), eq(var(generation), int(0)))),
+            vec![
+                assert_stmt(lt(int(0), var(generation)), l),
+                assign(message, value::dynamic_value(int(value::STRING), E::Float(0.0),
+                    E::Bool(false), var(slot), var(generation)), l),
+                assert_stmt(eq(e.decoded(e.base(var(message))), int(layout::KIND_STRING)), l),
+            ],
+            Vec::new(), l,
+        ),
+    ];
+    branded.append(&mut success);
+    let mut checked = Vec::new();
+    let header = decode_header(e, base, &mut checked)?;
+    checked.push(branch(var(header.error_instance), branded, failure.to_vec(), l));
+    Ok(vec![branch(tag_is(var(receiver), value::OBJECT), vec![
+        assign(base, e.base(var(receiver)), l),
+        branch(eq(e.decoded(var(base)), int(layout::KIND_OBJECT)), checked, failure.to_vec(), l),
+    ], failure.to_vec(), l)])
+}
+
 /// Build the `Error.prototype.toString` arm of the receiver-aware prototype
 /// adapter (dispatch code 286).
 ///
@@ -7306,19 +7380,14 @@ fn append_string_char_code_at(
 /// non-Object node kinds (Arrays, TypedArrays, functions) and unbranded
 /// objects all take the same TypeError path.
 ///
-/// `name` is an ordinary `Get` (a getter may run and its abrupt completion is
-/// propagated). `message` is read from the instance's own `message` data row,
-/// the admitted stand-in for MicroQuickJS's internal message slot; a missing
-/// row yields the empty String, so the `": "` separator is appended even when
-/// the message is empty. The name is stringified with the managed String-hint
-/// ToString, and `name` missing/Undefined falls back to the literal `"Error"`.
+/// `name` uses ordinary Get and String-hint ToString, with `"Error"` as the
+/// Undefined fallback. The message uses the private String edge; an absent
+/// edge adds no text. The `": "` separator is always emitted.
 #[allow(clippy::too_many_arguments)]
 fn append_error_to_string(
     e: &mut Emit<'_, '_>,
     frame: u16,
     receiver: u16,
-    base: u16,
-    kind: u16,
     out: u16,
     err: u16,
     h: ObjectHelpers,
@@ -7345,9 +7414,8 @@ fn append_error_to_string(
     let name_raw = local(e)?;
     let name_value = local(e)?;
     let name_text = local(e)?;
-    let message_raw = local(e)?;
-    let message_value = local(e)?;
-    let probe = local(e)?;
+    let message_value = e.boxed()?;
+    let name_coercion = e.temp(schema.clone(), result(schema.clone(), true, value::undefined(), sp))?;
     let units = local(e)?;
     let from = local(e)?;
     let from_len = local(e)?;
@@ -7400,8 +7468,7 @@ fn append_error_to_string(
         ]
     };
     // The separator is appended unconditionally: every admitted Error
-    // instance either carries its own message row or reads as the empty
-    // String, which still yields the trailing ": ".
+    // instance carries private text or reads as empty, yielding a trailing ": ".
     let publish_and_return = vec![
         assert_stmt(not(lt(int(65_536), array_len(units))), l),
         assign(
@@ -7416,72 +7483,12 @@ fn append_error_to_string(
         ),
     ];
 
-    // Own `message` data row: no getter runs, and a missing row is the empty
-    // message. The descriptor value is stringified through key_string, so a
-    // non-String assignment still produces a String pair.
-    let mut message_steps = vec![let_stmt(
-        probe,
-        own_schema(),
-        own(E::Bool(false), empty_descriptor(), int(0)),
+    let mut append_message = vec![assign(
+        from, call(to_units, vec![var(c), var(message_value)]), l,
     )];
-    let message_key = super::intrinsics::string(e, "message", frame, 3, &mut message_steps)?;
-    message_steps.push(assign(
-        probe,
-        call(h.own, vec![var(c), var(receiver), var(message_key)]),
-        l,
-    ));
-    let mut have_message = vec![
-        assign(
-            message_raw,
-            call(
-                h.key_string,
-                vec![
-                    var(c),
-                    field(field(var(probe), "descriptor"), "value"),
-                    var(frame),
-                ],
-            ),
-            l,
-        ),
-    ];
-    let mut have_ok = vec![e.root(var(frame), int(1), var(message_value))?];
-    have_ok.push(let_stmt(
-        from,
-        array.clone(),
-        call(B::ArrayNew.call_index(), Vec::new()),
-    ));
-    have_ok.push(assign(
-        from,
-        call(to_units, vec![var(c), var(message_value)]),
-        l,
-    ));
-    have_ok.extend(append_units(from));
-    have_ok.push(branch(
-        var(active),
-        publish_and_return.clone(),
-        Vec::new(),
-        l,
-    ));
-    let have_fail = vec![
-        e.root(var(frame), int(6), var(err))?,
-        assign(out, value::result_err(var(err), sp), l),
-        assign(active, E::Bool(false), l),
-    ];
-    have_message.push(matched(
-        e,
-        message_raw,
-        schema.clone(),
-        message_value,
-        err,
-        have_ok,
-        have_fail,
-    )?);
-    message_steps.push(branch(
-        field(var(probe), "found"),
-        have_message,
-        publish_and_return,
-        l,
-    ));
+    append_message.extend(append_units(from));
+    let message_steps = branch(tag_is(var(message_value), value::STRING),
+        append_message, Vec::new(), l);
 
     // `name` uses ordinary Get, including prototype-chain and getter
     // semantics. Undefined selects the "Error" fallback; every other value
@@ -7514,7 +7521,7 @@ fn append_error_to_string(
     undefined_name.push(e.root(var(frame), int(1), var(name_text))?);
     let mut converted_name = vec![
         assign(
-            message_raw,
+            name_coercion,
             call(h.key_string, vec![var(c), var(name_value), var(frame)]),
             l,
         ),
@@ -7527,7 +7534,7 @@ fn append_error_to_string(
     ];
     converted_name.push(matched(
         e,
-        message_raw,
+        name_coercion,
         schema.clone(),
         name_text,
         err,
@@ -7559,12 +7566,6 @@ fn append_error_to_string(
     let mut branded = vec![
         value_let(name_value),
         value_let(name_text),
-        value_let(message_value),
-        let_stmt(
-            message_raw,
-            schema.clone(),
-            result(schema.clone(), true, value::undefined(), sp),
-        ),
         let_stmt(
             units,
             array.clone(),
@@ -7606,40 +7607,17 @@ fn append_error_to_string(
         ),
         l,
     ));
-    after_name.extend(message_steps);
+    after_name.push(message_steps);
+    after_name.extend(publish_and_return);
     branded.push(branch(var(active), after_name, Vec::new(), l));
 
-    // Brand gate: live OBJECT tag, KIND_OBJECT node, instance flag in the
-    // packed header. The legacy error flag alone is not sufficient.
-    let mut decode_ok = Vec::new();
-    let header = decode_header(e, base, &mut decode_ok)?;
-    decode_ok.push(branch(var(header.error_instance), branded, fail.to_vec(), l));
-    let mut brand_object = vec![
-        assign(base, e.base(var(receiver)), l),
-        assign(kind, e.decoded(var(base)), l),
-    ];
-    brand_object.push(branch(
-        eq(var(kind), int(layout::KIND_OBJECT)),
-        decode_ok,
-        fail.to_vec(),
-        l,
-    ));
-    Ok(vec![branch(
-        tag_is(var(receiver), value::OBJECT),
-        brand_object,
-        fail.to_vec(),
-        l,
-    )])
+    // Keep the validated edge rooted across ordinary name Get/ToString.
+    branded.insert(0, e.root(var(frame), int(3), var(message_value))?);
+    with_error_message(e, receiver, message_value, branded, fail)
 }
 
-/// Receiver-aware `Object.prototype` methods behind dispatch codes 534
-/// (`valueOf`), 535 (`toString`) and 267 (`hasOwnProperty`).
-///
-/// This is the only prototype-method adapter: it receives the real receiver
-/// and the real argument container. `hasOwnProperty` converts its key before
-/// the receiver check, matches Null/Undefined only after that conversion, and
-/// answers own-property questions without invoking any queried getter.
-#[allow(clippy::too_many_arguments)]
+/// Receiver-aware Object and Error prototype methods and the private Error
+/// message getter. `hasOwnProperty` answers without invoking the queried getter.
 fn append_proto_call(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -7695,7 +7673,7 @@ fn append_proto_call(
                 ),
                 or(
                     eq(var(code), int(super::intrinsics::HAS_OWN_PROPERTY_CODE)),
-                    eq(var(code), int(super::intrinsics::ERROR_TO_STRING_CODE)),
+                    error_proto_code(code),
                 ),
             ),
             l,
@@ -7971,8 +7949,6 @@ fn append_proto_call(
         &mut e,
         frame,
         receiver,
-        base,
-        kind,
         out,
         err,
         h,
@@ -7980,6 +7956,19 @@ fn append_proto_call(
         sp,
         &fail,
     )?;
+    let message = e.boxed()?;
+    let mut empty = Vec::new();
+    let empty_text = super::intrinsics::string(&mut e, "", frame, 7, &mut empty)?;
+    empty.push(assign(message, var(empty_text), l));
+    let mut bad_brand = super::typed_array::error(&mut e, "not an Error object", false, err)?;
+    bad_brand.extend([
+        e.root(var(frame), int(6), var(err))?,
+        assign(out, value::result_err(var(err), sp), l),
+    ]);
+    let getter = with_error_message(&mut e, receiver, message, vec![
+        branch(tag_is(var(message), value::UNDEFINED), empty, Vec::new(), l),
+        assign(out, value::result_ok(value::completion_return(var(message)), sp), l),
+    ], &bad_brand)?;
     body.push(branch(
         eq(var(code), int(super::intrinsics::HAS_OWN_PROPERTY_CODE)),
         own_property,
@@ -7994,7 +7983,8 @@ fn append_proto_call(
             vec![branch(
                 eq(var(code), int(super::intrinsics::ERROR_TO_STRING_CODE)),
                 error_to_string,
-                class_string,
+                vec![branch(eq(var(code), int(super::intrinsics::ERROR_MESSAGE_GET_CODE)),
+                    getter, class_string, l)],
                 l,
             )],
             l,
@@ -8235,7 +8225,7 @@ fn append_function_call(
     let drops_actuals = or(
         eq(var(target), int(super::intrinsics::DATE_VALUE_OF_CODE)),
         or(
-            eq(var(target), int(super::intrinsics::ERROR_TO_STRING_CODE)),
+            error_proto_code(target),
             eq(var(target), int(super::intrinsics::FUNCTION_TO_STRING_CODE)),
         ),
     );
@@ -10798,7 +10788,7 @@ fn append_json_parse(
                 var(c),
                 int(layout::KIND_OBJECT),
                 call(intrinsic.root, vec![var(c), int(2)]),
-                int(2),
+                int(1),
                 int(0),
                 int(0),
                 int(layout::OBJECT_LEGACY_ERROR_FLAG | layout::OBJECT_ERROR_INSTANCE_FLAG),
@@ -10808,48 +10798,22 @@ fn append_json_parse(
         ),
         l,
     )];
-    for (row, key) in ["name", "message"].into_iter().enumerate() {
-        let key = super::intrinsics::string(&mut e, key, frame, 3, &mut syntax_error)?;
-        let text = if row == 0 {
-            super::intrinsics::string(&mut e, "SyntaxError", frame, 4, &mut syntax_error)?
-        } else {
-            let text = e.boxed()?;
-            let mut message_arm = |message| -> Result<Vec<S>, ParseError> {
-                let mut arm = Vec::new();
-                let message = super::intrinsics::string(&mut e, message, frame, 4, &mut arm)?;
-                arm.push(assign(text, var(message), l));
-                Ok(arm)
-            };
-            syntax_error.push(branch(
-                eq(var(parse_state), int(JSON_INVALID_NUMBER_LITERAL)),
-                message_arm("invalid number literal")?,
-                message_arm("unexpected character")?,
-                l,
-            ));
-            text
-        };
-        super::intrinsics::trusted_data(
-            &mut e,
-            var(error),
-            row as i64,
-            var(key),
-            var(text),
-            (true, false, true),
-            &mut syntax_error,
-        )?;
-        if row == 1 {
-            // Mirror the message row into the internal message pair without
-            // an allocation between writes.
-            let error_base = e.integer()?;
-            syntax_error.push(assign(error_base, e.base(var(error)), l));
-            for (offset, field_name) in [(0, "ref_slot"), (1, "generation")] {
-                syntax_error.push(e.write(
-                    add(var(error_base), int(layout::ERROR_MESSAGE_OFFSET + offset)),
-                    field(var(text), field_name),
-                )?);
-            }
-        }
-    }
+    let name = super::intrinsics::string(&mut e, "name", frame, 3, &mut syntax_error)?;
+    let name_text = super::intrinsics::string(&mut e, "SyntaxError", frame, 4, &mut syntax_error)?;
+    super::intrinsics::trusted_data(&mut e, var(error), 0, var(name), var(name_text),
+        (true, false, true), &mut syntax_error)?;
+    let text = e.boxed()?;
+    let mut message_arm = |message| -> Result<Vec<S>, ParseError> {
+        let mut arm = Vec::new();
+        let message = super::intrinsics::string(&mut e, message, frame, 4, &mut arm)?;
+        arm.push(assign(text, var(message), l));
+        Ok(arm)
+    };
+    syntax_error.push(branch(
+        eq(var(parse_state), int(JSON_INVALID_NUMBER_LITERAL)),
+        message_arm("invalid number literal")?, message_arm("unexpected character")?, l,
+    ));
+    super::intrinsics::trusted_error_message(&mut e, error, text, &mut syntax_error)?;
     syntax_error.push(assign(out, value::result_err(var(error), sp), l));
 
     let trim_end = [
@@ -11488,7 +11452,6 @@ fn array_sort_body(
     let l = e.line;
     let sp = e.lower.ir_span(e.span);
     let heap = e.lower.heap_ref(e.span)?.helpers;
-    let intrinsic = e.lower.intrinsics.expect("intrinsics");
     let frame = e.integer()?;
     let base = e.integer()?;
     let backing_kind = e.integer()?;
@@ -11550,13 +11513,8 @@ fn array_sort_body(
         assign(active, E::Bool(false), l),
     ];
     let mut invalid = Vec::new();
-    let key = super::intrinsics::string(e, "message", frame, 0, &mut invalid)?;
     let message = super::intrinsics::string(e, "not a function", frame, 1, &mut invalid)?;
-    invalid.push(assign(err, call(intrinsic.allocate, vec![
-        var(c), int(3), call(intrinsic.root, vec![var(c), int(3)]), int(1), int(0), int(0), int(6), var(frame), int(7),
-    ]), l));
-    super::intrinsics::trusted_data(e, var(err), 0, var(key), var(message), (true, false, true), &mut invalid)?;
-    super::intrinsics::trusted_error_message(e, err, message, &mut invalid)?;
+    super::intrinsics::text_error(e, message, false, err, frame, 7, &mut invalid)?;
     invalid.push(assign(out, value::result_err(var(err), sp), l));
 
     let numeric = vec![
@@ -12428,17 +12386,11 @@ fn append_array_method(
     reduce_iterate.push(S::While { condition: and(var(active), lt(var(cursor), var(len))), body: reduce_step, line: l });
     reduce_iterate.push(branch(var(active), vec![assign(out, value::result_ok(value::completion_return(var(answer)), sp), l)], vec![], l));
 
-    // A TypeError has its own message. Both strings and the instance reuse
-    // the scratch roots; the receiver can be released on this exit path.
+    // This exit can reuse the scratch roots for the private message and error.
     let mut callback_type_error = |text| -> Result<Vec<S>, ParseError> {
         let mut body = Vec::new();
-        let key = super::intrinsics::string(&mut e, "message", frame, 0, &mut body)?;
         let message = super::intrinsics::string(&mut e, text, frame, 1, &mut body)?;
-        body.push(assign(err, call(intrinsic.allocate, vec![
-            var(c), int(3), call(intrinsic.root, vec![var(c), int(3)]), int(1), int(0), int(0), int(6), var(frame), int(2),
-        ]), l));
-        super::intrinsics::trusted_data(&mut e, var(err), 0, var(key), var(message), (true, false, true), &mut body)?;
-        super::intrinsics::trusted_error_message(&mut e, err, message, &mut body)?;
+        super::intrinsics::text_error(&mut e, message, false, err, frame, 2, &mut body)?;
         body.push(assign(out, value::result_err(var(err), sp), l));
         Ok(body)
     };
