@@ -723,6 +723,55 @@ fn pack_bootstrap_static_data(tag: E, w: bool, en: bool, c: bool) -> E {
     )
 }
 
+/// Store the private edge from a checked Error header to an already rooted
+/// message String. The caller keeps the instance rooted until handoff. These
+/// two stores do not allocate, so the collector never sees a partial pair.
+pub(crate) fn write_error_message_pair(
+    e: &mut Emit<'_, '_>,
+    base: u16,
+    message: u16,
+    body: &mut Vec<S>,
+) -> Result<(), ParseError> {
+    let l = e.line;
+    let flags = e.integer()?;
+    body.extend([
+        assert_stmt(eq(e.decoded(var(base)), int(layout::KIND_OBJECT)), l),
+        assign(
+            flags,
+            E::Mod(
+                Box::new(e.decoded(add(var(base), int(2)))),
+                Box::new(int(layout::OBJECT_COUNT_FACTOR)),
+            ),
+            l,
+        ),
+        assert_stmt(
+            eq(
+                sub(var(flags), E::Mod(Box::new(var(flags)), Box::new(int(2)))),
+                int(layout::OBJECT_ERROR_INSTANCE_BRAND),
+            ),
+            l,
+        ),
+    ]);
+    for (offset, name) in [(0, "ref_slot"), (1, "generation")] {
+        body.push(e.write(
+            add(var(base), int(layout::ERROR_MESSAGE_OFFSET + offset)),
+            field(var(message), name),
+        )?);
+    }
+    Ok(())
+}
+
+pub(crate) fn trusted_error_message(
+    e: &mut Emit<'_, '_>,
+    error: u16,
+    text: u16,
+    body: &mut Vec<S>,
+) -> Result<(), ParseError> {
+    let base = e.integer()?;
+    body.push(assign(base, e.base(var(error)), e.line));
+    write_error_message_pair(e, base, text, body)
+}
+
 /// Write a complete data row before publishing its new logical count.
 /// Caller owns receiver/key/value roots and has already reserved capacity.
 pub(crate) fn trusted_data(

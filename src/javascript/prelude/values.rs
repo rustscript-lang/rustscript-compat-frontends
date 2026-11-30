@@ -1204,6 +1204,10 @@ pub(crate) fn append_dispatch(
             (true, false, true),
             &mut radix_failure,
         )?;
+        // The published row now retains its key. Reuse that entry for the
+        // instance without widening the preflight's two-entry frame.
+        radix_failure.push(e.root(var(frame), int(0), var(err))?);
+        super::intrinsics::trusted_error_message(&mut e, err, message_text, &mut radix_failure)?;
         radix_failure.push(assign(out, value::result_err(var(err), source_span), line));
         radix_failure.push(e.effect(heap.root_leave, vec![var(carrier), var(frame)])?);
         let receiver_arm = vec![

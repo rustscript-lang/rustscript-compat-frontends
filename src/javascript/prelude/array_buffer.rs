@@ -294,6 +294,9 @@ pub(crate) fn append(
             )
         };
         body.push(assign(err, allocate, l));
+        if range {
+            body.push(e.root(var(frame), int(2), var(err))?);
+        }
         intrinsics::trusted_data(
             e,
             var(err),
@@ -303,6 +306,7 @@ pub(crate) fn append(
             (true, false, true),
             &mut body,
         )?;
+        intrinsics::trusted_error_message(e, err, text, &mut body)?;
         body.push(throw(var(err)));
         Ok(body)
     };

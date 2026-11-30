@@ -11556,6 +11556,7 @@ fn array_sort_body(
         var(c), int(3), call(intrinsic.root, vec![var(c), int(3)]), int(1), int(0), int(0), int(6), var(frame), int(7),
     ]), l));
     super::intrinsics::trusted_data(e, var(err), 0, var(key), var(message), (true, false, true), &mut invalid)?;
+    super::intrinsics::trusted_error_message(e, err, message, &mut invalid)?;
     invalid.push(assign(out, value::result_err(var(err), sp), l));
 
     let numeric = vec![
@@ -12437,6 +12438,7 @@ fn append_array_method(
             var(c), int(3), call(intrinsic.root, vec![var(c), int(3)]), int(1), int(0), int(0), int(6), var(frame), int(2),
         ]), l));
         super::intrinsics::trusted_data(&mut e, var(err), 0, var(key), var(message), (true, false, true), &mut body)?;
+        super::intrinsics::trusted_error_message(&mut e, err, message, &mut body)?;
         body.push(assign(out, value::result_err(var(err), sp), l));
         Ok(body)
     };

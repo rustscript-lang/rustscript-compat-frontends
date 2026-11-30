@@ -253,8 +253,9 @@ fn invalid_length(
     let err = e.boxed()?;
     let allocate = intrinsics.range_error.expect("Array selects RangeError allocator");
     body.push(assign(err, call(allocate, vec![var(e.carrier), int(1)]), l));
-    // No allocation before the error leaves this frame in the Result.
+    body.push(e.root(var(frame), int(2), var(err))?);
     intrinsics::trusted_data(e, var(err), 0, var(key), var(message), (true, false, true), &mut body)?;
+    intrinsics::trusted_error_message(e, err, message, &mut body)?;
     body.push(assign(out, value::result_err(var(err), sp), l));
     Ok(body)
 }

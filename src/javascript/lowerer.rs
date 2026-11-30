@@ -2399,6 +2399,10 @@ impl Lowerer<'_> {
             ),
             line,
         });
+        let mut e = super::prelude::object::Emit::new(self, span, carrier)?;
+        let mut message_pair = Vec::new();
+        super::prelude::intrinsics::write_error_message_pair(&mut e, base, text, &mut message_pair)?;
+        statements.extend(e.finish(message_pair));
         Ok(error)
     }
 

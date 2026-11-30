@@ -571,6 +571,9 @@ pub(super) fn error(
         )
     };
     body.push(assign(out, alloc, l));
+    if range {
+        body.push(e.root(var(frame), int(2), var(out))?);
+    }
     intrinsics::trusted_data(
         e,
         var(out),
@@ -580,6 +583,7 @@ pub(super) fn error(
         (true, false, true),
         &mut body,
     )?;
+    intrinsics::trusted_error_message(e, out, text, &mut body)?;
     body.push(e.effect(heap.root_leave, vec![var(c), var(frame)])?);
     Ok(body)
 }
