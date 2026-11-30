@@ -139,30 +139,32 @@ fn number_key_function_retired_refusals_are_undefined() {
 
 #[test]
 fn number_key_function_unproved_refusals() {
-    // Free capture and object keys stay outside the profile. The other six
-    // shapes in the old table are admitted and executed below.
-    let cases = [
-        "function f(){'use strict';var key=1.5;function g(){var o={};return o[key];}return g();}f();",
-        "function f(){'use strict';var key={};var o={};return o[key];}f();",
-    ];
+    // Free capture stays outside the closed-function profile.
+    let source = "function f(){'use strict';var key=1.5;function g(){var o={};return o[key];}return g();}f();";
     for prefix in ["", "var key=1.5;var o={\"1.5\":7};o[key];"] {
-        for source in cases {
-            let source = format!("{prefix}{source}");
-            let error = match pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(
-                &source,
-            ) {
-                Ok(_) => panic!("unproved function must refuse: {source}"),
-                Err(error) => error,
-            };
-            eprintln!(
-                "NUMBER96_UNPROVED source={source:?} diagnostic={error:?} guest_invocations=0"
-            );
-            let text = format!("{error:?}");
-            assert!(
-                text.contains("key") || text.contains("capture") || text.contains("outer"),
-                "{text}"
-            );
-        }
+        let source = format!("{prefix}{source}");
+        let error = match pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(
+            &source,
+        ) {
+            Ok(_) => panic!("unproved function must refuse: {source}"),
+            Err(error) => error,
+        };
+        eprintln!(
+            "NUMBER96_UNPROVED source={source:?} diagnostic={error:?} guest_invocations=0"
+        );
+        let text = format!("{error:?}");
+        assert!(
+            text.contains("key") || text.contains("capture") || text.contains("outer"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn object_key_function_admitted_read_is_undefined() {
+    let source = "function f(){'use strict';var key={};var o={};return o[key];}f();";
+    for prefix in ["", "var key=1.5;var o={\"1.5\":7};o[key];"] {
+        assert_undefined(&format!("{prefix}{source}"));
     }
 }
 
@@ -280,23 +282,27 @@ fn number_key_abrupt_cleanup_and_collection() {
 }
 #[test]
 fn number_key_scope_refusals() {
-    let cases = ["var key={};var o={};o[key];", "var key=0;var a=[7];a[key];"];
-    for (i, source) in cases.iter().enumerate() {
-        let error = match parse(source) {
-            Err(error) => error,
-            Ok(_) => panic!("must refuse {source}"),
-        };
-        eprintln!(
-            "NUMBER88_REFUSAL subcase={i} source={source:?} diagnostic={error:?} guest_invocations=0"
-        );
-        assert!(
-            error.message.contains("key")
-                || error.message.contains("receiver")
-                || error.message.contains("indexed")
-                || error.message.contains("subscript"),
-            "{error:?}"
-        );
+    let cases = [
+        "var key=[];var o={};o[key];",
+        "function key(){return 0;}var o={};o[key];",
+    ];
+    for source in cases {
+        let error = parse(source).expect_err(source);
+        assert!(error.message.contains("key"), "{source}: {error:?}");
     }
+}
+
+#[test]
+fn object_key_scope_admitted_read_converts_once() {
+    assert_undefined("var key={};var o={};o[key];");
+    public_true(
+        r#"var key={n:0,toString:function(){"use strict";this.n=this.n+1;return "missing";}};var o={};var result=o[key];result===void 0&&key.n===1;"#,
+    );
+}
+
+#[test]
+fn number_key_array_variable_index_reads_element() {
+    public_number("var key=0;var a=[7];a[key];", 7.0);
 }
 
 #[test]

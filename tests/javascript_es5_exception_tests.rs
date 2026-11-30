@@ -85,32 +85,7 @@ fn compile_halted(source: &str) -> (Value, vm::Program) {
         pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
     )
     .expect("owned arrays");
-    let mut registry = HostFunctionRegistry::restricted();
-    pd_vm_compat_frontends::runtime::array::typescript_array_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("arrays");
-    pd_vm_compat_frontends::runtime::array::typescript_owned_array_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("owners");
-    pd_vm_compat_frontends::runtime::array::typescript_array_snapshot_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("snapshots");
-    pd_vm_compat_frontends::runtime::scalar_math::typescript_scalar_math_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("math");
-    pd_vm_compat_frontends::runtime::scalar_error::typescript_error_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("error adapter");
-    registry.allow_builtin("math::floor").expect("floor");
-    // The ordinary realm's bootstrap publishes its fixed ASCII strings through
-    // the Core bytes initializer, so this capability is part of every emitted
-    // realm program (the Object.keys harness allows the same builtin).
-    registry
-        .allow_builtin("bytes::from_utf8")
-        .expect("bootstrap strings");
-    registry
-        .bind_vm_cached(&mut machine)
-        .expect("production adapters should bind");
+    bind_exception_registry(&mut machine, &catalog);
     machine.set_fuel(10_000_000);
     assert_eq!(
         machine.run().unwrap_or_else(|error| panic!(
