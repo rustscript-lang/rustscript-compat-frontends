@@ -170,6 +170,208 @@ fn strict_weak_object_key_presence_plan_and_halt() {
 }
 
 #[test]
+fn strict_heap_count_returns_logical_kib() {
+    use vm::{OpCode, Value, ValueType};
+
+    let sample = |payload: &str| {
+        format!("local holder = {{}}\nholder.payload = '{payload}'\nreturn collectgarbage('count')")
+    };
+    let short = sample("x");
+    let plan = super::planned(&short);
+    let [site] = plan.sites() else {
+        panic!("expected exactly one source call site");
+    };
+    assert_eq!(site.origin, super::plan::SiteOrigin::ReturnValue);
+    assert_eq!(site.decision.op(), super::BuiltinOp::CollectGarbageCount);
+    assert!(site.roots.is_empty());
+    assert_eq!((plan.budget().instructions, plan.budget().locals), (4, 3));
+    assert_eq!(
+        plan.calls()[site.call as usize].target.schema.params.len(),
+        0
+    );
+
+    let read = |source: &str| {
+        let program = super::compile_source(source);
+        let index = super::import_index(&program, "lua_internal::count");
+        assert_eq!(program.imports[index].arity, 0);
+        assert_eq!(program.imports[index].return_type, ValueType::Float);
+        let code = super::decode_vmbc(&program.code);
+        let finish = super::import_index(&program, "lua_internal::return_scalar");
+        let mut calls = code
+            .windows(4)
+            .filter(|pair| pair[0].1 == OpCode::Call && super::call_import(&pair[0].2) == index);
+        let [call, store, load, observe] = calls.next().expect("count result flow") else {
+            unreachable!("four-instruction window");
+        };
+        assert_eq!(call.2[2], 0);
+        assert_eq!(store.1, OpCode::Stloc);
+        assert_eq!(load.1, OpCode::Ldloc);
+        assert_eq!(store.2, load.2);
+        assert_eq!(observe.1, OpCode::Call);
+        assert_eq!(super::call_import(&observe.2), finish);
+        assert_eq!(observe.2[2], 1);
+        assert!(calls.next().is_none());
+
+        let mut vm = super::bind_program(program, LuaCollection::Enabled);
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+        let [Value::Float(kib)] = vm.stack() else {
+            panic!("expected one Float, got {:?}", vm.stack());
+        };
+        assert!(kib.is_finite() && *kib > 0.0);
+        *kib
+    };
+    let short = read(&short);
+    let long = read(&sample(&"x".repeat(256)));
+    assert_eq!((long - short) * 1024.0, 255.0);
+}
+
+#[test]
+fn strict_heap_count_preserves_mode_and_context_refusals() {
+    use super::PlanErrorKind;
+
+    assert!(matches!(
+        super::plan_error("collectgarbage()").kind,
+        PlanErrorKind::WrongArity {
+            expected: 1,
+            actual: 0
+        },
+    ));
+    for (source, expected) in [
+        ("collectgarbage(1)", "non-literal collectgarbage mode"),
+        ("collectgarbage('restart')", "collectgarbage mode"),
+        ("collectgarbage('count')", "collectgarbage mode"),
+        ("return collectgarbage('restart')", "collectgarbage mode"),
+    ] {
+        assert!(
+            matches!(
+                super::plan_error(source).kind,
+                PlanErrorKind::UnsupportedCall { shape } if shape == expected
+            ),
+            "{source}"
+        );
+    }
+    for mode in ["'count'", "'restart'", "1", ""] {
+        let source = format!("local collectgarbage = {{}}\nreturn collectgarbage({mode})");
+        assert!(matches!(
+            super::plan_error(&source).kind,
+            PlanErrorKind::ShadowedBuiltin { spelling, binding: 0 } if spelling == "collectgarbage"
+        ));
+    }
+    for (source, expected) in [
+        (
+            "local n = collectgarbage('count')",
+            PlanErrorKind::UnsupportedExpression {
+                shape: "non-table local initializer",
+            },
+        ),
+        (
+            "local t = {}\nt[collectgarbage('count')] = 1",
+            PlanErrorKind::UnsupportedTarget {
+                shape: "non-literal index key",
+            },
+        ),
+        (
+            "local t = {}\nt.n = collectgarbage('count')",
+            PlanErrorKind::UnsupportedExpression {
+                shape: "value expression",
+            },
+        ),
+        (
+            "if collectgarbage('count') == nil then end",
+            PlanErrorKind::UnsupportedCall {
+                shape: "requires an if condition of the form next(owner) == nil",
+            },
+        ),
+        (
+            "do return collectgarbage('count') end",
+            PlanErrorKind::UnsupportedStatement {
+                shape: "return inside do",
+            },
+        ),
+        (
+            "return collectgarbage('count', 1)",
+            PlanErrorKind::WrongArity {
+                expected: 1,
+                actual: 2,
+            },
+        ),
+        (
+            "return collectgarbage('count'), nil",
+            PlanErrorKind::UnsupportedStatement {
+                shape: "return width",
+            },
+        ),
+        (
+            "return collectgarbage('collect')",
+            PlanErrorKind::UnsupportedExpression {
+                shape: "call not admitted as a return value",
+            },
+        ),
+    ] {
+        let error = super::plan_error(source);
+        assert_eq!(error.phase, super::Phase::Plan, "{source}: {error}");
+        assert_eq!(error.kind, expected, "{source}");
+    }
+}
+
+#[test]
+fn strict_heap_count_reports_deletion_and_explicit_collection() {
+    use vm::Value;
+
+    let prefix = "local holder = {}\nholder.payload = 'live'\ndo\n  local orphan = {}\n  orphan.payload = 'dead'\nend\n";
+    let read = |before_return: &str| {
+        let source = format!("{prefix}{before_return}return collectgarbage('count')");
+        let mut vm = super::bind_program(super::compile_source(&source), LuaCollection::Enabled);
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+        let [Value::Float(kib)] = vm.stack() else {
+            panic!("expected one Float, got {:?}", vm.stack());
+        };
+        *kib
+    };
+    let full = read("");
+    // Table locals cannot be rebound to nil in this subset; delete the edge.
+    let deleted = read("holder.payload = nil\n");
+    let collected = read("holder.payload = nil\ncollectgarbage('collect')\n");
+    assert!(
+        full > deleted && deleted > collected,
+        "{full}, {deleted}, {collected}"
+    );
+}
+
+#[test]
+fn strict_heap_count_does_not_collect_or_scan_a_weak_cycle() {
+    use vm::{HostFunctionRegistry, Value, Vm};
+
+    let prefix = "local weak = {}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\ndo\n  local cycle = {}\n  cycle.self = cycle\n  weak[1] = cycle\nend\n";
+    let run = |tail: &str| {
+        let mut vm = Vm::new(super::compile_source(&format!("{prefix}{tail}")));
+        // Bind the production owner through the test crate's copy so we can
+        // inspect its private state; the source plugin is the public one.
+        let mut registry = HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+        vm
+    };
+    let mut count = run("return collectgarbage('count')");
+    let mut control = run("return rawlen(weak)");
+    let mut collected = run("collectgarbage('collect')\nreturn rawlen(weak)");
+    assert!(matches!(count.stack(), [Value::Float(kib)] if *kib > 0.0));
+    super::assert_exact_int(&control.stack()[0], 1);
+    super::assert_exact_int(&collected.stack()[0], 0);
+
+    let observed = crate::host_owner::snapshot(&mut count);
+    assert_eq!(observed.0.collections, 0);
+    assert_eq!(observed, crate::host_owner::snapshot(&mut control));
+    assert_eq!(observed.0.live_nodes, 3);
+    assert_eq!(observed.0.live_edges, 3);
+    let after_collection = crate::host_owner::snapshot(&mut collected).0;
+    assert_eq!(after_collection.collections, 1);
+    assert_eq!(after_collection.live_nodes, 2);
+    assert_eq!(after_collection.live_edges, 1);
+}
+
+#[test]
 fn strict_file_executes_exact_weak_table_one_or_two() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/luajit/file-entry-weak-self-cycle.lua");

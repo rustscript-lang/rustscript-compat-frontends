@@ -252,6 +252,7 @@ pub struct Budget {
 pub enum BuiltinOp {
     SetMetatable,
     CollectGarbageCollect,
+    CollectGarbageCount,
     RawLen,
     RawGetObject,
     NextIsEmpty,
@@ -263,6 +264,7 @@ impl BuiltinOp {
         match self {
             Self::SetMetatable => "setmetatable",
             Self::CollectGarbageCollect => "collectgarbage('collect')",
+            Self::CollectGarbageCount => "collectgarbage('count')",
             Self::RawLen => "rawlen",
             Self::RawGetObject => "rawget",
             Self::NextIsEmpty => "next",
@@ -274,11 +276,17 @@ impl BuiltinOp {
         match origin {
             SiteOrigin::ReturnValue => matches!(
                 self,
-                Self::RawLen | Self::RawGetObject | Self::UserdataRawEqualNumber
+                Self::CollectGarbageCount
+                    | Self::RawLen
+                    | Self::RawGetObject
+                    | Self::UserdataRawEqualNumber
             ),
             SiteOrigin::CallStatement => !matches!(
                 self,
-                Self::RawGetObject | Self::NextIsEmpty | Self::UserdataRawEqualNumber
+                Self::CollectGarbageCount
+                    | Self::RawGetObject
+                    | Self::NextIsEmpty
+                    | Self::UserdataRawEqualNumber
             ),
             SiteOrigin::ReturnNilComparison | SiteOrigin::IfCondition => self == Self::NextIsEmpty,
             SiteOrigin::ProducerFloat => matches!(self, Self::RawLen | Self::CollectGarbageCollect),
@@ -345,6 +353,7 @@ pub struct HostTargetSpec {
 #[derive(Clone, Debug)]
 pub struct BuiltinRule {
     pub spelling: &'static str,
+    pub mode: Option<&'static str>,
     pub op: BuiltinOp,
     pub target: HostTargetSpec,
 }
@@ -375,7 +384,8 @@ fn spec(
 
 /// The one explicit strict profile: empty-table locals, bounded field and
 /// index writes, `do` scopes, `setmetatable`, `collectgarbage("collect")`,
-/// `rawlen`, terminal table-key `rawget`, and terminal `next(owner) == nil`.
+/// `rawlen`, and terminal `collectgarbage("count")`, table-key `rawget`,
+/// and `next(owner) == nil`.
 pub fn s1a_profile() -> &'static Profile {
     static PROFILE: OnceLock<Profile> = OnceLock::new();
     PROFILE.get_or_init(|| Profile {
@@ -384,6 +394,7 @@ pub fn s1a_profile() -> &'static Profile {
         builtins: vec![
             BuiltinRule {
                 spelling: "setmetatable",
+                mode: None,
                 op: BuiltinOp::SetMetatable,
                 target: spec(
                     "lua_internal::set_metatable",
@@ -393,11 +404,19 @@ pub fn s1a_profile() -> &'static Profile {
             },
             BuiltinRule {
                 spelling: "collectgarbage",
+                mode: Some("collect"),
                 op: BuiltinOp::CollectGarbageCollect,
                 target: ordinary_collection_spec(),
             },
             BuiltinRule {
+                spelling: "collectgarbage",
+                mode: Some("count"),
+                op: BuiltinOp::CollectGarbageCount,
+                target: spec("lua_internal::count", &[], HostTypeSchema::Float),
+            },
+            BuiltinRule {
                 spelling: "rawlen",
+                mode: None,
                 op: BuiltinOp::RawLen,
                 target: spec(
                     "lua_internal::raw_len",
@@ -407,6 +426,7 @@ pub fn s1a_profile() -> &'static Profile {
             },
             BuiltinRule {
                 spelling: "rawget",
+                mode: None,
                 op: BuiltinOp::RawGetObject,
                 target: spec(
                     "lua_internal::raw_get_object",
@@ -416,6 +436,7 @@ pub fn s1a_profile() -> &'static Profile {
             },
             BuiltinRule {
                 spelling: "next",
+                mode: None,
                 op: BuiltinOp::NextIsEmpty,
                 target: spec(
                     "lua_internal::next_is_empty",
@@ -425,6 +446,7 @@ pub fn s1a_profile() -> &'static Profile {
             },
             BuiltinRule {
                 spelling: "rawequal",
+                mode: None,
                 op: BuiltinOp::UserdataRawEqualNumber,
                 target: spec(
                     "lua_internal::userdata_rawequal_number",
@@ -640,8 +662,16 @@ impl Profile {
             .find(|target| target.name == name)
     }
 
-    pub fn builtin(&self, spelling: &str) -> Option<&BuiltinRule> {
+    /// Name recognition precedes operand inspection and lexical shadowing
+    /// must remain recognizable even when no mode rule would match.
+    fn builtin(&self, spelling: &str) -> Option<&BuiltinRule> {
         self.builtins.iter().find(|rule| rule.spelling == spelling)
+    }
+
+    fn builtin_with_mode(&self, spelling: &str, mode: Option<&str>) -> Option<&BuiltinRule> {
+        self.builtins
+            .iter()
+            .find(|rule| rule.spelling == spelling && (rule.mode.is_none() || rule.mode == mode))
     }
 
     pub fn compiler_op(&self, op: CompilerOp) -> Option<&HostTargetSpec> {
@@ -2287,6 +2317,10 @@ impl<'a, 'u> Planner<'a, 'u> {
                     return Err(self.unsupported_stmt(*span, "return width"));
                 }
                 let value = self.plan_return_value(&values.exprs[0])?;
+                if is_count_return(&value, &self.sites) {
+                    self.budget.add_local(self.profile.caps, *span, self.unit)?;
+                    self.add_instruction(*span)?;
+                }
                 self.add_plan_node(*span)?;
                 self.add_instruction(*span)?;
                 let finish = self.compiler_call(CompilerOp::ReturnScalar, *span)?;
@@ -3200,6 +3234,28 @@ impl<'a, 'u> Planner<'a, 'u> {
                 .map(|arg| self.plan_value(arg))
                 .collect::<Result<Vec<_>, _>>()?
         };
+        let rule = if rule.mode.is_some() {
+            if args.len() != 1 {
+                return Err(self.err(
+                    *span,
+                    PlanErrorKind::WrongArity {
+                        expected: 1,
+                        actual: args.len(),
+                    },
+                ));
+            }
+            let Some(mode) = literal_mode(&args) else {
+                return Err(self.unsupported_call(*span, "non-literal collectgarbage mode"));
+            };
+            self.profile
+                .builtin_with_mode(&spelling, Some(mode))
+                .ok_or_else(|| self.unsupported_call(*span, "collectgarbage mode"))?
+        } else {
+            rule
+        };
+        if rule.op == BuiltinOp::CollectGarbageCount && !rule.op.admits_origin(origin) {
+            return Err(self.unsupported_call(*span, "collectgarbage mode"));
+        }
         // The class rule before the shape rule: an operand whose class the plan
         // knows is judged by the shared predicate, at the operand's own span.
         // A literal operand has no class here, so the shape guards below keep
@@ -3226,23 +3282,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                     return Err(self.unsupported_call(*span, "setmetatable argument shape"));
                 }
             }
-            BuiltinOp::CollectGarbageCollect => {
-                if args.len() != 1 {
-                    return Err(self.err(
-                        *span,
-                        PlanErrorKind::WrongArity {
-                            expected: 1,
-                            actual: args.len(),
-                        },
-                    ));
-                }
-                let ExprPlan::String { value, .. } = &args[0] else {
-                    return Err(self.unsupported_call(*span, "non-literal collectgarbage mode"));
-                };
-                if value != "collect" {
-                    return Err(self.unsupported_call(*span, "collectgarbage mode"));
-                }
-            }
+            BuiltinOp::CollectGarbageCollect | BuiltinOp::CollectGarbageCount => {}
             BuiltinOp::RawGetObject => {
                 if args.len() != 2 {
                     return Err(self.err(
@@ -5054,6 +5094,13 @@ fn receiver_refusal(
     }
 }
 
+fn literal_mode(args: &[ExprPlan]) -> Option<&str> {
+    match args.first() {
+        Some(ExprPlan::String { value, .. }) => Some(value),
+        _ => None,
+    }
+}
+
 /// The table positions one admitted builtin call guards, in the order the host
 /// inspects them, paired with the operand each one reads.
 ///
@@ -5948,7 +5995,10 @@ fn validate_sites_and_calls(
             unreachable!("checked above")
         };
         if unit.text(site.callee_span) != name
-            || profile.builtin(name).map(|rule| rule.op) != Some(op)
+            || profile
+                .builtin_with_mode(name, literal_mode(&site.args))
+                .map(|rule| rule.op)
+                != Some(op)
         {
             return Err(error(
                 unit,
@@ -5961,7 +6011,10 @@ fn validate_sites_and_calls(
             BuiltinOp::SetMetatable
             | BuiltinOp::RawGetObject
             | BuiltinOp::UserdataRawEqualNumber => 2,
-            BuiltinOp::CollectGarbageCollect | BuiltinOp::RawLen | BuiltinOp::NextIsEmpty => 1,
+            BuiltinOp::CollectGarbageCollect
+            | BuiltinOp::CollectGarbageCount
+            | BuiltinOp::RawLen
+            | BuiltinOp::NextIsEmpty => 1,
         };
         if site.args.len() != expected_args {
             return Err(error(
@@ -5994,9 +6047,11 @@ fn validate_sites_and_calls(
                     ExprPlan::Local { .. } | ExprPlan::Nil { .. },
                 ],
             ) => true,
-            (BuiltinOp::CollectGarbageCollect, [ExprPlan::String { value, .. }]) => {
-                value == "collect"
-            }
+            // The mode-aware lookup above already checked the literal's value.
+            (
+                BuiltinOp::CollectGarbageCollect | BuiltinOp::CollectGarbageCount,
+                [ExprPlan::String { .. }],
+            ) => true,
             (BuiltinOp::RawLen, [ExprPlan::Local { .. }]) => true,
             (BuiltinOp::RawGetObject, [owner, key]) => {
                 is_table_local(&draft.bindings, owner) && is_table_local(&draft.bindings, key)
@@ -6473,10 +6528,14 @@ fn count_budget(
         ..Budget::default()
     };
     budget.blocks = count_blocks(&draft.chunk);
-    budget.instructions = count_instructions(&draft.chunk);
+    budget.instructions = count_instructions(&draft.chunk, &draft.sites);
+    let has_count_result = draft.chunk.stmts.iter().any(|stmt| {
+        matches!(stmt, PlanStmt::Return { value, .. } if is_count_return(value, &draft.sites))
+    });
     budget.locals = budget
         .bindings
-        .saturating_add(u32::from(has_ignored_slot(&draft.chunk)));
+        .saturating_add(u32::from(has_ignored_slot(&draft.chunk)))
+        .saturating_add(u32::from(has_count_result));
     budget
 }
 
@@ -6492,7 +6551,12 @@ fn count_blocks(block: &BlockPlan) -> u32 {
         .sum()
 }
 
-fn count_instructions(block: &BlockPlan) -> u32 {
+pub(super) fn is_count_return(value: &ExprPlan, sites: &[SitePlan]) -> bool {
+    matches!(value, ExprPlan::Call { site, .. }
+        if sites.get(*site as usize).is_some_and(|site| site.decision.op() == BuiltinOp::CollectGarbageCount))
+}
+
+fn count_instructions(block: &BlockPlan, sites: &[SitePlan]) -> u32 {
     block
         .stmts
         .iter()
@@ -6500,11 +6564,11 @@ fn count_instructions(block: &BlockPlan) -> u32 {
             PlanStmt::Local { .. }
             | PlanStmt::Assign { .. }
             | PlanStmt::SetLocal { .. }
-            | PlanStmt::Call { .. }
-            | PlanStmt::Return { .. } => 1,
-            PlanStmt::Do { block, .. } => count_instructions(block),
+            | PlanStmt::Call { .. } => 1,
+            PlanStmt::Return { value, .. } => 1 + u32::from(is_count_return(value, sites)),
+            PlanStmt::Do { block, .. } => count_instructions(block, sites),
             PlanStmt::If { body, .. } | PlanStmt::While { body, .. } => {
-                1 + count_instructions(body)
+                1 + count_instructions(body, sites)
             }
             PlanStmt::Skipped { .. } => 0,
         })

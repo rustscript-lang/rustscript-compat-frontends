@@ -1024,14 +1024,23 @@ impl<'a> Emitter<'a> {
                 finish,
             } => {
                 let call = self.call(*finish)?;
-                let value = self.emit_expr(value)?;
+                let line = self.line(*span)?;
+                let store_result = super::plan::is_count_return(value, self.plan.sites());
+                let mut value = self.emit_expr(value)?;
+                if store_result {
+                    let index = self
+                        .builder
+                        .alloc_local_named("$lua.count.result")
+                        .map_err(|error| EmitError::Builder(error.message))?;
+                    self.stmts
+                        .push(bind(index, Some(TypeSchema::Float), value, line));
+                    self.instructions = self.instructions.saturating_add(1);
+                    value = Expr::Var(index);
+                }
                 let expr = self.call_expr(call, vec![value], None)?;
                 // The chunk's last expression is the guest result observed by
                 // the Core VM stack.
-                self.stmts.push(Stmt::Expr {
-                    expr,
-                    line: self.line(*span)?,
-                });
+                self.stmts.push(Stmt::Expr { expr, line });
                 self.instructions = self.instructions.saturating_add(1);
             }
             PlanStmt::Do { block, .. } => self.emit_block(block)?,
@@ -1122,6 +1131,8 @@ impl<'a> Emitter<'a> {
                     binding_literal(*binding),
                 ]
             }
+            // The mode is sealed source syntax, not an argument to the host.
+            super::plan::SiteDecision::Admit(BuiltinOp::CollectGarbageCount) => Vec::new(),
             super::plan::SiteDecision::Admit(BuiltinOp::CollectGarbageCollect) => {
                 // The literal mode argument is the planner's explicit
                 // collection decision and is not part of the emitted call.
