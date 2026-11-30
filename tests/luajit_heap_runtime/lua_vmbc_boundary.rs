@@ -12,6 +12,8 @@ use vm::{
     validate_program,
 };
 
+#[path = "child_body_certification.rs"]
+mod child_body_certification;
 #[path = "float_producer.rs"]
 mod float_producer;
 #[path = "userdata_bool_callable.rs"]

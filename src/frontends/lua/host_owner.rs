@@ -418,6 +418,10 @@ struct CompletionSite {
     return_ip: usize,
     retirement_ip: Option<usize>,
     read_return_ip: Option<usize>,
+    /// The child's peer binding ordinal. Every stage certifies the whole child
+    /// body, so the ordinal is recorded even when the artifact has no
+    /// retirement suffix to reclaim it.
+    child_peer: u32,
     reclaim_peer: Option<u32>,
     metatable_root_slot: Option<u8>,
     child_metatable: Option<ChildMetatableSite>,
@@ -449,9 +453,9 @@ struct ChildMetatableSite {
     store_return_ip: usize,
     param_slot: u8,
     stage: ChildMetatableStage,
-    /// Post-call IP of the certified peer allocation inside the child. Only
-    /// the two-round artifact records this, once its whole child body has
-    /// been certified straight-line.
+    /// Post-call IP of the certified peer allocation inside the child. The
+    /// whole child body is certified straight-line for every stage, so every
+    /// stage records this; only the fresh dispatch site consumes it.
     peer_alloc_post_ip: Option<usize>,
 }
 
@@ -1666,10 +1670,14 @@ fn completion_site(
     }
     // Child peer declaration follows the four prior bindings, plus the outer
     // local in the metatable-root comparison.
-    let reclaim_peer = collection_roots.map(|roots| match roots {
-        CollectionRoots::Empty => 4,
-        CollectionRoots::Metatable => 5,
-    });
+    let child_peer = match collection_roots {
+        None | Some(CollectionRoots::Empty) => 4,
+        Some(CollectionRoots::Metatable) => 5,
+    };
+    // Only a retirement suffix reclaims a peer. The dispatch path keeps
+    // reading `None` for the child-metatable-write stage; certification reads
+    // the ordinal above instead.
+    let reclaim_peer = collection_roots.is_some().then_some(child_peer);
     let mut metatable_root_slot = None;
     let mut read_return_ip = None;
     let mut fresh_offsets = None;
@@ -1738,6 +1746,7 @@ fn completion_site(
         return_ip,
         retirement_ip,
         read_return_ip,
+        child_peer,
         reclaim_peer,
         metatable_root_slot,
         child_metatable: None,
@@ -1804,13 +1813,14 @@ fn child_insn_matches(
     }
 }
 
-// The second issuance is only safe when the child reaches the metatable
-// getter and store unconditionally in both rounds. Certify the whole emitted
-// child body for `finalizer-settled-fresh-invoke.lua` as one exact
-// straight-line plan: every opcode, operand, slot and constant value must
-// match, so no branch, extra instruction or relocated peer allocation can be
-// interleaved. Returns the certified peer allocation's post-call IP.
-fn certify_fresh_child_body(
+// The finalizer loan is only safe when the child reaches the metatable getter
+// and store unconditionally in both rounds. Certify the whole emitted child
+// body as one exact straight-line plan: every opcode, operand, slot and
+// constant value must match, so no branch, extra instruction, deleted
+// assertion or relocated/rebound peer allocation can be interleaved. Every
+// stage that carries a child runs this, not only the second issuance.
+// Returns the certified peer allocation's post-call IP.
+fn certify_child_body(
     program: &vm::Program,
     entry: usize,
     end: usize,
@@ -1921,21 +1931,18 @@ fn child_metatable_site(
     };
     let param_slot = u8::try_from(*param_slot).ok()?;
     let entry = child.entry_ip as usize;
-    let second_issuance = completion
-        .fresh
-        .is_some_and(|fresh| fresh.dispatch.is_some());
-    let peer_alloc_post_ip = if second_issuance {
-        Some(certify_fresh_child_body(
-            program,
-            entry,
-            child.end_ip as usize,
-            getter,
-            param_slot,
-            completion.reclaim_peer?,
-        )?)
-    } else {
-        None
-    };
+    // Every stage that carries a child certifies its whole body, so the read,
+    // select, handoff and metatable-root stages refuse a never-taken branch, a
+    // relocated peer allocation or a rebound peer binding exactly like the
+    // second issuance does.
+    let peer_alloc_post_ip = Some(certify_child_body(
+        program,
+        entry,
+        child.end_ip as usize,
+        getter,
+        param_slot,
+        completion.child_peer,
+    )?);
     if completion.metatable_root_slot.is_none() {
         let mut root_tail = program.code.get(completion.return_ip..entry)?;
         skip_finalizer_clears(program, &mut root_tail, None)?;

@@ -1812,7 +1812,7 @@ fn second_dispatch_issues_and_calls_the_handed_off_fresh_finalizer() {
 
 // Insert bytes at one IP and keep the script-function and region metadata
 // consistent. `debug` is dropped because it names the old offsets.
-fn splice_code(program: &Program, at: usize, bytes: &[u8]) -> Program {
+pub(super) fn splice_code(program: &Program, at: usize, bytes: &[u8]) -> Program {
     let mut changed = program.clone();
     let delta = u32::try_from(bytes.len()).unwrap();
     changed.code.splice(at..at, bytes.iter().copied());
@@ -2832,7 +2832,7 @@ fn settled_fresh_complete_source_seal_requires_the_third_marker() {
 }
 
 // Delete `len` bytes at `at` with the same metadata upkeep as `splice_code`.
-fn remove_code(program: &Program, at: usize, len: usize) -> Program {
+pub(super) fn remove_code(program: &Program, at: usize, len: usize) -> Program {
     let mut changed = program.clone();
     let delta = u32::try_from(len).unwrap();
     changed.code.drain(at..at + len);
