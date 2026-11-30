@@ -4081,9 +4081,11 @@ enum BindingCoverage {
     WholeChunk,
     /// The producer's prefix draft. It plans a chunk prefix only, so the rest
     /// of the resolver's inventory is other functions' bindings and statements
-    /// the producer seals itself; the producer checks that inventory against
-    /// its own instruction budget before building the draft. Only the bound is
-    /// enforced here.
+    /// the producer seals itself. The producer separately requires its charged
+    /// binding count to equal the resolver's inventory before building the
+    /// draft; that is a cardinality check, not a set check, so it cannot notice
+    /// one binding omitted and another counted twice, and it says nothing about
+    /// the kind of the bindings it covers. Only the bound is enforced here.
     Prefix,
 }
 
@@ -4231,10 +4233,18 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
 ///
 /// The host answers `Float`, `String`, `Bool` and `Null` from `return_scalar`
 /// and its schema for the operand is `Unknown`, so schema validation cannot
-/// tell those classes apart. A return plan whose value is any other class
-/// would therefore seal a chunk that returns a value the sealed shape never
-/// names. Both walks call this: the planner after `plan_local_name`, and the
-/// seal's `mark_block_calls` before it marks the finishing `ReturnScalar`.
+/// tell those classes apart. This rule therefore constrains the *operand form*,
+/// not the class of the value that reaches the stack: a call or a nil
+/// comparison is admitted without inspecting what it returns, so
+/// `return rawget(t, k)` yields a string and `return rawequal(...)` a boolean,
+/// and neither is a defect — no part of the system consumes a promise about a
+/// chunk's return class. Only the local form is class-checked, because a
+/// local's class is known and the subset's single promised observable is a
+/// number local's value; without that check a forged draft could return a
+/// string local through the number-local arm.
+///
+/// Both walks call this: the planner after `plan_local_name`, and the seal's
+/// `mark_block_calls` before it marks the finishing `ReturnScalar`.
 fn return_value_admitted(bindings: &[BindingPlan], value: &ExprPlan) -> bool {
     match value {
         ExprPlan::NextIsEmpty { .. } | ExprPlan::Call { .. } => true,
