@@ -904,6 +904,8 @@ fn addition140_public_source_file_and_managed_throw() {
         uncaught: true,
         type_error: false,
         realm_header: false,
+        collect_phases: false,
+        collect_stop: None,
     };
     let source = "function f(a,b){return a+b;}try{throw f('X\\0\\ud800',true);}finally{var o={x:'finally'};o.x;}";
     std::thread::Builder::new().stack_size(33_554_432).spawn(move||{

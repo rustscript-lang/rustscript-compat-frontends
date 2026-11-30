@@ -281,7 +281,9 @@ fn snapshot(ir: &vm::FrontendIr) -> String {
                 expr(e, &format!("{path}/tail"), out);
             }
             E::ResultConstruct { payload, .. } => expr(payload, &format!("{path}/payload"), out),
-            E::ResultQuery { value, .. } | E::ResultTry { value, .. } => {
+            E::ResultQuery { value, .. }
+            | E::ResultTry { value, .. }
+            | E::ResultConvert { value, .. } => {
                 expr(value, &format!("{path}/value"), out)
             }
             E::ResultMatch {
@@ -316,7 +318,32 @@ fn snapshot(ir: &vm::FrontendIr) -> String {
                 }
                 expr(default, &format!("{path}/default"), out);
             }
-            E::Null
+            E::ResultMethod {
+                receiver, argument, ..
+            }
+            | E::OptionMethod {
+                receiver, argument, ..
+            } => {
+                expr(receiver, &format!("{path}/receiver"), out);
+                expr(argument, &format!("{path}/argument"), out);
+            }
+            E::OptionConstruct { payload, .. } => {
+                if let Some(payload) = payload {
+                    expr(payload, &format!("{path}/payload"), out);
+                }
+            }
+            E::OptionMatch {
+                value,
+                some_expr,
+                none_expr,
+                ..
+            } => {
+                expr(value, &format!("{path}/value"), out);
+                expr(some_expr, &format!("{path}/some"), out);
+                expr(none_expr, &format!("{path}/none"), out);
+            }
+            E::Unit
+            | E::Null
             | E::Int(_)
             | E::Bool(_)
             | E::String(_)
@@ -1065,7 +1092,9 @@ fn visit_expr(e: &mut vm::Expr, f: &mut impl FnMut(&mut vm::Expr)) {
             visit_expr(expr, f);
         }
         E::ResultConstruct { payload, .. } => visit_expr(payload, f),
-        E::ResultQuery { value, .. } | E::ResultTry { value, .. } => visit_expr(value, f),
+        E::ResultQuery { value, .. }
+        | E::ResultTry { value, .. }
+        | E::ResultConvert { value, .. } => visit_expr(value, f),
         E::ResultMatch {
             value,
             ok_expr,
@@ -1105,7 +1134,32 @@ fn visit_expr(e: &mut vm::Expr, f: &mut impl FnMut(&mut vm::Expr)) {
                 visit_expr(a, f);
             }
         }
-        E::Null
+        E::ResultMethod {
+            receiver, argument, ..
+        }
+        | E::OptionMethod {
+            receiver, argument, ..
+        } => {
+            visit_expr(receiver, f);
+            visit_expr(argument, f);
+        }
+        E::OptionConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                visit_expr(payload, f);
+            }
+        }
+        E::OptionMatch {
+            value,
+            some_expr,
+            none_expr,
+            ..
+        } => {
+            visit_expr(value, f);
+            visit_expr(some_expr, f);
+            visit_expr(none_expr, f);
+        }
+        E::Unit
+        | E::Null
         | E::Int(_)
         | E::Float(_)
         | E::Bool(_)

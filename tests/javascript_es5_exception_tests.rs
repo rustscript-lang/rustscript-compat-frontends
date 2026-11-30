@@ -5552,7 +5552,9 @@ mod finally_window_ir {
                 E::ResultConstruct { payload, .. } => {
                     expr(payload, &format!("{path}/payload"), out)
                 }
-                E::ResultQuery { value, .. } | E::ResultTry { value, .. } => {
+                E::ResultQuery { value, .. }
+                | E::ResultTry { value, .. }
+                | E::ResultConvert { value, .. } => {
                     expr(value, &format!("{path}/value"), out)
                 }
                 E::ResultMatch {
@@ -5587,7 +5589,32 @@ mod finally_window_ir {
                     }
                     expr(default, &format!("{path}/default"), out);
                 }
-                E::Null
+                E::ResultMethod {
+                    receiver, argument, ..
+                }
+                | E::OptionMethod {
+                    receiver, argument, ..
+                } => {
+                    expr(receiver, &format!("{path}/receiver"), out);
+                    expr(argument, &format!("{path}/argument"), out);
+                }
+                E::OptionConstruct { payload, .. } => {
+                    if let Some(payload) = payload {
+                        expr(payload, &format!("{path}/payload"), out);
+                    }
+                }
+                E::OptionMatch {
+                    value,
+                    some_expr,
+                    none_expr,
+                    ..
+                } => {
+                    expr(value, &format!("{path}/value"), out);
+                    expr(some_expr, &format!("{path}/some"), out);
+                    expr(none_expr, &format!("{path}/none"), out);
+                }
+                E::Unit
+                | E::Null
                 | E::Int(_)
                 | E::Bool(_)
                 | E::String(_)

@@ -302,6 +302,8 @@ fn relational127_refusals() {
                     uncaught: false,
                     type_error: false,
                     realm_header: false,
+                    collect_phases: false,
+                    collect_stop: None,
                 };
                 std::thread::Builder::new().stack_size(33_554_432).spawn(move || {
                     eprintln!("REL145_LEGACY_SOURCE source={source:?}");
@@ -326,6 +328,8 @@ fn relational127_refusals() {
                     uncaught: false,
                     type_error: false,
                     realm_header: false,
+                    collect_phases: false,
+                    collect_stop: None,
                 };
                 std::thread::Builder::new().stack_size(33_554_432).spawn(move || {
                     let mut m=add_vm(&source,&OBS,"javascript-es5-object-observer");
@@ -906,6 +910,8 @@ fn relational127_managed_throw_finally_gc() {
         uncaught: true,
         type_error: false,
         realm_header: false,
+        collect_phases: false,
+        collect_stop: None,
     };
     let source =
         "function f(){throw 'P\\0\\ud800';}try{(f(),'a')<'b';}finally{var t='garbage'+'!';}";
@@ -945,6 +951,8 @@ fn relational127_public_file_controls() {
         uncaught: true,
         type_error: false,
         realm_header: false,
+        collect_phases: false,
+        collect_stop: None,
     };
     for (id, body, expected) in [
         ("positive", BODY.to_owned(), None),
