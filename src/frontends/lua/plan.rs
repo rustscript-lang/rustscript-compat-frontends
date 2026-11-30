@@ -16,6 +16,8 @@ use vm::{HostApiCatalog, HostFunctionSchema, HostImportSchema, HostTypeSchema};
 use super::analysis::{self, AdmittedUnit, PhysicalMap};
 use super::{ast, resolve};
 
+#[path = "plan/number_read.rs"]
+mod number_read;
 #[path = "plan/producer.rs"]
 pub(super) mod producer;
 #[path = "plan/userdata_callable.rs"]
@@ -298,6 +300,7 @@ impl BuiltinOp {
 pub enum CompilerOp {
     NewTable,
     SetEdge,
+    ReadNumber,
     ReturnScalar,
     AllocUserdataLocal,
     SetNumberUserdata,
@@ -321,6 +324,7 @@ impl CompilerOp {
         match self {
             Self::NewTable => "new_table",
             Self::SetEdge => "set_edge",
+            Self::ReadNumber => "read_number",
             Self::ReturnScalar => "return_scalar",
             Self::AllocUserdataLocal => "alloc_userdata_local",
             Self::SetNumberUserdata => "set_number_userdata",
@@ -470,6 +474,14 @@ pub fn s1a_profile() -> &'static Profile {
                     "lua_internal::set_edge",
                     &[("from", unknown()), ("key", unknown()), ("to", unknown())],
                     unknown(),
+                ),
+            ),
+            (
+                CompilerOp::ReadNumber,
+                spec(
+                    "lua_internal::read_number",
+                    &[("owner", unknown()), ("key", HostTypeSchema::Float)],
+                    HostTypeSchema::Float,
                 ),
             ),
             (
@@ -767,6 +779,14 @@ pub enum ExprPlan {
         span: ast::Span,
         binding: BindingId,
     },
+    /// A checked table read in a numeric declaration or rebinding. The
+    /// operation owns a source site at `span`, but has no Lua callee name.
+    ReadNumber {
+        span: ast::Span,
+        table: Box<ExprPlan>,
+        key: Box<ExprPlan>,
+        call: HostCallId,
+    },
     // This is an operand of the terminal observation, not a guest value.
     UserdataNumberIndex {
         span: ast::Span,
@@ -841,6 +861,7 @@ impl ExprPlan {
             Self::AllocUserdataLocal { span, .. }
             | Self::UserdataLocal { span, .. }
             | Self::UserdataNumberIndex { span, .. }
+            | Self::ReadNumber { span, .. }
             | Self::Table { span, .. }
             | Self::String { span, .. }
             | Self::Number { span, .. }
@@ -869,7 +890,7 @@ impl ExprPlan {
             Self::Local { .. } | Self::GlobalName { .. } => NodeKind::ExprName,
             Self::Call { .. } | Self::AllocUserdataLocal { .. } => NodeKind::ExprCall,
             Self::UserdataLocal { .. } => NodeKind::ExprName,
-            Self::UserdataNumberIndex { .. } => NodeKind::ExprIndex,
+            Self::UserdataNumberIndex { .. } | Self::ReadNumber { .. } => NodeKind::ExprIndex,
             Self::NextIsEmpty { .. } => NodeKind::ExprEqualsNil,
         }
     }
@@ -1751,6 +1772,7 @@ struct Planner<'a, 'u> {
     /// need a lowering certification does not model yet.
     if_depth: u32,
     while_seen: bool,
+    allow_number_read: bool,
     max_roots: u32,
     ignored_slot_charged: bool,
 }
@@ -1999,10 +2021,13 @@ fn build_draft<'u>(
     let max_roots = profile.caps.collection_roots.min(S1A_ROOT_SLOTS);
     scan_shadowed_builtin_calls(unit, profile)?;
     let mut planner = Planner::new(unit, catalog, profile, max_roots);
+    planner.allow_number_read = true;
     let chunk = planner.plan_block(&unit.chunk().body, true)?;
-    prove_bounded_while(unit, &chunk, Phase::Plan)?;
+    let trips = prove_bounded_while(unit, &chunk, Phase::Plan)?;
     validate_ignored_slot_declaration(unit, &chunk, Phase::Plan)?;
-    Ok(planner.into_draft(chunk))
+    let draft = planner.into_draft(chunk);
+    number_read::prove(unit, &draft, trips, Phase::Plan)?;
+    Ok(draft)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2116,6 +2141,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             block_depth: 0,
             if_depth: 0,
             while_seen: false,
+            allow_number_read: false,
             max_roots,
             ignored_slot_charged: false,
         }
@@ -2682,6 +2708,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                         "number operand is a call"
                     }
                     Some(ast::Suffix::Field { .. }) => "number operand is a field expression",
+                    _ if number_read::index(expr).is_some() => number_read::POSITION,
                     _ => "number operand is an index",
                 };
                 Err(self.unsupported_expr(*span, shape))
@@ -2698,7 +2725,59 @@ impl<'a, 'u> Planner<'a, 'u> {
         }
     }
 
+    fn plan_number_read(&mut self, expr: &ast::Expr) -> Result<Option<ExprPlan>, PlanError> {
+        let Some((base, key)) = number_read::index(expr) else {
+            return Ok(None);
+        };
+        let span = expr.span();
+        if !self.allow_number_read {
+            return Err(self.unsupported_expr(span, number_read::POSITION));
+        }
+        let ast::Expr::Name {
+            span: name_span,
+            name,
+        } = base
+        else {
+            return Err(self.unsupported_expr(span, number_read::RECEIVER));
+        };
+        if !self
+            .unit
+            .use_at(*name_span)
+            .and_then(|site| site.binding)
+            .is_some_and(|id| {
+                self.bindings
+                    .get(id)
+                    .is_some_and(|binding| binding.kind.is_table())
+            })
+        {
+            return Err(self.unsupported_expr(span, number_read::RECEIVER));
+        }
+        let value = number_read::decimal_key(key)
+            .ok_or_else(|| self.unsupported_expr(span, number_read::KEY))?;
+        self.add_ast(span)?;
+        self.add_plan_node(span)?;
+        let table = Box::new(self.plan_local_name(*name_span, name)?);
+        self.add_ast(key.span())?;
+        self.add_plan_node(key.span())?;
+        let key = Box::new(ExprPlan::Number {
+            span: key.span(),
+            value,
+        });
+        self.budget
+            .add_call_site(self.profile.caps, span, self.unit)?;
+        let call = self.compiler_call(CompilerOp::ReadNumber, span)?;
+        Ok(Some(ExprPlan::ReadNumber {
+            span,
+            table,
+            key,
+            call,
+        }))
+    }
+
     fn plan_local_initializer(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        if let Some(read) = self.plan_number_read(expr)? {
+            return Ok(read);
+        }
         // A fresh value is a whole initializer on its own: the four scalar
         // literals and the table constructor go through `plan_value`, which
         // owns the UTF-8 check, the decimal-literal check and the `f64`
@@ -2900,6 +2979,9 @@ impl<'a, 'u> Planner<'a, 'u> {
                 Ok(ExprPlan::Nil { span: *span })
             }
             ast::Expr::Name { span, name } => self.plan_local_name(*span, name),
+            other if number_read::index(other).is_some() => {
+                Err(self.unsupported_expr(other.span(), number_read::POSITION))
+            }
             other => Err(self.unsupported_expr(other.span(), "value expression")),
         }
     }
@@ -2993,10 +3075,14 @@ impl<'a, 'u> Planner<'a, 'u> {
                 ));
             }
         }
-        if let Some(shape) = self.set_local_value_refusal(rhs) {
-            return Err(self.unsupported_expr(rhs.span(), shape));
-        }
-        let value = self.plan_number_value(rhs)?;
+        let value = if let Some(read) = self.plan_number_read(rhs)? {
+            read
+        } else {
+            if let Some(shape) = self.set_local_value_refusal(rhs) {
+                return Err(self.unsupported_expr(rhs.span(), shape));
+            }
+            self.plan_number_value(rhs)?
+        };
         self.add_plan_node(span)?;
         self.add_instruction(span)?;
         Ok(PlanStmt::SetLocal {
@@ -3184,6 +3270,9 @@ impl<'a, 'u> Planner<'a, 'u> {
         expr: &ast::Expr,
         origin: SiteOrigin,
     ) -> Result<ExprPlan, PlanError> {
+        if number_read::index(expr).is_some() {
+            return Err(self.unsupported_expr(expr.span(), number_read::POSITION));
+        }
         let ast::Expr::SuffixChain { span, base, steps } = expr else {
             return Err(self.unsupported_call(expr.span(), "non-chain call expression"));
         };
@@ -4300,7 +4389,13 @@ fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
             };
             out.push((NodeKind::ExprIndex, *span));
             ast_expr_shape(base, out);
-            ast_expr_shape(key, out);
+            if matches!(key, ast::Expr::Unary { .. })
+                && let Some(number) = number_read::decimal_key(key)
+            {
+                out.push((NodeKind::ExprNumber(number.to_bits()), key.span()));
+            } else {
+                ast_expr_shape(key, out);
+            }
         }
         // A single `+` or `-` gets its own node at the full chain span,
         // followed by the two operands in source order.
@@ -4418,7 +4513,8 @@ fn plan_expr_shape(
             out.push((NodeKind::ExprName, *callee_span));
             out.push((NodeKind::ExprBool(*with_metatable), *arg_span));
         }
-        ExprPlan::UserdataNumberIndex { table, key, .. } => {
+        ExprPlan::UserdataNumberIndex { table, key, .. }
+        | ExprPlan::ReadNumber { table, key, .. } => {
             plan_expr_shape(table, draft, out)?;
             plan_expr_shape(key, draft, out)?;
         }
@@ -4635,9 +4731,10 @@ fn binding_kind_for(value: &ExprPlan) -> Option<BindingKindPlan> {
     match value {
         ExprPlan::Table { .. } => Some(BindingKindPlan::TableLocal),
         ExprPlan::AllocUserdataLocal { .. } => Some(BindingKindPlan::UserdataLocal),
-        ExprPlan::Number { .. } | ExprPlan::BinaryAdd { .. } | ExprPlan::BinarySub { .. } => {
-            Some(BindingKindPlan::ScalarLocal(ScalarClass::Number))
-        }
+        ExprPlan::Number { .. }
+        | ExprPlan::BinaryAdd { .. }
+        | ExprPlan::BinarySub { .. }
+        | ExprPlan::ReadNumber { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Number)),
         ExprPlan::String { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::String)),
         ExprPlan::Bool { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Bool)),
         ExprPlan::Nil { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Nil)),
@@ -4672,6 +4769,7 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
         | ExprPlan::AllocUserdataLocal { .. }
         | ExprPlan::String { .. }
         | ExprPlan::Number { .. }
+        | ExprPlan::ReadNumber { .. }
         | ExprPlan::BinaryAdd { .. }
         | ExprPlan::BinarySub { .. }
         | ExprPlan::Bool { .. }
@@ -4835,6 +4933,14 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
             }
             Ok(())
         }
+        ExprPlan::ReadNumber { span, .. } => Err(error(
+            unit,
+            Phase::Validate,
+            *span,
+            PlanErrorKind::UnsupportedExpression {
+                shape: number_read::POSITION,
+            },
+        )),
         ExprPlan::UserdataNumberIndex { span, table, key } => {
             // The class rule first, at the receiver's span; the operand-shape
             // guard below keeps its whole-observation span for anything else.
@@ -5291,6 +5397,44 @@ fn site_receiver_refusal(
     })
 }
 
+// These are the only two statement value positions allowed to reach this
+// validator. All other expression contexts reject the read node directly.
+fn validate_local_value(
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
+    value: &ExprPlan,
+) -> Result<(), PlanError> {
+    if let ExprPlan::ReadNumber {
+        span, table, key, ..
+    } = value
+    {
+        if !is_table_local(&draft.bindings, table) {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                *span,
+                PlanErrorKind::UnsupportedExpression {
+                    shape: number_read::RECEIVER,
+                },
+            ));
+        }
+        if !matches!(key.as_ref(), ExprPlan::Number { value, .. } if value.is_finite()) {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                *span,
+                PlanErrorKind::UnsupportedExpression {
+                    shape: number_read::KEY,
+                },
+            ));
+        }
+        validate_expr(unit, draft, table)?;
+        validate_expr(unit, draft, key)
+    } else {
+        validate_expr(unit, draft, value)
+    }
+}
+
 fn validate_block_exprs(
     unit: &Unit<'_>,
     draft: &PlanDraft<'_>,
@@ -5298,7 +5442,7 @@ fn validate_block_exprs(
 ) -> Result<(), PlanError> {
     for stmt in &block.stmts {
         match stmt {
-            PlanStmt::Local { value, .. } => validate_expr(unit, draft, value)?,
+            PlanStmt::Local { value, .. } => validate_local_value(unit, draft, value)?,
             PlanStmt::Assign { target, value, .. } => {
                 // The receiver first: a scalar or userdata handle faults before
                 // the key or the value is looked at, so it is the shape to
@@ -5414,6 +5558,7 @@ fn validate_block_exprs(
                 if !matches!(
                     value,
                     ExprPlan::Number { .. }
+                        | ExprPlan::ReadNumber { .. }
                         | ExprPlan::BinaryAdd { .. }
                         | ExprPlan::BinarySub { .. }
                 ) {
@@ -5426,7 +5571,7 @@ fn validate_block_exprs(
                         },
                     ));
                 }
-                validate_expr(unit, draft, value)?;
+                validate_local_value(unit, draft, value)?;
             }
             PlanStmt::Call { call, .. } => validate_expr(unit, draft, call)?,
             PlanStmt::Return { value, .. } => validate_expr(unit, draft, value)?,
@@ -5735,7 +5880,8 @@ fn validate_site_references(
             | ExprPlan::GlobalName { .. }
             | ExprPlan::AllocUserdataLocal { .. }
             | ExprPlan::UserdataLocal { .. }
-            | ExprPlan::UserdataNumberIndex { .. } => Ok(()),
+            | ExprPlan::UserdataNumberIndex { .. }
+            | ExprPlan::ReadNumber { .. } => Ok(()),
         }
     }
     fn walk(
@@ -6506,6 +6652,23 @@ fn mark_block_calls(
                     *span,
                 )?;
             }
+            PlanStmt::Local {
+                value: ExprPlan::ReadNumber { call, span, .. },
+                ..
+            }
+            | PlanStmt::SetLocal {
+                value: ExprPlan::ReadNumber { call, span, .. },
+                ..
+            } => {
+                mark_call(
+                    unit,
+                    draft,
+                    next,
+                    *call,
+                    HostOrigin::Compiler(CompilerOp::ReadNumber),
+                    *span,
+                )?;
+            }
             // A scalar initializer installs a guest value with no host call, so
             // it marks nothing and consumes no call ordinal. An addition is
             // native Core IR too: its operands are constants or slot reads and
@@ -6746,7 +6909,17 @@ fn count_budget(
         ast_nodes: u32::try_from(ast_nodes).unwrap_or(u32::MAX),
         plan_nodes: u32::try_from(plan_nodes).unwrap_or(u32::MAX),
         bindings: u32::try_from(draft.bindings.len()).unwrap_or(u32::MAX),
-        call_sites: u32::try_from(draft.sites.len()).unwrap_or(u32::MAX),
+        // Reads have source spans and one exact compiler call record each,
+        // but do not have a named builtin callee in `sites`.
+        call_sites: u32::try_from(
+            draft.sites.len()
+                + draft
+                    .calls
+                    .iter()
+                    .filter(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNumber))
+                    .count(),
+        )
+        .unwrap_or(u32::MAX),
         host_calls: u32::try_from(draft.calls.len()).unwrap_or(u32::MAX),
         ..Budget::default()
     };
@@ -6995,6 +7168,7 @@ fn seal_draft(
     validate_bindings(unit, &draft, BindingCoverage::WholeChunk)?;
     validate_rawget_values(unit, &draft, while_trips)?;
     validate_sites_and_calls(unit, catalog, profile, &draft, None)?;
+    number_read::prove(unit, &draft, while_trips, Phase::Validate)?;
     validate_branch_structure(unit, &unit.chunk().body.stmts, BranchPolicy::SealedChunk)?;
 
     let mut ast_shape = Vec::new();

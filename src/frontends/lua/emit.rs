@@ -1085,6 +1085,12 @@ impl<'a> Emitter<'a> {
             ExprPlan::AllocUserdataLocal { .. }
             | ExprPlan::UserdataLocal { .. }
             | ExprPlan::UserdataNumberIndex { .. } => Err(EmitError::InvalidUserdataOperand),
+            ExprPlan::ReadNumber {
+                table, key, call, ..
+            } => {
+                let args = vec![self.emit_expr(table)?, self.emit_expr(key)?];
+                self.call_expr(self.call(*call)?, args, None)
+            }
             ExprPlan::Table { alloc, .. } => {
                 let call = self.call(*alloc)?;
                 self.call_expr(call, Vec::new(), None)

@@ -1028,6 +1028,12 @@ fn bounded_while_index_write_runs_in_source_order() {
 }
 
 #[test]
+fn numeric_table_read_binds_a_number() {
+    let source = "local t = {}\nt[1] = 6\nlocal n = t[1.0]\nn = t[1]\nreturn n\n";
+    assert_eq!(run_value(source), Value::Float(6.0));
+}
+
+#[test]
 fn bounded_while_rawget_summary_applies_only_executed_writes() {
     let source = "local o = {}\nlocal k = {}\nlocal v = {}\nlocal n = 0\nwhile n < 1 do\n  o[k] = v\n  n = n + 1\nend\nreturn rawget(o, k)\n";
     let zero = source.replace("local n = 0", "local n = 1");
@@ -2997,7 +3003,7 @@ fn addition_refuses_every_operand_class_at_the_operand_span() {
         (
             "local t = {}\nlocal total = t[1] + 1\n",
             "t[1] + 1",
-            "number operand is an index",
+            "numeric table reads are only admitted in a local initializer or number-local assignment",
         ),
         (
             "local total = -1 + 1\n",

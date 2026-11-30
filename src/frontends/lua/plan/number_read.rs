@@ -1,0 +1,295 @@
+//! Must-analysis for the private numeric table read. Nothing from this walk
+//! is stored in the draft: sealing repeats it on the validated plan tree.
+
+use std::collections::HashMap;
+
+use super::{
+    BindingId, BlockPlan, BuiltinOp, CompilerOp, ExprClass, ExprPlan, HostOrigin, Phase, PlanDraft,
+    PlanError, PlanErrorKind, PlanStmt, TargetPlan, Unit, ast, error, loop_literal,
+};
+
+pub(super) const POSITION: &str =
+    "numeric table reads are only admitted in a local initializer or number-local assignment";
+pub(super) const RECEIVER: &str = "a numeric table read requires a local initialized with {}";
+pub(super) const KEY: &str = "a numeric table read requires a finite decimal literal key";
+
+pub(super) fn index(expr: &ast::Expr) -> Option<(&ast::Expr, &ast::Expr)> {
+    let ast::Expr::SuffixChain { base, steps, .. } = expr else {
+        return None;
+    };
+    let [
+        ast::Suffix::Index {
+            key, nav: false, ..
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    Some((base, key))
+}
+
+pub(super) fn decimal_key(expr: &ast::Expr) -> Option<f64> {
+    let (literal, sign) = match expr {
+        ast::Expr::Unary {
+            op: ast::UnOp::Neg,
+            expr,
+            ..
+        } => (expr.as_ref(), -1.0),
+        _ => (expr, 1.0),
+    };
+    let ast::Expr::Number {
+        raw,
+        kind: ast::NumberKind::Integer | ast::NumberKind::Float,
+        ..
+    } = literal
+    else {
+        return None;
+    };
+    let value = sign * raw.parse::<f64>().ok()?;
+    value.is_finite().then_some(value)
+}
+
+fn key_bits(key: f64) -> u64 {
+    // Same binary64 equality as the heap, including signed zero.
+    if key == 0.0 { 0 } else { key.to_bits() }
+}
+
+const MISSING: u8 = 1;
+const NUMBER: u8 = 2;
+const OTHER: u8 = 4;
+
+#[derive(Clone)]
+struct Table {
+    entries: HashMap<u64, u8>,
+    // Unknown-key writes may hit any key, including one we have not seen yet.
+    default: u8,
+    metatable: bool,
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            default: MISSING,
+            metatable: false,
+        }
+    }
+}
+
+impl Table {
+    fn at(&self, key: u64) -> u8 {
+        self.entries.get(&key).copied().unwrap_or(self.default)
+    }
+
+    fn join(&mut self, rhs: &Self) {
+        for (key, possibilities) in &mut self.entries {
+            *possibilities |= rhs.at(*key);
+        }
+        for (&key, &possibilities) in &rhs.entries {
+            self.entries
+                .entry(key)
+                .or_insert(self.default | possibilities);
+        }
+        self.default |= rhs.default;
+        self.metatable |= rhs.metatable;
+    }
+
+    fn maybe_write(&mut self, class: u8) {
+        self.default |= class;
+        for possibilities in self.entries.values_mut() {
+            *possibilities |= class;
+        }
+    }
+}
+
+#[derive(Clone)]
+struct State {
+    tables: Vec<Table>,
+    locals: Vec<Option<ExprClass>>,
+    // The bounded-while proof gives this particular key an exact value at
+    // every statement of an iteration. Other dynamic keys remain unknown.
+    counter: Option<(BindingId, u32)>,
+}
+
+impl State {
+    fn class(&self, expr: &ExprPlan) -> Option<ExprClass> {
+        match expr {
+            ExprPlan::Local { binding, .. } => self.locals[*binding],
+            ExprPlan::BinaryAdd { .. }
+            | ExprPlan::BinarySub { .. }
+            | ExprPlan::ReadNumber { .. } => Some(ExprClass::Number),
+            _ => super::expr_class(&[], expr),
+        }
+    }
+}
+
+pub(super) fn prove(
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
+    trips: Option<u32>,
+    phase: Phase,
+) -> Result<(), PlanError> {
+    if !draft
+        .calls
+        .iter()
+        .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNumber))
+    {
+        return Ok(());
+    }
+    let mut state = State {
+        tables: vec![Table::default(); draft.bindings.len()],
+        locals: vec![None; draft.bindings.len()],
+        counter: None,
+    };
+    Proof {
+        unit,
+        draft,
+        trips,
+        phase,
+    }
+    .block(&draft.chunk, &mut state)
+}
+
+struct Proof<'a, 'u> {
+    unit: &'a Unit<'u>,
+    draft: &'a PlanDraft<'u>,
+    trips: Option<u32>,
+    phase: Phase,
+}
+
+impl Proof<'_, '_> {
+    fn check(&self, expr: &ExprPlan, state: &State) -> Result<(), PlanError> {
+        let ExprPlan::ReadNumber {
+            span, table, key, ..
+        } = expr
+        else {
+            return Ok(());
+        };
+        // The planner and the seal have already checked the operand shapes
+        // and resolved the receiver to the declaration of a fresh table.
+        let (ExprPlan::Local { binding, .. }, ExprPlan::Number { value, .. }) =
+            (table.as_ref(), key.as_ref())
+        else {
+            unreachable!("checked read operands")
+        };
+        let table = &state.tables[*binding];
+        let shape = if table.metatable {
+            "the read table may have had a metatable set"
+        } else {
+            match table.at(key_bits(*value)) {
+                NUMBER => return Ok(()),
+                MISSING => "this key is missing at the read",
+                OTHER => "this key holds a non-number at the read",
+                _ => "not every path establishes a number at this key",
+            }
+        };
+        Err(error(
+            self.unit,
+            self.phase,
+            *span,
+            PlanErrorKind::UnsupportedExpression { shape },
+        ))
+    }
+
+    fn block(&self, block: &BlockPlan, state: &mut State) -> Result<(), PlanError> {
+        for stmt in &block.stmts {
+            match stmt {
+                PlanStmt::Local { binding, value, .. } => {
+                    self.check(value, state)?;
+                    let class = state.class(value);
+                    state.locals[*binding] = class;
+                    if class == Some(ExprClass::Table) {
+                        state.tables[*binding] = Table::default();
+                    }
+                }
+                PlanStmt::SetLocal {
+                    target: TargetPlan::Name { binding, .. },
+                    value,
+                    ..
+                } => {
+                    self.check(value, state)?;
+                    state.locals[*binding] = state.class(value);
+                    if let Some((counter, n)) = &mut state.counter
+                        && binding == counter
+                    {
+                        // prove_bounded_while checked the unique counter store
+                        // is an increment by exactly one.
+                        *n += 1;
+                    }
+                }
+                PlanStmt::Assign {
+                    target: TargetPlan::Index { table, key, .. },
+                    value,
+                    ..
+                } => {
+                    let ExprPlan::Local { binding: owner, .. } = table.as_ref() else {
+                        continue;
+                    };
+                    let class = match state.class(value) {
+                        Some(ExprClass::Number) => NUMBER,
+                        Some(ExprClass::Nil) => MISSING,
+                        _ => OTHER,
+                    };
+                    let concrete_key = match key.as_ref() {
+                        ExprPlan::Number { value, .. } => Some(*value),
+                        ExprPlan::Local { binding, .. } => state
+                            .counter
+                            .filter(|(counter, _)| counter == binding)
+                            .map(|(_, n)| f64::from(n)),
+                        _ => None,
+                    };
+                    if let Some(key) = concrete_key {
+                        state.tables[*owner].entries.insert(key_bits(key), class);
+                    } else if state.class(key) == Some(ExprClass::Number) {
+                        state.tables[*owner].maybe_write(class);
+                    }
+                }
+                PlanStmt::Call {
+                    call: ExprPlan::Call { site, .. },
+                    ..
+                } => {
+                    let site = &self.draft.sites[*site as usize];
+                    if site.decision.op() == BuiltinOp::SetMetatable
+                        && let Some(ExprPlan::Local { binding, .. }) = site.args.first()
+                    {
+                        state.tables[*binding].metatable = true;
+                    }
+                }
+                PlanStmt::Do { block, .. } => self.block(block, state)?,
+                PlanStmt::If {
+                    body, else_body, ..
+                } => {
+                    let mut taken = state.clone();
+                    self.block(body, &mut taken)?;
+                    if let Some(otherwise) = else_body {
+                        self.block(otherwise, state)?;
+                    }
+                    for (left, right) in state.tables.iter_mut().zip(&taken.tables) {
+                        left.join(right);
+                    }
+                    // Only number locals can be assigned. Branch-local
+                    // declarations are invisible after the join.
+                }
+                PlanStmt::While { cond, body, .. } => {
+                    let Some(trips @ 1..) = self.trips else {
+                        continue;
+                    };
+                    let ExprPlan::NumericLt { lhs, rhs, .. } = cond else {
+                        unreachable!("checked loop condition")
+                    };
+                    let ExprPlan::Local { binding, .. } = lhs.as_ref() else {
+                        unreachable!("checked loop counter")
+                    };
+                    let limit = loop_literal(self.unit, rhs).expect("checked loop limit");
+                    state.counter = Some((*binding, limit - trips));
+                    for _ in 0..trips {
+                        self.block(body, state)?;
+                    }
+                    state.counter = None;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
