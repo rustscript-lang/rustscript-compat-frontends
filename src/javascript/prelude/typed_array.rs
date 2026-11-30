@@ -69,6 +69,7 @@ impl Element {
             Self::Uint16 => Some("JavaScript Uint16Array quota handling"),
             Self::Int32 => Some("JavaScript Int32Array quota handling"),
             Self::Float32 => Some("JavaScript Float32Array quota handling"),
+            Self::Float64 => Some("JavaScript Float64Array quota handling"),
             _ => None,
         }
     }

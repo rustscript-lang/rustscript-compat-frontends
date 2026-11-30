@@ -262,6 +262,19 @@ fn f32_owned_length_quota_catalog() {
         error.contains("JavaScript Int32Array quota handling"),
         "{int32_unknown}: {error}"
     );
+    // The Float64 class shares this suite, so its unknown-length form is a
+    // reachable quota for the Float64 site, not a catalog-free refusal.
+    let float64_unknown = "function f(x){ return new Float64Array(x); }";
+    let error = parse_without_throw_adapter(float64_unknown)
+        .expect_err("reachable Float64 owned quota must require the fatal adapter");
+    assert!(
+        error.contains("typescript::throw_error"),
+        "{float64_unknown}: {error}"
+    );
+    assert!(
+        error.contains("JavaScript Float64Array quota handling"),
+        "{float64_unknown}: {error}"
+    );
     let safe_unknown_tail =
         "function f(x){ return new Float32Array(8192.9, x).buffer.byteLength; }";
     for source in [
@@ -270,7 +283,6 @@ fn f32_owned_length_quota_catalog() {
         "function f(){ return new Float32Array(-1); }",
         "function f(){ return new Float32Array(Infinity); }",
         "function f(Float32Array, x){ try { new Float32Array(x); } catch (e) { return e.name; } }",
-        "function f(x){ return new Float64Array(x); }",
     ] {
         parse_without_throw_adapter(source)
             .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));

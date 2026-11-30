@@ -1894,17 +1894,23 @@ fn typed_array_float_errors() {
 
 #[test]
 fn typed_array_float_scope_refusals() {
+    // D: the three counted refusals (array copy, cross-class view copy, the
+    // `fill` property read) are Compat's own unsupported surface. The pinned
+    // Micro accepts all three, so this row set is a known divergence, not
+    // shared Micro evidence. The owned length/byteLength rows and the
+    // v.extra = 7 named-property control do agree with Micro (P).
     guest_flag(r#"
         var v = new Float64Array(new ArrayBuffer(8));
         var owned = new Float32Array(2);
+        var wide = new Float64Array(2);
         var errors = 0;
-        try { new Float64Array(2); } catch (a) { if (a.message === "unsupported object class") errors++; }
         try { new Float64Array([1]); } catch (b) { if (b.message === "unsupported object class") errors++; }
         try { new Float32Array(v); } catch (c) { if (c.message === "unsupported object class") errors++; }
         try { v.fill; } catch (h) { if (h.message === "unsupported object class") errors++; }
         v.extra = 7;
         owned.length === 2 && owned.byteLength === 8 &&
-            errors === 4 && v.extra === 7;
+            wide.length === 2 && wide.byteLength === 16 &&
+            errors === 3 && v.extra === 7;
     "#);
 }
 
