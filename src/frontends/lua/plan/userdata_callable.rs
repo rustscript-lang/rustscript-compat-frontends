@@ -839,6 +839,17 @@ fn seal_invocation_stage<'a>(
     )
 }
 
+pub(super) fn is_empty_do_marker(stmt: &Stmt, depth: usize) -> bool {
+    let Stmt::Do { body, .. } = stmt else {
+        return false;
+    };
+    match (depth, body.stmts.as_slice()) {
+        (1, []) => true,
+        (2.., [inner]) => is_empty_do_marker(inner, depth - 1),
+        _ => false,
+    }
+}
+
 fn empty_do_marker(
     host: &mut Planner<'_, '_>,
     stmt: &Stmt,

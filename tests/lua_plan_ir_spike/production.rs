@@ -5,22 +5,144 @@ use pd_vm_compat_frontends::{
 };
 use vm::{SourcePlugin, VmError, VmStatus};
 
-fn assert_plain_local_function_refusal(source: &str, function: &str) {
-    use super::{Phase, PlanErrorKind, catalog, plan};
+use super::PlanErrorKind;
+
+fn assert_planner_refusal(source: &str, at: &str, kind: PlanErrorKind) {
+    use super::{Phase, catalog, plan};
 
     let error = plan::seal_source(source, &catalog()).unwrap_err();
-    assert_eq!(error.phase, Phase::Plan);
-    assert_eq!(
-        error.kind,
-        PlanErrorKind::UnsupportedStatement {
-            shape: "local function"
-        }
-    );
-    let start = super::span_of(source, function);
+    assert_eq!(error.phase, Phase::Plan, "{source}\n{error}");
+    assert_eq!(error.kind, kind, "{source}\n{error}");
+    let start = super::span_of(source, at);
     assert_eq!(
         (error.span.start, error.span.end),
-        (start, start + function.len() as u32)
+        (start, start + at.len() as u32),
+        "{source}\n{error}"
     );
+}
+
+fn assert_plain_local_function_refusal(source: &str, function: &str) {
+    assert_planner_refusal(
+        source,
+        function,
+        PlanErrorKind::UnsupportedStatement {
+            shape: "local function",
+        },
+    );
+}
+
+fn assert_true_proxy_refusal(source: &str) {
+    assert_planner_refusal(
+        source,
+        "true",
+        PlanErrorKind::UnsupportedCall {
+            shape: "newproxy requires literal false",
+        },
+    );
+}
+
+fn replace_requirement(source: &str, from: &str, to: &str) -> String {
+    assert!(source.contains(from), "missing {from:?} in fixture");
+    source.replacen(from, to, 1)
+}
+
+#[test]
+fn seal_gate_scoped_finalizer_requires_mutable_true_proxy_and_fixed_arity() {
+    let source = include_str!("../fixtures/luajit/strict-userdata/finalizer-publish.lua");
+    let constant = replace_requirement(source, "local u =", "const u =");
+    // The ordinary planner reports just the binding name for a const local.
+    assert_planner_refusal(
+        &constant,
+        "u",
+        PlanErrorKind::UnsupportedStatement {
+            shape: "const local",
+        },
+    );
+    let bare_proxy = replace_requirement(source, "newproxy(true)", "newproxy(false)");
+    let function = &bare_proxy[bare_proxy.find("local function").unwrap()..];
+    let (function, _) = function.split_once("\n    local mt").unwrap();
+    assert_plain_local_function_refusal(&bare_proxy, function);
+    let two_params = replace_requirement(source, "check(proxy)", "check(proxy, other_arg)");
+    assert_true_proxy_refusal(&two_params);
+}
+
+#[test]
+fn seal_gate_retained_metatable_requires_uninitialised_outer_local() {
+    let source =
+        include_str!("../fixtures/luajit/strict-userdata/finalizer-metatable-root-no-write.lua");
+    let initialised = replace_requirement(source, "local keep\n", "local keep = 1\n");
+    assert_true_proxy_refusal(&initialised);
+}
+
+#[test]
+fn seal_gate_callable_root_distinguishes_bare_proxy_from_installation() {
+    let callable = include_str!("../fixtures/luajit/strict-userdata/callable-same.lua");
+    let with_metatable = replace_requirement(callable, "newproxy(false)", "newproxy(true)");
+    assert_true_proxy_refusal(&with_metatable);
+
+    let install = include_str!("../fixtures/luajit/strict-userdata/finalizer-install.lua");
+    let bare_proxy = replace_requirement(install, "newproxy(true)", "newproxy(false)");
+    let function = &bare_proxy[bare_proxy.find("local function").unwrap()..];
+    let (function, _) = function.split_once("\nlocal mt").unwrap();
+    assert_plain_local_function_refusal(&bare_proxy, function);
+    let value_return = replace_requirement(install, "\nreturn", "\nreturn true");
+    assert_true_proxy_refusal(&value_return);
+}
+
+#[test]
+fn seal_gate_producer_requires_fixed_arity_and_a_resolved_initializer_call() {
+    for (function, tail) in [
+        ("local function f(x) return x end", "local a = f(1)"),
+        ("local function f(x, y) return x, y end", "f(1, 2)"),
+        (
+            "local function f(x, y) return x, y end",
+            "local f = 0\nlocal a = f(1, 2)",
+        ),
+    ] {
+        assert_plain_local_function_refusal(&format!("{function}\n{tail}"), function);
+    }
+}
+
+#[test]
+fn seal_gate_completion_requires_exact_marker_sequence_and_empty_return() {
+    let source = include_str!("../fixtures/luajit/strict-userdata/finalizer-complete.lua");
+    for (from, to) in [
+        ("\nreturn", "\nlocal extra = 0\nreturn"),
+        ("\ndo end\ndo do end end\n", "\ndo do end end\ndo end\n"),
+        ("\nreturn", "\nreturn true"),
+    ] {
+        assert_true_proxy_refusal(&replace_requirement(source, from, to));
+    }
+}
+
+#[test]
+fn seal_gate_retirement_requires_exact_marker_sequence_and_empty_return() {
+    let source = include_str!("../fixtures/luajit/strict-userdata/finalizer-retire.lua");
+    for (from, to) in [
+        ("\ndo do do end end end\n", "\n"),
+        (
+            "\ndo do do end end end\ndo do do do end end end end\n",
+            "\ndo do do do end end end end\ndo do do end end end\n",
+        ),
+        ("\nreturn", "\nreturn true"),
+    ] {
+        assert_true_proxy_refusal(&replace_requirement(source, from, to));
+    }
+}
+
+#[test]
+fn seal_gate_reclaim_requires_collection_after_retirement_and_empty_return() {
+    let source = include_str!("../fixtures/luajit/strict-userdata/finalizer-reclaim.lua");
+    for (from, to) in [
+        ("\nreturn", "\nlocal extra = 0\nreturn"),
+        (
+            "\ndo do do do end end end end\ncollectgarbage(\"collect\")\n",
+            "\ncollectgarbage(\"collect\")\ndo do do do end end end end\n",
+        ),
+        ("\nreturn", "\nreturn true"),
+    ] {
+        assert_true_proxy_refusal(&replace_requirement(source, from, to));
+    }
 }
 
 #[test]

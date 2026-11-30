@@ -1987,39 +1987,61 @@ pub(super) fn seal_source(
         return userdata_callable::seal_metatable_root(&unit, catalog, profile);
     }
     if userdata_callable::has_scoped_finalizer_shape(&unit) {
-        if unit.chunk().body.stmts.len() == 8 {
-            return userdata_callable::seal_finalizer_reclaim(&unit, catalog, profile);
-        }
-        if unit.chunk().body.stmts.len() == 7 {
-            return userdata_callable::seal_finalizer_retirement(&unit, catalog, profile);
-        }
-        if unit.chunk().body.stmts.len() == 6 {
-            if userdata_callable::has_child_metatable_write_shape(&unit) {
-                return userdata_callable::seal_child_metatable_write(&unit, catalog, profile);
-            }
-            return userdata_callable::seal_finalizer_completion(&unit, catalog, profile);
-        }
-        if matches!(unit.chunk().body.stmts.as_slice(), [ast::Stmt::Do { .. }, ast::Stmt::Call { .. }, ast::Stmt::Do { body, .. }, ast::Stmt::Return { .. }] if body.stmts.is_empty())
+        use ast::Stmt::{Call, Do, Return};
+        use userdata_callable::is_empty_do_marker;
+
+        let stmts = unit.chunk().body.stmts.as_slice();
+        // Only a complete continuation can select a lifecycle seal. The
+        // seals still check bindings, operands, and budgets before emission.
+        if let [
+            Do { .. },
+            Call { .. },
+            handoff,
+            invoke,
+            complete,
+            tail @ ..,
+            Return { values, .. },
+        ] = stmts
+            && values.exprs.is_empty()
+            && is_empty_do_marker(handoff, 1)
+            && is_empty_do_marker(invoke, 2)
+            && is_empty_do_marker(complete, 3)
         {
-            if matches!(&unit.chunk().body.stmts[0], ast::Stmt::Do { body, .. } if body.stmts.len() == 6)
-            {
-                return userdata_callable::seal_table_exclusion(&unit, catalog, profile);
+            match tail {
+                [] => {
+                    if userdata_callable::has_child_metatable_write_shape(&unit) {
+                        return userdata_callable::seal_child_metatable_write(
+                            &unit, catalog, profile,
+                        );
+                    }
+                    return userdata_callable::seal_finalizer_completion(&unit, catalog, profile);
+                }
+                [retire] if is_empty_do_marker(retire, 4) => {
+                    return userdata_callable::seal_finalizer_retirement(&unit, catalog, profile);
+                }
+                [retire, Call { .. }] if is_empty_do_marker(retire, 4) => {
+                    return userdata_callable::seal_finalizer_reclaim(&unit, catalog, profile);
+                }
+                _ => {}
             }
-            return userdata_callable::seal_handoff(&unit, catalog, profile);
         }
-        if matches!(
-            unit.chunk().body.stmts.as_slice(),
-            [
-                ast::Stmt::Do { .. },
-                ast::Stmt::Call { .. },
-                ast::Stmt::Do { .. },
-                ast::Stmt::Do { .. },
-                ast::Stmt::Return { .. }
-            ]
-        ) {
-            return userdata_callable::seal_invocation(&unit, catalog, profile);
+        match stmts {
+            [Do { body, .. }, Call { .. }, handoff, Return { .. }]
+                if is_empty_do_marker(handoff, 1) =>
+            {
+                if body.stmts.len() == 6 {
+                    return userdata_callable::seal_table_exclusion(&unit, catalog, profile);
+                }
+                return userdata_callable::seal_handoff(&unit, catalog, profile);
+            }
+            [Do { .. }, Call { .. }, Do { .. }, Do { .. }, Return { .. }] => {
+                return userdata_callable::seal_invocation(&unit, catalog, profile);
+            }
+            [Do { .. }, Call { .. }, Return { .. }] => {
+                return userdata_callable::seal_publication(&unit, catalog, profile);
+            }
+            _ => {}
         }
-        return userdata_callable::seal_publication(&unit, catalog, profile);
     }
     // A declaration without the surrounding callable shape belongs to the
     // ordinary planner, which reports the local function at its own span.
