@@ -349,12 +349,26 @@ fn i32_owned_length_quota_catalog() {
         "function f(){ return new Int32Array(-1); }",
         "function f(){ return new Int32Array(Infinity); }",
         "function f(Int32Array, x){ try { new Int32Array(x); } catch (e) { return e.name; } }",
-        "function f(x){ return new Uint32Array(x); }",
+        "function f(){ return new Uint32Array(2); }",
     ] {
         parse_without_throw_adapter(source)
             .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
     }
     compile_without_throw_adapter(safe_unknown_tail).unwrap();
+    // Uint32Array has no owned-length route: a known numeric first actual
+    // keeps its guest refusal and stays catalog-free, while an unproven one may
+    // be a real array whose length reaches the copy route's fatal quota.
+    let uint32_unknown = "function f(x){ return new Uint32Array(x); }";
+    let error = parse_without_throw_adapter(uint32_unknown)
+        .expect_err("an unproven Uint32Array actual needs the fatal quota adapter");
+    assert!(
+        error.contains("typescript::throw_error"),
+        "{uint32_unknown}: {error}"
+    );
+    assert!(
+        error.contains("JavaScript Uint32Array quota handling"),
+        "{uint32_unknown}: {error}"
+    );
 }
 
 const I32_OWNED_LIMIT: &str = r#"
@@ -508,7 +522,7 @@ fn u16_owned_length_quota_catalog() {
         "function f(){ return new Uint16Array(-1); }",
         "function f(){ return new Uint16Array(Infinity); }",
         "function f(Uint16Array, x){ try { new Uint16Array(x); } catch (e) { return e.name; } }",
-        "function f(x){ return new Uint32Array(x); }",
+        "function f(){ return new Uint32Array(2); }",
     ] {
         parse_without_throw_adapter(source)
             .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
@@ -657,7 +671,7 @@ fn i16_owned_length_quota_catalog() {
         "function f(){ return new Int16Array(1073741824); }",
         "function f(){ return new Int16Array(-1); }",
         "function f(Int16Array, x){ try { new Int16Array(x); } catch (e) { return e.name; } }",
-        "function f(x){ return new Uint32Array(x); }",
+        "function f(){ return new Uint32Array(2); }",
     ] {
         parse_without_throw_adapter(source)
             .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
@@ -1120,16 +1134,14 @@ fn u8_owned_length_conversion_and_order_interpreter() {
         }
         var no_hooks = object.n === 0 && object_error === 1 && function_error === 1;
 
-        var array_error = 0;
-        try { new Uint8Array([1]); } catch (e) {
-            if (e.name === "TypeError" && e.message === "unsupported object class") array_error = 1;
-        }
+        var array = new Uint8Array([1]);
+        var array_copied = array.length === 1 && array[0] === 1;
         var view = new Uint8Array(2);
         var copy_error = 0;
         try { new Uint8Array(view); } catch (e) {
             if (e.name === "TypeError" && e.message === "unsupported object class") copy_error = 1;
         }
-        var copy_refused = array_error === 1 && copy_error === 1;
+        var copy_refused = array_copied && copy_error === 1;
 
         var C = Uint8Array;
         var aliased = new C(2);

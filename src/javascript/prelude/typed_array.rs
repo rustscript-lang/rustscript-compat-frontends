@@ -1,4 +1,5 @@
-//! Fixed typed-array windows into the managed kind-7 byte backing.
+//! Fixed typed-array windows into the managed kind-7 byte backing, their
+//! owned-length construction and the real-array copy construction.
 mod float;
 mod methods;
 use super::super::{
@@ -59,7 +60,9 @@ impl Element {
         Self::ALL.into_iter().find(|element| element.name() == name)
     }
 
-    /// The explicit set of classes with the owned-length route.
+    /// The explicit set of classes with the owned-length route. `Uint32Array`
+    /// is deliberately absent: a numeric first actual keeps its guest refusal
+    /// and only a real array is copied.
     pub(crate) const fn owned_length_quota_site(self) -> Option<&'static str> {
         match self {
             Self::Uint8 => Some("JavaScript Uint8Array quota handling"),
@@ -70,6 +73,17 @@ impl Element {
             Self::Int32 => Some("JavaScript Int32Array quota handling"),
             Self::Float32 => Some("JavaScript Float32Array quota handling"),
             Self::Float64 => Some("JavaScript Float64Array quota handling"),
+            _ => None,
+        }
+    }
+
+    /// The array-copy route's fatal quota site for a class without an
+    /// owned-length route. `Uint32Array` is the only one: its numeric first
+    /// actual keeps the existing guest TypeError, while an array first actual
+    /// can still exceed the per-backing byte budget.
+    pub(crate) const fn array_copy_quota_site(self) -> Option<&'static str> {
+        match self {
+            Self::Uint32 => Some("JavaScript Uint32Array quota handling"),
             _ => None,
         }
     }
@@ -991,7 +1005,7 @@ pub(crate) fn append(
                 divide(E::Float(layout::BYTES_MAX_LENGTH as f64), num(var(width))),
                 var(n),
             ),
-            quota_failure,
+            quota_failure.clone(),
             {
                 // len counts elements; the backing allocator counts bytes.
                 let mut success = vec![
@@ -1036,6 +1050,213 @@ pub(crate) fn append(
         .map(|kind| eq(var(element), int(*kind as i64)))
         .reduce(or)
         .unwrap_or(E::Bool(false));
+    // `new <Class>Array(array)` copies the source array's own slots into a
+    // fresh owned backing. The checked first-actual brand alone selects this
+    // route; trailing actuals are evaluated by the call path but never read or
+    // converted here. The length is read exactly once from the array's public
+    // length cell, the guest index domain is checked next, and the fatal byte
+    // quota is decided before any root frame, backing or view reservation.
+    //
+    // That 32_768-byte cap is Compat's own resource limit (D): pinned Micro
+    // `6d4d7eb6` copies arrays far past it (40_000 Float32 elements, 1.6 MB of
+    // 200_000 elements) and reports no quota for this route.
+    let mut array_copy = Vec::new();
+    {
+        let array_base = e.integer()?;
+        let cursor = e.integer()?;
+        let item = e.boxed()?;
+        let view_base = e.integer()?;
+        array_copy.push(assign(array_base, var(base), l));
+        array_copy.push(assign(
+            len,
+            call(
+                e.decode,
+                vec![num(call(
+                    heap.array_length,
+                    vec![var(c), var(array_base)],
+                ))],
+            ),
+            l,
+        ));
+        let mut copy = Vec::new();
+        copy.push(assign(
+            frame,
+            call(heap.root_enter, vec![var(c), int(4)]),
+            l,
+        ));
+        copy.push(assign(byte_len, mul(var(len), var(width)), l));
+        copy.push(assign(
+            proto,
+            call(
+                intr.root,
+                vec![
+                    var(c),
+                    int(intrinsics::array_buffer_constructor_root(e.lower)),
+                ],
+            ),
+            l,
+        ));
+        copy.push(assign(base, e.base(var(proto)), l));
+        copy.push(assign(
+            proto,
+            value::dynamic_value(
+                int(value::OBJECT),
+                E::Float(0.0),
+                E::Bool(false),
+                e.decoded(add(
+                    var(base),
+                    int(layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY + 5),
+                )),
+                e.generation(add(
+                    var(base),
+                    int(layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY + 6),
+                )),
+            ),
+            l,
+        ));
+        // The publication roots the backing into frame[0] before the view
+        // reservation can collect; the view then roots into frame[1].
+        let bytes = super::array_buffer::emit_bytes_allocation(
+            &mut e,
+            byte_len,
+            proto,
+            frame,
+            0,
+            &mut copy,
+        )?;
+        copy.push(assign(buffer, var(bytes), l));
+        copy.push(assign(
+            base,
+            e.base(call(intr.root, vec![var(c), var(root)])),
+            l,
+        ));
+        copy.push(assign(
+            proto,
+            value::dynamic_value(
+                int(value::OBJECT),
+                E::Float(0.0),
+                E::Bool(false),
+                e.decoded(add(
+                    var(base),
+                    int(layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY + 5),
+                )),
+                e.generation(add(
+                    var(base),
+                    int(layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY + 6),
+                )),
+            ),
+            l,
+        ));
+        copy.push(assign(
+            alloc,
+            call(
+                heap.node_begin,
+                vec![var(c), int(layout::VIEW_CELLS), int(layout::KIND_VIEW)],
+            ),
+            l,
+        ));
+        copy.push(assign(view_base, field(var(alloc), "base"), l));
+        for (off, cell) in [
+            (layout::VIEW_FLAGS, int(layout::OBJECT_EXTENSIBLE_FLAG)),
+            (3, field(var(proto), "ref_slot")),
+            (4, field(var(proto), "generation")),
+            (layout::VIEW_BUFFER, field(var(buffer), "ref_slot")),
+            (layout::VIEW_BUFFER + 1, field(var(buffer), "generation")),
+            (layout::VIEW_OFFSET, int(0)),
+            (layout::VIEW_LENGTH, var(len)),
+            (layout::VIEW_ELEMENT, var(element)),
+            (layout::VIEW_WIDTH, var(width)),
+            (layout::VIEW_ROWS, int(0)),
+            (layout::VIEW_ROWS + 1, int(0)),
+        ] {
+            copy.push(e.write(add(var(view_base), int(off)), cell)?);
+        }
+        copy.push(assign(
+            view,
+            call(
+                heap.node_publish,
+                vec![
+                    var(c),
+                    field(var(alloc), "slot"),
+                    field(var(alloc), "generation"),
+                    var(view_base),
+                    var(frame),
+                    int(1),
+                ],
+            ),
+            l,
+        ));
+        copy.push(assign(cursor, int(0), l));
+        // Each round reads one raw array slot (no index accessor and no
+        // prototype lookup), converts the value with the managed Number hint
+        // and stores it at the same index. Micro reads the slots the same way
+        // and does run the full ToNumber on each value. The source element is
+        // published into frame[2] and the converted primitive into frame[3]
+        // before either can be lost to a collection inside the conversion.
+        let mut step = vec![
+            assign(
+                item,
+                call(
+                    heap.array_get,
+                    vec![var(c), var(array_base), var(cursor)],
+                ),
+                l,
+            ),
+            e.root(var(frame), int(2), var(item))?,
+            assign(
+                converted,
+                call(numeric, vec![var(c), var(item), E::Bool(false)]),
+                l,
+            ),
+        ];
+        let mut store = vec![
+            assign(n, number(&e, parser, primitive), l),
+            assign(view_base, e.base(var(view)), l),
+            e.root(var(frame), int(3), var(primitive))?,
+        ];
+        write_element(&mut e, view_base, cursor, n, &mut store)?;
+        step.push(matched(
+            &mut e,
+            converted,
+            value::value_result_schema(),
+            primitive,
+            err,
+            store,
+            vec![thrown(var(err)), assign(failed, E::Bool(true), l)],
+        )?);
+        step.push(assign(cursor, add(var(cursor), int(1)), l));
+        copy.push(S::While {
+            condition: and(not(var(failed)), lt(var(cursor), var(len))),
+            body: step,
+            line: l,
+        });
+        // Both the success return and the guest Err leave through this one
+        // release; nothing allocates between it and the caller.
+        copy.push(branch(
+            not(var(failed)),
+            vec![ret(var(view))],
+            Vec::new(),
+            l,
+        ));
+        copy.push(e.effect(heap.root_leave, vec![var(c), var(frame)])?);
+        array_copy.push(branch(
+            or(
+                lt(var(len), int(0)),
+                lt(int((1_i64 << 30) - 1), var(len)),
+            ),
+            invalid_index.clone(),
+            vec![branch(
+                lt(
+                    divide(E::Float(layout::BYTES_MAX_LENGTH as f64), num(var(width))),
+                    var(len),
+                ),
+                quota_failure,
+                copy,
+                l,
+            )],
+            l,
+        ));
+    }
     // Only emit constructor roots for identifiers selected by the program.
     for element_kind in elements {
         construct.push(branch(eq(var(mode), int(element_kind.construct_mode())), vec![
@@ -1059,9 +1280,10 @@ pub(crate) fn append(
             l,
         ),
     ]);
-    // A non-object first actual is the owned-length form. An object stays on
-    // the existing shared-window path and still answers the guest TypeError
-    // for every class other than the real kind-7 backing.
+    // A non-object first actual takes the owned-length route. An object first
+    // actual is dispatched by its checked brand: the real kind-7 backing stays
+    // on the shared window path, a real array is copied element by element, and
+    // every other object (including a view) still answers the guest TypeError.
     construct.push(branch(
         and(owned_element, not(tag_is(var(buffer), value::OBJECT))),
         owned,
@@ -1074,7 +1296,18 @@ pub(crate) fn append(
                     branch(
                         eq(e.decoded(var(base)), int(layout::KIND_BYTES)),
                         build,
-                        unsupported.clone(),
+                        vec![branch(
+                            or(
+                                eq(e.decoded(var(base)), int(layout::KIND_ARRAY)),
+                                eq(
+                                    e.decoded(var(base)),
+                                    int(layout::KIND_TAGGED_ARRAY),
+                                ),
+                            ),
+                            array_copy,
+                            unsupported.clone(),
+                            l,
+                        )],
                         l,
                     ),
                 ],

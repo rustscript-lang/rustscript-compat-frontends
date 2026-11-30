@@ -6545,8 +6545,9 @@ impl ConstructRoute {
     /// exactly when every actual is a literal the route cannot reject, so its
     /// `Err` branch is unreachable. Anything unprovable (variable, expression,
     /// negative or out-of-range literal) keeps the channel, and TypedArray
-    /// never proves: its admitted actual domain is an ArrayBuffer object, so
-    /// even zero actuals and numeric literals answer the guest `Err`.
+    /// never proves: an object first actual may be a kind-7 backing, a real
+    /// array or an array-like, and a non-object one is an owned length or a
+    /// refusal, so even zero actuals answer the guest `Err`.
     pub(super) fn needs_guest_throw(&self, construct: &ast::NewExpr) -> bool {
         self.may_return_guest_err() && !self.actuals_are_proven_safe(construct)
     }
@@ -6569,10 +6570,12 @@ impl ConstructRoute {
                 _ => false,
             },
             // The admitted TypedArray constructor still answers a guest `Err`
-            // for some actuals: Uint8Array rejects a negative or oversized
-            // owned length and the other eight classes reject every numeric
-            // actual (prelude/typed_array.rs). No shape makes the `Err` branch
-            // unreachable, so the nine element classes always keep the channel.
+            // for some actuals: the eight owned-length classes reject a
+            // negative or oversized owned length, Uint32Array rejects every
+            // numeric actual, and every class refuses a view or array-like
+            // object first actual (prelude/typed_array.rs). No shape makes the
+            // `Err` branch unreachable, so the nine element classes always keep
+            // the channel.
             Self::TypedArray { .. } => false,
             Self::Object { .. }
             | Self::Error
@@ -6587,7 +6590,9 @@ impl ConstructRoute {
 /// The largest element count every guest construction route admits: the Array
 /// length bound (1_073_741_823) and the ArrayBuffer byte budget
 /// (`BYTES_MAX_LENGTH`, 32_768) are both above it. TypedArray does not use
-/// this proof: its admitted actual is an ArrayBuffer object, never a count.
+/// this proof: its first actual is either an array that is copied element by
+/// element or an object the class refuses, so no literal count makes its `Err`
+/// branch unreachable.
 const PROVEN_COUNT_MAX: f64 = 4_096.0;
 
 /// A parenthesized non-negative integer numeric literal inside every guest
@@ -6657,10 +6662,24 @@ fn construct_quota(
         {
             ConstructQuota::PublicArrayBuffer
         }
-        ConstructRoute::TypedArray { element, .. } => element
-            .owned_length_quota_site()
-            .filter(|_| first_actual_may_reach_byte_quota(construct, element.width(), lower, scope))
-            .map_or(ConstructQuota::None, ConstructQuota::OwnedTypedArray),
+        ConstructRoute::TypedArray { element, .. } => {
+            // Two independent fatal-quota demands. The owned-length route
+            // measures its numeric first actual at the class width; a class
+            // without that route can still reach the same budget through an
+            // array first actual, whose own length the copy route converts.
+            let owned = element
+                .owned_length_quota_site()
+                .filter(|_| {
+                    first_actual_may_reach_byte_quota(construct, element.width(), lower, scope)
+                });
+            match (owned, element.array_copy_quota_site()) {
+                (Some(site), _) => ConstructQuota::OwnedTypedArray(site),
+                (None, Some(site)) if first_actual_may_be_array(construct, lower, scope) => {
+                    ConstructQuota::OwnedTypedArray(site)
+                }
+                _ => ConstructQuota::None,
+            }
+        }
         _ => ConstructQuota::None,
     }
 }
@@ -6687,6 +6706,21 @@ fn first_actual_may_reach_byte_quota(
         Some(LengthDomain::WithinBudget | LengthDomain::GuestIndex) => false,
         None => true,
     }
+}
+
+/// True when the first actual is not a provably convertible primitive, so the
+/// runtime may take the array-copy route instead of the numeric-length one.
+/// Omitted actuals and every proven literal stay false; a spread or any
+/// unproven expression stays conservative.
+fn first_actual_may_be_array(
+    construct: &ast::NewExpr,
+    lower: Option<&Lowerer<'_>>,
+    scope: Option<ScopeId>,
+) -> bool {
+    let Some(first) = construct.args.as_deref().unwrap_or_default().first() else {
+        return false;
+    };
+    first.spread.is_some() || length_domain(&first.expr, 1, lower, scope).is_none()
 }
 
 /// The convertible first-actual shapes: numeric literals (with an optional
@@ -7061,8 +7095,15 @@ fn validate_new_expr(
             // Owned-length allocation needs the ArrayBuffer realm for
             // the backing prototype pair and its `byteLength` getter, even
             // when the source never spells `ArrayBuffer` itself. Merely
-            // reading the constructor name does not reach this walk.
-            if element.owned_length_quota_site().is_some() {
+            // reading the constructor name does not reach this walk. The
+            // array-copy route allocates the same pair, so a class without an
+            // owned route installs the realm only when its first actual can
+            // actually be an array.
+            let scope = lower.catch_overlay.get().unwrap_or(lower.active_scope);
+            if element.owned_length_quota_site().is_some()
+                || (element.array_copy_quota_site().is_some()
+                    && first_actual_may_be_array(construct, Some(lower), Some(scope)))
+            {
                 lower.needs_ordinary_realm.set(true);
                 lower.array_buffer_used.set(true);
             }

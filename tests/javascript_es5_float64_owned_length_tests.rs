@@ -247,13 +247,22 @@ fn f64_owned_length_quota_catalog() {
         "function f(){ return new Float64Array(-1); }",
         "function f(){ return new Float64Array(Infinity); }",
         "function f(Float64Array, x){ try { new Float64Array(x); } catch (e) { return e.name; } }",
-        "function f(x){ return new Uint32Array(x); }",
+        "function f(){ return new Uint32Array(2); }",
     ] {
         parse_without_throw_adapter(source)
             .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
     }
     compile_without_throw_adapter(safe_unknown_tail).unwrap();
     compile_without_throw_adapter("function f(){ return new Float64Array(4096); }").unwrap();
+    // Uint32Array has no owned-length route, so only an unproven first actual
+    // needs the copy route's fatal quota adapter.
+    let uint32_unknown = "function f(x){ return new Uint32Array(x); }";
+    let error = parse_without_throw_adapter(uint32_unknown)
+        .expect_err("an unproven Uint32Array actual needs the fatal quota adapter");
+    assert!(
+        error.contains("JavaScript Uint32Array quota handling"),
+        "{uint32_unknown}: {error}"
+    );
 }
 
 const F64_OWNED_LIMIT: &str = r#"

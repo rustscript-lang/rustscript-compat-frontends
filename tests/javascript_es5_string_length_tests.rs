@@ -1774,13 +1774,12 @@ fn typed_array_integer_refusals() {
         try { new Uint32Array(2); } catch (b) {
             if (b.name === "TypeError" && b.message === "unsupported object class") errors = errors + 1;
         }
-        try { new Int16Array([1]); } catch (c) {
-            if (c.name === "TypeError" && c.message === "unsupported object class") errors = errors + 1;
-        }
+        var copied = new Int16Array([1]);
+        if (copied.length !== 1 || copied[0] !== 1) throw "array copy";
         try { new Int16Array(v); } catch (d) {
             if (d.name === "TypeError" && d.message === "unsupported object class") errors = errors + 1;
         }
-        if (errors !== 4) throw "constructor refusals";
+        if (errors !== 3) throw "constructor refusals";
         v.extra = 1;
         v.extra === 1 && v[0] === 0;
     "#);
@@ -1894,23 +1893,25 @@ fn typed_array_float_errors() {
 
 #[test]
 fn typed_array_float_scope_refusals() {
-    // D: the three counted refusals (array copy, cross-class view copy, the
-    // `fill` property read) are Compat's own unsupported surface. The pinned
-    // Micro accepts all three, so this row set is a known divergence, not
-    // shared Micro evidence. The owned length/byteLength rows and the
-    // v.extra = 7 named-property control do agree with Micro (P).
+    // D: every counted row is Compat's own surface. Micro accepts both the
+    // array copy and the cross-class view copy; here the array copy succeeds
+    // and the view copy stays refused. Micro does not install `fill`, so
+    // `v.fill` reads undefined there while Compat refuses it. The owned
+    // length/byteLength rows and the v.extra = 7 named-property control do
+    // agree with Micro (P).
     guest_flag(r#"
         var v = new Float64Array(new ArrayBuffer(8));
         var owned = new Float32Array(2);
         var wide = new Float64Array(2);
         var errors = 0;
-        try { new Float64Array([1]); } catch (b) { if (b.message === "unsupported object class") errors++; }
+        var copied = new Float64Array([1]);
+        if (copied.length !== 1 || copied[0] !== 1) throw "array copy";
         try { new Float32Array(v); } catch (c) { if (c.message === "unsupported object class") errors++; }
         try { v.fill; } catch (h) { if (h.message === "unsupported object class") errors++; }
         v.extra = 7;
         owned.length === 2 && owned.byteLength === 8 &&
             wide.length === 2 && wide.byteLength === 16 &&
-            errors === 3 && v.extra === 7;
+            errors === 2 && v.extra === 7;
     "#);
 }
 
@@ -2095,7 +2096,7 @@ fn typed_array176_refusals_and_brand() {
         try { Uint8Array((n = 1)); } catch (e) { if (e.name === "TypeError" && e.message === "must be called with new") count = count + 1; }
         var zero = new Uint8Array();
         var four = new Uint8Array(4);
-        var bad = [function(){new Uint8Array([1]);}, function(x){new Uint8Array(x);},
+        var bad = [function(x){new Uint8Array(x);},
             function(){new Uint8Array({});}, function(){Uint8Array.prototype.length;},
             function(x){x.fill(0);},
             function(){Object.getPrototypeOf(Uint8Array)();},
@@ -2107,7 +2108,7 @@ fn typed_array176_refusals_and_brand() {
             i = i + 1;
         }
         v.extra = 3;
-        n === 1 && count === 8 && zero.length === 0 &&
+        n === 1 && count === 7 && zero.length === 0 &&
             four.length === 4 && four.byteLength === 4 && v.extra === 3;
     "#);
 }
