@@ -2162,19 +2162,15 @@ impl<'a, 'u> Planner<'a, 'u> {
                 {
                     return Err(self.unsupported_target(receiver.span(), shape));
                 }
-                let rhs = &values.exprs[0];
+                // The key is dispatched by value, so it is judged by class in
+                // both walks. The refusal lands on the key's own span, not the
+                // target's.
                 if let TargetPlan::Index { key, .. } = &target
-                    && is_table_local(&self.bindings, key)
-                    && !matches!(
-                        rhs,
-                        ast::Expr::String { .. } | ast::Expr::Nil { .. } | ast::Expr::Name { .. }
-                    )
+                    && let Some(shape) = index_key_refusal(&self.bindings, key)
                 {
-                    return Err(self.unsupported_expr(
-                        rhs.span(),
-                        "object-key value requires a string, nil or table local",
-                    ));
+                    return Err(self.unsupported_target(key.span(), shape));
                 }
+                let rhs = &values.exprs[0];
                 let (value, op) = if self.userdata_binding(rhs).is_some() {
                     if !is_numeric_target(&self.bindings, &target) {
                         return Err(self.unsupported_target(
@@ -2194,6 +2190,11 @@ impl<'a, 'u> Planner<'a, 'u> {
                 // re-derives the same rule from the draft.
                 if let Some(shape) = edge_value_refusal(&self.bindings, &target, &value) {
                     return Err(self.unsupported_target(target.span(), shape));
+                }
+                if let TargetPlan::Index { key, .. } = &target
+                    && let Some(shape) = object_key_value_refusal(&self.bindings, key, &value)
+                {
+                    return Err(self.unsupported_expr(value.span(), shape));
                 }
                 self.add_plan_node(*span)?;
                 self.charge_ignored_slot(*span)?;
@@ -4112,6 +4113,97 @@ fn is_numeric_target(bindings: &[BindingPlan], target: &TargetPlan) -> bool {
         if is_table_local(bindings, table) && matches!(key.as_ref(), ExprPlan::Number { .. }))
 }
 
+/// The value class one expression carries, resolving a `Local` through the
+/// class its binding was declared with. This is the only classifier the key and
+/// object-key-value rules read, so a literal and a local holding the same class
+/// cannot be judged differently.
+///
+/// `None` means the plan carries no class for the expression at all — a call, a
+/// global name, an out-of-range binding. Callers keep the shape refusal that
+/// already names those, so this predicate stays silent there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExprClass {
+    Table,
+    Userdata,
+    Number,
+    String,
+    Bool,
+    Nil,
+}
+
+fn expr_class(bindings: &[BindingPlan], expr: &ExprPlan) -> Option<ExprClass> {
+    match expr {
+        ExprPlan::Table { .. } => Some(ExprClass::Table),
+        ExprPlan::Number { .. } => Some(ExprClass::Number),
+        ExprPlan::String { .. } => Some(ExprClass::String),
+        ExprPlan::Bool { .. } => Some(ExprClass::Bool),
+        ExprPlan::Nil { .. } => Some(ExprClass::Nil),
+        ExprPlan::UserdataLocal { .. } => Some(ExprClass::Userdata),
+        ExprPlan::Local { binding, .. } => bindings.get(*binding).map(|local| match local.kind {
+            BindingKindPlan::TableLocal => ExprClass::Table,
+            BindingKindPlan::UserdataLocal => ExprClass::Userdata,
+            BindingKindPlan::ScalarLocal(ScalarClass::Number) => ExprClass::Number,
+            BindingKindPlan::ScalarLocal(ScalarClass::String) => ExprClass::String,
+            BindingKindPlan::ScalarLocal(ScalarClass::Bool) => ExprClass::Bool,
+            BindingKindPlan::ScalarLocal(ScalarClass::Nil) => ExprClass::Nil,
+        }),
+        _ => None,
+    }
+}
+
+/// The one index-key rule, called from both walks.
+///
+/// `host_owner::set_edge` dispatches a write by the runtime key value: a
+/// `Value::String` key takes the named arms, a `Value::Float` key the numeric
+/// arms, and every other value the object arm, which requires a live table. A
+/// string or number key is therefore admitted by class — literally or through a
+/// scalar local — and a table key is admitted only through the object-key path,
+/// which requires a table *local* and carries its own value rule. A boolean or
+/// nil key has no dispatch arm: it falls to the object arm, whose
+/// `checked_object_operand` faults on it, so the plan refuses it here at the
+/// key's own span. A userdata handle is not a class the dispatcher keys on at
+/// all.
+fn index_key_refusal(bindings: &[BindingPlan], key: &ExprPlan) -> Option<&'static str> {
+    match expr_class(bindings, key)? {
+        ExprClass::String | ExprClass::Number => None,
+        ExprClass::Table if matches!(key, ExprPlan::Local { .. }) => None,
+        ExprClass::Table => Some("index key is a table value"),
+        ExprClass::Bool => Some("index key is a boolean value"),
+        ExprClass::Nil => Some("index key is a nil value"),
+        ExprClass::Userdata => Some("index key is a userdata local"),
+    }
+}
+
+/// The object-key value rule, called from both walks.
+///
+/// The dispatcher's object arm stores a live table, a Lua string or nil and
+/// faults on every other class, so those three are admitted; a table is
+/// admitted only as a table *local*, because a constructor at the key is a
+/// value this subset does not carry. A number or a boolean under an object key
+/// is a legal Lua write the host has no arm for, so refusing it is a subset
+/// limit, not a host rule.
+///
+/// Only a table-class key reaches this rule: a string or number key takes a
+/// dispatch arm where a number and a boolean are ordinary scalar values. The
+/// decision is the value's class, so a string or nil held in a local is admitted
+/// exactly where the literal is.
+fn object_key_value_refusal(
+    bindings: &[BindingPlan],
+    key: &ExprPlan,
+    value: &ExprPlan,
+) -> Option<&'static str> {
+    if expr_class(bindings, key) != Some(ExprClass::Table) {
+        return None;
+    }
+    let admitted = match expr_class(bindings, value) {
+        Some(ExprClass::String | ExprClass::Nil) => true,
+        Some(ExprClass::Table) => matches!(value, ExprPlan::Local { .. }),
+        Some(ExprClass::Number | ExprClass::Bool | ExprClass::Userdata) => false,
+        None => return None,
+    };
+    (!admitted).then_some("object-key value requires a string, nil or table local")
+}
+
 /// The write forms `host_owner::set_edge` would fault on.
 ///
 /// The dispatcher keys a write by the runtime key value: a `Value::String`
@@ -4127,14 +4219,14 @@ fn is_numeric_target(bindings: &[BindingPlan], target: &TargetPlan) -> bool {
 /// it would be stricter than the language, and accepting only some scalar
 /// classes there would make identical Lua semantics depend on the value class.
 ///
-/// A table-local index key is the object form and keeps the object arm's own
-/// rule, which the planner checks where it plans the key.
+/// A table-class key is the object form and keeps the object arm's own rule,
+/// which [`object_key_value_refusal`] applies.
 ///
 /// The decision is the value's class, not the expression shape that spells it:
 /// once a local can hold a scalar, `t[1] = b` presents `ExprPlan::Local` and
 /// must reach the same refusal as `t[1] = true`, because the runtime dispatcher
-/// has no numeric-key bool writer for either. Resolving a `Local` through its
-/// binding keeps the two spellings in one decision instead of two.
+/// has no numeric-key bool writer for either. The key is resolved the same way,
+/// so a numeric key held in a local takes the numeric arm here too.
 fn edge_value_refusal(
     bindings: &[BindingPlan],
     target: &TargetPlan,
@@ -4142,9 +4234,8 @@ fn edge_value_refusal(
 ) -> Option<&'static str> {
     match target {
         TargetPlan::Name { .. } | TargetPlan::Field { .. } => None,
-        TargetPlan::Index { key, .. } => match key.as_ref() {
-            ExprPlan::String { .. } => None,
-            ExprPlan::Number { .. }
+        TargetPlan::Index { key, .. } => match expr_class(bindings, key) {
+            Some(ExprClass::Number)
                 if value_scalar_class(bindings, value) == Some(ScalarClass::Bool) =>
             {
                 Some("numeric key write does not admit a boolean")
@@ -4381,26 +4472,24 @@ fn validate_block_exprs(
                     TargetPlan::Name { .. } => {}
                     TargetPlan::Field { table, .. } => validate_expr(unit, draft, table)?,
                     TargetPlan::Index { table, key, .. } => {
-                        let admitted = is_table_local(&draft.bindings, table)
-                            && match key.as_ref() {
-                                ExprPlan::String { .. } | ExprPlan::Number { .. } => true,
-                                key if is_table_local(&draft.bindings, key) => {
-                                    is_table_local(&draft.bindings, value)
-                                        || matches!(
-                                            value,
-                                            ExprPlan::String { .. } | ExprPlan::Nil { .. }
-                                        )
-                                }
-                                _ => false,
-                            };
-                        if !admitted {
+                        // The same two class rules the planning walk applies,
+                        // re-derived from the draft and reported at the same
+                        // operands: the key's own span for its class, and the
+                        // value's own span for the object-key arm.
+                        if let Some(shape) = index_key_refusal(&draft.bindings, key) {
                             return Err(error(
                                 unit,
                                 Phase::Validate,
-                                target.span(),
-                                PlanErrorKind::UnsupportedTarget {
-                                    shape: "index assignment operands",
-                                },
+                                key.span(),
+                                PlanErrorKind::UnsupportedTarget { shape },
+                            ));
+                        }
+                        if let Some(shape) = object_key_value_refusal(&draft.bindings, key, value) {
+                            return Err(error(
+                                unit,
+                                Phase::Validate,
+                                value.span(),
+                                PlanErrorKind::UnsupportedExpression { shape },
                             ));
                         }
                         validate_expr(unit, draft, table)?;
@@ -4789,17 +4878,18 @@ fn validate_site_references(
     Ok(())
 }
 
-/// The live bindings the planner's root array may hold at `at`.
+/// Every binding visible at `at`, in resolution order and before any class
+/// filter.
 ///
-/// The record must equal the collection site's roots, which are tables only, so
-/// the table-class filter is part of the re-derivation and not a convenience:
-/// a scalar local is live but has no heap object to root.
-fn live_binding_ids(
+/// The caller checks the userdata class on this unfiltered set and only then
+/// narrows to table roots: filtering first would hide the handle the
+/// `WrongRoots` refusal exists to catch.
+fn visible_binding_ids(
     unit: &Unit<'_>,
     bindings: &[BindingPlan],
     at: u32,
 ) -> Result<Vec<BindingId>, PlanError> {
-    let mut live = Vec::new();
+    let mut visible = Vec::new();
     for (index, resolved) in unit.resolution().bindings.iter().enumerate() {
         if resolved.function_id != 0
             || resolved.kind != resolve::BindingKind::Local
@@ -4819,12 +4909,10 @@ fn live_binding_ids(
                     },
                 ));
             }
-            if bindings[index].kind.is_table() {
-                live.push(index);
-            }
+            visible.push(index);
         }
     }
-    Ok(live)
+    Ok(visible)
 }
 
 fn validate_sites_and_calls(
@@ -5296,23 +5384,24 @@ fn validate_sites_and_calls(
 
         if op == BuiltinOp::CollectGarbageCollect {
             // The producer path builds its roots from the plan's bindings rather
-            // than from the resolution, so the table-class filter is applied
-            // here too: the two derivations must produce the same array.
-            let live = if matches!(callable, Some(CallablePlan::FloatProducer(_))) {
+            // than from the resolution, so it gets the same unfiltered visible
+            // set the resolution path reports. The userdata check runs on that
+            // set *before* the table filter: a filter first would drop the
+            // handle and leave `WrongRoots` unable to fire.
+            let visible = if matches!(callable, Some(CallablePlan::FloatProducer(_))) {
                 draft
                     .bindings
                     .iter()
                     .filter(|binding| {
-                        binding.kind.is_table()
-                            && binding.visible_from <= site.span.start
+                        binding.visible_from <= site.span.start
                             && site.span.start < binding.visible_to
                     })
                     .map(|binding| binding.id)
                     .collect()
             } else {
-                live_binding_ids(unit, &draft.bindings, site.span.start)?
+                visible_binding_ids(unit, &draft.bindings, site.span.start)?
             };
-            if live
+            if visible
                 .iter()
                 .any(|&id| draft.bindings[id].kind == BindingKindPlan::UserdataLocal)
             {
@@ -5323,6 +5412,12 @@ fn validate_sites_and_calls(
                     PlanErrorKind::WrongRoots { site: site.id },
                 ));
             }
+            // The root array is tables only: a scalar local is a guest value
+            // with no heap object to root.
+            let live: Vec<BindingId> = visible
+                .into_iter()
+                .filter(|&id| draft.bindings[id].kind.is_table())
+                .collect();
             if site.roots != live {
                 let kind = site.roots.iter().find(|root| !live.contains(root)).map_or(
                     PlanErrorKind::WrongRoots { site: site.id },
@@ -6028,6 +6123,10 @@ pub enum DraftCorruption {
     WrongBinding,
     WrongObjectLookupBindings { owner: BindingId, key: BindingId },
     WrongObjectIndexBinding(BindingId),
+    // Point an object-key write's value at another binding, with every span and
+    // node kind left as planned: the same write carrying a value of a different
+    // class, which source cannot spell once the value rule refuses it.
+    ObjectKeyValueBinding(BindingId),
     WrongLocalSlot,
     ForeignRoot,
     FutureRoot,
@@ -6042,6 +6141,11 @@ pub enum DraftCorruption {
     // every budget counter are unchanged; only the statement's position
     // relative to the branch end moves.
     MoveIfBodyTailAfterIf,
+    // Give one live collection root the userdata class, with its span,
+    // visibility and the site's root array left as planned: a handle where a
+    // table was. The planner refuses this shape at source time, so only a
+    // forged draft reaches the validator's own check.
+    VisibleUserdataRoot,
 }
 
 #[cfg(test)]
@@ -6194,6 +6298,27 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                 .expect("fixture index key local");
             *key = new;
         }
+        DraftCorruption::ObjectKeyValueBinding(new) => {
+            let value = draft
+                .chunk
+                .stmts
+                .iter_mut()
+                .find_map(|stmt| match stmt {
+                    PlanStmt::Assign {
+                        target: TargetPlan::Index { key, .. },
+                        value,
+                        ..
+                    } => is_table_local(&draft.bindings, key).then_some(value),
+                    _ => None,
+                })
+                .expect("fixture object-key write");
+            let span = value.span();
+            *value = ExprPlan::Local {
+                span,
+                binding: new,
+                use_span: span,
+            };
+        }
         DraftCorruption::WrongLocalSlot => {
             if let Some(binding) = first_local_mut(&mut draft.chunk) {
                 *binding = if *binding == 0 { 1 } else { 0 };
@@ -6274,6 +6399,67 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                     };
                 }
                 TargetPlan::Name { .. } => {}
+            }
+        }
+        DraftCorruption::VisibleUserdataRoot => {
+            // Move the collection onto the statement after the handle
+            // declaration. Its span and its call record move with it; the roots
+            // array does not, so the collection now runs where a userdata local
+            // is visible. The planner refuses that shape at source time, so only
+            // a forged draft reaches the validator's own check.
+            let site_index = draft
+                .sites
+                .iter()
+                .position(|site| {
+                    matches!(
+                        site.decision,
+                        SiteDecision::Admit(BuiltinOp::CollectGarbageCollect)
+                    )
+                })
+                .expect("fixture collection site");
+            let handle = draft
+                .chunk
+                .stmts
+                .iter()
+                .position(|stmt| {
+                    matches!(
+                        stmt,
+                        PlanStmt::Local {
+                            value: ExprPlan::AllocUserdataLocal { .. },
+                            ..
+                        }
+                    )
+                })
+                .expect("fixture handle declaration");
+            let span = draft.chunk.stmts[handle + 1].span();
+            let position = draft
+                .unit
+                .position(span)
+                .expect("the moved span is inside the source");
+            let site_id = draft.sites[site_index].id;
+            let call_id = draft.sites[site_index].call;
+            let site = &mut draft.sites[site_index];
+            site.span = span;
+            site.line = position.line;
+            site.column = position.column;
+            let call = &mut draft.calls[call_id as usize];
+            call.span = span;
+            call.line = position.line;
+            call.column = position.column;
+            for stmt in &mut draft.chunk.stmts {
+                if let PlanStmt::Call {
+                    span: stmt_span,
+                    call:
+                        ExprPlan::Call {
+                            span: call_span,
+                            site,
+                        },
+                } = stmt
+                    && *site == site_id
+                {
+                    *stmt_span = span;
+                    *call_span = span;
+                }
             }
         }
         DraftCorruption::MoveIfBodyTailAfterIf => {

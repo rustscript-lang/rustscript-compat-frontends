@@ -1988,6 +1988,36 @@ fn scalar_local_never_enters_the_collection_roots() {
     );
 }
 
+/// The validator must notice a live userdata on its own, not rely on the
+/// planner's source-time refusal. The visible set is checked *before* the
+/// table-class filter, so a forged draft that gives a live collection root the
+/// userdata class is refused with `WrongRoots`; filtering first would drop the
+/// handle and leave the branch unable to fire.
+#[test]
+fn collection_roots_refuse_a_forged_visible_userdata() {
+    use plan::DraftCorruption::VisibleUserdataRoot;
+    let source =
+        "local a = {}\ncollectgarbage('collect')\nlocal u = newproxy(false)\nreturn rawlen(a)\n";
+    assert!(
+        plan::seal_source(source, &catalog()).is_ok(),
+        "the control seals while the handle is declared after the collection"
+    );
+
+    let unit = analyzed(source);
+    let draft = plan::plan(&unit, &catalog(), profile()).expect("the control plans");
+    let forged = plan::corrupt_draft(draft, VisibleUserdataRoot);
+    let error = plan::validate_plan(&unit, &catalog(), profile(), forged)
+        .expect_err("a visible userdata root must not seal");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert_eq!(error.kind, PlanErrorKind::WrongRoots { site: 0 }, "{error}");
+    let moved = span_of(source, "return rawlen(a)");
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (moved, moved + 16),
+        "{error}"
+    );
+}
+
 /// A number local is a variable once it can be rebound. The witness pins the
 /// eight counters, the exact three-statement IR and the halt: the rebinding is
 /// observable only through `ReturnScalar`, so `[Float(2.0)]` is what proves the
@@ -3021,6 +3051,151 @@ fn numeric_number_write_does_not_disturb_the_rawget_value_summary() {
         PlanErrorKind::UnsupportedExpression {
             shape: "object-key value requires a string, nil or table local"
         },
+        "{error}"
+    );
+}
+
+/// The index key is dispatched by its runtime value, so both walks judge it by
+/// class. A string or number key is admitted whether it is a literal or a
+/// scalar local; a boolean or nil key is refused at the key's own span, because
+/// `set_edge` would otherwise fall to the object arm and fault there.
+#[test]
+fn index_key_is_judged_by_class_in_both_walks() {
+    // Admitted by class: a string local and a number local key both store the
+    // write, so the table is non-empty afterwards.
+    for source in [
+        "local t = {}\nlocal k = \"a\"\nt[k] = 2\nreturn next(t) == nil\n",
+        "local t = {}\nlocal k = 1\nt[k] = 2\nreturn next(t) == nil\n",
+    ] {
+        assert_run_bool(source, false);
+    }
+
+    // Refused at plan time, at the key's own span.
+    for (source, shape) in [
+        (
+            "local t = {}\nlocal k = true\nt[k] = 2\n",
+            "index key is a boolean value",
+        ),
+        (
+            "local t = {}\nlocal k = nil\nt[k] = 2\n",
+            "index key is a nil value",
+        ),
+    ] {
+        let error = plan_error(source);
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedTarget { shape },
+            "{source}"
+        );
+        assert_eq!(error.phase, Phase::Plan, "{error}");
+        let key = span_of(source, "k] = 2");
+        assert_eq!(
+            (error.span.start, error.span.end),
+            (key, key + 1),
+            "the refusal is at the key, not the target: {error}"
+        );
+    }
+
+    // The validation walk re-derives the same rule from the draft: the admitted
+    // control with its key pointed at the boolean local is refused with the same
+    // shape, at the same span.
+    let source = "local b = true\nlocal k = 1\nlocal t = {}\nt[k] = 2\nreturn rawlen(t)\n";
+    let unit = analyzed(source);
+    let draft = plan::plan(&unit, &catalog(), profile()).expect("the class control plans");
+    let forged = plan::corrupt_draft(draft, plan::DraftCorruption::WrongObjectIndexBinding(0));
+    let error = plan::validate_plan(&unit, &catalog(), profile(), forged)
+        .expect_err("a boolean key must not validate");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedTarget {
+            shape: "index key is a boolean value"
+        },
+        "{error}"
+    );
+    let key = span_of(source, "k] = 2");
+    assert_eq!((error.span.start, error.span.end), (key, key + 1), "{error}");
+}
+
+/// The object-key arm stores a live table, a string or nil and faults on every
+/// other class, so the value rule is a class rule in both walks. A string or
+/// nil held in a local is admitted exactly where the literal is; a number and a
+/// boolean are refused at the value's own span.
+#[test]
+fn object_key_value_is_judged_by_class_in_both_walks() {
+    // A string local and a nil local reach the same admission as the literals.
+    assert_eq!(
+        run_value("local t = {}\nlocal k = {}\nlocal s = \"v\"\nt[k] = s\nreturn rawget(t, k)\n"),
+        Value::string("v")
+    );
+    assert_eq!(
+        run_value("local t = {}\nlocal k = {}\nlocal z = nil\nt[k] = z\nreturn rawget(t, k)\n"),
+        Value::Null
+    );
+    // A table local keeps its admission.
+    assert_run_bool(
+        "local t = {}\nlocal k = {}\nlocal v = {}\nt[k] = v\nreturn next(t) == nil\n",
+        false,
+    );
+
+    for (source, needle, offset, len, shape) in [
+        (
+            "local t = {}\nlocal k = {}\nlocal n = 1\nt[k] = n\nreturn rawlen(t)\n",
+            "t[k] = n",
+            7,
+            1,
+            "object-key value requires a string, nil or table local",
+        ),
+        (
+            "local t = {}\nlocal k = {}\nlocal b = true\nt[k] = b\nreturn rawlen(t)\n",
+            "t[k] = b",
+            7,
+            1,
+            "object-key value requires a string, nil or table local",
+        ),
+        (
+            "local t = {}\nlocal k = {}\nt[k] = true\nreturn rawlen(t)\n",
+            "t[k] = true",
+            7,
+            4,
+            "object-key value requires a string, nil or table local",
+        ),
+    ] {
+        let error = plan_error(source);
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression { shape },
+            "{source}"
+        );
+        assert_eq!(error.phase, Phase::Plan, "{error}");
+        let value = span_of(source, needle) + offset;
+        assert_eq!(
+            (error.span.start, error.span.end),
+            (value, value + len),
+            "the refusal is at the value: {error}"
+        );
+    }
+
+    // The validation walk re-derives the rule: the admitted control with its
+    // value pointed at the boolean local is refused at the value's span.
+    let source = "local b = true\nlocal t = {}\nlocal k = {}\nt[k] = \"v\"\nreturn rawlen(t)\n";
+    let unit = analyzed(source);
+    let draft = plan::plan(&unit, &catalog(), profile()).expect("the class control plans");
+    let forged = plan::corrupt_draft(draft, plan::DraftCorruption::ObjectKeyValueBinding(0));
+    let error = plan::validate_plan(&unit, &catalog(), profile(), forged)
+        .expect_err("a boolean object-key value must not validate");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedExpression {
+            shape: "object-key value requires a string, nil or table local"
+        },
+        "{error}"
+    );
+    let value = span_of(source, "\"v\"");
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (value, value + 3),
         "{error}"
     );
 }
