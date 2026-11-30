@@ -846,6 +846,13 @@ impl TargetPlan {
             Self::Index { .. } => NodeKind::TargetIndex,
         }
     }
+
+    /// The receiver the host keys the write on.
+    fn receiver(&self) -> &ExprPlan {
+        match self {
+            Self::Field { table, .. } | Self::Index { table, .. } => table,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2112,6 +2119,17 @@ impl<'a, 'u> Planner<'a, 'u> {
                     return Err(self.unsupported_stmt(*span, "assignment width"));
                 }
                 let target = self.plan_target(&targets[0])?;
+                // The receiver first: `set_edge` checks the table before it
+                // reads the key or the value, so a scalar receiver is the shape
+                // to name. This is the planning half of the rule the
+                // validation walk re-derives from the draft.
+                if let Some(shape) = receiver_refusal(
+                    &self.bindings,
+                    target.receiver(),
+                    TablePosition::WriteReceiver,
+                ) {
+                    return Err(self.unsupported_target(target.receiver().span(), shape));
+                }
                 let rhs = &values.exprs[0];
                 if let TargetPlan::Index { key, .. } = &target
                     && is_table_local(&self.bindings, key)
@@ -2421,10 +2439,19 @@ impl<'a, 'u> Planner<'a, 'u> {
         };
         self.add_ast(*span)?;
         self.add_plan_node(*span)?;
+        let table = self.plan_target_base(base)?;
+        // The observation reads the table before the key, so a scalar receiver
+        // is the shape to name, at the receiver's own span.
+        if let Some(shape) =
+            receiver_refusal(&self.bindings, &table, TablePosition::RawequalOperand)
+        {
+            return Err(self.unsupported_expr(table.span(), shape));
+        }
+        let key = self.plan_value(key)?;
         Ok(ExprPlan::UserdataNumberIndex {
             span: *span,
-            table: Box::new(self.plan_target_base(base)?),
-            key: Box::new(self.plan_value(key)?),
+            table: Box::new(table),
+            key: Box::new(key),
         })
     }
 
@@ -2737,6 +2764,13 @@ impl<'a, 'u> Planner<'a, 'u> {
                 .map(|arg| self.plan_value(arg))
                 .collect::<Result<Vec<_>, _>>()?
         };
+        // The class rule before the shape rule: an operand whose class the plan
+        // knows is judged by the shared predicate, at the operand's own span.
+        // A literal operand has no class here, so the shape guards below keep
+        // naming it.
+        if let Some((operand_span, shape)) = site_receiver_refusal(&self.bindings, rule.op, &args) {
+            return Err(self.unsupported_call(operand_span, shape));
+        }
         let position = diagnostic_position(self.unit, *callee_span);
         match rule.op {
             BuiltinOp::UserdataRawEqualNumber => {}
@@ -3775,6 +3809,18 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
             Ok(())
         }
         ExprPlan::UserdataNumberIndex { span, table, key } => {
+            // The class rule first, at the receiver's span; the operand-shape
+            // guard below keeps its whole-observation span for anything else.
+            if let Some(shape) =
+                receiver_refusal(&draft.bindings, table, TablePosition::RawequalOperand)
+            {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    table.span(),
+                    PlanErrorKind::UnsupportedExpression { shape },
+                ));
+            }
             if !is_table_local(&draft.bindings, table)
                 || !matches!(key.as_ref(), ExprPlan::Number { .. })
             {
@@ -3937,24 +3983,153 @@ fn value_scalar_class(bindings: &[BindingPlan], value: &ExprPlan) -> Option<Scal
     }
 }
 
-/// A write receiver the runtime would fault on.
+/// One operand position whose host operation requires a live table.
 ///
-/// `set_edge` and the object operations check the receiver with `checked_table`
-/// and `checked_object_operand`, which fault on a userdata handle. The generic
-/// index-operand shape names the operands and leaves the handle unnamed, so a
-/// userdata receiver gets its own refusal.
-fn receiver_refusal(bindings: &[BindingPlan], target: &TargetPlan) -> Option<&'static str> {
-    let table = match target {
-        TargetPlan::Field { table, .. } | TargetPlan::Index { table, .. } => table,
+/// The list is closed so the planning walk and the validation walk can share
+/// one rule: a position is added here once and both walks see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TablePosition {
+    /// The receiver of a field or index write (`set_edge`).
+    WriteReceiver,
+    /// `setmetatable(owner, metatable)`'s first argument.
+    MetatableOwner,
+    /// `setmetatable`'s second argument. Nil is the documented way to clear a
+    /// metatable, and the host honours it.
+    MetatableTarget,
+    /// `rawlen(value)`. The host answers a string's byte length, so a string
+    /// operand is a value it can honour even though it is not a table.
+    RawLenOperand,
+    /// `rawget(owner, key)`'s owner.
+    RawGetOwner,
+    /// `rawget`'s key: the object-key form requires a live table.
+    RawGetKey,
+    /// `next(owner)`'s owner.
+    NextOwner,
+    /// The table read by the `rawequal(t[index], userdata)` observation.
+    RawequalOperand,
+}
+
+impl TablePosition {
+    /// Whether the host accepts nil here.
+    fn admits_nil(self) -> bool {
+        matches!(self, Self::MetatableTarget)
+    }
+
+    /// Whether the host accepts a string here.
+    fn admits_string(self) -> bool {
+        matches!(self, Self::RawLenOperand)
+    }
+}
+
+/// The value class a receiver operand carries in the plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiverClass {
+    Table,
+    Userdata,
+    Number,
+    String,
+    Bool,
+    Nil,
+}
+
+/// The class of one receiver operand, read through the binding the plan sealed.
+///
+/// `None` means the plan has no class for the expression at all — a literal
+/// operand, a call, a global name, an out-of-range binding. Those keep the
+/// shape refusals that already name them, so this predicate stays silent and
+/// the caller's shape guard decides. Only a `Local` can reach a receiver
+/// position from source, so the class is the binding's declared kind.
+fn receiver_class(bindings: &[BindingPlan], operand: &ExprPlan) -> Option<ReceiverClass> {
+    match operand {
+        ExprPlan::Nil { .. } => Some(ReceiverClass::Nil),
+        ExprPlan::UserdataLocal { .. } => Some(ReceiverClass::Userdata),
+        ExprPlan::Local { binding, .. } => bindings.get(*binding).map(|local| match local.kind {
+            BindingKindPlan::TableLocal => ReceiverClass::Table,
+            BindingKindPlan::UserdataLocal => ReceiverClass::Userdata,
+            BindingKindPlan::ScalarLocal(ScalarClass::Number) => ReceiverClass::Number,
+            BindingKindPlan::ScalarLocal(ScalarClass::String) => ReceiverClass::String,
+            BindingKindPlan::ScalarLocal(ScalarClass::Bool) => ReceiverClass::Bool,
+            BindingKindPlan::ScalarLocal(ScalarClass::Nil) => ReceiverClass::Nil,
+        }),
+        _ => None,
+    }
+}
+
+/// The one table-receiver rule.
+///
+/// Every place that needs a live table — a field or index write receiver, a
+/// `setmetatable` owner, a `setmetatable` target that is not nil, a `rawlen`
+/// operand, a `rawget` owner or object key, a `next` owner, and the `rawequal`
+/// observation operand — calls this predicate with the position it guards.
+/// A table is admitted. Nil is admitted only where the host clears rather than
+/// keys, and a string only where the host reads bytes. Anything else is refused
+/// here, before the host can fault on it, and the message names the class the
+/// plan saw so a scalar receiver is distinguishable from a userdata handle.
+///
+/// The span the caller reports is the operand's own, not the statement's, so
+/// the diagnostic points at the value whose class is wrong.
+fn receiver_refusal(
+    bindings: &[BindingPlan],
+    operand: &ExprPlan,
+    position: TablePosition,
+) -> Option<&'static str> {
+    let class = receiver_class(bindings, operand)?;
+    match class {
+        ReceiverClass::Table => None,
+        ReceiverClass::Nil if position.admits_nil() => None,
+        ReceiverClass::String if position.admits_string() => None,
+        ReceiverClass::Userdata if position == TablePosition::WriteReceiver => {
+            Some("write receiver is a userdata local")
+        }
+        ReceiverClass::Number if position == TablePosition::WriteReceiver => {
+            Some("write receiver is a number local")
+        }
+        ReceiverClass::String if position == TablePosition::WriteReceiver => {
+            Some("write receiver is a string local")
+        }
+        ReceiverClass::Bool if position == TablePosition::WriteReceiver => {
+            Some("write receiver is a boolean local")
+        }
+        ReceiverClass::Nil if position == TablePosition::WriteReceiver => {
+            Some("write receiver is a nil local")
+        }
+        ReceiverClass::Userdata => Some("table operand is a userdata local"),
+        ReceiverClass::Number => Some("table operand is a number local"),
+        ReceiverClass::String => Some("table operand is a string local"),
+        ReceiverClass::Bool => Some("table operand is a boolean local"),
+        ReceiverClass::Nil => Some("table operand is a nil local"),
+    }
+}
+
+/// The table positions one admitted builtin call guards, in the order the host
+/// inspects them, paired with the operand each one reads.
+///
+/// Both the planning walk and the validation walk call this, so a position
+/// cannot be checked in one walk and forgotten in the other.
+fn site_receiver_refusal(
+    bindings: &[BindingPlan],
+    op: BuiltinOp,
+    args: &[ExprPlan],
+) -> Option<(ast::Span, &'static str)> {
+    let positions: &[(TablePosition, &ExprPlan)] = match (op, args) {
+        (BuiltinOp::SetMetatable, [owner, target]) => &[
+            (TablePosition::MetatableOwner, owner),
+            (TablePosition::MetatableTarget, target),
+        ],
+        (BuiltinOp::RawLen, [value]) => &[(TablePosition::RawLenOperand, value)],
+        (BuiltinOp::RawGetObject, [owner, key]) => &[
+            (TablePosition::RawGetOwner, owner),
+            (TablePosition::RawGetKey, key),
+        ],
+        (BuiltinOp::NextIsEmpty, [owner]) => &[(TablePosition::NextOwner, owner)],
+        (BuiltinOp::UserdataRawEqualNumber, [ExprPlan::UserdataNumberIndex { table, .. }, _]) => {
+            &[(TablePosition::RawequalOperand, table.as_ref())]
+        }
+        _ => &[],
     };
-    matches!(
-        table.as_ref(),
-        ExprPlan::Local { binding, .. }
-            if bindings
-                .get(*binding)
-                .is_some_and(|local| local.kind == BindingKindPlan::UserdataLocal)
-    )
-    .then_some("write receiver is a userdata local")
+    positions.iter().find_map(|(position, operand)| {
+        receiver_refusal(bindings, operand, *position).map(|shape| (operand.span(), shape))
+    })
 }
 
 fn validate_block_exprs(
@@ -3966,13 +4141,18 @@ fn validate_block_exprs(
         match stmt {
             PlanStmt::Local { value, .. } => validate_expr(unit, draft, value)?,
             PlanStmt::Assign { target, value, .. } => {
-                // The receiver first: a userdata handle faults before the key
-                // or the value is looked at, so it is the shape to name.
-                if let Some(shape) = receiver_refusal(&draft.bindings, target) {
+                // The receiver first: a scalar or userdata handle faults before
+                // the key or the value is looked at, so it is the shape to
+                // name, at the receiver's own span.
+                if let Some(shape) = receiver_refusal(
+                    &draft.bindings,
+                    target.receiver(),
+                    TablePosition::WriteReceiver,
+                ) {
                     return Err(error(
                         unit,
                         Phase::Validate,
-                        target.span(),
+                        target.receiver().span(),
                         PlanErrorKind::UnsupportedTarget { shape },
                     ));
                 }
@@ -4774,6 +4954,18 @@ fn validate_sites_and_calls(
                     expected: u8::try_from(expected_args).unwrap_or(u8::MAX),
                     actual: site.args.len(),
                 },
+            ));
+        }
+        // The shared class rule, re-derived from the draft. An operand whose
+        // class the plan knows is refused here, at its own span, instead of
+        // reaching the host or surfacing as a whole-site shape mismatch.
+        if let Some((operand_span, shape)) = site_receiver_refusal(&draft.bindings, op, &site.args)
+        {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                operand_span,
+                PlanErrorKind::UnsupportedCall { shape },
             ));
         }
         let operands_match = match (op, site.args.as_slice()) {
@@ -5787,15 +5979,15 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
             }
         }
         DraftCorruption::UserdataWriteReceiver => {
-            let (span, handle) = draft
+            let handle = draft
                 .chunk
                 .stmts
                 .iter()
                 .find_map(|stmt| match stmt {
                     PlanStmt::Assign {
-                        value: ExprPlan::UserdataLocal { span, binding },
+                        value: ExprPlan::UserdataLocal { binding, .. },
                         ..
-                    } => Some((*span, *binding)),
+                    } => Some(*binding),
                     _ => None,
                 })
                 .expect("fixture userdata store");
@@ -5810,10 +6002,14 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                 .expect("fixture userdata store target");
             match target {
                 TargetPlan::Field { table, .. } | TargetPlan::Index { table, .. } => {
+                    // Keep the receiver's own span: this mutation changes the
+                    // receiver's provenance, and the comment above promises
+                    // every span stays as planned.
+                    let receiver_span = table.span();
                     **table = ExprPlan::Local {
-                        span,
+                        span: receiver_span,
                         binding: handle,
-                        use_span: span,
+                        use_span: receiver_span,
                     };
                 }
             }

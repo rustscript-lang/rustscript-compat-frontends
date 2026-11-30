@@ -3004,6 +3004,188 @@ fn non_string_mode_writes_are_stored_and_inert() {
     assert_run_bool(&weak_key.replace("@mode@", "'k'"), true);
 }
 
+/// One row per host operation that requires a live table.
+///
+/// The scalar local is now admitted, so every one of these positions can spell
+/// its operand as a `Local`. The host faults on each of them, so the plan must
+/// refuse the shape before it seals. Each row uses a fresh source and pins the
+/// refusal kind, the class the message names, and the operand's own span — not
+/// the statement's — so a reader can tell which value the plan rejected.
+///
+/// Four of these rows are the shapes that reached the host before this rule
+/// existed: a field write receiver, a `setmetatable` owner, a `setmetatable`
+/// target, and a `rawlen` operand. The rest are the neighbouring positions the
+/// same predicate now guards.
+#[test]
+fn scalar_operand_is_refused_at_plan_time_by_every_table_operation() {
+    #[derive(Clone, Copy, Debug)]
+    enum Refusal {
+        Target(&'static str),
+        Call(&'static str),
+        Expression(&'static str),
+    }
+
+    struct Row {
+        operation: &'static str,
+        source: &'static str,
+        /// A unique fragment that starts at the offending operand.
+        at: &'static str,
+        refusal: Refusal,
+    }
+
+    let rows = [
+        Row {
+            operation: "field write receiver (number)",
+            source: "local n = 1\nlocal t = {}\nn.x = 2\n",
+            at: "n.x = 2",
+            refusal: Refusal::Target("write receiver is a number local"),
+        },
+        Row {
+            operation: "index write receiver (string)",
+            source: "local s = \"v\"\nlocal t = {}\ns[1] = 2\n",
+            at: "s[1] = 2",
+            refusal: Refusal::Target("write receiver is a string local"),
+        },
+        Row {
+            operation: "write receiver (nil)",
+            source: "local z = nil\nlocal t = {}\nz.k = 2\n",
+            at: "z.k = 2",
+            refusal: Refusal::Target("write receiver is a nil local"),
+        },
+        Row {
+            operation: "setmetatable owner (number)",
+            source: "local n = 1\nlocal t = {}\nsetmetatable(n, t)\n",
+            at: "n, t)",
+            refusal: Refusal::Call("table operand is a number local"),
+        },
+        Row {
+            operation: "setmetatable target (boolean)",
+            source: "local t = {}\nlocal b = true\nsetmetatable(t, b)\n",
+            at: "b)",
+            refusal: Refusal::Call("table operand is a boolean local"),
+        },
+        Row {
+            operation: "rawlen operand (number)",
+            source: "local n = 1\nreturn rawlen(n)\n",
+            at: "n)",
+            refusal: Refusal::Call("table operand is a number local"),
+        },
+        Row {
+            operation: "rawlen operand (boolean)",
+            source: "local b = true\nreturn rawlen(b)\n",
+            at: "b)",
+            refusal: Refusal::Call("table operand is a boolean local"),
+        },
+        Row {
+            operation: "rawlen operand (nil)",
+            source: "local z = nil\nreturn rawlen(z)\n",
+            at: "z)",
+            refusal: Refusal::Call("table operand is a nil local"),
+        },
+        Row {
+            operation: "rawget owner",
+            source: "local n = 1\nlocal k = {}\nreturn rawget(n, k)\n",
+            at: "n, k)",
+            refusal: Refusal::Call("table operand is a number local"),
+        },
+        Row {
+            operation: "rawget object key",
+            source: "local t = {}\nlocal n = 1\nreturn rawget(t, n)\n",
+            at: "n)",
+            refusal: Refusal::Call("table operand is a number local"),
+        },
+        Row {
+            operation: "next owner",
+            source: "local n = 1\nreturn next(n) == nil\n",
+            at: "n) == nil",
+            refusal: Refusal::Call("table operand is a number local"),
+        },
+        Row {
+            operation: "rawequal observation operand",
+            source: "local n = 1\nlocal u = newproxy(false)\nreturn rawequal(n[1], u)\n",
+            at: "n[1], u)",
+            refusal: Refusal::Expression("table operand is a number local"),
+        },
+    ];
+
+    let mut failures = Vec::new();
+    for row in rows {
+        let unit = analyzed(row.source);
+        let error = match plan::plan(&unit, &catalog(), profile()) {
+            Ok(_) => {
+                failures.push(format!(
+                    "{}: the plan admitted a scalar receiver the host rejects",
+                    row.operation
+                ));
+                continue;
+            }
+            Err(error) => error,
+        };
+        if error.phase != Phase::Plan {
+            failures.push(format!(
+                "{}: the refusal is not at plan time: {error}",
+                row.operation
+            ));
+            continue;
+        }
+        let wrong = match row.refusal {
+            Refusal::Target(shape) => match &error.kind {
+                PlanErrorKind::UnsupportedTarget { shape: seen } if *seen == shape => None,
+                _ => Some(shape),
+            },
+            Refusal::Call(shape) => match &error.kind {
+                PlanErrorKind::UnsupportedCall { shape: seen } if *seen == shape => None,
+                _ => Some(shape),
+            },
+            Refusal::Expression(shape) => match &error.kind {
+                PlanErrorKind::UnsupportedExpression { shape: seen } if *seen == shape => None,
+                _ => Some(shape),
+            },
+        };
+        if let Some(expected) = wrong {
+            failures.push(format!(
+                "{}: expected {expected:?}, got {:?}",
+                row.operation, error.kind
+            ));
+            continue;
+        }
+        // The operand, not the statement: one byte, starting where the
+        // offending name starts.
+        let start = span_of(row.source, row.at);
+        if (error.span.start, error.span.end) != (start, start + 1) {
+            failures.push(format!(
+                "{}: the refusal does not name the operand: {error}",
+                row.operation
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "scalar receiver refusals:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// `rawlen` of a string is a value the host can honour: it answers the byte
+/// length. The plan therefore admits a string local and refuses only the
+/// scalar classes the host cannot read as bytes, which is the `rawlen` half of
+/// the receiver rule and keeps the admitted shape from faulting.
+#[test]
+fn rawlen_of_a_string_local_answers_its_byte_length() {
+    let source = "local s = \"abc\"\nreturn rawlen(s)\n";
+    assert!(
+        plan::seal_source(source, &catalog()).is_ok(),
+        "a string operand is one the host can honour"
+    );
+    assert_eq!(run_value(source), Value::Float(3.0));
+
+    // The table operand stays the sequence reader the subset already had.
+    assert_eq!(
+        run_value("local t = {}\nt[1] = 2\nreturn rawlen(t)\n"),
+        Value::Float(1.0)
+    );
+}
+
 /// The audit shapes in one place, now that a table can hold a number.
 ///
 /// Every admitted shape must either be refused at plan time or answered with a
