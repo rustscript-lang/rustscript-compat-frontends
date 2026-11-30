@@ -816,6 +816,68 @@ fn two_armed_if_emits_disjoint_native_paths_and_runs_both() {
 }
 
 #[test]
+fn numeric_for_witnesses_halt_with_exact_stacks() {
+    for (source, expected) in [
+        ("local n = 0; for i = 1, 3 do n = n + i end; return n", 6.0),
+        ("local n = 0; for i = 3, 1 do n = n + i end; return n", 0.0),
+        ("local n = 0; for i = 3, 1, -1 do n = n + i end; return n", 6.0),
+        ("local t = {}; for i = 1, 3 do t[i] = i end; local x = t[2]; return x", 2.0),
+        ("local n = 0; for i = 1, 32, 1 do n = n + 1 end; return n", 32.0),
+    ] {
+        assert_eq!(run_value(source), Value::Float(expected), "{source}");
+    }
+}
+
+#[test]
+fn numeric_for_decodes_to_one_native_back_edge_with_static_budget() {
+    use vm::OpCode::*;
+
+    let source = "local n = 0; for i = 1, 3 do n = n + i end; return n";
+    let budget = planned(source).budget();
+    assert_eq!((budget.blocks, budget.bindings, budget.locals), (1, 2, 3));
+    // The 128-instruction cap bounds static plan size, including one copy
+    // of the body. The loop's five statements are init, for, visible index
+    // copy, body assignment and step. The local and return bring it to seven.
+    assert_eq!(S1A_CAPS.instructions, 128);
+    assert_eq!(budget.instructions, 7);
+    assert_eq!(budget.instructions - 2, 5);
+
+    let program = compile_source(source);
+    let code = decode_vmbc(&program.code);
+    let test = code.iter().position(|(_, op, _)| *op == Clt).unwrap() - 2;
+    let back_edges = code.iter().filter(|(ip, op, operands)| {
+        matches!(op, Br | Brfalse) && jump_target(operands) < *ip
+    }).collect::<Vec<_>>();
+    let [back_edge] = back_edges.as_slice() else { panic!("expected one back edge") };
+    assert_eq!(back_edge.1, Br);
+    assert_eq!(jump_target(&back_edge.2), code[test].0);
+    let back = code.iter().position(|entry| entry.0 == back_edge.0).unwrap();
+    let region = &code[test..=back];
+    assert_eq!(region.iter().map(|entry| entry.1).collect::<Vec<_>>(), [
+        Ldc, Ldloc, Clt, Not, Brfalse,
+        Ldloc, Stloc, Ldloc, Ldloc, Add, Stloc,
+        Ldloc, Ldc, Add, Stloc, Br,
+    ]);
+    assert_eq!(jump_target(&region[4].2), code[back + 1].0);
+    assert_eq!(region[1].2, region[5].2, "copy from the hidden counter");
+    assert_eq!(region[1].2, region[14].2, "step updates the hidden counter");
+    assert_eq!(region[6].2, region[8].2, "body uses the visible copy");
+    assert_ne!(region[1].2, region[6].2);
+
+    let calls = code.iter().filter(|(_, op, _)| *op == Call).collect::<Vec<_>>();
+    let [finish] = calls.as_slice() else { panic!("expected only the terminal host call") };
+    assert!(finish.0 > back_edge.0);
+    assert_eq!(call_import(&finish.2), import_index(&program, "lua_internal::return_scalar"));
+
+    // Runtime instructions, separately from the planning cap: each taken
+    // iteration traverses the whole region; the last false check skips it.
+    assert_eq!(region.len(), 16);
+    let false_check = 5;
+    assert_eq!(3 * region.len() + false_check, 53);
+    assert_eq!(test + 3 * region.len() + false_check + code.len() - (back + 1), 64);
+}
+
+#[test]
 fn numeric_for_binds_its_own_read_only_index() {
     let source = "local i = 20; local n = 0; for i = -1.5, 1 do n = n + i end; n = n + i; return n";
     let plan = planned(source);
