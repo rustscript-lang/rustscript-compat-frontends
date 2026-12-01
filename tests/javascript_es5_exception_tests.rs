@@ -465,10 +465,59 @@ fn return_propagates_callee_throw_to_caller_catch() {
     assert_number(&run_halted(source), 7.0);
 }
 
+/// Find the load of the unique try-body literal in the caller bytecode. The
+/// catch gate must follow that load and branch over the catch-only literal.
+fn locate_fuel_try_site(program: &vm::Program, markers: [f64; 3]) -> (usize, u32, usize) {
+    let mut loads = [None; 3];
+    let mut false_branches = Vec::new();
+    let mut ip = 0;
+    while ip < program.code.len() {
+        let opcode = vm::OpCode::try_from(program.code[ip]).expect("instruction boundary");
+        let next = ip + 1 + opcode.operand_len();
+        if matches!(opcode, vm::OpCode::Ldc | vm::OpCode::Brfalse) {
+            let operand =
+                u32::from_le_bytes(program.code[ip + 1..next].try_into().expect("u32 operand"))
+                    as usize;
+            if opcode == vm::OpCode::Brfalse {
+                false_branches.push((ip, operand));
+            } else {
+                for (marker, load) in markers.iter().zip(&mut loads) {
+                    if program.constants[operand] == Value::Float(*marker) {
+                        assert!(load.replace(ip).is_none(), "duplicate fuel marker {marker}");
+                    }
+                }
+            }
+        }
+        ip = next;
+    }
+    let [before, body, handler] = loads.map(|load| load.expect("each marker has a decoded load"));
+    assert!(before < body && body < handler);
+    let mut regions = program
+        .function_regions
+        .iter()
+        .filter(|region| region.start_ip as usize <= before && handler < region.end_ip as usize);
+    let caller = regions.next().expect("markers must belong to one caller");
+    assert!(regions.next().is_none(), "ambiguous caller region");
+    let prototype = caller
+        .prototype_id
+        .expect("markers must not be in the script root");
+    assert_eq!(program.callable_prototypes[prototype as usize].arity, 5);
+    let mut gates = false_branches.into_iter().filter(|&(branch, target)| {
+        body < branch && branch < handler && handler < target && target < caller.end_ip as usize
+    });
+    let (gate, catch_end) = gates.next().expect("branch over the catch body");
+    // Guards within the handler can also skip its literal. Only the outer
+    // gate encloses all of those guards and their destinations.
+    assert!(gates.all(|(_, target)| target < catch_end));
+    (body, prototype, gate)
+}
+
 /// Fuel yield inside `try` is VM transport, not a guest value the catch can store.
 #[test]
 fn fuel_yield_inside_try_is_not_caught() {
-    let source = "function caller(){'use strict';var seen=0;try{seen=2;}catch(e){seen=1;}return seen;}caller();";
+    const MARKERS: [f64; 3] = [4240.5, 4238.5, 9292.5];
+    // Keep phase live until after try; the catch returns its own distinct value.
+    let source = "function caller(){'use strict';var phase=4240.5;var seen;try{seen=4238.5;}catch(e){return 9292.5;}return phase-seen;}caller();";
     let catalog = exception_catalog();
     let options = vm::CompileSourceFileOptions::new()
         .with_source_plugin(&JAVASCRIPT_ES5_PLUGIN)
@@ -482,6 +531,12 @@ fn fuel_yield_inside_try_is_not_caught() {
     let mut machine = compiled
         .into_vm()
         .expect("certified compilation should create a source-certified VM");
+    machine.set_jit_config(vm::JitConfig {
+        enabled: false,
+        ..vm::JitConfig::default()
+    });
+    let (try_ip, caller_prototype, catch_gate_ip) =
+        locate_fuel_try_site(machine.program(), MARKERS);
     pd_vm_compat_frontends::runtime::array::initialize_typescript_owned_arrays(
         &mut machine,
         pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
@@ -491,24 +546,81 @@ fn fuel_yield_inside_try_is_not_caught() {
     machine
         .set_fuel_check_interval(1)
         .expect("single-instruction fuel interval");
+    let run_to_fuel = |machine: &mut vm::Vm| {
+        let status = machine.run();
+        assert!(
+            matches!(status, Ok(VmStatus::Yielded)),
+            "expected a fuel yield at ip={}, got {status:?}",
+            machine.ip()
+        );
+        assert_eq!(machine.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
+    };
     machine.set_fuel(1);
-    let status = machine.run();
-    match &status {
-        Err(vm::VmError::OutOfFuel { .. }) | Ok(VmStatus::Yielded) => {}
-        other => panic!("fuel inside try must not be caught or halt: {other:?}"),
-    }
-    assert!(
-        !machine.locals().iter().chain(machine.stack()).any(|value| {
-            let Value::Map(fields) = value else {
-                return false;
-            };
-            fields.get(&Value::string("tag")) == Some(&Value::Int(3))
-                && fields.get(&Value::string("number")) == Some(&Value::Float(1.0))
-        }),
-        "catch marker 1 was stored; locals={:?}; stack={:?}",
-        machine.locals(),
-        machine.stack()
+    run_to_fuel(&mut machine);
+    let entry_ip = machine.ip();
+    assert_eq!(
+        machine.call_depth(),
+        0,
+        "tiny budget pauses at script entry"
     );
+    assert_ne!(entry_ip, try_ip, "the script entry is not the try site");
+
+    const FUEL_LIMIT: u64 = 10_000_000;
+    let mut credited = 1;
+    let mut credit = 1;
+    while machine.ip() != try_ip && credited + credit <= FUEL_LIMIT {
+        let previous_ip = machine.ip();
+        machine.add_fuel(credit).expect("bounded fuel credit");
+        credited += credit;
+        run_to_fuel(&mut machine);
+        // A retry may need to pay both the predecode tick and a call charge.
+        // Keep credit cumulative and allow a short same-IP retry.
+        credit = if machine.ip() == previous_ip { 2 } else { 1 };
+    }
+    assert_eq!(
+        machine.ip(),
+        try_ip,
+        "fuel search exhausted {credited} credits; frames={:?}; remaining={:?}",
+        machine.execution_frames(),
+        machine.get_fuel(),
+    );
+    let frames = machine.execution_frames();
+    let caller = frames.last().expect("active caller frame");
+    assert_eq!(caller.prototype_id, Some(caller_prototype));
+    let caller_locals =
+        &machine.locals()[caller.local_base..caller.local_base + caller.local_count];
+    let local_numbers: Vec<_> = caller_locals.iter().filter_map(boxed_number).collect();
+    assert!(
+        local_numbers.contains(&MARKERS[0]),
+        "try prefix must have executed"
+    );
+    let operands = &machine.stack()[caller.operand_stack_base..];
+    assert!(
+        caller_locals.iter().chain(operands).all(|value| {
+            value != &Value::Float(MARKERS[1])
+                && value != &Value::Float(MARKERS[2])
+                && !matches!(boxed_number(value), Some(n) if n == MARKERS[1] || n == MARKERS[2])
+        }),
+        "try load and catch must still be unexecuted"
+    );
+    assert!(!machine.jit_config().enabled);
+    assert_eq!(machine.aot_exec_count(), 0);
+    assert_eq!(machine.jit_native_exec_count(), 0);
+    eprintln!(
+        "EXCEPTION_TRY_FUEL entry_ip={entry_ip} try_ip={try_ip} catch_gate_ip={catch_gate_ip} caller_prototype={caller_prototype} credited={credited} status=Yielded reason={:?} caller_numbers={local_numbers:?} aot=0 jit=0",
+        machine.last_yield_reason()
+    );
+
+    machine
+        .add_fuel(FUEL_LIMIT)
+        .expect("fuel to finish the same VM");
+    assert_eq!(machine.run().expect("resume the same VM"), VmStatus::Halted);
+    assert_eq!(machine.call_depth(), 0);
+    let result = machine.stack().last().expect("resumed script result");
+    assert_number(result, 2.0);
+    assert_eq!(machine.aot_exec_count(), 0);
+    assert_eq!(machine.jit_native_exec_count(), 0);
+    eprintln!("EXCEPTION_TRY_RESUME status=Halted result={result:?} aot=0 jit=0");
 }
 
 fn exception_catalog() -> std::sync::Arc<vm::HostApiCatalog> {
