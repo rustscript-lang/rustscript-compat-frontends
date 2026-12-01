@@ -1820,10 +1820,9 @@ fn undefined_box_sem_gc_cleanup() {
 // Item 151: bounded witness for call-root retirement in lower_call_expr.
 //
 // Production call lowering prepares and roots the callee, the receiver and
-// every evaluated actual, but the current code releases those owned roots
-// only inside the dispatch ResultMatch arms. Key/Get/argument failure skips
-// dispatch, so the prepared roots are never retired on that path. These
-// helpers bind the actual IR identities of one member call (receiver and
+// every evaluated actual. Key/Get/argument failure can skip dispatch, so its
+// ResultMatch arms cannot be the sole owners of cleanup. These helpers bind
+// the actual IR identities of one member call (receiver and
 // callee slots, the dispatch vector and its first actual, the result slot)
 // and assert that consumed roots are released by direct statements after the
 // dispatch gate while the result root survives. Nothing here observes the
@@ -1849,15 +1848,16 @@ const CRW_PUSH: u16 = 45;
 const CRW_UNDEFINED: u16 = 46;
 /// Fixture-only zero-argument helper that is not the undefined declaration.
 const CRW_OTHER_HELPER: u16 = 47;
+const CRW_ROOT_CLEAR: u16 = 48;
 
-/// One root-table write emitted by write_root_value.
+/// The effect of a root-table write or clear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RootWriteValue {
     /// `root_write(..., slot)` keeps or refreshes the boxed edge.
     Slot(u16),
     /// A verified logical clear: either the exact `value::undefined()` record
-    /// or an exact empty call to the declared undefined helper. The edge is
-    /// logically dropped.
+    /// an exact empty call to the declared undefined helper, or the canonical
+    /// root-clear call. The edge is logically dropped.
     Undefined,
     /// Neither shape. Extraction fails instead of guessing a clear.
     Unknown,
@@ -1885,6 +1885,7 @@ struct DispatchSite {
 struct CallRootSpec {
     dispatch: u16,
     root_write: u16,
+    root_clear: Option<u16>,
     /// Declared flat index of the logical `__compat_es5_undefined` helper.
     /// Post-factoring clears are exact empty calls to that declaration, so the
     /// identity comes from the IR's own `FunctionDecl`, never from a guess.
@@ -1972,6 +1973,14 @@ fn crw_clear_stmt(ack: u16, frame: u16, entry: u16) -> vm::Stmt {
 /// Post-factoring clear: one exact zero-argument call to the logical helper.
 fn crw_helper_clear_stmt(ack: u16, frame: u16, entry: u16) -> vm::Stmt {
     crw_root_write_stmt(ack, frame, entry, crw_call(CRW_UNDEFINED, Vec::new()))
+}
+
+fn root_clear_control_args(carrier: u16, frame: u16, entry: i64) -> Vec<vm::Expr> {
+    vec![
+        vm::Expr::Var(carrier),
+        vm::Expr::Var(frame),
+        vm::Expr::Int(entry),
+    ]
 }
 
 fn crw_dispatch_stmt(slot: u16, callee: u16, receiver: u16, vector: u16) -> vm::Stmt {
@@ -2118,6 +2127,35 @@ fn root_write_event(spec: &CallRootSpec, args: &[vm::Expr]) -> Option<RootWriteE
     })
 }
 
+/// Decode only the canonical clear; the initializer also needs its carrier.
+fn root_clear_event(target: Option<u16>, expr: &vm::Expr) -> Option<(u16, RootWriteEvent)> {
+    let [
+        vm::Expr::Var(carrier),
+        vm::Expr::Var(frame),
+        vm::Expr::Int(entry),
+    ] = exact_call_args(expr, target?)?
+    else {
+        return None;
+    };
+    Some((
+        *carrier,
+        RootWriteEvent {
+            frame: *frame,
+            entry: *entry,
+            value: RootWriteValue::Undefined,
+        },
+    ))
+}
+
+fn call_root_event(spec: &CallRootSpec, expr: &vm::Expr) -> Option<RootWriteEvent> {
+    match expr {
+        vm::Expr::Call(target, _, args, _, _) if *target == spec.root_write => {
+            root_write_event(spec, args)
+        }
+        _ => root_clear_event(spec.root_clear, expr).map(|(_, event)| event),
+    }
+}
+
 fn dispatch_site(args: &[vm::Expr]) -> Option<DispatchSite> {
     let [
         vm::Expr::Var(_),
@@ -2150,8 +2188,10 @@ fn scan_flow_expr(spec: &CallRootSpec, expr: &vm::Expr, flow: &mut CallRootFlow)
                 None => flow.malformed += 1,
             }
         }
-        vm::Expr::Call(target, _, args, _, _) if *target == spec.root_write => {
-            match root_write_event(spec, args) {
+        vm::Expr::Call(target, ..)
+            if *target == spec.root_write || Some(*target) == spec.root_clear =>
+        {
+            match call_root_event(spec, expr) {
                 Some(event) => flow.writes.push(event),
                 None => flow.malformed += 1,
             }
@@ -2356,21 +2396,16 @@ fn last_write_for_entry(flows: &[CallRootFlow], entry: i64) -> Option<RootWriteV
         .map(|event| event.value)
 }
 
-/// One root write that is a direct statement of the examined list, without
+/// One root event that is a direct statement of the examined list, without
 /// descending into conditional branches.
-fn direct_root_write_events(spec: &CallRootSpec, stmt: &vm::Stmt) -> Vec<RootWriteEvent> {
+fn direct_call_root_event(spec: &CallRootSpec, stmt: &vm::Stmt) -> Option<RootWriteEvent> {
     let expr = match stmt {
         vm::Stmt::Let { expr, .. }
         | vm::Stmt::Assign { expr, .. }
         | vm::Stmt::Expr { expr, .. } => expr,
-        _ => return Vec::new(),
+        _ => return None,
     };
-    match expr {
-        vm::Expr::Call(target, _, args, _, _) if *target == spec.root_write => {
-            root_write_event(spec, args).into_iter().collect()
-        }
-        _ => Vec::new(),
-    }
+    call_root_event(spec, expr)
 }
 
 fn block_call_witness(
@@ -2414,7 +2449,9 @@ fn block_call_witness(
         .any(|flow| flow.malformed > 0)
         || tail_flow.malformed > 0
     {
-        return Err("call-root witness: malformed dispatch or root-write call".to_owned());
+        return Err(
+            "call-root witness: malformed dispatch, root-write or root-clear call".to_owned(),
+        );
     }
 
     let pre = &per_stmt[..=gate_index];
@@ -2509,10 +2546,11 @@ fn block_call_witness(
 
     let mut common_clears = Vec::new();
     for stmt in &stmts[gate_index + 1..] {
-        for event in direct_root_write_events(spec, stmt) {
-            if event.value == RootWriteValue::Undefined && !common_clears.contains(&event.entry) {
-                common_clears.push(event.entry);
-            }
+        if let Some(event) = direct_call_root_event(spec, stmt)
+            && event.value == RootWriteValue::Undefined
+            && !common_clears.contains(&event.entry)
+        {
+            common_clears.push(event.entry);
         }
     }
     let mut gated_clears = Vec::new();
@@ -2628,6 +2666,7 @@ fn primitive_key151_call_root_retirement_witness_controls() {
     let spec = CallRootSpec {
         dispatch: CRW_DISPATCH,
         root_write: CRW_ROOT_WRITE,
+        root_clear: None,
         undefined: None,
         require_first_actual: false,
     };
@@ -2821,6 +2860,7 @@ fn primitive_key151_call_root_undefined_helper_phase_controls() {
     let spec = CallRootSpec {
         dispatch: CRW_DISPATCH,
         root_write: CRW_ROOT_WRITE,
+        root_clear: None,
         undefined: Some(CRW_UNDEFINED),
         require_first_actual: false,
     };
@@ -2953,6 +2993,113 @@ fn primitive_key151_call_root_undefined_helper_phase_controls() {
     assert!(error.contains("neither a slot"), "{error}");
 }
 
+#[test]
+fn primitive_key151_call_root_clear_phase_controls() {
+    let spec = CallRootSpec {
+        dispatch: CRW_DISPATCH,
+        root_write: CRW_ROOT_WRITE,
+        root_clear: Some(CRW_ROOT_CLEAR),
+        undefined: None,
+        require_first_actual: false,
+    };
+    let args = |frame, entry| root_clear_control_args(CRW_CARRIER, frame, entry);
+    let clear = |frame, entry| vm::Stmt::Expr {
+        expr: crw_call(CRW_ROOT_CLEAR, args(frame, entry)),
+        line: 0,
+    };
+    let observe = |gated, common| {
+        select_call_root_witness(
+            &spec,
+            &[crw_expr_block(crw_candidate_block(
+                Vec::new(),
+                gated,
+                common,
+            ))],
+        )
+    };
+
+    // Common retirement need only cover the required entries; repeated direct
+    // clears fold together, and other same-frame entries are allowed.
+    let common = || {
+        vec![
+            clear(CRW_FRAME, 1),
+            clear(CRW_FRAME, 0),
+            clear(CRW_FRAME, 1),
+        ]
+    };
+    let mut with_unrelated = common();
+    with_unrelated.push(clear(CRW_FRAME, 7));
+    let witness = select_call_root_witness(
+        &spec,
+        &[
+            crw_expr_block(crw_candidate_block(Vec::new(), Vec::new(), with_unrelated)),
+            // The containing statement can retire the result after the block.
+            clear(CRW_FRAME, 3),
+        ],
+    )
+    .expect("canonical clear shape");
+    assert_call_roots_retired(&witness).expect("common canonical clears retire the call roots");
+
+    for bad in [
+        crw_call(CRW_OTHER_HELPER, args(CRW_FRAME, 0)),
+        crw_call(
+            CRW_ROOT_CLEAR,
+            vec![crw_var(CRW_CARRIER), crw_var(CRW_FRAME)],
+        ),
+        crw_call(
+            CRW_ROOT_CLEAR,
+            vec![crw_var(CRW_CARRIER), crw_var(CRW_FRAME), crw_var(0)],
+        ),
+        vm::Expr::Call(
+            CRW_ROOT_CLEAR,
+            vec![vm::TypeSchema::Int],
+            args(CRW_FRAME, 0),
+            None,
+            None,
+        ),
+        vm::Expr::Call(
+            CRW_ROOT_CLEAR,
+            Vec::new(),
+            args(CRW_FRAME, 0),
+            None,
+            Some(vm::compiler::ir::SemanticNodeId(1)),
+        ),
+    ] {
+        let witness = observe(
+            Vec::new(),
+            vec![vm::Stmt::Expr { expr: bad, line: 0 }, clear(CRW_FRAME, 1)],
+        )
+        .expect("the other root events still identify the call");
+        let error = assert_call_roots_retired(&witness).expect_err("not a canonical clear");
+        assert!(
+            error.contains("after the dispatch gate: slot 31 entry 0"),
+            "{error}"
+        );
+    }
+
+    let error = observe(
+        Vec::new(),
+        vec![clear(CRW_FRAME + 1, 0), clear(CRW_FRAME, 1)],
+    )
+    .expect_err("a canonical clear on another frame is a mixed-frame event");
+    assert!(error.contains("mixes activation frames"), "{error}");
+
+    let witness = observe(vec![clear(CRW_FRAME, 0)], vec![clear(CRW_FRAME, 1)])
+        .expect("gated-only control shape");
+    let error = assert_call_roots_retired(&witness).expect_err("gated clear is not common");
+    assert!(error.contains("after the dispatch gate"), "{error}");
+
+    let witness = observe(vec![clear(CRW_FRAME, 0)], common()).expect("doubled clear shape");
+    let error = assert_call_roots_retired(&witness).expect_err("gated and common is redundant");
+    assert!(error.contains("still released inside the gate"), "{error}");
+
+    let mut with_result = common();
+    with_result.push(clear(CRW_FRAME, 3));
+    let witness = observe(Vec::new(), with_result).expect("result clear shape");
+    let error = assert_call_roots_retired(&witness).expect_err("result root must survive");
+    assert!(error.contains("result root entry 3 was cleared"), "{error}");
+}
+
 /// Resolve the factored `__compat_es5_undefined` logical helper from the
 /// freshly captured IR. The identity is the declaration's own flat index and
 /// its shape is validated; a missing, ambiguous or mismatched declaration is a
@@ -2987,6 +3134,41 @@ fn undefined_helper_index(ir: &vm::FrontendIr) -> u16 {
     declaration.index
 }
 
+fn root_clear_helper_index(ir: &vm::FrontendIr) -> u16 {
+    const NAME: &str = "__compat_es5_root_clear";
+    let mut declarations = ir.functions.iter().filter(|function| function.name == NAME);
+    let declaration = declarations
+        .next()
+        .unwrap_or_else(|| panic!("missing logical helper {NAME}"));
+    assert!(
+        declarations.next().is_none(),
+        "ambiguous logical helper {NAME}"
+    );
+    assert_eq!(declaration.arity, 3, "{NAME} arity");
+    assert_eq!(
+        declaration.arg_schemas.as_slice(),
+        &[
+            Some(vm::TypeSchema::Named(
+                "__CompatRefCarrier".to_owned(),
+                Vec::new()
+            )),
+            Some(vm::TypeSchema::Int),
+            Some(vm::TypeSchema::Int),
+        ],
+        "{NAME} parameter schemas"
+    );
+    assert!(
+        declaration.type_params.is_empty(),
+        "{NAME} must not be generic"
+    );
+    assert_eq!(
+        declaration.return_schema,
+        Some(vm::TypeSchema::Int),
+        "{NAME} return schema"
+    );
+    declaration.index
+}
+
 #[test]
 fn primitive_key151_call_pre_dispatch_throw_retires_consumed_roots() {
     eprintln!("CALL_ROOT_RETIREMENT_SOURCE source=pre_dispatch_throw frontend_parse=1 guest_vm=0");
@@ -3002,6 +3184,7 @@ fn primitive_key151_call_pre_dispatch_throw_retires_consumed_roots() {
         root_write: function_index(&ir, "__compat_es5_root_write"),
         undefined: Some(undefined_helper_index(&ir)),
         require_first_actual: false,
+        root_clear: Some(root_clear_helper_index(&ir)),
     };
     let witness =
         select_call_root_witness(&spec, &ir.stmts).expect("extract the primitive-key call witness");
@@ -3052,6 +3235,7 @@ fn primitive_key151_call_argument_throw_retires_consumed_roots() {
         root_write: function_index(&ir, "__compat_es5_root_write"),
         undefined: Some(undefined_helper_index(&ir)),
         require_first_actual: true,
+        root_clear: Some(root_clear_helper_index(&ir)),
     };
     let witness = select_call_root_witness(&spec, &ir.stmts)
         .expect("extract the argument-throw call witness");
@@ -3118,6 +3302,7 @@ struct InitializerRootSpec {
     type_error: u16,
     node_publish: u16,
     root_write: u16,
+    root_clear: Option<u16>,
     undefined: u16,
     map_new: u16,
     set: u16,
@@ -3162,6 +3347,7 @@ fn initializer_root_spec(ir: &vm::FrontendIr) -> InitializerRootSpec {
             4,
             &["carrier", "frame", "entry", "value"],
         ),
+        root_clear: Some(root_clear_helper_index(ir)),
         undefined: initializer_helper(ir, "__compat_es5_undefined", 0, &[]),
         map_new: vm::builtin_call_index("map_new").expect("catalog map_new identity"),
         set: vm::builtin_call_index("set").expect("catalog set identity"),
@@ -3174,12 +3360,13 @@ fn initializer_clear_spec(spec: &InitializerRootSpec) -> CallRootSpec {
     CallRootSpec {
         dispatch: 0,
         root_write: spec.root_write,
+        root_clear: None,
         undefined: Some(spec.undefined),
         require_first_actual: false,
     }
 }
 
-fn initializer_call_args(expr: &vm::Expr, target: u16) -> Option<&[vm::Expr]> {
+fn exact_call_args(expr: &vm::Expr, target: u16) -> Option<&[vm::Expr]> {
     if let vm::Expr::Call(index, type_args, args, resolved, node) = expr
         && *index == target
         && type_args.is_empty()
@@ -3196,7 +3383,7 @@ fn initializer_root_write(
     spec: &InitializerRootSpec,
     expr: &vm::Expr,
 ) -> Option<(u16, RootWriteEvent)> {
-    let args = initializer_call_args(expr, spec.root_write)?;
+    let args = exact_call_args(expr, spec.root_write)?;
     let [vm::Expr::Var(carrier), _, _, _] = args else {
         return None;
     };
@@ -3204,7 +3391,7 @@ fn initializer_root_write(
     Some((*carrier, event))
 }
 
-fn initializer_direct_root_write(
+fn initializer_direct_root_event(
     spec: &InitializerRootSpec,
     stmt: &vm::Stmt,
 ) -> Option<(u16, RootWriteEvent)> {
@@ -3214,14 +3401,14 @@ fn initializer_direct_root_write(
         | vm::Stmt::Expr { expr, .. } => expr,
         _ => return None,
     };
-    initializer_root_write(spec, expr)
+    initializer_root_write(spec, expr).or_else(|| root_clear_event(spec.root_clear, expr))
 }
 
 fn initializer_has_call(stmts: &[vm::Stmt], tail: &vm::Expr, target: u16) -> bool {
     let mut found = false;
     let mut visit_stmt = |_: &vm::Stmt| {};
     let mut visit = |expr: &vm::Expr| {
-        if initializer_call_args(expr, target).is_some() {
+        if exact_call_args(expr, target).is_some() {
             found = true;
         }
     };
@@ -3296,13 +3483,13 @@ fn initializer_record<'a>(
     let mut fields = Vec::new();
     let mut current = expr;
     loop {
-        if let Some(args) = initializer_call_args(current, spec.set) {
+        if let Some(args) = exact_call_args(current, spec.set) {
             let [previous, vm::Expr::String(key), value] = args else {
                 return None;
             };
             fields.push((key.as_str(), value));
             current = previous;
-        } else if initializer_call_args(current, spec.map_new).is_some_and(|args| args.is_empty()) {
+        } else if exact_call_args(current, spec.map_new).is_some_and(|args| args.is_empty()) {
             return Some(fields);
         } else {
             return None;
@@ -3469,7 +3656,7 @@ fn initializer_root_witness(
     {
         let mut visit_stmt = |_: &vm::Stmt| {};
         let mut visit = |expr: &vm::Expr| {
-            if let Some(args) = initializer_call_args(expr, spec.node_publish)
+            if let Some(args) = exact_call_args(expr, spec.node_publish)
                 && let Some(publisher) = initializer_publisher(args)
             {
                 publishers.push(publisher);
@@ -3572,7 +3759,7 @@ fn initializer_root_witness(
     let mut common_clears = Vec::new();
     let mut discarded_temp = None;
     for stmt in &list[owner_index + 1..] {
-        let Some((write_carrier, event)) = initializer_direct_root_write(spec, stmt) else {
+        let Some((write_carrier, event)) = initializer_direct_root_event(spec, stmt) else {
             continue;
         };
         if write_carrier != carrier || event.frame != frame {
@@ -3713,6 +3900,7 @@ const IRW_UNDEFINED: u16 = 74;
 const IRW_MAP_NEW: u16 = 75;
 const IRW_SET: u16 = 76;
 const IRW_OTHER: u16 = 77;
+const IRW_ROOT_CLEAR: u16 = 78;
 const IRW_PUBLISHED: u16 = 301;
 const IRW_THROWN: u16 = 302;
 const IRW_SCRUTINEE: u16 = 303;
@@ -3737,6 +3925,7 @@ fn irw_spec() -> InitializerRootSpec {
         type_error: IRW_TYPE_ERROR,
         node_publish: IRW_PUBLISH,
         root_write: IRW_ROOT_WRITE,
+        root_clear: None,
         undefined: IRW_UNDEFINED,
         map_new: IRW_MAP_NEW,
         set: IRW_SET,
@@ -4120,6 +4309,82 @@ fn primitive_key151_initializer_retirement_witness_controls() {
     let error = initializer_root_witness(&irw_program(&base, unknown_clear), &spec)
         .expect_err("an unknown value shape is not a clear");
     assert!(error.contains("unknown"), "{error}");
+}
+
+#[test]
+fn primitive_key151_initializer_root_clear_phase_controls() {
+    let spec = InitializerRootSpec {
+        root_clear: Some(IRW_ROOT_CLEAR),
+        ..irw_spec()
+    };
+    let plan = irw_plan();
+    let clear = |carrier, frame, entry| {
+        irw_let(
+            IRW_ACK,
+            irw_call(
+                IRW_ROOT_CLEAR,
+                root_clear_control_args(carrier, frame, entry),
+            ),
+        )
+    };
+    let common_except_publication = || {
+        let mut post = irw_post(&plan, true, &[]);
+        for entry in [plan.copy_entry, plan.discarded_entry] {
+            post.push(clear(IRW_CARRIER, IRW_FRAME, entry));
+        }
+        post
+    };
+    let mut common = common_except_publication();
+    common.push(clear(IRW_CARRIER, IRW_FRAME, plan.publish_entry));
+    let witness = initializer_root_witness(&irw_program(&plan, common), &spec)
+        .expect("canonical clear shape");
+    assert_initializer_roots_retired(&witness).expect("common canonical clears retire owned roots");
+
+    let good_publication = || clear(IRW_CARRIER, IRW_FRAME, plan.publish_entry);
+    for bad in [
+        clear(IRW_CARRIER + 1, IRW_FRAME, plan.publish_entry),
+        clear(IRW_CARRIER, IRW_FRAME + 1, plan.publish_entry),
+        irw_let(
+            IRW_ACK,
+            irw_call(
+                IRW_OTHER,
+                root_clear_control_args(IRW_CARRIER, IRW_FRAME, plan.publish_entry),
+            ),
+        ),
+        irw_let(
+            IRW_ACK,
+            irw_call(
+                IRW_ROOT_CLEAR,
+                vec![
+                    irw_var(IRW_CARRIER),
+                    irw_var(IRW_FRAME),
+                    irw_var(plan.output),
+                ],
+            ),
+        ),
+        crw_gate(vec![good_publication()]),
+    ] {
+        let mut post = common_except_publication();
+        post.push(bad);
+        let error = irw_reject(&irw_program(&plan, post), &spec);
+        assert!(
+            error.starts_with("KNOWN_THROW_DECL_ROOTS_NOT_RETIRED"),
+            "{error}"
+        );
+        assert!(
+            error.contains("fresh_key_publication slot 103 entry 21"),
+            "{error}"
+        );
+    }
+
+    // The earlier pending-payload oracle wins even when publication is missing.
+    let mut pending_cleared = common_except_publication();
+    pending_cleared.push(clear(IRW_CARRIER, IRW_FRAME, plan.pending_entry));
+    let error = irw_reject(&irw_program(&plan, pending_cleared), &spec);
+    assert!(
+        error.starts_with("INITIALIZER_PENDING_ROOT_CLEARED"),
+        "{error}"
+    );
 }
 
 // ---------------------------------------------------------------------------
