@@ -582,8 +582,11 @@ impl ZeroArgCollect {
         }
 
         // Bind the sealed operation to the checked site record before marking.
-        // Emission consumes this site's call, so a forged draft may not keep a
-        // different `collect_call` while passing the site validation below.
+        // Emission consumes only this site's call, so the AST re-read above is
+        // the one semantic proof from source to emission: the site must carry
+        // exactly the re-read operation, callee, single literal argument,
+        // roots and paired host call. Each comparison runs here, in plan
+        // order, so a forged draft is refused by the nearest check.
         let site = draft
             .sites
             .get(self.collect_site as usize)
@@ -600,6 +603,92 @@ impl ZeroArgCollect {
                     },
                 )
             })?;
+        if site.decision != SiteDecision::Admit(BuiltinOp::CollectGarbageCollect) {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                collect_span,
+                PlanErrorKind::ShapeMismatch {
+                    ast_shape: "collectgarbage('collect') operation".into(),
+                    plan_shape: format!("{:?}", site.decision),
+                },
+            ));
+        }
+        if site.origin != SiteOrigin::CallStatement {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                collect_span,
+                PlanErrorKind::ShapeMismatch {
+                    ast_shape: "collectgarbage('collect') call statement".into(),
+                    plan_shape: format!("{:?}", site.origin),
+                },
+            ));
+        }
+        if site.span != collect_span {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                collect_span,
+                PlanErrorKind::ShapeMismatch {
+                    ast_shape: format!("collect call {collect_span:?}"),
+                    plan_shape: format!("site call {:?}", site.span),
+                },
+            ));
+        }
+        if site.callee_span != callee_span {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                collect_span,
+                PlanErrorKind::ShapeMismatch {
+                    ast_shape: format!("collect callee name {callee_span:?}"),
+                    plan_shape: format!("site callee name {:?}", site.callee_span),
+                },
+            ));
+        }
+        let expected_callee = ExprPlan::GlobalName {
+            span: callee_span,
+            name: "collectgarbage".to_string(),
+        };
+        if site.callee != expected_callee {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                collect_span,
+                PlanErrorKind::ShapeMismatch {
+                    ast_shape: "collectgarbage('collect') callee".into(),
+                    plan_shape: format!("{:?}", site.callee),
+                },
+            ));
+        }
+        let expected_args = [ExprPlan::String {
+            span: arg_span,
+            value: "collect".to_string(),
+        }];
+        if site.args.as_slice() != expected_args {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                collect_span,
+                PlanErrorKind::ShapeMismatch {
+                    ast_shape: "collectgarbage('collect') argument".into(),
+                    plan_shape: format!("{:?}", site.args),
+                },
+            ));
+        }
+        if site.roots != self.roots {
+            let kind = site.roots.iter().find(|root| !live.contains(root)).map_or(
+                PlanErrorKind::WrongRoots {
+                    site: self.collect_site,
+                },
+                |binding| PlanErrorKind::RootNotLive {
+                    site: self.collect_site,
+                    binding: *binding,
+                },
+            );
+            return Err(error(unit, Phase::Validate, self.call_span, kind));
+        }
         if site.call != self.collect_call {
             return Err(error(
                 unit,
@@ -911,6 +1000,71 @@ pub(crate) fn seal_with_stale_root<'u>(
     if let CallablePlan::ZeroArgCollect(plan) = &mut callable {
         plan.roots = draft.sites[site].roots.clone();
     }
+    validate(unit, catalog, profile, draft, callable)
+}
+
+/// Test-only draft mutation: keep every shape, root and ledger gate, but
+/// relabel the checked site's decision as the count mode while the child
+/// statement still spells `collectgarbage('collect')`. The seal's own AST
+/// re-read must refuse the operation mismatch before the shared site pass.
+#[cfg(test)]
+pub(crate) fn seal_with_forged_site_operation<'u>(
+    unit: &'u Unit<'u>,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+) -> Result<PlannedUnit, PlanError> {
+    let (mut draft, callable) = build(unit, catalog, profile)?;
+    let collect_site = match &callable {
+        CallablePlan::ZeroArgCollect(plan) => plan.collect_site,
+        _ => unreachable!("this seal only builds one callable kind"),
+    };
+    draft.sites[collect_site as usize].decision =
+        SiteDecision::Admit(BuiltinOp::CollectGarbageCount);
+    validate(unit, catalog, profile, draft, callable)
+}
+
+/// Test-only draft mutation: keep the decision, spans and ledger intact but
+/// change the checked site's callee name. The AST re-read still proves the
+/// `collectgarbage` use, so the seal must refuse the forged callee itself.
+#[cfg(test)]
+pub(crate) fn seal_with_forged_site_callee<'u>(
+    unit: &'u Unit<'u>,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+) -> Result<PlannedUnit, PlanError> {
+    let (mut draft, callable) = build(unit, catalog, profile)?;
+    let collect_site = match &callable {
+        CallablePlan::ZeroArgCollect(plan) => plan.collect_site,
+        _ => unreachable!("this seal only builds one callable kind"),
+    };
+    let site = &mut draft.sites[collect_site as usize];
+    site.callee = ExprPlan::GlobalName {
+        span: site.callee_span,
+        name: "rawlen".to_string(),
+    };
+    validate(unit, catalog, profile, draft, callable)
+}
+
+/// Test-only draft mutation: keep the callee, spans and ledger intact but
+/// change the checked site's single literal argument to the count mode. The
+/// seal must compare the argument against its own re-read AST literal.
+#[cfg(test)]
+pub(crate) fn seal_with_forged_site_argument<'u>(
+    unit: &'u Unit<'u>,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+) -> Result<PlannedUnit, PlanError> {
+    let (mut draft, callable) = build(unit, catalog, profile)?;
+    let collect_site = match &callable {
+        CallablePlan::ZeroArgCollect(plan) => plan.collect_site,
+        _ => unreachable!("this seal only builds one callable kind"),
+    };
+    let site = &mut draft.sites[collect_site as usize];
+    let arg_span = site.args[0].span();
+    site.args[0] = ExprPlan::String {
+        span: arg_span,
+        value: "count".to_string(),
+    };
     validate(unit, catalog, profile, draft, callable)
 }
 

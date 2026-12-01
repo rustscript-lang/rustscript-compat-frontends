@@ -828,6 +828,25 @@ return sweep()
             "[Float(41.0)]",
         );
 
+        // The same admitted shape with exactly the frozen sixteen caller
+        // tables also runs through the real strict `.lua` file entry, so the
+        // full packet width is exercised by production execution, not only by
+        // the planner-width assertion.
+        let mut sixteen = String::new();
+        for index in 0..16 {
+            sixteen.push_str(&format!("local t{index} = {{}}\n"));
+        }
+        sixteen.push_str(
+            "local function sweep()\n  collectgarbage('collect')\n  return 41\nend\nreturn sweep()\n",
+        );
+        let sixteen_path = control_file("zero-arg-collect-value-sixteen.lua", sixteen.as_bytes());
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(sixteen_path);
+            }),
+            "[Float(41.0)]",
+        );
+
         // A nominated lexical function may carry a builtin spelling: the
         // terminal direct zero-argument call is the proof, so `rawlen` here is
         // a nominal name and not a shadowed builtin use.

@@ -6761,6 +6761,81 @@ fn strict_zero_arg_collect_value_call_reproves_caller_roots_at_seal() {
     );
     let unit = analyzed(&source);
     let sealed = plan::seal_source(&source, &catalog()).expect("control seals");
+    let collect_start = span_of(&source, "collectgarbage('collect')");
+    let collect_end = collect_start + u32::try_from("collectgarbage('collect')".len()).unwrap();
+
+    // The operation proof is the first thing the re-read associates with the
+    // checked site. A site relabelled as the count mode while the child
+    // statement still spells `collectgarbage('collect')` must be refused at
+    // the whole collect span by the seal itself, not deferred to the shared
+    // site pass.
+    let error = plan::zero_arg_collect::seal_with_forged_site_operation(
+        &unit,
+        &catalog(),
+        profile(),
+    )
+    .expect_err("a forged site operation must not reach emission");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (collect_start, collect_end),
+        "the operation refusal must name the re-read collect span: {error}"
+    );
+    assert!(
+        matches!(
+            &error.kind,
+            PlanErrorKind::ShapeMismatch { ast_shape, .. }
+                if ast_shape == "collectgarbage('collect') operation"
+        ),
+        "{error}"
+    );
+
+    // The callee evidence is separate: the site still claims the collect
+    // decision and the right span, but its callee name was forged. The seal's
+    // re-read of the unshadowed `collectgarbage` use must reject it.
+    let error = plan::zero_arg_collect::seal_with_forged_site_callee(
+        &unit,
+        &catalog(),
+        profile(),
+    )
+    .expect_err("a forged site callee must not reach emission");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (collect_start, collect_end),
+        "the callee refusal must name the re-read collect span: {error}"
+    );
+    assert!(
+        matches!(
+            &error.kind,
+            PlanErrorKind::ShapeMismatch { ast_shape, .. }
+                if ast_shape == "collectgarbage('collect') callee"
+        ),
+        "{error}"
+    );
+
+    // The single literal argument is separate again: same operation, same
+    // callee, but the site's argument value was forged to the count mode.
+    let error = plan::zero_arg_collect::seal_with_forged_site_argument(
+        &unit,
+        &catalog(),
+        profile(),
+    )
+    .expect_err("a forged site argument must not reach emission");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (collect_start, collect_end),
+        "the argument refusal must name the re-read collect span: {error}"
+    );
+    assert!(
+        matches!(
+            &error.kind,
+            PlanErrorKind::ShapeMismatch { ast_shape, .. }
+                if ast_shape == "collectgarbage('collect') argument"
+        ),
+        "{error}"
+    );
 
     // The sealed plan and the checked site must name one collect operation.
     // Point the plan field at the caller's last host call while the site record

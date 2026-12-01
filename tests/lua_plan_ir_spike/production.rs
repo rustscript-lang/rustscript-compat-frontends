@@ -784,24 +784,45 @@ return sweep()
     // and saved edge records: no root is installed and no collection is run.
     // `slot_generation` proves the handle still names the same table node.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum EdgeRecord {
+        /// No record exists for the key at all.
+        Missing,
+        /// The record exists but its value is not a table slot.
+        NonTable,
+        /// The record names a slot whose generation is already gone.
+        DeadTable { slot: u32 },
+        /// The record names a live table slot and its exact generation.
+        Table { slot: u32, generation: u32 },
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct CallerGraph {
-        child: Option<(u32, u32)>,
-        orphan: Option<(u32, u32)>,
+        child: EdgeRecord,
+        orphan: EdgeRecord,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct ObservedGraph {
         root_live: bool,
         weak_live: bool,
-        child: Option<(u32, u32)>,
-        orphan: Option<(u32, u32)>,
+        child: EdgeRecord,
+        orphan: EdgeRecord,
     }
 
-    fn identity(heap: &crate::heap::LuaHeap, slot: Option<u32>) -> Option<(u32, u32)> {
-        slot.and_then(|slot| {
-            heap.slot_generation(slot)
-                .map(|generation| (slot, generation))
-        })
+    fn edge_record(
+        heap: &crate::heap::LuaHeap,
+        watch: Option<crate::heap::SavedEdgeWatch>,
+    ) -> EdgeRecord {
+        let Some(watch) = watch else {
+            return EdgeRecord::Missing;
+        };
+        match watch.value_slot {
+            None => EdgeRecord::NonTable,
+            Some(slot) => match heap.slot_generation(slot) {
+                Some(generation) => EdgeRecord::Table { slot, generation },
+                None => EdgeRecord::DeadTable { slot },
+            },
+        }
     }
 
     fn discover(vm: &mut vm::Vm) -> (CallerGraph, crate::heap::TableRef, crate::heap::TableRef) {
@@ -827,18 +848,9 @@ return sweep()
             .copied()
             .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some())
             .expect("weak owner table with its orphan entry");
-        let child =
-            crate::heap::utf8_edge_watch(&host, root, "child").and_then(|edge| edge.value_slot);
-        let orphan =
-            crate::heap::number_edge_watch(&host, weak, 1.0).and_then(|edge| edge.value_slot);
-        (
-            CallerGraph {
-                child: identity(heap, child),
-                orphan: identity(heap, orphan),
-            },
-            root,
-            weak,
-        )
+        let child = edge_record(heap, crate::heap::utf8_edge_watch(&host, root, "child"));
+        let orphan = edge_record(heap, crate::heap::number_edge_watch(&host, weak, 1.0));
+        (CallerGraph { child, orphan }, root, weak)
     }
 
     fn observe(
@@ -853,15 +865,13 @@ return sweep()
         let live = |table: crate::heap::TableRef| {
             heap.slot_generation(table.slot()) == Some(table.generation())
         };
-        let child =
-            crate::heap::utf8_edge_watch(&host, root, "child").and_then(|edge| edge.value_slot);
-        let orphan =
-            crate::heap::number_edge_watch(&host, weak, 1.0).and_then(|edge| edge.value_slot);
+        let child = edge_record(heap, crate::heap::utf8_edge_watch(&host, root, "child"));
+        let orphan = edge_record(heap, crate::heap::number_edge_watch(&host, weak, 1.0));
         ObservedGraph {
             root_live: live(root),
             weak_live: live(weak),
-            child: identity(heap, child),
-            orphan: identity(heap, orphan),
+            child,
+            orphan,
         }
     }
 
@@ -887,12 +897,26 @@ return sweep()
         "before the real child call",
     );
     let (enabled_before, enabled_root, enabled_weak) = discover(&mut enabled);
+    let (orphan_slot, orphan_generation) = match enabled_before.orphan {
+        EdgeRecord::Table { slot, generation } => (slot, generation),
+        other => panic!("the weak orphan starts as a table: {other:?}"),
+    };
     step_until(
         &mut enabled,
         |vm| vm.call_depth() == 0 && vm.ip() == finish_ip,
         "after the real child call",
     );
     let enabled_after = observe(&mut enabled, enabled_root, enabled_weak);
+    assert!(
+        matches!(enabled_before.child, EdgeRecord::Table { .. }),
+        "the strong child slot/generation exists before the call: {:?}",
+        enabled_before.child
+    );
+    assert!(
+        matches!(enabled_before.orphan, EdgeRecord::Table { .. }),
+        "the weak orphan slot/generation exists before the call: {:?}",
+        enabled_before.orphan
+    );
     assert!(
         enabled_after.root_live,
         "the caller root keeps its exact identity"
@@ -906,17 +930,49 @@ return sweep()
         "the strong child keeps its exact slot and generation through the child call"
     );
     assert!(
-        enabled_before.orphan.is_some(),
-        "the weak orphan starts live"
+        matches!(enabled_after.child, EdgeRecord::Table { .. }),
+        "the strong child is still a live table record: {:?}",
+        enabled_after.child
     );
     assert_eq!(
-        enabled_after.orphan, None,
-        "weak[1] is cleared before the caller's scalar return"
+        enabled_after.orphan,
+        EdgeRecord::NonTable,
+        "weak[1] survives only as the runtime's cleared gap, never as the original table: {:?}",
+        enabled_after.orphan
     );
+    // The cleared weak entry keeps a cursor-gap record so `next` can continue,
+    // but its original table target is gone. That is distinct from a record
+    // that merely holds a non-table guest scalar: this value was a table
+    // before the call, and its exact slot/generation no longer exists.
+    {
+        use crate::heap::LuaHeap;
+        let host = enabled.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        assert_ne!(
+            heap.slot_generation(orphan_slot),
+            Some(orphan_generation),
+            "the original orphan table slot/generation is actually gone"
+        );
+    }
 
     enabled.clear_fuel();
     assert_eq!(enabled.run().unwrap(), VmStatus::Halted);
     assert_eq!(enabled.stack(), &[Value::Float(41.0)]);
+    let at_halt = observe(&mut enabled, enabled_root, enabled_weak);
+    assert!(
+        at_halt.root_live && at_halt.weak_live,
+        "the rooted caller tables keep their identity at Halt"
+    );
+    assert_eq!(
+        at_halt.child, enabled_before.child,
+        "the strong child keeps its exact slot and generation at Halt"
+    );
+    assert_eq!(
+        at_halt.orphan,
+        EdgeRecord::NonTable,
+        "the weak orphan remains gone at Halt: {:?}",
+        at_halt.orphan
+    );
     let (enabled_stats, enabled_meter, _) = crate::host_owner::snapshot(&mut enabled);
     // One collection marked exactly the four caller tables: the rooted graph
     // (root, strong child, weak owner and its mode) survived, while the
@@ -953,6 +1009,16 @@ return sweep()
         disabled_after.weak_live,
         "the weak owner identity is unchanged"
     );
+    assert!(
+        matches!(disabled_before.child, EdgeRecord::Table { .. }),
+        "the strong child slot/generation exists before the disabled call: {:?}",
+        disabled_before.child
+    );
+    assert!(
+        matches!(disabled_before.orphan, EdgeRecord::Table { .. }),
+        "the weak orphan slot/generation exists before the disabled call: {:?}",
+        disabled_before.orphan
+    );
     assert_eq!(
         disabled_before.child, disabled_after.child,
         "the strong child keeps its exact slot and generation"
@@ -962,8 +1028,9 @@ return sweep()
         "the original weak entry and its table identity are retained"
     );
     assert!(
-        disabled_after.orphan.is_some(),
-        "the original weak entry is still present when embedding collection is disabled"
+        matches!(disabled_after.orphan, EdgeRecord::Table { .. }),
+        "the original weak entry is still a live table record when embedding collection is disabled: {:?}",
+        disabled_after.orphan
     );
     disabled.clear_fuel();
     assert_eq!(disabled.run().unwrap(), VmStatus::Halted);
