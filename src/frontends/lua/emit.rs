@@ -854,9 +854,10 @@ impl<'a> Emitter<'a> {
         let read_line = self.line(plan.read_span)?;
         let read_stmt = bind(staged, None, read, read_line);
 
-        // One internal root argument. When the staged table is nonnil it is
-        // appended to the lexical packet; nil appends nothing and never skips
-        // the collecting child.
+        // One internal root argument. The staged table is appended only when it
+        // is nonnil; nil appends nothing and never skips the collecting child.
+        // The seal carries no production switch: the conditional append and
+        // the read-before-child order are the only emitted form.
         let result = self
             .builder
             .alloc_local_named("$lua.pending.marker")
@@ -866,16 +867,12 @@ impl<'a> Emitter<'a> {
             .iter()
             .map(|binding| Ok(Expr::Var(self.binding_slot(*binding)?)))
             .collect::<Result<Vec<_>, EmitError>>()?;
-        let packet = if plan.staged_root && !plan.read_after_child {
-            let mut with_staged = base.clone();
-            with_staged.push(Expr::Var(staged));
-            Expr::IfElse {
-                condition: Box::new(Expr::Eq(Box::new(Expr::Var(staged)), Box::new(Expr::Null))),
-                then_expr: Box::new(pack_array(base)),
-                else_expr: Box::new(pack_array(with_staged)),
-            }
-        } else {
-            pack_array(base)
+        let mut with_staged = base.clone();
+        with_staged.push(Expr::Var(staged));
+        let packet = Expr::IfElse {
+            condition: Box::new(Expr::Eq(Box::new(Expr::Var(staged)), Box::new(Expr::Null))),
+            then_expr: Box::new(pack_array(base)),
+            else_expr: Box::new(pack_array(with_staged)),
         };
         let child_stmt = bind(
             result,
@@ -883,16 +880,8 @@ impl<'a> Emitter<'a> {
             Expr::LocalCall(lexical, vec![], vec![packet], None),
             line,
         );
-
-        // Production stages the read first. The reverse control evaluates the
-        // child first so the later read observes an already-cleared weak entry.
-        if plan.read_after_child {
-            self.stmts.push(child_stmt);
-            self.stmts.push(read_stmt);
-        } else {
-            self.stmts.push(read_stmt);
-            self.stmts.push(child_stmt);
-        }
+        self.stmts.push(read_stmt);
+        self.stmts.push(child_stmt);
         // The staged read and the child call are one instruction each.
         self.instructions += 2;
 

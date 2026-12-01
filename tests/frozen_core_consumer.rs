@@ -966,6 +966,34 @@ end
             }
         }
 
+        // The ordered prefix proof also refuses a computed weak key and a mode
+        // write that the install cannot observe. Both reach the ordinary Plan
+        // refusal through the real file entry with no stdout.
+        for (name, prefix) in [
+            (
+                "pending-table-indirect-key.lua",
+                "local weak = {}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\ndo\n  local target = {}\n  weak[1] = target\n  local key = 1\n  weak[key] = {}\nend\n",
+            ),
+            (
+                "pending-table-mode-after-install.lua",
+                "local weak = {}\nlocal mode = {}\nsetmetatable(weak, mode)\nmode.__mode = 'v'\ndo\n  local target = {}\n  weak[1] = target\nend\n",
+            ),
+        ] {
+            let source = format!("{prefix}{}", suffix("sweep()"));
+            let path = control_file(name, source.as_bytes());
+            let refused = run_cli(|command| {
+                command.arg(path);
+            });
+            assert!(!refused.status.success(), "{name} was accepted");
+            assert!(refused.stdout.is_empty(), "{name}: {}", refused.stdout);
+            assert!(
+                refused.stderr.contains("Plan refusal")
+                    && refused.stderr.contains("UnsupportedStatement"),
+                "{name}: {}",
+                refused.stderr
+            );
+        }
+
         // The old, unextended zero-argument path still runs its full sixteen
         // lexical roots through the same production file entry.
         let mut sixteen = String::new();

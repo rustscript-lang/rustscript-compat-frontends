@@ -1453,6 +1453,30 @@ return 41
             "the consumer holds the retained staged table before set_metatable"
         );
     }
+    // The real consumer's operand stack top is the exact staged table followed
+    // by the child call's actual nil result.
+    {
+        use crate::heap::{GuestClass, LuaHeap};
+        let stack = enabled.stack().to_vec();
+        assert!(stack.len() >= 2, "consumer operand stack: {stack:?}");
+        let staged_operand = &stack[stack.len() - 2];
+        let child_operand = &stack[stack.len() - 1];
+        let host = enabled.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        match heap.guest_class(staged_operand) {
+            GuestClass::Table(table) => assert_eq!(
+                (table.slot(), table.generation()),
+                (target.slot(), target.generation()),
+                "the first consumer operand is the original issued table"
+            ),
+            other => panic!("the first consumer operand is not a table: {other:?}"),
+        }
+        assert_eq!(
+            *child_operand,
+            Value::Null,
+            "the second consumer operand is the child call's real nil result"
+        );
+    }
     // Nothing the seal staged remains in the second source collection's own
     // packet: that site re-derives the lexical roots only.
     let second_roots = sealed
@@ -1509,6 +1533,147 @@ return 41
         let heap = host.scope_state::<LuaHeap>().expect("owner heap");
         let later = heap.number_value(weak, 1.0).expect("later read");
         assert_eq!(later, Value::Null, "the later read branch sees nil");
+    }
+
+    // Nil branch: at the pause just before the private read, clear only the
+    // specified weak entry. The reader returns nil, the child still executes
+    // its real CallValue and ordinary collection over a two-wide lexical
+    // packet, the frame returns to baseline, and the original set_metatable
+    // reports its ordinary nil-owner argument error.
+    {
+        let mut nil_vm = bind_owner(program.clone(), crate::host_owner::Collection::Enabled);
+        nil_vm.set_fuel_check_interval(1).unwrap();
+        step_until(
+            &mut nil_vm,
+            |vm| vm.call_depth() == 0 && vm.ip() == reads[0].0,
+            "before private read",
+        );
+        let (nweak, ntarget, nchild, norphan) = discover(&mut nil_vm);
+        {
+            use crate::heap::LuaHeap;
+            let mut host = nil_vm.host_context();
+            let heap = host.scope_state_mut::<LuaHeap>().expect("owner heap");
+            heap.clear_number_edge(nweak, 1.0)
+                .expect("clear the specified weak entry");
+        }
+        assert_eq!(
+            weak_value(&mut nil_vm, nweak, 1.0),
+            Ok(Value::Null),
+            "the paused reader now sees an exact nil weak entry"
+        );
+        step_until(
+            &mut nil_vm,
+            |vm| vm.call_depth() == 0 && vm.ip() == callvalue_ip,
+            "child packet after nil read",
+        );
+        {
+            let stack = nil_vm.stack();
+            let packet = stack.last().expect("child packet operand");
+            let width = match packet {
+                Value::Array(values) => values.len(),
+                other => panic!("child packet is not a packed array: {other:?}"),
+            };
+            assert_eq!(width, 2, "the nil staged read appends no root");
+        }
+        step_until(
+            &mut nil_vm,
+            |vm| vm.call_depth() == 0 && vm.ip() == consumer_ip,
+            "nil branch consumer pause",
+        );
+        let nil_stats = crate::host_owner::snapshot(&mut nil_vm).0;
+        assert_eq!(nil_stats.collections, 1, "the child collection ran once");
+        assert_eq!(nil_stats.peak_roots, 2, "weak and mode only");
+        assert_eq!(
+            nil_stats.live_roots, 0,
+            "the child frame is back at baseline"
+        );
+        assert_eq!(nil_stats.last_marked, 2, "weak and mode were marked");
+        nil_vm.clear_fuel();
+        let error = nil_vm
+            .run()
+            .expect_err("the nil owner must reach the original consumer error");
+        assert!(
+            matches!(error, vm::VmError::HostError(ref message)
+                if message.contains("metatable owner is not a live Lua table")),
+            "{error}"
+        );
+        let _ = (ntarget, nchild, norphan);
+    }
+
+    // Reverse control through the already integrated `return sweep()` path:
+    // the same weak graph collects before any lookup. After the real
+    // collection, every original weak entry reads exact nil and the issued
+    // target, strong child and independent orphan generations are gone.
+    {
+        let prefix = &source[..source
+            .find("local function sweep()")
+            .expect("prefix boundary")];
+        let reverse_source = format!(
+            "{prefix}local function sweep()\n  collectgarbage('collect')\n  return 41\nend\nreturn sweep()\n"
+        );
+        let reverse_program = super::compile_source(&reverse_source);
+        let reverse_code = super::decode_vmbc(&reverse_program.code);
+        let reverse_call = reverse_code
+            .iter()
+            .filter(|(_, op, _)| *op == OpCode::CallValue)
+            .map(|(ip, ..)| ip)
+            .collect::<Vec<_>>();
+        assert_eq!(reverse_call.len(), 1, "one zero-argument child call");
+        let reverse_call_ip = reverse_call[0];
+        let reverse_collect = reverse_code
+            .iter()
+            .filter_map(|(ip, op, args)| {
+                (*op == OpCode::Call
+                    && super::call_import(args)
+                        == super::import_index(&reverse_program, "lua_internal::collect"))
+                .then_some(ip)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reverse_collect.len(), 1, "one child collection");
+        let mut reverse_vm = bind_owner(reverse_program, crate::host_owner::Collection::Enabled);
+        reverse_vm.set_fuel_check_interval(1).unwrap();
+        step_until(
+            &mut reverse_vm,
+            |vm| vm.call_depth() == 0 && vm.ip() == *reverse_call_ip,
+            "reverse before child",
+        );
+        let (reverse_weak, reverse_target, reverse_child, reverse_orphan) =
+            discover(&mut reverse_vm);
+        let reverse_target_generation = reverse_target.generation();
+        let reverse_child_generation = reverse_child.generation();
+        let reverse_orphan_generation = reverse_orphan.generation();
+        reverse_vm.clear_fuel();
+        assert_eq!(reverse_vm.run().unwrap(), VmStatus::Halted);
+        assert_eq!(reverse_vm.stack(), &[Value::Float(41.0)]);
+        let reverse_stats = crate::host_owner::snapshot(&mut reverse_vm).0;
+        assert_eq!(reverse_stats.collections, 1, "the child collection ran");
+        for key in [1.0, 2.0, 3.0] {
+            assert_eq!(
+                weak_value(&mut reverse_vm, reverse_weak, key),
+                Ok(Value::Null),
+                "reverse control weak[{key}] reads exact nil"
+            );
+        }
+        {
+            use crate::heap::LuaHeap;
+            let host = reverse_vm.host_context();
+            let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+            assert_ne!(
+                heap.slot_generation(reverse_target.slot()),
+                Some(reverse_target_generation),
+                "the reverse control retires the issued target"
+            );
+            assert_ne!(
+                heap.slot_generation(reverse_child.slot()),
+                Some(reverse_child_generation),
+                "the reverse control retires the strong child"
+            );
+            assert_ne!(
+                heap.slot_generation(reverse_orphan.slot()),
+                Some(reverse_orphan_generation),
+                "the reverse control retires the independent orphan"
+            );
+        }
     }
 
     // With embedding collection disabled the target, strong child and orphan

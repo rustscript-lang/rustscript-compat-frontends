@@ -6894,6 +6894,16 @@ fn pending_table_source(child_arg: &str) -> String {
     )
 }
 
+const PENDING_TABLE_SUFFIX: &str = "\
+local function sweep()
+  collectgarbage('collect')
+  return nil
+end
+setmetatable(rawget(weak, 1), sweep())
+collectgarbage('collect')
+return 41
+";
+
 #[test]
 fn strict_pending_table_argument_reproves_packet_and_suffix() {
 
@@ -7056,10 +7066,102 @@ fn strict_pending_table_argument_reproves_packet_and_suffix() {
         assert_eq!(error.kind, expected, "{name}: {error}");
     }
 
+    // Business near misses for the ordered prefix proof. Each source used to
+    // seal because only direct literal key-one writes and any `__mode` write
+    // next to any `setmetatable` were counted. The exact bytes at the refusal
+    // span are asserted so a wider or shifted gate cannot pass silently.
+    let business_refusals = [
+        (
+            "indirect overlapping key",
+            "local weak = {}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\ndo\n  local target = {}\n  weak[1] = target\n  local key = 1\n  weak[key] = {}\nend\n".to_string(),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "pending-table write key is not a literal",
+            },
+            "key",
+        ),
+        (
+            "constructor implicit list key",
+            "local weak = {1}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\ndo\n  local target = {}\n  weak[1] = target\nend\n".to_string(),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "pending-table owner constructor has unproven keys",
+            },
+            "{1}",
+        ),
+        (
+            "mode written after the install",
+            "local weak = {}\nlocal mode = {}\nsetmetatable(weak, mode)\nmode.__mode = 'v'\ndo\n  local target = {}\n  weak[1] = target\nend\n".to_string(),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "pending-table mode is written after the metatable install",
+            },
+            "mode.__mode",
+        ),
+        (
+            "final metatable is not weak",
+            "local weak = {}\nlocal mode = {}\nlocal other = {}\nmode.__mode = 'v'\nsetmetatable(weak, other)\ndo\n  local target = {}\n  weak[1] = target\nend\n".to_string(),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "pending-table owner is not a weak-value table",
+            },
+            "setmetatable",
+        ),
+    ];
+    for (name, prefix, expected, needle) in business_refusals {
+        let source = format!("{prefix}{PENDING_TABLE_SUFFIX}");
+        let error = plan::seal_source(&source, &catalog())
+            .err()
+            .unwrap_or_else(|| panic!("{name}: the source was sealed"));
+        assert_eq!(error.phase, Phase::Plan, "{name}: {error}");
+        assert_eq!(error.kind, expected, "{name}: {error}");
+        assert_eq!(
+            &source[error.span.start as usize..error.span.end as usize],
+            needle,
+            "{name}: refusal span drifted: {error}"
+        );
+    }
+
+    // Same spans, different fact: only Validate's drafted-prefix comparison
+    // sees that the drafted value names the mode table. The AST proof and
+    // node-shape walk still match, so no earlier gate may claim this refusal.
+    let unit = analyzed(&standard);
+    let error = plan::pending_table_argument::seal_with_swapped_staged_value(
+        &unit,
+        &catalog(),
+        profile(),
+    )
+    .expect_err("a same-span binding swap must not seal");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert!(
+        matches!(error.kind, PlanErrorKind::ShapeMismatch { .. }),
+        "{error}"
+    );
+    assert_eq!(
+        &standard[error.span.start as usize..error.span.end as usize],
+        "weak[1]",
+        "{error}"
+    );
+
+    // A second same-span mutation changes the emitted install's first operand.
+    // The catalog, site record and node shape still agree, so the semantic
+    // prefix comparison is the only gate that can bind it back to the owner.
+    let error = plan::pending_table_argument::seal_with_swapped_install_owner(
+        &unit,
+        &catalog(),
+        profile(),
+    )
+    .expect_err("a same-span install owner swap must not seal");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert!(
+        matches!(error.kind, PlanErrorKind::CallOwnerMismatch { .. }),
+        "{error}"
+    );
+    assert_eq!(
+        &standard[error.span.start as usize..error.span.end as usize],
+        "setmetatable(weak, mode)",
+        "{error}"
+    );
+
     // The staged read and suffix are independent of the prefix witness: a
     // forged collect decision, a stale packet root and a swapped read call are
     // all refused at Validate.
-    let unit = analyzed(&standard);
     let error = plan::pending_table_argument::seal_with_forged_site_operation(
         &unit,
         &catalog(),
@@ -7111,9 +7213,9 @@ fn strict_pending_table_argument_reproves_packet_and_suffix() {
         read_start
     );
 
-    // Test-only controls over the same sealed graph. Removing the staged root
-    // removes exactly the conditional packet append; the reverse control emits
-    // the real child call before the private read so a later read sees nil.
+    // Test-only controls over the same emitted graph. Production emission has
+    // one fixed order and one fixed conditional append, so the controls rewrite
+    // the IR in this test module; no plan field or production switch exists.
     fn call_order(ir: &vm::FrontendIr, read_name: &str) -> (usize, usize) {
         let read = ir
             .functions
@@ -7142,6 +7244,24 @@ fn strict_pending_table_argument_reproves_packet_and_suffix() {
         )
     }
 
+    fn strip_staged_append(ir: &mut vm::FrontendIr) {
+        for stmt in &mut ir.stmts {
+            let vm::Stmt::Let { expr, .. } = stmt else {
+                continue;
+            };
+            let vm::Expr::LocalCall(_, _, args, _) = expr else {
+                continue;
+            };
+            let Some(vm::Expr::IfElse { then_expr, .. }) = args.first() else {
+                continue;
+            };
+            let base = (**then_expr).clone();
+            args[0] = base;
+            return;
+        }
+        panic!("no conditional staged packet");
+    }
+
     let production = plan::seal_source(&standard, &catalog()).expect("control seals");
     let production_ir = emit::emit(&production).expect("control emits");
     let (child, staged) = call_order(
@@ -7154,13 +7274,8 @@ fn strict_pending_table_argument_reproves_packet_and_suffix() {
         "the staged table is appended conditionally"
     );
 
-    let without = plan::pending_table_argument::seal_without_staged_root(
-        &unit,
-        &catalog(),
-        profile(),
-    )
-    .expect("control without the staged root emits");
-    let without_ir = emit::emit(&without).expect("control without the staged root emits");
+    let mut without_ir = emit::emit(&production).expect("control emits");
+    strip_staged_append(&mut without_ir);
     let (child, staged) = call_order(
         &without_ir,
         plan::pending_table_argument::PENDING_READ_HOST,
@@ -7171,16 +7286,18 @@ fn strict_pending_table_argument_reproves_packet_and_suffix() {
         "without the staged root the packet has no conditional append"
     );
 
-    let reverse =
-        plan::pending_table_argument::seal_reverse_order(&unit, &catalog(), profile())
-            .expect("reverse control emits");
-    let reverse_ir = emit::emit(&reverse).expect("reverse control emits");
+    let mut reverse_ir = emit::emit(&production).expect("reverse control emits");
+    let (child, staged) = call_order(
+        &reverse_ir,
+        plan::pending_table_argument::PENDING_READ_HOST,
+    );
+    reverse_ir.stmts.swap(child, staged);
     let (child, staged) = call_order(
         &reverse_ir,
         plan::pending_table_argument::PENDING_READ_HOST,
     );
     assert!(
         child < staged,
-        "the reverse control evaluates the child before the read"
+        "the test-only reverse control evaluates the child before the read"
     );
 }
