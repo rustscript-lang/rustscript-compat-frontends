@@ -277,6 +277,10 @@ pub(super) struct Lowerer<'a> {
     helper_range_error_one: Option<u16>,
     pub(super) syntax_error_one_used: std::cell::Cell<bool>,
     helper_syntax_error_one: Option<u16>,
+    pub(super) eval_error_one_used: std::cell::Cell<bool>,
+    helper_eval_error_one: Option<u16>,
+    pub(super) reference_error_one_used: std::cell::Cell<bool>,
+    helper_reference_error_one: Option<u16>,
     pub(super) optional_errors_used: std::cell::Cell<u8>,
     utf16_bridge: Option<super::prelude::utf16_bridge::Entries>,
     uri_call: Option<u16>,
@@ -5287,6 +5291,12 @@ impl Lowerer<'_> {
         } else if reference::direct_syntax_error_one(self, call, None) {
             let helper = self.helper_syntax_error_one.expect("direct SyntaxError helper");
             Self::guest_call(helper, vec![Expr::Var(carrier), Expr::Var(vector)])
+        } else if reference::direct_eval_error_one(self, call, None) {
+            let helper = self.helper_eval_error_one.expect("direct EvalError helper");
+            Self::guest_call(helper, vec![Expr::Var(carrier), Expr::Var(vector)])
+        } else if reference::direct_reference_error_one(self, call, None) {
+            let helper = self.helper_reference_error_one.expect("direct ReferenceError helper");
+            Self::guest_call(helper, vec![Expr::Var(carrier), Expr::Var(vector)])
         } else if let Some((helper, mode)) = construct {
             Self::guest_call(helper, vec![
                 Expr::Var(carrier), Expr::Int(mode), Expr::Var(receiver), Expr::Var(vector),
@@ -5966,7 +5976,8 @@ impl Lowerer<'_> {
             reference::ConstructRoute::Error => self.lower_new_error(construct),
             reference::ConstructRoute::TypeErrorOne { call }
             | reference::ConstructRoute::RangeErrorOne { call }
-            | reference::ConstructRoute::SyntaxErrorOne { call } => {
+            | reference::ConstructRoute::SyntaxErrorOne { call }
+            | reference::ConstructRoute::OptionalErrorOne { call } => {
                 let mut result = self.lower_call_expr(&call, CallResultRooting::Temporary)?;
                 result.kind = Kind::Object;
                 Ok(result)
@@ -7393,6 +7404,10 @@ helper_construct: None,
         helper_range_error_one: None,
         syntax_error_one_used: std::cell::Cell::new(false),
         helper_syntax_error_one: None,
+        eval_error_one_used: std::cell::Cell::new(false),
+        helper_eval_error_one: None,
+        reference_error_one_used: std::cell::Cell::new(false),
+        helper_reference_error_one: None,
         optional_errors_used: std::cell::Cell::new(0),
         utf16_bridge: None,
         uri_call: None,
@@ -7920,6 +7935,10 @@ helper_construct: None,
         helper_range_error_one: None,
         syntax_error_one_used: std::cell::Cell::new(false),
         helper_syntax_error_one: None,
+        eval_error_one_used: std::cell::Cell::new(false),
+        helper_eval_error_one: None,
+        reference_error_one_used: std::cell::Cell::new(false),
+        helper_reference_error_one: None,
         optional_errors_used: std::cell::Cell::new(0),
         utf16_bridge: None,
         uri_call: None,
@@ -8347,6 +8366,26 @@ helper_construct: None,
                 probe_span,
                 &mut statements,
                 super::prelude::values::DirectTextError::Syntax,
+            )?);
+        }
+        if lower.eval_error_one_used.get() {
+            lower.helper_eval_error_one = Some(super::prelude::values::append_direct_text_error(
+                &mut lower,
+                &mut base_ir,
+                &carrier_schema,
+                probe_span,
+                &mut statements,
+                super::prelude::values::DirectTextError::Eval,
+            )?);
+        }
+        if lower.reference_error_one_used.get() {
+            lower.helper_reference_error_one = Some(super::prelude::values::append_direct_text_error(
+                &mut lower,
+                &mut base_ir,
+                &carrier_schema,
+                probe_span,
+                &mut statements,
+                super::prelude::values::DirectTextError::Reference,
             )?);
         }
         let runtime_start = heap_emitters::fresh_index(&lower, &base_ir, probe_span)?;

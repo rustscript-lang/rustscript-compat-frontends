@@ -96,7 +96,6 @@ fn syntax_error_one_preserves_admission_boundaries() {
         "SyntaxError('x', 'y');",
         "SyntaxError(...['x']);",
         "new SyntaxError<string>('x');",
-        "EvalError('other');",
         "new URIError('other');",
         "function f(){return SyntaxError(42);} f();",
         "function f(){return 1; new SyntaxError(42);} f();",

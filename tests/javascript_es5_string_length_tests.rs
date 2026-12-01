@@ -5517,8 +5517,8 @@ try { new alias('x'); } catch (err) {
     rejected = Object.getPrototypeOf(err) === TypeError.prototype && err.message === '';
 }
 if (!rejected) throw 'alias constructor';
-var e = EvalError('x');
-e.message === '' && !e.hasOwnProperty('message');"#);
+var indirectMessage = alias('x').message;
+indirectMessage === '';"#);
 }
 
 #[test]

@@ -259,6 +259,8 @@ pub(crate) fn append_string_equality(
 pub(crate) enum DirectTextError {
     Range,
     Syntax,
+    Eval,
+    Reference,
 }
 
 /// The one-actual direct Error routes do not use guest dispatch codes.
@@ -287,6 +289,16 @@ pub(crate) fn append_direct_text_error(
         DirectTextError::Syntax => (
             "__compat_es5_syntax_error_one",
             OptionalError::Syntax.constructor_root(lower),
+            call(intrinsic.type_error, vec![var(carrier)]),
+        ),
+        DirectTextError::Eval => (
+            "__compat_es5_eval_error_one",
+            OptionalError::Eval.constructor_root(lower),
+            call(intrinsic.type_error, vec![var(carrier)]),
+        ),
+        DirectTextError::Reference => (
+            "__compat_es5_reference_error_one",
+            OptionalError::Reference.constructor_root(lower),
             call(intrinsic.type_error, vec![var(carrier)]),
         ),
     };
