@@ -9,7 +9,7 @@
 
 use vm::Value;
 
-use super::{EdgeKey, EdgeValue, SlotState};
+use super::{EdgeKey, EdgeValue, SlotState, TailOrigin};
 use crate::heap::{
     self, CollectReport, GuestClass, HeapError, HeapLimits, LuaHeap, PublishedBoundary,
     PublishedResume, ScanMeter, TableRef,
@@ -60,6 +60,15 @@ fn utf8_gap(heap: &LuaHeap, owner: TableRef, name: &str) -> bool {
 
 fn tail_text(host: &mut vm::HostContext<'_>) -> String {
     heap::with_heap(host, |heap| Ok(format!("{:?}", heap.sweep_tail))).expect("tail")
+}
+
+/// The selecting provenance saved with the tail, read through the typed
+/// accessor instead of the Debug text.
+fn tail_origin(host: &mut vm::HostContext<'_>) -> Option<TailOrigin> {
+    heap::with_heap(host, |heap| {
+        Ok(heap.sweep_tail.as_ref().map(|tail| tail.origin()))
+    })
+    .expect("tail origin")
 }
 
 fn finish_tail(host: &mut vm::HostContext<'_>) -> CollectReport {
@@ -723,9 +732,20 @@ fn marked_slot_count(heap: &LuaHeap) -> u32 {
         .count() as u32
 }
 
-fn tail_receipt(phase: &str, index: usize, dead: &[u32], marked: u32, live_roots: u32) -> String {
+/// Every tail in this file is published by `collect_until_published`, an
+/// ordinary mark; the finalizer selection is never selected here.
+const ORDINARY_TAIL: &str = "Ordinary";
+
+fn tail_receipt(
+    origin: &str,
+    phase: &str,
+    index: usize,
+    dead: &[u32],
+    marked: u32,
+    live_roots: u32,
+) -> String {
     format!(
-        "Some(SweepTail {{ phase: {phase}, index: {index}, dead: {dead:?}, \
+        "Some(SweepTail {{ phase: {phase}, origin: {origin}, index: {index}, dead: {dead:?}, \
          marked_nodes: {marked}, live_roots: {live_roots}, late_nodes: 0 }})"
     )
 }
@@ -780,8 +800,13 @@ fn drive_roots_refill(refill: bool) -> RootsWitness {
         })
         .expect("dead set");
         assert_eq!(
+            tail_origin(&mut host),
+            Some(TailOrigin::Ordinary),
+            "publish is an ordinary mark, not the pending-finalizer selection"
+        );
+        assert_eq!(
             tail_text(&mut host),
-            tail_receipt("Release", 0, &dead, marked, 0),
+            tail_receipt(ORDINARY_TAIL, "Release", 0, &dead, marked, 0),
             "publish saved a real Release tail"
         );
 
@@ -793,7 +818,7 @@ fn drive_roots_refill(refill: bool) -> RootsWitness {
         );
         assert_eq!(
             tail_text(&mut host),
-            tail_receipt("Release", dead.len(), &dead, marked, 0),
+            tail_receipt(ORDINARY_TAIL, "Release", dead.len(), &dead, marked, 0),
             "the budget ended on the last release; Roots has not started"
         );
         heap::with_heap(&mut host, |heap| {
@@ -820,7 +845,14 @@ fn drive_roots_refill(refill: bool) -> RootsWitness {
             visits(ROOT_PREFIX as u64, ROOT_PREFIX as u64),
             "the prefix is occupied root slots, not a call-count guess"
         );
-        let prefix_receipt = tail_receipt("Roots", ROOT_PREFIX, &dead, marked, ROOT_PREFIX as u32);
+        let prefix_receipt = tail_receipt(
+            ORDINARY_TAIL,
+            "Roots",
+            ROOT_PREFIX,
+            &dead,
+            marked,
+            ROOT_PREFIX as u32,
+        );
         assert_eq!(
             tail_text(&mut host),
             prefix_receipt,
@@ -964,7 +996,14 @@ fn drive_roots_refill(refill: bool) -> RootsWitness {
         );
         assert_eq!(
             tail_text(&mut host),
-            tail_receipt("Roots", root_slots, &dead, marked, root_slots as u32),
+            tail_receipt(
+                ORDINARY_TAIL,
+                "Roots",
+                root_slots,
+                &dead,
+                marked,
+                root_slots as u32
+            ),
             "the cursor is at the end of Roots and the cycle is not reported"
         );
         assert_eq!(heap::stats(&mut host).expect("suffix").collections, 0);
