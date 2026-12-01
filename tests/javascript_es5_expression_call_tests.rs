@@ -82,6 +82,26 @@ fn field(value: &Value, name: &str) -> Value {
         .clone()
 }
 
+fn allow_emitted_string_builtins(registry: &mut HostFunctionRegistry, program: &vm::Program) {
+    // The string/key conversion helpers are selected by lowering. Grant only
+    // these supported capabilities, and only when the artifact calls them.
+    let calls = decode_range(&program.code, 0, program.code.len())
+        .into_iter()
+        .filter(|insn| insn.opcode == OpCode::Call)
+        .map(|insn| call_operands(&program.code, insn.ip).0)
+        .collect::<std::collections::HashSet<_>>();
+    for (builtin, name) in [
+        (BuiltinFunction::BytesFromUtf8, "bytes::from_utf8"),
+        (BuiltinFunction::MathIsFinite, "math::is_finite"),
+        (BuiltinFunction::MathTrunc, "math::trunc"),
+        (BuiltinFunction::MathPowF, "math::powf"),
+    ] {
+        if calls.contains(&builtin.call_index()) {
+            registry.allow_builtin(name).expect(name);
+        }
+    }
+}
+
 fn bind_expression_machine(source: &str, probe: observer::Observer) -> vm::Vm {
     let catalog = reference_array_cli_effective_catalog();
     let leaked = Box::leak(Box::new(probe));
@@ -117,6 +137,7 @@ fn bind_expression_machine(source: &str, probe: observer::Observer) -> vm::Vm {
         .install_from_catalog(&mut registry, &catalog)
         .expect("errors");
     registry.allow_builtin("math::floor").expect("floor");
+    allow_emitted_string_builtins(&mut registry, machine.program());
     registry.bind_vm_cached(&mut machine).expect("bind");
     machine.set_fuel(10_000_000);
     machine.set_jit_config(vm::JitConfig {
@@ -1460,7 +1481,7 @@ fn numeric_provenance_rejects_unproved_bindings() {
             .unwrap();
     }
     registry.allow_builtin("math::floor").unwrap();
-    registry.allow_builtin("bytes::from_utf8").unwrap();
+    allow_emitted_string_builtins(&mut registry, machine.program());
     registry.bind_vm_cached(&mut machine).unwrap();
     pd_vm_compat_frontends::runtime::array::initialize_typescript_owned_arrays(
         &mut machine,
@@ -1676,6 +1697,7 @@ fn walk_stmt(statement: &vm::Stmt, visit: &mut dyn FnMut(&vm::Expr)) {
 
 struct RootReader {
     capacity: i64,
+    array_prototype_entry: i64,
     entries: Vec<i64>,
 }
 
@@ -1795,13 +1817,46 @@ fn selected_root_reader(source: &str) -> Option<RootReader> {
         entries.iter().all(|entry| *entry >= 0 && *entry < capacity),
         "root entries {entries:?} exceed frozen capacity {capacity}: {source}"
     );
-    Some(RootReader { capacity, entries })
+
+    // The packed Array prototype uses a dedicated reader. Its physical
+    // address distinguishes its slot from a Math read by the generic reader.
+    let array_reader = ir
+        .functions
+        .iter()
+        .find(|function| function.name == "__compat_es5_array_prototype")
+        .unwrap_or_else(|| panic!("Array prototype reader missing: {source}"));
+    let mut array_entries = Vec::new();
+    for statement in &ir.function_impls[&array_reader.index].body_stmts {
+        walk_stmt(statement, &mut |expr| {
+            use vm::Expr::{Add, Int, Mul, Var};
+            if let Add(header, offset) = expr
+                && let Add(frame, prefix) = header.as_ref()
+                && matches!((frame.as_ref(), prefix.as_ref()), (Var(_), Int(4)))
+                && let Mul(width, entry) = offset.as_ref()
+                && let (Int(3), Int(entry)) = (width.as_ref(), entry.as_ref())
+            {
+                array_entries.push(*entry);
+            }
+        });
+    }
+    let &[array_prototype_entry] = array_entries.as_slice() else {
+        panic!("expected one Array prototype address, got {array_entries:?}: {source}");
+    };
+    Some(RootReader {
+        capacity,
+        array_prototype_entry,
+        entries,
+    })
 }
 
-fn expect_roots(source: &str, capacity: i64, required: &[i64]) {
+fn expect_roots(source: &str, capacity: i64, array_prototype_entry: i64, required: &[i64]) {
     let reader =
         selected_root_reader(source).unwrap_or_else(|| panic!("root reader missing: {source}"));
     assert_eq!(reader.capacity, capacity, "{source}");
+    assert_eq!(
+        reader.array_prototype_entry, array_prototype_entry,
+        "{source}"
+    );
     for entry in required {
         assert!(
             reader.entries.contains(entry),
@@ -1811,75 +1866,77 @@ fn expect_roots(source: &str, capacity: i64, required: &[i64]) {
     }
 }
 
+fn expect_math_shadowed(source: &str) {
+    let reader = selected_root_reader(source)
+        .unwrap_or_else(|| panic!("the ordinary realm still needs a root reader: {source}"));
+    assert_eq!(reader.capacity, 11, "{source}");
+    assert_eq!(reader.array_prototype_entry, 5, "{source}");
+    assert!(
+        !reader.entries.contains(&5),
+        "shadowed Math must not read entry 5 through the generic reader: {:?}: {source}",
+        reader.entries
+    );
+}
+
 #[test]
 fn function_builtin_demand_control_flow_topology() {
+    // The ordinary realm has 11 roots. Math and the selected numeric globals
+    // occupy the entries after the original five, ahead of the Array prototype.
     expect_roots(
         "function f(){'use strict';try{return Math.abs(-1);}catch(e){return 0;}}",
+        12,
         6,
         &[5],
     );
-    expect_roots("function f(){'use strict';throw Math.abs(-1);}", 6, &[5]);
+    expect_roots(
+        "function f(){'use strict';throw Math.abs(-1);}",
+        12,
+        6,
+        &[5],
+    );
     expect_roots(
         "function f(){'use strict';switch(Math.abs(-1)){case parseInt('1',10):return isNaN(0);default:return 0;}}",
+        14,
         8,
         &[5, 6, 7],
     );
     expect_roots(
         "function f(){'use strict';outer:return Math.abs(-1);}",
+        12,
         6,
         &[5],
     );
     expect_roots(
         "function outer(){'use strict';try{var inner=function(){'use strict';return Math.abs(-1);};return inner();}catch(e){return 0;}}",
+        12,
         6,
         &[5],
     );
     expect_roots(
         "try{var inner=function(){'use strict';return Math.abs(-1);};}catch(e){}",
+        12,
         6,
         &[5],
     );
     expect_roots(
         "function f(){'use strict';try{throw 1;}catch(Math){return 0;}finally{var n=Math.abs(-1);}}",
+        12,
         6,
         &[5],
     );
     expect_roots(
         "function f(){'use strict';try{return parseInt('11',10);}catch(e){return 0;}}",
+        12,
         6,
         &[5],
     );
-    let shadowed = selected_root_reader(
+    expect_math_shadowed(
         "var o={};function f(){'use strict';try{throw 1;}catch(Math){return Math.abs(-1);}}",
-    )
-    .unwrap_or_else(|| panic!("object still selects an ordinary realm"));
-    assert_eq!(shadowed.capacity, 5, "catch parameter must hide Math");
-    assert!(
-        !shadowed.entries.contains(&5),
-        "catch Math must not allocate entry 5: {:?}",
-        shadowed.entries
     );
-    let hoisted = selected_root_reader(
+    expect_math_shadowed(
         "var o={};function f(){'use strict';var Math=1;try{return Math;}catch(e){return 0;}}",
-    )
-    .unwrap_or_else(|| panic!("object still selects an ordinary realm"));
-    assert_eq!(
-        hoisted.capacity, 5,
-        "hoisted var Math must hide the builtin"
     );
-    assert!(!hoisted.entries.contains(&5), "{:?}", hoisted.entries);
-    let catch_only =
-        selected_root_reader("function f(){'use strict';try{throw 1;}catch(Math){return Math;}}")
-            .unwrap_or_else(|| panic!("a source function still selects the ordinary root reader"));
-    assert_eq!(
-        catch_only.capacity, 5,
-        "catch parameter must not select Math"
-    );
-    assert!(
-        !catch_only.entries.contains(&5),
-        "shadowed catch Math must not allocate entry 5: {:?}",
-        catch_only.entries
-    );
+    expect_math_shadowed("function f(){'use strict';try{throw 1;}catch(Math){return Math;}}");
 }
 
 #[test]
