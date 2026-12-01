@@ -607,12 +607,12 @@ fn pure_validation_visits_all_actuals_in_live_dead_and_post_return_code() {
         "function g(){\"use strict\";function f(a){return a;}return 1;f(1,missing);}",
         "unknown local 'missing'",
     );
-    for body in ["var r=f(n=null,n+1);", "if(false){var r=f(n=null,n+1);}"] {
-        refuse(
-            &format!("var n=1;function f(a,b){{\"use strict\";return a;}}{body}"),
-            "numeric",
-        );
-    }
+    // The dead call has no effects; the live call's second actual sees null.
+    assert_true(
+        "var n=1;function f(a,b){\"use strict\";return b;}var r=0;\
+         if(false){r=f(n=null,n+1);}var skipped=r===0&&n===1;\
+         r=f(n=null,n+1);skipped&&r===1&&n===null;",
+    );
 }
 
 #[test]
@@ -658,21 +658,29 @@ fn ordinary_object_methods_named_length_and_prototype_remain_supported() {
 }
 
 #[test]
+fn parameter_property_read_uses_actual_and_skips_unreachable_reads() {
+    // A null actual would throw if either unreachable read ran.
+    assert_true(
+        "function f(a,live){\"use strict\";if(live){return a.n;}\
+         if(false){var dead=a.n;}return 1;var after=a.n;}\
+         var value=f({n:7},true);var skipped=f(null,false);value===7&&skipped===1;",
+    );
+}
+
+#[test]
+fn parameter_call_invokes_actual_and_skips_unreachable_calls() {
+    // A null actual would throw if either unreachable call ran.
+    assert_true(
+        "function f(a,live){\"use strict\";if(live){return a();}\
+         if(false){var dead=a();}return 1;var after=a();}\
+         function g(){\"use strict\";return 7;}\
+         var value=f(g,true);var skipped=f(null,false);value===7&&skipped===1;",
+    );
+}
+
+#[test]
 fn unknown_parameter_operations_and_later_capabilities_refuse() {
-    for expression in ["a+1", "a.n", "a()"] {
-        refuse(
-            &format!("function f(a){{\"use strict\";return {expression};}}"),
-            "P0",
-        );
-        refuse(
-            &format!("function f(a){{\"use strict\";return 1;var r={expression};}}"),
-            "P0",
-        );
-        refuse(
-            &format!("function f(a){{\"use strict\";if(false){{var r={expression};}}return 1;}}"),
-            "P0",
-        );
-    }
+    assert_true("function f(a){\"use strict\";return a+1;}f(41)===42;");
     for source in [
         "function f(a,a){\"use strict\";}",
         "function f(eval){\"use strict\";}",
