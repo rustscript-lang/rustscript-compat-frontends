@@ -163,13 +163,25 @@ fn assert(e: Expr) -> Stmt {
 
 struct ArrayProbe {
     slot: u16,
-    entry: i64,
     carrier: u16,
-    clears: usize,
+}
+
+pub(super) fn array_root_clear(ir: &FrontendIr) -> Result<u16, ParseError> {
+    let mut decls = ir
+        .functions
+        .iter()
+        .filter(|f| f.name == "__compat_es5_root_clear");
+    match (decls.next(), decls.next()) {
+        (Some(decl), None) => Ok(decl.index),
+        _ => Err(error(
+            "array iterator probe requires exactly one root_clear declaration",
+        )),
+    }
 }
 
 fn apply_array_iterator_probe(ir: &mut FrontendIr) -> Result<(), ParseError> {
     let root_write = helper(ir, "__compat_es5_root_write")?;
+    let root_clear = array_root_clear(ir)?;
     let checked = helper(ir, "__compat_es5_checked_base")?;
     let observe = helper(ir, "__compat_es5_heap_observe")?;
     let collect = helper(ir, "__compat_es5_heap_collect")?;
@@ -188,6 +200,7 @@ fn apply_array_iterator_probe(ir: &mut FrontendIr) -> Result<(), ParseError> {
         checked,
         read,
         root_write,
+        root_clear,
         clears_seen: 0,
         nulls: 0,
         captures: 0,
@@ -236,7 +249,12 @@ fn apply_array_iterator_probe(ir: &mut FrontendIr) -> Result<(), ParseError> {
     let mut stmts = std::mem::take(&mut ir.stmts);
     inject_array_probe(&mut stmts, ir, &mut inject)?;
     ir.stmts = stmts;
-    if inject.captures != 1 || inject.nulls != 1 || inject.clears_seen != inject.probe.clears {
+    if inject.clears_seen == 0 {
+        return Err(error(
+            "array iterator probe: missing the post-loop root clear",
+        ));
+    }
+    if inject.captures != 1 || inject.nulls != 1 || inject.clears_seen != 1 {
         return Err(error(
             "array iterator probe did not land on the unique refresh, null, and clear",
         ));
@@ -254,6 +272,7 @@ struct ArrayInject {
     checked: u16,
     read: u16,
     root_write: u16,
+    root_clear: u16,
     clears_seen: usize,
     nulls: usize,
     captures: usize,
@@ -269,8 +288,8 @@ fn find_array_probe(
     collect_array_hits(&ir.stmts, root_write, checked, &mut refreshes, &mut guarded);
     let mut slots: Vec<u16> = refreshes
         .iter()
-        .filter(|(slot, _, _)| guarded.contains(slot))
-        .map(|(slot, _, _)| *slot)
+        .filter(|(slot, _, _, _)| guarded.contains(slot))
+        .map(|(slot, _, _, _)| *slot)
         .collect();
     slots.sort_unstable();
     slots.dedup();
@@ -280,41 +299,30 @@ fn find_array_probe(
         ));
     }
     let slot = slots[0];
-    let mut entries: Vec<(i64, u16)> = refreshes
+    let mut entries: Vec<(u16, u16, i64)> = refreshes
         .iter()
-        .filter(|(found, _, _)| *found == slot)
-        .map(|(_, entry, carrier)| (*entry, *carrier))
+        .filter(|(found, _, _, _)| *found == slot)
+        .map(|(_, carrier, frame, entry)| (*carrier, *frame, *entry))
         .collect();
     entries.sort_unstable();
     entries.dedup();
     if entries.len() != 1 {
         return Err(error("array iterator probe: ambiguous root entry"));
     }
-    let (entry, carrier) = entries[0];
-    let clears = count_clears(&ir.stmts, root_write, entry);
-    if clears < 1 {
-        return Err(error(
-            "array iterator probe: missing the post-loop root clear",
-        ));
-    }
+    let (carrier, _, _) = entries[0];
     if count_nulls(&ir.stmts) != 1 {
         return Err(error(
             "array iterator probe requires exactly one null assignment",
         ));
     }
-    Ok(ArrayProbe {
-        slot,
-        entry,
-        carrier,
-        clears,
-    })
+    Ok(ArrayProbe { slot, carrier })
 }
 
 fn collect_array_hits(
     stmts: &[Stmt],
     root_write: u16,
     checked: u16,
-    refreshes: &mut Vec<(u16, i64, u16)>,
+    refreshes: &mut Vec<(u16, u16, u16, i64)>,
     guarded: &mut Vec<u16>,
 ) {
     let mut bases = Vec::new();
@@ -356,7 +364,7 @@ fn collect_array_hits_expr(
     expr: &Expr,
     root_write: u16,
     checked: u16,
-    refreshes: &mut Vec<(u16, i64, u16)>,
+    refreshes: &mut Vec<(u16, u16, u16, i64)>,
     guarded: &mut Vec<u16>,
 ) {
     match expr {
@@ -380,19 +388,24 @@ fn collect_array_hits_expr(
     }
 }
 
-fn self_refresh(stmt: &Stmt, root_write: u16) -> Option<(u16, i64, u16)> {
-    let Stmt::Let {
-        expr: Expr::Call(target, _, args, _, _),
-        ..
-    } = stmt
-    else {
-        return None;
-    };
-    if *target != root_write || args.len() != 4 {
-        return None;
+fn direct_call(stmt: &Stmt, helper: u16) -> Option<&[Expr]> {
+    match stmt {
+        Stmt::Let {
+            expr: Expr::Call(target, types, args, None, None),
+            ..
+        } if *target == helper && types.is_empty() => Some(args),
+        _ => None,
     }
-    match (&args[0], &args[2], &args[3]) {
-        (Expr::Var(carrier), Expr::Int(entry), Expr::Var(slot)) => Some((*slot, *entry, *carrier)),
+}
+
+fn self_refresh(stmt: &Stmt, root_write: u16) -> Option<(u16, u16, u16, i64)> {
+    match direct_call(stmt, root_write)? {
+        [
+            Expr::Var(carrier),
+            Expr::Var(frame),
+            Expr::Int(entry),
+            Expr::Var(slot),
+        ] => Some((*slot, *carrier, *frame, *entry)),
         _ => None,
     }
 }
@@ -510,64 +523,45 @@ fn count_nulls_expr(expr: &Expr) -> usize {
     }
 }
 
-fn count_clears(stmts: &[Stmt], root_write: u16, entry: i64) -> usize {
-    let mut count = 0;
-    for stmt in stmts {
-        if is_entry_clear(stmt, root_write, entry) {
-            count += 1;
-        }
-        match stmt {
-            Stmt::IfElse {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                count += count_clears(then_branch, root_write, entry)
-                    + count_clears(else_branch, root_write, entry);
-            }
-            Stmt::For { body, .. } | Stmt::While { body, .. } => {
-                count += count_clears(body, root_write, entry);
-            }
-            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Expr { expr, .. } => {
-                count += count_clears_expr(expr, root_write, entry);
-            }
-            _ => {}
-        }
-    }
-    count
-}
-
-fn count_clears_expr(expr: &Expr, root_write: u16, entry: i64) -> usize {
-    match expr {
-        Expr::Block { stmts, .. } => count_clears(stmts, root_write, entry),
-        Expr::IfElse {
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            count_clears_expr(then_expr, root_write, entry)
-                + count_clears_expr(else_expr, root_write, entry)
-        }
-        Expr::Call(_, _, args, _, _) => args
-            .iter()
-            .map(|arg| count_clears_expr(arg, root_write, entry))
-            .sum(),
-        _ => 0,
-    }
-}
-
-fn is_entry_clear(stmt: &Stmt, root_write: u16, entry: i64) -> bool {
-    let Stmt::Let {
-        expr: Expr::Call(target, _, args, _, _),
-        ..
-    } = stmt
-    else {
-        return false;
+/// Only the direct refresh which precedes a sibling while identifies the
+/// loop's region. The second refresh, during RHS setup, is inside a guard.
+/// Neither discovery nor insertion may use a clear from a child arm.
+pub(super) fn post_loop_clear(
+    stmts: &[Stmt],
+    root_write: u16,
+    root_clear: u16,
+    slot: u16,
+) -> Result<Option<usize>, ParseError> {
+    let mut refreshes = stmts.iter().enumerate().filter_map(|(index, stmt)| {
+        let (found, carrier, frame, entry) = self_refresh(stmt, root_write)?;
+        (found == slot).then_some((index, carrier, frame, entry))
+    });
+    let Some((refresh, carrier, frame, entry)) = refreshes.next() else {
+        return Ok(None);
     };
-    *target == root_write
-        && args.len() == 4
-        && matches!(&args[2], Expr::Int(found) if *found == entry)
-        && !matches!(&args[3], Expr::Var(_))
+    if refreshes.next().is_some() {
+        return Err(error("array iterator probe: ambiguous direct refresh"));
+    }
+    let mut siblings = stmts.iter().enumerate().skip(refresh + 1);
+    if !siblings.any(|(_, stmt)| matches!(stmt, Stmt::While { .. })) {
+        return Ok(None);
+    }
+    let mut clears = siblings
+        .take_while(|(_, stmt)| !matches!(stmt, Stmt::While { .. }))
+        .filter_map(|(index, stmt)| match direct_call(stmt, root_clear)? {
+            [Expr::Var(c), Expr::Var(f), Expr::Int(e)]
+                if (*c, *f, *e) == (carrier, frame, entry) =>
+            {
+                Some(index)
+            }
+            _ => None,
+        });
+    match (clears.next(), clears.next()) {
+        (Some(index), None) => Ok(Some(index)),
+        _ => Err(error(
+            "array iterator probe requires a unique post-loop root clear",
+        )),
+    }
 }
 
 fn inject_array_probe(
@@ -578,7 +572,14 @@ fn inject_array_probe(
     let sibling_base = stmts
         .iter()
         .any(|stmt| checked_slot(stmt, inject.checked) == Some(inject.probe.slot));
+    let clear = post_loop_clear(
+        stmts,
+        inject.root_write,
+        inject.root_clear,
+        inject.probe.slot,
+    )?;
     let mut index = 0;
+    let mut original_index = 0;
     while index < stmts.len() {
         if sibling_base && is_array_kind_guard(&stmts[index]) {
             let capture = capture_stmts(ir, inject)?;
@@ -594,14 +595,15 @@ fn inject_array_probe(
             extra = probe.len();
             stmts.splice(index + 1..index + 1, probe);
             inject.nulls += 1;
-        } else if is_entry_clear(&stmts[index], inject.root_write, inject.probe.entry) {
-            inject.clears_seen += 1;
-            if inject.clears_seen == inject.probe.clears {
-                let probe = negative_probe(ir, inject)?;
-                extra = probe.len();
-                stmts.splice(index + 1..index + 1, probe);
-            }
         }
+        if clear == Some(original_index) {
+            inject.clears_seen += 1;
+            let probe = negative_probe(ir, inject)?;
+            let at = index + 1 + extra;
+            extra += probe.len();
+            stmts.splice(at..at, probe);
+        }
+        original_index += 1;
         index += 1 + extra;
     }
     Ok(())

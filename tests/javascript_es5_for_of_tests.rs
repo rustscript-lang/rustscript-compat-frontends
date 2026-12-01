@@ -600,6 +600,155 @@ fn stack_int(value: &Value) -> i64 {
 /// array active at the same generation; after the normal clear the same pair
 /// is reclaimed and the production checked_base refuses.
 #[test]
+fn numeric_array_for_of_gc_clear_shape() {
+    use vm::{Expr, SourcePlugin, Stmt, TypeSchema};
+
+    const WRITE: u16 = 100;
+    const CLEAR: u16 = 101;
+    const SLOT: u16 = 7;
+    let let_call = |target, types, args| Stmt::Let {
+        index: 99,
+        declared_schema: Some(TypeSchema::Int),
+        expr: Expr::Call(target, types, args, None, None),
+        line: 1,
+    };
+    let args = || vec![Expr::Var(3), Expr::Var(4), Expr::Int(5)];
+    let refresh = || {
+        let mut args = args();
+        args.push(Expr::Var(SLOT));
+        let_call(WRITE, vec![], args)
+    };
+    let clear = || let_call(CLEAR, vec![], args());
+    let while_ = |body| Stmt::While {
+        condition: Expr::Bool(false),
+        body,
+        line: 1,
+    };
+    let arm = |then_branch| Stmt::IfElse {
+        condition: Expr::Bool(true),
+        then_branch,
+        else_branch: vec![],
+        line: 1,
+    };
+    let locate = |stmts: &[Stmt]| arity_observer::post_loop_clear(stmts, WRITE, CLEAR, SLOT);
+    assert_eq!(
+        locate(&[
+            refresh(),
+            while_(vec![]),
+            arm(vec![]),
+            clear(),
+            while_(vec![])
+        ])
+        .unwrap(),
+        Some(3)
+    );
+
+    let mut bad_args = args();
+    bad_args.push(Expr::Int(0));
+    let bad_arity = let_call(CLEAR, vec![], bad_args.clone());
+    let legacy = let_call(WRITE, vec![], bad_args);
+    let wrong_helper = let_call(WRITE, vec![], args());
+    let wrong_frame = let_call(
+        CLEAR,
+        vec![],
+        vec![Expr::Var(3), Expr::Var(8), Expr::Int(5)],
+    );
+    let wrong_carrier = let_call(
+        CLEAR,
+        vec![],
+        vec![Expr::Var(8), Expr::Var(4), Expr::Int(5)],
+    );
+    let wrong_entry = let_call(
+        CLEAR,
+        vec![],
+        vec![Expr::Var(3), Expr::Var(4), Expr::Int(8)],
+    );
+    let wrong_arg = let_call(
+        CLEAR,
+        vec![],
+        vec![Expr::Var(3), Expr::Int(4), Expr::Int(5)],
+    );
+    let type_args = let_call(CLEAR, vec![TypeSchema::Int], args());
+    let mut semantic_id = clear();
+    if let Stmt::Let {
+        expr: Expr::Call(_, _, _, _, id),
+        ..
+    } = &mut semantic_id
+    {
+        *id = Some(vm::compiler::ir::SemanticNodeId(1));
+    }
+    let wrong_stmt = Stmt::Expr {
+        expr: Expr::Call(CLEAR, vec![], args(), None, None),
+        line: 1,
+    };
+    for (name, stmts) in [
+        ("before", vec![refresh(), clear(), while_(vec![])]),
+        ("in loop", vec![refresh(), while_(vec![clear()])]),
+        (
+            "conditional",
+            vec![refresh(), while_(vec![]), arm(vec![clear()])],
+        ),
+        (
+            "after next loop",
+            vec![refresh(), while_(vec![]), while_(vec![]), clear()],
+        ),
+        (
+            "duplicate clear",
+            vec![refresh(), while_(vec![]), clear(), clear()],
+        ),
+        (
+            "duplicate refresh",
+            vec![refresh(), refresh(), while_(vec![]), clear()],
+        ),
+    ] {
+        assert!(locate(&stmts).is_err(), "accepted {name}");
+    }
+    for (name, invalid) in [
+        ("arity", bad_arity),
+        ("legacy write", legacy),
+        ("helper", wrong_helper),
+        ("frame", wrong_frame),
+        ("carrier", wrong_carrier),
+        ("entry", wrong_entry),
+        ("argument shape", wrong_arg),
+        ("type arguments", type_args),
+        ("semantic id", semantic_id),
+        ("non-Let", wrong_stmt),
+    ] {
+        assert!(
+            locate(&[refresh(), while_(vec![]), invalid]).is_err(),
+            "accepted {name}"
+        );
+    }
+
+    let catalog = pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog();
+    let mut ir = JAVASCRIPT_ES5_PLUGIN
+        .parse_source(
+            "for(var x of [1]){}",
+            &vm::SourceFrontendContext {
+                source_id: 0,
+                original_path: None,
+                phase: vm::ParsePhase::Standalone,
+                host_api_catalog: Some(&catalog),
+                imports: &[],
+            },
+        )
+        .expect("production IR");
+    let index = arity_observer::array_root_clear(&ir).expect("unique production root clear");
+    let declaration = ir
+        .functions
+        .iter()
+        .find(|f| f.index == index)
+        .unwrap()
+        .clone();
+    ir.functions.push(declaration);
+    assert!(
+        arity_observer::array_root_clear(&ir).is_err(),
+        "accepted duplicate declaration"
+    );
+}
+
+#[test]
 fn numeric_array_for_of_gc_iterator_lifetime() {
     let observed = observe(
         "var a=[1,2,3];var s=0;for(var x of a){a=null;s=s+x;}s;",
