@@ -1562,6 +1562,33 @@ fn concat_refusals_name_the_position_rule() {
 }
 
 #[test]
+fn concat_refusals_name_the_while_condition_position() {
+    assert_concat_refusal(
+        "while 'a' .. 'b' do end",
+        "'a' .. 'b'",
+        "string concatenation is only admitted as a local initializer or terminal return value",
+    );
+}
+
+#[test]
+fn concat_refusals_name_the_numeric_for_start_position() {
+    assert_concat_refusal(
+        "for i = 'a' .. 'b', 10 do end",
+        "'a' .. 'b'",
+        "string concatenation is only admitted as a local initializer or terminal return value",
+    );
+}
+
+#[test]
+fn concat_refusals_name_the_numeric_for_step_position() {
+    assert_concat_refusal(
+        "for i = 1, 10, 'a' .. 'b' do end",
+        "'a' .. 'b'",
+        "string concatenation is only admitted as a local initializer or terminal return value",
+    );
+}
+
+#[test]
 fn concat_refuses_parenthesized_operands_at_the_operand() {
     assert_concat_refusal(
         "return ('a') .. ('b')",

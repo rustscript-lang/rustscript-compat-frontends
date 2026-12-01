@@ -2618,6 +2618,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 if let Some(index) = number_read::index_in_value(cond) {
                     return Err(self.unsupported_expr(index, number_read::POSITION));
                 }
+                self.reject_concat_position(cond)?;
                 let Some((cond_span, lhs, rhs)) = less_than_comparison(cond) else {
                     return Err(self.unsupported_expr(cond.span(), WHILE_CONDITION_SHAPE));
                 };
@@ -2811,7 +2812,6 @@ impl<'a, 'u> Planner<'a, 'u> {
     }
 
     fn plan_for_limit(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
-        self.reject_concat_position(expr)?;
         if matches!(expr, ast::Expr::SuffixChain { base, .. }
             if matches!(base.as_ref(), ast::Expr::Name { name, .. } if name.bytes == b"rawlen"))
         {
@@ -2826,6 +2826,7 @@ impl<'a, 'u> Planner<'a, 'u> {
     }
 
     fn plan_for_literal(&mut self, expr: &ast::Expr, step: bool) -> Result<ExprPlan, PlanError> {
+        self.reject_concat_position(expr)?;
         let span = expr.span();
         let value = number_read::decimal_key(expr).ok_or_else(|| {
             self.unsupported_expr(
