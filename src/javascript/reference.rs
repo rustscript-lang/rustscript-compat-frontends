@@ -1200,8 +1200,20 @@ pub(super) fn source_uses_arguments_dynamic_key(statements: &[ast::Stmt]) -> boo
     scan.arguments_dynamic_key
 }
 
-pub(super) fn numeric_operand_may_throw(expression: &ast::Expr) -> bool {
-    let mut scan = SourceScan::default();
+pub(super) fn numeric_operand_may_throw(
+    expression: &ast::Expr,
+    lower: &Lowerer<'_>,
+    scope: ScopeId,
+) -> bool {
+    // The caller owns the scope graph, so the scan classifies a `new` site
+    // through the same route the validation walk and the emitter use. A
+    // spelling-only answer cannot see that `new (EvalError)(a)` is the open
+    // per-class helper route rather than the closed `new EvalError()` route.
+    let mut scan = SourceScan {
+        lower: Some(lower),
+        scope: Some(scope),
+        ..SourceScan::default()
+    };
     scan.expr(expression, false);
     scan.may_guest_throw
 }

@@ -1167,7 +1167,11 @@ impl Lowerer<'_> {
                 let operand = self.expr(&u.arg)?;
                 if operand.kind != Kind::Number
                     || (self.pending_normal.is_some()
-                        && reference::numeric_operand_may_throw(&u.arg))
+                        && reference::numeric_operand_may_throw(
+                            &u.arg,
+                            self,
+                            self.catch_overlay.get().unwrap_or(self.active_scope),
+                        ))
                 {
                     return self.lower_primitive_unary(u, operand);
                 }
