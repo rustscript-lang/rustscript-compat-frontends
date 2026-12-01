@@ -480,6 +480,26 @@ fn numeric_array_for_of_unknown_length_keeps_target() {
 }
 
 #[test]
+fn numeric_array_for_of_grown_alias_keeps_computed_target() {
+    // Compat indexed writes can fill a hole but cannot grow length. Grow via
+    // the alias first, then fill index zero through the dynamic index route.
+    let source = "function f(i){var a=[];var b=a;b.length=1;b[i]=4;var o={x:0};var bn=0;var kn=0;var n=0;for(((bn=bn+1)?o:o)[(kn=kn*10+bn,'x')] of a){n=n+1;}return a.length*10000+n*1000+bn*100+kn*10+o.x;}f(0);";
+    parse_ir(source).expect("the grown array has a live computed target");
+    assert_eq!(
+        case_code(source),
+        11114,
+        "array length, body runs, base evaluations, key trace, stored item"
+    );
+}
+
+#[test]
+fn numeric_array_for_of_push_keeps_computed_target() {
+    let source = "function f(){var a=[];a.push(4);var o={x:0};var bn=0;var kn=0;var n=0;for(((bn=bn+1)?o:o)[(kn=kn*10+bn,'x')] of a){n=n+1;}return a.length*10000+n*1000+bn*100+kn*10+o.x;}f();";
+    parse_ir(source).expect("push makes the computed target live");
+    assert_eq!(case_code(source), 11114);
+}
+
+#[test]
 fn numeric_array_for_of_control() {
     assert_eq!(
         case_code("var s=0;for(var x of [1,2,3,4]){if(x===3)break;s=s+x;}s;"),

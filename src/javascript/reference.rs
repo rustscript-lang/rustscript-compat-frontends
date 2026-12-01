@@ -5292,6 +5292,21 @@ fn validate_var_decl(
     })
 }
 
+/// Prove freshness from the RHS syntax, not from a binding's cached shape:
+/// an alias or a call may have already grown an existing zero-length array.
+fn fresh_empty_for_of_rhs(mut rhs: &ast::Expr) -> bool {
+    loop {
+        match unwrap_parens(rhs) {
+            ast::Expr::Array(array) => return array.elems.is_empty(),
+            ast::Expr::Seq(sequence) => match sequence.exprs.last() {
+                Some(tail) => rhs = tail,
+                None => return false,
+            },
+            _ => return false,
+        }
+    }
+}
+
 /// Numeric dense-Array `for-of`. A non-array RHS is a managed TypeError, so
 /// the body is capability-checked as dead and does not publish an assignment.
 /// A possible array joins the zero-iteration entry facts with the Number
@@ -5309,7 +5324,8 @@ fn validate_for_of(
     let iterable = matches!(rhs.kind, Kind::Array | Kind::Dynamic) && !abrupt;
     let proved_empty = !abrupt
         && rhs.kind == Kind::Array
-        && rhs.array_length.is_some_and(|shape| shape.length == 0);
+        && rhs.array_length.is_some_and(|shape| shape.length == 0)
+        && fresh_empty_for_of_rhs(&loop_.right);
     lower.note_for_of_rhs(loop_, proved_empty);
     // A statically packed source yields proven Number items; tagged arrays,
     // length-unknown joins and call-result Dynamic sources yield unproved
