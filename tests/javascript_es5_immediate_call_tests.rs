@@ -652,11 +652,55 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
     machine
 }
 
+// Force-GC sources may stop at the unchanged 10M quota before the real heap
+// collection. Grant exactly one bounded credit to such a suspension; any other
+// stop, error, or a second suspension stays a failure.
+fn run_forced_gc_probe(machine: &mut vm::Vm, source: &str) -> vm::VmResult<vm::VmStatus> {
+    const RESUME_FUEL: u64 = 90_000_000;
+    let initial = machine.get_fuel();
+    let first = machine.run();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "IMMEDIATE111_GC_FUEL source={source:?} first={first:?} reason={reason:?} initial={initial:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+    if !matches!(first, Ok(vm::VmStatus::Yielded)) {
+        return first;
+    }
+    assert_eq!(
+        reason,
+        Some(vm::VmYieldReason::Fuel),
+        "forced GC probe yielded without fuel exhaustion: source={source:?} first={first:?} reason={reason:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+
+    // Continue the suspended interpreter once; a second yield is a test failure.
+    machine
+        .add_fuel(RESUME_FUEL)
+        .expect("bounded forced GC probe fuel credit");
+    let resumed = machine.run();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "IMMEDIATE111_GC_FUEL source={source:?} credit={RESUME_FUEL} resumed={resumed:?} reason={reason:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+    assert!(
+        !matches!(resumed, Ok(vm::VmStatus::Yielded)),
+        "forced GC probe yielded after its only fuel credit: source={source:?} reason={reason:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+    resumed
+}
+
 fn managed(source: &str, observer: &'static RootsObserver) {
     let source = source.to_owned();
     std::thread::Builder::new().stack_size(33_554_432).spawn(move || {
         let mut machine=probe_vm(&source,observer,"immediate111-roots");
-        let status=machine.run();
+        let status=run_forced_gc_probe(&mut machine,&source);
         eprintln!("IMMEDIATE111_MANAGED_VM source={source:?} status={status:?} stack={:?}",machine.stack());
         assert_eq!(status.unwrap(),vm::VmStatus::Halted);
         assert_eq!((machine.aot_exec_count(),machine.jit_native_exec_count()),(0,0));
@@ -700,7 +744,8 @@ fn immediate111_managed_throw_finally_collection() {
     std::thread::Builder::new().stack_size(33_554_432).spawn(move||{
         static OBSERVER:std::sync::LazyLock<arity_observer::Observer>=std::sync::LazyLock::new(||arity_observer::Observer{reads:vec!["r".into()],force_gc:true,stats:true,..Default::default()});
         let mut machine=probe_vm(source,&*OBSERVER,"javascript-es5-arity-observe");
-        assert_eq!(machine.run().unwrap(),vm::VmStatus::Halted);
+        let status=run_forced_gc_probe(&mut machine,source);
+        assert_eq!(status.unwrap(),vm::VmStatus::Halted);
         assert_eq!((machine.aot_exec_count(),machine.jit_native_exec_count()),(0,0));
         let stack=machine.stack();let at=stack.len()-4;
         let vm::Value::Map(v)=&stack[at] else{panic!("full Boolean box {stack:?}")};
