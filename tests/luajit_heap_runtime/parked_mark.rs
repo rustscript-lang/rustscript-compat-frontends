@@ -4430,6 +4430,242 @@ fn gray_ordinary_gap_number_omitted_write_keeps_the_gap() {
     ordinary_gap_refill_after_real_clear(OrdinaryGapKey::Number, OrdinaryGapWrite::Omitted);
 }
 
+#[derive(Clone, Copy)]
+enum ObjectGapWrite {
+    Strong,
+    WeakValue,
+    Omitted,
+}
+
+fn object_gap_refill_after_real_clear(write: ObjectGapWrite) {
+    use crate::heap::{self, GuestClass, StepOutcome};
+
+    let retained = matches!(write, ObjectGapWrite::Strong);
+    let wrote = !matches!(write, ObjectGapWrite::Omitted);
+    let peer = (Value::string(PEER_TEXT), Value::Bool(true));
+    crate::with_idle_vm(|vm| {
+        let mut host = vm.host_context();
+        heap::install(&mut host, limits(16, 5, 16)).expect("install");
+        let (owner, key, key_cursor, weak, sentinel, old, gap_index, peer_index, sentinel_index) =
+            heap::with_heap(&mut host, |heap| {
+                let mode = heap.alloc()?;
+                heap.set_mode_scalar(mode, Value::string("v"))?;
+                let owner = heap.alloc()?;
+                let key = heap.alloc()?;
+                let weak = heap.alloc()?;
+                let sentinel = heap.alloc()?;
+                let old = heap.alloc()?;
+                heap.set_metatable(owner, Some(mode))?;
+                heap.set_metatable(weak, Some(mode))?;
+                let frame = heap.enter_roots(5)?;
+                heap.write_root(frame, 0, mode)?;
+                heap.write_root(frame, 1, weak)?;
+                heap.write_root(frame, 2, key)?;
+                // Gray visits the owner before the independent sentinel.
+                heap.write_root(frame, 3, sentinel)?;
+                heap.write_root(frame, 4, owner)?;
+                heap.set_object_edge(owner, key, old)?;
+                heap.set_named_scalar(owner, PEER_TEXT, peer.1.clone())?;
+                heap.set_named_scalar(sentinel, "pending", Value::Bool(true))?;
+                let key_cursor = heap.issue_carrier(key)?;
+                let old_carrier = heap.issue_carrier(old)?;
+                assert_eq!(
+                    heap.next_guest(owner, &Value::Null)?,
+                    Some((key_cursor.clone(), old_carrier))
+                );
+                assert_eq!(heap.next_guest(owner, &key_cursor)?, Some(peer.clone()));
+                let gap_index = heap
+                    .find_key(owner.slot(), &super::EdgeKey::object(key))
+                    .expect("object record");
+                let (_, peer_index) = heap.locate_named(owner.slot(), PEER_TEXT).expect("peer");
+                let (_, sentinel_index) = heap
+                    .locate_named(sentinel.slot(), "pending")
+                    .expect("sentinel record");
+                Ok((
+                    owner,
+                    key,
+                    key_cursor,
+                    weak,
+                    sentinel,
+                    old,
+                    gap_index,
+                    peer_index,
+                    sentinel_index,
+                ))
+            })
+            .expect("first-cycle graph");
+        let object_key = super::EdgeKey::object(key);
+
+        heap::collect(&mut host).expect("clear the old weak value");
+        assert!(heap::fixed_step_idle(&mut host).expect("between cycles"));
+        let (target, child, orphan, target_carrier) = heap::with_heap(&mut host, |heap| {
+            assert_eq!(heap.stats().collections, 1);
+            assert_eq!(heap.scan_meter().mark_passes, 1);
+            assert!(!heap.alive(old));
+            assert_ne!(slot_generation(heap, old), old.generation());
+            assert!(heap.alive(key));
+            assert!(record_is_gap(heap, gap_index));
+            assert_eq!(heap.find_key(owner.slot(), &object_key), Some(gap_index));
+            assert_eq!(heap.edge_slots[gap_index as usize].next, Some(peer_index));
+            assert_eq!(heap.object_value(owner, key)?, Value::Null);
+            assert_eq!(heap.next_guest(owner, &Value::Null)?, Some(peer.clone()));
+            assert_eq!(heap.next_guest(owner, &key_cursor)?, Some(peer.clone()));
+
+            if !matches!(write, ObjectGapWrite::WeakValue) {
+                heap.set_metatable(owner, None)?;
+            }
+            let target = heap.alloc()?;
+            let child = heap.alloc()?;
+            let orphan = heap.alloc()?;
+            heap.set_named_edge(target, GAP_CHILD, child)?;
+            heap.set_named_edge(weak, "watch", target)?;
+            heap.set_named_edge(weak, GAP_CHILD, child)?;
+            heap.set_named_edge(weak, "orphan", orphan)?;
+            for table in [target, child, orphan] {
+                assert!(heap.roots.iter().all(|slot| !root_holds(slot, table)));
+            }
+            Ok((target, child, orphan, heap.issue_carrier(target)?))
+        })
+        .expect("physical gap and weak observers");
+
+        heap::open_fixed_step(&mut host).expect("second Gray cycle");
+        heap::with_heap(&mut host, |heap| {
+            let mut parked = ParkedMark::resume(heap).expect("resume second mark");
+            pause_on_later_pass(&mut parked, owner.slot(), gap_index);
+            let gaps_before = parked.meter().outgoing_gap_checks;
+            let pending = pause_on_later_pass(&mut parked, sentinel.slot(), sentinel_index);
+            assert_eq!(parked.meter().outgoing_gap_checks, gaps_before + 1);
+            assert!(parked.marked(owner) && parked.marked(key));
+            assert!(!parked.marked(target) && !parked.marked(child) && !parked.marked(orphan));
+            parked.park()?;
+
+            assert!(record_is_gap(heap, gap_index));
+            let before = heap.scan_meter();
+            let stats = heap.stats();
+            if wrote {
+                heap.set_object_edge(owner, key, target)?;
+            }
+            assert_eq!(heap.find_key(owner.slot(), &object_key), Some(gap_index));
+            assert_eq!(heap.edge_slots[gap_index as usize].next, Some(peer_index));
+            assert_eq!(heap.stats().edge_slots, stats.edge_slots);
+            assert_eq!(heap.stats().live_edges, stats.live_edges + u32::from(wrote));
+            assert_eq!(stored_table(heap, gap_index), wrote.then_some(target));
+            assert_eq!(record_is_gap(heap, gap_index), !wrote);
+
+            let parked = ParkedMark::resume(heap).expect("resume after object gap write");
+            assert!(same_pending(parked.pending(), Some(pending)));
+            let after = parked.meter();
+            assert_eq!(after.mark_passes, before.mark_passes);
+            assert_eq!(after.root_slot_visits, before.root_slot_visits);
+            assert_eq!(after.owner_head_checks, before.owner_head_checks);
+            assert_eq!(after.outgoing_edge_checks, before.outgoing_edge_checks);
+            assert_eq!(after.outgoing_gap_checks, before.outgoing_gap_checks);
+            assert_eq!(after.sweep_edge_checks, before.sweep_edge_checks);
+            assert_eq!(after.parked_cursor_repairs, before.parked_cursor_repairs);
+            assert!(!parked.marked(child), "the refill must not scan its child");
+            assert_eq!(
+                after.parked_barrier_marks - before.parked_barrier_marks,
+                u64::from(retained),
+                "a strong object-gap refill must enqueue the new value exactly once"
+            );
+            assert_eq!(parked.marked(target), retained);
+            assert_eq!(
+                after.scratch.work_pushed - before.scratch.work_pushed,
+                u64::from(retained)
+            );
+            assert_eq!(
+                after.node_slot_visits - before.node_slot_visits,
+                2 * u64::from(retained),
+                "the barrier visits only the value, not the already marked key"
+            );
+            parked.park()?;
+            Ok(())
+        })
+        .expect("refill after the gap has been scanned");
+
+        let published = heap::step_fixed_frames(&mut host, 128).expect("publish");
+        assert!(
+            matches!(published, StepOutcome::Published { .. }),
+            "{published:?}"
+        );
+        heap::with_heap(&mut host, |heap| {
+            assert_eq!(heap.stats().collections, 1);
+            assert_eq!(
+                heap.set_object_edge(owner, key, sentinel),
+                Err(HeapError::SweepPending)
+            );
+            assert_eq!(heap.find_key(owner.slot(), &object_key), Some(gap_index));
+            assert_eq!(heap.edge_slots[gap_index as usize].next, Some(peer_index));
+            assert_eq!(record_is_gap(heap, gap_index), !retained);
+            let (value, first) = if retained {
+                (
+                    target_carrier.clone(),
+                    (key_cursor.clone(), target_carrier.clone()),
+                )
+            } else {
+                (Value::Null, peer.clone())
+            };
+            assert_eq!(heap.object_value(owner, key)?, value);
+            assert_eq!(heap.next_guest(owner, &Value::Null)?, Some(first));
+            assert_eq!(heap.next_guest(owner, &key_cursor)?, Some(peer.clone()));
+            Ok(())
+        })
+        .expect("publication preserves the saved cursor");
+
+        let done = heap::step_fixed_frames(&mut host, 128).expect("finish this cycle");
+        assert!(matches!(done, StepOutcome::Completed(_)), "{done:?}");
+        assert!(heap::fixed_step_idle(&mut host).expect("idle"));
+        heap::with_heap(&mut host, |heap| {
+            assert_eq!(heap.stats().collections, 2);
+            assert_eq!(heap.scan_meter().mark_passes, 2);
+            assert!(heap.alive(key));
+            for table in [target, child] {
+                assert_eq!(heap.alive(table), retained, "same-cycle graph liveness");
+                assert_eq!(slot_generation(heap, table) == table.generation(), retained);
+            }
+            assert!(!heap.alive(orphan));
+            assert_ne!(slot_generation(heap, orphan), orphan.generation());
+            if retained {
+                assert_eq!(heap.object_value(owner, key)?, target_carrier);
+                assert_eq!(heap.guest_class(&target_carrier), GuestClass::Table(target));
+                assert_eq!(heap.named_edge(target, GAP_CHILD)?, Some(child));
+                heap.clear_object_edge(owner, key)?;
+            } else {
+                assert!(record_is_gap(heap, gap_index));
+                assert_eq!(heap.object_value(owner, key)?, Value::Null);
+            }
+            Ok(())
+        })
+        .expect("this cycle's reachability");
+        if retained {
+            heap::collect(&mut host).expect("collect after removing the only strong edge");
+            heap::with_heap(&mut host, |heap| {
+                assert_eq!(heap.stats().collections, 3);
+                assert!(heap.alive(key));
+                assert!(!heap.alive(target) && !heap.alive(child));
+                assert_eq!(heap.object_value(owner, key)?, Value::Null);
+                Ok(())
+            })
+            .expect("later reclamation");
+        }
+    });
+}
+
+#[test]
+fn gray_object_gap_strong_refill_keeps_the_new_graph() {
+    object_gap_refill_after_real_clear(ObjectGapWrite::Strong);
+}
+
+#[test]
+fn gray_object_gap_weak_refill_publishes_nil() {
+    object_gap_refill_after_real_clear(ObjectGapWrite::WeakValue);
+}
+
+#[test]
+fn gray_object_gap_omitted_write_keeps_the_gap() {
+    object_gap_refill_after_real_clear(ObjectGapWrite::Omitted);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum MetatableWrite {
     Attach,

@@ -6658,19 +6658,14 @@ fn edge_key_is_slot(key: &EdgeKey, slot: u32) -> bool {
 }
 
 /// Ordinary field, UTF-8, number, or table-object key whose new value is a
-/// table. Reserved fields, closure and upvalue object keys, and non-table
-/// values stay out of the gray queue. A prior gap is also refused, except when
-/// an ordinary UTF-8 or number key is refilled with a table: that value uses
-/// the same strong-field enqueue as a live edge. The table-object key itself
-/// is not recolored; only the new table value is offered to the barrier.
+/// table. Reserved fields, non-table object keys, and non-table values stay
+/// out of the gray queue. A cursor gap is eligible only for UTF-8, number,
+/// and table-object keys. As with a live replacement, only the new table
+/// value is offered to the barrier, not the table-object key itself.
 fn replaced_table_target(key: &EdgeKey, old_gap: bool, value: &EdgeValue) -> Option<(u32, u32)> {
-    let ordinary_named_or_number = matches!(key, EdgeKey::Utf8(_) | EdgeKey::Number(_));
-    if old_gap && !ordinary_named_or_number {
-        return None;
-    }
     let ordinary = match key {
         EdgeKey::Utf8(_) | EdgeKey::Number(_) => true,
-        EdgeKey::Field(field) => *field != LuaHeap::MODE_FIELD && *field != CELL_EDGE,
+        EdgeKey::Field(field) => !old_gap && *field != LuaHeap::MODE_FIELD && *field != CELL_EDGE,
         EdgeKey::Object {
             kind: HandleKind::Table,
             ..
