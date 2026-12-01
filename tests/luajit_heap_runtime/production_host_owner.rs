@@ -2,8 +2,9 @@
 
 use super::heap;
 use super::heap::{
-    GuestClass, HeapError, HeapLimits, HeapStats, LuaHeap, PublishedBoundary, PublishedResume,
-    SavedTailPhase, SavedTailState, ScanMeter, TableRef,
+    GuestClass, HeapError, HeapLimits, HeapStats, LuaHeap, LuaTableResource, PublishedBoundary,
+    PublishedResume, SavedMarkWatch, SavedTailPhase, SavedTailState, ScanMeter, StepOutcome,
+    TableRef,
 };
 use super::host_owner::{Collection, catalog, install, register, snapshot, table_identity};
 use std::path::Path;
@@ -11,9 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use vm::bytecode::HostImport;
 use vm::{
-    BuiltinFunction, CallOutcome, CallReturn, HostApiBuilder, HostApiCatalog, HostFunctionRegistry,
-    HostFunctionSchema, HostImportSchema, HostOwnedFunction, HostParamSchema, HostTypeSchema,
-    OpCode, OwnedHostCall, Program, Value, ValueType, Vm, VmError, VmStatus, VmYieldReason,
+    BuiltinFunction, CallOutcome, CallReturn, HostApiBuilder, HostApiCatalog, HostContext,
+    HostFunctionRegistry, HostFunctionSchema, HostImportSchema, HostOwnedFunction, HostParamSchema,
+    HostTypeSchema, OpCode, OwnedHostCall, Program, ResourceHandle, Value, ValueType, Vm, VmError,
+    VmStatus, VmYieldReason,
 };
 
 const NAMES: [&str; 21] = [
@@ -2278,5 +2280,470 @@ fn finalizer_release_refuses_first_numeric_scalar_write() {
             Ok(())
         })
         .expect("the refused write leaves the queue untouched");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Production NewTable registration rollback at a saved pre-publication mark.
+
+/// Test-only resource value. It occupies one real slot in the scope resource
+/// table and has no heap payload, so filling the table is bounded and does
+/// not touch any Lua node.
+struct QuotaFill;
+
+impl vm::resource::HostResource for QuotaFill {}
+
+fn fill_resource_table(host: &mut HostContext<'_>, target: usize) {
+    assert!(
+        host.resource_count() <= target,
+        "the fill target is above the current resource count"
+    );
+    let mut filled = 0usize;
+    while host.resource_count() < target {
+        host.push_resource(QuotaFill)
+            .expect("fill the real scope resource table");
+        filled += 1;
+        assert!(filled <= target, "the test-only quota fill stays bounded");
+    }
+    assert_eq!(host.resource_count(), target);
+}
+
+/// One isomorphic arm paused before the production `NewTable` dispatch.
+///
+/// The setup program is Core bytecode built from the production host manifest
+/// and bound through `host_owner::register`; it is the compiled production
+/// registry witness, not the formal Lua source admission path. The heap has a
+/// real saved ordinary mark in `Gray` (before weak publication and before any
+/// Release tail) and one known free Lua slot from the setup graph.
+struct NewTableGrayPause {
+    vm: Vm,
+    target: TableRef,
+    a: TableRef,
+    b: TableRef,
+    weak: TableRef,
+    meta: TableRef,
+    orphan: TableRef,
+    spare: TableRef,
+    slot: u32,
+    generation: u32,
+    tokens: [u64; 6],
+    mark: SavedMarkWatch,
+    work: ScanMeter,
+    stats: HeapStats,
+    resources: usize,
+    result_local: Value,
+}
+
+/// Builds the strong-rooted graph with one independent weak object, leaves the
+/// mark paused in `Gray`, and stops the VM immediately before the `NewTable`
+/// instruction that follows the setup. Every arm calls this separately, so its
+/// own pre/post readings belong to one VM.
+fn new_table_gray_pause() -> NewTableGrayPause {
+    let mut code = strong_and_weak_graph();
+    code.table(6);
+    let (fuel, ip) = (
+        *code.call_instructions.last().expect("the NewTable call"),
+        *code.call_ips.last().expect("the NewTable call"),
+    );
+    assert_eq!(
+        code.bytes[ip],
+        OpCode::Call as u8,
+        "the pause point names a host call"
+    );
+    assert_eq!(
+        u16::from_le_bytes([code.bytes[ip + 1], code.bytes[ip + 2]]),
+        NEW_TABLE,
+        "the pause point names the production NewTable import"
+    );
+    code.edge(6, Value::Float(1.0), Value::Float(7.0));
+    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+    assert_eq!(
+        vm.locals().len(),
+        7,
+        "the NewTable destination exists before it is written"
+    );
+
+    let target = table_local(&mut vm, 0);
+    let a = table_local(&mut vm, 1);
+    let b = table_local(&mut vm, 2);
+    let weak = table_local(&mut vm, 3);
+    let meta = table_local(&mut vm, 4);
+    let orphan = table_local(&mut vm, 5);
+    root_graph(&mut vm, &[target, a, weak], 3);
+    let result_local = vm.locals()[6].clone();
+
+    let (tokens, spare, slot, generation, mark, work, stats, resources) = {
+        let mut host = vm.host_context();
+        let tokens = heap::with_heap(&mut host, |heap| {
+            Ok([
+                heap.published_token(target)?,
+                heap.published_token(a)?,
+                heap.published_token(b)?,
+                heap.published_token(weak)?,
+                heap.published_token(meta)?,
+                heap.published_token(orphan)?,
+            ])
+        })
+        .expect("the setup graph keeps its typed tokens");
+
+        // One known reusable slot: a spare node is released before the mark
+        // opens, so it cannot join the saved Gray queue.
+        let spare = heap::with_heap(&mut host, LuaHeap::alloc).expect("one spare table");
+        let (slot, generation) = heap::with_heap(&mut host, |heap| {
+            let slot = spare.slot();
+            heap.rollback(spare)?;
+            Ok((
+                slot,
+                heap.slot_generation(slot).ok_or(HeapError::StaleHandle)?,
+            ))
+        })
+        .expect("the spare slot is free and reusable");
+        assert!(
+            !heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(slot))).expect("free slot")
+        );
+
+        heap::open_fixed_step(&mut host).expect("open a private fixed-frame step");
+        let mut gray = None;
+        for _ in 0..64 {
+            match heap::step_fixed_frames(&mut host, 1).expect("one real mark unit") {
+                StepOutcome::Paused { tail: false } => {}
+                other => panic!("the setup mark must not publish, got {other:?}"),
+            }
+            let watch = heap::saved_mark_watch(&host).expect("a saved mark");
+            if watch.phase == "gray" && watch.gray_len > 0 {
+                assert!(watch.pending, "pre-publication Gray has pending work");
+                assert!(
+                    heap::table_in_gray(&host, target),
+                    "the rooted target is linked in the Gray queue"
+                );
+                gray = Some(watch);
+                break;
+            }
+        }
+        let gray = gray.expect("the mark reaches pre-publication Gray");
+        assert_eq!(heap::saved_mark_query(&host), Some(("gray", true)));
+        assert!(
+            !heap::saved_sweep_tail(&mut host).expect("tail query"),
+            "pre-publication Gray has no Release tail"
+        );
+
+        let work = heap::copy_scan_meter(&mut host).expect("mark meter");
+        let stats = heap::stats(&mut host).expect("stats before registration");
+        let resources = host.resource_count();
+        assert!(resources < vm::resource::handle::DEFAULT_MAX_RESOURCES);
+        (
+            tokens, spare, slot, generation, gray, work, stats, resources,
+        )
+    };
+
+    NewTableGrayPause {
+        vm,
+        target,
+        a,
+        b,
+        weak,
+        meta,
+        orphan,
+        spare,
+        slot,
+        generation,
+        tokens,
+        mark,
+        work,
+        stats,
+        resources,
+        result_local,
+    }
+}
+
+fn graph_tokens(host: &mut HostContext<'_>, tables: [TableRef; 6]) -> [u64; 6] {
+    heap::with_heap(host, |heap| {
+        Ok([
+            heap.published_token(tables[0])?,
+            heap.published_token(tables[1])?,
+            heap.published_token(tables[2])?,
+            heap.published_token(tables[3])?,
+            heap.published_token(tables[4])?,
+            heap.published_token(tables[5])?,
+        ])
+    })
+    .expect("the setup graph keeps its typed tokens")
+}
+
+fn assert_conflicting_gray_pause_isomorphic(
+    accepted: &NewTableGrayPause,
+    refused: &NewTableGrayPause,
+) {
+    assert_eq!(accepted.slot, refused.slot, "the same free Lua slot");
+    assert_eq!(
+        accepted.generation, refused.generation,
+        "the same free slot generation"
+    );
+    assert_eq!(accepted.stats, refused.stats, "the same heap occupancy");
+    assert_eq!(
+        accepted.resources, refused.resources,
+        "the same setup token count"
+    );
+    assert_eq!(accepted.mark, refused.mark, "the same saved Gray cursor");
+    assert_eq!(
+        accepted.result_local, refused.result_local,
+        "the same empty destination local"
+    );
+}
+
+#[test]
+fn new_table_rolls_back_resource_registration_failure_with_saved_gray_work() {
+    // Negative arm: the real scope resource table is full. The production
+    // NewTable takes the known free Lua slot and then the real push_resource
+    // refuses the typed token, so only that reservation is rolled back.
+    let mut refused = new_table_gray_pause();
+    let filled = {
+        let mut host = refused.vm.host_context();
+        fill_resource_table(&mut host, vm::resource::handle::DEFAULT_MAX_RESOURCES);
+        host.resource_count()
+    };
+    assert_eq!(filled, vm::resource::handle::DEFAULT_MAX_RESOURCES);
+
+    refused.vm.set_fuel(1_000);
+    let error = refused
+        .vm
+        .run()
+        .expect_err("a full resource table must refuse NewTable");
+    assert!(
+        matches!(&error, VmError::HostError(message) if message.contains("resource_limit_exceeded")),
+        "the refusal must be the real push_resource limit, got {error:?}"
+    );
+    assert!(
+        refused
+            .vm
+            .stack()
+            .iter()
+            .all(|value| !matches!(value, Value::Array(_))),
+        "the refused NewTable leaves no carrier on the guest stack"
+    );
+    assert_eq!(
+        refused.vm.locals()[6],
+        refused.result_local,
+        "the refused NewTable writes no result local"
+    );
+
+    {
+        let mut host = refused.vm.host_context();
+        let after = heap::stats(&mut host).expect("stats after the refusal");
+        assert_eq!(
+            after.node_slots, refused.stats.node_slots,
+            "the known free slot is reused, not grown"
+        );
+        assert_eq!(after.peak_nodes, refused.stats.peak_nodes);
+        assert_eq!(
+            after.live_nodes, refused.stats.live_nodes,
+            "the occupied reservation is released"
+        );
+        assert_eq!(after.live_roots, refused.stats.live_roots);
+        assert_eq!(after.live_edges, refused.stats.live_edges);
+        assert_eq!(after.edge_slots, refused.stats.edge_slots);
+        assert_eq!(after.collections, refused.stats.collections);
+        assert_eq!(
+            host.resource_count(),
+            filled,
+            "the refused registration opens no token"
+        );
+
+        assert_eq!(
+            heap::saved_mark_watch(&host),
+            Some(refused.mark),
+            "the saved mark cursor and pending work are unchanged"
+        );
+        assert_eq!(heap::saved_mark_query(&host), Some(("gray", true)));
+        assert!(
+            heap::table_in_gray(&host, refused.target),
+            "the rooted target keeps its Gray link"
+        );
+        assert_eq!(
+            heap::copy_scan_meter(&mut host).expect("meter after the refusal"),
+            refused.work,
+            "the rollback charges no mark work"
+        );
+        assert!(
+            !heap::saved_sweep_tail(&mut host).expect("tail after the refusal"),
+            "the rollback does not publish a Release tail"
+        );
+
+        let tokens_after = graph_tokens(
+            &mut host,
+            [
+                refused.target,
+                refused.a,
+                refused.b,
+                refused.weak,
+                refused.meta,
+                refused.orphan,
+            ],
+        );
+        assert_eq!(
+            tokens_after, refused.tokens,
+            "the existing tokens keep their bindings"
+        );
+        for raw in refused.tokens {
+            let handle = ResourceHandle::from_raw(raw).expect("token handle");
+            assert!(
+                host.typed_resource_with_key::<LuaTableResource>(handle, &LuaTableResource::key())
+                    .is_ok(),
+                "the existing token stays open"
+            );
+        }
+
+        let roots = heap::top_frame_tables(&mut host).expect("root frame");
+        assert_eq!(
+            roots,
+            vec![Some(refused.target), Some(refused.a), Some(refused.weak)],
+            "the explicit roots are unchanged"
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| heap.named_edge(refused.a, "link"))
+                .expect("strong edge"),
+            Some(refused.b)
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| heap.named_edge(refused.weak, "orphan"))
+                .expect("weak edge"),
+            Some(refused.orphan),
+            "the independent weak object keeps its edge before publication"
+        );
+        for table in [
+            refused.target,
+            refused.a,
+            refused.b,
+            refused.weak,
+            refused.meta,
+            refused.orphan,
+        ] {
+            assert!(heap::with_heap(&mut host, |heap| Ok(heap.alive(table))).expect("live graph"));
+        }
+
+        assert!(
+            !heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(refused.slot)))
+                .expect("slot state"),
+            "the reserved slot is free again"
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| Ok(heap.slot_generation(refused.slot)))
+                .expect("generation after the rollback"),
+            Some(refused.generation + 1),
+            "the rollback advances exactly one generation on the real Lua slot"
+        );
+        assert!(
+            !heap::with_heap(&mut host, |heap| Ok(heap.alive(refused.spare)))
+                .expect("the reserved generation is not live")
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| heap.issued_value(refused.spare)),
+            Err(HeapError::StaleHandle),
+            "the rollback leaves no carrier for the reserved generation"
+        );
+    }
+
+    // Positive arm: same program, heap, and pause point; one fewer resource
+    // fill, so the production NewTable registers its token. The following real
+    // SetEdge(1.0, Float(7.0)) runs and the VM halts normally. The saved mark
+    // is deliberately left before publication: this test covers allocation
+    // registration, not automatic collection scheduling.
+    let mut accepted = new_table_gray_pause();
+    assert_conflicting_gray_pause_isomorphic(&accepted, &refused);
+    let filled = {
+        let mut host = accepted.vm.host_context();
+        fill_resource_table(&mut host, vm::resource::handle::DEFAULT_MAX_RESOURCES - 1);
+        host.resource_count()
+    };
+    assert_eq!(filled, vm::resource::handle::DEFAULT_MAX_RESOURCES - 1);
+
+    accepted.vm.set_fuel(1_000);
+    assert_eq!(
+        accepted
+            .vm
+            .run()
+            .expect("the production NewTable registers the last resource slot"),
+        VmStatus::Halted
+    );
+    assert_eq!(
+        accepted.vm.stack().len(),
+        1,
+        "only the SetEdge answer stays on the guest stack"
+    );
+    let written = accepted.vm.locals()[6].clone();
+    let target = table_of_value(&mut accepted.vm, &written);
+    assert_eq!(
+        target.slot(),
+        accepted.slot,
+        "the known free Lua slot is reused"
+    );
+    assert_eq!(
+        target.generation(),
+        accepted.generation,
+        "the reused slot keeps its recorded generation"
+    );
+    let answer = accepted.vm.stack()[0].clone();
+    let (Value::Array(answer), Value::Array(carrier)) = (&answer, &written) else {
+        panic!("NewTable and SetEdge exchange issued carriers")
+    };
+    assert!(
+        Arc::ptr_eq(answer, carrier),
+        "SetEdge returns the exact NewTable carrier"
+    );
+
+    {
+        let mut host = accepted.vm.host_context();
+        assert_eq!(
+            host.resource_count(),
+            vm::resource::handle::DEFAULT_MAX_RESOURCES,
+            "the new table owns the last resource slot"
+        );
+        let raw = heap::with_heap(&mut host, |heap| heap.published_token(target))
+            .expect("the new table token");
+        let handle = ResourceHandle::from_raw(raw).expect("new token handle");
+        assert!(
+            host.typed_resource_with_key::<LuaTableResource>(handle, &LuaTableResource::key())
+                .is_ok(),
+            "the new table owns an open typed token"
+        );
+        assert!(
+            heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(target.slot())))
+                .expect("the reused slot is live")
+        );
+        let after = heap::stats(&mut host).expect("stats after registration");
+        assert_eq!(
+            after.node_slots, accepted.stats.node_slots,
+            "registration reuses the free slot without growing storage"
+        );
+        assert_eq!(after.peak_nodes, accepted.stats.peak_nodes);
+        assert_eq!(after.live_nodes, accepted.stats.live_nodes + 1);
+        assert_eq!(after.live_roots, accepted.stats.live_roots);
+        assert_eq!(after.collections, accepted.stats.collections);
+        assert_eq!(
+            heap::saved_mark_watch(&host),
+            Some(accepted.mark),
+            "registration keeps the saved Gray cursor and pending work"
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| heap.number_value(target, 1.0))
+                .expect("the written value"),
+            Value::Float(7.0),
+            "the continuation reads back the stored Float value"
+        );
+        let tokens_after = graph_tokens(
+            &mut host,
+            [
+                accepted.target,
+                accepted.a,
+                accepted.b,
+                accepted.weak,
+                accepted.meta,
+                accepted.orphan,
+            ],
+        );
+        assert_eq!(
+            tokens_after, accepted.tokens,
+            "the setup tokens keep their bindings"
+        );
     }
 }
