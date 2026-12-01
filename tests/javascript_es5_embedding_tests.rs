@@ -186,7 +186,6 @@ fn embedding_compile_error_preserves_concrete_type_chain_and_exact_span() {
         }
     }
     // Exact `return x in 1` is a managed TypeError, not a source refusal.
-    // The mapped Source refusal is a separate static nonprimitive key.
     let invalid_source = source.replace("return x+1;", "return x in 1;");
     assert!(
         compile_javascript_es5_source(&invalid_source).is_ok(),
@@ -201,13 +200,12 @@ fn embedding_compile_error_preserves_concrete_type_chain_and_exact_span() {
         .is_ok(),
         "exact in-1 source must compile on the certified API"
     );
-    let refused = "function f(x){'use strict';return ({}) in 1;}";
-    let key_token = "({})";
-    let key_at = refused.find(key_token).expect("static object key");
+    let refused = "var text='😀';\nlet forbidden=1;";
+    let statement = "let forbidden=1;";
     for api in ["embedding", "core-certified"] {
         let error = if api == "embedding" {
             match compile_javascript_es5_source(refused) {
-                Ok(_) => panic!("static object key must be refused"),
+                Ok(_) => panic!("{api}: post-ES5 let declaration must be refused"),
                 Err(error) => error,
             }
         } else {
@@ -216,35 +214,36 @@ fn embedding_compile_error_preserves_concrete_type_chain_and_exact_span() {
                 pd_vm_compat_frontends::javascript_es5_flavor(),
                 pd_vm_compat_frontends::javascript_es5_cli_compile_options(),
             ) {
-                Ok(_) => panic!("static object key must be refused"),
+                Ok(_) => panic!("{api}: post-ES5 let declaration must be refused"),
                 Err(error) => Box::new(error) as Box<dyn std::error::Error>,
             }
         };
-        let concrete = error
-            .downcast_ref::<vm::SourcePathError>()
-            .expect("concrete compilation error");
+        let Some(concrete) = error.downcast_ref::<vm::SourcePathError>() else {
+            panic!("{api}: expected concrete compilation error, got {error:?}");
+        };
         let vm::SourcePathError::SourceWithMap {
             error: vm::SourceError::Parse(parse),
             sources,
         } = concrete
         else {
-            panic!("mapped parse error")
+            panic!("{api}: expected mapped parse error, got {concrete:?}");
         };
-        assert!(
-            parse.message.contains("object ToPrimitive"),
-            "{}",
-            parse.message
+        assert_eq!(
+            parse.message,
+            "JavaScript ES5 unsupported syntax: 'let' declarations are post-ES5",
+            "api={api}"
         );
         let span = parse.span.unwrap();
         assert_eq!(
             (span.lo, span.hi),
-            (key_at, key_at + key_token.len()),
-            "producer span must cover the static object key, api={api}"
+            (17, 33),
+            "producer span must cover the full let declaration in UTF-8 bytes, api={api}"
         );
-        assert_eq!(&refused[span.lo..span.hi], key_token);
+        assert_eq!(&refused[span.lo..span.hi], statement, "api={api}");
         assert_eq!(
             &sources.source(span.source_id).unwrap()[span.lo..span.hi],
-            key_token
+            statement,
+            "api={api}"
         );
     }
 }
