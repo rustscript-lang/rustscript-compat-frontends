@@ -2975,9 +2975,259 @@ fn new_table_rolls_back_resource_registration_failure_with_saved_gray_work() {
 // Production allocation safepoint: root admission, registration refusal, and
 // the unchanged saved trigger.
 
+/// One isomorphic arm paused before the private safepoint constructor with the
+/// same graph, one known free Lua slot and one real pre-publication Gray mark
+/// the production zero-argument `NewTable` witness uses. The program is Core
+/// bytecode built from the production owner manifest; only the pause point
+/// differs, so the heap state stays comparable across arms.
+struct SafepointGrayPause {
+    vm: Vm,
+    target: TableRef,
+    a: TableRef,
+    b: TableRef,
+    weak: TableRef,
+    meta: TableRef,
+    orphan: TableRef,
+    spare: TableRef,
+    slot: u32,
+    generation: u32,
+    tokens: [u64; 6],
+    mark: SavedMarkWatch,
+    work: ScanMeter,
+    stats: HeapStats,
+    resources: usize,
+    packet: Vec<u8>,
+    dest: u8,
+    result_local: Value,
+    graph: WeakGraphWitness,
+    gray_chain: Vec<(u32, u32)>,
+}
+
+fn safepoint_gray_pause(packet: &[u8]) -> SafepointGrayPause {
+    let mut code = strong_and_weak_graph();
+    for local in packet {
+        code.table(*local);
+    }
+    let dest = packet.iter().copied().max().unwrap_or(5) + 1;
+    let position = code.safepoint(dest, packet);
+    let ip = code.call_ips[position];
+    let fuel = code.call_instructions[position];
+    assert_eq!(
+        code.bytes[ip],
+        OpCode::Call as u8,
+        "the pause point names a host call"
+    );
+    assert_eq!(
+        u16::from_le_bytes([code.bytes[ip + 1], code.bytes[ip + 2]]),
+        SAFEPOINT,
+        "the pause point names the private allocation constructor"
+    );
+    // The following ordinary numeric write is the shipped continuation the
+    // production VM must execute after a successful registration.
+    code.edge(dest, Value::Float(1.0), Value::Float(7.0));
+    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+    assert_eq!(vm.ip(), ip, "the pause sits on the exact Call instruction");
+    assert_eq!(
+        u16::from_le_bytes([vm.program().code[ip + 1], vm.program().code[ip + 2]]),
+        SAFEPOINT,
+        "the bound program keeps the private import at the pause IP"
+    );
+    assert_eq!(
+        vm.program().imports[usize::from(SAFEPOINT)].name,
+        SAFEPOINT_NAME,
+        "the pause IP resolves to the fingerprinted private constructor"
+    );
+    assert_eq!(
+        vm.locals().len(),
+        usize::from(dest) + 1,
+        "the constructor destination exists before it is written"
+    );
+    let staged = vm.stack().to_vec();
+    assert_eq!(
+        staged.len(),
+        1,
+        "the constructor stages exactly its packed packet: {staged:?}"
+    );
+
+    let target = table_local(&mut vm, 0);
+    let a = table_local(&mut vm, 1);
+    let b = table_local(&mut vm, 2);
+    let weak = table_local(&mut vm, 3);
+    let meta = table_local(&mut vm, 4);
+    let orphan = table_local(&mut vm, 5);
+    root_graph(&mut vm, &[target, a, weak], 3);
+    let result_local = vm.locals()[usize::from(dest)].clone();
+    assert!(
+        matches!(result_local, Value::Null),
+        "the destination local is unwritten before the call"
+    );
+    {
+        let packet_tables = packet
+            .iter()
+            .map(|local| table_local(&mut vm, usize::from(*local)))
+            .collect::<Vec<_>>();
+        let staged_tables = {
+            let host = vm.host_context();
+            let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+            let Value::Array(values) = &staged[0] else {
+                panic!("the constructor stages one packed root set: {staged:?}");
+            };
+            values
+                .iter()
+                .map(|value| match heap.guest_class(value) {
+                    GuestClass::Table(table) => table,
+                    other => panic!("the packet admits issued tables only: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            staged_tables, packet_tables,
+            "the staged packet is exactly the packet registers"
+        );
+        assert_eq!(
+            staged_tables.len(),
+            packet.len(),
+            "the packet width is exact"
+        );
+    }
+
+    let (tokens, spare, slot, generation, mark, work, stats, resources, graph, gray_chain) = {
+        let mut host = vm.host_context();
+        let tokens = graph_tokens(&mut host, [target, a, b, weak, meta, orphan]);
+
+        // One known reusable slot: a spare node is released before the mark
+        // opens, so it cannot join the saved Gray queue.
+        let spare = heap::with_heap(&mut host, LuaHeap::alloc).expect("one spare table");
+        let (slot, generation) = heap::with_heap(&mut host, |heap| {
+            let slot = spare.slot();
+            heap.rollback(spare)?;
+            Ok((
+                slot,
+                heap.slot_generation(slot).ok_or(HeapError::StaleHandle)?,
+            ))
+        })
+        .expect("the spare slot is free and reusable");
+
+        heap::open_fixed_step(&mut host).expect("open a private fixed-frame step");
+        let mut gray = None;
+        for _ in 0..1024 {
+            match heap::step_fixed_frames(&mut host, 1).expect("one real mark unit") {
+                StepOutcome::Paused { tail: false } => {}
+                other => panic!("the setup mark must not publish, got {other:?}"),
+            }
+            let watch = heap::saved_mark_watch(&host).expect("a saved mark");
+            if watch.phase == "gray" && watch.gray_len > 0 {
+                assert!(watch.pending, "pre-publication Gray has pending work");
+                assert!(
+                    heap::table_in_gray(&host, target),
+                    "the rooted target is linked in the Gray queue"
+                );
+                gray = Some(watch);
+                break;
+            }
+        }
+        let gray = gray.expect("the mark reaches pre-publication Gray");
+        assert_eq!(heap::saved_mark_query(&host), Some(("gray", true)));
+        assert!(
+            !heap::saved_sweep_tail(&mut host).expect("tail query"),
+            "pre-publication Gray has no Release tail"
+        );
+        assert!(
+            gray.gray_len >= 2,
+            "the pause keeps at least two pending Gray items, got {}",
+            gray.gray_len
+        );
+        let gray_chain = heap::with_heap(&mut host, |heap| Ok(heap.saved_mark_gray_snapshot()))
+            .expect("the saved ordinary Gray chain is readable")
+            .expect("a saved mark keeps its ordinary Gray chain");
+        assert!(
+            gray_chain.len() >= 2,
+            "the sampled chain holds at least two ordered identities, got {gray_chain:?}"
+        );
+        let graph = sample_graph(&mut host, [target, a, b, weak, meta, orphan]);
+        let roots = &graph.roots;
+        assert_eq!(
+            gray_chain.last(),
+            Some(&roots[0].expect("the first root is an exact table")),
+            "the first root read is the ordinary Gray tail"
+        );
+        assert_eq!(
+            &gray_chain[gray_chain.len() - 2],
+            &roots[1].expect("the second root is an exact table"),
+            "the second root read is the node before the tail"
+        );
+        let work = heap::copy_scan_meter(&mut host).expect("mark meter");
+        let stats = heap::stats(&mut host).expect("stats before registration");
+        let resources = host.resource_count();
+        assert!(resources < vm::resource::handle::DEFAULT_MAX_RESOURCES);
+        (
+            tokens, spare, slot, generation, gray, work, stats, resources, graph, gray_chain,
+        )
+    };
+
+    SafepointGrayPause {
+        vm,
+        target,
+        a,
+        b,
+        weak,
+        meta,
+        orphan,
+        spare,
+        slot,
+        generation,
+        tokens,
+        mark,
+        work,
+        stats,
+        resources,
+        packet: packet.to_vec(),
+        dest,
+        result_local,
+        graph,
+        gray_chain,
+    }
+}
+
+fn assert_safepoint_gray_pause_isomorphic(
+    accepted: &SafepointGrayPause,
+    refused: &SafepointGrayPause,
+) {
+    assert_eq!(
+        accepted.packet, refused.packet,
+        "the same advertised packet"
+    );
+    assert_eq!(accepted.dest, refused.dest, "the same result destination");
+    assert_eq!(accepted.slot, refused.slot, "the same free Lua slot");
+    assert_eq!(
+        accepted.generation, refused.generation,
+        "the same free slot generation"
+    );
+    assert_eq!(accepted.stats, refused.stats, "the same heap occupancy");
+    assert_eq!(
+        accepted.resources, refused.resources,
+        "the same setup token count"
+    );
+    assert_eq!(accepted.mark, refused.mark, "the same saved Gray cursor");
+    assert_eq!(
+        accepted.gray_chain, refused.gray_chain,
+        "the same ordered ordinary Gray chain"
+    );
+    assert_eq!(
+        accepted.graph, refused.graph,
+        "the same strong edge, weak value edges, weak metatable, __mode bytes, roots, and table identities"
+    );
+    // Typed token raws are per-VM resource handles, not heap identities, so
+    // each arm checks its own open token's exact payload binding instead.
+    assert_eq!(
+        accepted.result_local, refused.result_local,
+        "the same empty destination local"
+    );
+}
+
 /// One paused arm immediately before the private allocation constructor, with
 /// a known free Lua slot, an optional occupied empty root frame, and one real
-/// saved ordinary mark paused in Gray.
+/// saved ordinary mark paused in its opened `start` phase.
 struct SafepointPause {
     vm: Vm,
     slot: u32,
@@ -3310,10 +3560,55 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
     }
     assert_eq!(safepoint_progress(&mut duplicate.vm), 0);
 
-    // --- real registration failure: the scope resource table is full, so the
+    // --- real registration failure from real pre-publication Gray ----------
+    // The witness pauses through the shipped eligibility adapter on the exact
+    // private `Call` IP, with the packed fifteen-root packet staged and the
+    // destination local unwritten; the heap is already parked in Gray with two
+    // ordered chain identities. The scope resource table is then full, so the
     // production push_resource refuses the typed token after the heap slot was
-    // reserved. The slot, the saved mark and the pending trigger are kept. ---
-    let mut full = safepoint_pause(&fifteen, 0);
+    // reserved. The slot, the saved mark and the pending trigger are kept.
+    // The setup roots the three-table frame, so the twelve-root packet plus the
+    // result is exactly the sixteen-slot admission bound; a wider packet would
+    // be refused before any allocation and would not witness the real resource
+    // quota. The empty-frame fifteen/sixteen arms above stay unchanged.
+    let twelve: Vec<u8> = (6..18).collect();
+    let mut full = safepoint_gray_pause(&twelve);
+    {
+        let host = full.vm.host_context();
+        assert_eq!(
+            heap::saved_mark_query(&host),
+            Some(("gray", true)),
+            "the private-entry failure witness pauses in real pre-publication Gray"
+        );
+    }
+    assert_eq!(
+        full.packet, twelve,
+        "the pause carries the twelve-root packet the occupied frame admits"
+    );
+    assert_eq!(
+        full.dest, 18,
+        "the constructor destination follows the packet's last register"
+    );
+    assert!(
+        matches!(full.result_local, Value::Null),
+        "the destination local is unwritten before the call"
+    );
+    {
+        let staged = full.vm.stack().to_vec();
+        assert_eq!(
+            staged.len(),
+            1,
+            "the constructor stages exactly one packed packet: {staged:?}"
+        );
+        let Value::Array(values) = &staged[0] else {
+            panic!("the constructor stages one packed root set: {staged:?}");
+        };
+        assert_eq!(
+            values.len(),
+            12,
+            "the staged packet carries the twelve advertised roots"
+        );
+    }
     {
         let mut host = full.vm.host_context();
         fill_resource_table(&mut host, vm::resource::handle::DEFAULT_MAX_RESOURCES);
@@ -3347,7 +3642,34 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
         1,
         "a registration failure keeps the pending trigger"
     );
+    assert_eq!(
+        full.vm.locals()[usize::from(full.dest)],
+        full.result_local,
+        "the refused construction leaves the destination local unwritten"
+    );
     {
+        // The fault leaves the borrowed packet staged exactly as the compiler
+        // packed it: a successful construction would have replaced the stack
+        // with the single issued carrier instead.
+        let staged = full.vm.stack().to_vec();
+        let [Value::Array(values)] = staged.as_slice() else {
+            panic!("the refused construction leaves the borrowed packet staged: {staged:?}");
+        };
+        assert_eq!(
+            values.len(),
+            12,
+            "the refused construction appends no issued carrier to the borrowed packet"
+        );
+    }
+    {
+        let setup_tables = [
+            full.target,
+            full.a,
+            full.b,
+            full.weak,
+            full.meta,
+            full.orphan,
+        ];
         let mut host = full.vm.host_context();
         let after = heap::stats(&mut host).expect("stats after the registration refusal");
         assert_eq!(
@@ -3357,45 +3679,273 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
         assert_eq!(
             heap::saved_mark_watch(&host),
             Some(full.mark),
-            "the registration failure keeps the saved mark and pending work"
+            "the registration failure keeps the saved Gray cursor and pending work"
+        );
+        assert_eq!(
+            heap::saved_mark_query(&host),
+            Some(("gray", true)),
+            "the registration failure keeps the real Gray phase"
+        );
+        assert!(
+            heap::table_in_gray(&host, full.target),
+            "the rooted target keeps its Gray link"
+        );
+        assert_eq!(
+            heap::copy_scan_meter(&mut host).expect("meter after the refusal"),
+            full.work,
+            "the failed registration charges no mark work"
+        );
+        assert!(
+            !heap::saved_sweep_tail(&mut host).expect("tail after the refusal"),
+            "the failed registration publishes no Release tail"
+        );
+        assert_eq!(
+            host.resource_count(),
+            vm::resource::handle::DEFAULT_MAX_RESOURCES,
+            "the refused registration opens no token"
+        );
+        assert_eq!(
+            graph_tokens(&mut host, setup_tables),
+            full.tokens,
+            "the existing tokens keep their typed bindings"
+        );
+        for (raw, table) in full.tokens.into_iter().zip(setup_tables) {
+            let handle = ResourceHandle::from_raw(raw).expect("token handle");
+            // Borrow only to compare the payload and drop it immediately: no
+            // heap observation happens while the typed resource is borrowed.
+            let bound = {
+                let borrowed = host
+                    .borrow_resource_with_key::<LuaTableResource>(handle, &LuaTableResource::key())
+                    .expect("the existing token stays open");
+                borrowed.get().table()
+            };
+            assert_eq!(
+                bound, table,
+                "the existing open token binds the exact table payload"
+            );
+        }
+        assert_eq!(
+            sample_graph(&mut host, setup_tables),
+            full.graph,
+            "the failure keeps the strong edge, both weak value edges, the weak metatable, \
+             its raw __mode bytes, the root frame, and every table identity"
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| Ok(heap.saved_mark_gray_snapshot()))
+                .expect("chain after the refusal")
+                .expect("a saved mark keeps its ordinary Gray chain"),
+            full.gray_chain,
+            "the failure keeps the exact ordered Gray chain"
         );
         assert!(
             !heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(full.slot)))
-                .expect("slot state")
+                .expect("slot state"),
+            "the reserved slot is free again"
         );
         assert_eq!(
             heap::with_heap(&mut host, |heap| Ok(heap.slot_generation(full.slot)))
-                .expect("generation"),
+                .expect("generation after the rollback"),
             Some(full.generation + 1),
             "the rollback advances exactly one generation on the real Lua slot"
         );
-        assert!(!heap::saved_sweep_tail(&mut host).expect("tail query"));
-    }
-    // The same reusable slot, with capacity again available, still accepts the
-    // allocation and the following ordinary numeric write.
-    let mut retry = safepoint_pause(&fifteen, 0);
-    {
-        crate::host_owner::arm_first_allocation_safepoint(&mut retry.vm, 1, 1).unwrap();
-        retry.vm.set_fuel(16 * 8);
-        assert_eq!(retry.vm.run().unwrap(), VmStatus::Halted);
-        let [value] = retry.vm.stack() else {
-            panic!("the retry leaves one guest result: {:?}", retry.vm.stack());
-        };
         assert!(
-            matches!(value, Value::Array(_)),
-            "the following SetEdge returns the issued table"
+            !heap::with_heap(&mut host, |heap| Ok(heap.alive(full.spare)))
+                .expect("the reserved generation is not live")
         );
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| heap.issued_value(full.spare)),
+            Err(HeapError::StaleHandle),
+            "the rollback leaves no carrier for the reserved generation"
+        );
+
+        // Heap-level trial allocation, not a replayed production constructor:
+        // the host fault froze this VM after the reservation rolled back, so the
+        // original instruction cannot run again. The same heap is still here, so
+        // claim the freed slot through the existing allocator helper. This is a
+        // real free-list take that opens no typed token and does not touch the
+        // parked Gray chain. The quota fillers stay in place for this claim, so
+        // it proves the heap take needs no resource slot; they remain owned by
+        // this arm and the recovery protocol is untouched.
+        let claimed = heap::with_heap(&mut host, LuaHeap::alloc)
+            .expect("the frozen heap still offers its free slot");
+        assert_eq!(
+            (claimed.slot(), claimed.generation()),
+            (full.slot, full.generation + 1),
+            "the failed slot is reallocated at the generation the rollback left"
+        );
+        assert!(
+            heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(full.slot)))
+                .expect("the trial slot is live"),
+            "the heap-level trial occupies the same Lua slot"
+        );
+        assert_eq!(
+            host.resource_count(),
+            vm::resource::handle::DEFAULT_MAX_RESOURCES,
+            "the heap-level trial opens no typed token"
+        );
+        assert_eq!(
+            heap::copy_scan_meter(&mut host).expect("meter after the trial claim"),
+            full.work,
+            "the heap-level trial charges no mark work"
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| Ok(heap.saved_mark_gray_snapshot()))
+                .expect("chain after the trial claim")
+                .expect("a saved mark keeps its ordinary Gray chain"),
+            full.gray_chain,
+            "the heap-level trial does not touch the parked Gray chain"
+        );
+        heap::with_heap(&mut host, |heap| heap.rollback(claimed))
+            .expect("the trial claim rolls back");
+        assert!(
+            !heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(full.slot)))
+                .expect("the trial slot is free again"),
+            "the trial rollback frees the same Lua slot"
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| Ok(heap.slot_generation(full.slot)))
+                .expect("generation after the trial rollback"),
+            Some(full.generation + 2),
+            "the trial claim and rollback advance the same slot twice"
+        );
+        assert_eq!(
+            heap::stats(&mut host)
+                .expect("stats after the trial")
+                .live_nodes,
+            full.stats.live_nodes,
+            "the trial leaves occupancy exactly as the refusal left it"
+        );
+    }
+
+    // Positive arm: a second VM with the same paused Gray heap, the same packet
+    // and pause IP, and one fewer resource fill, so the production constructor
+    // registers its token. The following real SetEdge(1.0, 7.0) runs and the VM
+    // halts normally.
+    let mut retry = safepoint_gray_pause(&twelve);
+    assert_safepoint_gray_pause_isomorphic(&retry, &full);
+    let filled = {
         let mut host = retry.vm.host_context();
-        let read = heap::live_tables(&host).into_iter().any(|table| {
-            heap::with_heap(&mut host, |heap| heap.number_value(table, 1.0))
-                .is_ok_and(|value| value == Value::Float(7.0))
-        });
+        fill_resource_table(&mut host, vm::resource::handle::DEFAULT_MAX_RESOURCES - 1);
+        host.resource_count()
+    };
+    assert_eq!(filled, vm::resource::handle::DEFAULT_MAX_RESOURCES - 1);
+    crate::host_owner::arm_first_allocation_safepoint(&mut retry.vm, 1, 1).unwrap();
+    retry.vm.set_fuel(16 * 8);
+    assert_eq!(
+        retry
+            .vm
+            .run()
+            .expect("the production constructor registers the last resource slot"),
+        VmStatus::Halted
+    );
+    assert_eq!(
+        retry.vm.stack().len(),
+        1,
+        "only the SetEdge answer stays on the guest stack"
+    );
+    let written = retry.vm.locals()[usize::from(retry.dest)].clone();
+    let issued = table_of_value(&mut retry.vm, &written);
+    assert_eq!(
+        issued.slot(),
+        retry.slot,
+        "the known free Lua slot is reused"
+    );
+    assert_eq!(
+        issued.generation(),
+        retry.generation,
+        "the reused slot keeps its recorded generation"
+    );
+    let answer = retry.vm.stack()[0].clone();
+    let (Value::Array(answer), Value::Array(carrier)) = (&answer, &written) else {
+        panic!("the constructor and SetEdge exchange issued carriers")
+    };
+    assert!(
+        Arc::ptr_eq(answer, carrier),
+        "SetEdge returns the exact constructor carrier"
+    );
+    {
+        let setup_tables = [
+            retry.target,
+            retry.a,
+            retry.b,
+            retry.weak,
+            retry.meta,
+            retry.orphan,
+        ];
+        let mut host = retry.vm.host_context();
+        assert_eq!(
+            host.resource_count(),
+            vm::resource::handle::DEFAULT_MAX_RESOURCES,
+            "the new table owns the last resource slot"
+        );
+        let raw = heap::with_heap(&mut host, |heap| heap.published_token(issued))
+            .expect("the new table token");
+        let handle = ResourceHandle::from_raw(raw).expect("new token handle");
+        // Borrow only to compare the payload and drop it immediately: no heap
+        // observation happens while the typed resource is borrowed.
+        let bound = {
+            let borrowed = host
+                .borrow_resource_with_key::<LuaTableResource>(handle, &LuaTableResource::key())
+                .expect("the new token is open");
+            borrowed.get().table()
+        };
+        assert_eq!(
+            bound, issued,
+            "the newly issued open token binds this exact reused table"
+        );
         assert!(
-            read,
-            "the ordinary following numeric write stored 7.0 on the issued result"
+            heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(issued.slot())))
+                .expect("the reused slot is live")
+        );
+        let after = heap::stats(&mut host).expect("stats after registration");
+        assert_eq!(
+            after.node_slots, retry.stats.node_slots,
+            "registration reuses the free slot without growing storage"
+        );
+        assert_eq!(after.peak_nodes, retry.stats.peak_nodes);
+        assert_eq!(after.live_nodes, retry.stats.live_nodes + 1);
+        assert_eq!(after.live_roots, retry.stats.live_roots);
+        assert_eq!(after.collections, retry.stats.collections);
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| heap.number_value(issued, 1.0))
+                .expect("the written value"),
+            Value::Float(7.0),
+            "the continuation reads back the stored Float value"
+        );
+        assert_eq!(
+            graph_tokens(&mut host, setup_tables),
+            retry.tokens,
+            "the setup tokens keep their bindings"
+        );
+        assert_eq!(
+            sample_graph(&mut host, setup_tables),
+            retry.graph,
+            "the continuation keeps the strong edge, both weak value edges, the weak metatable, \
+             its raw __mode bytes, the root frame, and every table identity"
+        );
+        assert_eq!(
+            heap::saved_mark_query(&host).map(|query| query.0),
+            Some("gray"),
+            "the served pulse still holds the saved mark in Gray"
+        );
+        let after_pulse = heap::copy_scan_meter(&mut host).expect("meter after the served pulse");
+        assert_ne!(
+            after_pulse, retry.work,
+            "the served pulse really charged one mark unit before parking again"
         );
     }
-    assert_eq!(safepoint_progress(&mut retry.vm), 0);
+    {
+        let mut host = retry.vm.host_context();
+        assert!(
+            !heap::saved_sweep_tail(&mut host).expect("tail query"),
+            "one Gray unit publishes no Release tail"
+        );
+    }
+    assert_eq!(
+        safepoint_progress(&mut retry.vm),
+        0,
+        "the served pulse clears the one-allocation window"
+    );
     assert_eq!(
         retry.slot, full.slot,
         "the retry targets the same reusable Lua slot in an isomorphic arm"

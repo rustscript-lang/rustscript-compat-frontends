@@ -1595,83 +1595,336 @@ return 9.0
     assert_eq!(stopped_stats.collections, 0);
 
     // --- low mark budget control ------------------------------------------
-    // A budget that expires before Roots does not commit the borrowed batch.
-    // The allocation still commits, the result stays unmarked, and the save
-    // point is real: the same VM's later fresh packets finish the cycle.
+    // A budget that expires before Roots runs exactly one real pulse unit: the
+    // saved mark parks in `reset`, no member of the borrowed batch is accepted
+    // as a parked root, and the issued result stays unmarked. The allocation
+    // still commits and the save point is real: the same VM's later fresh
+    // packets finish the cycle from the current live locals.
+    use crate::heap::LuaHeap;
+
     let mut low = bind_armed(program, crate::host_owner::Collection::Enabled, 1, 1);
     low.set_fuel_check_interval(1).unwrap();
     step_until(
         &mut low,
-        |vm| vm.call_depth() == 0 && vm.ip() == edge_ip,
-        "low budget: before the immediate numeric write",
+        |vm| vm.call_depth() == 0 && vm.ip() == alloc_ip,
+        "low budget: immediately before the selected allocation",
+    );
+    // Read the actual operand packet the shipped compiler stages for this call.
+    // Only the issued handle identities survive it: the array is borrowed for
+    // this pulse, not a persistent parked batch.
+    let (advertised, low_root, low_weak, meter_before) = {
+        let staged = low.stack().to_vec();
+        assert_eq!(
+            staged.len(),
+            1,
+            "the private constructor stages exactly its packed packet: {staged:?}"
+        );
+        let Value::Array(values) = &staged[0] else {
+            panic!("the selected allocation stages one packed root set: {staged:?}");
+        };
+        assert_eq!(
+            values.len(),
+            4,
+            "the sealed packet advertises the four visible caller tables"
+        );
+        let advertised = {
+            let host = low.host_context();
+            let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+            values
+                .iter()
+                .map(|value| match heap.guest_class(value) {
+                    crate::heap::GuestClass::Table(table) => table,
+                    other => panic!("the packed packet admits issued tables only: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let (low_root, low_weak) = {
+            let host = low.host_context();
+            let root = advertised
+                .iter()
+                .copied()
+                .find(|table| crate::heap::utf8_edge_watch(&host, *table, "child").is_some())
+                .expect("the packet names the caller root by its strong child edge");
+            let weak = advertised
+                .iter()
+                .copied()
+                .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some())
+                .expect("the packet names the weak owner by its orphan entry");
+            (root, weak)
+        };
+        let mut host = low.host_context();
+        let meter = crate::heap::copy_scan_meter(&mut host).expect("meter before the call");
+        (advertised, low_root, low_weak, meter)
+    };
+    step_until(
+        &mut low,
+        |vm| vm.call_depth() == 0 && vm.ip() == post_result_ip,
+        "low budget: after the allocation result store",
+    );
+    let result = {
+        let value = low.locals()[usize::from(result_local)].clone();
+        let host = low.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        match heap.guest_class(&value) {
+            crate::heap::GuestClass::Table(table) => table,
+            other => panic!("the result store writes the issued table, got {other:?}"),
+        }
+    };
+    assert!(
+        !advertised.contains(&result),
+        "the issued result is a new identity outside the advertised packet"
+    );
+    let meter_after = {
+        let mut host = low.host_context();
+        crate::heap::copy_scan_meter(&mut host).expect("meter after the result store")
+    };
+    assert_eq!(
+        meter_after.parked_root_batch_accepts, meter_before.parked_root_batch_accepts,
+        "the pre-Roots deferral accepts no member of the borrowed batch"
     );
     {
         let host = low.host_context();
-        let query = crate::heap::saved_mark_query(&host).expect("the pulse saved a mark");
-        assert_ne!(query.0, "done");
+        assert_eq!(
+            crate::heap::saved_mark_query(&host),
+            Some(("reset", false)),
+            "one pulse unit parks the mark in reset, before Roots"
+        );
+        assert_eq!(
+            host.scope_state::<LuaHeap>()
+                .expect("owner heap")
+                .safepoint_committed(),
+            0,
+            "the served pulse clears the one-allocation window"
+        );
+        assert!(
+            !crate::heap::table_marked(&host, result),
+            "a pre-Roots deferral leaves the issued result unmarked"
+        );
+    }
+    {
         let mut host = low.host_context();
         assert!(
             !crate::heap::saved_sweep_tail(&mut host).expect("tail query"),
             "pre-Roots deferral publishes nothing"
         );
     }
-    let (low_before_root, low_before_weak) = discover(&mut low);
+    let at_result = sample(&mut low, low_root, low_weak);
+    assert_eq!(
+        at_result.root,
+        (low_root.slot(), low_root.generation()),
+        "the caller root keeps its exact identity across the call"
+    );
+    assert_eq!(
+        at_result.weak,
+        (low_weak.slot(), low_weak.generation()),
+        "the weak owner keeps its exact identity across the call"
+    );
     assert!(
-        matches!(
-            sample(&mut low, low_before_root, low_before_weak).orphan,
-            Some(_)
-        ),
+        matches!(at_result.child, Some(_)),
+        "the caller strong child edge survives the deferral"
+    );
+    assert!(
+        matches!(at_result.orphan, Some(_)),
         "the deferred pulse keeps the weak orphan"
     );
-    low.clear_fuel();
-    assert_eq!(low.run().unwrap(), VmStatus::Halted);
-    assert_eq!(low.stack(), &[Value::Float(9.0)]);
-    // Later pulses carry a fresh packet gathered from current live heap
-    // identities, not a replay of the borrowed call packet. The independent
-    // weak-only orphan is not a guest local any more, so it is not in that
-    // packet; the weak owner still reaches it by its stored value.
-    let (fresh_root, fresh_weak) = discover(&mut low);
-    let weak_orphan = {
-        use crate::heap::{GuestClass, LuaHeap};
+    let child = at_result.child.expect("the strong child edge identity");
+    let orphan = at_result.orphan.expect("the weak orphan identity");
 
-        let value = {
-            let host = low.host_context();
-            let heap = host.scope_state::<LuaHeap>().expect("owner heap");
-            heap.number_value(fresh_weak, 1.0)
-                .expect("the retained weak entry reads")
+    // The old batch had Roots been reached: the four advertised roots plus the
+    // issued result, in packet order.
+    let old_batch = advertised
+        .iter()
+        .map(|table| (table.slot(), table.generation()))
+        .chain(std::iter::once((result.slot(), result.generation())))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        old_batch.len(),
+        5,
+        "the deferred batch holds four advertised roots and the result"
+    );
+
+    // The production bytecode stages the packed packet through the `Ldloc`
+    // directly before the constructor and stores the result through the `Stloc`
+    // directly after it: those two decoded slots are the live bindings at this
+    // IP. The compiler released the caller's own registers before the call, so
+    // the continuation reads only these slots, never the heap.
+    let alloc_pos = code
+        .iter()
+        .position(|(ip, _, _)| *ip == alloc_ip)
+        .expect("the constructor instruction");
+    let (_, staged_op, staged_args) = code.get(alloc_pos - 1).expect("the staged packet load");
+    assert_eq!(
+        *staged_op,
+        OpCode::Ldloc,
+        "the packet is staged through one register load"
+    );
+    let packet_register = staged_args[0];
+    let staged_packet = low.locals()[usize::from(packet_register)].clone();
+    let packet_now = {
+        let Value::Array(values) = &staged_packet else {
+            panic!("the decoded packet register still binds one packed array: {staged_packet:?}");
         };
         let host = low.host_context();
         let heap = host.scope_state::<LuaHeap>().expect("owner heap");
-        match heap.guest_class(&value) {
-            GuestClass::Table(table) => Some(table.slot()),
-            _ => None,
-        }
-    };
-    let fresh_packet = {
-        let host = low.host_context();
-        crate::heap::live_tables(&host)
-            .into_iter()
-            .filter(|table| Some(table.slot()) != weak_orphan)
+        values
+            .iter()
+            .map(|value| match heap.guest_class(value) {
+                crate::heap::GuestClass::Table(table) => table,
+                other => panic!("the live packet admits issued tables only: {other:?}"),
+            })
             .collect::<Vec<_>>()
     };
-    assert!(
-        fresh_root.slot() != fresh_weak.slot(),
-        "the fresh packet names distinct caller and weak owner tables"
+    assert_eq!(
+        packet_now
+            .iter()
+            .map(|table| (table.slot(), table.generation()))
+            .collect::<Vec<_>>(),
+        advertised
+            .iter()
+            .map(|table| (table.slot(), table.generation()))
+            .collect::<Vec<_>>(),
+        "the live packet register still names the four advertised roots"
     );
-    assert!(
-        fresh_packet.len() >= 5,
-        "the fresh packet holds the five live tables, including the issued result"
+    let (root_now, weak_now) = {
+        let host = low.host_context();
+        let root = packet_now
+            .iter()
+            .copied()
+            .find(|table| crate::heap::utf8_edge_watch(&host, *table, "child").is_some())
+            .expect("the live packet names the caller root by its strong child edge");
+        let weak = packet_now
+            .iter()
+            .copied()
+            .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some())
+            .expect("the live packet names the weak owner by its orphan entry");
+        (root, weak)
+    };
+    assert_eq!(
+        (root_now.slot(), root_now.generation()),
+        (low_root.slot(), low_root.generation()),
+        "the live root binding keeps the advertised identity"
     );
+    assert_eq!(
+        (weak_now.slot(), weak_now.generation()),
+        (low_weak.slot(), low_weak.generation()),
+        "the live weak binding keeps the advertised identity"
+    );
+
+    // The fresh packet is exactly the live root, the live weak owner and the
+    // result local. `child` and `mode` are omitted: the root holds `child` by
+    // its strong named edge and the weak owner holds `mode` as its strong
+    // metatable edge.
+    let fresh = vec![root_now, weak_now, result];
+    assert_eq!(
+        fresh.len(),
+        3,
+        "the fresh packet submits the live root, the live weak owner and the result"
+    );
+    let fresh_identities = fresh
+        .iter()
+        .map(|table| (table.slot(), table.generation()))
+        .collect::<Vec<_>>();
+    {
+        let mut distinct = fresh_identities.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(
+            distinct.len(),
+            3,
+            "the fresh packet names three distinct issued identities"
+        );
+    }
+    let mode = {
+        let host = low.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        heap.metatable(weak_now)
+            .expect("the weak metatable reads")
+            .expect("the weak owner keeps its metatable")
+    };
+    let omitted = old_batch
+        .iter()
+        .copied()
+        .filter(|identity| !fresh_identities.contains(identity))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        omitted,
+        vec![child, (mode.slot(), mode.generation())],
+        "the fresh packet omits exactly the strongly reachable child and mode"
+    );
+    assert_eq!(
+        old_batch
+            .iter()
+            .copied()
+            .filter(|identity| fresh_identities.contains(identity))
+            .collect::<Vec<_>>()
+            .len()
+            + omitted.len(),
+        old_batch.len(),
+        "the two exact identity sets differ only by the omitted child and mode"
+    );
+    {
+        let host = low.host_context();
+        assert!(
+            crate::heap::utf8_edge_watch(&host, root_now, "child").is_some(),
+            "the omitted child still hangs off the root by a strong named edge"
+        );
+        assert_eq!(
+            host.scope_state::<LuaHeap>()
+                .expect("owner heap")
+                .metatable(weak_now)
+                .expect("the weak metatable reads"),
+            Some(mode),
+            "the omitted mode is still the weak owner's strong metatable edge"
+        );
+    }
+
+    low.clear_fuel();
+    assert_eq!(low.run().unwrap(), VmStatus::Halted);
+    assert_eq!(
+        low.stack(),
+        &[Value::Float(9.0)],
+        "the terminal finite decimal return is the guest result"
+    );
+    {
+        let host = low.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        assert_eq!(
+            heap.number_value(result, 1.0)
+                .expect("the written entry reads"),
+            Value::Float(7.0),
+            "the production VM still executes the immediate SetEdge(1.0, 7.0)"
+        );
+    }
     let mut completions = 0;
+    let mut accepted = 0u64;
+    let fresh_len = u64::try_from(fresh.len()).expect("packet length");
     for _ in 0..64 {
+        let before = {
+            let mut host = low.host_context();
+            crate::heap::copy_scan_meter(&mut host)
+                .expect("meter before a later pulse")
+                .parked_root_batch_accepts
+        };
         let mut host = low.host_context();
-        match crate::heap::step_source_safepoint(
+        let outcome = crate::heap::step_source_safepoint(
             &mut host,
             std::num::NonZeroU64::new(16).expect("positive budget"),
-            fresh_packet.clone(),
+            fresh.clone(),
         )
-        .expect("a later bounded pulse")
-        {
+        .expect("a later bounded pulse");
+        let after = {
+            let mut host = low.host_context();
+            crate::heap::copy_scan_meter(&mut host)
+                .expect("meter after a later pulse")
+                .parked_root_batch_accepts
+        };
+        let delta = after - before;
+        assert!(
+            delta == 0 || delta == fresh_len,
+            "each later pulse accepts nothing or exactly the fresh packet, got {delta}"
+        );
+        accepted += delta;
+        match outcome {
             crate::heap::StepOutcome::Completed(_) => {
                 completions += 1;
                 break;
@@ -1682,7 +1935,49 @@ return 9.0
         }
     }
     assert_eq!(completions, 1, "exactly one later completion");
-    let (low_root, low_weak) = discover(&mut low);
+    assert!(
+        accepted >= fresh_len && accepted % fresh_len == 0,
+        "the continuation accepts the fresh three-root packet, never the old five-member batch: {accepted}"
+    );
+    {
+        let host = low.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        assert_eq!(
+            heap.number_value(result, 1.0)
+                .expect("the written entry still reads"),
+            Value::Float(7.0),
+            "the original issued result is retained and readable after the round"
+        );
+        assert!(
+            crate::heap::table_marked(&host, result),
+            "the fresh packet marks the retained issued result"
+        );
+        assert_eq!(
+            heap.number_value(low_weak, 1.0)
+                .expect("the cleared entry reads"),
+            Value::Null,
+            "the independent weak orphan reads exactly Value::Null"
+        );
+        assert!(
+            !heap.slot_is_live(orphan.0),
+            "the original weak orphan generation is gone"
+        );
+        assert_ne!(
+            heap.slot_generation(orphan.0),
+            Some(orphan.1),
+            "the orphan slot no longer carries its original generation"
+        );
+        assert_eq!(
+            heap.slot_generation(child.0),
+            Some(child.1),
+            "the omitted child survives on its strong edge identity"
+        );
+        assert_eq!(
+            heap.slot_generation(mode.slot()),
+            Some(mode.generation()),
+            "the omitted mode survives on its strong metatable edge identity"
+        );
+    }
     assert_eq!(
         sample(&mut low, low_root, low_weak).orphan,
         None,
