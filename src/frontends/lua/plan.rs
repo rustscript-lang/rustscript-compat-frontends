@@ -1650,33 +1650,56 @@ impl Budget {
 /// calls inside function bodies that the strict profile refuses later. It uses
 /// resolver binding identity, never spelling lookup of a scope.
 fn scan_shadowed_builtin_calls(unit: &Unit<'_>, profile: &Profile) -> Result<(), PlanError> {
-    fn walk_block(unit: &Unit<'_>, profile: &Profile, block: &ast::Block) -> Result<(), PlanError> {
+    scan_shadowed_builtin_calls_except(unit, profile, None)
+}
+
+/// The same shadow gate with one exact callee span exempted. The zero-argument
+/// collecting seal has already proven that this terminal call invokes its own
+/// declared lexical binding, so a nominal builtin spelling such as `rawlen` is
+/// a name, not a shadowed builtin use. Every prefix and child call is still
+/// classified.
+fn scan_shadowed_builtin_calls_except(
+    unit: &Unit<'_>,
+    profile: &Profile,
+    exempt: Option<ast::Span>,
+) -> Result<(), PlanError> {
+    fn walk_block(
+        unit: &Unit<'_>,
+        profile: &Profile,
+        block: &ast::Block,
+        exempt: Option<ast::Span>,
+    ) -> Result<(), PlanError> {
         for stmt in &block.stmts {
-            walk_stmt(unit, profile, stmt)?;
+            walk_stmt(unit, profile, stmt, exempt)?;
         }
         Ok(())
     }
 
-    fn walk_stmt(unit: &Unit<'_>, profile: &Profile, stmt: &ast::Stmt) -> Result<(), PlanError> {
+    fn walk_stmt(
+        unit: &Unit<'_>,
+        profile: &Profile,
+        stmt: &ast::Stmt,
+        exempt: Option<ast::Span>,
+    ) -> Result<(), PlanError> {
         match stmt {
-            ast::Stmt::Do { body, .. } => walk_block(unit, profile, body),
+            ast::Stmt::Do { body, .. } => walk_block(unit, profile, body, exempt),
             ast::Stmt::While { cond, body, .. } => {
-                walk_expr(unit, profile, cond)?;
-                walk_block(unit, profile, body)
+                walk_expr(unit, profile, cond, exempt)?;
+                walk_block(unit, profile, body, exempt)
             }
             ast::Stmt::Repeat { body, until, .. } => {
-                walk_block(unit, profile, body)?;
-                walk_expr(unit, profile, until)
+                walk_block(unit, profile, body, exempt)?;
+                walk_expr(unit, profile, until, exempt)
             }
             ast::Stmt::If {
                 arms, else_body, ..
             } => {
                 for arm in arms {
-                    walk_expr(unit, profile, &arm.cond)?;
-                    walk_block(unit, profile, &arm.body)?;
+                    walk_expr(unit, profile, &arm.cond, exempt)?;
+                    walk_block(unit, profile, &arm.body, exempt)?;
                 }
                 if let Some(body) = else_body {
-                    walk_block(unit, profile, body)?;
+                    walk_block(unit, profile, body, exempt)?;
                 }
                 Ok(())
             }
@@ -1687,46 +1710,46 @@ fn scan_shadowed_builtin_calls(unit: &Unit<'_>, profile: &Profile) -> Result<(),
                 body,
                 ..
             } => {
-                walk_expr(unit, profile, start)?;
-                walk_expr(unit, profile, limit)?;
+                walk_expr(unit, profile, start, exempt)?;
+                walk_expr(unit, profile, limit, exempt)?;
                 if let Some(step) = step {
-                    walk_expr(unit, profile, step)?;
+                    walk_expr(unit, profile, step, exempt)?;
                 }
-                walk_block(unit, profile, body)
+                walk_block(unit, profile, body, exempt)
             }
             ast::Stmt::GenericFor { iters, body, .. } => {
                 for iter in &iters.exprs {
-                    walk_expr(unit, profile, iter)?;
+                    walk_expr(unit, profile, iter, exempt)?;
                 }
-                walk_block(unit, profile, body)
+                walk_block(unit, profile, body, exempt)
             }
             ast::Stmt::Local { values, .. } => {
                 for value in &values.exprs {
-                    walk_expr(unit, profile, value)?;
+                    walk_expr(unit, profile, value, exempt)?;
                 }
                 Ok(())
             }
-            ast::Stmt::LocalFunction { func, .. } => walk_func(unit, profile, func),
-            ast::Stmt::Function { body, .. } => walk_func(unit, profile, body),
+            ast::Stmt::LocalFunction { func, .. } => walk_func(unit, profile, func, exempt),
+            ast::Stmt::Function { body, .. } => walk_func(unit, profile, body, exempt),
             ast::Stmt::Assign {
                 targets, values, ..
             } => {
                 for target in targets {
-                    walk_target(unit, profile, target)?;
+                    walk_target(unit, profile, target, exempt)?;
                 }
                 for value in &values.exprs {
-                    walk_expr(unit, profile, value)?;
+                    walk_expr(unit, profile, value, exempt)?;
                 }
                 Ok(())
             }
             ast::Stmt::CompoundAssign { target, value, .. } => {
-                walk_target(unit, profile, target)?;
-                walk_expr(unit, profile, value)
+                walk_target(unit, profile, target, exempt)?;
+                walk_expr(unit, profile, value, exempt)
             }
-            ast::Stmt::Call { call, .. } => walk_expr(unit, profile, call),
+            ast::Stmt::Call { call, .. } => walk_expr(unit, profile, call, exempt),
             ast::Stmt::Return { values, .. } => {
                 for value in &values.exprs {
-                    walk_expr(unit, profile, value)?;
+                    walk_expr(unit, profile, value, exempt)?;
                 }
                 Ok(())
             }
@@ -1742,26 +1765,33 @@ fn scan_shadowed_builtin_calls(unit: &Unit<'_>, profile: &Profile) -> Result<(),
         unit: &Unit<'_>,
         profile: &Profile,
         func: &ast::FuncBody,
+        exempt: Option<ast::Span>,
     ) -> Result<(), PlanError> {
-        walk_block(unit, profile, &func.body)
+        walk_block(unit, profile, &func.body, exempt)
     }
 
     fn walk_target(
         unit: &Unit<'_>,
         profile: &Profile,
         target: &ast::AssignTarget,
+        exempt: Option<ast::Span>,
     ) -> Result<(), PlanError> {
         match target {
             ast::AssignTarget::Name(_) => Ok(()),
             ast::AssignTarget::Index { table, key, .. } => {
-                walk_expr(unit, profile, table)?;
-                walk_expr(unit, profile, key)
+                walk_expr(unit, profile, table, exempt)?;
+                walk_expr(unit, profile, key, exempt)
             }
-            ast::AssignTarget::Field { table, .. } => walk_expr(unit, profile, table),
+            ast::AssignTarget::Field { table, .. } => walk_expr(unit, profile, table, exempt),
         }
     }
 
-    fn walk_expr(unit: &Unit<'_>, profile: &Profile, expr: &ast::Expr) -> Result<(), PlanError> {
+    fn walk_expr(
+        unit: &Unit<'_>,
+        profile: &Profile,
+        expr: &ast::Expr,
+        exempt: Option<ast::Span>,
+    ) -> Result<(), PlanError> {
         if let ast::Expr::SuffixChain { base, steps, .. } = expr
             && let ast::Expr::Name { span, name } = base.as_ref()
             && let [
@@ -1777,6 +1807,7 @@ fn scan_shadowed_builtin_calls(unit: &Unit<'_>, profile: &Profile) -> Result<(),
                 && profile.is_builtin_spelling(spelling)
                 && let Some(use_site) = unit.use_at(*span)
                 && let Some(binding) = use_site.binding
+                && exempt != Some(*span)
             {
                 return Err(error(
                     unit,
@@ -1789,21 +1820,21 @@ fn scan_shadowed_builtin_calls(unit: &Unit<'_>, profile: &Profile) -> Result<(),
                 ));
             }
             for arg in &list.exprs {
-                walk_expr(unit, profile, arg)?;
+                walk_expr(unit, profile, arg, exempt)?;
             }
             return Ok(());
         }
         match expr {
-            ast::Expr::Paren { inner, .. } => walk_expr(unit, profile, inner),
-            ast::Expr::Unary { expr, .. } => walk_expr(unit, profile, expr),
+            ast::Expr::Paren { inner, .. } => walk_expr(unit, profile, inner, exempt),
+            ast::Expr::Unary { expr, .. } => walk_expr(unit, profile, expr, exempt),
             ast::Expr::Binary { left, right, .. } => {
-                walk_expr(unit, profile, left)?;
-                walk_expr(unit, profile, right)
+                walk_expr(unit, profile, left, exempt)?;
+                walk_expr(unit, profile, right, exempt)
             }
             ast::Expr::BinaryChain { base, steps, .. } => {
-                walk_expr(unit, profile, base)?;
+                walk_expr(unit, profile, base, exempt)?;
                 for step in steps {
-                    walk_expr(unit, profile, &step.expr)?;
+                    walk_expr(unit, profile, &step.expr, exempt)?;
                 }
                 Ok(())
             }
@@ -1813,27 +1844,27 @@ fn scan_shadowed_builtin_calls(unit: &Unit<'_>, profile: &Profile) -> Result<(),
                 else_expr,
                 ..
             } => {
-                walk_expr(unit, profile, cond)?;
-                walk_expr(unit, profile, then_expr)?;
-                walk_expr(unit, profile, else_expr)
+                walk_expr(unit, profile, cond, exempt)?;
+                walk_expr(unit, profile, then_expr, exempt)?;
+                walk_expr(unit, profile, else_expr, exempt)
             }
             ast::Expr::SuffixChain { base, steps, .. } => {
-                walk_expr(unit, profile, base)?;
+                walk_expr(unit, profile, base, exempt)?;
                 for step in steps {
                     match step {
                         ast::Suffix::Field { .. } => {}
-                        ast::Suffix::Index { key, .. } => walk_expr(unit, profile, key)?,
+                        ast::Suffix::Index { key, .. } => walk_expr(unit, profile, key, exempt)?,
                         ast::Suffix::Call { args, .. } | ast::Suffix::Method { args, .. } => {
                             match args {
                                 ast::Args::List(list) => {
                                     for arg in &list.exprs {
-                                        walk_expr(unit, profile, arg)?;
+                                        walk_expr(unit, profile, arg, exempt)?;
                                     }
                                 }
                                 ast::Args::String { .. } => {}
                                 ast::Args::Table { fields, .. } => {
                                     for field in fields {
-                                        walk_field(unit, profile, field)?;
+                                        walk_field(unit, profile, field, exempt)?;
                                     }
                                 }
                             }
@@ -1842,14 +1873,14 @@ fn scan_shadowed_builtin_calls(unit: &Unit<'_>, profile: &Profile) -> Result<(),
                 }
                 Ok(())
             }
-            ast::Expr::Function { body, .. } => walk_func(unit, profile, body),
+            ast::Expr::Function { body, .. } => walk_func(unit, profile, body, exempt),
             ast::Expr::ShortFunction { body, .. } => match body.as_ref() {
-                ast::ShortBody::Expr(inner) => walk_expr(unit, profile, inner),
-                ast::ShortBody::Block(block) => walk_block(unit, profile, block),
+                ast::ShortBody::Expr(inner) => walk_expr(unit, profile, inner, exempt),
+                ast::ShortBody::Block(block) => walk_block(unit, profile, block, exempt),
             },
             ast::Expr::Table { fields, .. } => {
                 for field in fields {
-                    walk_field(unit, profile, field)?;
+                    walk_field(unit, profile, field, exempt)?;
                 }
                 Ok(())
             }
@@ -1862,19 +1893,24 @@ fn scan_shadowed_builtin_calls(unit: &Unit<'_>, profile: &Profile) -> Result<(),
         }
     }
 
-    fn walk_field(unit: &Unit<'_>, profile: &Profile, field: &ast::Field) -> Result<(), PlanError> {
+    fn walk_field(
+        unit: &Unit<'_>,
+        profile: &Profile,
+        field: &ast::Field,
+        exempt: Option<ast::Span>,
+    ) -> Result<(), PlanError> {
         match field {
             ast::Field::Index { key, value, .. } => {
-                walk_expr(unit, profile, key)?;
-                walk_expr(unit, profile, value)
+                walk_expr(unit, profile, key, exempt)?;
+                walk_expr(unit, profile, value, exempt)
             }
             ast::Field::Name { value, .. } | ast::Field::Item { value, .. } => {
-                walk_expr(unit, profile, value)
+                walk_expr(unit, profile, value, exempt)
             }
         }
     }
 
-    walk_block(unit, profile, &unit.chunk().body)
+    walk_block(unit, profile, &unit.chunk().body, exempt)
 }
 
 const LOCAL_INITIALIZER_ALIAS: &str = "local initializer aliases another local";

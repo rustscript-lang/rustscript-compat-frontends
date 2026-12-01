@@ -6572,7 +6572,28 @@ fn strict_zero_arg_collect_value_call_refuses_unproved_shapes() {
     // Control: the admitted shape seals through the production entry.
     plan::seal_source(&standard, &catalog()).expect("control zero-arg collect seals");
 
+    let top_level_if = format!(
+        "{ZERO_ARG_COLLECT_PREFIX}local gate = {{}}\nif next(gate) == nil then\n  local inner = {{}}\nend\nlocal function sweep()\n  collectgarbage('collect')\n  return 41\nend\nreturn sweep()\n"
+    );
+    let nested_do_if = format!(
+        "{ZERO_ARG_COLLECT_PREFIX}local gate = {{}}\ndo\n  if next(gate) == nil then\n    local inner = {{}}\n  end\nend\nlocal function sweep()\n  collectgarbage('collect')\n  return 41\nend\nreturn sweep()\n"
+    );
+
     let refusals = [
+        (
+            "if prefix",
+            top_level_if.clone(),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "if in zero-argument collect prefix",
+            },
+        ),
+        (
+            "nested do if prefix",
+            nested_do_if.clone(),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "if in zero-argument collect prefix",
+            },
+        ),
         (
             "shadowed collectgarbage",
             format!(
@@ -6674,6 +6695,43 @@ fn strict_zero_arg_collect_value_call_refuses_unproved_shapes() {
         assert_eq!(error.kind, expected, "{name}: {error}");
     }
 
+    for (name, source) in [
+        ("if prefix", &top_level_if),
+        ("nested do if prefix", &nested_do_if),
+    ] {
+        let error = plan::seal_source(source, &catalog())
+            .err()
+            .unwrap_or_else(|| panic!("{name}: the source was sealed"));
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedStatement {
+                shape: "if in zero-argument collect prefix",
+            },
+            "{name}: {error}"
+        );
+        assert_eq!(
+            error.span.start,
+            span_of(source, "if next(gate)"),
+            "{name}: the refusal must name the branch, not the declaration"
+        );
+    }
+
+    // The frozen sixteen-slot packet still admits its exact width.
+    let mut sixteen = String::new();
+    for index in 0..16 {
+        sixteen.push_str(&format!("local t{index} = {{}}\n"));
+    }
+    sixteen.push_str(
+        "local function sweep()\n  collectgarbage('collect')\n  return 41\nend\nreturn sweep()\n",
+    );
+    let sealed = plan::seal_source(&sixteen, &catalog()).expect("sixteen roots fit the packet");
+    let collect = sealed
+        .sites()
+        .iter()
+        .find(|site| site.decision.op() == BuiltinOp::CollectGarbageCollect)
+        .expect("one ordinary collection site");
+    assert_eq!(collect.roots.len(), 16, "the packet is exactly full");
+
     // Seventeen visible caller tables exceed the frozen sixteen-slot packet.
     let mut crowded = String::new();
     for index in 0..17 {
@@ -6702,7 +6760,20 @@ fn strict_zero_arg_collect_value_call_reproves_caller_roots_at_seal() {
         "sweep()",
     );
     let unit = analyzed(&source);
-    plan::seal_source(&source, &catalog()).expect("control seals");
+    let sealed = plan::seal_source(&source, &catalog()).expect("control seals");
+
+    // The sealed plan and the checked site must name one collect operation.
+    // Point the plan field at the caller's last host call while the site record
+    // keeps the child collection: Validate must bind both and refuse.
+    let finish = u32::try_from(sealed.calls().len() - 1).expect("call count fits");
+    let error = plan::zero_arg_collect::seal_with_swapped_collect_call(&unit, &catalog(), profile())
+        .expect_err("a swapped collect operation must not reach emission");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::CallOwnerMismatch { call: finish },
+        "{error}"
+    );
 
     // Keep every shape and ledger gate: same root count, same call and site
     // records. Replace the needed `mode` root with the expired `do` local.

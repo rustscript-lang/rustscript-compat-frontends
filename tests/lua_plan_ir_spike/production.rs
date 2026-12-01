@@ -682,13 +682,13 @@ fn strict_zero_arg_collect_value_call_keeps_caller_roots() {
 
     let source = "\
 local root = {}
-local child = {}
-root.child = child
 local weak = {}
 local mode = {}
 mode.__mode = 'v'
 setmetatable(weak, mode)
 do
+  local child = {}
+  root.child = child
   local orphan = {}
   weak[1] = orphan
 end
@@ -712,7 +712,9 @@ return sweep()
         .iter()
         .map(|binding| sealed.bindings()[*binding].name.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(root_names, ["root", "child", "weak", "mode"]);
+    // The strong child lives inside the expired `do`, so it is reachable only
+    // through `root.child` and is not part of the caller root packet.
+    assert_eq!(root_names, ["root", "weak", "mode"]);
     assert_eq!(sealed.budget().bindings, 6);
     assert_eq!(sealed.budget().call_sites, 3);
     assert_eq!(sealed.budget().host_calls, 11);
@@ -751,6 +753,21 @@ return sweep()
         "ordinary collection runs inside the child proto"
     );
 
+    // The caller's scalar return instruction is the observation boundary after
+    // the real child call: caller locals and their graph are still live there.
+    let finish_index = super::import_index(&program, "lua_internal::return_scalar");
+    let finish_calls = code
+        .iter()
+        .filter(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == finish_index)
+        .collect::<Vec<_>>();
+    assert_eq!(finish_calls.len(), 1, "exactly one caller scalar return");
+    let finish_ip = finish_calls[0].0;
+    assert!(
+        main.start_ip <= finish_ip as u32 && finish_ip < main.end_ip as usize,
+        "the scalar return is a caller instruction"
+    );
+    let callvalue_ip = callvalue[0].0;
+
     // Bind the production owner through the test crate's copy so its private
     // heap state is observable. The source plugin stays the public production
     // one, so planning and emission are the shipped path.
@@ -763,23 +780,192 @@ return sweep()
         vm
     };
 
+    // Read-only graph observation. Every step uses only already issued handles
+    // and saved edge records: no root is installed and no collection is run.
+    // `slot_generation` proves the handle still names the same table node.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct CallerGraph {
+        child: Option<(u32, u32)>,
+        orphan: Option<(u32, u32)>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct ObservedGraph {
+        root_live: bool,
+        weak_live: bool,
+        child: Option<(u32, u32)>,
+        orphan: Option<(u32, u32)>,
+    }
+
+    fn identity(heap: &crate::heap::LuaHeap, slot: Option<u32>) -> Option<(u32, u32)> {
+        slot.and_then(|slot| {
+            heap.slot_generation(slot)
+                .map(|generation| (slot, generation))
+        })
+    }
+
+    fn discover(vm: &mut vm::Vm) -> (CallerGraph, crate::heap::TableRef, crate::heap::TableRef) {
+        use crate::heap::{GuestClass, LuaHeap};
+
+        let locals = vm.locals().to_vec();
+        let host = vm.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        let tables = locals
+            .iter()
+            .filter_map(|value| match heap.guest_class(value) {
+                GuestClass::Table(table) => Some(table),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let root = tables
+            .iter()
+            .copied()
+            .find(|table| crate::heap::utf8_edge_watch(&host, *table, "child").is_some())
+            .expect("root table with its strong child edge");
+        let weak = tables
+            .iter()
+            .copied()
+            .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some())
+            .expect("weak owner table with its orphan entry");
+        let child =
+            crate::heap::utf8_edge_watch(&host, root, "child").and_then(|edge| edge.value_slot);
+        let orphan =
+            crate::heap::number_edge_watch(&host, weak, 1.0).and_then(|edge| edge.value_slot);
+        (
+            CallerGraph {
+                child: identity(heap, child),
+                orphan: identity(heap, orphan),
+            },
+            root,
+            weak,
+        )
+    }
+
+    fn observe(
+        vm: &mut vm::Vm,
+        root: crate::heap::TableRef,
+        weak: crate::heap::TableRef,
+    ) -> ObservedGraph {
+        use crate::heap::LuaHeap;
+
+        let host = vm.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        let live = |table: crate::heap::TableRef| {
+            heap.slot_generation(table.slot()) == Some(table.generation())
+        };
+        let child =
+            crate::heap::utf8_edge_watch(&host, root, "child").and_then(|edge| edge.value_slot);
+        let orphan =
+            crate::heap::number_edge_watch(&host, weak, 1.0).and_then(|edge| edge.value_slot);
+        ObservedGraph {
+            root_live: live(root),
+            weak_live: live(weak),
+            child: identity(heap, child),
+            orphan: identity(heap, orphan),
+        }
+    }
+
+    fn step_until(vm: &mut vm::Vm, done: impl Fn(&vm::Vm) -> bool, label: &str) {
+        for _ in 0..100_000 {
+            if done(vm) {
+                return;
+            }
+            vm.set_fuel(1);
+            match vm.run().expect("zero-arg observation step") {
+                VmStatus::Yielded => {}
+                other => panic!("{label}: unexpected VM status {other:?}"),
+            }
+        }
+        panic!("{label}: pause point not reached");
+    }
+
     let mut enabled = bind_owner(program.clone(), crate::host_owner::Collection::Enabled);
+    enabled.set_fuel_check_interval(1).unwrap();
+    step_until(
+        &mut enabled,
+        |vm| vm.call_depth() == 0 && vm.ip() == callvalue_ip,
+        "before the real child call",
+    );
+    let (enabled_before, enabled_root, enabled_weak) = discover(&mut enabled);
+    step_until(
+        &mut enabled,
+        |vm| vm.call_depth() == 0 && vm.ip() == finish_ip,
+        "after the real child call",
+    );
+    let enabled_after = observe(&mut enabled, enabled_root, enabled_weak);
+    assert!(
+        enabled_after.root_live,
+        "the caller root keeps its exact identity"
+    );
+    assert!(
+        enabled_after.weak_live,
+        "the weak owner keeps its exact identity"
+    );
+    assert_eq!(
+        enabled_before.child, enabled_after.child,
+        "the strong child keeps its exact slot and generation through the child call"
+    );
+    assert!(
+        enabled_before.orphan.is_some(),
+        "the weak orphan starts live"
+    );
+    assert_eq!(
+        enabled_after.orphan, None,
+        "weak[1] is cleared before the caller's scalar return"
+    );
+
+    enabled.clear_fuel();
     assert_eq!(enabled.run().unwrap(), VmStatus::Halted);
     assert_eq!(enabled.stack(), &[Value::Float(41.0)]);
     let (enabled_stats, enabled_meter, _) = crate::host_owner::snapshot(&mut enabled);
     // One collection marked exactly the four caller tables: the rooted graph
     // (root, strong child, weak owner and its mode) survived, while the
     // independently weak-only orphan disappeared. Live nodes fell by one and
-    // the cleared weak entry left exactly two live edges.
+    // the cleared weak entry left exactly two live edges. The packet itself
+    // carried only the three visible tables, not the expired strong child.
     assert_eq!(enabled_stats.collections, 1);
     assert_eq!(enabled_stats.last_marked, 4);
-    assert_eq!(enabled_stats.peak_roots, 4);
+    assert_eq!(enabled_stats.peak_roots, 3);
     assert_eq!(enabled_stats.live_nodes, 4);
     assert_eq!(enabled_stats.live_edges, 2);
     assert_eq!(enabled_meter.mark_passes, 1);
     assert_eq!(enabled_meter.token_closes, 1);
 
     let mut disabled = bind_owner(program, crate::host_owner::Collection::Disabled);
+    disabled.set_fuel_check_interval(1).unwrap();
+    step_until(
+        &mut disabled,
+        |vm| vm.call_depth() == 0 && vm.ip() == callvalue_ip,
+        "before the real child call with embedding collection disabled",
+    );
+    let (disabled_before, disabled_root, disabled_weak) = discover(&mut disabled);
+    step_until(
+        &mut disabled,
+        |vm| vm.call_depth() == 0 && vm.ip() == finish_ip,
+        "after the real child call with embedding collection disabled",
+    );
+    let disabled_after = observe(&mut disabled, disabled_root, disabled_weak);
+    assert!(
+        disabled_after.root_live,
+        "the caller root identity is unchanged"
+    );
+    assert!(
+        disabled_after.weak_live,
+        "the weak owner identity is unchanged"
+    );
+    assert_eq!(
+        disabled_before.child, disabled_after.child,
+        "the strong child keeps its exact slot and generation"
+    );
+    assert_eq!(
+        disabled_before.orphan, disabled_after.orphan,
+        "the original weak entry and its table identity are retained"
+    );
+    assert!(
+        disabled_after.orphan.is_some(),
+        "the original weak entry is still present when embedding collection is disabled"
+    );
+    disabled.clear_fuel();
     assert_eq!(disabled.run().unwrap(), VmStatus::Halted);
     assert_eq!(disabled.stack(), &[Value::Float(41.0)]);
     let (disabled_stats, disabled_meter, _) = crate::host_owner::snapshot(&mut disabled);

@@ -827,6 +827,44 @@ return sweep()
             }),
             "[Float(41.0)]",
         );
+
+        // A nominated lexical function may carry a builtin spelling: the
+        // terminal direct zero-argument call is the proof, so `rawlen` here is
+        // a nominal name and not a shadowed builtin use.
+        let nominal = source
+            .replace("local function sweep", "local function rawlen")
+            .replace("return sweep()", "return rawlen()");
+        let nominal_path = control_file("zero-arg-collect-value-nominal.lua", nominal.as_bytes());
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(nominal_path);
+            }),
+            "[Float(41.0)]",
+        );
+
+        // A real call to a table local named `rawlen` in the prefix is still a
+        // shadowed builtin and must refuse before emission.
+        let shadowed = source.replacen(
+            "local weak = {}",
+            "local rawlen = {}\nrawlen(root)\nlocal weak = {}",
+            1,
+        );
+        let shadowed_path =
+            control_file("zero-arg-collect-value-shadowed.lua", shadowed.as_bytes());
+        let refused = run_cli(|command| {
+            command.arg(shadowed_path);
+        });
+        assert!(!refused.status.success(), "shadowed rawlen was accepted");
+        assert!(
+            refused.stdout.is_empty(),
+            "unexpected stdout: {}",
+            refused.stdout
+        );
+        assert!(
+            refused.stderr.contains("Plan refusal") && refused.stderr.contains("ShadowedBuiltin"),
+            "unexpected refusal: {}",
+            refused.stderr
+        );
     }
 
     #[test]

@@ -796,8 +796,10 @@ impl<'a> Emitter<'a> {
             .alloc_local_named("$lua.collect.discard")
             .map_err(|error| EmitError::Builder(error.message))?;
         let collect_line = self.line(plan.collect_span)?;
-        let collect =
-            self.call_expr(self.call(plan.collect_call)?, vec![Expr::Var(param)], None)?;
+        // The validated site record is the one authoritative collect ID; the
+        // seal already bound `plan.collect_call` to it above.
+        let collect_call = self.site(plan.collect_site)?.call;
+        let collect = self.call_expr(self.call(collect_call)?, vec![Expr::Var(param)], None)?;
         let implementation = FunctionImpl {
             param_slots: vec![param],
             capture_copies: vec![],

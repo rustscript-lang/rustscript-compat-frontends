@@ -88,7 +88,6 @@ fn build<'u>(
     catalog: &HostApiCatalog,
     profile: &Profile,
 ) -> Result<(PlanDraft<'u>, CallablePlan), PlanError> {
-    scan_shadowed_builtin_calls(unit, profile)?;
     let chunk = &unit.chunk().body;
     let declaration = chunk
         .stmts
@@ -196,11 +195,12 @@ fn build<'u>(
         ));
     }
 
-    validate_branch_structure(
-        unit,
-        &chunk.stmts[..declaration],
-        BranchPolicy::ProducerPrefix,
-    )?;
+    // The terminal call is now proven to be the declared lexical binding's
+    // direct zero-argument call. Exempt exactly that callee from the builtin
+    // shadow classification; the prefix and the child body stay covered.
+    scan_shadowed_builtin_calls_except(unit, profile, Some(call_span))?;
+
+    validate_prefix_shape(unit, &chunk.stmts[..declaration], Phase::Plan)?;
 
     let mut host = Planner::new(
         unit,
@@ -216,6 +216,10 @@ fn build<'u>(
             .map(|stmt| host.plan_stmt(stmt, false, false))
             .collect::<Result<_, _>>()?,
     };
+    // The straight-line prefix has no conditional owner for the shared ignored
+    // slot, but the same declaration proof the general seal runs is applied
+    // here so a future widening cannot bypass it.
+    validate_ignored_slot_declaration(unit, &prefix, Phase::Plan)?;
 
     // One lexical function binding plus the exact declaration and body nodes.
     host.budget.add_binding(profile.caps, *span, unit)?;
@@ -333,6 +337,30 @@ fn validate(
         unreachable!("this seal only builds one callable kind")
     };
     validate_bindings(unit, &draft, BindingCoverage::Prefix)?;
+    let declaration_index = unit
+        .chunk()
+        .body
+        .stmts
+        .iter()
+        .position(
+            |stmt| matches!(stmt, Stmt::LocalFunction { span, .. } if *span == plan.declaration),
+        )
+        .ok_or_else(|| {
+            error(
+                unit,
+                Phase::Validate,
+                plan.declaration,
+                PlanErrorKind::UnsupportedStatement {
+                    shape: "zero-argument collect function declaration",
+                },
+            )
+        })?;
+    validate_prefix_shape(
+        unit,
+        &unit.chunk().body.stmts[..declaration_index],
+        Phase::Validate,
+    )?;
+    validate_ignored_slot_declaration(unit, &draft.chunk, Phase::Validate)?;
     let resolved = &unit.resolution().bindings;
     let expected_bindings = u32::try_from(resolved.len()).unwrap_or(u32::MAX);
     if draft.budget.bindings != expected_bindings {
@@ -553,6 +581,36 @@ impl ZeroArgCollect {
             ));
         }
 
+        // Bind the sealed operation to the checked site record before marking.
+        // Emission consumes this site's call, so a forged draft may not keep a
+        // different `collect_call` while passing the site validation below.
+        let site = draft
+            .sites
+            .get(self.collect_site as usize)
+            .filter(|site| site.id == self.collect_site)
+            .ok_or_else(|| {
+                error(
+                    unit,
+                    Phase::Validate,
+                    self.collect_span,
+                    PlanErrorKind::OutOfRangeReference {
+                        what: "site",
+                        value: u64::from(self.collect_site),
+                        len: draft.sites.len() as u32,
+                    },
+                )
+            })?;
+        if site.call != self.collect_call {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                self.collect_span,
+                PlanErrorKind::CallOwnerMismatch {
+                    call: self.collect_call,
+                },
+            ));
+        }
+
         mark_source_call(
             unit,
             draft,
@@ -722,6 +780,63 @@ fn direct_call_parts<'a>(expr: &'a Expr) -> Option<(Span, Span, &'a ast::Name, &
     Some((*span, *callee_span, name, &list.exprs))
 }
 
+/// The zero-argument path keeps a straight-line table-building prefix with
+/// `do` lifetime boundaries. Unlike the producer's one-armed prefix it does
+/// not admit a conditional: an `if` body owns its own emit buffer, so a
+/// discarded value on the fall-through path would assign a slot that path
+/// never declared. `while` and every `for` are refused for the same
+/// straight-line reason. The walk descends through `do` so a nested branch
+/// is refused at its own span.
+fn validate_prefix_shape(unit: &Unit<'_>, stmts: &[Stmt], phase: Phase) -> Result<(), PlanError> {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Do { body, .. } => validate_prefix_shape(unit, &body.stmts, phase)?,
+            Stmt::If { span, .. } => {
+                return Err(unsupported(
+                    unit,
+                    phase,
+                    *span,
+                    "if in zero-argument collect prefix",
+                ));
+            }
+            Stmt::While { span, .. } => {
+                return Err(unsupported(
+                    unit,
+                    phase,
+                    *span,
+                    "while in zero-argument collect prefix",
+                ));
+            }
+            Stmt::Repeat { span, .. } => {
+                return Err(unsupported(
+                    unit,
+                    phase,
+                    *span,
+                    "repeat in zero-argument collect prefix",
+                ));
+            }
+            Stmt::NumericFor { span, .. } => {
+                return Err(unsupported(
+                    unit,
+                    phase,
+                    *span,
+                    "numeric for in zero-argument collect prefix",
+                ));
+            }
+            Stmt::GenericFor { span, .. } => {
+                return Err(unsupported(
+                    unit,
+                    phase,
+                    *span,
+                    "generic for in zero-argument collect prefix",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn live_table_roots(
     unit: &Unit<'_>,
     bindings: &[BindingPlan],
@@ -795,6 +910,25 @@ pub(crate) fn seal_with_stale_root<'u>(
     draft.sites[site].roots[needed] = stale;
     if let CallablePlan::ZeroArgCollect(plan) = &mut callable {
         plan.roots = draft.sites[site].roots.clone();
+    }
+    validate(unit, catalog, profile, draft, callable)
+}
+
+/// Test-only draft mutation: keep every shape, root and ledger gate, but point
+/// the sealed collect operation at the caller's finish call while the checked
+/// site record still names the child collection. The seal must bind both
+/// identifiers and refuse at Validate instead of letting emission disagree.
+#[cfg(test)]
+pub(crate) fn seal_with_swapped_collect_call<'u>(
+    unit: &'u Unit<'u>,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+) -> Result<PlannedUnit, PlanError> {
+    let (draft, mut callable) = build(unit, catalog, profile)?;
+    if let CallablePlan::ZeroArgCollect(plan) = &mut callable {
+        plan.collect_call = plan.finish;
+    } else {
+        unreachable!("this seal only builds one callable kind")
     }
     validate(unit, catalog, profile, draft, callable)
 }
