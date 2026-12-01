@@ -755,7 +755,7 @@ fn positive_probe(ir: &mut FrontendIr, inject: &ArrayInject) -> Result<Vec<Stmt>
         inject.observe,
         inject.probe.carrier,
         14,
-        Expr::Var(inject.gen_copy),
+        Expr::Var(inject.ref_copy),
     )?;
     let base = fresh(ir)?;
     body.push(Stmt::Let {
@@ -847,7 +847,7 @@ fn negative_probe(ir: &mut FrontendIr, inject: &ArrayInject) -> Result<Vec<Stmt>
         inject.observe,
         inject.probe.carrier,
         14,
-        Expr::Var(inject.gen_copy),
+        Expr::Var(inject.ref_copy),
     )?;
     let base = fresh(ir)?;
     body.push(Stmt::Let {

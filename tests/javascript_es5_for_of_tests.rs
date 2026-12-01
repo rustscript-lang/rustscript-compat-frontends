@@ -426,6 +426,53 @@ fn numeric_array_for_of_zero_trip_computed_head_lowers() {
     }
 }
 
+/// A proved-empty RHS elides only the computed-member head emission. A
+/// `var` head still declares its binding and publishes the numeric fact, so
+/// the statically checked body stays lowerable even though it never runs.
+#[test]
+fn numeric_array_for_of_zero_trip_var_head_keeps_body_facts() {
+    let source = "function f(){for(var x of []){x+1;}return 7;}f();";
+    let result = execute(source);
+    let tag = match field(&result, "tag") {
+        Value::Int(tag) => tag,
+        Value::Float(tag) => tag as i64,
+        other => panic!("completion tag: {other:?}"),
+    };
+    assert_eq!(tag, 3, "script completion tag");
+    let number = match field(&result, "number") {
+        Value::Float(number) => number,
+        other => panic!("script completion number: {other:?}"),
+    };
+    assert_eq!(number, 7.0, "Halt with Float(7.0)");
+    // A non-computed member target is not the elided shape either; it still
+    // lowers its write and keeps the object's field untouched on zero trips.
+    assert_eq!(
+        case_code("var o={x:0};for(o.x of []){}o.x;"),
+        0,
+        "zero-trip non-computed member target lowers normally"
+    );
+}
+
+/// Bare identifier control: this head shape was already admitted by the first
+/// parent, so the same zero-trip elision applied to it and must stop now.
+#[test]
+fn numeric_array_for_of_zero_trip_bare_identifier_head_keeps_body_facts() {
+    let source = "function f(){var x;for(x of []){x+1;}return 7;}f();";
+    parse_ir(source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+    let result = execute(source);
+    let tag = match field(&result, "tag") {
+        Value::Int(tag) => tag,
+        Value::Float(tag) => tag as i64,
+        other => panic!("completion tag: {other:?}"),
+    };
+    assert_eq!(tag, 3, "script completion tag");
+    let number = match field(&result, "number") {
+        Value::Float(number) => number,
+        other => panic!("script completion number: {other:?}"),
+    };
+    assert_eq!(number, 7.0, "Halt with Float(7.0)");
+}
+
 #[test]
 fn numeric_array_for_of_known_nonempty_effects() {
     assert_eq!(
@@ -875,10 +922,16 @@ fn numeric_array_for_of_gc_iterator_lifetime() {
     let length = stack_int(&positive[5]);
     let token_slot = stack_int(&positive[6]);
     let token_gen = stack_int(&positive[7]);
+    eprintln!(
+        "FOR_OF_GC_ITER positive row_state(slot={token_slot})={state} \
+         row_gen(slot={token_slot})={row_gen} base={} length={length} token_gen={token_gen}",
+        stack_int(&positive[4])
+    );
     assert!(
         after > before,
         "real collect must grow collections: {before} -> {after}"
     );
+    assert_eq!(after, before + 1, "one live collect: {before} -> {after}");
     assert_eq!(
         state, 2,
         "iterator root keeps the array active: {positive:?}"
@@ -891,9 +944,22 @@ fn numeric_array_for_of_gc_iterator_lifetime() {
     let neg_after = stack_int(&negative[1]);
     let neg_state = stack_int(&negative[2]);
     let neg_gen = stack_int(&negative[3]);
+    eprintln!(
+        "FOR_OF_GC_ITER negative row_state(slot={token_slot})={neg_state} \
+         row_gen(slot={token_slot})={neg_gen} token_gen={token_gen} stack={:?}",
+        observed.stack
+    );
     assert!(
         neg_after > neg_before,
         "post-clear collect must grow collections: {neg_before} -> {neg_after}"
+    );
+    assert_eq!(
+        neg_before, after,
+        "post-clear probe collects after the live one: {after} -> {neg_before}"
+    );
+    assert_eq!(
+        neg_after, neg_before + 1,
+        "one post-clear collect: {neg_before} -> {neg_after}"
     );
     assert!(
         neg_state == 3 || neg_gen != token_gen,
