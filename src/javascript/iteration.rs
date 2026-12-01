@@ -2094,10 +2094,10 @@ fn emit_for_of_target(
 ) -> Result<(), ParseError> {
     let names = lower.type_names;
     let before = BranchFacts::save(lower);
-    // A proved-empty RHS can cancel the target write, but only a computed
-    // member target is a pure side-effecting write. A `var` or bare
-    // identifier head still declares/stores its binding and must keep the
-    // facts the statically checked body relies on.
+    // A proved-empty RHS can cancel the whole member target write, dotted or
+    // computed, through transparent parentheses. A `var` or bare identifier
+    // head still declares/stores its binding and must keep the facts the
+    // statically checked body relies on.
     let omit_target = empty_target && elided_for_of_target(&loop_.left);
     let ((), lhs_threw) = lower.isolate_conditional_emission(|lower| {
         if omit_target {
@@ -2124,8 +2124,11 @@ fn emit_for_of_target(
     Ok(())
 }
 
-/// Only a computed member target has no binding to publish when the loop is
-/// proved to take zero trips. Transparent parentheses keep the same target.
+/// A proved-empty RHS can cancel a member target write entirely: no binding
+/// fact is published, and the head's receiver and key reads run only per item.
+/// Both computed names and dotted names (through transparent parentheses)
+/// take the same capability-only, discard-style lowering that the validated
+/// head already used.
 fn elided_for_of_target(head: &ast::ForHead) -> bool {
     let ast::ForHead::Pat(pat) = head else {
         return false;
@@ -2133,7 +2136,7 @@ fn elided_for_of_target(head: &ast::ForHead) -> bool {
     let ast::Pat::Expr(expr) = pat.as_ref() else {
         return false;
     };
-    for_of_member(expr).is_some_and(|member| matches!(member.prop, ast::MemberProp::Computed(_)))
+    for_of_member(expr).is_some()
 }
 
 fn lower_for_of_lhs(

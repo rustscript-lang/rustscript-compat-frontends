@@ -426,8 +426,8 @@ fn numeric_array_for_of_zero_trip_computed_head_lowers() {
     }
 }
 
-/// A proved-empty RHS elides only the computed-member head emission. A
-/// `var` head still declares its binding and publishes the numeric fact, so
+/// A proved-empty RHS elides every member head emission, computed or dotted.
+/// A `var` head still declares its binding and publishes the numeric fact, so
 /// the statically checked body stays lowerable even though it never runs.
 #[test]
 fn numeric_array_for_of_zero_trip_var_head_keeps_body_facts() {
@@ -444,8 +444,8 @@ fn numeric_array_for_of_zero_trip_var_head_keeps_body_facts() {
         other => panic!("script completion number: {other:?}"),
     };
     assert_eq!(number, 7.0, "Halt with Float(7.0)");
-    // A non-computed member target is not the elided shape either; it still
-    // lowers its write and keeps the object's field untouched on zero trips.
+    // A dotted member target takes the same proved-empty elision: the write
+    // never runs, so the object's field stays untouched on zero trips.
     assert_eq!(
         case_code("var o={x:0};for(o.x of []){}o.x;"),
         0,
@@ -471,6 +471,46 @@ fn numeric_array_for_of_zero_trip_bare_identifier_head_keeps_body_facts() {
         other => panic!("script completion number: {other:?}"),
     };
     assert_eq!(number, 7.0, "Halt with Float(7.0)");
+}
+
+/// A proved-empty RHS elides the whole member head, not just an outermost
+/// computed property: `o[true].x` publishes no binding, and its inner
+/// `o[true]` read is capability-only in the statically checked head, so zero
+/// trips must not demand a live Get site for that nested read.
+#[test]
+fn numeric_array_for_of_zero_trip_dot_member_head_lowers() {
+    let source = "function f() { var o = {}; for (o[true].x of []) {} return 7; } f();";
+    let result = execute(source);
+    let tag = match field(&result, "tag") {
+        Value::Int(tag) => tag,
+        Value::Float(tag) => tag as i64,
+        other => panic!("completion tag: {other:?}"),
+    };
+    assert_eq!(tag, 3, "script completion tag");
+    let number = match field(&result, "number") {
+        Value::Float(number) => number,
+        other => panic!("script completion number: {other:?}"),
+    };
+    assert_eq!(number, 7.0, "Halt with Float(7.0)");
+}
+
+/// Non-empty control for the same head: both trips must really read the
+/// nested computed property and write the dot property.
+#[test]
+fn numeric_array_for_of_nonempty_dot_member_head_writes() {
+    let source = "function f(){var child={x:0};var o={\"true\":child};for(o[true].x of [5]){}return child.x;}f();";
+    let result = execute(source);
+    let tag = match field(&result, "tag") {
+        Value::Int(tag) => tag,
+        Value::Float(tag) => tag as i64,
+        other => panic!("completion tag: {other:?}"),
+    };
+    assert_eq!(tag, 3, "script completion tag");
+    let number = match field(&result, "number") {
+        Value::Float(number) => number,
+        other => panic!("script completion number: {other:?}"),
+    };
+    assert_eq!(number, 5.0, "Halt with Float(5.0)");
 }
 
 #[test]
