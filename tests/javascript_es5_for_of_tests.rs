@@ -168,11 +168,19 @@ fn completion_tag(source: &str) -> i64 {
     tag
 }
 
-fn refuse(source: &str) -> String {
-    match pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(source) {
-        Err(error) => format!("{error:?}"),
-        Ok(_) => panic!("dead unsupported source must refuse: {source}"),
-    }
+fn parse_ir(source: &str) -> Result<vm::FrontendIr, vm::ParseError> {
+    use vm::SourcePlugin;
+    let catalog = pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog();
+    JAVASCRIPT_ES5_PLUGIN.parse_source(
+        source,
+        &vm::SourceFrontendContext {
+            source_id: 0,
+            original_path: None,
+            phase: vm::ParsePhase::Standalone,
+            host_api_catalog: Some(&catalog),
+            imports: &[],
+        },
+    )
 }
 
 #[test]
@@ -304,43 +312,41 @@ fn numeric_array_for_of_errors() {
 
 #[test]
 fn numeric_array_for_of_dead_body() {
-    let dead = "function f(){try{for(var x of 1){null[{}]=(x=7);}}catch(e){}return 1;}f();";
-    let live = "function f(){var a=[1];for(var x of a){null[{}]=(x=7);}return 1;}f();";
-    let dead_text = refuse(dead);
-    let live_text = refuse(live);
-    eprintln!("FOR_OF_DEAD {dead_text}");
-    eprintln!("FOR_OF_LIVE {live_text}");
-    assert!(
-        dead_text.contains("key")
-            || dead_text.contains("object")
-            || dead_text.contains("subscript")
-            || dead_text.contains("array"),
-        "{dead_text}"
-    );
-    assert!(
-        live_text.contains("key")
-            || live_text.contains("object")
-            || live_text.contains("subscript")
-            || live_text.contains("array"),
-        "{live_text}"
-    );
-    // Legal dead conversion is admitted: the non-array RHS throws at runtime,
-    // and the skipped numeric body is not a header/syntax refusal.
+    for rhs in ["1", "[]", "[1]"] {
+        let source = format!(
+            "function f(){{try{{for(var x of {rhs}){{null[[]]=(x=7);}}}}catch(e){{}}return 1;}}f();"
+        );
+        let error = parse_ir(&source)
+            .err()
+            .expect("static Array key must refuse");
+        let lo = source.find("null[[]]").unwrap() + "null[".len();
+        assert_eq!(
+            error.message, "primitive computed keys reject object ToPrimitive",
+            "{source}"
+        );
+        assert_eq!(error.span, Some(vm::Span::new(0, lo, lo + 2)), "{source}");
+    }
+}
+
+#[test]
+fn numeric_array_for_of_nullish_body() {
+    // A plain object key follows the existing nullish path. Neither
+    // a non-array RHS nor an empty Array enters the body.
     assert_eq!(
-        case_code("function f(){var n=0;try{for(var x of 1){n=x+1;}}catch(e){n=2;}return n;}f();"),
-        2,
-        "admitted dead conversion"
+        case_code(
+            "function f(){var n=0;try{for(var x of 1){null[{}]=(n=7);}}catch(e){n=20;}return n;}f();"
+        ),
+        20
     );
-    // Empty array still capability-checks the body. This is not a header refusal.
-    let empty_unsupported = "function f(){for(var x of []){null[{}]=(x=7);}return 1;}f();";
-    let empty_text = refuse(empty_unsupported);
-    eprintln!("FOR_OF_EMPTY_UNSUPPORTED {empty_text}");
-    assert!(
-        empty_text.contains("key")
-            || empty_text.contains("object")
-            || empty_text.contains("subscript")
-            || empty_text.contains("array"),
-        "{empty_text}"
+    assert_eq!(
+        case_code("function f(){var n=0;for(var x of []){null[{}]=(n=7);}return n;}f();"),
+        0
+    );
+    assert_eq!(
+        case_code(
+            "function f(){var n=0;try{for(var x of [1]){null[{}]=(n=7);}}catch(e){if(e.name==='TypeError')return 1;}return 0;}f();"
+        ),
+        1
     );
 }
 
@@ -391,9 +397,11 @@ fn numeric_array_for_of_computed_effects() {
         0,
         "empty array does not evaluate key or base"
     );
+    // A call-result RHS reaches the runtime non-Array guard while keeping
+    // the computed head in the admitted, possibly-live Put domain.
     assert_eq!(
         case_code(
-            "function k(){throw 1;}var o={};var n=0;try{for(o[k()] of 1){n=9;}}catch(e){if(e.name===\"TypeError\")n=2;else n=e;}n;"
+            "function scalar(){return 1;}function k(){throw 1;}var o={};var n=0;try{for(o[k()] of scalar()){n=9;}}catch(e){if(e.name===\"TypeError\")n=2;else n=e;}n;"
         ),
         2,
         "non-array TypeError precedes key throw"
@@ -405,6 +413,90 @@ fn numeric_array_for_of_computed_effects() {
         6,
         "strict own-this getter once"
     );
+}
+
+#[test]
+fn numeric_array_for_of_zero_trip_computed_head_lowers() {
+    let head = "((bn=bn+1)?o:o)[kn=kn+1]";
+    for rhs in ["[]", "(r=r+1,[])", "[4,5]", "a", "b?[]:[1]"] {
+        let source = format!(
+            "function f(a,b){{var bn=0;var kn=0;var r=0;var o={{x:0}};for({head} of {rhs}){{}}return r*100+bn*10+kn;}}f([],true);"
+        );
+        parse_ir(&source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+    }
+}
+
+#[test]
+fn numeric_array_for_of_known_nonempty_effects() {
+    assert_eq!(
+        case_code("function f(){var bn=0;var kn=0;var o={x:0};for(((bn=bn+1)?o:o)[kn=kn+1] of [4,5]){}return bn*10+kn;}f();"),
+        22,
+        "known nonempty array evaluates base and key on both trips"
+    );
+}
+
+#[test]
+fn numeric_array_for_of_zero_trip_rhs_order() {
+    assert_eq!(
+        case_code(
+            "function f(){var bn=0;var kn=0;var o={x:0};var r=0;for(((bn=bn+1)?o:o)[kn=kn+1] of (r=r+1,[])){r=99;}return r*100+bn*10+kn;}f();"
+        ),
+        100
+    );
+    assert_eq!(
+        case_code(
+            "function f(){var bn=0;var kn=0;var o={x:0};var seen=0;function bad(){throw 7;}try{for(((bn=bn+1)?o:o)[kn=kn+1] of bad()){seen=9;}}catch(e){if(e===7)seen=1;}return seen*100+bn*10+kn;}f();"
+        ),
+        100
+    );
+    assert_eq!(
+        case_code(
+            "function f(){var bn=0;var kn=0;var o={x:0};for(((bn=bn+1)?o:o)[kn=kn*10+bn] of [4,5]){}return bn*100+kn;}f();"
+        ),
+        212
+    );
+}
+
+#[test]
+fn numeric_array_for_of_unknown_length_keeps_target() {
+    assert_eq!(
+        case_code(
+            "function f(a){var bn=0;var kn=0;var o={x:0};for(((bn=bn+1)?o:o)[kn=kn+1] of a){}return bn*10+kn;}var e=f([]);var n=f([4,5]);e*100+n;"
+        ),
+        22
+    );
+    assert_eq!(
+        case_code(
+            "function f(b){var bn=0;var kn=0;var o={x:0};for(((bn=bn+1)?o:o)[kn=kn+1] of b?[]:[1]){}return bn*10+kn;}var e=f(true);var n=f(false);e*100+n;"
+        ),
+        11
+    );
+    assert_eq!(
+        case_code(
+            "function f(){var bn=0;var o={x:0};var a=[];a.push(4);for(((bn=bn+1)?o:o)['x'] of a){}return bn*10+(o.x===4?1:0);}f();"
+        ),
+        11
+    );
+}
+
+#[test]
+fn numeric_array_for_of_grown_alias_keeps_computed_target() {
+    // Compat indexed writes can fill a hole but cannot grow length. Grow via
+    // the alias first, then fill index zero through the dynamic index route.
+    let source = "function f(i){var a=[];var b=a;b.length=1;b[i]=4;var o={x:0};var bn=0;var kn=0;var n=0;for(((bn=bn+1)?o:o)[(kn=kn*10+bn,'x')] of a){n=n+1;}return a.length*10000+n*1000+bn*100+kn*10+o.x;}f(0);";
+    parse_ir(source).expect("the grown array has a live computed target");
+    assert_eq!(
+        case_code(source),
+        11114,
+        "array length, body runs, base evaluations, key trace, stored item"
+    );
+}
+
+#[test]
+fn numeric_array_for_of_push_keeps_computed_target() {
+    let source = "function f(){var a=[];a.push(4);var o={x:0};var bn=0;var kn=0;var n=0;for(((bn=bn+1)?o:o)[(kn=kn*10+bn,'x')] of a){n=n+1;}return a.length*10000+n*1000+bn*100+kn*10+o.x;}f();";
+    parse_ir(source).expect("push makes the computed target live");
+    assert_eq!(case_code(source), 11114);
 }
 
 #[test]
@@ -599,6 +691,155 @@ fn stack_int(value: &Value) -> i64 {
 /// Sole iterator root: after `a=null` a real collect still sees the captured
 /// array active at the same generation; after the normal clear the same pair
 /// is reclaimed and the production checked_base refuses.
+#[test]
+fn numeric_array_for_of_gc_clear_shape() {
+    use vm::{Expr, SourcePlugin, Stmt, TypeSchema};
+
+    const WRITE: u16 = 100;
+    const CLEAR: u16 = 101;
+    const SLOT: u16 = 7;
+    let let_call = |target, types, args| Stmt::Let {
+        index: 99,
+        declared_schema: Some(TypeSchema::Int),
+        expr: Expr::Call(target, types, args, None, None),
+        line: 1,
+    };
+    let args = || vec![Expr::Var(3), Expr::Var(4), Expr::Int(5)];
+    let refresh = || {
+        let mut args = args();
+        args.push(Expr::Var(SLOT));
+        let_call(WRITE, vec![], args)
+    };
+    let clear = || let_call(CLEAR, vec![], args());
+    let while_ = |body| Stmt::While {
+        condition: Expr::Bool(false),
+        body,
+        line: 1,
+    };
+    let arm = |then_branch| Stmt::IfElse {
+        condition: Expr::Bool(true),
+        then_branch,
+        else_branch: vec![],
+        line: 1,
+    };
+    let locate = |stmts: &[Stmt]| arity_observer::post_loop_clear(stmts, WRITE, CLEAR, SLOT);
+    assert_eq!(
+        locate(&[
+            refresh(),
+            while_(vec![]),
+            arm(vec![]),
+            clear(),
+            while_(vec![])
+        ])
+        .unwrap(),
+        Some(3)
+    );
+
+    let mut bad_args = args();
+    bad_args.push(Expr::Int(0));
+    let bad_arity = let_call(CLEAR, vec![], bad_args.clone());
+    let legacy = let_call(WRITE, vec![], bad_args);
+    let wrong_helper = let_call(WRITE, vec![], args());
+    let wrong_frame = let_call(
+        CLEAR,
+        vec![],
+        vec![Expr::Var(3), Expr::Var(8), Expr::Int(5)],
+    );
+    let wrong_carrier = let_call(
+        CLEAR,
+        vec![],
+        vec![Expr::Var(8), Expr::Var(4), Expr::Int(5)],
+    );
+    let wrong_entry = let_call(
+        CLEAR,
+        vec![],
+        vec![Expr::Var(3), Expr::Var(4), Expr::Int(8)],
+    );
+    let wrong_arg = let_call(
+        CLEAR,
+        vec![],
+        vec![Expr::Var(3), Expr::Int(4), Expr::Int(5)],
+    );
+    let type_args = let_call(CLEAR, vec![TypeSchema::Int], args());
+    let mut semantic_id = clear();
+    if let Stmt::Let {
+        expr: Expr::Call(_, _, _, _, id),
+        ..
+    } = &mut semantic_id
+    {
+        *id = Some(vm::compiler::ir::SemanticNodeId(1));
+    }
+    let wrong_stmt = Stmt::Expr {
+        expr: Expr::Call(CLEAR, vec![], args(), None, None),
+        line: 1,
+    };
+    for (name, stmts) in [
+        ("before", vec![refresh(), clear(), while_(vec![])]),
+        ("in loop", vec![refresh(), while_(vec![clear()])]),
+        (
+            "conditional",
+            vec![refresh(), while_(vec![]), arm(vec![clear()])],
+        ),
+        (
+            "after next loop",
+            vec![refresh(), while_(vec![]), while_(vec![]), clear()],
+        ),
+        (
+            "duplicate clear",
+            vec![refresh(), while_(vec![]), clear(), clear()],
+        ),
+        (
+            "duplicate refresh",
+            vec![refresh(), refresh(), while_(vec![]), clear()],
+        ),
+    ] {
+        assert!(locate(&stmts).is_err(), "accepted {name}");
+    }
+    for (name, invalid) in [
+        ("arity", bad_arity),
+        ("legacy write", legacy),
+        ("helper", wrong_helper),
+        ("frame", wrong_frame),
+        ("carrier", wrong_carrier),
+        ("entry", wrong_entry),
+        ("argument shape", wrong_arg),
+        ("type arguments", type_args),
+        ("semantic id", semantic_id),
+        ("non-Let", wrong_stmt),
+    ] {
+        assert!(
+            locate(&[refresh(), while_(vec![]), invalid]).is_err(),
+            "accepted {name}"
+        );
+    }
+
+    let catalog = pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog();
+    let mut ir = JAVASCRIPT_ES5_PLUGIN
+        .parse_source(
+            "for(var x of [1]){}",
+            &vm::SourceFrontendContext {
+                source_id: 0,
+                original_path: None,
+                phase: vm::ParsePhase::Standalone,
+                host_api_catalog: Some(&catalog),
+                imports: &[],
+            },
+        )
+        .expect("production IR");
+    let index = arity_observer::array_root_clear(&ir).expect("unique production root clear");
+    let declaration = ir
+        .functions
+        .iter()
+        .find(|f| f.index == index)
+        .unwrap()
+        .clone();
+    ir.functions.push(declaration);
+    assert!(
+        arity_observer::array_root_clear(&ir).is_err(),
+        "accepted duplicate declaration"
+    );
+}
+
 #[test]
 fn numeric_array_for_of_gc_iterator_lifetime() {
     let observed = observe(

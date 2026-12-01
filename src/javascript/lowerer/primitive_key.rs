@@ -68,8 +68,18 @@ struct Entry {
     array_string: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ForOfSite {
+    statement: (u32, u32),
+    rhs: (u32, u32),
+    scope: u32,
+    strict: bool,
+}
+
 #[derive(Default)]
 pub(super) struct State {
+    // A false observation vetoes specialization for every visit to the site.
+    empty_for_of: std::cell::RefCell<std::collections::HashMap<ForOfSite, bool>>,
     sites: std::cell::RefCell<std::collections::HashMap<(u32, u32), Entry>>,
     sealed: std::cell::Cell<bool>,
     /// Loop-entry walks discover effects and publish nothing.
@@ -477,6 +487,48 @@ impl Lowerer<'_> {
         let result = validate();
         self.primitive_key.probe.set(previous);
         result
+    }
+
+    fn for_of_site(&self, loop_: &ast::ForOfStmt) -> ForOfSite {
+        ForOfSite {
+            statement: span_key(loop_.span),
+            rhs: span_key(loop_.right.span()),
+            scope: self.catch_overlay.get().unwrap_or(self.active_scope).0,
+            strict: self.enclosing_strict,
+        }
+    }
+
+    pub(in crate::javascript) fn note_for_of_rhs(&self, loop_: &ast::ForOfStmt, empty: bool) {
+        if self.in_primitive_key_probe()
+            || self.relational_collection_is_probe()
+            || self.in_dead_capability()
+        {
+            return;
+        }
+        let mut sites = self.primitive_key.empty_for_of.borrow_mut();
+        let site = self.for_of_site(loop_);
+        if self.primitive_key.sealed.get() {
+            // The pre-emission recheck may revoke an earlier proof, but it
+            // cannot acquire one after the helper window has closed.
+            if !empty && let Some(proved) = sites.get_mut(&site) {
+                *proved = false;
+            }
+        } else {
+            sites
+                .entry(site)
+                .and_modify(|proved| *proved &= empty)
+                .or_insert(empty);
+        }
+    }
+
+    pub(in crate::javascript) fn for_of_rhs_proved_empty(&self, loop_: &ast::ForOfStmt) -> bool {
+        self.primitive_key.sealed.get()
+            && self
+                .primitive_key
+                .empty_for_of
+                .borrow()
+                .get(&self.for_of_site(loop_))
+                == Some(&true)
     }
 
     fn record_site(
