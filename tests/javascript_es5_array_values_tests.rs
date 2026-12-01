@@ -449,7 +449,19 @@ fn dense_tagged_element_backedge_is_not_proto_cycle() {
 #[test]
 fn dense_tagged_proto_cycle_rejected_keeps_old_pair() {
     let result = execute(
-        "var o={};var a=[o];Object.setPrototypeOf(o,a);var bad=0;try{Object.setPrototypeOf(a,o);}catch(e){bad=1;}bad===1&&Object.getPrototypeOf(a)===null&&Object.getPrototypeOf(o)===a;",
+        r#"
+        var o = {};
+        var a = [o];
+        Object.setPrototypeOf(o, a);
+        var oldArrayProto = Object.getPrototypeOf(a);
+        var rejected = false;
+        try {
+            Object.setPrototypeOf(a, o);
+        } catch (e) {
+            rejected = e.name === "TypeError";
+        }
+        rejected && Object.getPrototypeOf(a) === oldArrayProto && Object.getPrototypeOf(o) === a;
+        "#,
     );
     assert_true(&result, "prototype cycle rejected with old pair preserved");
 }
