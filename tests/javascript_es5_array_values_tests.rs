@@ -120,6 +120,8 @@ fn prepare_vm(
     registry
         .allow_builtin("math::is_finite")
         .expect("is_finite");
+    registry.allow_builtin("math::trunc").expect("trunc");
+    registry.allow_builtin("math::powf").expect("powf");
     registry.allow_builtin("bytes::from_utf8").expect("utf8");
     registry.bind_vm_cached(&mut machine).expect("bind");
     machine.set_fuel(10_000_000);
