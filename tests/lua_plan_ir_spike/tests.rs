@@ -5729,6 +5729,136 @@ fn scalar_operand_is_refused_at_plan_time_by_every_table_operation() {
     );
 }
 
+#[test]
+fn terminal_string_length_has_one_exact_length_call() {
+    use vm::{HostImportSchema, HostParamPassing, HostTypeSchema};
+
+    let source = r#"local rawlen = 99; local s = "é\0"; return #s"#;
+    let sealed = planned(source);
+    assert!(sealed.sites().is_empty(), "the operator is not a source call");
+    assert_eq!(sealed.calls().len(), 2);
+    assert_eq!(sealed.budget().host_calls, 2);
+    assert_eq!(sealed.budget().call_sites, 0);
+    assert_eq!(sealed.calls()[0].origin, plan::HostOrigin::StringLength);
+    assert_eq!(sealed.calls()[0].span.start, span_of(source, "#s"));
+    assert_eq!(sealed.calls()[0].span.end, span_of(source, "#s") + 2);
+
+    let program = compile_source(source);
+    assert_eq!(program.imports.len(), 2);
+    assert_eq!(program.imports[0].name, "lua_internal::raw_len");
+    assert_eq!(program.imports[1].name, catalogs::RETURN_SCALAR);
+    let schema = program.host_import_schemas()[0].as_ref().unwrap();
+    let catalog = catalog();
+    let existing = catalog.function("lua_internal::raw_len").unwrap();
+    assert_eq!(schema, &HostImportSchema::from_function(&catalog, existing));
+    let [param] = schema.params.as_slice() else {
+        panic!("raw_len must take exactly one operand");
+    };
+    assert_eq!(param.name, "value");
+    assert_eq!(param.schema, HostTypeSchema::Unknown);
+    assert_eq!(param.passing, HostParamPassing::Value);
+    assert_eq!(schema.return_type, HostTypeSchema::Float);
+    let calls = decode_vmbc(&program.code)
+        .into_iter()
+        .filter(|(_, op, _)| *op == vm::OpCode::Call)
+        .map(|(_, _, args)| (call_import(&args), args[2]))
+        .collect::<Vec<_>>();
+    assert_eq!(calls, [(0, 1), (1, 1)]);
+    let mut vm = bind_program(program, LuaCollection::Enabled);
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.stack(), &[Value::Float(3.0)]);
+
+    let rawget = RAWGET_STRING_WITNESS.replace("return a", "return #a");
+    assert_eq!(run_value(&rawget), Value::Float(4.0));
+    let concat = RAWGET_STRING_WITNESS.replace("return a", "local s = a .. b; return #s");
+    assert_eq!(run_value(&concat), Value::Float(8.0));
+}
+
+#[test]
+fn terminal_string_length_refuses_unproved_operands() {
+    for (source, operand) in [
+        ("local t = {1, 2}; return #t", "t"),
+        ("local n = 1; return #n", "n"),
+        ("local b = true; return #b", "b"),
+        ("local u = newproxy(false); return #u", "u"),
+        ("return #nil", "nil"),
+        ("return #global", "global"),
+        ("return #('a')", "('a')"),
+        ("return #('a' .. 'b')", "('a' .. 'b')"),
+        ("return #f()", "f()"),
+    ] {
+        let error = seal_refusal(source);
+        let start = source.rfind(operand).unwrap() as u32;
+        assert_eq!(error.phase, Phase::Plan, "{source}: {error}");
+        assert_eq!(
+            (error.span.start, error.span.end),
+            (start, start + operand.len() as u32),
+            "{source}: {error}"
+        );
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "string length requires a string literal or a proven string local",
+            },
+            "{source}: {error}"
+        );
+    }
+
+    let source = r"return #'\255'";
+    let error = seal_refusal(source);
+    assert_eq!(error.phase, Phase::Plan);
+    assert_eq!((error.span.start, error.span.end), (8, 14));
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedExpression {
+            shape: "non-UTF-8 string literal",
+        }
+    );
+
+    for source in [
+        "local n = #'abc'",
+        "local n = 1; n = #'abc'",
+        "if #'abc' then end",
+        "for i = 1, #'abc' do end",
+        "do return #'abc' end",
+        "return #'abc' + 1",
+        "return #'abc', #'def'",
+    ] {
+        assert_eq!(seal_refusal(source).phase, Phase::Plan, "{source}");
+    }
+
+    let source = "local rawlen = 99; local s = 'abc'; return rawlen(s)";
+    assert!(matches!(
+        seal_refusal(source).kind,
+        PlanErrorKind::ShadowedBuiltin { spelling, .. } if spelling == "rawlen"
+    ));
+}
+
+#[test]
+fn terminal_string_length_is_reproved_at_seal() {
+    let source = "local s = 'abc'; local n = 9; return #s";
+    let changed = "local s = 'abc'; local n = 9; return #n";
+    let unit = analyzed(source);
+    let changed_unit = analyzed(changed);
+    let catalog = catalog();
+    let draft = plan::plan(&unit, &catalog, profile()).expect("valid string length draft");
+    plan::validate_plan(&unit, &catalog, profile(), draft).expect("original draft seals");
+
+    let draft = plan::plan(&unit, &catalog, profile()).unwrap();
+    let forged = plan::retarget_string_length_draft(draft, &changed_unit);
+    let error = plan::validate_plan(&changed_unit, &catalog, profile(), forged)
+        .expect_err("a resolved numeric operand with matching spans must not seal");
+    let start = span_of(changed, "#n") + 1;
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!((error.span.start, error.span.end), (start, start + 1));
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedExpression {
+            shape: "string length requires a string literal or a proven string local",
+        },
+    );
+}
+
 /// `rawlen` of a string is a value the host can honour: it answers the byte
 /// length. The plan therefore admits a string local and refuses only the
 /// scalar classes the host cannot read as bytes, which is the `rawlen` half of

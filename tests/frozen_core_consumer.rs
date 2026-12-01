@@ -440,6 +440,27 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_halts_with_terminal_string_length() {
+        for (name, source, stack) in [
+            ("literal", "return #'abc'", "[Float(3.0)]"),
+            (
+                "shadow",
+                r#"local rawlen = 99; local s = "é\0"; return #s"#,
+                "[Float(3.0)]",
+            ),
+            ("empty", "return #''", "[Float(0.0)]"),
+        ] {
+            let path = control_file(&format!("length-{name}.lua"), source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                stack,
+            );
+        }
+    }
+
+    #[test]
     fn strict_file_runner_halts_with_ordinary_userdata_collection() {
         let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-userdata");
         for (file, expected) in [
