@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use vm::BuiltinFunction;
 use vm::compiler::ir::{FunctionImpl, ResolvedHostCall, ResolvedHostParam};
 
+use super::plan::pending_table_argument::PendingTableArgument;
 use super::plan::producer::{Float, Located, Producer, Root, Terminal, Test};
 use super::plan::userdata_callable::{
     CallableResult, Completion, FinalizerInstall, NormalResult, UserdataCallable, UserdataOperand,
@@ -79,6 +80,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
             emitter.emit_userdata_callable(plan, UserdataExit::Finalizer(result, install))
         }
         Some(CallablePlan::ZeroArgCollect(plan)) => emitter.emit_zero_arg_collect(plan),
+        Some(CallablePlan::PendingTableArgument(plan)) => emitter.emit_pending_table_argument(plan),
         None => emitter.finish(),
     }
 }
@@ -814,6 +816,136 @@ impl<'a> Emitter<'a> {
         decl.arg_schemas = vec![Some(array_schema)];
         decl.return_type = ValueType::Float;
         decl.return_schema = Some(TypeSchema::Float);
+        ir.function_impls.insert(index, implementation);
+        Ok(ir)
+    }
+
+    fn emit_pending_table_argument(
+        mut self,
+        plan: &PendingTableArgument,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(plan.declaration)?;
+        const NAME: &str = "__strict_pending_table_argument";
+        self.builder
+            .declare_function(NAME, Some(1))
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let index = self
+            .builder
+            .function_index(NAME)
+            .ok_or_else(|| EmitError::Builder(NAME.into()))?;
+        let array_schema = TypeSchema::Array(Box::new(TypeSchema::Unknown));
+
+        // Caller lexical function binding, exactly like the zero-argument child.
+        let lexical = self.declare_slot(plan.lexical)?;
+        self.stmts
+            .push(bind(lexical, None, Expr::FunctionRef(index, vec![]), line));
+        self.instructions += 1;
+
+        // Stage the private numeric-key read once, before the child call.
+        let staged = self
+            .builder
+            .alloc_local_named("$lua.pending.table")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let read = self.call_expr(
+            self.call(plan.read_call)?,
+            vec![Expr::Var(self.binding_slot(plan.weak)?), Expr::Float(1.0)],
+            None,
+        )?;
+        let read_line = self.line(plan.read_span)?;
+        let read_stmt = bind(staged, None, read, read_line);
+
+        // One internal root argument. When the staged table is nonnil it is
+        // appended to the lexical packet; nil appends nothing and never skips
+        // the collecting child.
+        let result = self
+            .builder
+            .alloc_local_named("$lua.pending.marker")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let base = plan
+            .roots
+            .iter()
+            .map(|binding| Ok(Expr::Var(self.binding_slot(*binding)?)))
+            .collect::<Result<Vec<_>, EmitError>>()?;
+        let packet = if plan.staged_root && !plan.read_after_child {
+            let mut with_staged = base.clone();
+            with_staged.push(Expr::Var(staged));
+            Expr::IfElse {
+                condition: Box::new(Expr::Eq(Box::new(Expr::Var(staged)), Box::new(Expr::Null))),
+                then_expr: Box::new(pack_array(base)),
+                else_expr: Box::new(pack_array(with_staged)),
+            }
+        } else {
+            pack_array(base)
+        };
+        let child_stmt = bind(
+            result,
+            None,
+            Expr::LocalCall(lexical, vec![], vec![packet], None),
+            line,
+        );
+
+        // Production stages the read first. The reverse control evaluates the
+        // child first so the later read observes an already-cleared weak entry.
+        if plan.read_after_child {
+            self.stmts.push(child_stmt);
+            self.stmts.push(read_stmt);
+        } else {
+            self.stmts.push(read_stmt);
+            self.stmts.push(child_stmt);
+        }
+        // The staged read and the child call are one instruction each.
+        self.instructions += 2;
+
+        // Real consumer: the staged first operand and the child's real result.
+        let consumer = self.call_expr(
+            self.call(plan.consumer_call)?,
+            vec![Expr::Var(staged), Expr::Var(result)],
+            None,
+        )?;
+        self.push_ignored(consumer, self.line(plan.consumer_span)?)?;
+        self.instructions += 1;
+
+        // Independent second source collection: its site record owns the
+        // lexical-only packet, so the staged item cannot stay rooted.
+        let collected = self.emit_site(plan.source_collect_site)?;
+        self.push_ignored(collected, self.line(plan.source_collect_span)?)?;
+        self.instructions += 1;
+
+        let finish =
+            self.call_expr(self.call(plan.finish)?, vec![Expr::Float(plan.value)], None)?;
+        self.stmts.push(Stmt::Expr {
+            expr: finish,
+            line: self.line(plan.finish_span)?,
+        });
+        self.instructions += 1;
+
+        // The child body: ordinary collection on its one packet parameter,
+        // then the nil result the consumer observes.
+        let param = self
+            .builder
+            .alloc_local_named("$lua.collect.roots.param")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let discard = self
+            .builder
+            .alloc_local_named("$lua.collect.discard")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let collect_line = self.line(plan.child_collect_span)?;
+        let collect_call = self.site(plan.child_collect_site)?.call;
+        let collect = self.call_expr(self.call(collect_call)?, vec![Expr::Var(param)], None)?;
+        let implementation = FunctionImpl {
+            param_slots: vec![param],
+            capture_copies: vec![],
+            body_stmts: vec![bind(discard, None, collect, collect_line)],
+            body_expr: Expr::Null,
+            body_expr_line: self.line(plan.child_nil_span)?,
+        };
+        self.instructions += 1;
+
+        let mut ir = self.finish()?;
+        let decl = &mut ir.functions[index as usize];
+        decl.arg_schemas = vec![Some(array_schema)];
+        decl.return_type = ValueType::Null;
+        decl.return_schema = Some(TypeSchema::Null);
         ir.function_impls.insert(index, implementation);
         Ok(ir)
     }

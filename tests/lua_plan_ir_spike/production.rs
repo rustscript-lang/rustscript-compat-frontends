@@ -1135,3 +1135,422 @@ fn strict_hooks_refuse_compatibility_source_at_same_span() {
         assert_eq!(&source[span.lo..span.hi], spec);
     }
 }
+
+#[test]
+fn strict_pending_table_argument_survives_child_collection_and_then_retires() {
+    use super::{BuiltinOp, plan};
+    use vm::{OpCode, Value, VmStatus};
+
+    let source = "\
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local target = {}
+  local child = {}
+  local orphan = {}
+  target.child = child
+  weak[1] = target
+  weak[2] = child
+  weak[3] = orphan
+end
+local function sweep()
+  collectgarbage('collect')
+  return nil
+end
+setmetatable(rawget(weak, 1), (sweep()))
+collectgarbage('collect')
+return 41
+";
+    let sealed = plan::seal_source(source, &super::catalog()).expect("pending-table source seals");
+    let collect_sites = sealed
+        .sites()
+        .iter()
+        .filter(|site| site.decision.op() == BuiltinOp::CollectGarbageCollect)
+        .collect::<Vec<_>>();
+    assert_eq!(collect_sites.len(), 2, "child and second source collection");
+
+    let program = super::compile_source(source);
+    let code = super::decode_vmbc(&program.code);
+    let main = program
+        .function_regions
+        .iter()
+        .find(|region| region.prototype_id.is_none())
+        .expect("main region");
+    let child = program
+        .function_regions
+        .iter()
+        .find(|region| region.prototype_id.is_some())
+        .expect("child region");
+
+    // Exactly one real lexical child call; the private read and the consumer
+    // each execute once, and the two collections are split between the child
+    // and the independent main-region site.
+    let callvalues = code
+        .iter()
+        .filter(|(_, op, _)| *op == OpCode::CallValue)
+        .collect::<Vec<_>>();
+    assert_eq!(callvalues.len(), 1, "one real child call");
+    let callvalue_ip = callvalues[0].0;
+    assert!(main.start_ip <= callvalue_ip as u32 && callvalue_ip < main.end_ip as usize);
+
+    let read_index = super::import_index(
+        &program,
+        super::plan::pending_table_argument::PENDING_READ_HOST,
+    );
+    let reads = code
+        .iter()
+        .filter(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == read_index)
+        .collect::<Vec<_>>();
+    assert_eq!(reads.len(), 1, "one private staged read");
+    assert!(
+        reads[0].0 < callvalue_ip,
+        "the read is staged before the child"
+    );
+
+    let setmt_index = super::import_index(&program, "lua_internal::set_metatable");
+    let consumers = code
+        .iter()
+        .filter(|(ip, op, args)| {
+            *op == OpCode::Call
+                && super::call_import(args) == setmt_index
+                && main.start_ip <= *ip as u32
+                && *ip < main.end_ip as usize
+                && *ip > callvalue_ip
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(consumers.len(), 1, "one real consumer after the child");
+    let consumer_ip = consumers[0].0;
+
+    let collect_index = super::import_index(&program, "lua_internal::collect");
+    let collect_calls = code
+        .iter()
+        .filter(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == collect_index)
+        .collect::<Vec<_>>();
+    assert_eq!(collect_calls.len(), 2, "child and second source collection");
+    assert!(
+        collect_calls
+            .iter()
+            .any(|(ip, ..)| child.start_ip <= *ip as u32 && *ip < child.end_ip as usize)
+    );
+    assert!(
+        collect_calls
+            .iter()
+            .any(|(ip, ..)| *ip > consumer_ip && main.start_ip <= *ip as u32)
+    );
+
+    // The staged packet is the only conditional array in the emitted main
+    // region, and the collector sees width 3 (weak, mode, staged target) in
+    // this witness.
+    let read_sites = sealed
+        .calls()
+        .iter()
+        .filter(|call| call.origin == plan::HostOrigin::PendingTableRead)
+        .collect::<Vec<_>>();
+    assert_eq!(read_sites.len(), 1);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum EdgeRecord {
+        Missing,
+        NonTable,
+        DeadTable { slot: u32 },
+        Table { slot: u32, generation: u32 },
+    }
+
+    fn edge_record(
+        heap: &crate::heap::LuaHeap,
+        watch: Option<crate::heap::SavedEdgeWatch>,
+    ) -> EdgeRecord {
+        let Some(watch) = watch else {
+            return EdgeRecord::Missing;
+        };
+        match watch.value_slot {
+            None => EdgeRecord::NonTable,
+            Some(slot) => match heap.slot_generation(slot) {
+                Some(generation) => EdgeRecord::Table { slot, generation },
+                None => EdgeRecord::DeadTable { slot },
+            },
+        }
+    }
+
+    fn discover(
+        vm: &mut vm::Vm,
+    ) -> (
+        crate::heap::TableRef,
+        crate::heap::TableRef,
+        crate::heap::TableRef,
+        crate::heap::TableRef,
+    ) {
+        use crate::heap::{GuestClass, LuaHeap};
+
+        let locals = vm.locals().to_vec();
+        let host = vm.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        let weak = locals
+            .iter()
+            .filter_map(|value| match heap.guest_class(value) {
+                GuestClass::Table(table) => Some(table),
+                _ => None,
+            })
+            .find(|table| {
+                crate::heap::number_edge_watch(&host, *table, 1.0).is_some()
+                    && crate::heap::number_edge_watch(&host, *table, 2.0).is_some()
+                    && crate::heap::number_edge_watch(&host, *table, 3.0).is_some()
+            })
+            .expect("weak owner with three numeric entries");
+        let table_at = |key: f64| match heap.number_value(weak, key) {
+            Ok(value) => match heap.guest_class(&value) {
+                GuestClass::Table(table) => table,
+                other => panic!("weak[{key}] must hold an issued table before the call: {other:?}"),
+            },
+            Err(error) => panic!("weak[{key}] must read before the call: {error:?}"),
+        };
+        let target = table_at(1.0);
+        let child = table_at(2.0);
+        let orphan = table_at(3.0);
+        (weak, target, child, orphan)
+    }
+
+    fn observe(
+        vm: &mut vm::Vm,
+        weak: crate::heap::TableRef,
+        target: crate::heap::TableRef,
+        _child: crate::heap::TableRef,
+    ) -> (EdgeRecord, EdgeRecord, EdgeRecord, bool, bool, bool) {
+        use crate::heap::LuaHeap;
+
+        let host = vm.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        let live = |table: crate::heap::TableRef| {
+            heap.slot_generation(table.slot()) == Some(table.generation())
+        };
+        let target_entry = edge_record(heap, crate::heap::number_edge_watch(&host, weak, 1.0));
+        let child_entry = edge_record(heap, crate::heap::number_edge_watch(&host, weak, 2.0));
+        let orphan_entry = edge_record(heap, crate::heap::number_edge_watch(&host, weak, 3.0));
+        let strong_child = edge_record(heap, crate::heap::utf8_edge_watch(&host, target, "child"));
+        (
+            target_entry,
+            child_entry,
+            orphan_entry,
+            live(weak),
+            live(target),
+            matches!(strong_child, EdgeRecord::Table { .. }),
+        )
+    }
+
+    fn weak_value(
+        vm: &mut vm::Vm,
+        weak: crate::heap::TableRef,
+        key: f64,
+    ) -> Result<vm::Value, crate::heap::HeapError> {
+        use crate::heap::LuaHeap;
+
+        let host = vm.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        heap.number_value(weak, key)
+    }
+
+    fn step_until(vm: &mut vm::Vm, done: impl Fn(&vm::Vm) -> bool, label: &str) {
+        for _ in 0..100_000 {
+            if done(vm) {
+                return;
+            }
+            vm.set_fuel(1);
+            match vm.run().expect("pending-table observation step") {
+                VmStatus::Yielded => {}
+                other => panic!("{label}: unexpected VM status {other:?}"),
+            }
+        }
+        panic!("{label}: pause point not reached");
+    }
+
+    fn bind_owner(program: vm::Program, collection: crate::host_owner::Collection) -> vm::Vm {
+        let mut vm = vm::Vm::new(program);
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        crate::host_owner::install(&mut vm, collection).unwrap();
+        vm
+    }
+
+    let mut enabled = bind_owner(program.clone(), crate::host_owner::Collection::Enabled);
+    enabled.set_fuel_check_interval(1).unwrap();
+    step_until(
+        &mut enabled,
+        |vm| vm.call_depth() == 0 && vm.ip() == callvalue_ip,
+        "before child",
+    );
+    let (weak, target, child, orphan) = discover(&mut enabled);
+    let before = observe(&mut enabled, weak, target, child);
+    assert!(
+        matches!(before.0, EdgeRecord::Table { .. })
+            && matches!(before.1, EdgeRecord::Table { .. })
+            && matches!(before.2, EdgeRecord::Table { .. }),
+        "all three weak entries are tables before the child: {before:?}"
+    );
+    // The staged read already executed: the issued target is materialized in a
+    // caller slot before the child runs.
+    {
+        use crate::heap::{GuestClass, LuaHeap};
+        let locals = enabled.locals().to_vec();
+        let host = enabled.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        assert!(
+            locals.iter().any(|value| {
+                matches!(heap.guest_class(value), GuestClass::Table(table)
+                    if (table.slot(), table.generation()) == (target.slot(), target.generation()))
+            }),
+            "the staged read materialized the issued target before the child"
+        );
+    }
+
+    step_until(
+        &mut enabled,
+        |vm| vm.call_depth() == 0 && vm.ip() == consumer_ip,
+        "after child",
+    );
+    let after_child = observe(&mut enabled, weak, target, child);
+    let stats = crate::host_owner::snapshot(&mut enabled).0;
+    assert_eq!(stats.collections, 1, "the child collection ran once");
+    assert_eq!(stats.peak_roots, 3, "weak, mode and the staged target");
+    assert_eq!(stats.live_roots, 0, "the child frame is back at baseline");
+    assert_eq!(stats.last_marked, 4, "weak, mode, target and strong child");
+    assert_eq!(
+        after_child.0, before.0,
+        "the staged root keeps the issued target's exact identity"
+    );
+    assert_eq!(
+        after_child.1, before.1,
+        "the strong child stays live through the target edge"
+    );
+    assert!(after_child.5, "target.child is still a strong child record");
+    assert!(
+        matches!(after_child.2, EdgeRecord::NonTable),
+        "the independent orphan clears in the first collection: {:?}",
+        after_child.2
+    );
+    assert_eq!(
+        weak_value(&mut enabled, weak, 3.0),
+        Ok(Value::Null),
+        "the independent weak entry reads exact nil"
+    );
+    assert!(
+        after_child.3 && after_child.4,
+        "weak and target identities survive the child collection"
+    );
+    // The real consumer's first operand is the retained table identity.
+    {
+        use crate::heap::{GuestClass, LuaHeap};
+        let locals = enabled.locals().to_vec();
+        let host = enabled.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        assert!(
+            locals.iter().any(|value| {
+                matches!(heap.guest_class(value), GuestClass::Table(table)
+                    if (table.slot(), table.generation()) == (target.slot(), target.generation()))
+            }),
+            "the consumer holds the retained staged table before set_metatable"
+        );
+    }
+    // Nothing the seal staged remains in the second source collection's own
+    // packet: that site re-derives the lexical roots only.
+    let second_roots = sealed
+        .sites()
+        .iter()
+        .find(|site| site.id != collect_sites[0].id)
+        .expect("second source collection");
+    assert!(
+        second_roots.roots.iter().all(|binding| {
+            sealed.bindings()[*binding].name != "target"
+                && sealed.bindings()[*binding].name != "child"
+                && sealed.bindings()[*binding].name != "orphan"
+        }),
+        "the second collection keeps lexical roots only"
+    );
+
+    enabled.clear_fuel();
+    assert_eq!(enabled.run().unwrap(), VmStatus::Halted);
+    assert_eq!(enabled.stack(), &[Value::Float(41.0)]);
+    let at_halt = observe(&mut enabled, weak, target, child);
+    let halt_stats = crate::host_owner::snapshot(&mut enabled).0;
+    assert_eq!(
+        halt_stats.collections, 2,
+        "the second source collection ran"
+    );
+    assert_eq!(halt_stats.live_roots, 0);
+    assert!(matches!(at_halt.0, EdgeRecord::NonTable), "{at_halt:?}");
+    assert!(matches!(at_halt.1, EdgeRecord::NonTable), "{at_halt:?}");
+    assert_eq!(weak_value(&mut enabled, weak, 1.0), Ok(Value::Null));
+    assert_eq!(weak_value(&mut enabled, weak, 2.0), Ok(Value::Null));
+    {
+        use crate::heap::LuaHeap;
+        let host = enabled.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        assert_ne!(
+            heap.slot_generation(target.slot()),
+            Some(target.generation()),
+            "the issued target generation is gone after the second collection"
+        );
+        assert_ne!(
+            heap.slot_generation(child.slot()),
+            Some(child.generation()),
+            "the strong child generation is gone after the second collection"
+        );
+        let _ = orphan;
+    }
+
+    // Read-only reverse control over the same graph: after a real collection
+    // the exact numeric read is nil. This is not the consumer error; it is the
+    // reader's nil input observed separately.
+    {
+        use crate::heap::LuaHeap;
+        let host = enabled.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        let later = heap.number_value(weak, 1.0).expect("later read");
+        assert_eq!(later, Value::Null, "the later read branch sees nil");
+    }
+
+    // With embedding collection disabled the target, strong child and orphan
+    // all keep their original identities, and the guest still halts at 41.
+    let mut disabled = bind_owner(program, crate::host_owner::Collection::Disabled);
+    disabled.set_fuel_check_interval(1).unwrap();
+    step_until(
+        &mut disabled,
+        |vm| vm.call_depth() == 0 && vm.ip() == callvalue_ip,
+        "disabled before child",
+    );
+    let (dweak, dtarget, dchild, _dorphan) = discover(&mut disabled);
+    step_until(
+        &mut disabled,
+        |vm| vm.call_depth() == 0 && vm.ip() == consumer_ip,
+        "disabled after child",
+    );
+    let disabled_after = observe(&mut disabled, dweak, dtarget, dchild);
+    let disabled_stats = crate::host_owner::snapshot(&mut disabled).0;
+    assert_eq!(disabled_stats.collections, 0, "no collection ran");
+    assert_eq!(
+        disabled_after.0,
+        EdgeRecord::Table {
+            slot: dtarget.slot(),
+            generation: dtarget.generation(),
+        },
+        "the target entry keeps its original identity"
+    );
+    assert_eq!(
+        disabled_after.1,
+        EdgeRecord::Table {
+            slot: dchild.slot(),
+            generation: dchild.generation(),
+        },
+        "the strong child entry keeps its original identity"
+    );
+    assert!(
+        matches!(disabled_after.2, EdgeRecord::Table { .. }),
+        "the independent orphan stays when collection is disabled"
+    );
+    disabled.clear_fuel();
+    assert_eq!(disabled.run().unwrap(), VmStatus::Halted);
+    assert_eq!(disabled.stack(), &[Value::Float(41.0)]);
+    assert_eq!(crate::host_owner::snapshot(&mut disabled).0.collections, 0);
+}

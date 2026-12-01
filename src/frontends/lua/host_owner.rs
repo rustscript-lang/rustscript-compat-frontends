@@ -106,6 +106,23 @@ pub(crate) fn finalizer_read_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
 
 pub(crate) const CONCAT_STRINGS: &str = "lua_internal::concat_strings";
 pub(crate) const CONCAT_MAX_BYTES: usize = 8192;
+pub(crate) const PENDING_TABLE_READ: &str = "lua_internal::read_pending_table";
+
+// The staged read is compiler-private. It lives in its own exact catalog so
+// every pre-existing catalog, including `catalog()` and its fingerprint, stays
+// byte-for-byte identical for programs that do not use it.
+pub(crate) fn pending_table_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
+    static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            builder.function(Op::ReadPendingTable.schema());
+            builder.build().map(Arc::new).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|message| fault(message.clone()))
+}
 
 // Use an independent schema identity so programs without this operator retain
 // exactly the same catalog fingerprints and import operands.
@@ -153,7 +170,9 @@ fn register_adapters(
         register_adapter(registry, &fresh_catalog, op, make)?;
     }
     let strings = string_catalog()?;
-    register_adapter(registry, &strings, Op::ConcatStrings, make)
+    register_adapter(registry, &strings, Op::ConcatStrings, make)?;
+    let pending = pending_table_catalog()?;
+    register_adapter(registry, &pending, Op::ReadPendingTable, make)
 }
 
 fn register_adapter(
@@ -562,6 +581,7 @@ enum Op {
     CollectCount,
     ReadNumber,
     ConcatStrings,
+    ReadPendingTable,
 }
 
 impl Op {
@@ -617,6 +637,7 @@ impl Op {
             Self::CollectCount => "lua_internal::count",
             Self::ReadNumber => "lua_internal::read_number",
             Self::ConcatStrings => CONCAT_STRINGS,
+            Self::ReadPendingTable => PENDING_TABLE_READ,
         }
     }
 
@@ -647,6 +668,7 @@ impl Op {
             Self::CollectCount => (&[], Float),
             Self::ReadNumber => (&[("owner", Unknown), ("key", Float)], Float),
             Self::ConcatStrings => (&[("left", String), ("right", String)], String),
+            Self::ReadPendingTable => (&[("owner", Unknown), ("key", Float)], Unknown),
             Self::RawLen => (&[("value", Unknown)], Float),
             Self::ReturnScalar => (&[("value", Unknown)], Unknown),
             Self::RawGetObject => (&[("owner", Unknown), ("key", Unknown)], Unknown),
@@ -716,6 +738,10 @@ impl HostOwnedFunction for Adapter {
             return Ok(CallOutcome::Return(CallReturn::one(Value::string(result))));
         }
         let vm = call.vm();
+        if let (Op::ReadPendingTable, [owner, Value::Float(key)]) = (self.op, args.as_slice()) {
+            let value = read_pending_table(vm, owner, *key)?;
+            return Ok(CallOutcome::Return(CallReturn::one(value)));
+        }
         if let (Op::InstallUserdataGc, [id, metatable, finalizer]) = (self.op, args.as_slice()) {
             install_userdata_gc(vm, id, metatable, finalizer)?;
             return Ok(CallOutcome::Return(CallReturn::one(Value::Null)));
@@ -4148,6 +4174,26 @@ fn read_number(host: &HostContext<'_>, owner: &Value, key: f64) -> Result<Value,
     match heap.number_value(owner, key).map_err(heap_fault)? {
         value @ Value::Float(_) => Ok(value),
         _ => Err(fault("numeric table read requires a stored number")),
+    }
+}
+
+/// Private staged numeric-key read: return the exact table stored at the key,
+/// or nil when the weak entry was already cleared. Any other stored class is a
+/// contract fault, not a guest value. This uses the existing heap lookup.
+fn read_pending_table(vm: &mut Vm, owner: &Value, key: f64) -> Result<Value, VmError> {
+    if !key.is_finite() {
+        return Err(fault("pending read requires a finite numeric key"));
+    }
+    let host = vm.host_context();
+    let heap = checked_heap(&host)?;
+    let owner = checked_table(heap, owner, "pending read owner is not a live Lua table")?;
+    let value = heap.number_value(owner, key).map_err(heap_fault)?;
+    match &value {
+        Value::Null => Ok(Value::Null),
+        value => match heap.guest_class(value) {
+            GuestClass::Table(_) => Ok(value.clone()),
+            _ => Err(fault("pending read requires a table or nil result")),
+        },
     }
 }
 

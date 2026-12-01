@@ -719,7 +719,7 @@ impl ZeroArgCollect {
     }
 }
 
-fn child_collect_call(
+pub(super) fn child_collect_call(
     unit: &Unit<'_>,
     profile: &Profile,
     stmt: &Stmt,
@@ -799,7 +799,7 @@ fn child_collect_call(
     Ok((call_span, callee_span, *arg_span))
 }
 
-fn child_decimal_return(unit: &Unit<'_>, stmt: &Stmt) -> Result<(f64, Span), PlanError> {
+pub(super) fn child_decimal_return(unit: &Unit<'_>, stmt: &Stmt) -> Result<(f64, Span), PlanError> {
     let Stmt::Return { span, values } = stmt else {
         return Err(unsupported(
             unit,
@@ -845,7 +845,9 @@ fn child_decimal_return(unit: &Unit<'_>, stmt: &Stmt) -> Result<(f64, Span), Pla
     Ok((value, *value_span))
 }
 
-fn direct_call_parts<'a>(expr: &'a Expr) -> Option<(Span, Span, &'a ast::Name, &'a [Expr])> {
+pub(super) fn direct_call_parts<'a>(
+    expr: &'a Expr,
+) -> Option<(Span, Span, &'a ast::Name, &'a [Expr])> {
     let Expr::SuffixChain { span, base, steps } = expr else {
         return None;
     };
@@ -876,7 +878,11 @@ fn direct_call_parts<'a>(expr: &'a Expr) -> Option<(Span, Span, &'a ast::Name, &
 /// never declared. `while` and every `for` are refused for the same
 /// straight-line reason. The walk descends through `do` so a nested branch
 /// is refused at its own span.
-fn validate_prefix_shape(unit: &Unit<'_>, stmts: &[Stmt], phase: Phase) -> Result<(), PlanError> {
+pub(super) fn validate_prefix_shape(
+    unit: &Unit<'_>,
+    stmts: &[Stmt],
+    phase: Phase,
+) -> Result<(), PlanError> {
     for stmt in stmts {
         match stmt {
             Stmt::Do { body, .. } => validate_prefix_shape(unit, &body.stmts, phase)?,
@@ -926,7 +932,7 @@ fn validate_prefix_shape(unit: &Unit<'_>, stmts: &[Stmt], phase: Phase) -> Resul
     Ok(())
 }
 
-fn live_table_roots(
+pub(super) fn live_table_roots(
     unit: &Unit<'_>,
     bindings: &[BindingPlan],
     at: u32,
@@ -951,7 +957,12 @@ fn live_table_roots(
         .collect())
 }
 
-fn unsupported(unit: &Unit<'_>, phase: Phase, span: Span, shape: &'static str) -> PlanError {
+pub(super) fn unsupported(
+    unit: &Unit<'_>,
+    phase: Phase,
+    span: Span,
+    shape: &'static str,
+) -> PlanError {
     error(
         unit,
         phase,

@@ -887,6 +887,104 @@ return sweep()
     }
 
     #[test]
+    fn strict_file_runner_halts_after_pending_table_argument_collection() {
+        // The earlier-evaluated `rawget(weak, 1)` is staged before the real
+        // child call and appended to the child's one internal root packet, so
+        // the first collection keeps the issued target and its strong child
+        // while the independent weak-only orphan is swept. The consumer then
+        // receives the retained table, the second independent source collection
+        // runs with lexical roots only, and the guest observes Float(41).
+        let prefix = "\
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local target = {}
+  local child = {}
+  local orphan = {}
+  target.child = child
+  weak[1] = target
+  weak[2] = child
+  weak[3] = orphan
+end
+";
+        let suffix = |argument: &str| {
+            format!(
+                "local function sweep()\n  collectgarbage('collect')\n  return nil\nend\nsetmetatable(rawget(weak, 1), {argument})\ncollectgarbage('collect')\nreturn 41\n"
+            )
+        };
+
+        // Both admitted spellings execute the real child call exactly once.
+        for (name, argument) in [
+            ("pending-table-bare.lua", "sweep()"),
+            ("pending-table-paren.lua", "(sweep())"),
+        ] {
+            let source = format!("{prefix}{}", suffix(argument));
+            let path = control_file(name, source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                "[Float(41.0)]",
+            );
+        }
+
+        // Fifteen lexical roots plus the staged table are exactly the frozen
+        // width and execute; sixteen plus the staged table refuse before
+        // emission.
+        for (extra, accepted) in [(13usize, true), (14usize, false)] {
+            let mut source = String::new();
+            for index in 0..extra {
+                source.push_str(&format!("local fill{index} = {{}}\n"));
+            }
+            source.push_str(&prefix);
+            source.push_str(&suffix("sweep()"));
+            let path = control_file(
+                &format!("pending-table-width-{extra}.lua"),
+                source.as_bytes(),
+            );
+            let result = run_cli(|command| {
+                command.arg(path);
+            });
+            if accepted {
+                assert_halted(&result, "[Float(41.0)]");
+            } else {
+                assert!(
+                    !result.status.success(),
+                    "16 + 1 was accepted: {}",
+                    result.stdout
+                );
+                assert!(result.stdout.is_empty(), "{}", result.stdout);
+                assert!(
+                    result.stderr.contains("Plan refusal")
+                        && result.stderr.contains("CapExceeded")
+                        && result.stderr.contains("collection_roots"),
+                    "{}",
+                    result.stderr
+                );
+            }
+        }
+
+        // The old, unextended zero-argument path still runs its full sixteen
+        // lexical roots through the same production file entry.
+        let mut sixteen = String::new();
+        for index in 0..16 {
+            sixteen.push_str(&format!("local t{index} = {{}}\n"));
+        }
+        sixteen.push_str(
+            "local function sweep()\n  collectgarbage('collect')\n  return 41\nend\nreturn sweep()\n",
+        );
+        let path = control_file("zero-arg-collect-value-sixteen-old.lua", sixteen.as_bytes());
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(41.0)]",
+        );
+    }
+
+    #[test]
     fn epoch_yield_does_not_qualify_as_a_halt() {
         let result = run_cli(|command| {
             command
