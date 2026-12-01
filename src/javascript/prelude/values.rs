@@ -14,16 +14,16 @@ use vm::compiler::ir::{FunctionDecl, FunctionImpl};
 use vm::{BuiltinFunction as B, Expr, FrontendIr, ParseError, Stmt, TypeSchema, ValueType};
 
 // One two-entry frame, one zero-row Error, and at most one directory page.
-const TYPE_ERROR_STRING_CELLS: i64 = (layout::FRAME_FIXED_CELLS + 2 * layout::FRAME_CELLS_PER_ENTRY)
+const TEXT_ERROR_CELLS: i64 = (layout::FRAME_FIXED_CELLS + 2 * layout::FRAME_CELLS_PER_ENTRY)
     + (layout::ERROR_HEADER_CELLS + layout::RAW_HEADER_CELLS)
     + layout::DIR_PAGE_CELLS;
 
 #[cfg(test)]
 #[test]
-fn type_error_string_physical_preflight() {
-    assert_eq!(TYPE_ERROR_STRING_CELLS, 471);
-    assert_eq!(65065 + TYPE_ERROR_STRING_CELLS, layout::PHYSICAL_CEILING);
-    assert_eq!(65066 + TYPE_ERROR_STRING_CELLS, layout::PHYSICAL_CEILING + 1);
+fn text_error_physical_preflight() {
+    assert_eq!(TEXT_ERROR_CELLS, 471);
+    assert_eq!(65065 + TEXT_ERROR_CELLS, layout::PHYSICAL_CEILING);
+    assert_eq!(65066 + TEXT_ERROR_CELLS, layout::PHYSICAL_CEILING + 1);
 }
 
 /// Read one stored UTF-16 unit through an already-checked base: physical
@@ -256,6 +256,81 @@ pub(crate) fn append_string_equality(
     Ok(index)
 }
 
+/// The one-actual direct RangeError route is not a guest dispatch code.
+pub(crate) fn append_range_error_one(
+    lower: &mut Lowerer<'_>,
+    ir: &mut FrontendIr,
+    carrier_schema: &TypeSchema,
+    span: swc_common::Span,
+    statements: &mut Vec<Stmt>,
+) -> Result<u16, ParseError> {
+    use super::object::*;
+
+    let index = fresh_index(lower, ir, span)?;
+    let carrier = lower.slot(span)?;
+    let args = lower.slot(span)?;
+    let heap = lower.heap_ref(span)?.helpers;
+    let range_error = lower.intrinsics.expect("intrinsics").range_error.expect("RangeError allocator");
+    let mut e = Emit::new(lower, span, carrier)?;
+    let line = e.line;
+    let source_span = e.lower.ir_span(span);
+    let out = e.temp(
+        value::logical_result_schema(),
+        value::result_ok(value::completion_normal(), source_span),
+    )?;
+    let message = e.boxed()?;
+    let error = e.boxed()?;
+    let frame = e.integer()?;
+    let args_ref = || Expr::Borrow(Box::new(var(args)));
+    let rejected = assign(
+        out,
+        value::result_err(call(range_error, vec![var(carrier), int(0)]), source_span),
+        line,
+    );
+    // The invocation tail roots the evaluated actual across root_enter.
+    // Check before opening the frame: a fatal cannot execute root_leave.
+    let mut string_arm = vec![
+        assert_stmt(
+            not(lt(
+                int(layout::PHYSICAL_CEILING),
+                add(e.decoded(int(layout::HDR_HEAP_END)), int(TEXT_ERROR_CELLS)),
+            )),
+            line,
+        ),
+        assign(frame, call(heap.root_enter, vec![var(carrier), int(2)]), line),
+        e.root(var(frame), int(0), var(message))?,
+    ];
+    super::intrinsics::text_error(&mut e, message, true, error, frame, 1, &mut string_arm)?;
+    string_arm.push(assign(
+        out,
+        value::result_ok(value::completion_return(var(error)), source_span),
+        line,
+    ));
+    string_arm.push(e.effect(heap.root_leave, vec![var(carrier), var(frame)])?);
+    let body = e.finish(vec![branch(
+        eq(call(B::Len.call_index(), vec![args_ref()]), int(1)),
+        vec![
+            assign(message, call(B::Get.call_index(), vec![args_ref(), int(0)]), line),
+            branch(tag_is(var(message), value::STRING), string_arm, vec![rejected.clone()], line),
+        ],
+        vec![rejected],
+        line,
+    )]);
+    declare(
+        ir,
+        statements,
+        "__compat_es5_range_error_one",
+        index,
+        vec![carrier, args],
+        vec![carrier_schema.clone(), TypeSchema::Array(Box::new(value::schema()))],
+        value::logical_result_schema(),
+        body,
+        var(out),
+        line,
+    );
+    Ok(index)
+}
+
 /// Finite source/intrinsic dispatch with the physical four-argument ABI.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_dispatch(
@@ -432,7 +507,7 @@ pub(crate) fn append_dispatch(
         assert_stmt(
             not(lt(
                 int(layout::PHYSICAL_CEILING),
-                add(e.decoded(int(layout::HDR_HEAP_END)), int(TYPE_ERROR_STRING_CELLS)),
+                add(e.decoded(int(layout::HDR_HEAP_END)), int(TEXT_ERROR_CELLS)),
             )),
             line,
         ),

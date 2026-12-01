@@ -6895,8 +6895,8 @@ fn range_error_shadow_script() {
 
 #[test]
 fn range_error_arity_zero_only() {
-    for source in ["RangeError(\"x\");", "new RangeError(\"x\");"] {
-        let err = parse(source).expect_err("frontend rejects a message argument");
+    for source in ["RangeError(\"x\", \"y\");", "new RangeError(\"x\", \"y\");"] {
+        let err = parse(source).expect_err("frontend rejects multiple arguments");
         let text = format!("{err:?}");
         assert!(
             text.contains("unsupported JavaScript ES5 P0 primitive expression"),

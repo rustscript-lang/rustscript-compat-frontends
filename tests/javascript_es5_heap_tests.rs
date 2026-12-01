@@ -3709,12 +3709,13 @@ const RADIX_HEADER_HEAP_END: i64 = 1;
 const RADIX_HEADER_ACTIVE_ROOT_CAPACITY: i64 = 9;
 
 /// Find the bad-radix heap-end preflight immediately before its root entry.
-fn radix_rejection_block<'a>(
-    stmts: &'a mut Vec<vm::Stmt>,
+fn error_preflight_block(
+    stmts: &mut Vec<vm::Stmt>,
     root_enter: u16,
-) -> Option<&'a mut Vec<vm::Stmt>> {
+    budget: i64,
+) -> Option<&mut Vec<vm::Stmt>> {
     use vm::{Expr as E, Stmt as S};
-    fn is_preflight(check: &[E]) -> bool {
+    fn is_preflight(check: &[E], budget: i64) -> bool {
         let [E::IfElse { condition, then_expr, else_expr }] = check else { return false };
         let E::Lt(ceiling, requested) = condition.as_ref() else { return false };
         let E::Add(heap_end, cells) = requested.as_ref() else { return false };
@@ -3724,7 +3725,7 @@ fn radix_rejection_block<'a>(
         matches!(then_expr.as_ref(), E::Bool(false))
             && matches!(else_expr.as_ref(), E::Bool(true))
             && matches!(ceiling.as_ref(), E::Int(RADIX_PHYSICAL_CEILING))
-            && matches!(cells.as_ref(), E::Int(RADIX_REJECTION_CELLS))
+            && matches!(cells.as_ref(), E::Int(cells) if *cells == budget)
             && matches!(divisor.as_ref(), E::Float(n) if *n == 1.0)
             && matches!(read.as_slice(), [_, E::Int(RADIX_HEADER_HEAP_END)])
     }
@@ -3733,7 +3734,7 @@ fn radix_rejection_block<'a>(
         S::Assign { expr: E::Call(enter, _, args, _, _), .. }, ..
     ] if *assert == vm::BuiltinFunction::Assert.call_index()
         && *enter == root_enter && matches!(args.as_slice(), [_, E::Int(2)])
-        && is_preflight(check));
+        && is_preflight(check, budget));
     if is_rejection_block {
         return Some(stmts);
     }
@@ -3744,15 +3745,15 @@ fn radix_rejection_block<'a>(
                 else_branch,
                 ..
             } => {
-                if let Some(block) = radix_rejection_block(then_branch, root_enter) {
+                if let Some(block) = error_preflight_block(then_branch, root_enter, budget) {
                     return Some(block);
                 }
-                if let Some(block) = radix_rejection_block(else_branch, root_enter) {
+                if let Some(block) = error_preflight_block(else_branch, root_enter, budget) {
                     return Some(block);
                 }
             }
             vm::Stmt::While { body, .. } => {
-                if let Some(block) = radix_rejection_block(body, root_enter) {
+                if let Some(block) = error_preflight_block(body, root_enter, budget) {
                     return Some(block);
                 }
             }
@@ -3762,9 +3763,9 @@ fn radix_rejection_block<'a>(
     None
 }
 
-struct RadixRootPlugin;
+struct ErrorPreflightPlugin { helper: &'static str, budget: i64, heap_end: i64 }
 
-impl vm::SourcePlugin for RadixRootPlugin {
+impl vm::SourcePlugin for ErrorPreflightPlugin {
     fn descriptor(&self) -> vm::SourceFrontendDescriptor {
         let mut descriptor = vm::SourcePlugin::descriptor(&JAVASCRIPT_ES5_PLUGIN);
         descriptor.id = vm::FrontendId::new(RADIX_ROOT_ID);
@@ -3780,14 +3781,14 @@ impl vm::SourcePlugin for RadixRootPlugin {
         let write = heap_helper_index(&ir, HEAP_WRITE_NAME)?;
         let observe = heap_helper_index(&ir, HEAP_OBSERVE_NAME)?;
         let root_enter = heap_helper_index(&ir, HEAP_ROOT_ENTER_NAME)?;
-        let dispatch = heap_helper_index(&ir, "__compat_es5_dispatch")?;
+        let target = heap_helper_index(&ir, self.helper)?;
         let implementation = ir
             .function_impls
-            .get_mut(&dispatch)
-            .expect("dispatch implementation");
+            .get_mut(&target)
+            .expect("preflight implementation");
         let carrier = implementation.param_slots[0];
-        let block = radix_rejection_block(&mut implementation.body_stmts, root_enter).ok_or_else(
-            || heap_rejection("radix fixture requires the 507-cell preflight before the two-entry frame".to_owned()),
+        let block = error_preflight_block(&mut implementation.body_stmts, root_enter, self.budget).ok_or_else(
+            || heap_rejection(format!("{} requires the {}-cell preflight before the two-entry frame", self.helper, self.budget)),
         )?;
         // Raise the watermark only on the rejection path, in front of the
         // preflight. Only the frontier cell moves; every page and free extent
@@ -3801,7 +3802,7 @@ impl vm::SourcePlugin for RadixRootPlugin {
                     vec![
                         vm::Expr::Var(carrier),
                         vm::Expr::Float(RADIX_HEADER_HEAP_END as f64),
-                        vm::Expr::Float(RADIX_INFLATED_HEAP_END as f64),
+                        vm::Expr::Float(self.heap_end as f64),
                     ],
                 ),
                 line: 1,
@@ -3880,7 +3881,25 @@ fn radix_observed_read_descriptor() -> vm::HostFunctionDescriptor {
 
 #[test]
 fn number_to_string_radix_rejection_keeps_root_capacity() {
-    static PLUGIN: RadixRootPlugin = RadixRootPlugin;
+    static PLUGIN: ErrorPreflightPlugin = ErrorPreflightPlugin {
+        helper: "__compat_es5_dispatch",
+        budget: RADIX_REJECTION_CELLS,
+        heap_end: RADIX_INFLATED_HEAP_END,
+    };
+    error_preflight_keeps_root_capacity(&PLUGIN, "(5).toString(1);");
+}
+
+#[test]
+fn range_error_one_physical_preflight_keeps_root_capacity() {
+    static PLUGIN: ErrorPreflightPlugin = ErrorPreflightPlugin {
+        helper: "__compat_es5_range_error_one",
+        budget: 471,
+        heap_end: 65066,
+    };
+    error_preflight_keeps_root_capacity(&PLUGIN, "try { RangeError('x'); } catch (e) { 42; }");
+}
+
+fn error_preflight_keeps_root_capacity(plugin: &'static ErrorPreflightPlugin, source: &str) {
     type RadixDescriptor = fn() -> vm::HostFunctionDescriptor;
     static RADIX_FUNCTIONS: std::sync::OnceLock<Vec<RadixDescriptor>> = std::sync::OnceLock::new();
     let catalog = heap_catalog();
@@ -3899,10 +3918,10 @@ fn number_to_string_radix_rejection_keeps_root_capacity() {
             .collect()
     });
     let options = vm::CompileSourceFileOptions::new()
-        .with_source_plugin(&PLUGIN)
+        .with_source_plugin(plugin)
         .with_host_api_catalog(std::sync::Arc::clone(&catalog));
     let compilation = vm::compile_source_with_flavor_and_options_with_capture_certification(
-        "(5).toString(1);",
+        source,
         vm::SourceFlavor::Plugin(vm::FrontendId::new(RADIX_ROOT_ID)),
         options,
     )
@@ -3982,10 +4001,7 @@ fn number_to_string_radix_rejection_keeps_root_capacity() {
     let Value::Int(heap_end) = stack[entry + 2] else {
         panic!("missing entry heap end: {:?}", stack[entry + 2]);
     };
-    assert!(
-        (RADIX_INFLATED_HEAP_END..65_536).contains(&heap_end),
-        "the realm must enter the rejection arm just below the ceiling, got {heap_end}"
-    );
+    assert_eq!(heap_end, plugin.heap_end, "entry heap frontier");
     let backing = RADIX_BACKING
         .with(|slot| slot.borrow_mut().take())
         .expect("the live realm backing");
@@ -4000,11 +4016,12 @@ fn number_to_string_radix_rejection_keeps_root_capacity() {
         other => panic!("expected a numeric root capacity, got {other:?}"),
     };
     eprintln!(
-        "NUMBER_PROTO_RADIX_ROOT heap_end={heap_end} before={before} after={after} error={error:?}"
+        "ERROR_PREFLIGHT_ROOT helper={} heap_end={heap_end} before={before} after={after} error={error:?}",
+        plugin.helper,
     );
     assert_eq!(
         after, before,
-        "a fatal in the radix rejection path must not leak active root capacity"
+        "a fatal in the preflight must not change active root capacity"
     );
     machine.reset_for_reuse().expect("reset the radix rejection VM");
 }
