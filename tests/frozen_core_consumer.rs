@@ -461,6 +461,54 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_halts_with_terminal_table_length() {
+        for (name, source, stack) in [
+            (
+                "dense",
+                "local rawlen = 99; local t = {1, 2}; return #t",
+                "[Float(2.0)]",
+            ),
+            ("empty", "local t = {}; return #t", "[Float(0.0)]"),
+            (
+                "suffix",
+                "local t = {1, 2, 3}; t[3] = nil; return #t",
+                "[Float(2.0)]",
+            ),
+        ] {
+            let path = control_file(&format!("table-length-{name}.lua"), source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                stack,
+            );
+        }
+
+        // A real file whose border is not unique never reaches the runtime.
+        for (name, source) in [
+            ("hole", "local t = {1, 2, 3, 4}; t[2] = nil; return #t"),
+            (
+                "metatable",
+                "local t = {1, 2}; local m = {}; setmetatable(t, m); return #t",
+            ),
+        ] {
+            let path = control_file(
+                &format!("table-length-refuse-{name}.lua"),
+                source.as_bytes(),
+            );
+            let result = run_cli(|command| {
+                command.arg(path);
+            });
+            assert_eq!(result.status.code(), Some(1), "{name}: {}", result.stderr);
+            assert!(
+                result.stdout.is_empty() && result.stderr.contains("Plan refusal"),
+                "{name}: {}",
+                result.stderr
+            );
+        }
+    }
+
+    #[test]
     fn strict_file_runner_halts_with_ordinary_userdata_collection() {
         let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-userdata");
         for (file, expected) in [

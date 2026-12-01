@@ -1209,7 +1209,8 @@ impl<'a> Emitter<'a> {
                 let args = vec![self.emit_expr(lhs)?, self.emit_expr(rhs)?];
                 self.call_expr(self.call(*call)?, args, None)
             }
-            ExprPlan::StringLength { operand, call, .. } => {
+            ExprPlan::StringLength { operand, call, .. }
+            | ExprPlan::TableLength { operand, call, .. } => {
                 let args = vec![self.emit_expr(operand)?];
                 self.call_expr(self.call(*call)?, args, None)
             }

@@ -5777,7 +5777,6 @@ fn terminal_string_length_has_one_exact_length_call() {
 #[test]
 fn terminal_string_length_refuses_unproved_operands() {
     for (source, operand) in [
-        ("local t = {1, 2}; return #t", "t"),
         ("local n = 1; return #n", "n"),
         ("local b = true; return #b", "b"),
         ("local u = newproxy(false); return #u", "u"),
@@ -5803,6 +5802,25 @@ fn terminal_string_length_refuses_unproved_operands() {
             "{source}: {error}"
         );
     }
+
+    // A table operand that cannot prove a unique border is refused for that
+    // fact rather than for the string class this operator used to demand alone:
+    // keys one and two are present, key three is not, and key four is.
+    let source = "local t = {1, 2}; t[4] = 1; return #t";
+    let error = seal_refusal(source);
+    let start = span_of(source, "#t") + 1;
+    assert_eq!(error.phase, Phase::Plan);
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (start, start + 1),
+        "{error}"
+    );
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedExpression {
+            shape: BORDER_ABOVE_PRESENT,
+        }
+    );
 
     let source = r"return #'\255'";
     let error = seal_refusal(source);
@@ -5857,6 +5875,239 @@ fn terminal_string_length_is_reproved_at_seal() {
             shape: "string length requires a string literal or a proven string local",
         },
     );
+}
+
+/// The one border `#t` may answer: every key in `1..=n` is present on every
+/// path and every positive integral key above `n` is absent on every path.
+const BORDER_ABOVE_PRESENT: &str =
+    "table length requires a proven unique sequence border: a key above the border is present";
+const BORDER_ABOVE_MAY: &str =
+    "table length requires a proven unique sequence border: a key above the border may be present";
+const BORDER_BELOW_MAY: &str =
+    "table length requires a proven unique sequence border: a key below the border may be missing";
+const BORDER_UNKNOWN: &str = "table length requires a proven unique sequence border: an unknown key write may leave any key present";
+const BORDER_METATABLE: &str =
+    "table length requires a proven unique sequence border: the table may have had a metatable set";
+
+#[test]
+fn terminal_table_length_reads_the_live_prefix() {
+    use vm::{HostImportSchema, HostParamPassing, HostTypeSchema};
+
+    // A dense list whose prefix ends at two, with `rawlen` shadowed by a guest
+    // scalar: the operator must reach the host body directly and must not read
+    // the guest binding of that name.
+    let source = "local rawlen = 99; local t = {1, 2}; return #t";
+    let sealed = planned(source);
+    assert!(sealed.sites().is_empty(), "the operator is not a source call");
+    let length = sealed
+        .calls()
+        .iter()
+        .filter(|call| call.target.name == catalogs::RAW_LEN)
+        .collect::<Vec<_>>();
+    assert_eq!(length.len(), 1, "exactly one length call");
+    assert_eq!(length[0].origin, plan::HostOrigin::TableLength);
+    assert_eq!(
+        (length[0].span.start, length[0].span.end),
+        (span_of(source, "#t"), span_of(source, "#t") + 2)
+    );
+    assert_eq!(sealed.calls().len(), 5);
+    assert_eq!(sealed.budget().host_calls, 5);
+    assert_eq!(sealed.budget().call_sites, 0);
+
+    let program = compile_source(source);
+    assert_eq!(
+        program
+            .imports
+            .iter()
+            .map(|import| import.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            catalogs::NEW_TABLE,
+            catalogs::SET_EDGE,
+            catalogs::RAW_LEN,
+            catalogs::RETURN_SCALAR
+        ]
+    );
+    let schema = program.host_import_schemas()[2].as_ref().unwrap();
+    let catalog = catalog();
+    let existing = catalog.function(catalogs::RAW_LEN).unwrap();
+    assert_eq!(schema, &HostImportSchema::from_function(&catalog, existing));
+    let [param] = schema.params.as_slice() else {
+        panic!("raw_len must take exactly one operand");
+    };
+    assert_eq!(param.name, "value");
+    assert_eq!(param.schema, HostTypeSchema::Unknown);
+    assert_eq!(param.passing, HostParamPassing::Value);
+    assert_eq!(schema.return_type, HostTypeSchema::Float);
+
+    let instructions = decode_vmbc(&program.code);
+    let calls = instructions
+        .iter()
+        .filter(|(_, op, _)| *op == vm::OpCode::Call)
+        .map(|(_, _, args)| (call_import(args), args[2]))
+        .collect::<Vec<_>>();
+    assert_eq!(calls, [(0, 0), (1, 3), (1, 3), (2, 1), (3, 1)]);
+    let [(read_ip, _, _)] = instructions
+        .iter()
+        .filter(|(_, op, args)| *op == vm::OpCode::Call && call_import(args) == 2)
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("expected exactly one length call")
+    };
+
+    // The length is a runtime read, not a folded constant: pause immediately
+    // before the call, append a tail key through the heap, and resume. The
+    // admitted program still holds its two proven keys, so the appended key is
+    // a third prefix key and the border moves to three.
+    let mut registry = HostFunctionRegistry::empty();
+    host_owner::register(&mut registry).unwrap();
+    let mut paused = (1..=64)
+        .find_map(|fuel| {
+            let mut vm = Vm::new(program.clone());
+            registry.bind_vm_cached(&mut vm).unwrap();
+            host_owner::install(&mut vm, host_owner::Collection::Enabled).unwrap();
+            vm.set_fuel_check_interval(1).unwrap();
+            vm.set_fuel(fuel);
+            if vm.run().unwrap() == VmStatus::Yielded && vm.ip() == *read_ip {
+                assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+                Some(vm)
+            } else {
+                None
+            }
+        })
+        .expect("yield immediately before the length call");
+    assert_eq!(paused.call_depth(), 0);
+    let [value] = paused.stack() else {
+        panic!("length operand not staged")
+    };
+    let value = value.clone();
+    {
+        use crate::heap::{GuestClass, LuaHeap};
+
+        let mut host = paused.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        let GuestClass::Table(table) = heap.guest_class(&value) else {
+            panic!("expected the issued table")
+        };
+        assert_eq!(heap.raw_sequence_len(table).unwrap(), 2.0);
+        heap.set_number_scalar(table, 3.0, Value::Float(3.0))
+            .unwrap();
+        assert_eq!(heap.raw_sequence_len(table).unwrap(), 3.0);
+    }
+    paused.set_fuel(1_000);
+    assert_eq!(paused.run().unwrap(), VmStatus::Halted);
+    assert_eq!(paused.stack(), &[Value::Float(3.0)]);
+
+    // The admitted borders the planner can prove, run end to end.
+    for (source, want) in [
+        ("local t = {}; return #t", 0.0),
+        ("local t = {1, 2}; return #t", 2.0),
+        ("local t = {1, 2, 3}; t[3] = nil; return #t", 2.0),
+        ("local t = {1, 2, 3}; t[3] = nil; t[2] = nil; return #t", 1.0),
+        ("local t = {1, 2}; t[4] = nil; return #t", 2.0),
+        (
+            "local t = {}; for i = 1, 2 do t[i] = i end; return #t",
+            2.0,
+        ),
+    ] {
+        assert_eq!(run_value(source), Value::Float(want), "{source}");
+    }
+}
+
+#[test]
+fn terminal_table_length_refuses_ambiguous_or_metatable_shapes() {
+    for (source, shape) in [
+        // Missing key one: the border may skip it.
+        ("local t = {}; t[2] = 1; return #t", BORDER_ABOVE_PRESENT),
+        // An interior hole under later present keys: four elements, key two
+        // deleted, so the first prefix stops at one and three still exists.
+        (
+            "local t = {1, 2, 3, 4}; t[2] = nil; return #t",
+            BORDER_ABOVE_PRESENT,
+        ),
+        // A deleted first key leaves the second one above the border.
+        ("local t = {1, 2}; t[1] = nil; return #t", BORDER_ABOVE_PRESENT),
+        // A loop write is tracked per trip, so keys nine and ten are known
+        // present and the first gap is the border.
+        (
+            "local t = {}; for i = 9, 10 do t[i] = i end; return #t",
+            BORDER_ABOVE_PRESENT,
+        ),
+        // A branch may add the next key on one path only.
+        (
+            "local t = {1, 2}; local n = 0; if n < 1 then t[3] = 1 end; return #t",
+            BORDER_ABOVE_MAY,
+        ),
+        // A branch may delete a key below the prefix on one path only.
+        (
+            "local t = {1, 2}; local n = 0; if n < 1 then t[1] = nil end; return #t",
+            BORDER_BELOW_MAY,
+        ),
+        // A non-literal numeric key write may hit any key.
+        (
+            "local t = {1, 2}; local n = 1; t[n] = 1; return #t",
+            BORDER_UNKNOWN,
+        ),
+        // An attached metatable replaces the checked numeric body.
+        (
+            "local t = {1, 2}; local m = {}; setmetatable(t, m); return #t",
+            BORDER_METATABLE,
+        ),
+        // A branch may attach one on one path only.
+        (
+            "local t = {1, 2}; local m = {}; local n = 0; if n < 1 then setmetatable(t, m) end; return #t",
+            BORDER_METATABLE,
+        ),
+    ] {
+        let error = seal_refusal(source);
+        let start = source.rfind('t').unwrap() as u32;
+        assert_eq!(error.phase, Phase::Plan, "{source}: {error}");
+        assert_eq!(
+            (error.span.start, error.span.end),
+            (start, start + 1),
+            "{source}: {error}"
+        );
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression { shape },
+            "{source}: {error}"
+        );
+    }
+}
+
+#[test]
+fn terminal_table_length_is_reproved_at_seal() {
+    // `t[4] = nil` deletes a key that was already absent, so the border stays
+    // three. The changed source spells the same width and deletes key two
+    // instead, leaving three present above the first gap.
+    let source = "local t = {1, 2, 3}; t[4] = nil; return #t";
+    let changed = "local t = {1, 2, 3}; t[2] = nil; return #t";
+    let unit = analyzed(source);
+    let changed_unit = analyzed(changed);
+    let catalog = catalog();
+    let draft = plan::plan(&unit, &catalog, profile()).expect("valid table length draft");
+    plan::validate_plan(&unit, &catalog, profile(), draft).expect("original draft seals");
+    assert_eq!(run_value(source), Value::Float(3.0));
+
+    let draft = plan::plan(&unit, &catalog, profile()).unwrap();
+    let forged = plan::retarget_table_length_delete_draft(draft, &changed_unit, 2.0);
+    let error = plan::validate_plan(&changed_unit, &catalog, profile(), forged)
+        .expect_err("a stale border proof with matching spans must not seal");
+    let start = span_of(changed, "#t") + 1;
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!((error.span.start, error.span.end), (start, start + 1));
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedExpression {
+            shape: BORDER_ABOVE_PRESENT,
+        },
+    );
+
+    // The same source is refused for the same fact while planning, so the seal
+    // refusal is the re-derived border proof and not a shape reconciliation.
+    let planned_refusal = plan_error(changed);
+    assert_eq!(planned_refusal.phase, Phase::Plan);
+    assert_eq!(planned_refusal.kind, error.kind);
 }
 
 /// `rawlen` of a string is a value the host can honour: it answers the byte

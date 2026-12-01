@@ -228,6 +228,69 @@ impl Table {
         }
         unreachable!("the table has finitely many tracked keys")
     }
+
+    /// The one border `#t` may answer: every key in `1..=n` is present on
+    /// every path, and no positive integral key above `n` is present on any
+    /// path. `raw_sequence_len` answers the first prefix, so this is exactly
+    /// the condition under which the first prefix is the unique border.
+    ///
+    /// Keys of another type are distinct heap keys and cannot move that
+    /// border, so only positive integral keys are read here.
+    fn unique_border(&self) -> Result<u32, &'static str> {
+        if self.metatable {
+            return Err(
+                "table length requires a proven unique sequence border: the table may have had a metatable set",
+            );
+        }
+        // An unknown-key write may create any key, including one above the
+        // border this walk could stop at, so no border is provable then.
+        if self.default.classes & PRESENT != 0 {
+            return Err(
+                "table length requires a proven unique sequence border: an unknown key write may leave any key present",
+            );
+        }
+        let mut border = 0u32;
+        while let Some(next) = border.checked_add(1) {
+            let classes = self.at(key_bits(f64::from(next))).classes;
+            if classes & PRESENT == 0 {
+                break;
+            }
+            // A key that may be present on one path and missing on another
+            // stops the definite prefix here. It is the border candidate
+            // unless a definitely present key sits above it, which makes it an
+            // interior hole under a later present key.
+            if classes & ABSENT != 0 {
+                let above = self.entries.iter().any(|(bits, possibilities)| {
+                    let key = f64::from_bits(*bits);
+                    key >= 1.0
+                        && key.fract() == 0.0
+                        && key > f64::from(next)
+                        && possibilities.classes & PRESENT != 0
+                        && possibilities.classes & ABSENT == 0
+                });
+                return Err(if above {
+                    "table length requires a proven unique sequence border: a key below the border may be missing"
+                } else {
+                    "table length requires a proven unique sequence border: a key above the border may be present"
+                });
+            }
+            border = next;
+        }
+        for (bits, possibilities) in &self.entries {
+            let key = f64::from_bits(*bits);
+            if !(key >= 1.0 && key.fract() == 0.0) || key <= f64::from(border) {
+                continue;
+            }
+            if possibilities.classes & PRESENT != 0 {
+                return Err(if possibilities.classes & ABSENT != 0 {
+                    "table length requires a proven unique sequence border: a key above the border may be present"
+                } else {
+                    "table length requires a proven unique sequence border: a key above the border is present"
+                });
+            }
+        }
+        Ok(border)
+    }
 }
 
 #[derive(Clone)]
@@ -287,8 +350,13 @@ pub(super) fn prove(
         .calls
         .iter()
         .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::ConcatStrings));
+    let has_table_length = draft
+        .calls
+        .iter()
+        .any(|call| call.origin == HostOrigin::TableLength);
     if !has_reads
         && !has_concat
+        && !has_table_length
         && !draft
             .sites
             .iter()
@@ -362,6 +430,33 @@ impl Proof<'_, '_> {
             *span,
             PlanErrorKind::UnsupportedExpression { shape },
         ))
+    }
+
+    fn check_table_length(&self, expr: &ExprPlan, state: &State) -> Result<(), PlanError> {
+        let ExprPlan::TableLength { operand, .. } = expr else {
+            return Ok(());
+        };
+        // The planner and the seal both checked that the operand resolves to
+        // the declaration of a fresh table; this walk only reads its contents.
+        let ExprPlan::Local { binding, .. } = operand.as_ref() else {
+            unreachable!("checked table-length operand")
+        };
+        let table = state.tables.get(*binding).ok_or_else(|| {
+            error(
+                self.unit,
+                self.phase,
+                operand.span(),
+                PlanErrorKind::ForeignBinding { binding: *binding },
+            )
+        })?;
+        table.unique_border().map(|_| ()).map_err(|shape| {
+            error(
+                self.unit,
+                self.phase,
+                operand.span(),
+                PlanErrorKind::UnsupportedExpression { shape },
+            )
+        })
     }
 
     fn check_rawget(&self, expr: &ExprPlan, state: &State) -> Result<Option<Entry>, PlanError> {
@@ -460,6 +555,7 @@ impl Proof<'_, '_> {
                 }
                 PlanStmt::Return { value, .. } => {
                     self.concat_bound(value, state)?;
+                    self.check_table_length(value, state)?;
                 }
                 PlanStmt::SetLocal {
                     target: TargetPlan::Name { binding, .. },

@@ -900,6 +900,15 @@ pub enum ExprPlan {
         operand: Box<ExprPlan>,
         call: HostCallId,
     },
+    /// One `#` over a local declared with a fresh table constructor whose
+    /// unique sequence border the draft proves, used only as the terminal
+    /// return value. The operand is a `Local`; the border is re-derived from
+    /// the statement walk rather than carried here.
+    TableLength {
+        span: ast::Span,
+        operand: Box<ExprPlan>,
+        call: HostCallId,
+    },
     /// One `<` over two numbers, used only as a branch condition.
     NumericLt {
         span: ast::Span,
@@ -951,6 +960,7 @@ impl ExprPlan {
             | Self::BinarySub { span, .. }
             | Self::ConcatStrings { span, .. }
             | Self::StringLength { span, .. }
+            | Self::TableLength { span, .. }
             | Self::NumericLt { span, .. }
             | Self::Bool { span, .. }
             | Self::Nil { span }
@@ -970,6 +980,10 @@ impl ExprPlan {
             Self::BinarySub { .. } => NodeKind::ExprBinarySub,
             Self::ConcatStrings { .. } => NodeKind::ExprConcatStrings,
             Self::StringLength { .. } => NodeKind::ExprStringLength,
+            // `#t` and `#s` are the same `Unary Len` AST node, so both plan
+            // variants answer that operator kind; the operand class is what
+            // separates them and it is not part of this shape ledger.
+            Self::TableLength { .. } => NodeKind::ExprStringLength,
             Self::NumericLt { .. } => NodeKind::ExprNumericLt,
             Self::Bool { value, .. } => NodeKind::ExprBool(*value),
             Self::Nil { .. } => NodeKind::ExprNil,
@@ -1180,6 +1194,7 @@ pub enum HostOrigin {
     Compiler(CompilerOp),
     Source(SiteId),
     StringLength,
+    TableLength,
     UserdataCallableObserver,
 }
 
@@ -4057,18 +4072,21 @@ impl<'a, 'u> Planner<'a, 'u> {
             expr: operand,
         } = expr
         {
-            let is_string = match operand.as_ref() {
-                ast::Expr::String { .. } => true,
-                ast::Expr::Name { span, .. } => {
-                    self.unit
-                        .use_at(*span)
-                        .and_then(|site| site.binding)
-                        .and_then(|binding| local_expr_class(&self.bindings, binding))
-                        == Some(ExprClass::String)
-                }
-                _ => false,
+            let class = match operand.as_ref() {
+                ast::Expr::String { .. } => Some(ExprClass::String),
+                ast::Expr::Name { span, .. } => self
+                    .unit
+                    .use_at(*span)
+                    .and_then(|site| site.binding)
+                    .and_then(|binding| local_expr_class(&self.bindings, binding)),
+                _ => None,
             };
-            if !is_string {
+            // Only a name can carry a table here: an inline constructor and a
+            // parenthesized operand stay outside this operator, and the draft
+            // re-derives the border rather than trusting this walk.
+            let table = class == Some(ExprClass::Table)
+                && matches!(operand.as_ref(), ast::Expr::Name { .. });
+            if class != Some(ExprClass::String) && !table {
                 return Err(self.unsupported_expr(operand.span(), STRING_LENGTH_OPERAND));
             }
             self.add_ast(*span)?;
@@ -4081,6 +4099,14 @@ impl<'a, 'u> Planner<'a, 'u> {
                 *span,
                 diagnostic_position(self.unit, *span),
             )?;
+            if table {
+                let call = self.push_call(*span, HostOrigin::TableLength, target)?;
+                return Ok(ExprPlan::TableLength {
+                    span: *span,
+                    operand,
+                    call,
+                });
+            }
             let call = self.push_call(*span, HostOrigin::StringLength, target)?;
             return Ok(ExprPlan::StringLength {
                 span: *span,
@@ -5296,7 +5322,9 @@ fn plan_expr_shape(
             plan_expr_shape(table, draft, out)?;
             plan_expr_shape(key, draft, out)?;
         }
-        ExprPlan::StringLength { operand, .. } => plan_expr_shape(operand, draft, out)?,
+        ExprPlan::StringLength { operand, .. } | ExprPlan::TableLength { operand, .. } => {
+            plan_expr_shape(operand, draft, out)?
+        }
         // The operator node is already pushed above; the operands follow in
         // source order, matching `ast_expr_shape`'s `base`/step order.
         ExprPlan::BinaryAdd { lhs, rhs, .. }
@@ -5532,6 +5560,7 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
         | ExprPlan::Call { .. }
         | ExprPlan::NumericLt { .. }
         | ExprPlan::StringLength { .. }
+        | ExprPlan::TableLength { .. }
         | ExprPlan::NextIsEmpty { .. } => None,
     }
 }
@@ -5549,6 +5578,7 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
         ExprPlan::NextIsEmpty { .. } => "local initializer is a call comparison",
         ExprPlan::NumericLt { .. } => "local initializer is a numeric comparison",
         ExprPlan::StringLength { .. } => STRING_LENGTH_POSITION,
+        ExprPlan::TableLength { .. } => TABLE_LENGTH_POSITION,
         ExprPlan::GlobalName { .. } => "local initializer is a global name",
         ExprPlan::UserdataLocal { .. } => "local initializer is a userdata handle",
         ExprPlan::UserdataNumberIndex { .. } => "local initializer is an index",
@@ -5750,6 +5780,14 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
                 shape: STRING_LENGTH_POSITION,
             },
         )),
+        ExprPlan::TableLength { span, .. } => Err(error(
+            unit,
+            Phase::Validate,
+            *span,
+            PlanErrorKind::UnsupportedExpression {
+                shape: TABLE_LENGTH_POSITION,
+            },
+        )),
         ExprPlan::ReadNumber { span, .. } => Err(error(
             unit,
             Phase::Validate,
@@ -5948,6 +5986,9 @@ const CONCAT_CHAIN: &str =
 const STRING_LENGTH_OPERAND: &str =
     "string length requires a string literal or a proven string local";
 const STRING_LENGTH_POSITION: &str = "string length is only admitted as a terminal return value";
+const TABLE_LENGTH_OPERAND: &str =
+    "table length requires a table local declared with a fresh table constructor";
+const TABLE_LENGTH_POSITION: &str = "table length is only admitted as a terminal return value";
 
 fn local_expr_class(bindings: &[BindingPlan], binding: BindingId) -> Option<ExprClass> {
     Some(match bindings.get(binding)?.kind {
@@ -6582,6 +6623,29 @@ fn validate_block_exprs(
                     ));
                 }
             }
+            PlanStmt::Return {
+                value: ExprPlan::TableLength { operand, .. },
+                ..
+            } if draft
+                .chunk
+                .stmts
+                .last()
+                .is_some_and(|last| std::ptr::eq(last, stmt)) =>
+            {
+                validate_expr(unit, draft, operand)?;
+                // The draft's own declaration walk decides the class, so a
+                // forged operand cannot stand in for a fresh table local.
+                if !is_table_local(&draft.bindings, operand) {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        operand.span(),
+                        PlanErrorKind::UnsupportedExpression {
+                            shape: TABLE_LENGTH_OPERAND,
+                        },
+                    ));
+                }
+            }
             PlanStmt::Return { value, .. } => validate_concat_or_expr(unit, draft, value)?,
             PlanStmt::Do { block, .. } => validate_block_exprs(unit, draft, block)?,
             PlanStmt::If {
@@ -6878,6 +6942,7 @@ fn validate_site_references(
                 Ok(())
             }
             ExprPlan::StringLength { operand, .. } => visit(unit, draft, operand, counts),
+            ExprPlan::TableLength { operand, .. } => visit(unit, draft, operand, counts),
             // Descend into the operands so a corrupted plan that hides a call
             // under a native numeric operator still has its site checked.
             ExprPlan::BinaryAdd { lhs, rhs, .. }
@@ -7092,6 +7157,7 @@ fn validate_sites_and_calls(
                 unit, profile, call.span,
             )?),
             HostOrigin::StringLength => Some(RAW_LEN_HOST),
+            HostOrigin::TableLength => Some(RAW_LEN_HOST),
             HostOrigin::Source(_) => None,
         };
         if let Some(name) = expected_name {
@@ -7809,6 +7875,9 @@ fn mark_block_calls(
                     ExprPlan::StringLength { span, call, .. } => {
                         mark_call(unit, draft, next, *call, HostOrigin::StringLength, *span)?;
                     }
+                    ExprPlan::TableLength { span, call, .. } => {
+                        mark_call(unit, draft, next, *call, HostOrigin::TableLength, *span)?;
+                    }
                     ExprPlan::ConcatStrings { span, call, .. } => {
                         mark_call(
                             unit,
@@ -8486,6 +8555,37 @@ pub(super) fn retarget_string_length_draft<'u>(
         panic!("fixture string-length local operand");
     };
     *binding = unit.use_at(*span).and_then(|site| site.binding).unwrap();
+    draft.unit = unit;
+    TestDraft(draft)
+}
+
+/// Retarget only the numeric key of the fixture's single indexed `nil` write,
+/// keeping every span, node kind and budget counter. The changed source spells
+/// the key at the same width, so the AST-shape ledger still reconciles and only
+/// the re-derived border proof can refuse the draft.
+#[cfg(test)]
+pub(super) fn retarget_table_length_delete_draft<'u>(
+    draft: TestDraft<'u>,
+    unit: &'u Unit<'u>,
+    key: f64,
+) -> TestDraft<'u> {
+    let TestDraft(mut draft) = draft;
+    let target = draft
+        .chunk
+        .stmts
+        .iter_mut()
+        .find_map(|stmt| match stmt {
+            PlanStmt::Assign {
+                target: TargetPlan::Index { key, .. },
+                ..
+            } => Some(key),
+            _ => None,
+        })
+        .expect("fixture indexed assignment");
+    let ExprPlan::Number { value, .. } = target.as_mut() else {
+        panic!("fixture literal delete key");
+    };
+    *value = key;
     draft.unit = unit;
     TestDraft(draft)
 }
