@@ -10697,8 +10697,8 @@ fn json_decimal_scan(
 /// object. With the real `JSON` receiver and exactly one String argument,
 /// accept the exact object text `{"a":7}`, or a top-level string, keyword or
 /// canonical decimal in the signed i32 source range, surrounded by
-/// MicroQuickJS whitespace. Exponent form allows up to ten mantissa digits and exactly
-/// one exponent digit with an optional sign. Also admit unsigned integers
+/// MicroQuickJS whitespace. Exponent form allows up to ten mantissa digits and one or
+/// two exponent digits with an optional sign. Also admit unsigned integers
 /// with leading zeros and canonical signed integers with a final dot, in
 /// the same source range and without any combined extensions. Other JSON
 /// categories and invalid call shapes retain the existing TypeError. Invalid

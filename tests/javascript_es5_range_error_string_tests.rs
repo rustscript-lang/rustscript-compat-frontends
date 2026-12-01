@@ -50,6 +50,41 @@ fn range_error_string_direct_new() {
 }
 
 #[test]
+fn range_error_string_and_json_two_digit_exponent_share_realm() {
+    run(
+        r#"
+var text = '1e02';
+if (JSON.parse(text) !== 100) throw 'exponent';
+var called = RangeError('call');
+var constructed = new RangeError('');
+if (called.message !== 'call') throw 'call message';
+if (constructed.message !== '') throw 'construction message';
+if (Object.getPrototypeOf(called) !== RangeError.prototype) throw 'call prototype';
+if (Object.getPrototypeOf(constructed) !== RangeError.prototype) throw 'construction prototype';
+var syntax = false;
+try { JSON.parse('1e002x'); } catch (badNumber) {
+    syntax = badNumber.name === 'SyntaxError' && badNumber.message === 'unexpected character';
+}
+if (!syntax) throw 'numeric diagnostic';
+var receiver = false;
+var other = {parse: JSON.parse};
+try { other.parse(text); } catch (wrongReceiver) {
+    receiver = wrongReceiver.name === 'TypeError' && wrongReceiver.message === '';
+}
+if (!receiver) throw 'receiver';
+var arity = false;
+try { JSON.parse(text, null); } catch (wrongArity) {
+    arity = wrongArity.name === 'TypeError' && wrongArity.message === '';
+}
+if (!arity) throw 'arity';
+1;
+"#
+        .into(),
+        1.0,
+    );
+}
+
+#[test]
 fn range_error_string_utf16_and_alias() {
     for prefix in ["", "new "] {
         run(
