@@ -14,7 +14,41 @@ fn source_activation(machine: &vm::Vm) -> Option<(u32, usize)> {
     })
 }
 
+fn run_p5_with_one_fuel_resume(machine: &mut vm::Vm, label: &str) -> vm::VmResult<VmStatus> {
+    const RESUME_FUEL: u64 = 90_000_000;
+
+    let run = |machine: &mut vm::Vm, phase: &str| {
+        let budget = machine.get_fuel();
+        let result = machine.run();
+        eprintln!(
+            "ARITY_FUEL p5/{label} {phase} budget={budget:?} result={result:?} reason={:?} remaining={:?} ip={}",
+            machine.last_yield_reason(),
+            machine.get_fuel(),
+            machine.ip(),
+        );
+        result
+    };
+    let first = run(machine, "first");
+    if !matches!(first, Ok(VmStatus::Yielded))
+        || machine.last_yield_reason() != Some(vm::VmYieldReason::Fuel)
+    {
+        return first;
+    }
+
+    machine.set_fuel(RESUME_FUEL);
+    run(machine, "resumed")
+}
+
 fn execute(source: &str, native: bool, observer: Option<observer::Observer>) -> Vec<Value> {
+    execute_with_optional_p5_resume(source, native, observer, None)
+}
+
+fn execute_with_optional_p5_resume(
+    source: &str,
+    native: bool,
+    observer: Option<observer::Observer>,
+    p5_label: Option<&str>,
+) -> Vec<Value> {
     let catalog = reference_array_effective_catalog();
     let mut options = vm::CompileSourceFileOptions::new().with_host_api_catalog(catalog.clone());
     let expected_vector = observer
@@ -241,8 +275,15 @@ fn execute(source: &str, native: bool, observer: Option<observer::Observer>) -> 
         );
         eprintln!("P4_VECTOR_DISASSEMBLY\n{disassembly}");
     } else {
+        let result = match p5_label {
+            Some(label) => {
+                assert!(!native, "p5 fuel continuation is interpreter-only");
+                run_p5_with_one_fuel_resume(&mut machine, label)
+            }
+            None => machine.run(),
+        };
         assert_eq!(
-            machine.run().unwrap_or_else(|error| panic!(
+            result.unwrap_or_else(|error| panic!(
                 "run: {error:?}; ip={:?}; stack={:?}; frames={:?}; locals={:?}; prototypes={:?}",
                 machine.ip(),
                 machine.stack(),
@@ -748,11 +789,15 @@ fn scalar_argument_boundary_native_ssa() {
     assert_eq!(field(&value, "flag"), Value::Bool(true));
 }
 
+fn observe_p5(label: &str, source: &str, observer: observer::Observer) -> Vec<Value> {
+    execute_with_optional_p5_resume(source, false, Some(observer), Some(label))
+}
+
 #[test]
 fn p5_logical_returned_function_alias_and_allocating_rhs_keep_identity() {
-    let values = observed(
+    let values = observe_p5(
+        "alias",
         "function select(a){\"use strict\";return a&&a;}function f(a,b){\"use strict\";return a;}var original=f;var r=select(original);original=null;var same=r===f;var n=r.length;var answer=r(7,8);",
-        false,
         observer::Observer {
             reads: ["same", "n", "answer"]
                 .into_iter()
@@ -767,9 +812,9 @@ fn p5_logical_returned_function_alias_and_allocating_rhs_keep_identity() {
     assert_eq!(field(&tail[0], "flag"), Value::Bool(true));
     assert_eq!(field(&tail[1], "number"), Value::Float(2.0));
     assert_eq!(field(&tail[2], "number"), Value::Float(7.0));
-    let values = observed(
+    let values = observe_p5(
+        "payload",
         "function wrap(a){\"use strict\";return a&&{child:a};}var original={s:\"payload\"};var r=wrap(original);original=null;var same=r.child.s===\"payload\";",
-        false,
         observer::Observer {
             reads: vec!["same".into()],
             force_gc: true,
@@ -781,9 +826,9 @@ fn p5_logical_returned_function_alias_and_allocating_rhs_keep_identity() {
         field(values.last().expect("selected transitive alias"), "flag"),
         Value::Bool(true)
     );
-    let released = observed(
+    let released = observe_p5(
+        "release",
         "function select(a){\"use strict\";return a&&a;}var r=select({child:{s:\"payload\"}});r=null;",
-        false,
         observer::Observer {
             force_gc: true,
             collect: true,
