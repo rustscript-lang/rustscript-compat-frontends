@@ -578,6 +578,39 @@ impl vm::SourcePlugin for RootsObserver {
         Ok(ir)
     }
 }
+// Closed set of lowering-selected helpers for the immediate-call sources.
+// Every entry below was observed as an actual `Call` in the certified artifact
+// of this suite; each is granted only when that artifact emits it. Any other
+// builtin needs new evidence first.
+fn allow_emitted_managed_builtins(registry: &mut vm::HostFunctionRegistry, program: &vm::Program) {
+    let code = &program.code;
+    let mut calls = std::collections::HashSet::new();
+    let mut cursor = 0usize;
+    while cursor < code.len() {
+        let Ok(opcode) = vm::OpCode::try_from(code[cursor]) else {
+            break;
+        };
+        let end = cursor + 1 + opcode.operand_len();
+        if end > code.len() {
+            break;
+        }
+        if opcode == vm::OpCode::Call {
+            calls.insert(u16::from_le_bytes([code[cursor + 1], code[cursor + 2]]));
+        }
+        cursor = end;
+    }
+    for (builtin, name) in [
+        (vm::BuiltinFunction::BytesFromUtf8, "bytes::from_utf8"),
+        (vm::BuiltinFunction::MathTrunc, "math::trunc"),
+        (vm::BuiltinFunction::MathIsFinite, "math::is_finite"),
+        (vm::BuiltinFunction::MathPowF, "math::powf"),
+    ] {
+        if calls.contains(&builtin.call_index()) {
+            registry.allow_builtin(name).expect(name);
+        }
+    }
+}
+
 fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static str) -> vm::Vm {
     let catalog = pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog();
     let issued = vm::compile_source_with_flavor_and_options_with_capture_certification(
@@ -613,6 +646,7 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
     for name in ["math::floor", "math::copysign"] {
         registry.allow_builtin(name).unwrap();
     }
+    allow_emitted_managed_builtins(&mut registry, machine.program());
     registry.bind_vm_cached(&mut machine).unwrap();
     machine.set_fuel(10_000_000);
     machine
