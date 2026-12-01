@@ -222,6 +222,55 @@ mod lua_cli {
     use super::*;
 
     #[test]
+    fn strict_file_runner_distinguishes_source_encoding_from_literal_bytes() {
+        fn literal_file(name: &str, literal: &[u8]) -> PathBuf {
+            let prefix = b"local owner = {}\nlocal key = {}\nowner[key] = ";
+            let suffix = b"\nreturn rawget(owner, key)\n";
+            control_file(name, &[prefix.as_slice(), literal, suffix].concat())
+        }
+
+        let raw = literal_file("raw-non-utf8.lua", b"'\xff'");
+        let options = pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options");
+        match compile_source_file_with_options(&raw, options) {
+            Err(SourcePathError::Io(error)) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            }
+            Err(other) => panic!("raw source must fail at the file read: {other:?}"),
+            Ok(_) => panic!("raw non-UTF-8 source compiled"),
+        }
+        let result = run_cli(|command| {
+            command.arg(&raw);
+        });
+        assert_eq!(result.status.code(), Some(1), "{}", result.stderr);
+        assert!(result.stdout.is_empty(), "{}", result.stdout);
+        assert!(result.stderr.contains("valid UTF-8"), "{}", result.stderr);
+        assert!(!result.stderr.contains("Plan refusal"), "{}", result.stderr);
+
+        // ASCII source passes the file read; only the decoded literal is invalid UTF-8.
+        let escaped = literal_file("escaped-non-utf8.lua", br"'\xFF'");
+        let result = run_cli(|command| {
+            command.arg(&escaped);
+        });
+        assert_eq!(result.status.code(), Some(1), "{}", result.stderr);
+        assert!(result.stdout.is_empty(), "{}", result.stdout);
+        assert!(
+            result.stderr.contains(
+                "Plan refusal at bytes 45..51 (line 3, column 14): UnsupportedExpression"
+            ) && result.stderr.contains("non-UTF-8 string literal"),
+            "{}",
+            result.stderr
+        );
+
+        let valid = literal_file("escaped-utf8.lua", br"'\xC3\xA9'");
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&valid);
+            }),
+            r#"[String("é")]"#,
+        );
+    }
+
+    #[test]
     fn strict_float_producer_halts_at_all_widths() {
         let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-float-producer");
         for (file, expected) in [
