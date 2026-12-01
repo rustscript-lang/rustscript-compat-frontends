@@ -889,6 +889,21 @@ return sweep()
         panic!("{label}: pause point not reached");
     }
 
+    // Exact numeric-key read of the weak table. It walks the owner chain the
+    // same way as `number_edge_watch`, but returns the stored guest value:
+    // the cleared cursor gap reads as `Ok(Value::Null)`, an untouched entry
+    // reads as the issued table array or the stored scalar.
+    fn weak_value(
+        vm: &mut vm::Vm,
+        weak: crate::heap::TableRef,
+    ) -> Result<vm::Value, crate::heap::HeapError> {
+        use crate::heap::LuaHeap;
+
+        let host = vm.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        heap.number_value(weak, 1.0)
+    }
+
     let mut enabled = bind_owner(program.clone(), crate::host_owner::Collection::Enabled);
     enabled.set_fuel_check_interval(1).unwrap();
     step_until(
@@ -940,6 +955,15 @@ return sweep()
         "weak[1] survives only as the runtime's cleared gap, never as the original table: {:?}",
         enabled_after.orphan
     );
+    // The saved edge record only says "not a table slot". The exact numeric
+    // read distinguishes the cleared gap from a stored scalar: the value must
+    // be nil, not some other guest value left behind.
+    assert_eq!(
+        weak_value(&mut enabled, enabled_weak),
+        Ok(Value::Null),
+        "weak[1] reads nil at the child return pause point: {:?}",
+        enabled_after.orphan
+    );
     // The cleared weak entry keeps a cursor-gap record so `next` can continue,
     // but its original table target is gone. That is distinct from a record
     // that merely holds a non-table guest scalar: this value was a table
@@ -971,6 +995,12 @@ return sweep()
         at_halt.orphan,
         EdgeRecord::NonTable,
         "the weak orphan remains gone at Halt: {:?}",
+        at_halt.orphan
+    );
+    assert_eq!(
+        weak_value(&mut enabled, enabled_weak),
+        Ok(Value::Null),
+        "weak[1] still reads nil at Halt: {:?}",
         at_halt.orphan
     );
     let (enabled_stats, enabled_meter, _) = crate::host_owner::snapshot(&mut enabled);
@@ -1032,6 +1062,32 @@ return sweep()
         "the original weak entry is still a live table record when embedding collection is disabled: {:?}",
         disabled_after.orphan
     );
+    let (retained_slot, retained_generation) = match disabled_before.orphan {
+        EdgeRecord::Table { slot, generation } => (slot, generation),
+        other => panic!("the disabled weak orphan starts as a table: {other:?}"),
+    };
+    {
+        use crate::heap::{GuestClass, LuaHeap};
+
+        let host = disabled.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        // The exact numeric read must return the original issued table, not a
+        // scalar or a lookalike. Compare the slot/generation while the value
+        // is alive; the temporary guest value (its carrier clone) is released
+        // when this scope ends and is never written to a root.
+        let value = heap
+            .number_value(disabled_weak, 1.0)
+            .expect("the retained weak entry reads");
+        let retained = match heap.guest_class(&value) {
+            GuestClass::Table(table) => (table.slot(), table.generation()),
+            other => panic!("disabled weak[1] must read as the retained table: {other:?}"),
+        };
+        assert_eq!(
+            retained,
+            (retained_slot, retained_generation),
+            "disabled weak[1] reads the original orphan table identity"
+        );
+    }
     disabled.clear_fuel();
     assert_eq!(disabled.run().unwrap(), VmStatus::Halted);
     assert_eq!(disabled.stack(), &[Value::Float(41.0)]);
