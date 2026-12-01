@@ -1613,6 +1613,8 @@ fn lower_for_of(
         false,
     )?
     .ok_or_else(|| lower.error(span, "for-of right-hand side produced no value"))?;
+    let empty_target =
+        lower.for_of_rhs_proved_empty(loop_) && rhs_shape.is_some_and(|shape| shape.length == 0);
     // Only a statically packed source keeps the accepted numeric fastpath.
     let packed_source =
         rhs_shape.is_some_and(|shape| shape.repr == super::lowerer::ArrayRepr::Packed);
@@ -1726,15 +1728,7 @@ fn lower_for_of(
         });
         // The key runs only on this iteration, after the item exists. A proved
         // key throw must not replace loop-entry facts or type names.
-        let names = lower.type_names;
-        let before = BranchFacts::save(lower);
-        let ((), lhs_threw) = lower.isolate_conditional_emission(|lower| {
-            lower_for_of_lhs(lower, &loop_.left, item, Kind::Number, span, &mut step)
-        })?;
-        lower.type_names = names;
-        if lhs_threw {
-            before.restore(lower);
-        }
+        emit_for_of_target(lower, loop_, item, Kind::Number, empty_target, &mut step)?;
         let names = lower.type_names;
         let mut body_stmts = Vec::new();
         let body_ctx = lower_loop_body_statement(lower, &loop_.body, &mut body_stmts)?;
@@ -1917,15 +1911,7 @@ fn lower_for_of(
         // The key runs only on this iteration, after the item exists and is
         // rooted. A proved key throw must not replace loop-entry facts or
         // type names.
-        let names = lower.type_names;
-        let before = BranchFacts::save(lower);
-        let ((), lhs_threw) = lower.isolate_conditional_emission(|lower| {
-            lower_for_of_lhs(lower, &loop_.left, item, Kind::Dynamic, span, &mut step)
-        })?;
-        lower.type_names = names;
-        if lhs_threw {
-            before.restore(lower);
-        }
+        emit_for_of_target(lower, loop_, item, Kind::Dynamic, empty_target, &mut step)?;
         let names = lower.type_names;
         let mut body_stmts = Vec::new();
         let body_ctx = lower_loop_body_statement(lower, &loop_.body, &mut body_stmts)?;
@@ -2096,6 +2082,41 @@ fn read_decoded(
         line: lower.line(span),
     });
     Ok(slot)
+}
+
+fn emit_for_of_target(
+    lower: &mut Lowerer<'_>,
+    loop_: &ast::ForOfStmt,
+    item: u16,
+    item_kind: Kind,
+    empty_target: bool,
+    out: &mut Vec<Stmt>,
+) -> Result<(), ParseError> {
+    let names = lower.type_names;
+    let before = BranchFacts::save(lower);
+    let ((), lhs_threw) = lower.isolate_conditional_emission(|lower| {
+        if empty_target {
+            // Validate the head's lowering capabilities without publishing its
+            // code, liveness facts, or abrupt completion into the loop body.
+            lower.speculate_dead(|lower| {
+                lower_for_of_lhs(
+                    lower,
+                    &loop_.left,
+                    item,
+                    item_kind,
+                    loop_.span,
+                    &mut Vec::new(),
+                )
+            })
+        } else {
+            lower_for_of_lhs(lower, &loop_.left, item, item_kind, loop_.span, out)
+        }
+    })?;
+    lower.type_names = names;
+    if lhs_threw {
+        before.restore(lower);
+    }
+    Ok(())
 }
 
 fn lower_for_of_lhs(

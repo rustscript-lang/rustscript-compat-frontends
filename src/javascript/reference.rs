@@ -3120,7 +3120,7 @@ pub(super) fn lower_expr_value(
         return Ok(Some((slot, None)));
     }
     let lowered = lower.expr(expression)?;
-    let shape = lowered.array_length;
+    let shape = lowered.array_length.filter(|_| lowered.kind == Kind::Array);
     if lower.root_scope.is_some() {
         let (slot, mut stmts) = lower.bind_evaluation(lowered.expr, lowered.kind, span)?;
         out.append(&mut stmts);
@@ -5307,8 +5307,10 @@ fn validate_for_of(
         lower.set_validation_abrupt(false);
     }
     let iterable = matches!(rhs.kind, Kind::Array | Kind::Dynamic) && !abrupt;
-    let proved_empty =
-        rhs.kind == Kind::Array && rhs.array_length.is_some_and(|shape| shape.length == 0);
+    let proved_empty = !abrupt
+        && rhs.kind == Kind::Array
+        && rhs.array_length.is_some_and(|shape| shape.length == 0);
+    lower.note_for_of_rhs(loop_, proved_empty);
     // A statically packed source yields proven Number items; tagged arrays,
     // length-unknown joins and call-result Dynamic sources yield unproved
     // JsValue items, so bindings must never be falsely typed as Number.
