@@ -4167,6 +4167,23 @@ impl<'a, 'u> Planner<'a, 'u> {
             }
             return Err(self.unsupported_expr(*span, "non-call return value"));
         }
+        // A single bare decimal token is the one literal shape this return
+        // position admits. `plan_value` owns the token's kind gate, its binary64
+        // conversion and the AST/plan ledger entries, so this path adds no
+        // second lowering. The terminal value must also be finite: a decimal
+        // exponent can overflow to an infinity that the seal would refuse when
+        // it re-derives the same token.
+        if let ast::Expr::Number {
+            kind: ast::NumberKind::Integer | ast::NumberKind::Float,
+            ..
+        } = expr
+        {
+            let planned = self.plan_value(expr)?;
+            if matches!(&planned, ExprPlan::Number { value, .. } if !value.is_finite()) {
+                return Err(self.unsupported_expr(planned.span(), "non-finite number literal"));
+            }
+            return Ok(planned);
+        }
         // An addition is not a return value here: `ReturnScalar` observes a
         // number local or a call, and a chain is neither. Refusing it before
         // `plan_call_expr` keeps this diagnostic instead of the call-shaped one
@@ -7888,6 +7905,15 @@ fn mark_block_calls(
                             *span,
                         )?;
                     }
+                    // A terminal decimal token reads nothing from the host:
+                    // the constant is native Core IR and the `ReturnScalar`
+                    // call below is the only call this statement marks.
+                    // Re-derive the token from the AST so a forged payload or a
+                    // numeric suffix kind cannot ride the shape ledger's
+                    // coalesced number bits.
+                    ExprPlan::Number { span, value } => {
+                        prove_terminal_decimal_return(unit, *return_span, *span, *value)?;
+                    }
                     // A scalar local is returned through `ReturnScalar` alone:
                     // the value already lives in its slot, so there is no
                     // source call to mark, only the compiler call below. The
@@ -8001,6 +8027,73 @@ fn mark_block_calls(
         }
     }
     Ok(())
+}
+
+/// The terminal decimal return is the one plan position that carries a bare
+/// number token to `ReturnScalar`. Re-read the AST token there: it must cover
+/// the planned value's span, be an unsuffixed decimal `Integer` or `Float`
+/// kind, be finite, and convert to the same binary64. `NodeKind::ExprNumber`
+/// already compares bits, but it does not distinguish `Integer` from a
+/// suffixed kind that happens to scan as a number, and a forged draft can hold
+/// another payload at the same span, so neither the shape ledger nor the
+/// planner's admission proves this position.
+fn prove_terminal_decimal_return(
+    unit: &Unit<'_>,
+    return_span: ast::Span,
+    value_span: ast::Span,
+    value: f64,
+) -> Result<(), PlanError> {
+    let refused = |plan_shape: String| {
+        error(
+            unit,
+            Phase::Validate,
+            value_span,
+            PlanErrorKind::ShapeMismatch {
+                ast_shape: "finite decimal number literal return value".into(),
+                plan_shape,
+            },
+        )
+    };
+    let Some(ast::Expr::Number { span, raw, kind }) = terminal_return_token(unit, return_span)
+    else {
+        return Err(refused("the return position is not a number token".into()));
+    };
+    if *span != value_span {
+        return Err(refused(format!(
+            "token span {:?} does not cover the planned value {:?}",
+            *span, value_span
+        )));
+    }
+    if !matches!(kind, ast::NumberKind::Integer | ast::NumberKind::Float) {
+        return Err(refused(format!("{kind:?} numeric token")));
+    }
+    let Ok(token) = raw.parse::<f64>() else {
+        return Err(refused(format!("unparseable {kind:?} token")));
+    };
+    if !token.is_finite() {
+        return Err(refused(format!("non-finite token {:?}", raw)));
+    }
+    if token.to_bits() != value.to_bits() {
+        return Err(refused(format!(
+            "planned payload {value:?} bits {:#x}",
+            value.to_bits()
+        )));
+    }
+    Ok(())
+}
+
+/// The single value of the top-level return statement at `return_span`. Strict
+/// planning refuses every nested return, so the chunk's own statement list is
+/// the only place this can appear.
+fn terminal_return_token<'a>(unit: &'a Unit<'_>, return_span: ast::Span) -> Option<&'a ast::Expr> {
+    unit.chunk().body.stmts.iter().find_map(|stmt| match stmt {
+        ast::Stmt::Return { span, values } if *span == return_span => match values.exprs.as_slice()
+        {
+            [value] => Some(value),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 fn mark_source_call(
@@ -8590,6 +8683,20 @@ pub(super) fn retarget_table_length_delete_draft<'u>(
     TestDraft(draft)
 }
 
+/// Point a terminal decimal draft at another unit whose source spells the
+/// token at the same statement and value spans with a different numeric kind.
+/// Node kinds, spans, calls and every budget counter stay as planned; only the
+/// source token's suffix spelled at those bytes changes.
+#[cfg(test)]
+pub(super) fn retarget_terminal_decimal_draft<'u>(
+    draft: TestDraft<'u>,
+    unit: &'u Unit<'u>,
+) -> TestDraft<'u> {
+    let TestDraft(mut draft) = draft;
+    draft.unit = unit;
+    TestDraft(draft)
+}
+
 /// Test-only draft corruption controls for the negative matrix. A corrupted
 /// draft is not a plan and cannot be emitted; the caller can only feed it back
 /// to [`validate_plan`] and observe the deterministic refusal.
@@ -8647,6 +8754,12 @@ pub enum DraftCorruption {
     // initializer classifier with a shape no planner admission builds, so only
     // the seal's own `Option` arm refuses it.
     AliasInitializer,
+    // Replace the terminal decimal return's planned payload with another
+    // binary64, given by its bits, at the same token span and node kind. The
+    // AST still spells the original token, so the shape ledger's number kind
+    // changes with the payload; only the seal's decimal return reproof can
+    // name the position.
+    TerminalDecimalPayload(u64),
 }
 
 #[cfg(test)]
@@ -8994,6 +9107,24 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                 binding: new,
                 use_span: span,
             };
+        }
+        DraftCorruption::TerminalDecimalPayload(new) => {
+            let planned = draft
+                .chunk
+                .stmts
+                .last_mut()
+                .and_then(|stmt| match stmt {
+                    PlanStmt::Return {
+                        value: value @ ExprPlan::Number { .. },
+                        ..
+                    } => Some(value),
+                    _ => None,
+                })
+                .expect("fixture terminal decimal return");
+            let ExprPlan::Number { value, .. } = planned else {
+                unreachable!("the arm above matched a number");
+            };
+            *value = f64::from_bits(new);
         }
         DraftCorruption::NumericLtOperandBinding(new) => {
             let binding = draft

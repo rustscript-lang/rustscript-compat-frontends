@@ -4244,6 +4244,240 @@ fn forged_return_of_a_string_local_is_refused_by_the_seal() {
     );
 }
 
+/// A bare decimal return is a native constant plus exactly one compiler call.
+/// No source site, no alternate host read and no second value path may appear.
+#[test]
+fn terminal_decimal_literal_has_only_the_scalar_return_call() {
+    use plan::DraftCorruption::TerminalDecimalPayload;
+    use plan::{CompilerOp, HostOrigin};
+
+    let source = "return 42";
+    let sealed = planned(source);
+    assert!(
+        sealed.sites().is_empty(),
+        "a number token is not a source call"
+    );
+    assert_eq!(sealed.calls().len(), 1, "{:?}", sealed.calls());
+    assert_eq!(
+        sealed.calls()[0].origin,
+        HostOrigin::Compiler(CompilerOp::ReturnScalar),
+        "the only call is the scalar return"
+    );
+    assert_eq!(sealed.calls()[0].target.name, catalogs::RETURN_SCALAR);
+    assert_eq!(
+        (sealed.calls()[0].span.start, sealed.calls()[0].span.end),
+        (0, 9),
+        "the call sits on the terminal statement"
+    );
+    assert_eq!(sealed.budget().host_calls, 1);
+    assert_eq!(sealed.budget().call_sites, 0);
+
+    let program = compile_source(source);
+    assert_eq!(
+        program
+            .imports
+            .iter()
+            .map(|import| import.name.as_str())
+            .collect::<Vec<_>>(),
+        [catalogs::RETURN_SCALAR]
+    );
+    let instructions = decode_vmbc(&program.code);
+    let calls = instructions
+        .iter()
+        .filter(|(_, op, _)| *op == vm::OpCode::Call)
+        .map(|(_, _, args)| (call_import(args), usize::from(args[2])))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [(0, 1)],
+        "exactly one one-argument ReturnScalar call: {instructions:?}"
+    );
+    assert_eq!(run_value(source), Value::Float(42.0));
+
+    // The seal must prove the payload, not only the number node kind. A draft
+    // that keeps the token's span and kind but carries another binary64 is
+    // refused at the intended decimal return check, before the shape ledger
+    // can answer with a generic number-kind mismatch.
+    let unit = analyzed(source);
+    let control = plan::plan(&unit, &catalog(), profile()).expect("the control plans");
+    plan::validate_plan(&unit, &catalog(), profile(), control).expect("the control seals");
+    let forged = plan::corrupt_draft(
+        plan::plan(&unit, &catalog(), profile()).expect("a second control plans"),
+        TerminalDecimalPayload(43.0f64.to_bits()),
+    );
+    let error = plan::validate_plan(&unit, &catalog(), profile(), forged)
+        .expect_err("a different payload at the same token must not seal");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::ShapeMismatch {
+            ast_shape: "finite decimal number literal return value".into(),
+            plan_shape: format!("planned payload 43.0 bits {:#x}", 43.0f64.to_bits()),
+        },
+        "{error}"
+    );
+    let token = span_of(source, "42");
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (token, token + 2),
+        "the refusal sits on the returned token: {error}"
+    );
+}
+
+/// The token's own span, decimal kind and binary64 bits are what the position
+/// admits. Every other numeric spelling and every non-finite conversion stays
+/// outside it, and the seal re-reads the token kind so a forged draft cannot
+/// substitute a non-decimal spelling at the same bytes.
+#[test]
+fn terminal_decimal_literal_stays_within_its_source_shape() {
+    let source = "return 42";
+    let sealed = planned(source);
+    let [plan::PlanStmt::Return { value, .. }] = sealed.chunk().stmts.as_slice() else {
+        panic!("unexpected plan shape: {:?}", sealed.chunk());
+    };
+    let plan::ExprPlan::Number {
+        span,
+        value: planned_value,
+    } = value
+    else {
+        panic!("expected the number variant: {value:?}");
+    };
+    assert_eq!(
+        (span.start, span.end),
+        (7, 9),
+        "the planned value keeps the token's own span"
+    );
+    assert_eq!(
+        planned_value.to_bits(),
+        42.0f64.to_bits(),
+        "the planned value keeps the token's binary64 payload"
+    );
+    assert_eq!(
+        plan::ast_chunk_shape(source).expect("ast shape"),
+        [
+            ("StmtReturn".to_string(), 0, 9),
+            (format!("ExprNumber({})", 42.0f64.to_bits()), 7, 9),
+        ],
+        "the ledger carries the statement span and the token span and bits"
+    );
+
+    // An addition or multiplication is not a return value here, and the
+    // whole operator expression is refused as one.
+    for (source, operator) in [("return 1 + 1", "1 + 1"), ("return 42 * 2", "42 * 2")] {
+        let error = seal_refusal(source);
+        let start = span_of(source, operator);
+        assert_eq!(error.phase, Phase::Plan, "{source}: {error}");
+        assert_eq!(
+            (error.span.start, error.span.end),
+            (start, start + operator.len() as u32),
+            "{source}: {error}"
+        );
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "non-call return value",
+            },
+            "{source}: {error}"
+        );
+    }
+
+    // Parentheses, unary spelling and every non-decimal or cdata suffix kind
+    // stay on the existing call path and refuse at the whole expression.
+    for (source, expression) in [
+        ("return (42)", "(42)"),
+        ("return -42", "-42"),
+        ("return 1LL", "1LL"),
+        ("return 0b11", "0b11"),
+        ("return 0x10", "0x10"),
+        ("return 0x1p1", "0x1p1"),
+        ("return 1.5i", "1.5i"),
+    ] {
+        let error = seal_refusal(source);
+        let start = span_of(source, expression);
+        assert_eq!(error.phase, Phase::Plan, "{source}: {error}");
+        assert_eq!(
+            (error.span.start, error.span.end),
+            (start, start + expression.len() as u32),
+            "{source}: {error}"
+        );
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedCall {
+                shape: "non-chain call expression",
+            },
+            "{source}: {error}"
+        );
+    }
+
+    // A decimal exponent that overflows binary64 reaches the same token but
+    // cannot be returned: the new position is admitted only when finite.
+    for (source, literal) in [("return 1e400", "1e400"), ("return 1e999", "1e999")] {
+        let error = seal_refusal(source);
+        let start = span_of(source, literal);
+        assert_eq!(error.phase, Phase::Plan, "{source}: {error}");
+        assert_eq!(
+            (error.span.start, error.span.end),
+            (start, start + literal.len() as u32),
+            "{source}: {error}"
+        );
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "non-finite number literal",
+            },
+            "{source}: {error}"
+        );
+    }
+
+    // Width and placement are the statement rules around the new value shape.
+    for (source, needle, shape) in [
+        ("return 1, 2", "return 1, 2", "return width"),
+        ("do return 42 end", "return 42", "return inside do"),
+    ] {
+        let error = seal_refusal(source);
+        let start = span_of(source, needle);
+        assert_eq!(error.phase, Phase::Plan, "{source}: {error}");
+        assert_eq!(
+            (error.span.start, error.span.end),
+            (start, start + needle.len() as u32),
+            "{source}: {error}"
+        );
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedStatement { shape },
+            "{source}: {error}"
+        );
+    }
+
+    // A unit whose bytes spell a signed-64 token over the same statement and
+    // value spans must not seal a decimal draft. Every plan node, span, call
+    // and budget counter is unchanged; only the re-read token kind differs, so
+    // the shape ledger's coalesced number entry cannot be the check that
+    // answers.
+    let control = "return 4e1";
+    let changed = "return 1LL";
+    let unit = analyzed(control);
+    let changed_unit = analyzed(changed);
+    let draft = plan::plan(&unit, &catalog(), profile()).expect("the decimal control plans");
+    let forged = plan::retarget_terminal_decimal_draft(draft, &changed_unit);
+    let error = plan::validate_plan(&changed_unit, &catalog(), profile(), forged)
+        .expect_err("a cdata token at the same bytes must not seal");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::ShapeMismatch {
+            ast_shape: "finite decimal number literal return value".into(),
+            plan_shape: "Signed64 numeric token".into(),
+        },
+        "{error}"
+    );
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (7, 10),
+        "the refusal sits on the substituted token: {error}"
+    );
+}
+
 /// `local b = a` copies a binding instead of installing a fresh value, and the
 /// public path refuses it at the alias before any draft exists.
 #[test]

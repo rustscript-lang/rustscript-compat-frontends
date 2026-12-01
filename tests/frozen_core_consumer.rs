@@ -509,6 +509,101 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_halts_with_terminal_decimal_literal() {
+        // A bare unsuffixed decimal token is the only numeric literal shape a
+        // terminal return admits. Integer, fraction, exponent and leading-dot
+        // spellings all reach the same binary64 conversion.
+        for (name, source, stack) in [
+            ("integer", "return 42", "[Float(42.0)]"),
+            ("fraction", "return 42.5", "[Float(42.5)]"),
+            ("exponent", "return 4.2e1", "[Float(42.0)]"),
+            ("leading-dot", "return .5", "[Float(0.5)]"),
+        ] {
+            let path = control_file(&format!("decimal-return-{name}.lua"), source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                stack,
+            );
+        }
+
+        // Every neighbouring shape stays outside the new position: arithmetic,
+        // parentheses, unary spelling, non-decimal or cdata suffix kinds, a
+        // binary64 overflow, a second value and a non-terminal placement.
+        for (name, source, needle, reason) in [
+            (
+                "expression",
+                "return 1 + 1",
+                "1 + 1",
+                "non-call return value",
+            ),
+            (
+                "parenthesized",
+                "return (42)",
+                "(42)",
+                "non-chain call expression",
+            ),
+            ("unary", "return -42", "-42", "non-chain call expression"),
+            ("cdata", "return 1LL", "1LL", "non-chain call expression"),
+            ("binary", "return 0b11", "0b11", "non-chain call expression"),
+            (
+                "hexfloat",
+                "return 0x1p1",
+                "0x1p1",
+                "non-chain call expression",
+            ),
+            (
+                "imaginary",
+                "return 1.5i",
+                "1.5i",
+                "non-chain call expression",
+            ),
+            (
+                "overflow",
+                "return 1e999",
+                "1e999",
+                "non-finite number literal",
+            ),
+            ("width", "return 1, 2", "return 1, 2", "return width"),
+            (
+                "placement",
+                "do return 42 end",
+                "return 42",
+                "return inside do",
+            ),
+        ] {
+            let path = control_file(
+                &format!("decimal-return-refuse-{name}.lua"),
+                source.as_bytes(),
+            );
+            let result = run_cli(|command| {
+                command.arg(path);
+            });
+            assert_eq!(result.status.code(), Some(1), "{name}: {}", result.stderr);
+            assert!(result.stdout.is_empty(), "{name}: {}", result.stdout);
+            let start = source
+                .find(needle)
+                .unwrap_or_else(|| panic!("{name}: missing {needle}"));
+            let end = start + needle.len();
+            let span = format!(
+                "Plan refusal at bytes {start}..{end} (line 1, column {})",
+                start + 1
+            );
+            assert!(
+                result.stderr.contains(&span),
+                "{name}: expected {span}: {}",
+                result.stderr
+            );
+            assert!(
+                result.stderr.contains(reason),
+                "{name}: expected {reason}: {}",
+                result.stderr
+            );
+        }
+    }
+
+    #[test]
     fn strict_file_runner_halts_with_ordinary_userdata_collection() {
         let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-userdata");
         for (file, expected) in [
