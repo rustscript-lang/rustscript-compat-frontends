@@ -5,12 +5,12 @@ use pd_vm_compat_frontends::{javascript_es5_compile_options, javascript_es5_flav
 use vm::{Value, Vm, VmStatus, compile_source_with_flavor_and_options};
 
 fn run_source(source: &str) -> Value {
-    let compiled = compile_source_with_flavor_and_options(
-        source,
-        javascript_es5_flavor(),
-        javascript_es5_compile_options(),
-    )
-    .unwrap_or_else(|error| panic!("raw JS source must compile: {error:?}"));
+    run_source_with_options(source, javascript_es5_compile_options())
+}
+
+fn run_source_with_options(source: &str, options: vm::CompileSourceFileOptions) -> Value {
+    let compiled = compile_source_with_flavor_and_options(source, javascript_es5_flavor(), options)
+        .unwrap_or_else(|error| panic!("raw JS source must compile: {error:?}"));
     let mut machine = Vm::new(compiled.program);
     assert_eq!(
         machine.run().expect("JS source should execute"),
@@ -113,15 +113,20 @@ fn post_es5_binding_declarations_are_rejected() {
 }
 
 #[test]
-fn ordinary_options_do_not_register_the_es5_frontend() {
+fn ordinary_options_register_the_es5_frontend() {
+    let source = "1 / 2;";
+    assert_eq!(
+        run_source_with_options(source, pd_vm_compat_frontends::compile_options()),
+        Value::Float(0.5),
+    );
+
+    let flavor = javascript_es5_flavor();
+    let result =
+        compile_source_with_flavor_and_options(source, flavor, vm::CompileSourceFileOptions::new());
     assert!(
-        compile_source_with_flavor_and_options(
-            "1 / 2;",
-            javascript_es5_flavor(),
-            pd_vm_compat_frontends::compile_options(),
-        )
-        .is_err(),
-        "ES5 must remain explicitly selected",
+        matches!(&result, Err(vm::SourcePathError::MissingFrontendPlugin(missing)) if *missing == flavor),
+        "explicit ES5 selection must fail without its registered plugin: {:?}",
+        result.err(),
     );
 }
 
@@ -220,6 +225,9 @@ fn js_realm_vm(
     registry
         .allow_builtin("math::floor")
         .expect("math::floor should be allow-listable");
+    registry
+        .allow_builtin("bytes::from_utf8")
+        .expect("UTF-8 builtin for realm strings should be allow-listable");
     registry
         .bind_vm_cached(&mut machine)
         .expect("production adapters should bind to this VM");
@@ -601,23 +609,38 @@ fn utf16_distinct_strings_are_not_strictly_equal() {
 }
 
 #[test]
-fn utf16_strings_in_numeric_positions_are_rejected() {
-    let catalog = js_realm_catalog();
-    for source in [
-        "var s=\"a\";var n=1;s+n;",
-        "var s=\"a\";var a=[s];a;",
-        "var s=\"a\";s[0];",
-    ] {
-        assert!(
-            vm::compile_source_with_flavor_and_options(
-                source,
-                javascript_es5_flavor(),
-                js_realm_options(&catalog),
-            )
-            .is_err(),
-            "string in numeric position must stay unsupported: {source}",
-        );
-    }
+fn utf16_string_plus_number_concatenates() {
+    let (mut machine, _) = js_realm_vm(
+        "var s = \"a\"; var n = 1; (s + n) === \"a1\";",
+        pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
+        false,
+    );
+    assert_eq!(js_realm_unboxed_bool(&mut machine), Value::Bool(true));
+}
+
+#[test]
+fn utf16_string_array_element_preserves_contents() {
+    let (mut machine, _) = js_realm_vm(
+        "var s = \"a\"; var a = [s]; a[0] === \"a\";",
+        pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
+        false,
+    );
+    assert_eq!(js_realm_unboxed_bool(&mut machine), Value::Bool(true));
+}
+
+#[test]
+fn utf16_string_numeric_subscript_is_rejected() {
+    // Numeric string subscripts remain outside the current frontend subset.
+    let diagnostic = compile_rejection(
+        &js_realm_catalog(),
+        "var s = \"a\"; s[0];",
+        "numeric subscript on a string receiver",
+    );
+    assert!(
+        diagnostic
+            .contains("P0 plain-object member reads admit only identifier and string-literal keys"),
+        "unexpected string subscript rejection: {diagnostic}",
+    );
 }
 
 #[test]
