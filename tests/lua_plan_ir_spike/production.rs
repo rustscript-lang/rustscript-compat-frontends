@@ -1154,6 +1154,8 @@ do
   weak[1] = target
   weak[2] = child
   weak[3] = orphan
+  weak['1'] = 7
+  weak.note = 7
 end
 local function sweep()
   collectgarbage('collect')
@@ -1477,20 +1479,20 @@ return 41
             "the second consumer operand is the child call's real nil result"
         );
     }
-    // Nothing the seal staged remains in the second source collection's own
-    // packet: that site re-derives the lexical roots only.
-    let second_roots = sealed
-        .sites()
+    // The second independent source collection packet is exactly the lexically
+    // visible tables, in binding order: no staged table and no expired `do`
+    // local leaks into it. Assert the full list, not merely the absence of a
+    // few staged names, so a wrong site or a widened packet cannot pass.
+    let second_roots = collect_sites[1];
+    let names = second_roots
+        .roots
         .iter()
-        .find(|site| site.id != collect_sites[0].id)
-        .expect("second source collection");
-    assert!(
-        second_roots.roots.iter().all(|binding| {
-            sealed.bindings()[*binding].name != "target"
-                && sealed.bindings()[*binding].name != "child"
-                && sealed.bindings()[*binding].name != "orphan"
-        }),
-        "the second collection keeps lexical roots only"
+        .map(|binding| sealed.bindings()[*binding].name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        ["weak", "mode"],
+        "the second collection keeps the exact lexical roots in order: {names:?}"
     );
 
     enabled.clear_fuel();

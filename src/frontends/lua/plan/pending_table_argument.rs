@@ -85,9 +85,13 @@ pub(crate) struct PendingTableArgument {
     /// Exact visible caller table bindings at the staging point.
     pub roots: Vec<BindingId>,
     /// Ordered prefix evidence: the single key-one write, the single earlier
-    /// `__mode = 'v'` write and the single metatable install. Validate re-derives
-    /// each span and order from the AST and checks them against the drafted
-    /// prefix's real key, value, bindings and call records.
+    /// `__mode = 'v'` write and the single metatable install. Declarations are
+    /// recorded by binding identity, and only the key-one write, the mode write
+    /// and the install carry an order stamp; a distinct weak write (a string,
+    /// boolean or named-field key, or a numeric literal that is not `1.0`) is a
+    /// permitted receiver but leaves no per-write timestamp. Validate re-derives
+    /// the three stamped spans and checks them against the drafted prefix's real
+    /// key, value, bindings and call records.
     pub weak_decl_span: Span,
     pub target_decl_span: Span,
     pub weak_write_span: Span,
@@ -479,6 +483,21 @@ fn parse(unit: &Unit<'_>, profile: &Profile, phase: Phase) -> Result<Shape, Plan
         error
     })?;
 
+    // The sealed suffix is anchored to one exact payload. Every spelling whose
+    // value bits equal `41.0` (`41`, `41.0`, `41e0`) is accepted; any other
+    // literal is refused here, before either phase can seal or emit it, and the
+    // refusal span is the payload literal itself.
+    if value.to_bits() != 41.0f64.to_bits() {
+        return Err(error(
+            unit,
+            phase,
+            value_span,
+            PlanErrorKind::UnsupportedStatement {
+                shape: "pending-table terminal return is not 41.0",
+            },
+        ));
+    }
+
     let proof = prove_prefix(unit, &stmts[..declaration_index], span.start, weak, phase)?;
 
     Ok(Shape {
@@ -579,6 +598,18 @@ enum KeyClass {
     Unknown,
 }
 
+/// The one numeric-key rule shared by the AST proof and the drafted prefix: a
+/// literal aliases the observed numeric slot only when its value is
+/// bit-identical to `1.0`. Every other numeric literal (`2`, `1.5`, `1e-1`) is
+/// a distinct key, so it neither proves nor consumes the key-one write.
+fn classify_numeric_key(value: f64) -> KeyClass {
+    if value.to_bits() == 1.0f64.to_bits() {
+        KeyClass::One
+    } else {
+        KeyClass::Distinct
+    }
+}
+
 fn classify_key(key: &Expr) -> KeyClass {
     match key {
         Expr::Number {
@@ -586,12 +617,23 @@ fn classify_key(key: &Expr) -> KeyClass {
             kind: ast::NumberKind::Integer | ast::NumberKind::Float,
             ..
         } => match raw.parse::<f64>() {
-            Ok(value) if value.to_bits() == 1.0f64.to_bits() => KeyClass::One,
-            Ok(_) => KeyClass::Distinct,
+            Ok(value) => classify_numeric_key(value),
             Err(_) => KeyClass::Unknown,
         },
         Expr::Number { .. } => KeyClass::Unknown,
         Expr::String { .. } | Expr::Bool { .. } => KeyClass::Distinct,
+        _ => KeyClass::Unknown,
+    }
+}
+
+/// The drafted-prefix mirror of [`classify_key`]: a numeric literal goes through
+/// the same bit-identity rule, a proven string or boolean literal is a distinct
+/// key, and every non-literal key (a computed index, a constructor item, an
+/// alias) stays conservatively unknown so it is still refused.
+fn classify_draft_key(key: &ExprPlan) -> KeyClass {
+    match key {
+        ExprPlan::Number { value, .. } => classify_numeric_key(*value),
+        ExprPlan::String { .. } | ExprPlan::Bool { .. } => KeyClass::Distinct,
         _ => KeyClass::Unknown,
     }
 }
@@ -1754,29 +1796,45 @@ fn verify_prefix_emission(
     }
     let mut key_one: Option<(Span, &ExprPlan)> = None;
     for (span, target, value) in &writes {
-        let TargetPlan::Index { table, key, .. } = target else {
-            return Err(mismatch(*span, "drafted weak write is not an index"));
-        };
-        if !matches!(table.as_ref(), ExprPlan::Local { binding, .. } if *binding == plan.weak) {
-            return Err(mismatch(
-                *span,
-                "drafted weak write does not name the proven owner",
-            ));
-        }
-        let ExprPlan::Number {
-            value: key_value, ..
-        } = key.as_ref()
-        else {
-            return Err(mismatch(*span, "drafted weak write key is not a literal"));
-        };
-        if *key_value == 1.0 {
-            if key_one.is_some() {
-                return Err(mismatch(
-                    *span,
-                    "drafted prefix writes the key-one entry more than once",
-                ));
+        match target {
+            TargetPlan::Index { table, key, .. } => {
+                if !matches!(table.as_ref(), ExprPlan::Local { binding, .. } if *binding == plan.weak)
+                {
+                    return Err(mismatch(
+                        *span,
+                        "drafted weak write does not name the proven owner",
+                    ));
+                }
+                match classify_draft_key(key.as_ref()) {
+                    KeyClass::One => {
+                        if key_one.is_some() {
+                            return Err(mismatch(
+                                *span,
+                                "drafted prefix writes the key-one entry more than once",
+                            ));
+                        }
+                        key_one = Some((target.span(), value));
+                    }
+                    KeyClass::Distinct => {}
+                    KeyClass::Unknown => {
+                        return Err(mismatch(*span, "drafted weak write key is not a literal"));
+                    }
+                }
             }
-            key_one = Some((target.span(), value));
+            TargetPlan::Field { table, .. } => {
+                // A named field can never name the numeric slot `1`, so it is a
+                // distinct write; it must still point at the proven owner.
+                if !matches!(table.as_ref(), ExprPlan::Local { binding, .. } if *binding == plan.weak)
+                {
+                    return Err(mismatch(
+                        *span,
+                        "drafted weak write does not name the proven owner",
+                    ));
+                }
+            }
+            TargetPlan::Name { .. } => {
+                return Err(mismatch(*span, "drafted weak write is not a table write"));
+            }
         }
     }
     let Some((write_span, write_value)) = key_one else {
@@ -1977,14 +2035,17 @@ fn collect_prefix_facts<'a>(
 }
 
 impl PendingTableArgument {
-    /// Re-derive every record and mark both collection sites plus the private
-    /// read, consumer and terminal calls in exact call-record order.
+    /// Mark both collection sites plus the private read, consumer and terminal
+    /// calls in exact call-record order. The owning `validate` call already
+    /// re-derived and compared the whole AST shape once (its single `parse` +
+    /// `compare_shape`); this routine replays only the recorded spans against
+    /// the same draft, so the prefix is never parsed a second time.
     pub(super) fn validate_calls(
         &self,
         unit: &Unit<'_>,
         draft: &PlanDraft<'_>,
         next: &mut usize,
-        profile: &Profile,
+        _profile: &Profile,
     ) -> Result<(), PlanError> {
         let matches: Vec<_> = unit
             .resolution()
@@ -2002,8 +2063,6 @@ impl PendingTableArgument {
                 },
             ));
         }
-        let shape = parse(unit, profile, Phase::Validate)?;
-        compare_shape(unit, profile, self, &shape)?;
 
         self.validate_site(
             unit,
@@ -2306,6 +2365,30 @@ pub(crate) fn seal_with_swapped_install_owner<'u>(
         && let [ExprPlan::Local { binding, .. }, _] = site.args.as_mut_slice()
     {
         *binding = mode;
+    }
+    validate(unit, catalog, profile, draft, callable)
+}
+
+/// Test-only draft mutation: keep every span and the install's site identity,
+/// but change its second argument (the metatable) from the proven mode table to
+/// the issued target local. The catalog, the site record and the node shape all
+/// still agree, so only Validate's drafted-prefix comparison can bind the
+/// emitted install back to the proven metatable and refuse it.
+#[cfg(test)]
+pub(crate) fn seal_with_swapped_install_mode<'u>(
+    unit: &'u Unit<'u>,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+) -> Result<PlannedUnit, PlanError> {
+    let (mut draft, callable) = build(unit, catalog, profile)?;
+    let (site_id, replacement) = match &callable {
+        CallablePlan::PendingTableArgument(plan) => (plan.install_site, plan.target),
+        _ => unreachable!("this seal only builds one callable kind"),
+    };
+    if let Some(site) = draft.sites.get_mut(site_id as usize)
+        && let [_, ExprPlan::Local { binding, .. }] = site.args.as_mut_slice()
+    {
+        *binding = replacement;
     }
     validate(unit, catalog, profile, draft, callable)
 }

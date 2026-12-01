@@ -7066,6 +7066,37 @@ fn strict_pending_table_argument_reproves_packet_and_suffix() {
         assert_eq!(error.kind, expected, "{name}: {error}");
     }
 
+    // The frozen terminal payload is anchored by value bits at Plan. Alternate
+    // spellings of 41 all seal; any other literal is refused at its own token.
+    for spelling in ["return 41", "return 41.0", "return 41e0"] {
+        let source = pending_table_source("sweep()").replace("return 41", spelling);
+        plan::seal_source(&source, &catalog())
+            .unwrap_or_else(|error| panic!("{spelling} must seal: {error}"));
+    }
+    for (spelling, literal) in [("return 42", "42"), ("return 41.5", "41.5")] {
+        let source = pending_table_source("sweep()").replace("return 41", spelling);
+        let error = plan::seal_source(&source, &catalog())
+            .err()
+            .unwrap_or_else(|| panic!("{spelling} was sealed"));
+        assert_eq!(error.phase, Phase::Plan, "{spelling}: {error}");
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedStatement {
+                shape: "pending-table terminal return is not 41.0",
+            },
+            "{spelling}: {error}"
+        );
+        assert_eq!(
+            &source[error.span.start as usize..error.span.end as usize],
+            literal,
+            "{spelling}: terminal refusal span drifted: {error}"
+        );
+    }
+    // A negated literal is not a decimal token, so the shape route does not
+    // admit it at all.
+    let negated = pending_table_source("sweep()").replace("return 41", "return -41");
+    assert!(plan::seal_source(&negated, &catalog()).is_err());
+
     // Business near misses for the ordered prefix proof. Each source used to
     // seal because only direct literal key-one writes and any `__mode` write
     // next to any `setmetatable` were counted. The exact bytes at the refusal
@@ -7152,6 +7183,28 @@ fn strict_pending_table_argument_reproves_packet_and_suffix() {
     assert!(
         matches!(error.kind, PlanErrorKind::CallOwnerMismatch { .. }),
         "{error}"
+    );
+    assert_eq!(
+        &standard[error.span.start as usize..error.span.end as usize],
+        "setmetatable(weak, mode)",
+        "{error}"
+    );
+
+    // A third same-span mutation changes the emitted install's *second* operand
+    // (the metatable) from the proven mode table to the issued target local. The
+    // catalog, site record and node shape still agree; only Validate's
+    // drafted-prefix comparison can bind it back to the proven metatable, so the
+    // receipt names that gate explicitly.
+    let error = plan::pending_table_argument::seal_with_swapped_install_mode(
+        &unit,
+        &catalog(),
+        profile(),
+    )
+    .expect_err("a same-span install metatable swap must not seal");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert!(
+        matches!(error.kind, PlanErrorKind::CallOwnerMismatch { .. }),
+        "the install-argument gate must claim the refusal: {error}"
     );
     assert_eq!(
         &standard[error.span.start as usize..error.span.end as usize],
@@ -7274,6 +7327,10 @@ fn strict_pending_table_argument_reproves_packet_and_suffix() {
         "the staged table is appended conditionally"
     );
 
+    // Both controls below rewrite the emitted IR in place and compare only its
+    // statement shape and call order. They are never executed by the VM; they
+    // stand in for a de-rooted and a reversed emission so the ordering gate has
+    // a witness independent of any runtime effect.
     let mut without_ir = emit::emit(&production).expect("control emits");
     strip_staged_append(&mut without_ir);
     let (child, staged) = call_order(
