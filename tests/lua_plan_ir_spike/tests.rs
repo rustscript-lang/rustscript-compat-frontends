@@ -6538,3 +6538,185 @@ fn admitted_surface_has_no_source_reachable_runtime_fault() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Zero-argument collecting function value call: near-miss guards and seal
+// root re-proof.
+// ---------------------------------------------------------------------------
+
+const ZERO_ARG_COLLECT_PREFIX: &str = "\
+local root = {}
+local child = {}
+root.child = child
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local orphan = {}
+  weak[1] = orphan
+end
+";
+
+fn zero_arg_source(body: &str, tail: &str) -> String {
+    format!(
+        "{ZERO_ARG_COLLECT_PREFIX}local function sweep()\n{body}\nend\nreturn {tail}\n"
+    )
+}
+
+#[test]
+fn strict_zero_arg_collect_value_call_refuses_unproved_shapes() {
+    let good_body = "  collectgarbage('collect')\n  return 41";
+    let standard = zero_arg_source(good_body, "sweep()");
+
+    // Control: the admitted shape seals through the production entry.
+    plan::seal_source(&standard, &catalog()).expect("control zero-arg collect seals");
+
+    let refusals = [
+        (
+            "shadowed collectgarbage",
+            format!(
+                "local collectgarbage = {{}}\n{standard}"
+            ),
+            PlanErrorKind::ShadowedBuiltin {
+                spelling: "collectgarbage".into(),
+                binding: 0,
+            },
+        ),
+        (
+            "count mode",
+            zero_arg_source("  collectgarbage('count')\n  return 41", "sweep()"),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "collectgarbage mode",
+            },
+        ),
+        (
+            "missing mode",
+            zero_arg_source("  collectgarbage()\n  return 41", "sweep()"),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "collectgarbage('collect') literal mode",
+            },
+        ),
+        (
+            "extra collect statement",
+            zero_arg_source(
+                "  collectgarbage('collect')\n  collectgarbage('collect')\n  return 41",
+                "sweep()",
+            ),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "collect then finite decimal return",
+            },
+        ),
+        (
+            "arithmetic return",
+            zero_arg_source(
+                "  collectgarbage('collect')\n  return 41 + 1",
+                "sweep()",
+            ),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "one finite decimal return token",
+            },
+        ),
+        (
+            "non-finite return",
+            zero_arg_source("  collectgarbage('collect')\n  return 1e999", "sweep()"),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "non-finite number literal",
+            },
+        ),
+        (
+            "captured return",
+            zero_arg_source("  collectgarbage('collect')\n  return child", "sweep()"),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "one finite decimal return token",
+            },
+        ),
+        (
+            "call with an argument",
+            zero_arg_source(good_body, "sweep(1)"),
+            PlanErrorKind::WrongArity {
+                expected: 0,
+                actual: 1,
+            },
+        ),
+        (
+            "wrong callee binding",
+            zero_arg_source(good_body, "root()"),
+            PlanErrorKind::UnsupportedCall {
+                shape: "terminal call to the declared lexical function",
+            },
+        ),
+        (
+            "guest parameter",
+            format!(
+                "{ZERO_ARG_COLLECT_PREFIX}local function sweep(x)\n  collectgarbage('collect')\n  return 41\nend\nreturn sweep()\n"
+            ),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "local function",
+            },
+        ),
+        (
+            "vararg",
+            format!(
+                "{ZERO_ARG_COLLECT_PREFIX}local function sweep(...)\n  collectgarbage('collect')\n  return 41\nend\nreturn sweep()\n"
+            ),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "local function",
+            },
+        ),
+    ];
+
+    for (name, source, expected) in refusals {
+        let error = plan::seal_source(&source, &catalog())
+            .err()
+            .unwrap_or_else(|| panic!("{name}: the source was sealed"));
+        assert_eq!(error.phase, Phase::Plan, "{name}: {error}");
+        assert_eq!(error.kind, expected, "{name}: {error}");
+    }
+
+    // Seventeen visible caller tables exceed the frozen sixteen-slot packet.
+    let mut crowded = String::new();
+    for index in 0..17 {
+        crowded.push_str(&format!("local t{index} = {{}}\n"));
+    }
+    crowded.push_str("local function sweep()\n  collectgarbage('collect')\n  return 41\nend\nreturn sweep()\n");
+    let error = plan::seal_source(&crowded, &catalog())
+        .err()
+        .expect("seventeen roots must exceed the packet cap");
+    assert_eq!(error.phase, Phase::Plan, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::CapExceeded {
+            cap: "collection_roots",
+            used: 17,
+            limit: 16,
+        },
+        "{error}"
+    );
+}
+
+#[test]
+fn strict_zero_arg_collect_value_call_reproves_caller_roots_at_seal() {
+    let source = zero_arg_source(
+        "  collectgarbage('collect')\n  return 41",
+        "sweep()",
+    );
+    let unit = analyzed(&source);
+    plan::seal_source(&source, &catalog()).expect("control seals");
+
+    // Keep every shape and ledger gate: same root count, same call and site
+    // records. Replace the needed `mode` root with the expired `do` local.
+    let error = plan::zero_arg_collect::seal_with_stale_root(&unit, &catalog(), profile())
+        .expect_err("an expired binding must not stand in for a live root");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    let orphan = unit
+        .resolution()
+        .bindings
+        .iter()
+        .position(|binding| binding.name == b"orphan")
+        .expect("fixture orphan binding");
+    assert!(
+        matches!(error.kind, PlanErrorKind::RootNotLive { binding, .. } if binding == orphan),
+        "{error}"
+    );
+}

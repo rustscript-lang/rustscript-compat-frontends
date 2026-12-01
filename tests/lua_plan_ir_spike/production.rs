@@ -676,6 +676,123 @@ fn strict_file_executes_exact_weak_table_one_or_two() {
 }
 
 #[test]
+fn strict_zero_arg_collect_value_call_keeps_caller_roots() {
+    use super::{BuiltinOp, plan};
+    use vm::{OpCode, Value, VmStatus};
+
+    let source = "\
+local root = {}
+local child = {}
+root.child = child
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local orphan = {}
+  weak[1] = orphan
+end
+local function sweep()
+  collectgarbage('collect')
+  return 41
+end
+return sweep()
+";
+    let sealed = plan::seal_source(source, &super::catalog()).expect("zero-arg collect seals");
+    let collect_sites = sealed
+        .sites()
+        .iter()
+        .filter(|site| site.decision.op() == BuiltinOp::CollectGarbageCollect)
+        .collect::<Vec<_>>();
+    let [collect] = collect_sites.as_slice() else {
+        panic!("expected exactly one ordinary collection site");
+    };
+    let root_names = collect
+        .roots
+        .iter()
+        .map(|binding| sealed.bindings()[*binding].name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(root_names, ["root", "child", "weak", "mode"]);
+    assert_eq!(sealed.budget().bindings, 6);
+    assert_eq!(sealed.budget().call_sites, 3);
+    assert_eq!(sealed.budget().host_calls, 11);
+
+    // The proto has exactly one real child call. The ordinary collection is
+    // owned by the child region, not the caller.
+    let program = super::compile_source(source);
+    let regions = &program.function_regions;
+    assert_eq!(regions.len(), 2, "main and one child region");
+    let main = regions
+        .iter()
+        .find(|region| region.prototype_id.is_none())
+        .expect("main region");
+    let child = regions
+        .iter()
+        .find(|region| region.prototype_id.is_some())
+        .expect("child region");
+    let code = super::decode_vmbc(&program.code);
+    let callvalue = code
+        .iter()
+        .filter(|(_, op, _)| *op == OpCode::CallValue)
+        .collect::<Vec<_>>();
+    assert_eq!(callvalue.len(), 1, "exactly one real child call");
+    assert!(
+        main.start_ip <= callvalue[0].0 as u32 && callvalue[0].0 < main.end_ip as usize,
+        "the child call is a caller instruction"
+    );
+    let collect_index = super::import_index(&program, "lua_internal::collect");
+    let collections = code
+        .iter()
+        .filter(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == collect_index)
+        .collect::<Vec<_>>();
+    assert_eq!(collections.len(), 1, "exactly one ordinary collection");
+    assert!(
+        child.start_ip <= collections[0].0 as u32 && collections[0].0 < child.end_ip as usize,
+        "ordinary collection runs inside the child proto"
+    );
+
+    // Bind the production owner through the test crate's copy so its private
+    // heap state is observable. The source plugin stays the public production
+    // one, so planning and emission are the shipped path.
+    let bind_owner = |program: vm::Program, collection: crate::host_owner::Collection| {
+        let mut vm = vm::Vm::new(program);
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        crate::host_owner::install(&mut vm, collection).unwrap();
+        vm
+    };
+
+    let mut enabled = bind_owner(program.clone(), crate::host_owner::Collection::Enabled);
+    assert_eq!(enabled.run().unwrap(), VmStatus::Halted);
+    assert_eq!(enabled.stack(), &[Value::Float(41.0)]);
+    let (enabled_stats, enabled_meter, _) = crate::host_owner::snapshot(&mut enabled);
+    // One collection marked exactly the four caller tables: the rooted graph
+    // (root, strong child, weak owner and its mode) survived, while the
+    // independently weak-only orphan disappeared. Live nodes fell by one and
+    // the cleared weak entry left exactly two live edges.
+    assert_eq!(enabled_stats.collections, 1);
+    assert_eq!(enabled_stats.last_marked, 4);
+    assert_eq!(enabled_stats.peak_roots, 4);
+    assert_eq!(enabled_stats.live_nodes, 4);
+    assert_eq!(enabled_stats.live_edges, 2);
+    assert_eq!(enabled_meter.mark_passes, 1);
+    assert_eq!(enabled_meter.token_closes, 1);
+
+    let mut disabled = bind_owner(program, crate::host_owner::Collection::Disabled);
+    assert_eq!(disabled.run().unwrap(), VmStatus::Halted);
+    assert_eq!(disabled.stack(), &[Value::Float(41.0)]);
+    let (disabled_stats, disabled_meter, _) = crate::host_owner::snapshot(&mut disabled);
+    // With embedding collection disabled the weak marker is untouched and the
+    // orphan stays live; the guest value is unchanged.
+    assert_eq!(disabled_stats.collections, 0);
+    assert_eq!(disabled_stats.last_marked, 0);
+    assert_eq!(disabled_stats.live_nodes, 5);
+    assert_eq!(disabled_stats.live_edges, 3);
+    assert_eq!(disabled_meter.mark_passes, 0);
+}
+
+#[test]
 fn strict_hooks_refuse_compatibility_source_at_same_span() {
     // Multiplication is accepted by the compatibility frontend and refused by
     // both strict hooks, giving the span comparison a shared rejection.

@@ -795,6 +795,41 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_halts_after_zero_arg_collect_value_call() {
+        // A lexical zero-parameter local function collects once through the
+        // ordinary adapter and returns a finite decimal value. Its caller
+        // passes the currently visible caller tables as one internal roots
+        // packet, so the strong child edge survives while the independent
+        // weak-only orphan is swept. The terminal `return sweep()` is the
+        // complete guest result.
+        let source = "\
+local root = {}
+local child = {}
+root.child = child
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local orphan = {}
+  weak[1] = orphan
+end
+local function sweep()
+  collectgarbage('collect')
+  return 41
+end
+return sweep()
+";
+        let path = control_file("zero-arg-collect-value.lua", source.as_bytes());
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(41.0)]",
+        );
+    }
+
+    #[test]
     fn epoch_yield_does_not_qualify_as_a_halt() {
         let result = run_cli(|command| {
             command

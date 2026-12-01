@@ -22,6 +22,8 @@ mod number_read;
 pub(super) mod producer;
 #[path = "plan/userdata_callable.rs"]
 pub(super) mod userdata_callable;
+#[path = "plan/zero_arg_collect.rs"]
+pub(super) mod zero_arg_collect;
 
 /// Exact resolver declaration index. A plan binding, a use and a collection
 /// root all carry this identity; the planner never invents a second numbering.
@@ -1972,6 +1974,7 @@ pub(super) enum CallablePlan {
         userdata_callable::CallableResult,
         userdata_callable::FinalizerInstall,
     ),
+    ZeroArgCollect(zero_arg_collect::ZeroArgCollect),
 }
 
 #[derive(Debug)]
@@ -2106,6 +2109,9 @@ pub(super) fn seal_source(
     }
     if producer::has_producer_shape(&unit) {
         return producer::seal(&unit, catalog, profile);
+    }
+    if zero_arg_collect::has_shape(&unit) {
+        return zero_arg_collect::seal(&unit, catalog, profile);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -7214,6 +7220,9 @@ fn validate_sites_and_calls(
         }
         Some(CallablePlan::UserdataCompletion(plan, _) | CallablePlan::UserdataResult(plan, _)) => {
             plan.validate_calls(unit, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ZeroArgCollect(plan)) => {
+            plan.validate_calls(unit, draft, &mut referenced, profile)?;
         }
         Some(CallablePlan::UserdataFinalizer(plan, _, install)) => {
             plan.validate_calls(unit, draft, &mut referenced)?;

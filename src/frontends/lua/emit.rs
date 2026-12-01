@@ -14,6 +14,7 @@ use super::plan::producer::{Float, Located, Producer, Root, Terminal, Test};
 use super::plan::userdata_callable::{
     CallableResult, Completion, FinalizerInstall, NormalResult, UserdataCallable, UserdataOperand,
 };
+use super::plan::zero_arg_collect::ZeroArgCollect;
 use vm::{
     AssignmentKind, Expr, FrontendIr, HostImportSchema, HostTypeSchema, LocalIrBuilder, LocalSlot,
     Stmt, TypeSchema, ValueType,
@@ -77,6 +78,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::UserdataFinalizer(plan, result, install)) => {
             emitter.emit_userdata_callable(plan, UserdataExit::Finalizer(result, install))
         }
+        Some(CallablePlan::ZeroArgCollect(plan)) => emitter.emit_zero_arg_collect(plan),
         None => emitter.finish(),
     }
 }
@@ -725,6 +727,91 @@ impl<'a> Emitter<'a> {
         decl.arg_schemas = vec![Some(TypeSchema::Float)];
         decl.return_type = return_type;
         decl.return_schema = Some(return_schema);
+        ir.function_impls.insert(index, implementation);
+        Ok(ir)
+    }
+
+    fn emit_zero_arg_collect(mut self, plan: &ZeroArgCollect) -> Result<FrontendIr, EmitError> {
+        let line = self.line(plan.declaration)?;
+        const NAME: &str = "__strict_zero_arg_collect";
+        self.builder
+            .declare_function(NAME, Some(1))
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let index = self
+            .builder
+            .function_index(NAME)
+            .ok_or_else(|| EmitError::Builder(NAME.into()))?;
+        let array_schema = TypeSchema::Array(Box::new(TypeSchema::Unknown));
+
+        // The caller keeps its lexical function binding and packs the exact
+        // visible caller table slots into one internal array argument.
+        let lexical = self.declare_slot(plan.lexical)?;
+        self.stmts
+            .push(bind(lexical, None, Expr::FunctionRef(index, vec![]), line));
+        let roots_slot = self
+            .builder
+            .alloc_local_named("$lua.collect.roots")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let roots = plan
+            .roots
+            .iter()
+            .map(|binding| Ok(Expr::Var(self.binding_slot(*binding)?)))
+            .collect::<Result<Vec<_>, EmitError>>()?;
+        self.stmts.push(bind(
+            roots_slot,
+            Some(array_schema.clone()),
+            pack_array(roots),
+            line,
+        ));
+        self.instructions += 2;
+
+        // A genuine Core child call through the lexical binding. The child's
+        // one parameter is the checked roots packet; its result is the finite
+        // Float the guest observes.
+        let result_slot = self
+            .builder
+            .alloc_local_named("$lua.collect.value")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        self.stmts.push(bind(
+            result_slot,
+            Some(TypeSchema::Float),
+            Expr::LocalCall(lexical, vec![], vec![Expr::Var(roots_slot)], None),
+            line,
+        ));
+        let finish = self.call_expr(self.call(plan.finish)?, vec![Expr::Var(result_slot)], None)?;
+        self.stmts.push(Stmt::Expr {
+            expr: finish,
+            line: self.line(plan.finish_span)?,
+        });
+        self.instructions += 2;
+
+        // The child-owned body: ordinary collection on the packet directly,
+        // then the finite decimal value.
+        let param = self
+            .builder
+            .alloc_local_named("$lua.collect.roots.param")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let discard = self
+            .builder
+            .alloc_local_named("$lua.collect.discard")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let collect_line = self.line(plan.collect_span)?;
+        let collect =
+            self.call_expr(self.call(plan.collect_call)?, vec![Expr::Var(param)], None)?;
+        let implementation = FunctionImpl {
+            param_slots: vec![param],
+            capture_copies: vec![],
+            body_stmts: vec![bind(discard, None, collect, collect_line)],
+            body_expr: Expr::Float(plan.value),
+            body_expr_line: self.line(plan.value_span)?,
+        };
+        self.instructions += 1;
+
+        let mut ir = self.finish()?;
+        let decl = &mut ir.functions[index as usize];
+        decl.arg_schemas = vec![Some(array_schema)];
+        decl.return_type = ValueType::Float;
+        decl.return_schema = Some(TypeSchema::Float);
         ir.function_impls.insert(index, implementation);
         Ok(ir)
     }
