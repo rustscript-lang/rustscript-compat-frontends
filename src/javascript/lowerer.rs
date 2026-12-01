@@ -275,6 +275,8 @@ pub(super) struct Lowerer<'a> {
     /// Only lexically direct one-actual sites select this private helper.
     pub(super) range_error_one_used: std::cell::Cell<bool>,
     helper_range_error_one: Option<u16>,
+    pub(super) syntax_error_one_used: std::cell::Cell<bool>,
+    helper_syntax_error_one: Option<u16>,
     pub(super) optional_errors_used: std::cell::Cell<u8>,
     utf16_bridge: Option<super::prelude::utf16_bridge::Entries>,
     uri_call: Option<u16>,
@@ -5088,7 +5090,8 @@ impl Lowerer<'_> {
             && let ast::Expr::Ident(ident) = Self::unwrap_parens(callee)
             && matches!(reference::resolve(self, ident.sym.as_str()), reference::NameHit::BuiltinOptionalError(_))
         {
-            // Callee and supported literal actuals were capability-checked above.
+            // Validation already checked the callee and actuals, including
+            // nonliteral actuals on the direct SyntaxError route.
             return Ok(Self::capability_only_read());
         }
         // A discarded `obj[key](...)` callee has its prepared Reference
@@ -5280,6 +5283,9 @@ impl Lowerer<'_> {
         })?;
         let completed = if reference::direct_range_error_one(self, call, None) {
             let helper = self.helper_range_error_one.expect("direct RangeError helper");
+            Self::guest_call(helper, vec![Expr::Var(carrier), Expr::Var(vector)])
+        } else if reference::direct_syntax_error_one(self, call, None) {
+            let helper = self.helper_syntax_error_one.expect("direct SyntaxError helper");
             Self::guest_call(helper, vec![Expr::Var(carrier), Expr::Var(vector)])
         } else if let Some((helper, mode)) = construct {
             Self::guest_call(helper, vec![
@@ -5959,7 +5965,8 @@ impl Lowerer<'_> {
             }
             reference::ConstructRoute::Error => self.lower_new_error(construct),
             reference::ConstructRoute::TypeErrorOne { call }
-            | reference::ConstructRoute::RangeErrorOne { call } => {
+            | reference::ConstructRoute::RangeErrorOne { call }
+            | reference::ConstructRoute::SyntaxErrorOne { call } => {
                 let mut result = self.lower_call_expr(&call, CallResultRooting::Temporary)?;
                 result.kind = Kind::Object;
                 Ok(result)
@@ -7384,6 +7391,8 @@ helper_construct: None,
         range_error_used: std::cell::Cell::new(false),
         range_error_one_used: std::cell::Cell::new(false),
         helper_range_error_one: None,
+        syntax_error_one_used: std::cell::Cell::new(false),
+        helper_syntax_error_one: None,
         optional_errors_used: std::cell::Cell::new(0),
         utf16_bridge: None,
         uri_call: None,
@@ -7909,6 +7918,8 @@ helper_construct: None,
         range_error_used: std::cell::Cell::new(false),
         range_error_one_used: std::cell::Cell::new(false),
         helper_range_error_one: None,
+        syntax_error_one_used: std::cell::Cell::new(false),
+        helper_syntax_error_one: None,
         optional_errors_used: std::cell::Cell::new(0),
         utf16_bridge: None,
         uri_call: None,
@@ -8319,12 +8330,23 @@ helper_construct: None,
             lower.arguments_string_key = Some(helper);
         }
         if lower.range_error_one_used.get() {
-            lower.helper_range_error_one = Some(super::prelude::values::append_range_error_one(
+            lower.helper_range_error_one = Some(super::prelude::values::append_direct_text_error(
                 &mut lower,
                 &mut base_ir,
                 &carrier_schema,
                 probe_span,
                 &mut statements,
+                super::prelude::values::DirectTextError::Range,
+            )?);
+        }
+        if lower.syntax_error_one_used.get() {
+            lower.helper_syntax_error_one = Some(super::prelude::values::append_direct_text_error(
+                &mut lower,
+                &mut base_ir,
+                &carrier_schema,
+                probe_span,
+                &mut statements,
+                super::prelude::values::DirectTextError::Syntax,
             )?);
         }
         let runtime_start = heap_emitters::fresh_index(&lower, &base_ir, probe_span)?;
@@ -9363,6 +9385,11 @@ mod type_error_kind_tests {
     #[test]
     fn range_error_string_new_binding_kind() {
         assert_error_string_binding_kinds("function f(){var constructed=new RangeError('x'); var called=RangeError('x'); var zero=new RangeError(); return constructed;} f();");
+    }
+
+    #[test]
+    fn syntax_error_string_new_binding_kind() {
+        assert_error_string_binding_kinds("function f(){var constructed=new SyntaxError('new'); var called=SyntaxError('call'); var zero=new SyntaxError(); return constructed;} f();");
     }
 
     fn assert_error_string_binding_kinds(source: &str) {

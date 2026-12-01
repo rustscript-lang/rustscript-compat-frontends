@@ -1603,6 +1603,27 @@ fn helper_heap_history_native_warm64() {
 // the source is production; only the trailing readback is fixture IR.
 
 #[test]
+fn syntax_error_message_survives_real_collection() {
+    let run = |pressure| {
+        let source = format!(
+            "function build(s){{return SyntaxError(s);}}var e=build('pre'+'ssure');\
+             var i=0;while(i<{pressure}){{({{a:1}});i++;}}var ok=e.message==='pressure';"
+        );
+        let (values, gc, _, _) = heap_readback_run(&source, vec!["ok".into()]);
+        let [Value::Map(fields)] = values.as_slice() else {
+            panic!("expected one boxed Boolean, got {values:?}");
+        };
+        assert_eq!(fields.get(&Value::string("tag")), Some(&Value::Int(2)));
+        assert_eq!(fields.get(&Value::string("flag")), Some(&Value::Bool(true)));
+        gc
+    };
+    let control = run(0);
+    let pressure = run(20);
+    assert!(pressure > control, "control GC={control}, pressure GC={pressure}");
+    eprintln!("SYNTAX_ERROR_MESSAGE_GC control={control} pressure={pressure}");
+}
+
+#[test]
 fn array_computed_string_key_retains_captured_receiver_across_collection() {
     let baseline = "function pressure(){var i=0;while(i<20){({a:1});i++;}}var a=[1,2];var key='hasOwnProperty';var ok=a[(a=[],key)]('1');var rebound=a.length===0;";
     let pressure = "function pressure(){var i=0;while(i<20){({a:1});i++;}}var a=[1,2];var key='hasOwnProperty';var ok=a[(a=[],pressure(),key)]('1');var rebound=a.length===0;";
@@ -3897,6 +3918,16 @@ fn range_error_one_physical_preflight_keeps_root_capacity() {
         heap_end: 65066,
     };
     error_preflight_keeps_root_capacity(&PLUGIN, "try { RangeError('x'); } catch (e) { 42; }");
+}
+
+#[test]
+fn syntax_error_one_physical_preflight_keeps_root_capacity() {
+    static PLUGIN: ErrorPreflightPlugin = ErrorPreflightPlugin {
+        helper: "__compat_es5_syntax_error_one",
+        budget: 471,
+        heap_end: 65066,
+    };
+    error_preflight_keeps_root_capacity(&PLUGIN, "try { SyntaxError('x'); } catch (e) { 42; }");
 }
 
 fn error_preflight_keeps_root_capacity(plugin: &'static ErrorPreflightPlugin, source: &str) {

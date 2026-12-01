@@ -5437,12 +5437,88 @@ fn micro_public_syntax_error_prototype_name() {
 fn micro_public_syntax_error_construction() {
     guest_flag(r#"var p = SyntaxError.prototype;
 var a = SyntaxError(); var b = new SyntaxError(); var c = SyntaxError("x"); var d = new SyntaxError("x");
-var ok = Object.getPrototypeOf(a) === p && Object.getPrototypeOf(b) === p;
-ok = ok && Object.getPrototypeOf(c) === p && Object.getPrototypeOf(d) === p;
-ok = ok && !a.hasOwnProperty("message") && !b.hasOwnProperty("message");
-ok = ok && !c.hasOwnProperty("message") && !d.hasOwnProperty("message");
-ok = ok && Object.getPrototypeOf(p) === Object.getPrototypeOf(new Error("boom"));
-ok && a !== b && c !== d;"#);
+if (Object.getPrototypeOf(a) !== p || Object.getPrototypeOf(b) !== p) throw 'zero prototype';
+if (Object.getPrototypeOf(c) !== p || Object.getPrototypeOf(d) !== p) throw 'direct prototype';
+if (a.hasOwnProperty('message') || b.hasOwnProperty('message')) throw 'zero own message';
+if (c.hasOwnProperty('message') || d.hasOwnProperty('message')) throw 'direct own message';
+if (c.hasOwnProperty('name') || d.hasOwnProperty('name')) throw 'direct own name';
+if (Object.getPrototypeOf(p) !== Object.getPrototypeOf(new Error('boom'))) throw 'base prototype';
+if (a === b || c === d || a === c || b === d) throw 'identity';
+if (c.message !== 'x' || d.message !== 'x') throw 'direct message';
+c.name === 'SyntaxError' && d.name === 'SyntaxError';"#);
+}
+
+#[test]
+fn micro_public_syntax_error_direct_string_call() {
+    guest_flag(r#"SyntaxError("call").message === "call";"#);
+}
+
+#[test]
+fn micro_public_syntax_error_direct_string_new() {
+    guest_flag(r#"new SyntaxError("new").message === "new";"#);
+}
+
+#[test]
+fn micro_public_syntax_error_actuals() {
+    guest_flag(r#"
+var count = 0;
+var e = (SyntaxError)((count = count + 1, '\x00\uD800'));
+if (e.message !== '\u0000\uD800') throw 'call UTF-16';
+if (e.toString() !== 'SyntaxError: \u0000\uD800') throw 'formatting';
+function pass(x) { return x; }
+var n = new (SyntaxError)(pass((count = count + 1, '')));
+if (n.message !== '') throw 'dynamic empty String';
+if (count !== 2) throw 'actual evaluation count';
+var token = {};
+function abrupt(x) { throw x; }
+try { e = SyntaxError(abrupt(token)); } catch (x) {
+    if (x !== token) throw 'call exception identity';
+    count = count + 10;
+}
+try { n = new SyntaxError(abrupt(token)); } catch (y) {
+    if (y !== token) throw 'construct exception identity';
+    count = count + 100;
+}
+if (e.message !== '\x00\uD800' || n.message !== '') throw 'assignment completed';
+count === 112;"#);
+}
+
+#[test]
+fn micro_public_syntax_error_dynamic_non_string() {
+    guest_flag(r#"
+function pass(x) { return x; }
+var input = {toString: function () { throw 'converted'; }, valueOf: function () { throw 'converted'; }};
+var ok = 0;
+try { SyntaxError(pass(input)); } catch (e) {
+    if (Object.getPrototypeOf(e) !== TypeError.prototype || e.message !== '') throw 'call error';
+    ok = ok + 1;
+}
+try { new SyntaxError(pass(42)); } catch (e) {
+    if (Object.getPrototypeOf(e) !== TypeError.prototype || e.message !== '') throw 'construct error';
+    ok = ok + 1;
+}
+ok === 2;"#);
+}
+
+#[test]
+fn micro_public_syntax_error_indirect_dispatch_unchanged() {
+    guest_flag(r#"
+var alias = SyntaxError;
+if (SyntaxError('live').message !== 'live') throw 'direct';
+if (alias('x').message !== '') throw 'alias';
+if (SyntaxError.call(null).message !== '') throw 'call without message';
+var rejected = false;
+try { SyntaxError.call(null, 'x'); } catch (err) {
+    rejected = Object.getPrototypeOf(err) === TypeError.prototype && err.message === '';
+}
+if (!rejected) throw 'call with extra actual';
+rejected = false;
+try { new alias('x'); } catch (err) {
+    rejected = Object.getPrototypeOf(err) === TypeError.prototype && err.message === '';
+}
+if (!rejected) throw 'alias constructor';
+var e = EvalError('x');
+e.message === '' && !e.hasOwnProperty('message');"#);
 }
 
 #[test]

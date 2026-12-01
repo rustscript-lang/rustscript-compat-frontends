@@ -844,10 +844,19 @@ pub(super) fn text_error(
     e: &mut Emit<'_, '_>, text: u16, range: bool, out: u16,
     frame: u16, entry: i64, body: &mut Vec<S>,
 ) -> Result<(), ParseError> {
+    let constructor = range.then(|| range_error_constructor_root(e.lower));
+    text_error_with_constructor(e, text, constructor, out, frame, entry, body)
+}
+
+/// A constructor root requests the checked public prototype; `None` keeps
+/// the private TypeError prototype root used by existing producers.
+pub(super) fn text_error_with_constructor(
+    e: &mut Emit<'_, '_>, text: u16, constructor: Option<i64>, out: u16,
+    frame: u16, entry: i64, body: &mut Vec<S>,
+) -> Result<(), ParseError> {
     let intrinsic = e.lower.intrinsics.expect("intrinsics");
     let c = var(e.carrier);
-    let proto = if range {
-        let ctor = range_error_constructor_root(e.lower);
+    let proto = if let Some(ctor) = constructor {
         var(checked_error_prototype(e, intrinsic.root, ctor, body)?)
     } else {
         call(intrinsic.root, vec![c.clone(), int(3)])
@@ -6279,6 +6288,24 @@ mod budget_tests {
             assert_eq!(both, (5502, 175, 24));
             assert_eq!(shadowed, base);
             assert_eq!(dead, dead_control);
+        });
+    }
+
+    #[test]
+    fn syntax_error_one_budget() {
+        heritage_buffer_budget(|measure, _| {
+            let views = "ArrayBuffer; Uint8Array; Int8Array; Uint8ClampedArray; Int16Array; Uint16Array; Int32Array; Uint32Array; Float32Array; Float64Array;";
+            let m = |tail| measure(&format!("{views}\n{tail}"));
+            let call = m("SyntaxError('direct');");
+            let construct = m("new SyntaxError('direct');");
+            let dead = m("function f() { return 1; SyntaxError('dead'); new SyntaxError('dead'); }");
+            let dead_control = m("function f() { return 1; }");
+            let shadowed = m("var SyntaxError = 1; SyntaxError;");
+            eprintln!("SYNTAX_ERROR_ONE_BUDGET call={call:?} new={construct:?} dead={dead:?} dead_control={dead_control:?} shadowed={shadowed:?}");
+            assert_eq!(call, (5439, 172, 23));
+            assert_eq!(construct, call);
+            assert_eq!(dead, dead_control);
+            assert_eq!(shadowed, m(""));
         });
     }
 

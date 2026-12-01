@@ -256,21 +256,40 @@ pub(crate) fn append_string_equality(
     Ok(index)
 }
 
-/// The one-actual direct RangeError route is not a guest dispatch code.
-pub(crate) fn append_range_error_one(
+pub(crate) enum DirectTextError {
+    Range,
+    Syntax,
+}
+
+/// The one-actual direct Error routes do not use guest dispatch codes.
+pub(crate) fn append_direct_text_error(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
     carrier_schema: &TypeSchema,
     span: swc_common::Span,
     statements: &mut Vec<Stmt>,
+    kind: DirectTextError,
 ) -> Result<u16, ParseError> {
+    use super::intrinsics::{OptionalError, range_error_constructor_root, text_error_with_constructor};
     use super::object::*;
 
     let index = fresh_index(lower, ir, span)?;
     let carrier = lower.slot(span)?;
     let args = lower.slot(span)?;
     let heap = lower.heap_ref(span)?.helpers;
-    let range_error = lower.intrinsics.expect("intrinsics").range_error.expect("RangeError allocator");
+    let intrinsic = lower.intrinsics.expect("intrinsics");
+    let (name, constructor, rejection) = match kind {
+        DirectTextError::Range => (
+            "__compat_es5_range_error_one",
+            range_error_constructor_root(lower),
+            call(intrinsic.range_error.expect("RangeError allocator"), vec![var(carrier), int(0)]),
+        ),
+        DirectTextError::Syntax => (
+            "__compat_es5_syntax_error_one",
+            OptionalError::Syntax.constructor_root(lower),
+            call(intrinsic.type_error, vec![var(carrier)]),
+        ),
+    };
     let mut e = Emit::new(lower, span, carrier)?;
     let line = e.line;
     let source_span = e.lower.ir_span(span);
@@ -282,11 +301,7 @@ pub(crate) fn append_range_error_one(
     let error = e.boxed()?;
     let frame = e.integer()?;
     let args_ref = || Expr::Borrow(Box::new(var(args)));
-    let rejected = assign(
-        out,
-        value::result_err(call(range_error, vec![var(carrier), int(0)]), source_span),
-        line,
-    );
+    let rejected = assign(out, value::result_err(rejection, source_span), line);
     // The invocation tail roots the evaluated actual across root_enter.
     // Check before opening the frame: a fatal cannot execute root_leave.
     let mut string_arm = vec![
@@ -300,7 +315,7 @@ pub(crate) fn append_range_error_one(
         assign(frame, call(heap.root_enter, vec![var(carrier), int(2)]), line),
         e.root(var(frame), int(0), var(message))?,
     ];
-    super::intrinsics::text_error(&mut e, message, true, error, frame, 1, &mut string_arm)?;
+    text_error_with_constructor(&mut e, message, Some(constructor), error, frame, 1, &mut string_arm)?;
     string_arm.push(assign(
         out,
         value::result_ok(value::completion_return(var(error)), source_span),
@@ -319,7 +334,7 @@ pub(crate) fn append_range_error_one(
     declare(
         ir,
         statements,
-        "__compat_es5_range_error_one",
+        name,
         index,
         vec![carrier, args],
         vec![carrier_schema.clone(), TypeSchema::Array(Box::new(value::schema()))],

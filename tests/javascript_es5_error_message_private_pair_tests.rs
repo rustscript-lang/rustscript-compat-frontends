@@ -236,13 +236,16 @@ cases! {
     callback_not_callable: "", "[1].map(1);", "TypeError", "not a function", INHERITED, &PRESENT;
     callback_empty_reduce: "var cb=function(){throw 42;};", "[].reduce(cb);", "TypeError", "empty array", INHERITED, &PRESENT;
     callback_mutates_length: "var id=function(x){return x;}; var a=id([4,5]); var count={owner:a,valueOf:function(){'use strict';this.owner.push(6);return 1;}};", "a.splice(0,count,9);", "TypeError", "array length was modified", INHERITED, &PRESENT;
-    json_bad_number: "", "JSON.parse('1e+');", "SyntaxError", "invalid number literal", "if (!caught.hasOwnProperty('name')) throw 'missing own name'; if (Object.getPrototypeOf(caught) !== Object.getPrototypeOf(TypeError.prototype)) throw 'wrong prototype';", &PRESENT;
-    json_bad_token: "", "JSON.parse('nul');", "SyntaxError", "unexpected character", "if (!caught.hasOwnProperty('name')) throw 'missing own row';", &PRESENT;
+    json_bad_number: "SyntaxError('public');", "JSON.parse('1e+');", "SyntaxError", "invalid number literal", "if (!caught.hasOwnProperty('name')) throw 'missing own name'; if (Object.getPrototypeOf(caught) !== Object.getPrototypeOf(TypeError.prototype)) throw 'wrong prototype';", &PRESENT;
+    json_bad_token: "new SyntaxError('public');", "JSON.parse('nul');", "SyntaxError", "unexpected character", "if (!caught.hasOwnProperty('name')) throw 'missing own row'; if (Object.getPrototypeOf(caught) !== Object.getPrototypeOf(TypeError.prototype)) throw 'wrong prototype';", &PRESENT;
     constructed_error: "var original = new Error(\"boom\");", "throw original;", "Error", "boom", "if (caught !== original) throw 'wrong identity'; if (Object.getPrototypeOf(caught) !== Object.getPrototypeOf(TypeError.prototype)) throw 'wrong prototype'; if (caught.toString() !== 'Error: boom') throw 'wrong formatting';", &PRESENT;
     empty_type_error: "", "throw new TypeError();", "TypeError", "", "if (Object.getPrototypeOf(caught) !== TypeError.prototype) throw 'wrong prototype';", &EMPTY_STRING;
     empty_range_error: "", "throw new RangeError();", "RangeError", "", "if (Object.getPrototypeOf(caught) !== RangeError.prototype) throw 'wrong prototype';", &EMPTY_STRING;
     range_error_string_private_pair: "", "throw RangeError('direct');", "RangeError", "direct", "if (Object.getPrototypeOf(caught) !== RangeError.prototype) throw 'wrong prototype';", &PRESENT;
     range_error_empty_string_private_pair: "", "throw new RangeError('');", "RangeError", "", "if (Object.getPrototypeOf(caught) !== RangeError.prototype) throw 'wrong prototype';", &EMPTY_STRING;
+    syntax_error_string_private_pair: "", "throw SyntaxError('direct');", "SyntaxError", "direct", "if (Object.getPrototypeOf(caught) !== SyntaxError.prototype) throw 'wrong prototype';", &PRESENT;
+    syntax_error_empty_string_private_pair: "", "throw new SyntaxError('');", "SyntaxError", "", "if (Object.getPrototypeOf(caught) !== SyntaxError.prototype) throw 'wrong prototype';", &EMPTY_STRING;
+    syntax_error_zero_args_private_pair: "", "throw new SyntaxError();", "SyntaxError", "", "if (Object.getPrototypeOf(caught) !== SyntaxError.prototype) throw 'wrong prototype';", &ABSENT;
     empty_optional_error: "", "throw new EvalError();", "EvalError", "", INHERITED, &ABSENT;
     empty_uri_adapter_error: "", "decodeURIComponent('%');", "URIError", "", INHERITED, &ABSENT;
 }
