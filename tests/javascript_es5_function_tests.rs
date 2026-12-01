@@ -598,6 +598,21 @@ fn helper_completion_has_value(source: &str) -> Value {
     registry
         .allow_builtin("math::floor")
         .expect("math::floor should be allow-listable");
+    // The completion observer's realm helpers call these builtins directly.
+    // Allow exactly the compiled artifact's `Call` requests instead of
+    // widening the registry floor.
+    registry
+        .allow_builtin("bytes::from_utf8")
+        .expect("helper realm strings should be allow-listable");
+    registry
+        .allow_builtin("math::is_finite")
+        .expect("helper numeric guard should be allow-listable");
+    registry
+        .allow_builtin("math::trunc")
+        .expect("helper numeric guard should be allow-listable");
+    registry
+        .allow_builtin("math::powf")
+        .expect("helper numeric guard should be allow-listable");
     registry
         .bind_vm_cached(&mut machine)
         .expect("production adapters should bind to this VM");
@@ -657,27 +672,37 @@ fn p0_source_new_expression_constructs_and_returns_the_instance() {
 
 #[test]
 fn p0_source_unimplemented_shapes_reject_precisely() {
-    for source in [
-        "var f=function(){return this;};f();",
-        "var f=function named(){\"use strict\";return;};f();",
-        "var x=1;var f=function(){\"use strict\";return x;};f();",
-        "var obj={m:1};obj.m=2;",
+    // Each remaining shape has its own frontend refusal; pin that exact
+    // diagnostic instead of accepting any capability-looking message.
+    for (source, expected) in [
+        (
+            "var f=function(){return this;};f();",
+            "P0 non-strict functions reject own this observations",
+        ),
+        (
+            "var f=function named(){\"use strict\";return;};f();",
+            "P0 source functions admit only anonymous function expressions",
+        ),
+        (
+            "var x=1;var f=function(){\"use strict\";return x;};f();",
+            "P4 free-variable capture of 'x' is outside this closed subset",
+        ),
     ] {
         let diagnostic = helper_rejection(source);
         assert!(
-            diagnostic.contains("P0")
-                || diagnostic.contains("p0")
-                || diagnostic.contains("strict")
-                || diagnostic.contains("parameter")
-                || diagnostic.contains("anonymous")
-                || diagnostic.contains("free")
-                || diagnostic.contains("unknown")
-                || diagnostic.contains("assignment")
-                || diagnostic.contains("call")
-                || diagnostic.contains("reject"),
-            "rejection must be a precise capability diagnostic, got {diagnostic} for {source:?}"
+            diagnostic.contains(expected),
+            "rejection must report {expected:?}, got {diagnostic} for {source:?}"
         );
     }
+}
+
+#[test]
+fn p0_source_ordinary_object_member_assignment_reads_back_number() {
+    // `obj.m=2` on an ordinary member is an admitted shape now; the
+    // interpreter must actually perform the put and read the number back.
+    let (mut machine, _) = function_vm("var obj={m:1};obj.m=2;obj.m;", false);
+    assert_eq!(unboxed_number(&mut machine), Value::Float(2.0));
+    assert!(!machine.jit_config().enabled);
 }
 
 fn unboxed_number(machine: &mut Vm) -> Value {
@@ -2816,8 +2841,12 @@ fn regexp_test_inventory_returns_true() {
 }
 
 #[test]
-fn sparse_array_inventory_length_returns_three() {
-    let source = "[1,,3].length;";
+fn dense_array_inventory_length_returns_three() {
+    // Dense-array length through the production compile/interpret entry. The
+    // frontend admits `.length` on a dense-array binding; the bare literal
+    // form is not part of this frontend's executed inventory (its sparse
+    // sibling below pins the literal parse refusal).
+    let source = "var a=[1,2,3];a.length;";
     let mut machine = pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(source)
         .unwrap_or_else(|error| panic!("production compilation refused; guest_invocations=0 source={source:?} error={error:?}"));
     machine.set_jit_config(vm::JitConfig { enabled: false, ..*machine.jit_config() });
@@ -2829,6 +2858,28 @@ fn sparse_array_inventory_length_returns_three() {
     };
     assert_eq!(fields.get(&Value::string("tag")), Some(&Value::Int(3)));
     assert_eq!(fields.get(&Value::string("number")), Some(&Value::Float(3.0)));
+}
+
+#[test]
+fn sparse_array_literal_holes_are_refused() {
+    // The Micro oracle rejects `[1,,3].length;` as a syntax error; the
+    // production frontend must refuse the hole at parse time, spanning
+    // UTF-8 bytes 0..6 of the source, before any VM exists.
+    let source = "[1,,3].length;";
+    match pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(source) {
+        Ok(_) => panic!("sparse array literal must be refused, source={source:?}"),
+        Err(error) => {
+            let diagnostic = format!("{error:?}");
+            assert!(
+                diagnostic.contains("P0 dense arrays reject holes"),
+                "expected the precise hole refusal, got {diagnostic}"
+            );
+            assert!(
+                diagnostic.contains("lo: 0, hi: 6"),
+                "expected the refusal to span UTF-8 bytes 0..6, got {diagnostic}"
+            );
+        }
+    }
 }
 
 #[test]
