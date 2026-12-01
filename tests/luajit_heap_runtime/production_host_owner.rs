@@ -2308,6 +2308,100 @@ fn fill_resource_table(host: &mut HostContext<'_>, target: usize) {
     assert_eq!(host.resource_count(), target);
 }
 
+/// Exact sampling of the setup graph in one VM. Every figure is the heap's own
+/// (slot, generation) pair for the named table or the raw stored value, so a
+/// later comparison holds identities instead of reassembling them from counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WeakGraphWitness {
+    tables: [(u32, u32); 6],
+    roots: Vec<Option<(u32, u32)>>,
+    strong_link: (u32, u32),
+    weak_a: (u32, u32),
+    weak_orphan: (u32, u32),
+    weak_metatable: (u32, u32),
+    weak_mode: Vec<u8>,
+}
+
+/// Reads one named field as a live issued table. A missing field is a panic:
+/// the sample must exist, not be inferred from absence.
+fn issued_table_at(heap: &LuaHeap, from: TableRef, field: &str) -> TableRef {
+    let value = heap
+        .named_value(from, field)
+        .expect("the sampled field is readable");
+    assert!(
+        !matches!(value, Value::Null),
+        "the sampled field {field} must exist"
+    );
+    match heap.guest_class(&value) {
+        GuestClass::Table(table) => table,
+        _ => panic!("the sampled field {field} does not hold an issued table"),
+    }
+}
+
+/// Samples the strong link, both weak value edges, the weak metatable, its raw
+/// `__mode` bytes, the rooted frame, and all six table identities. Each edge is
+/// checked against its named table here, so a later equality compares exact
+/// slot/generation pairs rather than bare presence.
+fn sample_graph(host: &mut HostContext<'_>, tables: [TableRef; 6]) -> WeakGraphWitness {
+    let [_, a, b, weak, meta, orphan] = tables;
+    let roots = heap::top_frame_tables(host)
+        .expect("the root frame is readable")
+        .into_iter()
+        .map(|root| root.map(|table| (table.slot(), table.generation())))
+        .collect();
+    heap::with_heap(host, |heap| {
+        let link = issued_table_at(heap, a, "link");
+        let weak_a = issued_table_at(heap, weak, "a");
+        let weak_orphan = issued_table_at(heap, weak, "orphan");
+        let metatable = heap
+            .metatable(weak)?
+            .expect("the weak table keeps its metatable");
+        let Value::String(mode) = heap.named_value(metatable, "__mode")? else {
+            panic!("the weak metatable stores a raw string __mode");
+        };
+        assert_eq!(
+            (link.slot(), link.generation()),
+            (b.slot(), b.generation()),
+            "the strong link names the exact second link node"
+        );
+        assert_eq!(
+            (weak_a.slot(), weak_a.generation()),
+            (a.slot(), a.generation()),
+            "weak.a names the exact first link node"
+        );
+        assert_eq!(
+            (weak_orphan.slot(), weak_orphan.generation()),
+            (orphan.slot(), orphan.generation()),
+            "weak.orphan names the exact weak-only node"
+        );
+        assert_eq!(
+            (metatable.slot(), metatable.generation()),
+            (meta.slot(), meta.generation()),
+            "the weak table keeps the exact metatable identity"
+        );
+        assert_eq!(
+            mode.as_bytes(),
+            &b"v"[..],
+            "the metatable stores raw __mode bytes for a value-weak table"
+        );
+        Ok(WeakGraphWitness {
+            tables: tables.map(|table| (table.slot(), table.generation())),
+            roots,
+            strong_link: (link.slot(), link.generation()),
+            weak_a: (weak_a.slot(), weak_a.generation()),
+            weak_orphan: (weak_orphan.slot(), weak_orphan.generation()),
+            weak_metatable: (metatable.slot(), metatable.generation()),
+            weak_mode: mode.as_bytes().to_vec(),
+        })
+    })
+    .expect("the setup graph is readable")
+}
+
+/// The six setup tables in the order the witness names them.
+fn pause_tables(arm: &NewTableGrayPause) -> [TableRef; 6] {
+    [arm.target, arm.a, arm.b, arm.weak, arm.meta, arm.orphan]
+}
+
 /// One isomorphic arm paused before the production `NewTable` dispatch.
 ///
 /// The setup program is Core bytecode built from the production host manifest
@@ -2332,6 +2426,8 @@ struct NewTableGrayPause {
     stats: HeapStats,
     resources: usize,
     result_local: Value,
+    graph: WeakGraphWitness,
+    gray_chain: Vec<(u32, u32)>,
 }
 
 /// Builds the strong-rooted graph with one independent weak object, leaves the
@@ -2372,7 +2468,7 @@ fn new_table_gray_pause() -> NewTableGrayPause {
     root_graph(&mut vm, &[target, a, weak], 3);
     let result_local = vm.locals()[6].clone();
 
-    let (tokens, spare, slot, generation, mark, work, stats, resources) = {
+    let (tokens, spare, slot, generation, mark, work, stats, resources, graph, gray_chain) = {
         let mut host = vm.host_context();
         let tokens = heap::with_heap(&mut host, |heap| {
             Ok([
@@ -2426,13 +2522,40 @@ fn new_table_gray_pause() -> NewTableGrayPause {
             !heap::saved_sweep_tail(&mut host).expect("tail query"),
             "pre-publication Gray has no Release tail"
         );
+        assert!(
+            gray.gray_len >= 2,
+            "the pause keeps at least two pending Gray items, got {}",
+            gray.gray_len
+        );
+        let gray_chain = heap::with_heap(&mut host, |heap| Ok(heap.saved_mark_gray_snapshot()))
+            .expect("the saved ordinary Gray chain is readable")
+            .expect("a saved mark keeps its ordinary Gray chain");
+        assert!(
+            gray_chain.len() >= 2,
+            "the sampled chain holds at least two links, got {gray_chain:?}"
+        );
+        let graph = sample_graph(&mut host, [target, a, b, weak, meta, orphan]);
+        // The first two sampled root reads are ordinary strong roots, so the
+        // LIFO puts them at the tail in reverse order. Checking that adjacency
+        // proves the chain covers order and links, not just a length or a head.
+        let roots = &graph.roots;
+        assert_eq!(
+            gray_chain.last(),
+            Some(&roots[0].expect("the first root is an exact table")),
+            "the first root read is the ordinary Gray tail"
+        );
+        assert_eq!(
+            &gray_chain[gray_chain.len() - 2],
+            &roots[1].expect("the second root is an exact table"),
+            "the second root read is the node before the tail"
+        );
 
         let work = heap::copy_scan_meter(&mut host).expect("mark meter");
         let stats = heap::stats(&mut host).expect("stats before registration");
         let resources = host.resource_count();
         assert!(resources < vm::resource::handle::DEFAULT_MAX_RESOURCES);
         (
-            tokens, spare, slot, generation, gray, work, stats, resources,
+            tokens, spare, slot, generation, gray, work, stats, resources, graph, gray_chain,
         )
     };
 
@@ -2453,6 +2576,8 @@ fn new_table_gray_pause() -> NewTableGrayPause {
         stats,
         resources,
         result_local,
+        graph,
+        gray_chain,
     }
 }
 
@@ -2485,6 +2610,14 @@ fn assert_conflicting_gray_pause_isomorphic(
         "the same setup token count"
     );
     assert_eq!(accepted.mark, refused.mark, "the same saved Gray cursor");
+    assert_eq!(
+        accepted.gray_chain, refused.gray_chain,
+        "the same ordered ordinary Gray chain"
+    );
+    assert_eq!(
+        accepted.graph, refused.graph,
+        "the same strong edge, weak value edges, weak metatable, __mode bytes, roots, and table identities"
+    );
     assert_eq!(
         accepted.result_local, refused.result_local,
         "the same empty destination local"
@@ -2528,6 +2661,7 @@ fn new_table_rolls_back_resource_registration_failure_with_saved_gray_work() {
     );
 
     {
+        let setup_tables = pause_tables(&refused);
         let mut host = refused.vm.host_context();
         let after = heap::stats(&mut host).expect("stats after the refusal");
         assert_eq!(
@@ -2569,57 +2703,46 @@ fn new_table_rolls_back_resource_registration_failure_with_saved_gray_work() {
             "the rollback does not publish a Release tail"
         );
 
-        let tokens_after = graph_tokens(
-            &mut host,
-            [
-                refused.target,
-                refused.a,
-                refused.b,
-                refused.weak,
-                refused.meta,
-                refused.orphan,
-            ],
-        );
+        let tokens_after = graph_tokens(&mut host, setup_tables);
         assert_eq!(
             tokens_after, refused.tokens,
             "the existing tokens keep their bindings"
         );
-        for raw in refused.tokens {
+        for (raw, table) in refused.tokens.into_iter().zip(setup_tables) {
             let handle = ResourceHandle::from_raw(raw).expect("token handle");
-            assert!(
-                host.typed_resource_with_key::<LuaTableResource>(handle, &LuaTableResource::key())
-                    .is_ok(),
-                "the existing token stays open"
+            // Borrow only to compare the payload and drop it immediately: no
+            // heap observation happens while the typed resource is borrowed.
+            let bound = {
+                let borrowed = host
+                    .borrow_resource_with_key::<LuaTableResource>(handle, &LuaTableResource::key())
+                    .expect("the existing token stays open");
+                borrowed.get().table()
+            };
+            assert_eq!(
+                bound, table,
+                "the existing open token binds the exact table payload"
             );
         }
 
-        let roots = heap::top_frame_tables(&mut host).expect("root frame");
         assert_eq!(
-            roots,
-            vec![Some(refused.target), Some(refused.a), Some(refused.weak)],
-            "the explicit roots are unchanged"
+            sample_graph(&mut host, setup_tables),
+            refused.graph,
+            "the refusal keeps the strong edge, both weak value edges, the weak metatable, \
+             its raw __mode bytes, the root frame, and every table identity"
         );
-        assert_eq!(
-            heap::with_heap(&mut host, |heap| heap.named_edge(refused.a, "link"))
-                .expect("strong edge"),
-            Some(refused.b)
-        );
-        assert_eq!(
-            heap::with_heap(&mut host, |heap| heap.named_edge(refused.weak, "orphan"))
-                .expect("weak edge"),
-            Some(refused.orphan),
-            "the independent weak object keeps its edge before publication"
-        );
-        for table in [
-            refused.target,
-            refused.a,
-            refused.b,
-            refused.weak,
-            refused.meta,
-            refused.orphan,
-        ] {
-            assert!(heap::with_heap(&mut host, |heap| Ok(heap.alive(table))).expect("live graph"));
+        for table in setup_tables {
+            assert!(
+                heap::with_heap(&mut host, |heap| Ok(heap.alive(table))).expect("live graph"),
+                "the refusal keeps every sampled table alive"
+            );
         }
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| Ok(heap.saved_mark_gray_snapshot()))
+                .expect("chain after the refusal")
+                .expect("a saved mark keeps its ordinary Gray chain"),
+            refused.gray_chain,
+            "the rollback keeps the exact ordered Gray chain"
+        );
 
         assert!(
             !heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(refused.slot)))
@@ -2640,6 +2763,57 @@ fn new_table_rolls_back_resource_registration_failure_with_saved_gray_work() {
             heap::with_heap(&mut host, |heap| heap.issued_value(refused.spare)),
             Err(HeapError::StaleHandle),
             "the rollback leaves no carrier for the reserved generation"
+        );
+
+        // Trial after the preserved-state readings: the host fault froze this
+        // VM before the NewTable result local could be written, so the original
+        // instruction cannot be replayed. The same heap is still here, so claim
+        // the freed slot through the existing allocator helper. This is a real
+        // free-list take, not a second production NewTable: it opens no typed
+        // token, unlike the two production arms above.
+        let claimed = heap::with_heap(&mut host, LuaHeap::alloc)
+            .expect("the frozen heap still offers its free slot");
+        assert_eq!(
+            (claimed.slot(), claimed.generation()),
+            (refused.slot, refused.generation + 1),
+            "the failed slot is reallocated at the generation the rollback left"
+        );
+        assert!(
+            heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(refused.slot)))
+                .expect("the trial slot is live"),
+            "the trial claim occupies the same Lua slot"
+        );
+        assert_eq!(
+            host.resource_count(),
+            filled,
+            "the trial claim opens no typed token, unlike either production NewTable arm"
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| Ok(heap.saved_mark_gray_snapshot()))
+                .expect("chain after the trial claim")
+                .expect("a saved mark keeps its ordinary Gray chain"),
+            refused.gray_chain,
+            "the trial claim does not touch the parked Gray chain"
+        );
+        heap::with_heap(&mut host, |heap| heap.rollback(claimed))
+            .expect("the trial claim rolls back");
+        assert!(
+            !heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(refused.slot)))
+                .expect("the trial slot is free again"),
+            "the trial rollback frees the same Lua slot"
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| Ok(heap.slot_generation(refused.slot)))
+                .expect("generation after the trial rollback"),
+            Some(refused.generation + 2),
+            "the trial claim and rollback advance the same slot twice"
+        );
+        assert_eq!(
+            heap::stats(&mut host)
+                .expect("stats after the trial")
+                .live_nodes,
+            refused.stats.live_nodes,
+            "the trial leaves occupancy exactly as the refusal left it"
         );
     }
 
@@ -2671,14 +2845,14 @@ fn new_table_rolls_back_resource_registration_failure_with_saved_gray_work() {
         "only the SetEdge answer stays on the guest stack"
     );
     let written = accepted.vm.locals()[6].clone();
-    let target = table_of_value(&mut accepted.vm, &written);
+    let issued = table_of_value(&mut accepted.vm, &written);
     assert_eq!(
-        target.slot(),
+        issued.slot(),
         accepted.slot,
         "the known free Lua slot is reused"
     );
     assert_eq!(
-        target.generation(),
+        issued.generation(),
         accepted.generation,
         "the reused slot keeps its recorded generation"
     );
@@ -2692,22 +2866,30 @@ fn new_table_rolls_back_resource_registration_failure_with_saved_gray_work() {
     );
 
     {
+        let setup_tables = pause_tables(&accepted);
         let mut host = accepted.vm.host_context();
         assert_eq!(
             host.resource_count(),
             vm::resource::handle::DEFAULT_MAX_RESOURCES,
             "the new table owns the last resource slot"
         );
-        let raw = heap::with_heap(&mut host, |heap| heap.published_token(target))
+        let raw = heap::with_heap(&mut host, |heap| heap.published_token(issued))
             .expect("the new table token");
         let handle = ResourceHandle::from_raw(raw).expect("new token handle");
-        assert!(
-            host.typed_resource_with_key::<LuaTableResource>(handle, &LuaTableResource::key())
-                .is_ok(),
-            "the new table owns an open typed token"
+        // Borrow only to compare the payload and drop it immediately: no heap
+        // observation happens while the typed resource is borrowed.
+        let bound = {
+            let borrowed = host
+                .borrow_resource_with_key::<LuaTableResource>(handle, &LuaTableResource::key())
+                .expect("the new token is open");
+            borrowed.get().table()
+        };
+        assert_eq!(
+            bound, issued,
+            "the newly issued open token binds this exact reused table"
         );
         assert!(
-            heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(target.slot())))
+            heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(issued.slot())))
                 .expect("the reused slot is live")
         );
         let after = heap::stats(&mut host).expect("stats after registration");
@@ -2725,25 +2907,28 @@ fn new_table_rolls_back_resource_registration_failure_with_saved_gray_work() {
             "registration keeps the saved Gray cursor and pending work"
         );
         assert_eq!(
-            heap::with_heap(&mut host, |heap| heap.number_value(target, 1.0))
+            heap::with_heap(&mut host, |heap| heap.number_value(issued, 1.0))
                 .expect("the written value"),
             Value::Float(7.0),
             "the continuation reads back the stored Float value"
         );
-        let tokens_after = graph_tokens(
-            &mut host,
-            [
-                accepted.target,
-                accepted.a,
-                accepted.b,
-                accepted.weak,
-                accepted.meta,
-                accepted.orphan,
-            ],
-        );
+        let tokens_after = graph_tokens(&mut host, setup_tables);
         assert_eq!(
             tokens_after, accepted.tokens,
             "the setup tokens keep their bindings"
+        );
+        assert_eq!(
+            sample_graph(&mut host, setup_tables),
+            accepted.graph,
+            "the continuation keeps the strong edge, both weak value edges, the weak metatable, \
+             its raw __mode bytes, the root frame, and every table identity"
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| Ok(heap.saved_mark_gray_snapshot()))
+                .expect("chain after the continuation")
+                .expect("a saved mark keeps its ordinary Gray chain"),
+            accepted.gray_chain,
+            "registration and the numeric write keep the exact ordered Gray chain"
         );
     }
 }
