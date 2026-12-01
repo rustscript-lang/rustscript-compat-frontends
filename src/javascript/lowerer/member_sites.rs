@@ -8,9 +8,6 @@ impl Lowerer<'_> {
             let Some(body) = &collected.function.body else {
                 continue;
             };
-            if !reference::body_has_possible_feature_site(&body.stmts) {
-                continue;
-            }
             let scope = *self
                 .graph
                 .function_scopes
@@ -18,6 +15,9 @@ impl Lowerer<'_> {
                 .ok_or_else(|| {
                     self.error(collected.span, "Feature-site function scope is missing")
                 })?;
+            if !reference::body_has_possible_feature_site(self, scope, &body.stmts) {
+                continue;
+            }
             if self.graph.scope(scope).strict != collected.strict {
                 return Err(self.error(
                     collected.span,
@@ -210,6 +210,8 @@ helper_construct: None,
                 typed_array_elements: std::cell::Cell::new(0),
                 boolean_used: std::cell::Cell::new(false),
                 range_error_used: std::cell::Cell::new(false),
+                range_error_one_used: std::cell::Cell::new(false),
+                helper_range_error_one: None,
                 optional_errors_used: std::cell::Cell::new(0),
                 utf16_bridge: None,
                 uri_call: None,

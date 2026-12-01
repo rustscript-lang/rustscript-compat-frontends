@@ -244,7 +244,6 @@ fn type_error_string_limit_and_instanceof() {
         "new TypeError(...['x']);",
         "var T = TypeError; new T('x');",
         "new TypeError;",
-        "RangeError('x');",
         "var e = new TypeError('x'); e instanceof TypeError;",
     ] {
         let err = parse(source, &catalog).expect_err(source);

@@ -272,6 +272,9 @@ pub(super) struct Lowerer<'a> {
     /// Ordinary `Boolean(...)` only. A shadowed spelling does not select it.
     pub(super) boolean_used: std::cell::Cell<bool>,
     pub(super) range_error_used: std::cell::Cell<bool>,
+    /// Only lexically direct one-actual sites select this private helper.
+    pub(super) range_error_one_used: std::cell::Cell<bool>,
+    helper_range_error_one: Option<u16>,
     pub(super) optional_errors_used: std::cell::Cell<u8>,
     utf16_bridge: Option<super::prelude::utf16_bridge::Entries>,
     uri_call: Option<u16>,
@@ -5275,7 +5278,10 @@ impl Lowerer<'_> {
         let dispatch = self.helper_dispatch.ok_or_else(|| {
             self.error(span, "P0 function calls require the realm dispatch helper")
         })?;
-        let completed = if let Some((helper, mode)) = construct {
+        let completed = if reference::direct_range_error_one(self, call, None) {
+            let helper = self.helper_range_error_one.expect("direct RangeError helper");
+            Self::guest_call(helper, vec![Expr::Var(carrier), Expr::Var(vector)])
+        } else if let Some((helper, mode)) = construct {
             Self::guest_call(helper, vec![
                 Expr::Var(carrier), Expr::Int(mode), Expr::Var(receiver), Expr::Var(vector),
             ])
@@ -5952,7 +5958,8 @@ impl Lowerer<'_> {
                 self.lower_new_object(construct)
             }
             reference::ConstructRoute::Error => self.lower_new_error(construct),
-            reference::ConstructRoute::TypeErrorOne { call } => {
+            reference::ConstructRoute::TypeErrorOne { call }
+            | reference::ConstructRoute::RangeErrorOne { call } => {
                 let mut result = self.lower_call_expr(&call, CallResultRooting::Temporary)?;
                 result.kind = Kind::Object;
                 Ok(result)
@@ -7375,6 +7382,8 @@ helper_construct: None,
         typed_array_elements: std::cell::Cell::new(0),
         boolean_used: std::cell::Cell::new(false),
         range_error_used: std::cell::Cell::new(false),
+        range_error_one_used: std::cell::Cell::new(false),
+        helper_range_error_one: None,
         optional_errors_used: std::cell::Cell::new(0),
         utf16_bridge: None,
         uri_call: None,
@@ -7898,6 +7907,8 @@ helper_construct: None,
         typed_array_elements: std::cell::Cell::new(0),
         boolean_used: std::cell::Cell::new(false),
         range_error_used: std::cell::Cell::new(false),
+        range_error_one_used: std::cell::Cell::new(false),
+        helper_range_error_one: None,
         optional_errors_used: std::cell::Cell::new(0),
         utf16_bridge: None,
         uri_call: None,
@@ -8306,6 +8317,15 @@ helper_construct: None,
                 &mut lower, &mut base_ir, &carrier_schema, probe_span, &mut statements,
             )?;
             lower.arguments_string_key = Some(helper);
+        }
+        if lower.range_error_one_used.get() {
+            lower.helper_range_error_one = Some(super::prelude::values::append_range_error_one(
+                &mut lower,
+                &mut base_ir,
+                &carrier_schema,
+                probe_span,
+                &mut statements,
+            )?);
         }
         let runtime_start = heap_emitters::fresh_index(&lower, &base_ir, probe_span)?;
         let reserved_dispatch = runtime_start
@@ -9337,6 +9357,15 @@ mod type_error_kind_tests {
     #[test]
     fn type_error_string_new_binding_kind() {
         let source = "function f(){var constructed=new TypeError('x');                      var called=TypeError('x');var zero=new TypeError();return constructed;} f();";
+        assert_error_string_binding_kinds(source);
+    }
+
+    #[test]
+    fn range_error_string_new_binding_kind() {
+        assert_error_string_binding_kinds("function f(){var constructed=new RangeError('x'); var called=RangeError('x'); var zero=new RangeError(); return constructed;} f();");
+    }
+
+    fn assert_error_string_binding_kinds(source: &str) {
         let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
         let context = SourceFrontendContext {
             source_id: 0,

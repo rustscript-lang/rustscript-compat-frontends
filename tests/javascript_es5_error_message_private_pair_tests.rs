@@ -241,6 +241,8 @@ cases! {
     constructed_error: "var original = new Error(\"boom\");", "throw original;", "Error", "boom", "if (caught !== original) throw 'wrong identity'; if (Object.getPrototypeOf(caught) !== Object.getPrototypeOf(TypeError.prototype)) throw 'wrong prototype'; if (caught.toString() !== 'Error: boom') throw 'wrong formatting';", &PRESENT;
     empty_type_error: "", "throw new TypeError();", "TypeError", "", "if (Object.getPrototypeOf(caught) !== TypeError.prototype) throw 'wrong prototype';", &EMPTY_STRING;
     empty_range_error: "", "throw new RangeError();", "RangeError", "", "if (Object.getPrototypeOf(caught) !== RangeError.prototype) throw 'wrong prototype';", &EMPTY_STRING;
+    range_error_string_private_pair: "", "throw RangeError('direct');", "RangeError", "direct", "if (Object.getPrototypeOf(caught) !== RangeError.prototype) throw 'wrong prototype';", &PRESENT;
+    range_error_empty_string_private_pair: "", "throw new RangeError('');", "RangeError", "", "if (Object.getPrototypeOf(caught) !== RangeError.prototype) throw 'wrong prototype';", &EMPTY_STRING;
     empty_optional_error: "", "throw new EvalError();", "EvalError", "", INHERITED, &ABSENT;
     empty_uri_adapter_error: "", "decodeURIComponent('%');", "URIError", "", INHERITED, &ABSENT;
 }

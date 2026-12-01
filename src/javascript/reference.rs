@@ -1145,6 +1145,7 @@ struct SourceScan<'a> {
     /// helper and the `Function.prototype` row family are selected by that
     /// validation, not by an unrelated member/concat/relational site.
     possible_construct: bool,
+    possible_range_error_one: bool,
     activation_local: bool,
     /// Admission of `arguments` observations for one source activation.
     arguments_allowed: bool,
@@ -1529,6 +1530,9 @@ impl SourceScan<'_> {
                 // parenthesized form.
                 if !deferred {
                     self.may_guest_throw = true;
+                    if let (Some(lower), Some(scope)) = (self.lower, self.scope) {
+                        self.possible_range_error_one |= direct_range_error_one(lower, call, Some(scope));
+                    }
                 }
                 // `Array.isArray(arguments)` passes the activation's implicit
                 // binding as a real actual: the pinned engine materializes it
@@ -3973,6 +3977,12 @@ fn note_function_prototype_member(lower: &Lowerer<'_>, member: &ast::MemberExpr)
 }
 
 
+fn note_range_error_one(lower: &Lowerer<'_>) {
+    lower.needs_ordinary_realm.set(true);
+    lower.range_error_used.set(true);
+    lower.range_error_one_used.set(true);
+}
+
 /// The static `new F(...)` gate for the private construct helper.
 ///
 /// A function body whose only feature site is `new F()` may be skipped by
@@ -3987,6 +3997,13 @@ fn note_source_construct_gate(
     let ast::Expr::Ident(callee) = unwrap_parens(&construct.callee) else {
         return;
     };
+    if range_error_one(
+        lower, &construct.callee, construct.args.as_deref().unwrap_or_default(),
+        construct.type_args.is_some(), Some(scope),
+    ) {
+        note_range_error_one(lower);
+        return;
+    }
     let NameHit::Local(id) = resolve_from(lower, callee.sym.as_str(), scope) else {
         return;
     };
@@ -4132,6 +4149,9 @@ fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result
             Ok(())
         }
         ast::Expr::Call(call) => {
+            if direct_range_error_one(lower, call, None) {
+                note_range_error_one(lower);
+            }
             if let ast::Callee::Expr(callee) = &call.callee {
                 note_expr_for_builtins(lower, callee)?;
             }
@@ -4316,6 +4336,9 @@ fn note_function_expr(
             Ok(())
         }
         ast::Expr::Call(call) => {
+            if direct_range_error_one(lower, call, Some(scope)) {
+                note_range_error_one(lower);
+            }
             if let ast::Callee::Expr(callee) = &call.callee {
                 note_function_expr(lower, callee, scope)?;
             }
@@ -4509,9 +4532,15 @@ fn possible_string_length_member(member: &ast::MemberExpr) -> bool {
     }
 }
 
-pub(super) fn body_has_possible_feature_site(statements: &[ast::Stmt]) -> bool {
+pub(super) fn body_has_possible_feature_site(
+    lower: &Lowerer<'_>,
+    scope: ScopeId,
+    statements: &[ast::Stmt],
+) -> bool {
     let mut scan = SourceScan {
         scan_string_concat: true,
+        lower: Some(lower),
+        scope: Some(scope),
         ..Default::default()
     };
     scan.statements(statements, false);
@@ -4521,6 +4550,7 @@ pub(super) fn body_has_possible_feature_site(statements: &[ast::Stmt]) -> bool {
         || scan.possible_string_concat
         || scan.possible_relational
         || scan.possible_construct
+        || scan.possible_range_error_one
 }
 
 pub(super) fn validate_function_feature_body(
@@ -6200,6 +6230,14 @@ fn validate_expr(
         }
         ast::Expr::Call(call) => {
             admit_call_callee(lower, call)?;
+            if direct_range_error_one(lower, call, None) {
+                note_range_error_one(lower);
+                let actual = validate_expr(lower, &call.args[0].expr, facts)?;
+                if !matches!(actual.kind, Kind::String | Kind::Dynamic) {
+                    return Err(lower.error(call.span, "unsupported JavaScript ES5 P0 primitive expression"));
+                }
+                return Ok(ProfileFact::guarded_dynamic());
+            }
             if let ast::Callee::Expr(callee) = &call.callee
                 && let ast::Expr::Ident(ident) = unwrap_parens(callee)
                 && match resolve(lower, ident.sym.as_str()) {
@@ -6506,6 +6544,8 @@ pub(super) enum ConstructRoute {
     Error,
     /// Direct `new TypeError(actual)` using ordinary call dispatch.
     TypeErrorOne { call: ast::CallExpr },
+    /// Direct `new RangeError(actual)` using the site-selected helper.
+    RangeErrorOne { call: ast::CallExpr },
     /// `new TypeError()`/`new RangeError()` and their aliases.
     NativeError {
         kind: NativeErrorKind,
@@ -6539,6 +6579,7 @@ impl ConstructRoute {
                 | Self::ArrayBuffer(_)
                 | Self::TypedArray { .. }
                 | Self::TypeErrorOne { .. }
+                | Self::RangeErrorOne { .. }
                 | Self::Unsupported
                 | Self::Source
         )
@@ -6576,7 +6617,7 @@ impl ConstructRoute {
             // indices or unsupported object brands. Keep the Script channel
             // conservatively; fatal backing quota is classified separately.
             Self::TypedArray { .. } => false,
-            Self::TypeErrorOne { .. } => matches!(args, [arg]
+            Self::TypeErrorOne { .. } | Self::RangeErrorOne { .. } => matches!(args, [arg]
                 if matches!(unwrap_parens(&arg.expr), ast::Expr::Lit(ast::Lit::Str(_)))),
             Self::Object { .. }
             | Self::Error
@@ -6857,6 +6898,28 @@ fn resolve_at(lower: &Lowerer<'_>, name: &str, scope: Option<ScopeId>) -> NameHi
     }
 }
 
+fn range_error_one(
+    lower: &Lowerer<'_>,
+    callee: &ast::Expr,
+    args: &[ast::ExprOrSpread],
+    has_type_args: bool,
+    scope: Option<ScopeId>,
+) -> bool {
+    !has_type_args
+        && one_plain_actual(args)
+        && matches!(unwrap_parens(callee), ast::Expr::Ident(ident)
+            if matches!(resolve_at(lower, ident.sym.as_str(), scope), NameHit::BuiltinRangeError))
+}
+
+pub(super) fn direct_range_error_one(
+    lower: &Lowerer<'_>,
+    call: &ast::CallExpr,
+    scope: Option<ScopeId>,
+) -> bool {
+    matches!(&call.callee, ast::Callee::Expr(callee)
+        if range_error_one(lower, callee, &call.args, call.type_args.is_some(), scope))
+}
+
 pub(super) fn construct_route(
     lower: Option<&Lowerer<'_>>,
     construct: &ast::NewExpr,
@@ -6877,6 +6940,12 @@ pub(super) fn construct_route_in_scope(
     let Some(lower) = lower else {
         return spelling_construct_route(construct);
     };
+    if range_error_one(
+        lower, &construct.callee, construct.args.as_deref().unwrap_or_default(),
+        construct.type_args.is_some(), scope,
+    ) {
+        return ConstructRoute::RangeErrorOne { call: construct_call(construct) };
+    }
     let alias = match unwrap_parens(&construct.callee) {
         ast::Expr::Ident(ident) => construct_alias(lower, ident, construct.span.lo.0, scope),
         _ => None,
@@ -7091,7 +7160,7 @@ fn validate_new_expr(
         }
         ConstructRoute::Object { .. } => validate_new_object(lower, construct),
         ConstructRoute::Error => validate_new_error(lower, construct),
-        ConstructRoute::TypeErrorOne { call } => {
+        ConstructRoute::TypeErrorOne { call } | ConstructRoute::RangeErrorOne { call } => {
             lower.needs_ordinary_realm.set(true);
             validate_expr(lower, &ast::Expr::Call(call), facts)?;
             Ok(ProfileFact::scalar(Kind::Object))
