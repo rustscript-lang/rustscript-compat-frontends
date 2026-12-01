@@ -147,12 +147,58 @@ fn bind_expression_machine(source: &str, probe: observer::Observer) -> vm::Vm {
     machine
 }
 
-fn observe(source: &str, probe: observer::Observer) -> Vec<Value> {
-    let mut machine = bind_expression_machine(source, probe);
+fn run_forced_gc_probe(
+    machine: &mut vm::Vm,
+    observer_stage: &str,
+    source: &str,
+) -> vm::VmResult<VmStatus> {
+    const RESUME_FUEL: u64 = 90_000_000;
+    let initial = machine.get_fuel();
+    let first = machine.run();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "P7_GC_FUEL observer={observer_stage} source={source:?} first={first:?} reason={reason:?} initial={initial:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip(),
+    );
+    if !matches!(first, Ok(VmStatus::Yielded)) {
+        return first;
+    }
     assert_eq!(
-        machine
-            .run()
-            .unwrap_or_else(|error| panic!("run {source}: {error:?}")),
+        reason,
+        Some(vm::VmYieldReason::Fuel),
+        "forced GC probe yielded without fuel exhaustion: observer={observer_stage} source={source:?}"
+    );
+
+    // Continue the same suspended interpreter once, leaving the terminal
+    // status (including an expected observer refusal) to the original checks.
+    machine
+        .add_fuel(RESUME_FUEL)
+        .expect("bounded GC fuel credit");
+    let resumed = machine.run();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "P7_GC_FUEL observer={observer_stage} source={source:?} credit={RESUME_FUEL} resumed={resumed:?} reason={reason:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip(),
+    );
+    assert!(
+        !matches!(resumed, Ok(VmStatus::Yielded)),
+        "forced GC probe yielded after its only fuel credit: observer={observer_stage} source={source:?} reason={reason:?}"
+    );
+    resumed
+}
+
+fn observe(source: &str, probe: observer::Observer) -> Vec<Value> {
+    let force_gc = probe.force_gc;
+    let mut machine = bind_expression_machine(source, probe);
+    let status = if force_gc {
+        run_forced_gc_probe(&mut machine, "tail-collect", source)
+    } else {
+        machine.run()
+    };
+    assert_eq!(
+        status.unwrap_or_else(|error| panic!("run {source}: {error:?}")),
         VmStatus::Halted,
         "{source}"
     );
@@ -201,9 +247,13 @@ struct ExpressionEvidence {
     owners_retired: bool,
 }
 
-fn run_expression(source: &str, probe: observer::Observer) -> ExpressionEvidence {
+fn run_expression(
+    source: &str,
+    probe: observer::Observer,
+    observer_stage: &str,
+) -> ExpressionEvidence {
     let mut machine = bind_expression_machine(source, probe);
-    let status = machine.run();
+    let status = run_forced_gc_probe(&mut machine, observer_stage, source);
     assert!(!machine.jit_config().enabled);
     assert_eq!(machine.aot_exec_count(), 0);
     assert_eq!(machine.jit_native_exec_count(), 0);
@@ -1121,6 +1171,7 @@ fn gc_evidence_liveness_collects_during_the_allocating_actual() {
             stats: true,
             ..Default::default()
         },
+        "returned-function-control",
     );
     let full = run_expression(
         &full_source,
@@ -1131,6 +1182,7 @@ fn gc_evidence_liveness_collects_during_the_allocating_actual() {
             stats: true,
             ..Default::default()
         },
+        "allocating-actual",
     );
     assert!(
         matches!(control.status, Ok(VmStatus::Halted)),
@@ -1170,6 +1222,7 @@ fn gc_evidence_reclaims_the_returned_object_token() {
             collect: false,
             ..Default::default()
         },
+        "live-object-producer",
     );
     assert!(
         matches!(positive.status, Ok(VmStatus::Halted)),
@@ -1194,6 +1247,7 @@ fn gc_evidence_reclaims_the_returned_object_token() {
             collect: false,
             ..Default::default()
         },
+        "reclaimed-token-observer",
     );
     assert_token_refused(&negative, slot, generation);
 }
