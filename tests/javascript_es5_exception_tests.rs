@@ -487,32 +487,7 @@ fn fuel_yield_inside_try_is_not_caught() {
         pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
     )
     .expect("owned arrays");
-    let mut registry = HostFunctionRegistry::restricted();
-    pd_vm_compat_frontends::runtime::array::typescript_array_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("arrays");
-    pd_vm_compat_frontends::runtime::array::typescript_owned_array_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("owners");
-    pd_vm_compat_frontends::runtime::array::typescript_array_snapshot_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("snapshots");
-    pd_vm_compat_frontends::runtime::scalar_math::typescript_scalar_math_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("math");
-    pd_vm_compat_frontends::runtime::scalar_error::typescript_error_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("error adapter");
-    registry.allow_builtin("math::floor").expect("floor");
-    // The ordinary realm's bootstrap publishes its fixed ASCII strings through
-    // the Core bytes initializer, so this capability is part of every emitted
-    // realm program (the Object.keys harness allows the same builtin).
-    registry
-        .allow_builtin("bytes::from_utf8")
-        .expect("bootstrap strings");
-    registry
-        .bind_vm_cached(&mut machine)
-        .expect("production adapters should bind");
+    bind_exception_registry(&mut machine, &catalog);
     machine
         .set_fuel_check_interval(1)
         .expect("single-instruction fuel interval");
@@ -608,7 +583,20 @@ fn run_observed_with_limits(
     }
 }
 
+enum ExceptionBindingProfile {
+    Legacy,
+    Full,
+}
+
 fn bind_exception_registry(machine: &mut vm::Vm, catalog: &std::sync::Arc<vm::HostApiCatalog>) {
+    bind_exception_registry_with_profile(machine, catalog, ExceptionBindingProfile::Full);
+}
+
+fn bind_exception_registry_with_profile(
+    machine: &mut vm::Vm,
+    catalog: &std::sync::Arc<vm::HostApiCatalog>,
+    profile: ExceptionBindingProfile,
+) {
     let mut registry = HostFunctionRegistry::restricted();
     pd_vm_compat_frontends::runtime::array::typescript_array_host_module()
         .install_from_catalog(&mut registry, catalog)
@@ -632,15 +620,13 @@ fn bind_exception_registry(machine: &mut vm::Vm, catalog: &std::sync::Arc<vm::Ho
     registry
         .allow_builtin("bytes::from_utf8")
         .expect("bootstrap strings");
-    registry
-        .allow_builtin("math::is_finite")
-        .expect("String adapter capability");
-    registry
-        .allow_builtin("math::powf")
-        .expect("String adapter capability");
-    registry
-        .allow_builtin("math::trunc")
-        .expect("String adapter capability");
+    if let ExceptionBindingProfile::Full = profile {
+        for builtin in ["math::is_finite", "math::powf", "math::trunc"] {
+            registry
+                .allow_builtin(builtin)
+                .expect("String adapter capability");
+        }
+    }
     registry
         .bind_vm_cached(machine)
         .expect("production adapters should bind");
@@ -920,6 +906,15 @@ fn script_if_throw_seven_is_uncaught_host_error_with_payload() {
 }
 
 fn run_observed_binding(source: &str, name: &str) -> Value {
+    // Keep the original builtin allowlist unless the caller opts in.
+    run_observed_binding_with_profile(source, name, ExceptionBindingProfile::Legacy)
+}
+
+fn run_observed_binding_with_profile(
+    source: &str,
+    name: &str,
+    profile: ExceptionBindingProfile,
+) -> Value {
     let observer = Box::leak(Box::new(observer::Observer {
         reads: vec![name.to_owned()],
         ..Default::default()
@@ -942,32 +937,7 @@ fn run_observed_binding(source: &str, name: &str) -> Value {
         pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
     )
     .expect("owned arrays");
-    let mut registry = HostFunctionRegistry::restricted();
-    pd_vm_compat_frontends::runtime::array::typescript_array_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("arrays");
-    pd_vm_compat_frontends::runtime::array::typescript_owned_array_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("owners");
-    pd_vm_compat_frontends::runtime::array::typescript_array_snapshot_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("snapshots");
-    pd_vm_compat_frontends::runtime::scalar_math::typescript_scalar_math_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("math");
-    pd_vm_compat_frontends::runtime::scalar_error::typescript_error_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("error adapter");
-    registry.allow_builtin("math::floor").expect("floor");
-    // The ordinary realm's bootstrap publishes its fixed ASCII strings through
-    // the Core bytes initializer, so this capability is part of every emitted
-    // realm program (the Object.keys harness allows the same builtin).
-    registry
-        .allow_builtin("bytes::from_utf8")
-        .expect("bootstrap strings");
-    registry
-        .bind_vm_cached(&mut machine)
-        .expect("production adapters should bind");
+    bind_exception_registry_with_profile(&mut machine, &catalog, profile);
     machine.set_fuel(10_000_000);
     let status = machine.run().unwrap_or_else(|error| {
         panic!(
@@ -1023,32 +993,7 @@ fn script_call_throw_seven_is_uncaught_host_error_with_payload() {
         pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
     )
     .expect("owned arrays");
-    let mut registry = HostFunctionRegistry::restricted();
-    pd_vm_compat_frontends::runtime::array::typescript_array_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("arrays");
-    pd_vm_compat_frontends::runtime::array::typescript_owned_array_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("owners");
-    pd_vm_compat_frontends::runtime::array::typescript_array_snapshot_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("snapshots");
-    pd_vm_compat_frontends::runtime::scalar_math::typescript_scalar_math_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("math");
-    pd_vm_compat_frontends::runtime::scalar_error::typescript_error_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("error adapter");
-    registry.allow_builtin("math::floor").expect("floor");
-    // The ordinary realm's bootstrap publishes its fixed ASCII strings through
-    // the Core bytes initializer, so this capability is part of every emitted
-    // realm program (the Object.keys harness allows the same builtin).
-    registry
-        .allow_builtin("bytes::from_utf8")
-        .expect("bootstrap strings");
-    registry
-        .bind_vm_cached(&mut machine)
-        .expect("production adapters should bind");
+    bind_exception_registry(&mut machine, &catalog);
     machine.set_fuel(10_000_000);
     let error = machine
         .run()
@@ -1098,32 +1043,7 @@ fn script_if_call_throw_seven_is_uncaught_host_error_with_payload() {
         pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
     )
     .expect("owned arrays");
-    let mut registry = HostFunctionRegistry::restricted();
-    pd_vm_compat_frontends::runtime::array::typescript_array_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("arrays");
-    pd_vm_compat_frontends::runtime::array::typescript_owned_array_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("owners");
-    pd_vm_compat_frontends::runtime::array::typescript_array_snapshot_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("snapshots");
-    pd_vm_compat_frontends::runtime::scalar_math::typescript_scalar_math_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("math");
-    pd_vm_compat_frontends::runtime::scalar_error::typescript_error_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("error adapter");
-    registry.allow_builtin("math::floor").expect("floor");
-    // The ordinary realm's bootstrap publishes its fixed ASCII strings through
-    // the Core bytes initializer, so this capability is part of every emitted
-    // realm program (the Object.keys harness allows the same builtin).
-    registry
-        .allow_builtin("bytes::from_utf8")
-        .expect("bootstrap strings");
-    registry
-        .bind_vm_cached(&mut machine)
-        .expect("production adapters should bind");
+    bind_exception_registry(&mut machine, &catalog);
     machine.set_fuel(10_000_000);
     let error = machine
         .run()
@@ -1148,7 +1068,10 @@ fn script_if_call_throw_seven_is_uncaught_host_error_with_payload() {
 #[test]
 fn script_try_catches_callee_throw_seven() {
     let source = "function f(){'use strict';throw 7;} var x = 1; try { f(); } catch (e) { x = e; }";
-    assert_number(&run_observed_binding(source, "x"), 7.0);
+    assert_number(
+        &run_observed_binding_with_profile(source, "x", ExceptionBindingProfile::Full),
+        7.0,
+    );
 }
 
 /// Control for the allocation-attempt probes: a plain object literal in the
@@ -1842,32 +1765,7 @@ fn p6b_unhandled_wrapper_is_uncaught_not_assert() {
         pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
     )
     .expect("owned arrays");
-    let mut registry = HostFunctionRegistry::restricted();
-    pd_vm_compat_frontends::runtime::array::typescript_array_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("arrays");
-    pd_vm_compat_frontends::runtime::array::typescript_owned_array_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("owners");
-    pd_vm_compat_frontends::runtime::array::typescript_array_snapshot_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("snapshots");
-    pd_vm_compat_frontends::runtime::scalar_math::typescript_scalar_math_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("math");
-    pd_vm_compat_frontends::runtime::scalar_error::typescript_error_host_module()
-        .install_from_catalog(&mut registry, &catalog)
-        .expect("error adapter");
-    registry.allow_builtin("math::floor").expect("floor");
-    // The ordinary realm's bootstrap publishes its fixed ASCII strings through
-    // the Core bytes initializer, so this capability is part of every emitted
-    // realm program (the Object.keys harness allows the same builtin).
-    registry
-        .allow_builtin("bytes::from_utf8")
-        .expect("bootstrap strings");
-    registry
-        .bind_vm_cached(&mut machine)
-        .expect("production adapters should bind");
+    bind_exception_registry(&mut machine, &catalog);
     machine.set_fuel(10_000_000);
     let error = machine
         .run()
