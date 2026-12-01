@@ -658,22 +658,29 @@ fn ordinary_object_methods_named_length_and_prototype_remain_supported() {
 }
 
 #[test]
+fn parameter_property_read_uses_actual_and_skips_unreachable_reads() {
+    // A null actual would throw if either unreachable read ran.
+    assert_true(
+        "function f(a,live){\"use strict\";if(live){return a.n;}\
+         if(false){var dead=a.n;}return 1;var after=a.n;}\
+         var value=f({n:7},true);var skipped=f(null,false);value===7&&skipped===1;",
+    );
+}
+
+#[test]
+fn parameter_call_invokes_actual_and_skips_unreachable_calls() {
+    // A null actual would throw if either unreachable call ran.
+    assert_true(
+        "function f(a,live){\"use strict\";if(live){return a();}\
+         if(false){var dead=a();}return 1;var after=a();}\
+         function g(){\"use strict\";return 7;}\
+         var value=f(g,true);var skipped=f(null,false);value===7&&skipped===1;",
+    );
+}
+
+#[test]
 fn unknown_parameter_operations_and_later_capabilities_refuse() {
     assert_true("function f(a){\"use strict\";return a+1;}f(41)===42;");
-    for expression in ["a.n", "a()"] {
-        refuse(
-            &format!("function f(a){{\"use strict\";return {expression};}}"),
-            "P0",
-        );
-        refuse(
-            &format!("function f(a){{\"use strict\";return 1;var r={expression};}}"),
-            "P0",
-        );
-        refuse(
-            &format!("function f(a){{\"use strict\";if(false){{var r={expression};}}return 1;}}"),
-            "P0",
-        );
-    }
     for source in [
         "function f(a,a){\"use strict\";}",
         "function f(eval){\"use strict\";}",
