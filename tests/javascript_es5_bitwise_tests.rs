@@ -258,6 +258,44 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
     );
     machine
 }
+
+fn run_forced_gc_probe(machine: &mut vm::Vm, source: &str) -> vm::VmResult<vm::VmStatus> {
+    const RESUME_FUEL: u64 = 90_000_000;
+    let initial = machine.get_fuel();
+    let first = machine.run();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "BIT133_GC_FUEL source={source:?} first={first:?} reason={reason:?} initial={initial:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+    if !matches!(first, Ok(vm::VmStatus::Yielded)) {
+        return first;
+    }
+    assert_eq!(
+        reason,
+        Some(vm::VmYieldReason::Fuel),
+        "forced GC probe yielded without fuel exhaustion: source={source:?}"
+    );
+
+    // Continue the suspended interpreter once; a second yield is a test failure.
+    machine
+        .add_fuel(RESUME_FUEL)
+        .expect("bounded forced GC probe fuel credit");
+    let resumed = machine.run();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "BIT133_GC_FUEL source={source:?} credit={RESUME_FUEL} resumed={resumed:?} reason={reason:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+    assert!(
+        !matches!(resumed, Ok(vm::VmStatus::Yielded)),
+        "forced GC probe yielded after its only fuel credit: source={source:?} reason={reason:?}"
+    );
+    resumed
+}
+
 fn oracle_units_completion(source: &str, expected: Option<[u16; 3]>) {
     oracle_units(
         source,
@@ -692,7 +730,7 @@ fn bitwise133_managed_roots_gc() {
                 } else {
                     probe_vm(&source, &OBS, "javascript-es5-object-observer")
                 };
-                let status = m.run();
+                let status = run_forced_gc_probe(&mut m, &source);
                 assert_eq!(status.unwrap(), vm::VmStatus::Halted);
                 let at = m
                     .stack()
@@ -745,8 +783,9 @@ fn bitwise133_managed_throw_finally_gc() {
         .stack_size(33_554_432)
         .spawn(move || {
             let mut m = probe_vm(source, &OBS, "javascript-es5-object-observer");
+            let status = run_forced_gc_probe(&mut m, source);
             assert!(
-                format!("{:?}", m.run().expect_err("uncaught payload"))
+                format!("{:?}", status.expect_err("uncaught payload"))
                     .contains("uncaught JavaScript throw")
             );
             let at = m
