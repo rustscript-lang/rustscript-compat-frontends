@@ -1624,6 +1624,59 @@ fn syntax_error_message_survives_real_collection() {
 }
 
 #[test]
+fn type_error_string_message_survives_real_collection() {
+    let run = |pressure| {
+        // Keep only the error in a source binding across the allocation loop.
+        // Read the message afterward and expose only the Boolean results.
+        let source = format!(
+            r#"
+            var e = new TypeError('\u96EA\u0000\uD83D\uDE00');
+            var i = 0;
+            while (i < {pressure}) {{ ({{a: 1}}); i++; }}
+            var sameMessage = e.message === '\u96EA\u0000\uD83D\uDE00';
+            var samePrototype = Object.getPrototypeOf(e) === TypeError.prototype;
+            var noOwnMessage = !e.hasOwnProperty('message');
+            var noEnumerableKeys = Object.keys(e).length === 0;
+            "#
+        );
+        let (values, gc, _, _) = heap_readback_run(
+            &source,
+            vec![
+                "sameMessage".into(),
+                "samePrototype".into(),
+                "noOwnMessage".into(),
+                "noEnumerableKeys".into(),
+            ],
+        );
+        assert_eq!(values.len(), 4);
+        for (value, check) in values.iter().zip([
+            "exact UTF-16 message",
+            "TypeError prototype",
+            "no own message",
+            "no enumerable keys",
+        ]) {
+            assert_eq!(heap_box_tag(value), 2, "{check}");
+            let Value::Map(fields) = value else {
+                unreachable!()
+            };
+            assert_eq!(
+                fields.get(&Value::string("flag")),
+                Some(&Value::Bool(true)),
+                "{check} with pressure={pressure}"
+            );
+        }
+        gc
+    };
+    let control = run(0);
+    let pressure = run(20);
+    eprintln!("TYPE_ERROR_STRING_MESSAGE_GC control={control} pressure={pressure}");
+    assert!(
+        pressure > control,
+        "control GC={control}, pressure GC={pressure}"
+    );
+}
+
+#[test]
 fn array_computed_string_key_retains_captured_receiver_across_collection() {
     let baseline = "function pressure(){var i=0;while(i<20){({a:1});i++;}}var a=[1,2];var key='hasOwnProperty';var ok=a[(a=[],key)]('1');var rebound=a.length===0;";
     let pressure = "function pressure(){var i=0;while(i<20){({a:1});i++;}}var a=[1,2];var key='hasOwnProperty';var ok=a[(a=[],pressure(),key)]('1');var rebound=a.length===0;";
