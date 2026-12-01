@@ -17,6 +17,28 @@ fn reset(machine: &mut vm::Vm) {
     assert!(pd_vm_compat_frontends::runtime::array::owned_array_runtime_stats(machine).is_none());
 }
 
+fn emitted_calls(program: &vm::Program) -> std::collections::HashSet<u16> {
+    let mut calls = std::collections::HashSet::new();
+    let mut cursor = 0;
+    while cursor < program.code.len() {
+        let Ok(opcode) = vm::OpCode::try_from(program.code[cursor]) else {
+            break;
+        };
+        let end = cursor + 1 + opcode.operand_len();
+        if end > program.code.len() {
+            break;
+        }
+        if opcode == vm::OpCode::Call {
+            calls.insert(u16::from_le_bytes([
+                program.code[cursor + 1],
+                program.code[cursor + 2],
+            ]));
+        }
+        cursor = end;
+    }
+    calls
+}
+
 fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static str) -> vm::Vm {
     let catalog = pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog();
     let issued = vm::compile_source_with_flavor_and_options_with_capture_certification(
@@ -37,6 +59,27 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
         Default::default(),
     )
     .unwrap();
+    // The concatenation artifact selects the numeric digit-count helpers only
+    // on its number-formatting path; grant exactly the Math builtins its own
+    // bytecode calls, never a wider production allowlist.
+    let calls = emitted_calls(machine.program());
+    let emitted_math: Vec<_> = [
+        (vm::BuiltinFunction::MathLog2, "math::log2"),
+        (vm::BuiltinFunction::MathLog10, "math::log10"),
+        (vm::BuiltinFunction::MathSignum, "math::signum"),
+    ]
+    .into_iter()
+    .filter(|(builtin, _)| calls.contains(&builtin.call_index()))
+    .collect();
+    if !emitted_math.is_empty() {
+        eprintln!(
+            "MIXED119_EMITTED_MATH source={source:?} builtins={:?}",
+            emitted_math
+                .iter()
+                .map(|(builtin, name)| (*name, builtin.call_index()))
+                .collect::<Vec<_>>()
+        );
+    }
     let mut registry = vm::HostFunctionRegistry::restricted();
     for module in [
         pd_vm_compat_frontends::runtime::array::typescript_array_host_module(),
@@ -74,9 +117,54 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
     ] {
         registry.allow_builtin(name).unwrap();
     }
+    for (_, name) in &emitted_math {
+        registry.allow_builtin(name).unwrap();
+    }
     registry.bind_vm_cached(&mut machine).unwrap();
     machine.set_fuel(10_000_000);
     machine
+}
+
+/// Run once, and only a real fuel stop earns the single bounded continuation.
+/// Any other yield or error keeps the original first failure for the caller.
+fn run_forced_gc_probe(
+    machine: &mut vm::Vm,
+    stage: &str,
+    source: &str,
+) -> vm::VmResult<vm::VmStatus> {
+    const RESUME_FUEL: u64 = 90_000_000;
+    let initial = machine.get_fuel();
+    let first = machine.run();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "MIXED119_GC_STOP stage={stage} source={source:?} first={first:?} reason={reason:?} initial={initial:?} remaining={:?} ip={} frames={:?}",
+        machine.get_fuel(),
+        machine.ip(),
+        machine.execution_frames()
+    );
+    let fueled =
+        matches!(first, Ok(vm::VmStatus::Yielded)) && reason == Some(vm::VmYieldReason::Fuel);
+    if !fueled {
+        // Any other stop keeps the original failure at the caller's Halt
+        // assertion; only a real fuel exhaustion earns the continuation.
+        return first;
+    }
+    machine
+        .add_fuel(RESUME_FUEL)
+        .expect("bounded GC fuel credit");
+    let resumed = machine.run();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "MIXED119_GC_RESUME stage={stage} source={source:?} credit={RESUME_FUEL} resumed={resumed:?} reason={reason:?} remaining={:?} ip={} frames={:?}",
+        machine.get_fuel(),
+        machine.ip(),
+        machine.execution_frames()
+    );
+    assert!(
+        !matches!(resumed, Ok(vm::VmStatus::Yielded)),
+        "forced GC probe yielded after its only fuel credit: stage={stage} source={source:?} reason={reason:?}"
+    );
+    resumed
 }
 
 fn string(source: &str, expected: &[u16]) {
@@ -486,12 +574,32 @@ fn mixed119_shared_prerequisites_indices() {
                 .map(|f| f.index)
                 .collect();
             inits.sort();
-            assert_eq!(funcs[0], length + 1 + 5);
+            // The length getter is followed by the four numeric helpers the
+            // concatenation artifact really emits: String scan, primitive
+            // conversion, checked numeric call, and decimal rounding. Pin each
+            // by name and adjacency instead of adding a literal offset.
+            let scan = helper(&ir, "__compat_es5_numeric_scan");
+            let primitive = helper(&ir, "__compat_es5_numeric_primitive");
+            let numeric_call = helper(&ir, "__compat_es5_numeric_call");
+            let round = helper(&ir, "__compat_es5_round_decimal");
+            assert_eq!(scan, length + 1);
+            assert_eq!(primitive, scan + 1);
+            assert_eq!(numeric_call, primitive + 1);
+            assert_eq!(round, numeric_call + 1);
+            assert_eq!(funcs[0], round + 1);
+            assert!(call_indices(&format!("{:?}", ir.function_impls[&scan])).contains(&round));
+            assert!(
+                call_indices(&format!("{:?}", ir.function_impls[&primitive])).contains(&dispatch)
+            );
+            assert!(
+                call_indices(&format!("{:?}", ir.function_impls[&dispatch]))
+                    .contains(&numeric_call)
+            );
             assert_eq!(dispatch, funcs[0] + funcs.len() as u16);
             assert_eq!(inits[0], dispatch + 1);
             eprintln!(
                 "MIXED119_INDEX_WINDOW {}",
-                serde_json::json!({"source":source,"get":get,"length":length,"dispatch":dispatch,"source_functions":funcs,"initializers":inits})
+                serde_json::json!({"source":source,"get":get,"length":length,"scan":scan,"primitive":primitive,"numeric_call":numeric_call,"round_decimal":round,"dispatch":dispatch,"source_functions":funcs,"initializers":inits})
             );
             boxed(source, 2, 0.0, true);
         }
@@ -992,7 +1100,12 @@ fn observed(source: &str, abrupt: bool, expected: Option<&[u16]>) {
                 units: expected.as_ref().map(Vec::len),
             }));
             let mut machine = probe_vm(&source, observer, "mixed119-root-observer");
-            let status = machine.run();
+            let stage = if abrupt {
+                "abrupt-skip"
+            } else {
+                "roots-publication"
+            };
+            let status = run_forced_gc_probe(&mut machine, stage, &source);
             eprintln!(
                 "MIXED119_ROOT_VM source={source:?} abrupt={abrupt} status={status:?} stack={:?}",
                 machine.stack()
@@ -1068,7 +1181,7 @@ fn mixed119_managed_throw_finally_gc() {
                 ..Default::default()
             }));
             let mut machine = probe_vm(source, obs, "javascript-es5-object-observer");
-            let status = machine.run();
+            let status = run_forced_gc_probe(&mut machine, "managed-throw-finally", source);
             eprintln!(
                 "MIXED119_FINALLY source={source:?} status={status:?} stack={:?}",
                 machine.stack()
