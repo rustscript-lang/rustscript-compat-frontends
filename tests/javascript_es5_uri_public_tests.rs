@@ -287,6 +287,10 @@ fn execute(source: &str) -> vm::Value {
         .unwrap()
 }
 fn public_true(source: &str) {
+    public_true_with_node_source(source, source);
+}
+
+fn public_true_with_node_source(source: &str, node_source: &str) {
     let result = execute(source);
     let vm::Value::Map(map) = result else {
         panic!("boxed {result:?}")
@@ -311,14 +315,14 @@ fn public_true(source: &str) {
         .unwrap();
     let script = format!(
         "const source={};const value=eval(source);console.log(JSON.stringify({{value}}));",
-        serde_json::to_string(source).unwrap()
+        serde_json::to_string(node_source).unwrap()
     );
     let output = std::process::Command::new("timeout")
         .args(["15", "node", "-e", &script])
         .output()
         .unwrap();
     eprintln!(
-        "URI101_NODE source={source:?} version_rc={:?} version={:?} argv={:?} rc={:?} stdout={:?} stderr={:?}",
+        "URI101_NODE source={node_source:?} version_rc={:?} version={:?} argv={:?} rc={:?} stdout={:?} stderr={:?}",
         version.status.code(),
         String::from_utf8_lossy(&version.stdout),
         ["timeout", "15", "node", "-e", &script],
@@ -360,10 +364,15 @@ fn uri_public_component_malformed_urierror_encode() {
 }
 #[test]
 fn uri_public_component_malformed_urierror_prototype() {
-    public_true(
-        "var a;var b;var t;try{decodeURIComponent('%');}catch(e){a=e;}try{encodeURIComponent('\\uD800');}catch(e){b=e;}try{var n=null;n.x;}catch(e){t=e;}var p=Object.getPrototypeOf(a);a!==b&&p===Object.getPrototypeOf(b)&&p!==Object.getPrototypeOf(t)&&Object.getPrototypeOf(p)===Object.getPrototypeOf(Object.getPrototypeOf(t))&&p.name==='URIError'&&p.message==='';",
+    const COMMON: &str = "var a;var b;var t;try{decodeURIComponent('%');}catch(e){a=e;}try{encodeURIComponent('\\uD800');}catch(e){b=e;}try{var n=null;n.x;}catch(e){t=e;}var p=Object.getPrototypeOf(a);a!==b&&p===Object.getPrototypeOf(b)&&p!==Object.getPrototypeOf(t)&&Object.getPrototypeOf(p)===Object.getPrototypeOf(Object.getPrototypeOf(t))&&p.name==='URIError'";
+    // Node retains the ES5 data property on its URIError prototype; Compat
+    // inherits the MicroQuickJS-style accessor and preserves empty adapter messages.
+    public_true_with_node_source(
+        &format!("{COMMON}&&!p.hasOwnProperty('message')&&a.message===''&&b.message==='';"),
+        &format!("{COMMON}&&p.hasOwnProperty('message')&&p.message==='';"),
     );
 }
+
 #[test]
 fn uri_public_first_class_bindings_alias_member() {
     public_true(
