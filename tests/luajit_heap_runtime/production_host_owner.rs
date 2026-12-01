@@ -1,6 +1,10 @@
 //! Runtime owner acceptance using real Core bytecode, without the future planner.
 
-use super::heap::{GuestClass, HeapLimits, LuaHeap};
+use super::heap;
+use super::heap::{
+    GuestClass, HeapError, HeapLimits, HeapStats, LuaHeap, PublishedBoundary, PublishedResume,
+    SavedTailPhase, SavedTailState, ScanMeter, TableRef,
+};
 use super::host_owner::{Collection, catalog, install, register, snapshot, table_identity};
 use std::path::Path;
 use std::sync::Arc;
@@ -9,7 +13,7 @@ use vm::bytecode::HostImport;
 use vm::{
     BuiltinFunction, CallOutcome, CallReturn, HostApiBuilder, HostApiCatalog, HostFunctionRegistry,
     HostFunctionSchema, HostImportSchema, HostOwnedFunction, HostParamSchema, HostTypeSchema,
-    OpCode, OwnedHostCall, Program, Value, ValueType, Vm, VmError,
+    OpCode, OwnedHostCall, Program, Value, ValueType, Vm, VmError, VmStatus, VmYieldReason,
 };
 
 const NAMES: [&str; 21] = [
@@ -161,6 +165,12 @@ fn manifest() -> HostApiCatalog {
 struct Code {
     bytes: Vec<u8>,
     constants: Vec<Value>,
+    /// Instructions emitted so far. A fuel budget of this size stops a run
+    /// immediately before the next instruction.
+    instructions: u64,
+    /// Byte ip and instruction index of every emitted host call.
+    call_ips: Vec<usize>,
+    call_instructions: Vec<u64>,
 }
 
 impl Code {
@@ -169,10 +179,12 @@ impl Code {
         self.bytes
             .extend(u32::try_from(self.constants.len()).unwrap().to_le_bytes());
         self.constants.push(value);
+        self.instructions += 1;
     }
 
     fn op(&mut self, op: OpCode, index: u8) {
         self.bytes.extend([op as u8, index]);
+        self.instructions += 1;
     }
 
     fn load(&mut self, local: u8) {
@@ -180,13 +192,24 @@ impl Code {
     }
 
     fn call(&mut self, index: u16, arity: u8) {
+        self.call_ips.push(self.bytes.len());
+        self.call_instructions.push(self.instructions);
         self.bytes.push(OpCode::Call as u8);
         self.bytes.extend(index.to_le_bytes());
         self.bytes.push(arity);
+        self.instructions += 1;
     }
 
     fn host(&mut self, index: u16) {
         self.call(index, ARITIES[usize::from(index)]);
+    }
+
+    /// Final SetEdge whose host answer stays on the guest stack.
+    fn edge(&mut self, owner: u8, key: Value, value: Value) {
+        self.load(owner);
+        self.constant(key);
+        self.constant(value);
+        self.host(EDGE);
     }
 
     fn table(&mut self, local: u8) {
@@ -196,6 +219,7 @@ impl Code {
 
     fn ignore(&mut self) {
         self.bytes.push(OpCode::Pop as u8);
+        self.instructions += 1;
     }
 
     fn roots(&mut self, locals: &[u8]) {
@@ -1506,5 +1530,614 @@ fn collection_mode_is_runtime_state_not_registry_state() {
         vm.run().unwrap();
         assert_eq!(vm.stack(), &[Value::Float(len)]);
         assert_eq!(snapshot(&mut vm).0.collections, collections);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The first numeric-scalar write during a saved Release tail.
+// ---------------------------------------------------------------------------
+
+/// Fuel budget and byte ip of the last emitted host call. A graph builder
+/// ends with the write under test, so the pair names the exact SetEdge
+/// dispatch that must observe the saved tail.
+fn final_call_pause(code: &Code) -> (u64, usize) {
+    (
+        *code
+            .call_instructions
+            .last()
+            .expect("the graph ends with a host call"),
+        *code
+            .call_ips
+            .last()
+            .expect("the graph ends with a host call"),
+    )
+}
+
+/// Runs a bound VM up to the exact instruction before `ip`. The first
+/// candidate is the static instruction count; the neighbours cover a VM that
+/// charges the boundary instruction differently.
+fn pause_before_final_call(program: Program, fuel: u64, ip: usize) -> Vm {
+    let mut last = None;
+    for candidate in [
+        fuel,
+        fuel.saturating_sub(1),
+        fuel + 1,
+        fuel.saturating_sub(2),
+        fuel + 2,
+    ] {
+        let mut vm = bind(program.clone(), Collection::Enabled);
+        vm.set_fuel_check_interval(1).unwrap();
+        vm.set_fuel(candidate);
+        let status = vm.run().unwrap();
+        if status == VmStatus::Yielded && vm.ip() == ip {
+            assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+            return vm;
+        }
+        last = Some((candidate, status, vm.ip()));
+    }
+    panic!("no fuel budget paused immediately before {ip}: {last:?}");
+}
+
+fn table_local(vm: &mut Vm, local: usize) -> TableRef {
+    let value = vm.locals()[local].clone();
+    table_of_value(vm, &value)
+}
+
+fn table_of_value(vm: &mut Vm, value: &Value) -> TableRef {
+    let host = vm.host_context();
+    let heap = host.scope_state::<LuaHeap>().unwrap();
+    match heap.guest_class(value) {
+        GuestClass::Table(table) => table,
+        _ => panic!("expected an issued table, got {value:?}"),
+    }
+}
+
+fn root_graph(vm: &mut Vm, roots: &[TableRef], width: u32) {
+    let mut host = vm.host_context();
+    heap::with_heap(&mut host, |heap| {
+        let frame = heap.enter_roots(width)?;
+        for (index, table) in roots.iter().enumerate() {
+            heap.write_root(frame, u32::try_from(index).unwrap(), *table)?;
+        }
+        Ok(())
+    })
+    .expect("root frame");
+}
+
+fn heap_stats(vm: &mut Vm) -> HeapStats {
+    let mut host = vm.host_context();
+    heap::stats(&mut host).expect("heap stats")
+}
+
+fn saved_tail(vm: &mut Vm) -> Option<SavedTailState> {
+    let mut host = vm.host_context();
+    heap::saved_tail_state(&mut host).expect("witnessed tail")
+}
+
+fn clear_meter(vm: &mut Vm) {
+    let mut host = vm.host_context();
+    let _ = heap::take_scan_meter(&mut host).expect("scan meter");
+}
+
+/// Marks from the test's roots and stops at the published Release tail.
+/// Returns the Owners window counts and the unchanged completed count.
+fn publish_release_tail(vm: &mut Vm) -> (u64, u64, u32) {
+    let mut host = vm.host_context();
+    let completed = heap::stats(&mut host).expect("stats").collections;
+    let published = heap::collect_until_published(&mut host).expect("publish");
+    let PublishedBoundary::Published {
+        window_heads,
+        window_edges,
+    } = published
+    else {
+        panic!("publish must stop before release, got {published:?}");
+    };
+    assert_eq!(
+        heap::stats(&mut host).expect("stats").collections,
+        completed,
+        "publication must not complete a collection"
+    );
+    (window_heads, window_edges, completed)
+}
+
+/// Six issued tables: 0 is the write target, 1 and 2 are one strong chain,
+/// 3 observes them weakly, 4 is the mode table, 5 is the weak-only orphan.
+fn strong_and_weak_graph() -> Code {
+    let mut code = Code::default();
+    for local in 0..=5u8 {
+        code.table(local);
+    }
+    named_scalar(&mut code, 4, "__mode", Value::string("v"));
+    attach_metatable(&mut code, 3, 4);
+    code.table_edge(1, Value::string("link"), 2);
+    code.table_edge(3, Value::string("orphan"), 5);
+    code.table_edge(3, Value::string("a"), 1);
+    code
+}
+
+/// Pauses before the final SetEdge, roots the named locals, and publishes.
+fn paused_release_tail(code: Code, roots: &[usize], width: u32) -> (Vm, SavedTailState, HeapStats) {
+    let (fuel, ip) = final_call_pause(&code);
+    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+    let tables: Vec<TableRef> = roots
+        .iter()
+        .map(|local| table_local(&mut vm, *local))
+        .collect();
+    root_graph(&mut vm, &tables, width);
+    let (_heads, _edges, completed) = publish_release_tail(&mut vm);
+    assert_eq!(completed, 0);
+    let tail = saved_tail(&mut vm).expect("publish saves a Release tail");
+    assert_eq!(tail.phase, SavedTailPhase::Release);
+    let stats = heap_stats(&mut vm);
+    clear_meter(&mut vm);
+    (vm, tail, stats)
+}
+
+fn assert_write_refused(vm: &mut Vm, expected: &str) {
+    vm.set_fuel(1_000);
+    let error = vm
+        .run()
+        .expect_err("an ineligible numeric write was accepted");
+    assert!(
+        matches!(&error, VmError::HostError(message) if message == expected),
+        "{error:?}"
+    );
+}
+
+/// A refusal leaves the saved cursor, phase, counts, roots, and target intact.
+fn assert_refusal_preserved(
+    vm: &mut Vm,
+    target: TableRef,
+    tail: SavedTailState,
+    stats: HeapStats,
+    empty: bool,
+) {
+    assert_eq!(
+        saved_tail(vm),
+        Some(tail),
+        "the refusal keeps the saved tail"
+    );
+    let after = heap_stats(vm);
+    assert_eq!(after.collections, stats.collections);
+    assert_eq!(after.live_nodes, stats.live_nodes);
+    assert_eq!(after.live_roots, stats.live_roots);
+    assert_eq!(after.live_edges, stats.live_edges);
+    assert_eq!(after.edge_slots, stats.edge_slots);
+    if empty {
+        let mut host = vm.host_context();
+        let still_empty = heap::with_heap(&mut host, |heap| heap.next_guest_empty(target))
+            .expect("the target is readable");
+        assert!(still_empty, "the refusal writes no entry");
+    }
+    let mut host = vm.host_context();
+    assert_eq!(
+        heap::take_scan_meter(&mut host).expect("meter"),
+        ScanMeter::default(),
+        "a refusal charges no scan work"
+    );
+}
+
+#[test]
+fn published_release_accepts_first_numeric_scalar_write() {
+    let mut code = strong_and_weak_graph();
+    code.edge(0, Value::Float(1.0), Value::Float(7.0));
+    let (fuel, ip) = final_call_pause(&code);
+    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+
+    let target = table_local(&mut vm, 0);
+    let a = table_local(&mut vm, 1);
+    let b = table_local(&mut vm, 2);
+    let weak = table_local(&mut vm, 3);
+    let meta = table_local(&mut vm, 4);
+    let orphan = table_local(&mut vm, 5);
+    let carrier = vm.locals()[0].clone();
+    let a_carrier = vm.locals()[1].clone();
+
+    root_graph(&mut vm, &[target, a, weak], 3);
+    let (heads, edges, completed) = publish_release_tail(&mut vm);
+    assert_eq!(
+        (heads, edges, completed),
+        (6, 4, 0),
+        "six owners, four records, no completion"
+    );
+    let tail_before = saved_tail(&mut vm).expect("the publish saves a tail");
+    assert_eq!(tail_before.phase, SavedTailPhase::Release);
+    assert_eq!(tail_before.cursor, 0);
+    assert_eq!(tail_before.dead_len, 1);
+    let before = heap_stats(&mut vm);
+
+    {
+        let mut host = vm.host_context();
+        assert!(
+            heap::table_marked(&host, target),
+            "the write target is marked this round"
+        );
+        heap::with_heap(&mut host, |heap| {
+            assert!(heap.alive(orphan), "the dead slot is physical at Release");
+            assert_eq!(
+                heap.named_edge(weak, "orphan")?,
+                None,
+                "the weak orphan value was cleared"
+            );
+            assert_eq!(
+                heap.next_guest(weak, &Value::string("orphan"))?
+                    .expect("the cleared key stays a cursor gap"),
+                (Value::string("a"), a_carrier.clone()),
+                "the gap cursor continues at the next entry"
+            );
+            assert!(heap.next_guest_empty(target)?, "the target chain is empty");
+            assert_eq!(heap.metatable(target)?, None, "the target has no metatable");
+            let issued = heap.issued_value(target)?;
+            let (Value::Array(issued), Value::Array(expected)) = (&issued, &carrier) else {
+                panic!("a table carrier is an array")
+            };
+            assert!(
+                Arc::ptr_eq(issued, expected),
+                "the target carrier is its issued identity"
+            );
+            Ok(())
+        })
+        .expect("published facts");
+    }
+    clear_meter(&mut vm);
+
+    vm.set_fuel(1_000);
+    let status = vm
+        .run()
+        .expect("the first numeric write runs during a saved Release tail");
+    assert_eq!(status, VmStatus::Halted);
+    assert_eq!(vm.stack().len(), 1, "only the SetEdge answer is left");
+    let reply = vm.stack()[0].clone();
+    let (Value::Array(reply), Value::Array(request)) = (&reply, &carrier) else {
+        panic!("SetEdge returns the issued carrier")
+    };
+    assert!(
+        Arc::ptr_eq(reply, request),
+        "SetEdge returns the same exact carrier"
+    );
+
+    let after = heap_stats(&mut vm);
+    assert_eq!(
+        after.live_edges,
+        before.live_edges + 1,
+        "one appended record"
+    );
+    assert_eq!(after.edge_slots, before.edge_slots + 1);
+    assert_eq!(after.live_nodes, before.live_nodes);
+    assert_eq!(after.live_roots, before.live_roots);
+    assert_eq!(after.collections, 0, "the write completes nothing");
+    assert_eq!(
+        saved_tail(&mut vm),
+        Some(tail_before),
+        "the write does not move the saved cursor or phase"
+    );
+    {
+        let mut host = vm.host_context();
+        heap::with_heap(&mut host, |heap| {
+            assert_eq!(
+                heap.number_value(target, 1.0)?,
+                Value::Float(7.0),
+                "the heap reads the stored value before any sweep"
+            );
+            assert!(!heap.next_guest_empty(target)?);
+            assert_eq!(
+                heap.next_guest(target, &Value::Null)?,
+                Some((Value::Float(1.0), Value::Float(7.0)))
+            );
+            Ok(())
+        })
+        .expect("the written entry");
+    }
+    {
+        let mut host = vm.host_context();
+        assert_eq!(
+            heap::take_scan_meter(&mut host).expect("meter"),
+            ScanMeter::default(),
+            "the continuation does not scan"
+        );
+    }
+
+    let mut completions = 0u32;
+    let mut report_live = 0u32;
+    for _ in 0..16 {
+        let mut host = vm.host_context();
+        match heap::resume_published_sweep(&mut host, 1).expect("one-unit pulse") {
+            PublishedResume::Paused => {}
+            PublishedResume::Completed(report) => {
+                completions += 1;
+                report_live = report.live_nodes;
+                break;
+            }
+        }
+    }
+    assert_eq!(completions, 1, "the saved tail completes exactly once");
+    assert_eq!(
+        report_live, 5,
+        "the orphan is released; five marked nodes stay"
+    );
+    assert_eq!(heap_stats(&mut vm).collections, 1);
+    assert_eq!(
+        saved_tail(&mut vm),
+        None,
+        "the tail is gone after its report"
+    );
+    {
+        let mut host = vm.host_context();
+        heap::with_heap(&mut host, |heap| {
+            for table in [target, a, b, weak, meta] {
+                assert!(heap.alive(table), "the strong graph keeps its identity");
+            }
+            assert_eq!(heap.named_edge(a, "link")?, Some(b));
+            assert_eq!(heap.named_edge(weak, "a")?, Some(a));
+            assert_eq!(
+                heap.number_value(target, 1.0)?,
+                Value::Float(7.0),
+                "the entry survives the rest of the saved tail"
+            );
+            Ok(())
+        })
+        .expect("the completed tail keeps the graph and the entry");
+    }
+}
+
+#[test]
+fn published_release_first_numeric_write_refuses_ineligible_targets() {
+    // The ordinary no-tail route is unchanged: the same compiled SetEdge,
+    // with no collection, still stores the value.
+    let mut code = strong_and_weak_graph();
+    code.edge(0, Value::Float(1.0), Value::Float(7.0));
+    let mut plain = bind(code.program(true), Collection::Enabled);
+    plain.set_fuel(1_000);
+    assert_eq!(plain.run().unwrap(), VmStatus::Halted);
+    assert_eq!(saved_tail(&mut plain), None, "no collection, no tail");
+    let target = table_local(&mut plain, 0);
+    {
+        let mut host = plain.host_context();
+        heap::with_heap(&mut host, |heap| {
+            assert_eq!(heap.number_value(target, 1.0)?, Value::Float(7.0));
+            Ok(())
+        })
+        .expect("the ordinary numeric write");
+    }
+
+    // An issued target this round's mark never reached. It is still physical
+    // at Release cursor 0, but the writer must refuse it.
+    let mut code = strong_and_weak_graph();
+    code.edge(0, Value::Float(1.0), Value::Float(7.0));
+    let (mut vm, tail, stats) = paused_release_tail(code, &[1, 3], 2);
+    assert_eq!(tail.dead_len, 2, "the target and the orphan are dead");
+    let target = table_local(&mut vm, 0);
+    assert_write_refused(&mut vm, "lua sweep is still pending");
+    assert_refusal_preserved(&mut vm, target, tail, stats, true);
+
+    // A metatable on an otherwise eligible target.
+    let mut code = strong_and_weak_graph();
+    attach_metatable(&mut code, 0, 4);
+    code.edge(0, Value::Float(1.0), Value::Float(7.0));
+    let (mut vm, tail, stats) = paused_release_tail(code, &[0, 1, 3], 3);
+    let target = table_local(&mut vm, 0);
+    assert_write_refused(&mut vm, "lua sweep is still pending");
+    assert_refusal_preserved(&mut vm, target, tail, stats, true);
+
+    // A nonempty owner chain: the write is not the first record.
+    let mut code = strong_and_weak_graph();
+    named_scalar(&mut code, 0, "keep", Value::Float(3.0));
+    code.edge(0, Value::Float(1.0), Value::Float(7.0));
+    let (mut vm, tail, stats) = paused_release_tail(code, &[0, 1, 3], 3);
+    let target = table_local(&mut vm, 0);
+    assert_write_refused(&mut vm, "lua sweep is still pending");
+    assert_refusal_preserved(&mut vm, target, tail, stats, false);
+
+    // The wrong numeric key reaches the ordinary writer, not this slice.
+    let mut code = strong_and_weak_graph();
+    code.edge(0, Value::Float(2.0), Value::Float(7.0));
+    let (mut vm, tail, stats) = paused_release_tail(code, &[0, 1, 3], 3);
+    let target = table_local(&mut vm, 0);
+    assert_write_refused(&mut vm, "lua sweep is still pending");
+    assert_refusal_preserved(&mut vm, target, tail, stats, true);
+
+    // A string value under the first numeric key belongs to the ordinary
+    // numeric-scalar writer.
+    let mut code = strong_and_weak_graph();
+    code.edge(0, Value::Float(1.0), Value::string("seven"));
+    let (mut vm, tail, stats) = paused_release_tail(code, &[0, 1, 3], 3);
+    let target = table_local(&mut vm, 0);
+    assert_write_refused(&mut vm, "lua sweep is still pending");
+    assert_refusal_preserved(&mut vm, target, tail, stats, true);
+
+    // Nil under the first numeric key is the ordinary clear path.
+    let mut code = strong_and_weak_graph();
+    code.edge(0, Value::Float(1.0), Value::Null);
+    let (mut vm, tail, stats) = paused_release_tail(code, &[0, 1, 3], 3);
+    let target = table_local(&mut vm, 0);
+    assert_write_refused(&mut vm, "lua sweep is still pending");
+    assert_refusal_preserved(&mut vm, target, tail, stats, true);
+
+    // The wrong tail stage: Release has released the orphan and Roots counts
+    // root slots. The write is refused and the Roots cursor stays put.
+    let mut code = strong_and_weak_graph();
+    code.edge(0, Value::Float(1.0), Value::Float(7.0));
+    let (mut vm, _tail, _stats) = paused_release_tail(code, &[0, 1, 3], 3);
+    let target = table_local(&mut vm, 0);
+    let mut roots_tail = None;
+    for _ in 0..8 {
+        {
+            let mut host = vm.host_context();
+            match heap::resume_published_sweep(&mut host, 1).expect("one-unit pulse") {
+                PublishedResume::Paused => {}
+                PublishedResume::Completed(_) => break,
+            }
+        }
+        let state = saved_tail(&mut vm).expect("the tail is still saved");
+        if state.phase == SavedTailPhase::Roots {
+            roots_tail = Some(state);
+            break;
+        }
+    }
+    let roots_tail = roots_tail.expect("one-unit pulses reach Roots before Done");
+    clear_meter(&mut vm);
+    let stats = heap_stats(&mut vm);
+    assert_write_refused(&mut vm, "lua sweep is still pending");
+    assert_refusal_preserved(&mut vm, target, roots_tail, stats, true);
+
+    // A valid issued-but-unmarked table from the late allocator control. The
+    // guest cannot name a late reservation, so this arm calls the same narrow
+    // heap method directly instead of a compiled SetEdge.
+    let mut code = strong_and_weak_graph();
+    code.table(6);
+    code.table_edge(3, Value::string("orphan2"), 6);
+    code.edge(0, Value::Float(1.0), Value::Float(7.0));
+    let (fuel, ip) = final_call_pause(&code);
+    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+    let target = table_local(&mut vm, 0);
+    let a = table_local(&mut vm, 1);
+    let weak = table_local(&mut vm, 3);
+    root_graph(&mut vm, &[target, a, weak], 4);
+    let (_heads, _edges, completed) = publish_release_tail(&mut vm);
+    assert_eq!(completed, 0);
+    {
+        let mut host = vm.host_context();
+        assert!(matches!(
+            heap::resume_published_sweep(&mut host, 1).expect("one release"),
+            PublishedResume::Paused
+        ));
+    }
+    let suffix = saved_tail(&mut vm).expect("the suffix stays saved");
+    assert_eq!(suffix.cursor, 1);
+    assert_eq!(suffix.dead_len, 2);
+    let accounting_before = {
+        let mut host = vm.host_context();
+        heap::saved_tail_accounting(&mut host).expect("tail accounting")
+    };
+    let (marked_before, late_before) = accounting_before.expect("the suffix is accounted");
+    let late = {
+        let mut host = vm.host_context();
+        heap::publish_automatic_release_table(&mut host, 3, false, false)
+            .expect("late allocation")
+            .expect("the Release suffix admits the empty top-frame slot")
+    };
+    let late_table = table_of_value(&mut vm, &late);
+    assert_eq!(
+        {
+            let mut host = vm.host_context();
+            heap::saved_tail_accounting(&mut host).expect("tail accounting")
+        },
+        Some((marked_before, late_before + 1)),
+        "one late node is accounted without advancing Release"
+    );
+    assert_eq!(
+        saved_tail(&mut vm).expect("tail stays saved").cursor,
+        suffix.cursor,
+        "the late allocation does not advance Release"
+    );
+    {
+        let mut host = vm.host_context();
+        assert!(
+            !heap::table_marked(&host, late_table),
+            "this round's mark never reached the late table"
+        );
+        let issued = heap::with_heap(&mut host, |heap| heap.issued_value(late_table))
+            .expect("the late table keeps its issued carrier");
+        let (Value::Array(issued), Value::Array(expected)) = (&issued, &late) else {
+            panic!("a table carrier is an array")
+        };
+        assert!(Arc::ptr_eq(issued, expected), "the same late carrier");
+    }
+    let refused_by_narrow = {
+        let mut host = vm.host_context();
+        heap::with_heap(&mut host, |heap| {
+            heap.set_first_published_number_scalar(late_table, 1.0, Value::Float(7.0))
+        })
+    };
+    assert_eq!(refused_by_narrow, Err(HeapError::SweepPending));
+    assert_eq!(
+        saved_tail(&mut vm).expect("tail stays saved"),
+        suffix,
+        "the refusal keeps cursor, phase, and roots"
+    );
+    {
+        let mut host = vm.host_context();
+        heap::with_heap(&mut host, |heap| {
+            assert!(heap.alive(late_table));
+            assert!(heap.next_guest_empty(late_table)?);
+            Ok(())
+        })
+        .expect("the late table stays empty");
+    }
+
+    // A full record quota with an independent reclaimable gap. The write is
+    // refused for capacity, and the weak-cleared cursor is not reclaimed.
+    let mut code = strong_and_weak_graph();
+    code.edge(0, Value::Float(1.0), Value::Float(7.0));
+    let (fuel, ip) = final_call_pause(&code);
+    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+    let target = table_local(&mut vm, 0);
+    let a = table_local(&mut vm, 1);
+    let weak = table_local(&mut vm, 3);
+    let limit = {
+        let mut host = vm.host_context();
+        heap::with_heap(&mut host, |heap| Ok(heap.limits_for_test().edges)).expect("limits")
+    };
+    // Filler owners are reached from the roots, so Owners keeps every record
+    // and only the weak orphan value becomes a gap at publication. Each owner
+    // holds 1024 numeric scalars, keeping the insert walk short.
+    let fillers = {
+        let mut host = vm.host_context();
+        heap::with_heap(&mut host, |heap| {
+            let mut remaining = limit - heap.stats().live_edges;
+            let mut owners = Vec::new();
+            while remaining > 0 {
+                let table = heap.alloc()?;
+                owners.push(table);
+                let take = remaining.min(1024);
+                for key in 0..take {
+                    heap.set_number_scalar(table, f64::from(key) + 1.0, Value::Float(1.0))?;
+                }
+                remaining -= take;
+            }
+            assert_eq!(heap.stats().live_edges, limit, "the record quota is full");
+            Ok(owners)
+        })
+        .expect("fill the edge quota")
+    };
+    let mut roots = vec![target, a, weak];
+    roots.extend(fillers.iter().copied());
+    let width = u32::try_from(roots.len()).expect("root width fits u32");
+    root_graph(&mut vm, &roots, width);
+    assert!(width <= 16, "the production root limit admits the fillers");
+    let (_heads, _edges, completed) = publish_release_tail(&mut vm);
+    assert_eq!(completed, 0);
+    let tail = saved_tail(&mut vm).expect("publish saves a Release tail");
+    let before = heap_stats(&mut vm);
+    assert_eq!(
+        before.live_edges,
+        limit - 1,
+        "the cleared weak value is the one independent gap"
+    );
+    assert_eq!(before.edge_slots, limit);
+    clear_meter(&mut vm);
+    assert_write_refused(&mut vm, "lua heap edge capacity");
+    assert_eq!(
+        saved_tail(&mut vm),
+        Some(tail),
+        "the refusal keeps the tail"
+    );
+    let after = heap_stats(&mut vm);
+    assert_eq!(
+        after.live_edges, before.live_edges,
+        "no cursor gap was reclaimed"
+    );
+    assert_eq!(after.edge_slots, before.edge_slots);
+    assert_eq!(after.collections, 0);
+    {
+        let mut host = vm.host_context();
+        assert!(
+            heap::utf8_edge_watch(&host, weak, "orphan").is_some(),
+            "the reclaimable gap record is still saved"
+        );
+        assert!(heap::number_edge_watch(&host, target, 1.0).is_none());
+        let still_empty = heap::with_heap(&mut host, |heap| heap.next_guest_empty(target))
+            .expect("the target is readable");
+        assert!(still_empty, "a full quota writes no record");
     }
 }

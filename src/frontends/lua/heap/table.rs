@@ -3493,6 +3493,74 @@ impl LuaHeap {
         self.write_edge(from, key, EdgeValue::Scalar(value))
     }
 
+    /// Appends the first numeric-scalar record while a Release tail is saved.
+    ///
+    /// This is the narrow continuation for the first list-initializer key
+    /// `1.0` only. [`Self::require_live`] runs first, so a stale or wrong-kind
+    /// receiver is not reported as a missing tail. A missing tail is
+    /// [`HeapError::SweepDenied`]. A tail outside Release, an unmarked owner,
+    /// a metatable, a nonempty owner chain, a key other than `1.0`, and a
+    /// non-Float value are all [`HeapError::SweepPending`]. A full record
+    /// quota is [`HeapError::EdgeCapacity`].
+    ///
+    /// The append uses the ordinary slot, link, and payload primitives. It
+    /// does not call [`Self::ensure_sweep_open`], does not walk or reclaim a
+    /// cursor gap, and does not move the tail cursor or phase, the mark
+    /// count, the accounted roots, or the completed count. A scalar value
+    /// needs no insertion barrier.
+    pub(crate) fn set_first_published_number_scalar(
+        &mut self,
+        from: TableRef,
+        key: f64,
+        value: Value,
+    ) -> Result<(), HeapError> {
+        self.require_live(from)?;
+        if key.is_nan() {
+            return Err(HeapError::NanIndex);
+        }
+        let phase = match self.sweep_tail.as_ref() {
+            Some(tail) => tail.phase(),
+            None => return Err(HeapError::SweepDenied),
+        };
+        if phase != sweep::TailPhase::Release {
+            return Err(HeapError::SweepPending);
+        }
+        let slot = &self.slots[from.slot() as usize];
+        if !Self::slot_marked(&slot.state) {
+            return Err(HeapError::SweepPending);
+        }
+        if slot.metatable.is_some() {
+            return Err(HeapError::SweepPending);
+        }
+        if slot.edge_head.is_some() || slot.edge_tail.is_some() {
+            return Err(HeapError::SweepPending);
+        }
+        if !matches!(slot.carrier, Some(SlotCarrier::Table(_))) {
+            return Err(HeapError::StaleHandle);
+        }
+        if key != 1.0 {
+            return Err(HeapError::SweepPending);
+        }
+        if !matches!(value, Value::Float(_)) {
+            return Err(HeapError::SweepPending);
+        }
+        if self.occupied_edges >= self.limits.edges {
+            return Err(HeapError::EdgeCapacity);
+        }
+        let key = EdgeKey::number(key);
+        let stored = EdgeValue::Scalar(value);
+        let added = key_payload(&key) + value_payload(&stored);
+        let index = self.take_edge_slot();
+        self.edge_slots[index as usize].edge = Some(Edge { key, value: stored });
+        self.append_tail(from.slot(), index);
+        self.payload_bytes += added;
+        self.occupied_edges += 1;
+        self.live_edge_count += 1;
+        self.note_mode_pointer(from.slot(), index);
+        self.note_edge_peak();
+        Ok(())
+    }
+
     /// Removes one binary64 record. A NaN write is an error and does not delete.
     pub fn clear_number_edge(&mut self, from: TableRef, key: f64) -> Result<(), HeapError> {
         let key = Self::number_key(key)?;
@@ -5602,7 +5670,7 @@ impl LuaHeap {
     }
 
     /// True when a published sweep tail is stored. Does not read slots or edges.
-    pub(super) fn has_sweep_tail(&self) -> bool {
+    pub(crate) fn has_sweep_tail(&self) -> bool {
         self.sweep_tail.is_some()
     }
 
