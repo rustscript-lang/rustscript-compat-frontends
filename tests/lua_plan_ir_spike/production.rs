@@ -1102,6 +1102,41 @@ return sweep()
 }
 
 #[test]
+fn strict_hooks_refuse_compatibility_source_at_same_span() {
+    // Multiplication is accepted by the compatibility frontend and refused by
+    // both strict hooks, giving the span comparison a shared rejection.
+    let source = "-- first\r\nlocal result = 1 * 2\r\n";
+    let strict = STRICT_LUA_PLUGIN
+        .parse_source(source)
+        .expect_err("strict admission");
+    let discovery = STRICT_LUA_PLUGIN
+        .parse_module_imports(source, Path::new("strict.lua"))
+        .expect_err("strict discovery must plan the entire file");
+    assert_eq!(strict.line, 2);
+    assert!(
+        matches!(discovery, vm::SourcePathError::Source(vm::SourceError::Parse(err)) if err.span == strict.span && err.message == strict.message)
+    );
+    assert!(LuaPlugin.parse_source(source).is_ok());
+    let span = strict.span.unwrap();
+    assert_eq!(&source[span.lo..span.hi], "1 * 2");
+
+    for spec in ["'./missing.rss'", "'lua_internal'"] {
+        let source = format!("local m = require({spec})\nlocal t = {{}}\n");
+        let path = Path::new("strict.lua");
+        let lower = STRICT_LUA_PLUGIN.parse_source(&source).unwrap_err();
+        let Err(vm::SourcePathError::Source(vm::SourceError::Parse(scan))) =
+            STRICT_LUA_PLUGIN.parse_module_imports(&source, path)
+        else {
+            panic!("strict discovery must refuse the complete unit before any edge");
+        };
+        assert_eq!(lower.message, scan.message);
+        assert_eq!(lower.span, scan.span);
+        let span = scan.span.unwrap();
+        assert_eq!(&source[span.lo..span.hi], spec);
+    }
+}
+
+#[test]
 fn strict_allocation_safepoint_publishes_only_when_due() {
     use super::plan::{self, CallablePlan, CompilerOp, HostOrigin};
     use vm::{OpCode, Value, VmStatus};
@@ -1136,7 +1171,7 @@ return 9.0
     assert_eq!(root_names, ["root", "child", "weak", "mode"]);
     assert_eq!(
         sealed.calls()[safepoint.alloc as usize].origin,
-        HostOrigin::Compiler(CompilerOp::NewTableAtSafepoint),
+        HostOrigin::SafepointNewTable,
     );
     assert_eq!(
         sealed.calls()[safepoint.alloc as usize].target.name,
@@ -1266,10 +1301,7 @@ return 9.0
     }
 
     fn discover(vm: &mut vm::Vm) -> (crate::heap::TableRef, crate::heap::TableRef) {
-        use crate::heap::LuaHeap;
-
         let host = vm.host_context();
-        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
         let tables = crate::heap::live_tables(&host);
         // Shape checks read the heap's own issued identities, not the source
         // registers the compiler may already have freed.
@@ -1347,17 +1379,6 @@ return 9.0
         |vm| vm.call_depth() == 0 && vm.ip() == post_result_ip,
         "after the selected allocation's result store",
     );
-    let tail_table = {
-        use crate::heap::{GuestClass, LuaHeap};
-
-        let value = due.locals()[usize::from(result_local)].clone();
-        let host = due.host_context();
-        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
-        match heap.guest_class(&value) {
-            GuestClass::Table(table) => table,
-            other => panic!("the issued result local must name the allocated table: {other:?}"),
-        }
-    };
     step_until(
         &mut due,
         |vm| vm.call_depth() == 0 && vm.ip() == edge_ip,

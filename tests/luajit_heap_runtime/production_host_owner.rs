@@ -3050,6 +3050,18 @@ fn safepoint_progress(vm: &mut Vm) -> u64 {
     heap::with_heap(&mut host, |heap| Ok(heap.safepoint_committed())).expect("progress read")
 }
 
+/// One weak owner whose 37 value entries all name the same unrooted table.
+/// The key facts are storage bounds: 40 occupied edge records, but only a
+/// handful of physical slots.
+fn weak_gap_graph() -> Code {
+    let mut code = strong_and_weak_graph();
+    code.table(6);
+    for index in 0..36u16 {
+        code.table_edge(3, Value::Float(f64::from(index) + 10.0), 6);
+    }
+    code
+}
+
 #[test]
 fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
     let fifteen: Vec<u8> = (6..21).collect();
@@ -3398,6 +3410,362 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
             heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(retry.slot)))
                 .expect("slot state"),
             "the retry's issued table occupies the same reusable slot"
+        );
+    }
+
+    // --- two real registration calls from zero at threshold two -----------
+    // The first call is active but below the threshold: it validates the
+    // packet, publishes a real slot/token/carrier, and accrues one committed
+    // allocation without running a pulse. The second call is then due and
+    // really advances the private cycle, which clears the window.
+    let mut two = safepoint_pause(&[0], 0);
+    let roots_one = {
+        let host = two.vm.host_context();
+        heap::live_tables(&host)
+    };
+    {
+        let mut host = two.vm.host_context();
+        let value = heap::publish_at_allocation_safepoint(
+            &mut host,
+            &roots_one,
+            heap::SafepointArm {
+                due_after: Some(2),
+                mark_budget: 16,
+            },
+        )
+        .expect("the first active allocation registers");
+        assert!(
+            matches!(value, Value::Array(_)),
+            "the first table is issued"
+        );
+    }
+    assert_eq!(
+        safepoint_progress(&mut two.vm),
+        1,
+        "an active below-threshold registration accrues one committed allocation"
+    );
+    {
+        let host = two.vm.host_context();
+        assert_eq!(
+            heap::saved_mark_watch(&host),
+            Some(two.mark),
+            "the below-threshold registration does not run a pulse"
+        );
+    }
+    let roots_two = {
+        let host = two.vm.host_context();
+        heap::live_tables(&host)
+    };
+    {
+        let mut host = two.vm.host_context();
+        let before = heap::saved_mark_watch(&host);
+        heap::publish_at_allocation_safepoint(
+            &mut host,
+            &roots_two,
+            heap::SafepointArm {
+                due_after: Some(2),
+                mark_budget: 16,
+            },
+        )
+        .expect("the second active allocation registers");
+        assert_ne!(
+            heap::saved_mark_watch(&host),
+            before,
+            "the second registration is due and really advances the pulse"
+        );
+    }
+    assert_eq!(
+        safepoint_progress(&mut two.vm),
+        0,
+        "a real pulse advance clears the committed window"
+    );
+    {
+        let host = two.vm.host_context();
+        assert_eq!(
+            heap::live_tables(&host).len(),
+            roots_two.len() + 1,
+            "both registrations issued real tables"
+        );
+    }
+
+    // --- real registration refusal does not accrue ------------------------
+    let mut denied = safepoint_pause(&[0], 0);
+    let denied_roots = {
+        let host = denied.vm.host_context();
+        heap::live_tables(&host)
+    };
+    {
+        let mut host = denied.vm.host_context();
+        fill_resource_table(&mut host, vm::resource::handle::DEFAULT_MAX_RESOURCES);
+        let error = heap::publish_at_allocation_safepoint(
+            &mut host,
+            &denied_roots,
+            heap::SafepointArm {
+                due_after: Some(2),
+                mark_budget: 16,
+            },
+        )
+        .expect_err("a full resource table refuses the token");
+        assert!(
+            matches!(&error, HeapError::Scope(message) if message.contains("resource_limit_exceeded")),
+            "the refusal is the real push_resource limit, got {error:?}"
+        );
+    }
+    assert_eq!(
+        safepoint_progress(&mut denied.vm),
+        0,
+        "a refused registration must not accrue committed progress"
+    );
+    {
+        let host = denied.vm.host_context();
+        assert_eq!(
+            heap::saved_mark_watch(&host),
+            Some(denied.mark),
+            "the refused registration leaves the saved mark untouched"
+        );
+    }
+
+    // --- historical physical slots over the work bound --------------------
+    // Retired and free slot records still occupy the physical vector. Even
+    // though live nodes stay small, the enumerated token/owner upper bound
+    // refuses the pulse before it scans. The allocation itself still commits
+    // and keeps the trigger pending, exactly as the default fallback requires.
+    let mut slots = safepoint_pause(&[0], 0);
+    {
+        let mut host = slots.vm.host_context();
+        let mut grown = Vec::new();
+        for _ in 0..40 {
+            grown.push(heap::with_heap(&mut host, LuaHeap::alloc).expect("one spare table"));
+        }
+        for table in grown {
+            heap::with_heap(&mut host, |heap| {
+                heap.rollback(table)?;
+                Ok(())
+            })
+            .expect("the spare slot is released");
+        }
+        let stats = heap::stats(&mut host).expect("stats");
+        assert!(
+            stats.node_slots > 32,
+            "historical physical slots exceed the work bound: {stats:?}"
+        );
+        assert!(
+            stats.live_nodes <= 8,
+            "the live graph itself is still small: {stats:?}"
+        );
+        let bound = heap::with_heap(&mut host, |heap| Ok(heap.safepoint_work_bound()))
+            .expect("O(1) work bound");
+        assert_eq!(
+            bound.slot_records, stats.node_slots,
+            "a free-list reuse keeps the physical slot count unchanged"
+        );
+        assert!(bound.slot_records > 32, "the slot component is over bound");
+        assert_eq!(
+            bound.edge_records, stats.edge_slots,
+            "the edge component is the occupied storage count"
+        );
+        assert_eq!(bound.slot_passes, 4, "snapshot, close, sweep and Owners");
+        assert_eq!(
+            bound.token_closes, bound.slot_records,
+            "at most one token close per live unmarked slot"
+        );
+        match heap::with_heap(&mut host, |heap| heap.safepoint_pulse_preflight()) {
+            Err(HeapError::MarkDenied) => {}
+            other => panic!("the physical slot bound must refuse before any scan: {other:?}"),
+        }
+    }
+    {
+        crate::host_owner::arm_first_allocation_safepoint(&mut slots.vm, 1, 16).unwrap();
+        let live_before = {
+            let mut host = slots.vm.host_context();
+            heap::take_scan_meter(&mut host).expect("scan meter");
+            heap::live_tables(&host).len()
+        };
+        slots.vm.set_fuel(1);
+        assert_eq!(slots.vm.run().unwrap(), VmStatus::Yielded);
+        let mut host = slots.vm.host_context();
+        let meter_after = heap::take_scan_meter(&mut host).expect("scan meter");
+        assert_eq!(
+            meter_after.node_slot_visits, 0,
+            "a refused pulse visits no physical slot"
+        );
+        assert_eq!(
+            meter_after.owner_head_checks, 0,
+            "a refused pulse opens no owner chain"
+        );
+        assert_eq!(
+            meter_after.token_closes, 0,
+            "a refused pulse closes no token"
+        );
+        assert_eq!(
+            heap::live_tables(&host).len(),
+            live_before + 1,
+            "the allocation issued one real table"
+        );
+        assert_eq!(
+            heap::saved_mark_watch(&host),
+            Some(slots.mark),
+            "the refused pulse leaves the exact saved mark"
+        );
+        assert!(
+            !heap::saved_sweep_tail(&mut host).expect("tail query"),
+            "the refused pulse publishes no tail"
+        );
+    }
+    assert_eq!(
+        safepoint_progress(&mut slots.vm),
+        1,
+        "the committed allocation keeps the pending trigger"
+    );
+
+    // --- weak cursor gaps over the occupied-edge bound --------------------
+    // Every cleared weak value leaves an occupied edge record (a cursor gap).
+    // These gaps are not live edges, but the Owners walk would still read every
+    // record, so the pulse refuses on the occupied-edge upper bound.
+    let mut code = weak_gap_graph();
+    let position = code.safepoint(7, &[3]);
+    code.edge(7, Value::Float(1.0), Value::Float(7.0));
+    let ip = code.call_ips[position];
+    let fuel = code.call_instructions[position];
+    let mut gaps = pause_before_final_call(code.program(true), fuel, ip);
+    let weak = table_local(&mut gaps, 3);
+    {
+        let mut host = gaps.host_context();
+        // A real private pulse marks the caller weak owner, clears the
+        // unrooted values into gaps, and finishes its Release tail. The
+        // preparation uses the explicit test stepper, which does not apply the
+        // production work bound; the bound under test is the following pulse.
+        let budget = std::num::NonZeroU64::new(64).expect("positive budget");
+        let mut batch = vec![weak];
+        for _ in 0..64 {
+            match heap::step_source_safepoint(&mut host, budget, batch)
+                .expect("the preparation pulse")
+            {
+                StepOutcome::Completed(_) => break,
+                StepOutcome::Paused { .. } | StepOutcome::Published { .. } => {}
+            }
+            batch = Vec::new();
+        }
+        let stats = heap::stats(&mut host).expect("stats");
+        assert!(
+            stats.edge_slots > 32,
+            "occupied weak gaps exceed the edge bound: {stats:?}"
+        );
+        assert!(
+            stats.live_edges <= 3,
+            "the over-bound records are cleared gaps, not live entries: {stats:?}"
+        );
+        assert!(
+            stats.node_slots <= 32,
+            "the slot bound is not what refuses this pulse: {stats:?}"
+        );
+        let bound = heap::with_heap(&mut host, |heap| Ok(heap.safepoint_work_bound()))
+            .expect("O(1) work bound");
+        assert_eq!(
+            bound.edge_records, stats.edge_slots,
+            "the edge component includes weak-cleared cursor gaps"
+        );
+        assert!(bound.edge_records > 32, "the edge component is over bound");
+        assert!(
+            bound.slot_records <= 32,
+            "the slot component stays inside its own bound"
+        );
+        assert_eq!(
+            bound.token_closes, bound.slot_records,
+            "token closes are itemised separately from the mark budget"
+        );
+        assert!(
+            heap::with_heap(&mut host, |heap| Ok(heap.safepoint_direct_edge_room()))
+                .expect("edge room"),
+            "direct edge room is still available; the edge work bound is the refusal"
+        );
+        match heap::with_heap(&mut host, |heap| heap.safepoint_pulse_preflight()) {
+            Err(HeapError::MarkDenied) => {}
+            other => panic!("the occupied-edge bound must refuse before any scan: {other:?}"),
+        }
+    }
+    {
+        crate::host_owner::arm_first_allocation_safepoint(&mut gaps, 1, 32).unwrap();
+        {
+            let mut host = gaps.host_context();
+            heap::take_scan_meter(&mut host).expect("scan meter");
+        }
+        gaps.set_fuel(1);
+        assert_eq!(gaps.run().unwrap(), VmStatus::Yielded);
+        let mut host = gaps.host_context();
+        let meter_after = heap::take_scan_meter(&mut host).expect("scan meter");
+        assert_eq!(
+            meter_after.node_slot_visits, 0,
+            "no physical slot is scanned"
+        );
+        assert_eq!(
+            meter_after.owner_head_checks, 0,
+            "the Owners walk does not start"
+        );
+        assert_eq!(meter_after.token_closes, 0, "no token is closed");
+        assert!(
+            !heap::saved_sweep_tail(&mut host).expect("tail query"),
+            "no tail is published"
+        );
+        assert_eq!(
+            heap::saved_mark_watch(&host),
+            None,
+            "an ineligible pulse opens no mark"
+        );
+    }
+    assert_eq!(
+        safepoint_progress(&mut gaps),
+        1,
+        "the committed allocation keeps the pending trigger"
+    );
+
+    // --- post-commit pulse error is reported independently -----------------
+    // A foreign resource token on an unrooted doomed table makes the real
+    // pending-close pass fail after the allocation was already committed. The
+    // error must be the dedicated pulse attribution, the committed accounting
+    // must stay, and the published table must not be rolled back.
+    let mut failed = safepoint_pause(&[0], 0);
+    {
+        let mut host = failed.vm.host_context();
+        let foreign = host
+            .push_resource(QuotaFill)
+            .expect("a foreign typed resource");
+        let raw = foreign.handle().raw();
+        heap::with_heap(&mut host, |heap| {
+            let doomed = heap.alloc()?;
+            heap.issue_carrier(doomed)?;
+            heap.bind_token(doomed, raw)
+        })
+        .expect("a bare unmarked table with a foreign token");
+    }
+    let live_before_error = {
+        let host = failed.vm.host_context();
+        heap::live_tables(&host).len()
+    };
+    {
+        crate::host_owner::arm_first_allocation_safepoint(&mut failed.vm, 1, 64).unwrap();
+        failed.vm.set_fuel(1);
+        let error = failed
+            .vm
+            .run()
+            .expect_err("the doomed foreign token must fail the pulse");
+        assert!(
+            matches!(&error, VmError::HostError(message)
+                if message.contains("allocation safepoint pulse failed after commit")),
+            "a post-commit close failure has its own attribution, got {error:?}"
+        );
+    }
+    assert_eq!(
+        safepoint_progress(&mut failed.vm),
+        1,
+        "a post-commit pulse error keeps the committed allocation accounting"
+    );
+    {
+        let host = failed.vm.host_context();
+        assert_eq!(
+            heap::live_tables(&host).len(),
+            live_before_error + 1,
+            "the committed table and its slot are not rolled back"
         );
     }
 }

@@ -6929,7 +6929,7 @@ fn strict_allocation_safepoint_reproves_live_roots_and_suffix() {
     // write and the terminal return keep the ordinary compiler operations.
     assert_eq!(
         sealed.calls()[safepoint.alloc as usize].origin,
-        HostOrigin::Compiler(CompilerOp::NewTableAtSafepoint)
+        HostOrigin::SafepointNewTable
     );
     assert_eq!(
         sealed.calls()[safepoint.alloc as usize].target.name,
@@ -7071,19 +7071,122 @@ fn strict_allocation_safepoint_reproves_live_roots_and_suffix() {
         .count();
     assert_eq!(plain_calls, 1, "the unchanged constructor still runs once");
 
-    // The selector still refuses a non-straight-line prefix at its own span.
-    let branch = "if true then end\nlocal t = {7.0}\nreturn 9.0\n";
-    let error = plan::seal_source(branch, &catalog()).unwrap_err();
-    assert_eq!(error.phase, Phase::Plan, "{error}");
-    assert_eq!(
-        error.kind,
-        PlanErrorKind::UnsupportedStatement {
-            shape: "if in allocation safepoint prefix",
-        }
+    // A non-straight-line prefix is not selected. The source keeps the
+    // original strict plan, its original diagnostics after that path decides,
+    // and the unchanged zero-argument constructor. The seal never owns a
+    // branch it cannot emit.
+    let branch = "if 1.0 < 2.0 then\n  local ok = {}\nend\nlocal t = {7.0}\nreturn 9.0\n";
+    let branch_plan = plan::seal_source(branch, &catalog())
+        .expect("a non-straight prefix keeps the original strict plan");
+    assert!(
+        branch_plan.callable().is_none(),
+        "the allocation seal must not claim a branch prefix"
     );
+    let branch_program = compile_source(branch);
+    assert!(
+        branch_program
+            .imports
+            .iter()
+            .all(|import| import.name != "lua_internal::new_table_at_safepoint"),
+        "the original plan projects no private constructor"
+    );
+    let plain = import_index(&branch_program, "lua_internal::new_table");
+    assert_eq!(branch_program.imports[plain].arity, 0);
     assert_eq!(
-        (error.span.start, error.span.end),
-        (0, 16),
-        "the refusal names the whole branch statement, not the constructor"
+        decode_vmbc(&branch_program.code)
+            .into_iter()
+            .filter(|(_, op, args)| *op == vm::OpCode::Call && call_import(args) == plain)
+            .count(),
+        2,
+        "the prefix and the penultimate constructor both keep the ordinary import"
+    );
+
+    // Sixteen visible caller tables plus the reserved result exceed the batch,
+    // so the seal does not claim the source. The executable source keeps the
+    // original zero-argument constructor and stays runnable.
+    let sixteen_tables = {
+        let mut source = String::new();
+        for index in 0..16 {
+            source.push_str(&format!("local t{index} = {{}}\n"));
+        }
+        source.push_str("local t = {7.0}\nreturn 9.0\n");
+        source
+    };
+    let sixteen_plan = plan::seal_source(&sixteen_tables, &catalog())
+        .expect("sixteen caller roots keep the original strict plan");
+    assert!(
+        sixteen_plan.callable().is_none(),
+        "the result room is charged before the seal selects a packet"
+    );
+    let sixteen_program = compile_source(&sixteen_tables);
+    assert!(
+        sixteen_program
+            .imports
+            .iter()
+            .all(|import| import.name != "lua_internal::new_table_at_safepoint"),
+        "sixteen caller roots project no private constructor"
+    );
+    let plain = import_index(&sixteen_program, "lua_internal::new_table");
+    assert_eq!(sixteen_program.imports[plain].arity, 0);
+
+    // Seventeen visible tables exceed the charge even more and similarly fall
+    // back to the completely original path.
+    let seventeen_tables = {
+        let mut source = String::new();
+        for index in 0..17 {
+            source.push_str(&format!("local t{index} = {{}}\n"));
+        }
+        source.push_str("local t = {7.0}\nreturn 9.0\n");
+        source
+    };
+    let seventeen_plan = plan::seal_source(&seventeen_tables, &catalog())
+        .expect("seventeen caller roots keep the original strict plan");
+    assert!(seventeen_plan.callable().is_none());
+    let seventeen_program = compile_source(&seventeen_tables);
+    assert!(
+        seventeen_program
+            .imports
+            .iter()
+            .all(|import| import.name != "lua_internal::new_table_at_safepoint")
+    );
+    let plain = import_index(&seventeen_program, "lua_internal::new_table");
+    assert_eq!(seventeen_program.imports[plain].arity, 0);
+
+    // A source whose original plan exactly fills the instruction cap still
+    // compiles. The seal's one extra packed-packet instruction would exceed
+    // that cap, so only the added budget charge disqualifies it and the whole
+    // original path must be restored.
+    let mut packed = String::from("local t = {}\n");
+    for _ in 0..123 {
+        packed.push_str("t[1] = 1.0\n");
+    }
+    packed.push_str("local u = {7.0}\nreturn 9.0\n");
+    let packed_plan = plan::seal_source(&packed, &catalog())
+        .expect("the original plan is exactly at the instruction cap");
+    assert!(
+        packed_plan.callable().is_none(),
+        "only the seal's added packing charge exceeds the cap"
+    );
+    assert_eq!(packed_plan.budget().instructions, S1A_CAPS.instructions);
+    let packed_program = compile_source(&packed);
+    assert!(
+        packed_program
+            .imports
+            .iter()
+            .all(|import| import.name != "lua_internal::new_table_at_safepoint"),
+        "the budget-only fallback projects no private constructor"
+    );
+
+    // A same-width substitution of an earlier, expired lexical binding keeps
+    // every span and payload of the selected local but names the wrong
+    // resolver identity. The seal must refuse it at Validate and never hand an
+    // inconsistent package to emission.
+    let unit = analyzed(source);
+    let stale = plan::allocation_safepoint::seal_with_stale_binding(&unit, &catalog());
+    let error = stale.expect_err("a same-width expired binding must be refused");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert!(
+        matches!(error.kind, PlanErrorKind::ShapeMismatch { .. }),
+        "the seal re-reads the constructor binding identity: {error}"
     );
 }

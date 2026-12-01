@@ -313,11 +313,6 @@ impl BuiltinOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompilerOp {
     NewTable,
-    /// The sealed first allocation safepoint's private constructor import.
-    /// The ordinary zero-argument `NewTable` stays the same on every other
-    /// path; this variant only names the one penultimate constructor the seal
-    /// selects.
-    NewTableAtSafepoint,
     SetEdge,
     ReadNumber,
     ConcatStrings,
@@ -343,7 +338,6 @@ impl CompilerOp {
     pub fn name(self) -> &'static str {
         match self {
             Self::NewTable => "new_table",
-            Self::NewTableAtSafepoint => "new_table_at_safepoint",
             Self::SetEdge => "set_edge",
             Self::ReadNumber => "read_number",
             Self::ConcatStrings => super::host_owner::CONCAT_STRINGS,
@@ -422,8 +416,12 @@ pub fn allocation_safepoint_profile() -> &'static Profile {
     PROFILE.get_or_init(|| {
         let base = s1a_profile();
         let mut compiler_ops = base.compiler_ops.clone();
+        // The private target keeps the ordinary `NewTable` operation identity;
+        // the operation enum itself gains no variant. `compiler_op` still
+        // resolves the first (main catalog) entry, so no ordinary plan can
+        // select this name.
         compiler_ops.push((
-            CompilerOp::NewTableAtSafepoint,
+            CompilerOp::NewTable,
             spec(
                 super::host_owner::NEW_TABLE_AT_SAFEPOINT,
                 &[("roots", HostTypeSchema::Unknown)],
@@ -1231,6 +1229,10 @@ pub struct BindingPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostOrigin {
     Compiler(CompilerOp),
+    /// The sealed allocation safepoint's private constructor. It is not a
+    /// `CompilerOp`: the ordinary operation enum keeps its exact original
+    /// variants, and only the seal's own checked call record uses this origin.
+    SafepointNewTable,
     Source(SiteId),
     StringLength,
     TableLength,
@@ -2194,7 +2196,11 @@ pub(super) fn seal_source(
         return zero_arg_collect::seal(&unit, catalog, profile);
     }
     if allocation_safepoint::has_shape(&unit) {
-        return allocation_safepoint::seal(&unit, catalog);
+        // A source the seal cannot own keeps the completely original strict
+        // path below: its plan, diagnostics and imports are unchanged.
+        if let Some(planned) = allocation_safepoint::try_seal(&unit, catalog)? {
+            return Ok(planned);
+        }
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -2507,6 +2513,29 @@ impl<'a, 'u> Planner<'a, 'u> {
         self.push_call(span, HostOrigin::Compiler(op), target)
     }
 
+    /// Resolves one private exact target and records its checked call. The
+    /// target name must still be present in this profile's exact specs, and
+    /// the origin is the seal's own, never a reversed reading of an existing
+    /// call record.
+    fn compiler_call_named(
+        &mut self,
+        origin: HostOrigin,
+        name: &'static str,
+        span: ast::Span,
+    ) -> Result<HostCallId, PlanError> {
+        let Some(spec) = self.profile.target_spec(name) else {
+            return Err(self.err(
+                span,
+                PlanErrorKind::MissingCatalogEntry {
+                    name: name.to_string(),
+                },
+            ));
+        };
+        let position = diagnostic_position(self.unit, span);
+        let target = resolve_target(self.catalog, self.profile, spec.name, span, position)?;
+        self.push_call(span, origin, target)
+    }
+
     fn plan_block(&mut self, block: &ast::Block, top: bool) -> Result<BlockPlan, PlanError> {
         self.scopes.push(Vec::new());
         let mut stmts = Vec::with_capacity(block.stmts.len());
@@ -2553,11 +2582,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 let value = match initializer {
                     ast::Expr::Table { span, fields } if !fields.is_empty() => {
                         if self.safepoint_alloc == Some(*span) {
-                            self.plan_numeric_list_with(
-                                *span,
-                                fields,
-                                CompilerOp::NewTableAtSafepoint,
-                            )?
+                            self.plan_private_numeric_list(*span, fields)?
                         } else {
                             self.plan_numeric_list(*span, fields)?
                         }
@@ -3441,14 +3466,29 @@ impl<'a, 'u> Planner<'a, 'u> {
         span: ast::Span,
         fields: &[ast::Field],
     ) -> Result<ExprPlan, PlanError> {
-        self.plan_numeric_list_with(span, fields, CompilerOp::NewTable)
+        self.plan_numeric_list_body(span, fields, None)
     }
 
-    fn plan_numeric_list_with(
+    /// The one sealed constructor plans through the private exact import while
+    /// keeping the ordinary operation enum unchanged. Every other numeric list
+    /// takes [`Self::plan_numeric_list`] and the zero-argument `NewTable`.
+    fn plan_private_numeric_list(
         &mut self,
         span: ast::Span,
         fields: &[ast::Field],
-        alloc_op: CompilerOp,
+    ) -> Result<ExprPlan, PlanError> {
+        self.plan_numeric_list_body(
+            span,
+            fields,
+            Some(super::host_owner::NEW_TABLE_AT_SAFEPOINT),
+        )
+    }
+
+    fn plan_numeric_list_body(
+        &mut self,
+        span: ast::Span,
+        fields: &[ast::Field],
+        private: Option<&'static str>,
     ) -> Result<ExprPlan, PlanError> {
         self.add_ast(span)?;
         self.add_plan_node(span)?;
@@ -3456,7 +3496,10 @@ impl<'a, 'u> Planner<'a, 'u> {
         // instruction, beyond the declaration and the individual writes.
         self.budget.add_block(self.profile.caps, span, self.unit)?;
         self.add_instruction(span)?;
-        let alloc = self.compiler_call(alloc_op, span)?;
+        let alloc = match private {
+            Some(name) => self.compiler_call_named(HostOrigin::SafepointNewTable, name, span)?,
+            None => self.compiler_call(CompilerOp::NewTable, span)?,
+        };
         let mut items = Vec::new();
         for field in fields {
             let (item_span, literal) = match field {
@@ -5579,6 +5622,18 @@ fn validate_bindings(
     draft: &PlanDraft<'_>,
     coverage: BindingCoverage,
 ) -> Result<(), PlanError> {
+    validate_bindings_in(unit, draft, coverage, &draft.chunk)
+}
+
+/// Same declaration proof as [`validate_bindings`], against an explicit plan
+/// block. The allocation seal keeps the full chunk for this one walk while the
+/// shared block/mark walks see only its prefix.
+fn validate_bindings_in(
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
+    coverage: BindingCoverage,
+    walk: &BlockPlan,
+) -> Result<(), PlanError> {
     let resolved = unit.resolution().bindings.len();
     let out_of_range = match coverage {
         BindingCoverage::WholeChunk => draft.bindings.len() != resolved,
@@ -5634,7 +5689,7 @@ fn validate_bindings(
     // resolver declaration order. This ties the plan slot to the resolver
     // declaration decision.
     let mut declared = Vec::new();
-    declare_walk(&draft.chunk, draft, &mut declared)?;
+    declare_walk(walk, draft, &mut declared)?;
     if declared.len() != draft.bindings.len()
         || declared
             .iter()
@@ -7274,6 +7329,7 @@ fn validate_sites_and_calls(
 
     for call in &draft.calls {
         let expected_name = match call.origin {
+            HostOrigin::SafepointNewTable => Some(super::host_owner::NEW_TABLE_AT_SAFEPOINT),
             HostOrigin::Compiler(op) => Some(
                 profile
                     .compiler_op(op)
@@ -7856,23 +7912,14 @@ fn mark_block_calls(
                 value: ExprPlan::NumericList { alloc, span, items },
                 ..
             } => {
-                // The one sealed safepoint constructor carries its own origin.
-                // Every other numeric list keeps `NewTable`. The shared target
-                // loop above already bound each call to the profile's exact
-                // operation, so an ordinary profile cannot smuggle the private
-                // origin through this relaxed origin comparison.
-                let alloc_origin = draft
-                    .calls
-                    .get(*alloc as usize)
-                    .map(|call| call.origin)
-                    .unwrap_or(HostOrigin::Compiler(CompilerOp::NewTable));
-                let expected = match alloc_origin {
-                    origin @ HostOrigin::Compiler(
-                        CompilerOp::NewTable | CompilerOp::NewTableAtSafepoint,
-                    ) => origin,
-                    _ => HostOrigin::Compiler(CompilerOp::NewTable),
-                };
-                mark_call(unit, draft, next, *alloc, expected, *span)?;
+                mark_call(
+                    unit,
+                    draft,
+                    next,
+                    *alloc,
+                    HostOrigin::Compiler(CompilerOp::NewTable),
+                    *span,
+                )?;
                 for item in items {
                     mark_call(
                         unit,

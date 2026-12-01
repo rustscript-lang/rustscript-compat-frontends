@@ -966,6 +966,116 @@ return 9.0
             }),
             "[Float(1.0)]",
         );
+
+        // A non-straight prefix is not selected: the real file still compiles
+        // and runs through the unchanged strict plan and imports. The compiled
+        // shape is exactly what the original planner emits, including the one
+        // zero-argument `new_table` for the penultimate constructor.
+        let branch = "\
+local root = {}
+local child = {}
+root.child = child
+if 1.0 < 2.0 then
+  local ok = {}
+end
+local t = {7.0}
+return 9.0
+";
+        let branch_path = control_file("allocation-safepoint-branch.lua", branch.as_bytes());
+        let branch_program = compile_source_file_with_options(
+            &branch_path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .expect("an admitted branch prefix keeps the original strict plan")
+        .program;
+        assert!(
+            branch_program
+                .imports
+                .iter()
+                .all(|import| import.name != "lua_internal::new_table_at_safepoint"),
+            "the original plan projects no private constructor"
+        );
+        let plain = branch_program
+            .imports
+            .iter()
+            .position(|import| import.name == "lua_internal::new_table")
+            .expect("ordinary constructor import");
+        assert_eq!(branch_program.imports[plain].arity, 0);
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(branch_path);
+            }),
+            "[Float(9.0)]",
+        );
+
+        // Sixteen visible caller tables leave no result room in the root
+        // batch, so the executable source keeps the original path.
+        let mut sixteen = String::new();
+        for index in 0..16 {
+            sixteen.push_str(&format!("local t{index} = {{}}\n"));
+        }
+        sixteen.push_str("local t = {7.0}\nreturn 9.0\n");
+        let sixteen_path = control_file("allocation-safepoint-16-roots.lua", sixteen.as_bytes());
+        let sixteen_program = compile_source_file_with_options(
+            &sixteen_path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .expect("sixteen caller roots keep the original strict plan")
+        .program;
+        assert!(
+            sixteen_program
+                .imports
+                .iter()
+                .all(|import| import.name != "lua_internal::new_table_at_safepoint"),
+            "sixteen caller roots project no private constructor"
+        );
+        let plain = sixteen_program
+            .imports
+            .iter()
+            .position(|import| import.name == "lua_internal::new_table")
+            .expect("ordinary constructor import");
+        assert_eq!(sixteen_program.imports[plain].arity, 0);
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(sixteen_path);
+            }),
+            "[Float(9.0)]",
+        );
+
+        // Seventeen visible tables exceed the charged packet even further and
+        // still fall back to the whole original path.
+        let mut seventeen = String::new();
+        for index in 0..17 {
+            seventeen.push_str(&format!("local t{index} = {{}}\n"));
+        }
+        seventeen.push_str("local t = {7.0}\nreturn 9.0\n");
+        let seventeen_path =
+            control_file("allocation-safepoint-17-tables.lua", seventeen.as_bytes());
+        let seventeen_program = compile_source_file_with_options(
+            &seventeen_path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .expect("seventeen visible tables keep the original strict plan")
+        .program;
+        assert!(
+            seventeen_program
+                .imports
+                .iter()
+                .all(|import| import.name != "lua_internal::new_table_at_safepoint"),
+            "seventeen visible tables project no private constructor"
+        );
+        let plain = seventeen_program
+            .imports
+            .iter()
+            .position(|import| import.name == "lua_internal::new_table")
+            .expect("ordinary constructor import");
+        assert_eq!(seventeen_program.imports[plain].arity, 0);
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(seventeen_path);
+            }),
+            "[Float(9.0)]",
+        );
     }
 
     #[test]

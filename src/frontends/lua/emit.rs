@@ -755,13 +755,9 @@ impl<'a> Emitter<'a> {
         mut self,
         plan: &AllocationSafepoint,
     ) -> Result<FrontendIr, EmitError> {
-        let stmts = self.plan.chunk().stmts.clone();
-        let span = self.plan.chunk().span;
-        let prefix = BlockPlan {
-            span,
-            stmts: stmts[..stmts.len() - 2].to_vec(),
-        };
-        self.emit_block(&prefix)?;
+        // The sealed plan chunk is exactly the ordinary prefix; the tail's
+        // three checked calls are emitted below from their own records.
+        self.emit_block(self.plan.chunk())?;
 
         let line = self.line(plan.local_span)?;
         let array_schema = TypeSchema::Array(Box::new(TypeSchema::Unknown));

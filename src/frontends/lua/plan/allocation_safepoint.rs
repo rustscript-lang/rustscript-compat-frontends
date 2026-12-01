@@ -73,10 +73,44 @@ pub(super) fn seal<'u>(
     unit: &'u Unit<'u>,
     catalog: &HostApiCatalog,
 ) -> Result<PlannedUnit, PlanError> {
-    build(unit, catalog)
+    let (draft, callable, full_chunk) = build(unit, catalog)?;
+    validate(
+        unit,
+        catalog,
+        allocation_safepoint_profile(),
+        draft,
+        callable,
+        &full_chunk,
+    )
 }
 
-fn build<'u>(unit: &'u Unit<'u>, catalog: &HostApiCatalog) -> Result<PlannedUnit, PlanError> {
+/// Routing entry for the production selector.
+///
+/// A source the seal cannot own is not an error: it returns `None` so
+/// [`super::seal_source`] continues to the completely original strict plan,
+/// with that path's own diagnostics and imports. A qualified source still
+/// returns the sealed unit, and every positive acceptance is pinned by the
+/// exact tests. Only a sealed source reaches the runtime root policy.
+pub(super) fn try_seal<'u>(
+    unit: &'u Unit<'u>,
+    catalog: &HostApiCatalog,
+) -> Result<Option<PlannedUnit>, PlanError> {
+    match seal(unit, catalog) {
+        Ok(planned) => Ok(Some(planned)),
+        Err(error) => {
+            debug_assert!(
+                matches!(error.phase, Phase::Plan | Phase::Validate),
+                "the seal never emits an Analyze error"
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn build<'u>(
+    unit: &'u Unit<'u>,
+    catalog: &HostApiCatalog,
+) -> Result<(PlanDraft<'u>, AllocationSafepoint, BlockPlan), PlanError> {
     let profile = allocation_safepoint_profile();
     let shape = shape_parts(unit).map_err(|mut error| {
         error.phase = Phase::Plan;
@@ -90,11 +124,7 @@ fn build<'u>(unit: &'u Unit<'u>, catalog: &HostApiCatalog) -> Result<PlannedUnit
     // Identify the three records this seal owns. They are the only calls with
     // these origins in a draft whose tail constructor was planned through the
     // private operation, and each must sit at the re-derived span.
-    let alloc = unique_call(
-        &draft,
-        HostOrigin::Compiler(CompilerOp::NewTableAtSafepoint),
-        shape.table_span,
-    )?;
+    let alloc = unique_call(&draft, HostOrigin::SafepointNewTable, shape.table_span)?;
     let edge = unique_call(
         &draft,
         HostOrigin::Compiler(CompilerOp::SetEdge),
@@ -107,13 +137,18 @@ fn build<'u>(unit: &'u Unit<'u>, catalog: &HostApiCatalog) -> Result<PlannedUnit
     )?;
 
     let roots = live_table_roots(unit, &draft.bindings, shape.table_span.start)?;
+    // The issued result is this call's own extra root entry in the same batch.
+    // A source whose packet plus that reserved result cannot fit even the
+    // smallest empty frame has no qualification to seal; it keeps the
+    // completely original path, and only sealed sources meet the runtime
+    // 15-plus-one/16-plus-one policy.
     let root_limit = profile.caps.collection_roots.min(S1A_ROOT_SLOTS);
     let root_count = u32::try_from(roots.len()).unwrap_or(u32::MAX);
-    if root_count > root_limit {
+    if root_count.saturating_add(1) > root_limit {
         return Err(cap_error(
             unit,
             "collection_roots",
-            root_count,
+            root_count.saturating_add(1),
             root_limit,
             shape.table_span,
         ));
@@ -140,7 +175,15 @@ fn build<'u>(unit: &'u Unit<'u>, catalog: &HostApiCatalog) -> Result<PlannedUnit
         return_value_span: shape.return_value_span,
         finish,
     };
-    validate(unit, catalog, profile, draft, callable)
+
+    // The binding walk needs the complete chunk because the penultimate local
+    // is a real plan declaration; every block-shape, mark and import walk
+    // below sees only the prefix.
+    let mut draft = draft;
+    let full_chunk = draft.chunk.clone();
+    let tail = draft.chunk.stmts.len().saturating_sub(2);
+    draft.chunk.stmts.truncate(tail);
+    Ok((draft, callable, full_chunk))
 }
 
 fn validate(
@@ -149,6 +192,7 @@ fn validate(
     profile: &Profile,
     draft: PlanDraft<'_>,
     callable: AllocationSafepoint,
+    full_chunk: &BlockPlan,
 ) -> Result<PlannedUnit, PlanError> {
     // The seal's own proof runs on the draft before the shared consumer takes
     // it. Re-derive the tail from the immutable unit and compare every
@@ -264,6 +308,19 @@ fn validate(
             },
         ));
     }
+    // The penultimate local is the next resolver declaration after the
+    // prefix, so a same-width substitution of an earlier, expired lexical
+    // binding fails here even when every span and payload matches.
+    if callable.binding.checked_add(1) != Some(draft.bindings.len()) {
+        return Err(error(
+            unit,
+            Phase::Validate,
+            callable.name_span,
+            PlanErrorKind::ForeignBinding {
+                binding: callable.binding,
+            },
+        ));
+    }
 
     // Exact live root packet: the visible caller table bindings at the
     // constructor, with no userdata handle in scope and no expired `do`
@@ -319,17 +376,24 @@ fn validate(
         ));
     }
 
-    // Shared validation. The tail is part of the chunk and its constructor
-    // carries the private origin, so `mark_block_calls` re-proves all three
-    // suffix calls in plan order without a callable-specific tail pass.
+    // Shared validation. The draft chunk is the prefix only, so the generic
+    // block walk can never read the private call record as an ordinary
+    // constructor; the seal's own call pass below marks the three suffix
+    // calls with their declared origins, in plan order.
     validate_ignored_slot_declaration(unit, &draft.chunk, Phase::Validate)?;
     validate_numeric_for_structure(&draft, Phase::Validate)?;
-    validate_bindings(unit, &draft, BindingCoverage::WholeChunk)?;
+    super::validate_bindings_in(unit, &draft, BindingCoverage::WholeChunk, full_chunk)?;
     validate_site_references(unit, &draft, &[])?;
-    validate_sites_and_calls(unit, catalog, profile, &draft, None)?;
+    let callable_plan = CallablePlan::AllocationSafepoint(callable);
+    validate_sites_and_calls(unit, catalog, profile, &draft, Some(&callable_plan))?;
 
     let mut ast_shape = Vec::new();
-    ast_block_shape(&unit.chunk().body, &mut ast_shape);
+    let stmts = &unit.chunk().body.stmts;
+    let prefix = ast::Block {
+        span: unit.chunk().body.span,
+        stmts: stmts[..stmts.len().saturating_sub(2)].to_vec(),
+    };
+    ast_block_shape(&prefix, &mut ast_shape);
     let mut plan_shape = Vec::new();
     plan_block_shape(&draft.chunk, &draft, &mut plan_shape)?;
     validate_shape(unit, &ast_shape, &plan_shape)?;
@@ -350,7 +414,7 @@ fn validate(
         calls: draft.calls,
         budget: draft.budget,
         positions: draft.positions,
-        callable: Some(CallablePlan::AllocationSafepoint(callable)),
+        callable: Some(callable_plan),
         _seal: Seal,
     })
 }
@@ -371,9 +435,12 @@ impl AllocationSafepoint {
             error
         })?;
         if shape.binding != self.binding
+            || shape.name_span != self.name_span
+            || shape.local_span != self.local_span
             || shape.table_span != self.table_span
             || shape.field_span != self.field_span
             || shape.return_span != self.return_span
+            || shape.return_value_span != self.return_value_span
             || shape.value.to_bits() != self.value.to_bits()
             || shape.return_value.to_bits() != self.return_value.to_bits()
         {
@@ -387,12 +454,118 @@ impl AllocationSafepoint {
                 },
             ));
         }
+
+        // Independent re-read of the declared binding: the penultimate local
+        // is the next resolver declaration after the prefix, a fresh non-const
+        // table local, and the draft agrees on the same span and kind. A
+        // same-width substitution of an expired lexical binding fails here.
+        let resolved = unit
+            .resolution()
+            .bindings
+            .get(self.binding)
+            .filter(|resolved| {
+                resolved.span == self.name_span
+                    && resolved.function_id == 0
+                    && resolved.kind == resolve::BindingKind::Local
+                    && !resolved.const_binding
+            })
+            .ok_or_else(|| {
+                error(
+                    unit,
+                    Phase::Validate,
+                    self.name_span,
+                    PlanErrorKind::ForeignBinding {
+                        binding: self.binding,
+                    },
+                )
+            })?;
+        if resolved.visible_from > self.return_span.start
+            || self.return_span.end > resolved.visible_to
+        {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                self.name_span,
+                PlanErrorKind::ForeignBinding {
+                    binding: self.binding,
+                },
+            ));
+        }
+        if self.binding.checked_add(1) != Some(draft.bindings.len()) {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                self.name_span,
+                PlanErrorKind::ForeignBinding {
+                    binding: self.binding,
+                },
+            ));
+        }
+        let _planned = draft
+            .bindings
+            .get(self.binding)
+            .filter(|planned| {
+                planned.kind == BindingKindPlan::TableLocal && planned.decl_span == self.name_span
+            })
+            .ok_or_else(|| {
+                error(
+                    unit,
+                    Phase::Validate,
+                    self.name_span,
+                    PlanErrorKind::ForeignBinding {
+                        binding: self.binding,
+                    },
+                )
+            })?;
+
+        // Independent re-read of the exact root packet at the constructor.
+        let live = live_table_roots(unit, &draft.bindings, self.table_span.start).map_err(
+            |mut error| {
+                error.phase = Phase::Validate;
+                error
+            },
+        )?;
+        if live != self.roots {
+            let kind = self.roots.iter().find(|root| !live.contains(root)).map_or(
+                PlanErrorKind::WrongRoots { site: self.alloc },
+                |binding| PlanErrorKind::RootNotLive {
+                    site: self.alloc,
+                    binding: *binding,
+                },
+            );
+            return Err(error(unit, Phase::Validate, self.table_span, kind));
+        }
+        let limit = draft.caps.collection_roots.min(S1A_ROOT_SLOTS);
+        let count = u32::try_from(self.roots.len()).unwrap_or(u32::MAX);
+        if count.saturating_add(1) > limit {
+            return Err(cap_error(
+                unit,
+                "collection_roots",
+                count.saturating_add(1),
+                limit,
+                self.table_span,
+            ));
+        }
+        // Independent re-read of the tail: `shape_parts` admits exactly the
+        // penultimate local and the terminal decimal return, so no source call
+        // or other host-bearing statement can sit in the suffix, and the
+        // return is the chunk's last statement.
+        if unit.chunk().body.stmts.last().map(stmt_span) != Some(self.return_span) {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                self.return_span,
+                PlanErrorKind::UnsupportedStatement {
+                    shape: "terminal decimal return",
+                },
+            ));
+        }
         mark_call(
             unit,
             draft,
             next,
             self.alloc,
-            HostOrigin::Compiler(CompilerOp::NewTableAtSafepoint),
+            HostOrigin::SafepointNewTable,
             self.table_span,
         )?;
         mark_call(
@@ -706,5 +879,38 @@ fn unsupported(unit: &Unit<'_>, phase: Phase, span: Span, shape: &'static str) -
         phase,
         span,
         PlanErrorKind::UnsupportedStatement { shape },
+    )
+}
+
+/// Test-only draft mutation: keep the shape, ledger and every call record,
+/// but replace the penultimate local binding with an earlier, expired lexical
+/// binding of the same one-slot width. The seal must refuse at Validate and
+/// never hand an inconsistent package to emission.
+#[cfg(test)]
+pub(crate) fn seal_with_stale_binding<'u>(
+    unit: &'u Unit<'u>,
+    catalog: &HostApiCatalog,
+) -> Result<PlannedUnit, PlanError> {
+    let (draft, mut callable, full_chunk) = build(unit, catalog)?;
+    let stale = unit
+        .resolution()
+        .bindings
+        .iter()
+        .position(|resolved| {
+            resolved.function_id == 0
+                && resolved.kind == resolve::BindingKind::Local
+                && !resolved.const_binding
+                && resolved.visible_to <= callable.table_span.start
+        })
+        .expect("the fixture has an expired lexical binding");
+    assert_ne!(stale, callable.binding, "the stale binding must differ");
+    callable.binding = stale;
+    validate(
+        unit,
+        catalog,
+        allocation_safepoint_profile(),
+        draft,
+        callable,
+        &full_chunk,
     )
 }

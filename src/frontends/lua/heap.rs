@@ -432,10 +432,11 @@ impl SafepointArm {
 
 /// The single-element numeric constructor's production allocation.
 ///
-/// With automatic work off this is exactly [`publish_guest`]. When armed and
-/// due, the exact root packet and reserved result room are checked before a
-/// heap node or Core token exists. Only a published slot, typed token and
-/// issued carrier accrue committed progress. A pulse is attempted only when
+/// With automatic work off this is exactly [`publish_guest`]. When armed, the
+/// exact root packet and reserved result room are checked before a heap node
+/// or Core token exists, even below the threshold. Only a published slot,
+/// typed token and issued carrier accrue committed progress, and both a
+/// reused and a grown slot count. A pulse is attempted only when
 /// the graph and phase preflight admit one; a pre-existing tail, an
 /// unsupported phase, a graph above the small slot/edge bound, or no direct
 /// edge record leaves the allocation committed without a pulse and keeps the
@@ -447,19 +448,29 @@ pub(crate) fn publish_at_allocation_safepoint(
     roots: &[TableRef],
     arm: SafepointArm,
 ) -> Result<Value, HeapError> {
-    let armed = host
-        .scope_state::<LuaHeap>()
-        .is_some_and(|heap| arm.due_after.is_some_and(|due| heap.safepoint_due(due)));
-    if !armed || arm.mark_budget == 0 {
+    // Decision 1: automatic work off (or no owner heap) keeps the legacy route
+    // exactly, including any otherwise-admitted root width.
+    let Some(due_after) = arm.due_after else {
+        return publish_guest(host);
+    };
+    if host.scope_state::<LuaHeap>().is_none() {
         return publish_guest(host);
     }
-    // Admission before allocation: the result is this call's own extra root
-    // entry, and every packet entry must name a live, unique issued table.
-    with_heap(host, |heap| heap.safepoint_roots_fit(roots))?;
-    // Eligibility of the pulse is a separate preflight. A refusal here is not
-    // an allocation refusal: the table is still published, no GC effect runs,
-    // and the trigger stays pending for the next eligible allocation.
-    let pulse_eligible = with_heap(host, |heap| heap.safepoint_pulse_preflight()).is_ok();
+
+    // Decisions 2 and 3: the active policy validates the exact packet plus the
+    // reserved result room before any allocation, then decides due and pulse
+    // eligibility independently. A below-threshold or ineligible call still
+    // publishes and accrues; only an eligible due call runs a pulse.
+    let (due, pulse) = with_heap(host, |heap| {
+        heap.safepoint_roots_fit(roots)?;
+        let due = heap.safepoint_due(due_after);
+        let pulse = if due && arm.mark_budget > 0 {
+            heap.safepoint_pulse_preflight().ok()
+        } else {
+            None
+        };
+        Ok((due, pulse))
+    })?;
 
     let (table, raw) = publish_table(host)?;
     let value = match with_heap(host, |heap| heap.issue_carrier(table)) {
@@ -474,7 +485,9 @@ pub(crate) fn publish_at_allocation_safepoint(
             return Err(error);
         }
     };
-    if !pulse_eligible {
+    // Only a real slot registration, typed token binding and issued carrier
+    // accrue progress. The reuse path counts exactly like a grown slot.
+    if !due || pulse.is_none() {
         with_heap(host, |heap| {
             heap.note_safepoint_commit(false);
             Ok(())
@@ -492,21 +505,36 @@ pub(crate) fn publish_at_allocation_safepoint(
     batch.push(table::Rooted::Table(table));
     if with_heap(host, |heap| {
         Ok(!heap.has_sweep_tail() && !heap.has_saved_mark())
-    })? {
-        open_private_step_cycle(host)?;
+    })? && let Err(error) = open_private_step_cycle(host)
+    {
+        // The allocation is already committed; a failed pulse start is its own
+        // post-commit attribution and never rolls back the published table.
+        with_heap(host, |heap| {
+            heap.note_safepoint_commit(false);
+            Ok(())
+        })?;
+        return Err(HeapError::SafepointPulseFailed(error.to_string()));
     }
-    let served = match step_private_cycle(host, arm.mark_budget, &batch) {
-        Ok(StepOutcome::Paused { .. }) => true,
-        Ok(StepOutcome::Published { .. } | StepOutcome::Completed(_)) => true,
-        Err(error) => {
-            return Err(HeapError::SafepointPulseFailed(error.to_string()));
+    match step_private_cycle(host, arm.mark_budget, &batch) {
+        Ok(_) => {
+            // A real advance may pause, publish weak edges or complete the
+            // cycle. In every case the one-allocation window is cleared.
+            with_heap(host, |heap| {
+                heap.note_safepoint_commit(true);
+                Ok(())
+            })?;
+            Ok(value)
         }
-    };
-    with_heap(host, |heap| {
-        heap.note_safepoint_commit(served);
-        Ok(())
-    })?;
-    Ok(value)
+        Err(error) => {
+            // The pulse failed after the commit. Keep the committed accounting
+            // and every weak effect it already published; report independently.
+            with_heap(host, |heap| {
+                heap.note_safepoint_commit(false);
+                Ok(())
+            })?;
+            Err(HeapError::SafepointPulseFailed(error.to_string()))
+        }
+    }
 }
 
 pub(super) fn publish_table(host: &mut HostContext) -> Result<(TableRef, i64), HeapError> {

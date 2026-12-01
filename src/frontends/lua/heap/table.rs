@@ -340,6 +340,28 @@ impl fmt::Display for HeapError {
 pub const SAFEPOINT_GRAPH_SLOT_BOUND: u32 = 32;
 pub const SAFEPOINT_GRAPH_EDGE_BOUND: u32 = 32;
 
+/// Auditable work bound for one allocation-safepoint pulse.
+///
+/// Every field is an O(1) counter read, not a graph walk. The physical slot
+/// vector includes free and retired records, so it upper-bounds every live
+/// count without scanning. The edge bound is `occupied_edges`, which includes
+/// weak-cleared cursor gaps because the Owners walk still reads those records.
+///
+/// - `slot_records`: physical slot records after this call's allocation. A
+///   non-empty free list reuses a record; an empty one projects a growth slot.
+/// - `edge_records`: occupied edge records, including cursor gaps.
+/// - `slot_passes`: fixed passes that visit every slot record: the mark
+///   snapshot, the pending-close enumeration, the sweep snapshot and the
+///   Owners head walk.
+/// - `token_closes`: at most one typed token close per live unmarked slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SafepointWorkBound {
+    pub slot_records: u32,
+    pub edge_records: u32,
+    pub slot_passes: u32,
+    pub token_closes: u32,
+}
+
 /// Occupancy and high-water storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeapStats {
@@ -4509,14 +4531,33 @@ impl LuaHeap {
         Ok(())
     }
 
-    /// True when one ordinary private pulse may be attempted on this graph.
+    /// The O(1) physical work bound for one pulse on this exact heap state.
     ///
-    /// Pre-existing Release tails, a saved mark that already reached Done, a
-    /// graph larger than the safepoint's own small slot/edge bound, or no
-    /// direct edge record for the following first write all refuse the
-    /// attempt. This reads counters and the saved tail only: it does not
-    /// resume, scan, close, publish, or open a mark.
-    pub(crate) fn safepoint_pulse_preflight(&self) -> Result<(), HeapError> {
+    /// The projected slot count distinguishes free-list reuse (unchanged
+    /// record count) from growth (one new record). Retired and free records
+    /// still count because the close and Owners passes index the physical
+    /// vector. This scans nothing and allocates nothing.
+    pub(crate) fn safepoint_work_bound(&self) -> SafepointWorkBound {
+        let physical = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
+        let projected = if self.free_list.is_empty() {
+            physical.saturating_add(1)
+        } else {
+            physical
+        };
+        SafepointWorkBound {
+            slot_records: projected,
+            edge_records: self.occupied_edges,
+            slot_passes: 4,
+            token_closes: projected,
+        }
+    }
+
+    /// One ordinary private pulse may be attempted only when every work
+    /// component of [`Self::safepoint_work_bound`] is within the small bound
+    /// and a Release write path exists. A pre-existing tail, a graph above the
+    /// slot/edge work bound, or no direct edge record for the following first
+    /// write refuses the attempt before any scan, close, publication or mark.
+    pub(crate) fn safepoint_pulse_preflight(&self) -> Result<SafepointWorkBound, HeapError> {
         if self.sweep_tail.is_some() {
             return Err(HeapError::SweepPending);
         }
@@ -4524,16 +4565,16 @@ impl LuaHeap {
         // inside a pulse that immediately returns its snapshot. So any saved
         // mark, or no mark at all (the owner then opens a fresh one), is a
         // phase this pulse can advance.
-        let stats = self.stats();
-        if stats.live_nodes > SAFEPOINT_GRAPH_SLOT_BOUND
-            || stats.live_edges > SAFEPOINT_GRAPH_EDGE_BOUND
+        let bound = self.safepoint_work_bound();
+        if bound.slot_records > SAFEPOINT_GRAPH_SLOT_BOUND
+            || bound.edge_records > SAFEPOINT_GRAPH_EDGE_BOUND
         {
             return Err(HeapError::MarkDenied);
         }
         if !self.safepoint_direct_edge_room() {
             return Err(HeapError::EdgeCapacity);
         }
-        Ok(())
+        Ok(bound)
     }
 
     /// True when this top-frame slot can receive one automatic empty table.
