@@ -175,6 +175,16 @@ const LIFECYCLE_COLLECT_NAME: &str = "__compat_ref_collect";
 const LIFECYCLE_MAKE_NAME: &str = "__compat_ref_make";
 const LIFECYCLE_LENGTH_NAME: &str = "__compat_ref_length";
 
+// Private layout copy for the fixtures below, cross-checked against
+// `src/javascript/heap.rs`. Production keeps six array header cells: kind,
+// node generation, public length, prototype slot/generation, then physical
+// present + 1. The payload therefore starts at `base + 6`; cell 5 is the
+// present field, never the first element. The private source constant is not
+// importable from an integration test and no public layout API is added for
+// it, so this declared copy is the fixture's single source of truth instead
+// of a value inferred from what the runtime happens to report.
+const ARRAY_HEADER_CELLS: i64 = 6;
+
 fn lifecycle_rejection(message: String) -> vm::ParseError {
     vm::ParseError::at_span(vm::compiler::source_map::Span::new(0, 0, 0), message)
 }
@@ -866,7 +876,12 @@ fn js_tight_quota_refuses_resize_transactionally() {
         quota_script_root_capacity("var a=[1];a[0];").expect("original source script frame");
     assert_eq!(script_root_capacity, 3, "mandatory pending-payload root");
     // Preserve prefix80, frame header4/entry3, page and array accounting.
-    let expected_initial_cells = 80 + (4 + script_root_capacity * 3) + (3 + 64 * 7) + (3 + 5 + 1);
+    // Independent formula, not derived from the observed length:
+    // 80 + (4 + 3 * 3) + (3 + 64 * 7) + (3 + ARRAY_HEADER_CELLS + 1)
+    //   = 80 + 13 + 451 + (3 + 6 + 1) = 554, where the array node is three
+    // raw header cells, six array header cells and the one `1` payload cell.
+    let expected_initial_cells =
+        80 + (4 + script_root_capacity * 3) + (3 + 64 * 7) + (3 + ARRAY_HEADER_CELLS as usize + 1);
     assert_eq!(length, expected_initial_cells as f64);
     assert!(before.reserved_bytes >= expected_initial_cells * std::mem::size_of::<Value>());
     assert!(before.reserved_bytes <= 1 << 16);
@@ -2306,7 +2321,10 @@ fn cost_extend_managed_array(
                     "cost fixture requires a real array reservation".to_owned(),
                 ));
             };
-            let old_payload = usize::try_from(*cells - 5)
+            // The reservation counts `ARRAY_HEADER_CELLS + payload`, so the
+            // literal's payload is the extent minus the real header. Subtracting
+            // 5 read the physical present field as an extra element.
+            let old_payload = usize::try_from(*cells - ARRAY_HEADER_CELLS)
                 .map_err(|_| lifecycle_rejection("cost fixture array layout".to_owned()))?;
             if payload < old_payload || payload > 8192 || reservation.is_some() {
                 return Err(lifecycle_rejection(
@@ -2314,7 +2332,7 @@ fn cost_extend_managed_array(
                 ));
             }
             reservation = Some((*index, *carrier, old_payload));
-            args[1] = vm::Expr::Int(5 + payload as i64);
+            args[1] = vm::Expr::Int(ARRAY_HEADER_CELLS + payload as i64);
         }
     }
     let (allocation, carrier, old_payload) = reservation
@@ -2378,7 +2396,7 @@ fn cost_extend_managed_array(
                         index: ack,
                         expr: store(
                             vm::Expr::Add(
-                                Box::new(vm::Expr::Int(5)),
+                                Box::new(vm::Expr::Int(ARRAY_HEADER_CELLS)),
                                 Box::new(vm::Expr::Var(iter)),
                             ),
                             vm::Expr::Float(0.0),
@@ -2678,7 +2696,8 @@ fn cost_ordinary_writes_do_not_copy_backing() {
         let stack = machine.stack();
         let base = cost_number(stack.get(stack.len() - 2)).expect("checked managed array base");
         let backing = cost_number(stack.last()).expect("actual metadata-inclusive backing length");
-        let expected_index = base + 5.0;
+        // Observed writes land on the first payload cell, `base + header`.
+        let expected_index = base + ARRAY_HEADER_CELLS as f64;
         assert!(base >= 80.0);
         assert!(backing >= expected_index + payload as f64);
         let seen = WRITE_OBS.with(|obs| obs.borrow().clone());
