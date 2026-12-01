@@ -67,6 +67,7 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
         (vm::BuiltinFunction::MathLog2, "math::log2"),
         (vm::BuiltinFunction::MathLog10, "math::log10"),
         (vm::BuiltinFunction::MathSignum, "math::signum"),
+        (vm::BuiltinFunction::MathExp2, "math::exp2"),
     ]
     .into_iter()
     .filter(|(builtin, _)| calls.contains(&builtin.call_index()))
