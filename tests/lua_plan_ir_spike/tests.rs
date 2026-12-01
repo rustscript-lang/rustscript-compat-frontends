@@ -6866,3 +6866,224 @@ fn strict_zero_arg_collect_value_call_reproves_caller_roots_at_seal() {
         "{error}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The sealed first allocation safepoint: re-proved roots and suffix confinement.
+// ---------------------------------------------------------------------------
+
+const ALLOCATION_SAFEPOINT_SOURCE: &str = "\
+local root = {}
+local child = {}
+root.child = child
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local orphan = {}
+  weak[1] = orphan
+end
+local t = {7.0}
+return 9.0
+";
+
+#[test]
+fn strict_allocation_safepoint_reproves_live_roots_and_suffix() {
+    use plan::{CallablePlan, CompilerOp, HostOrigin};
+
+    let source = ALLOCATION_SAFEPOINT_SOURCE;
+    let sealed = plan::seal_source(source, &catalog()).expect("allocation safepoint seals");
+    let Some(CallablePlan::AllocationSafepoint(safepoint)) = sealed.callable() else {
+        panic!("the selected shape must be the allocation safepoint");
+    };
+
+    // Binding identity: the penultimate one-local is the fresh table local
+    // declared by exactly that name, and it is live at the terminal return.
+    assert_eq!(sealed.bindings()[safepoint.binding].name, "t");
+    assert_eq!(
+        sealed.bindings()[safepoint.binding].kind,
+        plan::BindingKindPlan::TableLocal
+    );
+    assert_eq!(
+        sealed.bindings()[safepoint.binding].decl_span,
+        safepoint.name_span
+    );
+
+    // The exact packet is the four visible caller tables. The `do` local is
+    // expired, so it can neither be a root nor keep the weak orphan alive.
+    let names = safepoint
+        .roots
+        .iter()
+        .map(|binding| sealed.bindings()[*binding].name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["root", "child", "weak", "mode"]);
+    assert!(
+        safepoint
+            .roots
+            .iter()
+            .all(|binding| sealed.bindings()[*binding].kind.is_table()),
+        "the packet admits tables only"
+    );
+
+    // The selected constructor is the one private operation. The immediate
+    // write and the terminal return keep the ordinary compiler operations.
+    assert_eq!(
+        sealed.calls()[safepoint.alloc as usize].origin,
+        HostOrigin::Compiler(CompilerOp::NewTableAtSafepoint)
+    );
+    assert_eq!(
+        sealed.calls()[safepoint.alloc as usize].target.name,
+        "lua_internal::new_table_at_safepoint"
+    );
+    assert_eq!(
+        sealed.calls()[safepoint.alloc as usize].target.params,
+        [vm::HostTypeSchema::Unknown]
+    );
+    assert_eq!(
+        sealed.calls()[safepoint.edge as usize].origin,
+        HostOrigin::Compiler(CompilerOp::SetEdge)
+    );
+    assert_eq!(
+        sealed.calls()[safepoint.finish as usize].origin,
+        HostOrigin::Compiler(CompilerOp::ReturnScalar)
+    );
+
+    // Suffix confinement: no source call site, hence no collection or other
+    // host-bearing observation, sits between the constructor and the return.
+    for site in sealed.sites() {
+        assert!(
+            site.span.start < safepoint.table_span.start || site.span.end > safepoint.return_span.end,
+            "site {:?} sits inside the satisfiable suffix",
+            site.span
+        );
+    }
+    // The constructor, the immediate write and the terminal return are the
+    // contiguous last three plan calls.
+    let calls = sealed.calls();
+    assert_eq!(
+        calls.len(),
+        usize::try_from(safepoint.finish).unwrap() + 1,
+        "the terminal return is the last plan call"
+    );
+    assert_eq!((calls.len() - 3) as u32, safepoint.alloc);
+    assert_eq!((calls.len() - 2) as u32, safepoint.edge);
+
+    // The emitted program carries the exact private import once, with the
+    // one-argument packed root packet. The prefix's own constructors keep the
+    // original zero-argument `new_table`.
+    let program = compile_source(source);
+    assert_eq!(
+        program
+            .imports
+            .iter()
+            .filter(|import| import.name == "lua_internal::new_table_at_safepoint")
+            .count(),
+        1
+    );
+    let alloc_index = import_index(&program, "lua_internal::new_table_at_safepoint");
+    assert_eq!(program.imports[alloc_index].arity, 1);
+    let zero_arg = import_index(&program, "lua_internal::new_table");
+    assert_eq!(program.imports[zero_arg].arity, 0);
+    let code = decode_vmbc(&program.code);
+    let edge_index = import_index(&program, "lua_internal::set_edge");
+    let finish_index = import_index(&program, "lua_internal::return_scalar");
+    let mut constructor = None;
+    let mut write = None;
+    let mut finish = None;
+    for (ip, op, args) in &code {
+        if *op != vm::OpCode::Call {
+            continue;
+        }
+        let import = call_import(args);
+        if import == alloc_index {
+            assert_eq!(args[2], 1, "the constructor receives one root packet");
+            assert!(constructor.is_none(), "exactly one selected allocation");
+            constructor = Some(*ip);
+        } else if constructor.is_some() && write.is_none() && import == edge_index {
+            write = Some(*ip);
+        } else if write.is_some() && finish.is_none() && import == finish_index {
+            finish = Some(*ip);
+        }
+    }
+    let (constructor, write, finish) = (
+        constructor.expect("constructor"),
+        write.expect("immediate write"),
+        finish.expect("terminal return"),
+    );
+    assert!(constructor < write && write < finish);
+    // Nothing but the result store sits between the constructor and the
+    // immediate write.
+    let constructor_pos = code
+        .iter()
+        .position(|(ip, _, _)| *ip == constructor)
+        .unwrap();
+    let next = code.get(constructor_pos + 1).unwrap();
+    assert_eq!(next.1, vm::OpCode::Stloc, "the result is installed directly");
+    let write_pos = code
+        .iter()
+        .position(|(ip, _, _)| *ip == write)
+        .unwrap();
+    for (_, op, _) in &code[constructor_pos + 1..write_pos] {
+        assert!(
+            matches!(
+                op,
+                vm::OpCode::Ldc | vm::OpCode::Ldloc | vm::OpCode::Stloc
+            ),
+            "only the result store and constant/register loads may sit before the \
+             immediate write, got {op:?}"
+        );
+    }
+    assert!(
+        write_pos > constructor_pos + 1,
+        "the immediate write follows the result store with no host call between"
+    );
+
+    // The private name is deliberately absent from the main catalog: it
+    // exists only through the separately fingerprinted exact catalog.
+    assert!(
+        catalog()
+            .function("lua_internal::new_table_at_safepoint")
+            .is_none()
+    );
+    assert!(
+        crate::host_owner::allocation_safepoint_catalog()
+            .unwrap()
+            .function("lua_internal::new_table_at_safepoint")
+            .is_some()
+    );
+
+    // Near miss: two elements is not the selected shape, so it falls back to
+    // the unchanged zero-argument constructor and no private import.
+    let two = "local t = {1.0, 2.0}\nreturn 9.0\n";
+    let fallback = compile_source(two);
+    assert!(
+        fallback
+            .imports
+            .iter()
+            .all(|import| import.name != "lua_internal::new_table_at_safepoint"),
+        "a near miss must keep the original plan"
+    );
+    let plain = import_index(&fallback, "lua_internal::new_table");
+    assert_eq!(fallback.imports[plain].arity, 0);
+    let plain_calls = decode_vmbc(&fallback.code)
+        .into_iter()
+        .filter(|(_, op, args)| *op == vm::OpCode::Call && call_import(args) == plain)
+        .count();
+    assert_eq!(plain_calls, 1, "the unchanged constructor still runs once");
+
+    // The selector still refuses a non-straight-line prefix at its own span.
+    let branch = "if true then end\nlocal t = {7.0}\nreturn 9.0\n";
+    let error = plan::seal_source(branch, &catalog()).unwrap_err();
+    assert_eq!(error.phase, Phase::Plan, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedStatement {
+            shape: "if in allocation safepoint prefix",
+        }
+    );
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (0, 16),
+        "the refusal names the whole branch statement, not the constructor"
+    );
+}

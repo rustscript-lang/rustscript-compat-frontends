@@ -132,6 +132,11 @@ pub enum HeapError {
     CarrierAlreadyBound,
     /// This live closure generation holds no callable carrier.
     CarrierNotBound,
+    /// A committed allocation safepoint's automatic collection pulse failed
+    /// after the table slot, token and carrier were published. The allocation
+    /// itself, and any weak edges that pulse already published, are not rolled
+    /// back. This is not an allocation refusal.
+    SafepointPulseFailed(String),
 }
 
 impl HeapError {
@@ -316,9 +321,24 @@ impl fmt::Display for HeapError {
             Self::ReleaseReturnCountOverflow => {
                 write!(formatter, "lua Release return count overflow")
             }
+            Self::SafepointPulseFailed(message) => {
+                write!(
+                    formatter,
+                    "lua allocation safepoint pulse failed after commit: {message}"
+                )
+            }
         }
     }
 }
+
+/// Small upper bounds for the work one allocation-safepoint pulse may
+/// attempt. The mark budget meters Root, Gray and ModeLate units only. Slot
+/// visits in the token-close enumeration and the Owners walk, and the edge
+/// records that walk reads, are not covered by that budget, so the pulse
+/// refuses graphs above these counts before it starts rather than claiming
+/// the mark budget bounds the whole call.
+pub const SAFEPOINT_GRAPH_SLOT_BOUND: u32 = 32;
+pub const SAFEPOINT_GRAPH_EDGE_BOUND: u32 = 32;
 
 /// Occupancy and high-water storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1257,6 +1277,12 @@ pub struct LuaHeap {
     scan: ScanMeter,
     /// Successful Release return handoffs, not collector scan work.
     release_return_count: u64,
+    /// Committed automatic allocation-safepoint allocations since the last
+    /// pulse this owner actually advanced. Incremented only after the slot,
+    /// the typed token and the guest carrier are all published. A refused or
+    /// rolled-back allocation never moves it, and a pulse that had to be
+    /// skipped leaves it set so the next eligible allocation retries.
+    safepoint_committed: u64,
     /// Mark progress saved between pulses. Absent unless a session or the
     /// parked driver is active. Done is not stored for the parked caller.
     mark: Option<mark::MarkState>,
@@ -2069,6 +2095,7 @@ impl LuaHeap {
             peak_edges: 0,
             scan: ScanMeter::default(),
             release_return_count: 0,
+            safepoint_committed: 0,
             mark: None,
             rescan_epoch: 0,
             sweep_tail: None,
@@ -4408,6 +4435,104 @@ impl LuaHeap {
         self.marked_release_token(table)?;
         self.roots[index] = Some(Rooted::Table(table));
         self.release_return_count = next_count;
+        Ok(())
+    }
+
+    /// Committed automatic allocation-safepoint count. This is allocation
+    /// progress, not collection work.
+    pub(crate) fn safepoint_committed(&self) -> u64 {
+        self.safepoint_committed
+    }
+
+    /// Every live issued table in this heap, in slot order. Test-only
+    /// observation used to sample a graph without relying on which source
+    /// register the compiler still holds. Reads no edge and performs no work.
+    #[cfg(test)]
+    pub(crate) fn live_table_refs(&self) -> Vec<TableRef> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| {
+                matches!(slot.state, SlotState::Live { .. })
+                    && matches!(slot.carrier, Some(SlotCarrier::Table(_)))
+            })
+            .map(|(index, slot)| TableRef::table(self.domain, index as u32, slot.generation))
+            .collect()
+    }
+
+    /// Accrues one committed allocation. `served` means the owner advanced its
+    /// pulse on this call, so the trigger starts a new window; otherwise the
+    /// pending trigger is kept for the next eligible allocation.
+    pub(crate) fn note_safepoint_commit(&mut self, served: bool) {
+        self.safepoint_committed = if served {
+            0
+        } else {
+            self.safepoint_committed.saturating_add(1)
+        };
+    }
+
+    /// True when this allocation would reach the armed threshold.
+    pub(crate) fn safepoint_due(&self, due_after: u64) -> bool {
+        self.safepoint_committed.saturating_add(1) >= due_after
+    }
+
+    /// Direct slot and edge storage room for the first numeric record on a
+    /// freshly allocated table during a published Release tail. Reads only the
+    /// quota counters; it does not allocate, open a write, or resume the tail.
+    pub(crate) fn safepoint_direct_edge_room(&self) -> bool {
+        self.occupied_edges < self.limits.edges
+    }
+
+    /// Validates the exact issued root packet plus reserved result room before
+    /// any allocation or GC effect.
+    ///
+    /// The result table is one more entry in the same root batch, so the frame
+    /// width, the packet and the result are charged together. An empty frame
+    /// therefore admits 15 packet roots plus the result and refuses 16 plus
+    /// the result. Each packet entry must name a live issued table and no
+    /// duplicate identity is admitted. Read-only: no handle is written, no
+    /// mark opened, no scan work charged.
+    pub(crate) fn safepoint_roots_fit(&self, roots: &[TableRef]) -> Result<(), HeapError> {
+        let packet = roots.len().checked_add(1).ok_or(HeapError::RootCapacity)?;
+        self.root_batch_fits(packet)?;
+        let mut seen = Vec::with_capacity(roots.len());
+        for root in roots {
+            self.require_live(*root)?;
+            if seen
+                .iter()
+                .any(|(slot, generation)| *slot == root.slot() && *generation == root.generation())
+            {
+                return Err(HeapError::RootCapacity);
+            }
+            seen.push((root.slot(), root.generation()));
+        }
+        Ok(())
+    }
+
+    /// True when one ordinary private pulse may be attempted on this graph.
+    ///
+    /// Pre-existing Release tails, a saved mark that already reached Done, a
+    /// graph larger than the safepoint's own small slot/edge bound, or no
+    /// direct edge record for the following first write all refuse the
+    /// attempt. This reads counters and the saved tail only: it does not
+    /// resume, scan, close, publish, or open a mark.
+    pub(crate) fn safepoint_pulse_preflight(&self) -> Result<(), HeapError> {
+        if self.sweep_tail.is_some() {
+            return Err(HeapError::SweepPending);
+        }
+        // A saved mark is never stored in Done; the done phase exists only
+        // inside a pulse that immediately returns its snapshot. So any saved
+        // mark, or no mark at all (the owner then opens a fresh one), is a
+        // phase this pulse can advance.
+        let stats = self.stats();
+        if stats.live_nodes > SAFEPOINT_GRAPH_SLOT_BOUND
+            || stats.live_edges > SAFEPOINT_GRAPH_EDGE_BOUND
+        {
+            return Err(HeapError::MarkDenied);
+        }
+        if !self.safepoint_direct_edge_room() {
+            return Err(HeapError::EdgeCapacity);
+        }
         Ok(())
     }
 

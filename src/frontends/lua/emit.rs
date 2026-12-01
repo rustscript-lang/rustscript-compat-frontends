@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use vm::BuiltinFunction;
 use vm::compiler::ir::{FunctionImpl, ResolvedHostCall, ResolvedHostParam};
 
+use super::plan::allocation_safepoint::AllocationSafepoint;
 use super::plan::producer::{Float, Located, Producer, Root, Terminal, Test};
 use super::plan::userdata_callable::{
     CallableResult, Completion, FinalizerInstall, NormalResult, UserdataCallable, UserdataOperand,
@@ -63,6 +64,14 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         .project_imports()
         .map_err(|error| EmitError::PlanInvalid(error.kind))?;
     let mut emitter = Emitter::new(plan, imports)?;
+    // The sealed allocation safepoint owns its whole suffix: the prefix is
+    // emitted as an ordinary block, then the private constructor, the
+    // immediate numeric write and the terminal return are emitted here with
+    // the checked root packet. The generic block walk must not also emit the
+    // tail's constructor with a zero-argument call.
+    if let Some(CallablePlan::AllocationSafepoint(safepoint)) = plan.callable() {
+        return emitter.emit_allocation_safepoint(safepoint);
+    }
     emitter.emit_block(plan.chunk())?;
     match plan.callable() {
         Some(CallablePlan::FloatProducer(plan)) => emitter.emit_producer(plan),
@@ -79,6 +88,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
             emitter.emit_userdata_callable(plan, UserdataExit::Finalizer(result, install))
         }
         Some(CallablePlan::ZeroArgCollect(plan)) => emitter.emit_zero_arg_collect(plan),
+        Some(CallablePlan::AllocationSafepoint(_)) => Err(EmitError::TargetShapeMismatch(
+            "the allocation safepoint is emitted with its prefix",
+        )),
         None => emitter.finish(),
     }
 }
@@ -729,6 +741,78 @@ impl<'a> Emitter<'a> {
         decl.return_schema = Some(return_schema);
         ir.function_impls.insert(index, implementation);
         Ok(ir)
+    }
+
+    /// Emits the sealed allocation suffix after the ordinary prefix.
+    ///
+    /// The private constructor receives the compiler-owned packed root packet.
+    /// The issued result is installed in its one source slot, the immediate
+    /// numeric `SetEdge(1.0, value)` stores back into that same slot so no
+    /// guest result is left behind, and the terminal decimal return observes
+    /// the value. Nothing between the constructor and that write can collect:
+    /// the only calls here are those three records, in plan order.
+    fn emit_allocation_safepoint(
+        mut self,
+        plan: &AllocationSafepoint,
+    ) -> Result<FrontendIr, EmitError> {
+        let stmts = self.plan.chunk().stmts.clone();
+        let span = self.plan.chunk().span;
+        let prefix = BlockPlan {
+            span,
+            stmts: stmts[..stmts.len() - 2].to_vec(),
+        };
+        self.emit_block(&prefix)?;
+
+        let line = self.line(plan.local_span)?;
+        let array_schema = TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let slot = self.declare_slot(plan.binding)?;
+        let roots_slot = self
+            .builder
+            .alloc_local_named("$lua.safepoint.roots")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let roots = plan
+            .roots
+            .iter()
+            .map(|binding| Ok(Expr::Var(self.binding_slot(*binding)?)))
+            .collect::<Result<Vec<_>, EmitError>>()?;
+        self.stmts.push(bind(
+            roots_slot,
+            Some(array_schema),
+            pack_array(roots),
+            line,
+        ));
+        self.instructions = self.instructions.saturating_add(1);
+
+        let alloc = self.call_expr(self.call(plan.alloc)?, vec![Expr::Var(roots_slot)], None)?;
+        self.stmts.push(bind(slot, None, alloc, line));
+        // The declaration and the expanded constructor's setup instruction,
+        // matching the planner's charge for a numeric list constructor.
+        self.instructions = self.instructions.saturating_add(2);
+
+        let edge = self.call_expr(
+            self.call(plan.edge)?,
+            vec![Expr::Var(slot), Expr::Float(1.0), Expr::Float(plan.value)],
+            None,
+        )?;
+        self.stmts.push(Stmt::Assign {
+            kind: AssignmentKind::Set,
+            index: slot,
+            expr: edge,
+            line: self.line(plan.field_span)?,
+        });
+        self.instructions = self.instructions.saturating_add(1);
+
+        let finish = self.call_expr(
+            self.call(plan.finish)?,
+            vec![Expr::Float(plan.return_value)],
+            None,
+        )?;
+        self.stmts.push(Stmt::Expr {
+            expr: finish,
+            line: self.line(plan.return_span)?,
+        });
+        self.instructions = self.instructions.saturating_add(1);
+        self.finish()
     }
 
     fn emit_zero_arg_collect(mut self, plan: &ZeroArgCollect) -> Result<FrontendIr, EmitError> {

@@ -887,6 +887,88 @@ return sweep()
     }
 
     #[test]
+    fn strict_file_runner_halts_after_single_entry_allocation_safepoint() {
+        // One penultimate single-element numeric constructor followed by the
+        // terminal finite decimal return is the sealed allocation safepoint.
+        // In the shipped default mode automatic work stays off, so the real
+        // `.lua` entry still allocates, writes index 1.0 and returns 9.0
+        // without any private GC control.
+        let source = "\
+local root = {}
+local child = {}
+root.child = child
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local orphan = {}
+  weak[1] = orphan
+end
+local t = {7.0}
+return 9.0
+";
+        let path = control_file("allocation-safepoint-single-entry.lua", source.as_bytes());
+        let program = compile_source_file_with_options(
+            &path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .expect("strict allocation safepoint file must compile")
+        .program;
+        assert_eq!(
+            program
+                .imports
+                .iter()
+                .filter(|import| import.name == "lua_internal::new_table_at_safepoint")
+                .count(),
+            1,
+            "the shipped compiler projects the one private constructor"
+        );
+        let alloc = program
+            .imports
+            .iter()
+            .position(|import| import.name == "lua_internal::new_table_at_safepoint")
+            .expect("private constructor import");
+        assert_eq!(program.imports[alloc].arity, 1);
+        assert!(
+            program
+                .imports
+                .iter()
+                .any(|import| import.name == "lua_internal::new_table"),
+            "the prefix constructors keep the unchanged zero-argument import"
+        );
+
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(9.0)]",
+        );
+
+        // The ordinary neighbouring entry is unchanged: the weak-cycle file
+        // still projects no private constructor and halts at its own value.
+        let neighbor = compile_source_file_with_options(
+            &weak_cycle_file(),
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .expect("strict weak-cycle file must compile")
+        .program;
+        assert!(
+            neighbor
+                .imports
+                .iter()
+                .all(|import| import.name != "lua_internal::new_table_at_safepoint"),
+            "an ordinary neighbour keeps the original plan"
+        );
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(weak_cycle_file());
+            }),
+            "[Float(1.0)]",
+        );
+    }
+
+    #[test]
     fn epoch_yield_does_not_qualify_as_a_halt() {
         let result = run_cli(|command| {
             command

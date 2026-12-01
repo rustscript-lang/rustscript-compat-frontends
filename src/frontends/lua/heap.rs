@@ -410,6 +410,105 @@ pub fn publish_guest(host: &mut HostContext) -> Result<Value, HeapError> {
     }
 }
 
+/// Owner-private automatic allocation safepoint arm.
+///
+/// `due_after` is `None` by default: automatic work stays off, every
+/// allocation keeps the legacy [`publish_guest`] route, and a source that
+/// exceeds the safepoint's root reservation is still admitted exactly as
+/// before. Only the owner's private setup may arm it; there is no guest call,
+/// global flag, or catalog entry that can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SafepointArm {
+    pub due_after: Option<u64>,
+    pub mark_budget: u64,
+}
+
+impl SafepointArm {
+    pub(crate) const OFF: Self = Self {
+        due_after: None,
+        mark_budget: 0,
+    };
+}
+
+/// The single-element numeric constructor's production allocation.
+///
+/// With automatic work off this is exactly [`publish_guest`]. When armed and
+/// due, the exact root packet and reserved result room are checked before a
+/// heap node or Core token exists. Only a published slot, typed token and
+/// issued carrier accrue committed progress. A pulse is attempted only when
+/// the graph and phase preflight admit one; a pre-existing tail, an
+/// unsupported phase, a graph above the small slot/edge bound, or no direct
+/// edge record leaves the allocation committed without a pulse and keeps the
+/// pending trigger. Pulse errors after commit are reported as
+/// [`HeapError::SafepointPulseFailed`] and never roll the table, its token, or
+/// any already-published weak edge back.
+pub(crate) fn publish_at_allocation_safepoint(
+    host: &mut HostContext,
+    roots: &[TableRef],
+    arm: SafepointArm,
+) -> Result<Value, HeapError> {
+    let armed = host
+        .scope_state::<LuaHeap>()
+        .is_some_and(|heap| arm.due_after.is_some_and(|due| heap.safepoint_due(due)));
+    if !armed || arm.mark_budget == 0 {
+        return publish_guest(host);
+    }
+    // Admission before allocation: the result is this call's own extra root
+    // entry, and every packet entry must name a live, unique issued table.
+    with_heap(host, |heap| heap.safepoint_roots_fit(roots))?;
+    // Eligibility of the pulse is a separate preflight. A refusal here is not
+    // an allocation refusal: the table is still published, no GC effect runs,
+    // and the trigger stays pending for the next eligible allocation.
+    let pulse_eligible = with_heap(host, |heap| heap.safepoint_pulse_preflight()).is_ok();
+
+    let (table, raw) = publish_table(host)?;
+    let value = match with_heap(host, |heap| heap.issue_carrier(table)) {
+        Ok(value) => value,
+        Err(error) => {
+            let raw = u64::try_from(raw).map_err(|_| HeapError::CarrierOutOfRange)?;
+            let handle =
+                vm::ResourceHandle::from_raw(raw).map_err(|_| HeapError::CarrierOutOfRange)?;
+            host.close_resource::<LuaTableResource>(handle, vm::ResourceCloseReason::Requested)
+                .map_err(HeapError::from_scope)?;
+            with_heap(host, |heap| heap.rollback(table))?;
+            return Err(error);
+        }
+    };
+    if !pulse_eligible {
+        with_heap(host, |heap| {
+            heap.note_safepoint_commit(false);
+            Ok(())
+        })?;
+        return Ok(value);
+    }
+
+    // The issued result joins the exact live packet as this pulse's root
+    // slice. The slice is borrowed for this call only; a later pulse gathers a
+    // fresh packet from current live locals instead of replaying this one.
+    let mut batch: Vec<table::Rooted> = roots
+        .iter()
+        .map(|root| table::Rooted::Table(*root))
+        .collect();
+    batch.push(table::Rooted::Table(table));
+    if with_heap(host, |heap| {
+        Ok(!heap.has_sweep_tail() && !heap.has_saved_mark())
+    })? {
+        open_private_step_cycle(host)?;
+    }
+    let served = match step_private_cycle(host, arm.mark_budget, &batch) {
+        Ok(StepOutcome::Paused { .. }) => true,
+        Ok(StepOutcome::Published { .. } | StepOutcome::Completed(_)) => true,
+        Err(error) => {
+            return Err(HeapError::SafepointPulseFailed(error.to_string()));
+        }
+    };
+    with_heap(host, |heap| {
+        heap.note_safepoint_commit(served);
+        Ok(())
+    })?;
+    Ok(value)
+}
+
 pub(super) fn publish_table(host: &mut HostContext) -> Result<(TableRef, i64), HeapError> {
     let table = with_heap(host, LuaHeap::alloc)?;
     let resource = match host.push_resource(LuaTableResource::new(table)) {
@@ -2228,6 +2327,16 @@ pub(super) fn typed_userdata_closed(host: &HostContext, raw: u64) -> Result<bool
 /// does not add scan counts.
 pub fn stats(host: &mut HostContext) -> Result<HeapStats, HeapError> {
     with_heap(host, |heap| Ok(heap.stats()))
+}
+
+/// Every live issued table in this scope's heap, in slot order. Test-only:
+/// read-only graph sampling that does not depend on register liveness, does
+/// not install a heap, and does not collect.
+#[cfg(test)]
+pub fn live_tables(host: &HostContext) -> Vec<TableRef> {
+    host.scope_state::<LuaHeap>()
+        .map(LuaHeap::live_table_refs)
+        .unwrap_or_default()
 }
 
 /// Reads and clears the scan counts from the scope heap. This does not collect

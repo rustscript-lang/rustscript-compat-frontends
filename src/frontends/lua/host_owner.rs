@@ -107,6 +107,32 @@ pub(crate) fn finalizer_read_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
 pub(crate) const CONCAT_STRINGS: &str = "lua_internal::concat_strings";
 pub(crate) const CONCAT_MAX_BYTES: usize = 8192;
 
+/// The separately fingerprinted private exact import for the sealed first
+/// allocation safepoint. It is deliberately absent from the main catalog and
+/// from `Op::ALL`: only the dedicated exact catalog below carries it, and only
+/// the sealed strict allocation constructor projects it. Guest source cannot
+/// spell it because the strict frontend admits no source imports at all.
+pub(crate) const NEW_TABLE_AT_SAFEPOINT: &str = "lua_internal::new_table_at_safepoint";
+
+/// Exact catalog for [`NEW_TABLE_AT_SAFEPOINT`]. The main catalog keeps its
+/// existing identity and fingerprint unchanged.
+pub(crate) fn allocation_safepoint_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
+    static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            builder.resource(ResourceTypeSchema::new(
+                heap::LuaTableResource::key(),
+                "Lua table",
+            ));
+            builder.function(Op::NewTableAtSafepoint.schema());
+            builder.build().map(Arc::new).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|message| fault(message.clone()))
+}
+
 // Use an independent schema identity so programs without this operator retain
 // exactly the same catalog fingerprints and import operands.
 pub(crate) fn string_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
@@ -153,7 +179,9 @@ fn register_adapters(
         register_adapter(registry, &fresh_catalog, op, make)?;
     }
     let strings = string_catalog()?;
-    register_adapter(registry, &strings, Op::ConcatStrings, make)
+    register_adapter(registry, &strings, Op::ConcatStrings, make)?;
+    let safepoint = allocation_safepoint_catalog()?;
+    register_adapter(registry, &safepoint, Op::NewTableAtSafepoint, make)
 }
 
 fn register_adapter(
@@ -180,6 +208,10 @@ struct UserdataLocals(HashMap<u32, UserdataRef>);
 
 struct RuntimeState {
     collection: Collection,
+    /// Owner-private automatic allocation-safepoint arm. Automatic work is
+    /// off unless the owner's own setup program arms it; no guest source,
+    /// global, or catalog entry can reach this field.
+    safepoint: heap::SafepointArm,
     finalizer: FinalizerState,
     fresh: Option<FreshSite>,
 }
@@ -515,6 +547,7 @@ fn install_runtime(host: &mut HostContext<'_>, collection: Collection) -> Result
         .map_err(|error| fault(error.to_string()))?;
     host.scope_state_or_insert_with(|| RuntimeState {
         collection,
+        safepoint: heap::SafepointArm::OFF,
         finalizer: FinalizerState::Idle,
         fresh: None,
     })
@@ -534,9 +567,78 @@ fn runtime_collection(host: &mut HostContext<'_>) -> Result<Collection, VmError>
     Ok(collection)
 }
 
+/// Owner-private setup for the first production allocation safepoint.
+///
+/// This selects the mode and a deterministic eligible pressure; it never
+/// performs the allocation, the collection, or the following write. `due_after`
+/// counts committed safepoint allocations, so `1` makes the very next one due.
+/// `mark_budget` is the real private mark budget for that pulse; `0` leaves the
+/// pulse unarmed so the allocation still publishes but does no GC work. Guest
+/// source has no access to either value, and the default stays off.
+pub fn arm_first_allocation_safepoint(
+    vm: &mut Vm,
+    due_after: u64,
+    mark_budget: u64,
+) -> Result<(), VmError> {
+    if due_after == 0 {
+        return Err(fault("allocation safepoint pressure must be positive"));
+    }
+    let mut host = vm.host_context();
+    runtime_collection(&mut host)?;
+    let state = host
+        .scope_state_mut::<RuntimeState>()
+        .ok_or_else(|| fault("allocation safepoint needs the installed Lua owner"))?;
+    state.safepoint = heap::SafepointArm {
+        due_after: Some(due_after),
+        mark_budget,
+    };
+    Ok(())
+}
+
+/// The stepped-down arm used when embedding collection is disabled: the mode
+/// is still readable, but no automatic pulse may run.
+fn effective_safepoint_arm(host: &HostContext<'_>, collection: Collection) -> heap::SafepointArm {
+    if matches!(collection, Collection::Disabled) {
+        return heap::SafepointArm::OFF;
+    }
+    host.scope_state::<RuntimeState>()
+        .map(|state| state.safepoint)
+        .unwrap_or(heap::SafepointArm::OFF)
+}
+
+/// Decodes the compiler-owned packed root packet for the safepoint import.
+/// Each entry must be a live issued table and the packet admits no duplicate
+/// identity. It performs no heap write and no collection.
+fn allocation_safepoint_roots(
+    host: &mut HostContext<'_>,
+    roots: &Value,
+) -> Result<Vec<TableRef>, VmError> {
+    let Value::Array(values) = roots else {
+        return Err(fault("allocation safepoint requires a packed root set"));
+    };
+    if u32::try_from(values.len()).map_or(true, |width| width > ROOT_LIMIT) {
+        return Err(fault("allocation safepoint root limit exceeded"));
+    }
+    let heap = checked_heap(host)?;
+    let mut tables = Vec::with_capacity(values.len());
+    for value in values.iter() {
+        let table = checked_table(
+            heap,
+            value,
+            "allocation safepoint requires a live issued table root",
+        )?;
+        if tables.contains(&table) {
+            return Err(fault("duplicate root in allocation safepoint"));
+        }
+        tables.push(table);
+    }
+    Ok(tables)
+}
+
 #[derive(Clone, Copy)]
 enum Op {
     NewTable,
+    NewTableAtSafepoint,
     SetEdge,
     SetMetatable,
     Collect,
@@ -592,6 +694,7 @@ impl Op {
     fn name(self) -> &'static str {
         match self {
             Self::NewTable => "lua_internal::new_table",
+            Self::NewTableAtSafepoint => NEW_TABLE_AT_SAFEPOINT,
             Self::SetEdge => "lua_internal::set_edge",
             Self::SetMetatable => "lua_internal::set_metatable",
             Self::Collect => "lua_internal::collect",
@@ -638,6 +741,7 @@ impl Op {
         ];
         let (params, result): (&[(&str, HostTypeSchema)], _) = match self {
             Self::NewTable => (&[], Unknown),
+            Self::NewTableAtSafepoint => (&[("roots", Unknown)], Unknown),
             Self::SetEdge => (
                 &[("from", Unknown), ("key", Unknown), ("to", Unknown)],
                 Unknown,
@@ -821,6 +925,15 @@ impl HostOwnedFunction for Adapter {
                 let value = alloc_typed_userdata_local(&mut host, id)?;
                 return Ok(CallOutcome::Return(CallReturn::one(value)));
             }
+        }
+        if let (Op::NewTableAtSafepoint, [roots]) = (self.op, args.as_slice()) {
+            let mut host = vm.host_context();
+            let collection = runtime_collection(&mut host)?;
+            let arm = effective_safepoint_arm(&host, collection);
+            let tables = allocation_safepoint_roots(&mut host, roots)?;
+            let value = heap::publish_at_allocation_safepoint(&mut host, &tables, arm)
+                .map_err(heap_fault)?;
+            return Ok(CallOutcome::Return(CallReturn::one(value)));
         }
         let mut host = vm.host_context();
         let collection = runtime_collection(&mut host)?;

@@ -62,6 +62,8 @@ const RETIRE_ROOTED: u16 = 17;
 const GET_ROOTED_METATABLE: u16 = 18;
 const COUNT: u16 = 19;
 const READ_NUMBER: u16 = 20;
+const SAFEPOINT: u16 = 21;
+const SAFEPOINT_NAME: &str = "lua_internal::new_table_at_safepoint";
 const ARITIES: [u8; 21] = [
     0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3, 1, 1, 1, 1, 2, 1, 1, 0, 2,
 ];
@@ -173,6 +175,8 @@ struct Code {
     /// Byte ip and instruction index of every emitted host call.
     call_ips: Vec<usize>,
     call_instructions: Vec<u64>,
+    /// Append the private allocation-safepoint constructor import.
+    safepoint_import: bool,
 }
 
 impl Code {
@@ -203,7 +207,12 @@ impl Code {
     }
 
     fn host(&mut self, index: u16) {
-        self.call(index, ARITIES[usize::from(index)]);
+        let arity = if index == SAFEPOINT {
+            1
+        } else {
+            ARITIES[usize::from(index)]
+        };
+        self.call(index, arity);
     }
 
     /// Final SetEdge whose host answer stays on the guest stack.
@@ -232,6 +241,17 @@ impl Code {
         }
     }
 
+    /// The private allocation constructor with its packed root packet, stored
+    /// into one destination local.
+    fn safepoint(&mut self, dest: u8, packet: &[u8]) -> usize {
+        self.safepoint_import = true;
+        self.roots(packet);
+        let position = self.call_ips.len();
+        self.host(SAFEPOINT);
+        self.op(OpCode::Stloc, dest);
+        position
+    }
+
     fn table_edge(&mut self, owner: u8, key: Value, target: u8) {
         self.load(owner);
         self.constant(key);
@@ -241,39 +261,57 @@ impl Code {
     }
 
     fn program(self, exact: bool) -> Program {
-        let manifest = manifest();
         let mut code = self.bytes;
         code.push(OpCode::Ret as u8);
-        let program = Program::with_imports_and_debug(
-            self.constants,
-            code,
-            NAMES
-                .iter()
-                .enumerate()
-                .map(|(i, name)| HostImport {
-                    name: (*name).into(),
-                    arity: ARITIES[i],
-                    return_type: match i as u16 {
+        let mut names: Vec<(&str, u8, ValueType)> = NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                (
+                    *name,
+                    ARITIES[i],
+                    match i as u16 {
                         COLLECT | LEN | COLLECT_PENDING | COUNT | READ_NUMBER => ValueType::Float,
                         NEXT_IS_EMPTY | EQUAL_USERDATA => ValueType::Bool,
                         ALLOC_USERDATA | STORE_USERDATA | INSTALL_GC | ALLOC_FINALIZABLE
                         | FINISH_HANDOFF => ValueType::Null,
                         _ => ValueType::Unknown,
                     },
+                )
+            })
+            .collect();
+        if self.safepoint_import {
+            names.push((SAFEPOINT_NAME, 1, ValueType::Unknown));
+        }
+        let program = Program::with_imports_and_debug(
+            self.constants,
+            code,
+            names
+                .iter()
+                .map(|(name, arity, return_type)| HostImport {
+                    name: (*name).into(),
+                    arity: *arity,
+                    return_type: *return_type,
                 })
                 .collect(),
             None,
         );
         if exact {
+            // The exact schemas come from the same owner catalogs the runtime
+            // binds, so the separately fingerprinted private constructor keeps
+            // its exact identity rather than a test-local lookalike.
+            let main = crate::host_owner::catalog().unwrap();
+            let private = crate::host_owner::allocation_safepoint_catalog().unwrap();
             program
                 .with_host_import_schemas(
-                    NAMES
+                    names
                         .iter()
-                        .map(|name| {
-                            HostImportSchema::from_function(
-                                &manifest,
-                                manifest.function(name).unwrap(),
-                            )
+                        .map(|(name, _, _)| match main.function(name) {
+                            Some(function) => HostImportSchema::from_function(&main, function),
+                            None => {
+                                let function = private.function(name).unwrap();
+                                HostImportSchema::from_function(&private, function)
+                            }
                         })
                         .collect(),
                 )
@@ -2929,6 +2967,437 @@ fn new_table_rolls_back_resource_registration_failure_with_saved_gray_work() {
                 .expect("a saved mark keeps its ordinary Gray chain"),
             accepted.gray_chain,
             "registration and the numeric write keep the exact ordered Gray chain"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Production allocation safepoint: root admission, registration refusal, and
+// the unchanged saved trigger.
+
+/// One paused arm immediately before the private allocation constructor, with
+/// a known free Lua slot, an optional occupied empty root frame, and one real
+/// saved ordinary mark paused in Gray.
+struct SafepointPause {
+    vm: Vm,
+    slot: u32,
+    generation: u32,
+    mark: SavedMarkWatch,
+    stats: HeapStats,
+}
+
+fn safepoint_pause(packet: &[u8], frame_width: u32) -> SafepointPause {
+    let mut code = strong_and_weak_graph();
+    if packet.contains(&30) {
+        // A valid local carrying a non-table value: the packet decoder must
+        // refuse it as a non-issued root, not treat the register as absent.
+        code.constant(Value::Float(1.0));
+        code.op(OpCode::Stloc, 30);
+    }
+    for local in packet {
+        code.table(*local);
+    }
+    let dest = packet.iter().copied().max().unwrap_or(5) + 1;
+    let position = code.safepoint(dest, packet);
+    code.edge(dest, Value::Float(1.0), Value::Float(7.0));
+    let ip = code.call_ips[position];
+    let fuel = code.call_instructions[position];
+    assert_eq!(
+        u16::from_le_bytes([code.bytes[ip + 1], code.bytes[ip + 2]]),
+        SAFEPOINT,
+        "the pause point names the private allocation constructor"
+    );
+    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+
+    let (slot, generation, mark, stats) = {
+        let mut host = vm.host_context();
+        // One known reusable slot: a spare node is released before the mark
+        // opens, so it cannot join the saved Gray queue.
+        let spare = heap::with_heap(&mut host, LuaHeap::alloc).expect("one spare table");
+        let (slot, generation) = heap::with_heap(&mut host, |heap| {
+            let slot = spare.slot();
+            heap.rollback(spare)?;
+            Ok((
+                slot,
+                heap.slot_generation(slot).ok_or(HeapError::StaleHandle)?,
+            ))
+        })
+        .expect("the spare slot is reusable");
+        if frame_width > 0 {
+            // An occupied frame, including its empty slots, is charged against
+            // the same root reservation as the packet and the result.
+            heap::with_heap(&mut host, |heap| heap.enter_roots(frame_width))
+                .expect("one empty occupied root frame");
+        }
+        heap::open_fixed_step(&mut host).expect("open a private fixed-frame step");
+        let mark = heap::saved_mark_watch(&host).expect("a saved mark");
+        assert!(mark.phase != "done", "the opened mark is not done");
+        let stats = heap::stats(&mut host).expect("stats before the call");
+        (slot, generation, mark, stats)
+    };
+
+    SafepointPause {
+        vm,
+        slot,
+        generation,
+        mark,
+        stats,
+    }
+}
+
+fn safepoint_progress(vm: &mut Vm) -> u64 {
+    let mut host = vm.host_context();
+    heap::with_heap(&mut host, |heap| Ok(heap.safepoint_committed())).expect("progress read")
+}
+
+#[test]
+fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
+    let fifteen: Vec<u8> = (6..21).collect();
+    let sixteen: Vec<u8> = (6..22).collect();
+
+    // --- empty frame: 15 packet roots plus the result fit; 16 plus the
+    // result is refused before any allocation or GC effect. ---
+    let mut accepted = safepoint_pause(&fifteen, 0);
+    {
+        crate::host_owner::arm_first_allocation_safepoint(&mut accepted.vm, 1, 1)
+            .expect("arm the owner-private safepoint");
+        accepted.vm.set_fuel(1);
+        assert_eq!(
+            accepted.vm.run().expect("fifteen roots plus the result"),
+            VmStatus::Yielded
+        );
+    }
+    // The accepted arm advanced a real pulse, so the one-allocation window
+    // resets; the issued table is what proves the commit.
+    assert_eq!(safepoint_progress(&mut accepted.vm), 0);
+    {
+        let mut host = accepted.vm.host_context();
+        assert!(
+            heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(accepted.slot)))
+                .expect("slot state"),
+            "the accepted allocation reuses the known free Lua slot"
+        );
+        // The pulse ran with a one-unit budget, so the setup's real saved mark
+        // is still there and the borrowed packet was not faked as persistent.
+        assert!(
+            heap::saved_mark_watch(&host).is_some_and(|watch| watch.phase != "done"),
+            "the borrowed packet's pulse leaves a real saved mark"
+        );
+    }
+
+    let mut refused = safepoint_pause(&sixteen, 0);
+    {
+        // One earlier committed allocation leaves the trigger pending at the
+        // threshold; the refusal must keep exactly that pending trigger.
+        let mut host = refused.vm.host_context();
+        heap::with_heap(&mut host, |heap| {
+            heap.note_safepoint_commit(false);
+            Ok(())
+        })
+        .expect("one pending committed allocation");
+    }
+    {
+        crate::host_owner::arm_first_allocation_safepoint(&mut refused.vm, 2, 1)
+            .expect("arm the owner-private safepoint");
+        refused.vm.set_fuel(16 * 8);
+        let error = refused
+            .vm
+            .run()
+            .expect_err("sixteen roots plus the result must be refused");
+        assert!(
+            matches!(&error, VmError::HostError(message)
+                if message.contains("root capacity")),
+            "the refusal is the pre-allocation root reservation, got {error:?}"
+        );
+    }
+    assert_eq!(
+        safepoint_progress(&mut refused.vm),
+        1,
+        "a refused admission keeps the pending trigger"
+    );
+    {
+        let mut host = refused.vm.host_context();
+        let after = heap::stats(&mut host).expect("stats after the refusal");
+        assert_eq!(after, refused.stats, "the heap graph is unchanged");
+        assert_eq!(
+            heap::saved_mark_watch(&host),
+            Some(refused.mark),
+            "the saved mark cursor and pending work are unchanged"
+        );
+        assert!(
+            !heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(refused.slot)))
+                .expect("slot state"),
+            "the refused slot is still free"
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| Ok(heap.slot_generation(refused.slot)))
+                .expect("generation"),
+            Some(refused.generation),
+            "a pre-allocation refusal does not bump the free slot generation"
+        );
+        assert!(
+            !heap::saved_sweep_tail(&mut host).expect("tail query"),
+            "a refused admission publishes nothing"
+        );
+    }
+
+    // --- occupied frame control: 2 empty slots admit 13 packet roots plus the
+    // result, and refuse 14 plus the result. ---
+    let thirteen: Vec<u8> = (6..19).collect();
+    let fourteen: Vec<u8> = (6..20).collect();
+    let mut framed = safepoint_pause(&thirteen, 2);
+    {
+        crate::host_owner::arm_first_allocation_safepoint(&mut framed.vm, 1, 1).unwrap();
+        framed.vm.set_fuel(1);
+        assert_eq!(framed.vm.run().unwrap(), VmStatus::Yielded);
+    }
+    assert_eq!(safepoint_progress(&mut framed.vm), 0);
+    let mut framed_refused = safepoint_pause(&fourteen, 2);
+    {
+        crate::host_owner::arm_first_allocation_safepoint(&mut framed_refused.vm, 1, 1).unwrap();
+        framed_refused.vm.set_fuel(16 * 8);
+        let error = framed_refused
+            .vm
+            .run()
+            .expect_err("fourteen roots plus the result over an occupied frame is refused");
+        assert!(
+            matches!(&error, VmError::HostError(message)
+                if message.contains("root capacity")),
+            "the occupied frame is charged, got {error:?}"
+        );
+    }
+    assert_eq!(safepoint_progress(&mut framed_refused.vm), 0);
+    {
+        let mut host = framed_refused.vm.host_context();
+        assert_eq!(
+            heap::stats(&mut host).expect("stats"),
+            framed_refused.stats,
+            "the occupied-frame refusal changes no heap state"
+        );
+        assert_eq!(heap::saved_mark_watch(&host), Some(framed_refused.mark));
+    }
+
+    // --- direct edge room: a full edge store commits the allocation but skips
+    // the pulse, leaving the pending trigger and the saved mark in place. ---
+    let mut edge_full = safepoint_pause(&[0], 0);
+    {
+        let mut host = edge_full.vm.host_context();
+        let limits =
+            heap::with_heap(&mut host, |heap| Ok(heap.limits_for_test())).expect("heap limits");
+        let root = heap::live_tables(&host)[0];
+        for key in 100..(100 + i64::from(limits.edges) + 8) {
+            if heap::with_heap(&mut host, |heap| {
+                heap.set_number_scalar(root, key as f64, Value::Float(1.0))
+            })
+            .is_err()
+            {
+                break;
+            }
+        }
+        assert!(
+            !heap::with_heap(&mut host, |heap| Ok(heap.safepoint_direct_edge_room()))
+                .expect("edge room")
+        );
+    }
+    {
+        crate::host_owner::arm_first_allocation_safepoint(&mut edge_full.vm, 1, 1).unwrap();
+        edge_full.vm.set_fuel(1);
+        assert_eq!(edge_full.vm.run().unwrap(), VmStatus::Yielded);
+    }
+    assert_eq!(
+        safepoint_progress(&mut edge_full.vm),
+        1,
+        "a skipped pulse keeps the committed allocation as a pending trigger"
+    );
+    {
+        let mut host = edge_full.vm.host_context();
+        assert!(
+            heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(edge_full.slot)))
+                .expect("slot state"),
+            "the allocation is still committed without direct edge room"
+        );
+        assert_eq!(
+            heap::saved_mark_watch(&host),
+            Some(edge_full.mark),
+            "no pulse runs and the saved mark is untouched"
+        );
+        assert!(
+            !heap::saved_sweep_tail(&mut host).expect("tail query"),
+            "a skipped pulse publishes no tail"
+        );
+    }
+
+    // --- wrong/expired root and duplicate identity: the production entry
+    // refuses both before any allocation or GC effect. ---
+    let mut bad = safepoint_pause(&fifteen, 0);
+    {
+        let tables: Vec<TableRef> = {
+            let host = bad.vm.host_context();
+            heap::live_tables(&host)
+        };
+        let stale = {
+            let mut host = bad.vm.host_context();
+            let stale = heap::with_heap(&mut host, LuaHeap::alloc).expect("one staged table");
+            let stale = heap::with_heap(&mut host, |heap| {
+                heap.rollback(stale)?;
+                Ok(stale)
+            })
+            .expect("the staged table is released");
+            stale
+        };
+        let mut host = bad.vm.host_context();
+        let error = heap::publish_at_allocation_safepoint(
+            &mut host,
+            &[tables[0], stale],
+            heap::SafepointArm {
+                due_after: Some(1),
+                mark_budget: 1,
+            },
+        )
+        .expect_err("an expired issued root must be refused");
+        assert!(
+            matches!(error, HeapError::StaleHandle),
+            "an expired root is a stale handle, got {error:?}"
+        );
+    }
+    assert_eq!(safepoint_progress(&mut bad.vm), 0);
+    {
+        let mut host = bad.vm.host_context();
+        assert_eq!(
+            heap::stats(&mut host).expect("stats"),
+            bad.stats,
+            "the expired root changes no heap state"
+        );
+        assert_eq!(heap::saved_mark_watch(&host), Some(bad.mark));
+        assert!(
+            !heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(bad.slot)))
+                .expect("slot state")
+        );
+    }
+
+    let mut duplicate = safepoint_pause(&fifteen, 0);
+    {
+        let table = {
+            let host = duplicate.vm.host_context();
+            heap::live_tables(&host)[0]
+        };
+        let mut host = duplicate.vm.host_context();
+        let error = heap::publish_at_allocation_safepoint(
+            &mut host,
+            &[table, table],
+            heap::SafepointArm {
+                due_after: Some(1),
+                mark_budget: 1,
+            },
+        )
+        .expect_err("a duplicate root identity must be refused");
+        assert!(
+            matches!(error, HeapError::RootCapacity),
+            "a duplicate identity is refused as an over-wide reservation, got {error:?}"
+        );
+    }
+    assert_eq!(safepoint_progress(&mut duplicate.vm), 0);
+
+    // --- real registration failure: the scope resource table is full, so the
+    // production push_resource refuses the typed token after the heap slot was
+    // reserved. The slot, the saved mark and the pending trigger are kept. ---
+    let mut full = safepoint_pause(&fifteen, 0);
+    {
+        let mut host = full.vm.host_context();
+        fill_resource_table(&mut host, vm::resource::handle::DEFAULT_MAX_RESOURCES);
+        assert_eq!(
+            host.resource_count(),
+            vm::resource::handle::DEFAULT_MAX_RESOURCES
+        );
+        // The same pending trigger as the root-capacity arm: one earlier
+        // committed allocation at threshold two.
+        heap::with_heap(&mut host, |heap| {
+            heap.note_safepoint_commit(false);
+            Ok(())
+        })
+        .expect("one pending committed allocation");
+    }
+    {
+        crate::host_owner::arm_first_allocation_safepoint(&mut full.vm, 2, 1).unwrap();
+        full.vm.set_fuel(16 * 8);
+        let error = full
+            .vm
+            .run()
+            .expect_err("a full resource table must refuse the token");
+        assert!(
+            matches!(&error, VmError::HostError(message)
+                if message.contains("resource_limit_exceeded")),
+            "the refusal is the real push_resource limit, got {error:?}"
+        );
+    }
+    assert_eq!(
+        safepoint_progress(&mut full.vm),
+        1,
+        "a registration failure keeps the pending trigger"
+    );
+    {
+        let mut host = full.vm.host_context();
+        let after = heap::stats(&mut host).expect("stats after the registration refusal");
+        assert_eq!(
+            after, full.stats,
+            "the failed registration releases only its empty reservation"
+        );
+        assert_eq!(
+            heap::saved_mark_watch(&host),
+            Some(full.mark),
+            "the registration failure keeps the saved mark and pending work"
+        );
+        assert!(
+            !heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(full.slot)))
+                .expect("slot state")
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| Ok(heap.slot_generation(full.slot)))
+                .expect("generation"),
+            Some(full.generation + 1),
+            "the rollback advances exactly one generation on the real Lua slot"
+        );
+        assert!(!heap::saved_sweep_tail(&mut host).expect("tail query"));
+    }
+    // The same reusable slot, with capacity again available, still accepts the
+    // allocation and the following ordinary numeric write.
+    let mut retry = safepoint_pause(&fifteen, 0);
+    {
+        crate::host_owner::arm_first_allocation_safepoint(&mut retry.vm, 1, 1).unwrap();
+        retry.vm.set_fuel(16 * 8);
+        assert_eq!(retry.vm.run().unwrap(), VmStatus::Halted);
+        let [value] = retry.vm.stack() else {
+            panic!("the retry leaves one guest result: {:?}", retry.vm.stack());
+        };
+        assert!(
+            matches!(value, Value::Array(_)),
+            "the following SetEdge returns the issued table"
+        );
+        let mut host = retry.vm.host_context();
+        let read = heap::live_tables(&host).into_iter().any(|table| {
+            heap::with_heap(&mut host, |heap| heap.number_value(table, 1.0))
+                .is_ok_and(|value| value == Value::Float(7.0))
+        });
+        assert!(
+            read,
+            "the ordinary following numeric write stored 7.0 on the issued result"
+        );
+    }
+    assert_eq!(safepoint_progress(&mut retry.vm), 0);
+    assert_eq!(
+        retry.slot, full.slot,
+        "the retry targets the same reusable Lua slot in an isomorphic arm"
+    );
+    assert_eq!(
+        retry.generation, full.generation,
+        "both arms start from the same free slot generation"
+    );
+    {
+        let mut host = retry.vm.host_context();
+        assert!(
+            heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(retry.slot)))
+                .expect("slot state"),
+            "the retry's issued table occupies the same reusable slot"
         );
     }
 }

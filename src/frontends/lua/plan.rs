@@ -16,6 +16,8 @@ use vm::{HostApiCatalog, HostFunctionSchema, HostImportSchema, HostTypeSchema};
 use super::analysis::{self, AdmittedUnit, PhysicalMap};
 use super::{ast, lexer, resolve};
 
+#[path = "plan/allocation_safepoint.rs"]
+pub(super) mod allocation_safepoint;
 #[path = "plan/number_read.rs"]
 mod number_read;
 #[path = "plan/producer.rs"]
@@ -311,6 +313,11 @@ impl BuiltinOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompilerOp {
     NewTable,
+    /// The sealed first allocation safepoint's private constructor import.
+    /// The ordinary zero-argument `NewTable` stays the same on every other
+    /// path; this variant only names the one penultimate constructor the seal
+    /// selects.
+    NewTableAtSafepoint,
     SetEdge,
     ReadNumber,
     ConcatStrings,
@@ -336,6 +343,7 @@ impl CompilerOp {
     pub fn name(self) -> &'static str {
         match self {
             Self::NewTable => "new_table",
+            Self::NewTableAtSafepoint => "new_table_at_safepoint",
             Self::SetEdge => "set_edge",
             Self::ReadNumber => "read_number",
             Self::ConcatStrings => super::host_owner::CONCAT_STRINGS,
@@ -401,6 +409,35 @@ fn spec(
 }
 
 const RAW_LEN_HOST: &str = "lua_internal::raw_len";
+
+/// The sealed first allocation safepoint's private profile.
+///
+/// Caps, builtin rules and every existing compiler operation keep exactly the
+/// main profile's exact schemas. It only adds the one private constructor
+/// operation, and its name is deliberately absent from the main catalog.
+/// The profile has the same identity for every unit so its fingerprint is
+/// stable; the seal, not the profile, selects it.
+pub fn allocation_safepoint_profile() -> &'static Profile {
+    static PROFILE: OnceLock<Profile> = OnceLock::new();
+    PROFILE.get_or_init(|| {
+        let base = s1a_profile();
+        let mut compiler_ops = base.compiler_ops.clone();
+        compiler_ops.push((
+            CompilerOp::NewTableAtSafepoint,
+            spec(
+                super::host_owner::NEW_TABLE_AT_SAFEPOINT,
+                &[("roots", HostTypeSchema::Unknown)],
+                HostTypeSchema::Unknown,
+            ),
+        ));
+        Profile {
+            id: "s1a-allocation-safepoint-v1",
+            caps: base.caps,
+            builtins: base.builtins.clone(),
+            compiler_ops,
+        }
+    })
+}
 
 /// The one explicit strict profile: empty-table locals, bounded field and
 /// index writes, `do` scopes, `setmetatable`, `collectgarbage("collect")`,
@@ -1431,6 +1468,9 @@ pub fn resolve_target(
     };
     let private = match name {
         super::host_owner::CONCAT_STRINGS => Some(super::host_owner::string_catalog()),
+        super::host_owner::NEW_TABLE_AT_SAFEPOINT => {
+            Some(super::host_owner::allocation_safepoint_catalog())
+        }
         super::host_owner::FINALIZER_READ => Some(super::host_owner::finalizer_read_catalog()),
         super::host_owner::FINALIZER_FRESH_ALLOC
         | super::host_owner::FINALIZER_FRESH_CLEAR
@@ -1954,6 +1994,9 @@ struct Planner<'a, 'u> {
     allow_typed_table_reads: bool,
     max_roots: u32,
     ignored_slot_charged: bool,
+    /// The one sealed penultimate table-constructor span, if this draft is the
+    /// allocation-safepoint seal. `None` for every ordinary draft.
+    safepoint_alloc: Option<ast::Span>,
 }
 
 /// Private mutable plan. It has no public constructor, no public field and no
@@ -2011,6 +2054,7 @@ pub(super) enum CallablePlan {
         userdata_callable::FinalizerInstall,
     ),
     ZeroArgCollect(zero_arg_collect::ZeroArgCollect),
+    AllocationSafepoint(allocation_safepoint::AllocationSafepoint),
 }
 
 #[derive(Debug)]
@@ -2149,6 +2193,9 @@ pub(super) fn seal_source(
     if zero_arg_collect::has_shape(&unit) {
         return zero_arg_collect::seal(&unit, catalog, profile);
     }
+    if allocation_safepoint::has_shape(&unit) {
+        return allocation_safepoint::seal(&unit, catalog);
+    }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
 }
@@ -2208,6 +2255,17 @@ fn build_draft<'u>(
     catalog: &HostApiCatalog,
     profile: &Profile,
 ) -> Result<PlanDraft<'u>, PlanError> {
+    build_draft_with(unit, catalog, profile, None)
+}
+
+/// Same draft construction as [`build_draft`], with at most one penultimate
+/// table constructor planned through the private safepoint constructor.
+fn build_draft_with<'u>(
+    unit: &'u Unit<'u>,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+    safepoint_alloc: Option<ast::Span>,
+) -> Result<PlanDraft<'u>, PlanError> {
     if unit.source_len() > profile.caps.source_bytes {
         return Err(cap_error(
             unit,
@@ -2221,6 +2279,7 @@ fn build_draft<'u>(
     scan_shadowed_builtin_calls(unit, profile)?;
     let mut planner = Planner::new(unit, catalog, profile, max_roots);
     planner.allow_typed_table_reads = true;
+    planner.safepoint_alloc = safepoint_alloc;
     let chunk = planner.plan_block(&unit.chunk().body, true)?;
     let trips = prove_bounded_while(unit, &chunk, Phase::Plan)?;
     validate_ignored_slot_declaration(unit, &chunk, Phase::Plan)?;
@@ -2351,6 +2410,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             allow_typed_table_reads: false,
             max_roots,
             ignored_slot_charged: false,
+            safepoint_alloc: None,
         }
     }
 
@@ -2492,7 +2552,15 @@ impl<'a, 'u> Planner<'a, 'u> {
                 let initializer = &values.exprs[0];
                 let value = match initializer {
                     ast::Expr::Table { span, fields } if !fields.is_empty() => {
-                        self.plan_numeric_list(*span, fields)?
+                        if self.safepoint_alloc == Some(*span) {
+                            self.plan_numeric_list_with(
+                                *span,
+                                fields,
+                                CompilerOp::NewTableAtSafepoint,
+                            )?
+                        } else {
+                            self.plan_numeric_list(*span, fields)?
+                        }
                     }
                     _ => self.plan_local_initializer(initializer)?,
                 };
@@ -3373,13 +3441,22 @@ impl<'a, 'u> Planner<'a, 'u> {
         span: ast::Span,
         fields: &[ast::Field],
     ) -> Result<ExprPlan, PlanError> {
+        self.plan_numeric_list_with(span, fields, CompilerOp::NewTable)
+    }
+
+    fn plan_numeric_list_with(
+        &mut self,
+        span: ast::Span,
+        fields: &[ast::Field],
+        alloc_op: CompilerOp,
+    ) -> Result<ExprPlan, PlanError> {
         self.add_ast(span)?;
         self.add_plan_node(span)?;
         // Charge the expanded constructor as one setup block and one setup
         // instruction, beyond the declaration and the individual writes.
         self.budget.add_block(self.profile.caps, span, self.unit)?;
         self.add_instruction(span)?;
-        let alloc = self.compiler_call(CompilerOp::NewTable, span)?;
+        let alloc = self.compiler_call(alloc_op, span)?;
         let mut items = Vec::new();
         for field in fields {
             let (item_span, literal) = match field {
@@ -7260,6 +7337,9 @@ fn validate_sites_and_calls(
         Some(CallablePlan::ZeroArgCollect(plan)) => {
             plan.validate_calls(unit, draft, &mut referenced, profile)?;
         }
+        Some(CallablePlan::AllocationSafepoint(plan)) => {
+            plan.validate_calls(unit, draft, &mut referenced, profile)?;
+        }
         Some(CallablePlan::UserdataFinalizer(plan, _, install)) => {
             plan.validate_calls(unit, draft, &mut referenced)?;
             mark_block_calls(unit, draft, &install.setup, &mut referenced)?;
@@ -7776,14 +7856,23 @@ fn mark_block_calls(
                 value: ExprPlan::NumericList { alloc, span, items },
                 ..
             } => {
-                mark_call(
-                    unit,
-                    draft,
-                    next,
-                    *alloc,
-                    HostOrigin::Compiler(CompilerOp::NewTable),
-                    *span,
-                )?;
+                // The one sealed safepoint constructor carries its own origin.
+                // Every other numeric list keeps `NewTable`. The shared target
+                // loop above already bound each call to the profile's exact
+                // operation, so an ordinary profile cannot smuggle the private
+                // origin through this relaxed origin comparison.
+                let alloc_origin = draft
+                    .calls
+                    .get(*alloc as usize)
+                    .map(|call| call.origin)
+                    .unwrap_or(HostOrigin::Compiler(CompilerOp::NewTable));
+                let expected = match alloc_origin {
+                    origin @ HostOrigin::Compiler(
+                        CompilerOp::NewTable | CompilerOp::NewTableAtSafepoint,
+                    ) => origin,
+                    _ => HostOrigin::Compiler(CompilerOp::NewTable),
+                };
+                mark_call(unit, draft, next, *alloc, expected, *span)?;
                 for item in items {
                     mark_call(
                         unit,
@@ -8394,6 +8483,9 @@ fn validate_imports(
         }
         let private = match import.name.as_str() {
             super::host_owner::CONCAT_STRINGS => Some(super::host_owner::string_catalog()),
+            super::host_owner::NEW_TABLE_AT_SAFEPOINT => {
+                Some(super::host_owner::allocation_safepoint_catalog())
+            }
             super::host_owner::FINALIZER_READ => Some(super::host_owner::finalizer_read_catalog()),
             super::host_owner::FINALIZER_FRESH_ALLOC
             | super::host_owner::FINALIZER_FRESH_CLEAR
