@@ -879,7 +879,7 @@ pub(crate) fn collect_until_published(
         return Err(HeapError::MarkActive);
     }
     let marked = with_heap(host, |heap| Ok(heap.mark_and_doomed_tokens()))?;
-    close_then_halt_at_publish(host, marked, false)
+    close_then_halt_at_publish(host, marked, false, table::TailOrigin::Ordinary)
 }
 
 /// Closes doomed tokens, then publishes or finishes. Same order as the
@@ -890,10 +890,15 @@ pub(crate) fn collect_until_published(
 /// that pass's new settlement flags are returned to their previous state, just
 /// like its new pending records are handled by the caller; an already closed
 /// prefix stays closed and a pending record from an earlier pass is untouched.
+///
+/// `origin` is the selecting provenance of this call's own mark. It is stored
+/// on the tail this call publishes and is not derived from the queue, so the
+/// saved Release records exactly which entry selected it.
 fn close_then_halt_at_publish(
     host: &mut HostContext,
     marked: table::DoomedMark,
     settle_rollback: bool,
+    origin: table::TailOrigin,
 ) -> Result<PublishedBoundary, HeapError> {
     for token in marked.tokens {
         if let Err(error) = retire_doomed_token(host, token) {
@@ -906,7 +911,12 @@ fn close_then_halt_at_publish(
             return Err(error);
         }
     }
-    let halt = with_heap(host, |heap| Ok(heap.halt_at_publish(marked.modes)))?;
+    let halt = with_heap(host, |heap| {
+        Ok(match origin {
+            table::TailOrigin::Ordinary => heap.halt_at_publish(marked.modes),
+            table::TailOrigin::Finalizer => heap.halt_at_publish_finalizer(marked.modes),
+        })
+    })?;
     Ok(match halt {
         table::PublishHalt::Completed(report) => PublishedBoundary::Completed(report),
         table::PublishHalt::Published { heads, edges } => PublishedBoundary::Published {
@@ -989,7 +999,7 @@ pub(crate) fn collect_pending_finalizers(
         })?;
         return Err(error);
     }
-    let boundary = close_then_halt_at_publish(host, marked, true)?;
+    let boundary = close_then_halt_at_publish(host, marked, true, table::TailOrigin::Finalizer)?;
     with_heap(host, |heap| {
         // The real weak publication finished in this call. Only now do the
         // retained records become a consumable prefix. A saved Release tail
@@ -1663,7 +1673,7 @@ fn step_private_cycle(
     let Some(marked) = marked else {
         return Ok(StepOutcome::Paused { tail: false });
     };
-    match close_then_halt_at_publish(host, marked, false)? {
+    match close_then_halt_at_publish(host, marked, false, table::TailOrigin::Ordinary)? {
         PublishedBoundary::Completed(report) => Ok(StepOutcome::Completed(report)),
         PublishedBoundary::Published {
             window_heads,

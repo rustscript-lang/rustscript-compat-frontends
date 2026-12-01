@@ -2141,3 +2141,142 @@ fn published_release_first_numeric_write_refuses_ineligible_targets() {
         assert!(still_empty, "a full quota writes no record");
     }
 }
+
+/// The same eligible target, key, and value as the ordinary success control,
+/// but the saved Release tail was published by the private pending-finalizer
+/// slice. That slice keeps the target alive through the selected userdata's
+/// metatable instead of the ordinary roots, so the first numeric-scalar
+/// continuation must be refused: it belongs to an ordinary publication only.
+#[test]
+fn finalizer_release_refuses_first_numeric_scalar_write() {
+    let mut code = Code::default();
+    code.table(0);
+    code.edge(0, Value::Float(1.0), Value::Float(7.0));
+    let (fuel, ip) = final_call_pause(&code);
+    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+    let target = table_local(&mut vm, 0);
+    let carrier = vm.locals()[0].clone();
+
+    // One real typed finalizable userdata: `publish_userdata` binds the exact
+    // `lua.userdata` token, `install_userdata_gc` writes the raw closure
+    // `__gc`, and the metatable holds the otherwise eligible empty target as
+    // its own strong entry. The userdata itself is unrooted, so the ordinary
+    // mark does not reach the target and only the selected pending record's
+    // metatable edge does.
+    let userdata = {
+        let mut host = vm.host_context();
+        let userdata = heap::publish_userdata(&mut host).expect("typed userdata");
+        let callable = Arc::new(vm::CallableValue {
+            prototype_id: 0,
+            kind: vm::CallableKind::Closure,
+            env: None,
+        });
+        heap::with_heap(&mut host, |heap| {
+            let metatable = heap.alloc()?;
+            heap.install_userdata_gc(userdata, metatable, callable)?;
+            heap.set_named_edge(metatable, "target", target)
+        })
+        .expect("the finalizer metatable installs and holds the target");
+        userdata
+    };
+
+    // The real private slice publishes the weak edges and saves the Release
+    // tail. Neither the ordinary entry nor a handoff runs here.
+    {
+        let mut host = vm.host_context();
+        let boundary = heap::collect_pending_finalizers(&mut host).expect("finalizer publication");
+        assert!(
+            matches!(boundary, PublishedBoundary::Published { .. }),
+            "the retained pending finalizer publishes: {boundary:?}"
+        );
+        assert_eq!(
+            heap::pending_finalizer_count(&mut host).expect("queue"),
+            1,
+            "one real retained record"
+        );
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).expect("published prefix"),
+            1,
+            "the queue head is published before any handoff"
+        );
+    }
+    let tail = saved_tail(&mut vm).expect("the finalizer publication saves a Release tail");
+    assert_eq!(tail.phase, SavedTailPhase::Release);
+    assert_eq!(tail.cursor, 0);
+    assert_eq!(
+        tail.dead_len, 0,
+        "no dead slot: the pending record alone forced the publication"
+    );
+    let before = heap_stats(&mut vm);
+    assert_eq!(before.collections, 0);
+    {
+        let mut host = vm.host_context();
+        assert!(
+            heap::table_marked(&host, target),
+            "the selected finalizer's metatable edge marks the target this round"
+        );
+        heap::with_heap(&mut host, |heap| {
+            assert!(heap.alive(target), "the target is still physical");
+            assert_eq!(heap.metatable(target)?, None, "the target has no metatable");
+            assert!(heap.next_guest_empty(target)?, "the owner chain is empty");
+            let issued = heap.issued_value(target)?;
+            let (Value::Array(issued), Value::Array(expected)) = (&issued, &carrier) else {
+                panic!("a table carrier is an array")
+            };
+            assert!(
+                Arc::ptr_eq(issued, expected),
+                "the target carrier is its issued identity"
+            );
+            assert!(
+                heap.userdata_alive(userdata),
+                "the finalizable userdata stays live"
+            );
+            assert!(
+                heap.slot_pending_finalizer(userdata)?,
+                "the record still marks this generation pending"
+            );
+            Ok(())
+        })
+        .expect("the published prerequisites");
+    }
+    clear_meter(&mut vm);
+
+    // The exact production registry SetEdge, resumed at its own dispatch.
+    vm.set_fuel(1_000);
+    let outcome = vm.run();
+    assert!(
+        matches!(&outcome, Err(VmError::HostError(message)) if message == "lua sweep is still pending"),
+        "a finalizer-published Release must refuse the first numeric-scalar write; got {outcome:?} with stack {:?}",
+        vm.stack()
+    );
+    assert_refusal_preserved(&mut vm, target, tail, before, true);
+    {
+        let mut host = vm.host_context();
+        assert_eq!(
+            heap::pending_finalizer_count(&mut host).expect("queue"),
+            1,
+            "the refusal dequeues no record"
+        );
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut host).expect("published prefix"),
+            1,
+            "the refusal consumes no publication"
+        );
+        assert!(heap::number_edge_watch(&host, target, 1.0).is_none());
+        assert!(
+            heap::take_scan_meter(&mut host).expect("meter") == ScanMeter::default(),
+            "the refusal charges no scan work"
+        );
+    }
+    {
+        let mut host = vm.host_context();
+        heap::with_heap(&mut host, |heap| {
+            assert!(
+                heap.slot_pending_finalizer(userdata)?,
+                "the userdata is still pending after the refusal"
+            );
+            Ok(())
+        })
+        .expect("the refused write leaves the queue untouched");
+    }
+}

@@ -35,6 +35,7 @@ use mark::MarkSession;
 use mark::{ParkedMark, PausedOp, PendingScan};
 use pending_close::{PendingCloseSession, PendingCloseView};
 use sweep::SweepSession;
+pub(crate) use sweep::TailOrigin;
 pub use sweep::{ObserveFault, PublishedRead};
 
 static NEXT_DOMAIN: AtomicU64 = AtomicU64::new(1);
@@ -3498,10 +3499,14 @@ impl LuaHeap {
     /// This is the narrow continuation for the first list-initializer key
     /// `1.0` only. [`Self::require_live`] runs first, so a stale or wrong-kind
     /// receiver is not reported as a missing tail. A missing tail is
-    /// [`HeapError::SweepDenied`]. A tail outside Release, an unmarked owner,
-    /// a metatable, a nonempty owner chain, a key other than `1.0`, and a
-    /// non-Float value are all [`HeapError::SweepPending`]. A full record
-    /// quota is [`HeapError::EdgeCapacity`].
+    /// [`HeapError::SweepDenied`]. A tail outside Release, a tail whose
+    /// selecting provenance is the private pending-finalizer slice, an
+    /// unmarked owner, a metatable, a nonempty owner chain, a key other than
+    /// `1.0`, and a non-Float value are all [`HeapError::SweepPending`]. The
+    /// origin is read from the saved tail before any mutation, so a
+    /// finalizer-published Release never admits this continuation even when
+    /// the target itself is eligible. A full record quota is
+    /// [`HeapError::EdgeCapacity`].
     ///
     /// The append uses the ordinary slot, link, and payload primitives. It
     /// does not call [`Self::ensure_sweep_open`], does not walk or reclaim a
@@ -3518,11 +3523,11 @@ impl LuaHeap {
         if key.is_nan() {
             return Err(HeapError::NanIndex);
         }
-        let phase = match self.sweep_tail.as_ref() {
-            Some(tail) => tail.phase(),
+        let (phase, origin) = match self.sweep_tail.as_ref() {
+            Some(tail) => (tail.phase(), tail.origin()),
             None => return Err(HeapError::SweepDenied),
         };
-        if phase != sweep::TailPhase::Release {
+        if phase != sweep::TailPhase::Release || origin != TailOrigin::Ordinary {
             return Err(HeapError::SweepPending);
         }
         let slot = &self.slots[from.slot() as usize];
@@ -5967,7 +5972,30 @@ impl LuaHeap {
     /// Publishes weak edges and stores the release tail. No dead slot and no
     /// retained pending finalizer finishes the sweep and records the one
     /// report.
+    ///
+    /// This entry is the ordinary publication: the saved tail records
+    /// [`TailOrigin::Ordinary`]. The private pending-finalizer selection
+    /// publishes through [`Self::halt_at_publish_finalizer`] instead, so the
+    /// provenance is bound when the tail is created and never depends on the
+    /// queue contents or on state left by an earlier call.
     pub(super) fn halt_at_publish(&mut self, modes: MarkSnapshot) -> PublishHalt {
+        self.halt_at_publish_selecting(modes, TailOrigin::Ordinary)
+    }
+
+    /// The same weak publication after the private pending-finalizer
+    /// selection. The saved tail records [`TailOrigin::Finalizer`], which no
+    /// later continuation can mistake for an ordinary publication.
+    pub(super) fn halt_at_publish_finalizer(&mut self, modes: MarkSnapshot) -> PublishHalt {
+        self.halt_at_publish_selecting(modes, TailOrigin::Finalizer)
+    }
+
+    /// Shared publish body. `origin` is the selecting provenance of the
+    /// caller's own mark and is stored on the tail in the same step.
+    fn halt_at_publish_selecting(
+        &mut self,
+        modes: MarkSnapshot,
+        origin: TailOrigin,
+    ) -> PublishHalt {
         debug_assert!(self.sweep_tail.is_none(), "publish must not stack a tail");
         #[cfg(test)]
         if let Some(slot) = self.reclaim_pending_slot.take()
@@ -5977,7 +6005,10 @@ impl LuaHeap {
         {
             stored.state = SlotState::Live { marked: false };
         }
-        let mut session = SweepSession::start(self, modes);
+        let mut session = match origin {
+            TailOrigin::Ordinary => SweepSession::start(self, modes),
+            TailOrigin::Finalizer => SweepSession::start_selecting_finalizer(self, modes),
+        };
         if !session.reach_before_owners() {
             session.drain();
             return PublishHalt::Completed(session.report());

@@ -50,6 +50,9 @@ const LAST_POSSIBLE_ARRAY_INDEX: f64 = 134_217_728.0; // (1 << 27)
 pub(super) struct SweepSession<'a> {
     heap: &'a mut LuaHeap,
     modes: MarkSnapshot,
+    /// The caller's selecting provenance. Only a session that publishes keeps
+    /// it: [`Self::into_release_tail`] stores it on the saved tail.
+    origin: TailOrigin,
     phase: SweepPhase,
     index: usize,
     dead: Vec<u32>,
@@ -122,11 +125,26 @@ pub(super) enum TailPhase {
     Done,
 }
 
+/// Which collector selected the sweep that published. It is fixed when the
+/// tail is created and travels with every later pulse, so a continuation can
+/// tell an ordinary publication from the private pending-finalizer slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TailOrigin {
+    /// [`LuaHeap::halt_at_publish`] after an ordinary mark.
+    Ordinary,
+    /// [`LuaHeap::halt_at_publish`] after the private pending-finalizer
+    /// selection; the queue record, not the ordinary roots, retained the graph.
+    Finalizer,
+}
+
 /// Owned continuation of one published sweep. Release, Roots, and the
 /// late-node count recorded after publish.
 #[derive(Debug)]
 pub(super) struct SweepTail {
     phase: TailPhase,
+    /// The selecting provenance recorded at publish. Never inferred from the
+    /// queue or the heap, and never rewritten by a pulse.
+    origin: TailOrigin,
     index: usize,
     dead: Vec<u32>,
     marked_nodes: u32,
@@ -142,6 +160,11 @@ pub(super) enum TailStep {
 impl SweepTail {
     pub(super) fn phase(&self) -> TailPhase {
         self.phase
+    }
+
+    /// The selecting provenance recorded when this tail was created.
+    pub(super) fn origin(&self) -> TailOrigin {
+        self.origin
     }
 
     pub(super) fn cursor(&self) -> usize {
@@ -211,6 +234,7 @@ impl SweepTail {
         }
         TailStep::Paused(SweepTail {
             phase,
+            origin: self.origin,
             index,
             dead,
             marked_nodes,
@@ -363,7 +387,19 @@ impl SweepUnits {
 }
 
 impl<'a> SweepSession<'a> {
+    /// An ordinary session. Every caller that only drains to a report uses
+    /// this one; a publication must instead name its provenance explicitly.
     pub(super) fn start(heap: &'a mut LuaHeap, modes: MarkSnapshot) -> Self {
+        Self::start_selecting(heap, modes, TailOrigin::Ordinary)
+    }
+
+    /// A session that publishes the private pending-finalizer selection's
+    /// Release tail. The provenance is fixed here, before any pulse runs.
+    pub(super) fn start_selecting_finalizer(heap: &'a mut LuaHeap, modes: MarkSnapshot) -> Self {
+        Self::start_selecting(heap, modes, TailOrigin::Finalizer)
+    }
+
+    fn start_selecting(heap: &'a mut LuaHeap, modes: MarkSnapshot, origin: TailOrigin) -> Self {
         debug_assert!(
             heap.sweep_tail.is_none(),
             "a saved sweep tail and a new sweep cannot coexist"
@@ -371,6 +407,7 @@ impl<'a> SweepSession<'a> {
         Self {
             heap,
             modes,
+            origin,
             phase: SweepPhase::Select,
             index: 0,
             dead: Vec::new(),
@@ -909,6 +946,7 @@ impl<'a> SweepSession<'a> {
         debug_assert!(self.report.is_none());
         SweepTail {
             phase: TailPhase::Release,
+            origin: self.origin,
             index: 0,
             dead: self.dead,
             marked_nodes: self.marked_nodes,
