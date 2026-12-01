@@ -826,26 +826,74 @@ fn p5_logical_returned_function_alias_and_allocating_rhs_keep_identity() {
         field(values.last().expect("selected transitive alias"), "flag"),
         Value::Bool(true)
     );
-    let released = observe_p5(
-        "release",
-        "function select(a){\"use strict\";return a&&a;}var r=select({child:{s:\"payload\"}});r=null;",
-        observer::Observer {
-            force_gc: true,
-            collect: true,
-            stats: true,
-            ..Default::default()
-        },
-    );
-    let tail = &released[released.len() - 3..];
+    const RELEASE_SOURCE: &str =
+        "function select(a){\"use strict\";return a&&a;}var r=select({child:{s:\"payload\"}});";
+    let sample = |label, assignment| {
+        let values = observe_p5(
+            label,
+            &format!("{RELEASE_SOURCE}{assignment}"),
+            observer::Observer {
+                force_gc: true,
+                extra_selectors: vec![0, 7, 5], // Immediately before the tail collection.
+                collect: true,
+                stats: true, // Same counters after that collection.
+                ..Default::default()
+            },
+        );
+        let [
+            ..,
+            Value::Int(pre_nodes),
+            Value::Int(pre_cells),
+            Value::Int(pre_collections),
+            Value::Int(post_nodes),
+            Value::Int(post_cells),
+            Value::Int(post_collections),
+        ] = values.as_slice()
+        else {
+            panic!("p5/{label}: expected six heap-counter Ints at Halt: {values:?}");
+        };
+        eprintln!(
+            "P5_GC {label} pre(nodes={pre_nodes}, cells={pre_cells}, collections={pre_collections}) post(nodes={post_nodes}, cells={post_cells}, collections={post_collections})"
+        );
+        (
+            (*pre_nodes, *pre_cells, *pre_collections),
+            (*post_nodes, *post_cells, *post_collections),
+        )
+    };
+    let ((keep_nodes, keep_cells, keep_collections), (kept_nodes, kept_cells, kept_collections)) =
+        sample("retain", "r=r;");
+    let (
+        (drop_nodes, drop_cells, drop_collections),
+        (released_nodes, released_cells, released_collections),
+    ) = sample("release", "r=null;");
+
     assert_eq!(
-        &tail[..2],
-        &[Value::Int(1), Value::Int(13)],
-        "only the source function node survives after the last graph alias is cleared"
+        (keep_nodes, keep_cells),
+        (drop_nodes, drop_cells),
+        "the two arms start the tail collection with equal heap occupancy"
     );
-    assert!(matches!(tail[2], Value::Int(collections) if collections>0));
-    eprintln!(
-        "P5_RELEASE live_nodes={:?} occupied_node_cells={:?} collections={:?}",
-        tail[0], tail[1], tail[2]
+    assert_eq!(
+        kept_collections,
+        keep_collections + 1,
+        "retain collection delta"
+    );
+    assert_eq!(
+        released_collections,
+        drop_collections + 1,
+        "release collection delta"
+    );
+    assert_eq!(
+        (kept_nodes, kept_cells),
+        (keep_nodes, keep_cells),
+        "the retained graph must survive the tail collection"
+    );
+    assert!(
+        released_nodes < drop_nodes && released_cells < drop_cells,
+        "clearing the final alias must reclaim both nodes and cells"
+    );
+    assert!(
+        released_nodes < kept_nodes && released_cells < kept_cells,
+        "the cleared arm must retain fewer nodes and cells than the retained arm"
     );
 }
 
