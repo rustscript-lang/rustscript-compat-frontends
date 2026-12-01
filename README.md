@@ -77,3 +77,25 @@ cargo test --workspace
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 ```
+
+### LuaJIT syntax differential
+
+Build LuaJIT at `96f7b297326e9fd454b7186c6858b2773f94a0dc` with
+`make XCFLAGS=-DLUAJIT_ENABLE_LUA52COMPAT`, then run the required syntax check:
+
+```bash
+LUAJIT_ORACLE_REQUIRED=1 LUAJIT_ORACLE=/absolute/path/to/luajit \
+  cargo test --locked --test compiler_tests \
+  compiler_luajit_oracle_tests::differential_matches_locked_luajit -- --exact --nocapture
+```
+
+With `LUAJIT_ORACLE_REQUIRED=1`, an unset or empty `LUAJIT_ORACLE` fails the
+check. A supplied executable that cannot start or fails the dialect checks
+also fails the test; there is no fallback to a system LuaJIT. With neither
+variable set, ordinary Cargo tests do not spawn LuaJIT and the syntax
+differential makes zero comparisons. Setting only `LUAJIT_ORACLE` still opts
+in to the comparison.
+
+The differential compares syntax acceptance against text-mode `load` with JIT
+disabled; it does not execute the loaded chunks. The dialect checks validate
+runtime behavior, and `jit.version` alone does not identify the source revision.

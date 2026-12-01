@@ -1,9 +1,10 @@
 //! Differential syntax checks against a locked LuaJIT 2.1 binary.
 //!
-//! Ordinary Cargo does not spawn LuaJIT. Set LUAJIT_ORACLE to the luajit
-//! built from 96f7b297 with XCFLAGS=-DLUAJIT_ENABLE_LUA52COMPAT to compare
-//! load(source, "@probe", "t"). jit.version is a runtime baseline, not the
-//! source identity. This is not a second public file entry.
+//! Ordinary Cargo does not spawn LuaJIT without LUAJIT_ORACLE. Point it at
+//! the LuaJIT built from 96f7b297 with XCFLAGS=-DLUAJIT_ENABLE_LUA52COMPAT
+//! to compare load(source, "@probe", "t"). Set LUAJIT_ORACLE_REQUIRED=1 to
+//! fail if the oracle is missing. jit.version is a runtime baseline, not
+//! the source identity. This is not a second public file entry.
 
 #[path = "../../src/frontends/lua/ast.rs"]
 mod ast;
@@ -42,7 +43,20 @@ io.write(type(table.pack), '\\n')
 ";
 
 fn configured_oracle() -> Option<String> {
-    std::env::var("LUAJIT_ORACLE").ok()
+    match std::env::var("LUAJIT_ORACLE") {
+        Ok(path) if !path.is_empty() => Some(path),
+        Ok(_) => panic!("LUAJIT_ORACLE is empty; set it to the pinned LuaJIT executable"),
+        Err(std::env::VarError::NotPresent) => {
+            assert!(
+                !matches!(std::env::var("LUAJIT_ORACLE_REQUIRED").as_deref(), Ok("1")),
+                "LUAJIT_ORACLE is unset; LUAJIT_ORACLE_REQUIRED=1 requires the pinned LuaJIT executable"
+            );
+            None
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            panic!("LUAJIT_ORACLE is not valid UTF-8; set it to the pinned LuaJIT executable")
+        }
+    }
 }
 
 fn syntax_ok(source: &[u8]) -> bool {
