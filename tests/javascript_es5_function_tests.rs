@@ -1828,6 +1828,93 @@ fn json_parse_top_level_bounded_exponents_match_pinned_micro() {
     json_parse_top_level_bounded_exponents();
 }
 
+const JSON_PARSE_TWO_DIGIT_EXPONENTS: &str = r#"
+var p0 = JSON.parse('1e02'); p0;
+var p1 = JSON.parse('\t1E' + '-07\r'); p1;
+var p2 = JSON.parse('1e00'); p2;
+var p3 = JSON.parse('1e-10'); p3;
+var p4 = JSON.parse('1.23e-20'); p4;
+var p5 = JSON.parse('1.23e-21'); p5;
+var p6 = JSON.parse('1e-99'); p6;
+var p7 = JSON.parse('-0e+00'); p7;
+var p8 = JSON.parse('-0e+99'); p8;
+var p9 = JSON.parse('-0e-99'); p9;
+var p10 = JSON.parse('2147483647e00'); p10;
+var p11 = JSON.parse('214748364.7E+01'); p11;
+JSON.parse('-2147483648e00');
+"#;
+
+const JSON_PARSE_TWO_DIGIT_EXPONENT_BITS: [u64; 13] = [
+    0x4059_0000_0000_0000,
+    0x3e7a_d7f2_9abc_af48,
+    0x3ff0_0000_0000_0000,
+    0x3ddb_7cdf_d9d7_bdbb,
+    0x3bcd_0ae4_cf76_7531,
+    0x3b97_3bea_3f91_f75a,
+    0x2b61_7f7d_4ed8_c33e,
+    0x8000_0000_0000_0000,
+    0x8000_0000_0000_0000,
+    0x8000_0000_0000_0000,
+    0x41df_ffff_ffc0_0000,
+    0x41df_ffff_ffc0_0000,
+    0xc1e0_0000_0000_0000,
+];
+
+#[test]
+fn json_parse_top_level_two_digit_exponents() {
+    assert_json_parse_number_bits(
+        JSON_PARSE_TWO_DIGIT_EXPONENTS,
+        &JSON_PARSE_TWO_DIGIT_EXPONENT_BITS,
+    );
+}
+
+#[test]
+#[ignore = "requires bellard/mquickjs at 6d4d7eb6 (MQJS)"]
+fn json_parse_top_level_two_digit_exponents_match_pinned_micro() {
+    assert_json_parse_micro_bits(
+        JSON_PARSE_TWO_DIGIT_EXPONENTS,
+        "p0,p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,",
+        &JSON_PARSE_TWO_DIGIT_EXPONENT_BITS,
+    );
+    json_parse_top_level_two_digit_exponents();
+}
+
+#[test]
+fn json_parse_top_level_two_digit_exponent_diagnostics() {
+    let source = r#"
+var inputs=['1e+','1e+ 02','1e02x','1e002x','1e02\u0000','1e002\u0000'];
+for(var i=0;i<inputs.length;i=i+1){
+    var rejected=false;
+    try{JSON.parse(inputs[i]);}
+    catch(e){
+        var message=i<2?'invalid number literal':'unexpected character';
+        rejected=e.name==='SyntaxError'&&e.message===message;
+    }
+    if(!rejected)throw inputs[i];
+}
+true;
+"#;
+    assert_json_parse_box(source, 2, Some(true), 10_000_000);
+}
+
+#[test]
+fn json_parse_top_level_two_digit_exponent_limits() {
+    let source = r#"
+var inputs=['1e002','1e-010','1e999','1e000000000000000000000002',
+    '1.e02','01e02','01e02x','00.5',
+    '2147483648e00','-2147483649e00','214748364.8e01','-214748364.9e01',
+    '0.2147483647e10','-0.2147483648e10'];
+for(var i=0;i<inputs.length;i=i+1){
+    var rejected=false;
+    try{JSON.parse(inputs[i]);}
+    catch(e){rejected=e.name==='TypeError'&&e.message==='';}
+    if(!rejected)throw inputs[i];
+}
+true;
+"#;
+    assert_json_parse_box(source, 2, Some(true), 30_000_000);
+}
+
 const JSON_PARSE_INT16_OWNED_LENGTH: &str = r#"
 var a = new Int16Array(JSON.parse('01'));
 a[0] = JSON.parse('2147483647.');
@@ -2021,7 +2108,9 @@ if(parsed.charCodeAt(0)!==0x0074)throw 'top-level JSON string unit 0';
 if(parsed.charCodeAt(1)!==0x0072)throw 'top-level JSON string unit 1';
 if(parsed.charCodeAt(2)!==0x0075)throw 'top-level JSON string unit 2';
 if(parsed.charCodeAt(3)!==0x0065)throw 'top-level JSON string unit 3';
-var inputs=['-.5','-.5e2','1e00','1e-10','1e309',
+if(JSON.parse('1e00')!==1)throw 'zero exponent';
+if(JSON.parse('1e-10')!==0.0000000001)throw 'negative exponent';
+var inputs=['-.5','-.5e2','1e309',
     '2.147483648e9','-2.147483649e9','21474836470e-1','0.1234567890e1',
     '2147483648','-2147483649','2147483647.000000000000000001','-2147483648.000000000000000001',
     '[1]',' {"a":7}'];

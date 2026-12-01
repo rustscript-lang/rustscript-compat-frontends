@@ -10540,6 +10540,18 @@ fn json_decimal_scan(
     // limit. Otherwise multiply by ten only while in range: every intermediate
     // (including the first one beyond the bound) is an exact binary64 integer.
     let scaled_range = vec![
+        assign(
+            power,
+            sub(
+                choose(
+                    var(negative_exponent),
+                    sub(E::Float(0.0), var(power)),
+                    var(power),
+                ),
+                var(fraction_digits),
+            ),
+            l,
+        ),
         S::While {
             condition: and(
                 lt(E::Float(0.0), var(power)),
@@ -10562,20 +10574,17 @@ fn json_decimal_scan(
         ),
     ];
     let exponent_digits = [
-        vec![assign(
-            power,
-            sub(
-                choose(
-                    var(negative_exponent),
-                    sub(zero.clone(), var(unit)),
-                    sub(var(unit), zero.clone()),
-                ),
-                var(fraction_digits),
-            ),
-            l,
-        )],
+        vec![assign(power, sub(var(unit), zero.clone()), l)],
         advance(),
         vec![
+            branch(
+                digit(),
+                [vec![append_digit(power)], advance()].concat(),
+                vec![],
+                l,
+            ),
+            // Scan excess digits without accumulating them so a bad tail
+            // still takes precedence over the unsupported exponent width.
             assign(extra_exponent_digits, digit(), l),
             S::While {
                 condition: digit(),

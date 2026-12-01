@@ -271,8 +271,10 @@ fn json_parse_preserves_exact_object_and_call_boundaries() {
         var a=JSON.parse(object), b=JSON.parse(object), text='"true"';
         if(a===b||a.a!==7||b.a!==7)throw 'exact object';
         if(JSON.parse(text)!=='true')throw 'string';
+        if(JSON.parse('1e00')!==1)throw 'zero exponent';
+        if(JSON.parse('1e-10')!==0.0000000001)throw 'negative exponent';
         var other={parse:JSON.parse}, hits=0;
-        var inputs=['-.5','-.5e2','1e00','1e-10','1e309',
+        var inputs=['-.5','-.5e2','1e309',
             '2.147483648e9','-2.147483649e9','21474836470e-1','0.1234567890e1',
             '2147483648','-2147483649','2147483647.000000000000000001','-2147483648.000000000000000001',
             '[1]', ' {"a":7}'];
