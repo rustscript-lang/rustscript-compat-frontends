@@ -865,10 +865,29 @@ fn add(a: vm::Expr, b: vm::Expr) -> vm::Expr {
 fn eq(a: vm::Expr, b: vm::Expr) -> vm::Expr {
     vm::Expr::Eq(Box::new(num(a)), Box::new(num(b)))
 }
+// `src/javascript/heap.rs` owns the node-kind and header constants, but they
+// are `pub(super)` and therefore invisible to this integration test. Mirror
+// the two the fatal string gate reasons about, keeping the header arithmetic
+// explicit so no bare identical-looking integer can be mistaken for a string
+// cell count.
+const NODE_KIND_STRING: i64 = 2;
+const STRING_HEADER_CELLS: i64 = 3;
+/// The long literals kept in unreached operands by the abrupt subjects:
+/// 128 and 129 UTF-16 units become 131 and 132 heap cells.
+const SKIPPED_STRING_UNITS: [i64; 2] = [128, 129];
+// Every injected fatal gate carries its own synthetic debug line, so a
+// negative control can name the exact assert that failed instead of
+// inferring it from the generic `assertion failed` text.
+const FORMATTER_ENTRY_FATAL_LINE: u32 = 9_210;
+const CONCAT_ENTRY_FATAL_LINE: u32 = 9_211;
+const STRING_GATE_FATAL_LINE: u32 = 9_212;
 fn check(e: vm::Expr) -> vm::Stmt {
+    check_at(e, 1)
+}
+fn check_at(e: vm::Expr, line: u32) -> vm::Stmt {
     vm::Stmt::Expr {
         expr: call(vm::BuiltinFunction::Assert.call_index(), vec![e]),
-        line: 1,
+        line,
     }
 }
 fn let_(index: u16, t: vm::TypeSchema, expr: vm::Expr) -> vm::Stmt {
@@ -894,6 +913,11 @@ fn fresh_slot(next: &mut usize) -> u16 {
 }
 struct MixedRootObserver {
     abrupt: bool,
+    /// Install only node_begin's long-string gate, leaving the Managed and
+    /// Concat entry asserts out. The negative control uses this to keep a
+    /// single-literal program from needing the unused helpers, while every
+    /// abrupt subject still installs all three gates.
+    string_gate_only: bool,
     units: Option<usize>,
 }
 impl vm::SourcePlugin for MixedRootObserver {
@@ -914,34 +938,61 @@ impl vm::SourcePlugin for MixedRootObserver {
             ..Default::default()
         };
         let mut ir = vm::SourcePlugin::parse_source(&output, source, context)?;
-        let managed = helper(&ir, "__compat_es5_number_string_managed");
-        let concat = helper(&ir, "__compat_es5_string_concat");
         if self.abrupt {
-            for id in [managed, concat] {
-                ir.function_impls
-                    .get_mut(&id)
-                    .unwrap()
-                    .body_stmts
-                    .insert(0, check(E::Bool(false)));
+            if !self.string_gate_only {
+                let managed = helper(&ir, "__compat_es5_number_string_managed");
+                let concat = helper(&ir, "__compat_es5_string_concat");
+                for (id, line) in [
+                    (managed, FORMATTER_ENTRY_FATAL_LINE),
+                    (concat, CONCAT_ENTRY_FATAL_LINE),
+                ] {
+                    ir.function_impls
+                        .get_mut(&id)
+                        .unwrap()
+                        .body_stmts
+                        .insert(0, check_at(E::Bool(false), line));
+                }
             }
             let begin = helper(&ir, "__compat_es5_node_begin");
-            let size = ir.function_impls[&begin].param_slots[1];
+            // node_begin is (carrier, count, kind). The two arguments must
+            // agree before the gate refuses: a legitimate 131-cell `kind=3`
+            // Object allocated by the intrinsic bootstrap shares the cell
+            // count with a 128-unit String, so a count-only gate false
+            // positives on it. Only a real String node is skipped.
+            let count = ir.function_impls[&begin].param_slots[1];
+            let kind = ir.function_impls[&begin].param_slots[2];
+            let long_string_cells = E::Or(
+                Box::new(eq(
+                    E::Var(count),
+                    E::Int(STRING_HEADER_CELLS + SKIPPED_STRING_UNITS[0]),
+                )),
+                Box::new(eq(
+                    E::Var(count),
+                    E::Int(STRING_HEADER_CELLS + SKIPPED_STRING_UNITS[1]),
+                )),
+            );
             ir.function_impls
                 .get_mut(&begin)
                 .unwrap()
                 .body_stmts
                 .insert(
                     0,
-                    check(E::And(
-                        Box::new(E::Not(Box::new(eq(E::Var(size), E::Int(131))))),
-                        Box::new(E::Not(Box::new(eq(E::Var(size), E::Int(132))))),
-                    )),
+                    check_at(
+                        E::Not(Box::new(E::And(
+                            Box::new(eq(E::Var(kind), E::Int(NODE_KIND_STRING))),
+                            Box::new(long_string_cells),
+                        ))),
+                        STRING_GATE_FATAL_LINE,
+                    ),
                 );
             eprintln!(
-                "MIXED119_ABRUPT_OBSERVER source={source:?} formatter_and_concat_entry_fatal=true skipped_literal_sizes=[131,132]"
+                "MIXED119_ABRUPT_OBSERVER source={source:?} formatter_and_concat_entry_fatal={} string_gate_kind={NODE_KIND_STRING} skipped_string_cells=[131,132]",
+                !self.string_gate_only
             );
             return Ok(ir);
         }
+        let managed = helper(&ir, "__compat_es5_number_string_managed");
+        let concat = helper(&ir, "__compat_es5_string_concat");
         let checked = helper(&ir, "__compat_es5_checked_base");
         let collect = helper(&ir, "__compat_es5_heap_collect");
         let read = helper(&ir, "__compat_ref_read");
@@ -1098,6 +1149,7 @@ fn observed(source: &str, abrupt: bool, expected: Option<&[u16]>) {
         .spawn(move || {
             let observer = Box::leak(Box::new(MixedRootObserver {
                 abrupt,
+                string_gate_only: false,
                 units: expected.as_ref().map(Vec::len),
             }));
             let mut machine = probe_vm(&source, observer, "mixed119-root-observer");
@@ -1170,6 +1222,77 @@ fn mixed119_abrupt_skips_formatter_concat_and_literals() {
  format!("function fail(){{throw 'right';}}var n=0;var ok=false;try{{(n=n+1)+(fail(),'{r}');}}catch(e){{ok=e==='right';}}finally{{n=n===1?2:99;}}ok&&n===2;"),
  "function fail(){throw 'right';}var n=0;var ok=false;try{(n=n+1,'x')+(fail(),1);}catch(e){ok=e==='right';}finally{n=n===1?2:99;}ok&&n===2;".to_owned(),
  ]{observed(&source,true,None);oracle(&source,serde_json::json!({"kind":"boolean","value":true}));}
+}
+/// Negative control for the repaired fatal string gate: each subject is a
+/// single, normally reachable long string literal whose length is read
+/// immediately, so the Managed and Concat entry gates are never entered and
+/// the only assert that can fail is node_begin's string gate. The untouched
+/// ES5 path first shows the same literal is a legal 128/129-unit String
+/// allocation, then the observer run must fail exactly at
+/// `STRING_GATE_FATAL_LINE`, never at another Assert.
+#[test]
+fn mixed119_string_gate_still_rejects_reachable_long_literals() {
+    for units in SKIPPED_STRING_UNITS {
+        let units = usize::try_from(units).unwrap();
+        let literal = "L".repeat(units);
+        // Passing the literal into a function and reading its length forces
+        // a real runtime allocation; the Halt with the exact unit count
+        // proves the literal is not merely present in an unreached operand.
+        let source = format!("function f(x){{return x.length;}}f('{literal}');");
+        boxed(&source, 3, units as f64, false);
+        std::thread::Builder::new()
+            .stack_size(33_554_432)
+            .spawn(move || {
+                let observer = Box::leak(Box::new(MixedRootObserver {
+                    abrupt: true,
+                    string_gate_only: true,
+                    units: None,
+                }));
+                let mut machine = probe_vm(&source, observer, "mixed119-root-observer");
+                let status = run_forced_gc_probe(&mut machine, "string-gate", &source);
+                eprintln!(
+                    "MIXED119_STRING_GATE units={units} source={source:?} status={status:?} ip={}",
+                    machine.ip()
+                );
+                let error = status.expect_err("the string gate must refuse the literal");
+                let error = format!("{error:?}");
+                assert!(
+                    error.contains("assertion failed") && !error.contains("Fuel"),
+                    "unexpected string-gate failure: {error}"
+                );
+                assert_eq!(
+                    (machine.aot_exec_count(), machine.jit_native_exec_count()),
+                    (0, 0)
+                );
+                // The assert returns to the following statement; the call
+                // itself is the 4-byte `Call import:u16 argc:u8` ending there.
+                let call_ip = machine
+                    .ip()
+                    .checked_sub(4)
+                    .expect("assert call site before the return ip");
+                let program = machine.program();
+                let code = &program.code;
+                assert_eq!(code[call_ip], vm::OpCode::Call as u8);
+                assert_eq!(
+                    u16::from_le_bytes([code[call_ip + 1], code[call_ip + 2]]),
+                    vm::BuiltinFunction::Assert.call_index()
+                );
+                assert_eq!(code[call_ip + 3], 1, "assert takes exactly one value");
+                let line = program
+                    .debug
+                    .as_ref()
+                    .expect("ES5 plugin sources carry a debug line table")
+                    .line_for_offset(call_ip);
+                assert_eq!(
+                    line,
+                    Some(STRING_GATE_FATAL_LINE),
+                    "the first failure must be the node_begin string gate, not another Assert"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
 #[test]
 fn mixed119_managed_throw_finally_gc() {
