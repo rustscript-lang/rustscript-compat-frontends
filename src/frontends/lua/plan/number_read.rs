@@ -157,6 +157,15 @@ impl Default for Table {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BorderConflict {
+    Metatable,
+    UnknownKeyWrite,
+    BelowMayBeMissing,
+    AboveMayBePresent,
+    AboveIsPresent,
+}
+
 impl Table {
     fn at(&self, key: u64) -> Entry {
         self.entries.get(&key).copied().unwrap_or(self.default)
@@ -237,17 +246,57 @@ impl Table {
     /// Keys of another type are distinct heap keys and cannot move that
     /// border, so only positive integral keys are read here.
     fn unique_border(&self) -> Result<u32, &'static str> {
+        self.unique_border_conflict().map_err(|conflict| match conflict {
+            BorderConflict::Metatable => {
+                "table length requires a proven unique sequence border: the table may have had a metatable set"
+            }
+            BorderConflict::UnknownKeyWrite => {
+                "table length requires a proven unique sequence border: an unknown key write may leave any key present"
+            }
+            BorderConflict::BelowMayBeMissing => {
+                "table length requires a proven unique sequence border: a key below the border may be missing"
+            }
+            BorderConflict::AboveMayBePresent => {
+                "table length requires a proven unique sequence border: a key above the border may be present"
+            }
+            BorderConflict::AboveIsPresent => {
+                "table length requires a proven unique sequence border: a key above the border is present"
+            }
+        })
+    }
+
+    /// The same unique border, reported as a numeric-for `rawlen` bound. A
+    /// chunk that also reads terminal `#t` needs the loop and the operator to
+    /// snapshot one border that both runtimes agree on, so the refusal names
+    /// the loop bound rather than the later `#t`.
+    fn unique_border_for_rawlen_loop(&self) -> Result<u32, &'static str> {
+        self.unique_border_conflict().map_err(|conflict| match conflict {
+            BorderConflict::Metatable => {
+                "numeric for rawlen bound requires a proven unique table border: the table may have had a metatable set"
+            }
+            BorderConflict::UnknownKeyWrite => {
+                "numeric for rawlen bound requires a proven unique table border: an unknown key write may leave any key present"
+            }
+            BorderConflict::BelowMayBeMissing => {
+                "numeric for rawlen bound requires a proven unique table border: a key below the border may be missing"
+            }
+            BorderConflict::AboveMayBePresent => {
+                "numeric for rawlen bound requires a proven unique table border: a key above the border may be present"
+            }
+            BorderConflict::AboveIsPresent => {
+                "numeric for rawlen bound requires a proven unique table border: a key above the border is present"
+            }
+        })
+    }
+
+    fn unique_border_conflict(&self) -> Result<u32, BorderConflict> {
         if self.metatable {
-            return Err(
-                "table length requires a proven unique sequence border: the table may have had a metatable set",
-            );
+            return Err(BorderConflict::Metatable);
         }
         // An unknown-key write may create any key, including one above the
         // border this walk could stop at, so no border is provable then.
         if self.default.classes & PRESENT != 0 {
-            return Err(
-                "table length requires a proven unique sequence border: an unknown key write may leave any key present",
-            );
+            return Err(BorderConflict::UnknownKeyWrite);
         }
         let mut border = 0u32;
         while let Some(next) = border.checked_add(1) {
@@ -269,25 +318,37 @@ impl Table {
                         && possibilities.classes & ABSENT == 0
                 });
                 return Err(if above {
-                    "table length requires a proven unique sequence border: a key below the border may be missing"
+                    BorderConflict::BelowMayBeMissing
                 } else {
-                    "table length requires a proven unique sequence border: a key above the border may be present"
+                    BorderConflict::AboveMayBePresent
                 });
             }
             border = next;
         }
+        // Decide both facts before returning so the diagnostic cannot depend
+        // on map iteration order: a definitely present later key always wins
+        // over one that is only present on some path.
+        let mut may_be_present = false;
+        let mut is_present = false;
         for (bits, possibilities) in &self.entries {
             let key = f64::from_bits(*bits);
             if !(key >= 1.0 && key.fract() == 0.0) || key <= f64::from(border) {
                 continue;
             }
-            if possibilities.classes & PRESENT != 0 {
-                return Err(if possibilities.classes & ABSENT != 0 {
-                    "table length requires a proven unique sequence border: a key above the border may be present"
-                } else {
-                    "table length requires a proven unique sequence border: a key above the border is present"
-                });
+            if possibilities.classes & PRESENT == 0 {
+                continue;
             }
+            if possibilities.classes & ABSENT == 0 {
+                is_present = true;
+            } else {
+                may_be_present = true;
+            }
+        }
+        if is_present {
+            return Err(BorderConflict::AboveIsPresent);
+        }
+        if may_be_present {
+            return Err(BorderConflict::AboveMayBePresent);
         }
         Ok(border)
     }
@@ -525,8 +586,25 @@ impl Proof<'_, '_> {
         };
         // The planner and seal checked the call's identity, arity and order.
         let site = &self.draft.sites[*site as usize];
-        let length = for_limit_receiver(&self.draft.bindings, &site.args[0])
-            .and_then(|binding| state.tables[binding].exact_length());
+        // A chunk whose terminal `#t` needs a unique border reads the same
+        // table through this loop bound. The bound is evaluated here, before
+        // the loop runs, so it must name that border on both runtimes. The
+        // check covers every rawlen loop in such a chunk conservatively (the
+        // chunk budget admits only one) and leaves ordinary rawlen chunks on
+        // their first-prefix reading.
+        let terminal_table_length = self
+            .draft
+            .calls
+            .iter()
+            .any(|call| call.origin == HostOrigin::TableLength);
+        let length = for_limit_receiver(&self.draft.bindings, &site.args[0]).and_then(|binding| {
+            let table = &state.tables[binding];
+            if terminal_table_length {
+                table.unique_border_for_rawlen_loop()
+            } else {
+                table.exact_length()
+            }
+        });
         length.map(Some).map_err(|shape| {
             error(
                 self.unit,

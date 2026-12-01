@@ -6058,6 +6058,18 @@ fn terminal_table_length_refuses_ambiguous_or_metatable_shapes() {
             "local t = {1, 2}; local m = {}; local n = 0; if n < 1 then setmetatable(t, m) end; return #t",
             BORDER_METATABLE,
         ),
+        // A definitely present key above the border outranks a key that is
+        // only present on one path, no matter which map entry is visited first.
+        (
+            "local t = {1}; t[4] = 4; local n = 0; if n < 1 then t[5] = 5 end; return #t",
+            BORDER_ABOVE_PRESENT,
+        ),
+        // Without that definite key the uncertain later key keeps its own,
+        // older message.
+        (
+            "local t = {1}; local n = 0; if n < 1 then t[5] = 5 end; return #t",
+            BORDER_ABOVE_MAY,
+        ),
     ] {
         let error = seal_refusal(source);
         let start = source.rfind('t').unwrap() as u32;
@@ -6071,6 +6083,21 @@ fn terminal_table_length_refuses_ambiguous_or_metatable_shapes() {
             error.kind,
             PlanErrorKind::UnsupportedExpression { shape },
             "{source}: {error}"
+        );
+    }
+
+    // The mixed draft above planned forty-eight times must always pick the
+    // definite key: each plan builds a fresh map with a fresh iteration order,
+    // and a diagnostic that depends on that order is not a diagnostic.
+    let mixed = "local t = {1}; t[4] = 4; local n = 0; if n < 1 then t[5] = 5 end; return #t";
+    for _ in 0..48 {
+        let error = seal_refusal(mixed);
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: BORDER_ABOVE_PRESENT,
+            },
+            "{error}"
         );
     }
 }
@@ -6108,6 +6135,54 @@ fn terminal_table_length_is_reproved_at_seal() {
     let planned_refusal = plan_error(changed);
     assert_eq!(planned_refusal.phase, Phase::Plan);
     assert_eq!(planned_refusal.kind, error.kind);
+}
+
+/// A numeric-for `rawlen` bound in a chunk whose terminal `#t` needs a unique
+/// border must itself agree on both runtimes. Strict Lua answers the first
+/// prefix, LuaJIT keeps probing past a hole, so a dense bound or a deleted
+/// suffix has one trip count everywhere and an interior hole has none.
+#[test]
+fn terminal_table_length_requires_unique_rawlen_loop_bound() {
+    for source in [
+        "local a = {1, 2, 3}; local t = {}; for i = 1, rawlen(a) do t[i] = i end; return #t",
+        "local a = {1, 2, 3, 4}; a[4] = nil; local t = {}; for i = 1, rawlen(a) do t[i] = i end; return #t",
+    ] {
+        assert_eq!(run_value(source), Value::Float(3.0), "{source}");
+    }
+
+    // Key two is deleted but keys three and four stay present: the first
+    // prefix is one and LuaJIT's border is four, so both the loop and the
+    // future `#t` are unprovable and the bound is refused at its own span.
+    let hole = "local a = {1, 2, 3, 4}; a[2] = nil; local t = {}; for i = 1, rawlen(a) do t[i] = i end; return #t";
+    let expected = PlanErrorKind::UnsupportedExpression {
+        shape: "numeric for rawlen bound requires a proven unique table border: a key above the border is present",
+    };
+    let error = plan_error(hole);
+    assert_eq!(error.phase, Phase::Plan);
+    assert_eq!(error.kind, expected, "{error}");
+    let start = span_of(hole, "rawlen(a)");
+    assert_eq!((error.span.start, error.span.end), (start, start + 9), "{error}");
+    assert_eq!(plan_error(hole).kind, expected, "the Plan refusal is stable");
+
+    // The seal re-derives the same fact: the draft was planned from a
+    // suffix delete and only the bound-table delete key moves, at the same
+    // width and with every span and node kind left in place.
+    let dense = "local a = {1, 2, 3, 4}; a[4] = nil; local t = {}; for i = 1, rawlen(a) do t[i] = i end; return #t";
+    let changed = "local a = {1, 2, 3, 4}; a[2] = nil; local t = {}; for i = 1, rawlen(a) do t[i] = i end; return #t";
+    let unit = analyzed(dense);
+    let changed_unit = analyzed(changed);
+    let catalog = catalog();
+    let draft = plan::plan(&unit, &catalog, profile()).expect("valid bound draft");
+    plan::validate_plan(&unit, &catalog, profile(), draft).expect("clean bound draft seals");
+    let draft = plan::plan(&unit, &catalog, profile()).unwrap();
+    let forged = plan::retarget_table_length_delete_draft(draft, &changed_unit, 2.0);
+    let error = plan::validate_plan(&changed_unit, &catalog, profile(), forged)
+        .expect_err("a suffix-delete bound proof must not seal an interior delete");
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!(error.kind, expected, "{error}");
+    let start = span_of(changed, "rawlen(a)");
+    assert_eq!((error.span.start, error.span.end), (start, start + 9), "{error}");
+    assert_eq!(plan_error(changed).kind, expected, "{error}");
 }
 
 /// `rawlen` of a string is a value the host can honour: it answers the byte
