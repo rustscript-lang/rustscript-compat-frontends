@@ -2525,7 +2525,6 @@ impl LuaHeap {
     /// Ordinary [`Self::issue_carrier`] stays closed: it still calls
     /// `ensure_sweep_open` and refuses a second issue. This path requires the
     /// exact live unmarked reservation and does not resume the tail.
-    #[cfg(test)]
     pub(super) fn issue_reserved_carrier(&mut self, table: TableRef) -> Result<Value, HeapError> {
         self.ensure_published_tail()?;
         self.require_live(table)?;

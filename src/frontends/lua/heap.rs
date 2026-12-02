@@ -397,6 +397,14 @@ pub fn publish(host: &mut HostContext) -> Result<Value, HeapError> {
 /// The returned array is the only guest table value for that slot. The token
 /// stays on the existing host boundary and is not the guest identity.
 pub fn publish_guest(host: &mut HostContext) -> Result<Value, HeapError> {
+    match host
+        .scope_state::<LuaHeap>()
+        .and_then(LuaHeap::sweep_tail_origin)
+    {
+        Some(table::TailOrigin::Ordinary) => return publish_late_guest(host),
+        Some(table::TailOrigin::Finalizer) => return Err(HeapError::SweepPending),
+        None => {}
+    }
     let (table, raw) = publish_table(host)?;
     match with_heap(host, |heap| heap.issue_carrier(table)) {
         Ok(value) => Ok(value),
@@ -408,6 +416,38 @@ pub fn publish_guest(host: &mut HostContext) -> Result<Value, HeapError> {
                 .map_err(HeapError::from_scope)?;
             with_heap(host, |heap| heap.rollback(table))?;
             Err(error)
+        }
+    }
+}
+
+/// Commits an unmarked guest table without resuming an ordinary published tail.
+fn publish_late_guest(host: &mut HostContext) -> Result<Value, HeapError> {
+    let heap = host
+        .scope_state_mut::<LuaHeap>()
+        .expect("the ordinary tail keeps its heap installed");
+    let reservation = heap.reserve_late_table()?;
+    let table = reservation.table();
+    // Stage the carrier before registration so a refusal can discard the
+    // entire reservation without closing a registered token.
+    let value = match heap.issue_reserved_carrier(table) {
+        Ok(value) => value,
+        Err(error) => {
+            heap.abandon_late(reservation);
+            return Err(error);
+        }
+    };
+    let resource = host.push_resource(LuaTableResource::new(table));
+    let heap = host
+        .scope_state_mut::<LuaHeap>()
+        .expect("the late reservation keeps its heap installed");
+    match resource {
+        Ok(resource) => {
+            heap.commit_late(reservation, resource.handle().raw());
+            Ok(value)
+        }
+        Err(error) => {
+            heap.abandon_late(reservation);
+            Err(HeapError::from_scope(error))
         }
     }
 }

@@ -6418,6 +6418,171 @@ fn table_alive(vm: &mut Vm, table: TableRef) -> bool {
     heap::with_heap(&mut host, |heap| Ok(heap.alive(table))).expect("table liveness")
 }
 
+struct LateAllocationFixture {
+    vm: Vm,
+    first_dead: TableRef,
+    orphan: TableRef,
+    kept: TableRef,
+    collect_packet_ip: usize,
+}
+
+fn before_ordinary_allocations(park_tail: bool) -> LateAllocationFixture {
+    let mut code = strong_and_weak_graph();
+    code.table(6);
+    let pulse = code.safepoint(7, &[3, 6]);
+    let allocation_ip = code.bytes.len();
+    code.table(8);
+    code.table(9);
+    let collect_packet_ip = code.bytes.len();
+    code.roots(&[3, 6, 7, 8]);
+    code.host(COLLECT);
+    code.ignore();
+    let (fuel, ip) = (code.call_instructions[pulse], code.call_ips[pulse]);
+    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+    let first_dead = table_local(&mut vm, 0);
+    let orphan = table_local(&mut vm, 5);
+    let kept = table_local(&mut vm, 6);
+    assert!(weak_orphan_present(&mut vm));
+    if !park_tail {
+        gc_apply(&mut vm, "stop", 0.0);
+    }
+    vm.set_fuel(2);
+    assert_eq!(vm.run().expect("allocation pulse"), VmStatus::Yielded);
+    assert_eq!(vm.ip(), allocation_ip, "pause before ordinary new_table");
+    LateAllocationFixture {
+        vm,
+        first_dead,
+        orphan,
+        kept,
+        collect_packet_ip,
+    }
+}
+
+impl LateAllocationFixture {
+    fn allocate(&mut self) -> (Value, TableRef, TableRef) {
+        self.vm.set_fuel(4);
+        assert_eq!(
+            self.vm.run().expect("ordinary new_table must be admitted"),
+            VmStatus::Yielded
+        );
+        assert_eq!(self.vm.ip(), self.collect_packet_ip);
+        let value = self.vm.locals()[8].clone();
+        let rooted = table_of_value(&mut self.vm, &value);
+        let unrooted = table_local(&mut self.vm, 9);
+        (value, rooted, unrooted)
+    }
+
+    fn collect_and_check(&mut self, value: &Value, rooted: TableRef, unrooted: TableRef) {
+        let before = heap_stats(&mut self.vm).collections;
+        self.vm.set_fuel(1_000);
+        assert_eq!(self.vm.run().expect("fresh collect"), VmStatus::Halted);
+        let stats = heap_stats(&mut self.vm);
+        assert_eq!(stats.collections, before + 1);
+        assert_eq!(stats.last_marked, 5);
+        assert_eq!(stats.live_nodes, 5);
+        assert_eq!(table_of_value(&mut self.vm, value), rooted);
+        assert!(table_alive(&mut self.vm, self.kept));
+        assert!(!table_alive(&mut self.vm, unrooted));
+        assert!(!table_alive(&mut self.vm, self.orphan));
+        assert!(!weak_orphan_present(&mut self.vm));
+        let meter = heap::copy_scan_meter(&mut self.vm.host_context()).expect("clear meter");
+        // The weak owner has two dead values: `a` and `orphan`. No repeat clear.
+        assert_eq!(meter.weak_values_cleared, 2);
+    }
+}
+
+#[test]
+fn scheduler_late_allocation_survives_a_parked_tail() {
+    let mut fixture = before_ordinary_allocations(true);
+    let vm = &mut fixture.vm;
+    let tail = saved_tail(vm).expect("published tail");
+    assert_eq!(tail.phase, SavedTailPhase::Release);
+    assert_eq!((tail.cursor, tail.dead_len), (0, 4));
+    assert!(saved_tail_releases(vm, fixture.first_dead));
+    assert!(saved_tail_releases(vm, fixture.orphan));
+    assert!(!weak_orphan_present(vm));
+    assert!(table_alive(vm, fixture.orphan));
+    assert!(matches!(resume_tail(vm, 1), heap::PublishedResume::Paused));
+    assert!(!table_alive(vm, fixture.first_dead));
+    assert!(saved_tail_releases(vm, fixture.orphan));
+
+    let (value, rooted, unrooted) = fixture.allocate();
+    let vm = &mut fixture.vm;
+    assert_eq!(rooted.slot(), fixture.first_dead.slot());
+    assert_ne!(rooted.generation(), fixture.first_dead.generation());
+    assert!(!saved_tail_releases(vm, rooted));
+    assert!(packet_admitted(vm, &[rooted]).is_ok());
+    let raw = heap::with_heap(&mut vm.host_context(), |heap| heap.published_token(rooted))
+        .expect("the carrier's token is bound");
+    let handle = ResourceHandle::from_raw(raw).expect("valid Core handle");
+
+    let report = heap::finish_parked_tail(&mut vm.host_context()).expect("finish old tail only");
+    assert_eq!((report.marked_nodes, report.live_nodes), (4, 6));
+    assert_eq!(heap_stats(vm).collections, 1);
+    assert!(saved_tail(vm).is_none());
+    assert_eq!(table_of_value(vm, &value), rooted);
+    assert!(table_alive(vm, unrooted), "the old tail did not judge it");
+    assert!(!table_alive(vm, fixture.orphan));
+    assert!(
+        vm.host_context()
+            .borrow_resource_with_key::<LuaTableResource>(handle, &LuaTableResource::key())
+            .is_ok()
+    );
+
+    fixture.collect_and_check(&value, rooted, unrooted);
+}
+
+#[test]
+fn scheduler_late_allocation_does_not_advance_the_parked_cycle() {
+    let mut fixture = before_ordinary_allocations(true);
+    let vm = &mut fixture.vm;
+    assert!(matches!(resume_tail(vm, 1), heap::PublishedResume::Paused));
+    let (tail, stats, record, frame) = tail_contract(vm);
+    assert_eq!(tail.expect("parked tail").cursor, 1);
+    let resources = vm.host_context().resource_count();
+    let progress = safepoint_progress(vm);
+    let meter = heap::copy_scan_meter(&mut vm.host_context()).expect("publication meter");
+
+    let (_, rooted, _) = fixture.allocate();
+    let vm = &mut fixture.vm;
+    assert_eq!(vm.host_context().resource_count(), resources + 2);
+    assert_eq!(
+        heap::scheduler_run(
+            &mut vm.host_context(),
+            1_000,
+            &[],
+            Some(rooted),
+            false,
+            true
+        )
+        .expect("automatic scheduler decision"),
+        heap::SchedulerPulse::TailPending
+    );
+    let (after_tail, after_stats, after_record, after_frame) = tail_contract(vm);
+    assert_eq!(after_tail, tail);
+    assert_eq!(after_stats.collections, stats.collections);
+    assert_eq!(after_record, record);
+    assert_eq!(after_frame, frame);
+    assert_eq!(safepoint_progress(vm), progress);
+    assert_eq!(
+        heap::copy_scan_meter(&mut vm.host_context()).unwrap(),
+        meter
+    );
+    assert!(table_alive(vm, fixture.orphan), "Release did not advance");
+}
+
+#[test]
+fn scheduler_late_allocation_control_without_a_tail() {
+    let mut fixture = before_ordinary_allocations(false);
+    assert!(saved_tail(&mut fixture.vm).is_none());
+    assert!(weak_orphan_present(&mut fixture.vm));
+    let (value, rooted, unrooted) = fixture.allocate();
+    assert!(saved_tail(&mut fixture.vm).is_none());
+    assert!(weak_orphan_present(&mut fixture.vm));
+    assert_eq!(heap_stats(&mut fixture.vm).collections, 0);
+    fixture.collect_and_check(&value, rooted, unrooted);
+}
+
 #[test]
 fn scheduler_collect_finishes_a_parked_tail_then_runs_fresh() {
     // The parked cycle marks [3, 6, 7]; 7 (the pulse's own result) is a late
