@@ -183,8 +183,14 @@ impl SweepTail {
 
     /// Dead slots Release has not visited yet. The prefix `[0, cursor)` is
     /// already released, so only this suffix still names physical condemned
-    /// slots. Empty outside Release or once the cursor reaches `dead_len`.
+    /// slots. Empty outside Release: the shared machine zeroes the cursor when
+    /// it enters Roots and reuses it for the root scan, so a Roots cursor is
+    /// not a dead cursor and must not slice the released list. Empty in Done,
+    /// and once the Release cursor reaches `dead_len`.
     pub(super) fn unreleased_dead(&self) -> &[u32] {
+        if !matches!(self.phase, TailPhase::Release) {
+            return &[];
+        }
         &self.dead[self.index.min(self.dead.len())..]
     }
 

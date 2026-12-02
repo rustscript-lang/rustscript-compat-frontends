@@ -6557,6 +6557,11 @@ fn scheduler_collect_finishes_a_parked_tail_then_runs_fresh() {
         })
         .expect("a bare table with a foreign token");
     }
+    let prefix_raw = heap::with_heap(&mut failed.host_context(), |heap| {
+        Ok(heap.published_token(prefix))
+    })
+    .expect("the prefix token before the call")
+    .expect("the prefix slot is live");
     let error = {
         failed.set_fuel(100_000);
         failed
@@ -6589,6 +6594,18 @@ fn scheduler_collect_finishes_a_parked_tail_then_runs_fresh() {
     assert!(
         prefix_token.is_err(),
         "a resource already closed before the failure stays closed"
+    );
+    // The Core typed token itself is retired, not merely unbound from the
+    // slot: the same `LuaTableResource` handle can no longer be borrowed.
+    let prefix_handle = ResourceHandle::from_raw(prefix_raw).expect("the prefix token handle");
+    let prefix_core = {
+        let host = failed.host_context();
+        host.borrow_resource_with_key::<LuaTableResource>(prefix_handle, &LuaTableResource::key())
+            .is_err()
+    };
+    assert!(
+        prefix_core,
+        "the prefix's Core typed resource is closed before the failing close"
     );
     let bound = heap::with_heap(&mut failed.host_context(), |heap| {
         Ok(heap.published_token(corrupted))
@@ -6740,7 +6757,7 @@ fn scheduler_collect_over_a_tail_keeps_the_packet_contract() {
     );
     assert!(
         matches!(resume_tail(&mut released, 4), heap::PublishedResume::Paused),
-        "four releases leave the tail in Roots"
+        "four releases exhaust the Release dead list"
     );
     assert!(
         !table_alive(&mut released, old),
@@ -6829,6 +6846,75 @@ fn scheduler_collect_over_a_tail_keeps_the_packet_contract() {
     assert!(
         packet_admitted(&mut reused_vm, &[late]).is_ok(),
         "the reused generation is admitted as a root packet entry"
+    );
+
+    // --- control: a reused slot while the tail is parked in Roots ----------
+    // Release reaches the end of the dead list and the shared machine moves to
+    // Roots, which restarts the cursor at zero for the root scan. The dead
+    // suffix must stay empty in that phase: a late table on one of the
+    // released slots passes `slot_matches` with its new generation, so only
+    // the phase gate keeps it out of the preflight.
+    let mut code = strong_and_weak_graph();
+    code.edge(0, Value::Float(1.0), Value::Float(7.0));
+    let (mut roots_vm, _tail, _stats) = paused_release_tail(code, &[0], 1);
+    let roots_dead: Vec<TableRef> = [1usize, 2, 3, 4, 5]
+        .into_iter()
+        .map(|local| table_local(&mut roots_vm, local))
+        .collect();
+    assert!(
+        roots_dead
+            .iter()
+            .all(|table| saved_tail_releases(&mut roots_vm, *table)),
+        "every unrooted table is in the Release suffix: state {:?}",
+        saved_tail(&mut roots_vm)
+    );
+    let mut roots_state = None;
+    for _ in 0..16 {
+        {
+            let mut host = roots_vm.host_context();
+            match heap::resume_published_sweep(&mut host, 1).expect("one-unit pulse") {
+                heap::PublishedResume::Paused => {}
+                heap::PublishedResume::Completed(_) => break,
+            }
+        }
+        let state = saved_tail(&mut roots_vm).expect("the tail stays saved");
+        if state.phase == SavedTailPhase::Roots {
+            roots_state = Some(state);
+            break;
+        }
+    }
+    let roots_state = roots_state.expect("one-unit pulses park the tail in Roots");
+    assert_eq!(
+        roots_state.dead_len,
+        roots_dead.len(),
+        "the Roots tail still records its dead list"
+    );
+    assert!(
+        roots_state.cursor < roots_state.dead_len,
+        "the restarted root cursor is inside the dead list, {roots_state:?}"
+    );
+    let (roots_late, _handle) =
+        heap::publish_late(&mut roots_vm.host_context()).expect("a reused Roots table");
+    let roots_old_index = roots_dead
+        .iter()
+        .position(|table| table.slot() == roots_late.slot())
+        .expect("the late table reuses a released slot");
+    assert!(
+        roots_old_index >= roots_state.cursor,
+        "the reused slot sits in the suffix a Roots cursor would slice"
+    );
+    assert_ne!(
+        roots_late.generation(),
+        roots_dead[roots_old_index].generation(),
+        "the reused slot carries a new generation while the tail is in Roots"
+    );
+    assert!(
+        !saved_tail_releases(&mut roots_vm, roots_late),
+        "the Roots dead-list restart does not resurrect the released suffix"
+    );
+    assert!(
+        packet_admitted(&mut roots_vm, &[roots_late]).is_ok(),
+        "the new generation passes the preflight while the tail scans roots"
     );
 }
 

@@ -4758,11 +4758,13 @@ fn collect(
     if matches!(collection, Collection::Disabled) {
         return Ok(Value::Float(0.0));
     }
-    // Read-only admission before a parked tail is touched: the packet width and
-    // the existing frame occupancy are charged first, exactly as `enter_roots`
-    // does, then every entry is checked against the identities the parked
-    // cycle has already judged dead. A refused packet writes no frame, root,
-    // cursor, completion or scheduler record.
+    // Read-only admission before a parked tail is touched: every packet entry
+    // is first checked against the identities the parked cycle's unreleased
+    // Release suffix has already judged dead, then the packet width is charged
+    // against the existing frame occupancy (`root_batch_fits`), where the
+    // capacity check precedes any identity of the slots about to be scanned.
+    // A refused packet writes no frame, root, cursor, completion or scheduler
+    // record.
     if !tables.is_empty() {
         heap::collect_packet_admission(host, tables.len(), &tables).map_err(heap_fault)?;
     }
