@@ -1,6 +1,7 @@
 //! P5-A production expressions; oracle rows are original ES5 source, not IR.
 use pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog as reference_array_effective_catalog;
 use pd_vm_compat_frontends::{JAVASCRIPT_ES5_PLUGIN, javascript_es5_flavor};
+use std::collections::{BTreeMap, BTreeSet};
 use vm::{HostFunctionRegistry, Value, VmStatus};
 // Reuse only the existing test-only observer, never an owning test target.
 #[path = "javascript_es5/arity_observer.rs"]
@@ -13,10 +14,69 @@ fn field(value: &Value, key: &str) -> Value {
     map.get(&Value::string(key)).expect("box field").clone()
 }
 
+fn grant_required_builtins(registry: &mut HostFunctionRegistry, program: &vm::Program) {
+    let mut namespaced = BTreeMap::new();
+    for namespace in vm::builtin_namespace_specs() {
+        for member in namespace.members {
+            let builtin = vm::resolve_builtin_namespace_call(namespace.namespace, member.name)
+                .expect("listed namespace member");
+            let name = format!("{}::{}", namespace.namespace, member.name);
+            let index = builtin.call_index();
+            assert!(
+                namespaced.insert(index, (name, builtin)).is_none(),
+                "multiple namespace members claim builtin index {index:#06x}"
+            );
+        }
+    }
+
+    // Core-only builtins and the installed host imports are not in this table.
+    let mut required = BTreeSet::new();
+    let mut ip = 0;
+    while ip < program.code.len() {
+        let opcode = vm::OpCode::try_from(program.code[ip]).expect("compiled opcode");
+        let end = ip + 1 + opcode.operand_len();
+        assert!(end <= program.code.len(), "truncated instruction at {ip}");
+        if opcode == vm::OpCode::Call {
+            let index = u16::from_le_bytes(
+                program.code[ip + 1..ip + 3].try_into().expect("Call index"),
+            );
+            if namespaced.contains_key(&index) {
+                required.insert(index);
+            }
+        }
+        ip = end;
+    }
+    for prototype in &program.callable_prototypes {
+        if let vm::CallableTarget::HostImport(index) = prototype.target
+            && namespaced.contains_key(&index)
+        {
+            required.insert(index);
+        }
+    }
+
+    let mut granted = BTreeSet::new();
+    for index in &required {
+        let (name, builtin) = &namespaced[index];
+        assert_eq!(
+            vm::BuiltinFunction::from_namespaced_name(name),
+            Some(*builtin)
+        );
+        registry
+            .allow_builtin(name.as_str())
+            .expect("required builtin");
+        granted.insert(*index);
+    }
+    assert_eq!(granted, required, "grants must match required builtin indices");
+}
+
 fn execute(source: &str, native: bool, observation: Option<observer::Observer>) -> Vec<Value> {
     let start = std::time::Instant::now();
     let catalog = reference_array_effective_catalog();
     let mut options = vm::CompileSourceFileOptions::new().with_host_api_catalog(catalog.clone());
+    let forced_collection = !native
+        && observation
+            .as_ref()
+            .is_some_and(|observer| observer.force_gc && observer.collect);
     let flavor = if let Some(observation) = observation {
         options = options.with_source_plugin(Box::leak(Box::new(observation)));
         vm::SourceFlavor::Plugin(vm::FrontendId::new("javascript-es5-arity-observe"))
@@ -64,13 +124,7 @@ fn execute(source: &str, native: bool, observation: Option<observer::Observer>) 
     pd_vm_compat_frontends::runtime::scalar_error::typescript_error_host_module()
         .install_from_catalog(&mut registry, &catalog)
         .expect("scalar-error adapter should match the effective catalog");
-    registry.allow_builtin("math::floor").expect("floor");
-    // The ordinary realm's bootstrap publishes its fixed ASCII strings through
-    // the Core bytes initializer, so this capability is part of every emitted
-    // realm program (the Object.keys harness allows the same builtin).
-    registry
-        .allow_builtin("bytes::from_utf8")
-        .expect("bootstrap strings");
+    grant_required_builtins(&mut registry, machine.program());
     registry.bind_vm_cached(&mut machine).expect("registry");
     machine.set_fuel(10_000_000);
     eprintln!(
@@ -87,8 +141,34 @@ fn execute(source: &str, native: bool, observation: Option<observer::Observer>) 
         );
     }
     let phase = std::time::Instant::now();
+    let first = machine.run();
+    // Forced collection can exhaust the probe budget. Continue that same VM
+    // once, without changing the initial budget or accepting a second yield.
+    let result = if forced_collection && matches!(first, Ok(VmStatus::Yielded)) {
+        const RESUME_FUEL: u64 = 90_000_000;
+        let reason = machine.last_yield_reason();
+        let remaining = machine.get_fuel();
+        eprintln!(
+            "P5_FUEL source={source:?} first={first:?} reason={reason:?} remaining={remaining:?} ip={}",
+            machine.ip()
+        );
+        assert_eq!(reason, Some(vm::VmYieldReason::Fuel));
+        assert_eq!(remaining, Some(0));
+        machine.add_fuel(RESUME_FUEL).expect("bounded fuel credit");
+        assert_eq!(machine.get_fuel(), Some(RESUME_FUEL));
+        let resumed = machine.resume();
+        eprintln!(
+            "P5_FUEL source={source:?} credit={RESUME_FUEL} resumed={resumed:?} reason={:?} remaining={:?} ip={}",
+            machine.last_yield_reason(),
+            machine.get_fuel(),
+            machine.ip()
+        );
+        resumed
+    } else {
+        first
+    };
     assert_eq!(
-        machine.run().unwrap_or_else(|e| panic!(
+        result.unwrap_or_else(|e| panic!(
             "run {source:?}: {e:?}; ip={}; stack={:?}; frames={:?}",
             machine.ip(),
             machine.stack(),
@@ -339,14 +419,21 @@ fn selected_original_box_is_not_reconstructed() {
 
 #[test]
 fn conditional_array_lengths_never_become_false_exact_bounds() {
-    for source in [
-        "var a=[1]; false && (a=[]); a[0];",
-        "var a=[]; true || (a=[7]); a[0];",
-        "var a=[1]; false && (a=[]); a[0]=7;",
-        "function f(){'use strict';return;var a=[]; false && (a=[7]); a[0];} f();",
-    ] {
-        refuse(source, "requires an exact length");
-    }
+    // Unknown static lengths are admitted; the runtime index uses the actual array.
+    assert_number(&run("var a=[1]; false && (a=[]); a[0];"), 1.0);
+    assert_eq!(
+        field(&run("var a=[]; true || (a=[7]); a[0];"), "tag"),
+        Value::Int(0)
+    );
+    assert_eq!(
+        field(
+            &run("function f(){'use strict';return;var a=[]; false && (a=[7]); a[0];} f();"),
+            "tag"
+        ),
+        Value::Int(0)
+    );
+    // Observe the write itself through an explicit readback.
+    assert_number(&run("var a=[1]; false && (a=[]); a[0]=7; a[0];"), 7.0);
     assert_number(&run("var a=[1]; false && (a=[7]); a[0];"), 1.0);
     assert_number(&run("var a=[1]; true && (a=[7]); a[0];"), 7.0);
     assert_bool(&run("var a=[1]; false && (a=[]); !a;"), false);
@@ -390,7 +477,7 @@ fn syntactic_rhs_is_validated_even_when_skipped_or_post_return() {
         pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source("1 ? 2 : 3;")
             .is_ok()
     );
-    refuse("1 ? new Object() : 3;", "primitive expression");
+    assert_eq!(field(&run("1 ? new Object() : 3;"), "tag"), Value::Int(5));
     // P6-A admits this runtime if. Completion and branch behavior are in
     // javascript_es5_control_flow_tests; this only retires the obsolete refusal.
     vm::compile_source_with_flavor_and_options(
