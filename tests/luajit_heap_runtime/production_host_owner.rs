@@ -1741,6 +1741,78 @@ fn strong_and_weak_graph() -> Code {
     code
 }
 
+fn write_mode_table_after_owner_scan(initial_mode: Value) {
+    let mut code = Code::default();
+    for local in 0..5 {
+        code.table(local);
+    }
+    named_scalar(&mut code, 0, "pending", Value::Bool(true));
+    named_scalar(&mut code, 1, "scanned", Value::Bool(true));
+    if initial_mode != Value::Null {
+        named_scalar(&mut code, 1, "__mode", initial_mode.clone());
+    }
+    code.table_edge(2, Value::string("child"), 3);
+    let mut vm = bind(code.program(true), Collection::Enabled);
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    let [sentinel, owner, target, child, orphan] = [0, 1, 2, 3, 4].map(|i| table_local(&mut vm, i));
+    // Gray visits the last root first. The sentinel's open cursor proves the
+    // owner has been scanned and the write cannot be found by that scan.
+    root_graph(&mut vm, &[sentinel, owner], 2);
+    let mut host = vm.host_context();
+    heap::open_fixed_step(&mut host).unwrap();
+    assert!((0..64).any(|_| {
+        assert_eq!(
+            heap::step_fixed_frames(&mut host, 1).unwrap(),
+            StepOutcome::Paused { tail: false }
+        );
+        heap::saved_mark_watch(&host)
+            .is_some_and(|mark| mark.phase == "gray" && mark.cursor_owner == Some(sentinel.slot()))
+    }));
+    assert!(heap::table_marked(&host, owner));
+    assert!(!heap::table_in_gray(&host, owner));
+    assert!(!heap::table_marked(&host, target));
+    assert!(!heap::table_marked(&host, child));
+
+    heap::with_heap(&mut host, |heap| {
+        assert_eq!(heap.named_value(owner, "__mode")?, initial_mode);
+        heap.set_named_edge(owner, "__mode", target)?;
+        assert_eq!(heap.named_edge(owner, "__mode")?, Some(target));
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        heap::step_fixed_frames(&mut host, 128).unwrap(),
+        StepOutcome::Published { .. }
+    ));
+    assert!(matches!(
+        heap::step_fixed_frames(&mut host, 128).unwrap(),
+        StepOutcome::Completed(_)
+    ));
+    heap::with_heap(&mut host, |heap| {
+        assert_eq!(heap.stats().collections, 1);
+        assert!(!heap.alive(orphan));
+        assert!(
+            heap.alive(target),
+            "table written to __mode must survive the same collection"
+        );
+        assert!(heap.alive(child), "marking must also reach the child");
+        assert_eq!(heap.named_edge(owner, "__mode")?, Some(target));
+        assert_eq!(heap.named_edge(target, "child")?, Some(child));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn parked_mark_mode_table_insert_keeps_target_alive() {
+    write_mode_table_after_owner_scan(Value::Null);
+}
+
+#[test]
+fn parked_mark_mode_table_replacement_keeps_target_alive() {
+    write_mode_table_after_owner_scan(Value::string("v"));
+}
+
 /// Pauses before the final SetEdge, roots the named locals, and publishes.
 fn paused_release_tail(code: Code, roots: &[usize], width: u32) -> (Vm, SavedTailState, HeapStats) {
     let (fuel, ip) = final_call_pause(&code);

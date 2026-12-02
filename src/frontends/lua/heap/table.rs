@@ -3844,10 +3844,13 @@ impl LuaHeap {
         {
             return Err(HeapError::EdgeCapacity);
         }
-        // A parked mark may have already scanned this owner. A new ordinary
-        // string or number field with a table value needs this insertion barrier.
+        // A parked mark may have already scanned this owner. A new named
+        // (including `__mode`) or numeric field needs a table-value barrier.
         let barrier = if self.mark.is_some()
-            && matches!(key, EdgeKey::Utf8(_) | EdgeKey::Number(_))
+            && matches!(
+                key,
+                EdgeKey::Utf8(_) | EdgeKey::Number(_) | EdgeKey::Field(Self::MODE_FIELD)
+            )
             && let EdgeValue::Table { slot, generation } = &value
         {
             Some((*slot, *generation))
@@ -7374,15 +7377,14 @@ fn edge_key_is_slot(key: &EdgeKey, slot: u32) -> bool {
     matches!(key, EdgeKey::Object { slot: key_slot, .. } if *key_slot == slot)
 }
 
-/// Ordinary field, UTF-8, number, or table-object key whose new value is a
-/// table. Reserved fields, non-table object keys, and non-table values stay
-/// out of the gray queue. A cursor gap is eligible only for UTF-8, number,
-/// and table-object keys. As with a live replacement, only the new table
-/// value is offered to the barrier, not the table-object key itself.
+/// A named (including `__mode`), numeric, table-object or ordinary internal
+/// field whose new value is a table. A cursor gap is eligible only for guest
+/// keys. Only the new table value is offered to the barrier, not the
+/// table-object key itself.
 fn replaced_table_target(key: &EdgeKey, old_gap: bool, value: &EdgeValue) -> Option<(u32, u32)> {
     let ordinary = match key {
-        EdgeKey::Utf8(_) | EdgeKey::Number(_) => true,
-        EdgeKey::Field(field) => !old_gap && *field != LuaHeap::MODE_FIELD && *field != CELL_EDGE,
+        EdgeKey::Utf8(_) | EdgeKey::Number(_) | EdgeKey::Field(LuaHeap::MODE_FIELD) => true,
+        EdgeKey::Field(field) => !old_gap && *field != CELL_EDGE,
         EdgeKey::Object {
             kind: HandleKind::Table,
             ..
