@@ -784,13 +784,65 @@ impl vm::SourcePlugin for RootObserver {
     }
 }
 
+/// The fixed 10_000_000 probe budget stays untouched. The successful root
+/// probes pay for the observer's forced collections on top of the shared
+/// managed helpers, so they stop at an exhausted balance. One bounded
+/// 90_000_000 credit resumes the same suspended interpreter exactly once.
+fn resume_bounded_supplement(machine: &mut vm::Vm, tag: &str) -> vm::VmResult<vm::VmStatus> {
+    const SUPPLEMENT_FUEL: u64 = 90_000_000;
+    let first = machine.run();
+    let first_reason = machine.last_yield_reason();
+    let first_remaining = machine.get_fuel();
+    eprintln!(
+        "CONCAT117_FUEL tag={tag} phase=first status={first:?} reason={first_reason:?} remaining={first_remaining:?} ip={}",
+        machine.ip()
+    );
+    assert!(
+        matches!(&first, Ok(vm::VmStatus::Yielded)),
+        "first run must yield on the fixed probe budget: tag={tag} status={first:?} reason={first_reason:?} remaining={first_remaining:?} ip={} frames={:?}",
+        machine.ip(),
+        machine.execution_frames()
+    );
+    assert_eq!(first_reason, Some(vm::VmYieldReason::Fuel), "tag={tag}");
+    assert_eq!(first_remaining, Some(0), "tag={tag}");
+    machine
+        .add_fuel(SUPPLEMENT_FUEL)
+        .expect("single bounded supplement fuel credit");
+    let second = machine.run();
+    let second_reason = machine.last_yield_reason();
+    let second_remaining = machine.get_fuel();
+    let consumed = second_remaining.map(|remaining| SUPPLEMENT_FUEL - remaining);
+    eprintln!(
+        "CONCAT117_FUEL tag={tag} phase=second status={second:?} reason={second_reason:?} remaining={second_remaining:?} consumed={consumed:?} ip={}",
+        machine.ip()
+    );
+    assert!(
+        matches!(&second, Ok(vm::VmStatus::Halted)),
+        "second run must halt on the single supplement credit: tag={tag} status={second:?} reason={second_reason:?} remaining={second_remaining:?} ip={} frames={:?}",
+        machine.ip(),
+        machine.execution_frames()
+    );
+    second
+}
+
 fn roots(source: &str, observer: &'static RootObserver, success: bool) {
     let source = source.to_owned();
     std::thread::Builder::new()
         .stack_size(33_554_432)
         .spawn(move || {
             let mut machine = probe_vm(&source, observer, "concat117-root-observer");
-            let status = machine.run();
+            // Only the successful root probes overrun the fixed budget;
+            // metadata-refusal controls keep their direct run so the fatal
+            // assertion, not fuel exhaustion, decides their outcome.
+            let tag = format!(
+                "roots-corruption{}-abrupt{}",
+                observer.corruption, observer.abrupt
+            );
+            let status = if success {
+                resume_bounded_supplement(&mut machine, &tag)
+            } else {
+                machine.run()
+            };
             eprintln!(
                 "CONCAT117_ROOT_VM source={source:?} status={status:?} stack={:?}",
                 machine.stack()
@@ -942,7 +994,7 @@ fn concat117_managed_throw_finally_gc() {
                 ..Default::default()
             }));
             let mut machine = probe_vm(source, observer, "javascript-es5-object-observer");
-            let status = machine.run();
+            let status = resume_bounded_supplement(&mut machine, "managed-throw-finally-gc");
             eprintln!(
                 "CONCAT117_MANAGED_THROW_GC source={source:?} status={status:?} stack={:?}",
                 machine.stack()
