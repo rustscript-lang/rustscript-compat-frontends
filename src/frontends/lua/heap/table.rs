@@ -4735,18 +4735,21 @@ impl LuaHeap {
     /// The interval walks every slot four times — pending-close enumeration,
     /// the select, the snapshot and the Owners pass — so each slot costs four
     /// units; each occupied edge record, including a cursor gap, costs one;
-    /// each typed close costs ten. The pulse's own committed result is always
-    /// marked, so at most `slots - 1` tokens can be doomed. At the small-graph
-    /// ceiling of 32 slots and 32 edges that is `4*32 + 32 + 10*31 = 470`, and
-    /// the interval is admitted as one unit against that bound, never 384.
+    /// each typed close costs ten; and each root slot the interval drains
+    /// costs one. The closed-token count is bounded by the slot count, not
+    /// `slots - 1`: an explicit step or a resumed pulse has no guaranteed
+    /// spare result slot. At the small-graph ceiling of 32 slots, 32 edges,
+    /// 32 closes and 16 root slots that is `4*32 + 32 + 10*32 + 16 = 496`,
+    /// and the interval is admitted as one unit against that bound.
     pub(crate) fn scheduler_close_bound(&self) -> u64 {
         let slots = self.slots.len() as u64;
         let edges = u64::from(self.occupied_edges);
-        let closes = slots.saturating_sub(1);
+        let roots = self.roots.len() as u64;
         slots
             .saturating_mul(4)
             .saturating_add(edges)
-            .saturating_add(closes.saturating_mul(10))
+            .saturating_add(slots.saturating_mul(10))
+            .saturating_add(roots)
     }
 
     /// One unit of the saved mark. The caller passes the borrowed root batch
@@ -4827,6 +4830,15 @@ impl LuaHeap {
         self.scheduler_released_bytes = 0;
         self.scheduler_cycle_open = false;
         self.abandon_mark();
+    }
+
+    /// Restores the exact scheduler record a failed run found. Used on the
+    /// error exit after the pre-loop debt commit, so a refused root packet or
+    /// a close failure leaves no half-committed threshold, debt or total.
+    pub(crate) fn scheduler_restore_record(&mut self, threshold: u64, debt: u64, total: u64) {
+        self.scheduler.threshold = threshold;
+        self.scheduler.debt = debt;
+        self.scheduler.logical_total = total;
     }
 
     /// Restores the threshold and debt a zero-progress `step` found. The

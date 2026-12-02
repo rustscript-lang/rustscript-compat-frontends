@@ -518,7 +518,7 @@ pub fn s1a_profile() -> &'static Profile {
                 op: BuiltinOp::CollectGarbageCount,
                 target: spec("lua_internal::count", &[], HostTypeSchema::Float),
             },
-            // The six statement options that take a literal option string and
+            // The five statement options that take a literal option string and
             // an optional literal number or nil. The option/data travel as
             // emitted literals into the same `collectgarbage_option` the owner
             // helper calls. `BuiltinOp::SetMetatable` is the emission carrier:
@@ -547,18 +547,6 @@ pub fn s1a_profile() -> &'static Profile {
             BuiltinRule {
                 spelling: "collectgarbage",
                 mode: Some("restart"),
-                op: BuiltinOp::SetMetatable,
-                target: gc_option_absent_spec(),
-            },
-            BuiltinRule {
-                spelling: "collectgarbage",
-                mode: Some("step"),
-                op: BuiltinOp::SetMetatable,
-                target: gc_option_spec(),
-            },
-            BuiltinRule {
-                spelling: "collectgarbage",
-                mode: Some("step"),
                 op: BuiltinOp::SetMetatable,
                 target: gc_option_absent_spec(),
             },
@@ -4115,6 +4103,19 @@ impl<'a, 'u> Planner<'a, 'u> {
                     actual: list.exprs.len(),
                 },
             ));
+        }
+        // The scheduler option surface refuses every negative literal at Plan.
+        // `restart(-1)` therefore stays reachable only through the host helper,
+        // which sign-extends the converted value by the GC64 arithmetic rules.
+        if rule.mode.is_some()
+            && let Some(data) = list.exprs.get(1)
+            && let ast::Expr::Unary {
+                span,
+                op: ast::UnOp::Neg,
+                ..
+            } = data
+        {
+            return Err(self.unsupported_call(*span, "negative collectgarbage argument"));
         }
         self.add_ast(*span)?;
         self.add_plan_node(*span)?;

@@ -995,10 +995,10 @@ fn checked_table(heap: &LuaHeap, value: &Value, error: &'static str) -> Result<T
 }
 
 /// Live guest tables visible on the VM stack and in its locals, in slot
-/// order. A source `collectgarbage('step', d)` statement has no compiler root
-/// packet, so it roots the mark from these live guest values instead of
-/// collecting tables the running chunk still holds. Duplicates are removed so
-/// the mark is offered each identity once.
+/// order. The host `step` helper has no compiler root packet, so it roots the
+/// mark from these live guest values instead of collecting tables the running
+/// chunk still holds; source `('step', d)` is refused at Plan. Duplicates are
+/// removed so the mark is offered each identity once.
 fn guest_stack_tables(vm: &mut Vm) -> Vec<TableRef> {
     let values: Vec<Value> = vm
         .stack()
@@ -4572,7 +4572,10 @@ pub(crate) fn leave_finalizer_callback(host: &mut HostContext<'_>) -> Result<(),
 ///
 /// The callback is entered before the call and the saved threshold is
 /// restored on both a normal return and an error, so no caller can forget to
-/// leave the bracket on the throw path.
+/// leave the bracket on the throw path. Kept for the future finalizer driver;
+/// finalizer-driven arms are out of scope in this slice, so the production
+/// build does not call it yet.
+#[allow(dead_code)]
 pub(crate) fn run_finalizer_callback(
     vm: &mut Vm,
     callable: Value,
@@ -4635,6 +4638,15 @@ fn collect(
         heap::with_heap(host, |heap| heap.leave_roots(frame)).map_err(heap_fault)?;
         result.map_err(heap_fault)?;
     }
+    // Every guest `collect` settles the scheduler through the same completion
+    // path a scheduler-driven full cycle uses. The source statement must not
+    // bypass this by calling `heap::collect` alone: threshold and debt are part
+    // of the observable result, and a raw entry would leave them stale.
+    heap::with_heap(host, |heap| {
+        heap.scheduler_complete_cycle();
+        Ok(())
+    })
+    .map_err(heap_fault)?;
     Ok(Value::Float(0.0))
 }
 

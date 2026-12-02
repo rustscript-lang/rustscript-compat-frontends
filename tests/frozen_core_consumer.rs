@@ -1122,35 +1122,52 @@ return 9.0
             "[Float(9.0)]",
         );
 
-        // A real source `step` statement observes the scheduler engine: it
-        // must run with the live guest tables as roots. If it ran without
-        // roots it would release `weak`/`mode`, and the following sealed
-        // allocation would fail to decode a live root packet instead of
-        // halting. The CLI therefore proves scheduler state, not the import.
-        let stepped = source.replace(
+        // A real source `collect` statement in the modified scheduler file
+        // still projects the sealed allocation constructor and halts. Threshold
+        // settlement/the weak clear itself is observed through the checked-in
+        // weak-cycle file below, whose stack value depends on the collect.
+        let collecting = source.replace(
             "end\nlocal t = {7.0}",
-            "end\ndo\n  collectgarbage('step', 0.0)\nend\nlocal t = {7.0}",
+            "end\ncollectgarbage('collect')\nlocal t = {7.0}",
         );
-        assert_ne!(stepped, source);
-        let stepped_path = control_file("scheduler-step.lua", stepped.as_bytes());
-        let stepped_program = compile_source_file_with_options(
-            &stepped_path,
+        assert_ne!(collecting, source);
+        let collected_path = control_file("scheduler-collect.lua", collecting.as_bytes());
+        let collected_program = compile_source_file_with_options(
+            &collected_path,
             pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
         )
-        .expect("strict stepped-scheduler file must compile")
+        .expect("strict collected-scheduler file must compile")
         .program;
         assert!(
-            stepped_program
+            collected_program
                 .imports
                 .iter()
-                .any(|import| import.name == "lua_internal::collectgarbage_option"),
-            "the stepped file spells the source step statement"
+                .any(|import| import.name == "lua_internal::collect"),
+            "the collected file spells the source collect statement"
+        );
+        assert_eq!(
+            collected_program
+                .imports
+                .iter()
+                .filter(|import| import.name == "lua_internal::new_table_at_safepoint")
+                .count(),
+            1,
+            "the modified program still projects the sealed safepoint import"
         );
         assert_halted(
             &run_cli(|command| {
-                command.arg(&stepped_path);
+                command.arg(&collected_path);
             }),
             "[Float(9.0)]",
+        );
+
+        // The weak-cycle file returns rawlen(weak): 1.0 means the source
+        // `collect` cleared the orphan, 2.0 means it never reached the engine.
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(weak_cycle_file());
+            }),
+            "[Float(1.0)]",
         );
 
         // A stopped scheduler keeps the same terminal value; the source

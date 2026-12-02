@@ -454,6 +454,32 @@ pub(crate) fn scheduler_run(
     resume_tail: bool,
     due: bool,
 ) -> Result<SchedulerPulse, HeapError> {
+    // The entry record is captured before any debt commit. An error exit —
+    // a refused root packet, a close failure or anything else after the
+    // pre-loop debt was committed — restores exactly this threshold, debt and
+    // total, so a failed run cannot leave a half-committed scheduler behind.
+    let (entry_threshold, entry_debt, entry_total) = with_heap(host, |heap| {
+        let state = heap.scheduler_state();
+        Ok((state.threshold, state.debt, state.logical_total))
+    })?;
+    let outcome = scheduler_run_inner(host, lim, roots, extra, resume_tail, due);
+    if outcome.is_err() {
+        with_heap(host, |heap| {
+            heap.scheduler_restore_record(entry_threshold, entry_debt, entry_total);
+            Ok(())
+        })?;
+    }
+    outcome
+}
+
+fn scheduler_run_inner(
+    host: &mut HostContext,
+    lim: u64,
+    roots: &[TableRef],
+    extra: Option<TableRef>,
+    resume_tail: bool,
+    due: bool,
+) -> Result<SchedulerPulse, HeapError> {
     let batch: Vec<table::Rooted> = roots
         .iter()
         .map(|root| table::Rooted::Table(*root))
@@ -584,6 +610,21 @@ pub(crate) fn scheduler_run(
                 heap.scheduler_store_close(snapshot);
                 Ok(())
             })?;
+            // The admission decision happens here, in this same call, while
+            // the finished snapshot still exists: if the whole indivisible
+            // interval does not fit the remaining ceiling, the marking
+            // progress is discarded and the committed batch cleared, so no
+            // close batch can cross into a later guest call. This includes
+            // the boundary where the last marking unit exhausts the budget
+            // exactly (`remaining == 0`).
+            let bound = with_heap(host, |heap| Ok(heap.scheduler_close_bound()))?;
+            if bound > remaining {
+                with_heap(host, |heap| {
+                    heap.scheduler_discard_finished_mark();
+                    Ok(())
+                })?;
+                break;
+            }
         }
     }
     with_heap(host, |heap| {

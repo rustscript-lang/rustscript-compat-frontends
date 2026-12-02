@@ -2372,9 +2372,10 @@ fn strict_scheduler_auto_pulse_bounded_by_the_safepoint_preflight() {
 
 /// The strict source form of the scheduler options reaches the same engine as
 /// the owner helper: a real `.lua` file spells `collectgarbage('stop')`,
-/// `('restart')`, `('setpause', n)`, `('setstepmul', n)` and `('step', n)` as
-/// statements, and their side effects are visible in scheduler state and weak
-/// clearing.
+/// `('restart')`, `('setpause', n)`, `('setstepmul', n)`, `('isrunning')` and
+/// `('collect')` as statements, and their side effects are visible in
+/// scheduler state and weak clearing. Source `('step', n)` and every negative
+/// literal are refused at Plan; `restart(-1)` stays helper-only.
 #[test]
 fn strict_scheduler_source_options_reach_the_same_engine() {
     use vm::{Value, VmStatus};
@@ -2520,20 +2521,53 @@ fn strict_scheduler_source_options_reach_the_same_engine() {
         "the bounded pulse parks a real saved mark"
     );
 
-    // --- step: one explicit statement advances the same engine ------------
-    let mut stepped = run(
-        &source("do\n  collectgarbage('step', 0.0)\nend\n"),
-        OPTION,
-        2,
+    // --- collect: the source statement settles the scheduler thresholds ----
+    // The orphan exists before the collect because the source statement is
+    // supposed to reach the completion path, not the raw heap entry: the weak
+    // clear and the completed threshold are both observable afterwards.
+    let collecting = "local root = {}\nlocal child = {}\nroot.child = child\n\
+         local weak = {}\nlocal mode = {}\nmode.__mode = 'v'\n\
+         setmetatable(weak, mode)\ndo\n  local orphan = {}\n  weak[1] = orphan\nend\n\
+         collectgarbage('collect')\nlocal t = {7.0}\nreturn 9.0\n";
+    let mut collected = run(collecting, "lua_internal::collect", 1);
+    assert!(
+        !orphan_present(&mut collected),
+        "the source collect clears the weak orphan through the same engine"
+    );
+    let settled = scheduler(&mut collected);
+    assert_ne!(settled.threshold, 0, "collect settles a non-zero threshold");
+    assert_ne!(settled.threshold, crate::heap::LJ_MAX_MEM);
+    assert_eq!(settled.debt, 0, "completion clears debt");
+    assert!(
+        settled.logical_total <= settled.threshold,
+        "the settled threshold is at or above the post-cycle total: {settled:?}"
     );
     assert!(
-        crate::heap::stats(&mut stepped.host_context())
-            .expect("stepped stats")
-            .collections
-            >= 1,
-        "the explicit step statement completes at least one cycle"
+        !crate::heap::saved_sweep_tail(&mut collected.host_context()).expect("collected tail"),
+        "the full source collect finished its tail"
     );
-    assert_ne!(scheduler(&mut stepped).threshold, crate::heap::LJ_MAX_MEM);
+
+    // --- step and negative literals are refused at Plan --------------------
+    let step_source = source("do\n  collectgarbage('step', 0.0)\nend\n");
+    let step_error = super::plan_error(&step_source);
+    assert_eq!(step_error.phase, super::plan::Phase::Plan);
+    assert!(
+        format!("{step_error}").contains("collectgarbage"),
+        "source step is refused at Plan as an unsupported collectgarbage mode: {step_error}"
+    );
+    for options in [
+        "do\n  collectgarbage('restart', -1.0)\nend\n",
+        "do\n  collectgarbage('setpause', -200.0)\nend\n",
+        "do\n  collectgarbage('setstepmul', -1.0)\nend\n",
+    ] {
+        let negative = source(options);
+        let error = super::plan_error(&negative);
+        assert_eq!(error.phase, super::plan::Phase::Plan);
+        assert!(
+            format!("{error}").contains("negative"),
+            "negative scheduler literals are refused at Plan: {error}"
+        );
+    }
 
     // --- isrunning: read-only statement keeps the engine running ----------
     let running = run(
