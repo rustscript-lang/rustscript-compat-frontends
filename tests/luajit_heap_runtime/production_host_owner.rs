@@ -6960,6 +6960,71 @@ fn scheduler_safepoint_table_allocation_survives_a_parked_tail() {
 }
 
 #[test]
+fn scheduler_late_table_first_write_survives_and_settles_next_cycle() {
+    for keep_result in [true, false] {
+        let (mut vm, collect_packet_ip) = before_safepoint_over_tail(keep_result);
+        gc_apply(&mut vm, "stop", 0.0);
+        let tail = saved_tail(&mut vm).expect("parked Release tail");
+        let carrier = allocate_at_parked_safepoint(&mut vm, collect_packet_ip);
+        let table = table_of_value(&mut vm, &carrier);
+        assert!(!heap::table_marked(&vm.host_context(), table));
+        assert!(!saved_tail_releases(&mut vm, table));
+
+        let before = heap_stats(&mut vm);
+        let token = heap::with_heap(&mut vm.host_context(), |heap| {
+            assert_eq!(heap.number_value(table, 1.0)?, Value::Null);
+            heap.set_first_published_number_scalar(table, 1.0, Value::Float(7.0))?;
+            assert_eq!(heap.number_value(table, 1.0)?, Value::Float(7.0));
+            heap.published_token(table)
+        })
+        .expect("first numeric write on an unmarked late table");
+        let token = ResourceHandle::from_raw(token).expect("valid table token");
+        assert_eq!(saved_tail(&mut vm), Some(tail));
+        assert!(!heap::table_marked(&vm.host_context(), table));
+        let after = heap_stats(&mut vm);
+        assert_eq!(after.collections, before.collections);
+        assert_eq!(after.live_roots, before.live_roots);
+        assert_eq!(after.live_edges, before.live_edges + 1);
+
+        let report =
+            heap::finish_parked_tail(&mut vm.host_context()).expect("finish only the tail");
+        assert_eq!((report.marked_nodes, report.live_nodes), (4, 5));
+        assert_eq!(saved_tail(&mut vm), None);
+        assert_eq!(table_of_value(&mut vm, &carrier), table);
+        let read_entry = |vm: &mut Vm| {
+            heap::with_heap(&mut vm.host_context(), |heap| heap.number_value(table, 1.0))
+                .expect("read the late table")
+        };
+        assert_eq!(read_entry(&mut vm), Value::Float(7.0));
+        let after_tail = heap_stats(&mut vm);
+        assert_eq!(after_tail.collections, before.collections + 1);
+
+        // The unrooted arm enters Owners with a live edge on a dead owner.
+        // Release checks that Owners already cleared that owner's chain.
+        vm.clear_fuel();
+        assert_eq!(vm.run().expect("fresh collection"), VmStatus::Halted);
+        let after_fresh = heap_stats(&mut vm);
+        assert_eq!(after_fresh.collections, after_tail.collections + 1);
+        assert_eq!(after_fresh.live_nodes, if keep_result { 5 } else { 4 });
+        assert_eq!(
+            after_fresh.live_edges,
+            after_tail.live_edges - u32::from(!keep_result)
+        );
+        assert_eq!(table_alive(&mut vm, table), keep_result);
+        assert_eq!(
+            vm.host_context()
+                .borrow_resource_with_key::<LuaTableResource>(token, &LuaTableResource::key())
+                .is_ok(),
+            keep_result
+        );
+        if keep_result {
+            assert_eq!(table_of_value(&mut vm, &carrier), table);
+            assert_eq!(read_entry(&mut vm), Value::Float(7.0));
+        }
+    }
+}
+
+#[test]
 fn scheduler_safepoint_tail_admission_does_not_mark_or_root() {
     let mut code = strong_and_weak_graph();
     code.table(6);

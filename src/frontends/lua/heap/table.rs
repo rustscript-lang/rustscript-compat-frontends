@@ -6199,7 +6199,9 @@ impl LuaHeap {
     /// Every dead index was live at publication. A dead index on the free list
     /// belongs to the released prefix, never the unreleased suffix; slots
     /// already free at publication and newly grown indices are absent from
-    /// the dead list. Roots restarts its cursor with no Release suffix.
+    /// the dead list. This is only a Release admission predicate: Roots
+    /// restarts its cursor and `unreleased_dead` returns an empty slice there.
+    /// A false result alone does not authorize a write during Roots.
     /// [`Self::slot_matches`] validates the queried handle's live identity; it
     /// does not protect a replacement slot from the release walk. This searches
     /// the existing suffix and checks at most one slot record.

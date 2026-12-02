@@ -926,16 +926,17 @@ pub(crate) fn publish_at_allocation_safepoint(
     if host.scope_state::<LuaHeap>().is_none() {
         return publish_guest(host);
     }
-    let origin = with_heap(host, |heap| {
+    let (origin, batch_committed) = with_heap(host, |heap| {
         heap.safepoint_roots_fit(roots)?;
-        Ok(heap.sweep_tail_origin())
+        Ok((heap.sweep_tail_origin(), heap.scheduler_batch_committed()))
     })?;
     let (table, value) = match origin {
         Some(table::TailOrigin::Finalizer) => return Err(HeapError::SweepPending),
         Some(table::TailOrigin::Ordinary) => {
-            debug_assert!(!with_heap(host, |heap| Ok(
-                heap.scheduler_batch_committed()
-            ))?);
+            if batch_committed {
+                return Err(HeapError::CommittedBatch);
+            }
+            debug_assert!(!batch_committed);
             // Release uses dead indices, not generations. The dead list was
             // live at publication; its only indices now eligible for reuse
             // are in the released prefix, disjoint from the pending suffix.
