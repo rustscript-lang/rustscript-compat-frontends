@@ -7190,3 +7190,495 @@ fn strict_allocation_safepoint_reproves_live_roots_and_suffix() {
         "the seal re-reads the constructor binding identity: {error}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Pending table argument: staged read, conditional packet root and suffix
+// re-proof.
+// ---------------------------------------------------------------------------
+
+const PENDING_TABLE_PREFIX: &str = "\
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local target = {}
+  local child = {}
+  local orphan = {}
+  target.child = child
+  weak[1] = target
+  weak[2] = child
+  weak[3] = orphan
+end
+";
+
+fn pending_table_source(child_arg: &str) -> String {
+    format!(
+        "{PENDING_TABLE_PREFIX}local function sweep()\n  collectgarbage('collect')\n  return nil\nend\nsetmetatable(rawget(weak, 1), {child_arg})\ncollectgarbage('collect')\nreturn 41\n"
+    )
+}
+
+const PENDING_TABLE_SUFFIX: &str = "\
+local function sweep()
+  collectgarbage('collect')
+  return nil
+end
+setmetatable(rawget(weak, 1), sweep())
+collectgarbage('collect')
+return 41
+";
+
+#[test]
+fn strict_pending_table_argument_reproves_packet_and_suffix() {
+
+    for child_arg in ["sweep()", "(sweep())"] {
+        let source = pending_table_source(child_arg);
+        let sealed = plan::seal_source(&source, &catalog()).expect("pending-table source seals");
+        let collect_sites = sealed
+            .sites()
+            .iter()
+            .filter(|site| site.decision.op() == BuiltinOp::CollectGarbageCollect)
+            .collect::<Vec<_>>();
+        assert_eq!(collect_sites.len(), 2, "child and second source collections");
+        for site in &collect_sites {
+            let names = site
+                .roots
+                .iter()
+                .map(|binding| sealed.bindings()[*binding].name.as_str())
+                .collect::<Vec<_>>();
+            // The staged table is not a lexical binding, so neither packet can
+            // alias it; the second packet is exactly the lexical tables.
+            assert_eq!(names, ["weak", "mode"], "{source}\n{site:?}");
+        }
+        let first = sealed
+            .calls()
+            .iter()
+            .find(|call| call.origin == plan::HostOrigin::PendingTableRead)
+            .expect("one private staged read");
+        assert_eq!(
+            first.target.name,
+            plan::pending_table_argument::PENDING_READ_HOST
+        );
+        assert_eq!(sealed.budget().bindings, 6, "{source}");
+        // The prefix's own `setmetatable(weak, mode)` site plus the four suffix
+        // source sites: staged read, child collect, consumer, second collect.
+        assert_eq!(sealed.budget().call_sites, 5, "{source}");
+    }
+
+    // Fifteen lexical roots plus the staged table are exactly the frozen width.
+    let mut fifteen = String::new();
+    for index in 0..13 {
+        fifteen.push_str(&format!("local fill{index} = {{}}\n"));
+    }
+    fifteen.push_str(&pending_table_source("sweep()"));
+    let sealed = plan::seal_source(&fifteen, &catalog()).expect("15 + 1 fits the packet");
+    let packet = sealed
+        .sites()
+        .iter()
+        .find(|site| site.decision.op() == BuiltinOp::CollectGarbageCollect)
+        .expect("one first packet");
+    assert_eq!(packet.roots.len(), 15);
+
+    // Sixteen lexical roots plus the staged table exceed the frozen width
+    // before emission.
+    let mut sixteen = String::new();
+    for index in 0..14 {
+        sixteen.push_str(&format!("local fill{index} = {{}}\n"));
+    }
+    sixteen.push_str(&pending_table_source("sweep()"));
+    let error = plan::seal_source(&sixteen, &catalog())
+        .err()
+        .expect("16 + 1 must refuse");
+    assert_eq!(error.phase, Phase::Plan, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::CapExceeded {
+            cap: "collection_roots",
+            used: 17,
+            limit: 16,
+        },
+        "{error}"
+    );
+
+    // The unextended zero-argument path still admits its full sixteen roots.
+    let mut zero_arg_sixteen = String::new();
+    for index in 0..16 {
+        zero_arg_sixteen.push_str(&format!("local t{index} = {{}}\n"));
+    }
+    zero_arg_sixteen
+        .push_str("local function sweep()\n  collectgarbage('collect')\n  return 41\nend\nreturn sweep()\n");
+    plan::seal_source(&zero_arg_sixteen, &catalog()).expect("old sixteen-root call still seals");
+
+    // Near misses: every rewrite either fails the structural route or the
+    // seal's own re-derivation.
+    let standard = pending_table_source("sweep()");
+    let refusals = [
+        (
+            "shadowed rawget",
+            format!("local rawget = {{}}\n{standard}"),
+            PlanErrorKind::ShadowedBuiltin {
+                spelling: "rawget".into(),
+                binding: 0,
+            },
+        ),
+        (
+            "shadowed setmetatable",
+            format!("local setmetatable = {{}}\n{standard}"),
+            PlanErrorKind::ShadowedBuiltin {
+                spelling: "setmetatable".into(),
+                binding: 0,
+            },
+        ),
+        (
+            "different callee",
+            pending_table_source("mode()"),
+            PlanErrorKind::UnsupportedCall {
+                shape: "consumer argument calls the declared lexical function",
+            },
+        ),
+        (
+            "child returns a number",
+            format!(
+                "{PENDING_TABLE_PREFIX}local function sweep()\n  collectgarbage('collect')\n  return 41\nend\nsetmetatable(rawget(weak, 1), sweep())\ncollectgarbage('collect')\nreturn 41\n"
+            ),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "one nil return token",
+            },
+        ),
+        (
+            "wrong numeric key",
+            format!(
+                "{PENDING_TABLE_PREFIX}local function sweep()\n  collectgarbage('collect')\n  return nil\nend\nsetmetatable(rawget(weak, 2), sweep())\ncollectgarbage('collect')\nreturn 41\n"
+            ),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "staged key is exactly one",
+            },
+        ),
+        (
+            "second write to the staged key",
+            format!(
+                "{PENDING_TABLE_PREFIX}local second = {{}}\nweak[1] = second\nlocal function sweep()\n  collectgarbage('collect')\n  return nil\nend\nsetmetatable(rawget(weak, 1), sweep())\ncollectgarbage('collect')\nreturn 41\n"
+            ),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "pending-table key is written more than once",
+            },
+        ),
+        (
+            "target aliases a live root",
+            format!(
+                "local weak = {{}}\nlocal mode = {{}}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\nweak[1] = weak\nlocal function sweep()\n  collectgarbage('collect')\n  return nil\nend\nsetmetatable(rawget(weak, 1), sweep())\ncollectgarbage('collect')\nreturn 41\n"
+            ),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "pending-table target aliases the live packet",
+            },
+        ),
+        (
+            "no weak-value metatable",
+            format!(
+                "local weak = {{}}\ndo\n  local target = {{}}\n  weak[1] = target\nend\nlocal function sweep()\n  collectgarbage('collect')\n  return nil\nend\nsetmetatable(rawget(weak, 1), sweep())\ncollectgarbage('collect')\nreturn 41\n"
+            ),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "pending-table owner is not a weak-value table",
+            },
+        ),
+    ];
+    for (name, source, expected) in refusals {
+        let error = plan::seal_source(&source, &catalog())
+            .err()
+            .unwrap_or_else(|| panic!("{name}: the source was sealed"));
+        assert_eq!(error.phase, Phase::Plan, "{name}: {error}");
+        assert_eq!(error.kind, expected, "{name}: {error}");
+    }
+
+    // The frozen terminal payload is anchored by value bits at Plan. Alternate
+    // spellings of 41 all seal; any other literal is refused at its own token.
+    for spelling in ["return 41", "return 41.0", "return 41e0"] {
+        let source = pending_table_source("sweep()").replace("return 41", spelling);
+        plan::seal_source(&source, &catalog())
+            .unwrap_or_else(|error| panic!("{spelling} must seal: {error}"));
+    }
+    for (spelling, literal) in [("return 42", "42"), ("return 41.5", "41.5")] {
+        let source = pending_table_source("sweep()").replace("return 41", spelling);
+        let error = plan::seal_source(&source, &catalog())
+            .err()
+            .unwrap_or_else(|| panic!("{spelling} was sealed"));
+        assert_eq!(error.phase, Phase::Plan, "{spelling}: {error}");
+        assert_eq!(
+            error.kind,
+            PlanErrorKind::UnsupportedStatement {
+                shape: "pending-table terminal return is not 41.0",
+            },
+            "{spelling}: {error}"
+        );
+        assert_eq!(
+            &source[error.span.start as usize..error.span.end as usize],
+            literal,
+            "{spelling}: terminal refusal span drifted: {error}"
+        );
+    }
+    // A negated literal is not a decimal token, so the shape route does not
+    // admit it at all.
+    let negated = pending_table_source("sweep()").replace("return 41", "return -41");
+    assert!(plan::seal_source(&negated, &catalog()).is_err());
+
+    // Business near misses for the ordered prefix proof. Each source used to
+    // seal because only direct literal key-one writes and any `__mode` write
+    // next to any `setmetatable` were counted. The exact bytes at the refusal
+    // span are asserted so a wider or shifted gate cannot pass silently.
+    let business_refusals = [
+        (
+            "indirect overlapping key",
+            "local weak = {}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\ndo\n  local target = {}\n  weak[1] = target\n  local key = 1\n  weak[key] = {}\nend\n".to_string(),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "pending-table write key is not a literal",
+            },
+            "key",
+        ),
+        (
+            "constructor implicit list key",
+            "local weak = {1}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\ndo\n  local target = {}\n  weak[1] = target\nend\n".to_string(),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "pending-table owner constructor has unproven keys",
+            },
+            "{1}",
+        ),
+        (
+            "mode written after the install",
+            "local weak = {}\nlocal mode = {}\nsetmetatable(weak, mode)\nmode.__mode = 'v'\ndo\n  local target = {}\n  weak[1] = target\nend\n".to_string(),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "pending-table mode is written after the metatable install",
+            },
+            "mode.__mode",
+        ),
+        (
+            "final metatable is not weak",
+            "local weak = {}\nlocal mode = {}\nlocal other = {}\nmode.__mode = 'v'\nsetmetatable(weak, other)\ndo\n  local target = {}\n  weak[1] = target\nend\n".to_string(),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "pending-table owner is not a weak-value table",
+            },
+            "setmetatable",
+        ),
+    ];
+    for (name, prefix, expected, needle) in business_refusals {
+        let source = format!("{prefix}{PENDING_TABLE_SUFFIX}");
+        let error = plan::seal_source(&source, &catalog())
+            .err()
+            .unwrap_or_else(|| panic!("{name}: the source was sealed"));
+        assert_eq!(error.phase, Phase::Plan, "{name}: {error}");
+        assert_eq!(error.kind, expected, "{name}: {error}");
+        assert_eq!(
+            &source[error.span.start as usize..error.span.end as usize],
+            needle,
+            "{name}: refusal span drifted: {error}"
+        );
+    }
+
+    // Same spans, different fact: only Validate's drafted-prefix comparison
+    // sees that the drafted value names the mode table. The AST proof and
+    // node-shape walk still match, so no earlier gate may claim this refusal.
+    let unit = analyzed(&standard);
+    let error = plan::pending_table_argument::seal_with_swapped_staged_value(
+        &unit,
+        &catalog(),
+        profile(),
+    )
+    .expect_err("a same-span binding swap must not seal");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert!(
+        matches!(error.kind, PlanErrorKind::ShapeMismatch { .. }),
+        "{error}"
+    );
+    assert_eq!(
+        &standard[error.span.start as usize..error.span.end as usize],
+        "weak[1]",
+        "{error}"
+    );
+
+    // A second same-span mutation changes the emitted install's first operand.
+    // The catalog, site record and node shape still agree, so the semantic
+    // prefix comparison is the only gate that can bind it back to the owner.
+    let error = plan::pending_table_argument::seal_with_swapped_install_owner(
+        &unit,
+        &catalog(),
+        profile(),
+    )
+    .expect_err("a same-span install owner swap must not seal");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert!(
+        matches!(error.kind, PlanErrorKind::CallOwnerMismatch { .. }),
+        "{error}"
+    );
+    assert_eq!(
+        &standard[error.span.start as usize..error.span.end as usize],
+        "setmetatable(weak, mode)",
+        "{error}"
+    );
+
+    // A third same-span mutation changes the emitted install's *second* operand
+    // (the metatable) from the proven mode table to the issued target local. The
+    // catalog, site record and node shape still agree; only Validate's
+    // drafted-prefix comparison can bind it back to the proven metatable, so the
+    // receipt names that gate explicitly.
+    let error = plan::pending_table_argument::seal_with_swapped_install_mode(
+        &unit,
+        &catalog(),
+        profile(),
+    )
+    .expect_err("a same-span install metatable swap must not seal");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert!(
+        matches!(error.kind, PlanErrorKind::CallOwnerMismatch { .. }),
+        "the install-argument gate must claim the refusal: {error}"
+    );
+    assert_eq!(
+        &standard[error.span.start as usize..error.span.end as usize],
+        "setmetatable(weak, mode)",
+        "{error}"
+    );
+
+    // The staged read and suffix are independent of the prefix witness: a
+    // forged collect decision, a stale packet root and a swapped read call are
+    // all refused at Validate.
+    let error = plan::pending_table_argument::seal_with_forged_site_operation(
+        &unit,
+        &catalog(),
+        profile(),
+    )
+    .expect_err("a forged collect decision must not seal");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+
+    let error = plan::pending_table_argument::seal_with_stale_root(&unit, &catalog(), profile())
+        .expect_err("an expired staged target must not stand in for a live root");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert!(
+        matches!(error.kind, PlanErrorKind::RootNotLive { .. }),
+        "{error}"
+    );
+
+    let finish = u32::try_from(
+        plan::seal_source(&standard, &catalog())
+            .expect("control seals")
+            .calls()
+            .len()
+            - 1,
+    )
+    .expect("call count fits");
+    let error = plan::pending_table_argument::seal_with_swapped_read_call(
+        &unit,
+        &catalog(),
+        profile(),
+    )
+    .expect_err("a swapped private read must not seal");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::CallOwnerMismatch { call: finish },
+        "{error}"
+    );
+
+    // The staged read span is the exact source `rawget(weak, 1)` operand.
+    let read_start = span_of(&standard, "rawget(weak, 1)");
+    assert_eq!(
+        plan::seal_source(&standard, &catalog())
+            .unwrap()
+            .calls()
+            .iter()
+            .find(|call| call.origin == plan::HostOrigin::PendingTableRead)
+            .unwrap()
+            .span
+            .start,
+        read_start
+    );
+
+    // Test-only controls over the same emitted graph. Production emission has
+    // one fixed order and one fixed conditional append, so the controls rewrite
+    // the IR in this test module; no plan field or production switch exists.
+    fn call_order(ir: &vm::FrontendIr, read_name: &str) -> (usize, usize) {
+        let read = ir
+            .functions
+            .iter()
+            .position(|function| function.name == read_name)
+            .expect("private read import");
+        let mut child = None;
+        let mut staged = None;
+        for (index, stmt) in ir.stmts.iter().enumerate() {
+            let expr = match stmt {
+                vm::Stmt::Let { expr, .. }
+                | vm::Stmt::Assign { expr, .. }
+                | vm::Stmt::Expr { expr, .. } => expr,
+                _ => continue,
+            };
+            if matches!(expr, vm::Expr::LocalCall(..)) {
+                child.get_or_insert(index);
+            }
+            if matches!(expr, vm::Expr::Call(target, ..) if usize::from(*target) == read) {
+                staged.get_or_insert(index);
+            }
+        }
+        (
+            child.expect("real child call statement"),
+            staged.expect("private read statement"),
+        )
+    }
+
+    fn strip_staged_append(ir: &mut vm::FrontendIr) {
+        for stmt in &mut ir.stmts {
+            let vm::Stmt::Let { expr, .. } = stmt else {
+                continue;
+            };
+            let vm::Expr::LocalCall(_, _, args, _) = expr else {
+                continue;
+            };
+            let Some(vm::Expr::IfElse { then_expr, .. }) = args.first() else {
+                continue;
+            };
+            let base = (**then_expr).clone();
+            args[0] = base;
+            return;
+        }
+        panic!("no conditional staged packet");
+    }
+
+    let production = plan::seal_source(&standard, &catalog()).expect("control seals");
+    let production_ir = emit::emit(&production).expect("control emits");
+    let (child, staged) = call_order(
+        &production_ir,
+        plan::pending_table_argument::PENDING_READ_HOST,
+    );
+    assert!(staged < child, "production stages the read before the child");
+    assert!(
+        format!("{:?}", production_ir.stmts).contains("IfElse"),
+        "the staged table is appended conditionally"
+    );
+
+    // Both controls below rewrite the emitted IR in place and compare only its
+    // statement shape and call order. They are never executed by the VM; they
+    // stand in for a de-rooted and a reversed emission so the ordering gate has
+    // a witness independent of any runtime effect.
+    let mut without_ir = emit::emit(&production).expect("control emits");
+    strip_staged_append(&mut without_ir);
+    let (child, staged) = call_order(
+        &without_ir,
+        plan::pending_table_argument::PENDING_READ_HOST,
+    );
+    assert!(staged < child, "the read is still staged first");
+    assert!(
+        !format!("{:?}", without_ir.stmts).contains("IfElse"),
+        "without the staged root the packet has no conditional append"
+    );
+
+    let mut reverse_ir = emit::emit(&production).expect("reverse control emits");
+    let (child, staged) = call_order(
+        &reverse_ir,
+        plan::pending_table_argument::PENDING_READ_HOST,
+    );
+    reverse_ir.stmts.swap(child, staged);
+    let (child, staged) = call_order(
+        &reverse_ir,
+        plan::pending_table_argument::PENDING_READ_HOST,
+    );
+    assert!(
+        child < staged,
+        "the test-only reverse control evaluates the child before the read"
+    );
+}

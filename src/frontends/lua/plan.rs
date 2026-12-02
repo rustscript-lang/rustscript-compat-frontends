@@ -20,6 +20,8 @@ use super::{ast, lexer, resolve};
 pub(super) mod allocation_safepoint;
 #[path = "plan/number_read.rs"]
 mod number_read;
+#[path = "plan/pending_table_argument.rs"]
+pub(super) mod pending_table_argument;
 #[path = "plan/producer.rs"]
 pub(super) mod producer;
 #[path = "plan/userdata_callable.rs"]
@@ -1237,6 +1239,11 @@ pub enum HostOrigin {
     StringLength,
     TableLength,
     UserdataCallableObserver,
+    /// The compiler-private staged numeric-key read of a pending table.
+    PendingTableRead,
+    /// The real source-level `setmetatable` consumer, emitted directly from
+    /// the staged read and the child's result.
+    PendingTableConsume,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1488,6 +1495,21 @@ pub fn resolve_target(
         })
     })?;
     let catalog = private.as_deref().unwrap_or(catalog);
+    match_target_spec(catalog, spec, name, span, position, Phase::Plan)
+}
+
+/// Validate one exact schema identity against one already-selected immutable
+/// catalog. A private catalog is supplied by its owner, so this never consults
+/// the profile or reclassifies a target by spelling.
+fn match_target_spec(
+    catalog: &HostApiCatalog,
+    spec: &HostTargetSpec,
+    name: &str,
+    span: ast::Span,
+    position: Position,
+    phase: Phase,
+) -> Result<HostTarget, PlanError> {
+    let failure = |kind| error_with_position(position.line, position.column, span, phase, kind);
     let named = catalog.functions_named(name);
     let function: &HostFunctionSchema = match named.as_slice() {
         [] => {
@@ -1544,6 +1566,18 @@ pub fn resolve_target(
         return_type: function.return_type.clone(),
         schema: HostImportSchema::from_function(catalog, function),
     })
+}
+
+/// Resolve a module-owned exact specification against its private catalog.
+pub(super) fn resolve_exact_target(
+    unit: &Unit<'_>,
+    spec: &HostTargetSpec,
+    catalog: &HostApiCatalog,
+    span: ast::Span,
+    phase: Phase,
+) -> Result<HostTarget, PlanError> {
+    let position = diagnostic_position(unit, span);
+    match_target_spec(catalog, spec, spec.name, span, position, phase)
 }
 
 fn cap_error(
@@ -2057,6 +2091,7 @@ pub(super) enum CallablePlan {
     ),
     ZeroArgCollect(zero_arg_collect::ZeroArgCollect),
     AllocationSafepoint(allocation_safepoint::AllocationSafepoint),
+    PendingTableArgument(pending_table_argument::PendingTableArgument),
 }
 
 #[derive(Debug)]
@@ -2194,6 +2229,9 @@ pub(super) fn seal_source(
     }
     if zero_arg_collect::has_shape(&unit) {
         return zero_arg_collect::seal(&unit, catalog, profile);
+    }
+    if pending_table_argument::has_shape(&unit) {
+        return pending_table_argument::seal(&unit, catalog, profile);
     }
     if allocation_safepoint::has_shape(&unit) {
         // A source the seal cannot own keeps the completely original strict
@@ -7328,10 +7366,16 @@ fn validate_sites_and_calls(
     }
 
     for call in &draft.calls {
-        let expected_name = match call.origin {
-            HostOrigin::SafepointNewTable => Some(super::host_owner::NEW_TABLE_AT_SAFEPOINT),
-            HostOrigin::Compiler(op) => Some(
-                profile
+        let expected = match call.origin {
+            HostOrigin::SafepointNewTable => Some(validate_target(
+                catalog,
+                profile,
+                super::host_owner::NEW_TABLE_AT_SAFEPOINT,
+                call.span,
+                diagnostic_position(unit, call.span),
+            )?),
+            HostOrigin::Compiler(op) => {
+                let name = profile
                     .compiler_op(op)
                     .ok_or_else(|| {
                         error(
@@ -7343,31 +7387,52 @@ fn validate_sites_and_calls(
                             },
                         )
                     })?
-                    .name,
-            ),
-            HostOrigin::UserdataCallableObserver => Some(userdata_callable::observer_target(
-                unit, profile, call.span,
-            )?),
-            HostOrigin::StringLength => Some(RAW_LEN_HOST),
-            HostOrigin::TableLength => Some(RAW_LEN_HOST),
-            HostOrigin::Source(_) => None,
-        };
-        if let Some(name) = expected_name {
-            let target = validate_target(
+                    .name;
+                Some(validate_target(
+                    catalog,
+                    profile,
+                    name,
+                    call.span,
+                    diagnostic_position(unit, call.span),
+                )?)
+            }
+            HostOrigin::UserdataCallableObserver => Some(validate_target(
                 catalog,
                 profile,
-                name,
+                userdata_callable::observer_target(unit, profile, call.span)?,
                 call.span,
                 diagnostic_position(unit, call.span),
-            )?;
-            if target != call.target {
-                return Err(error(
-                    unit,
-                    Phase::Validate,
-                    call.span,
-                    PlanErrorKind::CallOwnerMismatch { call: call.id },
-                ));
-            }
+            )?),
+            HostOrigin::StringLength | HostOrigin::TableLength => Some(validate_target(
+                catalog,
+                profile,
+                RAW_LEN_HOST,
+                call.span,
+                diagnostic_position(unit, call.span),
+            )?),
+            HostOrigin::PendingTableRead => Some(pending_table_argument::read_target(
+                unit,
+                call.span,
+                Phase::Validate,
+            )?),
+            HostOrigin::PendingTableConsume => Some(validate_target(
+                catalog,
+                profile,
+                "lua_internal::set_metatable",
+                call.span,
+                diagnostic_position(unit, call.span),
+            )?),
+            HostOrigin::Source(_) => None,
+        };
+        if let Some(target) = expected
+            && target != call.target
+        {
+            return Err(error(
+                unit,
+                Phase::Validate,
+                call.span,
+                PlanErrorKind::CallOwnerMismatch { call: call.id },
+            ));
         }
     }
     let mut referenced = 0;
@@ -7394,6 +7459,9 @@ fn validate_sites_and_calls(
             plan.validate_calls(unit, draft, &mut referenced, profile)?;
         }
         Some(CallablePlan::AllocationSafepoint(plan)) => {
+            plan.validate_calls(unit, draft, &mut referenced, profile)?;
+        }
+        Some(CallablePlan::PendingTableArgument(plan)) => {
             plan.validate_calls(unit, draft, &mut referenced, profile)?;
         }
         Some(CallablePlan::UserdataFinalizer(plan, _, install)) => {
@@ -8504,8 +8572,60 @@ fn validate_imports(
     profile: &Profile,
     draft: &PlanDraft<'_>,
 ) -> Result<(), PlanError> {
+    validate_imports_with(unit, catalog, profile, draft, &[])
+}
+
+/// Validate import identities, including module-owned exact private catalogs.
+/// An override is consulted before the profile, so a private operation never
+/// needs a profile `CompilerOp` entry and old catalog fingerprints stay intact.
+fn validate_imports_with(
+    unit: &Unit<'_>,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+    draft: &PlanDraft<'_>,
+    overrides: &[(&'static str, &HostApiCatalog, HostTargetSpec)],
+) -> Result<(), PlanError> {
     let imports = project_imports(&draft.calls, &draft.positions)?;
     for import in &imports {
+        if let Some((_, private_catalog, spec)) = overrides
+            .iter()
+            .find(|(name, ..)| *name == import.name.as_str())
+        {
+            if spec.name != import.name {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    draft.chunk.span,
+                    PlanErrorKind::CatalogSchemaMismatch {
+                        name: import.name.clone(),
+                        expected: spec.name.to_string(),
+                        actual: import.name.clone(),
+                    },
+                ));
+            }
+            let position = diagnostic_position(unit, draft.chunk.span);
+            let target = match_target_spec(
+                private_catalog,
+                spec,
+                spec.name,
+                draft.chunk.span,
+                position,
+                Phase::Validate,
+            )?;
+            if target.schema != import.schema {
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    draft.chunk.span,
+                    PlanErrorKind::CatalogSchemaMismatch {
+                        name: import.name.clone(),
+                        expected: format!("{:?}", import.schema),
+                        actual: format!("{:?}", target.schema),
+                    },
+                ));
+            }
+            continue;
+        }
         let Some(spec) = profile.target_spec(&import.name) else {
             return Err(error(
                 unit,
