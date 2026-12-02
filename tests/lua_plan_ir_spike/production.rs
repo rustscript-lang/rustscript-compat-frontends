@@ -491,11 +491,11 @@ fn strict_heap_count_preserves_mode_and_context_refusals() {
             },
         ),
         (
-            // `step` is a real Lua option, but the strict source form admits
-            // only the scheduler leases: step stays helper-only.
-            "collectgarbage('step')",
+            // `step` is admitted at a proven site, but a negative literal is
+            // still refused at the argument.
+            "collectgarbage('step', -1)",
             PlanErrorKind::UnsupportedCall {
-                shape: "collectgarbage mode",
+                shape: "negative collectgarbage argument",
             },
         ),
         (
