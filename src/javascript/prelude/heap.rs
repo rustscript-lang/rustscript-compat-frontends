@@ -2074,14 +2074,7 @@ pub(crate) fn append_mark(
             expr: if is_gen {
                 decode_gen_call(decode_u32, Expr::Var(field_num))
             } else {
-                Expr::IfElse {
-                    condition: Box::new(Expr::Eq(
-                        Box::new(Expr::Var(field_num)),
-                        Box::new(Expr::Float(layout::STATE_ACTIVE as f64)),
-                    )),
-                    then_expr: Box::new(Expr::Int(layout::STATE_ACTIVE)),
-                    else_expr: Box::new(decode_int_call(decode, Expr::Var(field_num))),
-                }
+                decode_int_call(decode, Expr::Var(field_num))
             },
             line,
         });

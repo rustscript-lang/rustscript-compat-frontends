@@ -12873,16 +12873,15 @@ fn p7_phase1_active_state_fastpath_program_structure() {
     let (_machine, _) = build_machine("var o={v:1};o.v===1;", MachineSource::Tapped(plugin), false);
 }
 
-/// Structural contract for the marker's own active-state fast path.
+/// Structural contract for the marker's checked active-state comparison.
 ///
-/// The certified current IR must keep exactly one ROW_STATE read bound into
-/// the pre-existing Number `field_num`, then bind the Int state slot through
-/// `IfElse(Eq(<normalized field_num>, Float(2.0)), Int(2), decode_int(<field_num>))`.
+/// Read ROW_STATE once into the Number scratch, then bind the original Int
+/// state slot with one `decode_int` call on that same scratch before testing
+/// `state == Int(2)`.
 /// The generation read keeps the unsigned generation decoder and its equality
 /// check against the marker's generation parameter, and the physical-base,
-/// kind and mark sequence stays unchanged. No guest execution: GREEN constructs
-/// a VM but never runs it. The current unconditional decoder fails this
-/// contract with the actual slot and expression.
+/// kind and mark sequence stays unchanged. The test constructs a certified VM
+/// but does not execute it.
 #[test]
 fn p7_marker_active_state_fastpath_program_structure() {
     struct Tap;
@@ -13215,49 +13214,19 @@ fn p7_marker_active_state_fastpath_program_structure() {
             else {
                 unreachable!("state producer statement");
             };
-            let E::IfElse {
-                condition,
-                then_expr,
-                else_expr,
-            } = slot_expr
-            else {
+            let Some(state_arg) = decode_arg(slot_expr, decode) else {
                 panic!(
-                    "the marker ROW_STATE producer must be the exact active-state conditional \
-                     IfElse(Eq(<normalized field_num>, 2.0), Int(2), decode_int(<field_num>)); \
-                     slot {st} still holds the unconditional shape {slot_expr:?}"
+                    "the marker ROW_STATE producer must bind Int slot {st} with a single \
+                     decode_int call, got {slot_expr:?}"
                 )
             };
-            let E::Eq(condition_left, condition_right) = condition.as_ref() else {
-                panic!(
-                    "the marker active-state condition compares the state scratch with the exact \
-                     active value, got {condition:?}"
-                )
-            };
-            assert!(
-                matches!(condition_right.as_ref(), E::Float(value) if *value == 2.0),
-                "the marker active-state condition compares Float(2.0) (STATE_ACTIVE), got \
-                 {condition_right:?}"
-            );
-            assert!(
-                matches!(then_expr.as_ref(), E::Int(2)),
-                "the exact active branch yields Int(2), got {then_expr:?}"
-            );
-            let Some(fallback) = decode_arg(else_expr, decode) else {
-                panic!("the non-active fallback keeps the original decoder call, got {else_expr:?}")
-            };
             assert_eq!(
-                scratch_slot(condition_left),
+                scratch_slot(state_arg),
                 Some(*field_num),
-                "the active-state comparison reads the existing Number scratch {field_num}, got \
-                 {condition_left:?}"
-            );
-            assert_eq!(
-                scratch_slot(fallback),
-                Some(*field_num),
-                "the decoder fallback keeps the same Number scratch {field_num}, got {fallback:?}"
+                "the state decoder reads the same Number scratch {field_num}, got {state_arg:?}"
             );
             // Generation read: the unsigned decoder and the marker parameter
-            // equality survive the state shortcut unchanged.
+            // equality stay unchanged.
             let gen_at = producer_at + 1;
             let Some(S::Let {
                 index: gen_read_slot,
@@ -13331,8 +13300,7 @@ fn p7_marker_active_state_fastpath_program_structure() {
                 params.contains(gen_param),
                 "the generation guard reads an actual marker parameter, got {gen_param}"
             );
-            // Physical base, kind and mark sequence: unchanged by the state
-            // shortcut.
+            // Physical base, kind and mark sequence stay unchanged.
             let base_at = gen_at + 4;
             let Some(S::Let {
                 index: base_read_slot,
