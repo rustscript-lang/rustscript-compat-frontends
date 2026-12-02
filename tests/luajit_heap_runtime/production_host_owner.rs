@@ -1813,6 +1813,616 @@ fn parked_mark_mode_table_replacement_keeps_target_alive() {
     write_mode_table_after_owner_scan(Value::string("v"));
 }
 
+/// A real saved mark stops at the sentinel, after the only rooted owner that
+/// can reach the newly written graph has finished scanning. VM locals are
+/// merely carriers: only the explicitly installed heap roots are traced.
+fn barrier_matrix_vm() -> (Vm, TableRef, TableRef, TableRef, TableRef, TableRef) {
+    let mut code = Code::default();
+    for slot in 0..5 {
+        code.table(slot);
+    }
+    named_scalar(&mut code, 0, "pending", Value::Bool(true));
+    named_scalar(&mut code, 1, "scanned", Value::Bool(true));
+    let mut vm = run(code);
+    let [sentinel, owner, target, child, orphan] = [0, 1, 2, 3, 4].map(|i| table_local(&mut vm, i));
+    root_graph(&mut vm, &[sentinel, owner], 6);
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        heap.set_named_edge(target, "child", child)
+    })
+    .unwrap();
+    (vm, sentinel, owner, target, child, orphan)
+}
+
+fn barrier_matrix_pause(host: &mut HostContext<'_>, sentinel: TableRef, owner: TableRef) {
+    heap::open_fixed_step(host).unwrap();
+    assert!((0..128).any(|_| {
+        assert_eq!(
+            heap::step_fixed_frames(host, 1).unwrap(),
+            StepOutcome::Paused { tail: false }
+        );
+        heap::saved_mark_watch(host).is_some_and(|mark| {
+            mark.phase == "gray"
+                && mark.cursor_owner == Some(sentinel.slot())
+                && mark.cursor_index.is_some()
+        })
+    }));
+    assert!(heap::table_marked(host, owner));
+    assert!(!heap::table_in_gray(host, owner));
+}
+
+fn barrier_matrix_finish(host: &mut HostContext<'_>) {
+    assert!(matches!(
+        heap::step_fixed_frames(host, 512).unwrap(),
+        StepOutcome::Published { .. }
+    ));
+    assert!(matches!(
+        heap::step_fixed_frames(host, 512).unwrap(),
+        StepOutcome::Completed(_)
+    ));
+}
+
+#[derive(Clone, Copy)]
+enum MatrixTableKey {
+    Field(u32),
+    Name(&'static str),
+    Number,
+    Object,
+    Closure,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatrixWrite {
+    Insert,
+    Replace,
+    Reinsert,
+    Refill,
+    RefillScalar,
+    Scalar,
+}
+
+fn barrier_matrix_table_value(key: MatrixTableKey, write: MatrixWrite) {
+    use MatrixTableKey::*;
+    use MatrixWrite::*;
+    let (mut vm, sentinel, owner, target, child, orphan) = barrier_matrix_vm();
+    let mut host = vm.host_context();
+    let (object, closure) =
+        heap::with_heap(&mut host, |heap| Ok((heap.alloc()?, heap.alloc_closure()?))).unwrap();
+    let store = |heap: &mut LuaHeap, target| match key {
+        Field(field) => heap.set_edge(owner, field, target),
+        Name(name) => heap.set_named_edge(owner, name, target),
+        Number => heap.set_number_edge(owner, 1.0, target),
+        Object => heap.set_object_edge(owner, object, target),
+        Closure => heap.set_closure_key_edge(owner, closure, target),
+    };
+    let clear = |heap: &mut LuaHeap| match key {
+        Field(field) => heap.set_field_scalar(owner, field, Value::Null),
+        Name(name) => heap.set_named_scalar(owner, name, Value::Null),
+        Number => heap.clear_number_edge(owner, 1.0),
+        Object => heap.clear_object_edge(owner, object),
+        Closure => heap.clear_closure_key(owner, closure),
+    };
+    let refill = matches!(write, Refill | RefillScalar);
+    let scalar = matches!(write, Scalar | RefillScalar);
+    if refill {
+        // Let real weak publication leave a gap. Root the incoming graph only
+        // for this setup collection, then remove that temporary root.
+        let (frame, mt, old) = heap::with_heap(&mut host, |heap| {
+            let frame = heap.current_frame().unwrap();
+            heap.write_root(frame, 2, target)?;
+            heap.write_root(frame, 3, orphan)?;
+            let mt = heap.alloc()?;
+            heap.set_mode_scalar(mt, Value::string("v"))?;
+            heap.set_metatable(owner, Some(mt))?;
+            let old = heap.alloc()?;
+            store(heap, old)?;
+            Ok((frame, mt, old))
+        })
+        .unwrap();
+        heap::open_fixed_step(&mut host).unwrap();
+        barrier_matrix_finish(&mut host);
+        heap::with_heap(&mut host, |heap| {
+            assert!(!heap.alive(old));
+            assert_eq!(heap.scan_meter().weak_values_cleared, 1);
+            assert_eq!(heap.metatable(owner)?, Some(mt));
+            heap.set_metatable(owner, None)?;
+            heap.clear_root(frame, 2)?;
+            heap.clear_root(frame, 3)
+        })
+        .unwrap();
+    } else if matches!(write, Replace | Reinsert) {
+        heap::with_heap(&mut host, |heap| {
+            let old = heap.alloc()?;
+            store(heap, old)
+        })
+        .unwrap();
+    }
+    barrier_matrix_pause(&mut host, sentinel, owner);
+    assert!(!heap::table_marked(&host, target));
+    assert!(!heap::table_marked(&host, child));
+    let cursor = heap::saved_mark_watch(&host).unwrap();
+    let (marks, expected) = heap::with_heap(&mut host, |heap| {
+        let before = heap.scan_meter();
+        if write == Reinsert {
+            clear(heap)?;
+        }
+        if scalar {
+            match key {
+                Object => heap.set_object_scalar(owner, object, Value::string("live"))?,
+                Closure => heap.set_closure_key_scalar(owner, closure, Value::string("live"))?,
+                _ => unreachable!(),
+            }
+        } else {
+            store(heap, target)?;
+        }
+        let after = heap.scan_meter();
+        assert_eq!(after.outgoing_edge_checks, before.outgoing_edge_checks);
+        let mark_key = matches!(key, Object | Closure)
+            && matches!(write, Insert | Refill | RefillScalar | Scalar);
+        Ok((
+            after.parked_barrier_marks - before.parked_barrier_marks,
+            u64::from(mark_key) + u64::from(!scalar),
+        ))
+    })
+    .unwrap();
+    let after = heap::saved_mark_watch(&host).unwrap();
+    assert_eq!(
+        (after.phase, after.cursor_owner, after.cursor_index),
+        (cursor.phase, cursor.cursor_owner, cursor.cursor_index)
+    );
+    barrier_matrix_finish(&mut host);
+    heap::with_heap(&mut host, |heap| {
+        assert!(!heap.alive(orphan));
+        if !scalar {
+            assert!(
+                heap.alive(target),
+                "written table was reclaimed in the same collection"
+            );
+            assert!(heap.alive(child), "written table's child was reclaimed");
+        }
+        if matches!(key, Object) {
+            assert!(heap.alive(object), "written object key was reclaimed");
+        }
+        if matches!(key, Closure) {
+            assert!(
+                heap.closure_alive(closure),
+                "written closure key was reclaimed"
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        marks, expected,
+        "barrier must queue only the newly strong white endpoints"
+    );
+}
+
+macro_rules! barrier_matrix_cases {
+    ($($test:ident: $key:expr, $write:ident;)*) => {$(
+        #[test]
+        fn $test() {
+            barrier_matrix_table_value($key, MatrixWrite::$write);
+        }
+    )*};
+}
+
+barrier_matrix_cases! {
+    barrier_matrix_field_insert: MatrixTableKey::Field(41), Insert;
+    barrier_matrix_field_replace: MatrixTableKey::Field(41), Replace;
+    barrier_matrix_field_reinsert: MatrixTableKey::Field(41), Reinsert;
+    barrier_matrix_reserved_cell_field_table_replace: MatrixTableKey::Field(2), Replace;
+    barrier_matrix_utf8_insert: MatrixTableKey::Name("field"), Insert;
+    barrier_matrix_utf8_replace: MatrixTableKey::Name("field"), Replace;
+    barrier_matrix_utf8_reinsert: MatrixTableKey::Name("field"), Reinsert;
+    barrier_matrix_utf8_refill: MatrixTableKey::Name("field"), Refill;
+    barrier_matrix_number_insert: MatrixTableKey::Number, Insert;
+    barrier_matrix_number_replace: MatrixTableKey::Number, Replace;
+    barrier_matrix_number_reinsert: MatrixTableKey::Number, Reinsert;
+    barrier_matrix_number_refill: MatrixTableKey::Number, Refill;
+    barrier_matrix_object_insert: MatrixTableKey::Object, Insert;
+    barrier_matrix_object_replace: MatrixTableKey::Object, Replace;
+    barrier_matrix_object_reinsert: MatrixTableKey::Object, Reinsert;
+    barrier_matrix_object_refill: MatrixTableKey::Object, Refill;
+    barrier_matrix_object_refill_scalar: MatrixTableKey::Object, RefillScalar;
+    barrier_matrix_object_scalar: MatrixTableKey::Object, Scalar;
+    barrier_matrix_closure_key_insert: MatrixTableKey::Closure, Insert;
+    barrier_matrix_closure_key_replace: MatrixTableKey::Closure, Replace;
+    barrier_matrix_closure_key_reinsert: MatrixTableKey::Closure, Reinsert;
+
+    barrier_matrix_closure_key_scalar: MatrixTableKey::Closure, Scalar;
+    barrier_matrix_mode_field_reinsert: MatrixTableKey::Field(LuaHeap::MODE_FIELD), Reinsert;
+    barrier_matrix_mode_field_refill: MatrixTableKey::Name("__mode"), Refill;
+}
+
+fn barrier_matrix_private_value(is_cell: bool, replace: bool) {
+    let (mut vm, sentinel, owner, target, child, orphan) = barrier_matrix_vm();
+    let mut host = vm.host_context();
+    let (closure, cell) = heap::with_heap(&mut host, |heap| {
+        let closure = heap.alloc_closure()?;
+        let cell = heap.alloc_upvalue()?;
+        heap.set_upvalue_edge(closure, cell)?;
+        heap.write_upvalue(cell, target)?;
+        if replace {
+            if is_cell {
+                let old = heap.alloc_upvalue()?;
+                heap.set_cell_edge(owner, old)?;
+            } else {
+                let old = heap.alloc_closure()?;
+                heap.set_closure_edge(owner, 41, old)?;
+            }
+        }
+        Ok((closure, cell))
+    })
+    .unwrap();
+    barrier_matrix_pause(&mut host, sentinel, owner);
+    assert!(!heap::table_marked(&host, target));
+    let marks = heap::with_heap(&mut host, |heap| {
+        let before = heap.scan_meter().parked_barrier_marks;
+        if is_cell {
+            heap.set_cell_edge(owner, cell)?;
+            assert_eq!(heap.cell_edge(owner)?, cell);
+        } else {
+            heap.set_closure_edge(owner, 41, closure)?;
+            assert_eq!(heap.closure_edge(owner, 41)?, closure);
+        }
+        Ok(heap.scan_meter().parked_barrier_marks - before)
+    })
+    .unwrap();
+    barrier_matrix_finish(&mut host);
+    heap::with_heap(&mut host, |heap| {
+        assert!(heap.upvalue_alive(cell), "written cell was reclaimed");
+        assert_eq!(
+            heap.closure_alive(closure),
+            !is_cell,
+            "closure retention must follow the stored edge"
+        );
+        assert!(heap.alive(target) && heap.alive(child));
+        assert!(!heap.alive(orphan));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(marks, 1);
+}
+
+#[test]
+fn barrier_matrix_private_closure_insert() {
+    barrier_matrix_private_value(false, false);
+}
+#[test]
+fn barrier_matrix_private_closure_replace() {
+    barrier_matrix_private_value(false, true);
+}
+#[test]
+fn barrier_matrix_private_cell_insert() {
+    barrier_matrix_private_value(true, false);
+}
+#[test]
+fn barrier_matrix_private_cell_replace() {
+    barrier_matrix_private_value(true, true);
+}
+
+fn barrier_matrix_late_closure_key(mode: &str, retain_key: bool, retain_value: bool) {
+    let (mut vm, sentinel, owner, target, child, _) = barrier_matrix_vm();
+    let mut host = vm.host_context();
+    let (mt, closure) = heap::with_heap(&mut host, |heap| {
+        let mt = heap.alloc()?;
+        heap.set_mode_scalar(mt, Value::string(mode))?;
+        Ok((mt, heap.alloc_closure()?))
+    })
+    .unwrap();
+    barrier_matrix_pause(&mut host, sentinel, owner);
+    heap::with_heap(&mut host, |heap| heap.set_metatable(owner, Some(mt))).unwrap();
+    assert_eq!(
+        heap::step_fixed_frames(&mut host, 1).unwrap(),
+        StepOutcome::Paused { tail: false }
+    );
+    let cursor = heap::saved_mark_watch(&host).unwrap();
+    assert_eq!(cursor.phase, "mode-late");
+    heap::with_heap(&mut host, |heap| {
+        let before = heap.scan_meter();
+        heap.set_closure_key_edge(owner, closure, target)?;
+        assert_eq!(
+            heap.scan_meter().parked_barrier_marks,
+            before.parked_barrier_marks
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(heap::saved_mark_watch(&host), Some(cursor));
+    barrier_matrix_finish(&mut host);
+    heap::with_heap(&mut host, |heap| {
+        assert_eq!(
+            heap.closure_alive(closure),
+            retain_key,
+            "late replay must respect the key side"
+        );
+        assert_eq!(
+            heap.alive(target),
+            retain_value,
+            "late replay must respect the value side"
+        );
+        assert_eq!(heap.alive(child), retain_value);
+        let stored = if retain_key {
+            heap.closure_key_edge(owner, closure)?
+        } else {
+            None
+        };
+        if retain_key {
+            assert_eq!(stored, retain_value.then_some(target));
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn barrier_matrix_late_closure_key_strong() {
+    barrier_matrix_late_closure_key("xx", true, true);
+}
+#[test]
+fn barrier_matrix_late_closure_key_weak_value() {
+    barrier_matrix_late_closure_key("v", true, false);
+}
+#[test]
+fn barrier_matrix_late_closure_key_weak_key() {
+    barrier_matrix_late_closure_key("k", false, true);
+}
+#[test]
+fn barrier_matrix_late_closure_key_weak_both() {
+    barrier_matrix_late_closure_key("kv", false, false);
+}
+
+// Each refusal runs in an independent heap, so one attempted mutation cannot
+// hide a later path's effect by changing its inputs.
+macro_rules! barrier_matrix_controls {
+    ($helper:ident, $($test:ident => $arm:expr),+ $(,)?) => {$(
+        #[test]
+        fn $test() {
+            $helper($arm);
+        }
+    )+};
+}
+
+#[derive(Clone, Copy)]
+enum RefusedWrite {
+    NamedClosure,
+    NamedUserdata,
+    NumericUserdata,
+    UserdataKeyScalar,
+    UserdataKeyDelete,
+    UserdataKeyUserdata,
+    UserdataMetatable,
+}
+
+barrier_matrix_controls!(barrier_matrix_refused_write,
+    barrier_matrix_named_closure_refuses => RefusedWrite::NamedClosure,
+    barrier_matrix_named_userdata_refuses => RefusedWrite::NamedUserdata,
+    barrier_matrix_numeric_userdata_refuses => RefusedWrite::NumericUserdata,
+    barrier_matrix_userdata_key_scalar_refuses => RefusedWrite::UserdataKeyScalar,
+    barrier_matrix_userdata_key_delete_refuses => RefusedWrite::UserdataKeyDelete,
+    barrier_matrix_userdata_key_userdata_refuses => RefusedWrite::UserdataKeyUserdata,
+    barrier_matrix_userdata_metatable_refuses => RefusedWrite::UserdataMetatable,
+);
+
+fn barrier_matrix_refused_write(write: RefusedWrite) {
+    let (mut vm, sentinel, owner, target, _, _) = barrier_matrix_vm();
+    let mut host = vm.host_context();
+    let (key, userdata, closure) = heap::with_heap(&mut host, |heap| {
+        let key = heap.alloc_userdata()?;
+        heap.set_userdata_key_scalar(owner, key, Value::Bool(true))?;
+        heap.set_number_scalar(owner, 1.0, Value::Float(9.0))?;
+        Ok((key, heap.alloc_userdata()?, heap.alloc_closure()?))
+    })
+    .unwrap();
+    barrier_matrix_pause(&mut host, sentinel, owner);
+    let cursor = heap::saved_mark_watch(&host);
+    heap::with_heap(&mut host, |heap| {
+        let before = heap.stats();
+        let marks = heap.scan_meter().parked_barrier_marks;
+        let result = match write {
+            RefusedWrite::NamedClosure => heap.set_named_closure(owner, "scanned", closure),
+            RefusedWrite::NamedUserdata => heap.set_named_userdata(owner, "scanned", userdata),
+            RefusedWrite::NumericUserdata => heap.set_number_userdata(owner, 1.0, userdata),
+            RefusedWrite::UserdataKeyScalar => {
+                heap.set_userdata_key_scalar(owner, key, Value::Bool(false))
+            }
+            RefusedWrite::UserdataKeyDelete => {
+                heap.set_userdata_key_scalar(owner, key, Value::Null)
+            }
+            RefusedWrite::UserdataKeyUserdata => {
+                heap.set_userdata_key_userdata(owner, key, userdata)
+            }
+            RefusedWrite::UserdataMetatable => heap.set_userdata_metatable(key, Some(target)),
+        };
+        assert_eq!(result, Err(HeapError::MarkDenied));
+        assert_eq!(heap.stats(), before);
+        assert_eq!(heap.scan_meter().parked_barrier_marks, marks);
+        assert_eq!(heap.named_value(owner, "scanned")?, Value::Bool(true));
+        assert_eq!(heap.number_value(owner, 1.0)?, Value::Float(9.0));
+        assert_eq!(heap.userdata_key_value(owner, key)?, Value::Bool(true));
+        assert_eq!(heap.userdata_metatable(key)?, None);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(heap::saved_mark_watch(&host), cursor);
+    barrier_matrix_finish(&mut host);
+    heap::with_heap(&mut host, |heap| {
+        assert!(heap.userdata_alive(key));
+        assert!(
+            !heap.userdata_alive(userdata) && !heap.closure_alive(closure) && !heap.alive(target)
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootWrite {
+    Table,
+    Closure,
+    Cell,
+    Userdata,
+}
+
+barrier_matrix_controls!(barrier_matrix_root_write,
+    barrier_matrix_table_root_write => RootWrite::Table,
+    barrier_matrix_closure_root_write => RootWrite::Closure,
+    barrier_matrix_upvalue_root_write => RootWrite::Cell,
+    barrier_matrix_userdata_root_write => RootWrite::Userdata,
+);
+
+fn barrier_matrix_root_write(write: RootWrite) {
+    let (mut vm, sentinel, owner, target, child, orphan) = barrier_matrix_vm();
+    let mut host = vm.host_context();
+    let (frame, closure, cell, userdata) = heap::with_heap(&mut host, |heap| {
+        Ok((
+            heap.current_frame().unwrap(),
+            heap.alloc_closure()?,
+            heap.alloc_upvalue()?,
+            heap.alloc_userdata()?,
+        ))
+    })
+    .unwrap();
+    barrier_matrix_pause(&mut host, sentinel, owner);
+    let before = heap::saved_mark_watch(&host).unwrap();
+    heap::with_heap(&mut host, |heap| {
+        let scan = heap.scan_meter();
+        match write {
+            RootWrite::Table => heap.write_root(frame, 2, target),
+            RootWrite::Closure => heap.write_closure_root(frame, 2, closure),
+            RootWrite::Cell => heap.write_upvalue_root(frame, 2, cell),
+            RootWrite::Userdata => heap.write_userdata_root(frame, 2, userdata),
+        }?;
+        assert_eq!(
+            heap.scan_meter().parked_root_writes - scan.parked_root_writes,
+            1
+        );
+        assert_eq!(
+            heap.scan_meter().parked_barrier_marks - scan.parked_barrier_marks,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+    let after = heap::saved_mark_watch(&host).unwrap();
+    assert_eq!(before.cursor_index, after.cursor_index);
+    barrier_matrix_finish(&mut host);
+    heap::with_heap(&mut host, |heap| {
+        assert_eq!(heap.alive(target), write == RootWrite::Table);
+        assert_eq!(heap.alive(child), write == RootWrite::Table);
+        assert_eq!(heap.closure_alive(closure), write == RootWrite::Closure);
+        assert_eq!(heap.upvalue_alive(cell), write == RootWrite::Cell);
+        assert_eq!(heap.userdata_alive(userdata), write == RootWrite::Userdata);
+        assert!(!heap.alive(orphan));
+        Ok(())
+    })
+    .unwrap();
+}
+
+enum PendingWrite {
+    Select,
+    Handoff,
+    ActionHandoff,
+    Retire,
+}
+
+barrier_matrix_controls!(barrier_matrix_pending_refusal,
+    barrier_matrix_pending_select_refuses => PendingWrite::Select,
+    barrier_matrix_pending_handoff_refuses => PendingWrite::Handoff,
+    barrier_matrix_pending_action_handoff_refuses => PendingWrite::ActionHandoff,
+    barrier_matrix_pending_retire_refuses => PendingWrite::Retire,
+);
+
+fn barrier_matrix_pending_refusal(write: PendingWrite) {
+    let (mut vm, sentinel, owner, _, _, _) = barrier_matrix_vm();
+    let mut host = vm.host_context();
+    let userdata = heap::publish_userdata(&mut host).unwrap();
+    let frame = heap::with_heap(&mut host, |heap| {
+        let mt = heap.alloc()?;
+        heap.set_named_scalar(mt, "__gc", Value::Bool(false))?;
+        heap.set_userdata_metatable(userdata, Some(mt))?;
+        Ok(heap.current_frame().unwrap())
+    })
+    .unwrap();
+    assert!(matches!(
+        heap::collect_pending_finalizers(&mut host).unwrap(),
+        PublishedBoundary::Published { .. }
+    ));
+    assert!(matches!(
+        heap::resume_published_sweep(&mut host, 512).unwrap(),
+        PublishedResume::Completed(_)
+    ));
+    barrier_matrix_pause(&mut host, sentinel, owner);
+    let cursor = heap::saved_mark_watch(&host);
+    let records = heap::with_heap(&mut host, |heap| Ok(heap.pending_finalizer_records())).unwrap();
+    assert_eq!(records.len(), 1);
+    let (refused, expected) = match write {
+        PendingWrite::Select => (
+            heap::collect_pending_finalizers(&mut host).err(),
+            HeapError::MarkActive,
+        ),
+        PendingWrite::Handoff => (
+            heap::take_published_pending_finalizer(&mut host, frame, 2).err(),
+            HeapError::MarkActive,
+        ),
+        PendingWrite::ActionHandoff => (
+            heap::take_published_pending_finalizer_action(&mut host, frame, &[2]).err(),
+            HeapError::MarkActive,
+        ),
+        PendingWrite::Retire => (
+            heap::retire_pending_finalizer_test_control(&mut host, userdata).err(),
+            HeapError::MarkDenied,
+        ),
+    };
+    assert_eq!(refused, Some(expected));
+    assert_eq!(heap::rooted_userdata(&mut host, frame, 2).unwrap(), None);
+    assert_eq!(heap::saved_mark_watch(&host), cursor);
+    barrier_matrix_finish(&mut host);
+    assert_eq!(
+        heap::pending_finalizer_published_count(&mut host).unwrap(),
+        1
+    );
+    heap::with_heap(&mut host, |heap| {
+        assert_eq!(heap.pending_finalizer_records(), records);
+        assert!(heap.userdata_alive(userdata));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn barrier_matrix_shared_metatable_switch_preserves_new_mode_and_edges() {
+    let (mut vm, sentinel, owner, target, child, orphan) = barrier_matrix_vm();
+    let mut host = vm.host_context();
+    let (old, new) = heap::with_heap(&mut host, |heap| {
+        let old = heap.alloc()?;
+        let new = heap.alloc()?;
+        heap.set_mode_scalar(old, Value::string("v"))?;
+        heap.set_metatable(owner, Some(old))?;
+        heap.set_metatable(sentinel, Some(old))?;
+        heap.set_named_edge(owner, "kept", target)?;
+        heap.set_named_edge(sentinel, "cleared", orphan)?;
+        Ok((old, new))
+    })
+    .unwrap();
+    barrier_matrix_pause(&mut host, sentinel, owner);
+    assert!(!heap::table_marked(&host, new));
+    assert!(!heap::table_marked(&host, target));
+    heap::with_heap(&mut host, |heap| heap.set_metatable(owner, Some(new))).unwrap();
+    assert!(heap::table_marked(&host, new));
+    barrier_matrix_finish(&mut host);
+    heap::with_heap(&mut host, |heap| {
+        assert_eq!(heap.metatable(owner)?, Some(new));
+        assert_eq!(heap.metatable(sentinel)?, Some(old));
+        assert_eq!(heap.named_edge(owner, "kept")?, Some(target));
+        assert!(heap.alive(target) && heap.alive(child));
+        assert_eq!(heap.named_value(sentinel, "cleared")?, Value::Null);
+        assert!(!heap.alive(orphan));
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// Pauses before the final SetEdge, roots the named locals, and publishes.
 fn paused_release_tail(code: Code, roots: &[usize], width: u32) -> (Vm, SavedTailState, HeapStats) {
     let (fuel, ip) = final_call_pause(&code);

@@ -51,21 +51,18 @@
 //! build a `ParkedMark`: dropping one would discard an unparked mark, and
 //! `complete` would sweep without closing tokens.
 //!
-//! Reset and mode pulses still spend that budget. They do not open mutation.
-//! Roots and Gray open an ordinary field delete, an ordinary field write on
-//! an owner that is not yet marked, an in-place replacement of an existing
-//! non-gap ordinary field on an already marked owner, and a fixed root-slot
-//! update through the typed root writers. The shared field replacement
-//! applies that barrier, so an ordinary `set_edge` of an existing field uses
-//! the same gray queue. New keys, gap resurrection,
-//! allocation, rollback, metatable and `__mode` writes, root-frame changes,
-//! internal closure edges, the private cell edge, and token edits stay closed.
-//! A refused edit returns before it changes the heap.
+//! Roots, Gray and ModeLate open the write barriers. Table inserts and gap
+//! refills can add a reference on both sides; a live overwrite only adds its
+//! new value. A table write never shades a weak side. Metatable links and
+//! fixed root stores have separate barriers. Deletion repairs any parked
+//! cursor and cancels deferred work for the unlinked record. The narrower
+//! `ParkedMark` edit facade and the heap setters keep their own admission
+//! checks; sharing a barrier does not admit a previously refused write.
 
 use super::{
-    ClosureRef, CollectReport, EdgeKey, EdgeValue, HandleKind, HeapError, HeapStats, LuaHeap,
-    MarkSnapshot, PendingCandidate, RootFrameId, Rooted, Slot, SlotState, TableRef, UpvalueRef,
-    WeakMode,
+    ClosureRef, CollectReport, EdgeKey, EdgeTarget, EdgeValue, HandleKind, HeapError, HeapStats,
+    LuaHeap, MarkSnapshot, PendingCandidate, RootFrameId, Rooted, Slot, SlotState, TableRef,
+    UpvalueRef, WeakMode,
 };
 use vm::Value;
 
@@ -1485,12 +1482,22 @@ fn push_late_edge(heap: &mut LuaHeap, state: &mut MarkState, index: u32) {
 fn pop_late_edge(
     heap: &mut LuaHeap,
     state: &mut MarkState,
-) -> Option<(u32, u32, Option<(u32, u32)>, Option<(u32, u32)>)> {
+) -> Option<(u32, u32, Option<EdgeTarget>, Option<EdgeTarget>)> {
     let index = state.late_edge_head?;
     let record = heap.edge_slots.get(index as usize)?;
     let owner = record.late_owner;
-    let key = record.late_key;
-    let value = record.late_value;
+    // Read the kind from the same edge record. Overwrites update the
+    // deferred value identity; unlink cancels the event before record reuse.
+    let key = record.edge.as_ref().and_then(|edge| {
+        edge.key
+            .target()
+            .filter(|&(slot, generation, _)| record.late_key == Some((slot, generation)))
+    });
+    let value = record.edge.as_ref().and_then(|edge| {
+        edge.value
+            .target()
+            .filter(|&(slot, generation, _)| record.late_value == Some((slot, generation)))
+    });
     let next = record.late_next;
     {
         let record = &mut heap.edge_slots[index as usize];
@@ -1589,20 +1596,20 @@ fn apply_edge_check(
     state: &mut MarkState,
     _index: u32,
     owner: u32,
-    key: Option<(u32, u32)>,
-    value: Option<(u32, u32)>,
+    key: Option<EdgeTarget>,
+    value: Option<EdgeTarget>,
 ) {
     if discovered_table(heap, owner) {
         let mode = cached_owner_mode(heap, state, owner);
         if !mode.keys
-            && let Some((slot, generation)) = key
+            && let Some((slot, generation, kind)) = key
         {
-            late_enqueue_target(heap, state, slot, generation, HandleKind::Table);
+            late_enqueue_target(heap, state, slot, generation, kind);
         }
         if !mode.values
-            && let Some((slot, generation)) = value
+            && let Some((slot, generation, kind)) = value
         {
-            late_enqueue_target(heap, state, slot, generation, HandleKind::Table);
+            late_enqueue_target(heap, state, slot, generation, kind);
         }
     }
     heap.scan.mode_late_deferred += 1;
@@ -1974,7 +1981,7 @@ fn update_queued_edge_value(
     }
 }
 
-/// Record or merge a new table-object key and its table value on one edge.
+/// Record or merge an object key and its value on one new or refilled edge.
 fn queue_edge_key(
     heap: &mut LuaHeap,
     state: &mut MarkState,
@@ -3219,25 +3226,7 @@ fn discovered_upvalue(heap: &LuaHeap, owner: u32, generation: u32) -> bool {
     })
 }
 
-/// Reads the reset-time mode cache. No metatable follow and no scan counter.
-fn cached_values_weak(heap: &LuaHeap, state: &MarkState, owner: u32) -> bool {
-    if heap.metatable_edges == 0 {
-        return false;
-    }
-    let Some(stored) = heap.slots.get(owner as usize) else {
-        return false;
-    };
-    if stored.kind != HandleKind::Table {
-        return false;
-    }
-    let Some((meta_slot, meta_generation)) = stored.metatable else {
-        return false;
-    };
-    mode_for_slot(heap, state, meta_slot, meta_generation).is_some_and(|mode| mode.values)
-}
-
-/// Both weak bits from the same cycle cache. No metatable follow and no
-/// scan counter. The values-only fast path above is unchanged.
+/// Both weak bits from the same cycle cache. No metatable follow or scan counter.
 fn cached_owner_mode(heap: &LuaHeap, state: &MarkState, owner: u32) -> WeakMode {
     if heap.metatable_edges == 0 {
         return WeakMode::default();
@@ -3535,41 +3524,41 @@ impl LuaHeap {
         self.mark = Some(state);
     }
 
-    /// Marks a strong table value written into an already discovered field.
-    /// Weak values stay on the cached mode and are not followed. An owner
-    /// that is not yet marked does not enter the gray queue. A field whose
-    /// metatable is still being read records the target on the edge record and
-    /// lets the budgeted late parse decide; a weak arm must not mark it early.
-    /// Once the mode is known, the same call decides immediately instead of
-    /// queueing a later event. A later write updates the pending record in
-    /// place, so repeated overwrites of one live edge keep one deferred site.
-    /// This does not call `owner_mode` and does not move either cursor.
-    pub(super) fn barrier_strong_field(
+    /// Shades only the strong endpoints added to an already discovered table.
+    /// `key` is supplied for insertion and gap refill, not a live overwrite.
+    /// An unresolved mode defers to the edge record, where further overwrites
+    /// update the value without losing the pending key. No cursor is moved.
+    pub(super) fn barrier_table_write(
         &mut self,
         owner: u32,
         index: u32,
-        target: Option<(u32, u32)>,
+        key: Option<EdgeTarget>,
+        value: Option<EdgeTarget>,
     ) {
         let Some(mut state) = self.mark.take() else {
             return;
         };
         if state.write_barriers_open() && discovered_table(self, owner) {
-            let unknown = owner_mode_unknown(self, &state, owner);
-            if unknown {
-                // The mode is being read; record the latest target on this
-                // edge record and let the budgeted parse decide. A known mode
-                // must decide now: queueing it would inject one ModeLate unit
-                // per overwrite and starve ordinary Gray work.
-                queue_edge_value(self, &mut state, index, owner, target);
+            let value_id = value.map(|(slot, generation, _)| (slot, generation));
+            if owner_mode_unknown(self, &state, owner) {
+                if let Some((slot, generation, _)) = key {
+                    queue_edge_key(self, &mut state, index, owner, (slot, generation), value_id);
+                } else {
+                    queue_edge_value(self, &mut state, index, owner, value_id);
+                }
             } else {
-                // A known mode decides now. If this record still carries a
-                // payload from an earlier unknown-mode write, update or cancel
-                // it in place: the parse did not make that old target live.
-                update_queued_edge_value(self, &mut state, index, target);
-                if let Some((slot, generation)) = target
-                    && !cached_values_weak(self, &state, owner)
+                // Do not schedule another replay once the mode is known.
+                update_queued_edge_value(self, &mut state, index, value_id);
+                let mode = cached_owner_mode(self, &state, owner);
+                if !mode.keys
+                    && let Some((slot, generation, kind)) = key
                 {
-                    enqueue_barrier_target(self, &mut state, slot, generation, HandleKind::Table);
+                    enqueue_barrier_target(self, &mut state, slot, generation, kind);
+                }
+                if !mode.values
+                    && let Some((slot, generation, kind)) = value
+                {
+                    enqueue_barrier_target(self, &mut state, slot, generation, kind);
                 }
             }
         }
@@ -3718,60 +3707,6 @@ impl LuaHeap {
                 ClosedCellTarget::Closure => HandleKind::Closure,
             };
             enqueue_barrier_target(self, &mut state, slot, generation, kind);
-        }
-        self.mark = Some(state);
-    }
-
-    /// Enqueues a newly inserted table-object key, and a strong table value.
-    ///
-    /// A string value is not a table node. An owner that is not yet marked is
-    /// left for the continued scan. Successors stay on the gray queue. A new
-    /// metatable still being read records the key and value on the new edge
-    /// record, so a weak side is not marked early. A known mode decides in
-    /// this call and queues no later event. A later write merges into that
-    /// same record. This does not move the pending cursor.
-    pub(super) fn barrier_new_table_key(
-        &mut self,
-        owner: u32,
-        index: u32,
-        key_slot: u32,
-        key_generation: u32,
-        value: Option<(u32, u32)>,
-    ) {
-        let Some(mut state) = self.mark.take() else {
-            return;
-        };
-        if state.write_barriers_open() && discovered_table(self, owner) {
-            let unknown = owner_mode_unknown(self, &state, owner);
-            if unknown {
-                queue_edge_key(
-                    self,
-                    &mut state,
-                    index,
-                    owner,
-                    (key_slot, key_generation),
-                    value,
-                );
-            } else {
-                // A known mode decides now. The deferred record is only for a
-                // mode that is still being read; queueing every insertion
-                // would make each new key cost a later ModeLate unit.
-                let mode = cached_owner_mode(self, &state, owner);
-                if !mode.keys {
-                    enqueue_barrier_target(
-                        self,
-                        &mut state,
-                        key_slot,
-                        key_generation,
-                        HandleKind::Table,
-                    );
-                }
-                if !mode.values
-                    && let Some((slot, generation)) = value
-                {
-                    enqueue_barrier_target(self, &mut state, slot, generation, HandleKind::Table);
-                }
-            }
         }
         self.mark = Some(state);
     }

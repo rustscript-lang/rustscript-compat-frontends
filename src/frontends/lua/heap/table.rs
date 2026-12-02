@@ -737,34 +737,8 @@ fn stored_len(len: usize) -> u64 {
     len as u64
 }
 
-/// A new table-object key, with a table value when the value is itself a table.
-/// A string value keeps `value` empty so the barrier follows only the key.
-struct NewTableKeyInsert {
-    key_slot: u32,
-    key_generation: u32,
-    value: Option<(u32, u32)>,
-}
-
-fn new_table_key_insert(key: &EdgeKey, value: &EdgeValue) -> Option<NewTableKeyInsert> {
-    let EdgeKey::Object {
-        slot,
-        generation,
-        kind: HandleKind::Table,
-    } = key
-    else {
-        return None;
-    };
-    let value = match value {
-        EdgeValue::Table { slot, generation } => Some((*slot, *generation)),
-        EdgeValue::Scalar(Value::String(_)) => None,
-        _ => return None,
-    };
-    Some(NewTableKeyInsert {
-        key_slot: *slot,
-        key_generation: *generation,
-        value,
-    })
-}
+/// A checked heap-edge identity, including the kind needed by deferred replay.
+type EdgeTarget = (u32, u32, HandleKind);
 
 fn key_payload(key: &EdgeKey) -> u64 {
     match key {
@@ -809,10 +783,10 @@ struct EdgeSlot {
     /// A new write updates this record in place; an unlink removes it.
     late_epoch: u64,
     late_owner: u32,
-    /// Latest table value written through this edge while the mode is
+    /// Latest object value written through this edge while the mode is
     /// pending. Only this target is offered after the parse.
     late_value: Option<(u32, u32)>,
-    /// Table-object key of a new key insertion while the mode is pending.
+    /// Object key of an insertion or gap refill while the mode is pending.
     late_key: Option<(u32, u32)>,
     late_prev: Option<u32>,
     late_next: Option<u32>,
@@ -846,6 +820,16 @@ enum EdgeValue {
 }
 
 impl EdgeValue {
+    fn target(&self) -> Option<EdgeTarget> {
+        match *self {
+            Self::Table { slot, generation } => Some((slot, generation, HandleKind::Table)),
+            Self::Closure { slot, generation } => Some((slot, generation, HandleKind::Closure)),
+            Self::Upvalue { slot, generation } => Some((slot, generation, HandleKind::Upvalue)),
+            Self::Userdata { slot, generation } => Some((slot, generation, HandleKind::Userdata)),
+            Self::Scalar(_) => None,
+        }
+    }
+
     fn object_slot(&self) -> Option<u32> {
         match self {
             Self::Table { slot, .. }
@@ -908,6 +892,17 @@ enum EdgeKey {
 }
 
 impl EdgeKey {
+    fn target(&self) -> Option<EdgeTarget> {
+        match *self {
+            Self::Object {
+                slot,
+                generation,
+                kind,
+            } => Some((slot, generation, kind)),
+            Self::Field(_) | Self::Utf8(_) | Self::Number(_) => None,
+        }
+    }
+
     fn object(key: TableRef) -> Self {
         Self::identity(key.slot(), key.generation(), key.kind())
     }
@@ -3844,23 +3839,11 @@ impl LuaHeap {
         {
             return Err(HeapError::EdgeCapacity);
         }
-        // A parked mark may have already scanned this owner. A new named
-        // (including `__mode`) or numeric field needs a table-value barrier.
-        let barrier = if self.mark.is_some()
-            && matches!(
-                key,
-                EdgeKey::Utf8(_) | EdgeKey::Number(_) | EdgeKey::Field(Self::MODE_FIELD)
-            )
-            && let EdgeValue::Table { slot, generation } = &value
-        {
-            Some((*slot, *generation))
+        // A new live entry can add both a key and a value to the traced graph.
+        let (key_target, value_target) = if self.mark.is_some() && !value.is_cursor_gap() {
+            (key.target(), value.target())
         } else {
-            None
-        };
-        let table_key = if self.mark.is_some() {
-            new_table_key_insert(&key, &value)
-        } else {
-            None
+            (None, None)
         };
         let added = key_payload(&key) + value_payload(&value);
         let index = self.take_edge_slot();
@@ -3871,17 +3854,8 @@ impl LuaHeap {
         self.live_edge_count += 1;
         self.note_mode_pointer(from_slot, index);
         self.note_edge_peak();
-        if let Some((slot, generation)) = barrier {
-            self.barrier_strong_field(from_slot, index, Some((slot, generation)));
-        }
-        if let Some(insert) = table_key {
-            self.barrier_new_table_key(
-                from_slot,
-                index,
-                insert.key_slot,
-                insert.key_generation,
-                insert.value,
-            );
+        if key_target.is_some() || value_target.is_some() {
+            self.barrier_table_write(from_slot, index, key_target, value_target);
         }
         Ok(())
     }
@@ -7309,19 +7283,26 @@ impl LuaHeap {
     }
 
     fn replace_edge_value(&mut self, owner: u32, index: u32, value: EdgeValue) {
-        let (old_gap, barrier) = {
+        let (old_gap, key_target) = {
             let edge = self.edge_slots[index as usize]
                 .edge
                 .as_ref()
                 .expect("occupied edge record");
             let old_gap = edge.value.is_cursor_gap();
-            let barrier = if self.mark.is_some() {
-                replaced_table_target(&edge.key, old_gap, &value)
+            // The marker skips gaps entirely, so refilling one reinstates its
+            // key as well as its value. A live overwrite keeps the same key.
+            let key_target = if self.mark.is_some() && old_gap && !value.is_cursor_gap() {
+                // Setters already checked the key identity. Don't revisit a
+                // key independently marked through another edge or root.
+                edge.key
+                    .target()
+                    .filter(|&(slot, _, _)| !Self::slot_marked(&self.slots[slot as usize].state))
             } else {
                 None
             };
-            (old_gap, barrier)
+            (old_gap, key_target)
         };
+        let value_target = self.mark.is_some().then(|| value.target()).flatten();
         let edge = self.edge_slots[index as usize]
             .edge
             .as_mut()
@@ -7337,7 +7318,7 @@ impl LuaHeap {
         }
         self.note_mode_pointer(owner, index);
         if self.mark.is_some() {
-            self.barrier_strong_field(owner, index, barrier);
+            self.barrier_table_write(owner, index, key_target, value_target);
         }
     }
 
@@ -7375,29 +7356,6 @@ impl LuaHeap {
 
 fn edge_key_is_slot(key: &EdgeKey, slot: u32) -> bool {
     matches!(key, EdgeKey::Object { slot: key_slot, .. } if *key_slot == slot)
-}
-
-/// A named (including `__mode`), numeric, table-object or ordinary internal
-/// field whose new value is a table. A cursor gap is eligible only for guest
-/// keys. Only the new table value is offered to the barrier, not the
-/// table-object key itself.
-fn replaced_table_target(key: &EdgeKey, old_gap: bool, value: &EdgeValue) -> Option<(u32, u32)> {
-    let ordinary = match key {
-        EdgeKey::Utf8(_) | EdgeKey::Number(_) | EdgeKey::Field(LuaHeap::MODE_FIELD) => true,
-        EdgeKey::Field(field) => !old_gap && *field != CELL_EDGE,
-        EdgeKey::Object {
-            kind: HandleKind::Table,
-            ..
-        } => true,
-        EdgeKey::Object { .. } => false,
-    };
-    if !ordinary {
-        return None;
-    }
-    match value {
-        EdgeValue::Table { slot, generation } => Some((*slot, *generation)),
-        _ => None,
-    }
 }
 
 /// Test-only queue boundary counts: `(reads, slot_writes, header_writes,
