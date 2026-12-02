@@ -3496,19 +3496,14 @@ fn strict_source_step_clears_a_weak_orphan() {
             .expect("scheduler record")
     }
 
-    fn orphan_present(vm: &mut vm::Vm) -> bool {
+    fn designated_weak_edge(vm: &mut vm::Vm) -> crate::heap::SavedEdgeWatch {
         let host = vm.host_context();
-        let tables = crate::heap::live_tables(&host);
-        let weak = tables
+        let weak = crate::heap::live_tables(&host)
             .into_iter()
-            .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some());
-        match weak {
-            Some(weak) => match crate::heap::number_edge_watch(&host, weak, 1.0) {
-                Some(watch) => watch.value_slot.is_some(),
-                None => false,
-            },
-            None => false,
-        }
+            .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some())
+            .expect("the designated weak owner is live");
+        crate::heap::number_edge_watch(&host, weak, 1.0)
+            .expect("the designated weak key-1 edge record exists")
     }
 
     let stepping = "local weak = {}\nlocal mode = {}\nmode.__mode = 'v'\n\
@@ -3565,8 +3560,8 @@ fn strict_source_step_clears_a_weak_orphan() {
         panic!("no fuel budget paused immediately before the sealed allocation at {boundary}")
     });
     assert!(
-        !orphan_present(&mut stepped),
-        "the source step cleared the weakly held orphan before any later allocation"
+        designated_weak_edge(&mut stepped).value_slot.is_none(),
+        "the source step cleared the designated weak edge before any later allocation"
     );
     let boundary_stats = crate::heap::stats(&mut stepped.host_context()).expect("boundary stats");
     assert_eq!(
@@ -3654,10 +3649,61 @@ fn strict_source_step_clears_a_weak_orphan() {
 /// are the established option refusals.
 #[test]
 fn strict_source_step_argument_spans() {
-    use vm::{Value, VmStatus};
+    use vm::{HostApiBuilder, Value, VmStatus};
 
     const STEP: &str = "lua_internal::collectgarbage_step";
     const STEP_ABSENT: &str = "lua_internal::collectgarbage_step_absent";
+
+    // The two source-step imports keep their own exact catalog. The established
+    // option catalog must stay byte-for-byte the pre-step catalog: only its two
+    // functions and the table resource, with the same fingerprint when rebuilt
+    // from those exact entries.
+    let options = crate::host_owner::scheduler_option_catalog().expect("option catalog");
+    assert!(
+        options.function(crate::host_owner::GC_STEP).is_none()
+            && options
+                .function(crate::host_owner::GC_STEP_ABSENT)
+                .is_none(),
+        "the option catalog carries no step import"
+    );
+    assert_eq!(
+        options.functions().len(),
+        2,
+        "the option catalog has two functions"
+    );
+    let mut rebuilt = HostApiBuilder::new();
+    for resource in options.resources() {
+        rebuilt.resource(resource.clone());
+    }
+    rebuilt.function(
+        options
+            .function(crate::host_owner::GC_OPTION)
+            .expect("the option helper schema")
+            .clone(),
+    );
+    rebuilt.function(
+        options
+            .function(crate::host_owner::GC_OPTION_ABSENT)
+            .expect("the absent option schema")
+            .clone(),
+    );
+    let rebuilt = rebuilt.build().expect("the pre-step option catalog");
+    assert_eq!(
+        options.fingerprint(),
+        rebuilt.fingerprint(),
+        "the registered option catalog is byte-identical to its pre-step definition"
+    );
+    let steps = crate::host_owner::scheduler_step_catalog().expect("step catalog");
+    assert!(
+        steps.function(STEP).is_some() && steps.function(STEP_ABSENT).is_some(),
+        "the step catalog carries both private imports"
+    );
+    assert_eq!(steps.functions().len(), 2, "the step catalog is separate");
+    assert_ne!(
+        options.fingerprint(),
+        steps.fingerprint(),
+        "the two catalogs have distinct fingerprints"
+    );
 
     fn arities(source: &str, name: &str) -> Vec<u8> {
         super::compile_source(source)
@@ -3734,8 +3780,9 @@ fn strict_source_step_argument_spans() {
         "{error}"
     );
 
-    // A third argument is refused at the whole call's span.
-    let third_call = "collectgarbage('step', 0, 0)";
+    // A third argument is a call-span WrongArity even when its own expression
+    // would be unsupported: the arity diagnostic outranks operand planning.
+    let third_call = "collectgarbage('step', 1, 1 + 1)";
     let third = format!("local t = {{}}\n{third_call}\nreturn 9.0\n");
     let error = super::plan_error(&third);
     assert_eq!(error.phase, super::Phase::Plan, "{error}");
@@ -3745,7 +3792,7 @@ fn strict_source_step_argument_spans() {
             expected: 2,
             actual: 3
         },
-        "{error}"
+        "the third argument reports the call's arity, not the operand's UnsupportedExpr: {error}"
     );
     let start = super::span_of(&third, third_call);
     assert_eq!(

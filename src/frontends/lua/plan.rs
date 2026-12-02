@@ -1643,7 +1643,7 @@ pub fn resolve_target(
             Some(super::host_owner::scheduler_option_catalog())
         }
         super::host_owner::GC_STEP | super::host_owner::GC_STEP_ABSENT => {
-            Some(super::host_owner::scheduler_option_catalog())
+            Some(super::host_owner::scheduler_step_catalog())
         }
         super::host_owner::FINALIZER_READ => Some(super::host_owner::finalizer_read_catalog()),
         super::host_owner::FINALIZER_FRESH_ALLOC
@@ -4199,6 +4199,19 @@ impl<'a, 'u> Planner<'a, 'u> {
             } = data
         {
             return Err(self.unsupported_call(*span, "negative collectgarbage argument"));
+        }
+        // The call's own arity is decided before any operand is planned: a
+        // third argument is a call-span WrongArity even when its expression
+        // would itself be unsupported. Planning it first would report the
+        // operand's UnsupportedExpr instead of the call's arity.
+        if rule.mode.is_some() && list.exprs.len() > 2 {
+            return Err(self.err(
+                *span,
+                PlanErrorKind::WrongArity {
+                    expected: 2,
+                    actual: list.exprs.len(),
+                },
+            ));
         }
         self.add_ast(*span)?;
         self.add_plan_node(*span)?;
@@ -8895,7 +8908,7 @@ fn validate_imports_with(
                 Some(super::host_owner::scheduler_option_catalog())
             }
             super::host_owner::GC_STEP | super::host_owner::GC_STEP_ABSENT => {
-                Some(super::host_owner::scheduler_option_catalog())
+                Some(super::host_owner::scheduler_step_catalog())
             }
             super::host_owner::FINALIZER_READ => Some(super::host_owner::finalizer_read_catalog()),
             super::host_owner::FINALIZER_FRESH_ALLOC

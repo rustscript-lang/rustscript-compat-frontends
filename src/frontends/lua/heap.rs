@@ -661,6 +661,15 @@ pub(crate) fn scheduler_step(
     if with_heap(host, |heap| Ok(heap.scheduler_batch_committed()))? {
         return Err(HeapError::CommittedBatch);
     }
+    // The no-tail path opens a fresh mark and offers this packet to it, so the
+    // existing root-frame occupancy is charged here — before the converted
+    // threshold write, before any debt commit and before the mark is opened.
+    // A refusal therefore leaves the record and the mark exactly as found.
+    // A published tail opens no frame and marks nothing, so it owes no root
+    // occupancy and is not refused here.
+    if !with_heap(host, |heap| Ok(heap.has_sweep_tail()))? {
+        with_heap(host, |heap| heap.root_batch_fits(roots.len()))?;
+    }
     with_heap(host, |heap| {
         heap.scheduler_step_threshold(data);
         Ok(())
@@ -784,14 +793,25 @@ pub(crate) fn publish_at_allocation_safepoint(
     };
     // Only a real slot registration, typed token binding and issued carrier
     // accrue progress. The reuse path counts exactly like a grown slot.
-    let (due, preflight, lim) = with_heap(host, |heap| {
+    let (due, preflight, lim, batch_committed) = with_heap(host, |heap| {
         let state = heap.scheduler_state();
         let due = heap.scheduler_due();
         let preflight = due && heap.safepoint_pulse_preflight().is_ok();
-        Ok((due, preflight, state.lim()))
+        Ok((
+            due,
+            preflight,
+            state.lim(),
+            heap.scheduler_batch_committed(),
+        ))
     })?;
     let mut served = false;
-    if due && preflight {
+    // A mark that already accepted its root packet cannot take the new result
+    // table as a root. Advancing it here would publish without the result
+    // marked, so the automatic pulse steps aside: the batch, its mark and any
+    // tail are untouched, no empty packet is offered, and the pending trigger
+    // is kept for the next eligible allocation. Only an explicit `collect`
+    // may discard that batch and restart from its own root packet.
+    if due && preflight && !batch_committed {
         // The issued result joins the exact live packet as this pulse's root
         // slice; the root batch is passed straight to the scheduler run and is
         // borrowed for this call only.

@@ -147,6 +147,10 @@ pub(crate) const GC_STEP_ABSENT: &str = "lua_internal::collectgarbage_step_absen
 
 /// Exact catalog for [`GC_OPTION`] and [`GC_OPTION_ABSENT`]. The main catalog
 /// keeps its existing identity and fingerprint unchanged.
+///
+/// The source `step` imports live in their own catalog below: appending them
+/// here would change the bytes and fingerprint of this catalog, and any old
+/// program that imported an option would then see a different exact schema.
 pub(crate) fn scheduler_option_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
     static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
     CATALOG
@@ -158,6 +162,24 @@ pub(crate) fn scheduler_option_catalog() -> Result<Arc<HostApiCatalog>, VmError>
             ));
             builder.function(Op::GcOption.schema());
             builder.function(Op::GcOptionAbsent.schema());
+            builder.build().map(Arc::new).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|message| fault(message.clone()))
+}
+
+/// Exact catalog for the two source `step` imports, kept separate so the
+/// established option catalog above keeps its pre-step bytes and fingerprint.
+pub(crate) fn scheduler_step_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
+    static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            builder.resource(ResourceTypeSchema::new(
+                heap::LuaTableResource::key(),
+                "Lua table",
+            ));
             builder.function(Op::GcStep.schema());
             builder.function(Op::GcStepAbsent.schema());
             builder.build().map(Arc::new).map_err(|e| e.to_string())
@@ -247,8 +269,9 @@ fn register_adapters(
     let options = scheduler_option_catalog()?;
     register_adapter(registry, &options, Op::GcOption, make)?;
     register_adapter(registry, &options, Op::GcOptionAbsent, make)?;
-    register_adapter(registry, &options, Op::GcStep, make)?;
-    register_adapter(registry, &options, Op::GcStepAbsent, make)
+    let steps = scheduler_step_catalog()?;
+    register_adapter(registry, &steps, Op::GcStep, make)?;
+    register_adapter(registry, &steps, Op::GcStepAbsent, make)
 }
 
 fn register_adapter(
@@ -4687,8 +4710,12 @@ pub(crate) fn run_finalizer_callback(
 
 /// Decodes the exactly proven source-step root packet with the same read-only
 /// preflight `collect` uses: packed array width, every entry a live table and
-/// no duplicate identity. It opens no frame and writes no record, so its
-/// refusal leaves threshold, debt, estimate and total untouched.
+/// no duplicate identity. On the no-tail path it also charges the frame
+/// occupancy the mark will need (`roots + width` against the root limit)
+/// before the threshold, debt or a mark is written. It opens no frame and
+/// writes no record, so its refusal leaves threshold, debt, estimate and total
+/// untouched. A published tail opens no frame and marks nothing, so its step
+/// does not consume root occupancy.
 fn step_root_tables(host: &HostContext<'_>, roots: &Value) -> Result<Vec<TableRef>, VmError> {
     let Value::Array(values) = roots else {
         return Err(fault("collection requires a packed root set"));
@@ -4698,6 +4725,10 @@ fn step_root_tables(host: &HostContext<'_>, roots: &Value) -> Result<Vec<TableRe
         return Err(fault("collection root limit exceeded"));
     }
     let heap = checked_heap(host)?;
+    if !heap.has_sweep_tail() {
+        heap.root_batch_fits(values.len())
+            .map_err(|_| fault("collection root limit exceeded"))?;
+    }
     let mut tables = Vec::with_capacity(values.len());
     for value in values.iter() {
         let table = checked_table(heap, value, "collection requires a live table root")?;

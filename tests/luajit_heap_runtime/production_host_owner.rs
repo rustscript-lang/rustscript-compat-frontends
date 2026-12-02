@@ -179,9 +179,12 @@ struct Code {
     call_instructions: Vec<u64>,
     /// Append the private allocation-safepoint constructor import.
     safepoint_import: bool,
-    /// Append the private source-step import. The fixture never combines the
-    /// two private imports, so the step index stays fixed at 21.
+    /// Append the private source-step import. When both private imports are
+    /// present the step takes index 22; alone it keeps index 21.
     step_import: bool,
+    /// Byte offsets of every emitted step-call import index, patched when the
+    /// program carries both private imports.
+    step_call_offsets: Vec<usize>,
 }
 
 impl Code {
@@ -259,16 +262,14 @@ impl Code {
 
     /// The private source-step import with its literal data argument and packed
     /// root packet. The call is left on the stack so a `Ret` returns its
-    /// boolean.
+    /// boolean. The import index is patched in `program` when the same fixture
+    /// also carries the allocation constructor.
     fn step(&mut self, data: Value, roots: &[u8]) -> usize {
-        assert!(
-            !self.safepoint_import,
-            "the step fixture does not combine the two private imports"
-        );
         self.step_import = true;
         self.constant(data);
         self.roots(roots);
         let position = self.call_ips.len();
+        self.step_call_offsets.push(self.bytes.len() + 1);
         self.call(STEP_IMPORT, 2);
         position
     }
@@ -283,6 +284,13 @@ impl Code {
 
     fn program(self, exact: bool) -> Program {
         let mut code = self.bytes;
+        if self.safepoint_import && self.step_import {
+            // The constructor keeps index 21; the step import lands after it.
+            for offset in &self.step_call_offsets {
+                let index = (STEP_IMPORT + 1).to_le_bytes();
+                code[*offset..*offset + 2].copy_from_slice(&index);
+            }
+        }
         code.push(OpCode::Ret as u8);
         let mut names: Vec<(&str, u8, ValueType)> = NAMES
             .iter()
@@ -327,6 +335,7 @@ impl Code {
             let main = crate::host_owner::catalog().unwrap();
             let private = crate::host_owner::allocation_safepoint_catalog().unwrap();
             let options = crate::host_owner::scheduler_option_catalog().unwrap();
+            let steps = crate::host_owner::scheduler_step_catalog().unwrap();
             program
                 .with_host_import_schemas(
                     names
@@ -337,12 +346,17 @@ impl Code {
                                 Some(function) => {
                                     HostImportSchema::from_function(&private, function)
                                 }
-                                None => {
-                                    let function = options
-                                        .function(name)
-                                        .expect("the private import is in an owner catalog");
-                                    HostImportSchema::from_function(&options, function)
-                                }
+                                None => match options.function(name) {
+                                    Some(function) => {
+                                        HostImportSchema::from_function(&options, function)
+                                    }
+                                    None => {
+                                        let function = steps
+                                            .function(name)
+                                            .expect("the private import is in an owner catalog");
+                                        HostImportSchema::from_function(&steps, function)
+                                    }
+                                },
                             },
                         })
                         .collect(),
@@ -5995,4 +6009,185 @@ fn scheduler_step_continues_a_published_tail() {
         "the record settles exactly as an ordinary completion: {settled:?}"
     );
     assert_eq!(settled.debt, 0, "completion clears debt: {settled:?}");
+}
+
+/// The automatic pulse steps aside while a source step's batch is committed.
+///
+/// A source step with a tiny ceiling accepts its root packet and parks mid-mark.
+/// Raising the budget and restarting makes the next sealed allocation due; the
+/// pulse must not advance that mark, because the freshly allocated result table
+/// was never offered to it and publishing would let the close/free path treat
+/// the result as garbage. The skipped pulse keeps the batch, the mark and the
+/// pending trigger untouched, and only the explicit `collect` discards the
+/// batch and reports one completion.
+#[test]
+fn scheduler_auto_pulse_skips_a_committed_batch() {
+    let mut code = Code::default();
+    for local in 0..16u8 {
+        code.table(local);
+    }
+    for local in 0..15u8 {
+        code.table_edge(local, Value::string("next"), local + 1);
+    }
+    let step = code.step(Value::Float(0.0), &[0]);
+    let step_instruction = code.call_instructions[step];
+    let allocation = code.safepoint(17, &[0]);
+    let alloc_ip = code.call_ips[allocation];
+    let alloc_instruction = code.call_instructions[allocation];
+    assert!(step_instruction < alloc_instruction);
+    code.edge(17, Value::Float(1.0), Value::Float(7.0));
+    let program = code.program(true);
+
+    // A short stepmul configured before the run reaches Roots (so the source
+    // step commits its root packet) but cannot finish the sixteen-slot Gray
+    // walk; the fuel budget stops immediately before the sealed allocation, so
+    // no automatic pulse has run yet.
+    let mut paused = None;
+    for candidate in [
+        alloc_instruction,
+        alloc_instruction.saturating_sub(1),
+        alloc_instruction + 1,
+        alloc_instruction.saturating_sub(2),
+        alloc_instruction + 2,
+    ] {
+        let mut vm = bind(program.clone(), Collection::Enabled);
+        gc_apply(&mut vm, "setstepmul", 2.0);
+        vm.set_fuel_check_interval(1)
+            .expect("one-instruction fuel checks");
+        vm.set_fuel(candidate);
+        let status = vm.run().expect("run to the sealed allocation");
+        if status == VmStatus::Yielded && vm.ip() == alloc_ip {
+            paused = Some(vm);
+            break;
+        }
+    }
+    let mut vm = paused.expect("no fuel budget paused before the sealed allocation");
+
+    assert!(
+        heap::with_heap(&mut vm.host_context(), |heap| Ok(
+            heap.scheduler_batch_committed()
+        ))
+        .expect("batch flag"),
+        "the source step committed its root packet"
+    );
+    let mark = heap::saved_mark_query(&vm.host_context());
+    assert!(mark.is_some(), "the source step parked a real mark");
+    assert_eq!(
+        heap_stats(&mut vm).collections,
+        0,
+        "the parked step did not complete a cycle"
+    );
+
+    // Raise the budget and restart so the very next sealed allocation is due.
+    gc_apply(&mut vm, "setstepmul", 0.0);
+    gc_apply(&mut vm, "restart", 0.0);
+    let record = scheduler_record(&mut vm);
+    run_one_safepoint(&mut vm);
+
+    assert!(
+        saved_tail(&mut vm).is_none(),
+        "the automatic pulse neither advanced nor published the committed batch"
+    );
+    assert_eq!(
+        heap_stats(&mut vm).collections,
+        0,
+        "the skipped pulse completes no cycle"
+    );
+    assert!(
+        heap::with_heap(&mut vm.host_context(), |heap| Ok(
+            heap.scheduler_batch_committed()
+        ))
+        .expect("batch after the allocation"),
+        "the committed batch is still parked"
+    );
+    assert_eq!(
+        heap::saved_mark_query(&vm.host_context()),
+        mark,
+        "the skipped pulse touches no mark"
+    );
+    assert_eq!(
+        scheduler_record(&mut vm),
+        record,
+        "the skipped pulse leaves threshold, debt, estimate and total alone"
+    );
+    assert_eq!(
+        safepoint_progress(&mut vm),
+        1,
+        "the skipped pulse keeps the pending trigger"
+    );
+    // The fuel budget stops right after the call, before its Stloc, so the
+    // issued result is still the guest stack top.
+    let result_value = vm
+        .stack()
+        .last()
+        .cloned()
+        .expect("the allocation result is on the guest stack");
+    let result = table_of_value(&mut vm, &result_value);
+    assert!(
+        heap::with_heap(&mut vm.host_context(), |heap| Ok(
+            heap.slot_is_live(result.slot())
+        ))
+        .expect("result slot"),
+        "the freshly allocated result table is still live"
+    );
+
+    // Only the explicit collect may discard the batch; it completes once.
+    assert_eq!(
+        gc_option(&mut vm, Some(Value::string("collect")), None).expect("collect"),
+        Value::Float(0.0)
+    );
+    assert_eq!(
+        heap_stats(&mut vm).collections,
+        1,
+        "the collect reports exactly one completion"
+    );
+    assert_eq!(
+        heap::saved_mark_query(&vm.host_context()),
+        None,
+        "the collect discarded the parked batch"
+    );
+    assert!(
+        !heap::with_heap(&mut vm.host_context(), |heap| Ok(
+            heap.scheduler_batch_committed()
+        ))
+        .expect("batch after collect"),
+        "no committed batch survives the collect"
+    );
+
+    // --- the frame occupancy preflight runs before any record write ---
+    // One fresh issued table plus a frame that occupies every root slot: the
+    // no-tail step owes that occupancy plus its packet, so it is refused before
+    // the threshold write, the debt commit or a mark open.
+    let root_value = {
+        let mut host = vm.host_context();
+        heap::publish_guest(&mut host).expect("one fresh issued table")
+    };
+    let root = table_of_value(&mut vm, &root_value);
+    root_graph(&mut vm, &[root], 16);
+    let record = scheduler_record(&mut vm);
+    let mark = heap::saved_mark_query(&vm.host_context());
+    let error = {
+        let mut host = vm.host_context();
+        crate::host_owner::collectgarbage_option(
+            &mut host,
+            Some(&Value::string("step")),
+            Some(&Value::Float(400.0)),
+            &[root],
+        )
+    }
+    .expect_err("an occupied root frame refuses the step");
+    assert!(
+        matches!(&error, VmError::HostError(message) if message.contains("root capacity") || message.contains("root limit")),
+        "the refusal names the root capacity: {error:?}"
+    );
+    assert_eq!(
+        scheduler_record(&mut vm),
+        record,
+        "the occupancy refusal writes no threshold or debt"
+    );
+    assert_eq!(
+        heap::saved_mark_query(&vm.host_context()),
+        mark,
+        "the occupancy refusal opens no mark"
+    );
 }
