@@ -864,6 +864,70 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
     machine
 }
 
+/// Run a managed-roots probe to its terminal status.
+///
+/// The roots probes extend the realm and force a collection on every
+/// allocation, so the shared 10 000 000 unit budget used by `probe_vm` is
+/// exhausted before these scripts can halt. Continue the suspended
+/// interpreter exactly once with a bounded credit; a second suspension is a
+/// failure, never a reason to loop.
+fn run_root_probe_with_resume(
+    machine: &mut vm::Vm,
+    source: &str,
+    stage: &str,
+) -> vm::VmResult<vm::VmStatus> {
+    const RESUME_FUEL: u64 = 90_000_000;
+    let initial = machine.get_fuel();
+    let first = machine.run();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "SLOPPY113_FUEL stage={stage} source={source:?} first={first:?} reason={reason:?} \
+         initial={initial:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+    assert!(
+        matches!(&first, Ok(vm::VmStatus::Yielded)),
+        "managed root probe did not suspend on fuel: stage={stage} source={source:?} \
+         first={first:?} reason={reason:?}"
+    );
+    assert_eq!(
+        reason,
+        Some(vm::VmYieldReason::Fuel),
+        "managed root probe suspended for a non-fuel reason: stage={stage} source={source:?} \
+         reason={reason:?} remaining={:?}",
+        machine.get_fuel()
+    );
+    assert_eq!(
+        machine.get_fuel(),
+        Some(0),
+        "managed root probe suspended without exhausting its budget: stage={stage} \
+         source={source:?} remaining={:?}",
+        machine.get_fuel()
+    );
+
+    // Exactly one bounded credit; the terminal status must be Halted.
+    machine
+        .add_fuel(RESUME_FUEL)
+        .expect("bounded managed root probe fuel credit");
+    let resumed = machine.run();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "SLOPPY113_FUEL stage={stage} source={source:?} credit={RESUME_FUEL} \
+         resumed={resumed:?} reason={reason:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+    assert_eq!(
+        resumed.as_ref().ok(),
+        Some(&vm::VmStatus::Halted),
+        "managed root probe did not halt after its only fuel credit: stage={stage} \
+         source={source:?} resumed={resumed:?} reason={reason:?} remaining={:?}",
+        machine.get_fuel()
+    );
+    resumed
+}
+
 fn managed(source: &str, observer: &'static RootsObserver) {
     let source = source.to_owned();
     let string = observer.string;
@@ -871,7 +935,7 @@ fn managed(source: &str, observer: &'static RootsObserver) {
         .stack_size(33_554_432)
         .spawn(move || {
             let mut machine = probe_vm(&source, observer, "sloppy113-roots");
-            let status = machine.run();
+            let status = run_root_probe_with_resume(&mut machine, &source, "sloppy113-roots");
             eprintln!(
                 "SLOPPY113_MANAGED_VM source={source:?} status={status:?} yield={:?} fuel={:?} stack={:?}",
                 machine.last_yield_reason(),
@@ -959,7 +1023,10 @@ fn sloppy_number113_throw_collection() {
                     ..Default::default()
                 });
             let mut machine = probe_vm(source, &*OBSERVER, "javascript-es5-arity-observe");
-            assert_eq!(machine.run().unwrap(), vm::VmStatus::Halted);
+            assert_eq!(
+                run_root_probe_with_resume(&mut machine, source, "sloppy113-arity").unwrap(),
+                vm::VmStatus::Halted
+            );
             assert_eq!(
                 (machine.aot_exec_count(), machine.jit_native_exec_count()),
                 (0, 0)
