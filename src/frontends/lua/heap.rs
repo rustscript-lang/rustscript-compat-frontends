@@ -901,11 +901,13 @@ pub fn scheduler_finish_mark_for_test(
 /// node or Core token exists. Only a published slot, typed token and issued
 /// carrier accrue committed progress. The automatic scheduler check runs only
 /// after that commit, only when due and when the small-graph preflight admits
-/// one pulse. A pre-existing tail, a graph above the slot/edge bound, or no
-/// direct edge record leaves the allocation committed without a pulse and
-/// keeps the pending trigger. Pulse errors after commit are reported as
-/// [`HeapError::SafepointPulseFailed`] and never roll the table, its token, or
-/// any already-published weak edge back.
+/// one pulse. An ordinary parked tail admits a late table without running a
+/// scheduler decision. Its fixed dead list does not include the result, and
+/// subsequent collections see it through their own root packets. A private
+/// finalizer tail refuses the allocation. A graph above the slot/edge bound
+/// or no direct edge room also keeps the pending trigger. Pulse errors after
+/// commit are reported as [`HeapError::SafepointPulseFailed`] and never roll
+/// the table, its token, or any already-published weak edge back.
 pub(crate) fn publish_at_allocation_safepoint(
     host: &mut HostContext,
     roots: &[TableRef],
@@ -913,7 +915,24 @@ pub(crate) fn publish_at_allocation_safepoint(
     if host.scope_state::<LuaHeap>().is_none() {
         return publish_guest(host);
     }
-    with_heap(host, |heap| heap.safepoint_roots_fit(roots))?;
+    let tail = with_heap(host, |heap| {
+        heap.safepoint_roots_fit(roots)?;
+        Ok(heap.sweep_tail_origin())
+    })?;
+    match tail {
+        Some(table::TailOrigin::Ordinary) => {
+            let value = publish_late_guest(host)?;
+            // The packet was admitted including the result position, but no
+            // new mark takes the packet while this published tail is parked.
+            with_heap(host, |heap| {
+                heap.note_safepoint_commit(false);
+                Ok(())
+            })?;
+            return Ok(value);
+        }
+        Some(table::TailOrigin::Finalizer) => return Err(HeapError::SweepPending),
+        None => {}
+    }
 
     let (table, raw) = publish_table(host)?;
     let value = match with_heap(host, |heap| heap.issue_carrier(table)) {

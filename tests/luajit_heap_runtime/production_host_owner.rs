@@ -6747,6 +6747,124 @@ fn scheduler_late_allocation_control_without_a_tail() {
     fixture.collect_and_check(&value, rooted, unrooted);
 }
 
+/// The first safepoint publishes from [3, 6] and its own result (7). Pause
+/// with that tail still parked and the second safepoint's packet staged.
+fn before_safepoint_over_tail(keep_result: bool) -> (Vm, usize) {
+    let mut code = strong_and_weak_graph();
+    code.table(6);
+    code.safepoint(7, &[3, 6]);
+    let allocation = code.safepoint(8, &[3, 6, 7]);
+    let collect_packet_ip = code.bytes.len();
+    let roots: &[u8] = if keep_result {
+        &[3, 6, 7, 8]
+    } else {
+        &[3, 6, 7]
+    };
+    code.roots(roots);
+    code.host(COLLECT);
+    code.ignore();
+    let fuel = code.call_instructions[allocation];
+    let ip = code.call_ips[allocation];
+    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+    let tail = saved_tail(&mut vm).expect("the first safepoint parks a tail");
+    assert_eq!(tail.phase, SavedTailPhase::Release);
+    assert_eq!((tail.cursor, tail.dead_len), (0, 4));
+    (vm, collect_packet_ip)
+}
+
+fn allocate_at_parked_safepoint(vm: &mut Vm, collect_packet_ip: usize) -> Value {
+    vm.set_fuel(2);
+    assert_eq!(
+        vm.run().expect("the second safepoint must admit a table"),
+        VmStatus::Yielded
+    );
+    assert_eq!(vm.ip(), collect_packet_ip, "pause before the fresh packet");
+    vm.locals()[8].clone()
+}
+
+#[test]
+fn scheduler_safepoint_table_allocation_survives_a_parked_tail() {
+    for keep_result in [true, false] {
+        let (mut vm, collect_packet_ip) = before_safepoint_over_tail(keep_result);
+        let first_dead = table_local(&mut vm, 0);
+        let orphan = table_local(&mut vm, 5);
+        assert!(table_alive(&mut vm, orphan));
+        assert!(!weak_orphan_present(&mut vm));
+        assert!(matches!(resume_tail(&mut vm, 1), PublishedResume::Paused));
+        assert!(!table_alive(&mut vm, first_dead));
+
+        let value = allocate_at_parked_safepoint(&mut vm, collect_packet_ip);
+        let table = table_of_value(&mut vm, &value);
+        assert_eq!(table.slot(), first_dead.slot());
+        assert_ne!(table.generation(), first_dead.generation());
+        assert!(!saved_tail_releases(&mut vm, table));
+        let raw = heap::with_heap(&mut vm.host_context(), |heap| heap.published_token(table))
+            .expect("issued result has a bound token");
+        let handle = ResourceHandle::from_raw(raw).expect("valid Core handle");
+
+        let report =
+            heap::finish_parked_tail(&mut vm.host_context()).expect("finish just the tail");
+        assert_eq!((report.marked_nodes, report.live_nodes), (4, 5));
+        assert_eq!(heap_stats(&mut vm).collections, 1);
+        assert!(!table_alive(&mut vm, orphan));
+        assert_eq!(table_of_value(&mut vm, &value), table);
+        assert!(
+            vm.host_context()
+                .borrow_resource_with_key::<LuaTableResource>(handle, &LuaTableResource::key())
+                .is_ok()
+        );
+
+        vm.set_fuel(1_000);
+        assert_eq!(
+            vm.run().expect("collect from the fresh packet"),
+            VmStatus::Halted
+        );
+        assert_eq!(heap_stats(&mut vm).collections, 2);
+        assert_eq!(table_alive(&mut vm, table), keep_result);
+        if keep_result {
+            assert_eq!(table_of_value(&mut vm, &value), table);
+        }
+        assert!(!weak_orphan_present(&mut vm));
+        let meter = heap::copy_scan_meter(&mut vm.host_context()).expect("weak clear meter");
+        assert_eq!(
+            meter.weak_values_cleared, 2,
+            "only `a` and `orphan` cleared"
+        );
+    }
+}
+
+#[test]
+fn scheduler_safepoint_table_allocation_does_not_advance_the_parked_cycle() {
+    let (mut vm, collect_packet_ip) = before_safepoint_over_tail(true);
+    let orphan = table_local(&mut vm, 5);
+    let (tail, stats, record, frame) = tail_contract(&mut vm);
+    let resources = vm.host_context().resource_count();
+    let progress = safepoint_progress(&mut vm);
+    let meter = heap::copy_scan_meter(&mut vm.host_context()).expect("publication meter");
+
+    let value = allocate_at_parked_safepoint(&mut vm, collect_packet_ip);
+    let table = table_of_value(&mut vm, &value);
+    assert_eq!(
+        table.slot(),
+        stats.node_slots,
+        "a new slot, with no released prefix"
+    );
+    assert_eq!(vm.host_context().resource_count(), resources + 1);
+    assert_eq!(safepoint_progress(&mut vm), progress + 1);
+    let (after_tail, after_stats, after_record, after_frame) = tail_contract(&mut vm);
+    assert_eq!(after_tail, tail);
+    assert_eq!(after_stats.collections, stats.collections);
+    assert_eq!(after_stats.last_marked, stats.last_marked);
+    assert_eq!(after_stats.live_roots, stats.live_roots);
+    assert_eq!(after_frame, frame);
+    assert_eq!(after_record, record);
+    assert_eq!(
+        heap::copy_scan_meter(&mut vm.host_context()).unwrap(),
+        meter
+    );
+    assert!(table_alive(&mut vm, orphan), "Release did not advance");
+}
+
 #[test]
 fn scheduler_late_allocation_rolls_back_a_full_resource_table() {
     let mut fixture = before_ordinary_allocations(true);
@@ -7541,6 +7659,37 @@ fn scheduler_late_allocation_refuses_a_private_finalizer_tail() {
     assert_eq!(host.resource_count(), resources);
     assert_eq!(heap::pending_finalizer_count(&mut host).expect("queue"), 1);
     assert_eq!(publication.observe(&host).expect("original handoff"), 1);
+}
+
+#[test]
+fn scheduler_safepoint_table_allocation_refuses_a_private_finalizer_tail() {
+    let mut code = Code::default();
+    code.table(0);
+    code.safepoint(1, &[0]);
+    let (mut vm, publication) = park_private_finalizer_tail(code);
+    let before = tail_contract(&mut vm);
+    let progress = safepoint_progress(&mut vm);
+    let resources = vm.host_context().resource_count();
+    let meter = heap::copy_scan_meter(&mut vm.host_context()).expect("publication meter");
+    let dest = vm.locals()[1].clone();
+
+    vm.set_fuel(1_000);
+    assert_host_fault(&mut vm, "lua sweep is still pending");
+    assert_eq!(tail_contract(&mut vm), before);
+    assert_eq!(safepoint_progress(&mut vm), progress);
+    assert_eq!(vm.locals()[1], dest);
+    let mut host = vm.host_context();
+    assert_eq!(host.resource_count(), resources);
+    assert_eq!(heap::copy_scan_meter(&mut host).unwrap(), meter);
+    assert_eq!(heap::pending_finalizer_count(&mut host).expect("queue"), 1);
+    assert_eq!(publication.observe(&host).expect("original handoff"), 1);
+    assert!(matches!(
+        heap::resume_published_sweep(&mut host, u64::MAX).expect("handoff resume"),
+        PublishedResume::Completed(_)
+    ));
+    publication
+        .take_into_new_roots(&mut host)
+        .expect("the original handoff takes the published head");
 }
 
 #[test]
