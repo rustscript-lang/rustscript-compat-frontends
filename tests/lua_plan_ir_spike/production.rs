@@ -4112,10 +4112,10 @@ fn strict_source_first_write_over_a_parked_tail() {
         ));
     }
 
-    // Choose the first step budget that publishes. Stop after the explicit
+    // Choose a step budget that leaves a saved tail. Stop after the explicit
     // step to isolate admission and the immediate write from a due pulse.
     let (mut low, mut high) = (1u32, 120u32);
-    let mut first_publication = None;
+    let mut parked = None;
     while low <= high {
         let mul = low + (high - low) / 2;
         let source = format!(
@@ -4144,17 +4144,19 @@ fn strict_source_first_write_over_a_parked_tail() {
         crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled).unwrap();
         vm.set_fuel_check_interval(1).unwrap();
         run_to(&mut vm, alloc_ip, code.len() + 2);
-        let published = heap::saved_sweep_tail(&mut vm.host_context()).unwrap()
-            || heap::stats(&mut vm.host_context()).unwrap().collections > 0;
-        if published {
-            first_publication = Some((vm, write_ip));
+        let mut host = vm.host_context();
+        if heap::saved_sweep_tail(&mut host).unwrap() {
+            parked = Some((vm, write_ip));
+            high = mul - 1;
+        } else if heap::stats(&mut host).unwrap().collections != 0 {
+            // This budget finished the cycle; search lower without accepting it.
             high = mul - 1;
         } else {
             low = mul + 1;
         }
     }
 
-    let (mut vm, write_ip) = first_publication.expect("a source step publishes the tail");
+    let (mut vm, write_ip) = parked.expect("a source step leaves a parked tail");
     let tail = heap::saved_tail_state(&mut vm.host_context())
         .unwrap()
         .expect("parked tail");

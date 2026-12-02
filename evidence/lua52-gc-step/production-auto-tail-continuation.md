@@ -2,7 +2,7 @@
 
 **Execution base:** `55a160a` (integration head). The design was drafted at `e92d5b8`; the execution base also contains the parked-tail allocation and collection regressions, and the finalizer threshold bracket. Preserve the existing `scheduler_due` gate, including automatic suppression while a finalizer callback bracket is open. Ordinary and private finalizer tails remain distinct.
 
-**Integrated contract:** See [safepoint table admission](production-safepoint-table-over-tail.md) for the common allocation and first-write rules. The two slices share the nine exact selectors in `argv-merge.json`. No Core, Cargo, catalog, planner, or emitter change.
+**Integrated contract:** See [safepoint table admission](production-safepoint-table-over-tail.md) for the common allocation and first-write rules. No Core, Cargo, catalog, planner, or emitter change.
 
 The scheduler's automatic check runs only at the sealed allocation point. At the base it refused whenever a published tail existed, so a low-`stepmul` step could park a tail until an explicit `step` or `collect`. The integrated pulse can continue an ordinary tail within its own budget, as it can advance a mark when no tail exists.
 
