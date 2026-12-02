@@ -484,17 +484,36 @@ fn strict_heap_count_preserves_mode_and_context_refusals() {
         },
     ));
     for (source, expected) in [
-        ("collectgarbage(1)", "non-literal collectgarbage mode"),
-        ("collectgarbage('restart')", "collectgarbage mode"),
-        ("return collectgarbage('restart')", "collectgarbage mode"),
+        (
+            "collectgarbage(1)",
+            PlanErrorKind::UnsupportedCall {
+                shape: "non-literal collectgarbage mode",
+            },
+        ),
+        (
+            // `step` is a real Lua option, but the strict source form admits
+            // only the scheduler leases: step stays helper-only.
+            "collectgarbage('step')",
+            PlanErrorKind::UnsupportedCall {
+                shape: "collectgarbage mode",
+            },
+        ),
+        (
+            "collectgarbage('restart', -1)",
+            PlanErrorKind::UnsupportedCall {
+                shape: "negative collectgarbage argument",
+            },
+        ),
+        (
+            // `restart` plans as a scheduler option statement; its result is
+            // never a value, so a terminal return cannot carry it.
+            "return collectgarbage('restart')",
+            PlanErrorKind::UnsupportedExpression {
+                shape: "call not admitted as a return value",
+            },
+        ),
     ] {
-        assert!(
-            matches!(
-                super::plan_error(source).kind,
-                PlanErrorKind::UnsupportedCall { shape } if shape == expected
-            ),
-            "{source}"
-        );
+        assert_eq!(super::plan_error(source).kind, expected, "{source}");
     }
     for mode in ["'count'", "'restart'", "1", ""] {
         let source = format!("local collectgarbage = {{}}\nreturn collectgarbage({mode})");
@@ -3178,6 +3197,21 @@ fn strict_scheduler_source_options_reach_the_same_engine() {
         "the restored pulse publishes and saves its Release tail"
     );
     assert_ne!(scheduler(&mut restarted).threshold, crate::heap::LJ_MAX_MEM);
+
+    // --- restart: the absent data argument is the zero the spec defaults ---
+    let mut restarted_absent = run(
+        &source("do\n  collectgarbage('stop')\nend\ndo\n  collectgarbage('restart')\nend\n"),
+        OPTION_ABSENT,
+        1,
+    );
+    assert!(
+        !orphan_present(&mut restarted_absent),
+        "restart with no data restores the due pulse and publishes the weak clear"
+    );
+    assert_ne!(
+        scheduler(&mut restarted_absent).threshold,
+        crate::heap::LJ_MAX_MEM
+    );
 
     // --- setpause: the stored value is the new pause ----------------------
     let mut paused = run(
