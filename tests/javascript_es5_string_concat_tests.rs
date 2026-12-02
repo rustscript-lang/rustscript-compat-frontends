@@ -584,10 +584,28 @@ fn add(a: vm::Expr, b: vm::Expr) -> vm::Expr {
 fn eq(a: vm::Expr, b: vm::Expr) -> vm::Expr {
     vm::Expr::Eq(Box::new(num(a)), Box::new(num(b)))
 }
+
+// `src/javascript/heap.rs` owns the node-kind and string header constants as
+// `pub(super)` items, so this integration test cannot import them. Mirror the
+// two the fatal string gate reasons about, keeping the header arithmetic
+// explicit so a bare 131 is never mistaken for a string unit count.
+const KIND_STRING: i64 = 2;
+const STRING_HEADER_CELLS: i64 = 3;
+/// The long literals left in unreached operands by the abrupt subjects:
+/// 128 and 129 UTF-16 units become STRING_HEADER_CELLS + units = 131 and 132.
+const SKIPPED_STRING_UNITS: [i64; 2] = [128, 129];
+/// Synthetic debug line carried by the injected `node_begin` gate. The gate
+/// is identified by its assert call boundary plus this marker, never by an
+/// absolute ip or a source line.
+const STRING_GATE_FATAL_LINE: u32 = 9_202;
+
 fn check(e: vm::Expr) -> vm::Stmt {
+    check_at(e, 1)
+}
+fn check_at(e: vm::Expr, line: u32) -> vm::Stmt {
     vm::Stmt::Expr {
         expr: call(vm::BuiltinFunction::Assert.call_index(), vec![e]),
-        line: 1,
+        line,
     }
 }
 fn let_(i: u16, t: vm::TypeSchema, e: vm::Expr) -> vm::Stmt {
@@ -615,6 +633,12 @@ fn fresh(ir: &mut vm::FrontendIr) -> u16 {
 struct RootObserver {
     corruption: u8,
     abrupt: bool,
+    /// Install only `node_begin`'s long-string gate, leaving the
+    /// `__compat_es5_string_concat` entry assert out. The negative control
+    /// uses a single reachable literal, whose program never emits the concat
+    /// helper, so the observer must not require it. Every abrupt subject in
+    /// the skip tests still installs both gates.
+    string_gate_only: bool,
 }
 impl vm::SourcePlugin for RootObserver {
     fn descriptor(&self) -> vm::SourceFrontendDescriptor {
@@ -634,8 +658,56 @@ impl vm::SourcePlugin for RootObserver {
             ..Default::default()
         };
         let mut ir = vm::SourcePlugin::parse_source(&output, source, context)?;
-        let concat = helper(&ir, "__compat_es5_string_concat");
         let begin = helper(&ir, "__compat_es5_node_begin");
+        if self.abrupt {
+            if !self.string_gate_only {
+                let concat = helper(&ir, "__compat_es5_string_concat");
+                ir.function_impls
+                    .get_mut(&concat)
+                    .unwrap()
+                    .body_stmts
+                    .insert(0, check(E::Bool(false)));
+            }
+            // `__compat_es5_node_begin` is (carrier, count, kind). A cell
+            // count alone cannot name a string: intrinsic bootstrap
+            // legitimately asks node_begin for a 131-cell plain Object
+            // (kind 3), while a 128-unit literal asks for the same 131 cells
+            // as a String (kind 2). Both arguments must agree before the
+            // gate refuses, so only the two skipped long string literals
+            // turn fatal.
+            let count = ir.function_impls[&begin].param_slots[1];
+            let kind = ir.function_impls[&begin].param_slots[2];
+            let long_string_cells = E::Or(
+                Box::new(eq(
+                    E::Var(count),
+                    E::Int(STRING_HEADER_CELLS + SKIPPED_STRING_UNITS[0]),
+                )),
+                Box::new(eq(
+                    E::Var(count),
+                    E::Int(STRING_HEADER_CELLS + SKIPPED_STRING_UNITS[1]),
+                )),
+            );
+            ir.function_impls
+                .get_mut(&begin)
+                .unwrap()
+                .body_stmts
+                .insert(
+                    0,
+                    check_at(
+                        E::Not(Box::new(E::And(
+                            Box::new(eq(E::Var(kind), E::Int(KIND_STRING))),
+                            Box::new(long_string_cells),
+                        ))),
+                        STRING_GATE_FATAL_LINE,
+                    ),
+                );
+            eprintln!(
+                "CONCAT117_ABRUPT_OBSERVER source={source:?} helper_entry_fatal={} string_kind={KIND_STRING} skipped_string_cells=[131,132] allocation_entry_fatal=true",
+                !self.string_gate_only
+            );
+            return Ok(ir);
+        }
+        let concat = helper(&ir, "__compat_es5_string_concat");
         let to = helper(&ir, "__compat_es5_managed_to_units");
         let from = helper(&ir, "__compat_es5_units_to_managed");
         let leave = helper(&ir, "__compat_es5_root_leave");
@@ -644,29 +716,7 @@ impl vm::SourcePlugin for RootObserver {
         let read = helper(&ir, "__compat_ref_read");
         let write = helper(&ir, "__compat_ref_write");
         let decode = helper(&ir, "__compat_es5_decode_int");
-        if self.abrupt {
-            ir.function_impls
-                .get_mut(&concat)
-                .unwrap()
-                .body_stmts
-                .insert(0, check(E::Bool(false)));
-            let size = ir.function_impls[&begin].param_slots[1];
-            ir.function_impls
-                .get_mut(&begin)
-                .unwrap()
-                .body_stmts
-                .insert(
-                    0,
-                    check(E::And(
-                        Box::new(E::Not(Box::new(eq(E::Var(size), E::Int(131))))),
-                        Box::new(E::Not(Box::new(eq(E::Var(size), E::Int(132))))),
-                    )),
-                );
-            eprintln!(
-                "CONCAT117_ABRUPT_OBSERVER source={source:?} helper_entry_fatal=true skipped_literal_sizes=[131,132] allocation_entry_fatal=true"
-            );
-            return Ok(ir);
-        }
+
         let params = ir.function_impls[&concat].param_slots.clone();
         let (c, l, r, caller, entry) = (params[0], params[1], params[2], params[3], params[4]);
         let top = fresh(&mut ir);
@@ -894,6 +944,7 @@ fn concat117_private_roots_caller_publication_gc() {
     static OBS: RootObserver = RootObserver {
         corruption: 0,
         abrupt: false,
+        string_gate_only: false,
     };
     let source = r#"function f(){'use strict';return 'A\0\uD800'+'\uDC00\uDC00';}var s=f();var t='X'+'Y';s;"#;
     roots(source, &OBS, true);
@@ -905,14 +956,17 @@ fn concat117_malformed_bridge_controls() {
         RootObserver {
             corruption: 1,
             abrupt: false,
+            string_gate_only: false,
         },
         RootObserver {
             corruption: 2,
             abrupt: false,
+            string_gate_only: false,
         },
         RootObserver {
             corruption: 3,
             abrupt: false,
+            string_gate_only: false,
         },
     ];
     for observer in &BAD {
@@ -924,6 +978,7 @@ fn concat117_abrupt_no_helper_no_skipped_allocation() {
     static OBS: RootObserver = RootObserver {
         corruption: 0,
         abrupt: true,
+        string_gate_only: false,
     };
     for source in [
         "function fail(){throw 'left';}var n=0;var ok=false;try{(fail(),'LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL')+(n=99,'RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR');}catch(e){ok=e==='left';}finally{n=n===0?1:99;}ok&&n===1;",
@@ -931,6 +986,127 @@ fn concat117_abrupt_no_helper_no_skipped_allocation() {
     ] {
         roots(source, &OBS, true);
         oracle(source, serde_json::json!({"kind":"boolean","value":true}));
+    }
+}
+
+/// The negative control starts from the fixed 10_000_000 probe budget. A
+/// forced-GC bootstrap can exhaust it before the reachable literal is
+/// lowered, so one 90_000_000 credit keeps the same suspended interpreter
+/// alive. Any non-fuel stop (including the expected gate failure) is returned
+/// unchanged and never retried.
+fn gate_probe(machine: &mut vm::Vm, tag: &str, source: &str) -> vm::VmResult<vm::VmStatus> {
+    const RESUME_FUEL: u64 = 90_000_000;
+    let first = machine.run();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "CONCAT117_GATE_STOP tag={tag} source={source:?} first={first:?} reason={reason:?} remaining={:?} ip={} frames={:?}",
+        machine.get_fuel(),
+        machine.ip(),
+        machine.execution_frames()
+    );
+    if !(matches!(&first, Ok(vm::VmStatus::Yielded)) && reason == Some(vm::VmYieldReason::Fuel)) {
+        return first;
+    }
+    machine
+        .add_fuel(RESUME_FUEL)
+        .expect("single bounded gate-probe fuel credit");
+    let resumed = machine.run();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "CONCAT117_GATE_RESUME tag={tag} source={source:?} credit={RESUME_FUEL} resumed={resumed:?} reason={reason:?} remaining={:?} ip={} frames={:?}",
+        machine.get_fuel(),
+        machine.ip(),
+        machine.execution_frames()
+    );
+    assert!(
+        !matches!(&resumed, Ok(vm::VmStatus::Yielded)),
+        "gate probe yielded after its only fuel credit: tag={tag} reason={reason:?}"
+    );
+    resumed
+}
+
+/// Negative control for the repaired fatal string gate: each subject is a
+/// single, normally reachable long string literal whose length is read at
+/// once, so the disabled concat entry assert and the other private concat
+/// helpers are never reachable, and node_begin's string gate is the only
+/// injected fatal. The untouched ES5 path first proves the same literal is a
+/// legal 128/129-unit String allocation; the observer run must then fail at
+/// the gate, identified by the assert call boundary and its synthetic debug
+/// line rather than by an absolute ip or a source line.
+#[test]
+fn concat117_string_gate_still_rejects_reachable_long_literals() {
+    for units in SKIPPED_STRING_UNITS {
+        let units = usize::try_from(units).unwrap();
+        let literal = "L".repeat(units);
+        // Passing the literal into a function and reading its length forces
+        // a real runtime String allocation; the Halt with the exact unit
+        // count proves the literal is not merely present in an unreached
+        // operand.
+        let source = format!("function f(x){{return x.length;}}f('{literal}');");
+        boxed(&source, 3, units as f64, false);
+        std::thread::Builder::new()
+            .stack_size(33_554_432)
+            .spawn(move || {
+                let observer = Box::leak(Box::new(RootObserver {
+                    corruption: 0,
+                    abrupt: true,
+                    string_gate_only: true,
+                }));
+                let mut machine = probe_vm(&source, observer, "concat117-root-observer");
+                let status = gate_probe(&mut machine, "string-gate", &source);
+                let error = format!(
+                    "{:?}",
+                    status.expect_err("the string gate must refuse the literal")
+                );
+                eprintln!(
+                    "CONCAT117_STRING_GATE units={units} source={source:?} error={error} ip={} frames={:?}",
+                    machine.ip(),
+                    machine.execution_frames()
+                );
+                assert!(
+                    error.contains("assertion failed") && !error.contains("Fuel"),
+                    "unexpected string-gate failure: {error}"
+                );
+                assert_eq!(
+                    (machine.aot_exec_count(), machine.jit_native_exec_count()),
+                    (0, 0)
+                );
+                // An Assert returns to the instruction after the 4-byte
+                // `Call import:u16 argc:u8`, so the failing call site is the
+                // return ip minus that operand width. Recognise it by the
+                // call boundary and the gate's synthetic line, never by the
+                // absolute number alone.
+                let call_ip = machine
+                    .ip()
+                    .checked_sub(4)
+                    .expect("assert call site precedes the failure ip");
+                let program = machine.program();
+                let code = &program.code;
+                assert_eq!(
+                    code[call_ip],
+                    vm::OpCode::Call as u8,
+                    "the gate must fail on a Call, not a data-check trap"
+                );
+                assert_eq!(
+                    u16::from_le_bytes([code[call_ip + 1], code[call_ip + 2]]),
+                    vm::BuiltinFunction::Assert.call_index(),
+                    "the failing call must target the Assert builtin"
+                );
+                assert_eq!(code[call_ip + 3], 1, "assert takes exactly one value");
+                let line = program
+                    .debug
+                    .as_ref()
+                    .expect("ES5 plugin sources carry a debug line table")
+                    .line_for_offset(call_ip);
+                assert_eq!(
+                    line,
+                    Some(STRING_GATE_FATAL_LINE),
+                    "the first failure must be the node_begin kind-and-count string gate, not another Assert"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
 
