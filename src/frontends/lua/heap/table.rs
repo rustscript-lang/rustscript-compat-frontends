@@ -340,6 +340,57 @@ impl fmt::Display for HeapError {
 pub const SAFEPOINT_GRAPH_SLOT_BOUND: u32 = 32;
 pub const SAFEPOINT_GRAPH_EDGE_BOUND: u32 = 32;
 
+/// GC64 `LJ_MAX_MEM` sentinel: a stopped scheduler stores this threshold.
+pub const LJ_MAX_MEM: u64 = 1 << 47;
+
+/// Upstream `GCSTEPSIZE`: the debt floor used by the post-loop threshold rule.
+pub const GCSTEPSIZE: u64 = 1024;
+
+/// Production scheduler record, one per VM scope.
+///
+/// `threshold == LJ_MAX_MEM` is the stopped state that `isrunning` observes;
+/// guest `stop` writes it and guest `restart` replaces it. `pause`, `stepmul`,
+/// `threshold`, `debt` and `estimate` follow the pinned GC64 arithmetic. The
+/// cached `logical_total` is the heap's fractional KiB meter, sampled at each
+/// scheduler decision so pause-scaling uses a stable reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchedulerState {
+    pub pause: u32,
+    pub stepmul: u32,
+    pub threshold: u64,
+    pub debt: u64,
+    pub estimate: u64,
+    pub logical_total: u64,
+}
+
+impl SchedulerState {
+    /// Documented upstream defaults. The initial threshold is `4*total`; a
+    /// freshly created scope has an empty heap, so that total is zero.
+    pub const fn fresh() -> Self {
+        Self {
+            pause: 200,
+            stepmul: 200,
+            // `4*total` at scope creation; the heap is empty, so total is 0.
+            threshold: 0,
+            debt: 0,
+            estimate: 0,
+            logical_total: 0,
+        }
+    }
+
+    /// True when the guest (or a finalizer callback) stopped this scheduler.
+    pub fn stopped(&self) -> bool {
+        self.threshold == LJ_MAX_MEM
+    }
+
+    /// `lim = 10*stepmul`, a `u32` product; a product that wraps to zero takes
+    /// the unlimited branch.
+    pub fn lim(&self) -> u64 {
+        let lim = self.stepmul.wrapping_mul(10);
+        if lim == 0 { LJ_MAX_MEM } else { u64::from(lim) }
+    }
+}
+
 /// Auditable work bound for one allocation-safepoint pulse.
 ///
 /// Every field is an O(1) counter read, not a graph walk. The physical slot
@@ -1314,6 +1365,15 @@ pub struct LuaHeap {
     /// Release/root continuation after a published sweep. Absent unless publish
     /// stopped with a dead slot. Done is not stored.
     sweep_tail: Option<sweep::SweepTail>,
+    /// Production scheduler record for this scope. See [`SchedulerState`].
+    scheduler: SchedulerState,
+    /// A finished mark whose close-plus-Owners interval has not run yet.
+    /// The interval cannot be split, so it is admitted as one unit.
+    scheduler_close: Option<MarkSnapshot>,
+    /// Thresholds saved by finalizer callbacks currently on the stack.
+    scheduler_finalizer_saved: Vec<u64>,
+    /// True once the currently saved mark accepted its borrowed root batch.
+    scheduler_batch_committed: bool,
     /// String and byte lengths stored in edge records. Not Vec capacity, not
     /// Core locals, and not a second scan of `edges`.
     payload_bytes: u64,
@@ -2121,6 +2181,10 @@ impl LuaHeap {
             mark: None,
             rescan_epoch: 0,
             sweep_tail: None,
+            scheduler: SchedulerState::fresh(),
+            scheduler_close: None,
+            scheduler_finalizer_saved: Vec::new(),
+            scheduler_batch_committed: false,
             payload_bytes: 0,
             pending_userdata: None,
             pending_finalizers: PendingQueue::default(),
@@ -4493,11 +4557,6 @@ impl LuaHeap {
         };
     }
 
-    /// True when this allocation would reach the armed threshold.
-    pub(crate) fn safepoint_due(&self, due_after: u64) -> bool {
-        self.safepoint_committed.saturating_add(1) >= due_after
-    }
-
     /// Direct slot and edge storage room for the first numeric record on a
     /// freshly allocated table during a published Release tail. Reads only the
     /// quota counters; it does not allocate, open a write, or resume the tail.
@@ -4577,7 +4636,182 @@ impl LuaHeap {
         Ok(bound)
     }
 
-    /// True when this top-frame slot can receive one automatic empty table.
+    /// The current scheduler record. A copy; reads no graph.
+    pub(crate) fn scheduler_state(&self) -> SchedulerState {
+        self.scheduler
+    }
+
+    /// Stores `pause` and returns the previous value.
+    pub(crate) fn scheduler_set_pause(&mut self, pause: u32) -> u32 {
+        let previous = self.scheduler.pause;
+        self.scheduler.pause = pause;
+        previous
+    }
+
+    /// Stores `stepmul` and returns the previous value.
+    pub(crate) fn scheduler_set_stepmul(&mut self, stepmul: u32) -> u32 {
+        let previous = self.scheduler.stepmul;
+        self.scheduler.stepmul = stepmul;
+        previous
+    }
+
+    /// Guest `stop`: the threshold sentinel, no other field changes.
+    pub(crate) fn scheduler_stop(&mut self) {
+        self.scheduler.threshold = LJ_MAX_MEM;
+    }
+
+    /// Guest `restart(data)`: a pause-scaled threshold only for `-1`,
+    /// otherwise the current total. Advances nothing.
+    pub(crate) fn scheduler_restart(&mut self, data: i32) {
+        let total = self.logical_bytes();
+        self.scheduler.threshold = if data == -1 {
+            (total / 100).saturating_mul(u64::from(self.scheduler.pause))
+        } else {
+            total
+        };
+        self.scheduler.logical_total = total;
+    }
+
+    /// Guest `step(data)`: the converted `int32` is sign-extended and shifted
+    /// left 10, then the threshold is `total - a` (or zero when `a > total`).
+    pub(crate) fn scheduler_step_threshold(&mut self, data: i32) {
+        let allowance = ((i64::from(data)) << 10) as u64;
+        let total = self.logical_bytes();
+        self.scheduler.threshold = if allowance <= total {
+            total - allowance
+        } else {
+            0
+        };
+        self.scheduler.logical_total = total;
+    }
+
+    /// Automatic due test: not stopped and `total > threshold`.
+    pub(crate) fn scheduler_due(&self) -> bool {
+        !self.scheduler.stopped() && self.logical_bytes() > self.scheduler.threshold
+    }
+
+    /// Guest `step` re-entry test: not stopped and `total >= threshold`.
+    pub(crate) fn scheduler_at_or_over_threshold(&self) -> bool {
+        !self.scheduler.stopped() && self.logical_bytes() >= self.scheduler.threshold
+    }
+
+    /// The debt the upstream pre-loop rule would produce for this state.
+    pub(crate) fn scheduler_next_debt(&self) -> u64 {
+        let total = self.logical_bytes();
+        if total > self.scheduler.threshold {
+            self.scheduler
+                .debt
+                .saturating_add(total - self.scheduler.threshold)
+        } else {
+            self.scheduler.debt
+        }
+    }
+
+    /// Commits the pre-loop debt only once a slice actually ran.
+    pub(crate) fn scheduler_commit_debt(&mut self, debt: u64) {
+        self.scheduler.debt = debt;
+        self.scheduler.logical_total = self.logical_bytes();
+    }
+
+    /// Upper bound of the indivisible close-plus-Owners interval: one visit
+    /// per physical slot and occupied edge record, plus one close per slot.
+    pub(crate) fn scheduler_close_bound(&self) -> u64 {
+        let slots = self.slots.len() as u64;
+        let edges = u64::from(self.occupied_edges);
+        slots
+            .saturating_add(edges)
+            .saturating_add(slots.saturating_mul(10))
+    }
+
+    /// One unit of the saved mark. The caller passes the borrowed root batch
+    /// until `scheduler_root_accepts` moves, then the empty slice. Returns the
+    /// finished snapshot without enumerating or closing tokens.
+    pub(super) fn scheduler_mark_step(
+        &mut self,
+        batch: &[Rooted],
+    ) -> Result<Option<MarkSnapshot>, HeapError> {
+        let accepts_before = self.scan.parked_root_batch_accepts;
+        let (_view, snapshot) = self.advance_saved_mark_with_root_batch(1, batch)?;
+        if self.scan.parked_root_batch_accepts != accepts_before {
+            self.scheduler_batch_committed = true;
+        }
+        if snapshot.is_some() {
+            self.scheduler_batch_committed = false;
+            self.scheduler.estimate = self.logical_bytes();
+            self.scheduler.logical_total = self.logical_bytes();
+        }
+        Ok(snapshot)
+    }
+
+    /// True once the saved mark accepted its borrowed root packet.
+    pub(crate) fn scheduler_batch_committed(&self) -> bool {
+        self.scheduler_batch_committed
+    }
+
+    /// True while a finished mark waits for its indivisible close interval.
+    pub(crate) fn scheduler_pending_close(&self) -> bool {
+        self.scheduler_close.is_some()
+    }
+
+    /// Stores a finished mark for the indivisible close interval.
+    pub(super) fn scheduler_store_close(&mut self, snapshot: MarkSnapshot) {
+        self.scheduler_close = Some(snapshot);
+    }
+
+    /// Takes the finished mark and runs the enumeration, so the caller can
+    /// close its tokens and publish Owners as one interval.
+    pub(super) fn scheduler_take_close(&mut self) -> Option<DoomedMark> {
+        let modes = self.scheduler_close.take()?;
+        Some(self.drain_pending_close(modes))
+    }
+
+    /// Upstream completion rule: `threshold = (estimate/100)*pause`, debt 0.
+    pub(crate) fn scheduler_complete_cycle(&mut self) {
+        let total = self.logical_bytes();
+        self.scheduler.estimate = total;
+        self.scheduler.threshold =
+            (self.scheduler.estimate / 100).saturating_mul(u64::from(self.scheduler.pause));
+        self.scheduler.debt = 0;
+        self.scheduler.logical_total = total;
+        self.scheduler_close = None;
+    }
+
+    /// Upstream post-loop rule. A zero-progress hard stop changes nothing.
+    pub(crate) fn scheduler_settle_pause(&mut self, progressed: bool) {
+        if !progressed {
+            return;
+        }
+        let total = self.logical_bytes();
+        if self.scheduler.debt < GCSTEPSIZE {
+            self.scheduler.threshold = total.saturating_add(GCSTEPSIZE);
+        } else {
+            self.scheduler.debt -= GCSTEPSIZE;
+            self.scheduler.threshold = total;
+        }
+        self.scheduler.logical_total = total;
+    }
+
+    /// A finalizer callback saves the outer threshold and stops the scheduler.
+    pub(crate) fn scheduler_enter_finalizer(&mut self) {
+        self.scheduler_finalizer_saved
+            .push(self.scheduler.threshold);
+        self.scheduler.threshold = LJ_MAX_MEM;
+        self.scheduler.logical_total = self.logical_bytes();
+    }
+
+    /// Restores the saved outer threshold on normal return and on a throw.
+    /// `pause` and `stepmul` written inside the callback are left in place.
+    pub(crate) fn scheduler_leave_finalizer(&mut self) -> Result<(), HeapError> {
+        let saved = self
+            .scheduler_finalizer_saved
+            .pop()
+            .ok_or_else(|| HeapError::Scope("finalizer callback scope is not open".to_string()))?;
+        self.scheduler.threshold = saved;
+        self.scheduler.logical_total = self.logical_bytes();
+        Ok(())
+    }
+
+    /// True while this top-frame slot can receive one automatic empty table.
     ///
     /// Release must already have visited a dead slot and left a suffix. The
     /// slot must be the current top frame's empty fixed root. A Roots pause,
@@ -6023,6 +6257,7 @@ impl LuaHeap {
 
     /// Saves one mark for a private step cycle. Does not scan.
     pub(super) fn open_private_step(&mut self) -> Result<(), HeapError> {
+        self.scheduler_batch_committed = false;
         mark::ParkedMark::open_saved(self)
     }
 
@@ -6031,6 +6266,8 @@ impl LuaHeap {
     /// still sees every doomed token and the original mark snapshot. A partial
     /// pulse is not returned from here and is not given to sweep.
     pub(super) fn mark_and_doomed_tokens(&mut self) -> DoomedMark {
+        self.scheduler_close = None;
+        self.scheduler_batch_committed = false;
         let modes = self.mark_reachable();
         self.drain_pending_close(modes)
     }

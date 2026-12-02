@@ -208,10 +208,6 @@ struct UserdataLocals(HashMap<u32, UserdataRef>);
 
 struct RuntimeState {
     collection: Collection,
-    /// Owner-private automatic allocation-safepoint arm. Automatic work is
-    /// off unless the owner's own setup program arms it; no guest source,
-    /// global, or catalog entry can reach this field.
-    safepoint: heap::SafepointArm,
     finalizer: FinalizerState,
     fresh: Option<FreshSite>,
 }
@@ -547,7 +543,6 @@ fn install_runtime(host: &mut HostContext<'_>, collection: Collection) -> Result
         .map_err(|error| fault(error.to_string()))?;
     host.scope_state_or_insert_with(|| RuntimeState {
         collection,
-        safepoint: heap::SafepointArm::OFF,
         finalizer: FinalizerState::Idle,
         fresh: None,
     })
@@ -565,45 +560,6 @@ fn runtime_collection(host: &mut HostContext<'_>) -> Result<Collection, VmError>
     let collection = Collection::Enabled;
     install_runtime(host, collection)?;
     Ok(collection)
-}
-
-/// Owner-private setup for the first production allocation safepoint.
-///
-/// This selects the mode and a deterministic eligible pressure; it never
-/// performs the allocation, the collection, or the following write. `due_after`
-/// counts committed safepoint allocations, so `1` makes the very next one due.
-/// `mark_budget` is the real private mark budget for that pulse; `0` leaves the
-/// pulse unarmed so the allocation still publishes but does no GC work. Guest
-/// source has no access to either value, and the default stays off.
-pub fn arm_first_allocation_safepoint(
-    vm: &mut Vm,
-    due_after: u64,
-    mark_budget: u64,
-) -> Result<(), VmError> {
-    if due_after == 0 {
-        return Err(fault("allocation safepoint pressure must be positive"));
-    }
-    let mut host = vm.host_context();
-    runtime_collection(&mut host)?;
-    let state = host
-        .scope_state_mut::<RuntimeState>()
-        .ok_or_else(|| fault("allocation safepoint needs the installed Lua owner"))?;
-    state.safepoint = heap::SafepointArm {
-        due_after: Some(due_after),
-        mark_budget,
-    };
-    Ok(())
-}
-
-/// The stepped-down arm used when embedding collection is disabled: the mode
-/// is still readable, but no automatic pulse may run.
-fn effective_safepoint_arm(host: &HostContext<'_>, collection: Collection) -> heap::SafepointArm {
-    if matches!(collection, Collection::Disabled) {
-        return heap::SafepointArm::OFF;
-    }
-    host.scope_state::<RuntimeState>()
-        .map(|state| state.safepoint)
-        .unwrap_or(heap::SafepointArm::OFF)
 }
 
 /// Decodes the compiler-owned packed root packet for the safepoint import.
@@ -929,10 +885,12 @@ impl HostOwnedFunction for Adapter {
         if let (Op::NewTableAtSafepoint, [roots]) = (self.op, args.as_slice()) {
             let mut host = vm.host_context();
             let collection = runtime_collection(&mut host)?;
-            let arm = effective_safepoint_arm(&host, collection);
             let tables = allocation_safepoint_roots(&mut host, roots)?;
-            let value = heap::publish_at_allocation_safepoint(&mut host, &tables, arm)
-                .map_err(heap_fault)?;
+            let value = if matches!(collection, Collection::Disabled) {
+                heap::publish_guest(&mut host).map_err(heap_fault)?
+            } else {
+                heap::publish_at_allocation_safepoint(&mut host, &tables).map_err(heap_fault)?
+            };
             return Ok(CallOutcome::Return(CallReturn::one(value)));
         }
         let mut host = vm.host_context();
@@ -4349,6 +4307,171 @@ fn raw_len(host: &HostContext<'_>, value: &Value) -> Result<Value, VmError> {
 
 fn collect_count(host: &HostContext<'_>) -> Result<Value, VmError> {
     Ok(Value::Float(checked_heap(host)?.logical_kib()))
+}
+
+/// The eight upstream `collectgarbage` options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GcOption {
+    Stop,
+    Restart,
+    Collect,
+    Count,
+    Step,
+    SetPause,
+    SetStepMul,
+    IsRunning,
+}
+
+fn lua_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "nil",
+        Value::Int(_) | Value::Float(_) => "number",
+        Value::Bool(_) => "boolean",
+        Value::String(_) | Value::Bytes(_) => "string",
+        Value::Array(_) | Value::Map(_) => "table",
+        Value::Callable(_) => "function",
+    }
+}
+
+/// The option matches before the data argument converts; an absent or `nil`
+/// first argument means `collect`, and a numeric option is reported as the
+/// invalid option text rather than a type error.
+fn parse_gc_option(option: Option<&Value>) -> Result<GcOption, VmError> {
+    let text = match option {
+        None | Some(Value::Null) => return Ok(GcOption::Collect),
+        Some(Value::String(text)) => text.as_str(),
+        Some(Value::Float(number)) => {
+            return Err(fault(format!(
+                "bad argument #1 to 'collectgarbage' (invalid option '{number}')"
+            )));
+        }
+        Some(Value::Int(number)) => {
+            return Err(fault(format!(
+                "bad argument #1 to 'collectgarbage' (invalid option '{number}')"
+            )));
+        }
+        Some(other) => {
+            return Err(fault(format!(
+                "bad argument #1 to 'collectgarbage' (string expected, got {})",
+                lua_type_name(other)
+            )));
+        }
+    };
+    Ok(match text {
+        "stop" => GcOption::Stop,
+        "restart" => GcOption::Restart,
+        "collect" => GcOption::Collect,
+        "count" => GcOption::Count,
+        "step" => GcOption::Step,
+        "setpause" => GcOption::SetPause,
+        "setstepmul" => GcOption::SetStepMul,
+        "isrunning" => GcOption::IsRunning,
+        _ => {
+            return Err(fault(format!(
+                "bad argument #1 to 'collectgarbage' (invalid option '{text}')"
+            )));
+        }
+    })
+}
+
+/// Converts the second argument even when the option ignores it. Absent or
+/// `nil` is 0; a number truncates toward zero; a numeric string converts.
+fn parse_gc_data(data: Option<&Value>) -> Result<i32, VmError> {
+    let value = match data {
+        None | Some(Value::Null) => return Ok(0),
+        Some(value) => value,
+    };
+    match value {
+        Value::Float(number) => Ok(*number as i32),
+        Value::Int(number) => Ok(*number as i32),
+        Value::String(text) => text
+            .trim()
+            .parse::<f64>()
+            .map(|number| number as i32)
+            .map_err(|_| {
+                fault("bad argument #2 to 'collectgarbage' (number expected, got string)")
+            }),
+        other => Err(fault(format!(
+            "bad argument #2 to 'collectgarbage' (number expected, got {})",
+            lua_type_name(other)
+        ))),
+    }
+}
+
+/// Strict production `collectgarbage(option, data)` surface.
+///
+/// Option parsing precedes data conversion, the data value converts even for
+/// options that ignore it, and the returned type matches upstream: `0` for
+/// `stop`/`restart`/`collect`, a fractional KiB number for `count`, a boolean
+/// for `step`/`isrunning`, and the previous value for the two setters.
+pub(crate) fn collectgarbage_option(
+    host: &mut HostContext<'_>,
+    option: Option<&Value>,
+    data: Option<&Value>,
+) -> Result<Value, VmError> {
+    let option = parse_gc_option(option)?;
+    let data = parse_gc_data(data)?;
+    let collection = runtime_collection(host)?;
+    match option {
+        GcOption::Stop => {
+            heap::with_heap(host, |heap| {
+                heap.scheduler_stop();
+                Ok(())
+            })
+            .map_err(heap_fault)?;
+            Ok(Value::Float(0.0))
+        }
+        GcOption::Restart => {
+            heap::with_heap(host, |heap| {
+                heap.scheduler_restart(data);
+                Ok(())
+            })
+            .map_err(heap_fault)?;
+            Ok(Value::Float(0.0))
+        }
+        GcOption::Collect => {
+            // `Collection::Disabled` stays distinct from guest `stop`: a
+            // disabled explicit collection is a no-op and does not write the
+            // stopped threshold.
+            if matches!(collection, Collection::Disabled) {
+                return Ok(Value::Float(0.0));
+            }
+            heap::scheduler_collect(host).map_err(heap_fault)?;
+            Ok(Value::Float(0.0))
+        }
+        GcOption::Count => Ok(Value::Float(checked_heap(host)?.logical_kib())),
+        GcOption::Step => {
+            let finished = heap::scheduler_step(host, data).map_err(heap_fault)?;
+            Ok(Value::Bool(finished))
+        }
+        GcOption::SetPause => {
+            let previous = heap::with_heap(host, |heap| Ok(heap.scheduler_set_pause(data as u32)))
+                .map_err(heap_fault)?;
+            Ok(Value::Float(f64::from(previous as i32)))
+        }
+        GcOption::SetStepMul => {
+            let previous =
+                heap::with_heap(host, |heap| Ok(heap.scheduler_set_stepmul(data as u32)))
+                    .map_err(heap_fault)?;
+            Ok(Value::Float(f64::from(previous as i32)))
+        }
+        GcOption::IsRunning => {
+            let running = heap::with_heap(host, |heap| Ok(!heap.scheduler_state().stopped()))
+                .map_err(heap_fault)?;
+            Ok(Value::Bool(running))
+        }
+    }
+}
+
+/// Scheduler finalizer-callback brackets. The finalizer driver calls both on
+/// normal return and on a throw; `restart` inside the callback is visible to
+/// a step in that callback, and `pause`/`stepmul` writes persist.
+pub(crate) fn enter_finalizer_callback(host: &mut HostContext<'_>) -> Result<(), VmError> {
+    heap::scheduler_enter_finalizer(host).map_err(heap_fault)
+}
+
+pub(crate) fn leave_finalizer_callback(host: &mut HostContext<'_>) -> Result<(), VmError> {
+    heap::scheduler_leave_finalizer(host).map_err(heap_fault)
 }
 
 fn collect(

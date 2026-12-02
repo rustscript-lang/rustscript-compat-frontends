@@ -1079,6 +1079,73 @@ return 9.0
     }
 
     #[test]
+    fn strict_file_runner_halts_after_scheduler_auto_pulse() {
+        // The shipped default scheduler is 200/200 and its initial `4*total`
+        // threshold of a fresh scope is zero, so the sealed safepoint is due
+        // and runs one bounded pulse before the mutator continues. The real
+        // file still halts with its terminal value.
+        let source = "\
+local root = {}
+local child = {}
+root.child = child
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local orphan = {}
+  weak[1] = orphan
+end
+local t = {7.0}
+return 9.0
+";
+        let path = control_file("scheduler-auto-pulse.lua", source.as_bytes());
+        let program = compile_source_file_with_options(
+            &path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .expect("strict scheduler auto-pulse file must compile")
+        .program;
+        assert_eq!(
+            program
+                .imports
+                .iter()
+                .filter(|import| import.name == "lua_internal::new_table_at_safepoint")
+                .count(),
+            1,
+            "the shipped compiler still projects the one private constructor"
+        );
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&path);
+            }),
+            "[Float(9.0)]",
+        );
+
+        // The unchanged neighbour never projects the safepoint import and
+        // halts at its own value.
+        let neighbor = compile_source_file_with_options(
+            &weak_cycle_file(),
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .expect("strict weak-cycle neighbour must compile")
+        .program;
+        assert!(
+            neighbor
+                .imports
+                .iter()
+                .all(|import| import.name != "lua_internal::new_table_at_safepoint"),
+            "an ordinary neighbour keeps the original plan"
+        );
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(weak_cycle_file());
+            }),
+            "[Float(1.0)]",
+        );
+    }
+
+    #[test]
     fn epoch_yield_does_not_qualify_as_a_halt() {
         let result = run_cli(|command| {
             command
