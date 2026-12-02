@@ -180,6 +180,18 @@ fn bind_program(program: vm::Program, collection: LuaCollection) -> Vm {
     vm
 }
 
+/// Binds the same hosts without installing the per-VM runtime, which is what
+/// Core's file runner does before the first host call bootstraps it.
+fn bind_cold_program(program: vm::Program) -> Vm {
+    let mut vm = Vm::new(program);
+    let mut registry = HostFunctionRegistry::empty();
+    register_lua_hosts(&mut registry).expect("canonical host registration");
+    registry
+        .bind_vm_cached(&mut vm)
+        .expect("exact schema binding");
+    vm
+}
+
 fn run_program(program: vm::Program, collection: LuaCollection, expected: i64) {
     let mut vm = bind_program(program, collection);
     assert_eq!(vm.run().expect("vm run"), VmStatus::Halted);

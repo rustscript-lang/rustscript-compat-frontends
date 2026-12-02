@@ -473,6 +473,27 @@ fn other_local_initializers_keep_their_generic_refusal() {
 }
 
 #[test]
+fn strict_source_step_bootstraps_a_cold_runtime() {
+    // Core's file runner installs no runtime before the first host call, so a
+    // file whose first statement is a step must bootstrap one itself.
+    for source in [
+        "collectgarbage('step')\nreturn 9.0\n",
+        "collectgarbage('step', nil)\nreturn 9.0\n",
+        "collectgarbage('step', 400)\nreturn 9.0\n",
+    ] {
+        let program = super::compile_source(source);
+        let mut vm = super::bind_cold_program(program);
+        assert_eq!(
+            vm.run()
+                .unwrap_or_else(|error| panic!("cold run failed for {source:?}: {error}")),
+            VmStatus::Halted,
+            "{source:?}"
+        );
+        assert_eq!(vm.stack(), &[vm::Value::Float(9.0)], "{source:?}");
+    }
+}
+
+#[test]
 fn strict_heap_count_preserves_mode_and_context_refusals() {
     use super::PlanErrorKind;
 

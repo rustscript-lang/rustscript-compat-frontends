@@ -950,11 +950,11 @@ impl HostOwnedFunction for Adapter {
             return Ok(CallOutcome::Return(CallReturn::one(value)));
         }
         if let (Op::GcStep, [data, roots]) = (self.op, args.as_slice()) {
-            let tables = {
-                let host = vm.host_context();
-                step_root_tables(&host, roots)?
-            };
             let mut host = vm.host_context();
+            // A file whose first statement is a step has no runtime yet; the
+            // ordinary entry bootstraps it before any heap is inspected.
+            let _ = runtime_collection(&mut host)?;
+            let tables = step_root_tables(&host, roots)?;
             let value = collectgarbage_option(
                 &mut host,
                 Some(&Value::string("step")),
@@ -964,11 +964,9 @@ impl HostOwnedFunction for Adapter {
             return Ok(CallOutcome::Return(CallReturn::one(value)));
         }
         if let (Op::GcStepAbsent, [roots]) = (self.op, args.as_slice()) {
-            let tables = {
-                let host = vm.host_context();
-                step_root_tables(&host, roots)?
-            };
             let mut host = vm.host_context();
+            let _ = runtime_collection(&mut host)?;
+            let tables = step_root_tables(&host, roots)?;
             let value =
                 collectgarbage_option(&mut host, Some(&Value::string("step")), None, &tables)?;
             return Ok(CallOutcome::Return(CallReturn::one(value)));
