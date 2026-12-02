@@ -6337,6 +6337,215 @@ fn scheduler_step_continues_a_published_tail() {
     assert_eq!(settled.debt, 0, "completion clears debt: {settled:?}");
 }
 
+/// Park the source step in Release, then stop immediately before each of two
+/// sealed allocation calls. A long dead suffix makes a ten-visit pulse pause.
+fn before_safepoints_over_tail() -> (Vm, TableRef, usize) {
+    let mut code = strong_and_weak_graph();
+    for local in 6..26 {
+        code.table(local);
+    }
+    // Put the weak-only target at the end of the Release walk.
+    code.table_edge(3, Value::string("orphan"), 25);
+    let step = code.step(Value::Float(0.0), &[3]);
+    code.ignore();
+    let first = code.safepoint(26, &[3]);
+    let second = code.safepoint(27, &[3]);
+    let (first_ip, second_ip) = (code.call_ips[first], code.call_ips[second]);
+    let (step_fuel, step_ip) = (code.call_instructions[step], code.call_ips[step]);
+    let mut vm = pause_before_final_call(code.program(true), step_fuel, step_ip);
+    let orphan = table_local(&mut vm, 25);
+    let weak = table_local(&mut vm, 3);
+    root_graph(&mut vm, &[weak], 14);
+    // Marking (including the weak-mode cache) and publication take most
+    // of these 460 units, leaving at most four Release visits.
+    gc_apply(&mut vm, "setstepmul", 46.0);
+    vm.set_fuel(1);
+    assert_eq!(vm.run().expect("source step"), VmStatus::Yielded);
+    assert_eq!(vm.stack(), &[Value::Bool(false)]);
+    let tail = saved_tail(&mut vm).expect("source step parked a published tail");
+    assert_eq!(tail.phase, SavedTailPhase::Release);
+    assert_eq!(tail.dead_len, 24);
+    assert!(
+        tail.cursor <= 4,
+        "source step left a long Release suffix: {tail:?}"
+    );
+    assert!(saved_tail_releases(&mut vm, orphan));
+    assert_eq!(heap_stats(&mut vm).collections, 0);
+    assert!(!weak_orphan_present(&mut vm));
+    gc_apply(&mut vm, "restart", 0.0);
+    advance_to_safepoint(&mut vm, first_ip);
+    (vm, orphan, second_ip)
+}
+
+fn advance_to_safepoint(vm: &mut Vm, ip: usize) {
+    for _ in 0..8 {
+        if vm.ip() == ip {
+            return;
+        }
+        vm.set_fuel(1);
+        assert_eq!(vm.run().expect("advance to next call"), VmStatus::Yielded);
+    }
+    panic!("did not reach call at {ip}; stopped at {}", vm.ip());
+}
+
+#[test]
+fn scheduler_auto_pulse_continues_a_parked_tail() {
+    let (mut vm, _, second) = before_safepoints_over_tail();
+    let (entry_tail, stats, record, frame) = tail_contract(&mut vm);
+    let mark_before = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+    gc_apply(&mut vm, "setstepmul", 2.0);
+    run_one_safepoint(&mut vm);
+    assert_ne!(
+        saved_tail(&mut vm),
+        entry_tail,
+        "first pulse advances the tail"
+    );
+    assert!(saved_tail(&mut vm).is_some(), "first pulse must not finish");
+    assert_eq!(heap_stats(&mut vm).collections, stats.collections);
+
+    advance_to_safepoint(&mut vm, second);
+    run_one_safepoint(&mut vm);
+    let (tail, after, settled, after_frame) = tail_contract(&mut vm);
+    assert!(tail.is_none(), "the second pulse finished the old cycle");
+    assert_eq!(after.collections, stats.collections + 1);
+    assert_eq!(after_frame, frame);
+    assert_eq!(after.live_roots, stats.live_roots);
+    assert_eq!(
+        after.last_marked, 2,
+        "only the old weak owner and its mode were marked"
+    );
+    assert_eq!(heap::saved_mark_query(&vm.host_context()), None);
+    let mark_after = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+    assert_eq!(mark_after.mark_passes, mark_before.mark_passes);
+    assert_eq!(
+        mark_after.parked_root_batch_accepts,
+        mark_before.parked_root_batch_accepts
+    );
+    assert!(
+        !heap::with_heap(&mut vm.host_context(), |heap| Ok(
+            heap.scheduler_pending_close()
+        ))
+        .unwrap()
+    );
+    assert!(
+        settled.estimate <= record.estimate,
+        "late tables do not inflate the estimate"
+    );
+    assert_eq!(
+        settled.threshold,
+        (settled.estimate / 100) * u64::from(settled.pause)
+    );
+    assert_eq!(settled.debt, 0);
+    assert_eq!(
+        safepoint_progress(&mut vm),
+        0,
+        "completion clears the pending trigger"
+    );
+}
+
+#[test]
+fn scheduler_auto_pulse_keeps_its_result_table_over_a_parked_tail() {
+    let (mut vm, orphan, second) = before_safepoints_over_tail();
+    let published = heap::copy_scan_meter(&mut vm.host_context()).expect("publication meter");
+    assert_eq!(published.weak_values_cleared, 2);
+    assert!(
+        table_alive(&mut vm, orphan),
+        "the orphan is still in Release"
+    );
+    gc_apply(&mut vm, "setstepmul", 1.0);
+    run_one_safepoint(&mut vm);
+    let first = vm.stack().last().unwrap().clone();
+
+    advance_to_safepoint(&mut vm, second);
+    gc_apply(&mut vm, "setstepmul", 0.0);
+    run_one_safepoint(&mut vm);
+    let value = vm.stack().last().unwrap().clone();
+    let result = table_of_value(&mut vm, &value);
+    assert!(
+        result.slot() < 26 && result.generation() == 2,
+        "the result reused a released slot"
+    );
+    assert!(table_alive(&mut vm, result));
+    assert!(
+        result != table_of_value(&mut vm, &first),
+        "both late results are still issued"
+    );
+    let raw = heap::with_heap(&mut vm.host_context(), |heap| heap.published_token(result)).unwrap();
+    assert!(
+        vm.host_context()
+            .borrow_resource_with_key::<LuaTableResource>(
+                ResourceHandle::from_raw(raw).unwrap(),
+                &LuaTableResource::key(),
+            )
+            .is_ok()
+    );
+    assert!(saved_tail(&mut vm).is_none());
+    assert!(!table_alive(&mut vm, orphan));
+    assert!(!weak_orphan_present(&mut vm));
+    let after = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+    assert_eq!(after.weak_values_cleared, published.weak_values_cleared);
+    assert_eq!(heap_stats(&mut vm).collections, 1);
+    assert_eq!(
+        heap_stats(&mut vm).live_nodes,
+        4,
+        "only the two marked and two late tables remain"
+    );
+}
+
+#[test]
+fn scheduler_auto_pulse_budget_stops_mid_tail() {
+    let (mut vm, _, second) = before_safepoints_over_tail();
+    gc_apply(&mut vm, "setstepmul", 1.0);
+    let (tail, stats, record, frame) = tail_contract(&mut vm);
+    let tail = tail.unwrap();
+    let pending = safepoint_progress(&mut vm);
+    run_one_safepoint(&mut vm);
+    let (next, after, after_record, after_frame) = tail_contract(&mut vm);
+    let next = next.expect("ten visits cannot finish the tail");
+    assert_eq!(next.phase, SavedTailPhase::Release);
+    assert_eq!(next.cursor, tail.cursor + 10, "one pulse gets ten visits");
+    assert_eq!(next.dead_len, tail.dead_len);
+    assert_eq!(after.collections, stats.collections);
+    assert_eq!(after_record, record);
+    assert_eq!(after_frame, frame);
+    assert_eq!(safepoint_progress(&mut vm), pending + 1);
+
+    advance_to_safepoint(&mut vm, second);
+    run_one_safepoint(&mut vm);
+    let (next_again, after, after_record, after_frame) = tail_contract(&mut vm);
+    let next_again = next_again.expect("the next budget also ends before completion");
+    assert_eq!(next_again.phase, SavedTailPhase::Release);
+    assert_eq!(
+        next_again.cursor,
+        tail.cursor + 20,
+        "the trigger stayed armed"
+    );
+    assert_eq!(after.collections, stats.collections);
+    assert_eq!(after_record, record);
+    assert_eq!(after_frame, frame);
+    assert_eq!(safepoint_progress(&mut vm), pending + 2);
+
+    // A callback can restart the scheduler, but its bracket still bars the
+    // automatic tail pulse while allowing the sealed allocation to commit.
+    let (mut callback, _, _) = before_safepoints_over_tail();
+    heap::scheduler_enter_finalizer(&mut callback.host_context()).unwrap();
+    gc_apply(&mut callback, "restart", 0.0);
+    let (tail, before, record, frame) = tail_contract(&mut callback);
+    run_one_safepoint(&mut callback);
+    let (after_tail, after, after_record, after_frame) = tail_contract(&mut callback);
+    assert_eq!(
+        after_tail, tail,
+        "the callback bracket suppresses the pulse"
+    );
+    assert_eq!(after_record, record);
+    assert_eq!(after_frame, frame);
+    assert_eq!(after.collections, before.collections);
+    assert_eq!(after.live_nodes, before.live_nodes + 1);
+    assert!(heap::scheduler_restore_finalizer(
+        &mut callback.host_context()
+    ));
+}
+
 /// The automatic pulse steps aside while a source step's batch is committed.
 ///
 /// A source step with a tiny ceiling accepts its root packet and parks mid-mark.
