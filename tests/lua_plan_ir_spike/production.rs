@@ -1365,6 +1365,33 @@ return 9.0
         heap.number_value(weak, 1.0).expect("weak[1] reads")
     }
 
+    fn scheduler(vm: &mut vm::Vm) -> crate::heap::SchedulerState {
+        let mut host = vm.host_context();
+        crate::heap::with_heap(&mut host, |heap| Ok(heap.scheduler_state()))
+            .expect("scheduler record")
+    }
+
+    /// Completes one ordinary cycle over the caller's exact issued tables,
+    /// through the same root frame the compiler stages for guest `collect`.
+    fn complete_cycle(vm: &mut vm::Vm, roots: &[crate::heap::TableRef]) {
+        let mut host = vm.host_context();
+        let width = u32::try_from(roots.len()).expect("root packet width");
+        let frame =
+            crate::heap::with_heap(&mut host, |heap| heap.enter_roots(width)).expect("root frame");
+        for (index, table) in roots.iter().enumerate() {
+            let slot = u32::try_from(index).expect("root slot");
+            crate::heap::with_heap(&mut host, |heap| heap.write_root(frame, slot, *table))
+                .expect("rooted caller table");
+        }
+        crate::heap::collect(&mut host).expect("one completed cycle");
+        crate::heap::with_heap(&mut host, |heap| heap.leave_roots(frame)).expect("root frame left");
+        crate::heap::with_heap(&mut host, |heap| {
+            heap.scheduler_complete_cycle();
+            Ok(())
+        })
+        .expect("cycle completion");
+    }
+
     // --- due arm ---------------------------------------------------------
     let mut due = bind(program.clone(), crate::host_owner::Collection::Enabled);
     due.set_fuel_check_interval(1).unwrap();
@@ -1507,26 +1534,77 @@ return 9.0
     // --- deferred arm ----------------------------------------------------
     let mut deferred = bind(program.clone(), crate::host_owner::Collection::Enabled);
     deferred.set_fuel_check_interval(1).unwrap();
+    // A genuinely below-threshold fixture, built the way production builds
+    // one: let one real cycle complete with pause 200 while the weak-only
+    // orphan does not exist yet. Completion installs
+    // `threshold = (estimate / 100) * pause`, which stays strictly above the
+    // live total, so the single selected allocation below runs with no pulse
+    // due. `restart(0)` is not used to manufacture this state.
+    let plain_new_table = super::import_index(&program, "lua_internal::new_table");
+    let orphan_ip = code
+        .iter()
+        .filter(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == plain_new_table)
+        .map(|(ip, _, _)| *ip)
+        .nth(4)
+        .expect("the fifth ordinary table allocation is the weak-only orphan");
+    gc_apply(&mut deferred, "setpause", 200.0);
+    step_until(
+        &mut deferred,
+        |vm| vm.call_depth() == 0 && vm.ip() == orphan_ip,
+        "deferred: before the weak-only orphan allocation",
+    );
+    // The caller's four tables are live but not in a fixed root slot yet, so
+    // the cycle is completed through the ordinary guest `collect` root frame
+    // and completion path, never by `heap::collect` alone.
+    let deferred_cycle_roots = {
+        let host = deferred.host_context();
+        crate::heap::live_tables(&host)
+    };
+    assert_eq!(
+        deferred_cycle_roots.len(),
+        4,
+        "the fixture's caller tables are live before the cycle: {deferred_cycle_roots:?}"
+    );
+    complete_cycle(&mut deferred, &deferred_cycle_roots);
+    let deferred_settled = scheduler(&mut deferred);
+    assert_eq!(deferred_settled.pause, 200, "the cycle keeps pause 200");
+    assert_eq!(
+        deferred_settled.threshold,
+        (deferred_settled.estimate / 100).saturating_mul(u64::from(deferred_settled.pause)),
+        "the completed cycle installs the upstream (estimate/100)*pause threshold"
+    );
+    assert!(
+        deferred_settled.threshold > deferred_settled.logical_total,
+        "the completed cycle leaves the scheduler strictly below threshold: threshold {} total {}",
+        deferred_settled.threshold,
+        deferred_settled.logical_total
+    );
     step_until(
         &mut deferred,
         graph_ready,
-        "deferred: before the selected allocation",
+        "deferred: after the weak-only orphan exists",
     );
     let (deferred_root, deferred_weak) = discover(&mut deferred);
     let deferred_before = sample(&mut deferred, deferred_root, deferred_weak);
-    // One free record and `restart(0)`: the selected allocation reuses the
-    // slot, so the total is unchanged and the call stays below threshold.
-    {
+    let deferred_collections = {
         let mut host = deferred.host_context();
-        let spare =
-            crate::heap::with_heap(&mut host, crate::heap::LuaHeap::alloc).expect("one spare");
-        crate::heap::with_heap(&mut host, |heap| {
-            heap.rollback(spare)?;
-            Ok(())
-        })
-        .expect("the spare slot is released");
-    }
-    gc_apply(&mut deferred, "restart", 0.0);
+        crate::heap::stats(&mut host)
+            .expect("deferred stats after the single cycle")
+            .collections
+    };
+    assert_eq!(deferred_collections, 1, "the fixture ran exactly one cycle");
+    step_until(
+        &mut deferred,
+        |vm| vm.call_depth() == 0 && vm.ip() == alloc_ip,
+        "deferred: immediately before the selected allocation",
+    );
+    let deferred_armed = scheduler(&mut deferred);
+    assert!(
+        deferred_armed.threshold > deferred_armed.logical_total,
+        "the one selected allocation starts strictly below threshold: threshold {} total {}",
+        deferred_armed.threshold,
+        deferred_armed.logical_total
+    );
     step_until(
         &mut deferred,
         |vm| vm.call_depth() == 0 && vm.ip() == post_result_ip,
@@ -1546,6 +1624,22 @@ return 9.0
     assert_eq!(
         deferred_probe.orphan, deferred_before.orphan,
         "the allocation call itself publishes no weak clearing"
+    );
+    let deferred_after = scheduler(&mut deferred);
+    assert_eq!(
+        (
+            deferred_after.pause,
+            deferred_after.threshold,
+            deferred_after.debt,
+            deferred_after.estimate
+        ),
+        (
+            deferred_armed.pause,
+            deferred_armed.threshold,
+            deferred_armed.debt,
+            deferred_armed.estimate
+        ),
+        "a below-threshold allocation advances no scheduler phase",
     );
     {
         let mut host = deferred.host_context();
@@ -1571,7 +1665,10 @@ return 9.0
     assert_eq!(deferred.run().unwrap(), VmStatus::Halted);
     assert_eq!(deferred.stack(), &[Value::Float(9.0)]);
     let (deferred_stats, _, _) = crate::host_owner::snapshot(&mut deferred);
-    assert_eq!(deferred_stats.collections, 0);
+    assert_eq!(
+        deferred_stats.collections, deferred_collections,
+        "the below-threshold allocation starts no second cycle"
+    );
 
     // --- stopped arm -----------------------------------------------------
     let mut stopped = bind(program.clone(), crate::host_owner::Collection::Disabled);
