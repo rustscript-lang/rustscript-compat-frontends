@@ -4293,6 +4293,7 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
         let host = failed.vm.host_context();
         heap::live_tables(&host).len()
     };
+    let entry = scheduler_record(&mut failed.vm);
     {
         failed.vm.set_fuel(1);
         let error = failed
@@ -4305,6 +4306,12 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
             "a post-commit close failure has its own attribution, got {error:?}"
         );
     }
+    let restored = scheduler_record(&mut failed.vm);
+    assert_eq!(
+        (restored.threshold, restored.debt, restored.logical_total),
+        (entry.threshold, entry.debt, entry.logical_total),
+        "a typed-close failure after the debt commit restores the entry threshold, debt and total: {restored:?}"
+    );
     assert_eq!(
         safepoint_progress(&mut failed.vm),
         1,
@@ -5019,6 +5026,68 @@ fn scheduler_hard_cap_keeps_the_phase_and_advances_later() {
     );
     let _ = before_state;
 
+    // --- an explicit step spends one ceiling across the whole call ----------
+    // `setstepmul(50)` makes this call's single allowance 500 units. The
+    // indivisible close interval is admitted at its exact 496-unit bound, so
+    // only the four units that admission leaves may advance the published
+    // Release tail. A call that granted a second `lim` would move the saved
+    // cursor by another whole budget; it must be exactly 4 while more dead
+    // slots than that remain, so four released slots are the budget stop.
+    let mut stepped = safepoint_pause(&[0], 0).vm;
+    root_weak_owner(&mut stepped);
+    finish_mark(&mut stepped);
+    root_slots(&mut stepped, 15);
+    grow_to_ceiling(&mut stepped);
+    let interval_bound = {
+        let mut host = stepped.host_context();
+        heap::with_heap(&mut host, |heap| Ok(heap.scheduler_close_bound())).expect("stepped bound")
+    };
+    assert_eq!(
+        interval_bound, 496,
+        "the explicit step faces the four-walk, edges and closes interval"
+    );
+    assert!(
+        saved_tail(&mut stepped).is_none(),
+        "the finished mark waits for its interval"
+    );
+    gc_apply(&mut stepped, "setstepmul", 50.0);
+    assert_eq!(
+        scheduler_record(&mut stepped).lim(),
+        500,
+        "one step call is allowed 10*stepmul = 500 units"
+    );
+    let _ = meter(&mut stepped);
+    let result = gc_option(
+        &mut stepped,
+        Some(Value::string("step")),
+        Some(Value::Float(0.0)),
+    )
+    .expect("explicit step");
+    assert_eq!(
+        result,
+        Value::Bool(false),
+        "the step pauses with four units left instead of finishing the cycle"
+    );
+    let tail = saved_tail(&mut stepped).expect("the interval publishes a Release tail");
+    assert_eq!(
+        tail.phase,
+        SavedTailPhase::Release,
+        "the step resumes into Release: {tail:?}"
+    );
+    assert_eq!(
+        tail.cursor, 4,
+        "only the four units left by the 496-unit admission advance Release, because one call never grants a second lim: {tail:?}"
+    );
+    assert!(
+        tail.dead_len >= 5,
+        "more dead slots than four remain, so the cursor is the budget stop and not exhaustion: {tail:?}"
+    );
+    let delta = meter(&mut stepped);
+    assert!(
+        delta.node_slot_visits >= 3 * 32 + 4,
+        "the interval's three slot walks plus exactly the four release visits: {delta:?}"
+    );
+
     // --- no dead slot: the interval drains its 16 root slots in this call ---
     // Every live table is rooted in a 16-slot frame and marked before the
     // close interval starts. There is no dead slot, so the interval completes
@@ -5139,6 +5208,98 @@ fn scheduler_hard_cap_keeps_the_phase_and_advances_later() {
         ))
         .expect("committed batch at the boundary"),
         "the boundary discard cleared the committed root batch"
+    );
+
+    // --- the zero-margin discard clears an accepted non-empty packet --------
+    // The same zero-margin branch, but with a non-empty packet that the saved
+    // mark really accepted: the meter records the acceptance and the batch is
+    // committed before the single unit that finishes the mark exhausts the
+    // budget. The finished snapshot is then discarded in that call, and the
+    // accepted batch must go with it instead of being parked for a later call.
+    assert!(units >= 2, "the fixture mark needs more than one unit");
+    let mut packet = safepoint_pause(&[0], 0).vm;
+    root_weak_owner(&mut packet);
+    let weak = table_local(&mut packet, 3);
+    let packet_before = meter_copy(&mut packet);
+    let partial = {
+        let mut host = packet.host_context();
+        heap::scheduler_run(
+            &mut host,
+            units.saturating_sub(1),
+            &[weak],
+            None,
+            false,
+            true,
+        )
+        .expect("the packet run")
+    };
+    assert_eq!(
+        partial,
+        heap::SchedulerPulse::Paused {
+            progressed: true,
+            remaining: 0,
+        },
+        "the packet run spends its budget with the mark unfinished"
+    );
+    assert!(
+        heap::saved_mark_query(&packet.host_context()).is_some(),
+        "the unfinished mark is still saved"
+    );
+    let packet_after = meter_copy(&mut packet);
+    assert!(
+        packet_after.parked_root_batch_accepts > packet_before.parked_root_batch_accepts,
+        "the saved mark accepted the non-empty packet: {packet_after:?}"
+    );
+    assert!(
+        heap::with_heap(&mut packet.host_context(), |heap| Ok(
+            heap.scheduler_batch_committed()
+        ))
+        .expect("committed packet"),
+        "the accepted packet is committed to the saved mark"
+    );
+    let final_unit = {
+        let mut host = packet.host_context();
+        heap::scheduler_run(&mut host, 1, &[weak], None, false, true)
+            .expect("the last marking unit")
+    };
+    assert_eq!(
+        final_unit,
+        heap::SchedulerPulse::Paused {
+            progressed: true,
+            remaining: 0,
+        },
+        "the last unit exactly exhausts the budget and the run pauses"
+    );
+    assert!(
+        !heap::with_heap(&mut packet.host_context(), |heap| Ok(
+            heap.scheduler_pending_close()
+        ))
+        .expect("pending close on the zero margin"),
+        "the finished snapshot on the zero margin was discarded, not parked"
+    );
+    assert!(
+        heap::saved_mark_query(&packet.host_context()).is_none(),
+        "the discarded mark leaves no saved mark"
+    );
+    assert!(
+        !heap::with_heap(&mut packet.host_context(), |heap| Ok(
+            heap.scheduler_batch_committed()
+        ))
+        .expect("committed packet after the discard"),
+        "the discard cleared the accepted packet"
+    );
+    assert!(
+        saved_tail(&mut packet).is_none(),
+        "the zero margin publishes no tail"
+    );
+    assert!(
+        weak_orphan_present(&mut packet),
+        "no binding or edge was touched"
+    );
+    assert_eq!(
+        meter_copy(&mut packet).token_closes,
+        packet_before.token_closes,
+        "no typed token was closed"
     );
 
     // --- one unit short: nothing of the interval runs, no batch survives ----

@@ -2521,30 +2521,143 @@ fn strict_scheduler_source_options_reach_the_same_engine() {
         "the bounded pulse parks a real saved mark"
     );
 
-    // --- collect: the source statement settles the scheduler thresholds ----
-    // The orphan exists before the collect because the source statement is
-    // supposed to reach the completion path, not the raw heap entry: the weak
-    // clear and the completed threshold are both observable afterwards.
+    // --- collect: the source statement settles before any later allocation --
+    // The settlement is read at its own boundary, not after the run: the fuel
+    // check pauses on the instruction immediately before the sealed
+    // allocation that follows the source statement, so the record belongs to
+    // the collect alone and no later allocation can have touched it. Only
+    // then is one allocation allowed to cross the safepoint, which must not
+    // fire the automatic pulse. A served pulse resets the committed-allocation
+    // counter to zero, so a counter of one proves the trigger was kept and
+    // the settled threshold suppressed the pulse; no cycle and no scan work
+    // may appear either.
+    fn collect_boundary(source: &str) -> vm::Vm {
+        use vm::{OpCode, VmStatus};
+
+        let program = super::compile_source(source);
+        let imports: Vec<(&str, u8)> = program
+            .imports
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.arity))
+            .collect();
+        assert_eq!(
+            program
+                .imports
+                .iter()
+                .filter(|entry| entry.name == "lua_internal::collect")
+                .map(|entry| entry.arity)
+                .collect::<Vec<_>>(),
+            [1],
+            "the source collect projects exactly one private import: {imports:?}"
+        );
+        assert_eq!(
+            program
+                .imports
+                .iter()
+                .filter(|entry| entry.name == SAFEPOINT)
+                .count(),
+            1,
+            "the sealed allocation constructor is still projected: {imports:?}"
+        );
+        let safepoint = super::import_index(&program, SAFEPOINT);
+        let code = super::decode_vmbc(&program.code);
+        let boundary = code
+            .iter()
+            .find(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == safepoint)
+            .map(|(ip, _, _)| *ip)
+            .unwrap_or_else(|| panic!("the sealed allocation call is not projected: {imports:?}"));
+        let mut last = None;
+        for fuel in 1..=u64::try_from(code.len()).expect("instruction count") {
+            let mut vm = bind(program.clone());
+            vm.set_fuel_check_interval(1)
+                .expect("one-instruction fuel checks");
+            vm.set_fuel(fuel);
+            let status = vm.run().unwrap();
+            if status == VmStatus::Yielded && vm.ip() == boundary {
+                return vm;
+            }
+            last = Some((fuel, status, vm.ip()));
+        }
+        panic!(
+            "no fuel budget paused immediately before the sealed allocation at {boundary}: {last:?}"
+        );
+    }
+
     let collecting = "local root = {}\nlocal child = {}\nroot.child = child\n\
          local weak = {}\nlocal mode = {}\nmode.__mode = 'v'\n\
          setmetatable(weak, mode)\ndo\n  local orphan = {}\n  weak[1] = orphan\nend\n\
          collectgarbage('collect')\nlocal t = {7.0}\nreturn 9.0\n";
-    let mut collected = run(collecting, "lua_internal::collect", 1);
+    let mut collected = collect_boundary(collecting);
     assert!(
         !orphan_present(&mut collected),
         "the source collect clears the weak orphan through the same engine"
     );
     let settled = scheduler(&mut collected);
-    assert_ne!(settled.threshold, 0, "collect settles a non-zero threshold");
-    assert_ne!(settled.threshold, crate::heap::LJ_MAX_MEM);
-    assert_eq!(settled.debt, 0, "completion clears debt");
-    assert!(
-        settled.logical_total <= settled.threshold,
-        "the settled threshold is at or above the post-cycle total: {settled:?}"
+    let expected = ((settled.estimate / 100) as u32).wrapping_mul(settled.pause) as u64;
+    assert_eq!(
+        settled.threshold, expected,
+        "collect settles exactly (estimate/100)*pause with a u32-wrapped product: {settled:?}"
     );
+    assert_ne!(settled.threshold, 0, "collect settles a non-zero threshold");
+    assert_ne!(
+        settled.threshold,
+        crate::heap::LJ_MAX_MEM,
+        "collect leaves the scheduler running"
+    );
+    assert_eq!(settled.debt, 0, "completion clears debt: {settled:?}");
     assert!(
         !crate::heap::saved_sweep_tail(&mut collected.host_context()).expect("collected tail"),
-        "the full source collect finished its tail"
+        "the full source collect finished its tail before the boundary"
+    );
+    assert_eq!(
+        crate::heap::saved_mark_query(&collected.host_context()),
+        None,
+        "a completed collect leaves no saved mark"
+    );
+    assert!(
+        !crate::heap::with_heap(&mut collected.host_context(), |heap| Ok(
+            heap.scheduler_pending_close()
+        ))
+        .expect("pending close at the boundary"),
+        "a completed collect leaves no pending close batch"
+    );
+
+    // --- one allocation crosses the safepoint without a second pulse -------
+    let boundary_stats = crate::heap::stats(&mut collected.host_context()).expect("boundary stats");
+    let boundary_meter =
+        crate::heap::copy_scan_meter(&mut collected.host_context()).expect("boundary meter");
+    collected.clear_fuel();
+    assert_eq!(
+        collected.run().expect("the sealed allocation resumes"),
+        vm::VmStatus::Halted,
+        "the sealed allocation resumes to the halted tail"
+    );
+    assert_eq!(collected.stack(), &[vm::Value::Float(9.0)]);
+    assert_eq!(
+        crate::heap::with_heap(&mut collected.host_context(), |heap| Ok(
+            heap.safepoint_committed()
+        ))
+        .expect("commit counter"),
+        1,
+        "the one post-collect allocation commits without advancing the pulse; a served pulse resets this counter"
+    );
+    let after_stats = crate::heap::stats(&mut collected.host_context()).expect("post stats");
+    assert_eq!(
+        after_stats.collections, boundary_stats.collections,
+        "no new cycle completed after the collect: {after_stats:?}"
+    );
+    assert_eq!(
+        after_stats.collections, 1,
+        "the source collect reported exactly one cycle"
+    );
+    assert_eq!(
+        crate::heap::take_scan_meter(&mut collected.host_context()).expect("post meter"),
+        boundary_meter,
+        "no automatic pulse or mark work ran between the collect and the one post-collect allocation"
+    );
+    assert!(
+        !crate::heap::saved_sweep_tail(&mut collected.host_context()).expect("post tail"),
+        "the crossing allocation publishes no tail"
     );
 
     // --- step and negative literals are refused at Plan --------------------
