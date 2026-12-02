@@ -408,9 +408,13 @@ pub fn publish_guest(host: &mut HostContext) -> Result<Value, HeapError> {
         Some(table::TailOrigin::Finalizer) => return Err(HeapError::SweepPending),
         None => {}
     }
+    publish_fresh_guest(host).map(|(_, value)| value)
+}
+
+fn publish_fresh_guest(host: &mut HostContext) -> Result<(TableRef, Value), HeapError> {
     let (table, raw) = publish_table(host)?;
     match with_heap(host, |heap| heap.issue_carrier(table)) {
-        Ok(value) => Ok(value),
+        Ok(value) => Ok((table, value)),
         Err(error) => {
             let raw = u64::try_from(raw).map_err(|_| HeapError::CarrierOutOfRange)?;
             let handle =
@@ -459,7 +463,7 @@ fn publish_late_guest(host: &mut HostContext) -> Result<Value, HeapError> {
 ///
 /// `Paused { progressed: false }` is a zero-progress hard stop: nothing of the
 /// next slice ran, so `debt` and `threshold` are unchanged. `TailPending` is
-/// the automatic refusal to open work while a published tail exists.
+/// the marking path's refusal to open work while a published tail exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SchedulerPulse {
     /// The cycle finished in this run. The report was recorded once.
@@ -478,7 +482,7 @@ pub(crate) enum SchedulerPulse {
     NotDue,
     /// `threshold == LJ_MAX_MEM`; the guest stopped the scheduler.
     Stopped,
-    /// An automatic run found a saved sweep tail. It never continues one.
+    /// A marking-only run found a saved sweep tail at entry.
     TailPending,
 }
 
@@ -489,7 +493,8 @@ pub(crate) enum SchedulerPulse {
 /// admitted or nothing), and the existing budgeted sweep driver (one unit per
 /// visited node, edge, release or root slot). The host cap is checked between
 /// slices. Only `resume_tail` (explicit `step`) continues a published tail;
-/// the automatic safepoint check stops at publication.
+/// the automatic marking path stops at publication. An automatic pulse
+/// entering over a tail uses the separate root-free continuation.
 pub(crate) fn scheduler_run(
     host: &mut HostContext,
     lim: u64,
@@ -564,7 +569,7 @@ fn scheduler_run_inner(
                 })?;
                 debt_committed = true;
             }
-            match resume_published_sweep(host, remaining)? {
+            match resume_scheduler_tail(host, remaining)? {
                 PublishedResume::Paused => {
                     // A positive budget spent real release/root work; the
                     // post-loop rule must settle this as progress.
@@ -572,10 +577,6 @@ fn scheduler_run_inner(
                     remaining = 0;
                 }
                 PublishedResume::Completed(report) => {
-                    with_heap(host, |heap| {
-                        heap.scheduler_complete_cycle();
-                        Ok(())
-                    })?;
                     return Ok(SchedulerPulse::Completed(report));
                 }
             }
@@ -808,17 +809,27 @@ pub(crate) fn finish_parked_tail(
         Some(table::TailOrigin::Ordinary) => {}
         Some(table::TailOrigin::Finalizer) => return Err(HeapError::SweepPending),
     }
-    match resume_published_sweep(host, u64::MAX)? {
-        PublishedResume::Completed(report) => {
-            with_heap(host, |heap| {
-                heap.scheduler_complete_cycle();
-                Ok(())
-            })?;
-            Ok(report)
-        }
+    match resume_scheduler_tail(host, u64::MAX)? {
+        PublishedResume::Completed(report) => Ok(report),
         // A full budget must finish the shared release/root machine.
         PublishedResume::Paused => Err(HeapError::SweepDenied),
     }
+}
+
+/// Advance only the published tail, settling its own scheduler record exactly
+/// at completion. A budget stop neither reprices the cycle nor takes roots.
+fn resume_scheduler_tail(
+    host: &mut HostContext,
+    budget: u64,
+) -> Result<PublishedResume, HeapError> {
+    let outcome = resume_published_sweep(host, budget)?;
+    if matches!(outcome, PublishedResume::Completed(_)) {
+        with_heap(host, |heap| {
+            heap.scheduler_complete_cycle();
+            Ok(())
+        })?;
+    }
+    Ok(outcome)
 }
 
 /// One fresh full cycle and its own record settlement.
@@ -900,14 +911,14 @@ pub fn scheduler_finish_mark_for_test(
 /// The exact root packet and reserved result room are checked before a heap
 /// node or Core token exists. Only a published slot, typed token and issued
 /// carrier accrue committed progress. The automatic scheduler check runs only
-/// after that commit, only when due and when the small-graph preflight admits
-/// one pulse. An ordinary parked tail admits a late table without running a
-/// scheduler decision. Its fixed dead list does not include the result, and
-/// subsequent collections see it through their own root packets. A private
-/// finalizer tail refuses the allocation. A graph above the slot/edge bound
-/// or no direct edge room also keeps the pending trigger. Pulse errors after
-/// commit are reported as [`HeapError::SafepointPulseFailed`] and never roll
-/// the table, its token, or any already-published weak edge back.
+/// after that commit and only when due. Admission over an ordinary parked
+/// tail does not depend on the pulse; a due pulse continues the tail with
+/// one scheduler allowance and no root packet. Private finalizer tails
+/// refuse before allocation. The marking path still needs the small-graph
+/// preflight and room for the following numeric write;
+/// a committed mark batch remains ineligible. Pulse errors after commit are
+/// reported as [`HeapError::SafepointPulseFailed`] and never roll the table,
+/// its token, or any already-published weak edge back.
 pub(crate) fn publish_at_allocation_safepoint(
     host: &mut HostContext,
     roots: &[TableRef],
@@ -915,87 +926,75 @@ pub(crate) fn publish_at_allocation_safepoint(
     if host.scope_state::<LuaHeap>().is_none() {
         return publish_guest(host);
     }
-    let tail = with_heap(host, |heap| {
+    let origin = with_heap(host, |heap| {
         heap.safepoint_roots_fit(roots)?;
         Ok(heap.sweep_tail_origin())
     })?;
-    match tail {
-        Some(table::TailOrigin::Ordinary) => {
-            let value = publish_late_guest(host)?;
-            // The packet was admitted including the result position, but no
-            // new mark takes the packet while this published tail is parked.
-            with_heap(host, |heap| {
-                heap.note_safepoint_commit(false);
-                Ok(())
-            })?;
-            return Ok(value);
-        }
+    let (table, value) = match origin {
         Some(table::TailOrigin::Finalizer) => return Err(HeapError::SweepPending),
-        None => {}
-    }
-
-    let (table, raw) = publish_table(host)?;
-    let value = match with_heap(host, |heap| heap.issue_carrier(table)) {
-        Ok(value) => value,
-        Err(error) => {
-            let raw = u64::try_from(raw).map_err(|_| HeapError::CarrierOutOfRange)?;
-            let handle =
-                vm::ResourceHandle::from_raw(raw).map_err(|_| HeapError::CarrierOutOfRange)?;
-            host.close_resource::<LuaTableResource>(handle, vm::ResourceCloseReason::Requested)
-                .map_err(HeapError::from_scope)?;
-            with_heap(host, |heap| heap.rollback(table))?;
-            return Err(error);
+        Some(table::TailOrigin::Ordinary) => {
+            debug_assert!(!with_heap(host, |heap| Ok(
+                heap.scheduler_batch_committed()
+            ))?);
+            // Release uses dead indices, not generations. The dead list was
+            // live at publication; its only indices now eligible for reuse
+            // are in the released prefix, disjoint from the pending suffix.
+            (None, publish_late_guest(host)?)
+        }
+        None => {
+            let (table, value) = publish_fresh_guest(host)?;
+            (Some(table), value)
         }
     };
     // Only a real slot registration, typed token binding and issued carrier
     // accrue progress. The reuse path counts exactly like a grown slot.
-    let (due, preflight, lim, batch_committed) = with_heap(host, |heap| {
-        let state = heap.scheduler_state();
-        let due = heap.scheduler_due();
-        let preflight = due && heap.safepoint_pulse_preflight().is_ok();
-        Ok((
-            due,
-            preflight,
-            state.lim(),
-            heap.scheduler_batch_committed(),
-        ))
+    let (due, lim) = with_heap(host, |heap| {
+        heap.note_safepoint_commit();
+        Ok((heap.scheduler_due(), heap.scheduler_state().lim()))
     })?;
-    let mut served = false;
-    // A mark that already accepted its root packet cannot take the new result
-    // table as a root. Advancing it here would publish without the result
-    // marked, so the automatic pulse steps aside: the batch, its mark and any
-    // tail are untouched, no empty packet is offered, and the pending trigger
-    // is kept for the next eligible allocation. Only an explicit `collect`
-    // may discard that batch and restart from its own root packet.
-    if due && preflight && !batch_committed {
-        // The issued result joins the exact live packet as this pulse's root
-        // slice; the root batch is passed straight to the scheduler run and is
-        // borrowed for this call only.
-        match scheduler_run(host, lim, roots, Some(table), false, true) {
-            // Only a pulse that really advanced the phase counts as served;
-            // a zero-progress hard stop keeps the pending trigger for the
-            // next eligible allocation.
-            Ok(SchedulerPulse::Completed(_)) | Ok(SchedulerPulse::Published { .. }) => {
-                served = true;
-            }
-            Ok(SchedulerPulse::Paused { progressed, .. }) => served = progressed,
-            Ok(SchedulerPulse::Stopped | SchedulerPulse::NotDue | SchedulerPulse::TailPending) => {}
-            Err(error) => {
-                // The pulse failed after the commit. Keep the committed
-                // accounting and every weak effect it already published.
-                with_heap(host, |heap| {
-                    heap.note_safepoint_commit(false);
-                    Ok(())
-                })?;
-                return Err(HeapError::SafepointPulseFailed(error.to_string()));
-            }
-        }
+    if !due {
+        return Ok(value);
     }
-    with_heap(host, |heap| {
-        heap.note_safepoint_commit(served);
-        Ok(())
-    })?;
+    let pulse = match table {
+        Some(table) => pulse_allocation_mark(host, roots, table, lim),
+        // A partial walk keeps the scheduler record and pending trigger.
+        // Completion ends this pulse even if the allowance has room left.
+        None => resume_scheduler_tail(host, lim)
+            .map(|outcome| matches!(outcome, PublishedResume::Completed(_))),
+    };
+    // A pulse failure after commitment leaves the table and any published weak
+    // effects in place.
+    if pulse.map_err(|error| HeapError::SafepointPulseFailed(error.to_string()))? {
+        with_heap(host, |heap| {
+            heap.note_safepoint_served();
+            Ok(())
+        })?;
+    }
     Ok(value)
+}
+
+fn pulse_allocation_mark(
+    host: &mut HostContext,
+    roots: &[TableRef],
+    table: TableRef,
+    lim: u64,
+) -> Result<bool, HeapError> {
+    // A mark that already accepted its root packet cannot take the new result
+    // table as a root. Leave that mark alone until an explicit collect.
+    let eligible = with_heap(host, |heap| {
+        Ok(!heap.scheduler_batch_committed() && heap.safepoint_pulse_preflight().is_ok())
+    })?;
+    if !eligible {
+        return Ok(false);
+    }
+    // The issued result joins the live root packet for this marking pulse.
+    Ok(
+        match scheduler_run(host, lim, roots, Some(table), false, true)? {
+            SchedulerPulse::Completed(_) | SchedulerPulse::Published { .. } => true,
+            SchedulerPulse::Paused { progressed, .. } => progressed,
+            SchedulerPulse::Stopped | SchedulerPulse::NotDue | SchedulerPulse::TailPending => false,
+        },
+    )
 }
 
 pub(super) fn publish_table(host: &mut HostContext) -> Result<(TableRef, i64), HeapError> {

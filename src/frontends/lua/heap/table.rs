@@ -3633,12 +3633,13 @@ impl LuaHeap {
     /// receiver is not reported as a missing tail. A missing tail is
     /// [`HeapError::SweepDenied`]. A tail outside Release, a tail whose
     /// selecting provenance is the private pending-finalizer slice, an
-    /// unmarked owner, a metatable, a nonempty owner chain, a key other than
-    /// `1.0`, and a non-Float value are all [`HeapError::SweepPending`]. The
+    /// owner in the unreleased dead suffix, a metatable, a nonempty owner chain,
+    /// a key other than `1.0`, and a non-Float value are all
+    /// [`HeapError::SweepPending`]. The
     /// origin is read from the saved tail before any mutation, so a
     /// finalizer-published Release never admits this continuation even when
-    /// the target itself is eligible. A full record quota is
-    /// [`HeapError::EdgeCapacity`].
+    /// the target itself is eligible. A late table is unmarked but is not in
+    /// the dead suffix. A full record quota is [`HeapError::EdgeCapacity`].
     ///
     /// The append uses the ordinary slot, link, and payload primitives. It
     /// does not call [`Self::ensure_sweep_open`], does not walk or reclaim a
@@ -3662,10 +3663,12 @@ impl LuaHeap {
         if phase != sweep::TailPhase::Release || origin != TailOrigin::Ordinary {
             return Err(HeapError::SweepPending);
         }
-        let slot = &self.slots[from.slot() as usize];
-        if !Self::slot_marked(&slot.state) {
+        // In Release, an unmarked table can be either condemned or allocated
+        // after publication. Only the unreleased dead suffix distinguishes them.
+        if self.saved_tail_releases(from) {
             return Err(HeapError::SweepPending);
         }
+        let slot = &self.slots[from.slot() as usize];
         if slot.metatable.is_some() {
             return Err(HeapError::SweepPending);
         }
@@ -4565,15 +4568,15 @@ impl LuaHeap {
             .collect()
     }
 
-    /// Accrues one committed allocation. `served` means the owner advanced its
-    /// pulse on this call, so the trigger starts a new window; otherwise the
-    /// pending trigger is kept for the next eligible allocation.
-    pub(crate) fn note_safepoint_commit(&mut self, served: bool) {
-        self.safepoint_committed = if served {
-            0
-        } else {
-            self.safepoint_committed.saturating_add(1)
-        };
+    /// Accrues one committed allocation before any pulse decision.
+    pub(crate) fn note_safepoint_commit(&mut self) {
+        self.safepoint_committed = self.safepoint_committed.saturating_add(1);
+    }
+
+    /// Clears the pending trigger after eligible mark progress or completion
+    /// of a parked tail. A tail that only advanced and paused keeps it armed.
+    pub(crate) fn note_safepoint_served(&mut self) {
+        self.safepoint_committed = 0;
     }
 
     /// Direct slot and edge storage room for the first numeric record on a
@@ -6192,13 +6195,14 @@ impl LuaHeap {
 
     /// True when the saved tail will release this exact issued table.
     ///
-    /// Release walks slot indices without checking generation. The saved
-    /// cursor excludes the released prefix, and only released slots can be
-    /// reused from the free list. Newly grown indices are absent from the dead
-    /// list. Roots restarts its own cursor, but has no Release suffix.
+    /// Release calls `release_slot` by dead index without checking generation.
+    /// Every dead index was live at publication. A dead index on the free list
+    /// belongs to the released prefix, never the unreleased suffix; slots
+    /// already free at publication and newly grown indices are absent from
+    /// the dead list. Roots restarts its cursor with no Release suffix.
     /// [`Self::slot_matches`] validates the queried handle's live identity; it
-    /// does not protect a replacement slot from the release walk. This checks
-    /// at most one slot record and keeps no second dead list.
+    /// does not protect a replacement slot from the release walk. This searches
+    /// the existing suffix and checks at most one slot record.
     pub(crate) fn saved_tail_releases(&self, table: TableRef) -> bool {
         let Some(tail) = self.sweep_tail.as_ref() else {
             return false;

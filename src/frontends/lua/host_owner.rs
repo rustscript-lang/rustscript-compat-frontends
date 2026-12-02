@@ -4370,8 +4370,8 @@ fn set_edge(
         EdgeWrite::NumberTable(key, target) => heap.set_number_edge(from, key, target),
         // The one production continuation a saved Release tail admits: the
         // first list-initializer scalar under key `1.0` on an eligible
-        // marked table. Every other numeric-scalar write keeps the ordinary
-        // writer and its sweep gate.
+        // table outside the unreleased dead suffix. Other numeric-scalar
+        // writes keep the ordinary writer and its sweep gate.
         EdgeWrite::NumberScalar(key, value)
             if key == 1.0 && matches!(value, Value::Float(_)) && heap.has_sweep_tail() =>
         {

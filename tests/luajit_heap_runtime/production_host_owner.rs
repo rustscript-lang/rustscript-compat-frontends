@@ -2066,91 +2066,6 @@ fn published_release_first_numeric_write_refuses_ineligible_targets() {
     assert_write_refused(&mut vm, "lua sweep is still pending");
     assert_refusal_preserved(&mut vm, target, roots_tail, stats, true);
 
-    // A valid issued-but-unmarked table from the late allocator control. The
-    // guest cannot name a late reservation, so this arm calls the same narrow
-    // heap method directly instead of a compiled SetEdge.
-    let mut code = strong_and_weak_graph();
-    code.table(6);
-    code.table_edge(3, Value::string("orphan2"), 6);
-    code.edge(0, Value::Float(1.0), Value::Float(7.0));
-    let (fuel, ip) = final_call_pause(&code);
-    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
-    let target = table_local(&mut vm, 0);
-    let a = table_local(&mut vm, 1);
-    let weak = table_local(&mut vm, 3);
-    root_graph(&mut vm, &[target, a, weak], 4);
-    let (_heads, _edges, completed) = publish_release_tail(&mut vm);
-    assert_eq!(completed, 0);
-    {
-        let mut host = vm.host_context();
-        assert!(matches!(
-            heap::resume_published_sweep(&mut host, 1).expect("one release"),
-            PublishedResume::Paused
-        ));
-    }
-    let suffix = saved_tail(&mut vm).expect("the suffix stays saved");
-    assert_eq!(suffix.cursor, 1);
-    assert_eq!(suffix.dead_len, 2);
-    let accounting_before = {
-        let mut host = vm.host_context();
-        heap::saved_tail_accounting(&mut host).expect("tail accounting")
-    };
-    let (marked_before, late_before) = accounting_before.expect("the suffix is accounted");
-    let late = {
-        let mut host = vm.host_context();
-        heap::publish_automatic_release_table(&mut host, 3, false, false)
-            .expect("late allocation")
-            .expect("the Release suffix admits the empty top-frame slot")
-    };
-    let late_table = table_of_value(&mut vm, &late);
-    assert_eq!(
-        {
-            let mut host = vm.host_context();
-            heap::saved_tail_accounting(&mut host).expect("tail accounting")
-        },
-        Some((marked_before, late_before + 1)),
-        "one late node is accounted without advancing Release"
-    );
-    assert_eq!(
-        saved_tail(&mut vm).expect("tail stays saved").cursor,
-        suffix.cursor,
-        "the late allocation does not advance Release"
-    );
-    {
-        let mut host = vm.host_context();
-        assert!(
-            !heap::table_marked(&host, late_table),
-            "this round's mark never reached the late table"
-        );
-        let issued = heap::with_heap(&mut host, |heap| heap.issued_value(late_table))
-            .expect("the late table keeps its issued carrier");
-        let (Value::Array(issued), Value::Array(expected)) = (&issued, &late) else {
-            panic!("a table carrier is an array")
-        };
-        assert!(Arc::ptr_eq(issued, expected), "the same late carrier");
-    }
-    let refused_by_narrow = {
-        let mut host = vm.host_context();
-        heap::with_heap(&mut host, |heap| {
-            heap.set_first_published_number_scalar(late_table, 1.0, Value::Float(7.0))
-        })
-    };
-    assert_eq!(refused_by_narrow, Err(HeapError::SweepPending));
-    assert_eq!(
-        saved_tail(&mut vm).expect("tail stays saved"),
-        suffix,
-        "the refusal keeps cursor, phase, and roots"
-    );
-    {
-        let mut host = vm.host_context();
-        heap::with_heap(&mut host, |heap| {
-            assert!(heap.alive(late_table));
-            assert!(heap.next_guest_empty(late_table)?);
-            Ok(())
-        })
-        .expect("the late table stays empty");
-    }
-
     // A full record quota with an independent reclaimable gap. The write is
     // refused for capacity, and the weak-cleared cursor is not reclaimed.
     let mut code = strong_and_weak_graph();
@@ -3419,7 +3334,7 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
         // threshold; the refusal must keep exactly that pending trigger.
         let mut host = refused.vm.host_context();
         heap::with_heap(&mut host, |heap| {
-            heap.note_safepoint_commit(false);
+            heap.note_safepoint_commit();
             Ok(())
         })
         .expect("one pending committed allocation");
@@ -3667,7 +3582,7 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
         // The same pending trigger as the root-capacity arm: one earlier
         // committed allocation at threshold two.
         heap::with_heap(&mut host, |heap| {
-            heap.note_safepoint_commit(false);
+            heap.note_safepoint_commit();
             Ok(())
         })
         .expect("one pending committed allocation");
@@ -6337,6 +6252,215 @@ fn scheduler_step_continues_a_published_tail() {
     assert_eq!(settled.debt, 0, "completion clears debt: {settled:?}");
 }
 
+/// Park the source step in Release, then stop immediately before each of two
+/// sealed allocation calls. A long dead suffix makes a ten-visit pulse pause.
+fn before_safepoints_over_tail() -> (Vm, TableRef, usize) {
+    let mut code = strong_and_weak_graph();
+    for local in 6..26 {
+        code.table(local);
+    }
+    // Put the weak-only target at the end of the Release walk.
+    code.table_edge(3, Value::string("orphan"), 25);
+    let step = code.step(Value::Float(0.0), &[3]);
+    code.ignore();
+    let first = code.safepoint(26, &[3]);
+    let second = code.safepoint(27, &[3]);
+    let (first_ip, second_ip) = (code.call_ips[first], code.call_ips[second]);
+    let (step_fuel, step_ip) = (code.call_instructions[step], code.call_ips[step]);
+    let mut vm = pause_before_final_call(code.program(true), step_fuel, step_ip);
+    let orphan = table_local(&mut vm, 25);
+    let weak = table_local(&mut vm, 3);
+    root_graph(&mut vm, &[weak], 14);
+    // Marking (including the weak-mode cache) and publication take most
+    // of these 460 units, leaving at most four Release visits.
+    gc_apply(&mut vm, "setstepmul", 46.0);
+    vm.set_fuel(1);
+    assert_eq!(vm.run().expect("source step"), VmStatus::Yielded);
+    assert_eq!(vm.stack(), &[Value::Bool(false)]);
+    let tail = saved_tail(&mut vm).expect("source step parked a published tail");
+    assert_eq!(tail.phase, SavedTailPhase::Release);
+    assert_eq!(tail.dead_len, 24);
+    assert!(
+        tail.cursor <= 4,
+        "source step left a long Release suffix: {tail:?}"
+    );
+    assert!(saved_tail_releases(&mut vm, orphan));
+    assert_eq!(heap_stats(&mut vm).collections, 0);
+    assert!(!weak_orphan_present(&mut vm));
+    gc_apply(&mut vm, "restart", 0.0);
+    advance_to_safepoint(&mut vm, first_ip);
+    (vm, orphan, second_ip)
+}
+
+fn advance_to_safepoint(vm: &mut Vm, ip: usize) {
+    for _ in 0..8 {
+        if vm.ip() == ip {
+            return;
+        }
+        vm.set_fuel(1);
+        assert_eq!(vm.run().expect("advance to next call"), VmStatus::Yielded);
+    }
+    panic!("did not reach call at {ip}; stopped at {}", vm.ip());
+}
+
+#[test]
+fn scheduler_auto_pulse_continues_a_parked_tail() {
+    let (mut vm, _, second) = before_safepoints_over_tail();
+    let (entry_tail, stats, record, frame) = tail_contract(&mut vm);
+    let mark_before = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+    gc_apply(&mut vm, "setstepmul", 2.0);
+    run_one_safepoint(&mut vm);
+    assert_ne!(
+        saved_tail(&mut vm),
+        entry_tail,
+        "first pulse advances the tail"
+    );
+    assert!(saved_tail(&mut vm).is_some(), "first pulse must not finish");
+    assert_eq!(heap_stats(&mut vm).collections, stats.collections);
+
+    advance_to_safepoint(&mut vm, second);
+    run_one_safepoint(&mut vm);
+    let (tail, after, settled, after_frame) = tail_contract(&mut vm);
+    assert!(tail.is_none(), "the second pulse finished the old cycle");
+    assert_eq!(after.collections, stats.collections + 1);
+    assert_eq!(after_frame, frame);
+    assert_eq!(after.live_roots, stats.live_roots);
+    assert_eq!(
+        after.last_marked, 2,
+        "only the old weak owner and its mode were marked"
+    );
+    assert_eq!(heap::saved_mark_query(&vm.host_context()), None);
+    let mark_after = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+    assert_eq!(mark_after.mark_passes, mark_before.mark_passes);
+    assert_eq!(
+        mark_after.parked_root_batch_accepts,
+        mark_before.parked_root_batch_accepts
+    );
+    assert!(
+        !heap::with_heap(&mut vm.host_context(), |heap| Ok(
+            heap.scheduler_pending_close()
+        ))
+        .unwrap()
+    );
+    assert!(
+        settled.estimate <= record.estimate,
+        "late tables do not inflate the estimate"
+    );
+    assert_eq!(
+        settled.threshold,
+        (settled.estimate / 100) * u64::from(settled.pause)
+    );
+    assert_eq!(settled.debt, 0);
+    assert_eq!(
+        safepoint_progress(&mut vm),
+        0,
+        "completion clears the pending trigger"
+    );
+}
+
+#[test]
+fn scheduler_auto_pulse_keeps_its_result_table_over_a_parked_tail() {
+    let (mut vm, orphan, second) = before_safepoints_over_tail();
+    let published = heap::copy_scan_meter(&mut vm.host_context()).expect("publication meter");
+    assert_eq!(published.weak_values_cleared, 2);
+    assert!(
+        table_alive(&mut vm, orphan),
+        "the orphan is still in Release"
+    );
+    gc_apply(&mut vm, "setstepmul", 1.0);
+    run_one_safepoint(&mut vm);
+    let first = vm.stack().last().unwrap().clone();
+
+    advance_to_safepoint(&mut vm, second);
+    gc_apply(&mut vm, "setstepmul", 0.0);
+    run_one_safepoint(&mut vm);
+    let value = vm.stack().last().unwrap().clone();
+    let result = table_of_value(&mut vm, &value);
+    assert!(
+        result.slot() < 26 && result.generation() == 2,
+        "the result reused a released slot"
+    );
+    assert!(table_alive(&mut vm, result));
+    assert!(
+        result != table_of_value(&mut vm, &first),
+        "both late results are still issued"
+    );
+    let raw = heap::with_heap(&mut vm.host_context(), |heap| heap.published_token(result)).unwrap();
+    assert!(
+        vm.host_context()
+            .borrow_resource_with_key::<LuaTableResource>(
+                ResourceHandle::from_raw(raw).unwrap(),
+                &LuaTableResource::key(),
+            )
+            .is_ok()
+    );
+    assert!(saved_tail(&mut vm).is_none());
+    assert!(!table_alive(&mut vm, orphan));
+    assert!(!weak_orphan_present(&mut vm));
+    let after = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+    assert_eq!(after.weak_values_cleared, published.weak_values_cleared);
+    assert_eq!(heap_stats(&mut vm).collections, 1);
+    assert_eq!(
+        heap_stats(&mut vm).live_nodes,
+        4,
+        "only the two marked and two late tables remain"
+    );
+}
+
+#[test]
+fn scheduler_auto_pulse_budget_stops_mid_tail() {
+    let (mut vm, _, second) = before_safepoints_over_tail();
+    gc_apply(&mut vm, "setstepmul", 1.0);
+    let (tail, stats, record, frame) = tail_contract(&mut vm);
+    let tail = tail.unwrap();
+    let pending = safepoint_progress(&mut vm);
+    run_one_safepoint(&mut vm);
+    let (next, after, after_record, after_frame) = tail_contract(&mut vm);
+    let next = next.expect("ten visits cannot finish the tail");
+    assert_eq!(next.phase, SavedTailPhase::Release);
+    assert_eq!(next.cursor, tail.cursor + 10, "one pulse gets ten visits");
+    assert_eq!(next.dead_len, tail.dead_len);
+    assert_eq!(after.collections, stats.collections);
+    assert_eq!(after_record, record);
+    assert_eq!(after_frame, frame);
+    assert_eq!(safepoint_progress(&mut vm), pending + 1);
+
+    advance_to_safepoint(&mut vm, second);
+    run_one_safepoint(&mut vm);
+    let (next_again, after, after_record, after_frame) = tail_contract(&mut vm);
+    let next_again = next_again.expect("the next budget also ends before completion");
+    assert_eq!(next_again.phase, SavedTailPhase::Release);
+    assert_eq!(
+        next_again.cursor,
+        tail.cursor + 20,
+        "the trigger stayed armed"
+    );
+    assert_eq!(after.collections, stats.collections);
+    assert_eq!(after_record, record);
+    assert_eq!(after_frame, frame);
+    assert_eq!(safepoint_progress(&mut vm), pending + 2);
+
+    // A callback can restart the scheduler, but its bracket still bars the
+    // automatic tail pulse while allowing the sealed allocation to commit.
+    let (mut callback, _, _) = before_safepoints_over_tail();
+    heap::scheduler_enter_finalizer(&mut callback.host_context()).unwrap();
+    gc_apply(&mut callback, "restart", 0.0);
+    let (tail, before, record, frame) = tail_contract(&mut callback);
+    run_one_safepoint(&mut callback);
+    let (after_tail, after, after_record, after_frame) = tail_contract(&mut callback);
+    assert_eq!(
+        after_tail, tail,
+        "the callback bracket suppresses the pulse"
+    );
+    assert_eq!(after_record, record);
+    assert_eq!(after_frame, frame);
+    assert_eq!(after.collections, before.collections);
+    assert_eq!(after.live_nodes, before.live_nodes + 1);
+    assert!(heap::scheduler_restore_finalizer(
+        &mut callback.host_context()
+    ));
+}
+
 /// The automatic pulse steps aside while a source step's batch is committed.
 ///
 /// A source step with a tiny ceiling accepts its root packet and parks mid-mark.
@@ -6786,6 +6910,7 @@ fn allocate_at_parked_safepoint(vm: &mut Vm, collect_packet_ip: usize) -> Value 
 fn scheduler_safepoint_table_allocation_survives_a_parked_tail() {
     for keep_result in [true, false] {
         let (mut vm, collect_packet_ip) = before_safepoint_over_tail(keep_result);
+        gc_apply(&mut vm, "stop", 0.0);
         let first_dead = table_local(&mut vm, 0);
         let orphan = table_local(&mut vm, 5);
         assert!(table_alive(&mut vm, orphan));
@@ -6794,10 +6919,11 @@ fn scheduler_safepoint_table_allocation_survives_a_parked_tail() {
         assert!(!table_alive(&mut vm, first_dead));
 
         let value = allocate_at_parked_safepoint(&mut vm, collect_packet_ip);
-        let table = table_of_value(&mut vm, &value);
-        assert_eq!(table.slot(), first_dead.slot());
-        assert_ne!(table.generation(), first_dead.generation());
-        assert!(!saved_tail_releases(&mut vm, table));
+        let result = table_of_value(&mut vm, &value);
+        assert!(!saved_tail_releases(&mut vm, result));
+        assert_eq!(result.slot(), first_dead.slot());
+        assert_ne!(result.generation(), first_dead.generation());
+        let table = result;
         let raw = heap::with_heap(&mut vm.host_context(), |heap| heap.published_token(table))
             .expect("issued result has a bound token");
         let handle = ResourceHandle::from_raw(raw).expect("valid Core handle");
@@ -6834,35 +6960,93 @@ fn scheduler_safepoint_table_allocation_survives_a_parked_tail() {
 }
 
 #[test]
-fn scheduler_safepoint_table_allocation_does_not_advance_the_parked_cycle() {
-    let (mut vm, collect_packet_ip) = before_safepoint_over_tail(true);
-    let orphan = table_local(&mut vm, 5);
-    let (tail, stats, record, frame) = tail_contract(&mut vm);
-    let resources = vm.host_context().resource_count();
-    let progress = safepoint_progress(&mut vm);
-    let meter = heap::copy_scan_meter(&mut vm.host_context()).expect("publication meter");
+fn scheduler_safepoint_tail_admission_does_not_mark_or_root() {
+    let mut code = strong_and_weak_graph();
+    code.table(6);
+    code.safepoint(7, &[3, 6]);
+    let allocations: Vec<_> = (8..16).map(|dest| code.safepoint(dest, &[3])).collect();
+    let fuel = code.call_instructions[allocations[0]];
+    let ips: Vec<_> = allocations
+        .iter()
+        .map(|&call| code.call_ips[call])
+        .collect();
+    let mut vm = pause_before_final_call(code.program(true), fuel, ips[0]);
 
-    let value = allocate_at_parked_safepoint(&mut vm, collect_packet_ip);
-    let table = table_of_value(&mut vm, &value);
+    // Set the threshold above the live total once, then let sealed allocations
+    // cross it. No further option, explicit step, or collect advances the tail.
+    gc_apply(&mut vm, "setpause", 130.0);
+    gc_apply(&mut vm, "restart", -1.0);
+    gc_apply(&mut vm, "setstepmul", 0.0);
+    let (tail, stats, record, frame) = tail_contract(&mut vm);
     assert_eq!(
-        table.slot(),
-        stats.node_slots,
-        "a new slot, with no released prefix"
+        tail.expect("the first safepoint publishes").phase,
+        SavedTailPhase::Release
     );
-    assert_eq!(vm.host_context().resource_count(), resources + 1);
-    assert_eq!(safepoint_progress(&mut vm), progress + 1);
-    let (after_tail, after_stats, after_record, after_frame) = tail_contract(&mut vm);
-    assert_eq!(after_tail, tail);
-    assert_eq!(after_stats.collections, stats.collections);
-    assert_eq!(after_stats.last_marked, stats.last_marked);
-    assert_eq!(after_stats.live_roots, stats.live_roots);
-    assert_eq!(after_frame, frame);
-    assert_eq!(after_record, record);
-    assert_eq!(
-        heap::copy_scan_meter(&mut vm.host_context()).unwrap(),
-        meter
-    );
-    assert!(table_alive(&mut vm, orphan), "Release did not advance");
+    let orphan = table_local(&mut vm, 5);
+    let progress = safepoint_progress(&mut vm);
+    let meter = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+    let total = |vm: &mut Vm| {
+        heap::with_heap(&mut vm.host_context(), |heap| Ok(heap.logical_bytes())).unwrap()
+    };
+    let mut slot_bytes = None;
+    for (i, ip) in ips.into_iter().enumerate() {
+        advance_to_safepoint(&mut vm, ip);
+        let before = total(&mut vm);
+        assert!(
+            before < record.threshold,
+            "only allocation growth makes the pulse due"
+        );
+        run_one_safepoint(&mut vm);
+        let value = vm.stack().last().expect("issued allocation result").clone();
+        let table = table_of_value(&mut vm, &value);
+        assert_eq!(
+            table.slot(),
+            stats.node_slots + u32::try_from(i).unwrap(),
+            "allocate before Release"
+        );
+        assert!(!heap::table_marked(&vm.host_context(), table));
+        assert_eq!(heap::saved_mark_query(&vm.host_context()), None);
+        let (after_tail, after_stats, after_record, after_frame) = tail_contract(&mut vm);
+        assert_eq!(after_frame, frame);
+        assert_eq!(after_stats.live_roots, stats.live_roots);
+        let after_meter = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+        assert_eq!(after_meter.mark_passes, meter.mark_passes);
+        assert_eq!(
+            after_meter.parked_root_batch_accepts,
+            meter.parked_root_batch_accepts
+        );
+        assert_eq!(after_meter.weak_values_cleared, meter.weak_values_cleared);
+        if slot_bytes.is_some_and(|bytes| before + bytes >= record.threshold) {
+            assert_eq!(
+                after_tail, None,
+                "crossing the threshold finishes the old tail"
+            );
+            assert_eq!(after_stats.collections, stats.collections + 1);
+            assert_eq!(after_stats.last_marked, 4, "only the old cycle's marks");
+            assert_eq!(after_record.debt, 0);
+            assert_eq!(safepoint_progress(&mut vm), 0);
+            assert!(!table_alive(&mut vm, orphan));
+            return;
+        }
+        let after = total(&mut vm);
+        assert!(after < record.threshold, "admission starts below threshold");
+        let bytes = after - before;
+        assert!(bytes > 0);
+        assert_eq!(*slot_bytes.get_or_insert(bytes), bytes);
+        assert_eq!(
+            after_tail, tail,
+            "below threshold, the cursor does not move"
+        );
+        assert_eq!(after_record, record);
+        assert_eq!(after_stats.collections, stats.collections);
+        assert_eq!(after_stats.last_marked, stats.last_marked);
+        assert_eq!(
+            safepoint_progress(&mut vm),
+            progress + u64::try_from(i + 1).unwrap()
+        );
+        assert!(table_alive(&mut vm, orphan));
+    }
+    panic!("allocation growth did not reach the scheduler threshold");
 }
 
 #[test]
