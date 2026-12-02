@@ -820,7 +820,8 @@ pub(crate) fn scheduler_collect(host: &mut HostContext) -> Result<table::Collect
     collect_fresh(host)
 }
 
-/// Enter only at a certified issuance. Nested entry leaves the saved value intact.
+/// Enter only at a certified issuance. Nested entry refuses without overwriting
+/// the saved threshold.
 pub(crate) fn scheduler_enter_finalizer(host: &mut HostContext) -> Result<(), HeapError> {
     with_heap(host, LuaHeap::scheduler_enter_finalizer)
 }

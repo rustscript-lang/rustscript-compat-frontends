@@ -3095,6 +3095,41 @@ fn strict_scheduler_auto_pulse_bounded_by_the_safepoint_preflight() {
 
 #[test]
 fn strict_source_finalizer_bracket_reaches_the_callback() {
+    use vm::{HostParamPassing, HostTypeSchema, ValueType};
+
+    fn assert_import(
+        program: &vm::Program,
+        index: usize,
+        name: &str,
+        params: &[(&str, HostTypeSchema)],
+        result: (ValueType, HostTypeSchema),
+    ) {
+        let import = &program.imports[index];
+        let schema = program.host_import_schemas()[index].as_ref().unwrap();
+        assert_eq!(
+            (
+                import.name.as_str(),
+                usize::from(import.arity),
+                import.return_type
+            ),
+            (name, params.len(), result.0)
+        );
+        assert_eq!(schema.name, name);
+        assert_eq!(schema.return_type, result.1);
+        assert_eq!(schema.fingerprint.as_u64(), 0x4d4e_d1ac_8a4d_eade);
+        assert_eq!(
+            schema
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), p.schema.clone(), p.passing))
+                .collect::<Vec<_>>(),
+            params
+                .iter()
+                .map(|(name, ty)| (*name, ty.clone(), HostParamPassing::Value))
+                .collect::<Vec<_>>()
+        );
+    }
+
     for (file, completes) in [
         ("finalizer-invoke.lua", false),
         ("finalizer-complete.lua", true),
@@ -3106,7 +3141,33 @@ fn strict_source_finalizer_bracket_reaches_the_callback() {
             vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
                 .unwrap();
         let program = compiled.program.with_local_count(compiled.locals);
+        // These are the existing issue/completion imports, not new bracket imports.
         assert_eq!(program.imports.len(), if completes { 10 } else { 9 });
+        assert_import(
+            &program,
+            8,
+            "lua_internal::issue_rooted_finalizer",
+            &[("id", HostTypeSchema::Float)],
+            (
+                ValueType::Callable,
+                HostTypeSchema::Callable {
+                    params: vec![HostTypeSchema::Float],
+                    result: Box::new(HostTypeSchema::Bytes),
+                },
+            ),
+        );
+        if completes {
+            assert_import(
+                &program,
+                9,
+                "lua_internal::complete_rooted_finalizer",
+                &[
+                    ("id", HostTypeSchema::Float),
+                    ("result", HostTypeSchema::Bytes),
+                ],
+                (ValueType::Null, HostTypeSchema::Null),
+            );
+        }
         let entry = program.script_functions[0].entry_ip as usize;
         let callable_slot = usize::from(program.root_callable_bindings[0].local_slot);
         let param_slot = usize::from(program.callable_prototypes[0].parameter_slots[0]);

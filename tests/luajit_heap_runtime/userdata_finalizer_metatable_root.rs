@@ -2650,6 +2650,17 @@ fn second_completion_consumes_the_fresh_dispatch_result() {
     assert_eq!(state(&mut vm), Some("FreshHandedOff"), "no issuance yet");
     assert_eq!(vm.call_depth(), 0);
     assert_eq!(vm.stack(), [Value::Float(7.0)]);
+    let scheduler = |vm: &mut Vm| {
+        let host = vm.host_context();
+        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+        (
+            graph.scheduler_state().threshold,
+            graph.scheduler_finalizer_open(),
+        )
+    };
+    let (outer_threshold, open) = scheduler(&mut vm);
+    assert_ne!(outer_threshold, heap::LJ_MAX_MEM);
+    assert!(!open, "the first bracket is closed before the fresh issue");
     {
         let mut host = vm.host_context();
         assert!(heap::saved_tail_state(&mut host).unwrap().is_none());
@@ -2680,6 +2691,11 @@ fn second_completion_consumes_the_fresh_dispatch_result() {
     vm.recharge_fuel(1).unwrap();
     pause(&mut vm, code[dispatch + 4].ip, 0);
     assert_eq!(state(&mut vm), Some("FreshDispatchIssued"));
+    assert_eq!(
+        scheduler(&mut vm),
+        (heap::LJ_MAX_MEM, true),
+        "fresh issue opens its own bracket"
+    );
     let staged_slot = usize::from(site.staged);
     let hidden_binding = usize::from(program.root_callable_bindings[0].local_slot as u8);
     let (Value::Callable(issued), Value::Callable(root)) =
@@ -2736,8 +2752,20 @@ fn second_completion_consumes_the_fresh_dispatch_result() {
     }
     assert_eq!(code[site.store].ip, code[site.call].ip + 4);
 
+    assert_eq!(scheduler(&mut vm), (heap::LJ_MAX_MEM, true));
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, code[site.store].ip, 0);
+    assert_eq!(state(&mut vm), Some("FreshCompleted"));
+    assert_eq!(
+        scheduler(&mut vm),
+        (outer_threshold, false),
+        "fresh completion restores the threshold before Halt"
+    );
     vm.recharge_fuel(64).unwrap();
-    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(
+        host_owner::Collection::run_vm(&mut vm, None).unwrap(),
+        VmStatus::Halted
+    );
     assert_eq!(state(&mut vm), Some("FreshCompleted"));
     assert_eq!(vm.call_depth(), 0);
     assert!(vm.stack().is_empty());

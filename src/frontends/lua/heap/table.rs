@@ -4711,8 +4711,8 @@ impl LuaHeap {
         self.scheduler.logical_total = total;
     }
 
-    /// Automatic due test: not stopped and `total >= threshold`, the same
-    /// expiry `lj_gc.h` performs.
+    /// Automatic due test: the finalizer bracket must be closed, then the
+    /// `lj_gc.h` expiry applies (not stopped and `total >= threshold`).
     pub(crate) fn scheduler_due(&self) -> bool {
         !self.scheduler_finalizer_open()
             && !self.scheduler.stopped()
