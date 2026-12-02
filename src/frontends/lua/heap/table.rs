@@ -137,6 +137,9 @@ pub enum HeapError {
     /// itself, and any weak edges that pulse already published, are not rolled
     /// back. This is not an allocation refusal.
     SafepointPulseFailed(String),
+    /// A saved mark already accepted a root packet, so an explicit step cannot
+    /// re-enter it without the cross-call hand-off contract.
+    CommittedBatch,
 }
 
 impl HeapError {
@@ -326,6 +329,9 @@ impl fmt::Display for HeapError {
                     formatter,
                     "lua allocation safepoint pulse failed after commit: {message}"
                 )
+            }
+            Self::CommittedBatch => {
+                write!(formatter, "lua step refused a committed collection batch")
             }
         }
     }

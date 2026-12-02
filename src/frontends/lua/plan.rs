@@ -269,6 +269,7 @@ pub enum BuiltinOp {
     SetMetatable,
     CollectGarbageCollect,
     CollectGarbageCount,
+    CollectGarbageStep,
     RawLen,
     RawGetObject,
     NextIsEmpty,
@@ -281,6 +282,7 @@ impl BuiltinOp {
             Self::SetMetatable => "setmetatable",
             Self::CollectGarbageCollect => "collectgarbage('collect')",
             Self::CollectGarbageCount => "collectgarbage('count')",
+            Self::CollectGarbageStep => "collectgarbage('step')",
             Self::RawLen => "rawlen",
             Self::RawGetObject => "rawget",
             Self::NextIsEmpty => "next",
@@ -425,10 +427,34 @@ fn gc_option_absent_spec() -> HostTargetSpec {
     )
 }
 
+/// The two-argument source step: the converted data literal and the exact
+/// root packet. The option string is sealed syntax, so it is not a parameter.
+fn gc_step_spec() -> HostTargetSpec {
+    spec(
+        super::host_owner::GC_STEP,
+        &[("data", unknown()), ("roots", unknown())],
+        HostTypeSchema::Bool,
+    )
+}
+
+/// The one-argument source step: no data, only the exact root packet.
+fn gc_step_absent_spec() -> HostTargetSpec {
+    spec(
+        super::host_owner::GC_STEP_ABSENT,
+        &[("roots", unknown())],
+        HostTypeSchema::Bool,
+    )
+}
+
 /// True when a profile rule projects either private scheduler option import.
 fn is_gc_option_target(rule: &BuiltinRule) -> bool {
-    rule.target.name == super::host_owner::GC_OPTION
-        || rule.target.name == super::host_owner::GC_OPTION_ABSENT
+    matches!(
+        rule.target.name,
+        super::host_owner::GC_OPTION
+            | super::host_owner::GC_OPTION_ABSENT
+            | super::host_owner::GC_STEP
+            | super::host_owner::GC_STEP_ABSENT
+    )
 }
 
 /// The mode rule for one call site.
@@ -587,6 +613,22 @@ pub fn s1a_profile() -> &'static Profile {
                 mode: Some("isrunning"),
                 op: BuiltinOp::SetMetatable,
                 target: gc_option_absent_spec(),
+            },
+            // The source `step` is the one option that needs an exact root
+            // packet as well as its literal data. It keeps `collect`'s proven
+            // packet instead of forwarding the option literal, so its private
+            // import takes the converted data (when present) plus the packet.
+            BuiltinRule {
+                spelling: "collectgarbage",
+                mode: Some("step"),
+                op: BuiltinOp::CollectGarbageStep,
+                target: gc_step_spec(),
+            },
+            BuiltinRule {
+                spelling: "collectgarbage",
+                mode: Some("step"),
+                op: BuiltinOp::CollectGarbageStep,
+                target: gc_step_absent_spec(),
             },
             BuiltinRule {
                 spelling: "rawlen",
@@ -1598,6 +1640,9 @@ pub fn resolve_target(
             Some(super::host_owner::allocation_safepoint_catalog())
         }
         super::host_owner::GC_OPTION | super::host_owner::GC_OPTION_ABSENT => {
+            Some(super::host_owner::scheduler_option_catalog())
+        }
+        super::host_owner::GC_STEP | super::host_owner::GC_STEP_ABSENT => {
             Some(super::host_owner::scheduler_option_catalog())
         }
         super::host_owner::FINALIZER_READ => Some(super::host_owner::finalizer_read_catalog()),
@@ -4289,6 +4334,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 }
             }
             BuiltinOp::CollectGarbageCollect | BuiltinOp::CollectGarbageCount => {}
+            BuiltinOp::CollectGarbageStep => {}
             BuiltinOp::RawGetObject => {
                 if args.len() != 2 {
                     return Err(self.err(
@@ -4339,7 +4385,10 @@ impl<'a, 'u> Planner<'a, 'u> {
         )?;
         let id = u32::try_from(self.sites.len()).unwrap_or(u32::MAX);
         let call = self.push_call(*span, HostOrigin::Source(id), target)?;
-        let roots = if rule.op == BuiltinOp::CollectGarbageCollect {
+        let roots = if matches!(
+            rule.op,
+            BuiltinOp::CollectGarbageCollect | BuiltinOp::CollectGarbageStep
+        ) {
             let live = self.scopes.iter().flatten().copied();
             // This slice only supports collection after userdata locals expire.
             // Passing their Null slots or silently omitting a live local would
@@ -7900,6 +7949,7 @@ fn validate_sites_and_calls(
                 | BuiltinOp::UserdataRawEqualNumber => 2,
                 BuiltinOp::CollectGarbageCollect
                 | BuiltinOp::CollectGarbageCount
+                | BuiltinOp::CollectGarbageStep
                 | BuiltinOp::RawLen
                 | BuiltinOp::NextIsEmpty => 1,
             }
@@ -8026,7 +8076,10 @@ fn validate_sites_and_calls(
             ));
         }
 
-        if op == BuiltinOp::CollectGarbageCollect {
+        if matches!(
+            op,
+            BuiltinOp::CollectGarbageCollect | BuiltinOp::CollectGarbageStep
+        ) {
             // The producer path builds its roots from the plan's bindings rather
             // than from the resolution, so it gets the same unfiltered visible
             // set the resolution path reports. The userdata check runs on that
@@ -8839,6 +8892,9 @@ fn validate_imports_with(
                 Some(super::host_owner::allocation_safepoint_catalog())
             }
             super::host_owner::GC_OPTION | super::host_owner::GC_OPTION_ABSENT => {
+                Some(super::host_owner::scheduler_option_catalog())
+            }
+            super::host_owner::GC_STEP | super::host_owner::GC_STEP_ABSENT => {
                 Some(super::host_owner::scheduler_option_catalog())
             }
             super::host_owner::FINALIZER_READ => Some(super::host_owner::finalizer_read_catalog()),

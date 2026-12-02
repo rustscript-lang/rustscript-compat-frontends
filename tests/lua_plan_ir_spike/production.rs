@@ -3074,10 +3074,10 @@ fn strict_scheduler_auto_pulse_bounded_by_the_safepoint_preflight() {
 
 /// The strict source form of the scheduler options reaches the same engine as
 /// the owner helper: a real `.lua` file spells `collectgarbage('stop')`,
-/// `('restart')`, `('setpause', n)`, `('setstepmul', n)`, `('isrunning')` and
-/// `('collect')` as statements, and their side effects are visible in
-/// scheduler state and weak clearing. Source `('step', n)` and every negative
-/// literal are refused at Plan; `restart(-1)` stays helper-only.
+/// `('restart')`, `('setpause', n)`, `('setstepmul', n)`, `('isrunning')`,
+/// `('collect')` and `('step', n)` as statements, and their side effects are
+/// visible in scheduler state and weak clearing. Every negative literal is
+/// refused at Plan; `restart(-1)` stays helper-only.
 #[test]
 fn strict_scheduler_source_options_reach_the_same_engine() {
     use vm::{Value, VmStatus};
@@ -3377,14 +3377,62 @@ fn strict_scheduler_source_options_reach_the_same_engine() {
         "the crossing allocation publishes no tail"
     );
 
-    // --- step and negative literals are refused at Plan --------------------
-    let step_source = source("do\n  collectgarbage('step', 0.0)\nend\n");
-    let step_error = super::plan_error(&step_source);
-    assert_eq!(step_error.phase, super::plan::Phase::Plan);
-    assert!(
-        format!("{step_error}").contains("collectgarbage"),
-        "source step is refused at Plan as an unsupported collectgarbage mode: {step_error}"
+    // --- step reaches the same engine as the helper -----------------------
+    // The statement runs a real cycle, so its settled threshold suppresses the
+    // automatic pulse at the later sealed allocation; the orphan declared
+    // after the step therefore stays reachable only weakly and is not cleared.
+    let step_source = source("do\n  collectgarbage('step', 400.0)\nend\n");
+    let step_program = super::compile_source(&step_source);
+    let step_imports: Vec<(&str, u8)> = step_program
+        .imports
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.arity))
+        .collect();
+    assert_eq!(
+        step_program
+            .imports
+            .iter()
+            .filter(|entry| entry.name == "lua_internal::collectgarbage_step")
+            .map(|entry| entry.arity)
+            .collect::<Vec<_>>(),
+        [2],
+        "the source step projects exactly one private two-argument import: {step_imports:?}"
     );
+    assert_eq!(
+        step_program
+            .imports
+            .iter()
+            .filter(|entry| entry.name == SAFEPOINT)
+            .count(),
+        1,
+        "the sealed allocation constructor is still projected: {step_imports:?}"
+    );
+    let mut stepped = bind(step_program);
+    assert_eq!(
+        stepped
+            .run()
+            .unwrap_or_else(|error| panic!("step source run failed: {error}")),
+        VmStatus::Halted
+    );
+    assert_eq!(stepped.stack(), &[Value::Float(9.0)]);
+    assert_eq!(
+        crate::heap::stats(&mut stepped.host_context())
+            .expect("stepped stats")
+            .collections,
+        1,
+        "the source step completed exactly one cycle"
+    );
+    let step_record = scheduler(&mut stepped);
+    assert_ne!(
+        step_record.threshold,
+        crate::heap::LJ_MAX_MEM,
+        "the source step leaves the scheduler running: {step_record:?}"
+    );
+    assert!(
+        orphan_present(&mut stepped),
+        "the post-step threshold suppresses the automatic pulse, so the later orphan is not cleared"
+    );
+
     for options in [
         "do\n  collectgarbage('restart', -1.0)\nend\n",
         "do\n  collectgarbage('setpause', -200.0)\nend\n",
@@ -3419,4 +3467,327 @@ fn strict_scheduler_source_options_reach_the_same_engine() {
     let mut untouched = bind(neighbour);
     assert_eq!(untouched.run().expect("neighbour runs"), VmStatus::Halted);
     assert_eq!(untouched.stack(), &[Value::Float(9.0)]);
+}
+
+/// The strict source `collectgarbage('step', n)` statement clears a weak
+/// orphan that was already unreachable when the call began, and the clearing
+/// is observable at the instruction boundary immediately before the next
+/// sealed allocation, so the automatic pulse cannot be its cause. The
+/// neighbouring sealed safepoint program keeps its own value and imports.
+#[test]
+fn strict_source_step_clears_a_weak_orphan() {
+    use vm::{OpCode, Value, VmStatus};
+
+    const STEP: &str = "lua_internal::collectgarbage_step";
+    const SAFEPOINT: &str = "lua_internal::new_table_at_safepoint";
+
+    fn bind(program: vm::Program) -> vm::Vm {
+        let mut vm = vm::Vm::new(program);
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled).unwrap();
+        vm
+    }
+
+    fn scheduler(vm: &mut vm::Vm) -> crate::heap::SchedulerState {
+        let mut host = vm.host_context();
+        crate::heap::with_heap(&mut host, |heap| Ok(heap.scheduler_state()))
+            .expect("scheduler record")
+    }
+
+    fn orphan_present(vm: &mut vm::Vm) -> bool {
+        let host = vm.host_context();
+        let tables = crate::heap::live_tables(&host);
+        let weak = tables
+            .into_iter()
+            .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some());
+        match weak {
+            Some(weak) => match crate::heap::number_edge_watch(&host, weak, 1.0) {
+                Some(watch) => watch.value_slot.is_some(),
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    let stepping = "local weak = {}\nlocal mode = {}\nmode.__mode = 'v'\n\
+         setmetatable(weak, mode)\ndo\n  local orphan = {}\n  weak[1] = orphan\nend\n\
+         collectgarbage('step', 400)\nlocal t = {7.0}\nreturn 9.0\n";
+    let program = super::compile_source(stepping);
+    let imports: Vec<(&str, u8)> = program
+        .imports
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.arity))
+        .collect();
+    assert_eq!(
+        program
+            .imports
+            .iter()
+            .filter(|entry| entry.name == STEP)
+            .map(|entry| entry.arity)
+            .collect::<Vec<_>>(),
+        [2],
+        "the source step projects exactly one private two-argument import: {imports:?}"
+    );
+    assert_eq!(
+        program
+            .imports
+            .iter()
+            .filter(|entry| entry.name == SAFEPOINT)
+            .count(),
+        1,
+        "the sealed allocation constructor is still projected: {imports:?}"
+    );
+
+    // Pause on the exact instruction boundary immediately before the sealed
+    // allocation that follows the step. Every effect read here belongs to the
+    // step alone: no later allocation has run yet.
+    let safepoint = super::import_index(&program, SAFEPOINT);
+    let code = super::decode_vmbc(&program.code);
+    let boundary = code
+        .iter()
+        .find(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == safepoint)
+        .map(|(ip, _, _)| *ip)
+        .unwrap_or_else(|| panic!("the sealed allocation call is not projected: {imports:?}"));
+    let mut paused = None;
+    for fuel in 1..=u64::try_from(code.len()).expect("instruction count") {
+        let mut vm = bind(program.clone());
+        vm.set_fuel_check_interval(1)
+            .expect("one-instruction fuel checks");
+        vm.set_fuel(fuel);
+        if vm.run().unwrap() == VmStatus::Yielded && vm.ip() == boundary {
+            paused = Some(vm);
+            break;
+        }
+    }
+    let mut stepped = paused.unwrap_or_else(|| {
+        panic!("no fuel budget paused immediately before the sealed allocation at {boundary}")
+    });
+    assert!(
+        !orphan_present(&mut stepped),
+        "the source step cleared the weakly held orphan before any later allocation"
+    );
+    let boundary_stats = crate::heap::stats(&mut stepped.host_context()).expect("boundary stats");
+    assert_eq!(
+        boundary_stats.collections, 1,
+        "the step completed exactly one cycle before the boundary: {boundary_stats:?}"
+    );
+    let settled = scheduler(&mut stepped);
+    assert_ne!(
+        settled.threshold,
+        crate::heap::LJ_MAX_MEM,
+        "the step leaves the scheduler running: {settled:?}"
+    );
+    assert_eq!(settled.debt, 0, "completion clears debt: {settled:?}");
+    assert_eq!(
+        crate::heap::saved_mark_query(&stepped.host_context()),
+        None,
+        "the step finished its mark"
+    );
+    assert!(
+        !crate::heap::saved_sweep_tail(&mut stepped.host_context()).expect("tail at the boundary"),
+        "the step finished its tail"
+    );
+    let boundary_meter =
+        crate::heap::copy_scan_meter(&mut stepped.host_context()).expect("boundary meter");
+
+    // The one post-step allocation crosses the safepoint without a second
+    // pulse, so the clearing above cannot be attributed to it.
+    stepped.clear_fuel();
+    assert_eq!(
+        stepped.run().expect("the sealed allocation resumes"),
+        VmStatus::Halted
+    );
+    assert_eq!(stepped.stack(), &[Value::Float(9.0)]);
+    assert_eq!(
+        crate::heap::with_heap(&mut stepped.host_context(), |heap| Ok(
+            heap.safepoint_committed()
+        ))
+        .expect("commit counter"),
+        1,
+        "the one post-step allocation commits without advancing the pulse"
+    );
+    let after_stats = crate::heap::stats(&mut stepped.host_context()).expect("post stats");
+    assert_eq!(
+        after_stats.collections, 1,
+        "no automatic pulse completed another cycle after the step: {after_stats:?}"
+    );
+    assert_eq!(
+        crate::heap::take_scan_meter(&mut stepped.host_context()).expect("post meter"),
+        boundary_meter,
+        "no automatic mark work ran between the step and the one post-step allocation"
+    );
+    assert!(
+        !crate::heap::saved_sweep_tail(&mut stepped.host_context()).expect("post tail"),
+        "the post-step allocation publishes no tail"
+    );
+
+    // The neighbouring sealed safepoint program keeps its own value and
+    // imports.
+    let neighbour = super::compile_source("local t = {7.0}\nreturn 9.0\n");
+    assert!(
+        neighbour.imports.iter().all(|entry| entry.name != STEP),
+        "an unchanged neighbour projects no source-step import"
+    );
+    assert_eq!(
+        neighbour
+            .imports
+            .iter()
+            .filter(|entry| entry.name == SAFEPOINT)
+            .count(),
+        1,
+        "the unchanged neighbour keeps its sealed construction"
+    );
+    let mut neighbour_vm = bind(neighbour);
+    assert_eq!(
+        neighbour_vm.run().expect("neighbour runs"),
+        VmStatus::Halted
+    );
+    assert_eq!(neighbour_vm.stack(), &[Value::Float(9.0)]);
+}
+
+/// The source form's argument discipline: absence and `nil` are admitted as
+/// the same zero step, while a negative literal is refused at its argument
+/// span, a third argument at the call's span, a live userdata local at the
+/// site and a non-literal data argument at the operand. The diagnostic kinds
+/// are the established option refusals.
+#[test]
+fn strict_source_step_argument_spans() {
+    use vm::{Value, VmStatus};
+
+    const STEP: &str = "lua_internal::collectgarbage_step";
+    const STEP_ABSENT: &str = "lua_internal::collectgarbage_step_absent";
+
+    fn arities(source: &str, name: &str) -> Vec<u8> {
+        super::compile_source(source)
+            .imports
+            .iter()
+            .filter(|entry| entry.name == name)
+            .map(|entry| entry.arity)
+            .collect()
+    }
+
+    fn run(source: &str) -> vm::Vm {
+        let program = super::compile_source(source);
+        let mut vm = super::bind_program(program, LuaCollection::Enabled);
+        assert_eq!(
+            vm.run()
+                .unwrap_or_else(|error| panic!("run failed for {source:?}: {error}")),
+            VmStatus::Halted
+        );
+        vm
+    }
+
+    fn scheduler(vm: &mut vm::Vm) -> crate::heap::SchedulerState {
+        let mut host = vm.host_context();
+        crate::heap::with_heap(&mut host, |heap| Ok(heap.scheduler_state()))
+            .expect("scheduler record")
+    }
+
+    // Absence and `nil` both mean the zero step: the two runs settle the
+    // scheduler record identically.
+    let absent = "local t = {}\ncollectgarbage('step')\nreturn 9.0\n";
+    let nil = "local t = {}\ncollectgarbage('step', nil)\nreturn 9.0\n";
+    assert_eq!(
+        arities(absent, STEP_ABSENT),
+        [1],
+        "absence projects the one-argument private import"
+    );
+    assert_eq!(arities(absent, STEP), Vec::<u8>::new());
+    assert_eq!(
+        arities(nil, STEP),
+        [2],
+        "`nil` projects the two-argument private import"
+    );
+    let mut absent_vm = run(absent);
+    let mut nil_vm = run(nil);
+    assert_eq!(absent_vm.stack(), &[Value::Float(9.0)]);
+    assert_eq!(nil_vm.stack(), &[Value::Float(9.0)]);
+    let absent_record = scheduler(&mut absent_vm);
+    assert_ne!(
+        absent_record.threshold,
+        crate::heap::LJ_MAX_MEM,
+        "an absent data argument still runs the step: {absent_record:?}"
+    );
+    assert_eq!(
+        absent_record,
+        scheduler(&mut nil_vm),
+        "absence and `nil` are both the zero step"
+    );
+
+    // A negative literal is refused at the argument's own span.
+    let negative = "local t = {}\ncollectgarbage('step', -1)\nreturn 9.0\n";
+    let error = super::plan_error(negative);
+    assert_eq!(error.phase, super::Phase::Plan, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedCall {
+            shape: "negative collectgarbage argument"
+        },
+        "{error}"
+    );
+    let start = super::span_of(negative, "-1");
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (start, start + 2),
+        "{error}"
+    );
+
+    // A third argument is refused at the whole call's span.
+    let third_call = "collectgarbage('step', 0, 0)";
+    let third = format!("local t = {{}}\n{third_call}\nreturn 9.0\n");
+    let error = super::plan_error(&third);
+    assert_eq!(error.phase, super::Phase::Plan, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::WrongArity {
+            expected: 2,
+            actual: 3
+        },
+        "{error}"
+    );
+    let start = super::span_of(&third, third_call);
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (start, start + third_call.len() as u32),
+        "{error}"
+    );
+
+    // A live userdata local refuses the site, exactly as `collect` does.
+    let handle = "local u = newproxy(false)\ncollectgarbage('step')\nreturn 9.0\n";
+    let handle_call = "collectgarbage('step')";
+    let error = super::plan_error(handle);
+    assert_eq!(error.phase, super::Phase::Plan, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedCall {
+            shape: "collection requires userdata locals to be out of scope"
+        },
+        "{error}"
+    );
+    assert_eq!(
+        error.span.start,
+        super::span_of(handle, handle_call),
+        "{error}"
+    );
+
+    // A non-literal data argument keeps the established option refusal at the
+    // operand, not at the call.
+    let dynamic = "local n = 1\ncollectgarbage('step', n)\nreturn 9.0\n";
+    let error = super::plan_error(dynamic);
+    assert_eq!(error.phase, super::Phase::Plan, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedCall {
+            shape: "collectgarbage data requires a literal number or nil"
+        },
+        "{error}"
+    );
+    let start = u32::try_from(dynamic.rfind("n)").expect("the data operand")).unwrap();
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (start, start + 1),
+        "{error}"
+    );
 }

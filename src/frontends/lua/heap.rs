@@ -653,6 +653,14 @@ pub(crate) fn scheduler_step(
         let state = heap.scheduler_state();
         Ok((state.threshold, state.debt))
     })?;
+    // A saved mark that already accepted its root packet cannot be re-entered
+    // by a source step: no cross-call root hand-off exists in this slice. The
+    // refusal happens before the converted threshold write, before any frame
+    // opens and before the mark is touched, so the record and mark are left
+    // exactly as found.
+    if with_heap(host, |heap| Ok(heap.scheduler_batch_committed()))? {
+        return Err(HeapError::CommittedBatch);
+    }
     with_heap(host, |heap| {
         heap.scheduler_step_threshold(data);
         Ok(())

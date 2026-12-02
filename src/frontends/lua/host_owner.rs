@@ -136,6 +136,15 @@ pub(crate) const GC_OPTION: &str = "lua_internal::collectgarbage_option";
 /// so the plan emits exactly the AST's arguments instead of inventing a nil.
 pub(crate) const GC_OPTION_ABSENT: &str = "lua_internal::collectgarbage_option_absent";
 
+/// The two-argument source `step`: the converted data literal followed by the
+/// exactly proven packed root packet. Only the source rule for
+/// `collectgarbage('step', n)` projects it; it never scans the VM stack.
+pub(crate) const GC_STEP: &str = "lua_internal::collectgarbage_step";
+
+/// The one-argument source `step` with no data argument. The data is the
+/// upstream zero, and the packed root packet is its only parameter.
+pub(crate) const GC_STEP_ABSENT: &str = "lua_internal::collectgarbage_step_absent";
+
 /// Exact catalog for [`GC_OPTION`] and [`GC_OPTION_ABSENT`]. The main catalog
 /// keeps its existing identity and fingerprint unchanged.
 pub(crate) fn scheduler_option_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
@@ -149,6 +158,8 @@ pub(crate) fn scheduler_option_catalog() -> Result<Arc<HostApiCatalog>, VmError>
             ));
             builder.function(Op::GcOption.schema());
             builder.function(Op::GcOptionAbsent.schema());
+            builder.function(Op::GcStep.schema());
+            builder.function(Op::GcStepAbsent.schema());
             builder.build().map(Arc::new).map_err(|e| e.to_string())
         })
         .as_ref()
@@ -235,7 +246,9 @@ fn register_adapters(
     register_adapter(registry, &pending, Op::ReadPendingTable, make)?;
     let options = scheduler_option_catalog()?;
     register_adapter(registry, &options, Op::GcOption, make)?;
-    register_adapter(registry, &options, Op::GcOptionAbsent, make)
+    register_adapter(registry, &options, Op::GcOptionAbsent, make)?;
+    register_adapter(registry, &options, Op::GcStep, make)?;
+    register_adapter(registry, &options, Op::GcStepAbsent, make)
 }
 
 fn register_adapter(
@@ -677,6 +690,8 @@ enum Op {
     ReadPendingTable,
     GcOption,
     GcOptionAbsent,
+    GcStep,
+    GcStepAbsent,
 }
 
 impl Op {
@@ -736,6 +751,8 @@ impl Op {
             Self::ReadPendingTable => PENDING_TABLE_READ,
             Self::GcOption => GC_OPTION,
             Self::GcOptionAbsent => GC_OPTION_ABSENT,
+            Self::GcStep => GC_STEP,
+            Self::GcStepAbsent => GC_STEP_ABSENT,
         }
     }
 
@@ -801,6 +818,8 @@ impl Op {
             Self::InstallUserdataGc => (finalizer, Null),
             Self::GcOption => (&[("option", String), ("data", Unknown)], Unknown),
             Self::GcOptionAbsent => (&[("option", String)], Unknown),
+            Self::GcStep => (&[("data", Unknown), ("roots", Unknown)], Bool),
+            Self::GcStepAbsent => (&[("roots", Unknown)], Bool),
         };
         HostFunctionSchema::with_return(
             self.name(),
@@ -905,6 +924,30 @@ impl HostOwnedFunction for Adapter {
             let roots = guest_stack_tables(vm);
             let mut host = vm.host_context();
             let value = collectgarbage_option(&mut host, Some(option), None, &roots)?;
+            return Ok(CallOutcome::Return(CallReturn::one(value)));
+        }
+        if let (Op::GcStep, [data, roots]) = (self.op, args.as_slice()) {
+            let tables = {
+                let host = vm.host_context();
+                step_root_tables(&host, roots)?
+            };
+            let mut host = vm.host_context();
+            let value = collectgarbage_option(
+                &mut host,
+                Some(&Value::string("step")),
+                Some(data),
+                &tables,
+            )?;
+            return Ok(CallOutcome::Return(CallReturn::one(value)));
+        }
+        if let (Op::GcStepAbsent, [roots]) = (self.op, args.as_slice()) {
+            let tables = {
+                let host = vm.host_context();
+                step_root_tables(&host, roots)?
+            };
+            let mut host = vm.host_context();
+            let value =
+                collectgarbage_option(&mut host, Some(&Value::string("step")), None, &tables)?;
             return Ok(CallOutcome::Return(CallReturn::one(value)));
         }
         if let (Op::Collect, [roots]) = (self.op, args.as_slice()) {
@@ -1021,10 +1064,11 @@ fn checked_table(heap: &LuaHeap, value: &Value, error: &'static str) -> Result<T
 }
 
 /// Live guest tables visible on the VM stack and in its locals, in slot
-/// order. The host `step` helper has no compiler root packet, so it roots the
+/// order. The helper entry has no compiler root packet, so it roots the
 /// mark from these live guest values instead of collecting tables the running
-/// chunk still holds; source `('step', d)` is refused at Plan. Duplicates are
-/// removed so the mark is offered each identity once.
+/// chunk still holds. The source `('step', d)` form never uses this path: it
+/// projects a private import carrying its exactly proven root packet.
+/// Duplicates are removed so the mark is offered each identity once.
 fn guest_stack_tables(vm: &mut Vm) -> Vec<TableRef> {
     let values: Vec<Value> = vm
         .stack()
@@ -4639,6 +4683,30 @@ pub(crate) fn run_finalizer_callback(
     let value = outcome?;
     restored?;
     Ok(value)
+}
+
+/// Decodes the exactly proven source-step root packet with the same read-only
+/// preflight `collect` uses: packed array width, every entry a live table and
+/// no duplicate identity. It opens no frame and writes no record, so its
+/// refusal leaves threshold, debt, estimate and total untouched.
+fn step_root_tables(host: &HostContext<'_>, roots: &Value) -> Result<Vec<TableRef>, VmError> {
+    let Value::Array(values) = roots else {
+        return Err(fault("collection requires a packed root set"));
+    };
+    let width = u32::try_from(values.len()).map_err(|_| fault("collection root limit exceeded"))?;
+    if width > ROOT_LIMIT {
+        return Err(fault("collection root limit exceeded"));
+    }
+    let heap = checked_heap(host)?;
+    let mut tables = Vec::with_capacity(values.len());
+    for value in values.iter() {
+        let table = checked_table(heap, value, "collection requires a live table root")?;
+        if tables.contains(&table) {
+            return Err(fault("duplicate root in collection"));
+        }
+        tables.push(table);
+    }
+    Ok(tables)
 }
 
 fn collect(

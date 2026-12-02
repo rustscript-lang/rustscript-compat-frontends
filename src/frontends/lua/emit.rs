@@ -1548,6 +1548,24 @@ impl<'a> Emitter<'a> {
             }
             // The mode is sealed source syntax, not an argument to the host.
             super::plan::SiteDecision::Admit(BuiltinOp::CollectGarbageCount) => Vec::new(),
+            super::plan::SiteDecision::Admit(BuiltinOp::CollectGarbageStep) => {
+                // The literal option is sealed syntax. Only the data literal
+                // (when the AST has one) and the exact proven root packet cross
+                // into the host; the private import's arity picks the form.
+                let mut args = site
+                    .args
+                    .iter()
+                    .skip(1)
+                    .map(|arg| self.emit_expr(arg))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let roots = site
+                    .roots
+                    .iter()
+                    .map(|binding| Ok(Expr::Var(self.binding_slot(*binding)?)))
+                    .collect::<Result<Vec<_>, EmitError>>()?;
+                args.push(pack_array(roots));
+                args
+            }
             super::plan::SiteDecision::Admit(BuiltinOp::CollectGarbageCollect) => {
                 // The literal mode argument is the planner's explicit
                 // collection decision and is not part of the emitted call.

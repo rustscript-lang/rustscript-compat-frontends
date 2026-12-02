@@ -64,6 +64,8 @@ const COUNT: u16 = 19;
 const READ_NUMBER: u16 = 20;
 const SAFEPOINT: u16 = 21;
 const SAFEPOINT_NAME: &str = "lua_internal::new_table_at_safepoint";
+const STEP_IMPORT: u16 = 21;
+const STEP_NAME: &str = "lua_internal::collectgarbage_step";
 const ARITIES: [u8; 21] = [
     0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3, 1, 1, 1, 1, 2, 1, 1, 0, 2,
 ];
@@ -177,6 +179,9 @@ struct Code {
     call_instructions: Vec<u64>,
     /// Append the private allocation-safepoint constructor import.
     safepoint_import: bool,
+    /// Append the private source-step import. The fixture never combines the
+    /// two private imports, so the step index stays fixed at 21.
+    step_import: bool,
 }
 
 impl Code {
@@ -252,6 +257,22 @@ impl Code {
         position
     }
 
+    /// The private source-step import with its literal data argument and packed
+    /// root packet. The call is left on the stack so a `Ret` returns its
+    /// boolean.
+    fn step(&mut self, data: Value, roots: &[u8]) -> usize {
+        assert!(
+            !self.safepoint_import,
+            "the step fixture does not combine the two private imports"
+        );
+        self.step_import = true;
+        self.constant(data);
+        self.roots(roots);
+        let position = self.call_ips.len();
+        self.call(STEP_IMPORT, 2);
+        position
+    }
+
     fn table_edge(&mut self, owner: u8, key: Value, target: u8) {
         self.load(owner);
         self.constant(key);
@@ -283,6 +304,9 @@ impl Code {
         if self.safepoint_import {
             names.push((SAFEPOINT_NAME, 1, ValueType::Unknown));
         }
+        if self.step_import {
+            names.push((STEP_NAME, 2, ValueType::Bool));
+        }
         let program = Program::with_imports_and_debug(
             self.constants,
             code,
@@ -302,16 +326,24 @@ impl Code {
             // its exact identity rather than a test-local lookalike.
             let main = crate::host_owner::catalog().unwrap();
             let private = crate::host_owner::allocation_safepoint_catalog().unwrap();
+            let options = crate::host_owner::scheduler_option_catalog().unwrap();
             program
                 .with_host_import_schemas(
                     names
                         .iter()
                         .map(|(name, _, _)| match main.function(name) {
                             Some(function) => HostImportSchema::from_function(&main, function),
-                            None => {
-                                let function = private.function(name).unwrap();
-                                HostImportSchema::from_function(&private, function)
-                            }
+                            None => match private.function(name) {
+                                Some(function) => {
+                                    HostImportSchema::from_function(&private, function)
+                                }
+                                None => {
+                                    let function = options
+                                        .function(name)
+                                        .expect("the private import is in an owner catalog");
+                                    HostImportSchema::from_function(&options, function)
+                                }
+                            },
                         })
                         .collect(),
                 )
@@ -5775,4 +5807,192 @@ fn scheduler_finalizer_threshold_is_restored() {
     );
     assert_eq!(scheduler_record(&mut vm).pause, 150);
     assert_eq!(scheduler_record(&mut vm).stepmul, 75);
+}
+
+/// A step that accepts its root packet and pauses mid-mark commits the batch.
+/// The next source step refuses that committed batch with a named diagnostic
+/// and leaves the record and the mark exactly as it found them; a `collect`
+/// then discards the batch, completes one cycle and reports one completion.
+#[test]
+fn scheduler_step_refuses_a_committed_batch() {
+    // Sixteen tables in one strong chain: a short ceiling commits the
+    // borrowed root packet after the Reset pass and still cannot finish the
+    // Gray walk.
+    fn chained_graph() -> Code {
+        let mut code = Code::default();
+        for local in 0..16u8 {
+            code.table(local);
+        }
+        for local in 0..15u8 {
+            code.table_edge(local, Value::string("next"), local + 1);
+        }
+        code
+    }
+
+    let code = chained_graph();
+    let (fuel, ip) = final_call_pause(&code);
+    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+    assert_eq!(vm.ip(), ip, "paused immediately before the final edge");
+
+    let roots = [table_local(&mut vm, 0)];
+    // A short ceiling reaches Roots (so the packet commits) but cannot finish
+    // the sixteen-slot Gray walk, so the first step parks the committed batch.
+    gc_apply(&mut vm, "setstepmul", 2.0);
+    let first = {
+        let mut host = vm.host_context();
+        crate::host_owner::collectgarbage_option(
+            &mut host,
+            Some(&Value::string("step")),
+            Some(&Value::Float(0.0)),
+            &roots,
+        )
+    }
+    .expect("the preceding step runs");
+    assert_eq!(
+        first,
+        Value::Bool(false),
+        "the tiny ceiling parks the mark instead of finishing it"
+    );
+    assert!(
+        heap::with_heap(&mut vm.host_context(), |heap| Ok(
+            heap.scheduler_batch_committed()
+        ))
+        .expect("batch flag"),
+        "the preceding step committed its root packet"
+    );
+    let record = scheduler_record(&mut vm);
+    let mark = heap::saved_mark_query(&vm.host_context());
+    assert!(mark.is_some(), "the preceding step parked a real mark");
+
+    // The next step's data would move the threshold; the refusal must come
+    // before that write, before a frame and before any mark touch.
+    let error = {
+        let mut host = vm.host_context();
+        crate::host_owner::collectgarbage_option(
+            &mut host,
+            Some(&Value::string("step")),
+            Some(&Value::Float(400.0)),
+            &roots,
+        )
+        .expect_err("a committed batch cannot be resumed")
+    };
+    assert!(
+        matches!(&error, VmError::HostError(message) if message.contains("committed collection batch")),
+        "the refusal names the committed batch: {error:?}"
+    );
+    assert_eq!(
+        scheduler_record(&mut vm),
+        record,
+        "the refusal leaves threshold, debt, estimate and logical_total untouched"
+    );
+    assert_eq!(
+        heap::saved_mark_query(&vm.host_context()),
+        mark,
+        "the refusal touches no mark"
+    );
+    assert!(
+        !heap::with_heap(&mut vm.host_context(), |heap| Ok(
+            heap.scheduler_pending_close()
+        ))
+        .expect("pending close"),
+        "a committed batch is not a close batch"
+    );
+
+    // `collect` discards the paused batch and completes exactly one cycle.
+    assert_eq!(
+        gc_option(&mut vm, Some(Value::string("collect")), None).unwrap(),
+        Value::Float(0.0)
+    );
+    let stats = heap_stats(&mut vm);
+    assert_eq!(
+        stats.collections, 1,
+        "the collect completes one cycle and reports it once: {stats:?}"
+    );
+    assert_eq!(
+        heap::saved_mark_query(&vm.host_context()),
+        None,
+        "the collect discarded the paused batch"
+    );
+    assert!(
+        !heap::with_heap(&mut vm.host_context(), |heap| Ok(
+            heap.scheduler_batch_committed()
+        ))
+        .expect("batch after collect"),
+        "no committed batch survives the collect"
+    );
+}
+
+/// After a published Release tail, the source step continues the tail: it
+/// opens no frame, marks nothing, publishes once and settles the record like
+/// an ordinary completion. The step travels through the real private import.
+#[test]
+fn scheduler_step_continues_a_published_tail() {
+    let mut code = strong_and_weak_graph();
+    let position = code.step(Value::Float(0.0), &[1, 3]);
+    let ip = code.call_ips[position];
+    let fuel = code.call_instructions[position];
+    assert_eq!(
+        u16::from_le_bytes([code.bytes[ip + 1], code.bytes[ip + 2]]),
+        STEP_IMPORT,
+        "the last call is the private source step"
+    );
+    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+    assert_eq!(vm.ip(), ip, "paused immediately before the source step");
+
+    // Publish the tail before the step runs. The weak orphan is already gone
+    // at publication; the step only finishes the saved Release cursor.
+    let weak = table_local(&mut vm, 3);
+    root_graph(&mut vm, &[weak], 1);
+    let (_heads, _edges, completed) = publish_release_tail(&mut vm);
+    assert_eq!(completed, 0, "publication is not completion");
+    let tail = saved_tail(&mut vm).expect("a published Release tail");
+    assert_eq!(tail.phase, SavedTailPhase::Release);
+    assert!(
+        !weak_orphan_present(&mut vm),
+        "publication already cleared the weak orphan"
+    );
+    let before = heap_stats(&mut vm);
+    assert_eq!(before.live_roots, 1, "one explicit root frame is open");
+    assert_eq!(before.collections, 0);
+
+    vm.set_fuel(1_000);
+    assert_eq!(
+        vm.run().expect("the source step resumes the tail"),
+        VmStatus::Halted
+    );
+    assert_eq!(
+        vm.stack(),
+        &[Value::Bool(true)],
+        "a finished tail reports true"
+    );
+
+    let after = heap_stats(&mut vm);
+    assert!(saved_tail(&mut vm).is_none(), "the step finished the tail");
+    assert_eq!(
+        heap::saved_mark_query(&vm.host_context()),
+        None,
+        "the tail path opened no mark"
+    );
+    assert_eq!(
+        after.live_roots, before.live_roots,
+        "the tail path opened no root frame"
+    );
+    assert_eq!(
+        after.collections, 1,
+        "the finished tail records exactly one completion"
+    );
+    assert!(
+        !heap::with_heap(&mut vm.host_context(), |heap| Ok(
+            heap.scheduler_pending_close()
+        ))
+        .expect("pending close"),
+        "the tail path stores no close batch"
+    );
+    let settled = scheduler_record(&mut vm);
+    let expected = ((settled.estimate / 100) as u32).wrapping_mul(settled.pause) as u64;
+    assert_eq!(
+        settled.threshold, expected,
+        "the record settles exactly as an ordinary completion: {settled:?}"
+    );
+    assert_eq!(settled.debt, 0, "completion clears debt: {settled:?}");
 }
