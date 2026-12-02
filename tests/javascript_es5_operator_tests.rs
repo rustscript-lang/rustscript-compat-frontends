@@ -71,6 +71,11 @@ fn execute(source: &str, native: bool, observation: Option<observer::Observer>) 
     registry
         .allow_builtin("bytes::from_utf8")
         .expect("bootstrap strings");
+    for builtin in ["math::is_finite", "math::trunc", "math::powf"] {
+        registry
+            .allow_builtin(builtin)
+            .expect("scalar math builtin");
+    }
     registry.bind_vm_cached(&mut machine).expect("registry");
     machine.set_fuel(10_000_000);
     eprintln!(
