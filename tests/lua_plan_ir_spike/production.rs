@@ -4085,6 +4085,131 @@ fn strict_source_step_argument_spans() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn strict_source_first_write_over_a_parked_tail() {
+    use crate::heap::{self, GuestClass, LuaHeap, SavedTailPhase};
+    use vm::{OpCode, Value, VmStatus};
+
+    fn run_to(vm: &mut vm::Vm, ip: usize, budget: usize) {
+        for _ in 0..budget {
+            vm.set_fuel(1);
+            assert_eq!(
+                vm.run().expect("reach the next source boundary"),
+                VmStatus::Yielded
+            );
+            if vm.ip() == ip {
+                return;
+            }
+        }
+        panic!("did not reach source call at {ip}");
+    }
+
+    let mut prefix = String::from(
+        "local root = {}\nlocal child = {}\nroot.child = child\nlocal weak = {}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\n",
+    );
+    for index in 1..=15 {
+        prefix.push_str(&format!(
+            "do\n  local orphan = {{}}\n  weak[{index}] = orphan\nend\n"
+        ));
+    }
+
+    // Choose the first step budget that publishes. Stop after the explicit
+    // step to isolate admission and the immediate write from a due pulse.
+    let (mut low, mut high) = (1u32, 120u32);
+    let mut first_publication = None;
+    while low <= high {
+        let mul = low + (high - low) / 2;
+        let source = format!(
+            "{prefix}collectgarbage('setstepmul', {mul})\ncollectgarbage('step', 400)\ncollectgarbage('stop')\nlocal t = {{7.0}}\nreturn 9.0\n"
+        );
+        let program = super::compile_source(&source);
+        let code = super::decode_vmbc(&program.code);
+        let alloc = super::import_index(&program, "lua_internal::new_table_at_safepoint");
+        let edge = super::import_index(&program, "lua_internal::set_edge");
+        let alloc_ip = code
+            .iter()
+            .find(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == alloc)
+            .expect("sealed allocation")
+            .0;
+        let write_ip = code
+            .iter()
+            .find(|(ip, op, args)| {
+                *ip > alloc_ip && *op == OpCode::Call && super::call_import(args) == edge
+            })
+            .expect("emitted first numeric write")
+            .0;
+        let mut vm = vm::Vm::new(program);
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled).unwrap();
+        vm.set_fuel_check_interval(1).unwrap();
+        run_to(&mut vm, alloc_ip, code.len() + 2);
+        let published = heap::saved_sweep_tail(&mut vm.host_context()).unwrap()
+            || heap::stats(&mut vm.host_context()).unwrap().collections > 0;
+        if published {
+            first_publication = Some((vm, write_ip));
+            high = mul - 1;
+        } else {
+            low = mul + 1;
+        }
+    }
+
+    let (mut vm, write_ip) = first_publication.expect("a source step publishes the tail");
+    let tail = heap::saved_tail_state(&mut vm.host_context())
+        .unwrap()
+        .expect("parked tail");
+    assert_eq!(tail.phase, SavedTailPhase::Release);
+    assert!(tail.cursor < tail.dead_len);
+    run_to(&mut vm, write_ip, 8);
+    let [.., receiver, Value::Float(1.0), Value::Float(7.0)] = vm.stack() else {
+        panic!(
+            "expected the staged receiver, key and scalar: {:?}",
+            vm.stack()
+        );
+    };
+    let receiver = receiver.clone();
+    let result = heap::with_heap(&mut vm.host_context(), |heap| {
+        let GuestClass::Table(table) = heap.guest_class(&receiver) else {
+            panic!("the allocation did not issue a table");
+        };
+        assert!(!heap.saved_tail_releases(table));
+        assert_eq!(heap.number_value(table, 1.0)?, Value::Null);
+        Ok(table)
+    })
+    .unwrap();
+    assert!(!heap::table_marked(&vm.host_context(), result));
+    assert_eq!(
+        heap::saved_tail_state(&mut vm.host_context()).unwrap(),
+        Some(tail)
+    );
+    let before = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+    vm.set_fuel(1);
+    assert_eq!(
+        vm.run().expect("first numeric write on the late table"),
+        VmStatus::Yielded
+    );
+    assert_eq!(
+        heap::saved_tail_state(&mut vm.host_context()).unwrap(),
+        Some(tail)
+    );
+    assert_eq!(
+        heap::copy_scan_meter(&mut vm.host_context()).unwrap(),
+        before
+    );
+    let check_entry = |vm: &mut vm::Vm| {
+        let host = vm.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        assert_eq!(heap.number_value(result, 1.0).unwrap(), Value::Float(7.0));
+    };
+    check_entry(&mut vm);
+    vm.clear_fuel();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.stack(), &[Value::Float(9.0)]);
+    heap::finish_parked_tail(&mut vm.host_context()).unwrap();
+    check_entry(&mut vm);
+}
+
+#[test]
 fn strict_source_collect_finishes_a_parked_tail() {
     use super::{Phase, PlanErrorKind};
     use vm::{OpCode, Value, VmStatus};
