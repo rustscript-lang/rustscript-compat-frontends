@@ -3628,9 +3628,10 @@ impl LuaHeap {
 
     /// Appends the first numeric-scalar record while a Release tail is saved.
     ///
-    /// This is the narrow continuation for the first list-initializer key
-    /// `1.0` only. [`Self::require_live`] runs first, so a stale or wrong-kind
-    /// receiver is not reported as a missing tail. A missing tail is
+    /// The production dispatcher uses this narrow continuation for the first
+    /// list-initializer key `1.0` on a marked receiver. [`Self::require_live`]
+    /// runs first, so a stale or wrong-kind receiver is not reported as a
+    /// missing tail. A missing tail is
     /// [`HeapError::SweepDenied`]. A tail outside Release, a tail whose
     /// selecting provenance is the private pending-finalizer slice, an
     /// owner in the unreleased dead suffix, a metatable, a nonempty owner chain,
@@ -3781,6 +3782,7 @@ impl LuaHeap {
     }
 
     fn clear_edge(&mut self, from: TableRef, key: &EdgeKey) -> Result<(), HeapError> {
+        debug_assert!(self.require_live(from).is_ok());
         self.ensure_field_write_open(from, key, None)?;
         self.unlink_key_open(from.slot(), key);
         Ok(())
@@ -3810,6 +3812,7 @@ impl LuaHeap {
         key: EdgeKey,
         value: EdgeValue,
     ) -> Result<(), HeapError> {
+        debug_assert!(self.require_live(from).is_ok());
         self.ensure_field_write_open(from, &key, Some(&value))?;
         self.write_from_open(from.slot(), key, value)
     }

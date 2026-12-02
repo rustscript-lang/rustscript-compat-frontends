@@ -7190,6 +7190,259 @@ fn late_table_writes_still_refuse_a_condemned_target() {
 }
 
 #[test]
+fn late_table_number_scalar_after_an_existing_edge() {
+    let (mut code, allocation) = late_write_fixture();
+    let first_write = code.call_ips.len();
+    named_scalar(&mut code, 8, "x", Value::Float(1.0));
+    code.edge(8, Value::Float(1.0), Value::Float(3.0));
+
+    let mut vm = pause_at_late_writes(code, allocation, first_write);
+    let owner = table_local(&mut vm, 8);
+    let (tail, stats, scheduler, frame) = tail_contract(&mut vm);
+    let meter = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+    vm.set_fuel(2);
+    assert_eq!(vm.run().expect("write t.x first"), VmStatus::Yielded);
+    assert_eq!(heap_stats(&mut vm).live_edges, stats.live_edges + 1);
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        assert_eq!(heap.named_value(owner, "x")?, Value::Float(1.0));
+        Ok(())
+    })
+    .unwrap();
+
+    vm.set_fuel(1_000);
+    assert_eq!(
+        vm.run().expect("write t[1] on the nonempty late table"),
+        VmStatus::Halted
+    );
+    assert_eq!(vm.stack().len(), 1);
+    let reply = vm.stack()[0].clone();
+    assert_eq!(table_of_value(&mut vm, &reply), owner);
+    let (after_tail, after, after_scheduler, after_frame) = tail_contract(&mut vm);
+    assert_eq!(
+        (after_tail, after_scheduler, after_frame),
+        (tail, scheduler, frame)
+    );
+    assert_eq!(
+        (after.collections, after.live_roots),
+        (stats.collections, stats.live_roots)
+    );
+    assert_eq!(after.live_edges, stats.live_edges + 2);
+    assert_eq!(after.edge_slots, stats.edge_slots + 2);
+    assert_eq!(
+        heap::copy_scan_meter(&mut vm.host_context()).unwrap(),
+        meter
+    );
+    assert!(!heap::table_marked(&vm.host_context(), owner));
+    for finish_tail in [false, true] {
+        if finish_tail {
+            heap::finish_parked_tail(&mut vm.host_context()).unwrap();
+        }
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            assert_eq!(heap.named_value(owner, "x")?, Value::Float(1.0));
+            assert_eq!(heap.number_value(owner, 1.0)?, Value::Float(3.0));
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn late_table_marked_receiver_keeps_the_narrow_path() {
+    let mut code = strong_and_weak_graph();
+    let first = code.call_ips.len();
+    code.edge(0, Value::Float(1.0), Value::Float(3.0));
+    code.ignore();
+    let second = code.call_ips.len();
+    code.edge(0, Value::Float(1.0), Value::Float(4.0));
+    let (first_ip, second_ip) = (code.call_ips[first], code.call_ips[second]);
+    let first_fuel = code.call_instructions[first];
+    let fuel = code.call_instructions[second] - first_fuel;
+    let mut vm = pause_before_final_call(code.program(true), first_fuel, first_ip);
+    let owner = table_local(&mut vm, 0);
+    let weak = table_local(&mut vm, 3);
+    root_graph(&mut vm, &[owner, weak], 2);
+    publish_release_tail(&mut vm);
+    assert!(heap::table_marked(&vm.host_context(), owner));
+    let tail = saved_tail(&mut vm).unwrap();
+    assert_eq!(tail.phase, SavedTailPhase::Release);
+    assert!(!saved_tail_releases(&mut vm, owner));
+
+    vm.set_fuel(fuel);
+    assert_eq!(
+        vm.run()
+            .expect("the marked empty receiver admits its first write"),
+        VmStatus::Yielded
+    );
+    assert_eq!(vm.ip(), second_ip);
+    assert_eq!(saved_tail(&mut vm), Some(tail));
+    let before = tail_contract(&mut vm);
+    assert_write_refused(&mut vm, "lua sweep is still pending");
+    assert_eq!(tail_contract(&mut vm), before);
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        assert_eq!(heap.number_value(owner, 1.0)?, Value::Float(3.0));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn late_table_table_key_delete_succeeds() {
+    use LateOperand::{Literal, Local};
+
+    let (mut code, allocation) = late_write_fixture();
+    code.table(9);
+    let first = code.call_ips.len();
+    late_write(&mut code, 8, Local(9), Literal(Value::string("erase")));
+    let delete = code.call_ips.len();
+    late_write(&mut code, 8, Local(9), Literal(Value::Null));
+    let delete_ip = code.call_ips[delete];
+    let fuel = code.call_instructions[delete] - code.call_instructions[first];
+    let mut vm = pause_at_late_writes(code, allocation, first);
+    let (owner, key) = (table_local(&mut vm, 8), table_local(&mut vm, 9));
+    let (tail, stats, scheduler, frame) = tail_contract(&mut vm);
+    let meter = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+    vm.set_fuel(fuel);
+    assert_eq!(vm.run().unwrap(), VmStatus::Yielded);
+    assert_eq!(vm.ip(), delete_ip);
+    let inserted = heap_stats(&mut vm);
+    assert_eq!(inserted.live_edges, stats.live_edges + 1);
+    assert_eq!(inserted.edge_slots, stats.edge_slots + 1);
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        assert_eq!(heap.object_value(owner, key)?, Value::string("erase"));
+        Ok(())
+    })
+    .unwrap();
+
+    vm.set_fuel(1_000);
+    assert_eq!(
+        vm.run().expect("delete a live table key with nil"),
+        VmStatus::Halted
+    );
+    let (after_tail, after, after_scheduler, after_frame) = tail_contract(&mut vm);
+    assert_eq!(
+        (after_tail, after_scheduler, after_frame),
+        (tail, scheduler, frame)
+    );
+    assert_eq!(
+        (after.collections, after.live_roots),
+        (stats.collections, stats.live_roots)
+    );
+    assert_eq!(after.live_edges, stats.live_edges);
+    assert_eq!(after.edge_slots, stats.edge_slots);
+    assert_eq!(
+        heap::copy_scan_meter(&mut vm.host_context()).unwrap(),
+        meter
+    );
+    for finish_tail in [false, true] {
+        if finish_tail {
+            heap::finish_parked_tail(&mut vm.host_context()).unwrap();
+        }
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            assert_eq!(heap.object_value(owner, key)?, Value::Null);
+            assert!(heap.next_guest_empty(owner)?);
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn late_table_full_quota_with_gap_admits() {
+    let mut code = strong_and_weak_graph();
+    let allocation = code.safepoint(8, &[1, 3]);
+    let first = code.call_ips.len();
+    named_scalar(&mut code, 8, "x", Value::Float(1.0));
+    let replace = code.call_ips.len();
+    named_scalar(&mut code, 8, "x", Value::Float(2.0));
+    let overflow = code.call_ips.len();
+    named_scalar(&mut code, 8, "new", Value::Float(3.0));
+    let (first_ip, replace_ip, overflow_ip) = (
+        code.call_ips[first],
+        code.call_ips[replace],
+        code.call_ips[overflow],
+    );
+    let (to_replace, to_overflow) = (
+        code.call_instructions[replace] - code.call_instructions[first],
+        code.call_instructions[overflow] - code.call_instructions[replace],
+    );
+    let (fuel, alloc_ip) = (
+        code.call_instructions[allocation],
+        code.call_ips[allocation],
+    );
+    let mut vm = pause_before_final_call(code.program(true), fuel, alloc_ip);
+    let (a, weak) = (table_local(&mut vm, 1), table_local(&mut vm, 3));
+
+    // Keep filler owners rooted and reserve exactly one record for t.x.
+    let mut roots = vec![a, weak];
+    let limit = heap::with_heap(&mut vm.host_context(), |heap| {
+        let limit = heap.limits_for_test().edges;
+        let mut remaining = limit - heap.stats().edge_slots - 1;
+        while remaining > 0 {
+            let filler = heap.alloc()?;
+            roots.push(filler);
+            let take = remaining.min(1024);
+            for key in 1..=take {
+                heap.set_number_scalar(filler, f64::from(key), Value::Float(1.0))?;
+            }
+            remaining -= take;
+        }
+        Ok(limit)
+    })
+    .unwrap();
+    root_graph(&mut vm, &roots, roots.len().try_into().unwrap());
+    publish_release_tail(&mut vm);
+    gc_apply(&mut vm, "stop", 0.0);
+    advance_to_safepoint(&mut vm, first_ip);
+    let owner = table_local(&mut vm, 8);
+    let tail = saved_tail(&mut vm).unwrap();
+    assert_eq!(tail.phase, SavedTailPhase::Release);
+    assert!(!heap::table_marked(&vm.host_context(), owner));
+    assert!(!saved_tail_releases(&mut vm, owner));
+
+    vm.set_fuel(to_replace);
+    assert_eq!(
+        vm.run().expect("use the last free record"),
+        VmStatus::Yielded
+    );
+    assert_eq!(vm.ip(), replace_ip);
+    let full = tail_contract(&mut vm);
+    assert_eq!(full.0, Some(tail));
+    assert_eq!((full.1.edge_slots, full.1.live_edges), (limit, limit - 1));
+    let gap = heap::utf8_edge_watch(&vm.host_context(), weak, "orphan").expect("weak cursor gap");
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        assert_eq!(heap.named_value(weak, "orphan")?, Value::Null);
+        assert_eq!(heap.named_value(owner, "x")?, Value::Float(1.0));
+        Ok(())
+    })
+    .unwrap();
+    let meter = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+
+    vm.set_fuel(to_overflow);
+    assert_eq!(
+        vm.run().expect("replace t.x at full quota"),
+        VmStatus::Yielded
+    );
+    assert_eq!(vm.ip(), overflow_ip);
+    assert_eq!(tail_contract(&mut vm), full);
+    assert_write_refused(&mut vm, "lua heap edge capacity");
+    assert_eq!(tail_contract(&mut vm), full);
+    assert_eq!(
+        heap::copy_scan_meter(&mut vm.host_context()).unwrap(),
+        meter
+    );
+    assert_eq!(
+        heap::utf8_edge_watch(&vm.host_context(), weak, "orphan"),
+        Some(gap)
+    );
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        assert_eq!(heap.named_value(owner, "x")?, Value::Float(2.0));
+        assert_eq!(heap.named_value(owner, "new")?, Value::Null);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn scheduler_safepoint_table_allocation_survives_a_parked_tail() {
     for keep_result in [true, false] {
         let (mut vm, collect_packet_ip) = before_safepoint_over_tail(keep_result);

@@ -4368,12 +4368,14 @@ fn set_edge(
         EdgeWrite::NamedTable(name, target) => heap.set_named_edge(from, name, target),
         EdgeWrite::NamedScalar(name, value) => heap.set_named_scalar(from, name, value.clone()),
         EdgeWrite::NumberTable(key, target) => heap.set_number_edge(from, key, target),
-        // The one production continuation a saved Release tail admits: the
-        // first list-initializer scalar under key `1.0` on an eligible
-        // table outside the unreleased dead suffix. Other numeric-scalar
-        // writes keep the ordinary writer and its sweep gate.
+        // Preserve the narrow first list-initializer write on a marked
+        // survivor. Unmarked receivers use the ordinary writer, which checks
+        // whether the saved tail condemns them and allows nonempty late tables.
         EdgeWrite::NumberScalar(key, value)
-            if key == 1.0 && matches!(value, Value::Float(_)) && heap.has_sweep_tail() =>
+            if key == 1.0
+                && matches!(value, Value::Float(_))
+                && heap.has_sweep_tail()
+                && heap.table_marked(from) =>
         {
             heap.set_first_published_number_scalar(from, key, value.clone())
         }
