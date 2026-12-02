@@ -609,13 +609,13 @@ fn capability_refs(
         .collect()
 }
 
-/// Capability grants this probe already carried before capability derivation.
-const PROBE_BASELINE_GRANTS: &[&str] = &["math::floor", "math::copysign"];
 /// Named grants derived from the compiled program and the builtin namespace
 /// table. Each entry must resolve to exactly this variant and call index; it is
-/// only granted when the program actually requires that index.
+/// only granted when the program actually requires that index. There is no
+/// unconditional baseline: grants come solely from the program's requirements.
 const PROBE_VERIFIED_GRANTS: &[(&str, vm::BuiltinFunction)] = &[
     ("bytes::from_utf8", vm::BuiltinFunction::BytesFromUtf8),
+    ("math::floor", vm::BuiltinFunction::MathFloor),
     ("math::trunc", vm::BuiltinFunction::MathTrunc),
     ("math::is_finite", vm::BuiltinFunction::MathIsFinite),
     ("math::powf", vm::BuiltinFunction::MathPowF),
@@ -653,9 +653,6 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
             .install_from_catalog(&mut registry, &catalog)
             .unwrap();
     }
-    for name in PROBE_BASELINE_GRANTS {
-        registry.allow_builtin(name).unwrap();
-    }
     // Derive the host capabilities from the compiled program instead of from
     // the error the binder happens to report first. Core language builtins need
     // no grant, and imports installed from the modules above are registered
@@ -665,19 +662,7 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
     // eligible; anything else is a real gap and fails loudly.
     let namespaced = namespaced_capability_catalog();
     let required = program_required_capabilities(machine.program(), &namespaced);
-    let mut granted: Vec<u16> = PROBE_BASELINE_GRANTS
-        .iter()
-        .map(|&name| {
-            vm::BuiltinFunction::from_namespaced_name(name)
-                .unwrap_or_else(|| panic!("unknown namespaced builtin {name}"))
-                .call_index()
-        })
-        .collect();
-    let baseline_missing: Vec<u16> = required
-        .iter()
-        .copied()
-        .filter(|index| !granted.contains(index))
-        .collect();
+    let mut granted: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
     let mut verified_granted = Vec::new();
     for &(name, builtin) in PROBE_VERIFIED_GRANTS {
         assert_eq!(
@@ -691,9 +676,13 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
             "index 0x{:04X} of {name} must be claimed by exactly this member",
             builtin.call_index()
         );
-        if required.contains(&builtin.call_index()) && !granted.contains(&builtin.call_index()) {
+        if required.contains(&builtin.call_index()) {
             registry.allow_builtin(name).unwrap();
-            granted.push(builtin.call_index());
+            assert!(
+                granted.insert(builtin.call_index()),
+                "index 0x{:04X} was claimed by two verified grants",
+                builtin.call_index()
+            );
             verified_granted.push(builtin.call_index());
         }
     }
@@ -706,7 +695,10 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
         "DUPLICATE109_CAPABILITIES {}",
         serde_json::json!({
             "required": capability_refs(&required, &namespaced),
-            "baseline_missing": capability_refs(&baseline_missing, &namespaced),
+            "granted": capability_refs(
+                &granted.iter().copied().collect::<Vec<_>>(),
+                &namespaced
+            ),
             "verified_grants": capability_refs(&verified_granted, &namespaced),
             "uncovered": capability_refs(&uncovered, &namespaced),
         })
@@ -716,6 +708,18 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
         "unexpected explicit host capability gap: {}",
         serde_json::json!({
             "uncovered": capability_refs(&uncovered, &namespaced),
+        })
+    );
+    assert_eq!(
+        granted,
+        required.iter().copied().collect::<std::collections::BTreeSet<_>>(),
+        "final capability grants must be exactly the program's required namespaced indices: {}",
+        serde_json::json!({
+            "granted": capability_refs(
+                &granted.iter().copied().collect::<Vec<_>>(),
+                &namespaced
+            ),
+            "required": capability_refs(&required, &namespaced),
         })
     );
     registry.bind_vm_cached(&mut machine).unwrap();
