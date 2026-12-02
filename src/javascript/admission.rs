@@ -966,10 +966,6 @@ impl<'source> Checker<'source> {
                     | ast::AssignOp::NullishAssign => {
                         return Err(self.unsupported(assign.span, "logical assignment is post-ES5"));
                     }
-                    ast::AssignOp::ExpAssign => {
-                        return Err(self
-                            .unsupported(assign.span, "exponentiation assignment is post-ES5"));
-                    }
                     _ => {}
                 }
                 match &assign.left {
