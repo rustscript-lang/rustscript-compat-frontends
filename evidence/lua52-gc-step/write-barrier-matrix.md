@@ -33,6 +33,8 @@ Test names below are in `production_host_owner`. Prefix abbreviated `barrier_mat
 | Closure identity key live overwrite | `set_closure_key_edge` | Covered: value; key unchanged | `closure_key_replace` | Missing: table reclaimed |
 | Closure identity key delete then insert, old key already marked | `clear_closure_key` → `set_closure_key_edge` | Covered: new value; the ordinary scan already marked the key | `closure_key_reinsert` | Missing: table reclaimed |
 | Closure identity key insertion, scalar value | `set_closure_key_scalar` | Covered: key only | `closure_key_scalar` | Missing: closure reclaimed |
+| Closure identity key after `kv` publication | `set_closure_key_edge` | Publication removes the record and both old endpoints are reclaimed; a new closure key inserts a fresh record and shades both endpoints under strong mode | `closure_key_insert_after_weak_key_and_value_drop` | See coverage-only follow-up |
+| Surviving closure identity key after `v` publication | `set_closure_key_edge` | Publication frees the record even though the key survives; reusing the same key under strong mode inserts rather than refills and shades both endpoints | `closure_key_insert_after_weak_value_drop_with_live_key` | See coverage-only follow-up |
 | Closure identity key insertion, unresolved strong mode | `set_closure_key_edge` | Covered: replay key and value | `late_closure_key_strong` | Missing: closure reclaimed |
 | Closure identity key insertion, unresolved `v` | `set_closure_key_edge` | Covered: replay key only | `late_closure_key_weak_value` | Missing: closure reclaimed |
 | Closure identity key insertion, unresolved `k` | `set_closure_key_edge` | Covered: replay value only | `late_closure_key_weak_key` | Missing: value reclaimed |
@@ -41,12 +43,12 @@ Test names below are in `production_host_owner`. Prefix abbreviated `barrier_mat
 | `__mode` live overwrite, table value | `set_named_edge` | Covered: value | `parked_mark_mode_table_replacement_keeps_target_alive` (full name) | Pass |
 | `__mode` unlink and direct field reinsertion | `set_field_scalar(nil)` → `set_edge` | Covered: insertion shades value | `mode_field_reinsert` | Pass |
 | `__mode` weak-value gap refill | `set_named_edge` | Covered: value | `mode_field_refill` | Pass |
-| Private closure value insertion, strong value side | `set_closure_edge` | Covered: closure, traversal reaches its cell and graph | `private_closure_insert` | Missing: cell reachable through new closure reclaimed |
-| Private closure value overwrite, strong value side | `set_closure_edge` | Covered: closure, traversal reaches its cell and graph | `private_closure_replace` | Missing: cell reachable through new closure reclaimed |
-| Private closure value insertion, known `v` | `set_closure_edge` | Covered: no shading; closure, cell, and descendants are reclaimed | `private_closure_weak_value` | Pass |
-| Private cell insertion, strong value side | `set_cell_edge` | Covered: cell, traversal reaches its graph | `private_cell_insert` | Missing: cell reclaimed |
-| Private cell overwrite, strong value side | `set_cell_edge` | Covered: cell, traversal reaches its graph | `private_cell_replace` | Missing: cell reclaimed |
-| Private cell insertion, known `v` | `set_cell_edge` | Covered: no shading; cell and descendants are reclaimed | `private_cell_weak_value` | Pass |
+| Private closure value insertion, strong value side | `set_closure_edge` | Covered when values are strong: shades the closure, then traversal reaches its cell and graph | `private_closure_insert` | Missing: cell reachable through new closure reclaimed |
+| Private closure value overwrite, strong value side | `set_closure_edge` | Covered when values are strong: shades the closure, then traversal reaches its cell and graph | `private_closure_replace` | Missing: cell reachable through new closure reclaimed |
+| Private closure value insertion, known `v` | `set_closure_edge` | Covered under `v`: no shading; publication drops the record with no cursor gap and the graph is reclaimed | `private_closure_weak_value`, `private_edges_drop_at_weak_value_publication` | Pass for the original test; see coverage-only follow-up |
+| Private cell insertion, strong value side | `set_cell_edge` | Covered when values are strong: shades the cell, then traversal reaches its graph | `private_cell_insert` | Missing: cell reclaimed |
+| Private cell overwrite, strong value side | `set_cell_edge` | Covered when values are strong: shades the cell, then traversal reaches its graph | `private_cell_replace` | Missing: cell reclaimed |
+| Private cell insertion, known `v` | `set_cell_edge` | Covered under `v`: no shading; publication drops the record with no cursor gap and the graph is reclaimed | `private_cell_weak_value`, `private_edges_drop_at_weak_value_publication` | Pass for the original test; see coverage-only follow-up |
 | Switch one of two owners from a shared weak metatable to a strong one | `set_metatable` | Covered: strong metatable link and owner rescan; peer stays weak | `shared_metatable_switch_preserves_new_mode_and_edges` | Pass |
 | Named closure value | `set_named_closure` | Refused: `MarkDenied` | `named_closure_refuses` | Pass: refused |
 | Named userdata value | `set_named_userdata` | Refused: `MarkDenied` | `named_userdata_refuses` | Pass: refused |
@@ -90,3 +92,15 @@ The existing workspace receipt at `evidence/lua52-production/receipts/red-barrie
 Repeat the two baseline filters with the follow-up test file (overlay blob `c9cb2949da6a5d7bf9716fd9db91ffe67eadcb73`). The matrix filter ran 53 tests (36 passed, 17 failed; exit 101); the two mode controls passed (exit 0). The extra baseline failure is `field_insert_after_weak_drop`, at `reinserted field target was reclaimed`, after the weak publication and write both succeeded. The other four new cases passed on the baseline.
 
 On the follow-up, the five new cases each pass with `--exact`. The 123-test `production_host_owner::` run includes all 55 matrix cases, and all 236 `parked_mark::` tests pass. `cargo test --locked --offline --test luajit_heap_runtime_tests -- --test-threads=1` passes all 1,046 tests. The filtered runs overlap with that full target and are not added to its total.
+
+## Coverage-only weak publication follow-up
+
+The three new cases each ran once with `cargo test --locked --offline --test luajit_heap_runtime_tests production_host_owner::barrier_matrix_<suffix> -- --exact` against `702a9ab719122a97dc41a6526ce84081269f42d2` plus the test-only overlay (blob `509dd720a02473888e8ff56b7feefa9d54ac39e1`). Production source and the locked Core dependency are unchanged. These are checks of existing behavior; the three cases were not part of the historical `972a734` run.
+
+| Exact suffix | Baseline exit | Observation |
+| --- | --- | --- |
+| `closure_key_insert_after_weak_key_and_value_drop` | 0 | `kv` publication frees the record before release, then reclaims the old key and value. The subsequent strong insertion keeps the new key, value, and child alive. |
+| `closure_key_insert_after_weak_value_drop_with_live_key` | 0 | `v` publication frees the record even though the key survives. An unrelated write reuses the freed slot; a write under the same closure identity allocates a new record and shades both endpoints. A nil read on its own would not distinguish these paths. |
+| `private_edges_drop_at_weak_value_publication` | 0 | Neither write shades an endpoint under `v`. Both checked reads report missing records before release, while the closure and cell slots still exist; release then reclaims both and their descendants. |
+
+With the pinned LuaJIT oracle (`96f7b297326e9fd454b7186c6858b2773f94a0dc`) required, the `production_host_owner::` run passed all 126 tests with `--test-threads=1`. The initial serial full-target run hit the runner timeout without a final summary. The full-target rerun with `--test-threads=4` exited 0: 1,049 passed, 0 failed, 0 ignored. The exact and owner runs are subsets of that total.
