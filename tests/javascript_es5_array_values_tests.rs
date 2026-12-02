@@ -217,6 +217,106 @@ fn observe_refusable(
         .expect("test thread")
 }
 
+/// One bounded fuel top-up for the stale-identity refusal: the post-GC
+/// checked_base abort does not fit in the initial budget, so the probe resumes
+/// exactly once on a fixed recharge. It never loops or retries, and the resume
+/// must terminate instead of yielding a second time.
+fn observe_refusable_with_resume(
+    source: &str,
+    observer: arity_observer::Observer,
+    recharge: u64,
+) -> (Option<String>, Vec<Value>) {
+    let source = source.to_owned();
+    let observer = Box::leak(Box::new(observer));
+    std::thread::Builder::new()
+        .stack_size(33_554_432)
+        .spawn(move || {
+            let mut machine = prepare_vm(
+                &source,
+                observer,
+                vm::SourceFlavor::Plugin(vm::FrontendId::new("javascript-es5-arity-observe")),
+            );
+            let before = machine.get_fuel();
+            assert!(
+                matches!(before, Some(fuel) if fuel <= 10_000_000),
+                "interpreter fuel {before:?}"
+            );
+            let first = machine.run();
+            let first_after = machine.get_fuel();
+            let first_reason = machine.last_yield_reason();
+            eprintln!(
+                "ARRAY_VALUES_VM first status={first:?} reason={first_reason:?} fuel_before={before:?} fuel_after={first_after:?} stack={:?}",
+                machine.stack()
+            );
+            assert!(
+                matches!(&first, Ok(VmStatus::Yielded)),
+                "first run must yield before the bounded top-up: status={first:?} reason={first_reason:?} fuel_before={before:?} fuel_after={first_after:?}"
+            );
+            assert_eq!(
+                first_reason,
+                Some(vm::VmYieldReason::Fuel),
+                "first run must yield on fuel: status={first:?} fuel_before={before:?} fuel_after={first_after:?}"
+            );
+            assert_eq!(
+                first_after,
+                Some(0),
+                "first run must exhaust its budget: status={first:?} fuel_before={before:?} fuel_after={first_after:?}"
+            );
+            assert!(!machine.jit_config().enabled);
+            assert_eq!(
+                (machine.aot_exec_count(), machine.jit_native_exec_count()),
+                (0, 0)
+            );
+            assert!(
+                machine
+                    .capture_certification_stats()
+                    .is_some_and(|stats| stats.valid)
+            );
+            assert!(
+                machine.host_context().resource_count() <= 1,
+                "at most one real B1 realm"
+            );
+            machine.add_fuel(recharge).expect("single bounded recharge");
+            assert_eq!(
+                machine.get_fuel(),
+                Some(recharge),
+                "recharge must be exactly one bounded top-up"
+            );
+            let second = machine.resume();
+            let second_after = machine.get_fuel();
+            eprintln!(
+                "ARRAY_VALUES_VM second status={second:?} fuel_before={recharge} fuel_after={second_after:?} stack={:?}",
+                machine.stack()
+            );
+            assert!(
+                !matches!(
+                    &second,
+                    Ok(VmStatus::Yielded) | Ok(VmStatus::Waiting(_))
+                ),
+                "resume must terminate instead of yielding again: status={second:?} fuel_before={recharge} fuel_after={second_after:?}"
+            );
+            assert!(
+                matches!(second_after, Some(left) if left <= recharge),
+                "resume must not outspend its recharge: status={second:?} fuel_before={recharge} fuel_after={second_after:?}"
+            );
+            let refused = match second {
+                Ok(VmStatus::Halted) => None,
+                Ok(other) => Some(format!("{other:?}")),
+                Err(error) => Some(format!("{error:?}")),
+            };
+            let stack = machine.stack().to_vec();
+            machine.reset_for_reuse().expect("reset");
+            assert_eq!(machine.host_context().resource_count(), 0);
+            assert!(!machine.jit_config().enabled);
+            assert_eq!(machine.aot_exec_count(), 0);
+            assert_eq!(machine.jit_native_exec_count(), 0);
+            (refused, stack)
+        })
+        .expect("stack")
+        .join()
+        .expect("test thread")
+}
+
 fn assert_true(value: &Value, label: &str) {
     assert_eq!(tag_of(value), 2, "{label}: boolean JsValue, got {value:?}");
     assert!(flag_of(value), "{label}: expected true, got {value:?}");
@@ -471,7 +571,7 @@ fn dense_tagged_proto_cycle_rejected_keeps_old_pair() {
 /// resurrecting the old node.
 #[test]
 fn dense_tagged_gc_stale_checked_refusal() {
-    let (refused, observed) = observe_refusable(
+    let (refused, observed) = observe_refusable_with_resume(
         "var o={n:1};var a=[o];o=null;a=null;var z={};7;",
         arity_observer::Observer {
             force_gc: true,
@@ -482,6 +582,9 @@ fn dense_tagged_gc_stale_checked_refusal() {
             }),
             ..arity_observer::Observer::default()
         },
+        // The stale checked_base abort runs after the initial budget is spent;
+        // one fixed top-up covers it and the resume must terminate on its own.
+        90_000_000,
     );
     assert!(
         refused
