@@ -55,6 +55,18 @@ fn install_heap_production(
     registry
         .allow_builtin("bytes::from_utf8")
         .expect("bytes::from_utf8 should be allow-listable");
+    allow_heap_builtin_gaps(
+        registry,
+        program,
+        &["math::floor", "math::copysign", "bytes::from_utf8"],
+    );
+}
+
+fn allow_heap_builtin_gaps(
+    registry: &mut vm::HostFunctionRegistry,
+    program: &vm::Program,
+    base_grants: &[&str],
+) {
     // Explicit host-capability audit for the immutable certified program.
     // Installed host modules grant host imports only; the pure Core builtins
     // emitted by the realm bootstrap remain ungranted in a restricted
@@ -67,14 +79,13 @@ fn install_heap_production(
         let mut catalog = std::collections::BTreeMap::new();
         for namespace in vm::builtin_namespace_specs() {
             for member in namespace.members {
-                let builtin =
-                    vm::resolve_builtin_namespace_call(namespace.namespace, member.name)
-                        .unwrap_or_else(|| {
-                            panic!(
-                                "namespace member {}.{} is missing from the builtin catalog",
-                                namespace.namespace, member.name
-                            )
-                        });
+                let builtin = vm::resolve_builtin_namespace_call(namespace.namespace, member.name)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "namespace member {}.{} is missing from the builtin catalog",
+                            namespace.namespace, member.name
+                        )
+                    });
                 catalog.insert(
                     builtin.call_index(),
                     format!("{}::{}", namespace.namespace, member.name),
@@ -117,7 +128,6 @@ fn install_heap_production(
         }
         required.into_iter().collect()
     };
-    let base_grants = ["math::floor", "math::copysign", "bytes::from_utf8"];
     let granted: Vec<u16> = base_grants
         .iter()
         .map(|&name| {
@@ -138,6 +148,24 @@ fn install_heap_production(
         ("math::trunc", vm::BuiltinFunction::MathTrunc),
         ("math::is_finite", vm::BuiltinFunction::MathIsFinite),
         ("math::powf", vm::BuiltinFunction::MathPowF),
+        ("math::copysign", vm::BuiltinFunction::MathCopySign),
+        // Number descriptor lookup keeps the realm's Math wrappers reachable.
+        ("math::abs", vm::BuiltinFunction::MathAbs),
+        ("math::sqrt", vm::BuiltinFunction::MathSqrt),
+        ("math::exp", vm::BuiltinFunction::MathExp),
+        ("math::exp2", vm::BuiltinFunction::MathExp2),
+        ("math::ln", vm::BuiltinFunction::MathLn),
+        ("math::log2", vm::BuiltinFunction::MathLog2),
+        ("math::log10", vm::BuiltinFunction::MathLog10),
+        ("math::sin", vm::BuiltinFunction::MathSin),
+        ("math::cos", vm::BuiltinFunction::MathCos),
+        ("math::tan", vm::BuiltinFunction::MathTan),
+        ("math::asin", vm::BuiltinFunction::MathAsin),
+        ("math::acos", vm::BuiltinFunction::MathAcos),
+        ("math::atan", vm::BuiltinFunction::MathAtan),
+        ("math::ceil", vm::BuiltinFunction::MathCeil),
+        ("math::signum", vm::BuiltinFunction::MathSignum),
+        ("math::atan2", vm::BuiltinFunction::MathAtan2),
     ];
     let refs = |indices: &[u16]| -> Vec<serde_json::Value> {
         indices
@@ -239,8 +267,7 @@ struct HeapHistoryPlugin {
 
 /// Every statement the current emitter nests inside an expression: `Block`
 /// bodies, `IfElse` branches, `ResultMatch`/`ResultTry` arms and call
-/// arguments. The real callee and result cleanup now runs inside those arms,
-/// so a flat statement scan can no longer see it.
+/// arguments. The view is read-only: replay retains original branch topology.
 fn heap_expr_stmts<'a>(expr: &'a vm::Expr, out: &mut Vec<&'a vm::Stmt>) {
     match expr {
         vm::Expr::Block { stmts, expr } => {
@@ -298,29 +325,23 @@ fn heap_tree_stmts<'a>(statements: &'a [vm::Stmt], out: &mut Vec<&'a vm::Stmt>) 
     }
 }
 
-/// The real callee-root cleanup is the canonical three-slot clear inside a
-/// real Result arm that retires the invocation-owned entry in the actual
-/// carrier and activation frame. It is never a flat statement after the
-/// store, never the generic four-argument write and never a fresh Undefined
-/// payload.
-fn heap_arm_clears_root(
-    arm_stmts: &[&vm::Stmt],
-    root_clear: u16,
-    carrier: u16,
-    frame: u16,
-    entry: i64,
-) -> bool {
-    arm_stmts.iter().any(|stmt| {
-        matches!(stmt,
-            vm::Stmt::Let {expr: vm::Expr::Call(target, types, args, None, None), ..}
-            if *target == root_clear
-                && types.is_empty()
-                && args.len() == 3
-                && matches!(args.first(), Some(vm::Expr::Var(slot)) if *slot == carrier)
-                && matches!(args.get(1), Some(vm::Expr::Var(slot)) if *slot == frame)
-                && matches!(args.get(2), Some(vm::Expr::Int(value)) if *value == entry)
-        )
-    })
+/// Identify a canonical clear for the actual carrier and frame.
+fn heap_cleared_entry(stmt: &vm::Stmt, clear: u16, carrier: u16, frame: u16) -> Option<i64> {
+    let vm::Stmt::Let {
+        expr: vm::Expr::Call(target, types, args, None, None),
+        ..
+    } = stmt
+    else {
+        return None;
+    };
+    match args.as_slice() {
+        [vm::Expr::Var(c), vm::Expr::Var(f), vm::Expr::Int(entry)]
+            if *target == clear && types.is_empty() && *c == carrier && *f == frame =>
+        {
+            Some(*entry)
+        }
+        _ => None,
+    }
 }
 
 /// The real `Result` consumer behind one store, with every statement nested in
@@ -328,6 +349,7 @@ fn heap_arm_clears_root(
 /// through one temporary under the normal guard; both are the actual dispatch
 /// `Result`, so the scrutinee slot must be the dispatch call's own slot.
 struct HeapResultConsumer<'a> {
+    at: usize,
     value_slot: u16,
     arm_stmts: Vec<&'a vm::Stmt>,
 }
@@ -339,22 +361,25 @@ fn heap_result_consumer<'a>(
     let vm::Stmt::Assign { expr, .. } = &ir.stmts[store] else {
         return Err(heap_rejection("actual result store".to_owned()));
     };
-    let mut matched = expr;
-    if let vm::Expr::Var(temp) = expr {
-        matched = ir.stmts[..store]
+    let (at, matched) = if let vm::Expr::Var(temp) = expr {
+        ir.stmts[..store]
             .iter()
+            .enumerate()
             .rev()
-            .find_map(|stmt| match stmt {
+            .find_map(|(at, stmt)| match stmt {
                 vm::Stmt::Assign {
                     index,
                     expr: inner @ vm::Expr::ResultMatch { .. },
                     ..
-                } if *index == *temp => Some(inner),
+                } if *index == *temp => Some((at, inner)),
                 _ => None,
             })
-            .ok_or_else(|| heap_rejection("actual Result consumer handoff".to_owned()))?;
-    }
+            .ok_or_else(|| heap_rejection("actual Result consumer handoff".to_owned()))?
+    } else {
+        (store, expr)
+    };
     let vm::Expr::ResultMatch {
+        value,
         ok_expr,
         err_expr,
         value_slot,
@@ -365,23 +390,27 @@ fn heap_result_consumer<'a>(
             "heap fixture requires the real ResultMatch consumer, got {matched:?}"
         )));
     };
+    if !matches!(&**value, vm::Expr::Var(slot) if slot == value_slot) {
+        return Err(heap_rejection(
+            "actual dispatch Result scrutinee".to_owned(),
+        ));
+    }
     let mut arm_stmts = Vec::new();
     heap_expr_stmts(ok_expr, &mut arm_stmts);
     heap_expr_stmts(err_expr, &mut arm_stmts);
     Ok(HeapResultConsumer {
+        at,
         value_slot: *value_slot,
         arm_stmts,
     })
 }
 
 /// The real bare-call sequence starts at its callee snapshot and ends after
-/// the real result binding refresh. The callee root is retired through the
-/// canonical three-slot clear, and the completion handoff and both arms are
-/// consumed inside the real `ResultMatch`; the ordered statements replayed
-/// below keep the same slots and the same allocation sites, never a synthetic
-/// call.
+/// the real result binding refresh. The callee root is retired on the common
+/// exit of the dispatch's ResultMatch, before the binding is refreshed.
 fn heap_call_replay_bounds(
     ir: &vm::FrontendIr,
+    top_level: &[bool],
     store: usize,
 ) -> Result<(usize, usize), vm::ParseError> {
     let dispatch = heap_helper_index(ir, "__compat_es5_dispatch")?;
@@ -429,7 +458,7 @@ fn heap_call_replay_bounds(
         })
         .ok_or_else(|| heap_rejection("actual saved-callee root entry".to_owned()))?;
     let consumer = heap_result_consumer(ir, store)?;
-    if consumer.value_slot != result_slot {
+    if consumer.value_slot != result_slot || consumer.at <= dispatch_at || consumer.at >= store {
         return Err(heap_rejection(
             "stored result must consume the actual dispatch Result".to_owned(),
         ));
@@ -447,9 +476,8 @@ fn heap_call_replay_bounds(
         trailing.push(args);
         end += 1;
     }
-    // The binding refresh is the only generic root write after the store: an
-    // immediate local result handoff publishes no result temp, and the retired
-    // result clear is the canonical three-slot clear, never a second write.
+    // Immediate local handoff publishes no result temp; only the binding
+    // receives a root after the store.
     let refresh = match trailing.as_slice() {
         [refresh] => *refresh,
         _ => {
@@ -458,8 +486,7 @@ fn heap_call_replay_bounds(
             ));
         }
     };
-    // The canonical clear inside the arm runs in the same actual carrier and
-    // activation frame the binding refresh publishes through.
+    // Common retirement uses the same carrier and frame as the refresh.
     let (Some(vm::Expr::Var(carrier)), Some(vm::Expr::Var(frame))) =
         (refresh.first(), refresh.get(1))
     else {
@@ -467,15 +494,69 @@ fn heap_call_replay_bounds(
             "binding refresh must publish the actual carrier and frame".to_owned(),
         ));
     };
-    let cleared_in_call = heap_arm_clears_root(
-        &consumer.arm_stmts,
-        root_clear,
-        *carrier,
-        *frame,
-        callee_entry,
-    );
-    if !cleared_in_call {
-        return Err(heap_rejection("in-call callee cleanup required".to_owned()));
+    let clear_entry = |stmt| heap_cleared_entry(stmt, root_clear, *carrier, *frame);
+    let first_common = consumer.at + 1 + consumer.arm_stmts.len();
+    let common = ir.stmts.get(first_common..store).ok_or_else(|| {
+        heap_rejection("actual common call exit must precede the store".to_owned())
+    })?;
+    // Common clears can retire only roots published for this evaluation.
+    // An immediate handoff never publishes the result temp as a root.
+    let node_publish = heap_helper_index(ir, HEAP_NODE_PUBLISH_NAME)?;
+    let owned: Vec<i64> = ir.stmts[start..dispatch_at]
+        .iter()
+        .filter_map(|stmt| {
+            let vm::Stmt::Let {
+                expr: vm::Expr::Call(target, types, args, None, None),
+                ..
+            } = stmt
+            else {
+                return None;
+            };
+            if !types.is_empty() {
+                return None;
+            }
+            match args.as_slice() {
+                [vm::Expr::Var(c), vm::Expr::Var(f), vm::Expr::Int(entry), _]
+                    if *target == root_write && c == carrier && f == frame =>
+                {
+                    Some(*entry)
+                }
+                [
+                    vm::Expr::Var(c),
+                    _,
+                    _,
+                    _,
+                    vm::Expr::Var(f),
+                    vm::Expr::Int(entry),
+                ] if *target == node_publish && c == carrier && f == frame => Some(*entry),
+                _ => None,
+            }
+        })
+        .collect();
+    let binding_entry =
+        pending_store_site::root_entry(&ir.stmts[store + 1], root_write, binding)
+            .ok_or_else(|| heap_rejection("actual binding refresh root entry".to_owned()))?;
+    let common_clears: Vec<_> = common.iter().filter_map(clear_entry).collect();
+    if consumer
+        .arm_stmts
+        .iter()
+        .any(|stmt| clear_entry(stmt) == Some(callee_entry))
+        || common
+            .iter()
+            .enumerate()
+            .any(|(offset, stmt)| clear_entry(stmt).is_some() && !top_level[first_common + offset])
+        || common_clears
+            .iter()
+            .filter(|&&entry| entry == callee_entry)
+            .count()
+            != 1
+        || common_clears
+            .iter()
+            .any(|entry| *entry == binding_entry || !owned.contains(entry))
+    {
+        return Err(heap_rejection(format!(
+            "common call exit must retire the callee, never the result or binding root (callee={callee_entry}, binding={binding_entry}, owned={owned:?}, cleared={common_clears:?})"
+        )));
     }
     let rooted = matches!(refresh.get(3), Some(vm::Expr::Var(slot)) if *slot == binding);
     if !rooted {
@@ -1188,6 +1269,125 @@ fn heap_replay_assign(stmt: &mut vm::Stmt) {
     }
 }
 
+fn heap_history_replay_span(
+    ir: &vm::FrontendIr,
+    binding: u16,
+) -> Result<(usize, usize), vm::ParseError> {
+    // General Call effects place the actual store and handoff inside a
+    // Normal guard. Flatten only a read-only analysis view; replay retains
+    // every original guard and Result arm in the live IR.
+    let mut flat = ir.clone();
+    let mut owners = Vec::new();
+    let mut top_level = Vec::new();
+    let mut nodes = Vec::new();
+    for (owner, statement) in ir.stmts.iter().enumerate() {
+        let mut tree = Vec::new();
+        heap_tree_stmts(std::slice::from_ref(statement), &mut tree);
+        for (index, node) in tree.into_iter().enumerate() {
+            top_level.push(index == 0);
+            owners.push(owner);
+            nodes.push(node.clone());
+        }
+    }
+    flat.stmts = nodes;
+    let boxed_at = flat
+        .stmts
+        .iter()
+        .position(|stmt| matches!(stmt,vm::Stmt::Assign{index,..}if *index==binding))
+        .ok_or_else(|| {
+            heap_rejection("heap fixture requires the real guarded `o` store".to_owned())
+        })?;
+    let (start, end) = heap_call_replay_bounds(&flat, &top_level, boxed_at)?;
+    Ok((owners[start], owners[end - 1] + 1))
+}
+
+#[test]
+fn managed_history_common_retirement_negative_controls() {
+    use vm::SourcePlugin;
+    let catalog = heap_catalog();
+    let context = vm::SourceFrontendContext {
+        source_id: 0,
+        original_path: None,
+        phase: vm::compiler::ParsePhase::Standalone,
+        host_api_catalog: Some(&catalog),
+        imports: &[],
+    };
+    let ir = JAVASCRIPT_ES5_PLUGIN
+        .parse_source(HEAP_HISTORY_SOURCE, &context)
+        .unwrap();
+    let binding = heap_binding_index(&ir, "o").unwrap();
+    let (start, end) = heap_history_replay_span(&ir, binding).expect("unmodified source replay");
+    let clear = heap_helper_index(&ir, HEAP_ROOT_CLEAR_NAME).unwrap();
+    let retirement = (start..end).find(|&at| matches!(&ir.stmts[at],
+        vm::Stmt::Let { expr: vm::Expr::Call(target, _, _, None, None), .. } if *target == clear
+    )).expect("actual common retirement");
+    let refuse = |mutant: &vm::FrontendIr, label: &str| {
+        let error = heap_history_replay_span(mutant, binding).expect_err(label);
+        assert!(
+            error
+                .message
+                .contains("common call exit must retire the callee"),
+            "{label}: {error:?}"
+        );
+        eprintln!("MANAGED_HISTORY_NEGATIVE {label}: {error:?}");
+    };
+
+    let mut one_arm = ir.clone();
+    let retired = one_arm.stmts.remove(retirement);
+    let ok = one_arm.stmts[start..retirement]
+        .iter_mut()
+        .find_map(|stmt| {
+            let vm::Stmt::IfElse { then_branch, .. } = stmt else {
+                return None;
+            };
+            then_branch.iter_mut().find_map(|inner| match inner {
+                vm::Stmt::Assign {
+                    expr: vm::Expr::ResultMatch { ok_expr, .. },
+                    ..
+                } => Some(ok_expr),
+                _ => None,
+            })
+        })
+        .expect("actual dispatch consumer arm");
+    let vm::Expr::Block { stmts, .. } = ok.as_mut() else {
+        panic!("actual Ok block")
+    };
+    stmts.push(retired);
+    refuse(&one_arm, "callee retired in just the Ok arm");
+
+    let mut result_root = ir.clone();
+    let vm::Stmt::Let {
+        expr: vm::Expr::Call(_, _, args, _, _),
+        ..
+    } = &mut result_root.stmts[retirement]
+    else {
+        unreachable!("actual retirement call");
+    };
+    // Use a distinct, unpublished entry within the activation capacity.
+    // Immediate result handoff must not clear a would-be result root.
+    let root_enter = heap_helper_index(&ir, HEAP_ROOT_ENTER_NAME).unwrap();
+    let vm::Expr::Var(frame) = args[1] else {
+        panic!("actual activation frame")
+    };
+    let capacity = ir.stmts[..start]
+        .iter()
+        .find_map(|stmt| match stmt {
+            vm::Stmt::Let {
+                index,
+                expr: vm::Expr::Call(t, _, args, _, _),
+                ..
+            } if *index == frame && *t == root_enter => match args.get(1) {
+                Some(vm::Expr::Int(capacity)) => Some(*capacity),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("source activation capacity");
+    assert!(!matches!(args[2], vm::Expr::Int(entry) if entry == capacity - 1));
+    args[2] = vm::Expr::Int(capacity - 1);
+    refuse(&result_root, "retirement clears an unpublished result root");
+}
+
 fn append_heap_history_driver(ir: &mut vm::FrontendIr, iters: u64) -> Result<(), vm::ParseError> {
     let make = heap_helper_index(ir, HEAP_MAKE_NAME)?;
     let length = heap_helper_index(ir, HEAP_LENGTH_NAME)?;
@@ -1240,41 +1440,15 @@ fn append_heap_history_driver(ir: &mut vm::FrontendIr, iters: u64) -> Result<(),
         )));
     };
     let carrier = *carrier;
-    // The real `o` binding: a top-level `Let` whose value is the dispatched
-    // call block. Every inner statement must be a plain `Let` so the loop
-    // can replay the identical emission code with `Assign`s on the same
-    // slots (balanced stacks on loop edges, no new sites).
+    // Replay the real initializer region with the same slots and guards.
+    // Only declarations in the containing list need to become assignments.
     let binding = ir
         .local_bindings
         .iter()
         .rfind(|(name, _)| name == "o")
         .map(|(_, slot)| *slot)
         .ok_or_else(|| heap_rejection("heap fixture requires the real `o` binding".to_owned()))?;
-    // General Call effects place the actual store and handoff inside a
-    // Normal guard. Flatten only a read-only analysis view; replay retains
-    // every original guard and Result arm in the live IR.
-    let mut flat = ir.clone();
-    let mut owners = Vec::new();
-    let mut nodes = Vec::new();
-    for (owner, statement) in ir.stmts.iter().enumerate() {
-        let mut tree = Vec::new();
-        heap_tree_stmts(std::slice::from_ref(statement), &mut tree);
-        for node in tree {
-            owners.push(owner);
-            nodes.push(node.clone());
-        }
-    }
-    flat.stmts = nodes;
-    let boxed_at = flat
-        .stmts
-        .iter()
-        .position(|stmt| matches!(stmt,vm::Stmt::Assign{index,..}if *index==binding))
-        .ok_or_else(|| {
-            heap_rejection("heap fixture requires the real guarded `o` store".to_owned())
-        })?;
-    let (start, end) = heap_call_replay_bounds(&flat, boxed_at)?;
-    let run_start = owners[start];
-    let suffix_start = owners[end - 1] + 1;
+    let (run_start, suffix_start) = heap_history_replay_span(ir, binding)?;
     let mut replay = ir.stmts[run_start..suffix_start].to_vec();
     for statement in &mut replay {
         heap_replay_assign(statement);
@@ -2894,6 +3068,18 @@ impl vm::SourcePlugin for HeapKeyPlugin {
             ir.locals += 1;
             slot
         };
+        let old_object = heap_cycle_take(&mut ir, "old key owner")?;
+        ir.stmts.push(vm::Stmt::Let {
+            index: old_object,
+            declared_schema: Some(vm::TypeSchema::Named("__CompatEs5Primitive".to_owned(), Vec::new())),
+            expr: vm::Expr::Var(binding),
+            line: 1,
+        });
+        let old_object_slot = heap_bind_int(
+            &mut ir,
+            decode,
+            vec![heap_as_number(heap_field_get(get, old_object, "ref_slot"))],
+        )?;
         // Live base plus the stored row key pair, pushed as evidence.
         ir.stmts.push(vm::Stmt::Let {
             index: base_old,
@@ -2923,39 +3109,11 @@ impl vm::SourcePlugin for HeapKeyPlugin {
             expr: heap_guest_call(collect, vec![vm::Expr::Var(carrier)]),
             line: 1,
         });
-        // Valid free-list ordering for the two reclaimed rows: key0 then
-        // object1, so same-kind slot reuse isolates the generation check.
+        // Reuse the old key and object in the same order they were produced.
+        // Find their real directory page(s) rather than assuming a bare heap.
         let mut key_ctx = heap_cycle_ctx(&ir)?;
         key_ctx.carrier = carrier;
-        let page_raw =
-            heap_cycle_read_number(&mut ir, &key_ctx, carrier, vm::Expr::Int(16), "key-order")?;
-        let page = heap_cycle_take(&mut ir, "key-order")?;
-        ir.stmts.push(vm::Stmt::Let {
-            index: page,
-            declared_schema: Some(vm::TypeSchema::Int),
-            expr: heap_guest_call(decode, vec![vm::Expr::Var(page_raw)]),
-            line: 1,
-        });
-        for (address, link) in [
-            (vm::Expr::Int(5), 1),
-            (
-                vm::Expr::Add(Box::new(vm::Expr::Var(page)), Box::new(vm::Expr::Int(9))),
-                2,
-            ),
-            (
-                vm::Expr::Add(Box::new(vm::Expr::Var(page)), Box::new(vm::Expr::Int(16))),
-                0,
-            ),
-        ] {
-            heap_cycle_write(
-                &mut ir,
-                &key_ctx,
-                carrier,
-                address,
-                vm::Expr::Float(link as f64),
-                "key-order",
-            )?;
-        }
+        heap_reorder_free_pair(&mut ir, &key_ctx, old_object_slot, key_slot_old)?;
         heap_replay_binding(&mut ir, binding, node_begin, root_enter, root_write)?;
         ir.stmts.push(vm::Stmt::Let {
             index: box_copy,
@@ -3031,17 +3189,42 @@ impl vm::SourcePlugin for HeapKeyPlugin {
             expr: reference,
             line: 1,
         });
+        let primitive = vm::TypeSchema::Named("__CompatEs5Primitive".to_owned(), Vec::new());
+        let schema = vm::TypeSchema::Result {
+            ok: Box::new(primitive.clone()),
+            err: Box::new(primitive),
+        };
+        let payload = heap_cycle_take(&mut ir, "key read payload")?;
+        let error = heap_cycle_take(&mut ir, "key read error")?;
+        let span = vm::Span::new(context.source_id, 0, 0);
         ir.stmts.push(vm::Stmt::Let {
             index: got,
-            declared_schema: Some(vm::TypeSchema::Named(
-                "__CompatEs5Primitive".to_owned(),
-                Vec::new(),
-            )),
+            declared_schema: Some(schema.clone()),
             expr: heap_guest_call(ref_get, vec![vm::Expr::Var(carrier), vm::Expr::Var(forged)]),
             line: 1,
         });
         ir.stmts.push(vm::Stmt::Expr {
-            expr: vm::Expr::Var(got),
+            expr: vm::Expr::ResultMatch {
+                value: Box::new(vm::Expr::Var(got)),
+                value_slot: got,
+                ok_binding: Some(payload),
+                err_binding: Some(error),
+                ok_expr: Box::new(vm::Expr::Var(payload)),
+                // An unexpected JS Err cannot satisfy the fresh numeric read.
+                err_expr: Box::new(vm::Expr::Block {
+                    stmts: vec![vm::Stmt::Expr {
+                        expr: heap_guest_call(
+                            vm::BuiltinFunction::Assert.call_index(),
+                            vec![vm::Expr::Bool(false)],
+                        ),
+                        line: 1,
+                    }],
+                    expr: Box::new(vm::Expr::Var(error)),
+                }),
+                scrutinee_schema: schema,
+                span,
+                semantic_id: None,
+            },
             line: 1,
         });
         Ok(ir)
@@ -3117,6 +3300,9 @@ fn p2_heap_stale_key_refuses_and_fresh_reads() {
         error.is_none(),
         "current key generation must read, got {error:?}"
     );
+    let evidence = heap_stale_ints(&stack[..4]);
+    assert_eq!(evidence[0], evidence[2], "fresh and stale probes must use the same slot");
+    assert_eq!(evidence[3], evidence[1] + 1, "fresh key must use the next generation");
     let value = stack.last().expect("ref_get must leave the value");
     eprintln!("P2_STALE_KEY_FRESH stack={stack:?}");
     assert_eq!(
@@ -3131,8 +3317,10 @@ fn p2_heap_stored_key_generation_is_independently_checked() {
     let (stack, error) = heap_key_run_variant(false, true);
     let error = error.expect("correct fresh Reference cannot authenticate a stale stored row key");
     assert!(format!("{error:?}").contains("assertion failed"));
+    assert_eq!(stack.len(), 5, "same-slot key evidence plus the refusal: {stack:?}");
     let evidence = heap_stale_ints(&stack[..4]);
-    assert_eq!(evidence, [0, 1, 0, 2]);
+    assert_eq!(evidence[0], evidence[2], "fresh reference must use the recycled key slot");
+    assert_eq!(evidence[3], evidence[1] + 1, "stored key has exactly the old generation");
     assert_eq!(stack.last(), Some(&Value::Bool(false)));
     eprintln!("P2_STORED_KEY_STALE error={error:?} evidence={evidence:?}");
 }
@@ -4202,6 +4390,109 @@ fn heap_cycle_identity(
         line: 1,
     });
     Ok((boxed, slot, generation))
+}
+
+// Free-next cell in a 64-row directory page (raw header 3, rows 7).
+fn heap_free_link(
+    ir: &mut vm::FrontendIr,
+    ctx: &HeapCycleCtx,
+    slot: u16,
+) -> Result<u16, vm::ParseError> {
+    let divide = vm::Expr::Div(
+        Box::new(heap_as_number(vm::Expr::Var(slot))),
+        Box::new(vm::Expr::Float(64.0)),
+    );
+    let floor = vm::BuiltinFunction::MathFloor.call_index();
+    let page_index = heap_bind_int(ir, ctx.decode, vec![heap_guest_call(floor, vec![divide])])?;
+    let page_raw = heap_cycle_read_number(
+        ir,
+        ctx,
+        ctx.carrier,
+        vm::Expr::Add(
+            Box::new(vm::Expr::Int(16)),
+            Box::new(vm::Expr::Var(page_index)),
+        ),
+        "free-slot-page",
+    )?;
+    let page = heap_bind_int(ir, ctx.decode, vec![vm::Expr::Var(page_raw)])?;
+    let row = vm::Expr::Sub(
+        Box::new(vm::Expr::Var(slot)),
+        Box::new(vm::Expr::Mul(
+            Box::new(vm::Expr::Var(page_index)),
+            Box::new(vm::Expr::Int(64)),
+        )),
+    );
+    let address = vm::Expr::Add(
+        Box::new(vm::Expr::Var(page)),
+        Box::new(vm::Expr::Add(
+            Box::new(vm::Expr::Int(3 + 6)),
+            Box::new(vm::Expr::Mul(Box::new(row), Box::new(vm::Expr::Int(7)))),
+        )),
+    );
+    heap_bind_int(ir, ctx.decode, vec![heap_as_number(address)])
+}
+
+fn heap_bind_int(
+    ir: &mut vm::FrontendIr,
+    target: u16,
+    args: Vec<vm::Expr>,
+) -> Result<u16, vm::ParseError> {
+    let out = heap_cycle_take(ir, "heap-int")?;
+    ir.stmts.push(vm::Stmt::Let {
+        index: out,
+        declared_schema: Some(vm::TypeSchema::Int),
+        expr: heap_guest_call(target, args),
+        line: 1,
+    });
+    Ok(out)
+}
+
+fn heap_reorder_free_pair(
+    ir: &mut vm::FrontendIr,
+    ctx: &HeapCycleCtx,
+    object_slot: u16,
+    key_slot: u16,
+) -> Result<(), vm::ParseError> {
+    // Sweep links the old object before its key. Retain the rest of
+    // the actual free chain and exchange only these two head rows,
+    // so replay uses each former slot for the same kind.
+    let object_link = heap_free_link(ir, ctx, object_slot)?;
+    let key_link = heap_free_link(ir, ctx, key_slot)?;
+    let read_int = |ir: &mut vm::FrontendIr, address| -> Result<u16, vm::ParseError> {
+        let raw = heap_cycle_read_number(ir, ctx, ctx.carrier, address, "consumer-free-order")?;
+        heap_bind_int(ir, ctx.decode, vec![vm::Expr::Var(raw)])
+    };
+    let free_head = read_int(ir, vm::Expr::Int(5))?;
+    let object_next = read_int(ir, vm::Expr::Var(object_link))?;
+    let rest = read_int(ir, vm::Expr::Var(key_link))?;
+    let plus_one = |slot| vm::Expr::Add(Box::new(vm::Expr::Var(slot)), Box::new(vm::Expr::Int(1)));
+    for (actual, slot) in [(free_head, object_slot), (object_next, key_slot)] {
+        ir.stmts.push(vm::Stmt::Expr {
+            expr: heap_guest_call(
+                vm::BuiltinFunction::Assert.call_index(),
+                vec![vm::Expr::Eq(
+                    Box::new(vm::Expr::Var(actual)),
+                    Box::new(plus_one(slot)),
+                )],
+            ),
+            line: 1,
+        });
+    }
+    for (address, value) in [
+        (vm::Expr::Int(5), plus_one(key_slot)),
+        (vm::Expr::Var(key_link), plus_one(object_slot)),
+        (vm::Expr::Var(object_link), vm::Expr::Var(rest)),
+    ] {
+        heap_cycle_write(
+            ir,
+            ctx,
+            ctx.carrier,
+            address,
+            heap_as_number(value),
+            "consumer-free-order",
+        )?;
+    }
+    Ok(())
 }
 
 fn heap_cycle_base(
@@ -7756,6 +8047,18 @@ fn heap_frame_registry() -> vm::HostFunctionRegistry {
     registry
 }
 
+fn bind_heap_frame_registry(machine: &mut vm::Vm) {
+    let mut registry = heap_frame_registry();
+    allow_heap_builtin_gaps(
+        &mut registry,
+        machine.program(),
+        &["math::floor", "math::copysign", "bytes::from_utf8"],
+    );
+    registry
+        .bind_vm_cached(machine)
+        .expect("production adapters bind to one fresh VM");
+}
+
 #[derive(Clone)]
 enum HeapFrameEnd {
     Keep,
@@ -8091,9 +8394,7 @@ fn heap_frame_run_case(case: &HeapFrameCase, accept: bool) {
         pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
     )
     .expect("initialize B1");
-    heap_frame_registry()
-        .bind_vm_cached(&mut machine)
-        .expect("production adapters bind to one fresh VM");
+    bind_heap_frame_registry(&mut machine);
     let outcome = machine.run();
     assert!(!machine.jit_config().enabled);
     assert_eq!(machine.aot_exec_count(), 0);
@@ -8928,7 +9229,7 @@ fn p7_string_gray_tail_reuses_validated_next_program_structure() {
         "String-reuse tail must dispatch on the actual decoded kind"
     );
 
-    // Closed 1..=7 kind domain gate remains before the trace dispatch.
+    // Closed 1..=9 kind domain gate remains before the trace dispatch.
     let mut domain_at = None;
     for (at, stmt) in gray_body.iter().enumerate().skip(kind_decode_at + 1) {
         let Some(condition) = p7_assert_condition(stmt) else {
@@ -8964,20 +9265,20 @@ fn p7_string_gray_tail_reuses_validated_next_program_structure() {
         if *low_var == kind
             && *low_value == 1
             && *high_var == kind
-            && *high_value == 7
+            && *high_value == 9
         {
             domain_at = Some(at);
             break;
         }
     }
     let domain_at =
-        domain_at.expect("collector must gate kind to the closed 1..=7 domain");
+        domain_at.expect("collector must gate kind to the closed 1..=9 domain");
     assert!(
         kind_decode_at < domain_at,
         "kind decode must precede its domain gate"
     );
 
-    // The existing String trace branch stays empty; six nonString arms stay.
+    // The String trace branch stays empty; the other kinds still trace edges.
     let mut trace_at = None;
     for (at, stmt) in gray_body.iter().enumerate().skip(domain_at + 1) {
         let vm::Stmt::IfElse {
@@ -9025,18 +9326,17 @@ fn p7_string_gray_tail_reuses_validated_next_program_structure() {
             ..
         }] = level
         {
-            let vm::Expr::Eq(left, right) = condition else {
-                panic!("nonString trace dispatch must stay Eq(kind, arm)");
+            let selector = |condition: &vm::Expr| {
+                let (slot, value) = p7_eq(condition).expect("trace selector must compare a kind");
+                assert_eq!(slot, kind, "trace selector must use the decoded kind");
+                value
             };
-            let vm::Expr::Var(cond_kind) = left.as_ref() else {
-                panic!("nonString trace dispatch must compare the kind local");
+            let kinds = match condition {
+                vm::Expr::Or(left, right) => vec![selector(left), selector(right)],
+                _ => vec![selector(condition)],
             };
-            let vm::Expr::Int(cond_value) = right.as_ref() else {
-                panic!("nonString trace dispatch must compare against a kind constant");
-            };
-            assert_eq!(*cond_kind, kind, "trace arm must test the actual kind local");
             assert!(!then_branch.is_empty(), "every nonString arm stays populated");
-            trace_conditions.push(*cond_value);
+            trace_conditions.push(kinds);
             non_string_arms.push(then_branch.as_slice());
             level = else_branch.as_slice();
         } else {
@@ -9046,19 +9346,19 @@ fn p7_string_gray_tail_reuses_validated_next_program_structure() {
     }
     assert_eq!(
         trace_conditions,
-        vec![1, 3, 4, 6, 7],
-        "the nonString dispatch keeps array/object/function/tagged-array/bytes arms"
+        [vec![1], vec![3, 9], vec![4], vec![6], vec![7], vec![8]],
+        "trace dispatch must include RegExp with Object and View before Environment"
     );
     assert_eq!(
         non_string_arms.len(),
-        6,
-        "array, object, function, tagged-array, bytes and environment arms remain"
+        7,
+        "array, object/regexp, function, tagged-array, bytes, view and environment arms remain"
     );
     assert!(
         !non_string_arms.iter().any(|arm| arm.is_empty()),
-        "all six nonString trace arms remain populated"
+        "all nonString trace arms remain populated"
     );
-    let env_condition = p7_assert_condition(&non_string_arms[5][0])
+    let env_condition = p7_assert_condition(&non_string_arms[6][0])
         .expect("environment arm keeps its own kind gate");
     assert_eq!(
         p7_eq(env_condition),
@@ -9125,7 +9425,8 @@ fn p7_string_gray_tail_reuses_validated_next_program_structure() {
         arm_marks.push(count);
     }
     assert_eq!(arm_marks[4], 1, "bytes trace only their prototype edge");
-    assert_eq!(arm_marks.len(), 6, "all six nonString arms remain");
+    assert_eq!(arm_marks[5], 3, "view traces prototype, buffer and named rows");
+    assert_eq!(arm_marks.len(), 7, "all nonString arms retain their marker calls");
 
     // Object/function arms keep their real checked-base proofs; the common
     // gray segment never routes through checked_base.

@@ -23,88 +23,87 @@ impl vm::SourcePlugin for ConsumerPlugin {
         let mut ctx = heap_cycle_ctx(&ir)?;
         ctx.carrier = heap_cycle_carrier(&ir)?;
         let binding = heap_binding_index(&ir, self.binding)?;
-        // Hoisted bindings are predeclared by Let, then stored by Assign.
-        // Anchor on that store so the suffix keeps the real publication.
-        let at = ir
-            .stmts
-            .iter()
-            .position(|s| matches!(s, vm::Stmt::Assign { index, .. } if *index == binding))
-            .ok_or_else(|| heap_rejection("consumer binding".to_owned()))?;
-        let ack = matches!(ir.stmts.get(at+1),Some(vm::Stmt::Let{expr:vm::Expr::Call(target,_,_,_,_),..}) if *target==ctx.root_write);
-        let suffix = ir.stmts.split_off(at + 1 + usize::from(ack));
-        let old = heap_cycle_take(&mut ir, "consumer-old")?;
-        ir.stmts.push(vm::Stmt::Let {
-            index: old,
-            declared_schema: Some(vm::TypeSchema::Named(
-                "__CompatEs5Primitive".to_owned(),
-                Vec::new(),
-            )),
-            expr: vm::Expr::Var(binding),
-            line: 1,
-        });
-        let (_, oldslot, oldgen) = heap_cycle_identity(&mut ir, &ctx, binding, "consumer-old")?;
-        heap_replay_binding(
-            &mut ir,
-            binding,
-            ctx.node_begin,
-            ctx.root_enter,
-            ctx.root_write,
-        )?;
-        heap_cycle_collect(&mut ir, &ctx, ctx.carrier, "consumer-reuse")?;
-        if self.binding == "o" {
-            // Two real freed nodes: key0 and object1. Reverse the valid free
-            // row chain so replay assigns the same kind to each old slot;
-            // default LIFO sweep order would swap their kinds instead.
-            let raw = heap_cycle_read_number(
-                &mut ir,
-                &ctx,
-                ctx.carrier,
-                vm::Expr::Int(16),
-                "consumer-page",
-            )?;
-            let page = heap_cycle_take(&mut ir, "consumer-page")?;
-            ir.stmts.push(vm::Stmt::Let {
-                index: page,
-                declared_schema: Some(vm::TypeSchema::Int),
-                expr: heap_guest_call(ctx.decode, vec![vm::Expr::Var(raw)]),
-                line: 1,
-            });
-            for (address, value) in [
-                (vm::Expr::Int(5), 1),
-                (
-                    vm::Expr::Add(
-                        Box::new(vm::Expr::Var(page)),
-                        Box::new(vm::Expr::Int(3 + 6)),
-                    ),
-                    2,
-                ),
-                (
-                    vm::Expr::Add(
-                        Box::new(vm::Expr::Var(page)),
-                        Box::new(vm::Expr::Int(3 + 7 + 6)),
-                    ),
-                    0,
-                ),
-            ] {
-                heap_cycle_write(
-                    &mut ir,
-                    &ctx,
-                    ctx.carrier,
-                    address,
-                    vm::Expr::Float(value as f64),
-                    "consumer-free-order",
-                )?;
+        // Use the paired store and root refresh, including the actual Normal
+        // guard when property access or dispatch can complete abruptly.
+        let sites = pending_store_site::sites(&ir, binding, ctx.root_write)
+            .map_err(|err| heap_rejection(err.to_owned()))?;
+        let site = pending_store_site::unique(&sites)
+            .ok_or_else(|| heap_rejection("unique rooted consumer binding".to_owned()))?;
+        let (end, replay) = if let Some(normal) = site.pending {
+            let begin = ir.stmts[..site.top]
+                .iter()
+                .enumerate()
+                .skip_while(|(_, stmt)| !matches!(stmt, vm::Stmt::Let { index, .. } if *index == normal))
+                .find_map(|(at, stmt)| matches!(stmt,
+                    vm::Stmt::Let { expr: vm::Expr::Call(target, _, args, None, None), .. }
+                        if *target == ctx.node_begin && matches!(args.first(), Some(vm::Expr::Var(c)) if *c == ctx.carrier)
+                ).then_some(at))
+                .ok_or_else(|| heap_rejection("consumer initializer reservation".to_owned()))?;
+            let publish = heap_helper_index(&ir, HEAP_NODE_PUBLISH_NAME)?;
+            let vm::Expr::Var(stored) = site.assigned else {
+                return Err(heap_rejection("consumer initializer handoff".to_owned()));
+            };
+            let mut producer = Vec::new();
+            heap_tree_stmts(&ir.stmts[begin..site.top], &mut producer);
+            let published = producer.iter().any(|stmt| matches!(stmt,
+                vm::Stmt::Let { index, expr: vm::Expr::Call(target, _, _, _, _), .. }
+                    if *target == publish && (*index == stored || producer.iter().any(|handoff| matches!(handoff,
+                        vm::Stmt::Assign { index: dest, expr: vm::Expr::Var(from), .. }
+                            if *dest == stored && from == index)))
+            ));
+            if !published {
+                return Err(heap_rejection(
+                    "actual published consumer binding".to_owned(),
+                ));
             }
+            let clear = heap_helper_index(&ir, HEAP_ROOT_CLEAR_NAME)?;
+            let mut end = site.after_anchor();
+            while matches!(ir.stmts.get(end), Some(vm::Stmt::Let {
+                expr: vm::Expr::Call(target, _, _, None, None), ..
+            }) if *target == clear)
+            {
+                end += 1;
+            }
+            let mut replay = ir.stmts[begin..end].to_vec();
+            for stmt in &mut replay {
+                heap_replay_assign(stmt);
+            }
+            (end, Some(replay))
+        } else {
+            (site.after_anchor(), None)
+        };
+        let suffix = ir.stmts.split_off(end);
+        let replay_binding = |ir: &mut vm::FrontendIr| -> Result<(), vm::ParseError> {
+            if let Some(stmts) = &replay {
+                ir.stmts.extend(stmts.iter().cloned());
+                Ok(())
+            } else {
+                heap_replay_binding(ir, binding, ctx.node_begin, ctx.root_enter, ctx.root_write)
+            }
+        };
+        let (old, oldslot, oldgen) = consumer_identity(&mut ir, &ctx, binding, "consumer-old")?;
+        let key_slot = if self.binding == "o" {
+            let base =
+                heap_cycle_base(&mut ir, &ctx, ctx.carrier, oldslot, oldgen, "consumer-old")?;
+            Some(heap_object_row_key(
+                &mut ir,
+                ctx.read,
+                ctx.decode,
+                ctx.carrier,
+                base,
+                0,
+                "consumer-key",
+            )?)
+        } else {
+            None
+        };
+        replay_binding(&mut ir)?;
+        heap_cycle_collect(&mut ir, &ctx, ctx.carrier, "consumer-reuse")?;
+        if let Some(key_slot) = key_slot {
+            heap_reorder_free_pair(&mut ir, &ctx, oldslot, key_slot)?;
         }
-        heap_replay_binding(
-            &mut ir,
-            binding,
-            ctx.node_begin,
-            ctx.root_enter,
-            ctx.root_write,
-        )?;
-        let (newbox, newslot, newgen) =
-            heap_cycle_identity(&mut ir, &ctx, binding, "consumer-new")?;
+        replay_binding(&mut ir)?;
+        let (newbox, newslot, newgen) = consumer_identity(&mut ir, &ctx, binding, "consumer-new")?;
         // Both objects are deliberately unregistered diagnostic copies for
         // identity only; production consumers below receive the chosen box.
 
@@ -150,6 +149,27 @@ impl vm::SourcePlugin for ConsumerPlugin {
         Ok(ir)
     }
 }
+fn consumer_identity(
+    ir: &mut vm::FrontendIr,
+    ctx: &HeapCycleCtx,
+    binding: u16,
+    tag: &str,
+) -> Result<(u16, u16, u16), vm::ParseError> {
+    // Field projections may consume part of the box. Read the diagnostic
+    // copy so replay and the guarded suffix still see the whole binding.
+    let copy = heap_cycle_take(ir, tag)?;
+    ir.stmts.push(vm::Stmt::Let {
+        index: copy,
+        declared_schema: Some(vm::TypeSchema::Named(
+            "__CompatEs5Primitive".to_owned(),
+            Vec::new(),
+        )),
+        expr: vm::Expr::Var(binding),
+        line: 1,
+    });
+    heap_cycle_identity(ir, ctx, copy, tag)
+}
+
 fn consumer_run(
     source: &str,
     binding: &'static str,
@@ -172,9 +192,13 @@ fn consumer_run(
         pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
     )
     .expect("B1");
-    transaction_registry()
-        .bind_vm_cached(&mut machine)
-        .expect("bind");
+    let mut registry = transaction_registry();
+    allow_heap_builtin_gaps(
+        &mut registry,
+        machine.program(),
+        &["math::floor", "bytes::from_utf8"],
+    );
+    registry.bind_vm_cached(&mut machine).expect("bind");
     machine.set_fuel(10_000_000);
     let outcome = machine.run();
     let phase = machine

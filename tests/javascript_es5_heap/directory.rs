@@ -267,7 +267,7 @@ fn p2_directory_last_slot_and_exhaustion_are_transactional() {
         let cells = heap_stale_ints(&after);
         assert_eq!(
             (cells[4], cells[6], cells[7], cells[8], cells[12], cells[14]),
-            (4096, 1, 9, 0, 4095, 64)
+            (4096, 1, 3 + PACKED_HEADER_CELLS + 1, 0, 4095, 64)
         );
         for slot in 0..4095 {
             let addr = cells[16 + slot / 64] as usize + 3 + (slot % 64) * 7;

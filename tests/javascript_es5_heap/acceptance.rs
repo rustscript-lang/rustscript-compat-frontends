@@ -294,6 +294,9 @@ fn call_allocation(
 
 // Private node initializer: exact real begin/write/publish protocol, immutable
 // string or numeric array payload only. Returns real allocation slot/gen/base.
+const PACKED_HEADER_CELLS: i64 = 6;
+const PACKED_PRESENT_OFFSET: i64 = 5;
+
 fn managed_node(
     ir: &mut vm::FrontendIr,
     ctx: &HeapCycleCtx,
@@ -302,7 +305,7 @@ fn managed_node(
     kind: i64,
     payload: &[f64],
 ) -> Result<(u16, u16, u16), vm::ParseError> {
-    let header = if kind == 2 { 3 } else { 5 };
+    let header = if kind == 2 { 3 } else { PACKED_HEADER_CELLS };
     let allocation = call_allocation(ir, ctx, header + payload.len() as i64, kind)?;
     let mut fields = Vec::new();
     for field in ["slot", "generation", "base"] {
@@ -330,13 +333,13 @@ fn managed_node(
         "boundary",
     )?;
     if kind == 1 {
-        for offset in [3, 4] {
+        for (offset, value) in [(3, 0), (4, 0), (PACKED_PRESENT_OFFSET, payload.len() + 1)] {
             heap_cycle_write(
                 ir,
                 ctx,
                 ctx.carrier,
                 address(offset),
-                vm::Expr::Float(0.0),
+                vm::Expr::Float(value as f64),
                 "boundary",
             )?;
         }

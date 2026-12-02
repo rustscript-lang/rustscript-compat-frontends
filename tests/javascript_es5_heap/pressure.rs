@@ -6,7 +6,7 @@ fn large_array(
     frame: u16,
     payload: i64,
 ) -> Result<(u16, u16, u16), vm::ParseError> {
-    let allocation = call_allocation(ir, ctx, 5 + payload, 1)?;
+    let allocation = call_allocation(ir, ctx, PACKED_HEADER_CELLS + payload, 1)?;
     let mut fields = Vec::new();
     for name in ["slot", "generation", "base"] {
         let out = heap_cycle_take(ir, "pressure")?;
@@ -18,7 +18,12 @@ fn large_array(
         });
         fields.push(out);
     }
-    for (offset, value) in [(2, payload), (3, 0), (4, 0)] {
+    for (offset, value) in [
+        (2, payload),
+        (3, 0),
+        (4, 0),
+        (PACKED_PRESENT_OFFSET, payload + 1),
+    ] {
         heap_cycle_write(
             ir,
             ctx,
@@ -61,7 +66,7 @@ fn large_array(
                         heap_as_number(vm::Expr::Add(
                             Box::new(vm::Expr::Add(
                                 Box::new(vm::Expr::Var(fields[2])),
-                                Box::new(vm::Expr::Int(5)),
+                                Box::new(vm::Expr::Int(PACKED_HEADER_CELLS)),
                             )),
                             Box::new(vm::Expr::Var(counter)),
                         )),
@@ -158,7 +163,10 @@ impl vm::SourcePlugin for PressurePlugin {
                 &mut ir,
                 &ctx,
                 ctx.carrier,
-                vm::Expr::Add(Box::new(vm::Expr::Var(base)), Box::new(vm::Expr::Int(5))),
+                vm::Expr::Add(
+                    Box::new(vm::Expr::Var(base)),
+                    Box::new(vm::Expr::Int(PACKED_HEADER_CELLS)),
+                ),
                 "pressure-payload",
             )?;
             ir.stmts.push(vm::Stmt::Expr {
@@ -209,14 +217,14 @@ fn p2_pressure_collection_precedes_slot_selection_and_preserves_payloads() {
     assert_eq!(&v[..6], &[1, 1, 1, 2, 7, 7]);
     assert_eq!(
         (v[6], v[7], v[9], v[11], v[12], v[13]),
-        (2, 2, 2, 1012, 0, 0)
+        (2, 2, 2, 2 * (3 + PACKED_HEADER_CELLS) + 1 + 995, 0, 0)
     );
     assert!(v[10] >= 1);
-    // Prior to measurement: source547 + frame7 + managed big64008=64562;
-    // an extra frame can cost7 more. New1003 cannot grow under65536 and
-    // must reuse the reclaimed extent instead. Both real arrays stay valid.
-    assert!(v[8] <= 64569);
-    assert!(v[8] + 1003 > 65536);
+    // Source548, one 7-cell frame, then a 64009-cell managed extent.
+    // A second frame costs up to 7 cells. The next extent must fit in the
+    // reclaimed block because appending it would exceed the 65536-cell quota.
+    assert!(v[8] <= 548 + 2 * 7 + 3 + PACKED_HEADER_CELLS + 64000);
+    assert!(v[8] + 3 + PACKED_HEADER_CELLS + 995 > 65536);
     machine.reset_for_reuse().expect("reset pressure VM");
     assert_eq!(machine.host_context().resource_count(), 0);
 }

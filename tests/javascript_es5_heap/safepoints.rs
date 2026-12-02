@@ -22,6 +22,20 @@ impl vm::SourcePlugin for ForcedPlugin {
             .map(str::to_owned)
             .collect();
         let mut ir = HeapReadbackPlugin { reads }.parse_source(source, context)?;
+        let mut ctx = heap_cycle_ctx(&ir)?;
+        ctx.carrier = heap_cycle_carrier(&ir)?;
+        let bootstrap = heap_helper_index(&ir, "__compat_es5_intrinsic_bootstrap")?;
+        let at = ir.stmts.iter().position(|stmt| matches!(stmt,
+            vm::Stmt::Let { declared_schema: Some(_), expr: vm::Expr::Call(target, _, args, None, None), .. }
+                if *target == bootstrap && matches!(args.as_slice(), [vm::Expr::Var(c)] if *c == ctx.carrier)
+        )).ok_or_else(|| heap_rejection("forced safepoint typed realm bootstrap".to_owned()))?;
+        let suffix = ir.stmts.split_off(at + 1);
+        heap_cycle_observe(&mut ir, &ctx, ctx.carrier, 5, 0, "forced-bootstrap-gc")?;
+        ir.stmts.push(vm::Stmt::Expr {
+            expr: vm::Expr::String("forced-bootstrap-gc".to_owned()),
+            line: 1,
+        });
+        ir.stmts.extend(suffix);
         // Test-only scheduling instrumentation: set the existing allocation
         // quantum at entry, then execute the entire unmodified production
         // node_begin body. Thus EVERY allocation is an actual GC safepoint,
@@ -68,9 +82,13 @@ fn forced_run(native: bool) {
         pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
     )
     .expect("B1");
-    transaction_registry()
-        .bind_vm_cached(&mut machine)
-        .expect("bind");
+    let mut registry = transaction_registry();
+    allow_heap_builtin_gaps(
+        &mut registry,
+        machine.program(),
+        &["math::floor", "bytes::from_utf8"],
+    );
+    registry.bind_vm_cached(&mut machine).expect("bind");
     machine.set_fuel(100_000_000);
     if native {
         machine.compile_aot().expect("forced source native SSA");
@@ -93,14 +111,18 @@ fn forced_run(native: bool) {
     let counters = heap_stale_ints(&tail[5..]);
     // Source-derived allocation count: initial array/functions/object8,
     // method key1, nested construction13, numeric read2, Bool reads2,
-    // string member2 and equality RHS1 = 29 real reservations. The ordinary
-    // bootstrap graph reserves 38 nodes (fourteen realm nodes, seventeen key
-    // strings, three prototype methods with their names and the empty packed
-    // Array prototype); under this every-node-begin probe each of those also
-    // completes one collection, so the exact total is 29 + 38 = 67.
+    // string member2 and equality RHS1 = 29 real reservations, separate from
+    // the 124 current typed ordinary realm bootstrap reservations.
+    let boundary = stack
+        .iter()
+        .position(|value| *value == Value::string("forced-bootstrap-gc"))
+        .expect("typed bootstrap must finish before user allocations");
+    let bootstrap_gc = heap_stale_ints(&stack[boundary - 1..boundary])[0];
+    assert_eq!(bootstrap_gc, 124, "each bootstrap reservation must collect");
     assert_eq!(
-        counters[0], 67,
-        "every actual reservation must collect: {counters:?}"
+        counters[0] - bootstrap_gc,
+        29,
+        "each user reservation must collect: bootstrap={bootstrap_gc} final={counters:?}"
     );
     let raw = backing_snapshot(&mut machine);
     let cells = heap_stale_ints(&raw);
