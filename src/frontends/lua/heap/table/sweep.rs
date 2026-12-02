@@ -181,6 +181,13 @@ impl SweepTail {
         self.dead.len()
     }
 
+    /// Dead slots Release has not visited yet. The prefix `[0, cursor)` is
+    /// already released, so only this suffix still names physical condemned
+    /// slots. Empty outside Release or once the cursor reaches `dead_len`.
+    pub(super) fn unreleased_dead(&self) -> &[u32] {
+        &self.dead[self.index.min(self.dead.len())..]
+    }
+
     #[cfg(test)]
     pub(super) fn marked_nodes(&self) -> u32 {
         self.marked_nodes

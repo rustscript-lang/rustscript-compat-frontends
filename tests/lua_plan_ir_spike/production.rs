@@ -3973,6 +3973,40 @@ fn strict_source_collect_finishes_a_parked_tail() {
         crate::heap::number_edge_watch(&host, weak, 1.0)
     }
 
+    /// The same Plan refusal through the production file entry. The scratch
+    /// file lives in the task TMPDIR, never inside the worktree.
+    fn file_plan_error(name: &str, source: &str) -> vm::ParseError {
+        let root = std::env::var_os("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(
+                    "/mnt/TEMP/workspace/rustscript-lua/tmp/lua52-collect-over-tail",
+                )
+            });
+        std::fs::create_dir_all(&root).expect("scratch TMPDIR");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = root.join(format!(
+            "collect-over-tail-{name}-{}-{stamp}.lua",
+            std::process::id()
+        ));
+        std::fs::write(&path, source).expect("write the source file");
+        match vm::compile_source_file_with_options(
+            &path,
+            pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
+        ) {
+            Ok(_) => panic!("the file entry accepted a refused Plan"),
+            Err(vm::SourcePathError::Source(vm::SourceError::Parse(parse))) => parse,
+            Err(vm::SourcePathError::SourceWithMap {
+                error: vm::SourceError::Parse(parse),
+                ..
+            }) => parse,
+            Err(other) => panic!("the file entry must refuse at Plan as a parse error: {other}"),
+        }
+    }
+
     fn scheduler(vm: &mut vm::Vm) -> crate::heap::SchedulerState {
         let mut host = vm.host_context();
         crate::heap::with_heap(&mut host, |heap| Ok(heap.scheduler_state()))
@@ -4047,6 +4081,11 @@ fn strict_source_collect_finishes_a_parked_tail() {
     );
     let parked_meter =
         crate::heap::copy_scan_meter(&mut stepped.host_context()).expect("parked meter");
+    assert_eq!(
+        parked_meter.weak_values_cleared,
+        u64::from(DEAD),
+        "the parked publication clears each of the {DEAD} weak values exactly once"
+    );
 
     // The source statement runs the real `lua_internal::collect` entry: both
     // phases complete inside this call, before the one following allocation.
@@ -4093,6 +4132,10 @@ fn strict_source_collect_finishes_a_parked_tail() {
     );
     let finished_meter =
         crate::heap::take_scan_meter(&mut stepped.host_context()).expect("finished meter");
+    assert_eq!(
+        finished_meter.weak_values_cleared, parked_meter.weak_values_cleared,
+        "the parked cycle's weak clears stay exactly one per edge and the resume adds no second weak pass"
+    );
     assert_eq!(
         finished_meter.mark_passes,
         parked_meter.mark_passes + 1,
@@ -4203,5 +4246,31 @@ fn strict_source_collect_finishes_a_parked_tail() {
             u32::try_from(call + "collectgarbage('collect')".len()).unwrap()
         ),
         "the Plan refusal spans the whole call: {error}"
+    );
+
+    // The same two Plan refusals through the production file entry: the
+    // compiled file reports the plan message and its own call-site line.
+    let wide_file = file_plan_error("wide", &wide);
+    assert!(
+        wide_file.message.contains("Plan refusal")
+            && wide_file.message.contains("collection_roots"),
+        "the file entry refuses the over-wide packet at Plan: {}",
+        wide_file.message
+    );
+    let wide_call_at = wide.rfind("collectgarbage('collect')").expect("the call");
+    let wide_call_line = wide[..wide_call_at].matches('\n').count() + 1;
+    assert_eq!(
+        wide_file.line, wide_call_line,
+        "the file entry keeps the call's own line: {}",
+        wide_file.message
+    );
+    let userdata_file = file_plan_error("userdata", userdata);
+    assert!(
+        userdata_file.message.contains("Plan refusal")
+            && userdata_file
+                .message
+                .contains("collection requires userdata locals to be out of scope"),
+        "the file entry refuses the live userdata local at Plan: {}",
+        userdata_file.message
     );
 }

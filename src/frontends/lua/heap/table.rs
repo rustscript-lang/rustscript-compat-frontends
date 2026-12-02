@@ -1082,6 +1082,10 @@ pub struct ScanMeter {
     /// not read this path, so those collects add zero and leave the field-edge
     /// counts unchanged.
     pub metatable_edge_checks: u64,
+    /// A live value replaced by a cursor gap only when the record can keep a
+    /// cursor. One per published weak value, never a per-slot or per-edge
+    /// count, so a repeat publication of an already-cleared record adds zero.
+    pub weak_values_cleared: u64,
     /// Bytes examined while parsing direct string modes (including a NUL terminator if present).
     pub weak_mode_bytes: u64,
     /// `mode_edge` pointer reads during the clear-mark slot walk.
@@ -1371,13 +1375,6 @@ pub struct LuaHeap {
     /// Release/root continuation after a published sweep. Absent unless publish
     /// stopped with a dead slot. Done is not stored.
     sweep_tail: Option<sweep::SweepTail>,
-    /// The exact `(slot, generation)` identities the parked `sweep_tail` has
-    /// already judged dead. Release rewrites only those slots; a full collect
-    /// uses this set to refuse a root packet that names a still-physical but
-    /// doomed handle before it touches the tail. A table allocated after
-    /// publication is unmarked but names a new generation here, so it is not
-    /// in this set.
-    saved_tail_doomed: Vec<(u32, u32)>,
     /// Production scheduler record for this scope. See [`SchedulerState`].
     scheduler: SchedulerState,
     /// A finished mark whose close-plus-Owners interval has not run yet.
@@ -2201,7 +2198,6 @@ impl LuaHeap {
             mark: None,
             rescan_epoch: 0,
             sweep_tail: None,
-            saved_tail_doomed: Vec::new(),
             scheduler: SchedulerState::fresh(),
             scheduler_close: None,
             scheduler_finalizer_saved: Vec::new(),
@@ -6167,14 +6163,27 @@ impl LuaHeap {
         self.sweep_tail.is_some()
     }
 
-    /// True when the saved tail will release this exact issued table. A live
-    /// successor in a reused slot has a new generation and is not a match.
+    /// True when the saved tail will release this exact issued table.
+    ///
+    /// The tail's own dead list is the single authority: only the unreleased
+    /// suffix can still be condemned, and a released slot is already stale
+    /// through the ordinary identity check. The slot's live generation is
+    /// validated with the same [`Self::slot_matches`] rule every typed handle
+    /// uses, so a reused slot carrying a later holder's new generation, or a
+    /// table allocated after publication and therefore absent from the suffix,
+    /// is never a match. This reads one slot record per entry, not a slot-vector
+    /// scan, and keeps no second list.
     pub(crate) fn saved_tail_releases(&self, table: TableRef) -> bool {
-        self.sweep_tail.is_some()
-            && self
-                .saved_tail_doomed
-                .iter()
-                .any(|&(slot, generation)| slot == table.slot() && generation == table.generation())
+        let Some(tail) = self.sweep_tail.as_ref() else {
+            return false;
+        };
+        tail.unreleased_dead().contains(&table.slot())
+            && self.slot_matches(table.slot(), table.generation(), HandleKind::Table)
+    }
+
+    /// Provenance of the parked tail, if one is saved.
+    pub(crate) fn sweep_tail_origin(&self) -> Option<sweep::TailOrigin> {
+        self.sweep_tail.as_ref().map(sweep::SweepTail::origin)
     }
 
     /// Phase, cursor, and accounted roots. Does not scan or resume the tail.
@@ -6524,22 +6533,6 @@ impl LuaHeap {
             .publish_counts()
             .expect("the owner boundary publishes once");
         let tail = session.into_release_tail();
-        // The parked cycle has already decided this exact set: every live slot
-        // the finished mark did not reach. Records published after this point
-        // are late allocations with a new generation, so a page keyed by
-        // `(slot, generation)` never mistakes an unmarked newcomer for a
-        // judged-dead original.
-        self.saved_tail_doomed = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| match slot.state {
-                SlotState::Live { marked: false } => {
-                    Some((u32::try_from(index).ok()?, slot.generation))
-                }
-                _ => None,
-            })
-            .collect();
         self.sweep_tail = Some(tail);
         PublishHalt::Published { heads, edges }
     }
@@ -7261,6 +7254,7 @@ impl LuaHeap {
         self.payload_bytes -= value_payload(&edge.value);
         edge.value = EdgeValue::Scalar(Value::Null);
         self.live_edge_count -= 1;
+        self.scan.weak_values_cleared += 1;
     }
 
     fn note_mode_pointer(&mut self, owner: u32, index: u32) {

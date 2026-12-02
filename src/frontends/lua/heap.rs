@@ -128,6 +128,7 @@ pub use handle::{ClosureRef, HandleKind, TableRef, UpvalueRef, UserdataRef};
 pub use resource::{LuaTableResource, LuaUserdataResource};
 #[cfg(test)]
 pub(crate) use table::SelectingPendingMark;
+pub(crate) use table::TailOrigin;
 pub use table::{
     CellValue, CollectReport, GuestClass, HeapError, HeapLimits, HeapStats, LJ_MAX_MEM, LuaHeap,
     ObserveFault, PublishedRead, RootFrameId, SAFEPOINT_GRAPH_EDGE_BOUND,
@@ -716,19 +717,20 @@ pub(crate) fn scheduler_step(
 
 /// Read-only admission for a full collect's own root packet.
 ///
-/// The frame and packet width are charged first, in the same order
-/// `enter_roots` uses, so a refused packet leaves the room untouched. When a
-/// sweep tail is parked, every packet entry is then checked against the
-/// identities that tail has already judged dead: such a handle is still
-/// issued but will be released by the tail, so it is refused here as stale
-/// before any frame, cursor, count or record is written.
+/// A packet entry the parked tail has already judged dead is refused first:
+/// such a handle is still issued but will be released by the tail, so it is
+/// refused as stale before any frame, cursor, count or record is written. Only
+/// with no condemned entry is the free frame slot plus the packet width
+/// charged, in the same order `enter_roots` uses: capacity first, then the
+/// pending-sweep refusal. The condemned check therefore outranks capacity, as
+/// the preflight order requires; a refused packet still leaves the room
+/// untouched because nothing has been written.
 pub(crate) fn collect_packet_admission(
     host: &mut HostContext,
     width: usize,
     tables: &[TableRef],
 ) -> Result<(), HeapError> {
     with_heap(host, |heap| {
-        heap.root_batch_fits(width)?;
         if heap.has_sweep_tail() {
             for table in tables {
                 if heap.saved_tail_releases(*table) {
@@ -736,24 +738,32 @@ pub(crate) fn collect_packet_admission(
                 }
             }
         }
-        Ok(())
+        heap.root_batch_fits(width)
     })
 }
 
-/// Finishes one published sweep tail before a fresh full cycle.
+/// Finishes one ordinary published sweep tail before a fresh full cycle.
 ///
 /// The continuation has no unit ceiling and takes no new roots, so the parked
 /// cycle decides exactly what it already judged dead. Its one publication is
 /// reported through the completion counter at the end of Roots; the scheduler
 /// record is then settled from that cycle's own estimate.
+///
+/// A tail parked by the private finalizer handoff is not ours to finish: that
+/// handoff requires the original tail still in Release with a zero cursor, so
+/// an ordinary collection must refuse before resuming and leave the tail,
+/// frames, counter and record untouched. Absent and private tails are both
+/// refused here.
 pub(crate) fn finish_parked_tail(
     host: &mut HostContext,
 ) -> Result<table::CollectReport, HeapError> {
-    if !host
+    match host
         .scope_state::<LuaHeap>()
-        .is_some_and(LuaHeap::has_sweep_tail)
+        .and_then(LuaHeap::sweep_tail_origin)
     {
-        return Err(HeapError::SweepDenied);
+        None => return Err(HeapError::SweepDenied),
+        Some(table::TailOrigin::Ordinary) => {}
+        Some(table::TailOrigin::Finalizer) => return Err(HeapError::SweepPending),
     }
     match resume_published_sweep(host, u64::MAX)? {
         PublishedResume::Completed(report) => {
@@ -2255,7 +2265,9 @@ fn delete_published_named(
 /// does not change the scope. A full node vector is [`HeapError::NodeCapacity`]
 /// before a resource is pushed. A refused `push_resource` releases only that
 /// empty reservation. This is not a guest `collectgarbage` step.
-fn publish_late(host: &mut HostContext) -> Result<(TableRef, vm::ResourceHandle), HeapError> {
+pub(crate) fn publish_late(
+    host: &mut HostContext,
+) -> Result<(TableRef, vm::ResourceHandle), HeapError> {
     let Some(heap) = host.scope_state_mut::<LuaHeap>() else {
         return Err(HeapError::SweepDenied);
     };
