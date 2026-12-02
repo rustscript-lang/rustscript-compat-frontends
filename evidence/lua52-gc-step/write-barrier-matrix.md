@@ -11,6 +11,7 @@ Test names below are in `production_host_owner`. Prefix abbreviated `barrier_mat
 | Internal field insertion, table value | `set_edge` | Covered: value | `field_insert` | Missing: table reclaimed |
 | Internal field live overwrite, table value | `set_edge` | Covered: value | `field_replace` | Pass |
 | Internal field delete then insert | `set_field_scalar(nil)` → `set_edge` | Covered: insertion shades value | `field_reinsert` | Missing: table reclaimed |
+| Internal `Field(41)` after weak-value publication | `set_edge` | No refillable gap: publication drops the non-guest record; the subsequent insertion shades the value | `field_insert_after_weak_drop` | Missing: table reclaimed after insertion |
 | Private cell field ID overwritten with a table through the general setter | `set_edge` | Covered: value | `reserved_cell_field_table_replace` | Missing: table reclaimed |
 | Named field insertion, table value | `set_named_edge` | Covered: value | `utf8_insert` | Pass |
 | Named field live overwrite | `set_named_edge` | Covered: value | `utf8_replace` | Pass |
@@ -22,13 +23,15 @@ Test names below are in `production_host_owner`. Prefix abbreviated `barrier_mat
 | Numeric weak-value gap refill | `set_number_edge` | Covered: value | `number_refill` | Pass |
 | Table identity key insertion, table value | `set_object_edge` | Covered: key and value | `object_insert` | Pass |
 | Table identity key live overwrite | `set_object_edge` | Covered: value; key unchanged | `object_replace` | Pass |
-| Table identity key delete then insert | `clear_object_edge` → `set_object_edge` | Covered: key and value | `object_reinsert` | Pass |
+| Table identity key delete then insert, old key already marked | `clear_object_edge` → `set_object_edge` | Covered: new value; the ordinary scan already marked the key | `object_reinsert` | Pass |
+| Table identity key delete then insert, old key still white | `clear_object_edge` → `set_metatable(None)` → `set_object_edge` | Covered: key and value are shaded before the owner rescan; the old record was scanned under `k` | `object_reinsert_white_key` | Pass |
+| Table identity key insertion, known `k` | `set_object_edge` | Covered: value only; the key stays white and is reclaimed | `known_weak_object_key` | Pass |
 | Table identity key weak-value gap refill | `set_object_edge` | Covered: key and value | `object_refill` | Missing: key reclaimed, despite marking the value |
 | Table identity key weak-value gap refill, scalar value | `set_object_scalar` | Covered: key only | `object_refill_scalar` | Missing: key reclaimed |
 | Table identity key insertion, scalar value | `set_object_scalar` | Covered: key only | `object_scalar` | Pass |
 | Closure identity key insertion, table value | `set_closure_key_edge` | Covered: key and value | `closure_key_insert` | Missing: table reclaimed |
 | Closure identity key live overwrite | `set_closure_key_edge` | Covered: value; key unchanged | `closure_key_replace` | Missing: table reclaimed |
-| Closure identity key delete then insert | `clear_closure_key` → `set_closure_key_edge` | Covered: key and value | `closure_key_reinsert` | Missing: table reclaimed |
+| Closure identity key delete then insert, old key already marked | `clear_closure_key` → `set_closure_key_edge` | Covered: new value; the ordinary scan already marked the key | `closure_key_reinsert` | Missing: table reclaimed |
 | Closure identity key insertion, scalar value | `set_closure_key_scalar` | Covered: key only | `closure_key_scalar` | Missing: closure reclaimed |
 | Closure identity key insertion, unresolved strong mode | `set_closure_key_edge` | Covered: replay key and value | `late_closure_key_strong` | Missing: closure reclaimed |
 | Closure identity key insertion, unresolved `v` | `set_closure_key_edge` | Covered: replay key only | `late_closure_key_weak_value` | Missing: closure reclaimed |
@@ -38,10 +41,12 @@ Test names below are in `production_host_owner`. Prefix abbreviated `barrier_mat
 | `__mode` live overwrite, table value | `set_named_edge` | Covered: value | `parked_mark_mode_table_replacement_keeps_target_alive` (full name) | Pass |
 | `__mode` unlink and direct field reinsertion | `set_field_scalar(nil)` → `set_edge` | Covered: insertion shades value | `mode_field_reinsert` | Pass |
 | `__mode` weak-value gap refill | `set_named_edge` | Covered: value | `mode_field_refill` | Pass |
-| Private closure value insertion | `set_closure_edge` | Covered: closure, traversal reaches its cell and graph | `private_closure_insert` | Missing: cell reachable through new closure reclaimed |
-| Private closure value overwrite | `set_closure_edge` | Covered: closure, traversal reaches its cell and graph | `private_closure_replace` | Missing: cell reachable through new closure reclaimed |
-| Private cell insertion | `set_cell_edge` | Covered: cell, traversal reaches its graph | `private_cell_insert` | Missing: cell reclaimed |
-| Private cell overwrite | `set_cell_edge` | Covered: cell, traversal reaches its graph | `private_cell_replace` | Missing: cell reclaimed |
+| Private closure value insertion, strong value side | `set_closure_edge` | Covered: closure, traversal reaches its cell and graph | `private_closure_insert` | Missing: cell reachable through new closure reclaimed |
+| Private closure value overwrite, strong value side | `set_closure_edge` | Covered: closure, traversal reaches its cell and graph | `private_closure_replace` | Missing: cell reachable through new closure reclaimed |
+| Private closure value insertion, known `v` | `set_closure_edge` | Covered: no shading; closure, cell, and descendants are reclaimed | `private_closure_weak_value` | Pass |
+| Private cell insertion, strong value side | `set_cell_edge` | Covered: cell, traversal reaches its graph | `private_cell_insert` | Missing: cell reclaimed |
+| Private cell overwrite, strong value side | `set_cell_edge` | Covered: cell, traversal reaches its graph | `private_cell_replace` | Missing: cell reclaimed |
+| Private cell insertion, known `v` | `set_cell_edge` | Covered: no shading; cell and descendants are reclaimed | `private_cell_weak_value` | Pass |
 | Switch one of two owners from a shared weak metatable to a strong one | `set_metatable` | Covered: strong metatable link and owner rescan; peer stays weak | `shared_metatable_switch_preserves_new_mode_and_edges` | Pass |
 | Named closure value | `set_named_closure` | Refused: `MarkDenied` | `named_closure_refuses` | Pass: refused |
 | Named userdata value | `set_named_userdata` | Refused: `MarkDenied` | `named_userdata_refuses` | Pass: refused |
@@ -59,8 +64,29 @@ Test names below are in `production_host_owner`. Prefix abbreviated `barrier_mat
 | Typed pending action handoff into fixed roots | `take_published_pending_finalizer_action` | Refused: `MarkActive`; queue and root unchanged | `pending_action_handoff_refuses` | Pass: refused |
 | Manual retirement of pending entry | `retire_pending_finalizer` | Refused: `MarkDenied`; queue unchanged | `pending_retire_refuses` | Pass: refused |
 
-Deletion of an ordinary edge adds no reference: it repairs the saved ordinary/rescan cursor, and unlinks any deferred work before the record can be reused. A scalar under a non-object key adds no reference either; an overwrite still cancels the superseded deferred value. A closure or userdata identity key is not a guest cursor, so weak publication drops those entries rather than producing refillable gaps. `enter_roots` reserves empty slots; `clear_root` and `leave_roots` only remove roots. None of those operations insert a strong reference.
+Deletion of an ordinary edge adds no reference: it repairs the saved ordinary/rescan cursor, and unlinks any deferred work before the record can be reused. A scalar under a non-object key adds no reference either; an overwrite still cancels the superseded deferred value. Weak publication drops a cleared entry whose key cannot be a guest cursor: a closure or userdata identity key, or any internal field other than `__mode`. `enter_roots` reserves empty slots; `clear_root` and `leave_roots` only remove roots. None of those operations insert a strong reference.
+
+`set_upvalue_edge` is a test-only graph builder for closure owners, with no mark barrier. It has no production callers and must plant the link before the closure is discovered. The table-owner barrier does not cover a closure-to-cell mutation; table-to-cell links via `set_cell_edge` and writes to an already discovered cell are separate paths.
 
 The repair derives candidates from the key/value records after existing validation and capacity checks. The already-known mode is applied immediately; an unresolved mode keeps a single deferred edge record. Replay recovers the endpoint kind from that same record and checks the queued identity. No mode rule, setter admission, sweep tail path or guest dispatch surface changes.
 
-Baseline regression run: the 48 `production_host_owner::barrier_matrix_` tests ran against the original heap with 32 passing and 16 failing at the liveness assertions above. The two existing `parked_mark_mode_table_` controls also passed on the original heap. With the repair, all 50 matrix cases pass individually with `--exact`, and the complete `production_host_owner::` group passes (118 tests). The three existing `gray_object_gap_` tests pass as well, including the controls that require a refill not to follow a separately marked key.
+## Baseline evidence
+
+To reproduce the original matrix, start from an isolated checkout of `972a734a866f853062cb7d71d594000131eb2418`. Overlay **only** the candidate test file using `git show 77f6334cf087d4d29fef0b4ce37b6f1d3cbfd3d2:tests/luajit_heap_runtime/production_host_owner.rs` as the bytes for `tests/luajit_heap_runtime/production_host_owner.rs` (overlay blob `ee9db2e6e9bfca9bc4fb2ebc80bc496bc32c61e3`, original blob `02b014e47c853a1eaf976c1e8e7d8ca1d7823e0f`). Leave the heap and locked Core pin at the baseline.
+
+Run `cargo test --locked --offline --test luajit_heap_runtime_tests <filter>` with `production_host_owner::barrier_matrix_` (32 passed, 16 failed) and `production_host_owner::parked_mark_mode_table_` (2 passed). The four representative runs below substitute `production_host_owner::barrier_matrix_<suffix>` for `<filter>` and append `-- --exact`. Each ran one test.
+
+| Exact suffix | Exit | First assertion/result |
+| --- | --- | --- |
+| `private_closure_insert` | 101 | `written cell was reclaimed`, at `production_host_owner.rs:2073:9` |
+| `private_cell_insert` | 101 | `written cell was reclaimed`, at `production_host_owner.rs:2073:9` |
+| `late_closure_key_strong` | 101 | `late replay must respect the key side` (`false` vs. `true`), at `production_host_owner.rs:2134:9` |
+| `shared_metatable_switch_preserves_new_mode_and_edges` | 0 | Passed: one test, zero failures |
+
+The existing workspace receipt at `evidence/lua52-production/receipts/red-barrier-matrix-972a734/receipt.json` (relative to the workspace root, outside this checkout) records the exact argv, toolchain, overlay identity, exit codes, assertions, and SHA-256 digests of the raw stdout/stderr files in that directory.
+
+## Follow-up verification
+
+Repeat the two baseline filters with the follow-up test file (overlay blob `c9cb2949da6a5d7bf9716fd9db91ffe67eadcb73`). The matrix filter ran 53 tests (36 passed, 17 failed; exit 101); the two mode controls passed (exit 0). The extra baseline failure is `field_insert_after_weak_drop`, at `reinserted field target was reclaimed`, after the weak publication and write both succeeded. The other four new cases passed on the baseline.
+
+On the follow-up, the five new cases each pass with `--exact`. The 123-test `production_host_owner::` run includes all 55 matrix cases, and all 236 `parked_mark::` tests pass. `cargo test --locked --offline --test luajit_heap_runtime_tests -- --test-threads=1` passes all 1,046 tests. The filtered runs overlap with that full target and are not added to its total.

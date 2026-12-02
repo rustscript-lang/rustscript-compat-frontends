@@ -1861,6 +1861,11 @@ fn barrier_matrix_finish(host: &mut HostContext<'_>) {
     ));
 }
 
+fn barrier_matrix_cursor(host: &HostContext<'_>) -> (&'static str, Option<u32>, Option<u32>) {
+    let mark = heap::saved_mark_watch(host).unwrap();
+    (mark.phase, mark.cursor_owner, mark.cursor_index)
+}
+
 #[derive(Clone, Copy)]
 enum MatrixTableKey {
     Field(u32),
@@ -1939,7 +1944,7 @@ fn barrier_matrix_table_value(key: MatrixTableKey, write: MatrixWrite) {
     barrier_matrix_pause(&mut host, sentinel, owner);
     assert!(!heap::table_marked(&host, target));
     assert!(!heap::table_marked(&host, child));
-    let cursor = heap::saved_mark_watch(&host).unwrap();
+    let cursor = barrier_matrix_cursor(&host);
     let (marks, expected) = heap::with_heap(&mut host, |heap| {
         let before = heap.scan_meter();
         if write == Reinsert {
@@ -1964,11 +1969,7 @@ fn barrier_matrix_table_value(key: MatrixTableKey, write: MatrixWrite) {
         ))
     })
     .unwrap();
-    let after = heap::saved_mark_watch(&host).unwrap();
-    assert_eq!(
-        (after.phase, after.cursor_owner, after.cursor_index),
-        (cursor.phase, cursor.cursor_owner, cursor.cursor_index)
-    );
+    assert_eq!(barrier_matrix_cursor(&host), cursor);
     barrier_matrix_finish(&mut host);
     heap::with_heap(&mut host, |heap| {
         assert!(!heap.alive(orphan));
@@ -2028,13 +2029,154 @@ barrier_matrix_cases! {
     barrier_matrix_closure_key_insert: MatrixTableKey::Closure, Insert;
     barrier_matrix_closure_key_replace: MatrixTableKey::Closure, Replace;
     barrier_matrix_closure_key_reinsert: MatrixTableKey::Closure, Reinsert;
-
     barrier_matrix_closure_key_scalar: MatrixTableKey::Closure, Scalar;
     barrier_matrix_mode_field_reinsert: MatrixTableKey::Field(LuaHeap::MODE_FIELD), Reinsert;
     barrier_matrix_mode_field_refill: MatrixTableKey::Name("__mode"), Refill;
 }
 
-fn barrier_matrix_private_value(is_cell: bool, replace: bool) {
+#[test]
+fn barrier_matrix_object_reinsert_white_key() {
+    let (mut vm, sentinel, owner, target, child, orphan) = barrier_matrix_vm();
+    let mut host = vm.host_context();
+    let (key, old) = heap::with_heap(&mut host, |heap| {
+        let mt = heap.alloc()?;
+        heap.set_mode_scalar(mt, Value::string("k"))?;
+        heap.set_metatable(owner, Some(mt))?;
+        let key = heap.alloc()?;
+        let old = heap.alloc()?;
+        heap.set_object_edge(owner, key, old)?;
+        Ok((key, old))
+    })
+    .unwrap();
+    barrier_matrix_pause(&mut host, sentinel, owner);
+    assert!(heap::table_marked(&host, old));
+    assert!(!heap::table_marked(&host, key), "the old key was weak");
+    assert!(!heap::table_marked(&host, target));
+    let cursor = barrier_matrix_cursor(&host);
+    heap::with_heap(&mut host, |heap| {
+        assert_eq!(heap.object_edge(owner, key)?, Some(old));
+        heap.clear_object_edge(owner, key)?;
+        assert_eq!(heap.object_edge(owner, key)?, None);
+        heap.set_metatable(owner, None)?;
+        let before = heap.scan_meter();
+        heap.set_object_edge(owner, key, target)?;
+        let after = heap.scan_meter();
+        assert_eq!(heap.object_edge(owner, key)?, Some(target));
+        assert_eq!(after.outgoing_edge_checks, before.outgoing_edge_checks);
+        assert_eq!(after.parked_barrier_marks - before.parked_barrier_marks, 2);
+        Ok(())
+    })
+    .unwrap();
+    // Check before the owner rescan can hide a missed barrier.
+    assert!(
+        heap::table_marked(&host, key),
+        "reinsertion shades the white key"
+    );
+    assert!(heap::table_marked(&host, target));
+    assert!(!heap::table_marked(&host, child));
+    assert_eq!(barrier_matrix_cursor(&host), cursor);
+    barrier_matrix_finish(&mut host);
+    heap::with_heap(&mut host, |heap| {
+        assert!(heap.alive(key) && heap.alive(target) && heap.alive(child));
+        assert!(!heap.alive(orphan));
+        assert_eq!(heap.object_edge(owner, key)?, Some(target));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn barrier_matrix_known_weak_object_key() {
+    let (mut vm, sentinel, owner, target, child, key) = barrier_matrix_vm();
+    let mut host = vm.host_context();
+    heap::with_heap(&mut host, |heap| {
+        let mt = heap.alloc()?;
+        heap.set_mode_scalar(mt, Value::string("k"))?;
+        heap.set_metatable(owner, Some(mt))
+    })
+    .unwrap();
+    barrier_matrix_pause(&mut host, sentinel, owner);
+    assert!(!heap::table_marked(&host, key));
+    assert!(!heap::table_marked(&host, target));
+    let cursor = barrier_matrix_cursor(&host);
+    heap::with_heap(&mut host, |heap| {
+        let before = heap.scan_meter();
+        heap.set_object_edge(owner, key, target)?;
+        let after = heap.scan_meter();
+        assert_eq!(heap.object_edge(owner, key)?, Some(target));
+        assert_eq!(after.outgoing_edge_checks, before.outgoing_edge_checks);
+        assert_eq!(after.parked_barrier_marks - before.parked_barrier_marks, 1);
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        !heap::table_marked(&host, key),
+        "known weak key stays white"
+    );
+    assert!(heap::table_marked(&host, target));
+    assert!(!heap::table_marked(&host, child));
+    assert_eq!(barrier_matrix_cursor(&host), cursor);
+    barrier_matrix_finish(&mut host);
+    heap::with_heap(&mut host, |heap| {
+        assert!(
+            !heap.alive(key),
+            "weak key must clear in the same collection"
+        );
+        assert!(heap.alive(target) && heap.alive(child));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn barrier_matrix_field_insert_after_weak_drop() {
+    const FIELD: u32 = 41;
+    let (mut vm, sentinel, owner, target, child, _) = barrier_matrix_vm();
+    let mut host = vm.host_context();
+    let (frame, old) = heap::with_heap(&mut host, |heap| {
+        let frame = heap.current_frame().unwrap();
+        heap.write_root(frame, 2, target)?;
+        let mt = heap.alloc()?;
+        heap.set_mode_scalar(mt, Value::string("v"))?;
+        heap.set_metatable(owner, Some(mt))?;
+        let old = heap.alloc()?;
+        heap.set_edge(owner, FIELD, old)?;
+        assert_eq!(heap.edge(owner, FIELD)?, Some(old));
+        Ok((frame, old))
+    })
+    .unwrap();
+    heap::open_fixed_step(&mut host).unwrap();
+    barrier_matrix_finish(&mut host);
+    heap::with_heap(&mut host, |heap| {
+        assert!(!heap.alive(old));
+        assert_eq!(heap.edge(owner, FIELD)?, None);
+        assert_eq!(heap.scan_meter().weak_values_cleared, 0, "no cursor gap");
+        heap.set_metatable(owner, None)?;
+        heap.clear_root(frame, 2)
+    })
+    .unwrap();
+    barrier_matrix_pause(&mut host, sentinel, owner);
+    assert!(!heap::table_marked(&host, target));
+    let cursor = barrier_matrix_cursor(&host);
+    heap::with_heap(&mut host, |heap| {
+        heap.set_edge(owner, FIELD, target)?;
+        assert_eq!(heap.edge(owner, FIELD)?, Some(target));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(barrier_matrix_cursor(&host), cursor);
+    assert!(!heap::table_marked(&host, child));
+    barrier_matrix_finish(&mut host);
+    heap::with_heap(&mut host, |heap| {
+        assert!(heap.alive(target), "reinserted field target was reclaimed");
+        assert!(heap.alive(child));
+        assert_eq!(heap.edge(owner, FIELD)?, Some(target));
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn barrier_matrix_private_value(is_cell: bool, replace: bool, weak_values: bool) {
     let (mut vm, sentinel, owner, target, child, orphan) = barrier_matrix_vm();
     let mut host = vm.host_context();
     let (closure, cell) = heap::with_heap(&mut host, |heap| {
@@ -2042,6 +2184,11 @@ fn barrier_matrix_private_value(is_cell: bool, replace: bool) {
         let cell = heap.alloc_upvalue()?;
         heap.set_upvalue_edge(closure, cell)?;
         heap.write_upvalue(cell, target)?;
+        if weak_values {
+            let mt = heap.alloc()?;
+            heap.set_mode_scalar(mt, Value::string("v"))?;
+            heap.set_metatable(owner, Some(mt))?;
+        }
         if replace {
             if is_cell {
                 let old = heap.alloc_upvalue()?;
@@ -2056,6 +2203,7 @@ fn barrier_matrix_private_value(is_cell: bool, replace: bool) {
     .unwrap();
     barrier_matrix_pause(&mut host, sentinel, owner);
     assert!(!heap::table_marked(&host, target));
+    let cursor = barrier_matrix_cursor(&host);
     let marks = heap::with_heap(&mut host, |heap| {
         let before = heap.scan_meter().parked_barrier_marks;
         if is_cell {
@@ -2068,37 +2216,53 @@ fn barrier_matrix_private_value(is_cell: bool, replace: bool) {
         Ok(heap.scan_meter().parked_barrier_marks - before)
     })
     .unwrap();
+    assert_eq!(barrier_matrix_cursor(&host), cursor);
     barrier_matrix_finish(&mut host);
     heap::with_heap(&mut host, |heap| {
-        assert!(heap.upvalue_alive(cell), "written cell was reclaimed");
+        if weak_values {
+            assert!(!heap.upvalue_alive(cell), "weak cell graph must clear");
+        } else {
+            assert!(heap.upvalue_alive(cell), "written cell was reclaimed");
+        }
         assert_eq!(
             heap.closure_alive(closure),
-            !is_cell,
+            !is_cell && !weak_values,
             "closure retention must follow the stored edge"
         );
-        assert!(heap.alive(target) && heap.alive(child));
+        assert_eq!(heap.alive(target), !weak_values);
+        assert_eq!(heap.alive(child), !weak_values);
         assert!(!heap.alive(orphan));
         Ok(())
     })
     .unwrap();
-    assert_eq!(marks, 1);
+    assert_eq!(marks, u64::from(!weak_values));
 }
 
 #[test]
 fn barrier_matrix_private_closure_insert() {
-    barrier_matrix_private_value(false, false);
+    barrier_matrix_private_value(false, false, false);
 }
 #[test]
 fn barrier_matrix_private_closure_replace() {
-    barrier_matrix_private_value(false, true);
+    barrier_matrix_private_value(false, true, false);
 }
 #[test]
 fn barrier_matrix_private_cell_insert() {
-    barrier_matrix_private_value(true, false);
+    barrier_matrix_private_value(true, false, false);
 }
 #[test]
 fn barrier_matrix_private_cell_replace() {
-    barrier_matrix_private_value(true, true);
+    barrier_matrix_private_value(true, true, false);
+}
+
+#[test]
+fn barrier_matrix_private_closure_weak_value() {
+    barrier_matrix_private_value(false, false, true);
+}
+
+#[test]
+fn barrier_matrix_private_cell_weak_value() {
+    barrier_matrix_private_value(true, false, true);
 }
 
 fn barrier_matrix_late_closure_key(mode: &str, retain_key: bool, retain_value: bool) {

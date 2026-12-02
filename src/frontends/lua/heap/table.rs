@@ -2781,8 +2781,12 @@ impl LuaHeap {
         )
     }
 
-    /// Points a closure at one shared cell. This is not an open-capture list.
-    pub fn set_upvalue_edge(
+    /// Test-only graph builder: points a closure at one shared cell, not an
+    /// open-capture list. This write has no mark barrier; plant the link
+    /// before the closure is discovered. The table barrier does not trace
+    /// writes from closure owners, and no production caller uses this helper.
+    #[cfg(test)]
+    pub(crate) fn set_upvalue_edge(
         &mut self,
         closure: ClosureRef,
         cell: UpvalueRef,

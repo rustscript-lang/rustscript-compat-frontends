@@ -11848,8 +11848,8 @@ fn keep_shared_mode_v_metatable(arm: KeepMetatable) {
         let mut pending_at_pause = None;
         let mut meter_at_pause = None;
         // WRITE-BARRIER MARKER: the old values are already planted and weakly
-        // charged. Moving these writes after the attach would mark them early
-        // through `barrier_strong_field`'s mode read, not through this rescan.
+        // charged. Moving these writes after the attach would test
+        // `barrier_table_write` (or its late replay), not this rescan.
         // The attach-then-write path has its own witness below.
 
         resume_weak(&mut host, |parked| {
@@ -12217,8 +12217,8 @@ const LATE_ITEM: &str = "late_item";
 
 /// Both owners are already weakly scanned before the grown metatable is
 /// attached. A missing ordinary key then receives a table value through the
-/// real `write_from` insertion branch, which is the only caller of
-/// `barrier_strong_field` there. The mode is still pending, so the barrier
+/// real `write_from_open` insertion branch and its `barrier_table_write`.
+/// The mode is still pending, so the barrier
 /// must defer rather than mark the target early. The value stays white and
 /// clears with its successor in the same cycle.
 #[test]
