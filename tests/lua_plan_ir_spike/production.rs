@@ -1273,6 +1273,7 @@ return 9.0
             &mut host,
             Some(&Value::string(option)),
             Some(&Value::Float(data)),
+            &[],
         )
         .expect("scheduler option");
     };
@@ -2150,7 +2151,7 @@ fn strict_scheduler_auto_pulse_bounded_by_the_safepoint_preflight() {
         assert!(crate::heap::saved_mark_query(&host).is_none());
     }
 
-    // --- direct edge room: the allocation commits, the pulse does not -------
+    // --- direct-edge-room gate: refused even though the score is over ------
     let (program, alloc_ip) = weak_program();
     let mut edge_full = bind(program);
     run_to(&mut edge_full, alloc_ip);
@@ -2180,6 +2181,14 @@ fn strict_scheduler_auto_pulse_bounded_by_the_safepoint_preflight() {
                 .expect("edge room"),
             "the edge store is full before the safepoint"
         );
+        // The room gate itself refuses; the count gate cannot be what refuses
+        // this arm because the room check runs first.
+        match crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_pulse_preflight()))
+            .expect("room preflight")
+        {
+            Err(crate::heap::HeapError::EdgeCapacity) => {}
+            other => panic!("the direct-edge room gate must refuse first: {other:?}"),
+        }
     }
     edge_full.set_fuel(1);
     assert_eq!(edge_full.run().unwrap(), VmStatus::Yielded);
@@ -2198,31 +2207,95 @@ fn strict_scheduler_auto_pulse_bounded_by_the_safepoint_preflight() {
         "the weak orphan is untouched"
     );
 
-    // --- 32-slot refusal: historical physical records over the work bound ---
+    // --- 31 to 32 slots with an empty free list is admitted -----------------
     let (program, alloc_ip) = weak_program();
-    let mut slots = bind(program);
-    run_to(&mut slots, alloc_ip);
+    let mut grown = bind(program);
+    run_to(&mut grown, alloc_ip);
     {
-        let mut host = slots.host_context();
-        for _ in 0..40 {
-            crate::heap::with_heap(&mut host, LuaHeap::alloc).expect("one spare node");
+        let mut host = grown.host_context();
+        while crate::heap::stats(&mut host).expect("stats").node_slots < 31 {
+            crate::heap::with_heap(&mut host, LuaHeap::alloc).expect("grow to 31 slots");
+        }
+        while crate::heap::with_heap(&mut host, |heap| Ok(heap.free_slot_count()))
+            .expect("free records")
+            > 0
+        {
+            crate::heap::with_heap(&mut host, LuaHeap::alloc).expect("consume one free slot");
         }
         let stats = crate::heap::stats(&mut host).expect("stats");
+        assert_eq!(stats.node_slots, 31, "the pre-call graph has 31 slots");
+        let bound = crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_work_bound()))
+            .expect("work bound");
+        assert_eq!(bound.slot_records, 31);
+        let preflight =
+            crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_pulse_preflight()))
+                .expect("31-slot preflight");
         assert!(
-            stats.node_slots > 32,
-            "the slot bound is exceeded: {stats:?}"
+            preflight.is_ok(),
+            "31 slots are inside the bound: {preflight:?}"
         );
+        let _ = crate::heap::take_scan_meter(&mut host).expect("clear the setup meter");
     }
-    slots.set_fuel(1);
-    assert_eq!(slots.run().unwrap(), VmStatus::Yielded);
-    let (stats, progress, tail, mark, scanned) = pulse_state(&mut slots);
-    assert_eq!(progress, 1);
+    grown.set_fuel(1);
+    assert_eq!(grown.run().unwrap(), VmStatus::Yielded);
+    let (stats, progress, tail, mark, scanned) = pulse_state(&mut grown);
+    assert_eq!(
+        stats.node_slots, 32,
+        "the allocation grew the empty free list to 32 slots"
+    );
+    assert_eq!(
+        progress, 0,
+        "the post-commit 32-slot count was admitted and the pulse served"
+    );
+    let _ = (tail, mark, scanned);
+    assert!(
+        !orphan_present(&mut grown)
+            || crate::heap::saved_sweep_tail(&mut grown.host_context()).expect("grown tail"),
+        "the admitted pulse ran real work (weak clear or a saved tail)"
+    );
+
+    // --- a thirty-third slot is refused -------------------------------------
+    let (program, alloc_ip) = weak_program();
+    let mut too_many = bind(program);
+    run_to(&mut too_many, alloc_ip);
+    {
+        let mut host = too_many.host_context();
+        while crate::heap::stats(&mut host).expect("stats").node_slots < 32 {
+            crate::heap::with_heap(&mut host, LuaHeap::alloc).expect("grow to 32 slots");
+        }
+        while crate::heap::with_heap(&mut host, |heap| Ok(heap.free_slot_count()))
+            .expect("free records")
+            > 0
+        {
+            crate::heap::with_heap(&mut host, LuaHeap::alloc).expect("consume one free slot");
+        }
+        let stats = crate::heap::stats(&mut host).expect("stats");
+        assert_eq!(stats.node_slots, 32);
+        let preflight =
+            crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_pulse_preflight()))
+                .expect("32-slot preflight");
+        assert!(preflight.is_ok(), "32 slots are admitted: {preflight:?}");
+        let _ = crate::heap::take_scan_meter(&mut host).expect("clear the setup meter");
+    }
+    too_many.set_fuel(1);
+    assert_eq!(too_many.run().unwrap(), VmStatus::Yielded);
+    let (stats, progress, tail, mark, scanned) = pulse_state(&mut too_many);
+    assert_eq!(
+        stats.node_slots, 33,
+        "the allocation added the thirty-third slot"
+    );
+    assert_eq!(
+        progress, 1,
+        "the 33-slot preflight refused and kept the pending trigger"
+    );
     assert!(
         !tail && !mark && !scanned,
-        "the slot bound refuses before a scan"
+        "the slot bound refuses before a scan: {stats:?}"
     );
-    assert!(stats.node_slots > 32);
-    assert!(orphan_present(&mut slots), "the weak orphan is untouched");
+    assert!(
+        orphan_present(&mut too_many),
+        "the weak orphan is untouched"
+    );
 
     // --- 32-edge refusal: cleared weak gaps still occupy the edge bound -----
     let (program, alloc_ip) = weak_program();
@@ -2269,6 +2342,17 @@ fn strict_scheduler_auto_pulse_bounded_by_the_safepoint_preflight() {
             bound.edge_records > 32,
             "cleared gaps stay in the edge bound: {bound:?}"
         );
+        assert!(
+            crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_direct_edge_room()))
+                .expect("edge room"),
+            "the direct-edge room gate is open; only the count bound refuses"
+        );
+        match crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_pulse_preflight()))
+            .expect("edge-count preflight")
+        {
+            Err(crate::heap::HeapError::MarkDenied) => {}
+            other => panic!("the 32-edge count bound must refuse: {other:?}"),
+        }
         let _ = crate::heap::take_scan_meter(&mut host).expect("clear the preparation meter");
         bound.edge_records
     };
@@ -2284,4 +2368,191 @@ fn strict_scheduler_auto_pulse_bounded_by_the_safepoint_preflight() {
         stats.edge_slots, edge_records_before,
         "the refusal advances no edge record"
     );
+}
+
+/// The strict source form of the scheduler options reaches the same engine as
+/// the owner helper: a real `.lua` file spells `collectgarbage('stop')`,
+/// `('restart')`, `('setpause', n)`, `('setstepmul', n)` and `('step', n)` as
+/// statements, and their side effects are visible in scheduler state and weak
+/// clearing.
+#[test]
+fn strict_scheduler_source_options_reach_the_same_engine() {
+    use vm::{Value, VmStatus};
+
+    const OPTION: &str = crate::host_owner::GC_OPTION;
+    const OPTION_ABSENT: &str = crate::host_owner::GC_OPTION_ABSENT;
+    const SAFEPOINT: &str = "lua_internal::new_table_at_safepoint";
+
+    fn bind(program: vm::Program) -> vm::Vm {
+        let mut vm = vm::Vm::new(program);
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled).unwrap();
+        vm
+    }
+
+    /// One weak owner whose single weak value is unrooted, then the options,
+    /// then one sealed safepoint allocation. The terminal scalar keeps the
+    /// allocation-safepoint seal selected; the scheduler effects are observed
+    /// through the heap instead of the returned value.
+    fn source(options: &str) -> String {
+        format!(
+            "local root = {{}}\nlocal child = {{}}\nroot.child = child\n\
+             local weak = {{}}\nlocal mode = {{}}\nmode.__mode = 'v'\n\
+             setmetatable(weak, mode)\n\
+             {options}do\n  local orphan = {{}}\n  weak[1] = orphan\nend\n\
+             local t = {{7.0}}\nreturn 9.0\n"
+        )
+    }
+
+    fn orphan_present(vm: &mut vm::Vm) -> bool {
+        let host = vm.host_context();
+        let tables = crate::heap::live_tables(&host);
+        let weak = tables
+            .into_iter()
+            .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some());
+        match weak {
+            Some(weak) => match crate::heap::number_edge_watch(&host, weak, 1.0) {
+                Some(watch) => watch.value_slot.is_some(),
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    fn scheduler(vm: &mut vm::Vm) -> crate::heap::SchedulerState {
+        let mut host = vm.host_context();
+        crate::heap::with_heap(&mut host, |heap| Ok(heap.scheduler_state()))
+            .expect("scheduler record")
+    }
+
+    fn run(source: &str, import: &str, arity: u8) -> vm::Vm {
+        let program = super::compile_source(source);
+        let imports: Vec<(String, u8)> = program
+            .imports
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.arity))
+            .collect();
+        assert_eq!(
+            program
+                .imports
+                .iter()
+                .filter(|entry| entry.name == import)
+                .map(|entry| entry.arity)
+                .collect::<Vec<_>>(),
+            [arity],
+            "the source option projects exactly one private import of the expected arity: {imports:?}"
+        );
+        assert_eq!(
+            program
+                .imports
+                .iter()
+                .filter(|entry| entry.name == SAFEPOINT)
+                .count(),
+            1,
+            "the sealed allocation constructor is still projected: {imports:?}"
+        );
+        let mut vm = bind(program);
+        assert_eq!(
+            vm.run()
+                .unwrap_or_else(|error| panic!("run failed for {source:?}: {error}")),
+            VmStatus::Halted
+        );
+        assert_eq!(vm.stack(), &[Value::Float(9.0)]);
+        vm
+    }
+
+    // --- stop: the due automatic pulse is prevented ----------------------
+    let mut stopped = run(
+        &source("do\n  collectgarbage('stop')\nend\n"),
+        OPTION_ABSENT,
+        1,
+    );
+    assert!(orphan_present(&mut stopped), "the weak edge is intact");
+    assert_eq!(scheduler(&mut stopped).threshold, crate::heap::LJ_MAX_MEM);
+    assert_eq!(
+        crate::heap::stats(&mut stopped.host_context())
+            .expect("stopped stats")
+            .collections,
+        0,
+        "stop prevents the automatic pulse"
+    );
+
+    // --- restart(0): the automatic pulse returns --------------------------
+    let mut restarted = run(
+        &source("do\n  collectgarbage('stop')\nend\ndo\n  collectgarbage('restart', 0.0)\nend\n"),
+        OPTION,
+        2,
+    );
+    assert!(
+        !orphan_present(&mut restarted),
+        "restart restores the due pulse and the weak clear is published"
+    );
+    assert!(
+        crate::heap::saved_sweep_tail(&mut restarted.host_context()).expect("restarted tail"),
+        "the restored pulse publishes and saves its Release tail"
+    );
+    assert_ne!(scheduler(&mut restarted).threshold, crate::heap::LJ_MAX_MEM);
+
+    // --- setpause: the stored value is the new pause ----------------------
+    let mut paused = run(
+        &source("do\n  collectgarbage('setpause', 400.0)\nend\n"),
+        OPTION,
+        2,
+    );
+    assert_eq!(scheduler(&mut paused).pause, 400, "setpause stored 400");
+    assert!(!orphan_present(&mut paused), "the pulse still runs");
+
+    // --- setstepmul: a ten-visit ceiling parks the pulse ------------------
+    let mut limited = run(
+        &source("do\n  collectgarbage('setstepmul', 1.0)\nend\n"),
+        OPTION,
+        2,
+    );
+    assert_eq!(scheduler(&mut limited).stepmul, 1, "setstepmul stored 1");
+    assert!(
+        orphan_present(&mut limited),
+        "a ten-visit ceiling cannot clear the orphan"
+    );
+    assert!(
+        crate::heap::saved_mark_query(&limited.host_context()).is_some(),
+        "the bounded pulse parks a real saved mark"
+    );
+
+    // --- step: one explicit statement advances the same engine ------------
+    let mut stepped = run(
+        &source("do\n  collectgarbage('step', 0.0)\nend\n"),
+        OPTION,
+        2,
+    );
+    assert!(
+        crate::heap::stats(&mut stepped.host_context())
+            .expect("stepped stats")
+            .collections
+            >= 1,
+        "the explicit step statement completes at least one cycle"
+    );
+    assert_ne!(scheduler(&mut stepped).threshold, crate::heap::LJ_MAX_MEM);
+
+    // --- isrunning: read-only statement keeps the engine running ----------
+    let running = run(
+        &source("do\n  collectgarbage('isrunning')\nend\n"),
+        OPTION_ABSENT,
+        1,
+    );
+    assert_eq!(running.stack(), &[Value::Float(9.0)]);
+
+    // --- the unchanged neighbour keeps its original halt ------------------
+    let neighbour = super::compile_source("local t = {7.0}\nreturn 9.0\n");
+    assert!(
+        neighbour
+            .imports
+            .iter()
+            .all(|entry| entry.name != OPTION && entry.name != OPTION_ABSENT),
+        "an unchanged neighbour projects no scheduler option import"
+    );
+    let mut untouched = bind(neighbour);
+    assert_eq!(untouched.run().expect("neighbour runs"), VmStatus::Halted);
+    assert_eq!(untouched.stack(), &[Value::Float(9.0)]);
 }

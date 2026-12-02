@@ -1122,6 +1122,66 @@ return 9.0
             "[Float(9.0)]",
         );
 
+        // A real source `step` statement observes the scheduler engine: it
+        // must run with the live guest tables as roots. If it ran without
+        // roots it would release `weak`/`mode`, and the following sealed
+        // allocation would fail to decode a live root packet instead of
+        // halting. The CLI therefore proves scheduler state, not the import.
+        let stepped = source.replace(
+            "end\nlocal t = {7.0}",
+            "end\ndo\n  collectgarbage('step', 0.0)\nend\nlocal t = {7.0}",
+        );
+        assert_ne!(stepped, source);
+        let stepped_path = control_file("scheduler-step.lua", stepped.as_bytes());
+        let stepped_program = compile_source_file_with_options(
+            &stepped_path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .expect("strict stepped-scheduler file must compile")
+        .program;
+        assert!(
+            stepped_program
+                .imports
+                .iter()
+                .any(|import| import.name == "lua_internal::collectgarbage_option"),
+            "the stepped file spells the source step statement"
+        );
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&stepped_path);
+            }),
+            "[Float(9.0)]",
+        );
+
+        // A stopped scheduler keeps the same terminal value; the source
+        // option statement is still the reachable engine, and the import is
+        // the one-argument absent form.
+        let stopped = source.replace(
+            "end\nlocal t = {7.0}",
+            "end\ndo\n  collectgarbage('stop')\nend\nlocal t = {7.0}",
+        );
+        assert_ne!(stopped, source);
+        let stopped_path = control_file("scheduler-stopped.lua", stopped.as_bytes());
+        let stopped_program = compile_source_file_with_options(
+            &stopped_path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .expect("strict stopped-scheduler file must compile")
+        .program;
+        assert!(
+            stopped_program
+                .imports
+                .iter()
+                .any(|import| import.name == "lua_internal::collectgarbage_option_absent"),
+            "the stopped file spells the source option statement"
+        );
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&stopped_path);
+            }),
+            "[Float(9.0)]",
+        );
+
         // The unchanged neighbour never projects the safepoint import and
         // halts at its own value.
         let neighbor = compile_source_file_with_options(

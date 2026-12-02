@@ -427,7 +427,9 @@ pub(crate) enum SchedulerPulse {
         window_edges: u64,
     },
     /// The ceiling ran out, or the next indivisible slice did not fit.
-    Paused { progressed: bool },
+    /// `remaining` is the unused part of this call's one shared budget, so an
+    /// explicit `step` can take further slices without a second `lim`.
+    Paused { progressed: bool, remaining: u64 },
     /// `total <= threshold`; no work was owed.
     NotDue,
     /// `threshold == LJ_MAX_MEM`; the guest stopped the scheduler.
@@ -512,8 +514,14 @@ pub(crate) fn scheduler_run(
         if with_heap(host, |heap| Ok(heap.scheduler_pending_close()))? {
             let bound = with_heap(host, |heap| Ok(heap.scheduler_close_bound()))?;
             if bound > remaining {
-                // Nothing of the indivisible interval runs: no binding is
-                // cleared and no edge is rewritten.
+                // The whole interval is one unit. It cannot fit, and a saved
+                // close batch must never cross a guest call: discard the
+                // finished mark so the next run re-marks from the roots it is
+                // given then. No binding is cleared and no edge is rewritten.
+                with_heap(host, |heap| {
+                    heap.scheduler_discard_finished_mark();
+                    Ok(())
+                })?;
                 break;
             }
             if !debt_committed {
@@ -582,39 +590,70 @@ pub(crate) fn scheduler_run(
         heap.scheduler_settle_pause(progressed);
         Ok(())
     })?;
-    Ok(SchedulerPulse::Paused { progressed })
+    Ok(SchedulerPulse::Paused {
+        progressed,
+        remaining,
+    })
 }
 
 /// Guest `step(data)`: one converted allowance, one shared ceiling across the
 /// whole call, and the upstream `total >= threshold` re-entry loop.
-pub(crate) fn scheduler_step(host: &mut HostContext, data: i32) -> Result<bool, HeapError> {
+///
+/// No round ever grants a second `lim`: every slice is charged to the same
+/// remaining budget. A round that admits nothing exits immediately, and a
+/// call that did no work at all restores the threshold and debt it found, so
+/// a zero-progress step leaves no trace.
+pub(crate) fn scheduler_step(
+    host: &mut HostContext,
+    data: i32,
+    roots: &[TableRef],
+) -> Result<bool, HeapError> {
+    let (entry_threshold, entry_debt) = with_heap(host, |heap| {
+        let state = heap.scheduler_state();
+        Ok((state.threshold, state.debt))
+    })?;
     with_heap(host, |heap| {
         heap.scheduler_step_threshold(data);
         Ok(())
     })?;
-    let mut rounds = 0u32;
+    // One ceiling for the whole call, read once after the threshold write.
+    let mut remaining = with_heap(host, |heap| Ok(heap.scheduler_state().lim()))?;
+    let mut progressed = false;
     loop {
-        let (lim, reenter) = with_heap(host, |heap| {
-            Ok((
-                heap.scheduler_state().lim(),
-                heap.scheduler_at_or_over_threshold(),
-            ))
-        })?;
+        let reenter = with_heap(host, |heap| Ok(heap.scheduler_at_or_over_threshold()))?;
         if !reenter {
-            return Ok(false);
+            break;
         }
-        match scheduler_run(host, lim, &[], None, true, true)? {
+        match scheduler_run(host, remaining, roots, None, true, true)? {
             SchedulerPulse::Completed(_) => return Ok(true),
-            SchedulerPulse::Paused { .. } | SchedulerPulse::Published { .. } => {}
+            SchedulerPulse::Paused {
+                progressed: slice,
+                remaining: left,
+            } => {
+                if !slice {
+                    // Nothing of the next slice fit: exit, not retry.
+                    break;
+                }
+                progressed = true;
+                remaining = left;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            SchedulerPulse::Published { .. } => break,
             SchedulerPulse::Stopped | SchedulerPulse::NotDue | SchedulerPulse::TailPending => {
-                return Ok(false);
+                break;
             }
         }
-        rounds += 1;
-        if rounds >= 64 {
-            return Ok(false);
-        }
     }
+    if !progressed {
+        // Zero-progress call: restore exactly the entry threshold and debt.
+        with_heap(host, |heap| {
+            heap.scheduler_restore_after_zero_progress(entry_threshold, entry_debt);
+            Ok(())
+        })?;
+    }
+    Ok(false)
 }
 
 /// Full guest `collect`: no unit ceiling. The one report is recorded once.
@@ -705,14 +744,17 @@ pub(crate) fn publish_at_allocation_safepoint(
     let mut served = false;
     if due && preflight {
         // The issued result joins the exact live packet as this pulse's root
-        // slice. The slice is borrowed for this call only.
-        let mut batch: Vec<table::Rooted> = roots
-            .iter()
-            .map(|root| table::Rooted::Table(*root))
-            .collect();
-        batch.push(table::Rooted::Table(table));
+        // slice; the root batch is passed straight to the scheduler run and is
+        // borrowed for this call only.
         match scheduler_run(host, lim, roots, Some(table), false, true) {
-            Ok(_) => served = true,
+            // Only a pulse that really advanced the phase counts as served;
+            // a zero-progress hard stop keeps the pending trigger for the
+            // next eligible allocation.
+            Ok(SchedulerPulse::Completed(_)) | Ok(SchedulerPulse::Published { .. }) => {
+                served = true;
+            }
+            Ok(SchedulerPulse::Paused { progressed, .. }) => served = progressed,
+            Ok(SchedulerPulse::Stopped | SchedulerPulse::NotDue | SchedulerPulse::TailPending) => {}
             Err(error) => {
                 // The pulse failed after the commit. Keep the committed
                 // accounting and every weak effect it already published.

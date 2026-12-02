@@ -1374,6 +1374,13 @@ pub struct LuaHeap {
     scheduler_finalizer_saved: Vec<u64>,
     /// True once the currently saved mark accepted its borrowed root batch.
     scheduler_batch_committed: bool,
+    /// Bytes this scheduler cycle has freed through edge release. Completion
+    /// reduces `estimate` by this amount instead of overwriting it with the
+    /// current total, which would hide allocations made after the atomic phase.
+    scheduler_released_bytes: u64,
+    /// True from the cycle's atomic phase until completion. Outside a cycle,
+    /// ordinary rollbacks release bytes that no completion rule may consume.
+    scheduler_cycle_open: bool,
     /// String and byte lengths stored in edge records. Not Vec capacity, not
     /// Core locals, and not a second scan of `edges`.
     payload_bytes: u64,
@@ -2185,6 +2192,8 @@ impl LuaHeap {
             scheduler_close: None,
             scheduler_finalizer_saved: Vec::new(),
             scheduler_batch_committed: false,
+            scheduler_released_bytes: 0,
+            scheduler_cycle_open: false,
             payload_bytes: 0,
             pending_userdata: None,
             pending_finalizers: PendingQueue::default(),
@@ -4592,22 +4601,19 @@ impl LuaHeap {
 
     /// The O(1) physical work bound for one pulse on this exact heap state.
     ///
-    /// The projected slot count distinguishes free-list reuse (unchanged
-    /// record count) from growth (one new record). Retired and free records
-    /// still count because the close and Owners passes index the physical
-    /// vector. This scans nothing and allocates nothing.
+    /// The caller runs this after the allocation committed, so the physical
+    /// slot count already includes the slot that just landed: a graph growing
+    /// from 31 to 32 slots with an empty free list reports 32 and is admitted,
+    /// and only a thirty-third slot is refused. Retired and free records still
+    /// count because the close and Owners passes index the physical vector.
+    /// This scans nothing and allocates nothing.
     pub(crate) fn safepoint_work_bound(&self) -> SafepointWorkBound {
         let physical = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
-        let projected = if self.free_list.is_empty() {
-            physical.saturating_add(1)
-        } else {
-            physical
-        };
         SafepointWorkBound {
-            slot_records: projected,
+            slot_records: physical,
             edge_records: self.occupied_edges,
             slot_passes: 4,
-            token_closes: projected,
+            token_closes: physical,
         }
     }
 
@@ -4625,15 +4631,25 @@ impl LuaHeap {
         // mark, or no mark at all (the owner then opens a fresh one), is a
         // phase this pulse can advance.
         let bound = self.safepoint_work_bound();
+        // The direct-edge room gate is checked first so its refusal is
+        // distinguishable from the slot/edge count bound: the following first
+        // numeric write needs one occupied record of room.
+        if !self.safepoint_direct_edge_room() {
+            return Err(HeapError::EdgeCapacity);
+        }
         if bound.slot_records > SAFEPOINT_GRAPH_SLOT_BOUND
             || bound.edge_records > SAFEPOINT_GRAPH_EDGE_BOUND
         {
             return Err(HeapError::MarkDenied);
         }
-        if !self.safepoint_direct_edge_room() {
-            return Err(HeapError::EdgeCapacity);
-        }
         Ok(bound)
+    }
+
+    /// Physical free-slot records. Test-only O(1) read used to prove that a
+    /// graph grows an empty free list rather than reusing a released record.
+    #[cfg(test)]
+    pub(crate) fn free_slot_count(&self) -> usize {
+        self.free_list.len()
     }
 
     /// The current scheduler record. A copy; reads no graph.
@@ -4685,9 +4701,10 @@ impl LuaHeap {
         self.scheduler.logical_total = total;
     }
 
-    /// Automatic due test: not stopped and `total > threshold`.
+    /// Automatic due test: not stopped and `total >= threshold`, the same
+    /// expiry `lj_gc.h` performs.
     pub(crate) fn scheduler_due(&self) -> bool {
-        !self.scheduler.stopped() && self.logical_bytes() > self.scheduler.threshold
+        !self.scheduler.stopped() && self.logical_bytes() >= self.scheduler.threshold
     }
 
     /// Guest `step` re-entry test: not stopped and `total >= threshold`.
@@ -4713,14 +4730,23 @@ impl LuaHeap {
         self.scheduler.logical_total = self.logical_bytes();
     }
 
-    /// Upper bound of the indivisible close-plus-Owners interval: one visit
-    /// per physical slot and occupied edge record, plus one close per slot.
+    /// Upper bound of the indivisible close-plus-Owners interval.
+    ///
+    /// The interval walks every slot four times — pending-close enumeration,
+    /// the select, the snapshot and the Owners pass — so each slot costs four
+    /// units; each occupied edge record, including a cursor gap, costs one;
+    /// each typed close costs ten. The pulse's own committed result is always
+    /// marked, so at most `slots - 1` tokens can be doomed. At the small-graph
+    /// ceiling of 32 slots and 32 edges that is `4*32 + 32 + 10*31 = 470`, and
+    /// the interval is admitted as one unit against that bound, never 384.
     pub(crate) fn scheduler_close_bound(&self) -> u64 {
         let slots = self.slots.len() as u64;
         let edges = u64::from(self.occupied_edges);
+        let closes = slots.saturating_sub(1);
         slots
+            .saturating_mul(4)
             .saturating_add(edges)
-            .saturating_add(slots.saturating_mul(10))
+            .saturating_add(closes.saturating_mul(10))
     }
 
     /// One unit of the saved mark. The caller passes the borrowed root batch
@@ -4737,7 +4763,11 @@ impl LuaHeap {
         }
         if snapshot.is_some() {
             self.scheduler_batch_committed = false;
+            // The atomic phase: the estimate is the heap total then, and the
+            // following release only reduces it by bytes actually freed.
             self.scheduler.estimate = self.logical_bytes();
+            self.scheduler_released_bytes = 0;
+            self.scheduler_cycle_open = true;
             self.scheduler.logical_total = self.logical_bytes();
         }
         Ok(snapshot)
@@ -4766,14 +4796,46 @@ impl LuaHeap {
     }
 
     /// Upstream completion rule: `threshold = (estimate/100)*pause`, debt 0.
+    ///
+    /// `estimate` was fixed at the atomic phase and only reduced by the bytes
+    /// this cycle actually freed; it is never overwritten with the current
+    /// total, because a later allocation must not inflate the next threshold.
     pub(crate) fn scheduler_complete_cycle(&mut self) {
         let total = self.logical_bytes();
-        self.scheduler.estimate = total;
+        self.scheduler.estimate = self
+            .scheduler
+            .estimate
+            .saturating_sub(self.scheduler_released_bytes);
         self.scheduler.threshold =
             (self.scheduler.estimate / 100).saturating_mul(u64::from(self.scheduler.pause));
         self.scheduler.debt = 0;
         self.scheduler.logical_total = total;
+        self.scheduler_released_bytes = 0;
+        self.scheduler_cycle_open = false;
         self.scheduler_close = None;
+    }
+
+    /// Drops a finished mark that no budget could close in this call.
+    ///
+    /// A saved close batch must never cross a guest call: the next call can
+    /// write new roots with no write barrier, and closing against the old
+    /// snapshot would free an object that became reachable in between. The
+    /// next run therefore re-marks from the roots it is given then.
+    pub(crate) fn scheduler_discard_finished_mark(&mut self) {
+        self.scheduler_close = None;
+        self.scheduler_batch_committed = false;
+        self.scheduler_released_bytes = 0;
+        self.scheduler_cycle_open = false;
+        self.abandon_mark();
+    }
+
+    /// Restores the threshold and debt a zero-progress `step` found. The
+    /// converted `step(d)` threshold write is undone exactly, so a call that
+    /// admitted no slice leaves no trace.
+    pub(crate) fn scheduler_restore_after_zero_progress(&mut self, threshold: u64, debt: u64) {
+        self.scheduler.threshold = threshold;
+        self.scheduler.debt = debt;
+        self.scheduler.logical_total = self.logical_bytes();
     }
 
     /// Upstream post-loop rule. A zero-progress hard stop changes nothing.
@@ -6340,6 +6402,12 @@ impl LuaHeap {
     /// step refuses (panics on) a dead slot that still stores a host token:
     /// a host caller must close and clear every doomed binding first.
     pub(super) fn sweep_marked(&mut self, modes: MarkSnapshot) -> CollectReport {
+        // The atomic phase of a full cycle: the mark is done, so fix the
+        // estimate at the heap total now. Release only reduces it by the bytes
+        // it actually frees; completion never rebuilds it from the total.
+        self.scheduler.estimate = self.logical_bytes();
+        self.scheduler_released_bytes = 0;
+        self.scheduler_cycle_open = true;
         let mut session = SweepSession::start(self, modes);
         session.drain();
         session.report()
@@ -7082,8 +7150,14 @@ impl LuaHeap {
             .take()
             .expect("occupied edge record");
         let gap = edge.value.is_cursor_gap();
+        let freed = std::mem::size_of::<Edge>() as u64 + edge_payload(&edge);
         self.payload_bytes -= edge_payload(&edge);
         self.occupied_edges -= 1;
+        if self.scheduler_cycle_open {
+            // The current scheduler cycle's atomic estimate is reduced by the
+            // bytes this cycle actually frees, never rebuilt from the total.
+            self.scheduler_released_bytes = self.scheduler_released_bytes.saturating_add(freed);
+        }
         if !gap {
             self.live_edge_count -= 1;
         }

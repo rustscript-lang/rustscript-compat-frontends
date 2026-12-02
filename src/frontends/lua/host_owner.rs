@@ -107,6 +107,38 @@ pub(crate) fn finalizer_read_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
 pub(crate) const CONCAT_STRINGS: &str = "lua_internal::concat_strings";
 pub(crate) const CONCAT_MAX_BYTES: usize = 8192;
 
+/// The private exact import behind the strict source form of
+/// `collectgarbage(option[, data])`. It is deliberately absent from the main
+/// catalog: only the dedicated catalog below carries it, and only the profile
+/// rules for the six statement options project it. The host implementation is
+/// the same [`collectgarbage_option`] the owner helper calls.
+pub(crate) const GC_OPTION: &str = "lua_internal::collectgarbage_option";
+
+/// The one-argument form: `collectgarbage(<literal option>)` with no second
+/// argument. It reaches the same implementation with `data = None`, and exists
+/// so the plan emits exactly the AST's arguments instead of inventing a nil.
+pub(crate) const GC_OPTION_ABSENT: &str = "lua_internal::collectgarbage_option_absent";
+
+/// Exact catalog for [`GC_OPTION`] and [`GC_OPTION_ABSENT`]. The main catalog
+/// keeps its existing identity and fingerprint unchanged.
+pub(crate) fn scheduler_option_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
+    static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            builder.resource(ResourceTypeSchema::new(
+                heap::LuaTableResource::key(),
+                "Lua table",
+            ));
+            builder.function(Op::GcOption.schema());
+            builder.function(Op::GcOptionAbsent.schema());
+            builder.build().map(Arc::new).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|message| fault(message.clone()))
+}
+
 /// The separately fingerprinted private exact import for the sealed first
 /// allocation safepoint. It is deliberately absent from the main catalog and
 /// from `Op::ALL`: only the dedicated exact catalog below carries it, and only
@@ -181,7 +213,10 @@ fn register_adapters(
     let strings = string_catalog()?;
     register_adapter(registry, &strings, Op::ConcatStrings, make)?;
     let safepoint = allocation_safepoint_catalog()?;
-    register_adapter(registry, &safepoint, Op::NewTableAtSafepoint, make)
+    register_adapter(registry, &safepoint, Op::NewTableAtSafepoint, make)?;
+    let options = scheduler_option_catalog()?;
+    register_adapter(registry, &options, Op::GcOption, make)?;
+    register_adapter(registry, &options, Op::GcOptionAbsent, make)
 }
 
 fn register_adapter(
@@ -620,6 +655,8 @@ enum Op {
     CollectCount,
     ReadNumber,
     ConcatStrings,
+    GcOption,
+    GcOptionAbsent,
 }
 
 impl Op {
@@ -676,6 +713,8 @@ impl Op {
             Self::CollectCount => "lua_internal::count",
             Self::ReadNumber => "lua_internal::read_number",
             Self::ConcatStrings => CONCAT_STRINGS,
+            Self::GcOption => GC_OPTION,
+            Self::GcOptionAbsent => GC_OPTION_ABSENT,
         }
     }
 
@@ -738,6 +777,8 @@ impl Op {
             Self::SetNumberUserdata => (userdata_access, Null),
             Self::UserdataRawEqualNumber => (userdata_access, Bool),
             Self::InstallUserdataGc => (finalizer, Null),
+            Self::GcOption => (&[("option", String), ("data", Unknown)], Unknown),
+            Self::GcOptionAbsent => (&[("option", String)], Unknown),
         };
         HostFunctionSchema::with_return(
             self.name(),
@@ -827,6 +868,18 @@ impl HostOwnedFunction for Adapter {
         if let (Op::SelectFreshFinalizer, [id]) = (self.op, args.as_slice()) {
             let count = select_fresh_finalizer(vm, id)?;
             return Ok(CallOutcome::Return(CallReturn::one(count)));
+        }
+        if let (Op::GcOption, [option, data]) = (self.op, args.as_slice()) {
+            let roots = guest_stack_tables(vm);
+            let mut host = vm.host_context();
+            let value = collectgarbage_option(&mut host, Some(option), Some(data), &roots)?;
+            return Ok(CallOutcome::Return(CallReturn::one(value)));
+        }
+        if let (Op::GcOptionAbsent, [option]) = (self.op, args.as_slice()) {
+            let roots = guest_stack_tables(vm);
+            let mut host = vm.host_context();
+            let value = collectgarbage_option(&mut host, Some(option), None, &roots)?;
+            return Ok(CallOutcome::Return(CallReturn::one(value)));
         }
         if let (Op::Collect, [roots]) = (self.op, args.as_slice()) {
             // The certified post-retirement reclamation owns the ordinary
@@ -939,6 +992,35 @@ fn checked_table(heap: &LuaHeap, value: &Value, error: &'static str) -> Result<T
         GuestClass::Table(table) => Ok(table),
         _ => Err(fault(error)),
     }
+}
+
+/// Live guest tables visible on the VM stack and in its locals, in slot
+/// order. A source `collectgarbage('step', d)` statement has no compiler root
+/// packet, so it roots the mark from these live guest values instead of
+/// collecting tables the running chunk still holds. Duplicates are removed so
+/// the mark is offered each identity once.
+fn guest_stack_tables(vm: &mut Vm) -> Vec<TableRef> {
+    let values: Vec<Value> = vm
+        .stack()
+        .iter()
+        .chain(vm.locals().iter())
+        .cloned()
+        .collect();
+    let host = vm.host_context();
+    let Ok(heap) = checked_heap(&host) else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for value in &values {
+        if let GuestClass::Table(table) = heap.guest_class(value)
+            && !roots.iter().any(|seen: &TableRef| {
+                seen.slot() == table.slot() && seen.generation() == table.generation()
+            })
+        {
+            roots.push(table);
+        }
+    }
+    roots
 }
 
 fn userdata_id(value: &Value) -> Result<u32, VmError> {
@@ -4384,13 +4466,19 @@ fn parse_gc_data(data: Option<&Value>) -> Result<i32, VmError> {
     match value {
         Value::Float(number) => Ok(*number as i32),
         Value::Int(number) => Ok(*number as i32),
-        Value::String(text) => text
-            .trim()
-            .parse::<f64>()
-            .map(|number| number as i32)
-            .map_err(|_| {
-                fault("bad argument #2 to 'collectgarbage' (number expected, got string)")
-            }),
+        Value::String(text) => {
+            // The second argument converts with the same strict decimal
+            // spelling the strict frontend admits for numeric literals (a
+            // trimmed `str::parse::<f64>`), not LuaJIT's own scanner. LuaJIT
+            // spellings such as `0x10` are the stated Deviations-6 case and
+            // are rejected as a non-number string.
+            text.trim()
+                .parse::<f64>()
+                .map(|number| number as i32)
+                .map_err(|_| {
+                    fault("bad argument #2 to 'collectgarbage' (number expected, got string)")
+                })
+        }
         other => Err(fault(format!(
             "bad argument #2 to 'collectgarbage' (number expected, got {})",
             lua_type_name(other)
@@ -4408,6 +4496,7 @@ pub(crate) fn collectgarbage_option(
     host: &mut HostContext<'_>,
     option: Option<&Value>,
     data: Option<&Value>,
+    roots: &[TableRef],
 ) -> Result<Value, VmError> {
     let option = parse_gc_option(option)?;
     let data = parse_gc_data(data)?;
@@ -4441,7 +4530,12 @@ pub(crate) fn collectgarbage_option(
         }
         GcOption::Count => Ok(Value::Float(checked_heap(host)?.logical_kib())),
         GcOption::Step => {
-            let finished = heap::scheduler_step(host, data).map_err(heap_fault)?;
+            // `Collection::Disabled` refuses the explicit step path too, not
+            // only automatic runs and `collect`.
+            if matches!(collection, Collection::Disabled) {
+                return Ok(Value::Bool(false));
+            }
+            let finished = heap::scheduler_step(host, data, roots).map_err(heap_fault)?;
             Ok(Value::Bool(finished))
         }
         GcOption::SetPause => {
@@ -4472,6 +4566,30 @@ pub(crate) fn enter_finalizer_callback(host: &mut HostContext<'_>) -> Result<(),
 
 pub(crate) fn leave_finalizer_callback(host: &mut HostContext<'_>) -> Result<(), VmError> {
     heap::scheduler_leave_finalizer(host).map_err(heap_fault)
+}
+
+/// Runs one real Lua finalizer callback behind the scheduler bracket.
+///
+/// The callback is entered before the call and the saved threshold is
+/// restored on both a normal return and an error, so no caller can forget to
+/// leave the bracket on the throw path.
+pub(crate) fn run_finalizer_callback(
+    vm: &mut Vm,
+    callable: Value,
+    args: &[Value],
+) -> Result<Value, VmError> {
+    {
+        let mut host = vm.host_context();
+        enter_finalizer_callback(&mut host)?;
+    }
+    let outcome = vm.invoke_callable(callable, args);
+    let restored = {
+        let mut host = vm.host_context();
+        leave_finalizer_callback(&mut host)
+    };
+    let value = outcome?;
+    restored?;
+    Ok(value)
 }
 
 fn collect(
