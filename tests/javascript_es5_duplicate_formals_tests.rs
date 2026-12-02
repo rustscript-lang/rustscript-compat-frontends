@@ -723,11 +723,95 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
     machine
 }
 
+/// Run a managed-roots probe to its terminal status.
+///
+/// These probes extend the realm and force a collection on every allocation,
+/// so the shared 10 000 000 unit budget from `probe_vm` is exhausted before the
+/// scripts can halt: the first run suspends with `Yielded` and a fuel reason at
+/// zero remaining. Continue the suspended interpreter exactly once with a
+/// bounded credit; a second suspension is a failure, never a reason to loop.
+fn run_managed_probe_with_resume(
+    machine: &mut vm::Vm,
+    source: &str,
+    stage: &str,
+) -> vm::VmResult<vm::VmStatus> {
+    const RESUME_FUEL: u64 = 90_000_000;
+    let initial = machine.get_fuel();
+    let first = machine.run();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "DUPLICATE109_FUEL stage={stage} source={source:?} first={first:?} reason={reason:?} \
+         initial={initial:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+    assert!(
+        matches!(&first, Ok(vm::VmStatus::Yielded)),
+        "managed root probe did not suspend on fuel: stage={stage} source={source:?} \
+         first={first:?} reason={reason:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+    assert_eq!(
+        reason,
+        Some(vm::VmYieldReason::Fuel),
+        "managed root probe suspended for a non-fuel reason: stage={stage} source={source:?} \
+         first={first:?} reason={reason:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+    assert_eq!(
+        machine.get_fuel(),
+        Some(0),
+        "managed root probe suspended without exhausting its budget: stage={stage} \
+         source={source:?} first={first:?} reason={reason:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+
+    // Exactly one bounded credit, then exactly one resume.
+    machine
+        .add_fuel(RESUME_FUEL)
+        .expect("bounded managed root probe fuel credit");
+    assert_eq!(
+        machine.get_fuel(),
+        Some(RESUME_FUEL),
+        "the credit must be the only top-up: stage={stage} source={source:?} remaining={:?}",
+        machine.get_fuel()
+    );
+    let resumed = machine.resume();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "DUPLICATE109_FUEL stage={stage} source={source:?} credit={RESUME_FUEL} \
+         resumed={resumed:?} reason={reason:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+    assert!(
+        !matches!(
+            &resumed,
+            Ok(vm::VmStatus::Yielded) | Ok(vm::VmStatus::Waiting(_))
+        ),
+        "managed root probe suspended again after its only fuel credit: stage={stage} \
+         source={source:?} resumed={resumed:?} reason={reason:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+    assert!(
+        matches!(machine.get_fuel(), Some(left) if left <= RESUME_FUEL),
+        "managed root probe outspent its credit: stage={stage} source={source:?} \
+         resumed={resumed:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+    resumed
+}
+
 fn managed(source: &str, observer: &'static RootsObserver) {
     let source = source.to_owned();
     std::thread::Builder::new().stack_size(33_554_432).spawn(move || {
         let mut machine=probe_vm(&source,observer,"duplicate109-roots");
-        let status=machine.run();
+        let status=run_managed_probe_with_resume(&mut machine,&source,"duplicate109-roots");
         eprintln!("DUPLICATE109_MANAGED_VM source={source:?} status={status:?} yield={:?} fuel={:?} ip={} code_len={} at_ip=0x{:02X} stack={:?}",machine.last_yield_reason(),machine.get_fuel(),machine.ip(),machine.program().code.len(),machine.program().code.get(machine.ip()).copied().unwrap_or(0),machine.stack());
         assert_eq!(status.unwrap(),vm::VmStatus::Halted);
         assert_eq!((machine.aot_exec_count(),machine.jit_native_exec_count()),(0,0));
