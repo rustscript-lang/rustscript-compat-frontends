@@ -532,6 +532,95 @@ impl vm::SourcePlugin for RootsObserver {
         Ok(ir)
     }
 }
+fn namespaced_capability_catalog() -> std::collections::BTreeMap<u16, String> {
+    let mut catalog = std::collections::BTreeMap::new();
+    for namespace in vm::builtin_namespace_specs() {
+        for member in namespace.members {
+            let builtin = vm::resolve_builtin_namespace_call(namespace.namespace, member.name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "namespace member {}.{} is missing from the builtin catalog",
+                        namespace.namespace, member.name
+                    )
+                });
+            let name = format!("{}::{}", namespace.namespace, member.name);
+            if let Some(previous) = catalog.insert(builtin.call_index(), name.clone()) {
+                panic!(
+                    "builtin call index 0x{:04X} is claimed by both {previous} and {name}",
+                    builtin.call_index()
+                );
+            }
+        }
+    }
+    catalog
+}
+
+fn program_required_capabilities(
+    program: &vm::Program,
+    namespaced: &std::collections::BTreeMap<u16, String>,
+) -> Vec<u16> {
+    let mut required = std::collections::BTreeSet::new();
+    let mut ip = 0usize;
+    while let Some(&raw) = program.code.get(ip) {
+        let opcode = vm::OpCode::try_from(raw)
+            .unwrap_or_else(|_| panic!("invalid opcode {raw} at program ip {ip}"));
+        let end = ip
+            .checked_add(1 + opcode.operand_len())
+            .unwrap_or_else(|| panic!("opcode operand overflows at program ip {ip}"));
+        assert!(
+            end <= program.code.len(),
+            "opcode operand exceeds program at ip {ip}"
+        );
+        if matches!(opcode, vm::OpCode::Call) {
+            let index = u16::from_le_bytes(
+                program.code[ip + 1..ip + 3]
+                    .try_into()
+                    .expect("Call immediate is two bytes"),
+            );
+            if namespaced.contains_key(&index) {
+                required.insert(index);
+            }
+        }
+        ip = end;
+    }
+    for prototype in &program.callable_prototypes {
+        if let vm::CallableTarget::HostImport(index) = prototype.target {
+            if namespaced.contains_key(&index) {
+                required.insert(index);
+            }
+        }
+    }
+    required.into_iter().collect()
+}
+
+fn capability_refs(
+    indices: &[u16],
+    namespaced: &std::collections::BTreeMap<u16, String>,
+) -> Vec<serde_json::Value> {
+    indices
+        .iter()
+        .map(|index| {
+            serde_json::json!({
+                "index": index,
+                "hex": format!("0x{index:04X}"),
+                "canonical": namespaced.get(index),
+            })
+        })
+        .collect()
+}
+
+/// Capability grants this probe already carried before capability derivation.
+const PROBE_BASELINE_GRANTS: &[&str] = &["math::floor", "math::copysign"];
+/// Named grants derived from the compiled program and the builtin namespace
+/// table. Each entry must resolve to exactly this variant and call index; it is
+/// only granted when the program actually requires that index.
+const PROBE_VERIFIED_GRANTS: &[(&str, vm::BuiltinFunction)] = &[
+    ("bytes::from_utf8", vm::BuiltinFunction::BytesFromUtf8),
+    ("math::trunc", vm::BuiltinFunction::MathTrunc),
+    ("math::is_finite", vm::BuiltinFunction::MathIsFinite),
+    ("math::powf", vm::BuiltinFunction::MathPowF),
+];
+
 fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static str) -> vm::Vm {
     let catalog = pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog();
     let issued = vm::compile_source_with_flavor_and_options_with_capture_certification(
@@ -564,9 +653,71 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
             .install_from_catalog(&mut registry, &catalog)
             .unwrap();
     }
-    for name in ["math::floor", "math::copysign"] {
+    for name in PROBE_BASELINE_GRANTS {
         registry.allow_builtin(name).unwrap();
     }
+    // Derive the host capabilities from the compiled program instead of from
+    // the error the binder happens to report first. Core language builtins need
+    // no grant, and imports installed from the modules above are registered
+    // host imports whose indices live outside the ordinary-builtin block, so
+    // intersecting the program's Call/HostImport indices with the namespaced
+    // builtin table excludes both. Only what remains and resolves uniquely is
+    // eligible; anything else is a real gap and fails loudly.
+    let namespaced = namespaced_capability_catalog();
+    let required = program_required_capabilities(machine.program(), &namespaced);
+    let mut granted: Vec<u16> = PROBE_BASELINE_GRANTS
+        .iter()
+        .map(|&name| {
+            vm::BuiltinFunction::from_namespaced_name(name)
+                .unwrap_or_else(|| panic!("unknown namespaced builtin {name}"))
+                .call_index()
+        })
+        .collect();
+    let baseline_missing: Vec<u16> = required
+        .iter()
+        .copied()
+        .filter(|index| !granted.contains(index))
+        .collect();
+    let mut verified_granted = Vec::new();
+    for &(name, builtin) in PROBE_VERIFIED_GRANTS {
+        assert_eq!(
+            vm::BuiltinFunction::from_namespaced_name(name),
+            Some(builtin),
+            "{name} must resolve to {builtin:?}"
+        );
+        assert_eq!(
+            namespaced.get(&builtin.call_index()).map(String::as_str),
+            Some(name),
+            "index 0x{:04X} of {name} must be claimed by exactly this member",
+            builtin.call_index()
+        );
+        if required.contains(&builtin.call_index()) && !granted.contains(&builtin.call_index()) {
+            registry.allow_builtin(name).unwrap();
+            granted.push(builtin.call_index());
+            verified_granted.push(builtin.call_index());
+        }
+    }
+    let uncovered: Vec<u16> = required
+        .iter()
+        .copied()
+        .filter(|index| !granted.contains(index))
+        .collect();
+    eprintln!(
+        "DUPLICATE109_CAPABILITIES {}",
+        serde_json::json!({
+            "required": capability_refs(&required, &namespaced),
+            "baseline_missing": capability_refs(&baseline_missing, &namespaced),
+            "verified_grants": capability_refs(&verified_granted, &namespaced),
+            "uncovered": capability_refs(&uncovered, &namespaced),
+        })
+    );
+    assert!(
+        uncovered.is_empty(),
+        "unexpected explicit host capability gap: {}",
+        serde_json::json!({
+            "uncovered": capability_refs(&uncovered, &namespaced),
+        })
+    );
     registry.bind_vm_cached(&mut machine).unwrap();
     machine.set_fuel(10_000_000);
     machine
@@ -577,7 +728,7 @@ fn managed(source: &str, observer: &'static RootsObserver) {
     std::thread::Builder::new().stack_size(33_554_432).spawn(move || {
         let mut machine=probe_vm(&source,observer,"duplicate109-roots");
         let status=machine.run();
-        eprintln!("DUPLICATE109_MANAGED_VM source={source:?} status={status:?} stack={:?}",machine.stack());
+        eprintln!("DUPLICATE109_MANAGED_VM source={source:?} status={status:?} yield={:?} fuel={:?} ip={} code_len={} at_ip=0x{:02X} stack={:?}",machine.last_yield_reason(),machine.get_fuel(),machine.ip(),machine.program().code.len(),machine.program().code.get(machine.ip()).copied().unwrap_or(0),machine.stack());
         assert_eq!(status.unwrap(),vm::VmStatus::Halted);
         assert_eq!((machine.aot_exec_count(),machine.jit_native_exec_count()),(0,0));
         let stack=machine.stack();
