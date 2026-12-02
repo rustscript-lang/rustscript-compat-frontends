@@ -12415,18 +12415,16 @@ fn p7_roots_category_neg_inf_refusal_interpreter() {
     );
 }
 
-/// Structural contract for the collector's phase-1 active-state fast path.
+/// Structural contract for the collector's phase-1 exact state decode.
 ///
 /// The certified current IR must keep exactly one `ROW_STATE` read bound into
 /// the pre-existing Number scratch `rdn`, then bind the Int state slot through
-/// `IfElse(Eq(<normalized scratch>, Float(2.0)), Int(2), decode_int(<rdn>))`.
+/// `decode_int(<rdn>)` before testing the decoded state.
 /// The adjacent `<= STATE_RETIRED` domain guard, the `st == STATE_ACTIVE`
 /// clear of mark and gray-link, and the row/page/scanned-slot cursors stay
-/// unchanged. No guest execution: GREEN constructs a VM but never runs it.
-/// An unconditional decode fails this contract with a message that shows the
-/// actual slot and expression.
+/// unchanged. The test constructs a certified VM but does not run it.
 #[test]
-fn p7_phase1_active_state_fastpath_program_structure() {
+fn p7_phase1_exact_state_decode_program_structure() {
     struct Tap;
     impl vm::SourcePlugin for Tap {
         fn descriptor(&self) -> vm::SourceFrontendDescriptor {
@@ -12629,42 +12627,12 @@ fn p7_phase1_active_state_fastpath_program_structure() {
                 *st_slot, st,
                 "the producer writes the state slot the domain guard checks"
             );
-            let E::IfElse {
-                condition,
-                then_expr,
-                else_expr,
-            } = producer
-            else {
-                panic!(
-                    "phase-1 ROW_STATE must be the exact active-state conditional \
-                     IfElse(Eq(<normalized rdn>, 2.0), Int(2), decode_int(<rdn>)); slot {st} \
-                     still holds the unconditional shape {producer:?}"
-                )
-            };
-            let E::Eq(condition_left, condition_right) = condition.as_ref() else {
-                panic!(
-                    "the active-state condition compares the state scratch with the exact \
-                     active value, got {condition:?}"
-                )
-            };
-            assert!(
-                matches!(condition_right.as_ref(), E::Float(value) if *value == 2.0),
-                "the active-state condition compares Float(2.0) (STATE_ACTIVE), got \
-                 {condition_right:?}"
-            );
-            assert!(
-                matches!(then_expr.as_ref(), E::Int(2)),
-                "the exact active branch yields Int(2), got {then_expr:?}"
-            );
-            let Some(fallback) = decode_arg(else_expr, decode) else {
-                panic!("the non-active fallback keeps the original decoder call, got {else_expr:?}")
-            };
-            let rdn = scratch_slot(condition_left)
-                .filter(|slot| scratch_slot(fallback) == Some(*slot))
+            let rdn = decode_arg(producer, decode)
+                .and_then(scratch_slot)
                 .unwrap_or_else(|| {
                     panic!(
-                        "the active-state comparison and the decoder fallback must name one \
-                         existing Number scratch, got {condition_left:?} and {fallback:?}"
+                        "phase-1 ROW_STATE must unconditionally decode the Number scratch \
+                         into slot {st}, got {producer:?}"
                     )
                 });
             let scratch_at = producer_at
@@ -12714,9 +12682,7 @@ fn p7_phase1_active_state_fastpath_program_structure() {
                 declared(st, &T::Int),
                 "the state slot {st} stays the Int local"
             );
-            // Exactly one row-state read inside the phase-1 loop body. The
-            // later free-slot sweep keeps the original decoder for the
-            // non-Float2 fallback and is outside this contract.
+            // Exactly one row-state read inside the phase-1 loop body.
             let phase1_reads = list
                 .iter()
                 .filter(|stmt| {

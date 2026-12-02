@@ -5274,14 +5274,7 @@ pub(crate) fn append_heap_collect(
                     Stmt::Assign {
                         kind: vm::AssignmentKind::Set,
                         index: st,
-                        expr: Expr::IfElse {
-                            condition: Box::new(Expr::Eq(
-                                Box::new(Expr::Var(rdn)),
-                                Box::new(Expr::Float(layout::STATE_ACTIVE as f64)),
-                            )),
-                            then_expr: Box::new(Expr::Int(layout::STATE_ACTIVE)),
-                            else_expr: Box::new(decode_int_call(decode, Expr::Var(rdn))),
-                        },
+                        expr: decode_int_call(decode, Expr::Var(rdn)),
                         line,
                     },
                     assert_stmt(
@@ -6462,14 +6455,7 @@ pub(crate) fn append_heap_collect(
                     Stmt::Assign {
                         kind: vm::AssignmentKind::Set,
                         index: st,
-                        expr: Expr::IfElse {
-                            condition: Box::new(Expr::Eq(
-                                Box::new(Expr::Var(rdn)),
-                                Box::new(Expr::Float(layout::STATE_ACTIVE as f64)),
-                            )),
-                            then_expr: Box::new(Expr::Int(layout::STATE_ACTIVE)),
-                            else_expr: Box::new(decode_int_call(decode, Expr::Var(rdn))),
-                        },
+                        expr: decode_int_call(decode, Expr::Var(rdn)),
                         line,
                     },
                     Stmt::Assign {
