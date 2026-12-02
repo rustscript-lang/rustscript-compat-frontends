@@ -1,3 +1,12 @@
+//! JavaScript and strict Lua frontends for `pd-vm`.
+//!
+//! To execute or resume a bound strict Lua VM, use
+//! [`LuaCollection::run_vm`](crate::LuaCollection::run_vm), with or without a
+//! debugger. Sealed finalizer dispatch saves the scheduler threshold. This
+//! boundary restores it on a VM error or an invoke-only halt; fuel yields and
+//! host waits leave the bracket open for resumption. Calling Core's
+//! `Vm::run` or `Vm::run_with_debugger` directly bypasses that terminal cleanup.
+
 mod javascript;
 mod js_namespace;
 #[path = "frontends/lua/mod.rs"]

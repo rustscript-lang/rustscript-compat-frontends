@@ -109,6 +109,40 @@ fn weak_cycle_file() -> PathBuf {
         .join("tests/fixtures/luajit/file-entry-weak-self-cycle.lua")
 }
 
+#[test]
+fn finalizer_bracket_preserves_frozen_strict_vmbc() {
+    let scratch = Scratch::new();
+    let artifact = scratch.0.join("frozen.vmbc");
+    let manifest = include_str!("../fixtures/luajit/finalizer-bracket-vmbc.sha256");
+    let mut seen = std::collections::BTreeSet::new();
+    for line in manifest.lines().filter(|line| !line.starts_with('#')) {
+        let (expected, source) = line.split_once("  ").expect("SHA-256 manifest row");
+        assert!(seen.insert(source), "duplicate fixture {source}");
+        let emitted = Command::new(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .arg("--emit-vmbc")
+            .arg(&artifact)
+            .arg(source)
+            .output()
+            .unwrap();
+        assert!(
+            emitted.status.success(),
+            "{source}: {}",
+            String::from_utf8_lossy(&emitted.stderr)
+        );
+        let digest = Command::new("sha256sum").arg(&artifact).output().unwrap();
+        assert!(digest.status.success(), "sha256sum: {:?}", digest.stderr);
+        let stdout = std::str::from_utf8(&digest.stdout).unwrap();
+        assert_eq!(
+            stdout.split_whitespace().next(),
+            Some(expected),
+            "{source}: full VMBC digest"
+        );
+        fs::remove_file(&artifact).unwrap();
+    }
+    assert_eq!(seen.len(), 47, "the entire admitted baseline stays frozen");
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

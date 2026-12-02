@@ -7,10 +7,10 @@ use heap::{GuestClass, HeapError, HeapLimits, LuaHeap, TableRef, UserdataRef};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use vm::{
-    CallOutcome, CallReturn, CallableKind, CallableTarget, CallableValue, HostApiBuilder,
+    CallOutcome, CallReturn, CallableKind, CallableTarget, CallableValue, Debugger, HostApiBuilder,
     HostApiCatalog, HostContext, HostFunctionRegistry, HostFunctionSchema, HostImportSchema,
     HostOwnedFunction, HostParamSchema, HostTypeSchema, OpCode, OwnedHostCall, ResourceHandle,
-    ResourceTypeSchema, TypeSchema, Value, Vm, VmError,
+    ResourceTypeSchema, TypeSchema, Value, Vm, VmError, VmStatus,
 };
 
 pub(crate) const ROOT_LIMIT: u32 = 16;
@@ -21,6 +21,24 @@ pub(crate) const USERDATA_LOCAL_LIMIT: u32 = 80;
 pub enum Collection {
     Enabled,
     Disabled,
+}
+
+impl Collection {
+    /// Execute or resume an already bound Compat VM. The selected collection
+    /// mode remains the one installed on the VM (or its lazy default).
+    ///
+    /// Embedders must use this boundary, rather than calling Core directly,
+    /// for sealed Lua finalizers to be unwound on errors and invoke-only Halt.
+    pub fn run_vm(vm: &mut Vm, debugger: Option<&mut Debugger>) -> Result<VmStatus, VmError> {
+        let outcome = match debugger {
+            Some(debugger) => vm.run_with_debugger(debugger),
+            None => vm.run(),
+        };
+        if matches!(outcome, Err(_) | Ok(VmStatus::Halted)) {
+            heap::scheduler_restore_finalizer(&mut vm.host_context());
+        }
+        outcome
+    }
 }
 
 /// Immutable catalog shared by strict planning and exact runtime registration.
@@ -1734,8 +1752,9 @@ fn issue_rooted_finalizer(vm: &mut Vm, id: &Value) -> Result<Arc<CallableValue>,
             "dispatch requires the sealed finalizer result consumer",
         ));
     };
-    vm.host_context()
-        .scope_state_mut::<RuntimeState>()
+    let mut host = vm.host_context();
+    enter_finalizer_callback(&mut host)?;
+    host.scope_state_mut::<RuntimeState>()
         .expect("dispatch requires an installed owner")
         .finalizer = state;
     if let FinalizerState::CompletionIssued { site, .. } = state
@@ -1841,8 +1860,9 @@ fn issue_fresh_finalizer_dispatch(
             "fresh dispatch requires the recorded second issuance site",
         ));
     }
-    vm.host_context()
-        .scope_state_mut::<RuntimeState>()
+    let mut host = vm.host_context();
+    enter_finalizer_callback(&mut host)?;
+    host.scope_state_mut::<RuntimeState>()
         .expect("dispatch requires an installed owner")
         .finalizer = FinalizerState::FreshDispatchIssued {
         local: site.local,
@@ -3261,6 +3281,7 @@ fn complete_rooted_finalizer(vm: &mut Vm, id: &Value, result: &Value) -> Result<
     }
     let mut host = vm.host_context();
     check_rooted_finalizer(&host, id, publication, action, frame)?;
+    leave_finalizer_callback(&mut host)?;
     // Completion alone leaves the roots and open token untouched. Only a
     // certified retirement continuation retains the original frame authority.
     host.scope_state_mut::<RuntimeState>()
@@ -3332,6 +3353,7 @@ fn complete_fresh_rooted_finalizer(
     if heap::typed_userdata_closed(&host, publication.raw()).map_err(heap_fault)? {
         return Err(fault("fresh completion requires the open typed token"));
     }
+    leave_finalizer_callback(&mut host)?;
     host.scope_state_mut::<RuntimeState>()
         .expect("completion requires an installed owner")
         .finalizer = FinalizerState::FreshCompleted {
@@ -4668,42 +4690,16 @@ pub(crate) fn collectgarbage_option(
     }
 }
 
-/// Scheduler finalizer-callback brackets. The finalizer driver calls both on
-/// normal return and on a throw; `restart` inside the callback is visible to
-/// a step in that callback, and `pause`/`stepmul` writes persist.
+/// Called after all issuance checks, before publishing the dispatch state.
 pub(crate) fn enter_finalizer_callback(host: &mut HostContext<'_>) -> Result<(), VmError> {
     heap::scheduler_enter_finalizer(host).map_err(heap_fault)
 }
 
 pub(crate) fn leave_finalizer_callback(host: &mut HostContext<'_>) -> Result<(), VmError> {
-    heap::scheduler_leave_finalizer(host).map_err(heap_fault)
-}
-
-/// Runs one real Lua finalizer callback behind the scheduler bracket.
-///
-/// The callback is entered before the call and the saved threshold is
-/// restored on both a normal return and an error, so no caller can forget to
-/// leave the bracket on the throw path. Kept for the future finalizer driver;
-/// finalizer-driven arms are out of scope in this slice, so the production
-/// build does not call it yet.
-#[allow(dead_code)]
-pub(crate) fn run_finalizer_callback(
-    vm: &mut Vm,
-    callable: Value,
-    args: &[Value],
-) -> Result<Value, VmError> {
-    {
-        let mut host = vm.host_context();
-        enter_finalizer_callback(&mut host)?;
+    if !heap::scheduler_restore_finalizer(host) {
+        return Err(fault("finalizer callback scope is not open"));
     }
-    let outcome = vm.invoke_callable(callable, args);
-    let restored = {
-        let mut host = vm.host_context();
-        leave_finalizer_callback(&mut host)
-    };
-    let value = outcome?;
-    restored?;
-    Ok(value)
+    Ok(())
 }
 
 /// Decodes the exactly proven source-step root packet with the same read-only

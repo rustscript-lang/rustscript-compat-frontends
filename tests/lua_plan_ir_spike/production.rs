@@ -3093,6 +3093,204 @@ fn strict_scheduler_auto_pulse_bounded_by_the_safepoint_preflight() {
     );
 }
 
+#[test]
+fn strict_source_finalizer_bracket_reaches_the_callback() {
+    use vm::{HostParamPassing, HostTypeSchema, ValueType};
+
+    fn assert_import(
+        program: &vm::Program,
+        index: usize,
+        name: &str,
+        params: &[(&str, HostTypeSchema)],
+        result: (ValueType, HostTypeSchema),
+    ) {
+        let import = &program.imports[index];
+        let schema = program.host_import_schemas()[index].as_ref().unwrap();
+        assert_eq!(
+            (
+                import.name.as_str(),
+                usize::from(import.arity),
+                import.return_type
+            ),
+            (name, params.len(), result.0)
+        );
+        assert_eq!(schema.name, name);
+        assert_eq!(schema.return_type, result.1);
+        assert_eq!(schema.fingerprint.as_u64(), 0x4d4e_d1ac_8a4d_eade);
+        assert_eq!(
+            schema
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), p.schema.clone(), p.passing))
+                .collect::<Vec<_>>(),
+            params
+                .iter()
+                .map(|(name, ty)| (*name, ty.clone(), HostParamPassing::Value))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    for (file, completes) in [
+        ("finalizer-invoke.lua", false),
+        ("finalizer-complete.lua", true),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/luajit/strict-userdata")
+            .join(file);
+        let compiled =
+            vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+                .unwrap();
+        let program = compiled.program.with_local_count(compiled.locals);
+        // These are the existing issue/completion imports, not new bracket imports.
+        assert_eq!(program.imports.len(), if completes { 10 } else { 9 });
+        assert_import(
+            &program,
+            8,
+            "lua_internal::issue_rooted_finalizer",
+            &[("id", HostTypeSchema::Float)],
+            (
+                ValueType::Callable,
+                HostTypeSchema::Callable {
+                    params: vec![HostTypeSchema::Float],
+                    result: Box::new(HostTypeSchema::Bytes),
+                },
+            ),
+        );
+        if completes {
+            assert_import(
+                &program,
+                9,
+                "lua_internal::complete_rooted_finalizer",
+                &[
+                    ("id", HostTypeSchema::Float),
+                    ("result", HostTypeSchema::Bytes),
+                ],
+                (ValueType::Null, HostTypeSchema::Null),
+            );
+        }
+        let entry = program.script_functions[0].entry_ip as usize;
+        let callable_slot = usize::from(program.root_callable_bindings[0].local_slot);
+        let param_slot = usize::from(program.callable_prototypes[0].parameter_slots[0]);
+        let mut guest = vm::Vm::new_with_jit_config(
+            program.clone(),
+            vm::JitConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut guest).unwrap();
+        guest.set_fuel_check_interval(1).unwrap();
+        guest.set_fuel(1);
+        let state = |guest: &mut vm::Vm| {
+            crate::heap::with_heap(&mut guest.host_context(), |heap| {
+                Ok((
+                    heap.scheduler_state().threshold,
+                    heap.scheduler_finalizer_open(),
+                ))
+            })
+            .unwrap()
+        };
+        let mut handed_off = None;
+        let mut published = false;
+        let mut staged = false;
+        for _ in 0..256 {
+            assert_eq!(
+                crate::host_owner::Collection::run_vm(&mut guest, None).unwrap(),
+                VmStatus::Yielded
+            );
+            assert_eq!(guest.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
+            if let Some((action, _)) = crate::host_owner::finalizer_handoff(&guest.host_context()) {
+                let vm::Value::Callable(issued) = &guest.locals()[callable_slot] else {
+                    panic!("root callable")
+                };
+                let issued = std::sync::Arc::clone(issued);
+                handed_off = Some((
+                    action.userdata,
+                    guest.locals().len(),
+                    issued,
+                    state(&mut guest).0,
+                ));
+            } else if let Some((_, _, issued, _)) = &handed_off {
+                staged |= matches!(guest.stack(), [vm::Value::Callable(callable), vm::Value::Float(id)]
+                    if *id == 0.0 && std::sync::Arc::ptr_eq(issued, callable));
+            } else if guest
+                .host_context()
+                .scope_state::<crate::heap::LuaHeap>()
+                .is_some()
+            {
+                published |=
+                    crate::heap::pending_finalizer_published_count(&mut guest.host_context())
+                        .unwrap()
+                        == 1;
+            }
+            if guest.ip() == entry && guest.call_depth() == 1 {
+                break;
+            }
+            guest.recharge_fuel(1).unwrap();
+        }
+        assert_eq!((guest.ip(), guest.call_depth()), (entry, 1));
+        let (userdata, root_width, _, outer) =
+            handed_off.expect("the callback must follow a real handoff");
+        assert!(published && staged);
+        assert_eq!(
+            guest.locals()[root_width + param_slot],
+            vm::Value::Float(0.0)
+        );
+        assert_eq!(
+            crate::host_owner::userdata_local_tokens(&guest.host_context())[&0],
+            userdata
+        );
+        assert!(crate::host_owner::finalizer_handoff(&guest.host_context()).is_none());
+        assert_eq!(
+            state(&mut guest),
+            (crate::heap::LJ_MAX_MEM, true),
+            "strict source callback threshold"
+        );
+
+        let mut completed_before_halt = false;
+        let mut halted = false;
+        for _ in 0..256 {
+            guest.recharge_fuel(1).unwrap();
+            match crate::host_owner::Collection::run_vm(&mut guest, None).unwrap() {
+                VmStatus::Halted => {
+                    halted = true;
+                    break;
+                }
+                VmStatus::Yielded => {
+                    assert_eq!(guest.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
+                    if crate::host_owner::finalizer_completion_state(&guest.host_context())
+                        == Some("Completed")
+                    {
+                        completed_before_halt = true;
+                        assert_eq!(state(&mut guest), (outer, false));
+                    } else {
+                        assert_eq!(state(&mut guest), (crate::heap::LJ_MAX_MEM, true));
+                    }
+                }
+                status => panic!("unexpected {status:?}"),
+            }
+        }
+        assert!(halted);
+        assert!(guest.stack().is_empty());
+        assert_eq!(completed_before_halt, completes);
+        assert_eq!(state(&mut guest), (outer, false));
+
+        let mut disabled = vm::Vm::new(program);
+        registry.bind_vm_cached(&mut disabled).unwrap();
+        crate::host_owner::install(&mut disabled, crate::host_owner::Collection::Disabled).unwrap();
+        let refused = crate::host_owner::Collection::run_vm(&mut disabled, None).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("finalizer collection is disabled"),
+            "{refused:?}"
+        );
+        assert!(!state(&mut disabled).1);
+    }
+}
+
 /// The strict source form of the scheduler options reaches the same engine as
 /// the owner helper: a real `.lua` file spells `collectgarbage('stop')`,
 /// `('restart')`, `('setpause', n)`, `('setstepmul', n)`, `('isrunning')`,

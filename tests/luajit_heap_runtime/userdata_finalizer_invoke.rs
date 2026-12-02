@@ -260,7 +260,11 @@ pub(super) fn bind(program: Program) -> Vm {
 
 pub(super) fn pause(vm: &mut Vm, ip: usize, depth: usize) {
     for _ in 0..256 {
-        assert_eq!(vm.run().unwrap(), VmStatus::Yielded, "target IP {ip:#x}");
+        assert_eq!(
+            host_owner::Collection::run_vm(vm, None).unwrap(),
+            VmStatus::Yielded,
+            "target IP {ip:#x}"
+        );
         assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
         if vm.ip() == ip {
             assert_eq!(vm.call_depth(), depth);

@@ -1381,8 +1381,8 @@ pub struct LuaHeap {
     /// A finished mark whose close-plus-Owners interval has not run yet.
     /// The interval cannot be split, so it is admitted as one unit.
     scheduler_close: Option<MarkSnapshot>,
-    /// Thresholds saved by finalizer callbacks currently on the stack.
-    scheduler_finalizer_saved: Vec<u64>,
+    /// Outer threshold of the single certified finalizer dispatch, if open.
+    scheduler_finalizer_saved: Option<u64>,
     /// True once the currently saved mark accepted its borrowed root batch.
     scheduler_batch_committed: bool,
     /// Bytes this scheduler cycle has freed through edge release. Completion
@@ -2201,7 +2201,7 @@ impl LuaHeap {
             sweep_tail: None,
             scheduler: SchedulerState::fresh(),
             scheduler_close: None,
-            scheduler_finalizer_saved: Vec::new(),
+            scheduler_finalizer_saved: None,
             scheduler_batch_committed: false,
             scheduler_released_bytes: 0,
             scheduler_cycle_open: false,
@@ -4730,10 +4730,12 @@ impl LuaHeap {
         self.scheduler.logical_total = total;
     }
 
-    /// Automatic due test: not stopped and `total >= threshold`, the same
-    /// expiry `lj_gc.h` performs.
+    /// Automatic due test: the finalizer bracket must be closed, then the
+    /// `lj_gc.h` expiry applies (not stopped and `total >= threshold`).
     pub(crate) fn scheduler_due(&self) -> bool {
-        !self.scheduler.stopped() && self.logical_bytes() >= self.scheduler.threshold
+        !self.scheduler_finalizer_open()
+            && !self.scheduler.stopped()
+            && self.logical_bytes() >= self.scheduler.threshold
     }
 
     /// Guest `step` re-entry test: not stopped and `total >= threshold`.
@@ -4894,24 +4896,30 @@ impl LuaHeap {
         self.scheduler.logical_total = total;
     }
 
-    /// A finalizer callback saves the outer threshold and stops the scheduler.
-    pub(crate) fn scheduler_enter_finalizer(&mut self) {
-        self.scheduler_finalizer_saved
-            .push(self.scheduler.threshold);
-        self.scheduler.threshold = LJ_MAX_MEM;
-        self.scheduler.logical_total = self.logical_bytes();
+    pub(crate) fn scheduler_finalizer_open(&self) -> bool {
+        self.scheduler_finalizer_saved.is_some()
     }
 
-    /// Restores the saved outer threshold on normal return and on a throw.
-    /// `pause` and `stepmul` written inside the callback are left in place.
-    pub(crate) fn scheduler_leave_finalizer(&mut self) -> Result<(), HeapError> {
-        let saved = self
-            .scheduler_finalizer_saved
-            .pop()
-            .ok_or_else(|| HeapError::Scope("finalizer callback scope is not open".to_string()))?;
-        self.scheduler.threshold = saved;
-        self.scheduler.logical_total = self.logical_bytes();
+    /// A finalizer callback saves the outer threshold and stops the scheduler.
+    pub(crate) fn scheduler_enter_finalizer(&mut self) -> Result<(), HeapError> {
+        if self.scheduler_finalizer_open() {
+            return Err(HeapError::Scope(
+                "finalizer callback scope is already open".into(),
+            ));
+        }
+        self.scheduler_finalizer_saved = Some(self.scheduler.threshold);
+        self.scheduler.threshold = LJ_MAX_MEM;
         Ok(())
+    }
+
+    /// Restores only the saved outer threshold. Explicit scheduler writes
+    /// inside the callback keep their ordinary effects on the other fields.
+    pub(crate) fn scheduler_restore_finalizer(&mut self) -> bool {
+        let Some(saved) = self.scheduler_finalizer_saved.take() else {
+            return false;
+        };
+        self.scheduler.threshold = saved;
+        true
     }
 
     /// True while this top-frame slot can receive one automatic empty table.
