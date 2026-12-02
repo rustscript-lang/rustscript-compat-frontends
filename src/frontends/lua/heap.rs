@@ -394,6 +394,9 @@ pub fn publish(host: &mut HostContext) -> Result<Value, HeapError> {
 
 /// Allocates a table, publishes its token, and issues the guest array.
 ///
+/// Over an ordinary parked sweep, the allocation commits as an unmarked late
+/// table without resuming the tail. A private finalizer tail refuses it.
+///
 /// The returned array is the only guest table value for that slot. The token
 /// stays on the existing host boundary and is not the guest identity.
 pub fn publish_guest(host: &mut HostContext) -> Result<Value, HeapError> {

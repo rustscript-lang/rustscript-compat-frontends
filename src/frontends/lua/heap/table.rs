@@ -118,7 +118,8 @@ pub enum HeapError {
     MarkDenied,
     /// A mark is already active, so a second start or private collect cannot run.
     MarkActive,
-    /// A published sweep tail is still stored, so this mutation or collect cannot run.
+    /// The saved sweep tail does not admit this operation. Ordinary table
+    /// allocation can proceed over an ordinary tail, but not a finalizer tail.
     SweepPending,
     /// No heap is installed, or no published sweep tail can accept this resume.
     SweepDenied,
@@ -4661,6 +4662,25 @@ impl LuaHeap {
         self.free_list.len()
     }
 
+    /// Physical reservation state, the next free slot, and committed late count.
+    #[cfg(test)]
+    pub(crate) fn late_rollback_state(
+        &self,
+        index: u32,
+    ) -> ((bool, u32, bool, bool), Option<u32>, u32) {
+        let slot = &self.slots[index as usize];
+        (
+            (
+                matches!(slot.state, SlotState::Free),
+                slot.generation,
+                slot.carrier.is_some(),
+                slot.token.is_some(),
+            ),
+            self.free_list.last().copied(),
+            self.sweep_tail.as_ref().expect("saved tail").late_nodes(),
+        )
+    }
+
     /// The current scheduler record. A copy; reads no graph.
     pub(crate) fn scheduler_state(&self) -> SchedulerState {
         self.scheduler
@@ -6164,14 +6184,13 @@ impl LuaHeap {
 
     /// True when the saved tail will release this exact issued table.
     ///
-    /// The tail's own dead list is the single authority: only the unreleased
-    /// suffix can still be condemned, and a released slot is already stale
-    /// through the ordinary identity check. The slot's live generation is
-    /// validated with the same [`Self::slot_matches`] rule every typed handle
-    /// uses, so a reused slot carrying a later holder's new generation, or a
-    /// table allocated after publication and therefore absent from the suffix,
-    /// is never a match. This reads one slot record per entry, not a slot-vector
-    /// scan, and keeps no second list.
+    /// Release walks slot indices without checking generation. The saved
+    /// cursor excludes the released prefix, and only released slots can be
+    /// reused from the free list. Newly grown indices are absent from the dead
+    /// list. Roots restarts its own cursor, but has no Release suffix.
+    /// [`Self::slot_matches`] validates the queried handle's live identity; it
+    /// does not protect a replacement slot from the release walk. This checks
+    /// at most one slot record and keeps no second dead list.
     pub(crate) fn saved_tail_releases(&self, table: TableRef) -> bool {
         let Some(tail) = self.sweep_tail.as_ref() else {
             return false;

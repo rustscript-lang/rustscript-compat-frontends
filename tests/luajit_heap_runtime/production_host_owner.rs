@@ -6510,6 +6510,10 @@ fn scheduler_late_allocation_survives_a_parked_tail() {
     let vm = &mut fixture.vm;
     assert_eq!(rooted.slot(), fixture.first_dead.slot());
     assert_ne!(rooted.generation(), fixture.first_dead.generation());
+    assert!(
+        !saved_tail_releases(vm, fixture.first_dead),
+        "the original generation stays outside the suffix after reuse"
+    );
     assert!(!saved_tail_releases(vm, rooted));
     assert!(packet_admitted(vm, &[rooted]).is_ok());
     let raw = heap::with_heap(&mut vm.host_context(), |heap| heap.published_token(rooted))
@@ -6581,6 +6585,117 @@ fn scheduler_late_allocation_control_without_a_tail() {
     assert!(weak_orphan_present(&mut fixture.vm));
     assert_eq!(heap_stats(&mut fixture.vm).collections, 0);
     fixture.collect_and_check(&value, rooted, unrooted);
+}
+
+#[test]
+fn scheduler_late_allocation_rolls_back_a_full_resource_table() {
+    let mut fixture = before_ordinary_allocations(true);
+    let vm = &mut fixture.vm;
+    assert!(matches!(resume_tail(vm, 1), PublishedResume::Paused));
+    let slot = fixture.first_dead.slot();
+    let generation = fixture.first_dead.generation() + 1;
+    let quota = vm::resource::handle::DEFAULT_MAX_RESOURCES;
+    fill_resource_table(&mut vm.host_context(), quota);
+    let rollback_state = |vm: &mut Vm| {
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            Ok(heap.late_rollback_state(slot))
+        })
+        .expect("late reservation state")
+    };
+    let (before_slot, before_free, before_late) = rollback_state(vm);
+    assert_eq!(before_slot, (true, generation, false, false));
+    assert_eq!(before_free, Some(slot), "new_table will reuse this slot");
+    let before = tail_contract(vm);
+    let progress = safepoint_progress(vm);
+    let dest = vm.locals()[8].clone();
+    let stack = vm.stack().to_vec();
+
+    vm.set_fuel(1_000);
+    assert_host_error(vm, "resource_limit_exceeded");
+
+    let (after_slot, after_free, after_late) = rollback_state(vm);
+    assert_eq!(
+        after_slot,
+        (true, generation + 1, false, false),
+        "rollback frees the reservation, advances its generation and drops carrier and token"
+    );
+    assert_eq!(
+        after_free, before_free,
+        "rollback restores the free-list top"
+    );
+    assert_eq!(
+        after_late, before_late,
+        "a failed registration commits no late node"
+    );
+    assert_eq!(vm.host_context().resource_count(), quota);
+    assert_eq!(tail_contract(vm), before);
+    assert_eq!(safepoint_progress(vm), progress);
+    assert_eq!(vm.locals()[8], dest);
+    assert_eq!(vm.stack(), stack.as_slice());
+    assert!(saved_tail_releases(vm, fixture.orphan));
+}
+
+#[test]
+fn scheduler_late_allocation_inside_a_parked_collect() {
+    let mut fixture = before_ordinary_allocations(true);
+    assert!(matches!(
+        resume_tail(&mut fixture.vm, 1),
+        PublishedResume::Paused
+    ));
+    let (value, rooted, unrooted) = fixture.allocate();
+    let vm = &mut fixture.vm;
+    let (tail, stats, _, frame) = tail_contract(vm);
+    assert_eq!(
+        tail.expect("collect starts over the original tail").cursor,
+        1
+    );
+    assert_eq!(rooted.slot(), fixture.first_dead.slot());
+    assert_ne!(rooted.generation(), fixture.first_dead.generation());
+    assert!(saved_tail_releases(vm, fixture.orphan));
+    assert!(table_alive(vm, fixture.orphan));
+    assert!(table_alive(vm, unrooted));
+    let meter = heap::copy_scan_meter(&mut vm.host_context()).expect("meter before collect");
+    assert_eq!(meter.weak_values_cleared, 2);
+    let token = |vm: &mut Vm, table| {
+        let raw = heap::with_heap(&mut vm.host_context(), |heap| heap.published_token(table))
+            .expect("issued table token");
+        ResourceHandle::from_raw(raw).expect("valid Core handle")
+    };
+    let rooted_token = token(vm, rooted);
+    let unrooted_token = token(vm, unrooted);
+
+    // Resume the same VM into one production Collect, with the rooted late
+    // carrier in its packet and the other late carrier only in a VM local.
+    vm.set_fuel(1_000);
+    assert_eq!(
+        vm.run().expect("collect with the late root"),
+        VmStatus::Halted
+    );
+
+    let (after_tail, after_stats, _, after_frame) = tail_contract(vm);
+    assert_eq!(after_stats.collections, stats.collections + 2);
+    assert_eq!((after_stats.last_marked, after_stats.live_nodes), (5, 5));
+    assert_eq!(after_tail, None);
+    assert_eq!(after_frame, frame);
+    assert_eq!(table_of_value(vm, &value), rooted);
+    assert_eq!(token(vm, rooted), rooted_token);
+    assert!(table_alive(vm, fixture.kept));
+    assert!(!table_alive(vm, unrooted));
+    assert!(!table_alive(vm, fixture.orphan));
+    assert!(!weak_orphan_present(vm));
+    let mut host = vm.host_context();
+    let after_meter = heap::copy_scan_meter(&mut host).expect("meter after collect");
+    assert_eq!(after_meter.mark_passes, meter.mark_passes + 1);
+    assert_eq!(after_meter.weak_values_cleared, meter.weak_values_cleared);
+    let key = LuaTableResource::key();
+    assert!(
+        host.borrow_resource_with_key::<LuaTableResource>(rooted_token, &key)
+            .is_ok()
+    );
+    assert!(
+        host.borrow_resource_with_key::<LuaTableResource>(unrooted_token, &key)
+            .is_err()
+    );
 }
 
 #[test]
@@ -7058,8 +7173,9 @@ fn scheduler_collect_over_a_tail_keeps_the_packet_contract() {
         roots_state.cursor < roots_state.dead_len,
         "the restarted root cursor is inside the dead list, {roots_state:?}"
     );
-    let (roots_late, _handle) =
-        heap::publish_late(&mut roots_vm.host_context()).expect("a reused Roots table");
+    let roots_carrier =
+        heap::publish_guest(&mut roots_vm.host_context()).expect("a reused Roots table");
+    let roots_late = table_of_value(&mut roots_vm, &roots_carrier);
     let roots_old_index = roots_dead
         .iter()
         .position(|table| table.slot() == roots_late.slot())
@@ -7074,6 +7190,10 @@ fn scheduler_collect_over_a_tail_keeps_the_packet_contract() {
         "the reused slot carries a new generation while the tail is in Roots"
     );
     assert!(
+        !saved_tail_releases(&mut roots_vm, roots_dead[roots_old_index]),
+        "the restarted cursor also excludes the original generation"
+    );
+    assert!(
         !saved_tail_releases(&mut roots_vm, roots_late),
         "the Roots dead-list restart does not resurrect the released suffix"
     );
@@ -7081,6 +7201,12 @@ fn scheduler_collect_over_a_tail_keeps_the_packet_contract() {
         packet_admitted(&mut roots_vm, &[roots_late]).is_ok(),
         "the new generation passes the preflight while the tail scans roots"
     );
+    assert!(matches!(
+        resume_tail(&mut roots_vm, u64::MAX),
+        PublishedResume::Completed(_)
+    ));
+    assert_eq!(table_of_value(&mut roots_vm, &roots_carrier), roots_late);
+    assert!(!table_alive(&mut roots_vm, roots_dead[roots_old_index]));
 }
 
 #[test]
@@ -7171,14 +7297,10 @@ fn scheduler_collect_preflight_refuses_a_condemned_root() {
     );
 }
 
-#[test]
-fn scheduler_collect_refuses_a_private_finalizer_tail() {
+fn park_private_finalizer_tail(code: Code) -> (Vm, heap::FinalizerPublication) {
     // The unlike-origin tail: one real pending-finalizer publication saves a
     // Release tail with a zero cursor and no dead slot. Its private handoff
     // requires exactly that, so an ordinary collect must not finish it.
-    let mut code = Code::default();
-    code.table(0);
-    code.edge(0, Value::Float(1.0), Value::Float(7.0));
     let (fuel, ip) = final_call_pause(&code);
     let mut vm = pause_before_final_call(code.program(true), fuel, ip);
     let target = table_local(&mut vm, 0);
@@ -7223,8 +7345,7 @@ fn scheduler_collect_refuses_a_private_finalizer_tail() {
             "the retained pending finalizer publishes: {boundary:?}"
         );
     }
-    let before = tail_contract(&mut vm);
-    let tail = before.0.expect("a private Release tail is parked");
+    let tail = saved_tail(&mut vm).expect("a private Release tail is parked");
     assert_eq!(tail.phase, SavedTailPhase::Release);
     assert_eq!(tail.cursor, 0, "the private handoff needs the zero cursor");
     assert_eq!(
@@ -7234,6 +7355,41 @@ fn scheduler_collect_refuses_a_private_finalizer_tail() {
     let origin = heap::with_heap(&mut vm.host_context(), |heap| Ok(heap.sweep_tail_origin()))
         .expect("tail origin");
     assert_eq!(origin, Some(heap::TailOrigin::Finalizer));
+    (vm, publication)
+}
+
+#[test]
+fn scheduler_late_allocation_refuses_a_private_finalizer_tail() {
+    let mut code = Code::default();
+    code.table(0);
+    code.table(1);
+    let (mut vm, publication) = park_private_finalizer_tail(code);
+    let before = tail_contract(&mut vm);
+    let progress = safepoint_progress(&mut vm);
+    let resources = vm.host_context().resource_count();
+    let dest = vm.locals()[1].clone();
+    let stack = vm.stack().to_vec();
+
+    vm.set_fuel(1_000);
+    assert_host_fault(&mut vm, "lua sweep is still pending");
+
+    assert_eq!(tail_contract(&mut vm), before);
+    assert_eq!(safepoint_progress(&mut vm), progress);
+    assert_eq!(vm.locals()[1], dest);
+    assert_eq!(vm.stack(), stack.as_slice());
+    let mut host = vm.host_context();
+    assert_eq!(host.resource_count(), resources);
+    assert_eq!(heap::pending_finalizer_count(&mut host).expect("queue"), 1);
+    assert_eq!(publication.observe(&host).expect("original handoff"), 1);
+}
+
+#[test]
+fn scheduler_collect_refuses_a_private_finalizer_tail() {
+    let mut code = Code::default();
+    code.table(0);
+    code.edge(0, Value::Float(1.0), Value::Float(7.0));
+    let (mut vm, publication) = park_private_finalizer_tail(code);
+    let before = tail_contract(&mut vm);
 
     // Ordinary collect refuses before resuming and moves nothing.
     let refused = heap::scheduler_collect(&mut vm.host_context());
