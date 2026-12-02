@@ -2734,25 +2734,28 @@ fn string_length115_typeerror_identity() {
                 print_probe_fuel(&machine, PROBE_FUEL);
                 assert_eq!(status.unwrap(), vm::VmStatus::Halted);
                 let stack = machine.stack();
-                let at = stack
+                let observed = stack
                     .iter()
                     .rposition(|v| *v == vm::Value::string("P7_OBSERVED"))
-                    .unwrap()
-                    + 1;
+                    .unwrap();
                 eprintln!("LENGTH115_TYPEERROR source={source:?} stack={stack:?}");
-                // The two floats are the observed node's kind word (3 =
-                // Object) and its row stride (`OBJECT_CELLS_PER_PROPERTY` =
-                // 7); the two booleans prove the thrown value still resolves
-                // through the ordinary Object prototype (ref_slot and
-                // generation both match the kind-3 root).
+                let kind = &stack[observed + 2];
+                let header_flags = &stack[observed + 3];
+                assert_eq!(kind, &vm::Value::Float(3.0), "Object kind");
+                // Packed flags: OBJECT_EXTENSIBLE_FLAG (1) |
+                // OBJECT_LEGACY_ERROR_FLAG (2) | OBJECT_ERROR_INSTANCE_FLAG (4).
                 assert_eq!(
-                    &stack[at + 1..at + 5],
-                    &[
-                        vm::Value::Float(3.0),
-                        vm::Value::Float(7.0),
-                        vm::Value::Bool(true),
-                        vm::Value::Bool(true)
-                    ]
+                    header_flags,
+                    &vm::Value::Float(7.0),
+                    "Error instance flags"
+                );
+                // The observer compares the prototype's ref_slot and generation
+                // to permanent root entry 3 (TypeError.prototype).
+                let prototype_matches = &stack[observed + 4..observed + 6];
+                assert_eq!(
+                    prototype_matches,
+                    &[vm::Value::Bool(true), vm::Value::Bool(true)],
+                    "TypeError prototype ref_slot and generation"
                 );
                 reset(&mut machine);
             })
@@ -6264,29 +6267,64 @@ fn number_namespace_ir(source: &str) -> Result<vm::FrontendIr, vm::ParseError> {
     )
 }
 
-fn number_namespace_roots(ir: &vm::FrontendIr) -> Vec<i64> {
-    let id = |name| ir.functions.iter().find(|f| f.name == name).unwrap().index;
-    let bootstrap = id("__compat_es5_intrinsic_bootstrap");
-    let allocate = id("__compat_es5_object_allocate");
-    // `__compat_es5_object_allocate(carrier, 4, table, rows, code, 1, 0,
-    // frame, root, 0.0)`: the kind is argument 1 and the permanent-root entry
-    // argument 8. The full Number namespace charges `NUMBER_NAMESPACE_ROWS`
-    // rows, so the code and the root position are the pinned contract.
-    let roots: Vec<i64> = ir.function_impls[&bootstrap]
-        .body_stmts
+fn primitive_carrier_permanent_roots(ir: &vm::FrontendIr, code: i64) -> Vec<i64> {
+    use vm::{Expr as E, Stmt as S};
+    let Some(bootstrap) = ir
+        .functions
         .iter()
-        .filter_map(|stmt| match stmt {
-            vm::Stmt::Assign { expr: vm::Expr::Call(id, _, args, _, _), .. } if *id == allocate => {
-                match (args.get(1), args.get(4), args.get(8)) {
-                    (Some(vm::Expr::Int(4)), Some(vm::Expr::Int(299)), Some(vm::Expr::Int(root))) => Some(*root),
-                    _ => None,
-                }
-            }
+        .find(|f| f.name == "__compat_es5_intrinsic_bootstrap")
+    else {
+        return Vec::new();
+    };
+    let allocate = helper(ir, "__compat_es5_object_allocate");
+    let enter = helper(ir, "__compat_es5_root_enter");
+    let body = &ir.function_impls[&bootstrap.index].body_stmts;
+    // Bootstrap opens the permanent frame first, then the temporary stage
+    // frame. Both can allocate the same carrier code with different owners.
+    let permanent = body
+        .iter()
+        .find_map(|stmt| match stmt {
+            S::Assign {
+                index,
+                expr: E::Call(id, _, _, _, _),
+                ..
+            } if *id == enter => Some(*index),
             _ => None,
         })
+        .expect("bootstrap must open the permanent root frame");
+    let roots: Vec<i64> = body
+        .iter()
+        .filter_map(|stmt| {
+            let S::Assign {
+                expr: E::Call(id, _, args, _, _),
+                ..
+            } = stmt
+            else {
+                return None;
+            };
+            if *id != allocate || !matches!(args.get(4), Some(E::Int(actual)) if *actual == code) {
+                return None;
+            }
+            // Match kind, owner frame and entry by position; row counts vary.
+            match (args.get(1), args.get(7), args.get(8)) {
+                (Some(E::Int(4)), Some(E::Var(frame)), Some(E::Int(root)))
+                    if *frame == permanent =>
+                {
+                    Some(*root)
+                }
+                _ => None,
+            }
+        })
         .collect();
-    assert!(roots.len() <= 1, "code 299 must allocate at most one Number namespace: {roots:?}");
+    assert!(
+        roots.len() <= 1,
+        "code {code} has multiple permanent roots: {roots:?}"
+    );
     roots
+}
+
+fn number_namespace_roots(ir: &vm::FrontendIr) -> Vec<i64> {
+    primitive_carrier_permanent_roots(ir, 299)
 }
 
 #[test]
@@ -6618,31 +6656,7 @@ fn number_parse_namespace_budget() {
 }
 
 fn boolean_call_roots(ir: &vm::FrontendIr) -> Vec<i64> {
-    let Some(bootstrap) = ir.functions.iter().find(|f| f.name == "__compat_es5_intrinsic_bootstrap") else {
-        return Vec::new();
-    };
-    let Some(allocate) = ir.functions.iter().find(|f| f.name == "__compat_es5_object_allocate") else {
-        return Vec::new();
-    };
-    // `__compat_es5_object_allocate(carrier, 4, table, rows, code, 1, 0,
-    // frame, root, 0.0)`: the kind is argument 1 and the permanent-root entry
-    // argument 8. Rows follow the carrier shape, so pin the code and the root
-    // position only instead of the whole fixture layout.
-    let roots: Vec<i64> = ir.function_impls[&bootstrap.index]
-        .body_stmts
-        .iter()
-        .filter_map(|stmt| match stmt {
-            vm::Stmt::Assign { expr: vm::Expr::Call(id, _, args, _, _), .. } if *id == allocate.index => {
-                match (args.get(1), args.get(4), args.get(8)) {
-                    (Some(vm::Expr::Int(4)), Some(vm::Expr::Int(305)), Some(vm::Expr::Int(root))) => Some(*root),
-                    _ => None,
-                }
-            }
-            _ => None,
-        })
-        .collect();
-    assert!(roots.len() <= 1, "code 305 must allocate at most one Boolean carrier: {roots:?}");
-    roots
+    primitive_carrier_permanent_roots(ir, 305)
 }
 
 #[test]
@@ -6688,6 +6702,30 @@ fn boolean_call_nested_truthiness() {
 fn boolean_call_object_to_bool_once() {
     guest_flag(
         "var o={v:0,t:0,valueOf:function(){'use strict'; this.v=this.v+1; return 1;},toString:function(){'use strict'; this.t=this.t+1; return 'x';}};Boolean(o)===true&&o.v===0&&o.t===0;",
+    );
+}
+
+#[test]
+fn boolean_call_unshadowed_root() {
+    let source = "Boolean(1)===true;";
+    let ir = parse(source).expect("unshadowed Boolean");
+    assert_eq!(boolean_call_roots(&ir), [11]);
+    guest_flag(source);
+}
+
+#[test]
+fn primitive_carrier_stage_allocations_are_not_permanent_roots() {
+    // This back-link selects all three minimal carriers without naming any
+    // of their globals. Each uses stage entry 7 during bootstrap.
+    let ir = parse("true.constructor;").expect("primitive constructor back-link");
+    assert_eq!(
+        (
+            number_namespace_roots(&ir),
+            boolean_call_roots(&ir),
+            string_ns_carrier_roots(&ir),
+        ),
+        (vec![], vec![], vec![]),
+        "stage-frame allocations are not permanent roots"
     );
 }
 
@@ -7124,6 +7162,11 @@ fn range_error_distinct_from_type_error() {
 
 #[test]
 fn range_error_shadow_local() {
+    // The local call returns 7, but bootstrap currently installs code 308.
+    // Resolution probes (such as the call-arity check) can set the demand
+    // flag via the RangeError fallback in resolve_from. Explicit demand
+    // paths in ident_fact and note_builtin_name can also set it. Fixing the
+    // extra allocation requires auditing the scope used by each path.
     let source = "function f(){var RangeError=function(){return 7;};return RangeError();}f()===7;";
     guest_flag(source);
     let ir = parse(source).expect("shadowed local RangeError");
@@ -7396,28 +7439,7 @@ fn string_repeat_method_value_and_length() {
 }
 
 fn string_ns_carrier_roots(ir: &vm::FrontendIr) -> Vec<i64> {
-    let id = |name: &str| ir.functions.iter().find(|f| f.name == name).unwrap().index;
-    let bootstrap = id("__compat_es5_intrinsic_bootstrap");
-    let allocate = id("__compat_es5_object_allocate");
-    // `__compat_es5_object_allocate(carrier, 4, table, rows, code, 1, 0,
-    // frame, root, 0.0)`: the kind is argument 1 and the permanent-root entry
-    // argument 8. Rows follow the carrier shape (`STRING_NAMESPACE_ROWS`), so
-    // pin the code and the root position only, not the whole layout.
-    let roots: Vec<i64> = ir.function_impls[&bootstrap]
-        .body_stmts
-        .iter()
-        .filter_map(|stmt| match stmt {
-            vm::Stmt::Assign { expr: vm::Expr::Call(fn_id, _, args, _, _), .. } if *fn_id == allocate => {
-                match (args.get(1), args.get(4), args.get(8)) {
-                    (Some(vm::Expr::Int(4)), Some(vm::Expr::Int(312)), Some(vm::Expr::Int(root))) => Some(*root),
-                    _ => None,
-                }
-            }
-            _ => None,
-        })
-        .collect();
-    assert!(roots.len() <= 1, "code 312 must allocate at most one String carrier: {roots:?}");
-    roots
+    primitive_carrier_permanent_roots(ir, 312)
 }
 
 fn string_ns_method_codes(ir: &vm::FrontendIr) -> Vec<i64> {
