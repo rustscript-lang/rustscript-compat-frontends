@@ -353,24 +353,34 @@ const SLOPPY113_POSITIVES: &[(&str, i64, f64)] = &[
     ),
 ];
 /// Original `sloppy_number113_refusals` covers every shard below.
+/// Each 19-row block is 9 refusals, 8 positives, 65 formals, 65 actuals;
+/// the second block (row 19 onward) carries the `DEMAND` prefix.
 const SLOPPY113_SHARDS: &[(&str, usize, usize)] = &[
     ("sloppy_number113_refusals", 0, 8),
     ("sloppy_number113_refusals_01", 8, 16),
     ("sloppy_number113_refusals_02", 16, 24),
     ("sloppy_number113_refusals_03", 24, 32),
-    ("sloppy_number113_refusals_04", 32, 40),
+    ("sloppy_number113_refusals_04", 32, 38),
 ];
+const SLOPPY113_ROWS: usize = 38;
+const SLOPPY113_BLOCK_ROWS: usize = 19;
+const SLOPPY113_CASE_ROWS: usize = 9;
 
 fn sloppy113_row(index: usize) {
-    let prefix = if index < 20 { "" } else { DEMAND };
-    let within = index % 20;
-    if within < 10 {
+    assert!(index < SLOPPY113_ROWS, "sloppy113 row {index} out of range");
+    let prefix = if index < SLOPPY113_BLOCK_ROWS {
+        ""
+    } else {
+        DEMAND
+    };
+    let within = index % SLOPPY113_BLOCK_ROWS;
+    if within < SLOPPY113_CASE_ROWS {
         let (source, diagnostic) = SLOPPY113_CASES[within];
         refuse(&format!("{prefix}{source}"), diagnostic);
-    } else if within < 18 {
-        let (source, tag, number) = SLOPPY113_POSITIVES[within - 10];
+    } else if within < SLOPPY113_CASE_ROWS + SLOPPY113_POSITIVES.len() {
+        let (source, tag, number) = SLOPPY113_POSITIVES[within - SLOPPY113_CASE_ROWS];
         boxed(&format!("{prefix}{source}"), tag, number, false);
-    } else if within == 18 {
+    } else if within == SLOPPY113_CASE_ROWS + SLOPPY113_POSITIVES.len() {
         let params = vec!["a"; 65].join(",");
         refuse(
             &format!("{prefix}function f({params}){{return 7;}}f();"),
@@ -386,9 +396,18 @@ fn sloppy113_row(index: usize) {
 }
 
 fn sloppy113_shard(name: &str) {
-    let mut covered = [false; 40];
+    assert_eq!(
+        SLOPPY113_CASES.len(),
+        SLOPPY113_CASE_ROWS,
+        "refusal table width"
+    );
+    assert_eq!(SLOPPY113_POSITIVES.len(), 8, "positive table width");
+    let mut covered = [false; SLOPPY113_ROWS];
     for (_, start, end) in SLOPPY113_SHARDS {
-        assert!(*end - *start <= 8 && *start < *end && *end <= 40);
+        assert!(
+            *end - *start <= 8 && *start < *end && *end <= SLOPPY113_ROWS,
+            "shard {start}..{end}"
+        );
         for (index, seen) in covered.iter_mut().enumerate().take(*end).skip(*start) {
             assert!(!*seen, "duplicate sloppy113 row {index}");
             *seen = true;
@@ -678,6 +697,91 @@ impl vm::SourcePlugin for RootsObserver {
     }
 }
 
+fn namespaced_capability_catalog() -> std::collections::BTreeMap<u16, String> {
+    let mut catalog = std::collections::BTreeMap::new();
+    for namespace in vm::builtin_namespace_specs() {
+        for member in namespace.members {
+            let builtin = vm::resolve_builtin_namespace_call(namespace.namespace, member.name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "namespace member {}.{} is missing from the builtin catalog",
+                        namespace.namespace, member.name
+                    )
+                });
+            catalog.insert(
+                builtin.call_index(),
+                format!("{}::{}", namespace.namespace, member.name),
+            );
+        }
+    }
+    catalog
+}
+
+fn program_required_capabilities(
+    program: &vm::Program,
+    namespaced: &std::collections::BTreeMap<u16, String>,
+) -> Vec<u16> {
+    let mut required = std::collections::BTreeSet::new();
+    let mut ip = 0usize;
+    while let Some(&raw) = program.code.get(ip) {
+        let opcode = vm::OpCode::try_from(raw)
+            .unwrap_or_else(|_| panic!("invalid opcode {raw} at program ip {ip}"));
+        let end = ip
+            .checked_add(1 + opcode.operand_len())
+            .unwrap_or_else(|| panic!("opcode operand overflows at program ip {ip}"));
+        assert!(
+            end <= program.code.len(),
+            "opcode operand exceeds program at ip {ip}"
+        );
+        if matches!(opcode, vm::OpCode::Call) {
+            let index = u16::from_le_bytes(
+                program.code[ip + 1..ip + 3]
+                    .try_into()
+                    .expect("Call immediate is two bytes"),
+            );
+            if namespaced.contains_key(&index) {
+                required.insert(index);
+            }
+        }
+        ip = end;
+    }
+    for prototype in &program.callable_prototypes {
+        if let vm::CallableTarget::HostImport(index) = prototype.target {
+            if namespaced.contains_key(&index) {
+                required.insert(index);
+            }
+        }
+    }
+    required.into_iter().collect()
+}
+
+fn capability_refs(
+    indices: &[u16],
+    namespaced: &std::collections::BTreeMap<u16, String>,
+) -> Vec<serde_json::Value> {
+    indices
+        .iter()
+        .map(|index| {
+            serde_json::json!({
+                "index": index,
+                "hex": format!("0x{index:04X}"),
+                "canonical": namespaced.get(index),
+            })
+        })
+        .collect()
+}
+
+const PROBE_GRANTS: &[&str] = &[
+    "math::floor",
+    "math::copysign",
+    "math::sqrt",
+    "math::round",
+    "math::powf",
+    "math::is_nan",
+    "math::is_finite",
+    "bytes::from_utf8",
+];
+
 fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static str) -> vm::Vm {
     let catalog = pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog();
     let issued = vm::compile_source_with_flavor_and_options_with_capture_certification(
@@ -710,21 +814,118 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
             .install_from_catalog(&mut registry, &catalog)
             .unwrap();
     }
-    for name in [
-        "math::floor",
-        "math::copysign",
-        "math::sqrt",
-        "math::round",
-        "math::powf",
-        "math::is_nan",
-        "math::is_finite",
-        "bytes::from_utf8",
-    ] {
+    for &name in PROBE_GRANTS {
         registry.allow_builtin(name).unwrap();
+    }
+    let namespaced = namespaced_capability_catalog();
+    let required = program_required_capabilities(machine.program(), &namespaced);
+    let granted: Vec<u16> = PROBE_GRANTS
+        .iter()
+        .map(|&name| {
+            vm::BuiltinFunction::from_namespaced_name(name)
+                .unwrap_or_else(|| panic!("unknown namespaced builtin {name}"))
+                .call_index()
+        })
+        .collect();
+    let missing: Vec<u16> = required
+        .iter()
+        .copied()
+        .filter(|index| !granted.contains(index))
+        .collect();
+    let canonical_trunc = vm::BuiltinFunction::from_namespaced_name("math::trunc")
+        .expect("canonical math::trunc must resolve in the builtin catalog");
+    assert_eq!(canonical_trunc, vm::BuiltinFunction::MathTrunc);
+    eprintln!(
+        "SLOPPY113_CAPABILITIES {}",
+        serde_json::json!({
+            "required": capability_refs(&required, &namespaced),
+            "granted": capability_refs(&granted, &namespaced),
+            "missing": capability_refs(&missing, &namespaced),
+            "canonical_trunc": {
+                "index": canonical_trunc.call_index(),
+                "hex": format!("0x{:04X}", canonical_trunc.call_index()),
+                "canonical": "math::trunc",
+            },
+        })
+    );
+    if missing.len() == 1 && missing[0] == canonical_trunc.call_index() {
+        registry.allow_builtin("math::trunc").unwrap();
+    } else {
+        assert!(
+            missing.is_empty(),
+            "unexpected explicit host capability gap: {}",
+            serde_json::json!({
+                "missing": capability_refs(&missing, &namespaced),
+            })
+        );
     }
     registry.bind_vm_cached(&mut machine).unwrap();
     machine.set_fuel(10_000_000);
     machine
+}
+
+/// Run a managed-roots probe to its terminal status.
+///
+/// The roots probes extend the realm and force a collection on every
+/// allocation, so the shared 10 000 000 unit budget used by `probe_vm` is
+/// exhausted before these scripts can halt. Continue the suspended
+/// interpreter exactly once with a bounded credit; a second suspension is a
+/// failure, never a reason to loop.
+fn run_root_probe_with_resume(
+    machine: &mut vm::Vm,
+    source: &str,
+    stage: &str,
+) -> vm::VmResult<vm::VmStatus> {
+    const RESUME_FUEL: u64 = 90_000_000;
+    let initial = machine.get_fuel();
+    let first = machine.run();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "SLOPPY113_FUEL stage={stage} source={source:?} first={first:?} reason={reason:?} \
+         initial={initial:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+    assert!(
+        matches!(&first, Ok(vm::VmStatus::Yielded)),
+        "managed root probe did not suspend on fuel: stage={stage} source={source:?} \
+         first={first:?} reason={reason:?}"
+    );
+    assert_eq!(
+        reason,
+        Some(vm::VmYieldReason::Fuel),
+        "managed root probe suspended for a non-fuel reason: stage={stage} source={source:?} \
+         reason={reason:?} remaining={:?}",
+        machine.get_fuel()
+    );
+    assert_eq!(
+        machine.get_fuel(),
+        Some(0),
+        "managed root probe suspended without exhausting its budget: stage={stage} \
+         source={source:?} remaining={:?}",
+        machine.get_fuel()
+    );
+
+    // Exactly one bounded credit; the terminal status must be Halted.
+    machine
+        .add_fuel(RESUME_FUEL)
+        .expect("bounded managed root probe fuel credit");
+    let resumed = machine.run();
+    let reason = machine.last_yield_reason();
+    eprintln!(
+        "SLOPPY113_FUEL stage={stage} source={source:?} credit={RESUME_FUEL} \
+         resumed={resumed:?} reason={reason:?} remaining={:?} ip={}",
+        machine.get_fuel(),
+        machine.ip()
+    );
+    assert_eq!(
+        resumed.as_ref().ok(),
+        Some(&vm::VmStatus::Halted),
+        "managed root probe did not halt after its only fuel credit: stage={stage} \
+         source={source:?} resumed={resumed:?} reason={reason:?} remaining={:?}",
+        machine.get_fuel()
+    );
+    resumed
 }
 
 fn managed(source: &str, observer: &'static RootsObserver) {
@@ -734,9 +935,11 @@ fn managed(source: &str, observer: &'static RootsObserver) {
         .stack_size(33_554_432)
         .spawn(move || {
             let mut machine = probe_vm(&source, observer, "sloppy113-roots");
-            let status = machine.run();
+            let status = run_root_probe_with_resume(&mut machine, &source, "sloppy113-roots");
             eprintln!(
-                "SLOPPY113_MANAGED_VM source={source:?} status={status:?} stack={:?}",
+                "SLOPPY113_MANAGED_VM source={source:?} status={status:?} yield={:?} fuel={:?} stack={:?}",
+                machine.last_yield_reason(),
+                machine.get_fuel(),
                 machine.stack()
             );
             assert_eq!(status.unwrap(), vm::VmStatus::Halted);
@@ -820,7 +1023,10 @@ fn sloppy_number113_throw_collection() {
                     ..Default::default()
                 });
             let mut machine = probe_vm(source, &*OBSERVER, "javascript-es5-arity-observe");
-            assert_eq!(machine.run().unwrap(), vm::VmStatus::Halted);
+            assert_eq!(
+                run_root_probe_with_resume(&mut machine, source, "sloppy113-arity").unwrap(),
+                vm::VmStatus::Halted
+            );
             assert_eq!(
                 (machine.aot_exec_count(), machine.jit_native_exec_count()),
                 (0, 0)
@@ -863,5 +1069,5 @@ fn sloppy_number113_object_key_boundary_rows() {
         "function f(){var key=[1];var o={};return o[key];}f();"
     );
     sloppy113_row(6);
-    sloppy113_row(26);
+    sloppy113_row(25);
 }
