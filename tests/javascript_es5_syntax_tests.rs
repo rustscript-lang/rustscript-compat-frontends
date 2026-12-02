@@ -37,7 +37,6 @@ fn post_es5_declarations_fail_at_admission() {
         "() => 1;",
         "class C {}",
         "`hi`;",
-        "2 ** 3;",
     ] {
         let text = compile_err(source);
         assert!(
@@ -45,6 +44,13 @@ fn post_es5_declarations_fail_at_admission() {
             "admission must refuse {source:?} before lowering, got: {text}",
         );
     }
+}
+
+#[test]
+fn binary_exponentiation_is_admitted_and_compiles() {
+    // Binary `**` stays inside the Micro extension surface: admission keeps
+    // it and the lowerer's numeric-power path produces code for it.
+    compile_ok("2 ** 3;");
 }
 
 #[test]

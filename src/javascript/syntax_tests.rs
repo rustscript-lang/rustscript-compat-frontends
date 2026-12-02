@@ -480,11 +480,12 @@ fn binary_exponentiation_source_is_admitted() {
     admitted("2 ** 3;");
 }
 
-/// Compound exponentiation entered the same Micro extension surface, so the
-/// exact byte-for-byte source formerly refused by group 3 is now admitted.
+/// Compound exponentiation is not part of that surface: admission refuses
+/// `**=` as post-ES5, matching the reference frontend, while binary `**`
+/// above stays admitted.
 #[test]
 fn micro_compound_exponentiation_source_is_admitted() {
-    admitted("x **= 2;");
+    refused_unsupported("x **= 2;");
 }
 
 /// Numeric dense-Array `for-of` is admitted. Unbound names stay a later
