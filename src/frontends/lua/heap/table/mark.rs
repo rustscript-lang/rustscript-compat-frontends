@@ -3424,8 +3424,7 @@ impl LuaHeap {
     }
 
     /// Live marked bit of one table. Does not walk an edge or change the bit.
-    #[cfg(test)]
-    pub fn table_marked(&self, table: TableRef) -> bool {
+    pub(crate) fn table_marked(&self, table: TableRef) -> bool {
         self.slots.get(table.slot() as usize).is_some_and(|slot| {
             slot.generation == table.generation()
                 && slot.kind == HandleKind::Table

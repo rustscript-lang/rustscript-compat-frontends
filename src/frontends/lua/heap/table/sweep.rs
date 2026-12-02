@@ -181,7 +181,7 @@ impl SweepTail {
         self.dead.len()
     }
 
-    /// Dead slots Release has not visited yet. The prefix `[0, cursor)` is
+    /// Dead slots Release has not visited yet, in ascending slot order. The prefix `[0, cursor)` is
     /// already released, so only this suffix still names physical condemned
     /// slots. Empty outside Release: the shared machine zeroes the cursor when
     /// it enters Roots and reuses it for the root scan, so a Roots cursor is
@@ -191,7 +191,9 @@ impl SweepTail {
         if !matches!(self.phase, TailPhase::Release) {
             return &[];
         }
-        &self.dead[self.index.min(self.dead.len())..]
+        let suffix = &self.dead[self.index.min(self.dead.len())..];
+        debug_assert!(suffix.windows(2).all(|pair| pair[0] < pair[1]));
+        suffix
     }
 
     #[cfg(test)]

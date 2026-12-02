@@ -3628,9 +3628,10 @@ impl LuaHeap {
 
     /// Appends the first numeric-scalar record while a Release tail is saved.
     ///
-    /// This is the narrow continuation for the first list-initializer key
-    /// `1.0` only. [`Self::require_live`] runs first, so a stale or wrong-kind
-    /// receiver is not reported as a missing tail. A missing tail is
+    /// The production dispatcher uses this narrow continuation for the first
+    /// list-initializer key `1.0` on a marked receiver. [`Self::require_live`]
+    /// runs first, so a stale or wrong-kind receiver is not reported as a
+    /// missing tail. A missing tail is
     /// [`HeapError::SweepDenied`]. A tail outside Release, a tail whose
     /// selecting provenance is the private pending-finalizer slice, an
     /// owner in the unreleased dead suffix, a metatable, a nonempty owner chain,
@@ -3781,7 +3782,10 @@ impl LuaHeap {
     }
 
     fn clear_edge(&mut self, from: TableRef, key: &EdgeKey) -> Result<(), HeapError> {
-        self.unlink_key(from.slot(), key)
+        debug_assert!(self.require_live(from).is_ok());
+        self.ensure_field_write_open(from, key, None)?;
+        self.unlink_key_open(from.slot(), key);
+        Ok(())
     }
 
     fn write_table_edge(
@@ -3808,7 +3812,9 @@ impl LuaHeap {
         key: EdgeKey,
         value: EdgeValue,
     ) -> Result<(), HeapError> {
-        self.write_from(from.slot(), key, value)
+        debug_assert!(self.require_live(from).is_ok());
+        self.ensure_field_write_open(from, &key, Some(&value))?;
+        self.write_from_open(from.slot(), key, value)
     }
 
     fn write_from(
@@ -3818,11 +3824,24 @@ impl LuaHeap {
         value: EdgeValue,
     ) -> Result<(), HeapError> {
         self.ensure_sweep_open()?;
+        self.write_from_open(from_slot, key, value)
+    }
+
+    fn write_from_open(
+        &mut self,
+        from_slot: u32,
+        key: EdgeKey,
+        value: EdgeValue,
+    ) -> Result<(), HeapError> {
         if let Some(index) = self.find_key(from_slot, &key) {
             self.replace_edge_value(from_slot, index, value);
             return Ok(());
         }
-        if self.occupied_edges >= self.limits.edges && !self.reclaim_cursor_gap() {
+        // A tail owns the published graph. A late insertion may reuse an
+        // empty record but may not reclaim a cursor gap from another owner.
+        if self.occupied_edges >= self.limits.edges
+            && (self.has_sweep_tail() || !self.reclaim_cursor_gap())
+        {
             return Err(HeapError::EdgeCapacity);
         }
         // A parked mark may have already scanned this owner. A new ordinary
@@ -6345,6 +6364,46 @@ impl LuaHeap {
         }
     }
 
+    /// Admit ordinary fields on a table issued after publication. Marked
+    /// owners keep their existing, narrower operations over a published tail.
+    /// Callers have checked handle identities; during Release a physically
+    /// live owner, table key, or table value can still be condemned.
+    fn ensure_field_write_open(
+        &self,
+        owner: TableRef,
+        key: &EdgeKey,
+        value: Option<&EdgeValue>,
+    ) -> Result<(), HeapError> {
+        let Some(tail) = self.sweep_tail.as_ref() else {
+            return Ok(());
+        };
+        // Selection records the dead indices in ascending slot order.
+        let will_release = |slot| tail.unreleased_dead().binary_search(&slot).is_ok();
+        let slot = &self.slots[owner.slot() as usize];
+        if tail.phase() != sweep::TailPhase::Release
+            || tail.origin() != TailOrigin::Ordinary
+            || Self::slot_marked(&slot.state)
+            || !matches!(slot.carrier, Some(SlotCarrier::Table(_)))
+            || will_release(owner.slot())
+        {
+            return Err(HeapError::SweepPending);
+        }
+        match key {
+            EdgeKey::Utf8(_) | EdgeKey::Number(_) | EdgeKey::Field(Self::MODE_FIELD) => {}
+            EdgeKey::Object {
+                slot,
+                kind: HandleKind::Table,
+                ..
+            } if !will_release(*slot) => {}
+            _ => return Err(HeapError::SweepPending),
+        }
+        match value {
+            None | Some(EdgeValue::Scalar(_)) => Ok(()),
+            Some(EdgeValue::Table { slot, .. }) if !will_release(*slot) => Ok(()),
+            _ => Err(HeapError::SweepPending),
+        }
+    }
+
     /// Refuses a userdata allocation or edge write that has no full barrier.
     ///
     /// A saved tail is reported first. A parked mark, including paused gray, is
@@ -7177,6 +7236,11 @@ impl LuaHeap {
 
     fn unlink_key(&mut self, owner: u32, key: &EdgeKey) -> Result<(), HeapError> {
         self.ensure_sweep_open()?;
+        self.unlink_key_open(owner, key);
+        Ok(())
+    }
+
+    fn unlink_key_open(&mut self, owner: u32, key: &EdgeKey) {
         let mut prev = None;
         let mut cursor = self
             .slots
@@ -7190,12 +7254,11 @@ impl LuaHeap {
                 .is_some_and(|edge| edge.key == *key);
             if matched {
                 self.unlink_at(owner, prev, index);
-                return Ok(());
+                return;
             }
             prev = Some(index);
             cursor = next;
         }
-        Ok(())
     }
 
     fn unlink_at(&mut self, owner: u32, prev: Option<u32>, index: u32) {
