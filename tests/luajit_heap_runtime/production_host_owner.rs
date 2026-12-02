@@ -5599,7 +5599,10 @@ fn scheduler_collect_reports_one_cycle() {
     assert!(after.threshold != 0 && after.threshold != heap::LJ_MAX_MEM);
     assert_eq!(after.debt, 0, "completion clears debt");
 
-    // --- collect over a live tail refuses and reports nothing -------------
+    // --- collect over a live tail finishes it, then reports the fresh cycle --
+    // The former live-tail refusal is gone: the call first resumes the parked
+    // publication to completion and then runs one fresh cycle from its own
+    // roots, so the completion counter rises by exactly two.
     let mut pending = safepoint_pause(&[0], 0).vm;
     root_weak_owner(&mut pending);
     run_one_safepoint(&mut pending);
@@ -5607,19 +5610,26 @@ fn scheduler_collect_reports_one_cycle() {
         saved_tail(&mut pending).is_some(),
         "the due pulse published a live tail"
     );
+    let tail = saved_tail(&mut pending).expect("the parked tail");
     let before = heap_stats(&mut pending).collections;
-    let refusal = gc_option(&mut pending, Some(Value::string("collect")), None).unwrap_err();
-    let message = format!("{refusal:?}");
-    assert!(
-        message.contains("sweep is still pending"),
-        "collect over a live tail keeps answering SweepPending: {message}"
-    );
     assert_eq!(
-        heap_stats(&mut pending).collections,
-        before,
-        "a refused collect reports nothing"
+        gc_option(&mut pending, Some(Value::string("collect")), None).unwrap(),
+        Value::Float(0.0)
     );
-    assert!(saved_tail(&mut pending).is_some());
+    let after = heap_stats(&mut pending);
+    assert_eq!(
+        after.collections,
+        before + 2,
+        "the finished tail and the fresh cycle each report one completion: {tail:?}"
+    );
+    assert!(
+        saved_tail(&mut pending).is_none(),
+        "a full collect returns with no parked tail"
+    );
+    assert!(
+        !weak_orphan_present(&mut pending),
+        "the parked cycle's weak clear is published exactly once"
+    );
 
     // --- step sequences reach one Completed over a grown typed ceiling ------
     let mut stepped = safepoint_pause(&[0], 0).vm;
@@ -6345,5 +6355,321 @@ fn scheduler_auto_pulse_skips_a_committed_batch() {
         heap::saved_mark_query(&vm.host_context()),
         mark,
         "the occupancy refusal opens no mark"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Full collection over a published sweep tail: finish the parked cycle, then
+// run one fresh cycle from the packet.
+// ---------------------------------------------------------------------------
+
+/// A VM paused immediately before its `collect` host call, with a parked
+/// Release tail from the automatic allocation pulse over `[3, 6]`: the weak
+/// owner (3), its mode (4) and table 6 are alive; the weak orphan (5) and the
+/// unrooted tables 0..2 are judged dead but not released yet.
+fn paused_collect_over_tail(packet: &[u8]) -> Vm {
+    let mut code = strong_and_weak_graph();
+    code.table(6);
+    code.safepoint(7, &[3, 6]);
+    code.roots(packet);
+    let position = code.call_ips.len();
+    code.host(COLLECT);
+    code.ignore();
+    let (fuel, ip) = (code.call_instructions[position], code.call_ips[position]);
+    pause_before_final_call(code.program(true), fuel, ip)
+}
+
+/// The parked tail and the observable occupancy a refusal must not move.
+fn tail_contract(vm: &mut Vm) -> (Option<SavedTailState>, HeapStats) {
+    (saved_tail(vm), heap_stats(vm))
+}
+
+fn table_alive(vm: &mut Vm, table: TableRef) -> bool {
+    let mut host = vm.host_context();
+    heap::with_heap(&mut host, |heap| Ok(heap.alive(table))).expect("table liveness")
+}
+
+#[test]
+fn scheduler_collect_finishes_a_parked_tail_then_runs_fresh() {
+    // The parked cycle marks [3, 6, 7]; 7 (the pulse's own result) is a late
+    // table allocated after publication. The fresh packet keeps [3, 6].
+    let mut code = strong_and_weak_graph();
+    code.table(6);
+    code.table(7);
+    code.safepoint(8, &[3, 6, 7]);
+    code.roots(&[3, 6]);
+    let position = code.call_ips.len();
+    code.host(COLLECT);
+    code.ignore();
+    let (fuel, ip) = (code.call_instructions[position], code.call_ips[position]);
+    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+
+    let tail = saved_tail(&mut vm).expect("the allocation pulse parks a Release tail");
+    assert_eq!(tail.phase, SavedTailPhase::Release, "{tail:?}");
+    assert!(
+        tail.dead_len > 0,
+        "the parked cycle judged a slot dead: {tail:?}"
+    );
+    assert_eq!(tail.cursor, 0, "publication stops before Release: {tail:?}");
+    assert!(
+        !weak_orphan_present(&mut vm),
+        "the parked cycle published its weak clear"
+    );
+    let before = heap_stats(&mut vm);
+    assert_eq!(
+        before.collections, 0,
+        "publication reports no completion: {before:?}"
+    );
+    let before_meter = {
+        let mut host = vm.host_context();
+        heap::copy_scan_meter(&mut host).expect("meter before the collect")
+    };
+    let orphan = table_local(&mut vm, 5);
+    let kept = table_local(&mut vm, 6);
+    let dropped = table_local(&mut vm, 7);
+    assert!(
+        table_alive(&mut vm, orphan),
+        "the orphan slot is still physical"
+    );
+    assert!(
+        table_alive(&mut vm, dropped),
+        "7 was live when the tail parked"
+    );
+
+    vm.set_fuel(100_000);
+    assert_eq!(
+        vm.run().expect("the collect finishes both phases"),
+        VmStatus::Halted
+    );
+
+    let after = heap_stats(&mut vm);
+    assert_eq!(
+        after.collections,
+        before.collections + 2,
+        "the tail and the fresh cycle each report one completion: {before:?} -> {after:?}"
+    );
+    assert!(
+        saved_tail(&mut vm).is_none(),
+        "the call returns with no tail: {after:?}"
+    );
+    assert_eq!(
+        heap::saved_mark_query(&vm.host_context()),
+        None,
+        "the call returns with no saved mark"
+    );
+    assert!(
+        !heap::with_heap(&mut vm.host_context(), |heap| Ok(
+            heap.scheduler_pending_close()
+        ))
+        .expect("pending close after the call"),
+        "the call returns with no pending close batch"
+    );
+    assert!(
+        !weak_orphan_present(&mut vm),
+        "the parked cycle's weak clear appears exactly once and stays"
+    );
+    assert!(!table_alive(&mut vm, orphan), "the old slot is released");
+    assert!(table_alive(&mut vm, kept), "the packet-kept table survives");
+    assert!(
+        !table_alive(&mut vm, dropped),
+        "an object alive when the tail parked but unrooted now is freed"
+    );
+    let delta = {
+        let mut host = vm.host_context();
+        heap::take_scan_meter(&mut host).expect("meter after the collect")
+    };
+    assert_eq!(
+        delta.mark_passes,
+        before_meter.mark_passes + 1,
+        "the fresh cycle runs exactly one new mark pass"
+    );
+    let record = scheduler_record(&mut vm);
+    assert_eq!(
+        record.debt, 0,
+        "the fresh cycle settles the debt: {record:?}"
+    );
+    assert_ne!(record.threshold, 0, "the fresh cycle settles a threshold");
+    assert_ne!(
+        record.threshold,
+        heap::LJ_MAX_MEM,
+        "the scheduler stays running: {record:?}"
+    );
+
+    // --- a close failure in the fresh cycle keeps only the tail's +1 -------
+    // Table 6 is alive in the parked cycle (its packet roots it) but not in
+    // the fresh packet. Its typed token is replaced with a foreign resource
+    // before the pulse, so the fresh close fails after the tail completed.
+    let mut code = strong_and_weak_graph();
+    code.table(6);
+    code.safepoint(7, &[3, 6]);
+    code.roots(&[3]);
+    let position = code.call_ips.len();
+    code.host(COLLECT);
+    code.ignore();
+    let safepoint_position = position - 3; // roots push, array new and the pulse precede
+    let (fuel, ip) = (
+        code.call_instructions[safepoint_position],
+        code.call_ips[safepoint_position],
+    );
+    let mut failed = pause_before_final_call(code.program(true), fuel, ip);
+    let corrupted = table_local(&mut failed, 6);
+    {
+        let mut host = failed.host_context();
+        let foreign = host
+            .push_resource(QuotaFill)
+            .expect("a foreign typed resource");
+        let raw = foreign.handle().raw();
+        heap::with_heap(&mut host, |heap| {
+            heap.unbind_token(corrupted)?;
+            heap.bind_token(corrupted, raw)
+        })
+        .expect("a bare table with a foreign token");
+    }
+    let error = {
+        failed.set_fuel(100_000);
+        failed
+            .run()
+            .expect_err("the fresh close of a foreign token must fail")
+    };
+    assert!(
+        matches!(&error, VmError::HostError(_)),
+        "the fresh close failure is a host error, got {error:?}"
+    );
+    let broken = heap_stats(&mut failed);
+    assert_eq!(
+        broken.collections, 1,
+        "the completed tail keeps its +1 and the failed fresh cycle reports none: {broken:?}"
+    );
+    assert!(
+        saved_tail(&mut failed).is_none(),
+        "the completed tail is not restored after the fresh failure"
+    );
+    assert!(
+        !weak_orphan_present(&mut failed),
+        "the completed tail's weak effects stay published"
+    );
+    assert!(
+        table_alive(&mut failed, corrupted),
+        "the failed close keeps the resource bound, so a retry re-marks"
+    );
+    let broken_record = scheduler_record(&mut failed);
+    assert_eq!(
+        broken_record.debt, 0,
+        "the completed tail's settled debt survives: {broken_record:?}"
+    );
+    assert_ne!(
+        broken_record.threshold,
+        heap::LJ_MAX_MEM,
+        "the settled record is not overwritten by an entry snapshot: {broken_record:?}"
+    );
+    assert_eq!(
+        broken_record.threshold,
+        ((broken_record.estimate / 100) as u32).wrapping_mul(broken_record.pause) as u64,
+        "the record is restored to the completed tail's own settlement: {broken_record:?}"
+    );
+}
+
+#[test]
+fn scheduler_collect_over_a_tail_keeps_the_packet_contract() {
+    // --- duplicate identity: refused before the tail is touched ------------
+    let mut duplicate = paused_collect_over_tail(&[3, 3]);
+    let (tail, stats) = tail_contract(&mut duplicate);
+    assert!(tail.is_some(), "the fixture parks a Release tail");
+    duplicate.set_fuel(1_000);
+    assert_host_error(&mut duplicate, "duplicate root in collection");
+    assert_eq!(
+        tail_contract(&mut duplicate),
+        (tail, stats),
+        "the duplicate refusal leaves the tail and occupancy untouched"
+    );
+
+    // --- runtime over-width: refused before the tail is touched ------------
+    let mut wide = Code::default();
+    for local in 0..18u8 {
+        wide.table(local);
+    }
+    named_scalar(&mut wide, 1, "__mode", Value::string("v"));
+    attach_metatable(&mut wide, 0, 1);
+    wide.table_edge(0, Value::Float(1.0), 2);
+    let wide_packet: Vec<u8> = [0u8, 1].into_iter().chain(3u8..=15).collect();
+    wide.safepoint(17, &wide_packet);
+    wide.roots(&(0..=16).collect::<Vec<_>>());
+    let position = wide.call_ips.len();
+    wide.host(COLLECT);
+    wide.ignore();
+    let (fuel, ip) = (wide.call_instructions[position], wide.call_ips[position]);
+    let mut oversized = pause_before_final_call(wide.program(true), fuel, ip);
+    let (tail, stats) = tail_contract(&mut oversized);
+    assert!(
+        tail.is_some(),
+        "the wide fixture parks a Release tail before the collect"
+    );
+    oversized.set_fuel(1_000);
+    assert_host_error(&mut oversized, "collection root limit");
+    assert_eq!(
+        tail_contract(&mut oversized),
+        (tail, stats),
+        "the width refusal leaves the tail and occupancy untouched"
+    );
+
+    // --- root capacity is judged before the parked tail is resumed ---------
+    // A parked tail already refuses `enter_roots`. The frame is therefore
+    // occupied before publication, and the tail is parked over those roots.
+    // A nine-entry packet then needs seventeen slots, so capacity must be
+    // reported before the tail resumes, the same order `enter_roots` uses.
+    let mut code = Code::default();
+    for local in 0..10u8 {
+        code.table(local);
+    }
+    code.roots(&[0, 1, 2, 3, 4, 6, 7, 8, 9]);
+    let position = code.call_ips.len();
+    code.host(COLLECT);
+    code.ignore();
+    let (fuel, ip) = (code.call_instructions[position], code.call_ips[position]);
+    let mut full = pause_before_final_call(code.program(true), fuel, ip);
+    let tables: Vec<TableRef> = [0usize, 1, 2, 4, 6, 7, 8, 9]
+        .into_iter()
+        .map(|local| table_local(&mut full, local))
+        .collect();
+    root_graph(&mut full, &tables, 8);
+    {
+        let mut host = full.host_context();
+        let published = heap::collect_until_published(&mut host).expect("publish over the frame");
+        assert!(
+            matches!(published, PublishedBoundary::Published { .. }),
+            "the frame leaves judged-dead slots, so the cycle publishes: {published:?}"
+        );
+    }
+    assert!(
+        saved_tail(&mut full).is_some(),
+        "the frame fixture parks a tail"
+    );
+    let before = tail_contract(&mut full);
+    full.set_fuel(1_000);
+    assert_host_error(&mut full, "root capacity");
+    assert_eq!(
+        tail_contract(&mut full),
+        before,
+        "the capacity refusal leaves the tail and occupancy untouched"
+    );
+
+    // --- a table the parked tail will release is stale before any write ----
+    // The weak orphan (5) is still issued but already judged dead by the
+    // parked cycle. It must be refused as a stale handle before the tail
+    // resumes, not after Release made it unreadable.
+    let mut doomed = paused_collect_over_tail(&[5]);
+    let (tail, stats) = tail_contract(&mut doomed);
+    assert!(tail.is_some(), "the fixture parks a Release tail");
+    let doomed_table = table_local(&mut doomed, 5);
+    assert!(
+        table_alive(&mut doomed, doomed_table),
+        "the doomed table is still an issued handle"
+    );
+    doomed.set_fuel(1_000);
+    assert_host_error(&mut doomed, "stale lua table handle");
+    assert_eq!(
+        tail_contract(&mut doomed),
+        (tail, stats),
+        "the stale refusal leaves the tail and occupancy untouched"
     );
 }

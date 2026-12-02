@@ -4758,8 +4758,23 @@ fn collect(
     if matches!(collection, Collection::Disabled) {
         return Ok(Value::Float(0.0));
     }
+    // Read-only admission before a parked tail is touched: the packet width and
+    // the existing frame occupancy are charged first, exactly as `enter_roots`
+    // does, then every entry is checked against the identities the parked
+    // cycle has already judged dead. A refused packet writes no frame, root,
+    // cursor, completion or scheduler record.
+    if !tables.is_empty() {
+        heap::collect_packet_admission(host, tables.len(), &tables).map_err(heap_fault)?;
+    }
+    // Step one: finish the parked tail. It takes no frame and no roots, so it
+    // writes nothing but its own Release/Roots continuation.
+    if heap::with_heap(host, |heap| Ok(heap.has_sweep_tail())).map_err(heap_fault)? {
+        heap::finish_parked_tail(host).map_err(heap_fault)?;
+    }
+    // Step two: the fresh cycle from this packet and the frames at entry. Its
+    // close, sweep and record settlement all run inside this call.
     if tables.is_empty() {
-        heap::collect(host).map_err(heap_fault)?;
+        heap::collect_fresh(host).map_err(heap_fault)?;
     } else {
         let frame = heap::with_heap(host, |heap| {
             let frame = heap.enter_roots(width)?;
@@ -4772,19 +4787,10 @@ fn collect(
             Ok(frame)
         })
         .map_err(heap_fault)?;
-        let result = heap::collect(host);
+        let result = heap::collect_fresh(host);
         heap::with_heap(host, |heap| heap.leave_roots(frame)).map_err(heap_fault)?;
         result.map_err(heap_fault)?;
     }
-    // Every guest `collect` settles the scheduler through the same completion
-    // path a scheduler-driven full cycle uses. The source statement must not
-    // bypass this by calling `heap::collect` alone: threshold and debt are part
-    // of the observable result, and a raw entry would leave them stale.
-    heap::with_heap(host, |heap| {
-        heap.scheduler_complete_cycle();
-        Ok(())
-    })
-    .map_err(heap_fault)?;
     Ok(Value::Float(0.0))
 }
 

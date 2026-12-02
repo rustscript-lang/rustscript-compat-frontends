@@ -714,14 +714,100 @@ pub(crate) fn scheduler_step(
     Ok(false)
 }
 
-/// Full guest `collect`: no unit ceiling. The one report is recorded once.
-pub(crate) fn scheduler_collect(host: &mut HostContext) -> Result<table::CollectReport, HeapError> {
-    let report = collect(host)?;
+/// Read-only admission for a full collect's own root packet.
+///
+/// The frame and packet width are charged first, in the same order
+/// `enter_roots` uses, so a refused packet leaves the room untouched. When a
+/// sweep tail is parked, every packet entry is then checked against the
+/// identities that tail has already judged dead: such a handle is still
+/// issued but will be released by the tail, so it is refused here as stale
+/// before any frame, cursor, count or record is written.
+pub(crate) fn collect_packet_admission(
+    host: &mut HostContext,
+    width: usize,
+    tables: &[TableRef],
+) -> Result<(), HeapError> {
     with_heap(host, |heap| {
-        heap.scheduler_complete_cycle();
+        heap.root_batch_fits(width)?;
+        if heap.has_sweep_tail() {
+            for table in tables {
+                if heap.saved_tail_releases(*table) {
+                    return Err(HeapError::StaleHandle);
+                }
+            }
+        }
         Ok(())
+    })
+}
+
+/// Finishes one published sweep tail before a fresh full cycle.
+///
+/// The continuation has no unit ceiling and takes no new roots, so the parked
+/// cycle decides exactly what it already judged dead. Its one publication is
+/// reported through the completion counter at the end of Roots; the scheduler
+/// record is then settled from that cycle's own estimate.
+pub(crate) fn finish_parked_tail(
+    host: &mut HostContext,
+) -> Result<table::CollectReport, HeapError> {
+    if !host
+        .scope_state::<LuaHeap>()
+        .is_some_and(LuaHeap::has_sweep_tail)
+    {
+        return Err(HeapError::SweepDenied);
+    }
+    match resume_published_sweep(host, u64::MAX)? {
+        PublishedResume::Completed(report) => {
+            with_heap(host, |heap| {
+                heap.scheduler_complete_cycle();
+                Ok(())
+            })?;
+            Ok(report)
+        }
+        // A full budget must finish the shared release/root machine.
+        PublishedResume::Paused => Err(HeapError::SweepDenied),
+    }
+}
+
+/// One fresh full cycle and its own record settlement.
+///
+/// The fresh mark discards any surviving scheduler close batch and starts from
+/// the roots that exist at entry, so this call returns with no tail and no
+/// pending close. The record is captured at this boundary: a failure restores
+/// exactly that record, which is the already-settled record of a parked cycle
+/// this same call finished, never the pre-tail snapshot.
+pub(crate) fn collect_fresh(host: &mut HostContext) -> Result<table::CollectReport, HeapError> {
+    let (threshold, debt, total) = with_heap(host, |heap| {
+        let state = heap.scheduler_state();
+        Ok((state.threshold, state.debt, state.logical_total))
     })?;
-    Ok(report)
+    let outcome = collect(host).and_then(|report| {
+        with_heap(host, |heap| {
+            heap.scheduler_complete_cycle();
+            Ok(report)
+        })
+    });
+    if outcome.is_err() {
+        with_heap(host, |heap| {
+            heap.scheduler_restore_record(threshold, debt, total);
+            Ok(())
+        })?;
+    }
+    outcome
+}
+
+/// Full guest `collect`: finish a parked tail first, then run one fresh cycle.
+///
+/// Both publications are reported individually through the completion counter
+/// (+2 over a tail, +1 without one). The record settles from the fresh cycle's
+/// estimate; the finished parked cycle's own settlement is not overwritten.
+pub(crate) fn scheduler_collect(host: &mut HostContext) -> Result<table::CollectReport, HeapError> {
+    if host
+        .scope_state::<LuaHeap>()
+        .is_some_and(LuaHeap::has_sweep_tail)
+    {
+        finish_parked_tail(host)?;
+    }
+    collect_fresh(host)
 }
 
 /// Scheduler hooks for the finalizer callback boundary. The future finalizer

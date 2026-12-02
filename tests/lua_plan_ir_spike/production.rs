@@ -3881,3 +3881,327 @@ fn strict_source_step_argument_spans() {
         "{error}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Full collection over a published sweep tail: the strict source form.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn strict_source_collect_finishes_a_parked_tail() {
+    use super::{Phase, PlanErrorKind};
+    use vm::{OpCode, Value, VmStatus};
+
+    const COLLECT: &str = "lua_internal::collect";
+    const SAFEPOINT: &str = "lua_internal::new_table_at_safepoint";
+
+    const DEAD: u32 = 15;
+
+    fn source(stepmul: f64) -> String {
+        let mut source = String::from(
+            "local root = {}\nlocal child = {}\nroot.child = child\nlocal weak = {}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\ndo\n  local keeper = {}\n",
+        );
+        for index in 1..=DEAD {
+            source.push_str(&format!(
+                "  do\n    local o{index} = {{}}\n    weak[{index}] = o{index}\n  end\n"
+            ));
+        }
+        source.push_str(&format!(
+            "  collectgarbage('setstepmul', {stepmul})\n  collectgarbage('step', 400)\nend\ncollectgarbage('collect')\nlocal t = {{7.0}}\nreturn 9.0\n"
+        ));
+        source
+    }
+
+    /// Byte ip of the first call of one import.
+    fn import_call(program: &vm::Program, name: &str) -> usize {
+        let index = super::import_index(program, name);
+        let code = super::decode_vmbc(&program.code);
+        code.iter()
+            .find(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == index)
+            .map(|(ip, _, _)| *ip)
+            .unwrap_or_else(|| panic!("no call to {name} is projected"))
+    }
+
+    /// Binds the program through this crate's owner so `crate::heap` sees the
+    /// installed state, then runs it until the exact instruction before `ip`.
+    fn pause_at(program: vm::Program, ip: usize) -> vm::Vm {
+        let code = super::decode_vmbc(&program.code);
+        let index = code
+            .iter()
+            .position(|(at, _, _)| *at == ip)
+            .unwrap_or_else(|| panic!("no instruction starts at {ip}"));
+        let fuel = u64::try_from(index).expect("instruction index");
+        let mut last = None;
+        for candidate in [
+            fuel,
+            fuel.saturating_sub(1),
+            fuel + 1,
+            fuel.saturating_sub(2),
+            fuel + 2,
+        ] {
+            let mut vm = bind(program.clone());
+            vm.set_fuel_check_interval(1)
+                .expect("one-instruction fuel checks");
+            vm.set_fuel(candidate);
+            let status = vm.run().unwrap_or_else(|error| {
+                panic!("the candidate run failed before the boundary {ip}: {error}")
+            });
+            if status == VmStatus::Yielded && vm.ip() == ip {
+                return vm;
+            }
+            last = Some((candidate, status, vm.ip()));
+        }
+        panic!("no fuel budget paused immediately before {ip}: {last:?}");
+    }
+
+    fn bind(program: vm::Program) -> vm::Vm {
+        let mut vm = vm::Vm::new(program);
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).expect("owner registration");
+        registry
+            .bind_vm_cached(&mut vm)
+            .expect("exact schema binding");
+        crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled)
+            .expect("owner install");
+        vm
+    }
+
+    fn weak_watch(vm: &mut vm::Vm) -> Option<crate::heap::SavedEdgeWatch> {
+        let host = vm.host_context();
+        let weak = crate::heap::live_tables(&host)
+            .into_iter()
+            .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some())?;
+        crate::heap::number_edge_watch(&host, weak, 1.0)
+    }
+
+    fn scheduler(vm: &mut vm::Vm) -> crate::heap::SchedulerState {
+        let mut host = vm.host_context();
+        crate::heap::with_heap(&mut host, |heap| Ok(heap.scheduler_state()))
+            .expect("scheduler record")
+    }
+
+    // The step's allowance is `10*setstepmul`. Below the publish point the
+    // finished mark cannot admit its whole close interval and is discarded;
+    // at and above it the cycle publishes. Binary-searching the first
+    // publishing allowance therefore lands on the first Release tail, whose
+    // cursor is inside the fifteen judged-dead slots.
+    let mut found = None;
+    let (mut low, mut high) = (1u32, 120u32);
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let program = super::compile_source(&source(f64::from(mid)));
+        let collect_ip = import_call(&program, COLLECT);
+        let mut candidate = pause_at(program, collect_ip);
+        let published = crate::heap::saved_sweep_tail(&mut candidate.host_context())
+            .expect("candidate tail query")
+            || crate::heap::stats(&mut candidate.host_context())
+                .expect("candidate stats")
+                .collections
+                > 0;
+        if published {
+            found = Some(mid);
+            high = mid.saturating_sub(1);
+        } else {
+            low = mid + 1;
+        }
+    }
+    let stepmul = found.expect("some low source step allowance publishes the parked cycle");
+    assert!(
+        stepmul <= 120,
+        "the parked fixture stays on a low step allowance"
+    );
+
+    let program = super::compile_source(&source(f64::from(stepmul)));
+    let parked = {
+        let collect_ip = import_call(&program, COLLECT);
+        let mut candidate = pause_at(program.clone(), collect_ip);
+        crate::heap::saved_tail_state(&mut candidate.host_context())
+            .expect("chosen tail state")
+            .expect("the first publishing allowance parks a tail")
+    };
+    assert_eq!(parked.phase, crate::heap::SavedTailPhase::Release);
+
+    // --- the parked boundary: weak already cleared, slots not yet released --
+    let collect_ip = import_call(&program, COLLECT);
+    let mut stepped = pause_at(program.clone(), collect_ip);
+    assert_eq!(parked.phase, crate::heap::SavedTailPhase::Release);
+    assert!(
+        parked.cursor < parked.dead_len,
+        "a judged-dead slot is still physical at the parked boundary: {parked:?}"
+    );
+    assert_eq!(
+        weak_watch(&mut stepped)
+            .expect("the designated weak edge")
+            .value_slot,
+        None,
+        "the parked cycle cleared the weak entries before Release ran"
+    );
+    let parked_stats = crate::heap::stats(&mut stepped.host_context()).expect("parked stats");
+    assert_eq!(
+        parked_stats.collections, 0,
+        "publication reports no completion: {parked_stats:?}"
+    );
+    assert_eq!(
+        parked_stats.live_nodes,
+        5 + u32::try_from(DEAD as usize - parked.cursor).expect("remaining dead slots"),
+        "five survivors plus the judged-dead slots Release has not reached: {parked_stats:?}"
+    );
+    let parked_meter =
+        crate::heap::copy_scan_meter(&mut stepped.host_context()).expect("parked meter");
+
+    // The source statement runs the real `lua_internal::collect` entry: both
+    // phases complete inside this call, before the one following allocation.
+    stepped.set_fuel(1_000);
+    assert_eq!(
+        stepped
+            .run()
+            .expect("the source collect finishes both phases"),
+        VmStatus::Halted
+    );
+    assert_eq!(stepped.stack(), &[Value::Float(9.0)]);
+    let finished = crate::heap::stats(&mut stepped.host_context()).expect("finished stats");
+    assert_eq!(
+        finished.collections,
+        parked_stats.collections + 2,
+        "the parked cycle and the fresh cycle each report one completion: {finished:?}"
+    );
+    assert_eq!(
+        finished.live_nodes, 5,
+        "the packet-kept tables survive and the old-cycle-then-unrooted keeper and the post-collect allocation are gone: {finished:?}"
+    );
+    assert!(
+        !crate::heap::saved_sweep_tail(&mut stepped.host_context()).expect("finished tail"),
+        "the source collect returns with no tail"
+    );
+    assert_eq!(
+        crate::heap::saved_mark_query(&stepped.host_context()),
+        None,
+        "the source collect returns with no saved mark"
+    );
+    assert!(
+        !crate::heap::with_heap(&mut stepped.host_context(), |heap| Ok(
+            heap.scheduler_pending_close()
+        ))
+        .expect("finished pending close"),
+        "the source collect returns with no pending close batch"
+    );
+    assert_eq!(
+        weak_watch(&mut stepped)
+            .expect("the cleared weak edge")
+            .value_slot,
+        None,
+        "the parked cycle's weak clear appears exactly once and stays"
+    );
+    let finished_meter =
+        crate::heap::take_scan_meter(&mut stepped.host_context()).expect("finished meter");
+    assert_eq!(
+        finished_meter.mark_passes,
+        parked_meter.mark_passes + 1,
+        "the fresh cycle runs exactly one new mark pass"
+    );
+    let record = scheduler(&mut stepped);
+    assert_eq!(
+        record.debt, 0,
+        "the fresh cycle settles the debt: {record:?}"
+    );
+    assert_ne!(record.threshold, 0, "the fresh cycle settles a threshold");
+    assert_ne!(
+        record.threshold,
+        crate::heap::LJ_MAX_MEM,
+        "the scheduler stays running: {record:?}"
+    );
+
+    // --- the same call replayed to the boundary before the next allocation --
+    let alloc_ip = import_call(&program, SAFEPOINT);
+    let mut boundary = pause_at(program.clone(), alloc_ip);
+    let boundary_stats = crate::heap::stats(&mut boundary.host_context()).expect("boundary stats");
+    assert_eq!(
+        boundary_stats.collections, 2,
+        "both completions are recorded before the next allocation: {boundary_stats:?}"
+    );
+    assert_eq!(
+        boundary_stats.live_nodes, 4,
+        "the old slots are released and only the packet-kept tables remain: {boundary_stats:?}"
+    );
+    assert!(
+        !crate::heap::saved_sweep_tail(&mut boundary.host_context()).expect("boundary tail"),
+        "no tail crosses the boundary"
+    );
+    let boundary_meter =
+        crate::heap::copy_scan_meter(&mut boundary.host_context()).expect("boundary meter");
+    let node_slots = boundary_stats.node_slots;
+    boundary.set_fuel(1_000);
+    assert_eq!(
+        boundary
+            .run()
+            .expect("the one post-collect allocation resumes"),
+        VmStatus::Halted
+    );
+    let after_alloc = crate::heap::stats(&mut boundary.host_context()).expect("post stats");
+    assert_eq!(after_alloc.collections, 2, "the allocation runs no cycle");
+    assert_eq!(
+        after_alloc.live_nodes, 5,
+        "only the packet-kept tables plus the new allocation are live: {after_alloc:?}"
+    );
+    assert_eq!(
+        after_alloc.node_slots, node_slots,
+        "the allocation reuses a slot the finished cycles released"
+    );
+    assert_eq!(
+        crate::heap::take_scan_meter(&mut boundary.host_context()).expect("post meter"),
+        boundary_meter,
+        "the allocation performs no mark work"
+    );
+
+    // --- diagnostics stay separate ----------------------------------------
+    // A source packet over the collection-root ceiling is a Plan refusal at the
+    // whole call span; the host packet errors above are Vm HostErrors instead.
+    let mut wide = String::new();
+    for index in 0..17 {
+        wide.push_str(&format!("local t{index} = {{}}\n"));
+    }
+    wide.push_str("collectgarbage('collect')\nreturn 9.0\n");
+    let error = super::plan_error(&wide);
+    assert_eq!(error.phase, Phase::Plan, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::CapExceeded {
+            cap: "collection_roots",
+            used: 17,
+            limit: 16,
+        },
+        "{error}"
+    );
+    let call = wide.rfind("collectgarbage('collect')").expect("the call");
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (
+            u32::try_from(call).unwrap(),
+            u32::try_from(call + "collectgarbage('collect')".len()).unwrap()
+        ),
+        "the Plan refusal spans the whole call: {error}"
+    );
+
+    // A live userdata local in the packet keeps the established Plan refusal
+    // at the call span.
+    let userdata = "local weak = {}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\ndo\n  local proxy = newproxy(false)\n  weak[1] = proxy\n  collectgarbage('collect')\nend\nreturn 9.0\n";
+    let error = super::plan_error(userdata);
+    assert_eq!(error.phase, Phase::Plan, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedCall {
+            shape: "collection requires userdata locals to be out of scope"
+        },
+        "{error}"
+    );
+    let call = userdata
+        .rfind("collectgarbage('collect')")
+        .expect("the call");
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (
+            u32::try_from(call).unwrap(),
+            u32::try_from(call + "collectgarbage('collect')".len()).unwrap()
+        ),
+        "the Plan refusal spans the whole call: {error}"
+    );
+}

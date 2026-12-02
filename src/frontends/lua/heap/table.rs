@@ -1371,6 +1371,13 @@ pub struct LuaHeap {
     /// Release/root continuation after a published sweep. Absent unless publish
     /// stopped with a dead slot. Done is not stored.
     sweep_tail: Option<sweep::SweepTail>,
+    /// The exact `(slot, generation)` identities the parked `sweep_tail` has
+    /// already judged dead. Release rewrites only those slots; a full collect
+    /// uses this set to refuse a root packet that names a still-physical but
+    /// doomed handle before it touches the tail. A table allocated after
+    /// publication is unmarked but names a new generation here, so it is not
+    /// in this set.
+    saved_tail_doomed: Vec<(u32, u32)>,
     /// Production scheduler record for this scope. See [`SchedulerState`].
     scheduler: SchedulerState,
     /// A finished mark whose close-plus-Owners interval has not run yet.
@@ -2194,6 +2201,7 @@ impl LuaHeap {
             mark: None,
             rescan_epoch: 0,
             sweep_tail: None,
+            saved_tail_doomed: Vec::new(),
             scheduler: SchedulerState::fresh(),
             scheduler_close: None,
             scheduler_finalizer_saved: Vec::new(),
@@ -6159,6 +6167,16 @@ impl LuaHeap {
         self.sweep_tail.is_some()
     }
 
+    /// True when the saved tail will release this exact issued table. A live
+    /// successor in a reused slot has a new generation and is not a match.
+    pub(crate) fn saved_tail_releases(&self, table: TableRef) -> bool {
+        self.sweep_tail.is_some()
+            && self
+                .saved_tail_doomed
+                .iter()
+                .any(|&(slot, generation)| slot == table.slot() && generation == table.generation())
+    }
+
     /// Phase, cursor, and accounted roots. Does not scan or resume the tail.
     #[cfg(test)]
     pub fn saved_tail_state(&self) -> Option<SavedTailState> {
@@ -6506,6 +6524,22 @@ impl LuaHeap {
             .publish_counts()
             .expect("the owner boundary publishes once");
         let tail = session.into_release_tail();
+        // The parked cycle has already decided this exact set: every live slot
+        // the finished mark did not reach. Records published after this point
+        // are late allocations with a new generation, so a page keyed by
+        // `(slot, generation)` never mistakes an unmarked newcomer for a
+        // judged-dead original.
+        self.saved_tail_doomed = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| match slot.state {
+                SlotState::Live { marked: false } => {
+                    Some((u32::try_from(index).ok()?, slot.generation))
+                }
+                _ => None,
+            })
+            .collect();
         self.sweep_tail = Some(tail);
         PublishHalt::Published { heads, edges }
     }
