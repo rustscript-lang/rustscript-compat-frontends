@@ -4710,12 +4710,11 @@ pub(crate) fn run_finalizer_callback(
 
 /// Decodes the exactly proven source-step root packet with the same read-only
 /// preflight `collect` uses: packed array width, every entry a live table and
-/// no duplicate identity. On the no-tail path it also charges the frame
-/// occupancy the mark will need (`roots + width` against the root limit)
-/// before the threshold, debt or a mark is written. It opens no frame and
-/// writes no record, so its refusal leaves threshold, debt, estimate and total
-/// untouched. A published tail opens no frame and marks nothing, so its step
-/// does not consume root occupancy.
+/// no duplicate identity. It deliberately charges no frame occupancy: the
+/// heap charges the no-tail packet after the committed-batch refusal and the
+/// disabled short-circuit, before any threshold, debt or mark write, so this
+/// preflight can never mask those diagnostics. A published tail opens no frame
+/// and marks nothing, so its step never consumes root occupancy.
 fn step_root_tables(host: &HostContext<'_>, roots: &Value) -> Result<Vec<TableRef>, VmError> {
     let Value::Array(values) = roots else {
         return Err(fault("collection requires a packed root set"));
@@ -4725,10 +4724,6 @@ fn step_root_tables(host: &HostContext<'_>, roots: &Value) -> Result<Vec<TableRe
         return Err(fault("collection root limit exceeded"));
     }
     let heap = checked_heap(host)?;
-    if !heap.has_sweep_tail() {
-        heap.root_batch_fits(values.len())
-            .map_err(|_| fault("collection root limit exceeded"))?;
-    }
     let mut tables = Vec::with_capacity(values.len());
     for value in values.iter() {
         let table = checked_table(heap, value, "collection requires a live table root")?;

@@ -4187,9 +4187,25 @@ impl<'a, 'u> Planner<'a, 'u> {
                 },
             ));
         }
+        // The call's own arity is decided before any operand is planned: a
+        // third argument is a call-span WrongArity even when its expression
+        // would itself be unsupported or negative. Planning or checking the
+        // data operand first would report its UnsupportedCall instead of the
+        // call's arity.
+        if rule.mode.is_some() && list.exprs.len() > 2 {
+            return Err(self.err(
+                *span,
+                PlanErrorKind::WrongArity {
+                    expected: 2,
+                    actual: list.exprs.len(),
+                },
+            ));
+        }
         // The scheduler option surface refuses every negative literal at Plan.
         // `restart(-1)` therefore stays reachable only through the host helper,
         // which sign-extends the converted value by the GC64 arithmetic rules.
+        // With exactly two arguments the diagnostic keeps the argument's own
+        // span.
         if rule.mode.is_some()
             && let Some(data) = list.exprs.get(1)
             && let ast::Expr::Unary {
@@ -4199,19 +4215,6 @@ impl<'a, 'u> Planner<'a, 'u> {
             } = data
         {
             return Err(self.unsupported_call(*span, "negative collectgarbage argument"));
-        }
-        // The call's own arity is decided before any operand is planned: a
-        // third argument is a call-span WrongArity even when its expression
-        // would itself be unsupported. Planning it first would report the
-        // operand's UnsupportedExpr instead of the call's arity.
-        if rule.mode.is_some() && list.exprs.len() > 2 {
-            return Err(self.err(
-                *span,
-                PlanErrorKind::WrongArity {
-                    expected: 2,
-                    actual: list.exprs.len(),
-                },
-            ));
         }
         self.add_ast(*span)?;
         self.add_plan_node(*span)?;

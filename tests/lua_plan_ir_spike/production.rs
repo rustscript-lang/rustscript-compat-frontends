@@ -3801,6 +3801,28 @@ fn strict_source_step_argument_spans() {
         "{error}"
     );
 
+    // The same call-span arity outranks a negative data operand: the negative
+    // spelling of the second argument is not diagnosed while a third argument
+    // is present.
+    let third_negative_call = "collectgarbage('step', -1, 0)";
+    let third_negative = format!("local t = {{}}\n{third_negative_call}\nreturn 9.0\n");
+    let error = super::plan_error(&third_negative);
+    assert_eq!(error.phase, super::Phase::Plan, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::WrongArity {
+            expected: 2,
+            actual: 3
+        },
+        "the third argument outranks the negative data operand: {error}"
+    );
+    let start = super::span_of(&third_negative, third_negative_call);
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (start, start + third_negative_call.len() as u32),
+        "{error}"
+    );
+
     // A live userdata local refuses the site, exactly as `collect` does.
     let handle = "local u = newproxy(false)\ncollectgarbage('step')\nreturn 9.0\n";
     let handle_call = "collectgarbage('step')";

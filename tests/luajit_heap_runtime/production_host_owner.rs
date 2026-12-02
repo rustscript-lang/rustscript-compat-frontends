@@ -5912,6 +5912,40 @@ fn scheduler_step_refuses_a_committed_batch() {
         "a committed batch is not a close batch"
     );
 
+    // A full root frame cannot mask the committed-batch refusal: the heap
+    // decides the batch before it charges any occupancy, so the diagnosis
+    // stays the batch and no threshold is written.
+    let frame = {
+        let mut host = vm.host_context();
+        heap::with_heap(&mut host, |heap| heap.enter_roots(16)).expect("full root frame")
+    };
+    let record = scheduler_record(&mut vm);
+    let error = {
+        let mut host = vm.host_context();
+        crate::host_owner::collectgarbage_option(
+            &mut host,
+            Some(&Value::string("step")),
+            Some(&Value::Float(400.0)),
+            &roots,
+        )
+    }
+    .expect_err("a full frame does not turn the batch refusal into a capacity refusal");
+    assert!(
+        matches!(&error, VmError::HostError(message)
+            if message.contains("committed collection batch")
+                && !message.contains("root capacity")),
+        "the committed-batch diagnosis outranks the occupancy charge: {error:?}"
+    );
+    assert_eq!(
+        scheduler_record(&mut vm),
+        record,
+        "the refused conversion writes no threshold"
+    );
+    {
+        let mut host = vm.host_context();
+        heap::with_heap(&mut host, |heap| heap.leave_roots(frame)).expect("leave full root frame");
+    }
+
     // `collect` discards the paused batch and completes exactly one cycle.
     assert_eq!(
         gc_option(&mut vm, Some(Value::string("collect")), None).unwrap(),
@@ -5933,6 +5967,128 @@ fn scheduler_step_refuses_a_committed_batch() {
         ))
         .expect("batch after collect"),
         "no committed batch survives the collect"
+    );
+
+    // A disabled collection returns false from a source step even when the
+    // root frame is full: the adapter checks only the packet, and the disabled
+    // short-circuit runs before the heap charges any occupancy, so the step
+    // stays a no-op and writes no threshold.
+    let mut code = Code::default();
+    code.table(0);
+    let position = code.step(Value::Float(0.0), &[0]);
+    let (fuel, ip) = final_call_pause(&code);
+    let instruction = code.call_instructions[position];
+    assert_eq!(instruction, fuel, "the step is the last host call");
+    let program = code.program(true);
+    let mut paused = None;
+    for candidate in [
+        fuel,
+        fuel.saturating_sub(1),
+        fuel + 1,
+        fuel.saturating_sub(2),
+        fuel + 2,
+    ] {
+        let mut candidate_vm = bind(program.clone(), Collection::Disabled);
+        candidate_vm
+            .set_fuel_check_interval(1)
+            .expect("one-instruction fuel checks");
+        candidate_vm.set_fuel(candidate);
+        let status = candidate_vm.run().expect("run to the source step");
+        if status == VmStatus::Yielded && candidate_vm.ip() == ip {
+            paused = Some(candidate_vm);
+            break;
+        }
+    }
+    let mut disabled = paused.expect("no fuel budget paused before the source step");
+    let table = table_local(&mut disabled, 0);
+    root_graph(&mut disabled, &[table], 16);
+    {
+        let mut host = disabled.host_context();
+        assert_eq!(
+            heap::with_heap(&mut host, |heap| heap.root_batch_fits(1)),
+            Err(HeapError::RootCapacity),
+            "the frame occupies every root slot"
+        );
+    }
+    let record = scheduler_record(&mut disabled);
+    disabled.set_fuel(1_000);
+    assert_eq!(
+        disabled
+            .run()
+            .expect("the disabled source step stays a no-op"),
+        VmStatus::Halted
+    );
+    assert_eq!(
+        disabled.stack(),
+        &[Value::Bool(false)],
+        "a disabled collection returns false from a step even with a full frame"
+    );
+    assert_eq!(
+        scheduler_record(&mut disabled),
+        record,
+        "the disabled step writes no threshold"
+    );
+
+    // The source adapter itself no longer masks the batch diagnosis: a second
+    // bytecode step refuses on the committed batch even while every root slot
+    // is occupied.
+    let mut code = Code::default();
+    for local in 0..16u8 {
+        code.table(local);
+    }
+    for local in 0..15u8 {
+        code.table_edge(local, Value::string("next"), local + 1);
+    }
+    code.step(Value::Float(0.0), &[0]);
+    code.ignore();
+    let second = code.step(Value::Float(400.0), &[0]);
+    let second_ip = code.call_ips[second];
+    let second_fuel = code.call_instructions[second];
+    let program = code.program(true);
+    let mut paused = None;
+    for candidate in [
+        second_fuel,
+        second_fuel.saturating_sub(1),
+        second_fuel + 1,
+        second_fuel.saturating_sub(2),
+        second_fuel + 2,
+    ] {
+        let mut candidate_vm = bind(program.clone(), Collection::Enabled);
+        gc_apply(&mut candidate_vm, "setstepmul", 2.0);
+        candidate_vm
+            .set_fuel_check_interval(1)
+            .expect("one-instruction fuel checks");
+        candidate_vm.set_fuel(candidate);
+        let status = candidate_vm.run().expect("run to the second source step");
+        if status == VmStatus::Yielded && candidate_vm.ip() == second_ip {
+            paused = Some(candidate_vm);
+            break;
+        }
+    }
+    let mut stepping = paused.expect("no fuel budget paused before the second source step");
+    assert!(
+        heap::with_heap(&mut stepping.host_context(), |heap| Ok(
+            heap.scheduler_batch_committed()
+        ))
+        .expect("batch after the first step"),
+        "the first source step commits its root packet"
+    );
+    root_graph(&mut stepping, &[], 16);
+    let record = scheduler_record(&mut stepping);
+    stepping.set_fuel(1_000);
+    let error = stepping
+        .run()
+        .expect_err("the second step refuses the committed batch");
+    assert!(
+        matches!(&error, VmError::HostError(message)
+            if message.contains("committed collection batch")
+                && !message.contains("root capacity")),
+        "the adapter reports the batch, not the full frame: {error:?}"
+    );
+    assert_eq!(
+        scheduler_record(&mut stepping),
+        record,
+        "the adapter refusal writes no threshold"
     );
 }
 
