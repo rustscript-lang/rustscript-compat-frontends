@@ -406,6 +406,55 @@ fn spec(
 
 const RAW_LEN_HOST: &str = "lua_internal::raw_len";
 
+/// The private `collectgarbage(option, data)` import. Its two parameters are
+/// the literal option string and the converted data value.
+fn gc_option_spec() -> HostTargetSpec {
+    spec(
+        super::host_owner::GC_OPTION,
+        &[("option", HostTypeSchema::String), ("data", unknown())],
+        HostTypeSchema::Unknown,
+    )
+}
+
+/// The one-argument form with no data parameter.
+fn gc_option_absent_spec() -> HostTargetSpec {
+    spec(
+        super::host_owner::GC_OPTION_ABSENT,
+        &[("option", HostTypeSchema::String)],
+        HostTypeSchema::Unknown,
+    )
+}
+
+/// True when a profile rule projects either private scheduler option import.
+fn is_gc_option_target(rule: &BuiltinRule) -> bool {
+    rule.target.name == super::host_owner::GC_OPTION
+        || rule.target.name == super::host_owner::GC_OPTION_ABSENT
+}
+
+/// The mode rule for one call site.
+///
+/// The scheduler options use two private imports with different arities, so
+/// the site's own argument count has to pick between them. Every other mode
+/// rule keeps the established single-target lookup.
+fn site_mode_rule<'a>(
+    profile: &'a Profile,
+    spelling: &str,
+    mode: Option<&str>,
+    argc: usize,
+) -> Option<&'a BuiltinRule> {
+    if let Some(mode) = mode
+        && let Some(rule) = profile.builtins.iter().find(|rule| {
+            rule.spelling == spelling
+                && rule.mode == Some(mode)
+                && is_gc_option_target(rule)
+                && rule.target.params.len() == argc
+        })
+    {
+        return Some(rule);
+    }
+    profile.builtin_with_mode(spelling, mode)
+}
+
 /// The sealed first allocation safepoint's private profile.
 ///
 /// Caps, builtin rules and every existing compiler operation keep exactly the
@@ -470,6 +519,74 @@ pub fn s1a_profile() -> &'static Profile {
                 mode: Some("count"),
                 op: BuiltinOp::CollectGarbageCount,
                 target: spec("lua_internal::count", &[], HostTypeSchema::Float),
+            },
+            // The five statement options that take a literal option string and
+            // an optional literal number or nil. The option/data travel as
+            // emitted literals into the same `collectgarbage_option` the owner
+            // helper calls. `BuiltinOp::SetMetatable` is the emission carrier:
+            // its emitter passes the plan's literal arguments through unchanged
+            // and none of its own planner or validation checks apply to this
+            // private target. Two arities exist so the absent second argument
+            // needs no invented nil plan node.
+            BuiltinRule {
+                spelling: "collectgarbage",
+                mode: Some("stop"),
+                op: BuiltinOp::SetMetatable,
+                target: gc_option_spec(),
+            },
+            BuiltinRule {
+                spelling: "collectgarbage",
+                mode: Some("stop"),
+                op: BuiltinOp::SetMetatable,
+                target: gc_option_absent_spec(),
+            },
+            BuiltinRule {
+                spelling: "collectgarbage",
+                mode: Some("restart"),
+                op: BuiltinOp::SetMetatable,
+                target: gc_option_spec(),
+            },
+            BuiltinRule {
+                spelling: "collectgarbage",
+                mode: Some("restart"),
+                op: BuiltinOp::SetMetatable,
+                target: gc_option_absent_spec(),
+            },
+            BuiltinRule {
+                spelling: "collectgarbage",
+                mode: Some("setpause"),
+                op: BuiltinOp::SetMetatable,
+                target: gc_option_spec(),
+            },
+            BuiltinRule {
+                spelling: "collectgarbage",
+                mode: Some("setpause"),
+                op: BuiltinOp::SetMetatable,
+                target: gc_option_absent_spec(),
+            },
+            BuiltinRule {
+                spelling: "collectgarbage",
+                mode: Some("setstepmul"),
+                op: BuiltinOp::SetMetatable,
+                target: gc_option_spec(),
+            },
+            BuiltinRule {
+                spelling: "collectgarbage",
+                mode: Some("setstepmul"),
+                op: BuiltinOp::SetMetatable,
+                target: gc_option_absent_spec(),
+            },
+            BuiltinRule {
+                spelling: "collectgarbage",
+                mode: Some("isrunning"),
+                op: BuiltinOp::SetMetatable,
+                target: gc_option_spec(),
+            },
+            BuiltinRule {
+                spelling: "collectgarbage",
+                mode: Some("isrunning"),
+                op: BuiltinOp::SetMetatable,
+                target: gc_option_absent_spec(),
             },
             BuiltinRule {
                 spelling: "rawlen",
@@ -1479,6 +1596,9 @@ pub fn resolve_target(
         super::host_owner::CONCAT_STRINGS => Some(super::host_owner::string_catalog()),
         super::host_owner::NEW_TABLE_AT_SAFEPOINT => {
             Some(super::host_owner::allocation_safepoint_catalog())
+        }
+        super::host_owner::GC_OPTION | super::host_owner::GC_OPTION_ABSENT => {
+            Some(super::host_owner::scheduler_option_catalog())
         }
         super::host_owner::FINALIZER_READ => Some(super::host_owner::finalizer_read_catalog()),
         super::host_owner::FINALIZER_FRESH_ALLOC
@@ -4022,6 +4142,19 @@ impl<'a, 'u> Planner<'a, 'u> {
                 },
             ));
         }
+        // The scheduler option surface refuses every negative literal at Plan.
+        // `restart(-1)` therefore stays reachable only through the host helper,
+        // which sign-extends the converted value by the GC64 arithmetic rules.
+        if rule.mode.is_some()
+            && let Some(data) = list.exprs.get(1)
+            && let ast::Expr::Unary {
+                span,
+                op: ast::UnOp::Neg,
+                ..
+            } = data
+        {
+            return Err(self.unsupported_call(*span, "negative collectgarbage argument"));
+        }
         self.add_ast(*span)?;
         self.add_plan_node(*span)?;
         self.add_ast(*callee_span)?;
@@ -4059,8 +4192,48 @@ impl<'a, 'u> Planner<'a, 'u> {
                 .map(|arg| self.plan_value(arg))
                 .collect::<Result<Vec<_>, _>>()?
         };
-        let rule = if rule.mode.is_some() {
-            if args.len() != 1 {
+        let rule = if rule.mode.is_some() || is_gc_option_target(rule) {
+            if args.is_empty() {
+                return Err(self.err(
+                    *span,
+                    PlanErrorKind::WrongArity {
+                        expected: 1,
+                        actual: 0,
+                    },
+                ));
+            }
+            let Some(mode) = literal_mode(&args) else {
+                return Err(self.unsupported_call(*span, "non-literal collectgarbage mode"));
+            };
+            if args.len() > 2 {
+                return Err(self.err(
+                    *span,
+                    PlanErrorKind::WrongArity {
+                        expected: 2,
+                        actual: args.len(),
+                    },
+                ));
+            }
+            let Some(resolved) = site_mode_rule(self.profile, &spelling, Some(mode), args.len())
+            else {
+                return Err(self.unsupported_call(*span, "collectgarbage mode"));
+            };
+            if is_gc_option_target(resolved) {
+                // The source form is `collectgarbage(<literal option>
+                // [, <literal number or nil>])`; the statement discards the
+                // call's result and the option/data travel as emitted literals
+                // to the same owner implementation the helper calls. The
+                // absent second argument uses a one-parameter private import,
+                // so the plan never invents a node the AST does not have.
+                if let Some(data) = args.get(1)
+                    && !matches!(data, ExprPlan::Number { .. } | ExprPlan::Nil { .. })
+                {
+                    return Err(self.unsupported_call(
+                        data.span(),
+                        "collectgarbage data requires a literal number or nil",
+                    ));
+                }
+            } else if args.len() != 1 {
                 return Err(self.err(
                     *span,
                     PlanErrorKind::WrongArity {
@@ -4069,12 +4242,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                     },
                 ));
             }
-            let Some(mode) = literal_mode(&args) else {
-                return Err(self.unsupported_call(*span, "non-literal collectgarbage mode"));
-            };
-            self.profile
-                .builtin_with_mode(&spelling, Some(mode))
-                .ok_or_else(|| self.unsupported_call(*span, "collectgarbage mode"))?
+            resolved
         } else {
             rule
         };
@@ -4101,19 +4269,23 @@ impl<'a, 'u> Planner<'a, 'u> {
         match rule.op {
             BuiltinOp::UserdataRawEqualNumber => {}
             BuiltinOp::SetMetatable => {
-                if args.len() != 2 {
-                    return Err(self.err(
-                        *span,
-                        PlanErrorKind::WrongArity {
-                            expected: 2,
-                            actual: args.len(),
-                        },
-                    ));
-                }
-                if !matches!(args[0], ExprPlan::Local { .. })
-                    || !matches!(args[1], ExprPlan::Local { .. } | ExprPlan::Nil { .. })
-                {
-                    return Err(self.unsupported_call(*span, "setmetatable argument shape"));
+                // The scheduler option source form shares this emission
+                // carrier but its operands are literals, not locals.
+                if !is_gc_option_target(rule) {
+                    if args.len() != 2 {
+                        return Err(self.err(
+                            *span,
+                            PlanErrorKind::WrongArity {
+                                expected: 2,
+                                actual: args.len(),
+                            },
+                        ));
+                    }
+                    if !matches!(args[0], ExprPlan::Local { .. })
+                        || !matches!(args[1], ExprPlan::Local { .. } | ExprPlan::Nil { .. })
+                    {
+                        return Err(self.unsupported_call(*span, "setmetatable argument shape"));
+                    }
                 }
             }
             BuiltinOp::CollectGarbageCollect | BuiltinOp::CollectGarbageCount => {}
@@ -7709,12 +7881,8 @@ fn validate_sites_and_calls(
         let ExprPlan::GlobalName { name, .. } = &site.callee else {
             unreachable!("checked above")
         };
-        if unit.text(site.callee_span) != name
-            || profile
-                .builtin_with_mode(name, literal_mode(&site.args))
-                .map(|rule| rule.op)
-                != Some(op)
-        {
+        let mode_rule = site_mode_rule(profile, name, literal_mode(&site.args), site.args.len());
+        if unit.text(site.callee_span) != name || mode_rule.map(|rule| rule.op) != Some(op) {
             return Err(error(
                 unit,
                 Phase::Validate,
@@ -7722,14 +7890,19 @@ fn validate_sites_and_calls(
                 PlanErrorKind::WrongSiteTarget { site: site.id },
             ));
         }
-        let expected_args = match op {
-            BuiltinOp::SetMetatable
-            | BuiltinOp::RawGetObject
-            | BuiltinOp::UserdataRawEqualNumber => 2,
-            BuiltinOp::CollectGarbageCollect
-            | BuiltinOp::CollectGarbageCount
-            | BuiltinOp::RawLen
-            | BuiltinOp::NextIsEmpty => 1,
+        let gc_option_site = mode_rule.is_some_and(is_gc_option_target);
+        let expected_args = if gc_option_site {
+            mode_rule.map(|rule| rule.target.params.len()).unwrap_or(0)
+        } else {
+            match op {
+                BuiltinOp::SetMetatable
+                | BuiltinOp::RawGetObject
+                | BuiltinOp::UserdataRawEqualNumber => 2,
+                BuiltinOp::CollectGarbageCollect
+                | BuiltinOp::CollectGarbageCount
+                | BuiltinOp::RawLen
+                | BuiltinOp::NextIsEmpty => 1,
+            }
         };
         if site.args.len() != expected_args {
             return Err(error(
@@ -7756,36 +7929,48 @@ fn validate_sites_and_calls(
                 PlanErrorKind::UnsupportedCall { shape },
             ));
         }
-        let operands_match = match (op, site.args.as_slice()) {
-            (
-                BuiltinOp::SetMetatable,
-                [
-                    ExprPlan::Local { .. },
-                    ExprPlan::Local { .. } | ExprPlan::Nil { .. },
-                ],
-            ) => true,
-            // The mode-aware lookup above already checked the literal's value.
-            (
-                BuiltinOp::CollectGarbageCollect | BuiltinOp::CollectGarbageCount,
-                [ExprPlan::String { .. }],
-            ) => true,
-            // The numeric-key proof will independently check the ForLimit
-            // operand's class and length at the header, after this site is sealed.
-            (BuiltinOp::RawLen, [_]) if site.origin == SiteOrigin::ForLimit => true,
-            (BuiltinOp::RawLen, [ExprPlan::Local { .. }]) => true,
-            (BuiltinOp::RawGetObject, [owner, key]) => {
-                is_table_local(&draft.bindings, owner)
-                    && rawget_key_admitted(&draft.bindings, site.origin, key)
+        let operands_match = if gc_option_site {
+            // `collectgarbage(<literal option>[, <literal number|nil>])`.
+            matches!(
+                site.args.as_slice(),
+                [ExprPlan::String { .. }]
+                    | [
+                        ExprPlan::String { .. },
+                        ExprPlan::Number { .. } | ExprPlan::Nil { .. }
+                    ]
+            )
+        } else {
+            match (op, site.args.as_slice()) {
+                (
+                    BuiltinOp::SetMetatable,
+                    [
+                        ExprPlan::Local { .. },
+                        ExprPlan::Local { .. } | ExprPlan::Nil { .. },
+                    ],
+                ) => true,
+                // The mode-aware lookup above already checked the literal's value.
+                (
+                    BuiltinOp::CollectGarbageCollect | BuiltinOp::CollectGarbageCount,
+                    [ExprPlan::String { .. }],
+                ) => true,
+                // The numeric-key proof will independently check the ForLimit
+                // operand's class and length at the header, after this site is sealed.
+                (BuiltinOp::RawLen, [_]) if site.origin == SiteOrigin::ForLimit => true,
+                (BuiltinOp::RawLen, [ExprPlan::Local { .. }]) => true,
+                (BuiltinOp::RawGetObject, [owner, key]) => {
+                    is_table_local(&draft.bindings, owner)
+                        && rawget_key_admitted(&draft.bindings, site.origin, key)
+                }
+                (BuiltinOp::NextIsEmpty, [owner]) => is_table_local(&draft.bindings, owner),
+                (
+                    BuiltinOp::UserdataRawEqualNumber,
+                    [
+                        ExprPlan::UserdataNumberIndex { .. },
+                        ExprPlan::UserdataLocal { .. },
+                    ],
+                ) => true,
+                _ => false,
             }
-            (BuiltinOp::NextIsEmpty, [owner]) => is_table_local(&draft.bindings, owner),
-            (
-                BuiltinOp::UserdataRawEqualNumber,
-                [
-                    ExprPlan::UserdataNumberIndex { .. },
-                    ExprPlan::UserdataLocal { .. },
-                ],
-            ) => true,
-            _ => false,
         };
         if !operands_match {
             return Err(error(
@@ -7795,7 +7980,7 @@ fn validate_sites_and_calls(
                 PlanErrorKind::WrongSiteTarget { site: site.id },
             ));
         }
-        let Some(target_name) = profile.builtin_target_name(op) else {
+        let Some(target_name) = mode_rule.map(|rule| rule.target.name) else {
             return Err(error(
                 unit,
                 Phase::Validate,
@@ -8652,6 +8837,9 @@ fn validate_imports_with(
             super::host_owner::CONCAT_STRINGS => Some(super::host_owner::string_catalog()),
             super::host_owner::NEW_TABLE_AT_SAFEPOINT => {
                 Some(super::host_owner::allocation_safepoint_catalog())
+            }
+            super::host_owner::GC_OPTION | super::host_owner::GC_OPTION_ABSENT => {
+                Some(super::host_owner::scheduler_option_catalog())
             }
             super::host_owner::FINALIZER_READ => Some(super::host_owner::finalizer_read_catalog()),
             super::host_owner::FINALIZER_FRESH_ALLOC

@@ -1205,6 +1205,150 @@ end
     }
 
     #[test]
+    fn strict_file_runner_halts_after_scheduler_auto_pulse() {
+        // The shipped default scheduler is 200/200 and its initial `4*total`
+        // threshold of a fresh scope is zero, so the sealed safepoint is due
+        // and runs one bounded pulse before the mutator continues. The real
+        // file still halts with its terminal value.
+        let source = "\
+local root = {}
+local child = {}
+root.child = child
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local orphan = {}
+  weak[1] = orphan
+end
+local t = {7.0}
+return 9.0
+";
+        let path = control_file("scheduler-auto-pulse.lua", source.as_bytes());
+        let program = compile_source_file_with_options(
+            &path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .expect("strict scheduler auto-pulse file must compile")
+        .program;
+        assert_eq!(
+            program
+                .imports
+                .iter()
+                .filter(|import| import.name == "lua_internal::new_table_at_safepoint")
+                .count(),
+            1,
+            "the shipped compiler still projects the one private constructor"
+        );
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&path);
+            }),
+            "[Float(9.0)]",
+        );
+
+        // A real source `collect` statement in the modified scheduler file
+        // still projects the sealed allocation constructor and halts. Threshold
+        // settlement/the weak clear itself is observed through the checked-in
+        // weak-cycle file below, whose stack value depends on the collect.
+        let collecting = source.replace(
+            "end\nlocal t = {7.0}",
+            "end\ncollectgarbage('collect')\nlocal t = {7.0}",
+        );
+        assert_ne!(collecting, source);
+        let collected_path = control_file("scheduler-collect.lua", collecting.as_bytes());
+        let collected_program = compile_source_file_with_options(
+            &collected_path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .expect("strict collected-scheduler file must compile")
+        .program;
+        assert!(
+            collected_program
+                .imports
+                .iter()
+                .any(|import| import.name == "lua_internal::collect"),
+            "the collected file spells the source collect statement"
+        );
+        assert_eq!(
+            collected_program
+                .imports
+                .iter()
+                .filter(|import| import.name == "lua_internal::new_table_at_safepoint")
+                .count(),
+            1,
+            "the modified program still projects the sealed safepoint import"
+        );
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&collected_path);
+            }),
+            "[Float(9.0)]",
+        );
+
+        // The weak-cycle file returns rawlen(weak): 1.0 means the source
+        // `collect` cleared the orphan, 2.0 means it never reached the engine.
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(weak_cycle_file());
+            }),
+            "[Float(1.0)]",
+        );
+
+        // A stopped scheduler keeps the same terminal value; the source
+        // option statement is still the reachable engine, and the import is
+        // the one-argument absent form.
+        let stopped = source.replace(
+            "end\nlocal t = {7.0}",
+            "end\ndo\n  collectgarbage('stop')\nend\nlocal t = {7.0}",
+        );
+        assert_ne!(stopped, source);
+        let stopped_path = control_file("scheduler-stopped.lua", stopped.as_bytes());
+        let stopped_program = compile_source_file_with_options(
+            &stopped_path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .expect("strict stopped-scheduler file must compile")
+        .program;
+        assert!(
+            stopped_program
+                .imports
+                .iter()
+                .any(|import| import.name == "lua_internal::collectgarbage_option_absent"),
+            "the stopped file spells the source option statement"
+        );
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&stopped_path);
+            }),
+            "[Float(9.0)]",
+        );
+
+        // The unchanged neighbour never projects the safepoint import and
+        // halts at its own value.
+        let neighbor = compile_source_file_with_options(
+            &weak_cycle_file(),
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .expect("strict weak-cycle neighbour must compile")
+        .program;
+        assert!(
+            neighbor
+                .imports
+                .iter()
+                .all(|import| import.name != "lua_internal::new_table_at_safepoint"),
+            "an ordinary neighbour keeps the original plan"
+        );
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(weak_cycle_file());
+            }),
+            "[Float(1.0)]",
+        );
+    }
+
+    #[test]
     fn epoch_yield_does_not_qualify_as_a_halt() {
         let result = run_cli(|command| {
             command

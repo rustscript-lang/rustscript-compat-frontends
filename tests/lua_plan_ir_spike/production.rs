@@ -1258,17 +1258,24 @@ return 9.0
         .map(|(ip, _, _)| *ip)
         .expect("the instruction after the result store");
 
-    let bind_armed = |program: vm::Program,
-                      collection: crate::host_owner::Collection,
-                      due_after: u64,
-                      mark_budget: u64| {
+    let bind = |program: vm::Program, collection: crate::host_owner::Collection| {
         let mut vm = vm::Vm::new(program);
         let mut registry = vm::HostFunctionRegistry::empty();
         crate::host_owner::register(&mut registry).unwrap();
         registry.bind_vm_cached(&mut vm).unwrap();
         crate::host_owner::install(&mut vm, collection).unwrap();
-        crate::host_owner::arm_first_allocation_safepoint(&mut vm, due_after, mark_budget).unwrap();
         vm
+    };
+
+    let gc_apply = |vm: &mut vm::Vm, option: &str, data: f64| {
+        let mut host = vm.host_context();
+        crate::host_owner::collectgarbage_option(
+            &mut host,
+            Some(&Value::string(option)),
+            Some(&Value::Float(data)),
+            &[],
+        )
+        .expect("scheduler option");
     };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1359,12 +1366,7 @@ return 9.0
     }
 
     // --- due arm ---------------------------------------------------------
-    let mut due = bind_armed(
-        program.clone(),
-        crate::host_owner::Collection::Enabled,
-        1,
-        1024,
-    );
+    let mut due = bind(program.clone(), crate::host_owner::Collection::Enabled);
     due.set_fuel_check_interval(1).unwrap();
     step_until(&mut due, graph_ready, "before the selected allocation");
     let (due_root, due_weak) = discover(&mut due);
@@ -1503,12 +1505,7 @@ return 9.0
     }
 
     // --- deferred arm ----------------------------------------------------
-    let mut deferred = bind_armed(
-        program.clone(),
-        crate::host_owner::Collection::Enabled,
-        2,
-        1024,
-    );
+    let mut deferred = bind(program.clone(), crate::host_owner::Collection::Enabled);
     deferred.set_fuel_check_interval(1).unwrap();
     step_until(
         &mut deferred,
@@ -1517,6 +1514,19 @@ return 9.0
     );
     let (deferred_root, deferred_weak) = discover(&mut deferred);
     let deferred_before = sample(&mut deferred, deferred_root, deferred_weak);
+    // One free record and `restart(0)`: the selected allocation reuses the
+    // slot, so the total is unchanged and the call stays below threshold.
+    {
+        let mut host = deferred.host_context();
+        let spare =
+            crate::heap::with_heap(&mut host, crate::heap::LuaHeap::alloc).expect("one spare");
+        crate::heap::with_heap(&mut host, |heap| {
+            heap.rollback(spare)?;
+            Ok(())
+        })
+        .expect("the spare slot is released");
+    }
+    gc_apply(&mut deferred, "restart", 0.0);
     step_until(
         &mut deferred,
         |vm| vm.call_depth() == 0 && vm.ip() == post_result_ip,
@@ -1564,12 +1574,7 @@ return 9.0
     assert_eq!(deferred_stats.collections, 0);
 
     // --- stopped arm -----------------------------------------------------
-    let mut stopped = bind_armed(
-        program.clone(),
-        crate::host_owner::Collection::Disabled,
-        1,
-        1024,
-    );
+    let mut stopped = bind(program.clone(), crate::host_owner::Collection::Disabled);
     stopped.set_fuel_check_interval(1).unwrap();
     step_until(
         &mut stopped,
@@ -1602,13 +1607,25 @@ return 9.0
     // packets finish the cycle from the current live locals.
     use crate::heap::LuaHeap;
 
-    let mut low = bind_armed(program, crate::host_owner::Collection::Enabled, 1, 1);
+    let mut low = bind(program, crate::host_owner::Collection::Enabled);
+    // Ten plain live nodes exist before the program allocates; every program
+    // table and the metatable therefore sit after ten Reset slots. A
+    // ten-visit pulse (stepmul 1) parks in Reset, before Roots, with no packet
+    // member accepted.
+    {
+        let mut host = low.host_context();
+        for _ in 0..10 {
+            crate::heap::with_heap(&mut host, crate::heap::LuaHeap::alloc)
+                .expect("one leading plain node");
+        }
+    }
     low.set_fuel_check_interval(1).unwrap();
     step_until(
         &mut low,
         |vm| vm.call_depth() == 0 && vm.ip() == alloc_ip,
         "low budget: immediately before the selected allocation",
     );
+    gc_apply(&mut low, "setstepmul", 1.0);
     // Read the actual operand packet the shipped compiler stages for this call.
     // Only the issued handle identities survive it: the array is borrowed for
     // this pulse, not a persistent parked batch.
@@ -2571,4 +2588,704 @@ return 41
     assert_eq!(disabled.run().unwrap(), VmStatus::Halted);
     assert_eq!(disabled.stack(), &[Value::Float(41.0)]);
     assert_eq!(crate::host_owner::snapshot(&mut disabled).0.collections, 0);
+}
+
+#[test]
+fn strict_scheduler_auto_pulse_bounded_by_the_safepoint_preflight() {
+    use crate::heap::{HeapStats, LuaHeap};
+    use vm::{OpCode, Value, VmStatus};
+
+    const SAFEPOINT: &str = "lua_internal::new_table_at_safepoint";
+
+    fn bind(program: vm::Program) -> vm::Vm {
+        let mut vm = vm::Vm::new(program);
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled).unwrap();
+        vm
+    }
+
+    fn run_to(vm: &mut vm::Vm, ip: usize) {
+        vm.set_fuel_check_interval(1).unwrap();
+        for _ in 0..100_000 {
+            if vm.ip() == ip && vm.call_depth() == 0 {
+                return;
+            }
+            vm.set_fuel(1);
+            match vm.run().expect("step to the safepoint") {
+                VmStatus::Yielded => {}
+                other => panic!("unexpected status before the safepoint: {other:?}"),
+            }
+        }
+        panic!("the safepoint call was not reached");
+    }
+
+    fn weak_source() -> &'static str {
+        "local root = {}\nlocal child = {}\nroot.child = child\nlocal weak = {}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\ndo\n  local orphan = {}\n  weak[1] = orphan\nend\nlocal t = {7.0}\nreturn 9.0\n"
+    }
+
+    fn weak_program() -> (vm::Program, usize) {
+        let program = super::compile_source(weak_source());
+        let alloc_index = super::import_index(&program, SAFEPOINT);
+        let code = super::decode_vmbc(&program.code);
+        let alloc_ip = code
+            .iter()
+            .filter(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == alloc_index)
+            .map(|(ip, _, _)| *ip)
+            .next()
+            .expect("one selected allocation");
+        (program, alloc_ip)
+    }
+
+    fn orphan_present(vm: &mut vm::Vm) -> bool {
+        let host = vm.host_context();
+        let tables = crate::heap::live_tables(&host);
+        let weak = tables
+            .into_iter()
+            .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some());
+        let Some(weak) = weak else {
+            return false;
+        };
+        match crate::heap::number_edge_watch(&host, weak, 1.0) {
+            Some(watch) => watch.value_slot.is_some(),
+            None => false,
+        }
+    }
+
+    fn pulse_state(vm: &mut vm::Vm) -> (HeapStats, u64, bool, bool, bool) {
+        let mut host = vm.host_context();
+        let stats = crate::heap::stats(&mut host).expect("stats");
+        let progress = crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_committed()))
+            .expect("progress");
+        let tail = crate::heap::saved_sweep_tail(&mut host).expect("tail");
+        let mark = crate::heap::saved_mark_query(&host).is_some();
+        let meter = crate::heap::copy_scan_meter(&mut host).expect("meter");
+        (stats, progress, tail, mark, meter.node_slot_visits > 0)
+    }
+
+    // --- 15 packet roots plus the result are admitted and complete one cycle.
+    let mut fifteen = String::new();
+    for index in 0..15 {
+        fifteen.push_str(&format!("local t{index} = {{}}\n"));
+    }
+    fifteen.push_str("local t = {7.0}\nreturn 9.0\n");
+    let program = super::compile_source(&fifteen);
+    assert_eq!(
+        program
+            .imports
+            .iter()
+            .filter(|import| import.name == SAFEPOINT)
+            .count(),
+        1,
+        "fifteen visible roots plus the result are sealed"
+    );
+    let mut admitted = bind(program);
+    assert_eq!(admitted.run().unwrap(), VmStatus::Halted);
+    assert_eq!(admitted.stack(), &[Value::Float(9.0)]);
+    {
+        let mut host = admitted.host_context();
+        let stats = crate::heap::stats(&mut host).expect("admitted stats");
+        assert!(
+            stats.node_slots <= 32 && stats.edge_slots <= 32,
+            "the admitted fixture stays inside the preflight cap: {stats:?}"
+        );
+        assert_eq!(
+            stats.collections, 1,
+            "the automatic pulse completes exactly one cycle"
+        );
+        assert!(
+            crate::heap::saved_mark_query(&host).is_none(),
+            "no mark is left behind"
+        );
+        assert!(
+            !crate::heap::saved_sweep_tail(&mut host).expect("tail"),
+            "a no-dead-slot cycle publishes no tail"
+        );
+        assert_eq!(
+            crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_committed()))
+                .expect("progress"),
+            0,
+            "the served pulse cleared the one-allocation window"
+        );
+    }
+
+    // --- 16 packet roots plus the result refuse the sealed selection --------
+    let mut sixteen = String::new();
+    for index in 0..16 {
+        sixteen.push_str(&format!("local t{index} = {{}}\n"));
+    }
+    sixteen.push_str("local t = {7.0}\nreturn 9.0\n");
+    let program = super::compile_source(&sixteen);
+    assert!(
+        program
+            .imports
+            .iter()
+            .all(|import| import.name != SAFEPOINT),
+        "sixteen roots plus the result keep the ordinary constructor"
+    );
+    let mut refused = bind(program);
+    assert_eq!(refused.run().unwrap(), VmStatus::Halted);
+    assert_eq!(refused.stack(), &[Value::Float(9.0)]);
+    {
+        let mut host = refused.host_context();
+        assert_eq!(
+            crate::heap::stats(&mut host).expect("stats").collections,
+            0,
+            "the unsealed shape runs no scheduler cycle"
+        );
+        assert!(crate::heap::saved_mark_query(&host).is_none());
+    }
+
+    // --- direct-edge-room gate: refused even though the score is over ------
+    let (program, alloc_ip) = weak_program();
+    let mut edge_full = bind(program);
+    run_to(&mut edge_full, alloc_ip);
+    let live_before = {
+        let host = edge_full.host_context();
+        crate::heap::live_tables(&host).len()
+    };
+    {
+        let mut host = edge_full.host_context();
+        let root = crate::heap::live_tables(&host)[0];
+        let limits =
+            crate::heap::with_heap(&mut host, |heap| Ok(heap.limits_for_test())).expect("limits");
+        let mut wrote = 0;
+        for key in 100..(100 + i64::from(limits.edges) + 4) {
+            if crate::heap::with_heap(&mut host, |heap| {
+                heap.set_number_scalar(root, f64::from(key as i32), Value::Float(1.0))
+            })
+            .is_err()
+            {
+                break;
+            }
+            wrote += 1;
+        }
+        assert!(wrote > 0);
+        assert!(
+            !crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_direct_edge_room()))
+                .expect("edge room"),
+            "the edge store is full before the safepoint"
+        );
+        // The room gate itself refuses; the count gate cannot be what refuses
+        // this arm because the room check runs first.
+        match crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_pulse_preflight()))
+            .expect("room preflight")
+        {
+            Err(crate::heap::HeapError::EdgeCapacity) => {}
+            other => panic!("the direct-edge room gate must refuse first: {other:?}"),
+        }
+    }
+    edge_full.set_fuel(1);
+    assert_eq!(edge_full.run().unwrap(), VmStatus::Yielded);
+    let (stats, progress, tail, mark, scanned) = pulse_state(&mut edge_full);
+    assert_eq!(
+        progress, 1,
+        "the committed allocation keeps the pending trigger"
+    );
+    assert!(!tail && !mark && !scanned, "no pulse starts: {stats:?}");
+    assert!(
+        stats.live_nodes as usize > live_before,
+        "the allocation is still committed: {stats:?}"
+    );
+    assert!(
+        orphan_present(&mut edge_full),
+        "the weak orphan is untouched"
+    );
+
+    // --- 31 to 32 slots with an empty free list is admitted -----------------
+    let (program, alloc_ip) = weak_program();
+    let mut grown = bind(program);
+    run_to(&mut grown, alloc_ip);
+    {
+        let mut host = grown.host_context();
+        while crate::heap::stats(&mut host).expect("stats").node_slots < 31 {
+            crate::heap::with_heap(&mut host, LuaHeap::alloc).expect("grow to 31 slots");
+        }
+        while crate::heap::with_heap(&mut host, |heap| Ok(heap.free_slot_count()))
+            .expect("free records")
+            > 0
+        {
+            crate::heap::with_heap(&mut host, LuaHeap::alloc).expect("consume one free slot");
+        }
+        let stats = crate::heap::stats(&mut host).expect("stats");
+        assert_eq!(stats.node_slots, 31, "the pre-call graph has 31 slots");
+        let bound = crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_work_bound()))
+            .expect("work bound");
+        assert_eq!(bound.slot_records, 31);
+        let preflight =
+            crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_pulse_preflight()))
+                .expect("31-slot preflight");
+        assert!(
+            preflight.is_ok(),
+            "31 slots are inside the bound: {preflight:?}"
+        );
+        let _ = crate::heap::take_scan_meter(&mut host).expect("clear the setup meter");
+    }
+    grown.set_fuel(1);
+    assert_eq!(grown.run().unwrap(), VmStatus::Yielded);
+    let (stats, progress, tail, mark, scanned) = pulse_state(&mut grown);
+    assert_eq!(
+        stats.node_slots, 32,
+        "the allocation grew the empty free list to 32 slots"
+    );
+    assert_eq!(
+        progress, 0,
+        "the post-commit 32-slot count was admitted and the pulse served"
+    );
+    let _ = (tail, mark, scanned);
+    assert!(
+        !orphan_present(&mut grown)
+            || crate::heap::saved_sweep_tail(&mut grown.host_context()).expect("grown tail"),
+        "the admitted pulse ran real work (weak clear or a saved tail)"
+    );
+
+    // --- a thirty-third slot is refused -------------------------------------
+    let (program, alloc_ip) = weak_program();
+    let mut too_many = bind(program);
+    run_to(&mut too_many, alloc_ip);
+    {
+        let mut host = too_many.host_context();
+        while crate::heap::stats(&mut host).expect("stats").node_slots < 32 {
+            crate::heap::with_heap(&mut host, LuaHeap::alloc).expect("grow to 32 slots");
+        }
+        while crate::heap::with_heap(&mut host, |heap| Ok(heap.free_slot_count()))
+            .expect("free records")
+            > 0
+        {
+            crate::heap::with_heap(&mut host, LuaHeap::alloc).expect("consume one free slot");
+        }
+        let stats = crate::heap::stats(&mut host).expect("stats");
+        assert_eq!(stats.node_slots, 32);
+        let preflight =
+            crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_pulse_preflight()))
+                .expect("32-slot preflight");
+        assert!(preflight.is_ok(), "32 slots are admitted: {preflight:?}");
+        let _ = crate::heap::take_scan_meter(&mut host).expect("clear the setup meter");
+    }
+    too_many.set_fuel(1);
+    assert_eq!(too_many.run().unwrap(), VmStatus::Yielded);
+    let (stats, progress, tail, mark, scanned) = pulse_state(&mut too_many);
+    assert_eq!(
+        stats.node_slots, 33,
+        "the allocation added the thirty-third slot"
+    );
+    assert_eq!(
+        progress, 1,
+        "the 33-slot preflight refused and kept the pending trigger"
+    );
+    assert!(
+        !tail && !mark && !scanned,
+        "the slot bound refuses before a scan: {stats:?}"
+    );
+    assert!(
+        orphan_present(&mut too_many),
+        "the weak orphan is untouched"
+    );
+
+    // --- 32-edge refusal: cleared weak gaps still occupy the edge bound -----
+    let (program, alloc_ip) = weak_program();
+    let mut gaps = bind(program);
+    run_to(&mut gaps, alloc_ip);
+    let edge_records_before = {
+        let mut host = gaps.host_context();
+        let weak = crate::heap::live_tables(&host)
+            .into_iter()
+            .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some())
+            .expect("the weak owner");
+        // Root every current live table so the preparation keeps the packet
+        // roots and the weak owner; the one unrooted value below is swept and
+        // its forty weak value edges stay as occupied gaps.
+        let roots = crate::heap::live_tables(&host);
+        let width = u32::try_from(roots.len()).expect("root width");
+        let frame = crate::heap::with_heap(&mut host, |heap| heap.enter_roots(width))
+            .expect("one root frame");
+        for (index, table) in roots.iter().enumerate() {
+            crate::heap::with_heap(&mut host, |heap| {
+                heap.write_root(frame, u32::try_from(index).expect("root index"), *table)
+            })
+            .expect("root one live table");
+        }
+        // One unrooted value table behind forty weak keys: forty value edges
+        // clear into gaps, and only one extra physical slot exists.
+        let value =
+            crate::heap::with_heap(&mut host, LuaHeap::alloc).expect("one unrooted weak value");
+        for key in 10..50 {
+            crate::heap::with_heap(&mut host, |heap| {
+                heap.set_number_edge(weak, f64::from(key as i32), value)
+            })
+            .expect("one weak value edge");
+        }
+        crate::heap::collect(&mut host).expect("one preparation cycle");
+        let stats = crate::heap::stats(&mut host).expect("stats");
+        let bound = crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_work_bound()))
+            .expect("work bound");
+        assert!(
+            stats.node_slots <= 32,
+            "the slot component is in bound: {stats:?}"
+        );
+        assert!(
+            bound.edge_records > 32,
+            "cleared gaps stay in the edge bound: {bound:?}"
+        );
+        assert!(
+            crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_direct_edge_room()))
+                .expect("edge room"),
+            "the direct-edge room gate is open; only the count bound refuses"
+        );
+        match crate::heap::with_heap(&mut host, |heap| Ok(heap.safepoint_pulse_preflight()))
+            .expect("edge-count preflight")
+        {
+            Err(crate::heap::HeapError::MarkDenied) => {}
+            other => panic!("the 32-edge count bound must refuse: {other:?}"),
+        }
+        let _ = crate::heap::take_scan_meter(&mut host).expect("clear the preparation meter");
+        bound.edge_records
+    };
+    gaps.set_fuel(1);
+    assert_eq!(gaps.run().unwrap(), VmStatus::Yielded);
+    let (stats, progress, tail, mark, scanned) = pulse_state(&mut gaps);
+    assert_eq!(progress, 1);
+    assert!(
+        !tail && !mark && !scanned,
+        "the edge bound refuses before a scan"
+    );
+    assert_eq!(
+        stats.edge_slots, edge_records_before,
+        "the refusal advances no edge record"
+    );
+}
+
+/// The strict source form of the scheduler options reaches the same engine as
+/// the owner helper: a real `.lua` file spells `collectgarbage('stop')`,
+/// `('restart')`, `('setpause', n)`, `('setstepmul', n)`, `('isrunning')` and
+/// `('collect')` as statements, and their side effects are visible in
+/// scheduler state and weak clearing. Source `('step', n)` and every negative
+/// literal are refused at Plan; `restart(-1)` stays helper-only.
+#[test]
+fn strict_scheduler_source_options_reach_the_same_engine() {
+    use vm::{Value, VmStatus};
+
+    const OPTION: &str = crate::host_owner::GC_OPTION;
+    const OPTION_ABSENT: &str = crate::host_owner::GC_OPTION_ABSENT;
+    const SAFEPOINT: &str = "lua_internal::new_table_at_safepoint";
+
+    fn bind(program: vm::Program) -> vm::Vm {
+        let mut vm = vm::Vm::new(program);
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled).unwrap();
+        vm
+    }
+
+    /// One weak owner whose single weak value is unrooted, then the options,
+    /// then one sealed safepoint allocation. The terminal scalar keeps the
+    /// allocation-safepoint seal selected; the scheduler effects are observed
+    /// through the heap instead of the returned value.
+    fn source(options: &str) -> String {
+        format!(
+            "local root = {{}}\nlocal child = {{}}\nroot.child = child\n\
+             local weak = {{}}\nlocal mode = {{}}\nmode.__mode = 'v'\n\
+             setmetatable(weak, mode)\n\
+             {options}do\n  local orphan = {{}}\n  weak[1] = orphan\nend\n\
+             local t = {{7.0}}\nreturn 9.0\n"
+        )
+    }
+
+    fn orphan_present(vm: &mut vm::Vm) -> bool {
+        let host = vm.host_context();
+        let tables = crate::heap::live_tables(&host);
+        let weak = tables
+            .into_iter()
+            .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some());
+        match weak {
+            Some(weak) => match crate::heap::number_edge_watch(&host, weak, 1.0) {
+                Some(watch) => watch.value_slot.is_some(),
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    fn scheduler(vm: &mut vm::Vm) -> crate::heap::SchedulerState {
+        let mut host = vm.host_context();
+        crate::heap::with_heap(&mut host, |heap| Ok(heap.scheduler_state()))
+            .expect("scheduler record")
+    }
+
+    fn run(source: &str, import: &str, arity: u8) -> vm::Vm {
+        let program = super::compile_source(source);
+        let imports: Vec<(String, u8)> = program
+            .imports
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.arity))
+            .collect();
+        assert_eq!(
+            program
+                .imports
+                .iter()
+                .filter(|entry| entry.name == import)
+                .map(|entry| entry.arity)
+                .collect::<Vec<_>>(),
+            [arity],
+            "the source option projects exactly one private import of the expected arity: {imports:?}"
+        );
+        assert_eq!(
+            program
+                .imports
+                .iter()
+                .filter(|entry| entry.name == SAFEPOINT)
+                .count(),
+            1,
+            "the sealed allocation constructor is still projected: {imports:?}"
+        );
+        let mut vm = bind(program);
+        assert_eq!(
+            vm.run()
+                .unwrap_or_else(|error| panic!("run failed for {source:?}: {error}")),
+            VmStatus::Halted
+        );
+        assert_eq!(vm.stack(), &[Value::Float(9.0)]);
+        vm
+    }
+
+    // --- stop: the due automatic pulse is prevented ----------------------
+    let mut stopped = run(
+        &source("do\n  collectgarbage('stop')\nend\n"),
+        OPTION_ABSENT,
+        1,
+    );
+    assert!(orphan_present(&mut stopped), "the weak edge is intact");
+    assert_eq!(scheduler(&mut stopped).threshold, crate::heap::LJ_MAX_MEM);
+    assert_eq!(
+        crate::heap::stats(&mut stopped.host_context())
+            .expect("stopped stats")
+            .collections,
+        0,
+        "stop prevents the automatic pulse"
+    );
+
+    // --- restart(0): the automatic pulse returns --------------------------
+    let mut restarted = run(
+        &source("do\n  collectgarbage('stop')\nend\ndo\n  collectgarbage('restart', 0.0)\nend\n"),
+        OPTION,
+        2,
+    );
+    assert!(
+        !orphan_present(&mut restarted),
+        "restart restores the due pulse and the weak clear is published"
+    );
+    assert!(
+        crate::heap::saved_sweep_tail(&mut restarted.host_context()).expect("restarted tail"),
+        "the restored pulse publishes and saves its Release tail"
+    );
+    assert_ne!(scheduler(&mut restarted).threshold, crate::heap::LJ_MAX_MEM);
+
+    // --- setpause: the stored value is the new pause ----------------------
+    let mut paused = run(
+        &source("do\n  collectgarbage('setpause', 400.0)\nend\n"),
+        OPTION,
+        2,
+    );
+    assert_eq!(scheduler(&mut paused).pause, 400, "setpause stored 400");
+    assert!(!orphan_present(&mut paused), "the pulse still runs");
+
+    // --- setstepmul: a ten-visit ceiling parks the pulse ------------------
+    let mut limited = run(
+        &source("do\n  collectgarbage('setstepmul', 1.0)\nend\n"),
+        OPTION,
+        2,
+    );
+    assert_eq!(scheduler(&mut limited).stepmul, 1, "setstepmul stored 1");
+    assert!(
+        orphan_present(&mut limited),
+        "a ten-visit ceiling cannot clear the orphan"
+    );
+    assert!(
+        crate::heap::saved_mark_query(&limited.host_context()).is_some(),
+        "the bounded pulse parks a real saved mark"
+    );
+
+    // --- collect: the source statement settles before any later allocation --
+    // The settlement is read at its own boundary, not after the run: the fuel
+    // check pauses on the instruction immediately before the sealed
+    // allocation that follows the source statement, so the record belongs to
+    // the collect alone and no later allocation can have touched it. Only
+    // then is one allocation allowed to cross the safepoint, which must not
+    // fire the automatic pulse. A served pulse resets the committed-allocation
+    // counter to zero, so a counter of one proves the trigger was kept and
+    // the settled threshold suppressed the pulse; no cycle and no scan work
+    // may appear either.
+    fn collect_boundary(source: &str) -> vm::Vm {
+        use vm::{OpCode, VmStatus};
+
+        let program = super::compile_source(source);
+        let imports: Vec<(&str, u8)> = program
+            .imports
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.arity))
+            .collect();
+        assert_eq!(
+            program
+                .imports
+                .iter()
+                .filter(|entry| entry.name == "lua_internal::collect")
+                .map(|entry| entry.arity)
+                .collect::<Vec<_>>(),
+            [1],
+            "the source collect projects exactly one private import: {imports:?}"
+        );
+        assert_eq!(
+            program
+                .imports
+                .iter()
+                .filter(|entry| entry.name == SAFEPOINT)
+                .count(),
+            1,
+            "the sealed allocation constructor is still projected: {imports:?}"
+        );
+        let safepoint = super::import_index(&program, SAFEPOINT);
+        let code = super::decode_vmbc(&program.code);
+        let boundary = code
+            .iter()
+            .find(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == safepoint)
+            .map(|(ip, _, _)| *ip)
+            .unwrap_or_else(|| panic!("the sealed allocation call is not projected: {imports:?}"));
+        let mut last = None;
+        for fuel in 1..=u64::try_from(code.len()).expect("instruction count") {
+            let mut vm = bind(program.clone());
+            vm.set_fuel_check_interval(1)
+                .expect("one-instruction fuel checks");
+            vm.set_fuel(fuel);
+            let status = vm.run().unwrap();
+            if status == VmStatus::Yielded && vm.ip() == boundary {
+                return vm;
+            }
+            last = Some((fuel, status, vm.ip()));
+        }
+        panic!(
+            "no fuel budget paused immediately before the sealed allocation at {boundary}: {last:?}"
+        );
+    }
+
+    let collecting = "local root = {}\nlocal child = {}\nroot.child = child\n\
+         local weak = {}\nlocal mode = {}\nmode.__mode = 'v'\n\
+         setmetatable(weak, mode)\ndo\n  local orphan = {}\n  weak[1] = orphan\nend\n\
+         collectgarbage('collect')\nlocal t = {7.0}\nreturn 9.0\n";
+    let mut collected = collect_boundary(collecting);
+    assert!(
+        !orphan_present(&mut collected),
+        "the source collect clears the weak orphan through the same engine"
+    );
+    let settled = scheduler(&mut collected);
+    let expected = ((settled.estimate / 100) as u32).wrapping_mul(settled.pause) as u64;
+    assert_eq!(
+        settled.threshold, expected,
+        "collect settles exactly (estimate/100)*pause with a u32-wrapped product: {settled:?}"
+    );
+    assert_ne!(settled.threshold, 0, "collect settles a non-zero threshold");
+    assert_ne!(
+        settled.threshold,
+        crate::heap::LJ_MAX_MEM,
+        "collect leaves the scheduler running"
+    );
+    assert_eq!(settled.debt, 0, "completion clears debt: {settled:?}");
+    assert!(
+        !crate::heap::saved_sweep_tail(&mut collected.host_context()).expect("collected tail"),
+        "the full source collect finished its tail before the boundary"
+    );
+    assert_eq!(
+        crate::heap::saved_mark_query(&collected.host_context()),
+        None,
+        "a completed collect leaves no saved mark"
+    );
+    assert!(
+        !crate::heap::with_heap(&mut collected.host_context(), |heap| Ok(
+            heap.scheduler_pending_close()
+        ))
+        .expect("pending close at the boundary"),
+        "a completed collect leaves no pending close batch"
+    );
+
+    // --- one allocation crosses the safepoint without a second pulse -------
+    let boundary_stats = crate::heap::stats(&mut collected.host_context()).expect("boundary stats");
+    let boundary_meter =
+        crate::heap::copy_scan_meter(&mut collected.host_context()).expect("boundary meter");
+    collected.clear_fuel();
+    assert_eq!(
+        collected.run().expect("the sealed allocation resumes"),
+        vm::VmStatus::Halted,
+        "the sealed allocation resumes to the halted tail"
+    );
+    assert_eq!(collected.stack(), &[vm::Value::Float(9.0)]);
+    assert_eq!(
+        crate::heap::with_heap(&mut collected.host_context(), |heap| Ok(
+            heap.safepoint_committed()
+        ))
+        .expect("commit counter"),
+        1,
+        "the one post-collect allocation commits without advancing the pulse; a served pulse resets this counter"
+    );
+    let after_stats = crate::heap::stats(&mut collected.host_context()).expect("post stats");
+    assert_eq!(
+        after_stats.collections, boundary_stats.collections,
+        "no new cycle completed after the collect: {after_stats:?}"
+    );
+    assert_eq!(
+        after_stats.collections, 1,
+        "the source collect reported exactly one cycle"
+    );
+    assert_eq!(
+        crate::heap::take_scan_meter(&mut collected.host_context()).expect("post meter"),
+        boundary_meter,
+        "no automatic pulse or mark work ran between the collect and the one post-collect allocation"
+    );
+    assert!(
+        !crate::heap::saved_sweep_tail(&mut collected.host_context()).expect("post tail"),
+        "the crossing allocation publishes no tail"
+    );
+
+    // --- step and negative literals are refused at Plan --------------------
+    let step_source = source("do\n  collectgarbage('step', 0.0)\nend\n");
+    let step_error = super::plan_error(&step_source);
+    assert_eq!(step_error.phase, super::plan::Phase::Plan);
+    assert!(
+        format!("{step_error}").contains("collectgarbage"),
+        "source step is refused at Plan as an unsupported collectgarbage mode: {step_error}"
+    );
+    for options in [
+        "do\n  collectgarbage('restart', -1.0)\nend\n",
+        "do\n  collectgarbage('setpause', -200.0)\nend\n",
+        "do\n  collectgarbage('setstepmul', -1.0)\nend\n",
+    ] {
+        let negative = source(options);
+        let error = super::plan_error(&negative);
+        assert_eq!(error.phase, super::plan::Phase::Plan);
+        assert!(
+            format!("{error}").contains("negative"),
+            "negative scheduler literals are refused at Plan: {error}"
+        );
+    }
+
+    // --- isrunning: read-only statement keeps the engine running ----------
+    let running = run(
+        &source("do\n  collectgarbage('isrunning')\nend\n"),
+        OPTION_ABSENT,
+        1,
+    );
+    assert_eq!(running.stack(), &[Value::Float(9.0)]);
+
+    // --- the unchanged neighbour keeps its original halt ------------------
+    let neighbour = super::compile_source("local t = {7.0}\nreturn 9.0\n");
+    assert!(
+        neighbour
+            .imports
+            .iter()
+            .all(|entry| entry.name != OPTION && entry.name != OPTION_ABSENT),
+        "an unchanged neighbour projects no scheduler option import"
+    );
+    let mut untouched = bind(neighbour);
+    assert_eq!(untouched.run().expect("neighbour runs"), VmStatus::Halted);
+    assert_eq!(untouched.stack(), &[Value::Float(9.0)]);
 }
