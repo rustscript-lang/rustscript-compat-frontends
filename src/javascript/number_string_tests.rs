@@ -14,6 +14,16 @@ const MANAGED_HELPERS: &[&str] = &[
     "__compat_es5_root_leave",
     "__compat_es5_units_to_managed",
 ];
+// Exact builtin grants for the production realm and the private probes.
+const MANAGED_BUILTINS: &[&str] = &[
+    "math::floor",
+    "math::trunc",
+    "math::abs",
+    "math::powf",
+    "math::is_nan",
+    "math::is_finite",
+    "bytes::from_utf8",
+];
 fn call(index: u16, args: Vec<E>) -> E {
     E::Call(index, vec![], args, None, None)
 }
@@ -24,6 +34,98 @@ fn helper(ir: &vm::FrontendIr, name: &str) -> u16 {
         .unwrap_or_else(|| panic!("missing {name}"))
         .index
 }
+fn signature(ir: &vm::FrontendIr, id: u16, args: Vec<T>, result: T, physical: vm::ValueType) {
+    let d = ir.functions.iter().find(|d| d.index == id).unwrap();
+    assert_eq!(usize::from(d.arity), args.len());
+    assert_eq!(
+        d.arg_schemas,
+        args.into_iter().map(Some).collect::<Vec<_>>()
+    );
+    assert_eq!(d.return_schema, Some(result));
+    assert_eq!(d.return_type, physical);
+    assert!(!d.exported);
+    assert!(d.type_params.is_empty());
+}
+
+fn installed_entry(
+    ir: &vm::FrontendIr,
+    name: &str,
+    args: Vec<T>,
+    result: T,
+    physical: vm::ValueType,
+) -> u16 {
+    let index = helper(ir, name);
+    assert_eq!(
+        ir.functions
+            .iter()
+            .filter(|f| f.name == name || f.index == index)
+            .count(),
+        1,
+        "unique declaration for {name}"
+    );
+    assert_eq!(
+        ir.stmts
+            .iter()
+            .filter(|stmt| matches!(stmt, S::FuncDecl { index: id, .. } if *id == index))
+            .count(),
+        1,
+        "unique function statement for {name}"
+    );
+    let body = &ir.function_impls[&index];
+    assert_eq!(
+        body.param_slots.len(),
+        args.len(),
+        "implementation arity for {name}"
+    );
+    assert!(
+        body.capture_copies.is_empty(),
+        "private helper {name} has no captures"
+    );
+    signature(ir, index, args, result, physical);
+    index
+}
+
+fn installed_bridge(ir: &vm::FrontendIr) -> utf16_bridge::Entries {
+    let carrier = T::Named("__CompatRefCarrier".into(), vec![]);
+    let array = T::Array(Box::new(T::Int));
+    utf16_bridge::Entries {
+        managed_to_units: installed_entry(
+            ir,
+            "__compat_es5_managed_to_units",
+            vec![carrier.clone(), super::representation::schema()],
+            array.clone(),
+            vm::ValueType::Array,
+        ),
+        units_to_managed: installed_entry(
+            ir,
+            "__compat_es5_units_to_managed",
+            vec![carrier, array, T::Int, T::Int],
+            super::representation::schema(),
+            vm::ValueType::Map,
+        ),
+    }
+}
+
+fn installed_number_string(ir: &vm::FrontendIr) -> number_string::Entries {
+    let carrier = T::Named("__CompatRefCarrier".into(), vec![]);
+    number_string::Entries {
+        units: installed_entry(
+            ir,
+            "__compat_es5_number_string_units",
+            vec![T::Number],
+            T::Array(Box::new(T::Int)),
+            vm::ValueType::Array,
+        ),
+        managed: installed_entry(
+            ir,
+            "__compat_es5_number_string_managed",
+            vec![carrier, T::Number, T::Int, T::Int],
+            super::representation::schema(),
+            vm::ValueType::Map,
+        ),
+    }
+}
+
 fn fresh(ir: &mut vm::FrontendIr) -> u16 {
     let slot = u16::try_from(ir.locals).unwrap();
     ir.locals += 1;
@@ -72,111 +174,8 @@ impl SourcePlugin for Managed {
         context: &vm::SourceFrontendContext<'_>,
     ) -> Result<vm::FrontendIr, vm::ParseError> {
         let mut ir = super::JAVASCRIPT_ES5_PLUGIN.parse_source(source, context)?;
-        let bridge = utf16_bridge::append(&mut ir)?;
-        let original = ir.clone();
-        // Contract negatives exercise real completed ES5 IR and exact bridge entries.
-        if source.contains("contract-rejections") {
-            for case in 0..10 {
-                let mut bad = original.clone();
-                let mut supplied = utf16_bridge::Entries {
-                    managed_to_units: bridge.managed_to_units,
-                    units_to_managed: bridge.units_to_managed,
-                };
-                match case {
-                    0 => supplied.units_to_managed = bridge.managed_to_units,
-                    1 => {
-                        bad.functions
-                            .iter_mut()
-                            .find(|f| f.index == bridge.units_to_managed)
-                            .unwrap()
-                            .arg_schemas[1] = Some(T::Array(Box::new(T::Number)))
-                    }
-                    2 => {
-                        bad.functions
-                            .iter_mut()
-                            .find(|f| f.index == bridge.units_to_managed)
-                            .unwrap()
-                            .exported = true
-                    }
-                    3 => bad
-                        .function_impls
-                        .get_mut(&bridge.units_to_managed)
-                        .unwrap()
-                        .capture_copies
-                        .push((0, 1)),
-                    4 => {
-                        bad.struct_schemas
-                            .get_mut("__CompatRefCarrier")
-                            .unwrap()
-                            .body_schema = T::Int
-                    }
-                    5 => bad.locals = 65530,
-                    6 => {
-                        let mut f = bad.functions.last().unwrap().clone();
-                        f.index = u16::MAX;
-                        bad.functions.push(f);
-                    }
-                    7 => bad.functions.push(bad.functions.last().unwrap().clone()),
-                    8 => {
-                        let index = bad
-                            .host_api_metadata
-                            .as_ref()
-                            .unwrap()
-                            .function_indices()
-                            .next()
-                            .unwrap();
-                        bad.functions.retain(|f| f.index != index);
-                    }
-                    _ => {
-                        bad.functions
-                            .iter_mut()
-                            .find(|f| f.index == bridge.units_to_managed)
-                            .unwrap()
-                            .name = "__forged_bridge".into();
-                    }
-                }
-                let before = format!("{bad:?}");
-                assert!(
-                    number_string::append(&mut bad, &supplied).is_err(),
-                    "case {case}"
-                );
-                assert_eq!(format!("{bad:?}"), before, "transactional rejection {case}");
-            }
-            eprintln!("NUMBER_ABI rejection_cases=10 transactional=true");
-        }
-        let mut units_only = ir.clone();
-        let units_entry = number_string::append_units(&mut units_only)?;
-        let entries = number_string::append(&mut ir, &bridge)?;
-        assert_eq!(entries.units, units_entry);
-        assert_eq!(
-            format!("{:?}", ir.function_impls[&entries.units]),
-            format!("{:?}", units_only.function_impls[&units_entry]),
-            "same semantic body"
-        );
-        let mut restored = ir.clone();
-        restored.functions.truncate(original.functions.len());
-        restored
-            .function_impls
-            .retain(|i, _| original.function_impls.contains_key(i));
-        restored.stmts.truncate(original.stmts.len());
-        restored.locals = original.locals;
-        assert_eq!(
-            format!("{restored:?}"),
-            format!("{original:?}"),
-            "all original metadata and code preserved"
-        );
-        let before = format!("{ir:?}");
-        assert!(number_string::append(&mut ir, &bridge).is_err());
-        assert_eq!(format!("{ir:?}"), before);
-        for index in [entries.units, entries.managed] {
-            let f = ir.functions.iter().find(|f| f.index == index).unwrap();
-            assert!(!f.exported);
-            assert!(ir.function_impls[&index].capture_copies.is_empty());
-        }
-        eprintln!(
-            "NUMBER_ABI original_locals={} final_locals={} units={} managed={} same_body=true full_original_ir_preserved=true",
-            original.locals, ir.locals, entries.units, entries.managed
-        );
+        installed_bridge(&ir);
+        let entries = installed_number_string(&ir);
         let carrier_make = helper(&ir, "__compat_ref_make");
         let carriers: Vec<_> = ir
             .stmts
@@ -298,8 +297,7 @@ impl Machine {
         crate::runtime::scalar_error::typescript_error_host_module()
             .install_from_catalog(&mut registry, &catalog)
             .unwrap();
-        // Existing exact builtin grants: no runtime/CLI registry modification.
-        for builtin in ["math::floor", "bytes::from_utf8"] {
+        for &builtin in MANAGED_BUILTINS {
             registry.allow_builtin(builtin).unwrap();
         }
         registry.bind_vm_cached(&mut machine).unwrap();
@@ -437,12 +435,172 @@ impl Machine {
         );
     }
 }
+const MANAGED_KEY_SOURCE: &str = r#"/*contract-rejections*/var s="keep\0\uD800";var o={1000000000000000.25:7,0.000001:8,1e21:9};var alias=o;alias["1000000000000000.3"]===7 && alias["0.000001"]===8 && alias["1e+21"]===9 && alias["1000000000000000.2"]===undefined && alias["1e21"]===undefined;"#;
+
+#[test]
+fn managed_append_contract_rejections() {
+    worker(|| {
+        let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
+        let context = vm::SourceFrontendContext {
+            source_id: 0,
+            original_path: None,
+            phase: vm::compiler::ParsePhase::Standalone,
+            host_api_catalog: Some(&catalog),
+            imports: &[],
+        };
+        let parsed = super::JAVASCRIPT_ES5_PLUGIN
+            .parse_source(MANAGED_KEY_SOURCE, &context)
+            .unwrap();
+        let bridge = installed_bridge(&parsed);
+        let number = installed_number_string(&parsed);
+        let mut duplicate = parsed.clone();
+        let before = format!("{duplicate:?}");
+        let error = utf16_bridge::append(&mut duplicate)
+            .err()
+            .expect("duplicate bridge append must fail");
+        assert_eq!(
+            error.message,
+            "managed UTF16 bridge: duplicate helper/index"
+        );
+        assert_eq!(format!("{duplicate:?}"), before);
+        let error = number_string::append(&mut duplicate, &bridge)
+            .err()
+            .expect("duplicate NumberString append must fail");
+        assert_eq!(error.message, "Number string: duplicate formatter helper");
+        assert_eq!(format!("{duplicate:?}"), before);
+
+        // Only the append APIs see this fixture. Keep production callsites and
+        // slot reservations intact, but remove the colliding formatter entries.
+        let mut original = parsed.clone();
+        let formatter = [number.units, number.managed];
+        original.functions.retain(|f| !formatter.contains(&f.index));
+        original
+            .function_impls
+            .retain(|index, _| !formatter.contains(index));
+        original
+            .stmts
+            .retain(|stmt| !matches!(stmt, S::FuncDecl { index, .. } if formatter.contains(index)));
+
+        for (case, expected) in [
+            "incompatible actual bridge",
+            "incompatible actual bridge",
+            "incompatible actual bridge",
+            "incompatible actual bridge",
+            "incompatible bridge schema",
+            "local limit",
+            "duplicate/reserved function index",
+            "duplicate/reserved function index",
+            "orphan host metadata",
+            "missing actual bridge",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut bad = original.clone();
+            let mut supplied = utf16_bridge::Entries {
+                managed_to_units: bridge.managed_to_units,
+                units_to_managed: bridge.units_to_managed,
+            };
+            match case {
+                0 => supplied.units_to_managed = bridge.managed_to_units,
+                1 => {
+                    bad.functions
+                        .iter_mut()
+                        .find(|f| f.index == bridge.units_to_managed)
+                        .unwrap()
+                        .arg_schemas[1] = Some(T::Array(Box::new(T::Number)))
+                }
+                2 => {
+                    bad.functions
+                        .iter_mut()
+                        .find(|f| f.index == bridge.units_to_managed)
+                        .unwrap()
+                        .exported = true
+                }
+                3 => bad
+                    .function_impls
+                    .get_mut(&bridge.units_to_managed)
+                    .unwrap()
+                    .capture_copies
+                    .push((0, 1)),
+                4 => {
+                    bad.struct_schemas
+                        .get_mut("__CompatRefCarrier")
+                        .unwrap()
+                        .body_schema = T::Int
+                }
+                5 => bad.locals = 65530,
+                6 => {
+                    let mut f = bad.functions.last().unwrap().clone();
+                    f.index = u16::MAX;
+                    bad.functions.push(f);
+                }
+                7 => bad.functions.push(bad.functions.last().unwrap().clone()),
+                8 => {
+                    let index = bad
+                        .host_api_metadata
+                        .as_ref()
+                        .unwrap()
+                        .function_indices()
+                        .next()
+                        .unwrap();
+                    bad.functions.retain(|f| f.index != index);
+                }
+                9 => {
+                    bad.functions
+                        .iter_mut()
+                        .find(|f| f.index == bridge.units_to_managed)
+                        .unwrap()
+                        .name = "__forged_bridge".into();
+                }
+                _ => unreachable!(),
+            }
+            let before = format!("{bad:?}");
+            let error = number_string::append(&mut bad, &supplied)
+                .err()
+                .expect("malformed NumberString append must fail");
+            assert_eq!(
+                error.message,
+                format!("Number string: {expected}"),
+                "case {case}"
+            );
+            assert_eq!(format!("{bad:?}"), before, "transactional rejection {case}");
+        }
+        eprintln!("NUMBER_ABI rejection_cases=10 transactional=true");
+
+        let mut units_only = original.clone();
+        let units_entry = number_string::append_units(&mut units_only).unwrap();
+        let mut ir = original.clone();
+        let entries = number_string::append(&mut ir, &bridge).unwrap();
+        assert_eq!(entries.units, units_entry);
+        assert_eq!(
+            format!("{:?}", ir.function_impls[&entries.units]),
+            format!("{:?}", units_only.function_impls[&units_entry]),
+            "same semantic body"
+        );
+        let mut restored = ir.clone();
+        restored.functions.truncate(original.functions.len());
+        restored
+            .function_impls
+            .retain(|i, _| original.function_impls.contains_key(i));
+        restored.stmts.truncate(original.stmts.len());
+        restored.locals = original.locals;
+        assert_eq!(
+            format!("{restored:?}"),
+            format!("{original:?}"),
+            "all original metadata and code preserved"
+        );
+        eprintln!(
+            "NUMBER_ABI original_locals={} final_locals={} units={} managed={} same_body=true full_original_ir_preserved=true",
+            original.locals, ir.locals, entries.units, entries.managed
+        );
+    });
+}
+
 #[test]
 fn managed_publication_gc_keys_and_hygiene() {
     worker(|| {
-        let mut m = Machine::new(
-            r#"/*contract-rejections*/var s="keep\0\uD800";var o={1000000000000000.25:7,0.000001:8,1e21:9};var alias=o;alias["1000000000000000.3"]===7 && alias["0.000001"]===8 && alias["1e+21"]===9 && alias["1000000000000000.2"]===undefined && alias["1e21"]===undefined;"#,
-        );
+        let mut m = Machine::new(MANAGED_KEY_SOURCE);
         assert_eq!(text(&m.observe(m.first.clone())), "1e+21");
         let original = m.observe(m.string.clone());
         assert_eq!(original, vec![107, 101, 101, 112, 0, 0xD800]);
@@ -620,9 +778,21 @@ fn managed_invalid_destination_and_capacity_refusal_reset() {
         }
         let raw = m.snapshot();
         let end = raw[1] as usize;
-        assert!(ceiling > end + 6);
-        let result = m.publish_units(&vec![65; ceiling - end - 6], entry);
-        assert_eq!(m.observe(result).len(), ceiling - end - 6);
+        // A fresh directory page and its first node are reserved together.
+        // Include that page in the exact-fill request when no reusable row exists.
+        use super::heap;
+        let next_slot = raw[heap::HDR_NEXT_SLOT as usize];
+        let page = (heap::HEADER_CELLS + next_slot / heap::PAGE_ROWS) as usize;
+        let page_cells = if raw[heap::HDR_FREE_SLOT_HEAD_PLUS_ONE as usize] == 0 && raw[page] == 0 {
+            heap::DIR_PAGE_CELLS
+        } else {
+            0
+        };
+        let overhead = (heap::RAW_HEADER_CELLS + heap::STRING_HEADER_CELLS + page_cells) as usize;
+        assert!(ceiling > end + overhead);
+        let length = ceiling - end - overhead;
+        let result = m.publish_units(&vec![65; length], entry);
+        assert_eq!(m.observe(result).len(), length);
         let full = m.snapshot();
         assert_eq!(full[1] as usize, ceiling);
         let stats = crate::runtime::array::owned_array_runtime_stats(&mut m.vm).unwrap();
@@ -1102,18 +1272,6 @@ mod date_uri_shared_scope {
             prior.locals, ir.locals
         );
     }
-    fn signature(ir: &FrontendIr, id: u16, args: Vec<T>, result: T, physical: vm::ValueType) {
-        let d = ir.functions.iter().find(|d| d.index == id).unwrap();
-        assert_eq!(usize::from(d.arity), args.len());
-        assert_eq!(
-            d.arg_schemas,
-            args.into_iter().map(Some).collect::<Vec<_>>()
-        );
-        assert_eq!(d.return_schema, Some(result));
-        assert_eq!(d.return_type, physical);
-        assert!(!d.exported);
-        eprintln!("URI_DATE_ENTRY {d:?}");
-    }
     impl SourcePlugin for Shared {
         fn descriptor(&self) -> vm::SourceFrontendDescriptor {
             JAVASCRIPT_ES5_PLUGIN.descriptor()
@@ -1152,34 +1310,17 @@ mod date_uri_shared_scope {
             restored.functions.truncate(parsed.functions.len());
             restored.host_api_metadata = parsed.host_api_metadata.clone();
             assert_eq!(format!("{restored:?}"), format!("{parsed:?}"));
-            let before = ir.clone();
-            let bridge = prelude::utf16_bridge::append(&mut ir)?;
-            preserved(&before, &ir, "utf16_bridge");
+            let before = format!("{ir:?}");
+            let bridge = installed_bridge(&ir);
+            let number = installed_number_string(&ir);
+            assert_eq!(format!("{ir:?}"), before, "reused production entries");
             let before = ir.clone();
             let uri = prelude::uri::append(&mut ir)?;
             preserved(&before, &ir, "uri");
             let before = ir.clone();
             let date = prelude::date::append(&mut ir)?;
             preserved(&before, &ir, "date");
-            let before = ir.clone();
-            let number = number_string::append(&mut ir, &bridge)?;
-            preserved(&before, &ir, "number_string");
-            let carrier_schema = T::Named("__CompatRefCarrier".into(), vec![]);
             let array = T::Array(Box::new(T::Int));
-            signature(
-                &ir,
-                bridge.managed_to_units,
-                vec![carrier_schema.clone(), representation::schema()],
-                array.clone(),
-                vm::ValueType::Array,
-            );
-            signature(
-                &ir,
-                bridge.units_to_managed,
-                vec![carrier_schema.clone(), array.clone(), T::Int, T::Int],
-                representation::schema(),
-                vm::ValueType::Map,
-            );
             signature(
                 &ir,
                 uri,
@@ -1194,20 +1335,6 @@ mod date_uri_shared_scope {
                 T::Number,
                 vm::ValueType::Float,
             );
-            signature(
-                &ir,
-                number.units,
-                vec![T::Number],
-                array.clone(),
-                vm::ValueType::Array,
-            );
-            signature(
-                &ir,
-                number.managed,
-                vec![carrier_schema, T::Number, T::Int, T::Int],
-                representation::schema(),
-                vm::ValueType::Map,
-            );
             let T::Named(name, _) = prelude::uri::result_schema() else {
                 unreachable!()
             };
@@ -1218,7 +1345,7 @@ mod date_uri_shared_scope {
             assert_eq!(fields["status"], T::Int);
             assert_eq!(fields["output"], array);
             // Modes from the accepted uri.rs contract: 1 encodeURIComponent,
-            // 3 decodeURIComponent. Entry IDs come from actual append returns.
+            // 3 decodeURIComponent. Use the actual URI kernel entry.
             const ENCODE_COMPONENT: i64 = 1;
             const DECODE_COMPONENT: i64 = 3;
             let make = helper(&ir, "__compat_ref_make");
@@ -1606,13 +1733,7 @@ mod date_uri_shared_scope {
                         .install_from_catalog(&mut registry, &catalog)
                         .unwrap();
                 }
-                for name in [
-                    "math::floor",
-                    "math::trunc",
-                    "math::abs",
-                    "math::is_finite",
-                    "bytes::from_utf8",
-                ] {
+                for &name in MANAGED_BUILTINS {
                     registry.allow_builtin(name).unwrap();
                 }
                 let callback = state.clone();
@@ -1755,7 +1876,7 @@ mod date_uri_shared_scope {
                     state.lock().unwrap().observed
                 );
                 eprintln!(
-                    "NUMBER_URI_DATE_HOST_DEPENDENCIES CoreFloatToString=RustShortestDigits B1=owned_array_host_functions math_permissions=floor,trunc,abs,is_finite bytes=from_utf8 guest_native_counters_do_not_mean_host_free=true ascii_only=true"
+                    "NUMBER_URI_DATE_HOST_DEPENDENCIES CoreFloatToString=RustShortestDigits B1=owned_array_host_functions math_permissions=floor,trunc,abs,powf,is_nan,is_finite bytes=from_utf8 guest_native_counters_do_not_mean_host_free=true ascii_only=true"
                 );
                 machine.reset_for_reuse().unwrap();
                 assert_eq!(machine.host_context().resource_count(), 0);
