@@ -9226,16 +9226,11 @@ fn p7_roots_previous_link_single_producer_program_structure() {
     );
 }
 
-/// Structural contract for the ROOTS exact-zero category slice: the single
-/// original category-cell read must be bound once into the existing Number
-/// scratch `rdn`, and the category value must be the exact Float +0
-/// conditional `IfElse(Eq(rdn, 0.0), Int(0), decode_int(rdn))`. Every
-/// non-empty branch statement (slot, generation, expectation, marker call)
-/// and the entry cursor stay unchanged after that value. IR capture only,
-/// no VM execution: the previous unconditional inline decode fails this
-/// contract.
+/// Phase 2 reads the category once into the Number scratch, decodes it
+/// exactly, and only then compares it with the integer empty-root sentinel.
+/// The non-empty branch and entry advance still use the same entry.
 #[test]
-fn p7_roots_exact_zero_category_program_structure() {
+fn p7_phase2_exact_category_decode_program_structure() {
     struct Tap;
     impl vm::SourcePlugin for Tap {
         fn descriptor(&self) -> vm::SourceFrontendDescriptor {
@@ -9470,93 +9465,38 @@ fn p7_roots_exact_zero_category_program_structure() {
             assert_eq!(next_decodes.len(), 1, "one decode of that entry Number local");
             let (next_decode_at, next_slot) = next_decodes[0];
             assert!(next_read_at < next_decode_at && next_decode_at < first_phase);
-            let (_, category_at, category_slot, direct_read) =
+            let (category_list, category_at, category_slot, direct_read) =
                 category.expect("the collector reads its category cell");
             assert!(
                 direct_read && category_slot == rdn,
                 "the category read must be bound once into the existing Number scratch {rdn} \
-                 (got slot {category_slot}, direct read={direct_read}) instead of the old \
-                 unconditional inline decode"
+                 (got slot {category_slot}, direct read={direct_read})"
             );
-            // Locate the category conditional by its exact scratch/+0 shape,
-            // independently of any surrounding statement ordering.
-            let mut conditional = None;
-            let mut condition_count = 0usize;
-            let mut seen_conditions: Vec<String> = Vec::new();
-            for list in &lists {
-                for stmt in list.iter() {
-                    let S::Assign {
-                        index,
-                        expr:
-                            E::IfElse {
-                                condition,
-                                then_expr,
-                                else_expr,
-                            },
-                        ..
-                    } = stmt
-                    else {
-                        continue;
-                    };
-                    let E::Eq(lhs, rhs) = condition.as_ref() else {
-                        continue;
-                    };
-                    if !is_scratch(lhs.as_ref(), rdn)
-                        || !matches!(rhs.as_ref(), E::Float(f) if *f == 0.0 && !f.is_sign_negative())
-                    {
-                        if seen_conditions.len() < 40 {
-                            seen_conditions.push(format!("{lhs:?} == {rhs:?}"));
-                        }
-                        continue;
-                    }
-                    condition_count += 1;
-                    conditional = Some((*index, then_expr.as_ref(), else_expr.as_ref()));
+            let cat_slot = match category_list.get(category_at + 1) {
+                Some(S::Assign { index, expr, .. })
+                    if decode_arg(expr, decode).is_some_and(|arg| is_scratch(arg, rdn)) =>
+                {
+                    *index
                 }
-            }
-            assert_eq!(
-                condition_count, 1,
-                "exactly one assignment compares the existing Number scratch {rdn} with exact \
-                 Float +0.0, got {condition_count}; other conditions={seen_conditions:?}"
-            );
-            let (cat_slot, then_expr, else_expr) =
-                conditional.expect("the exact-zero category conditional");
+                other => panic!("the category read must be followed by its exact decode: {other:?}"),
+            };
+            let nonempty_at = category_at + 2;
+            let Some(S::IfElse {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            }) = category_list.get(nonempty_at)
+            else {
+                panic!("the category decode must be followed by the non-empty branch");
+            };
             assert!(
-                matches!(then_expr, E::Int(0)),
-                "the exact-zero branch yields Int(0), got {then_expr:?}"
+                matches!(condition, E::Not(inner)
+                    if matches!(inner.as_ref(), E::Eq(lhs, rhs)
+                        if matches!(lhs.as_ref(), E::Var(v) if *v == cat_slot)
+                            && matches!(rhs.as_ref(), E::Int(0)))),
+                "the non-empty branch compares only the decoded category with integer zero"
             );
-            assert!(
-                decode_arg(else_expr, decode).is_some_and(|arg| is_scratch(arg, rdn)),
-                "the non-zero fallback keeps the original decoder on the same read, got \
-                 {else_expr:?}"
-            );
-            let mut nonempty = None;
-            for list in &lists {
-                for (pos, stmt) in list.iter().enumerate() {
-                    let S::IfElse {
-                        condition,
-                        then_branch,
-                        else_branch,
-                        ..
-                    } = stmt
-                    else {
-                        continue;
-                    };
-                    let E::Not(inner) = condition else {
-                        continue;
-                    };
-                    let E::Eq(lhs, rhs) = inner.as_ref() else {
-                        continue;
-                    };
-                    if matches!(lhs.as_ref(), E::Var(v) if *v == cat_slot)
-                        && matches!(rhs.as_ref(), E::Int(0))
-                    {
-                        nonempty =
-                            Some((*list, pos, then_branch.as_slice(), else_branch.as_slice()));
-                    }
-                }
-            }
-            let (nonempty_list, nonempty_at, then_branch, else_branch) =
-                nonempty.expect("the non-empty category branch stays guarded by `cat != 0`");
             assert!(
                 else_branch.is_empty(),
                 "empty categories remain a bare skip, got {} else statement(s)",
@@ -9629,7 +9569,7 @@ fn p7_roots_exact_zero_category_program_structure() {
             );
             assert!(
                 matches!(
-                    nonempty_list.get(nonempty_at + 1),
+                    category_list.get(nonempty_at + 1),
                     Some(S::Assign { index, expr: E::Add(lhs, step), .. })
                         if *index == entry
                             && matches!(lhs.as_ref(), E::Var(v) if *v == entry)
@@ -9638,7 +9578,7 @@ fn p7_roots_exact_zero_category_program_structure() {
                 "the entry cursor still increments once after the category branch"
             );
             eprintln!(
-                "P7_ROOTS_EXACT_ZERO_STRUCTURE frame={frame} entry={entry} scratch={rdn} \
+                "P7_PHASE2_EXACT_CATEGORY_STRUCTURE frame={frame} entry={entry} scratch={rdn} \
                  cat={cat_slot} category_at={category_at} nonempty_at={nonempty_at}"
             );
             Ok(ir)

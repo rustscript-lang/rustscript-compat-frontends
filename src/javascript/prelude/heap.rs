@@ -5492,21 +5492,11 @@ pub(crate) fn append_heap_collect(
                         ),
                         line,
                     },
-                    // Reuse the single category-cell read in the Number scratch.
-                    // The existing scalar boundary normalizes the comparison: Float ±0
-                    // and raw Int 0 select the empty category. All other Numbers retain
-                    // the unchanged exact decoder and its errors.
+                    // Decode the category before testing the empty-root sentinel.
                     Stmt::Assign {
                         kind: vm::AssignmentKind::Set,
                         index: cat,
-                        expr: Expr::IfElse {
-                            condition: Box::new(Expr::Eq(
-                                Box::new(Expr::Var(rdn)),
-                                Box::new(Expr::Float(0.0)),
-                            )),
-                            then_expr: Box::new(Expr::Int(0)),
-                            else_expr: Box::new(decode_int_call(decode, Expr::Var(rdn))),
-                        },
+                        expr: decode_int_call(decode, Expr::Var(rdn)),
                         line,
                     },
                     Stmt::IfElse {
