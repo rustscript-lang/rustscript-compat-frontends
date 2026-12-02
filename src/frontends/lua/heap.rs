@@ -820,18 +820,15 @@ pub(crate) fn scheduler_collect(host: &mut HostContext) -> Result<table::Collect
     collect_fresh(host)
 }
 
-/// Scheduler hooks for the finalizer callback boundary. The future finalizer
-/// driver calls both on normal return and on a throw; `restart` inside the
-/// callback writes the threshold immediately and `pause`/`stepmul` persist.
+/// Enter only at a certified issuance. Nested entry leaves the saved value intact.
 pub(crate) fn scheduler_enter_finalizer(host: &mut HostContext) -> Result<(), HeapError> {
-    with_heap(host, |heap| {
-        heap.scheduler_enter_finalizer();
-        Ok(())
-    })
+    with_heap(host, LuaHeap::scheduler_enter_finalizer)
 }
 
-pub(crate) fn scheduler_leave_finalizer(host: &mut HostContext) -> Result<(), HeapError> {
-    with_heap(host, |heap| heap.scheduler_leave_finalizer())
+/// Terminal VM exits can occur before the Lua owner was ever bootstrapped.
+pub(crate) fn scheduler_restore_finalizer(host: &mut HostContext) -> bool {
+    host.scope_state_mut::<LuaHeap>()
+        .is_some_and(LuaHeap::scheduler_restore_finalizer)
 }
 
 /// Test control: advance the saved mark to its finished snapshot without

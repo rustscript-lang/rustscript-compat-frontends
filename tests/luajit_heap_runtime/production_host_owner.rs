@@ -5833,6 +5833,166 @@ fn scheduler_finalizer_threshold_is_restored() {
     assert_eq!(scheduler_record(&mut vm).stepmul, 75);
 }
 
+fn finalizer_at_child(fault: bool) -> (Vm, heap::SchedulerState) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit/strict-userdata/finalizer-complete.lua");
+    let mut program = vm::compile_source_file_with_options(
+        &path,
+        pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+    )
+    .unwrap()
+    .program;
+    let entry = program.script_functions[0].entry_ip as usize;
+    if fault {
+        // An actual VM stack error in the child before its first allocation.
+        assert_eq!(program.code[entry], OpCode::Call as u8);
+        program.code[entry..entry + 4].copy_from_slice(&[
+            OpCode::Pop as u8,
+            OpCode::Nop as u8,
+            OpCode::Nop as u8,
+            OpCode::Nop as u8,
+        ]);
+        program = vm::decode_program(&vm::encode_program(&program).unwrap()).unwrap();
+    }
+    let call = program
+        .imports
+        .iter()
+        .position(|i| i.name == "lua_internal::issue_rooted_finalizer")
+        .unwrap() as u16;
+    let [lo, hi] = call.to_le_bytes();
+    let issue = program
+        .code
+        .windows(4)
+        .position(|i| i == [OpCode::Call as u8, lo, hi, 1])
+        .unwrap();
+    let mut vm = Vm::new_with_jit_config(
+        program,
+        vm::JitConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    let mut registry = HostFunctionRegistry::empty();
+    register(&mut registry).unwrap();
+    registry.bind_vm_cached(&mut vm).unwrap();
+    vm.set_fuel_check_interval(1).unwrap();
+    vm.set_fuel(1);
+    let advance = |vm: &mut Vm, target| {
+        for _ in 0..256 {
+            assert_eq!(Collection::run_vm(vm, None).unwrap(), VmStatus::Yielded);
+            assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+            if vm.ip() == target {
+                return;
+            }
+            vm.recharge_fuel(1).unwrap();
+        }
+        panic!("missing Fuel yield at {target:#x}");
+    };
+    advance(&mut vm, issue);
+    assert!(crate::host_owner::finalizer_handoff(&vm.host_context()).is_some());
+    let outer = scheduler_record(&mut vm);
+    assert_ne!(outer.threshold, heap::LJ_MAX_MEM);
+    vm.recharge_fuel(1).unwrap();
+    advance(&mut vm, entry);
+    assert_eq!(vm.call_depth(), 1);
+    (vm, outer)
+}
+
+fn finalizer_bracket_open(vm: &mut Vm) -> bool {
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        Ok(heap.scheduler_finalizer_open())
+    })
+    .unwrap()
+}
+
+#[test]
+fn scheduler_finalizer_bracket_saves_and_restores_the_threshold() {
+    let (mut vm, outer) = finalizer_at_child(false);
+    assert_eq!(
+        scheduler_record(&mut vm).threshold,
+        heap::LJ_MAX_MEM,
+        "child entry threshold"
+    );
+    gc_apply(&mut vm, "restart", 0.0);
+    let restarted = scheduler_record(&mut vm);
+    assert_eq!(restarted.threshold, restarted.logical_total);
+    assert_ne!(restarted.threshold, heap::LJ_MAX_MEM);
+    assert!(finalizer_bracket_open(&mut vm));
+    assert!(
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            Ok(heap.scheduler_at_or_over_threshold() && !heap.scheduler_due())
+        })
+        .unwrap(),
+        "restart enables explicit step but never the automatic pulse inside the bracket"
+    );
+    let duplicate =
+        crate::host_owner::enter_finalizer_callback(&mut vm.host_context()).unwrap_err();
+    assert!(
+        duplicate.to_string().contains("already open"),
+        "{duplicate:?}"
+    );
+    assert_eq!(scheduler_record(&mut vm), restarted);
+    let before = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+    assert!(matches!(gc_apply(&mut vm, "step", 0.0), Value::Bool(_)));
+    let after = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+    assert!(after.node_slot_visits > before.node_slot_visits);
+    vm.recharge_fuel(256).unwrap();
+    assert_eq!(Collection::run_vm(&mut vm, None).unwrap(), VmStatus::Halted);
+    assert_eq!(scheduler_record(&mut vm).threshold, outer.threshold);
+    assert!(!finalizer_bracket_open(&mut vm));
+}
+
+#[test]
+fn scheduler_finalizer_bracket_restores_on_a_faulting_callback() {
+    for recorded in [false, true] {
+        let (mut vm, outer) = finalizer_at_child(true);
+        assert_eq!(
+            scheduler_record(&mut vm).threshold,
+            heap::LJ_MAX_MEM,
+            "faulting child entry threshold"
+        );
+        let collections = heap_stats(&mut vm).collections;
+        vm.recharge_fuel(256).unwrap();
+        assert!(finalizer_bracket_open(&mut vm));
+        let mut debugger = vm::Debugger::with_recording(vm.program().clone());
+        let fault = Collection::run_vm(&mut vm, recorded.then_some(&mut debugger)).unwrap_err();
+        assert!(matches!(fault, VmError::StackUnderflow), "{fault:?}");
+        assert_eq!(scheduler_record(&mut vm), outer);
+        assert!(!finalizer_bracket_open(&mut vm));
+        assert_eq!(heap_stats(&mut vm).collections, collections);
+        assert_eq!(
+            crate::host_owner::finalizer_completion_state(&vm.host_context()),
+            Some("CompletionIssued")
+        );
+    }
+}
+
+#[test]
+fn scheduler_finalizer_pause_and_stepmul_persist() {
+    let (mut vm, outer) = finalizer_at_child(false);
+    assert_eq!(
+        scheduler_record(&mut vm).threshold,
+        heap::LJ_MAX_MEM,
+        "child entry threshold"
+    );
+    assert_eq!(
+        gc_apply(&mut vm, "setpause", 150.0),
+        Value::Float(outer.pause.into())
+    );
+    assert_eq!(
+        gc_apply(&mut vm, "setstepmul", 75.0),
+        Value::Float(outer.stepmul.into())
+    );
+    vm.recharge_fuel(256).unwrap();
+    assert_eq!(Collection::run_vm(&mut vm, None).unwrap(), VmStatus::Halted);
+    let after = scheduler_record(&mut vm);
+    assert!(!finalizer_bracket_open(&mut vm));
+    assert_eq!(
+        (after.threshold, after.pause, after.stepmul),
+        (outer.threshold, 150, 75)
+    );
+}
+
 /// A step that accepts its root packet and pauses mid-mark commits the batch.
 /// The next source step refuses that committed batch with a named diagnostic
 /// and leaves the record and the mark exactly as it found them; a `collect`
