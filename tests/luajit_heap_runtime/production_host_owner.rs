@@ -6906,6 +6906,289 @@ fn allocate_at_parked_safepoint(vm: &mut Vm, collect_packet_ip: usize) -> Value 
     vm.locals()[8].clone()
 }
 
+enum LateOperand {
+    Literal(Value),
+    Local(u8),
+}
+
+fn late_write(code: &mut Code, owner: u8, key: LateOperand, value: LateOperand) {
+    code.load(owner);
+    for operand in [key, value] {
+        match operand {
+            LateOperand::Literal(value) => code.constant(value),
+            LateOperand::Local(local) => code.load(local),
+        }
+    }
+    code.host(EDGE);
+    code.ignore();
+}
+
+fn late_write_fixture() -> (Code, usize) {
+    let mut code = strong_and_weak_graph();
+    code.table(6);
+    code.safepoint(7, &[3, 6]);
+    let allocation = code.safepoint(8, &[3, 6, 7]);
+    (code, allocation)
+}
+
+fn pause_at_late_writes(code: Code, allocation: usize, first_write: usize) -> Vm {
+    let (fuel, alloc_ip) = (
+        code.call_instructions[allocation],
+        code.call_ips[allocation],
+    );
+    let write_ip = code.call_ips[first_write];
+    let mut vm = pause_before_final_call(code.program(true), fuel, alloc_ip);
+    gc_apply(&mut vm, "stop", 0.0);
+    let old = table_local(&mut vm, 0);
+    assert!(saved_tail_releases(&mut vm, old));
+    assert!(matches!(resume_tail(&mut vm, 1), PublishedResume::Paused));
+    for _ in 0..16 {
+        if vm.ip() == write_ip {
+            break;
+        }
+        vm.set_fuel(1);
+        assert_eq!(vm.run().unwrap(), VmStatus::Yielded);
+    }
+    assert_eq!(vm.ip(), write_ip);
+    let issued = table_local(&mut vm, 8);
+    assert_eq!(issued.slot(), old.slot(), "reuse the released prefix");
+    assert_ne!(issued.generation(), old.generation());
+    assert!(!saved_tail_releases(&mut vm, issued));
+    assert!(!heap::table_marked(&vm.host_context(), issued));
+    assert_eq!(saved_tail(&mut vm).unwrap().phase, SavedTailPhase::Release);
+    vm
+}
+
+#[test]
+fn late_table_string_key_write_survives_a_parked_tail() {
+    let (mut code, allocation) = late_write_fixture();
+    let first_write = code.call_ips.len();
+    for (name, value) in [
+        ("score", Value::Float(7.0)),
+        ("score", Value::Float(11.0)),
+        ("flag", Value::Bool(false)),
+        ("flag", Value::Null),
+    ] {
+        late_write(
+            &mut code,
+            8,
+            LateOperand::Literal(Value::string(name)),
+            LateOperand::Literal(value),
+        );
+    }
+    late_write(
+        &mut code,
+        8,
+        LateOperand::Literal(Value::Float(2.0)),
+        LateOperand::Literal(Value::string("text")),
+    );
+
+    let mut vm = pause_at_late_writes(code, allocation, first_write);
+    let owner = table_local(&mut vm, 8);
+    let (tail, stats, scheduler, frame) = tail_contract(&mut vm);
+    let meter = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+    let logical_bytes = |vm: &mut Vm| {
+        heap::with_heap(&mut vm.host_context(), |heap| Ok(heap.logical_bytes())).unwrap()
+    };
+    let bytes = logical_bytes(&mut vm);
+    vm.set_fuel(2);
+    assert_eq!(vm.run().expect("insert a named number"), VmStatus::Yielded);
+    let record_bytes = logical_bytes(&mut vm) - bytes - 5; // "score"
+    vm.set_fuel(1_000);
+    assert_eq!(
+        vm.run().expect("ordinary fields on the issued late table"),
+        VmStatus::Halted
+    );
+
+    let (after_tail, after, after_scheduler, after_frame) = tail_contract(&mut vm);
+    assert_eq!(
+        (after_tail, after_scheduler, after_frame),
+        (tail, scheduler, frame)
+    );
+    assert_eq!(
+        (after.collections, after.live_roots),
+        (stats.collections, stats.live_roots)
+    );
+    assert_eq!(after.live_edges, stats.live_edges + 2);
+    // Replacement keeps one record. Deletion drops a record before the
+    // numeric insertion, so occupancy and its peak grow by only two.
+    assert_eq!(after.edge_slots, stats.edge_slots + 2);
+    assert_eq!(after.peak_edges, stats.peak_edges.max(after.edge_slots));
+    assert!(record_bytes > 0);
+    assert_eq!(logical_bytes(&mut vm) - bytes, 2 * record_bytes + 9); // "score" + "text"
+    assert_eq!(
+        heap::copy_scan_meter(&mut vm.host_context()).unwrap(),
+        meter
+    );
+    assert!(!heap::table_marked(&vm.host_context(), owner));
+    heap::finish_parked_tail(&mut vm.host_context()).unwrap();
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        assert_eq!(heap.named_value(owner, "score")?, Value::Float(11.0));
+        assert_eq!(heap.named_value(owner, "flag")?, Value::Null);
+        assert_eq!(heap.number_value(owner, 2.0)?, Value::string("text"));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn late_table_table_value_and_table_key_writes_survive_a_parked_tail() {
+    use LateOperand::{Literal, Local};
+
+    for keep_owner in [true, false] {
+        let (mut code, allocation) = late_write_fixture();
+        code.table(9);
+        code.table(10);
+        let first_write = code.call_ips.len();
+        late_write(&mut code, 8, Literal(Value::string("child")), Local(10));
+        late_write(&mut code, 8, Literal(Value::Float(3.0)), Local(10));
+        late_write(&mut code, 8, Local(9), Literal(Value::string("temporary")));
+        late_write(&mut code, 8, Local(9), Local(10));
+        late_write(
+            &mut code,
+            8,
+            Literal(Value::string("child")),
+            Literal(Value::Null),
+        );
+        late_write(
+            &mut code,
+            8,
+            Literal(Value::Float(3.0)),
+            Literal(Value::Null),
+        );
+        let collect_ip = code.bytes.len();
+        code.roots(if keep_owner {
+            &[3, 6, 7, 8]
+        } else {
+            &[3, 6, 7]
+        });
+        code.host(COLLECT);
+        code.ignore();
+
+        let mut vm = pause_at_late_writes(code, allocation, first_write);
+        let (owner, key, child) = (
+            table_local(&mut vm, 8),
+            table_local(&mut vm, 9),
+            table_local(&mut vm, 10),
+        );
+        let tail = saved_tail(&mut vm);
+        // The first write's operands are already staged: one call and pop,
+        // then five complete load/load/load/call/pop sequences.
+        vm.set_fuel(27);
+        assert_eq!(
+            vm.run().expect("late table and table-key writes"),
+            VmStatus::Yielded
+        );
+        assert_eq!(vm.ip(), collect_ip);
+        assert_eq!(saved_tail(&mut vm), tail);
+        let check_value = |vm: &mut Vm| {
+            let value = heap::with_heap(&mut vm.host_context(), |heap| {
+                assert_eq!(heap.named_value(owner, "child")?, Value::Null);
+                assert_eq!(heap.number_value(owner, 3.0)?, Value::Null);
+                heap.object_value(owner, key)
+            })
+            .unwrap();
+            assert_eq!(table_of_value(vm, &value), child);
+        };
+        check_value(&mut vm);
+        let report = heap::finish_parked_tail(&mut vm.host_context()).unwrap();
+        assert_eq!((report.marked_nodes, report.live_nodes), (4, 7));
+        for table in [owner, key, child] {
+            assert!(table_alive(&mut vm, table));
+        }
+        check_value(&mut vm);
+        vm.set_fuel(1_000);
+        assert_eq!(
+            vm.run().expect("fresh collection of the late graph"),
+            VmStatus::Halted
+        );
+        let stats = heap_stats(&mut vm);
+        assert_eq!(stats.collections, 2);
+        assert_eq!(stats.live_edges, u32::from(keep_owner) + 1); // plus the weak owner's mode field
+        for table in [owner, key, child] {
+            assert_eq!(table_alive(&mut vm, table), keep_owner);
+        }
+        if keep_owner {
+            check_value(&mut vm);
+        }
+    }
+}
+
+#[test]
+fn late_table_writes_still_refuse_a_condemned_target() {
+    use LateOperand::{Literal, Local};
+
+    for (owner, key, value) in [
+        (5, Literal(Value::string("x")), Literal(Value::Float(7.0))),
+        (5, Literal(Value::string("x")), Local(8)),
+        (5, Literal(Value::string("x")), Literal(Value::Null)),
+        (5, Literal(Value::Float(3.0)), Local(8)),
+        (
+            5,
+            Literal(Value::Float(3.0)),
+            Literal(Value::string("text")),
+        ),
+        (5, Literal(Value::Float(3.0)), Literal(Value::Null)),
+        (5, Local(8), Local(8)),
+        (5, Local(8), Literal(Value::string("text"))),
+        (5, Local(8), Literal(Value::Null)),
+        (8, Literal(Value::string("x")), Local(5)),
+        (8, Local(5), Local(8)),
+    ] {
+        let (mut code, allocation) = late_write_fixture();
+        let first_write = code.call_ips.len();
+        late_write(&mut code, owner, key, value);
+        let mut vm = pause_at_late_writes(code, allocation, first_write);
+        let condemned = table_local(&mut vm, 5);
+        assert!(saved_tail_releases(&mut vm, condemned));
+        let before = tail_contract(&mut vm);
+        let meter = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+        vm.set_fuel(1_000);
+        assert_host_fault(&mut vm, "lua sweep is still pending");
+        assert_eq!(tail_contract(&mut vm), before);
+        assert_eq!(
+            heap::copy_scan_meter(&mut vm.host_context()).unwrap(),
+            meter
+        );
+        heap::finish_parked_tail(&mut vm.host_context()).unwrap();
+        assert!(!table_alive(&mut vm, condemned));
+    }
+
+    // Keep an explicit frame open so the ordinary tail can park in Roots
+    // with the late owner still live and outside the now-empty dead suffix.
+    let mut code = strong_and_weak_graph();
+    let allocate = code.safepoint(8, &[3]);
+    let write = code.call_ips.len();
+    late_write(
+        &mut code,
+        8,
+        Literal(Value::string("x")),
+        Literal(Value::Float(7.0)),
+    );
+    let write_ip = code.call_ips[write];
+    let (fuel, alloc_ip) = (code.call_instructions[allocate], code.call_ips[allocate]);
+    let mut vm = pause_before_final_call(code.program(true), fuel, alloc_ip);
+    let weak = table_local(&mut vm, 3);
+    root_graph(&mut vm, &[weak], 4);
+    publish_release_tail(&mut vm);
+    gc_apply(&mut vm, "stop", 0.0);
+    advance_to_safepoint(&mut vm, write_ip);
+    let owner = table_local(&mut vm, 8);
+    let release = saved_tail(&mut vm).unwrap();
+    assert_eq!(release.phase, SavedTailPhase::Release);
+    for _ in 0..=release.dead_len {
+        assert!(matches!(resume_tail(&mut vm, 1), PublishedResume::Paused));
+    }
+    assert_eq!(saved_tail(&mut vm).unwrap().phase, SavedTailPhase::Roots);
+    assert!(table_alive(&mut vm, owner));
+    assert!(!saved_tail_releases(&mut vm, owner));
+    let before = tail_contract(&mut vm);
+    vm.set_fuel(1_000);
+    assert_host_fault(&mut vm, "lua sweep is still pending");
+    assert_eq!(tail_contract(&mut vm), before);
+    assert!(heap::with_heap(&mut vm.host_context(), |heap| heap.next_guest_empty(owner)).unwrap());
+}
+
 #[test]
 fn scheduler_safepoint_table_allocation_survives_a_parked_tail() {
     for keep_result in [true, false] {
