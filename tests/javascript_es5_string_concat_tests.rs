@@ -51,6 +51,7 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
     }
     for name in [
         "math::floor",
+        "math::trunc",
         "math::copysign",
         "math::sqrt",
         "math::round",
