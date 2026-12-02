@@ -389,17 +389,33 @@ fn eval_reference_literal_new_needs_no_throw_adapter() {
 #[derive(Clone, Debug)]
 struct GuardFrame {
     slot: Option<u16>,
-    then_len: usize,
     else_len: usize,
     then_single_assign: bool,
+    /// Destination of the single `Assign` in the true branch. The unary-minus
+    /// guard is recognized by this slot's preceding zero-Number initializer,
+    /// not by the shape alone: the local store guard has the same shape.
+    assign_target: Option<u16>,
     order: usize,
 }
 
 #[derive(Clone, Debug)]
 struct NegFound {
-    order: usize,
     projection_slot: Option<u16>,
     guards: Vec<GuardFrame>,
+}
+
+#[derive(Clone, Debug)]
+struct MatchInfo {
+    order: usize,
+    value_slot: Option<u16>,
+    err_clears: Vec<(usize, u16)>,
+}
+
+#[derive(Clone, Debug)]
+struct HelperCall {
+    order: usize,
+    target: u16,
+    result_slot: Option<u16>,
 }
 
 #[derive(Default)]
@@ -409,8 +425,12 @@ struct NegScan {
     guards: Vec<GuardFrame>,
     negs: Vec<NegFound>,
     normal_inits: Vec<(usize, u16)>,
+    /// `Let` bindings of the zero-Number record (`tag` 3, `number` 0.0) that
+    /// seeds the unary guard's result temp.
+    zero_inits: Vec<(usize, u16)>,
     err_clears: Vec<(usize, u16)>,
-    result_matches: Vec<usize>,
+    result_matches: Vec<MatchInfo>,
+    helper_calls: Vec<HelperCall>,
 }
 
 fn scan_stmts(statements: &[vm::Stmt], scan: &mut NegScan) {
@@ -427,11 +447,28 @@ fn scan_stmt(statement: &vm::Stmt, scan: &mut NegScan) {
             if matches!(expr, vm::Expr::Bool(true)) {
                 scan.normal_inits.push((scan.order, *index));
             }
+            if is_zero_number_record(expr) {
+                scan.zero_inits.push((scan.order, *index));
+            }
+            if let vm::Expr::Call(target, _, _, _, _) = expr {
+                scan.helper_calls.push(HelperCall {
+                    order: scan.order,
+                    target: *target,
+                    result_slot: Some(*index),
+                });
+            }
             scan_expr(expr, scan);
         }
         S::Assign { index, expr, .. } => {
             if scan.in_err && matches!(expr, vm::Expr::Bool(false)) {
                 scan.err_clears.push((scan.order, *index));
+            }
+            if let vm::Expr::Call(target, _, _, _, _) = expr {
+                scan.helper_calls.push(HelperCall {
+                    order: scan.order,
+                    target: *target,
+                    result_slot: Some(*index),
+                });
             }
             scan_expr(expr, scan);
         }
@@ -443,15 +480,18 @@ fn scan_stmt(statement: &vm::Stmt, scan: &mut NegScan) {
             ..
         } => {
             scan_expr(condition, scan);
+            let assign_target = match then_branch.as_slice() {
+                [S::Assign { index, .. }] => Some(*index),
+                _ => None,
+            };
             let frame = GuardFrame {
                 slot: match condition {
                     vm::Expr::Var(slot) => Some(*slot),
                     _ => None,
                 },
-                then_len: then_branch.len(),
                 else_len: else_branch.len(),
-                then_single_assign: then_branch.len() == 1
-                    && matches!(&then_branch[0], S::Assign { .. }),
+                then_single_assign: assign_target.is_some(),
+                assign_target,
                 order: scan.order,
             };
             scan.guards.push(frame.clone());
@@ -491,15 +531,8 @@ fn scan_expr(expr: &vm::Expr, scan: &mut NegScan) {
     scan.order += 1;
     match expr {
         E::Neg(inner) => {
-            let projection_slot = match inner.as_ref() {
-                E::Call(_, _, args, _, _) if args.len() == 2 => match (&args[0], &args[1]) {
-                    (E::Var(slot), E::String(key)) if key == "number" => Some(*slot),
-                    _ => None,
-                },
-                _ => None,
-            };
+            let projection_slot = projection_get_slot(inner);
             scan.negs.push(NegFound {
-                order: scan.order,
                 projection_slot,
                 guards: scan.guards.clone(),
             });
@@ -543,11 +576,17 @@ fn scan_expr(expr: &vm::Expr, scan: &mut NegScan) {
         }
         E::ResultMatch {
             value,
+            value_slot,
             ok_expr,
             err_expr,
             ..
         } => {
-            scan.result_matches.push(scan.order);
+            let order = scan.order;
+            scan.result_matches.push(MatchInfo {
+                order,
+                value_slot: Some(*value_slot),
+                err_clears: Vec::new(),
+            });
             scan_expr(value, scan);
             let saved = scan.in_err;
             scan.in_err = false;
@@ -555,8 +594,13 @@ fn scan_expr(expr: &vm::Expr, scan: &mut NegScan) {
             scan.in_err = saved;
             let saved = scan.in_err;
             scan.in_err = true;
+            let err_start = scan.err_clears.len();
             scan_expr(err_expr, scan);
             scan.in_err = saved;
+            let err_clears: Vec<_> = scan.err_clears.drain(err_start..).collect();
+            if let Some(info) = scan.result_matches.last_mut() {
+                info.err_clears = err_clears;
+            }
         }
         E::OptionalGet { container, key, .. } => {
             scan_expr(container, scan);
@@ -644,6 +688,68 @@ fn guest_impl(ir: &vm::FrontendIr) -> &vm::compiler::ir::FunctionImpl {
     &ir.function_impls[&matching[0].index]
 }
 
+/// The number projection is exactly the builtin `Get` call on a local and the
+/// literal key `"number"`. Matching any two-argument call would also accept an
+/// unrelated helper with a `"number"` argument.
+fn projection_get_slot(expr: &vm::Expr) -> Option<u16> {
+    let vm::Expr::Call(index, _, args, _, _) = expr else {
+        return None;
+    };
+    if *index != vm::BuiltinFunction::Get.call_index() || args.len() != 2 {
+        return None;
+    }
+    match (&args[0], &args[1]) {
+        (vm::Expr::Var(slot), vm::Expr::String(key)) if key == "number" => Some(*slot),
+        _ => None,
+    }
+}
+
+/// True when `expr` builds the boxed Number zero (`tag` 3, `number` 0.0).
+/// `lower_primitive_unary` seeds its guarded result temp with this record; the
+/// plain local store guard never does.
+fn is_zero_number_record(expr: &vm::Expr) -> bool {
+    fn walk(expr: &vm::Expr, tag: &mut bool, number: &mut bool) {
+        let vm::Expr::Call(index, _, args, _, _) = expr else {
+            return;
+        };
+        if *index == vm::BuiltinFunction::Set.call_index() && args.len() == 3 {
+            if let vm::Expr::String(key) = &args[1] {
+                match (key.as_str(), &args[2]) {
+                    ("tag", vm::Expr::Int(value)) if *value == 3 => *tag = true,
+                    ("number", vm::Expr::Float(value))
+                        if value.to_bits() == 0.0_f64.to_bits() =>
+                    {
+                        *number = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for arg in args {
+            walk(arg, tag, number);
+        }
+    }
+    let mut tag = false;
+    let mut number = false;
+    walk(expr, &mut tag, &mut number);
+    tag && number
+}
+
+/// The unary-minus pending guard: a single `Assign` to a temp that was seeded
+/// with the zero-Number record immediately before the branch. A single-assign
+/// store guard has the same statement shape but writes an ordinary local, so
+/// only this seed identifies the unary result temp.
+fn unary_guard(frame: &GuardFrame, scan: &NegScan) -> bool {
+    frame.else_len == 0
+        && frame.then_single_assign
+        && frame.slot.is_some()
+        && frame.assign_target.is_some_and(|target| {
+            scan.zero_inits
+                .iter()
+                .any(|(order, slot)| *slot == target && *order < frame.order)
+        })
+}
+
 fn projected_negs<'a>(scan: &'a NegScan) -> Vec<&'a NegFound> {
     scan.negs
         .iter()
@@ -651,7 +757,27 @@ fn projected_negs<'a>(scan: &'a NegScan) -> Vec<&'a NegFound> {
         .collect()
 }
 
+fn class_helper_index(ir: &vm::FrontendIr, class: &str) -> u16 {
+    let name = helper(class);
+    let matching: Vec<_> = ir
+        .functions
+        .iter()
+        .filter(|function| function.name == name)
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "{class}: expected exactly one {name} declaration, found {:?}",
+        ir.functions
+            .iter()
+            .map(|function| function.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    matching[0].index
+}
+
 fn assert_dynamic_neg_guarded(ir: &vm::FrontendIr, class: &str) {
+    let helper_index = class_helper_index(ir, class);
     let body = guest_impl(ir);
     let scan = neg_scan(body);
     let projected = projected_negs(&scan);
@@ -665,31 +791,65 @@ fn assert_dynamic_neg_guarded(ir: &vm::FrontendIr, class: &str) {
         .guards
         .iter()
         .rev()
-        .find(|frame| frame.else_len == 0)
-        .unwrap_or_else(|| panic!("{class}: Neg is not inside a pending-normal true branch"));
-    assert!(
-        guard.then_single_assign,
-        "{class}: pending-normal true branch must be the single projected store, then_len={}",
-        guard.then_len
-    );
-    let normal = guard
+        .find(|frame| unary_guard(frame, &scan))
+        .unwrap_or_else(|| {
+            panic!(
+                "{class}: Neg is not inside the unary pending guard \
+                 (guards={:?})",
+                neg.guards
+            )
+        });
+    let pending = guard
         .slot
-        .unwrap_or_else(|| panic!("{class}: pending-normal branch condition must be a Var"));
+        .unwrap_or_else(|| panic!("{class}: unary guard condition must be a Var"));
+
+    let calls: Vec<_> = scan
+        .helper_calls
+        .iter()
+        .filter(|call| call.target == helper_index)
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "{class}: expected exactly one {} call, found {}",
+        helper(class),
+        calls.len()
+    );
+    let result_slot = calls[0]
+        .result_slot
+        .unwrap_or_else(|| panic!("{class}: the {} result must bind a local", helper(class)));
+    let info = scan
+        .result_matches
+        .iter()
+        .find(|info| info.value_slot == Some(result_slot))
+        .unwrap_or_else(|| {
+            panic!(
+                "{class}: no ResultMatch scrutinees the {} result slot {result_slot}",
+                helper(class)
+            )
+        });
+    assert!(
+        calls[0].order < info.order,
+        "{class}: the {} call must precede its ResultMatch",
+        helper(class)
+    );
+    assert!(
+        info.order < guard.order,
+        "{class}: the projected store must follow the construct ResultMatch"
+    );
     assert!(
         scan.normal_inits
             .iter()
-            .any(|(order, slot)| *slot == normal && *order < neg.order),
-        "{class}: guard slot {normal} must carry the activation's Bool(true) pending normal"
+            .any(|(order, slot)| *slot == pending && *order < guard.order),
+        "{class}: guard slot {pending} must carry the activation's Bool(true) pending normal"
     );
     assert!(
-        scan.err_clears
+        info.err_clears
             .iter()
-            .any(|(order, slot)| *slot == normal && *order < guard.order),
-        "{class}: the construct Err branch must clear the same pending normal {normal} before the store"
-    );
-    assert!(
-        scan.result_matches.iter().any(|order| *order < guard.order),
-        "{class}: the projected store must follow the construct ResultMatch (actual and construct evaluation)"
+            .any(|(order, slot)| *slot == pending && *order < guard.order),
+        "{class}: the {} ResultMatch Err branch must clear pending slot {pending}, clears={:?}",
+        helper(class),
+        info.err_clears
     );
 }
 
@@ -706,9 +866,7 @@ fn assert_literal_neg_keeps_fast_path(ir: &vm::FrontendIr, class: &str) {
     let unary_guards = neg
         .guards
         .iter()
-        .filter(|frame| {
-            frame.else_len == 0 && frame.then_single_assign && frame.slot.is_some()
-        })
+        .filter(|frame| unary_guard(frame, &scan))
         .count();
     assert_eq!(
         unary_guards, 0,
@@ -745,11 +903,6 @@ fn eval_reference_neg_dynamic_construct_is_guarded() {
         let source = neg_dynamic_source(class);
         let ir = parse(&source, &catalog).unwrap_or_else(|error| panic!("{source}\n{error:?}"));
         assert_dynamic_neg_guarded(&ir, class);
-        eprintln!(
-            "NEG296_GUARDED class={class} target={} present={}",
-            helper(class),
-            ir.functions.iter().any(|function| function.name == helper(class))
-        );
     }
 }
 
@@ -865,4 +1018,59 @@ fn eval_reference_plain_call_and_dynamic_new_need_throw_adapter() {
             );
         }
     }
+}
+
+/// The alias comes from `var A = Array`, whose initializer runs only when
+/// `flag` is true. `constructor_alias` keeps it because it sees only the
+/// initializer span and the write record, not whether that branch executes.
+/// Sol's exact `n = -(...)` witness keeps its value through the local store's
+/// own pending guard even when the unary guard is missing, so the RED here is
+/// the emitted IR: the projection Neg must be inside the unary result's
+/// zero-seeded pending branch. The runtime half pins that the guarded form
+/// still completes with `n = 7` and no fault when `f(false, 42)` means the
+/// `Array` initializer was skipped.
+fn assert_alias_neg_guarded(ir: &vm::FrontendIr) {
+    let scan = neg_scan(guest_impl(ir));
+    let projected = projected_negs(&scan);
+    assert_eq!(
+        projected.len(),
+        1,
+        "exactly one number projection Neg in the guest body"
+    );
+    let neg = projected[0];
+    let guard = neg
+        .guards
+        .iter()
+        .rev()
+        .find(|frame| unary_guard(frame, &scan))
+        .unwrap_or_else(|| {
+            panic!(
+                "a conditionally initialized constructor alias must keep the \
+                 unary pending guard (guards={:?})",
+                neg.guards
+            )
+        });
+    let pending = guard
+        .slot
+        .expect("unary guard condition must be a Var");
+    assert!(
+        scan.normal_inits
+            .iter()
+            .any(|(order, slot)| *slot == pending && *order < guard.order),
+        "guard slot {pending} must carry the activation's Bool(true) pending normal"
+    );
+}
+
+#[test]
+fn eval_reference_neg_conditional_alias_construct_keeps_pending() {
+    let source = "function f(flag, A) { if (flag === true) { var A = Array; } var n = 7; try { n = -(new A(1), 1); } catch (e) {} return n; } f(false, 42);";
+    let catalog = pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog();
+    let ir = parse(source, &catalog).unwrap_or_else(|error| panic!("{source}\n{error:?}"));
+    assert_alias_neg_guarded(&ir);
+    let value = run_production(source);
+    assert_eq!(
+        boxed_number(&value, source).to_bits(),
+        7.0_f64.to_bits(),
+        "{source}\nconditional alias construction must keep the pending guard"
+    );
 }

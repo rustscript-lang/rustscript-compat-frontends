@@ -1176,6 +1176,13 @@ struct SourceScan<'a> {
     array_buffer_quota_reachable: bool,
     /// An owned-length site's first actual can reach the fatal byte quota.
     owned_typed_array_quota_site: Option<&'static str>,
+    /// Numeric-operand provenance scan. A `new` site routed through a lexical
+    /// constructor alias is only safe when that alias was initialized
+    /// unconditionally before the use in the same activation. The scope graph
+    /// records the initializer span and write history only, so it cannot show
+    /// that a `<if>/<loop>/<switch>` guard was entered at runtime; such a route
+    /// stays conservative here and keeps the pending guard.
+    numeric_operand: bool,
 }
 
 /// True when any statement/expression in the source passes the bare
@@ -1212,6 +1219,7 @@ pub(super) fn numeric_operand_may_throw(
     let mut scan = SourceScan {
         lower: Some(lower),
         scope: Some(scope),
+        numeric_operand: true,
         ..SourceScan::default()
     };
     scan.expr(expression, false);
@@ -1245,7 +1253,22 @@ impl SourceScan<'_> {
     /// construction with an unproven first actual reaches them.
     fn note_construct(&mut self, construct: &ast::NewExpr, deferred: bool) {
         let route = construct_route_in_scope(self.lower, construct, self.scope);
-        let open = route.needs_guest_throw(construct);
+        let mut open = route.needs_guest_throw(construct);
+        // The numeric operand scan must not trust an alias route on its
+        // initializer span alone: `if (flag) { var A = Array; }` records the
+        // alias even though the runtime value can be anything when the branch
+        // is skipped. An open route reached through such an alias keeps the
+        // pending guard; closed routes never answer `Err`, so they stay
+        // catalog-free. Direct spellings (`new Array(1)`) have no binding and
+        // keep the literal fast path.
+        if self.numeric_operand
+            && route.may_return_guest_err()
+            && let (Some(lower), Some(scope)) = (self.lower, self.scope)
+            && let ast::Expr::Ident(ident) = unwrap_parens(&construct.callee)
+            && construct_alias(lower, ident, construct.span.lo.0, Some(scope)).is_some()
+        {
+            open = true;
+        }
         match construct_quota(&route, construct, self.lower, self.scope) {
             ConstructQuota::PublicArrayBuffer => self.array_buffer_quota_reachable = true,
             ConstructQuota::OwnedTypedArray(site) => self.owned_typed_array_quota_site = Some(site),
