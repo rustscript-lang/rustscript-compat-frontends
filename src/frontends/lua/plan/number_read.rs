@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 
 use super::{
-    BindingId, BlockPlan, BuiltinOp, CompilerOp, ExprClass, ExprPlan, HostOrigin, NumericForProof,
-    Phase, PlanDraft, PlanError, PlanErrorKind, PlanStmt, SiteOrigin, TargetPlan, Unit, ast, error,
-    for_limit_receiver, loop_literal, numeric_for_header,
+    BindingId, BindingPlan, BlockPlan, BuiltinOp, CompilerOp, ExprClass, ExprPlan, HostOrigin,
+    NumericForProof, Phase, PlanDraft, PlanError, PlanErrorKind, PlanStmt, SiteOrigin, TargetPlan,
+    Unit, ast, error, for_limit_receiver, loop_literal, numeric_for_header, unpack,
 };
 
 pub(super) const POSITION: &str =
@@ -438,6 +438,15 @@ struct State {
 }
 
 impl State {
+    fn new(bindings: usize) -> Self {
+        Self {
+            tables: vec![Table::default(); bindings],
+            locals: vec![None; bindings],
+            string_bytes: vec![None; bindings],
+            counter: None,
+        }
+    }
+
     fn bind(&mut self, binding: BindingId, value: &ExprPlan) {
         self.locals[binding] = self.class(value);
         self.string_bytes[binding] = self.string_bound(value);
@@ -487,10 +496,30 @@ pub(super) fn prove(
     trips: Option<u32>,
     phase: Phase,
 ) -> Result<Option<NumericForProof>, PlanError> {
+    let mut has_unpack = false;
+    let unpack_reads = draft
+        .chunk
+        .stmts
+        .iter()
+        .filter(|stmt| {
+            if let PlanStmt::Local {
+                value: ExprPlan::Unpack { result, .. },
+                ..
+            } = stmt
+            {
+                has_unpack = true;
+                result.key().is_some()
+            } else {
+                false
+            }
+        })
+        .count();
     let has_reads = draft
         .calls
         .iter()
-        .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNumber));
+        .filter(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNumber))
+        .count()
+        > unpack_reads;
     let has_named_reads = draft
         .calls
         .iter()
@@ -508,6 +537,7 @@ pub(super) fn prove(
         .iter()
         .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::PackTable));
     if !has_reads
+        && !has_unpack
         && !has_named_reads
         && !has_concat
         && !has_table_length
@@ -524,33 +554,128 @@ pub(super) fn prove(
     {
         return Ok(None);
     }
-    let mut state = State {
-        tables: vec![Table::default(); draft.bindings.len()],
-        locals: vec![None; draft.bindings.len()],
-        string_bytes: vec![None; draft.bindings.len()],
-        counter: None,
-    };
+    let mut state = State::new(draft.bindings.len());
     let mut proof = Proof {
         unit: draft.unit,
-        draft,
+        sites: &draft.sites,
+        bindings: &draft.bindings,
         trips,
         numeric_for: None,
         has_reads,
         has_named_reads,
+        require_unique_loop_border: has_table_length || has_unpack,
         phase,
     };
     proof.block(&draft.chunk, &mut state)?;
     Ok(proof.numeric_for)
 }
 
+/// The declaration needs a scalar class before planning its consumers. Reuse
+/// the same transfer rules on the already planned prefix; sealing walks the
+/// whole chunk afresh and compares each result against the recorded proof.
+pub(super) fn unpack_receiver(
+    planner: &super::Planner<'_, '_>,
+    prefix: &[PlanStmt],
+    receiver: (ast::Span, BindingId),
+) -> Result<UnpackReceiver, PlanError> {
+    let mut state = State::new(planner.bindings.len());
+    let mut proof = Proof {
+        unit: planner.unit,
+        sites: &planner.sites,
+        bindings: &planner.bindings,
+        trips: super::prove_bounded_while(planner.unit, prefix, Phase::Plan)?,
+        numeric_for: None,
+        has_reads: false,
+        has_named_reads: planner
+            .calls
+            .iter()
+            .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNamedNumber)),
+        require_unique_loop_border: true,
+        phase: Phase::Plan,
+    };
+    proof.statements(prefix, &mut state)?;
+    checked_unpack_table(planner.unit, Phase::Plan, receiver, &state)?;
+    Ok(UnpackReceiver(state.tables.swap_remove(receiver.1)))
+}
+
 struct Proof<'a, 'u> {
     unit: &'a Unit<'u>,
-    draft: &'a PlanDraft<'u>,
+    sites: &'a [super::SitePlan],
+    bindings: &'a [BindingPlan],
     trips: Option<u32>,
     numeric_for: Option<NumericForProof>,
     has_reads: bool,
     has_named_reads: bool,
+    require_unique_loop_border: bool,
     phase: Phase,
+}
+
+pub(super) struct UnpackReceiver(Table);
+
+fn checked_unpack_table<'a>(
+    unit: &Unit<'_>,
+    phase: Phase,
+    (receiver, binding): (ast::Span, BindingId),
+    state: &'a State,
+) -> Result<&'a Table, PlanError> {
+    let refuse = |shape| unpack::refuse(unit, phase, receiver, shape);
+    let table = state
+        .tables
+        .get(binding)
+        .ok_or_else(|| refuse(unpack::RECEIVER))?;
+    if table.packed || state.locals[binding] != Some(ExprClass::Table) {
+        return Err(refuse(unpack::RECEIVER));
+    }
+    if table.metatable {
+        return Err(refuse("table.unpack receiver may have had a metatable set"));
+    }
+    Ok(table)
+}
+
+impl UnpackReceiver {
+    pub(super) fn key(
+        &self,
+        unit: &Unit<'_>,
+        phase: Phase,
+        span: ast::Span,
+        operands: &unpack::Operands,
+    ) -> Result<Option<i32>, PlanError> {
+        unpack_key(&self.0, unit, phase, span, operands)
+    }
+}
+
+fn unpack_key(
+    table: &Table,
+    unit: &Unit<'_>,
+    phase: Phase,
+    span: ast::Span,
+    operands: &unpack::Operands,
+) -> Result<Option<i32>, PlanError> {
+    let refuse = |at, shape| unpack::refuse(unit, phase, at, shape);
+    let end = match operands.end() {
+        Some(end) => i64::from(end),
+        None => i64::from(table.unique_border_conflict().map_err(|_| {
+            refuse(
+                operands.end_span(),
+                "table.unpack default end requires a proven unique sequence border",
+            )
+        })?),
+    };
+    let start = operands.start();
+    let width = end - i64::from(start) + 1;
+    match width {
+        ..=0 => return Ok(None),
+        1..=32 => {}
+        _ => return Err(refuse(span, "table.unpack range width exceeds 32")),
+    }
+    match table.at(key_bits(f64::from(start))).classes {
+        NUMBER => Ok(Some(start)),
+        classes if classes & PRESENT == 0 => Ok(None),
+        _ => Err(refuse(
+            operands.start_span(),
+            "table.unpack first key must be definitely numeric or absent",
+        )),
+    }
 }
 
 impl Proof<'_, '_> {
@@ -629,7 +754,7 @@ impl Proof<'_, '_> {
         let ExprPlan::Call { span, site } = expr else {
             return Ok(None);
         };
-        let site = &self.draft.sites[*site as usize];
+        let site = &self.sites[*site as usize];
         if site.origin != SiteOrigin::LocalInitializer
             || site.decision.op() != BuiltinOp::RawGetObject
         {
@@ -690,20 +815,15 @@ impl Proof<'_, '_> {
             return Ok(None);
         };
         // The planner and seal checked the call's identity, arity and order.
-        let site = &self.draft.sites[*site as usize];
+        let site = &self.sites[*site as usize];
         // If the chunk has a table-length expression, the loop's trip count
         // must agree across runtimes: its writes can affect the proven border
         // at a length read. Other chunks keep the first-prefix behavior.
-        let has_table_length = self
-            .draft
-            .calls
-            .iter()
-            .any(|call| call.origin == HostOrigin::TableLength);
-        let length = for_limit_receiver(&self.draft.bindings, &site.args[0]).and_then(|binding| {
+        let length = for_limit_receiver(self.bindings, &site.args[0]).and_then(|binding| {
             let table = &state.tables[binding];
             if table.packed {
                 table.unique_border()
-            } else if has_table_length {
+            } else if self.require_unique_loop_border {
                 table.unique_border_for_rawlen_loop()
             } else {
                 table.exact_length()
@@ -732,9 +852,32 @@ impl Proof<'_, '_> {
     }
 
     fn block(&mut self, block: &BlockPlan, state: &mut State) -> Result<(), PlanError> {
-        for stmt in &block.stmts {
+        self.statements(&block.stmts, state)
+    }
+
+    fn statements(&mut self, statements: &[PlanStmt], state: &mut State) -> Result<(), PlanError> {
+        for stmt in statements {
             match stmt {
                 PlanStmt::Local { binding, value, .. } => {
+                    if let ExprPlan::Unpack {
+                        span,
+                        operands,
+                        result,
+                    } = value
+                    {
+                        let table =
+                            checked_unpack_table(self.unit, self.phase, operands.receiver, state)?;
+                        if unpack_key(table, self.unit, self.phase, *span, operands)?
+                            != result.key()
+                        {
+                            return Err(unpack::refuse(
+                                self.unit,
+                                self.phase,
+                                *span,
+                                "table.unpack result disagrees with the first-key proof",
+                            ));
+                        }
+                    }
                     self.check(value, state)?;
                     self.check_table_length(value, state)?;
                     let string_read = self.check_rawget(value, state)?;
@@ -752,7 +895,7 @@ impl Proof<'_, '_> {
                     self.concat_bound(value, state)?;
                     self.check_table_length(value, state)?;
                     if let ExprPlan::Call { span, site } = value {
-                        let site = &self.draft.sites[*site as usize];
+                        let site = &self.sites[*site as usize];
                         if site.decision.op() == BuiltinOp::RawLen
                             && let [ExprPlan::Local { binding, .. }] = site.args.as_slice()
                             && state.tables[*binding].packed
@@ -852,7 +995,7 @@ impl Proof<'_, '_> {
                     call: ExprPlan::Call { site, .. },
                     ..
                 } => {
-                    let site = &self.draft.sites[*site as usize];
+                    let site = &self.sites[*site as usize];
                     if site.decision.op() == BuiltinOp::SetMetatable
                         && let Some(ExprPlan::Local { binding, .. }) = site.args.first()
                     {
@@ -976,19 +1119,16 @@ mod tests {
         let unit = super::super::analyze(&source).unwrap();
         let draft =
             super::super::build_draft(&unit, &catalog, super::super::s1a_profile()).unwrap();
-        let mut state = State {
-            tables: vec![Table::default(); draft.bindings.len()],
-            locals: vec![None; draft.bindings.len()],
-            string_bytes: vec![None; draft.bindings.len()],
-            counter: None,
-        };
+        let mut state = State::new(draft.bindings.len());
         Proof {
             unit: &unit,
-            draft: &draft,
+            sites: &draft.sites,
+            bindings: &draft.bindings,
             trips: None,
             numeric_for: None,
             has_reads: false,
             has_named_reads: false,
+            require_unique_loop_border: false,
             phase: Phase::Validate,
         }
         .block(&draft.chunk, &mut state)

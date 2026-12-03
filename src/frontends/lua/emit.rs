@@ -1497,6 +1497,19 @@ impl<'a> Emitter<'a> {
                 let args = vec![self.emit_expr(table)?, self.emit_expr(key)?];
                 self.call_expr(self.call(*call)?, args, None)
             }
+            ExprPlan::Unpack {
+                operands, result, ..
+            } => match result {
+                super::plan::unpack::ResultPlan::Number { key, call } => {
+                    let table = Expr::Var(self.binding_slot(operands.receiver.1)?);
+                    self.call_expr(
+                        self.call(*call)?,
+                        vec![table, Expr::Float(f64::from(*key))],
+                        None,
+                    )
+                }
+                super::plan::unpack::ResultPlan::Nil => Ok(Expr::Null),
+            },
             ExprPlan::ReadNamedNumber {
                 table, name, call, ..
             } => {
