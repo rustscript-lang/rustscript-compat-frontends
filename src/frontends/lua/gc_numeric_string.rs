@@ -19,11 +19,9 @@ pub(crate) fn parse_gc_numeric_string(text: &str) -> Option<i32> {
             hex_binary64::hex_digits_to_f64(digits.as_bytes(), i64::from(exp))?
         }
         [b'0', b'b' | b'B', ..] => binary_magnitude(&bytes[2..])?,
-        _ if ["nan", "inf", "infinity"]
-            .iter()
-            .any(|name| body.eq_ignore_ascii_case(name)) =>
-        {
-            return Some(i32::MIN);
+        _ if body.eq_ignore_ascii_case("nan") => f64::NAN,
+        _ if body.eq_ignore_ascii_case("inf") || body.eq_ignore_ascii_case("infinity") => {
+            f64::INFINITY
         }
         _ => {
             let (digits, exp) = split_exponent(body, 'e', 'E')?;
@@ -31,16 +29,20 @@ pub(crate) fn parse_gc_numeric_string(text: &str) -> Option<i32> {
             decimal_magnitude(digits, mantissa, exp)?
         }
     };
-    let number = if negative { -magnitude } else { magnitude }.trunc();
-    // Match the integer-indefinite result of the pinned x86-64 conversion,
-    // without relying on the target's float-to-integer instruction.
-    Some(
-        if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&number) {
-            number as i32
-        } else {
-            i32::MIN
-        },
-    )
+    let number = if negative { -magnitude } else { magnitude };
+    Some(gc_float_to_i32(number))
+}
+
+/// Match the pinned LuaJIT x86-64 conversion without relying on a target
+/// instruction: truncate toward zero, then use `i32::MIN` when the truncated
+/// value is out of range or nonfinite.
+pub(super) fn gc_float_to_i32(number: f64) -> i32 {
+    let number = number.trunc();
+    if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&number) {
+        number as i32
+    } else {
+        i32::MIN
+    }
 }
 
 fn strip_sign(text: &str) -> (bool, &str) {

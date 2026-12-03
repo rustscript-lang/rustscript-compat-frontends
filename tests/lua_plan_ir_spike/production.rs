@@ -3729,6 +3729,50 @@ fn strict_scheduler_source_options_reach_the_same_engine() {
 }
 
 #[test]
+fn strict_gc_float_source_data_reaches_the_owner() {
+    let pause_after_halt = |operand: &str| {
+        let source = format!("do\n  collectgarbage('setpause', {operand})\nend\n");
+        let program = super::compile_source(&source);
+        let mut vm = vm::Vm::new(program);
+        // Bind the production owner from the same module tree as the observer.
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled).unwrap();
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted, "{source}");
+        let host = vm.host_context();
+        let heap = host
+            .scope_state::<crate::heap::LuaHeap>()
+            .expect("installed owner heap after Halt");
+        heap.scheduler_state().pause as i32
+    };
+
+    for (operand, expected) in [
+        ("16.75", 16),
+        ("2147483647.9", i32::MAX),
+        ("2147483648.0", i32::MIN),
+        ("1e309", i32::MIN),
+    ] {
+        assert_eq!(pause_after_halt(operand), expected, "pause for {operand}");
+    }
+    assert_eq!(
+        pause_after_halt("2147483648.0"),
+        pause_after_halt("'2147483648.0'")
+    );
+
+    let negative = "do\n  collectgarbage('setpause', -2147483649.0)\nend\n";
+    let error = super::plan_error(negative);
+    assert_eq!(error.phase, super::Phase::Plan, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedCall {
+            shape: "negative collectgarbage argument"
+        },
+        "{error}"
+    );
+}
+
+#[test]
 fn strict_gc_numeric_strings_are_forwarded_to_the_existing_scheduler() {
     use crate::{heap, host_owner};
     use vm::{HostTypeSchema, Value, VmStatus};

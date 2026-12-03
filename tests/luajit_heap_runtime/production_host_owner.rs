@@ -5373,6 +5373,57 @@ fn run_one_safepoint(vm: &mut Vm) {
 }
 
 #[test]
+fn scheduler_gc_float_data_matches_oracle() {
+    let mut vm = safepoint_pause(&[0], 0).vm;
+    let mut readback = |name: &str, data: Value| {
+        gc_apply(&mut vm, "setpause", 200.0);
+        assert_eq!(
+            gc_option(&mut vm, Some(Value::string("setpause")), Some(data))
+                .unwrap_or_else(|err| panic!("{name}: {err}")),
+            Value::Float(200.0),
+            "previous pause for {name}"
+        );
+        gc_apply(&mut vm, "setpause", 200.0)
+    };
+
+    // Readbacks from the locked LuaJIT x86-64 oracle with the JIT disabled.
+    for (name, number, expected, equivalent) in [
+        ("fraction", 16.75, 16, None),
+        ("negative-fraction", -16.75, -16, None),
+        ("max-truncation", 2147483647.9, i32::MAX, None),
+        ("max-plus-one", 2147483648.0, i32::MIN, Some("2147483648.0")),
+        ("min-truncation", -2147483648.9, i32::MIN, None),
+        ("min-minus-one", -2147483649.0, i32::MIN, None),
+        ("nan", f64::NAN, i32::MIN, Some("NaN")),
+        ("positive-infinity", f64::INFINITY, i32::MIN, Some("inf")),
+        ("negative-infinity", f64::NEG_INFINITY, i32::MIN, None),
+        ("negative-zero", -0.0, 0, None),
+    ] {
+        let actual = readback(name, Value::Float(number));
+        assert_eq!(
+            actual,
+            Value::Float(f64::from(expected)),
+            "readback for {name}"
+        );
+        if let Some(text) = equivalent {
+            assert_eq!(
+                readback(text, Value::string(text)),
+                actual,
+                "readback for {text:?}"
+            );
+        }
+    }
+
+    for (number, expected) in [(16, 16.0), (4_294_967_312, 16.0)] {
+        assert_eq!(
+            readback("direct integer", Value::Int(number)),
+            Value::Float(expected),
+            "readback for integer {number}"
+        );
+    }
+}
+
+#[test]
 fn scheduler_gc_numeric_string_data_matches_oracle() {
     let mut vm = safepoint_pause(&[0], 0).vm;
     let mut check = |name: &str, text: Option<&str>, expected: Option<i32>| {

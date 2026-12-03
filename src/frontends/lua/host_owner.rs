@@ -4604,7 +4604,7 @@ fn parse_gc_data(data: Option<&Value>) -> Result<i32, VmError> {
         Some(value) => value,
     };
     match value {
-        Value::Float(number) => Ok(*number as i32),
+        Value::Float(number) => Ok(gc_numeric_string::gc_float_to_i32(*number)),
         Value::Int(number) => Ok(*number as i32),
         Value::String(text) => parse_gc_numeric_string(text).ok_or_else(|| {
             fault("bad argument #2 to 'collectgarbage' (number expected, got string)")
