@@ -228,6 +228,86 @@ fn strict_finalizer_callback_keeps_other_option_forms_out_of_scope() {
         );
     }
     let valid = at_terminal(complete, "collectgarbage('stop')");
+    // Change only the unused peer's name, so the callback keeps its exact shape.
+    let shadow = replace_requirement(
+        &valid,
+        "local other = newproxy(false)",
+        "local collectgarbage = newproxy(false)",
+    );
+    let mut control_function = None;
+    for (source, shadowed) in [(&valid, false), (&shadow, true)] {
+        use super::{
+            ast::{Span, Stmt},
+            plan,
+            resolve::BindingKind,
+        };
+
+        let unit = plan::analyze(source).expect("callback source analyzes");
+        let Stmt::Do { body, .. } = &unit.chunk().body.stmts[0] else {
+            panic!("expected finalizer installation block");
+        };
+        let Stmt::LocalFunction { name, func, .. } = &body.stmts[1] else {
+            panic!("expected callback definition");
+        };
+        assert!(name.is("check"));
+        let [proxy] = func.params.as_slice() else {
+            panic!("expected one callback parameter");
+        };
+        assert!(proxy.is("proxy"));
+        assert_eq!(func.body.stmts.len(), 6);
+
+        let start = source.find("collectgarbage('stop')").unwrap();
+        let callee_span = Span::new(start, start + "collectgarbage".len());
+        let resolution = unit.resolution();
+        let callee = resolution
+            .uses
+            .iter()
+            .find(|site| site.span == callee_span)
+            .unwrap();
+        let param = resolution
+            .bindings
+            .iter()
+            .find(|binding| binding.span == proxy.span)
+            .unwrap();
+        assert_eq!(param.kind, BindingKind::Param);
+        assert_eq!(callee.function_id, param.function_id);
+        println!(
+            "callback function {}: callee {:?}, binding {:?}",
+            callee.function_id, callee.span, callee.binding
+        );
+        if shadowed {
+            assert_eq!(Some(callee.function_id), control_function);
+            let binding = callee
+                .binding
+                .expect("callee must resolve to the callback local");
+            let declaration = &resolution.bindings[binding];
+            let start = source.find("local collectgarbage =").unwrap() + "local ".len();
+            assert_eq!(
+                declaration.span,
+                Span::new(start, start + "collectgarbage".len())
+            );
+            assert_eq!(declaration.name, b"collectgarbage");
+            assert_eq!(declaration.kind, BindingKind::Local);
+            assert_eq!(declaration.function_id, callee.function_id);
+            let err = plan::seal_source(source, &super::catalog()).expect_err("shadowed callee");
+            assert_eq!(err.phase, super::Phase::Plan, "{err}");
+            assert_eq!(err.span, callee_span, "{err}");
+            assert_eq!(
+                err.kind,
+                PlanErrorKind::ShadowedBuiltin {
+                    spelling: "collectgarbage".into(),
+                    binding
+                },
+                "{err}"
+            );
+            println!("local declaration {:?}; {err}", declaration.span);
+        } else {
+            assert_eq!(callee.binding, None);
+            control_function = Some(callee.function_id);
+            plan::seal_source(source, &super::catalog()).expect("unbound callee must seal");
+        }
+    }
+
     let ordinary = valid
         .split_once("    local mt = getmetatable(u)")
         .unwrap()
@@ -241,7 +321,6 @@ fn strict_finalizer_callback_keeps_other_option_forms_out_of_scope() {
         "assert(rawequal(t[1], proxy))",
         "collectgarbage('stop')\n        assert(rawequal(t[1], proxy))",
     );
-    let shadow = valid.replace("check(proxy)", "check(collectgarbage)");
     let terminal_expr = replace_requirement(complete, terminal, "return collectgarbage('stop')");
     for (label, source) in [
         (
@@ -249,7 +328,6 @@ fn strict_finalizer_callback_keeps_other_option_forms_out_of_scope() {
             at_terminal(complete, "(collectgarbage)('stop')"),
         ),
         ("before assertion", moved),
-        ("shadowed parameter", shadow),
         ("expression", terminal_expr),
         ("ordinary", ordinary),
         (
