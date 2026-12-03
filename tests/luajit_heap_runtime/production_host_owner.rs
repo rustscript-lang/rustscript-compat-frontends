@@ -10971,25 +10971,45 @@ fn cleanup_zero_budget_and_no_reentry() {
 
 #[test]
 fn cleanup_allocation_pulse_then_first_write() {
-    for mode in ["due", "full", "stopped", "not-due"] {
+    for mode in ["due", "full", "stopped", "not-due", "large-due"] {
+        let large_due = mode == "large-due";
+        let due = mode == "due" || large_due;
         let (mut vm, _) = stage_one_graph(
             if mode == "full" { 15 } else { 1 },
             if mode == "full" { 4.0 } else { 2.0 },
             3,
             |code| {
-                code.safepoint(16, &[]);
+                code.safepoint(16, if large_due { &[15] } else { &[] });
                 code.edge(16, Value::Float(1.0), Value::Float(7.0));
                 code.ignore();
                 code.load(16);
                 code.constant(Value::Float(1.0));
                 code.host(READ_NUMBER);
                 code.op(OpCode::Stloc, 17);
-                code.step(Value::Float(0.0), &[16]);
+                if large_due {
+                    code.load(17);
+                } else {
+                    code.step(Value::Float(0.0), &[16]);
+                }
             },
         );
         stage_one_cancel(&mut vm);
+        if large_due {
+            let root = table_local(&mut vm, 15);
+            // Cross the same occupied-edge boundary as
+            // allocation_safepoint_respects_the_exact_occupied_edge_limit.
+            // Scalar entries added after cancellation do not extend the deferred chain.
+            heap::with_heap(&mut vm.host_context(), |heap| {
+                let extra = heap::SAFEPOINT_GRAPH_EDGE_BOUND + 1 - heap.stats().edge_slots;
+                for key in 1..=extra {
+                    heap.set_number_scalar(root, f64::from(key), Value::Float(1.0))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
         match mode {
-            "due" => {
+            "due" | "large-due" => {
                 gc_apply(&mut vm, "restart", 0.0);
             }
             "stopped" => {
@@ -11001,9 +11021,33 @@ fn cleanup_allocation_pulse_then_first_write() {
             }
             _ => {}
         }
+        let allocation_ip = stage_one_call_ips(&vm, SAFEPOINT, 1)[0];
+        advance_to_fuel_ip(&mut vm, allocation_ip);
         let before = step_snapshot(&mut vm);
         let chain = stage_one_cleanup(&mut vm);
         let trigger = safepoint_progress(&mut vm);
+        if large_due {
+            let root = table_local(&mut vm, 15);
+            let (_, head, tail) = chain.expect("the cancelled mark has deferred edges");
+            assert!(head.is_some() && tail.is_some() && head != tail);
+            assert!(before.mark.is_none() && before.tail.is_none() && !before.committed);
+            assert!(before.record.lim() > 3, "the pulse has spare budget");
+            heap::with_heap(&mut vm.host_context(), |heap| {
+                let bound = heap.safepoint_work_bound();
+                assert_eq!(bound.edge_records, heap::SAFEPOINT_GRAPH_EDGE_BOUND + 1);
+                assert!(bound.slot_records < heap::SAFEPOINT_GRAPH_SLOT_BOUND);
+                assert_eq!(heap.free_slot_count(), 0);
+                assert!(heap.safepoint_direct_edge_room());
+                assert!(matches!(
+                    heap.safepoint_pulse_preflight(),
+                    Err(HeapError::MarkDenied)
+                ));
+                assert!(!heap.scheduler_finalizer_open());
+                assert!(heap.scheduler_due());
+                heap.safepoint_roots_fit(&[root])
+            })
+            .expect("the packet and result fit despite the ordinary mark work bound");
+        }
         if mode == "full" {
             vm.set_fuel(10_000);
             assert_host_error(&mut vm, "root capacity");
@@ -11012,25 +11056,59 @@ fn cleanup_allocation_pulse_then_first_write() {
             assert_eq!(safepoint_progress(&mut vm), trigger);
             continue;
         }
-        let read_ip = stage_one_call_ips(&vm, READ_NUMBER, 2)[0];
-        advance_to_fuel_ip(&mut vm, read_ip + 4);
-        assert_eq!(vm.stack().last(), Some(&Value::Float(7.0)));
+        advance_to_fuel_ip(&mut vm, allocation_ip + 4);
+        let issued = vm.stack().last().expect("issued allocation result").clone();
+        let result = table_of_value(&mut vm, &issued);
         assert_eq!(safepoint_progress(&mut vm), trigger + 1);
         assert_eq!(
             stage_one_cleanup(&mut vm),
-            if mode == "due" { None } else { chain }
+            if due { None } else { chain },
+            "{mode}: deferred cleanup after the allocation pulse"
         );
         let after = step_snapshot(&mut vm);
         assert_eq!(after.record.threshold, before.record.threshold);
         assert_eq!(after.record.debt, before.record.debt);
         assert_eq!(after.stats.collections, before.stats.collections);
         assert_eq!(after.meter.mark_passes, before.meter.mark_passes);
+        let removed = if due { 3 } else { 0 };
         assert_eq!(
             after.meter.scheduler_cleanup_edges - before.meter.scheduler_cleanup_edges,
-            if mode == "due" { 3 } else { 0 }
+            removed
         );
+        if large_due {
+            let mut meter = before.meter;
+            meter.scheduler_cleanup_edges += removed;
+            assert_eq!(after.meter, meter, "only deferred cleanup may do work");
+            assert!(after.mark.is_none() && after.tail.is_none() && !after.committed);
+            assert_eq!(after.frame, before.frame);
+            assert_eq!(after.resources, before.resources + 1);
+            assert_eq!(
+                after.stats,
+                HeapStats {
+                    live_nodes: before.stats.live_nodes + 1,
+                    node_slots: before.stats.node_slots + 1,
+                    peak_nodes: before.stats.peak_nodes.max(before.stats.node_slots + 1),
+                    ..before.stats
+                }
+            );
+            assert_eq!(after.record, before.record);
+        }
+
+        let read_ip = stage_one_call_ips(&vm, READ_NUMBER, 2)[0];
+        advance_to_fuel_ip(&mut vm, read_ip + 4);
+        assert_eq!(table_local(&mut vm, 16), result);
+        assert_eq!(vm.stack().last(), Some(&Value::Float(7.0)));
+        if large_due {
+            stage_one_run(&mut vm);
+            assert_eq!(vm.stack(), &[Value::Float(7.0)]);
+            assert!(table_alive(&mut vm, result));
+            println!(
+                "large-due: {} occupied edges, budget {}, first write read back 7",
+                before.stats.edge_slots,
+                before.record.lim()
+            );
+        }
         if mode == "due" {
-            let result = table_local(&mut vm, 16);
             gc_apply(&mut vm, "setstepmul", 0.0);
             stage_one_run(&mut vm);
             assert_eq!(vm.stack(), &[Value::Bool(true)]);
