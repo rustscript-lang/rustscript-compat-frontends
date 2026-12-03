@@ -321,6 +321,7 @@ pub enum CompilerOp {
     NewTable,
     SetEdge,
     ReadNumber,
+    ReadNamedNumber,
     ConcatStrings,
     ReturnScalar,
     AllocUserdataLocal,
@@ -346,6 +347,7 @@ impl CompilerOp {
             Self::NewTable => "new_table",
             Self::SetEdge => "set_edge",
             Self::ReadNumber => "read_number",
+            Self::ReadNamedNumber => super::host_owner::READ_NAMED_NUMBER,
             Self::ConcatStrings => super::host_owner::CONCAT_STRINGS,
             Self::ReturnScalar => "return_scalar",
             Self::AllocUserdataLocal => "alloc_userdata_local",
@@ -693,6 +695,14 @@ pub fn s1a_profile() -> &'static Profile {
                 spec(
                     "lua_internal::read_number",
                     &[("owner", unknown()), ("key", HostTypeSchema::Float)],
+                    HostTypeSchema::Float,
+                ),
+            ),
+            (
+                CompilerOp::ReadNamedNumber,
+                spec(
+                    super::host_owner::READ_NAMED_NUMBER,
+                    &[("owner", unknown()), ("key", HostTypeSchema::String)],
                     HostTypeSchema::Float,
                 ),
             ),
@@ -1052,6 +1062,13 @@ pub enum ExprPlan {
         key: Box<ExprPlan>,
         call: HostCallId,
     },
+    /// A whole local initializer reading a proven numeric field by name.
+    ReadNamedNumber {
+        span: ast::Span,
+        table: Box<ExprPlan>,
+        name: String,
+        call: HostCallId,
+    },
     // This is an operand of the terminal observation, not a guest value.
     UserdataNumberIndex {
         span: ast::Span,
@@ -1154,6 +1171,7 @@ impl ExprPlan {
             | Self::UserdataLocal { span, .. }
             | Self::UserdataNumberIndex { span, .. }
             | Self::ReadNumber { span, .. }
+            | Self::ReadNamedNumber { span, .. }
             | Self::Table { span, .. }
             | Self::NumericList { span, .. }
             | Self::String { span, .. }
@@ -1193,6 +1211,9 @@ impl ExprPlan {
             Self::Call { .. } | Self::AllocUserdataLocal { .. } => NodeKind::ExprCall,
             Self::UserdataLocal { .. } => NodeKind::ExprName,
             Self::UserdataNumberIndex { .. } | Self::ReadNumber { .. } => NodeKind::ExprIndex,
+            Self::ReadNamedNumber { name, .. } => {
+                NodeKind::ExprNamedField(name.as_bytes().to_vec())
+            }
             Self::NextIsEmpty { .. } => NodeKind::ExprEqualsNil,
         }
     }
@@ -1639,6 +1660,7 @@ pub fn resolve_target(
         }));
     };
     let private = match name {
+        super::host_owner::READ_NAMED_NUMBER => Some(super::host_owner::named_number_catalog()),
         super::host_owner::CONCAT_STRINGS => Some(super::host_owner::string_catalog()),
         super::host_owner::NEW_TABLE_AT_SAFEPOINT => {
             Some(super::host_owner::allocation_safepoint_catalog())
@@ -2198,7 +2220,7 @@ struct Planner<'a, 'u> {
     if_depth: u32,
     loop_seen: Option<LoopKind>,
     allow_typed_table_reads: bool,
-    allow_table_length_assignment: bool,
+    ordinary_chunk: bool,
     max_roots: u32,
     ignored_slot_charged: bool,
     /// The one sealed penultimate table-constructor span, if this draft is the
@@ -2461,7 +2483,7 @@ pub(super) fn plan_specialized_prefix_for_test(
 }
 
 #[cfg(test)]
-pub(super) fn validate_assignment_in_safepoint_for_test(
+pub(super) fn validate_prefix_in_safepoint_for_test(
     catalog: &HostApiCatalog,
     draft: TestDraft<'_>,
     control: PlannedUnit,
@@ -2476,8 +2498,8 @@ pub(super) fn validate_assignment_in_safepoint_for_test(
         panic!("control must have selected the allocation safepoint");
     };
     // The fixture changes only a prefix RHS, without shifting source spans.
-    // Keep its ordinary assignment; substitute the actual safepoint suffix
-    // records and retain call ordinals after the extra table-length call.
+    // Keep the ordinary prefix; substitute the actual safepoint suffix
+    // records and retain call ordinals after the extra read call.
     let tail = draft.calls.len() - 3;
     let control_tail = calls.len() - 3;
     assert_eq!(tail, control_tail + 1);
@@ -2504,6 +2526,54 @@ pub(super) fn validate_assignment_in_safepoint_for_test(
         &draft,
         Some(&CallablePlan::AllocationSafepoint(safepoint)),
     )
+}
+
+/// Match the independently parsed invalid source before asking the full seal
+/// to re-derive the named read proof. For a read-name mutation both keys are
+/// present, so the shape ledger, not the proof, must detect the substitution.
+#[cfg(test)]
+pub(super) fn retarget_named_read_for_test<'u>(
+    draft: TestDraft<'u>,
+    unit: &'u Unit<'u>,
+    name: &str,
+    change_write: bool,
+) -> TestDraft<'u> {
+    let mut draft = draft.0;
+    draft.unit = unit;
+    let mut changed = false;
+    for stmt in &mut draft.chunk.stmts {
+        match stmt {
+            PlanStmt::Assign {
+                target: TargetPlan::Field { name: field, .. },
+                ..
+            } if change_write => {
+                *field = name.into();
+                changed = true;
+                break;
+            }
+            PlanStmt::Local {
+                value: ExprPlan::ReadNamedNumber { name: field, .. },
+                ..
+            } if !change_write => {
+                *field = name.into();
+                changed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(changed);
+    if change_write {
+        let mut source_shape = Vec::new();
+        ast_block_shape(&unit.chunk().body, &mut source_shape);
+        let mut draft_shape = Vec::new();
+        plan_block_shape(&draft.chunk, &draft, &mut draft_shape).unwrap();
+        assert_eq!(
+            source_shape, draft_shape,
+            "proof control must match the source ledger"
+        );
+    }
+    TestDraft(draft)
 }
 
 /// Exercise the read proof on a forged draft without an earlier seal guard.
@@ -2557,7 +2627,7 @@ fn build_chunk_draft<'u>(
     catalog: &HostApiCatalog,
     profile: &Profile,
     safepoint_alloc: Option<ast::Span>,
-    allow_table_length_assignment: bool,
+    ordinary_chunk: bool,
 ) -> Result<PlanDraft<'u>, PlanError> {
     if unit.source_len() > profile.caps.source_bytes {
         return Err(cap_error(
@@ -2572,7 +2642,7 @@ fn build_chunk_draft<'u>(
     scan_shadowed_builtin_calls(unit, profile)?;
     let mut planner = Planner::new(unit, catalog, profile, max_roots);
     planner.allow_typed_table_reads = true;
-    planner.allow_table_length_assignment = allow_table_length_assignment;
+    planner.ordinary_chunk = ordinary_chunk;
     planner.safepoint_alloc = safepoint_alloc;
     let chunk = planner.plan_block(&unit.chunk().body, true)?;
     let trips = prove_bounded_while(unit, &chunk, Phase::Plan)?;
@@ -2702,7 +2772,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             if_depth: 0,
             loop_seen: None,
             allow_typed_table_reads: false,
-            allow_table_length_assignment: false,
+            ordinary_chunk: false,
             max_roots,
             ignored_slot_charged: false,
             safepoint_alloc: None,
@@ -3481,6 +3551,48 @@ impl<'a, 'u> Planner<'a, 'u> {
         }))
     }
 
+    fn plan_named_number_read(&mut self, expr: &ast::Expr) -> Result<Option<ExprPlan>, PlanError> {
+        let Some((
+            ast::Expr::Name {
+                span: receiver_span,
+                name: receiver,
+            },
+            field,
+        )) = number_read::field(expr)
+        else {
+            return Ok(None);
+        };
+        let span = expr.span();
+        if !self.ordinary_chunk {
+            return Err(self.unsupported_expr(span, number_read::NAMED_POSITION));
+        }
+        let name = std::str::from_utf8(&field.bytes)
+            .ok()
+            .filter(|name| !name.starts_with("__"))
+            .ok_or_else(|| self.unsupported_expr(span, number_read::NAMED_KEY))?;
+        if !self
+            .unit
+            .use_at(*receiver_span)
+            .and_then(|site| site.binding)
+            .and_then(|binding| self.bindings.get(binding))
+            .is_some_and(|binding| binding.kind.is_table())
+        {
+            return Err(self.unsupported_expr(span, number_read::NAMED_RECEIVER));
+        }
+        self.add_ast(span)?;
+        self.add_plan_node(span)?;
+        let table = Box::new(self.plan_local_name(*receiver_span, receiver)?);
+        self.budget
+            .add_call_site(self.profile.caps, span, self.unit)?;
+        let call = self.compiler_call(CompilerOp::ReadNamedNumber, span)?;
+        Ok(Some(ExprPlan::ReadNamedNumber {
+            span,
+            table,
+            name: name.into(),
+            call,
+        }))
+    }
+
     fn reject_concat_position(&self, expr: &ast::Expr) -> Result<(), PlanError> {
         if matches!(
             expr,
@@ -3559,6 +3671,9 @@ impl<'a, 'u> Planner<'a, 'u> {
             return Ok(concat);
         }
         if let Some(read) = self.plan_number_read(expr)? {
+            return Ok(read);
+        }
+        if let Some(read) = self.plan_named_number_read(expr)? {
             return Ok(read);
         }
         if let ast::Expr::Name { span, .. } = expr
@@ -3987,7 +4102,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 ));
             }
         }
-        let value = if self.allow_table_length_assignment
+        let value = if self.ordinary_chunk
             && let ast::Expr::Unary {
                 span,
                 op: ast::UnOp::Len,
@@ -4860,6 +4975,7 @@ enum NodeKind {
     ExprTable,
     ExprCall,
     ExprIndex,
+    ExprNamedField(Vec<u8>),
     ExprEqualsNil,
     // Distinct kinds keep the shape ledger from conflating `+` and `-`.
     ExprBinaryAdd,
@@ -5741,6 +5857,11 @@ fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
                 ast_expr_shape(key, out);
             }
         }
+        ast::Expr::SuffixChain { span, .. } if number_read::field(expr).is_some() => {
+            let (base, name) = number_read::field(expr).expect("direct field");
+            out.push((NodeKind::ExprNamedField(name.bytes.clone()), *span));
+            ast_expr_shape(base, out);
+        }
         ast::Expr::Binary {
             span,
             op: ast::BinOp::Concat,
@@ -5901,6 +6022,7 @@ fn plan_expr_shape(
             plan_expr_shape(table, draft, out)?;
             plan_expr_shape(key, draft, out)?;
         }
+        ExprPlan::ReadNamedNumber { table, .. } => plan_expr_shape(table, draft, out)?,
         ExprPlan::StringLength { operand, .. } | ExprPlan::TableLength { operand, .. } => {
             plan_expr_shape(operand, draft, out)?
         }
@@ -6145,6 +6267,7 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
         | ExprPlan::BinaryAdd { .. }
         | ExprPlan::BinarySub { .. }
         | ExprPlan::ReadNumber { .. }
+        | ExprPlan::ReadNamedNumber { .. }
         | ExprPlan::TableLength { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Number)),
         ExprPlan::String { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::String)),
         ExprPlan::Bool { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Bool)),
@@ -6183,6 +6306,7 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
         | ExprPlan::String { .. }
         | ExprPlan::Number { .. }
         | ExprPlan::ReadNumber { .. }
+        | ExprPlan::ReadNamedNumber { .. }
         | ExprPlan::TableLength { .. }
         | ExprPlan::BinaryAdd { .. }
         | ExprPlan::BinarySub { .. }
@@ -6380,6 +6504,14 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
             *span,
             PlanErrorKind::UnsupportedExpression {
                 shape: TABLE_LENGTH_POSITION,
+            },
+        )),
+        ExprPlan::ReadNamedNumber { span, .. } => Err(error(
+            unit,
+            Phase::Validate,
+            *span,
+            PlanErrorKind::UnsupportedExpression {
+                shape: number_read::NAMED_POSITION,
             },
         )),
         ExprPlan::ReadNumber { span, .. } => Err(error(
@@ -6604,6 +6736,7 @@ fn expr_class(bindings: &[BindingPlan], expr: &ExprPlan) -> Option<ExprClass> {
         | ExprPlan::BinaryAdd { .. }
         | ExprPlan::BinarySub { .. }
         | ExprPlan::ReadNumber { .. }
+        | ExprPlan::ReadNamedNumber { .. }
         | ExprPlan::TableLength { .. } => Some(ExprClass::Number),
         ExprPlan::String { .. } => Some(ExprClass::String),
         ExprPlan::Bool { .. } => Some(ExprClass::Bool),
@@ -7053,7 +7186,7 @@ fn validate_block_exprs(
     unit: &Unit<'_>,
     draft: &PlanDraft<'_>,
     block: &BlockPlan,
-    allow_table_length_assignment: bool,
+    ordinary_chunk: bool,
 ) -> Result<(), PlanError> {
     for stmt in &block.stmts {
         match stmt {
@@ -7091,6 +7224,30 @@ fn validate_block_exprs(
                 value: ExprPlan::TableLength { operand, .. },
                 ..
             } => validate_table_length_operand(unit, draft, operand)?,
+            PlanStmt::Local {
+                value:
+                    ExprPlan::ReadNamedNumber {
+                        span, table, name, ..
+                    },
+                ..
+            } => {
+                let shape = if !ordinary_chunk {
+                    number_read::NAMED_POSITION
+                } else if name.starts_with("__") {
+                    number_read::NAMED_KEY
+                } else if !is_table_local(&draft.bindings, table) {
+                    number_read::NAMED_RECEIVER
+                } else {
+                    validate_expr(unit, draft, table)?;
+                    continue;
+                };
+                return Err(error(
+                    unit,
+                    Phase::Validate,
+                    *span,
+                    PlanErrorKind::UnsupportedExpression { shape },
+                ));
+            }
             PlanStmt::Local { value, .. } => validate_local_value(unit, draft, value)?,
             PlanStmt::Assign { target, value, .. } => {
                 // The receiver first: a scalar or userdata handle faults before
@@ -7205,7 +7362,7 @@ fn validate_block_exprs(
                     ));
                 }
                 if let ExprPlan::TableLength { operand, .. } = value {
-                    if !allow_table_length_assignment {
+                    if !ordinary_chunk {
                         return Err(error(
                             unit,
                             Phase::Validate,
@@ -7293,9 +7450,7 @@ fn validate_block_exprs(
                 validate_table_length_operand(unit, draft, operand)?;
             }
             PlanStmt::Return { value, .. } => validate_concat_or_expr(unit, draft, value)?,
-            PlanStmt::Do { block, .. } => {
-                validate_block_exprs(unit, draft, block, allow_table_length_assignment)?
-            }
+            PlanStmt::Do { block, .. } => validate_block_exprs(unit, draft, block, ordinary_chunk)?,
             PlanStmt::If {
                 cond,
                 body,
@@ -7304,16 +7459,16 @@ fn validate_block_exprs(
             } => {
                 validate_expr(unit, draft, cond)?;
                 for arm in if_blocks(body, else_body) {
-                    validate_block_exprs(unit, draft, arm, allow_table_length_assignment)?;
+                    validate_block_exprs(unit, draft, arm, ordinary_chunk)?;
                 }
             }
             PlanStmt::While { cond, body, .. } => {
                 validate_expr(unit, draft, cond)?;
-                validate_block_exprs(unit, draft, body, allow_table_length_assignment)?;
+                validate_block_exprs(unit, draft, body, ordinary_chunk)?;
             }
             PlanStmt::NumericFor { limit, body, .. } => {
                 validate_expr(unit, draft, limit)?;
-                validate_block_exprs(unit, draft, body, allow_table_length_assignment)?;
+                validate_block_exprs(unit, draft, body, ordinary_chunk)?;
             }
             PlanStmt::Skipped { .. } => {}
         }
@@ -7611,7 +7766,8 @@ fn validate_site_references(
             | ExprPlan::AllocUserdataLocal { .. }
             | ExprPlan::UserdataLocal { .. }
             | ExprPlan::UserdataNumberIndex { .. }
-            | ExprPlan::ReadNumber { .. } => Ok(()),
+            | ExprPlan::ReadNumber { .. }
+            | ExprPlan::ReadNamedNumber { .. } => Ok(()),
         }
     }
     fn walk(
@@ -8504,6 +8660,19 @@ fn mark_block_calls(
                 )?;
             }
             PlanStmt::Local {
+                value: ExprPlan::ReadNamedNumber { span, call, .. },
+                ..
+            } => {
+                mark_call(
+                    unit,
+                    draft,
+                    next,
+                    *call,
+                    HostOrigin::Compiler(CompilerOp::ReadNamedNumber),
+                    *span,
+                )?;
+            }
+            PlanStmt::Local {
                 value: ExprPlan::ConcatStrings { span, call, .. },
                 ..
             } => {
@@ -8881,7 +9050,14 @@ fn count_budget(
                 + draft
                     .calls
                     .iter()
-                    .filter(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNumber))
+                    .filter(|call| {
+                        matches!(
+                            call.origin,
+                            HostOrigin::Compiler(
+                                CompilerOp::ReadNumber | CompilerOp::ReadNamedNumber
+                            )
+                        )
+                    })
                     .count(),
         )
         .unwrap_or(u32::MAX),
@@ -9108,6 +9284,7 @@ fn validate_imports_with(
             ));
         }
         let private = match import.name.as_str() {
+            super::host_owner::READ_NAMED_NUMBER => Some(super::host_owner::named_number_catalog()),
             super::host_owner::CONCAT_STRINGS => Some(super::host_owner::string_catalog()),
             super::host_owner::NEW_TABLE_AT_SAFEPOINT => {
                 Some(super::host_owner::allocation_safepoint_catalog())

@@ -1476,6 +1476,12 @@ impl<'a> Emitter<'a> {
                 let args = vec![self.emit_expr(table)?, self.emit_expr(key)?];
                 self.call_expr(self.call(*call)?, args, None)
             }
+            ExprPlan::ReadNamedNumber {
+                table, name, call, ..
+            } => {
+                let args = vec![self.emit_expr(table)?, Expr::String(name.clone())];
+                self.call_expr(self.call(*call)?, args, None)
+            }
             ExprPlan::NumericList { .. } => Err(EmitError::TargetShapeMismatch(
                 "a numeric list requires a local declaration",
             )),
