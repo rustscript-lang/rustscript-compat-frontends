@@ -208,6 +208,7 @@ struct Table {
     entries: HashMap<u64, Entry>,
     object_entries: HashMap<BindingId, Entry>,
     empty_constructor: bool,
+    packed: bool,
     // Unknown-key writes may hit any key, including one we have not seen yet.
     default: Entry,
     metatable: bool,
@@ -220,6 +221,7 @@ impl Default for Table {
             entries: HashMap::new(),
             object_entries: HashMap::new(),
             empty_constructor: false,
+            packed: false,
             default: Entry::scalar(MISSING),
             metatable: false,
         }
@@ -268,6 +270,7 @@ impl Table {
         }
         self.named.join(&rhs.named);
         self.empty_constructor &= rhs.empty_constructor;
+        self.packed |= rhs.packed;
         self.default = self.default.join(rhs.default);
         self.metatable |= rhs.metatable;
     }
@@ -449,6 +452,17 @@ impl State {
                 table.entries.insert(key_bits(key), Entry::scalar(NUMBER));
             }
         }
+        if let ExprPlan::PackTable { args, .. } = value {
+            table.packed = true;
+            table.named.write("n", NUMBER);
+            for (offset, (_, value)) in args.iter().enumerate() {
+                if value.is_some() {
+                    table
+                        .entries
+                        .insert(key_bits((offset + 1) as f64), Entry::scalar(NUMBER));
+                }
+            }
+        }
         self.tables[binding] = table;
     }
 
@@ -489,10 +503,15 @@ pub(super) fn prove(
         .calls
         .iter()
         .any(|call| call.origin == HostOrigin::TableLength);
+    let has_pack = draft
+        .calls
+        .iter()
+        .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::PackTable));
     if !has_reads
         && !has_named_reads
         && !has_concat
         && !has_table_length
+        && !has_pack
         && !draft
             .sites
             .iter()
@@ -682,7 +701,9 @@ impl Proof<'_, '_> {
             .any(|call| call.origin == HostOrigin::TableLength);
         let length = for_limit_receiver(&self.draft.bindings, &site.args[0]).and_then(|binding| {
             let table = &state.tables[binding];
-            if has_table_length {
+            if table.packed {
+                table.unique_border()
+            } else if has_table_length {
                 table.unique_border_for_rawlen_loop()
             } else {
                 table.exact_length()
@@ -730,6 +751,22 @@ impl Proof<'_, '_> {
                 PlanStmt::Return { value, .. } => {
                     self.concat_bound(value, state)?;
                     self.check_table_length(value, state)?;
+                    if let ExprPlan::Call { span, site } = value {
+                        let site = &self.draft.sites[*site as usize];
+                        if site.decision.op() == BuiltinOp::RawLen
+                            && let [ExprPlan::Local { binding, .. }] = site.args.as_slice()
+                            && state.tables[*binding].packed
+                        {
+                            state.tables[*binding].unique_border().map_err(|shape| {
+                                error(
+                                    self.unit,
+                                    self.phase,
+                                    *span,
+                                    PlanErrorKind::UnsupportedExpression { shape },
+                                )
+                            })?;
+                        }
+                    }
                 }
                 PlanStmt::SetLocal {
                     target: TargetPlan::Name { binding, .. },

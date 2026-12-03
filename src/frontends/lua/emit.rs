@@ -1240,6 +1240,27 @@ impl<'a> Emitter<'a> {
                 value,
             } => {
                 let expr = match value {
+                    ExprPlan::PackTable {
+                        args, call, span, ..
+                    } => {
+                        let slot = self
+                            .builder
+                            .alloc_local_named("$lua.pack.values")
+                            .map_err(|error| EmitError::Builder(error.message))?;
+                        let values = pack_array(
+                            args.iter()
+                                .map(|(_, arg)| arg.map_or(Expr::Null, Expr::Float))
+                                .collect(),
+                        );
+                        let line = self.line(*span)?;
+                        self.stmts.push(bind(slot, None, values, line));
+                        self.instructions += super::plan::pack_extra_instructions(args.len());
+                        self.call_expr(
+                            self.call(*call)?,
+                            vec![Expr::Var(slot), Expr::Float(args.len() as f64)],
+                            None,
+                        )?
+                    }
                     ExprPlan::AllocUserdataLocal { alloc, .. } => {
                         self.call_expr(self.call(*alloc)?, vec![binding_literal(*binding)], None)?
                     }
@@ -1484,6 +1505,9 @@ impl<'a> Emitter<'a> {
             }
             ExprPlan::NumericList { .. } => Err(EmitError::TargetShapeMismatch(
                 "a numeric list requires a local declaration",
+            )),
+            ExprPlan::PackTable { .. } => Err(EmitError::TargetShapeMismatch(
+                "table.pack requires a local declaration",
             )),
             ExprPlan::Table { alloc, .. } => {
                 let call = self.call(*alloc)?;

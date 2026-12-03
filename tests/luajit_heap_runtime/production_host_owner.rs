@@ -1545,6 +1545,344 @@ fn concat_host_checks_byte_limit_and_allocates_a_fresh_string() {
     ));
 }
 
+const PACK: &str = "lua_internal::pack_table";
+
+fn pack_call(code: &mut Code, values: Value, n: f64, dest: u8) -> usize {
+    code.constant(values);
+    code.constant(Value::Float(n));
+    let call = code.call_ips.len();
+    code.call(NAMES.len() as u16, 2);
+    code.op(OpCode::Stloc, dest);
+    call
+}
+
+fn pack_program(code: Code) -> Program {
+    let mut program = code.program(true);
+    let mut schemas: Vec<_> = program
+        .host_import_schemas()
+        .iter()
+        .cloned()
+        .map(Option::unwrap)
+        .collect();
+    let mut builder = HostApiBuilder::new();
+    builder.function(HostFunctionSchema::with_return(
+        PACK,
+        vec![
+            HostParamSchema::value("values", HostTypeSchema::Unknown),
+            HostParamSchema::value("n", HostTypeSchema::Float),
+        ],
+        HostTypeSchema::Unknown,
+    ));
+    let catalog = builder.build().unwrap();
+    schemas.push(HostImportSchema::from_function(
+        &catalog,
+        catalog.function(PACK).unwrap(),
+    ));
+    program.imports.push(HostImport {
+        name: PACK.into(),
+        arity: 2,
+        return_type: ValueType::Unknown,
+    });
+    program.with_host_import_schemas(schemas).unwrap()
+}
+
+fn pack_pause(mut code: Code, values: Value, n: f64, dest: u8) -> Vm {
+    let call = pack_call(&mut code, values, n, dest);
+    let (fuel, ip) = (code.call_instructions[call], code.call_ips[call]);
+    pause_before_final_call(pack_program(code), fuel, ip)
+}
+
+fn assert_pack_refused(vm: &mut Vm, dest: usize, reason: &str) {
+    let (tail, stats, scheduler, frame) = tail_contract(vm);
+    let resources = vm.host_context().resource_count();
+    let progress = safepoint_progress(vm);
+    let previous = vm.locals().get(dest).cloned().unwrap_or(Value::Null);
+    vm.clear_fuel();
+    assert_host_error(vm, reason);
+    let (after_tail, after, after_scheduler, after_frame) = tail_contract(vm);
+    assert_eq!(
+        (
+            after.live_nodes,
+            after.live_edges,
+            after.live_roots,
+            after.collections,
+            after.edge_slots
+        ),
+        (
+            stats.live_nodes,
+            stats.live_edges,
+            stats.live_roots,
+            stats.collections,
+            stats.edge_slots
+        )
+    );
+    assert_eq!(
+        (after_tail, after_scheduler, after_frame),
+        (tail, scheduler, frame)
+    );
+    assert_eq!(vm.host_context().resource_count(), resources);
+    assert_eq!(safepoint_progress(vm), progress);
+    assert_eq!(
+        vm.locals().get(dest).cloned().unwrap_or(Value::Null),
+        previous
+    );
+}
+
+#[test]
+fn pack_table_capacity_preflight_is_atomic() {
+    for (values, needed) in [
+        (vec![Value::Null; 32], 1),
+        (vec![Value::Float(10.0), Value::Null, Value::Float(20.0)], 3),
+    ] {
+        for room in [needed - 1, needed] {
+            let mut code = Code::default();
+            code.table(0);
+            let mut vm = pack_pause(code, Value::array(values.clone()), values.len() as f64, 1);
+            let owner = table_local(&mut vm, 0);
+            heap::with_heap(&mut vm.host_context(), |heap| {
+                let mut occupied = heap.limits_for_test().edges - room;
+                for batch in 0.. {
+                    let table = if batch == 0 { owner } else { heap.alloc()? };
+                    let count = occupied.min(512);
+                    for key in 1..=count {
+                        heap.set_number_scalar(table, f64::from(key), Value::Float(7.0))?;
+                    }
+                    occupied -= count;
+                    if occupied == 0 {
+                        break;
+                    }
+                }
+                heap.note_safepoint_commit();
+                Ok(())
+            })
+            .unwrap();
+            let before = heap_stats(&mut vm);
+            if room < needed {
+                assert_pack_refused(&mut vm, 1, "lua heap edge capacity");
+                assert_eq!(heap_stats(&mut vm), before);
+                assert_eq!(number_value(&mut vm, 0, 1.0), Value::Float(7.0));
+            } else {
+                vm.clear_fuel();
+                assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+                assert_eq!(
+                    named_value(&mut vm, 1, "n"),
+                    Value::Float(values.len() as f64)
+                );
+                assert_eq!(heap_stats(&mut vm).live_edges, before.live_edges + needed);
+            }
+        }
+    }
+}
+
+#[test]
+fn pack_table_registration_failure_rolls_back() {
+    let mut code = Code::default();
+    code.table(0);
+    let mut vm = pack_pause(code, Value::array(vec![Value::Float(10.0)]), 1.0, 1);
+    let seed = table_local(&mut vm, 0);
+    root_graph(&mut vm, &[seed], 1);
+    let filler = vm.host_context().push_resource(QuotaFill).unwrap().handle();
+    fill_resource_table(
+        &mut vm.host_context(),
+        vm::resource::handle::DEFAULT_MAX_RESOURCES,
+    );
+    // The existing registration rollback preserves occupancy and roots, but
+    // may leave a new free slot at a higher generation.
+    assert_pack_refused(&mut vm, 1, "resource_limit_exceeded");
+    let mut host = vm.host_context();
+    host.close_resource::<QuotaFill>(filler, vm::ResourceCloseReason::Requested)
+        .unwrap();
+    let next = heap::publish_guest(&mut host).unwrap();
+    let table = table_of_value(&mut vm, &next);
+    assert_eq!(table.slot(), 1);
+    assert!(table.generation() > seed.generation());
+}
+
+#[test]
+fn pack_table_keeps_saved_sweep_and_trigger_isolated() {
+    let payload = || Value::array(vec![Value::Float(10.0), Value::Null, Value::Float(20.0)]);
+    for roots in [false, true] {
+        let mut vm = pack_pause(strong_and_weak_graph(), payload(), 3.0, 8);
+        let weak = table_local(&mut vm, 3);
+        root_graph(&mut vm, &[weak], 4);
+        publish_release_tail(&mut vm);
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            heap.note_safepoint_commit();
+            Ok(())
+        })
+        .unwrap();
+        let release = saved_tail(&mut vm).unwrap();
+        assert_eq!(release.phase, SavedTailPhase::Release);
+        if roots {
+            for _ in 0..=release.dead_len {
+                assert!(matches!(resume_tail(&mut vm, 1), PublishedResume::Paused));
+            }
+            assert_eq!(saved_tail(&mut vm).unwrap().phase, SavedTailPhase::Roots);
+            assert_pack_refused(&mut vm, 8, "lua sweep is still pending");
+        } else {
+            let (tail, before, scheduler, frame) = tail_contract(&mut vm);
+            let progress = safepoint_progress(&mut vm);
+            let meter = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+            let resources = vm.host_context().resource_count();
+            vm.clear_fuel();
+            assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+            let (after_tail, after, after_scheduler, after_frame) = tail_contract(&mut vm);
+            assert_eq!(
+                (after_tail, after_scheduler, after_frame),
+                (tail, scheduler, frame)
+            );
+            assert_eq!(
+                heap::copy_scan_meter(&mut vm.host_context()).unwrap(),
+                meter
+            );
+            assert_eq!(safepoint_progress(&mut vm), progress);
+            assert_eq!(vm.host_context().resource_count(), resources + 1);
+            assert_eq!(
+                (
+                    after.live_nodes,
+                    after.live_edges,
+                    after.live_roots,
+                    after.collections
+                ),
+                (
+                    before.live_nodes + 1,
+                    before.live_edges + 3,
+                    before.live_roots,
+                    before.collections
+                )
+            );
+            let table = table_local(&mut vm, 8);
+            assert!(!heap::table_marked(&vm.host_context(), table));
+            assert!(!saved_tail_releases(&mut vm, table));
+            assert_eq!(number_value(&mut vm, 8, 3.0), Value::Float(20.0));
+        }
+    }
+
+    let mut vm = pack_pause(Code::default(), payload(), 3.0, 0);
+    {
+        let mut host = vm.host_context();
+        let userdata = heap::publish_userdata(&mut host).unwrap();
+        heap::with_heap(&mut host, |heap| {
+            let metatable = heap.alloc()?;
+            heap.install_userdata_gc(
+                userdata,
+                metatable,
+                Arc::new(vm::CallableValue {
+                    prototype_id: 0,
+                    kind: vm::CallableKind::Closure,
+                    env: None,
+                }),
+            )
+        })
+        .unwrap();
+        assert!(matches!(
+            heap::collect_pending_finalizers(&mut host).unwrap(),
+            PublishedBoundary::Published { .. }
+        ));
+    }
+    assert_eq!(saved_tail(&mut vm).unwrap().phase, SavedTailPhase::Release);
+    assert_pack_refused(&mut vm, 0, "lua sweep is still pending");
+    assert_eq!(
+        heap::pending_finalizer_published_count(&mut vm.host_context()).unwrap(),
+        1
+    );
+}
+
+#[test]
+fn pack_table_returns_fresh_issued_tables_and_absent_holes() {
+    let values = Value::array(vec![
+        Value::Null,
+        Value::Float(10.0),
+        Value::Null,
+        Value::Float(20.0),
+        Value::Null,
+    ]);
+    let mut code = Code::default();
+    pack_call(&mut code, values.clone(), 5.0, 0);
+    pack_call(&mut code, values, 5.0, 1);
+    named_scalar(&mut code, 0, "n", Value::Float(9.0));
+    let mut vm = bind(pack_program(code), Collection::Enabled);
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    let a = table_local(&mut vm, 0);
+    let b = table_local(&mut vm, 1);
+    assert_ne!(a, b);
+    for table in [a, b] {
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            assert_eq!(heap.metatable(table)?, None);
+            for key in [1.0, 3.0, 5.0] {
+                assert_eq!(heap.number_value(table, key)?, Value::Null);
+            }
+            assert_eq!(heap.number_value(table, 2.0)?, Value::Float(10.0));
+            assert_eq!(heap.number_value(table, 4.0)?, Value::Float(20.0));
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(heap_stats(&mut vm).live_edges, 6);
+    assert_eq!(named_value(&mut vm, 0, "n"), Value::Float(9.0));
+    assert_eq!(named_value(&mut vm, 1, "n"), Value::Float(5.0));
+}
+
+#[test]
+fn pack_table_checks_payload_and_width_before_allocation() {
+    for (value, n, reason) in [
+        (Value::Bool(false), 0.0, "requires an array"),
+        (
+            Value::array(vec![Value::Float(f64::INFINITY)]),
+            1.0,
+            "requires finite floats or nil",
+        ),
+        (
+            Value::array(vec![Value::string("10")]),
+            1.0,
+            "requires finite floats or nil",
+        ),
+        (
+            Value::array(vec![Value::Int(10)]),
+            1.0,
+            "requires finite floats or nil",
+        ),
+        (
+            Value::array(vec![Value::Null]),
+            f64::NAN,
+            "width or count mismatch",
+        ),
+        (
+            Value::array(vec![Value::Null]),
+            2.0,
+            "width or count mismatch",
+        ),
+        (
+            Value::array(vec![Value::Null; 33]),
+            33.0,
+            "width or count mismatch",
+        ),
+    ] {
+        let mut vm = pack_pause(Code::default(), value, n, 0);
+        let before = heap_stats(&mut vm);
+        assert_pack_refused(&mut vm, 0, reason);
+        assert_eq!(heap_stats(&mut vm), before);
+    }
+    for width in [0, 1, 16, 17, 32] {
+        let mut code = Code::default();
+        let mut values = vec![Value::Null; width];
+        if width >= 16 {
+            values[width - 1] = Value::Float(20.0);
+        }
+        pack_call(&mut code, Value::array(values), width as f64, 0);
+        let mut vm = bind(pack_program(code), Collection::Enabled);
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+        assert_eq!(named_value(&mut vm, 0, "n"), Value::Float(width as f64));
+        assert_eq!(
+            heap_stats(&mut vm).live_edges,
+            if width >= 16 { 2 } else { 1 }
+        );
+        if width >= 16 {
+            assert_eq!(number_value(&mut vm, 0, width as f64), Value::Float(20.0));
+        }
+    }
+}
+
 struct Control;
 
 impl HostOwnedFunction for Control {

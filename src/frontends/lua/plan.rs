@@ -20,6 +20,9 @@ use super::{ast, lexer, resolve};
 pub(super) mod allocation_safepoint;
 #[path = "plan/number_read.rs"]
 mod number_read;
+#[path = "plan/pack.rs"]
+mod pack;
+pub(super) use pack::extra_instructions as pack_extra_instructions;
 #[path = "plan/pending_table_argument.rs"]
 pub(super) mod pending_table_argument;
 #[path = "plan/producer.rs"]
@@ -322,6 +325,7 @@ pub enum CompilerOp {
     SetEdge,
     ReadNumber,
     ReadNamedNumber,
+    PackTable,
     ConcatStrings,
     ReturnScalar,
     AllocUserdataLocal,
@@ -348,6 +352,7 @@ impl CompilerOp {
             Self::SetEdge => "set_edge",
             Self::ReadNumber => "read_number",
             Self::ReadNamedNumber => super::host_owner::READ_NAMED_NUMBER,
+            Self::PackTable => super::host_owner::PACK_TABLE,
             Self::ConcatStrings => super::host_owner::CONCAT_STRINGS,
             Self::ReturnScalar => "return_scalar",
             Self::AllocUserdataLocal => "alloc_userdata_local",
@@ -704,6 +709,14 @@ pub fn s1a_profile() -> &'static Profile {
                     super::host_owner::READ_NAMED_NUMBER,
                     &[("owner", unknown()), ("key", HostTypeSchema::String)],
                     HostTypeSchema::Float,
+                ),
+            ),
+            (
+                CompilerOp::PackTable,
+                spec(
+                    super::host_owner::PACK_TABLE,
+                    &[("values", unknown()), ("n", HostTypeSchema::Float)],
+                    unknown(),
                 ),
             ),
             (
@@ -1084,6 +1097,12 @@ pub enum ExprPlan {
         alloc: HostCallId,
         items: Vec<NumericListItem>,
     },
+    PackTable {
+        span: ast::Span,
+        spans: [ast::Span; 3],
+        args: Vec<(ast::Span, Option<f64>)>,
+        call: HostCallId,
+    },
     String {
         span: ast::Span,
         value: String,
@@ -1174,6 +1193,7 @@ impl ExprPlan {
             | Self::ReadNamedNumber { span, .. }
             | Self::Table { span, .. }
             | Self::NumericList { span, .. }
+            | Self::PackTable { span, .. }
             | Self::String { span, .. }
             | Self::Number { span, .. }
             | Self::BinaryAdd { span, .. }
@@ -1194,6 +1214,7 @@ impl ExprPlan {
     fn kind(&self) -> NodeKind {
         match self {
             Self::Table { .. } | Self::NumericList { .. } => NodeKind::ExprTable,
+            Self::PackTable { .. } => NodeKind::ExprPackTable,
             Self::String { value, .. } => NodeKind::ExprString(value.as_bytes().to_vec()),
             Self::Number { value, .. } => NodeKind::ExprNumber(value.to_bits()),
             Self::BinaryAdd { .. } => NodeKind::ExprBinaryAdd,
@@ -1661,6 +1682,7 @@ pub fn resolve_target(
     };
     let private = match name {
         super::host_owner::READ_NAMED_NUMBER => Some(super::host_owner::named_number_catalog()),
+        super::host_owner::PACK_TABLE => Some(super::host_owner::pack_table_catalog()),
         super::host_owner::CONCAT_STRINGS => Some(super::host_owner::string_catalog()),
         super::host_owner::NEW_TABLE_AT_SAFEPOINT => {
             Some(super::host_owner::allocation_safepoint_catalog())
@@ -2221,6 +2243,7 @@ struct Planner<'a, 'u> {
     loop_seen: Option<LoopKind>,
     allow_typed_table_reads: bool,
     ordinary_chunk: bool,
+    pack_seen: bool,
     max_roots: u32,
     ignored_slot_charged: bool,
     /// The one sealed penultimate table-constructor span, if this draft is the
@@ -2576,6 +2599,26 @@ pub(super) fn retarget_named_read_for_test<'u>(
     TestDraft(draft)
 }
 
+/// Change the pack ledger without changing its source or call.
+#[cfg(test)]
+pub(super) fn swap_pack_arguments_for_test(mut draft: TestDraft<'_>) -> TestDraft<'_> {
+    let args = draft
+        .0
+        .chunk
+        .stmts
+        .iter_mut()
+        .find_map(|stmt| match stmt {
+            PlanStmt::Local {
+                value: ExprPlan::PackTable { args, .. },
+                ..
+            } => Some(args),
+            _ => None,
+        })
+        .expect("expected one pack");
+    args.swap(0, 1);
+    draft
+}
+
 /// Exercise the read proof on a forged draft without an earlier seal guard.
 #[cfg(test)]
 pub(super) fn validate_number_reads(draft: &TestDraft<'_>) -> Result<(), PlanError> {
@@ -2773,6 +2816,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             loop_seen: None,
             allow_typed_table_reads: false,
             ordinary_chunk: false,
+            pack_seen: false,
             max_roots,
             ignored_slot_charged: false,
             safepoint_alloc: None,
@@ -2945,6 +2989,9 @@ impl<'a, 'u> Planner<'a, 'u> {
                         } else {
                             self.plan_numeric_list(*span, fields)?
                         }
+                    }
+                    _ if self.ordinary_chunk && pack::syntax(initializer).is_some() => {
+                        pack::plan(self, initializer, top)?
                     }
                     _ => self.plan_local_initializer(initializer)?,
                 };
@@ -4957,6 +5004,10 @@ fn stmt_span(stmt: &ast::Stmt) -> ast::Span {
 /// in kind and span.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NodeKind {
+    ExprPackTable,
+    PackReceiver,
+    PackMember,
+    PackArguments,
     StmtEmpty,
     StmtLocal,
     StmtAssign,
@@ -5777,6 +5828,14 @@ pub(super) fn seal_branch_structure(unit: &Unit<'_>) -> Result<(), PlanError> {
 }
 
 fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
+    if let Some((spans, args)) = pack::syntax(expr) {
+        out.push((NodeKind::ExprPackTable, expr.span()));
+        pack::ledger(spans, out);
+        for arg in args {
+            ast_expr_shape(arg, out);
+        }
+        return;
+    }
     match expr {
         ast::Expr::Nil { span } => out.push((NodeKind::ExprNil, *span)),
         ast::Expr::Bool { span, value } => out.push((NodeKind::ExprBool(*value), *span)),
@@ -6002,6 +6061,15 @@ fn plan_expr_shape(
 ) -> Result<(), PlanError> {
     out.push((expr.kind(), expr.span()));
     match expr {
+        ExprPlan::PackTable { spans, args, .. } => {
+            pack::ledger(*spans, out);
+            for (span, value) in args {
+                out.push((
+                    value.map_or(NodeKind::ExprNil, |n| NodeKind::ExprNumber(n.to_bits())),
+                    *span,
+                ));
+            }
+        }
         ExprPlan::NumericList { items, .. } => {
             for item in items {
                 out.push((NodeKind::FieldItem, item.span));
@@ -6261,7 +6329,9 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
             }
         }
         ExprPlan::ConcatStrings { .. } => Some(BindingKindPlan::ProvenStringLocal),
-        ExprPlan::Table { .. } | ExprPlan::NumericList { .. } => Some(BindingKindPlan::TableLocal),
+        ExprPlan::Table { .. } | ExprPlan::NumericList { .. } | ExprPlan::PackTable { .. } => {
+            Some(BindingKindPlan::TableLocal)
+        }
         ExprPlan::AllocUserdataLocal { .. } => Some(BindingKindPlan::UserdataLocal),
         ExprPlan::Number { .. }
         | ExprPlan::BinaryAdd { .. }
@@ -6302,6 +6372,7 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
         // asks for a refusal. They are listed to keep the match total.
         ExprPlan::Table { .. }
         | ExprPlan::NumericList { .. }
+        | ExprPlan::PackTable { .. }
         | ExprPlan::AllocUserdataLocal { .. }
         | ExprPlan::String { .. }
         | ExprPlan::Number { .. }
@@ -6641,6 +6712,14 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
             validate_expr(unit, draft, lhs)?;
             validate_expr(unit, draft, rhs)
         }
+        ExprPlan::PackTable { span, .. } => Err(error(
+            unit,
+            Phase::Validate,
+            *span,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "table.pack requires a whole local initializer",
+            },
+        )),
         ExprPlan::NumericList { span, .. } => Err(error(
             unit,
             Phase::Validate,
@@ -6731,7 +6810,9 @@ fn local_expr_class(bindings: &[BindingPlan], binding: BindingId) -> Option<Expr
 
 fn expr_class(bindings: &[BindingPlan], expr: &ExprPlan) -> Option<ExprClass> {
     match expr {
-        ExprPlan::Table { .. } | ExprPlan::NumericList { .. } => Some(ExprClass::Table),
+        ExprPlan::Table { .. } | ExprPlan::NumericList { .. } | ExprPlan::PackTable { .. } => {
+            Some(ExprClass::Table)
+        }
         ExprPlan::Number { .. }
         | ExprPlan::BinaryAdd { .. }
         | ExprPlan::BinarySub { .. }
@@ -7191,6 +7272,17 @@ fn validate_block_exprs(
     for stmt in &block.stmts {
         match stmt {
             PlanStmt::Local {
+                value: ExprPlan::PackTable { .. },
+                ..
+            } => {
+                pack::validate(
+                    unit,
+                    draft,
+                    stmt,
+                    ordinary_chunk && std::ptr::eq(block, &draft.chunk),
+                )?;
+            }
+            PlanStmt::Local {
                 value: ExprPlan::NumericList { span, items, .. },
                 ..
             } => {
@@ -7493,7 +7585,9 @@ fn initializer_class(value: &ExprPlan) -> HeldValue {
     match value {
         // Both constructors establish a fresh table identity. A numeric list
         // writes only numeric keys, so the object-key holds are unchanged.
-        ExprPlan::Table { .. } | ExprPlan::NumericList { .. } => HeldValue::Table,
+        ExprPlan::Table { .. } | ExprPlan::NumericList { .. } | ExprPlan::PackTable { .. } => {
+            HeldValue::Table
+        }
         _ => HeldValue::Scalar,
     }
 }
@@ -7757,6 +7851,7 @@ fn validate_site_references(
             }
             ExprPlan::Table { .. }
             | ExprPlan::NumericList { .. }
+            | ExprPlan::PackTable { .. }
             | ExprPlan::String { .. }
             | ExprPlan::Number { .. }
             | ExprPlan::Bool { .. }
@@ -8584,6 +8679,19 @@ fn mark_block_calls(
     for stmt in &block.stmts {
         match stmt {
             PlanStmt::Local {
+                value: ExprPlan::PackTable { span, call, .. },
+                ..
+            } => {
+                mark_call(
+                    unit,
+                    draft,
+                    next,
+                    *call,
+                    HostOrigin::Compiler(CompilerOp::PackTable),
+                    *span,
+                )?;
+            }
+            PlanStmt::Local {
                 value: ExprPlan::NumericList { alloc, span, items },
                 ..
             } => {
@@ -9054,7 +9162,9 @@ fn count_budget(
                         matches!(
                             call.origin,
                             HostOrigin::Compiler(
-                                CompilerOp::ReadNumber | CompilerOp::ReadNamedNumber
+                                CompilerOp::ReadNumber
+                                    | CompilerOp::ReadNamedNumber
+                                    | CompilerOp::PackTable
                             )
                         )
                     })
@@ -9071,6 +9181,15 @@ fn count_budget(
     });
     budget.locals = budget
         .bindings
+        .saturating_add(u32::from(draft.chunk.stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                PlanStmt::Local {
+                    value: ExprPlan::PackTable { .. },
+                    ..
+                }
+            )
+        })))
         .saturating_add(u32::from(has_ignored_slot(&draft.chunk)))
         .saturating_add(u32::from(has_count_result))
         .saturating_add(u32::from(
@@ -9125,6 +9244,10 @@ fn count_instructions(block: &BlockPlan, sites: &[SitePlan]) -> u32 {
         .stmts
         .iter()
         .map(|stmt| match stmt {
+            PlanStmt::Local {
+                value: ExprPlan::PackTable { args, .. },
+                ..
+            } => 1 + pack::extra_instructions(args.len()),
             PlanStmt::Local {
                 value: ExprPlan::NumericList { items, .. },
                 ..
@@ -9285,6 +9408,7 @@ fn validate_imports_with(
         }
         let private = match import.name.as_str() {
             super::host_owner::READ_NAMED_NUMBER => Some(super::host_owner::named_number_catalog()),
+            super::host_owner::PACK_TABLE => Some(super::host_owner::pack_table_catalog()),
             super::host_owner::CONCAT_STRINGS => Some(super::host_owner::string_catalog()),
             super::host_owner::NEW_TABLE_AT_SAFEPOINT => {
                 Some(super::host_owner::allocation_safepoint_catalog())

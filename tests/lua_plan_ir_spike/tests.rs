@@ -1687,6 +1687,117 @@ fn named_number_field_tracks_flow_and_metatable_direction() {
 }
 
 #[test]
+fn pack_local_preserves_arity_positions_and_mutable_n() {
+    assert_eq!(run_value("local t = table.pack(10, nil, 20, nil); local n = t.n; local v = t[3]; local result = n + v; return result"), Value::Float(24.0));
+    assert_eq!(run_value("local t = table.pack(); local n = t.n; return n"), Value::Float(0.0));
+    assert_eq!(run_value("local t = table.pack(nil); local n = t.n; return n"), Value::Float(1.0));
+    assert_eq!(run_value("local t = table.pack(nil, 10); t.n = 9; local n = t.n; local v = t[2]; local result = n + v; return result"), Value::Float(19.0));
+}
+
+#[test]
+fn pack_local_rejects_unqualified_shapes_and_revalidates_its_ledger() {
+    for source in [
+        "local table = {}; local t = table.pack(1); return 0",
+        "local t = table['pack'](1); return 0",
+        "local t = table:pack(1); return 0",
+        "local t = (table.pack(1)); return 0",
+        "do local t = table.pack(1) end; return 0",
+        "local t = table.pack(1); local u = table.pack(2); return 0",
+        "return table.pack(1)",
+        "local t, u = table.pack(1); return 0",
+        "local t = table.pack(1), 2; return 0",
+        "local t = table.pack(-1); return 0",
+        "local t = table.pack(0x1); return 0",
+        "local t = table.pack(1e999); return 0",
+        "local t = table.pack(1 + 2); return 0",
+        "local t = table.pack(true); return 0",
+        "local t = table.pack('1'); return 0",
+        "local v = 1; local t = table.pack(v); return 0",
+    ] {
+        assert_eq!(seal_refusal(source).phase, Phase::Plan, "{source}");
+    }
+    let width_33 = format!("local t = table.pack({}); return 0", ["nil"; 33].join(", "));
+    let refusal = seal_refusal(&width_33);
+    assert_eq!(refusal.phase, Phase::Plan);
+    assert!(format!("{refusal:?}").contains("width exceeds 32"));
+
+    let source = "local t = table.pack(10, nil, 20); local n = t.n; return n";
+    let unit = analyzed(source);
+    let catalog = catalog();
+    let draft = plan::plan(&unit, &catalog, profile()).unwrap();
+    let forged = plan::swap_pack_arguments_for_test(draft);
+    let refusal = plan::validate_plan(&unit, &catalog, profile(), forged).unwrap_err();
+    assert_eq!(refusal.phase, Phase::Validate);
+    assert!(matches!(refusal.kind, PlanErrorKind::ShapeMismatch { .. }));
+}
+
+#[test]
+fn pack_local_isolates_all_sequence_length_consumers() {
+    for (tail, operand) in [
+        ("return #t", "t"),
+        ("local n = #t; return n", "t"),
+        ("local n = 0; n = #t; return n", "t"),
+        ("return rawlen(t)", "rawlen(t)"),
+        ("local n = 0; for i = 1, rawlen(t) do n = n + 1 end; return n", "rawlen(t)"),
+    ] {
+        let dense = format!("local t = table.pack(10, 20, nil)\n{tail}");
+        assert_eq!(run_value(&dense), Value::Float(2.0), "{tail}");
+        let sparse = format!("local t = table.pack(10, nil, 20, nil)\n{tail}");
+        let refusal = seal_refusal(&sparse);
+        assert_eq!(refusal.phase, Phase::Plan);
+        assert!(format!("{refusal:?}").contains("unique sequence border"));
+        assert_eq!(&sparse[refusal.span.start as usize..refusal.span.end as usize], operand);
+        assert!(refusal.span.start as usize >= sparse.find('\n').unwrap());
+    }
+    assert_eq!(run_value("local t = table.pack(nil, nil); return rawlen(t)"), Value::Float(0.0));
+    assert_eq!(run_value("local t = table.pack(10, nil); return rawlen(t)"), Value::Float(1.0));
+    assert_eq!(run_value("local t = {}; t[3] = 20; return rawlen(t)"), Value::Float(0.0));
+}
+
+#[test]
+fn pack_local_rechecks_border_after_mutation() {
+    for tail in ["return #t", "return rawlen(t)", "local n = 0; for i = 1, rawlen(t) do n = n + 1 end; return n"] {
+        for (prefix, want) in [
+            ("local t = table.pack(10, nil, 30); t[2] = 20", 3.0),
+            ("local t = table.pack(10, nil, 30); t[3] = nil", 1.0),
+            ("local t = table.pack(10, 20, 30); t[3] = nil", 2.0),
+        ] {
+            assert_eq!(run_value(&format!("{prefix}; {tail}")), Value::Float(want));
+        }
+        for prefix in [
+            "local t = table.pack(10, 20, 30); t[2] = nil",
+            "local t = table.pack(10, 20); t[4] = 40",
+            "local t = table.pack(10, 20, 30); local b = 1; if b < 2 then t[2] = nil end",
+        ] {
+            let refusal = seal_refusal(&format!("{prefix}; {tail}"));
+            assert_eq!(refusal.phase, Phase::Plan);
+            assert!(format!("{refusal:?}").contains("unique sequence border"), "{refusal:?}");
+        }
+    }
+}
+
+#[test]
+fn pack_local_roots_and_private_imports_are_composed() {
+    use vm::{HostImportSchema, HostTypeSchema};
+    let source = "local t = table.pack(10, nil, 20); collectgarbage('collect'); local n = t.n; local v = t[3]; local result = n + v; return result";
+    let sealed = planned(source);
+    assert_eq!(sealed.sites()[0].roots, vec![0]);
+    let program = compile_source(source);
+    let name = "lua_internal::pack_table";
+    let pack = import_index(&program, name);
+    let named = import_index(&program, NAMED_READ_HOST);
+    let numeric = import_index(&program, NUMBER_READ_HOST);
+    assert!(pack < named && named < numeric);
+    let pack_catalog = host_owner::pack_table_catalog().unwrap();
+    let schema = program.host_import_schemas()[pack].as_ref().unwrap();
+    assert_eq!(*schema, HostImportSchema::from_function(&pack_catalog, pack_catalog.function(name).unwrap()));
+    assert_eq!(schema.params.iter().map(|p| (p.name.as_str(), p.schema.clone())).collect::<Vec<_>>(), [("values", HostTypeSchema::Unknown), ("n", HostTypeSchema::Float)]);
+    assert_eq!(schema.return_type, HostTypeSchema::Unknown);
+    assert!(catalog().function(name).is_none());
+    assert_eq!(run_value(source), Value::Float(23.0));
+}
+
+#[test]
 fn named_number_field_observes_live_heap_and_keeps_exact_schemas() {
     use crate::heap::{GuestClass, LuaHeap};
     use vm::{HostImportSchema, HostTypeSchema};
