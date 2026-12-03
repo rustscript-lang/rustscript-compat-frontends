@@ -6464,6 +6464,101 @@ fn assigned_table_length_reuses_border_proof_and_seal() {
     }
 }
 
+const ASSIGNMENT_PREFIX_CONTROL: &str = "local t = {1, 2}\nlocal n = 90\ndo n =  1 end\n";
+const ASSIGNMENT_SAFEPOINT_TAIL: &str = "local last = {7.0}\nreturn 9.0\n";
+
+#[test]
+fn assigned_table_length_stays_out_of_specialized_prefixes() {
+    use plan::CallablePlan;
+
+    let catalog = catalog();
+    let mut admitted = Vec::new();
+    for (route, tail) in [
+        (
+            "producer",
+            include_str!("../fixtures/luajit/strict-float-producer/w1.lua"),
+        ),
+        (
+            "zero-argument collect",
+            "local function sweep()\n  collectgarbage('collect')\n  return 41\nend\nreturn sweep()\n",
+        ),
+        (
+            "pending table argument",
+            "\
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local target = {}
+  weak[1] = target
+end
+local function sweep()
+  collectgarbage('collect')
+  return nil
+end
+setmetatable(rawget(weak, 1), (sweep()))
+collectgarbage('collect')
+return 41
+",
+        ),
+        ("allocation safepoint", ASSIGNMENT_SAFEPOINT_TAIL),
+    ] {
+        let control = format!("{ASSIGNMENT_PREFIX_CONTROL}{tail}");
+        let sealed = plan::seal_source(&control, &catalog)
+            .unwrap_or_else(|error| panic!("{route} control must seal: {error}"));
+        assert!(
+            matches!(
+                (route, sealed.callable()),
+                ("producer", Some(CallablePlan::FloatProducer(_)))
+                    | ("zero-argument collect", Some(CallablePlan::ZeroArgCollect(_)))
+                    | ("pending table argument", Some(CallablePlan::PendingTableArgument(_)))
+                    | ("allocation safepoint", Some(CallablePlan::AllocationSafepoint(_)))
+            ),
+            "{route} control must select the specialized seal"
+        );
+
+        let source = control.replacen("n =  1", "n = #t", 1);
+        match plan::plan_specialized_prefix_for_test(&source, &catalog, route) {
+            Ok(_) => admitted.push(route),
+            Err(error) => {
+                let start = span_of(&source, "#t");
+                assert_eq!(error.phase, Phase::Plan, "{route}: {error}");
+                assert_eq!((error.span.start, error.span.end), (start, start + 2), "{route}: {error}");
+                assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression {
+                    shape: "number local assignment value must be a decimal number literal, not a compound expression",
+                }, "{route}: {error}");
+            }
+        }
+    }
+    assert!(admitted.is_empty(), "specialized planning admitted n = #t: {admitted:?}");
+
+    // The safepoint's existing fallback can still seal this as an ordinary
+    // chunk, where the dense table receives both proof passes.
+    let source = format!("{ASSIGNMENT_PREFIX_CONTROL}{ASSIGNMENT_SAFEPOINT_TAIL}")
+        .replacen("n =  1", "n = #t", 1);
+    assert!(plan::seal_source(&source, &catalog).unwrap().callable().is_none());
+}
+
+#[test]
+fn assigned_table_length_specialized_seal_rejects_the_assignment_draft() {
+    let catalog = catalog();
+    let control = format!("{ASSIGNMENT_PREFIX_CONTROL}{ASSIGNMENT_SAFEPOINT_TAIL}");
+    let source = control.replacen("n =  1", "n = #t", 1);
+    let unit = analyzed(&source);
+    let draft = || plan::plan(&unit, &catalog, profile()).expect("ordinary assignment plans");
+    plan::validate_plan(&unit, &catalog, profile(), draft()).expect("ordinary assignment seals");
+    let safepoint = plan::seal_source(&control, &catalog).expect("safepoint control seals");
+    let error = plan::validate_assignment_in_safepoint_for_test(&catalog, draft(), safepoint)
+        .expect_err("allocation safepoint Validate admitted the ordinary n = #t draft");
+    let start = span_of(&source, "#t");
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!((error.span.start, error.span.end), (start, start + 2));
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression {
+        shape: "table length assignment requires the ordinary whole-chunk seal",
+    });
+}
+
 #[test]
 fn local_table_length_reads_the_live_prefix() {
     use vm::HostImportSchema;

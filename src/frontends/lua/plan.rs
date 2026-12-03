@@ -2195,6 +2195,7 @@ struct Planner<'a, 'u> {
     if_depth: u32,
     loop_seen: Option<LoopKind>,
     allow_typed_table_reads: bool,
+    allow_table_length_assignment: bool,
     max_roots: u32,
     ignored_slot_charged: bool,
     /// The one sealed penultimate table-constructor span, if this draft is the
@@ -2434,6 +2435,74 @@ pub(super) fn validate_plan(
     seal_draft(unit, catalog, profile, draft.0)
 }
 
+#[cfg(test)]
+pub(super) fn plan_specialized_prefix_for_test(
+    source: &str,
+    catalog: &HostApiCatalog,
+    route: &str,
+) -> Result<PlannedUnit, PlanError> {
+    let unit = analyze(source).expect("specialized prefix fixture analyzes");
+    match route {
+        "producer" => assert!(producer::has_producer_shape(&unit)),
+        "zero-argument collect" => assert!(zero_arg_collect::has_shape(&unit)),
+        "pending table argument" => assert!(pending_table_argument::has_shape(&unit)),
+        "allocation safepoint" => {
+            assert!(allocation_safepoint::has_shape(&unit));
+            // Inspect this route directly: the public selector can retry as
+            // an ordinary chunk after the safepoint declines the prefix.
+            return allocation_safepoint::seal(&unit, catalog);
+        }
+        _ => panic!("unknown specialized route: {route}"),
+    }
+    seal_source(source, catalog)
+}
+
+#[cfg(test)]
+pub(super) fn validate_assignment_in_safepoint_for_test(
+    catalog: &HostApiCatalog,
+    draft: TestDraft<'_>,
+    control: PlannedUnit,
+) -> Result<(), PlanError> {
+    let mut draft = draft.0;
+    let PlannedUnit {
+        callable: Some(CallablePlan::AllocationSafepoint(mut safepoint)),
+        calls,
+        ..
+    } = control
+    else {
+        panic!("control must have selected the allocation safepoint");
+    };
+    // The fixture changes only a prefix RHS, without shifting source spans.
+    // Keep its ordinary assignment; substitute the actual safepoint suffix
+    // records and retain call ordinals after the extra table-length call.
+    let tail = draft.calls.len() - 3;
+    let control_tail = calls.len() - 3;
+    assert_eq!(tail, control_tail + 1);
+    for (record, sealed) in draft.calls[tail..]
+        .iter_mut()
+        .zip(calls.into_iter().skip(control_tail))
+    {
+        assert_eq!(record.span, sealed.span);
+        *record = HostCallPlan {
+            id: record.id,
+            ..sealed
+        };
+    }
+    [safepoint.alloc, safepoint.edge, safepoint.finish] = [
+        draft.calls[tail].id,
+        draft.calls[tail + 1].id,
+        draft.calls[tail + 2].id,
+    ];
+    draft.chunk.stmts.truncate(draft.chunk.stmts.len() - 2);
+    validate_sites_and_calls(
+        draft.unit,
+        catalog,
+        allocation_safepoint_profile(),
+        &draft,
+        Some(&CallablePlan::AllocationSafepoint(safepoint)),
+    )
+}
+
 /// Exercise the read proof on a forged draft without an earlier seal guard.
 #[cfg(test)]
 pub(super) fn validate_number_reads(draft: &TestDraft<'_>) -> Result<(), PlanError> {
@@ -2466,7 +2535,7 @@ fn build_draft<'u>(
     catalog: &HostApiCatalog,
     profile: &Profile,
 ) -> Result<PlanDraft<'u>, PlanError> {
-    build_draft_with(unit, catalog, profile, None)
+    build_chunk_draft(unit, catalog, profile, None, true)
 }
 
 /// Same draft construction as [`build_draft`], with at most one penultimate
@@ -2476,6 +2545,16 @@ fn build_draft_with<'u>(
     catalog: &HostApiCatalog,
     profile: &Profile,
     safepoint_alloc: Option<ast::Span>,
+) -> Result<PlanDraft<'u>, PlanError> {
+    build_chunk_draft(unit, catalog, profile, safepoint_alloc, false)
+}
+
+fn build_chunk_draft<'u>(
+    unit: &'u Unit<'u>,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+    safepoint_alloc: Option<ast::Span>,
+    allow_table_length_assignment: bool,
 ) -> Result<PlanDraft<'u>, PlanError> {
     if unit.source_len() > profile.caps.source_bytes {
         return Err(cap_error(
@@ -2490,6 +2569,7 @@ fn build_draft_with<'u>(
     scan_shadowed_builtin_calls(unit, profile)?;
     let mut planner = Planner::new(unit, catalog, profile, max_roots);
     planner.allow_typed_table_reads = true;
+    planner.allow_table_length_assignment = allow_table_length_assignment;
     planner.safepoint_alloc = safepoint_alloc;
     let chunk = planner.plan_block(&unit.chunk().body, true)?;
     let trips = prove_bounded_while(unit, &chunk, Phase::Plan)?;
@@ -2619,6 +2699,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             if_depth: 0,
             loop_seen: None,
             allow_typed_table_reads: false,
+            allow_table_length_assignment: false,
             max_roots,
             ignored_slot_charged: false,
             safepoint_alloc: None,
@@ -3903,11 +3984,12 @@ impl<'a, 'u> Planner<'a, 'u> {
                 ));
             }
         }
-        let value = if let ast::Expr::Unary {
-            span,
-            op: ast::UnOp::Len,
-            expr: operand,
-        } = rhs
+        let value = if self.allow_table_length_assignment
+            && let ast::Expr::Unary {
+                span,
+                op: ast::UnOp::Len,
+                expr: operand,
+            } = rhs
             && let Some(length) = self.plan_table_length(*span, operand)?
         {
             length
@@ -6965,6 +7047,7 @@ fn validate_block_exprs(
     unit: &Unit<'_>,
     draft: &PlanDraft<'_>,
     block: &BlockPlan,
+    allow_table_length_assignment: bool,
 ) -> Result<(), PlanError> {
     for stmt in &block.stmts {
         match stmt {
@@ -7116,6 +7199,16 @@ fn validate_block_exprs(
                     ));
                 }
                 if let ExprPlan::TableLength { operand, .. } = value {
+                    if !allow_table_length_assignment {
+                        return Err(error(
+                            unit,
+                            Phase::Validate,
+                            value.span(),
+                            PlanErrorKind::UnsupportedExpression {
+                                shape: "table length assignment requires the ordinary whole-chunk seal",
+                            },
+                        ));
+                    }
                     let span = target.span();
                     if !unit
                         .use_at(span)
@@ -7194,7 +7287,9 @@ fn validate_block_exprs(
                 validate_table_length_operand(unit, draft, operand)?;
             }
             PlanStmt::Return { value, .. } => validate_concat_or_expr(unit, draft, value)?,
-            PlanStmt::Do { block, .. } => validate_block_exprs(unit, draft, block)?,
+            PlanStmt::Do { block, .. } => {
+                validate_block_exprs(unit, draft, block, allow_table_length_assignment)?
+            }
             PlanStmt::If {
                 cond,
                 body,
@@ -7203,16 +7298,16 @@ fn validate_block_exprs(
             } => {
                 validate_expr(unit, draft, cond)?;
                 for arm in if_blocks(body, else_body) {
-                    validate_block_exprs(unit, draft, arm)?;
+                    validate_block_exprs(unit, draft, arm, allow_table_length_assignment)?;
                 }
             }
             PlanStmt::While { cond, body, .. } => {
                 validate_expr(unit, draft, cond)?;
-                validate_block_exprs(unit, draft, body)?;
+                validate_block_exprs(unit, draft, body, allow_table_length_assignment)?;
             }
             PlanStmt::NumericFor { limit, body, .. } => {
                 validate_expr(unit, draft, limit)?;
-                validate_block_exprs(unit, draft, body)?;
+                validate_block_exprs(unit, draft, body, allow_table_length_assignment)?;
             }
             PlanStmt::Skipped { .. } => {}
         }
@@ -7858,7 +7953,7 @@ fn validate_sites_and_calls(
             if let Some(setup) = &install.shared_table {
                 // The attachment's import follows the unchanged handoff prefix.
                 mark_block_calls(unit, draft, setup, &mut referenced)?;
-                validate_block_exprs(unit, draft, setup)?;
+                validate_block_exprs(unit, draft, setup, false)?;
             }
             if let Some((call, span)) = install.child_metatable_write {
                 mark_call(
@@ -7982,7 +8077,9 @@ fn validate_sites_and_calls(
             PlanErrorKind::CallWithoutSite { call: call.id },
         ));
     }
-    validate_block_exprs(unit, draft, &draft.chunk)?;
+    // Only the ordinary seal has no callable and re-proves the table border
+    // and absence of a metatable after this walk. Do not trust the draft.
+    validate_block_exprs(unit, draft, &draft.chunk, callable.is_none())?;
 
     for site in &draft.sites {
         let call = &draft.calls[site.call as usize]; // checked by mark_block_calls
