@@ -9974,3 +9974,128 @@ fn scheduler_collect_refuses_a_private_finalizer_tail() {
         .take_into_new_roots(&mut host)
         .expect("the private handoff takes the published head");
 }
+
+#[test]
+fn allocation_safepoint_respects_the_exact_occupied_edge_limit() {
+    for (extra_weak_values, occupied_edges, pulse_runs) in [(28, 32, true), (29, 33, false)] {
+        // The shared graph contributes four records, including weak.orphan.
+        // Every additional record points to the same weak-only table; the
+        // two arms differ by one field, not by any node or live edge.
+        let mut code = strong_and_weak_graph();
+        code.table(6);
+        for index in 0..extra_weak_values {
+            code.table_edge(3, Value::Float(10.0 + f64::from(index)), 6);
+        }
+        let allocation = code.safepoint(7, &[3, 1]);
+        code.edge(7, Value::Float(1.0), Value::Float(7.0));
+        let write_ip = code.call_ips[allocation + 1];
+        let ip = code.call_ips[allocation];
+        let fuel = code.call_instructions[allocation];
+        let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+        let [strong, child, weak, mode] = [1, 2, 3, 4].map(|local| table_local(&mut vm, local));
+        let prep_meter = {
+            let mut host = vm.host_context();
+            heap::take_scan_meter(&mut host).expect("clear setup meter");
+            let budget = std::num::NonZeroU64::new(64).unwrap();
+            let mut roots = vec![weak, strong];
+            let mut completed = false;
+            for _ in 0..64 {
+                if matches!(
+                    heap::step_source_safepoint(&mut host, budget, std::mem::take(&mut roots))
+                        .expect("prepare gaps through actual weak clearing"),
+                    StepOutcome::Completed(_)
+                ) {
+                    completed = true;
+                    break;
+                }
+            }
+            assert!(completed, "preparation must finish the sweep");
+            heap::take_scan_meter(&mut host).expect("preparation meter")
+        };
+        assert_eq!(
+            prep_meter.weak_values_cleared,
+            u64::from(occupied_edges - 3)
+        );
+        let kept = named_value(&mut vm, 3, "a");
+        assert_eq!(table_of_value(&mut vm, &kept), strong);
+        let kept = named_value(&mut vm, 1, "link");
+        assert_eq!(table_of_value(&mut vm, &kept), child);
+        assert_eq!(named_value(&mut vm, 4, "__mode"), Value::string("v"));
+        assert_eq!(named_value(&mut vm, 3, "orphan"), Value::Null);
+        assert_eq!(number_value(&mut vm, 3, 10.0), Value::Null);
+        let gap = heap::number_edge_watch(&vm.host_context(), weak, 10.0)
+            .expect("the cleared value leaves an occupied cursor record");
+        assert_eq!(gap.value_slot, None);
+
+        gc_apply(&mut vm, "setstepmul", 1.0);
+        let scheduler = scheduler_record(&mut vm);
+        assert_eq!(scheduler.stepmul, 1);
+        let before = heap_stats(&mut vm);
+        assert_eq!(before.collections, 1);
+        assert_eq!(before.edge_slots, occupied_edges);
+        assert_eq!(before.live_edges, 3);
+        assert_eq!(before.node_slots, 7);
+        assert_eq!(before.live_nodes, 4);
+        assert_eq!(safepoint_progress(&mut vm), 0);
+        let tail = saved_tail(&mut vm);
+        assert_eq!(tail, None);
+        let mark = heap::saved_mark_watch(&vm.host_context());
+        assert_eq!(mark, None);
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            assert_eq!(heap.metatable(weak)?, Some(mode));
+            assert_eq!(heap.free_slot_count(), 3);
+            assert!(heap.safepoint_direct_edge_room());
+            assert!(heap.scheduler_due());
+            assert!(!heap.scheduler_batch_committed());
+            heap.safepoint_roots_fit(&[weak, strong])
+        })
+        .expect("both arms can issue the result with the same roots and first-write room");
+
+        clear_meter(&mut vm);
+        run_one_safepoint(&mut vm);
+        assert!(
+            vm.ip() < write_ip,
+            "inspect the pulse before the field write"
+        );
+        let value = vm.stack().last().expect("allocation result").clone();
+        let issued = table_of_value(&mut vm, &value);
+        let after = heap_stats(&mut vm);
+        assert_eq!(after.node_slots, before.node_slots);
+        assert_eq!(after.live_nodes, before.live_nodes + 1);
+        assert_eq!(after.edge_slots, occupied_edges);
+        assert_eq!(after.live_edges, before.live_edges);
+        assert_eq!(after.collections, before.collections);
+        assert_eq!(saved_tail(&mut vm), tail);
+        let meter = heap::take_scan_meter(&mut vm.host_context()).expect("allocation pulse meter");
+        let saved_mark = heap::saved_mark_watch(&vm.host_context());
+        if pulse_runs {
+            assert!(meter.node_slot_visits > 0, "32 records permit mark work");
+            assert!(saved_mark.is_some(), "the budget leaves a partial mark");
+            assert_eq!(
+                safepoint_progress(&mut vm),
+                0,
+                "the pulse serves the allocation"
+            );
+        } else {
+            assert_eq!(meter, ScanMeter::default(), "33 records prevent all work");
+            assert_eq!(saved_mark, mark);
+            assert_eq!(scheduler_record(&mut vm), scheduler);
+            assert_eq!(
+                safepoint_progress(&mut vm),
+                1,
+                "the allocation remains recorded"
+            );
+        }
+
+        vm.set_fuel(1_000);
+        assert_eq!(
+            vm.run().expect("the following numeric write"),
+            VmStatus::Halted
+        );
+        assert_eq!(vm.stack().len(), 1);
+        let answer = vm.stack()[0].clone();
+        assert_eq!(table_of_value(&mut vm, &answer), issued);
+        assert_eq!(number_value(&mut vm, 7, 1.0), Value::Float(7.0));
+        assert_eq!(heap_stats(&mut vm).edge_slots, occupied_edges + 1);
+    }
+}
