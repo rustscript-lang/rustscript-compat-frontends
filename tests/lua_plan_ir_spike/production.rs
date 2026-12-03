@@ -1941,8 +1941,8 @@ return 9.0
     // A budget that expires before Roots runs exactly one real pulse unit: the
     // saved mark parks in `reset`, no member of the borrowed batch is accepted
     // as a parked root, and the issued result stays unmarked. The allocation
-    // still commits and the save point is real: the same VM's later fresh
-    // packets finish the cycle from the current live locals.
+    // still commits and the save point is real: a later ordinary step on the
+    // same VM finishes the cycle with a fresh packet from the live locals.
     use crate::heap::LuaHeap;
 
     let mut low = bind(program, crate::host_owner::Collection::Enabled);
@@ -2016,11 +2016,11 @@ return 9.0
         |vm| vm.call_depth() == 0 && vm.ip() == post_result_ip,
         "low budget: after the allocation result store",
     );
+    let result_value = low.locals()[usize::from(result_local)].clone();
     let result = {
-        let value = low.locals()[usize::from(result_local)].clone();
         let host = low.host_context();
         let heap = host.scope_state::<LuaHeap>().expect("owner heap");
-        match heap.guest_class(&value) {
+        match heap.guest_class(&result_value) {
             crate::heap::GuestClass::Table(table) => table,
             other => panic!("the result store writes the issued table, got {other:?}"),
         }
@@ -2115,13 +2115,13 @@ return 9.0
     );
     let packet_register = staged_args[0];
     let staged_packet = low.locals()[usize::from(packet_register)].clone();
+    let Value::Array(staged_values) = &staged_packet else {
+        panic!("the decoded packet register still binds one packed array: {staged_packet:?}");
+    };
     let packet_now = {
-        let Value::Array(values) = &staged_packet else {
-            panic!("the decoded packet register still binds one packed array: {staged_packet:?}");
-        };
         let host = low.host_context();
         let heap = host.scope_state::<LuaHeap>().expect("owner heap");
-        values
+        staged_values
             .iter()
             .map(|value| match heap.guest_class(value) {
                 crate::heap::GuestClass::Table(table) => table,
@@ -2233,6 +2233,19 @@ return 9.0
         );
     }
 
+    let live_value = |table| {
+        let index = packet_now
+            .iter()
+            .position(|candidate| *candidate == table)
+            .expect("root identity has a live packet value");
+        staged_values[index].clone()
+    };
+    let fresh_packet = Value::array(vec![
+        live_value(root_now),
+        live_value(weak_now),
+        result_value,
+    ]);
+
     low.clear_fuel();
     assert_eq!(low.run().unwrap(), VmStatus::Halted);
     assert_eq!(
@@ -2250,49 +2263,46 @@ return 9.0
             "the production VM still executes the immediate SetEdge(1.0, 7.0)"
         );
     }
-    let mut completions = 0;
-    let mut accepted = 0u64;
-    let fresh_len = u64::try_from(fresh.len()).expect("packet length");
-    for _ in 0..64 {
-        let before = {
-            let mut host = low.host_context();
-            crate::heap::copy_scan_meter(&mut host)
-                .expect("meter before a later pulse")
-                .parked_root_batch_accepts
-        };
+
+    // Use the source step's packet decoder and scheduler entry on this VM.
+    // Its 1,000 visit units cover marking, the indivisible close interval,
+    // and the published tail in one bounded call.
+    gc_apply(&mut low, "setstepmul", 100.0);
+    let (before, after) = {
         let mut host = low.host_context();
-        let outcome = crate::heap::step_source_safepoint(
-            &mut host,
-            std::num::NonZeroU64::new(16).expect("positive budget"),
-            fresh.clone(),
-        )
-        .expect("a later bounded pulse");
-        let after = {
-            let mut host = low.host_context();
-            crate::heap::copy_scan_meter(&mut host)
-                .expect("meter after a later pulse")
-                .parked_root_batch_accepts
-        };
-        let delta = after - before;
-        assert!(
-            delta == 0 || delta == fresh_len,
-            "each later pulse accepts nothing or exactly the fresh packet, got {delta}"
+        let before = crate::heap::copy_scan_meter(&mut host).expect("meter before the step");
+        let packet = crate::host_owner::step_root_tables(&host, &fresh_packet)
+            .expect("the ordinary step validates the fresh packet");
+        let roots = crate::host_owner::SchedulerRoots::Exact(&packet);
+        assert_eq!(
+            roots.tables(),
+            [root_now, weak_now, result],
+            "the validated packet contains exactly the three fresh identities"
         );
-        accepted += delta;
-        match outcome {
-            crate::heap::StepOutcome::Completed(_) => {
-                completions += 1;
-                break;
-            }
-            crate::heap::StepOutcome::Paused { tail: false } => {}
-            crate::heap::StepOutcome::Published { .. } => {}
-            other => panic!("unexpected later pulse: {other:?}"),
-        }
-    }
-    assert_eq!(completions, 1, "exactly one later completion");
-    assert!(
-        accepted >= fresh_len && accepted % fresh_len == 0,
-        "the continuation accepts the fresh three-root packet, never the old five-member batch: {accepted}"
+        let completed = crate::heap::scheduler_step_with_roots(&mut host, 0, roots)
+            .expect("the later ordinary step advances the saved mark");
+        assert!(completed, "the ordinary step completes the parked cycle");
+        let after = crate::heap::copy_scan_meter(&mut host).expect("meter after the step");
+        (before, after)
+    };
+    assert_eq!(
+        before.parked_root_batch_accepts, meter_before.parked_root_batch_accepts,
+        "no roots were accepted before the ordinary step"
+    );
+    assert_eq!(
+        after.parked_root_batch_accepts - before.parked_root_batch_accepts,
+        3,
+        "only the fresh three-root packet is accepted, never the old five-member batch"
+    );
+    let allocation_pass = meter_before.mark_passes + 1;
+    assert_eq!(
+        (
+            meter_after.mark_passes,
+            before.mark_passes,
+            after.mark_passes
+        ),
+        (allocation_pass, allocation_pass, allocation_pass),
+        "the ordinary step finishes the mark opened by the allocation without starting another"
     );
     {
         let host = low.host_context();
