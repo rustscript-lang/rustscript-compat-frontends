@@ -4697,9 +4697,8 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
             VmStatus::Yielded
         );
     }
-    // The accepted arm advanced a real pulse, so the one-allocation window
-    // resets; the issued table is what proves the commit.
-    assert_eq!(safepoint_progress(&mut accepted.vm), 0);
+    // The accepted arm advanced a real pulse but did not publish.
+    assert_eq!(safepoint_progress(&mut accepted.vm), 1);
     {
         let mut host = accepted.vm.host_context();
         assert!(
@@ -4783,7 +4782,7 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
         framed.vm.set_fuel(1);
         assert_eq!(framed.vm.run().unwrap(), VmStatus::Yielded);
     }
-    assert_eq!(safepoint_progress(&mut framed.vm), 0);
+    assert_eq!(safepoint_progress(&mut framed.vm), 1);
     let mut framed_refused = safepoint_pause(&fourteen, 2);
     {
         framed_refused.vm.set_fuel(16 * 8);
@@ -6349,8 +6348,8 @@ fn scheduler_auto_check_runs_only_on_the_sealed_safepoint() {
     assert!(saved_tail(&mut limited).is_none());
     assert_eq!(
         safepoint_progress(&mut limited),
-        0,
-        "the pulse ran, so the window cleared"
+        1,
+        "a marking pause keeps the allocation trigger armed"
     );
     assert!(
         heap::saved_mark_watch(&limited.host_context()).is_some_and(|watch| watch.phase != "done"),
@@ -7973,19 +7972,31 @@ fn scheduler_auto_pulse_budget_stops_mid_tail() {
     }
 }
 
+fn assert_issued_table_token(vm: &mut Vm, table: TableRef) {
+    let mut host = vm.host_context();
+    let raw = heap::with_heap(&mut host, |heap| heap.published_token(table)).unwrap();
+    let resource = host
+        .borrow_resource_with_key::<LuaTableResource>(
+            ResourceHandle::from_raw(raw).unwrap(),
+            &LuaTableResource::key(),
+        )
+        .unwrap();
+    assert_eq!(resource.table(), table);
+}
+
 #[test]
-fn scheduler_auto_pulse_skips_a_saved_mark() {
-    for (stepmul, phase, submissions) in [(1.0, "reset", 0), (2.0, "gray", 1)] {
-        let mut code = Code::default();
-        for local in 0..16u8 {
+fn scheduler_auto_pulse_resumes_a_saved_mark_with_current_roots_and_result() {
+    for (stepmul, phase, submissions) in [(1.0, "mode-init", 0), (4.0, "gray", 1)] {
+        let mut code = strong_and_weak_graph();
+        for local in 6..16 {
             code.table(local);
         }
-        for local in 0..15u8 {
+        for local in 6..15 {
             code.table_edge(local, Value::string("next"), local + 1);
         }
-        let step = code.step(Value::Float(0.0), &[0]);
+        let step = code.step(Value::Float(0.0), &[6]);
         code.ignore();
-        let allocation = code.safepoint(17, &[0]);
+        let allocation = code.safepoint(17, &[3, 1, 6]);
         code.edge(17, Value::Float(1.0), Value::Float(7.0));
         let (fuel, ip, alloc_ip) = (
             code.call_instructions[step],
@@ -8002,25 +8013,557 @@ fn scheduler_auto_pulse_skips_a_saved_mark() {
         let before = step_snapshot(&mut vm);
         assert_eq!(before.meter.ordinary_root_submissions, submissions);
         assert_eq!(before.stats.node_slots, 16);
-        assert_eq!(before.stats.edge_slots, 15);
+        assert_eq!(before.stats.edge_slots, 13);
+        let [child, orphan] = [2, 5].map(|local| table_local(&mut vm, local));
+        assert!(!heap::table_marked(&vm.host_context(), child));
+        assert!(weak_orphan_present(&mut vm));
         run_one_safepoint(&mut vm);
         let after = step_snapshot(&mut vm);
-        assert_eq!(after.mark, before.mark);
-        assert_eq!(after.meter, before.meter);
-        assert_eq!(after.record, before.record);
-        assert_eq!(after.resources, before.resources + 1);
         assert_eq!(after.stats.node_slots, 17);
-        assert_eq!(after.stats.collections, 0);
-        assert!(after.tail.is_none());
-        assert_eq!(safepoint_progress(&mut vm), 1);
         let result_value = vm.stack().last().unwrap().clone();
         let result = table_of_value(&mut vm, &result_value);
-        assert!(table_alive(&mut vm, result));
+        assert_ne!(
+            after.mark, before.mark,
+            "the committed allocation must advance the saved mark"
+        );
+        assert_eq!(after.meter.mark_passes, before.meter.mark_passes);
+        assert_eq!(after.meter.ordinary_root_submissions, submissions + 1);
+        assert_eq!(
+            after.meter.parked_root_batch_accepts,
+            before.meter.parked_root_batch_accepts + 4
+        );
+        assert_eq!(after.frame, before.frame);
+        assert_eq!(after.stats.collections, before.stats.collections);
+        assert_eq!(after.tail.unwrap().cursor, 0);
+        assert_eq!(safepoint_progress(&mut vm), 0);
+        assert!(!weak_orphan_present(&mut vm));
+        assert!(saved_tail_releases(&mut vm, orphan));
+        assert!(heap::table_marked(&vm.host_context(), child));
+        assert!(heap::table_marked(&vm.host_context(), result));
+        assert_issued_table_token(&mut vm, result);
         stage_one_run(&mut vm);
         assert_eq!(number_value(&mut vm, 17, 1.0), Value::Float(7.0));
         assert_eq!(table_local(&mut vm, 17), result);
-        assert_eq!(gc_apply(&mut vm, "collect", 0.0), Value::Float(0.0));
+        heap::finish_parked_tail(&mut vm.host_context()).unwrap();
+        assert!(table_alive(&mut vm, child));
+        assert!(!table_alive(&mut vm, orphan));
         assert_eq!(heap_stats(&mut vm).collections, 1);
+    }
+
+    // Both allocations submit in the same already-scanned ordinary round.
+    // The first packet's discoveries persist, but its packet must not replay.
+    let mut code = strong_and_weak_graph();
+    code.table(6);
+    let first = code.safepoint(7, &[1]);
+    let second = code.safepoint(8, &[3, 6]);
+    code.edge(8, Value::Float(1.0), Value::Float(7.0));
+    let first_ip = code.call_ips[first];
+    let second_ip = code.call_ips[second];
+    let fuel = code.call_instructions[first];
+    let mut vm = pause_before_final_call(code.program(true), fuel, first_ip);
+    let _ = stage_one_budget(&mut vm, 50);
+    assert!(scheduler_drained(&mut vm));
+    let before = step_snapshot(&mut vm);
+    gc_apply(&mut vm, "setstepmul", 1.0);
+    gc_apply(&mut vm, "restart", 0.0);
+    run_one_safepoint(&mut vm);
+    let first_value = vm.stack().last().unwrap().clone();
+    let first_result = table_of_value(&mut vm, &first_value);
+    let partial = step_snapshot(&mut vm);
+    assert_eq!(
+        partial.meter.ordinary_root_submissions,
+        before.meter.ordinary_root_submissions + 1
+    );
+    assert_eq!(
+        partial.meter.parked_root_batch_accepts,
+        before.meter.parked_root_batch_accepts + 2
+    );
+    assert!(partial.mark.is_some() && partial.tail.is_none());
+    assert_eq!(safepoint_progress(&mut vm), 1);
+    assert!(heap::table_marked(&vm.host_context(), first_result));
+
+    advance_to_fuel_ip(&mut vm, second_ip);
+    gc_apply(&mut vm, "setstepmul", 0.0);
+    gc_apply(&mut vm, "restart", 0.0);
+    run_one_safepoint(&mut vm);
+    let second_value = vm.stack().last().unwrap().clone();
+    let second_result = table_of_value(&mut vm, &second_value);
+    let published = step_snapshot(&mut vm);
+    assert_eq!(published.meter.mark_passes, before.meter.mark_passes);
+    assert_eq!(
+        published.meter.ordinary_root_submissions,
+        partial.meter.ordinary_root_submissions + 1
+    );
+    assert_eq!(
+        published.meter.parked_root_batch_accepts,
+        partial.meter.parked_root_batch_accepts + 3
+    );
+    assert_eq!(published.frame, before.frame);
+    assert_eq!(published.tail.unwrap().cursor, 0);
+    for table in [
+        table_local(&mut vm, 2),
+        table_local(&mut vm, 6),
+        first_result,
+        second_result,
+    ] {
+        assert!(heap::table_marked(&vm.host_context(), table));
+        assert_issued_table_token(&mut vm, table);
+    }
+    assert!(!weak_orphan_present(&mut vm));
+    stage_one_run(&mut vm);
+    assert_eq!(number_value(&mut vm, 8, 1.0), Value::Float(7.0));
+}
+
+#[test]
+fn scheduler_auto_pulse_serves_mark_trigger_only_after_publication() {
+    for resume in [false, true] {
+        let mut code = strong_and_weak_graph();
+        for local in 6..26 {
+            code.table(local);
+        }
+        let step = resume.then(|| {
+            let step = code.step(Value::Float(0.0), &[3]);
+            code.ignore();
+            step
+        });
+        let first = code.safepoint(26, &[3, 1]);
+        let second = code.safepoint(27, &[3, 6]);
+        let third = code.safepoint(28, &[3]);
+        let entry = step.unwrap_or(first);
+        let (fuel, ip) = (code.call_instructions[entry], code.call_ips[entry]);
+        let [first_ip, second_ip, third_ip] =
+            [first, second, third].map(|call| code.call_ips[call]);
+        let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+        gc_apply(&mut vm, "setstepmul", 1.0);
+        if resume {
+            advance_to_fuel_ip(&mut vm, first_ip);
+        }
+        gc_apply(&mut vm, "setpause", 50.0);
+        gc_apply(&mut vm, "restart", 0.0);
+        let before = step_snapshot(&mut vm);
+        assert_eq!(before.mark.is_some(), resume);
+        run_one_safepoint(&mut vm);
+        let paused = step_snapshot(&mut vm);
+        assert_eq!(paused.mark.as_ref().unwrap().phase, "mode-init");
+        let reset_work = |m: ScanMeter| {
+            m.node_slot_visits
+                + m.weak_mode_edge_checks
+                + m.weak_mode_bytes
+                + m.scratch.weak_modes_inited
+        };
+        assert_eq!(reset_work(paused.meter) - reset_work(before.meter), 10);
+        assert_eq!(
+            paused.meter.ordinary_root_submissions,
+            before.meter.ordinary_root_submissions
+        );
+        assert_eq!(paused.meter.token_closes, before.meter.token_closes);
+        assert!(paused.tail.is_none() && weak_orphan_present(&mut vm));
+        assert_eq!(paused.stats.collections, before.stats.collections);
+        assert_eq!(safepoint_progress(&mut vm), 1);
+        assert!(paused.record.threshold > paused.record.logical_total);
+
+        // An armed trigger does not bypass the threshold. This allocation
+        // commits but its different packet and result are never submitted.
+        advance_to_fuel_ip(&mut vm, second_ip);
+        run_one_safepoint(&mut vm);
+        let skipped = step_snapshot(&mut vm);
+        assert_eq!(skipped.mark, paused.mark);
+        assert_eq!(skipped.meter, paused.meter);
+        assert_eq!(skipped.record, paused.record);
+        assert_eq!(safepoint_progress(&mut vm), 2);
+
+        advance_to_fuel_ip(&mut vm, third_ip);
+        gc_apply(&mut vm, "setstepmul", 0.0);
+        gc_apply(&mut vm, "restart", 0.0);
+        let [omitted_first, omitted_second] = [26, 27].map(|local| table_local(&mut vm, local));
+        run_one_safepoint(&mut vm);
+        let value = vm.stack().last().unwrap().clone();
+        let result = table_of_value(&mut vm, &value);
+        let published = step_snapshot(&mut vm);
+        assert_eq!(published.meter.mark_passes, paused.meter.mark_passes);
+        assert_eq!(
+            published.meter.ordinary_root_submissions,
+            paused.meter.ordinary_root_submissions + 1
+        );
+        assert_eq!(
+            published.meter.parked_root_batch_accepts,
+            paused.meter.parked_root_batch_accepts + 2
+        );
+        assert_eq!(
+            published.meter.weak_values_cleared,
+            before.meter.weak_values_cleared + 2
+        );
+        assert_eq!(published.stats.collections, before.stats.collections);
+        assert_eq!(published.tail.unwrap().cursor, 0);
+        assert!(
+            saved_tail_releases(&mut vm, omitted_first)
+                && saved_tail_releases(&mut vm, omitted_second)
+        );
+        assert!(heap::table_marked(&vm.host_context(), result));
+        assert_eq!(safepoint_progress(&mut vm), 0);
+        heap::finish_parked_tail(&mut vm.host_context()).unwrap();
+        let finished = step_snapshot(&mut vm);
+        assert_eq!(finished.stats.collections, before.stats.collections + 1);
+        assert_eq!(
+            finished.meter.weak_values_cleared,
+            published.meter.weak_values_cleared
+        );
+        assert_eq!(safepoint_progress(&mut vm), 0);
+    }
+}
+
+#[test]
+fn scheduler_auto_saved_mark_guards_leave_mark_and_trigger_unchanged() {
+    for guard in [
+        "not due",
+        "stopped",
+        "bracket",
+        "disabled",
+        "private",
+        "slots",
+        "edges",
+        "first write",
+    ] {
+        let mut code = strong_and_weak_graph();
+        let step = (guard != "private").then(|| {
+            let step = code.step(Value::Float(0.0), &[3]);
+            code.ignore();
+            step
+        });
+        let allocation = code.safepoint(7, &[3]);
+        code.edge(7, Value::Float(1.0), Value::Float(7.0));
+        let private = matches!(guard, "private" | "disabled");
+        let entry = step.unwrap_or(allocation);
+        let (fuel, ip) = (code.call_instructions[entry], code.call_ips[entry]);
+        let alloc_ip = code.call_ips[allocation];
+        // A Disabled step returns without opening an ordinary mark.
+        let mut vm = pause_before_call(
+            code.program(true),
+            fuel,
+            ip,
+            if guard == "disabled" {
+                Collection::Disabled
+            } else {
+                Collection::Enabled
+            },
+        );
+        gc_apply(&mut vm, "setstepmul", 1.0);
+        if vm.ip() != alloc_ip {
+            advance_to_fuel_ip(&mut vm, alloc_ip);
+        }
+        if private {
+            heap::open_fixed_step(&mut vm.host_context()).unwrap();
+        }
+        match guard {
+            "not due" => {
+                gc_apply(&mut vm, "restart", -1.0);
+            }
+            "stopped" => {
+                gc_apply(&mut vm, "stop", 0.0);
+            }
+            "bracket" => {
+                heap::scheduler_enter_finalizer(&mut vm.host_context()).unwrap();
+                gc_apply(&mut vm, "restart", 0.0);
+            }
+            _ => {
+                gc_apply(&mut vm, "restart", 0.0);
+            }
+        }
+        let edge_owner = matches!(guard, "edges" | "first write").then(|| table_local(&mut vm, 3));
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            if guard == "slots" {
+                while heap.stats().node_slots < 32 {
+                    heap.alloc()?;
+                }
+            }
+            if let Some(owner) = edge_owner {
+                let bound = if guard == "edges" {
+                    33
+                } else {
+                    heap.limits_for_test().edges
+                };
+                for key in 4..bound {
+                    heap.set_number_scalar(owner, f64::from(key), Value::Float(7.0))?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = step_snapshot(&mut vm);
+        assert!(before.mark.is_some(), "{guard}");
+        let pending = safepoint_progress(&mut vm);
+        run_one_safepoint(&mut vm);
+        let after = step_snapshot(&mut vm);
+        assert_eq!(after.mark, before.mark, "{guard}");
+        assert_eq!(after.meter, before.meter, "{guard}");
+        assert_eq!(after.record, before.record, "{guard}");
+        assert_eq!(after.frame, before.frame, "{guard}");
+        assert_eq!(after.resources, before.resources + 1, "{guard}");
+        assert_eq!(
+            after.stats.live_nodes,
+            before.stats.live_nodes + 1,
+            "{guard}"
+        );
+        assert_eq!(after.stats.collections, before.stats.collections, "{guard}");
+        assert_eq!(
+            safepoint_progress(&mut vm),
+            pending + u64::from(guard != "disabled"),
+            "{guard}"
+        );
+        assert!(weak_orphan_present(&mut vm));
+        let value = vm.stack().last().unwrap().clone();
+        let result = table_of_value(&mut vm, &value);
+        assert_issued_table_token(&mut vm, result);
+    }
+}
+
+#[test]
+fn scheduler_auto_saved_mark_refuses_root_overflow_before_commit() {
+    for width in [0u32, 2] {
+        for overflow in [false, true] {
+            let mut code = Code::default();
+            for local in 0..16 {
+                code.table(local);
+            }
+            let step = code.step(Value::Float(0.0), &[]);
+            code.ignore();
+            let packet: Vec<_> = (0..(15 - width as u8 + u8::from(overflow))).collect();
+            let allocation = code.safepoint(16, &packet);
+            code.edge(16, Value::Float(1.0), Value::Float(7.0));
+            let (fuel, ip) = (code.call_instructions[step], code.call_ips[step]);
+            let alloc_ip = code.call_ips[allocation];
+            let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+            if width > 0 {
+                root_graph(&mut vm, &[], width);
+            }
+            gc_apply(&mut vm, "setstepmul", 1.0);
+            advance_to_fuel_ip(&mut vm, alloc_ip);
+            gc_apply(&mut vm, "setstepmul", 0.0);
+            gc_apply(&mut vm, "restart", 0.0);
+            let before = step_snapshot(&mut vm);
+            assert!(before.mark.is_some());
+            let pending = safepoint_progress(&mut vm);
+            if overflow {
+                vm.set_fuel(1_000);
+                assert_host_error(&mut vm, "root capacity");
+                assert_eq!(step_snapshot(&mut vm), before);
+                assert_eq!(safepoint_progress(&mut vm), pending);
+            } else {
+                run_one_safepoint(&mut vm);
+                let after = step_snapshot(&mut vm);
+                assert_eq!(
+                    after.resources,
+                    before.resources + 1 - after.tail.map_or(0, |tail| tail.dead_len)
+                );
+                assert_eq!(after.frame, before.frame);
+                assert_eq!(
+                    after.meter.ordinary_root_submissions,
+                    before.meter.ordinary_root_submissions + 1
+                );
+                assert_eq!(
+                    after.meter.parked_root_batch_accepts,
+                    before.meter.parked_root_batch_accepts + packet.len() as u64 + 1
+                );
+                assert_eq!(safepoint_progress(&mut vm), 0);
+                stage_one_run(&mut vm);
+                assert_eq!(number_value(&mut vm, 16, 1.0), Value::Float(7.0));
+            }
+        }
+    }
+}
+
+#[test]
+fn scheduler_auto_saved_mark_close_failure_keeps_committed_allocation() {
+    let mut control = None;
+    for fault in [false, true] {
+        let mut code = Code::default();
+        for local in 0..6 {
+            code.table(local);
+        }
+        code.table_edge(0, Value::Float(1.0), 2);
+        let allocation = code.safepoint(6, &[]);
+        code.edge(6, Value::Float(1.0), Value::Float(7.0));
+        let (fuel, ip) = (
+            code.call_instructions[allocation],
+            code.call_ips[allocation],
+        );
+        let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+        let [owner, meta, prefix, failing, suffix] =
+            [0, 1, 2, 3, 4].map(|local| table_local(&mut vm, local));
+        root_graph(&mut vm, &[owner], 1);
+        let foreign = vm.host_context().push_resource(QuotaFill).unwrap().handle();
+        let (prefix_token, suffix_token) = heap::with_heap(&mut vm.host_context(), |heap| {
+            heap.set_metatable(owner, Some(meta))?;
+            heap.set_mode_scalar(meta, Value::string("v"))?;
+            heap.unbind_token(failing)?;
+            heap.bind_token(failing, foreign.raw())?;
+            Ok((heap.published_token(prefix)?, heap.published_token(suffix)?))
+        })
+        .unwrap();
+        let _ = stage_one_budget(&mut vm, 50);
+        assert!(scheduler_drained(&mut vm));
+        assert!(!heap::table_marked(&vm.host_context(), prefix));
+        gc_apply(&mut vm, "setstepmul", 0.0);
+        if !fault {
+            heap::scheduler_enter_finalizer(&mut vm.host_context()).unwrap();
+        }
+        gc_apply(&mut vm, "restart", 0.0);
+        let before = step_snapshot(&mut vm);
+        let dest = vm.locals()[6].clone();
+        let pending = safepoint_progress(&mut vm);
+        let original = vm
+            .host_context()
+            .close_resource::<LuaTableResource>(foreign, vm::ResourceCloseReason::Requested)
+            .unwrap_err();
+        if fault {
+            let expected =
+                HeapError::SafepointPulseFailed(HeapError::Scope(original.to_string()).to_string());
+            vm.set_fuel(1_000);
+            assert_host_error(&mut vm, &expected.to_string());
+            assert_eq!(
+                vm.locals()[6],
+                dest,
+                "a VM error does not assign the result local"
+            );
+        } else {
+            run_one_safepoint(&mut vm);
+        }
+        let after = step_snapshot(&mut vm);
+        assert_eq!(after.stats.node_slots, before.stats.node_slots + 1);
+        assert_eq!(after.stats.live_nodes, before.stats.live_nodes + 1);
+        assert_eq!(after.stats.collections, before.stats.collections);
+        assert_eq!(after.frame, before.frame);
+        assert_eq!(
+            after.meter.weak_values_cleared,
+            before.meter.weak_values_cleared
+        );
+        assert_eq!(safepoint_progress(&mut vm), pending + 1);
+        assert_eq!(heap::live_tables(&vm.host_context()).len(), 7);
+        let result = *heap::live_tables(&vm.host_context()).last().unwrap();
+        assert_eq!(result.slot(), before.stats.node_slots);
+        assert_issued_table_token(&mut vm, result);
+        let retained = number_value(&mut vm, 0, 1.0);
+        assert_eq!(table_of_value(&mut vm, &retained), prefix);
+        if !fault {
+            control = Some((after.record, after.accounting));
+            continue;
+        }
+        assert_eq!(Some((after.record, after.accounting)), control);
+        assert!(after.mark.is_none() && after.tail.is_none());
+        assert_eq!(after.meter.token_closes, before.meter.token_closes + 2);
+        assert_eq!(
+            after.resources, before.resources,
+            "the allocation and one close offset"
+        );
+        let mut host = vm.host_context();
+        assert!(
+            host.borrow_resource_with_key::<LuaTableResource>(
+                ResourceHandle::from_raw(prefix_token).unwrap(),
+                &LuaTableResource::key()
+            )
+            .is_err()
+        );
+        heap::with_heap(&mut host, |heap| {
+            assert!(heap.alive(prefix) && heap.published_token(prefix).is_err());
+            assert_eq!(heap.published_token(failing)?, foreign.raw());
+            assert_eq!(heap.published_token(suffix)?, suffix_token);
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn scheduler_auto_parked_tail_controls_preserve_admission_and_settlement() {
+    for (stopped, collection) in [
+        (true, Collection::Enabled),
+        (false, Collection::Disabled),
+        (false, Collection::Enabled),
+    ] {
+        let mut code = strong_and_weak_graph();
+        let allocation = code.safepoint(6, &[3]);
+        code.edge(6, Value::Float(1.0), Value::Float(7.0));
+        let (fuel, ip) = (
+            code.call_instructions[allocation],
+            code.call_ips[allocation],
+        );
+        let mut vm = pause_before_call(code.program(true), fuel, ip, collection);
+        let weak = table_local(&mut vm, 3);
+        root_graph(&mut vm, &[weak], 1);
+        let _ = stage_one_budget(&mut vm, 50);
+        assert!(scheduler_drained(&mut vm));
+        let bound = close_bound(&mut vm);
+        let _ = stage_one_budget(&mut vm, bound);
+        gc_apply(&mut vm, "setstepmul", 0.0);
+        gc_apply(&mut vm, if stopped { "stop" } else { "restart" }, 0.0);
+        let before = step_snapshot(&mut vm);
+        assert_eq!(before.tail.unwrap().phase, SavedTailPhase::Release);
+        let pending = safepoint_progress(&mut vm);
+        run_one_safepoint(&mut vm);
+        let after = step_snapshot(&mut vm);
+        let finished = !stopped && matches!(collection, Collection::Enabled);
+        assert_eq!(
+            after.stats.collections,
+            before.stats.collections + u32::from(finished)
+        );
+        assert_eq!(after.frame, before.frame);
+        assert!(after.mark.is_none());
+        if finished {
+            assert!(after.tail.is_none());
+            assert!(after.record.estimate > 0);
+            assert_eq!(
+                after.record.threshold,
+                (after.record.estimate / 100) * u64::from(after.record.pause)
+            );
+            assert_eq!(after.record.debt, 0);
+            assert_eq!(safepoint_progress(&mut vm), 0);
+        } else {
+            assert_eq!(after.tail, before.tail);
+            assert_eq!(after.record, before.record);
+            assert_eq!(after.meter, before.meter);
+            assert_eq!(safepoint_progress(&mut vm), pending + u64::from(stopped));
+        }
+        assert_eq!(after.meter.mark_passes, before.meter.mark_passes);
+        assert_eq!(
+            after.meter.ordinary_root_submissions,
+            before.meter.ordinary_root_submissions
+        );
+        assert_eq!(
+            after.meter.weak_values_cleared,
+            before.meter.weak_values_cleared
+        );
+        stage_one_run(&mut vm);
+        assert_eq!(number_value(&mut vm, 6, 1.0), Value::Float(7.0));
+    }
+
+    for overflow in [false, true] {
+        let mut code = Code::default();
+        for local in 0..16 {
+            code.table(local);
+        }
+        for local in 0..15 {
+            code.table_edge(local, Value::string("next"), local + 1);
+        }
+        // The finalizer retains table 0 and its entire strong chain.
+        // All sixteen carriers pass packet validation, but only fifteen
+        // leave room for the result.
+        let packet: Vec<_> = (0..(15 + u8::from(overflow))).collect();
+        code.safepoint(16, &packet);
+        let (mut vm, _) = park_private_finalizer_tail(code);
+        let before = step_snapshot(&mut vm);
+        let pending = safepoint_progress(&mut vm);
+        vm.set_fuel(1_000);
+        let sweep_pending = HeapError::SweepPending.to_string();
+        assert_host_error(
+            &mut vm,
+            if overflow {
+                "root capacity"
+            } else {
+                &sweep_pending
+            },
+        );
+        assert_eq!(step_snapshot(&mut vm), before);
+        assert_eq!(safepoint_progress(&mut vm), pending);
     }
 }
 
@@ -10196,8 +10739,8 @@ fn allocation_safepoint_respects_the_exact_occupied_edge_limit() {
             assert!(saved_mark.is_some(), "the budget leaves a partial mark");
             assert_eq!(
                 safepoint_progress(&mut vm),
-                0,
-                "the pulse serves the allocation"
+                1,
+                "a marking pause leaves the allocation pending"
             );
         } else {
             assert_eq!(meter, ScanMeter::default(), "33 records prevent all work");

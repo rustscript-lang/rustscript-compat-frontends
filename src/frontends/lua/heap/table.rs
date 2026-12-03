@@ -4633,8 +4633,8 @@ impl LuaHeap {
         self.safepoint_committed = self.safepoint_committed.saturating_add(1);
     }
 
-    /// Clears the pending trigger after eligible mark progress or completion
-    /// of a parked tail. A tail that only advanced and paused keeps it armed.
+    /// Clears the pending trigger after mark publication or cycle completion.
+    /// A mark or tail that only advanced and paused keeps it armed.
     pub(crate) fn note_safepoint_served(&mut self) {
         self.safepoint_committed = 0;
     }

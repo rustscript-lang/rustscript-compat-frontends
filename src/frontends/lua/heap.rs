@@ -864,11 +864,11 @@ pub(crate) fn scheduler_restore_finalizer(host: &mut HostContext) -> bool {
 /// after that commit and only when due. Admission over an ordinary parked
 /// tail does not depend on the pulse; a due pulse continues the tail with
 /// one scheduler allowance and no root packet. Private finalizer tails
-/// refuse before allocation. The marking path still needs the small-graph
-/// preflight and room for the following numeric write;
-/// a saved mark remains ineligible. Pulse errors after commit are
-/// reported as [`HeapError::SafepointPulseFailed`] and never roll the table,
-/// its token, or any already-published weak edge back.
+/// refuse before allocation. Fresh and saved ordinary marks use the same
+/// small-graph preflight and require room for the following numeric write.
+/// A close failure restores scheduler accounting to the post-commit state
+/// and is reported as [`HeapError::SafepointPulseFailed`]; it does not undo
+/// the allocation or any successful token closes.
 #[cfg(test)]
 pub(crate) fn publish_at_allocation_safepoint(
     host: &mut HostContext,
@@ -938,25 +938,21 @@ fn pulse_allocation_mark(
     table: TableRef,
     lim: u64,
 ) -> Result<bool, HeapError> {
-    // Saved ordinary and private marks belong to their explicit drivers.
-    // A skipped pulse does not service the pending allocation trigger.
-    let eligible = with_heap(host, |heap| {
-        Ok(!heap.has_saved_mark() && heap.safepoint_pulse_preflight().is_ok())
-    })?;
-    if !eligible {
+    // Only a bound packet can drive an ordinary mark. A private mark keeps
+    // its own close authority and must not be advanced here.
+    if roots.require_exact().is_err()
+        || !with_heap(host, |heap| {
+            Ok(!heap.has_private_mark() && heap.safepoint_pulse_preflight().is_ok())
+        })?
+    {
         return Ok(false);
     }
-    // The issued result joins the live root packet for this marking pulse.
-    Ok(
-        match scheduler_run_with_roots(host, lim, roots, Some(table), false, true)? {
-            SchedulerPulse::Completed(_) | SchedulerPulse::Published { .. } => true,
-            SchedulerPulse::Paused { progressed, .. } => progressed,
-            SchedulerPulse::CleanupOnly { .. }
-            | SchedulerPulse::Stopped
-            | SchedulerPulse::NotDue
-            | SchedulerPulse::TailPending => false,
-        },
-    )
+    // Checkpoint after commitment; submit the issued result after the caller
+    // packet with this pulse's single allowance, stopping at publication.
+    Ok(matches!(
+        scheduler_run_with_roots(host, lim, roots, Some(table), false, true)?,
+        SchedulerPulse::Completed(_) | SchedulerPulse::Published { .. }
+    ))
 }
 
 pub(super) fn publish_table(host: &mut HostContext) -> Result<(TableRef, i64), HeapError> {
