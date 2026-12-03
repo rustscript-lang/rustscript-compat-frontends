@@ -719,6 +719,18 @@ impl<'a> Emitter<'a> {
                         .push(bind(ignored, None, write, self.line(span)?));
                     self.instructions += 1;
                 }
+                if let UserdataExit::Finalizer(_, install) = exit
+                    && let Some(option) = &install.run_control
+                {
+                    let line = self.line(option.span())?;
+                    let expr = self.emit_expr(option)?;
+                    let discarded = self
+                        .builder
+                        .alloc_local_named("__finalizer_run_control_result")
+                        .map_err(|e| EmitError::Builder(e.message))?;
+                    self.stmts.push(bind(discarded, None, expr, line));
+                    self.instructions += 1;
+                }
                 // The source error is an ordinary typed return. Faults in the
                 // setup or identity assertion are never converted to Results.
                 (
