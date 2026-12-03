@@ -5373,6 +5373,214 @@ fn run_one_safepoint(vm: &mut Vm) {
 }
 
 #[test]
+fn scheduler_gc_numeric_string_data_matches_oracle() {
+    let mut vm = safepoint_pause(&[0], 0).vm;
+    let mut check = |name: &str, text: Option<&str>, expected: Option<i32>| {
+        let before = step_snapshot(&mut vm);
+        let result = gc_option(
+            &mut vm,
+            Some(Value::string("setpause")),
+            text.map(Value::string),
+        );
+        match expected {
+            Some(_) => assert_eq!(
+                result.unwrap_or_else(|err| panic!("{name}: {err}")),
+                Value::Float(200.0),
+                "{name}"
+            ),
+            None => {
+                let err = result.expect_err(name).to_string();
+                assert!(
+                    err.contains(
+                        "bad argument #2 to 'collectgarbage' (number expected, got string)"
+                    ),
+                    "{name}: {err}"
+                );
+                assert_eq!(step_snapshot(&mut vm), before, "{name}");
+            }
+        }
+        assert_eq!(
+            gc_apply(&mut vm, "setpause", 200.0),
+            Value::Float(f64::from(expected.unwrap_or(200))),
+            "{name}"
+        );
+    };
+
+    // Readbacks from the locked LuaJIT x86-64, JIT-off oracle. None denotes
+    // a refusal in the result column and omission in the input column.
+    const MIN: Option<i32> = Some(i32::MIN);
+    check("absent", None, Some(0));
+    for (name, text, expected) in [
+        ("decimal", "16", Some(16)),
+        ("decimal-fraction", "16.75", Some(16)),
+        ("negative-fraction", "-16.75", Some(-16)),
+        ("decimal-exp", "1.6e1", Some(16)),
+        ("ascii-space", " \t+16\r\n", Some(16)),
+        ("hex", "0x10", Some(16)),
+        ("signed-hex", "-0X10", Some(-16)),
+        ("hex-exp", "0x1p4", Some(16)),
+        ("hex-fraction", "0x1.08p4", Some(16)),
+        ("binary", "0b10000", Some(16)),
+        ("uint-suffix", "16ULL", None),
+        ("non-ascii-space", "\u{a0}16\u{a0}", None),
+        ("nan", "NaN", MIN),
+        ("infinity", "inf", MIN),
+        ("signed-infinity", "+inf", MIN),
+        ("overflow", "1e309", MIN),
+        ("i32-overflow", "2147483648", MIN),
+        ("empty", "", None),
+        ("trailing", "16junk", None),
+        // 17 integer-conversion boundaries.
+        ("vt-ff", "\x0b16\x0c", Some(16)),
+        ("nul", "16\0", None),
+        ("underscore", "1_6", None),
+        (
+            "bin64",
+            "0b1000000000000000000000000000000000000000000000000000000000000000",
+            MIN,
+        ),
+        (
+            "bin65",
+            "0b10000000000000000000000000000000000000000000000000000000000000000",
+            None,
+        ),
+        (
+            "bin-padding",
+            "0b000000000000000000000000000000000000000000000000000000000000000001",
+            Some(1),
+        ),
+        ("bin-not-binary", "0b102", None),
+        ("dec-exp-last", "1e1048575", MIN),
+        ("dec-exp-refuse", "1e1048576", None),
+        ("hex-exp-last", "0x1p1048575", MIN),
+        ("hex-exp-refuse", "0x1p1048576", None),
+        ("hex-below-tie", "0x1.fffffffffffff7", Some(1)),
+        ("hex-tie", "0x1.fffffffffffff8", Some(2)),
+        ("i32-max-fraction", "2147483647.9", Some(i32::MAX)),
+        ("i32-outside", "2147483648", MIN),
+        ("signed-nan", "-nAn", MIN),
+        ("internal-space", "+ 16", None),
+    ] {
+        check(name, Some(text), expected);
+    }
+    // 27 grammar and rounding boundaries, including generated long inputs.
+    for (text, expected) in [
+        ("InFiNiTy", MIN),
+        ("-inf", MIN),
+        ("+nan", MIN),
+        ("+0X10", Some(16)),
+        ("-0B10000", Some(-16)),
+        ("0X1P4", Some(16)),
+        (".5", Some(0)),
+        ("5.", Some(5)),
+        ("0x.8", Some(0)),
+        ("0x1.", Some(1)),
+        ("2147483646.9999999999999999", Some(i32::MAX)),
+        ("-2147483647.9", Some(-2147483647)),
+        ("-2147483649", MIN),
+    ] {
+        check(text, Some(text), expected);
+    }
+    for prefix in ["1e", "0x1p"] {
+        for (suffix, expected) in [
+            ("+1048575", MIN),
+            ("+1048576", None),
+            ("-1048575", Some(0)),
+            ("-1048576", None),
+        ] {
+            let text = format!("{prefix}{suffix}");
+            check(&text, Some(&text), expected);
+        }
+    }
+    for prefix in ["0.", "0x0."] {
+        for (zeros, expected) in [(1_048_574, Some(0)), (1_048_575, None)] {
+            check(
+                &format!("{prefix}zeroes-{zeros}"),
+                Some(&format!("{prefix}{}1", "0".repeat(zeros))),
+                expected,
+            );
+        }
+        check(
+            &format!("{prefix}trailing-zeroes"),
+            Some(&format!("{prefix}1{}", "0".repeat(1_048_576))),
+            Some(0),
+        );
+    }
+    for text in [
+        "+", "0x", "0b", ".", "0x.p1", "0b1.0", "0b1e1", "1e+", "1..0", "0x1p-", "++1",
+    ] {
+        check(text, Some(text), None);
+    }
+    for text in ["1e+00000000000", "0X1P-00000000000"] {
+        check(text, Some(text), Some(1));
+    }
+    // An in-range explicit exponent can cancel a distant decimal point.
+    // Parsing the whole spelling directly with Rust saturates this exponent.
+    for text in [
+        format!("0.{}1e1048575", "0".repeat(1_048_574)),
+        format!("1{}e-1048575", "0".repeat(1_048_575)),
+    ] {
+        check("large decimal exponent cancellation", Some(&text), Some(1));
+    }
+
+    assert_eq!(
+        gc_option(
+            &mut vm,
+            Some(Value::string("setstepmul")),
+            Some(Value::string("0x20"))
+        )
+        .unwrap(),
+        Value::Float(200.0)
+    );
+    assert_eq!(gc_apply(&mut vm, "setstepmul", 200.0), Value::Float(32.0));
+    let before = step_snapshot(&mut vm);
+    for data in [
+        Value::Bool(true),
+        Value::array(Vec::new()),
+        Value::map(Default::default()),
+        Value::bytes(b"16".to_vec()),
+        Value::string("junk"),
+    ] {
+        let err = gc_option(&mut vm, Some(Value::string("stop")), Some(data))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bad argument #2"), "{err}");
+        assert_eq!(step_snapshot(&mut vm), before);
+    }
+    let err = gc_option(
+        &mut vm,
+        Some(Value::string("bogus")),
+        Some(Value::string("junk")),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("bad argument #1") && err.contains("invalid option 'bogus'"),
+        "{err}"
+    );
+    assert_eq!(step_snapshot(&mut vm), before);
+
+    for valid in [true, false] {
+        let mut code = Code::default();
+        code.constant(Value::string("junk"));
+        let expected = if valid {
+            code.roots(&[]);
+            "bad argument #2 to 'collectgarbage' (number expected, got string)"
+        } else {
+            code.constant(Value::Null);
+            "collection requires a packed root set"
+        };
+        code.step_call(true);
+        let (fuel, ip) = final_call_pause(&code);
+        let mut vm = pause_before_call(code.program(true), fuel, ip, Collection::Enabled);
+        let before = step_snapshot(&mut vm);
+        vm.set_fuel(1_000);
+        assert_host_error(&mut vm, expected);
+        assert_eq!(step_snapshot(&mut vm), before);
+    }
+}
+
+#[test]
 fn scheduler_options_report_upstream_returns_and_defaults() {
     // Fixture bounds: physical slots, edge records, Core resources, packet
     // width. The graph is far inside the 4096-node / 8192-edge production cap.

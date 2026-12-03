@@ -59,6 +59,35 @@ fn assert_refusal(source: &str, check: impl FnOnce(&PlanError)) {
     assert_eq!(error.phase, Phase::Plan, "{error}");
 }
 
+#[test]
+fn strict_gc_numeric_string_draft_is_validated_against_source() {
+    // Escapes make the token text differ from the decoded AST bytes.
+    let source = "do\n collectgarbage('setpause', '\\x31\\x36')\nend\n";
+    let unit = analyzed(source);
+    let token = "'\\x31\\x36'";
+    let start = span_of(source, token);
+    let expect_span = (start, start + token.len() as u32);
+    for text in ["16", "bad", "0x10"] {
+        let draft = plan::plan(&unit, &catalog(), profile()).expect("numeric string plans");
+        let changed = plan::corrupt_draft(draft, plan::DraftCorruption::GcDataString(text));
+        let result = plan::validate_plan(&unit, &catalog(), profile(), changed);
+        if text == "16" {
+            result.expect("the same decoded bytes still seal");
+        } else {
+            let error = result.expect_err("changed literal must not seal");
+            assert_eq!(error.phase, Phase::Validate);
+            assert_eq!((error.span.start, error.span.end), expect_span, "{error}");
+            if text == "bad" {
+                assert_eq!(error.kind, PlanErrorKind::UnsupportedCall {
+                    shape: "collectgarbage data requires a numeric string",
+                });
+            } else {
+                assert!(matches!(error.kind, PlanErrorKind::ShapeMismatch { .. }), "{error}");
+            }
+        }
+    }
+}
+
 fn span_of(source: &str, needle: &str) -> u32 {
     u32::try_from(
         source

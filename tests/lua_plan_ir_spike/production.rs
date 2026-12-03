@@ -3728,6 +3728,164 @@ fn strict_scheduler_source_options_reach_the_same_engine() {
     assert_eq!(untouched.stack(), &[Value::Float(9.0)]);
 }
 
+#[test]
+fn strict_gc_numeric_strings_are_forwarded_to_the_existing_scheduler() {
+    use crate::{heap, host_owner};
+    use vm::{HostTypeSchema, Value, VmStatus};
+
+    fn run(source: &str) -> vm::Vm {
+        let program = super::compile_source(source);
+        let mut vm = vm::Vm::new(program);
+        let mut registry = vm::HostFunctionRegistry::empty();
+        host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        host_owner::install(&mut vm, host_owner::Collection::Enabled).unwrap();
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted, "{source}");
+        assert_eq!(vm.stack(), &[Value::Float(9.0)]);
+        vm
+    }
+
+    fn scheduler(vm: &mut vm::Vm) -> heap::SchedulerState {
+        heap::with_heap(&mut vm.host_context(), |heap| Ok(heap.scheduler_state())).unwrap()
+    }
+
+    fn schema(program: &vm::Program, name: &str) -> vm::HostImportSchema {
+        program.host_import_schemas()[super::import_index(program, name)]
+            .clone()
+            .unwrap()
+    }
+
+    let prefix = "local t = {}\n";
+    let stopped =
+        format!("{prefix}do\n do\n collectgarbage('stop', '0x10')\n end\nend\nreturn 9.0\n");
+    assert_eq!(scheduler(&mut run(&stopped)).threshold, heap::LJ_MAX_MEM);
+    let settings = format!(
+        "{prefix}collectgarbage('stop', '0x10')\n\
+        collectgarbage('restart', '-1')\ncollectgarbage('isrunning', '0b1')\n\
+        collectgarbage('setpause', ' 0x190 ')\ncollectgarbage('setstepmul', '0b100000')\nreturn 9.0\n"
+    );
+    let mut vm = run(&settings);
+    let state = scheduler(&mut vm);
+    assert_eq!(state.threshold, (state.logical_total / 100) * 200);
+    assert_ne!(state.threshold, state.logical_total, "the signed -1 path");
+    assert_eq!(state.pause, 400);
+    assert_eq!(state.stepmul, 32);
+    for text in ["0x10", "-1", "0b1", " 0x190 ", "0b100000"] {
+        assert!(
+            vm.program().constants.contains(&Value::string(text)),
+            "missing {text:?}"
+        );
+    }
+    let option_schema = schema(vm.program(), host_owner::GC_OPTION);
+    assert_eq!(option_schema.params[1].name, "data");
+    assert_eq!(option_schema.params[1].schema, HostTypeSchema::Unknown);
+    let numeric = super::compile_source(&format!(
+        "{prefix}collectgarbage('setpause', 400)\nreturn 9.0\n"
+    ));
+    assert_eq!(option_schema, schema(&numeric, host_owner::GC_OPTION));
+
+    // The strong root is distinct from the weak owner and is the only path
+    // to its scoped child. The orphan expires independently of that child.
+    fn graph(operand: &str, stepmul: u32) -> String {
+        format!(
+            "local root = {{}}\ndo\n local child = {{}}\n root[2] = child\nend\n\
+            local weak = {{}}\nlocal mode = {{}}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\n\
+            do\n local orphan = {{}}\n weak[1] = orphan\nend\n\
+            collectgarbage('stop')\ncollectgarbage('setstepmul', {stepmul})\n\
+            collectgarbage('step', {operand})\nreturn 9.0\n"
+        )
+    }
+
+    let string_source = graph("'0x190'", 200);
+    let plan = super::planned(&string_source);
+    let step_site = plan
+        .sites()
+        .iter()
+        .find(|site| site.decision.op() == super::BuiltinOp::CollectGarbageStep)
+        .unwrap();
+    let roots: Vec<_> = step_site
+        .roots
+        .iter()
+        .map(|id| plan.bindings()[*id].name.as_str())
+        .collect();
+    assert_eq!(
+        roots,
+        ["root", "weak", "mode"],
+        "neither scoped value is a root"
+    );
+    let mut string_vm = run(&string_source);
+    let mut number_vm = run(&graph("400", 200));
+    assert_eq!(
+        schema(string_vm.program(), host_owner::GC_STEP),
+        schema(number_vm.program(), host_owner::GC_STEP)
+    );
+    assert_eq!(
+        schema(string_vm.program(), host_owner::GC_STEP).params[0].schema,
+        HostTypeSchema::Unknown
+    );
+    assert!(
+        string_vm
+            .program()
+            .constants
+            .contains(&Value::string("0x190"))
+    );
+    fn observe(vm: &mut vm::Vm) -> (heap::SchedulerState, u32, bool, bool) {
+        let state = scheduler(vm);
+        let mut host = vm.host_context();
+        let collections = heap::stats(&mut host).unwrap().collections;
+        let live = heap::live_tables(&host);
+        let present = |key| {
+            live.iter().any(|table| {
+                heap::number_edge_watch(&host, *table, key).is_some_and(|watch| {
+                    watch
+                        .value_slot
+                        .is_some_and(|slot| live.iter().any(|table| table.slot() == slot))
+                })
+            })
+        };
+        (state, collections, present(1.0), present(2.0))
+    }
+    let string = observe(&mut string_vm);
+    assert_eq!(string, observe(&mut number_vm));
+    assert_eq!((string.1, string.2, string.3), (1, false, true));
+    // Completion resets the threshold and debt regardless of data. Limit the
+    // same graph's pulse to expose the allowance before that reset.
+    let limited = observe(&mut run(&graph("'0x190'", 1)));
+    assert_eq!(limited, observe(&mut run(&graph("400", 1))));
+    assert_eq!((limited.1, limited.2, limited.3), (0, true, true));
+    let zero = observe(&mut run(&graph("0", 1)));
+    assert_eq!((zero.1, zero.2, zero.3), (0, true, true));
+    assert_ne!(limited.0, zero.0, "nonzero data must not become zero");
+
+    for call in [
+        "collectgarbage('collect', '1')",
+        "collectgarbage('count', '1')",
+        "return collectgarbage('setpause', '1')",
+        "collectgarbage('restart', -1)",
+        "local n = '1'; collectgarbage('step', n)",
+    ] {
+        let source = format!("{prefix}{call}\n");
+        assert_eq!(
+            super::plan_error(&source).phase,
+            super::Phase::Plan,
+            "{call}"
+        );
+    }
+    let third = super::plan_error("collectgarbage('step', 'bad', 1)\n");
+    assert!(matches!(
+        third.kind,
+        PlanErrorKind::WrongArity {
+            expected: 2,
+            actual: 3
+        }
+    ));
+    let shadowed = super::plan_error("local collectgarbage = {}\ncollectgarbage('step', '1')\n");
+    assert!(matches!(
+        shadowed.kind,
+        PlanErrorKind::ShadowedBuiltin { .. }
+    ));
+}
+
 /// The strict source `collectgarbage('step', n)` statement clears a weak
 /// orphan that was already unreachable when the call began, and the clearing
 /// is observable at the instruction boundary immediately before the next

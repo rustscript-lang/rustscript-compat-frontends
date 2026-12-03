@@ -2,6 +2,11 @@
 //! Core owns the registry and the bind; this module only appends the exact
 //! adapters and installs their execution-scope state.
 
+#[path = "gc_numeric_string.rs"]
+mod gc_numeric_string;
+
+pub(crate) use gc_numeric_string::parse_gc_numeric_string;
+
 use super::heap;
 use heap::{GuestClass, HeapError, HeapLimits, LuaHeap, TableRef, UserdataRef};
 use std::collections::HashMap;
@@ -4601,19 +4606,9 @@ fn parse_gc_data(data: Option<&Value>) -> Result<i32, VmError> {
     match value {
         Value::Float(number) => Ok(*number as i32),
         Value::Int(number) => Ok(*number as i32),
-        Value::String(text) => {
-            // The second argument converts with the same strict decimal
-            // spelling the strict frontend admits for numeric literals (a
-            // trimmed `str::parse::<f64>`), not LuaJIT's own scanner. LuaJIT
-            // spellings such as `0x10` are the stated Deviations-6 case and
-            // are rejected as a non-number string.
-            text.trim()
-                .parse::<f64>()
-                .map(|number| number as i32)
-                .map_err(|_| {
-                    fault("bad argument #2 to 'collectgarbage' (number expected, got string)")
-                })
-        }
+        Value::String(text) => parse_gc_numeric_string(text).ok_or_else(|| {
+            fault("bad argument #2 to 'collectgarbage' (number expected, got string)")
+        }),
         other => Err(fault(format!(
             "bad argument #2 to 'collectgarbage' (number expected, got {})",
             lua_type_name(other)
