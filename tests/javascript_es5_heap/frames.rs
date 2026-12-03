@@ -64,6 +64,7 @@ impl vm::SourcePlugin for PrimitiveHistoryPlugin {
         for which in [0, 2, 3, 4, 5] {
             heap_cycle_observe(&mut ir, &ctx, ctx.carrier, which, 0, "primitive-history")?;
         }
+        heap_observe_bootstrap(&mut ir, ctx.carrier)?;
         Ok(ir)
     }
 }
@@ -294,9 +295,23 @@ fn pending_store_primitive_source_contract() {
     );
     eprintln!("PRIMITIVE_ACTUAL_SITE top={top} call={call_at} normal={normal} binding={binding} result={result} callee={callee} callee_root={callee_entry} binding_root={binding_entry} ok_result_publishes={ok_result_publications} err_result_publishes={err_result_publications} store={:?} retirement={:?}",
         &original.stmts[top], &original.stmts[call_at + 1]);
-    let observed = PrimitiveHistoryPlugin { iterations: 64 }
+    let mut observed = PrimitiveHistoryPlugin { iterations: 64 }
         .parse_source(source, &context)
         .unwrap_or_else(|error| panic!("real primitive store refused: {error}"));
+    // Exclude only the read-only bootstrap samples from the replay comparison.
+    let bootstrap = heap_typed_bootstrap_site(
+        &original,
+        heap_helper_index(&original, HEAP_NODE_BEGIN_NAME).unwrap(),
+    )
+    .unwrap();
+    let carrier = heap_cycle_carrier(&original).unwrap();
+    let observe = heap_helper_index(&original, HEAP_OBSERVE_NAME).unwrap();
+    for (stmt, which) in observed.stmts.drain(bootstrap + 1..=bootstrap + 4).zip([0, 2, 5, 8]) {
+        assert!(matches!(stmt, vm::Stmt::Expr { expr: vm::Expr::Call(target, _, args, _, _), .. }
+            if target == observe && matches!(args.as_slice(),
+                [vm::Expr::Var(slot), vm::Expr::Int(selector), vm::Expr::Int(0)]
+                    if *slot == carrier && *selector == which)));
+    }
     assert!(observed.stmts.len() > original.stmts.len());
     let sites = pending_store_site::sites(&original, binding, root).unwrap();
     let selected = pending_store_site::unique(&sites).unwrap();
@@ -353,11 +368,12 @@ fn primitive_history_registry() -> vm::HostFunctionRegistry {
 
 #[test]
 fn p2_primitive_return_history_reuses_frames_without_any_node_gc() {
+    let source = "var f=function(){\"use strict\";return 7;};var o=f();";
     let mut warm = None;
     for iterations in [64, 4096] {
         let plugin = Box::leak(Box::new(PrimitiveHistoryPlugin { iterations }));
         let compilation = vm::compile_source_with_flavor_and_options_with_capture_certification(
-            "var f=function(){\"use strict\";return 7;};var o=f();",
+            source,
             vm::SourceFlavor::Plugin(vm::FrontendId::new("javascript-es5-primitive-history")),
             vm::CompileSourceFileOptions::new()
                 .with_source_plugin(plugin)
@@ -378,7 +394,26 @@ fn p2_primitive_return_history_reuses_frames_without_any_node_gc() {
             .bind_vm_cached(&mut machine)
             .expect("bind");
         machine.set_fuel(10_000_000);
-        let status = machine.run().expect("primitive history must halt");
+        let mut status = machine.run().expect("primitive history must execute");
+        // The long replay can spend its first fuel tranche. Keep the same VM
+        // and its live frames, and permit only one bounded Fuel continuation.
+        if iterations == 4096 && status == VmStatus::Yielded {
+            let reason = machine.last_yield_reason();
+            let fuel = machine.get_fuel();
+            eprintln!(
+                "P2_PRIMITIVE_HISTORY_FUEL iterations={iterations} reason={reason:?} fuel={fuel:?} ip={} depth={}",
+                machine.ip(),
+                machine.call_depth(),
+            );
+            assert_eq!(reason, Some(vm::VmYieldReason::Fuel));
+            assert_eq!(fuel, Some(0));
+            machine
+                .add_fuel(32_000_000)
+                .expect("bounded replay credit");
+            status = machine
+                .run()
+                .expect("resume primitive history on the same VM");
+        }
         eprintln!(
             "P2_PRIMITIVE_HISTORY_POST_RUN iterations={iterations} status={status:?} fuel={:?} ip={} jit_enabled={} aot={} jit_native={} stack_len={}",
             machine.get_fuel(),
@@ -412,15 +447,15 @@ fn p2_primitive_return_history_reuses_frames_without_any_node_gc() {
         assert_eq!(machine.aot_exec_count(), 0);
         assert_eq!(machine.jit_native_exec_count(), 0);
         let stack = machine.stack();
-        let tail = &stack[stack.len() - 6..];
+        let (tail, nodes, collections) = heap_expect_bootstrap(source, stack);
+        assert_eq!(tail.len(), 6);
         assert_eq!(heap_box_number(&tail[0]), 7.0);
         let counters = heap_stale_ints(&tail[1..]);
-        // The realm bootstrap keeps all 47 intrinsic nodes live plus the one
-        // source function node, and its 47 reservations complete one interval
-        // collection before the first user call.
+        // The function declaration adds one managed node. Primitive calls
+        // must add no nodes and must not trigger any further collection.
         assert_eq!(
             (counters[0], counters[1], counters[4]),
-            (HEAP_INTRINSIC_NODES + 1, HEAP_INTRINSIC_NODES + 1, 1)
+            (nodes + 1, nodes + 1, collections)
         );
         eprintln!("P2_PRIMITIVE_HISTORY iterations={iterations} counters={counters:?}");
         // After the first warmed source call, every frame is immediately

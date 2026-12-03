@@ -2424,6 +2424,7 @@ const HEAP_ROOT_CLEAR_NAME: &str = "__compat_es5_root_clear";
 struct HeapStalePlugin {
     binding: String,
     probe_stale: bool,
+    typed_bootstrap: bool,
 }
 
 fn heap_field_get(get: u16, binding: u16, field: &str) -> vm::Expr {
@@ -2692,6 +2693,9 @@ impl vm::SourcePlugin for HeapStalePlugin {
             )));
         };
         let carrier = *carrier;
+        if self.typed_bootstrap {
+            heap_observe_bootstrap(&mut ir, carrier)?;
+        }
         let binding = heap_binding_index(&ir, &self.binding)?;
         // Reserve all fixture slots up front: no closure borrows the IR.
         let (old_slot, old_gen, ack, new_slot, new_gen) = {
@@ -2770,10 +2774,12 @@ fn heap_stale_run(
     source: &str,
     binding: &str,
     probe_stale: bool,
+    typed_bootstrap: bool,
 ) -> (Vec<Value>, Option<vm::VmError>) {
     let plugin: &'static HeapStalePlugin = Box::leak(Box::new(HeapStalePlugin {
         binding: binding.to_owned(),
         probe_stale,
+        typed_bootstrap,
     }));
     let catalog = heap_catalog();
     let options = vm::CompileSourceFileOptions::new()
@@ -2827,16 +2833,28 @@ fn heap_stale_ints(stack: &[Value]) -> Vec<i64> {
         .collect()
 }
 
-/// Stale refusal plus slot-reuse evidence: the run must fail exactly at the
-/// stale dereference with the full four-cell evidence below it proving the
-/// slot was reused with a bumped generation. The failing gate leaves its
-/// false condition on the stack, which locates the refusal at the probe.
-fn heap_expect_stale_refusal(source: &str, binding: &str, expected_slot: i64) {
-    let (stack, error) = heap_stale_run(source, binding, true);
+fn heap_stale_user_evidence<'a>(
+    source: &str,
+    stack: &'a [Value],
+    typed_bootstrap: bool,
+) -> (&'a [Value], i64) {
+    if typed_bootstrap {
+        let (evidence, nodes, _) = heap_expect_bootstrap(source, stack);
+        (evidence, nodes)
+    } else {
+        (stack, 0)
+    }
+}
+
+/// The checked gate must refuse after the four slot-reuse observations have
+/// been produced, leaving the false gate condition on the stack.
+fn heap_expect_stale_refusal(source: &str, binding: &str, typed_bootstrap: bool) {
+    let (stack, error) = heap_stale_run(source, binding, true, typed_bootstrap);
     let error = error.expect("stale dereference must refuse");
     eprintln!("P2_STALE_REFUSE {binding} error={error:?} stack={stack:?}");
+    let (stack, expected_slot) = heap_stale_user_evidence(source, &stack, typed_bootstrap);
     assert!(
-        format!("{error:?}").contains("assertion failed"),
+        matches!(&error, vm::VmError::HostError(message) if message == "assertion failed"),
         "refusal must come from the checked gate, got {error:?}"
     );
     assert_eq!(
@@ -2869,13 +2887,14 @@ fn heap_expect_stale_refusal(source: &str, binding: &str, expected_slot: i64) {
 
 /// Fresh dereference after the identical reuse: must halt with the same
 /// slot-reuse evidence plus a valid physical base past the fixed prefix.
-fn heap_expect_fresh_success(source: &str, binding: &str, expected_slot: i64) {
-    let (stack, error) = heap_stale_run(source, binding, false);
+fn heap_expect_fresh_success(source: &str, binding: &str, typed_bootstrap: bool) {
+    let (stack, error) = heap_stale_run(source, binding, false, typed_bootstrap);
     assert!(
         error.is_none(),
         "fresh dereference must succeed, got {error:?}"
     );
-    let evidence = heap_stale_ints(&stack);
+    let (stack, expected_slot) = heap_stale_user_evidence(source, &stack, typed_bootstrap);
+    let evidence = heap_stale_ints(stack);
     assert_eq!(
         evidence.len(),
         5,
@@ -2910,34 +2929,28 @@ fn heap_expect_fresh_success(source: &str, binding: &str, expected_slot: i64) {
 
 #[test]
 fn p2_heap_stale_array_refuses_and_fresh_works() {
-    heap_expect_stale_refusal("var a = [1];", "a", 0);
-    heap_expect_fresh_success("var a = [1];", "a", 0);
+    heap_expect_stale_refusal("var a = [1];", "a", false);
+    heap_expect_fresh_success("var a = [1];", "a", false);
 }
 
 #[test]
 fn p2_heap_stale_string_refuses_and_fresh_works() {
-    heap_expect_stale_refusal("var s = \"hi\";", "s", 0);
-    heap_expect_fresh_success("var s = \"hi\";", "s", 0);
+    heap_expect_stale_refusal("var s = \"hi\";", "s", false);
+    heap_expect_fresh_success("var s = \"hi\";", "s", false);
 }
 
 #[test]
 fn p2_heap_stale_object_refuses_and_fresh_works() {
-    heap_expect_stale_refusal("var o = {};", "o", HEAP_INTRINSIC_NODES);
-    heap_expect_fresh_success("var o = {};", "o", HEAP_INTRINSIC_NODES);
+    let source = "var o = {};";
+    heap_expect_stale_refusal(source, "o", true);
+    heap_expect_fresh_success(source, "o", true);
 }
 
 #[test]
 fn p2_heap_stale_function_refuses_and_fresh_works() {
-    heap_expect_stale_refusal(
-        "var f = function() { \"use strict\"; return 1; };",
-        "f",
-        HEAP_INTRINSIC_NODES,
-    );
-    heap_expect_fresh_success(
-        "var f = function() { \"use strict\"; return 1; };",
-        "f",
-        HEAP_INTRINSIC_NODES,
-    );
+    let source = "var f = function() { \"use strict\"; return 1; };";
+    heap_expect_stale_refusal(source, "f", true);
+    heap_expect_fresh_success(source, "f", true);
 }
 
 // ---- Stale-key harness: the stored row key_gen must not be ignored ----
@@ -4698,7 +4711,7 @@ fn heap_cycle_node_raw_extent(
 fn heap_cycle_slot_trace(
     ir: &mut vm::FrontendIr,
     ctx: &HeapCycleCtx,
-    count: i64,
+    next_slot: u16,
 ) -> Result<(), vm::ParseError> {
     let slot = heap_cycle_take(ir, "env-slot-extents")?;
     let generation = heap_cycle_take(ir, "env-slot-extents")?;
@@ -4716,7 +4729,7 @@ fn heap_cycle_slot_trace(
     ir.stmts.push(vm::Stmt::While {
         condition: vm::Expr::Lt(
             Box::new(vm::Expr::Var(slot)),
-            Box::new(vm::Expr::Int(count)),
+            Box::new(vm::Expr::Var(next_slot)),
         ),
         body: vec![
             vm::Stmt::Let {
@@ -4836,55 +4849,10 @@ fn heap_cycle_collect(
     Ok(())
 }
 
-// Selected default manifest for these fixture sources (no Math, numeric
-// globals, URI or JSON): 5 realm nodes, 9 Object statics, 8 fixed key Strings,
-// 9 static name Strings, 3 Object.prototype method functions, 3
-// Function.prototype method functions, those six methods' 6 name Strings, the
-// empty packed Array prototype, the 3 private primitive prototypes, and
-// String.prototype.charCodeAt plus its name String,
-// String.prototype.charAt plus its name String,
-// String.prototype.codePointAt plus its name String,
-// String.prototype.concat plus its name String,
-// String.prototype.substring plus its name String,
-// String.prototype.slice plus its name String, and
-// String.prototype.indexOf plus its name String,
-// String.prototype.lastIndexOf plus its name String, and
-// String.prototype.toString plus its name String,
-// String.prototype.toLowerCase plus its name String, and
-// String.prototype.toUpperCase plus its name String:
-// 5 + 9 + 8 + 9 + 6 + 6 + 1 + 3 + 22 = 69 (bootstrap_node_count()). The
-// bootstrap crosses two 32-allocation intervals, leaving 69 - 64 = 5
-// committed allocations at the typed-bootstrap boundary. All 69 are
-// permanent-rooted, so the bootstrap collections free none of them and the
-// first user node still claims slot 69. The production trigger stays 32; this
-// fixture does not reset it. URI-expanded sources add
-// uri_calls::manifest(1) = 2 + 1 = 3 nodes (72 total). Default 69 already
-// crosses the second interval at node 64; URI does not cross a third
-// interval. Every earlier node already has a permanent root, and the stage
-// key stays on the stage-8 root. Math, numeric-global and JSON selections
-// carry their own manifest extra and are not used by these sources, so this
-// default must not be reused there.
-const HEAP_INTRINSIC_NODES: i64 = 71;
-// Complete fresh node raw extents for that same default manifest, excluding
-// system frames, the directory page and the realm prefix. Object-kind extents:
-// six nodes with rows 4/2/2/12/1/1 (String prototype holds twelve rows)
-// => 6*(3+5) + 7*22 = 202. Function-kind extents: twenty-eight nodes with rows
-// 4+11+9+7+1*11 => 28*(3+10) + 7*42 = 658.
-// `Function.prototype.apply` is the one prototype method allocated with two
-// property-table rows (1/1/1/1/2/1 for the six methods); its arity is the
-// independent function field, never a row count. charCodeAt, charAt,
-// codePointAt, concat, substring, slice, indexOf, lastIndexOf, toString,
-// toLowerCase and toUpperCase are the extra one-row function nodes.
-// String extents: the 34 key/name Strings, including toLowerCase and
-// toUpperCase at 6 + 11 each, => sum(6 + UTF-16 units) = 513.
-// Empty packed Array prototype: raw 3 + Array header 5 = 8.
-// 202 + 658 + 513 + 8 = 1381. This is the source-derived node-cell forecast,
-// not a measured physical occupancy. The bootstrap collections keep all 69
-// nodes, so the existing inventory compares this forecast at the user
-// boundary. URI-expanded
-// sources add manifest(1) = 56 node cells (22 object + 14 String + 20
-// function); no fixture below uses this constant for the URI realm.
-const HEAP_INTRINSIC_NODE_CELLS: i64 = 1419;
+// Measured occupied raw extent of the environment fixture's typed bootstrap,
+// excluding the realm prefix, directory pages, and frames. The test checks
+// this against both the node-cell charge and all live slots' raw headers.
+const HEAP_ENV_BOOTSTRAP_RAW_CELLS: i64 = 2473;
 
 /// Forge one object value edge: row value cells become (packed OBJECT WEC, 0.0,
 /// flag 0, peer slot, peer generation). The peer must be live with a
@@ -5021,10 +4989,12 @@ impl vm::SourcePlugin for HeapCyclePlugin {
         // typed bootstrap call and before the first user allocation. Permanent
         // nodes stay charged; this does not change the production threshold.
         // Origin probes (modes 4/5) record the raw bootstrap counters before
-        // calibration for the RED proof. Mode 3 also reads the raw
-        // pre-Environment boundary counters; other modes keep the exact old
-        // stack.
+        // calibration. Modes 0 through 2 read their own bootstrap ledger;
+        // mode 3 also reads the raw pre-Environment charge and inventory.
         relocate_cycle_interval(&mut ir, &ctx, carrier, self.mode)?;
+        if matches!(self.mode, 0..=2) {
+            heap_observe_bootstrap(&mut ir, carrier)?;
+        }
         match self.mode {
             0 => heap_cycle_self_garbage(&mut ir, &ctx, carrier)?,
             1 => heap_cycle_mutual(&mut ir, &ctx, carrier, true)?,
@@ -5041,23 +5011,8 @@ impl vm::SourcePlugin for HeapCyclePlugin {
     }
 }
 
-/// Move the existing interval-origin subtraction to immediately after the
-/// unique top-level typed bootstrap call, before the first user allocation.
-/// Production collection threshold, charging, and tracing are unchanged: this
-/// only restores the fixture origin now that permanent bootstrap nodes are
-/// allocated before the old late calibration.
-///
-/// Mode 3 also takes one read-only counter panel at that exact boundary. The
-/// panel is what separates the permanent-node charge from the later source
-/// Function/Environment charges: NODE_CELLS there is the complete bootstrap
-/// charge, before the script body allocates anything.
-fn relocate_cycle_interval(
-    ir: &mut vm::FrontendIr,
-    ctx: &HeapCycleCtx,
-    carrier: u16,
-    mode: u8,
-) -> Result<(), vm::ParseError> {
-    let probe_origin = matches!(mode, 4 | 5 | HEAP_FORCED_BOOTSTRAP_PROBE);
+/// The typed realm setup has one top-level call before any user reservation.
+fn heap_typed_bootstrap_site(ir: &vm::FrontendIr, node_begin: u16) -> Result<usize, vm::ParseError> {
     let mut indexes = Vec::new();
     for function in &ir.functions {
         if function.name == "__compat_es5_intrinsic_bootstrap" {
@@ -5097,13 +5052,13 @@ fn relocate_cycle_interval(
             vm::Stmt::Let {
                 expr: vm::Expr::Call(target, _, _, _, _),
                 ..
-            } if *target == ctx.node_begin
+            } if *target == node_begin
         ) || matches!(
             stmt,
             vm::Stmt::Expr {
                 expr: vm::Expr::Call(target, _, _, _, _),
                 ..
-            } if *target == ctx.node_begin
+            } if *target == node_begin
         )
     });
     if early_user {
@@ -5111,6 +5066,42 @@ fn relocate_cycle_interval(
             "bootstrap call is not before the first user node allocation".into(),
         ));
     }
+    Ok(at)
+}
+
+// Live nodes, next slot, collections and pending nodes, sampled before any
+// user work. This probe is read-only and does not change the interval origin.
+fn heap_observe_bootstrap(
+    ir: &mut vm::FrontendIr,
+    carrier: u16,
+) -> Result<(), vm::ParseError> {
+    let observe = heap_helper_index(ir, HEAP_OBSERVE_NAME)?;
+    let node_begin = heap_helper_index(ir, HEAP_NODE_BEGIN_NAME)?;
+    let at = heap_typed_bootstrap_site(ir, node_begin)?;
+    ir.stmts.splice(
+        at + 1..at + 1,
+        [0, 2, 5, 8].map(|which| vm::Stmt::Expr {
+            expr: heap_guest_call(
+                observe,
+                vec![vm::Expr::Var(carrier), vm::Expr::Int(which), vm::Expr::Int(0)],
+            ),
+            line: 1,
+        }),
+    );
+    Ok(())
+}
+
+// Move the fixture's interval origin to after typed bootstrap. Production
+// collection threshold, charging and tracing are unchanged.
+fn relocate_cycle_interval(
+    ir: &mut vm::FrontendIr,
+    ctx: &HeapCycleCtx,
+    carrier: u16,
+    mode: u8,
+) -> Result<(), vm::ParseError> {
+    let probe_origin = matches!(mode, 4 | 5 | HEAP_FORCED_BOOTSTRAP_PROBE);
+    let bootstrap = heap_helper_index(ir, "__compat_es5_intrinsic_bootstrap")?;
+    let at = heap_typed_bootstrap_site(ir, ctx.node_begin)?;
     let origin = ir.stmts.len();
     // Mode 3: one read-only counter panel at the raw typed-bootstrap
     // boundary, before the script body allocates source Function f. Every
@@ -5125,7 +5116,7 @@ fn relocate_cycle_interval(
         for which in [7i64, 0, 3, 2, 11, 1, 5, 8] {
             panel.push(heap_cycle_cell_snapshot(ir, ctx, which, "env-bootstrap")?);
         }
-        for slot in panel {
+        for &slot in &panel {
             ir.stmts.push(vm::Stmt::Expr {
                 expr: vm::Expr::Var(slot),
                 line: 1,
@@ -5136,11 +5127,9 @@ fn relocate_cycle_interval(
             line: 1,
         });
         // Same nonallocating boundary, second read-only panel: the real
-        // generation and occupied raw extent of every permanent slot, so the
-        // 1381-cell nominal manifest can be compared against the physical
-        // blocks. The constant is a source-derived forecast; the inventory
-        // measures the actual sum.
-        heap_cycle_slot_trace(ir, ctx, HEAP_INTRINSIC_NODES)?;
+        // generation and occupied raw extent of every permanent slot. The
+        // observed NEXT_SLOT is checked against the independently lowered ledger.
+        heap_cycle_slot_trace(ir, ctx, panel[3])?;
         ir.stmts.push(vm::Stmt::Expr {
             expr: vm::Expr::String("env-slot-extents".to_owned()),
             line: 1,
@@ -5156,7 +5145,7 @@ fn relocate_cycle_interval(
     }
     // Phase-origin zero: the user interval starts at 0 after the unique typed
     // bootstrap, regardless of how many permanent nodes the bootstrap charged
-    // or whether it already collected. No subtraction of HEAP_INTRINSIC_NODES.
+    // or whether it already collected. No permanent-node charge is removed.
     heap_cycle_write(
         ir,
         ctx,
@@ -5449,67 +5438,62 @@ fn p2_heap_forced_gc_during_bootstrap() {
 
 #[test]
 fn p2_heap_cycle_self_garbage_is_swept() {
-    // User slots start after the permanent manifest: key at
-    // HEAP_INTRINSIC_NODES, obj at +1, replay key/obj at +2/+3. The self-edge
-    // garbage (first pair) must be swept (free 2, next stays +4, live drops to
-    // the replay pair); the recycled slots back the fresh box afterwards.
-    let (stack, error) = heap_cycle_run("var s = {k: 0};", 0);
+    // One key/object pair, then one replay pair. The sweep frees the first
+    // pair without advancing next_slot; the second replay reuses both slots.
+    let source = "var s = {k: 0};";
+    let (stack, error) = heap_cycle_run(source, 0);
     assert!(
         error.is_none(),
         "self-cycle collection must halt, got {error:?}"
     );
     eprintln!("P2_CYCLE_SELF stack={stack:?}");
-    let v = heap_cycle_ints(&stack);
+    let (user, nodes, collections) = heap_expect_bootstrap(source, &stack);
+    let v = heap_cycle_ints(user);
     assert_eq!(v.len(), 12, "self-cycle evidence shape, got {v:?}");
     let (old_slot, old_gen, free, next, live, coll, new_slot, new_gen, next2, live2, free2, base) = (
         v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11],
     );
     assert_eq!(
         (free, next, live, coll),
-        (2, HEAP_INTRINSIC_NODES + 4, HEAP_INTRINSIC_NODES + 2, 3),
-        "self garbage must be swept after the two bootstrap collections, got {v:?}"
+        (2, nodes + 4, nodes + 2, collections + 1),
+        "the explicit user collection must sweep the old self cycle, got {v:?}"
     );
     assert_eq!(
         (next2, live2, free2),
-        (HEAP_INTRINSIC_NODES + 4, HEAP_INTRINSIC_NODES + 4, 0),
+        (nodes + 4, nodes + 4, 0),
         "recycled slots must back the fresh nodes, got {v:?}"
     );
-    assert!(
-        (HEAP_INTRINSIC_NODES..HEAP_INTRINSIC_NODES + 2).contains(&new_slot)
-            && (HEAP_INTRINSIC_NODES..HEAP_INTRINSIC_NODES + 2).contains(&old_slot),
-        "cycle slots stay in the low directory, got {v:?}"
-    );
+    // The key and object exchange the two reclaimed slots on replay.
+    assert_eq!((old_slot, old_gen), (nodes + 1, 1), "{v:?}");
+    assert_eq!((new_slot, new_gen), (nodes, old_gen + 1), "{v:?}");
     assert!(
         base >= 80,
         "fresh base must clear the fixed prefix, got {base}"
-    );
-    assert!(
-        new_gen >= 1 && old_gen >= 1,
-        "generations stay live, got {v:?}"
     );
 }
 
 #[test]
 fn p2_heap_cycle_mutual_retained_survives() {
-    // User slots start after the permanent manifest: a-key at
-    // HEAP_INTRINSIC_NODES, a-obj at +1, b-key at +2, b-obj at +3. Nothing is
-    // unrooted: the collection must free nothing and both forged edges must
-    // still name the live peers afterwards.
-    let (stack, error) = heap_cycle_run("var a = {k: 0}; var b = {k: 0};", 1);
+    // Two key/object pairs remain rooted: the explicit sweep frees nothing,
+    // and both edges must still name the live peers.
+    let source = "var a = {k: 0}; var b = {k: 0};";
+    let (stack, error) = heap_cycle_run(source, 1);
     assert!(
         error.is_none(),
         "retained-cycle collection must halt, got {error:?}"
     );
     eprintln!("P2_CYCLE_RETAINED stack={stack:?}");
-    let v = heap_cycle_ints(&stack);
+    let (user, nodes, collections) = heap_expect_bootstrap(source, &stack);
+    let v = heap_cycle_ints(user);
     assert_eq!(v.len(), 14, "retained-cycle evidence shape, got {v:?}");
     let (a_slot, a_gen, b_slot, b_gen, free, next, live, coll) =
         (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
     assert_eq!(
         (free, next, live, coll),
-        (0, HEAP_INTRINSIC_NODES + 4, HEAP_INTRINSIC_NODES + 4, 3),
+        (0, nodes + 4, nodes + 4, collections + 1),
         "retained graph must survive intact, got {v:?}"
     );
+    assert_eq!((a_slot, a_gen, b_slot, b_gen), (nodes + 1, 1, nodes + 3, 1));
     assert_eq!(
         (v[8], v[9]),
         (b_slot, b_gen),
@@ -5529,33 +5513,37 @@ fn p2_heap_cycle_mutual_retained_survives() {
 #[test]
 fn p2_heap_cycle_mutual_garbage_is_swept() {
     // Both old rows unrooted by replay: the collection must free all four
-    // original slots (free 4, next stays 8, live drops to the replay set);
-    // the second replay round recycles without fresh claims.
-    let (stack, error) = heap_cycle_run("var a = {k: 0}; var b = {k: 0};", 2);
+    // original slots, leaving only the replay set live above the permanent
+    // realm. The second replay round recycles without fresh claims.
+    let source = "var a = {k: 0}; var b = {k: 0};";
+    let (stack, error) = heap_cycle_run(source, 2);
     assert!(
         error.is_none(),
         "mutual-garbage collection must halt, got {error:?}"
     );
     eprintln!("P2_CYCLE_GARBAGE stack={stack:?}");
-    let v = heap_cycle_ints(&stack);
+    let (user, nodes, collections) = heap_expect_bootstrap(source, &stack);
+    let v = heap_cycle_ints(user);
     assert_eq!(v.len(), 17, "mutual-garbage evidence shape, got {v:?}");
     let (free, next, live, coll) = (v[4], v[5], v[6], v[7]);
     assert_eq!(
         (free, next, live, coll),
-        (4, HEAP_INTRINSIC_NODES + 8, HEAP_INTRINSIC_NODES + 4, 3),
+        (4, nodes + 8, nodes + 4, collections + 1),
         "mutual garbage must be swept, got {v:?}"
     );
     let (next2, live2, free2) = (v[8], v[9], v[10]);
     assert_eq!(
         (next2, free2),
-        (HEAP_INTRINSIC_NODES + 8, 0),
+        (nodes + 8, 0),
         "recycled slots must back the fresh nodes, got {v:?}"
     );
     assert_eq!(
         live2,
-        HEAP_INTRINSIC_NODES + 8,
+        nodes + 8,
         "both generations stay charged until the next sweep, got {v:?}"
     );
+    assert_eq!(&v[..4], &[nodes + 1, 1, nodes + 3, 1], "{v:?}");
+    assert_eq!(&v[11..15], &[nodes + 2, v[1] + 1, nodes, v[3] + 1], "{v:?}");
     assert!(
         v[15] >= 80 && v[16] >= 80,
         "fresh bases must resolve, got {v:?}"
@@ -5607,6 +5595,19 @@ fn heap_origin_bootstrap_counters(source: &str) -> [i64; 4] {
     const INTERVAL: i64 = 32;
     let collections = (nodes - 1) / INTERVAL;
     [nodes - collections * INTERVAL, collections, nodes, 0]
+}
+
+fn heap_expect_bootstrap<'a>(source: &str, stack: &'a [Value]) -> (&'a [Value], i64, i64) {
+    let [_, collections, nodes, pending] = heap_origin_bootstrap_counters(source);
+    let expected = [nodes, nodes, collections, pending];
+    let (boundary, user) = stack.split_at(expected.len());
+    eprintln!("P2_TYPED_BOOTSTRAP source={source:?} boundary={boundary:?} ledger={expected:?}");
+    assert_eq!(
+        boundary,
+        expected.map(Value::Int),
+        "typed bootstrap of {source:?}"
+    );
+    (user, nodes, collections)
 }
 
 #[test]
@@ -6410,6 +6411,7 @@ fn heap_environment_cycle(
             heap_cycle_decode(ir, ctx, raw, "environment")?;
         }
     }
+    heap_cycle_observe(ir, ctx, ctx.carrier, 5, 0, "environment-collections")?;
     ir.stmts.push(vm::Stmt::Expr {
         expr: vm::Expr::String("env-retained".to_owned()),
         line: 1,
@@ -6452,6 +6454,7 @@ fn heap_environment_cycle(
         "environment",
     )?;
     heap_cycle_decode(ir, ctx, code, "environment")?;
+    heap_cycle_observe(ir, ctx, ctx.carrier, 5, 0, "environment-collections")?;
     ir.stmts.push(vm::Stmt::Expr {
         expr: vm::Expr::String("env-swept".to_owned()),
         line: 1,
@@ -6461,7 +6464,9 @@ fn heap_environment_cycle(
 
 #[test]
 fn p2_heap_function_environment_parent_cycle_traces_and_sweeps() {
-    let (stack, error) = heap_cycle_run("var f=function(){\"use strict\";return 7;};", 3);
+    let source = "var f=function(){\"use strict\";return 7;};";
+    let [_, collections, nodes, pending] = heap_origin_bootstrap_counters(source);
+    let (stack, error) = heap_cycle_run(source, 3);
     // Full pre-assertion host observation: the parent must see every pushed
     // value and the VM error before any exact raw-cell expectation fires.
     eprintln!("P2_ENV_RAW error={error:?} stack={stack:?}");
@@ -6478,8 +6483,8 @@ fn p2_heap_function_environment_parent_cycle_traces_and_sweeps() {
         heap_stale_ints(&stack[end - count..end])
     };
     let ids = phase("env-identities", 6);
-    let kept = phase("env-retained", 12);
-    let swept = phase("env-swept", 9);
+    let kept = phase("env-retained", 13);
+    let swept = phase("env-swept", 10);
     eprintln!("P2_ENV_GRAPH ids={ids:?} retained={kept:?} swept={swept:?}");
     // which 7 is OBSERVE_NODE_CELLS (header offset HDR_NODE_CELLS: the typed
     // node-cell charge); which 3 is OBSERVE_HEAP_END (header offset
@@ -6497,8 +6502,7 @@ fn p2_heap_function_environment_parent_cycle_traces_and_sweeps() {
     // Independent pre-Environment boundary phase: taken once at the unique
     // typed bootstrap call, before source Function f exists. Field order
     // matches `relocate_cycle_interval`: NODE_CELLS, LIVE_NODES, HEAP_END,
-    // NEXT_SLOT, FREE_SLOTS, RETIRED_SLOTS, COLLECTIONS, PENDING_NODES. This
-    // only measures; no exact assertion below consumes it.
+    // NEXT_SLOT, FREE_SLOTS, RETIRED_SLOTS, COLLECTIONS, PENDING_NODES.
     let boundary = phase("env-bootstrap", 8);
     eprintln!(
         "P2_ENV_BOOTSTRAP node_cells={} live_nodes={} heap_end_cells={} \
@@ -6512,18 +6516,21 @@ fn p2_heap_function_environment_parent_cycle_traces_and_sweeps() {
         boundary[6],
         boundary[7]
     );
-    // Per-slot physical trace of the same typed-bootstrap boundary. Four
-    // values per permanent slot (slot, real generation, occupied RAW_SIZE,
-    // node kind) were read through the row-generation selector and
-    // `__compat_es5_checked_base`; this only prints, it never asserts or
-    // feeds an expectation.
+    let raw = HEAP_ENV_BOOTSTRAP_RAW_CELLS;
+    assert_eq!(
+        boundary,
+        [raw, nodes, 3520, nodes, 0, 0, collections, pending],
+        "typed bootstrap charge, cursor and directory before the source function"
+    );
     let slot_extents = phase(
         "env-slot-extents",
-        4 * usize::try_from(HEAP_INTRINSIC_NODES).expect("permanent slot count"),
+        4 * usize::try_from(nodes).expect("permanent slot count"),
     );
     let mut raw_sum = 0i64;
-    for entry in slot_extents.chunks_exact(4) {
+    for (index, entry) in slot_extents.chunks_exact(4).enumerate() {
         let (slot, generation, raw_cells, kind) = (entry[0], entry[1], entry[2], entry[3]);
+        assert_eq!((slot, generation), (index as i64, 1));
+        assert!(raw_cells > 3 && (1..=4).contains(&kind), "{entry:?}");
         eprintln!(
             "P2_ENV_SLOT slot={slot} generation={generation} raw_cells={raw_cells} kind={kind}"
         );
@@ -6534,16 +6541,28 @@ fn p2_heap_function_environment_parent_cycle_traces_and_sweeps() {
         slot_extents.len() / 4,
         boundary[0]
     );
-    // Source Function10 + length row7 + raw3, unchanged environment
-    // extents, and the permanently rooted 69-node/1381-cell bootstrap graph.
+    assert_eq!(raw_sum, raw, "each live raw block contributes to the charge");
+    // Account separately for the Function with its length row, the empty
+    // child environment, and the parent environment with two value rows.
+    let function = 3 + 10 + 7;
+    let child = 3 + 5;
+    let parent = 3 + 5 + 2 * 5;
+    assert_eq!(
+        extents,
+        [
+            raw + function,
+            function,
+            raw + function + child,
+            raw + function + child + parent,
+            boundary[2] + function,
+        ],
+        "node quota increments exclude frame and directory overhead"
+    );
+    assert_eq!(ids, [nodes, 1, nodes + 1, 1, nodes + 2, 1]);
     assert_eq!(
         &kept[..4],
-        &[
-            HEAP_INTRINSIC_NODES + 3,
-            HEAP_INTRINSIC_NODE_CELLS + 10 + 7 + 3 + 5 + 3 + 15 + 3,
-            0,
-            0
-        ]
+        &[nodes + 3, raw + function + child + parent, 0, 0],
+        "the first explicit GC must keep the graph with no pending nodes"
     );
     assert_eq!(
         &kept[4..6],
@@ -6561,12 +6580,14 @@ fn p2_heap_function_environment_parent_cycle_traces_and_sweeps() {
         "parent boxed entry must retain the cycle edge"
     );
     assert_eq!(kept[11], 7, "primitive environment payload stays intact");
+    assert_eq!(kept[12], collections + 1, "rooted collection must run");
+    assert_eq!(swept[9], kept[12] + 1, "unrooted collection must run");
     assert_eq!(
         &swept[..6],
         &[
-            HEAP_INTRINSIC_NODES + 1,
+            nodes + 1,
             3,
-            HEAP_INTRINSIC_NODE_CELLS + 10 + 7 + 3,
+            raw + function,
             3,
             3,
             3
