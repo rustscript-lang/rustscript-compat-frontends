@@ -6234,6 +6234,28 @@ fn terminal_table_length_reads_the_live_prefix() {
     // before the call, append a tail key through the heap, and resume. The
     // admitted program still holds its two proven keys, so the appended key is
     // a third prefix key and the border moves to three.
+    assert_eq!(
+        run_with_appended_length_key(program, *read_ip),
+        [Value::Float(3.0)]
+    );
+
+    // The admitted borders the planner can prove, run end to end.
+    for (source, want) in [
+        ("local t = {}; return #t", 0.0),
+        ("local t = {1, 2}; return #t", 2.0),
+        ("local t = {1, 2, 3}; t[3] = nil; return #t", 2.0),
+        ("local t = {1, 2, 3}; t[3] = nil; t[2] = nil; return #t", 1.0),
+        ("local t = {1, 2}; t[4] = nil; return #t", 2.0),
+        (
+            "local t = {}; for i = 1, 2 do t[i] = i end; return #t",
+            2.0,
+        ),
+    ] {
+        assert_eq!(run_value(source), Value::Float(want), "{source}");
+    }
+}
+
+fn run_with_appended_length_key(program: vm::Program, read_ip: usize) -> Vec<Value> {
     let mut registry = HostFunctionRegistry::empty();
     host_owner::register(&mut registry).unwrap();
     let mut paused = (1..=64)
@@ -6243,7 +6265,7 @@ fn terminal_table_length_reads_the_live_prefix() {
             host_owner::install(&mut vm, host_owner::Collection::Enabled).unwrap();
             vm.set_fuel_check_interval(1).unwrap();
             vm.set_fuel(fuel);
-            if vm.run().unwrap() == VmStatus::Yielded && vm.ip() == *read_ip {
+            if vm.run().unwrap() == VmStatus::Yielded && vm.ip() == read_ip {
                 assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
                 Some(vm)
             } else {
@@ -6271,22 +6293,126 @@ fn terminal_table_length_reads_the_live_prefix() {
     }
     paused.set_fuel(1_000);
     assert_eq!(paused.run().unwrap(), VmStatus::Halted);
-    assert_eq!(paused.stack(), &[Value::Float(3.0)]);
+    paused.stack().to_vec()
+}
 
-    // The admitted borders the planner can prove, run end to end.
+#[test]
+fn local_table_length_reads_the_live_prefix() {
+    use vm::HostImportSchema;
+
+    let source = "local t = {10,20}; local n = #t; n = n + 1; return n";
+    let sealed = planned(source);
+    assert!(sealed.sites().is_empty(), "the operator is not a source call");
+    let calls = sealed.calls();
+    assert_eq!(calls.len(), 5);
+    let length = &calls[3];
+    assert_eq!(length.origin, plan::HostOrigin::TableLength);
+    assert_eq!(length.target.name, catalogs::RAW_LEN);
+    assert_eq!(
+        (length.span.start, length.span.end),
+        (span_of(source, "#t"), span_of(source, "#t") + 2)
+    );
+
+    let program = compile_source(source);
+    let import = program
+        .imports
+        .iter()
+        .position(|import| import.name == catalogs::RAW_LEN)
+        .expect("existing raw_len import");
+    let catalog = catalog();
+    let existing = catalog.function(catalogs::RAW_LEN).unwrap();
+    assert_eq!(
+        program.host_import_schemas()[import].as_ref().unwrap(),
+        &HostImportSchema::from_function(&catalog, existing)
+    );
+    let decoded = decode_vmbc(&program.code);
+    let [(ip, _, args)] = decoded
+        .iter()
+        .filter(|(_, op, args)| *op == vm::OpCode::Call && call_import(args) == import)
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("expected exactly one raw_len call");
+    };
+    assert_eq!(args[2], 1);
+    assert_eq!(run_value(source), Value::Float(3.0));
+    assert_eq!(run_with_appended_length_key(program, *ip), [Value::Float(4.0)]);
+}
+
+#[test]
+fn local_table_length_reuses_border_proof_and_seal() {
     for (source, want) in [
-        ("local t = {}; return #t", 0.0),
-        ("local t = {1, 2}; return #t", 2.0),
-        ("local t = {1, 2, 3}; t[3] = nil; return #t", 2.0),
-        ("local t = {1, 2, 3}; t[3] = nil; t[2] = nil; return #t", 1.0),
-        ("local t = {1, 2}; t[4] = nil; return #t", 2.0),
-        (
-            "local t = {}; for i = 1, 2 do t[i] = i end; return #t",
-            2.0,
-        ),
+        ("local t = {}; local n = #t; return n", 0.0),
+        ("local t = {1, 2, 3}; t[3] = nil; local n = #t; return n", 2.0),
+        // The initializer reads at this point, before the later hole exists.
+        ("local t = {1, 2, 3}; local n = #t; t[2] = nil; return n", 3.0),
+        // The initializer refers to the previous binding, not its own slot.
+        ("local t = {1, 2}; local t = #t; return t", 2.0),
     ] {
         assert_eq!(run_value(source), Value::Float(want), "{source}");
     }
+    for (source, shape) in [
+        ("local t = {1, 2, 3}; t[2] = nil; local n = #t; return n", BORDER_ABOVE_PRESENT),
+        ("local t = {1}; local m = {}; setmetatable(t, m); local n = #t; return n", BORDER_METATABLE),
+    ] {
+        let error = seal_refusal(source);
+        let start = span_of(source, "#t") + 1;
+        assert_eq!(error.phase, Phase::Plan, "{source}: {error}");
+        assert_eq!((error.span.start, error.span.end), (start, start + 1));
+        assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression { shape });
+    }
+
+    let source = "local u = {}; local t = {1, 2, 3}; t[4] = nil; local n = #t; return n";
+    let unit = analyzed(source);
+    let catalog = catalog();
+    let draft = plan::plan(&unit, &catalog, profile()).unwrap();
+    plan::validate_plan(&unit, &catalog, profile(), draft).unwrap();
+
+    let changed = source.replace("t[4]", "t[2]");
+    let changed_unit = analyzed(&changed);
+    let draft = plan::plan(&unit, &catalog, profile()).unwrap();
+    let forged = plan::retarget_table_length_delete_draft(draft, &changed_unit, 2.0);
+    let error = plan::validate_plan(&changed_unit, &catalog, profile(), forged)
+        .expect_err("the seal must re-derive the border before binding n");
+    let start = span_of(source, "#t") + 1;
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!((error.span.start, error.span.end), (start, start + 1));
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression { shape: BORDER_ABOVE_PRESENT });
+
+    // Both names refer to real tables with unique borders. The unchanged
+    // draft nevertheless refers to the wrong binding for this source use.
+    let switched = source.replace("#t", "#u");
+    let switched_unit = analyzed(&switched);
+    let draft = plan::plan(&unit, &catalog, profile()).unwrap();
+    let forged = plan::retarget_table_length_delete_draft(draft, &switched_unit, 4.0);
+    let error = plan::validate_plan(&switched_unit, &catalog, profile(), forged)
+        .expect_err("the seal must match the operand to the resolver's binding");
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!((error.span.start, error.span.end), (start, start + 1));
+    assert!(matches!(error.kind, PlanErrorKind::ForeignBinding { .. }), "{error}");
+
+    for excluded in [
+        "local s = 'abc'; local n = #s; return n",
+        "local n = #'abc'; return n",
+        "local t = {1}; local n = 0; n = #t; return n",
+        "local n = #{1}; return n",
+        "local t = {1}; local n = #(t); return n",
+        "local t = {1}; local n = #t + 1; return n",
+    ] {
+        assert_eq!(seal_refusal(excluded).phase, Phase::Plan, "{excluded}");
+    }
+
+    let dense = "local a = {1, 2, 3, 4}; a[4] = nil; local t = {}; for i = 1, rawlen(a) do t[i] = i end; local n = #t; return n";
+    let hole = dense.replace("a[4]", "a[2]");
+    assert_eq!(run_value(dense), Value::Float(3.0));
+    let error = seal_refusal(&hole);
+    let start = span_of(&hole, "rawlen(a)");
+    assert_eq!(error.phase, Phase::Plan);
+    assert_eq!((error.span.start, error.span.end), (start, start + 9));
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression {
+        shape: "numeric for rawlen bound requires a proven unique table border: a key above the border is present",
+    });
+    let no_length = hole.replace("local n = #t; return n", "return rawlen(t)");
+    assert_eq!(run_value(&no_length), Value::Float(1.0));
 }
 
 #[test]
