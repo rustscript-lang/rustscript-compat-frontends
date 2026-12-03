@@ -446,7 +446,9 @@ fn gc_step_absent_spec() -> HostTargetSpec {
     )
 }
 
-/// True when a profile rule projects either private scheduler option import.
+const GC_NUMERIC_STRING_REQUIRED: &str = "collectgarbage data requires a numeric string";
+
+/// True when a profile rule projects a private scheduler option import.
 fn is_gc_option_target(rule: &BuiltinRule) -> bool {
     matches!(
         rule.target.name,
@@ -547,7 +549,7 @@ pub fn s1a_profile() -> &'static Profile {
                 target: spec("lua_internal::count", &[], HostTypeSchema::Float),
             },
             // The five statement options that take a literal option string and
-            // an optional literal number or nil. The option/data travel as
+            // optional data (literal number, numeric string or nil). Both travel as
             // emitted literals into the same `collectgarbage_option` the owner
             // helper calls. `BuiltinOp::SetMetatable` is the emission carrier:
             // its emitter passes the plan's literal arguments through unchanged
@@ -4201,11 +4203,8 @@ impl<'a, 'u> Planner<'a, 'u> {
                 },
             ));
         }
-        // The scheduler option surface refuses every negative literal at Plan.
-        // `restart(-1)` therefore stays reachable only through the host helper,
-        // which sign-extends the converted value by the GC64 arithmetic rules.
-        // With exactly two arguments the diagnostic keeps the argument's own
-        // span.
+        // Negative unquoted numbers retain their Plan refusal, at the
+        // operand span. Quoted data follows the string conversion below.
         if rule.mode.is_some()
             && let Some(data) = list.exprs.get(1)
             && let ast::Expr::Unary {
@@ -4280,19 +4279,21 @@ impl<'a, 'u> Planner<'a, 'u> {
                 return Err(self.unsupported_call(*span, "collectgarbage mode"));
             };
             if is_gc_option_target(resolved) {
-                // The source form is `collectgarbage(<literal option>
-                // [, <literal number or nil>])`; the statement discards the
-                // call's result and the option/data travel as emitted literals
-                // to the same owner implementation the helper calls. The
-                // absent second argument uses a one-parameter private import,
-                // so the plan never invents a node the AST does not have.
-                if let Some(data) = args.get(1)
-                    && !matches!(data, ExprPlan::Number { .. } | ExprPlan::Nil { .. })
-                {
-                    return Err(self.unsupported_call(
-                        data.span(),
-                        "collectgarbage data requires a literal number or nil",
-                    ));
+                // Preserve the decoded string for the owner to convert.
+                // Absence uses a separate import without inventing an AST node.
+                match args.get(1) {
+                    None | Some(ExprPlan::Number { .. } | ExprPlan::Nil { .. }) => {}
+                    Some(ExprPlan::String { span, value }) => {
+                        if super::host_owner::parse_gc_numeric_string(value).is_none() {
+                            return Err(self.unsupported_call(*span, GC_NUMERIC_STRING_REQUIRED));
+                        }
+                    }
+                    Some(data) => {
+                        return Err(self.unsupported_call(
+                            data.span(),
+                            "collectgarbage data requires a literal number or nil",
+                        ));
+                    }
                 }
             } else if args.len() != 1 {
                 return Err(self.err(
@@ -7996,15 +7997,28 @@ fn validate_sites_and_calls(
             ));
         }
         let operands_match = if gc_option_site {
-            // `collectgarbage(<literal option>[, <literal number|nil>])`.
-            matches!(
-                site.args.as_slice(),
+            match site.args.as_slice() {
                 [ExprPlan::String { .. }]
-                    | [
-                        ExprPlan::String { .. },
-                        ExprPlan::Number { .. } | ExprPlan::Nil { .. }
-                    ]
-            )
+                | [
+                    ExprPlan::String { .. },
+                    ExprPlan::Number { .. } | ExprPlan::Nil { .. },
+                ] => true,
+                [ExprPlan::String { .. }, ExprPlan::String { span, value }] => {
+                    if super::host_owner::parse_gc_numeric_string(value).is_none() {
+                        return Err(error(
+                            unit,
+                            Phase::Validate,
+                            *span,
+                            PlanErrorKind::UnsupportedCall {
+                                shape: GC_NUMERIC_STRING_REQUIRED,
+                            },
+                        ));
+                    }
+                    // The shape ledger still compares the original decoded AST bytes.
+                    true
+                }
+                _ => false,
+            }
         } else {
             match (op, site.args.as_slice()) {
                 (
@@ -9324,6 +9338,7 @@ pub enum DraftCorruption {
     // changes with the payload; only the seal's decimal return reproof can
     // name the position.
     TerminalDecimalPayload(u64),
+    GcDataString(&'static str),
 }
 
 #[cfg(test)]
@@ -9671,6 +9686,15 @@ pub(super) fn corrupt_draft(draft: TestDraft<'_>, corruption: DraftCorruption) -
                 binding: new,
                 use_span: span,
             };
+        }
+        DraftCorruption::GcDataString(text) => {
+            let [site] = draft.sites.as_mut_slice() else {
+                panic!("expected a single site for the GC data mutation");
+            };
+            let ExprPlan::String { value, .. } = &mut site.args[1] else {
+                panic!("expected a string data argument");
+            };
+            *value = text.to_owned();
         }
         DraftCorruption::TerminalDecimalPayload(new) => {
             let planned = draft

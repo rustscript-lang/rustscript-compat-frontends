@@ -222,6 +222,47 @@ mod lua_cli {
     use super::*;
 
     #[test]
+    fn strict_file_runner_gc_numeric_string_data_matches_oracle() {
+        // These chunks are kept byte-for-byte as given to the locked LuaJIT.
+        let cases = include_str!("fixtures/luajit/gc-data-numeric-strings.lua");
+        let mut counts = (0, 0);
+        for case in cases.split("--- ").skip(1) {
+            let (header, source) = case.split_once('\n').unwrap();
+            let (name, outcome) = header.split_once(' ').unwrap();
+            let path = control_file(&format!("gc-data-{name}.lua"), source.as_bytes());
+            let result = run_cli(|cmd| {
+                cmd.arg(&path);
+            });
+            match outcome {
+                "accept" => {
+                    assert_halted(&result, "[]");
+                    counts.0 += 1;
+                }
+                "refuse" => {
+                    let start = source.find('"').expect("the quoted second argument");
+                    let end = source.rfind('"').unwrap() + 1;
+                    assert_eq!(result.status.code(), Some(1), "{name}: {}", result.stderr);
+                    assert!(result.stdout.is_empty(), "{name}: {}", result.stdout);
+                    assert!(
+                        result
+                            .stderr
+                            .contains(&format!("Plan refusal at bytes {start}..{end} "))
+                            && result.stderr.contains("UnsupportedCall")
+                            && result
+                                .stderr
+                                .contains("collectgarbage data requires a numeric string"),
+                        "{name}: {}",
+                        result.stderr
+                    );
+                    counts.1 += 1;
+                }
+                _ => panic!("unexpected oracle outcome: {header}"),
+            }
+        }
+        assert_eq!(counts, (16, 4));
+    }
+
+    #[test]
     fn strict_file_runner_distinguishes_source_encoding_from_literal_bytes() {
         fn literal_file(name: &str, literal: &[u8]) -> PathBuf {
             let prefix = b"local owner = {}\nlocal key = {}\nowner[key] = ";
