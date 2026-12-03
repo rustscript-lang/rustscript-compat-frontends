@@ -5,10 +5,10 @@ use super::userdata_finalizer_invoke::{
 use super::*;
 use crate::{heap, host_owner};
 use std::sync::Arc;
-use vm::{BuiltinFunction, OpCode};
+use vm::{BuiltinFunction, HostContext, OpCode, ResourceHandle};
 
 const COMPLETE: &str = "lua_internal::complete_rooted_finalizer";
-const ERR_BYTES: &[u8] = &[1, 2, 2, 0, 0, 255];
+pub(super) const ERR_BYTES: &[u8] = &[1, 2, 2, 0, 0, 255];
 
 pub(super) fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -25,6 +25,94 @@ pub(super) fn exact_call(code: &[Insn<'_>], operands: [u8; 3]) -> usize {
         panic!("one Call {operands:?}")
     };
     index
+}
+
+pub(super) fn named_call(program: &Program, code: &[Insn<'_>], name: &str, arity: u8) -> usize {
+    let index = program
+        .imports
+        .iter()
+        .position(|import| import.name == name)
+        .unwrap();
+    assert_eq!(program.imports[index].arity, arity);
+    let [lo, hi] = u16::try_from(index).unwrap().to_le_bytes();
+    exact_call(code, [lo, hi, arity])
+}
+
+pub(super) fn ordinary_child_table(program: &Program, child: &[Insn<'_>]) -> usize {
+    let allocation = named_call(program, child, FIRST_IMPORT, 0);
+    assert!(
+        !child
+            .iter()
+            .filter(|insn| insn.op == OpCode::Call)
+            .any(|insn| {
+                let index = u16::from_le_bytes(insn.args[..2].try_into().unwrap());
+                index == BuiltinFunction::ArrayNew.call_index()
+                    || program
+                        .imports
+                        .get(usize::from(index))
+                        .is_some_and(|import| import.name == "lua_internal::new_table_at_safepoint")
+            })
+    );
+    allocation
+}
+
+pub(super) fn returned_table(vm: &mut Vm) -> (heap::TableRef, ResourceHandle) {
+    let [carrier] = vm.stack() else {
+        panic!("only the constructor result")
+    };
+    let carrier = carrier.clone();
+    let host = vm.host_context();
+    let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+    let heap::GuestClass::Table(table) = graph.guest_class(&carrier) else {
+        panic!("child table carrier")
+    };
+    let token = ResourceHandle::from_raw(graph.published_token(table).unwrap()).unwrap();
+    assert_table_token(&host, table, token);
+    (table, token)
+}
+
+pub(super) fn assert_table_token(
+    host: &HostContext<'_>,
+    table: heap::TableRef,
+    token: ResourceHandle,
+) {
+    let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+    assert_eq!(
+        ResourceHandle::from_raw(graph.published_token(table).unwrap()).unwrap(),
+        token
+    );
+    let borrowed = host
+        .borrow_resource_with_key::<heap::LuaTableResource>(token, &heap::LuaTableResource::key())
+        .unwrap();
+    assert_eq!(borrowed.get().table(), table);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct IdleGc {
+    pub stats: heap::HeapStats,
+    pub scan: heap::ScanMeter,
+    pub scheduler: heap::SchedulerState,
+    pub bracket_open: bool,
+    pub resources: usize,
+}
+
+pub(super) fn observe_idle_gc(vm: &mut Vm) -> IdleGc {
+    let mut host = vm.host_context();
+    assert_eq!(heap::pending_finalizer_count(&mut host).unwrap(), 0);
+    assert_eq!(
+        heap::pending_finalizer_published_count(&mut host).unwrap(),
+        0
+    );
+    assert!(heap::saved_mark_query(&host).is_none());
+    assert!(heap::saved_tail_state(&mut host).unwrap().is_none());
+    let graph = host.scope_state::<heap::LuaHeap>().unwrap();
+    IdleGc {
+        stats: graph.stats(),
+        scan: graph.scan_meter(),
+        scheduler: graph.scheduler_state(),
+        bracket_open: graph.scheduler_finalizer_open(),
+        resources: host.resource_count(),
+    }
 }
 
 pub(super) fn state(vm: &mut Vm) -> Option<&'static str> {
@@ -94,6 +182,7 @@ fn completion_vmbc_consumes_the_callvalue_result() {
     let code = decode(&program);
     let (root, child_code) =
         code.split_at(code.partition_point(|i| i.ip < child.entry_ip as usize));
+    ordinary_child_table(&program, child_code);
     let old = decode(&invoke);
     let (old_root, old_child) =
         old.split_at(old.partition_point(|i| i.ip < invoke.script_functions[0].entry_ip as usize));
@@ -197,8 +286,13 @@ fn production_records_one_sealed_completion() {
     let entry = program.script_functions[0].entry_ip as usize;
     let param = program.callable_prototypes[0].parameter_slots[0] as usize;
     let code = decode(&program);
-    let producer = exact_call(&code, [8, 0, 1]);
-    let complete = exact_call(&code, [9, 0, 2]);
+    let (root, child) = code.split_at(code.partition_point(|i| i.ip < entry));
+    let producer = named_call(&program, root, "lua_internal::issue_rooted_finalizer", 1);
+    let complete = named_call(&program, root, COMPLETE, 2);
+    let table_return = child[ordinary_child_table(&program, child) + 1].ip;
+    let child_ret = child.last().unwrap();
+    assert_eq!(child_ret.op, OpCode::Ret);
+    let child_ret = child_ret.ip;
     let (issue, dispatch, resume, finish, after) = (
         code[producer].ip,
         code[producer + 4].ip,
@@ -206,7 +300,13 @@ fn production_records_one_sealed_completion() {
         code[complete].ip,
         code[complete + 1].ip,
     );
-    let after_peer = code[exact_call(&code, [2, 0, 1]) + 1].ip;
+    assert_eq!(root[producer + 4].op, OpCode::CallValue);
+    assert_eq!(root[producer + 5].op, OpCode::Stloc);
+    assert_eq!(root[complete - 1].op, OpCode::Ldloc);
+    let result_slot = usize::from(root[complete - 1].slot().unwrap());
+    assert_eq!(root[producer + 5].slot(), root[complete - 1].slot());
+    let after_peer =
+        child[named_call(&program, child, "lua_internal::alloc_userdata_local", 1) + 1].ip;
     let staged = code[producer + 1].slot().unwrap() as usize;
     let mut vm = bind(program);
     pause(&mut vm, issue, 0);
@@ -214,6 +314,8 @@ fn production_records_one_sealed_completion() {
     let root_locals = vm.locals().len();
     assert_eq!(state(&mut vm), None);
     assert_rooted(&mut vm, &before, 1);
+    let outer = observe_idle_gc(&mut vm);
+    assert!(!outer.bracket_open);
     vm.recharge_fuel(1).unwrap();
     pause(&mut vm, dispatch, 0);
     assert_eq!(state(&mut vm), Some("CompletionIssued"));
@@ -227,38 +329,72 @@ fn production_records_one_sealed_completion() {
     assert_eq!(vm.locals()[root_locals + param], Value::Float(0.0));
     assert_rooted(&mut vm, &before, 1);
     vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, table_return, 1);
+    let (table, token) = returned_table(&mut vm);
+    vm.recharge_fuel(1).unwrap();
     pause(&mut vm, after_peer, 1);
     assert_rooted(&mut vm, &before, 2);
+    vm.recharge_fuel(1).unwrap();
+    pause(&mut vm, child_ret, 1);
+    assert!(matches!(vm.stack(), [Value::Bytes(bytes)] if bytes.as_slice() == ERR_BYTES));
+    assert_table_token(&vm.host_context(), table, token);
+    let before_ret = observe_idle_gc(&mut vm);
+    assert!(before_ret.bracket_open && before_ret.scheduler.stopped());
+    assert_eq!(before_ret.scan, outer.scan);
     vm.recharge_fuel(1).unwrap();
     pause(&mut vm, resume, 0);
     assert!(matches!(vm.stack(), [Value::Bytes(bytes)] if bytes.as_slice() == ERR_BYTES));
     assert_eq!(state(&mut vm), Some("CompletionIssued"));
+    assert_table_token(&vm.host_context(), table, token);
+    assert_eq!(
+        observe_idle_gc(&mut vm),
+        before_ret,
+        "child return did not collect"
+    );
     vm.recharge_fuel(1).unwrap();
     pause(&mut vm, finish, 0);
     assert!(
         matches!(vm.stack(), [Value::Float(0.0), Value::Bytes(bytes)] if bytes.as_slice() == ERR_BYTES)
     );
     assert_rooted(&mut vm, &before, 2);
-    let heap_observation = |vm: &mut Vm| {
-        let host = vm.host_context();
-        let graph = host.scope_state::<heap::LuaHeap>().unwrap();
-        (graph.stats(), graph.scan_meter(), host.resource_count())
-    };
-    let before_completion = heap_observation(&mut vm);
+    assert_eq!(&vm.locals()[result_slot], &vm.stack()[1]);
+    assert_table_token(&vm.host_context(), table, token);
+    assert_eq!(observe_idle_gc(&mut vm), before_ret);
     vm.recharge_fuel(1).unwrap();
     pause(&mut vm, after, 0);
     assert_eq!(state(&mut vm), Some("Completed"));
     assert_eq!(vm.stack(), &[Value::Null]);
-    assert_eq!(heap_observation(&mut vm), before_completion);
+    assert_table_token(&vm.host_context(), table, token);
     assert_rooted(&mut vm, &before, 2);
+    let completed = observe_idle_gc(&mut vm);
+    assert!(!completed.bracket_open);
+    assert_eq!(
+        completed.scheduler,
+        heap::SchedulerState {
+            threshold: outer.scheduler.threshold,
+            ..before_ret.scheduler
+        }
+    );
+    assert_eq!(
+        completed.stats, before_ret.stats,
+        "completion did not collect"
+    );
+    assert_eq!(completed.scan, before_ret.scan);
+    assert_eq!(completed.resources, before_ret.resources);
     vm.recharge_fuel(128).unwrap();
-    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(
+        host_owner::Collection::run_vm(&mut vm, None).unwrap(),
+        VmStatus::Halted
+    );
     assert_eq!(vm.call_depth(), 0);
     assert!(vm.stack().is_empty());
     assert_eq!(state(&mut vm), Some("Completed"));
     assert_rooted(&mut vm, &before, 2);
+    assert_table_token(&vm.host_context(), table, token);
+    assert_eq!(observe_idle_gc(&mut vm), completed, "Halt did not collect");
     println!(
-        "exact staged Arc, child depth 1 at {entry:#x}, one peer, root Bytes {ERR_BYTES:?}, first completion at {finish:#x}, empty Halt at depth 0"
+        "child entry={entry:#x} table={table:?}/{token:?} Ret={child_ret:#x}; root Bytes {ERR_BYTES:?} at {resume:#x}, completion={finish:#x}, collections={} through Halt",
+        completed.stats.collections
     );
 }
 
