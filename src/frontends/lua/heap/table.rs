@@ -1021,6 +1021,12 @@ struct Frame {
     width: u32,
 }
 
+/// Checked frame bounds and live table identities for one synchronous collect.
+pub(super) struct CollectRoots<'a> {
+    frame: Frame,
+    tables: &'a [TableRef],
+}
+
 /// Counts the loops one collect actually ran.
 ///
 /// Production keeps these counters. Each add sits on an edge, node slot, or
@@ -4362,6 +4368,12 @@ impl LuaHeap {
 
     /// Opens a root frame of `width` slots. Failure does not grow root storage.
     pub fn enter_roots(&mut self, width: u32) -> Result<RootFrameId, HeapError> {
+        let frame = self.check_root_frame(width)?;
+        self.ensure_sweep_open()?;
+        Ok(self.install_root_frame(frame, &[]))
+    }
+
+    fn check_root_frame(&self, width: u32) -> Result<Frame, HeapError> {
         if width == 0 || self.next_frame_generation == 0 {
             return Err(HeapError::StaleFrame);
         }
@@ -4370,19 +4382,66 @@ impl LuaHeap {
         if end > self.limits.roots {
             return Err(HeapError::RootCapacity);
         }
-        self.ensure_sweep_open()?;
-        self.roots.resize(end as usize, None);
-        let generation = self.next_frame_generation;
-        self.next_frame_generation = self.next_frame_generation.saturating_add(1);
         let index = u32::try_from(self.frames.len()).map_err(|_| HeapError::RootCapacity)?;
-        self.frames.push(Frame {
+        Ok(Frame {
+            index,
+            generation: self.next_frame_generation,
+            start,
+            width,
+        })
+    }
+
+    fn install_root_frame(&mut self, frame: Frame, tables: &[TableRef]) -> RootFrameId {
+        let Frame {
             index,
             generation,
             start,
             width,
-        });
+        } = frame;
+        debug_assert_eq!(self.roots.len(), start as usize);
+        debug_assert_eq!(self.frames.len(), index as usize);
+        debug_assert_eq!(self.next_frame_generation, generation);
+        debug_assert!(tables.is_empty() || tables.len() == width as usize);
+        self.roots.resize((start + width) as usize, None);
+        for (slot, &table) in self.roots[start as usize..].iter_mut().zip(tables) {
+            *slot = Some(Rooted::Table(table));
+        }
+        self.next_frame_generation = generation.saturating_add(1);
+        self.frames.push(frame);
         self.note_root_peak();
-        Ok(RootFrameId { index, generation })
+        RootFrameId { index, generation }
+    }
+
+    /// Read-only preflight. A condemned identity outranks frame capacity,
+    /// even if finishing the ordinary tail would free that slot for reuse.
+    pub(super) fn prepare_collect_roots<'a>(
+        &self,
+        tables: &'a [TableRef],
+    ) -> Result<Option<CollectRoots<'a>>, HeapError> {
+        if tables.is_empty() {
+            return Ok(None);
+        }
+        for &table in tables {
+            self.require_live(table)?;
+            if self.saved_tail_releases(table) {
+                return Err(HeapError::StaleHandle);
+            }
+        }
+        let width = u32::try_from(tables.len()).map_err(|_| HeapError::RootCapacity)?;
+        let frame = self.check_root_frame(width)?;
+        Ok(Some(CollectRoots { frame, tables }))
+    }
+
+    /// After any admitted tail has completed, discard the parked mark before
+    /// installing the temporary frame. The tail does not alter frame bounds
+    /// or release any admitted table; there is no guest reentry in between.
+    pub(super) fn install_collect_roots(
+        &mut self,
+        roots: Option<CollectRoots<'_>>,
+    ) -> Option<RootFrameId> {
+        debug_assert!(!self.has_sweep_tail());
+        self.abandon_mark();
+        roots.map(|roots| self.install_root_frame(roots.frame, roots.tables))
     }
 
     /// The open top frame, if any.

@@ -768,31 +768,13 @@ pub(crate) fn scheduler_step(
     Ok(false)
 }
 
-/// Read-only admission for a full collect's own root packet.
-///
-/// A packet entry the parked tail has already judged dead is refused first:
-/// such a handle is still issued but will be released by the tail, so it is
-/// refused as stale before any frame, cursor, count or record is written. Only
-/// with no condemned entry is the free frame slot plus the packet width
-/// charged, in the same order `enter_roots` uses: capacity first, then the
-/// pending-sweep refusal. The condemned check therefore outranks capacity, as
-/// the preflight order requires; a refused packet still leaves the room
-/// untouched because nothing has been written.
+/// Observe the production packet preflight without finishing the parked tail.
+#[cfg(test)]
 pub(crate) fn collect_packet_admission(
     host: &mut HostContext,
-    width: usize,
     tables: &[TableRef],
 ) -> Result<(), HeapError> {
-    with_heap(host, |heap| {
-        if heap.has_sweep_tail() {
-            for table in tables {
-                if heap.saved_tail_releases(*table) {
-                    return Err(HeapError::StaleHandle);
-                }
-            }
-        }
-        heap.root_batch_fits(width)
-    })
+    with_heap(host, |heap| heap.prepare_collect_roots(tables).map(|_| ()))
 }
 
 /// Finishes one ordinary published sweep tail before a fresh full cycle.
@@ -874,13 +856,25 @@ pub(crate) fn collect_fresh(host: &mut HostContext) -> Result<table::CollectRepo
 /// (+2 over a tail, +1 without one). The record settles from the fresh cycle's
 /// estimate; the finished parked cycle's own settlement is not overwritten.
 pub(crate) fn scheduler_collect(host: &mut HostContext) -> Result<table::CollectReport, HeapError> {
-    if host
-        .scope_state::<LuaHeap>()
-        .is_some_and(LuaHeap::has_sweep_tail)
-    {
+    scheduler_collect_with_roots(host, &[])
+}
+
+pub(crate) fn scheduler_collect_with_roots(
+    host: &mut HostContext,
+    tables: &[TableRef],
+) -> Result<table::CollectReport, HeapError> {
+    let (roots, has_tail) = with_heap(host, |heap| {
+        Ok((heap.prepare_collect_roots(tables)?, heap.has_sweep_tail()))
+    })?;
+    if has_tail {
         finish_parked_tail(host)?;
     }
-    collect_fresh(host)
+    let frame = with_heap(host, |heap| Ok(heap.install_collect_roots(roots)))?;
+    let outcome = collect_fresh(host);
+    if let Some(frame) = frame {
+        with_heap(host, |heap| heap.leave_roots(frame))?;
+    }
+    outcome
 }
 
 /// Enter only at a certified issuance. Nested entry refuses without overwriting

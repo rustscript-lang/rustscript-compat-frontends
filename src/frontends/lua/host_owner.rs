@@ -4751,41 +4751,7 @@ fn collect(
     if matches!(collection, Collection::Disabled) {
         return Ok(Value::Float(0.0));
     }
-    // Read-only admission before a parked tail is touched: every packet entry
-    // is first checked against the identities the parked cycle's unreleased
-    // Release suffix has already judged dead, then the packet width is charged
-    // against the existing frame occupancy (`root_batch_fits`), where the
-    // capacity check precedes any identity of the slots about to be scanned.
-    // A refused packet writes no frame, root, cursor, completion or scheduler
-    // record.
-    if !tables.is_empty() {
-        heap::collect_packet_admission(host, tables.len(), &tables).map_err(heap_fault)?;
-    }
-    // Step one: finish the parked tail. It takes no frame and no roots, so it
-    // writes nothing but its own Release/Roots continuation.
-    if heap::with_heap(host, |heap| Ok(heap.has_sweep_tail())).map_err(heap_fault)? {
-        heap::finish_parked_tail(host).map_err(heap_fault)?;
-    }
-    // Step two: the fresh cycle from this packet and the frames at entry. Its
-    // close, sweep and record settlement all run inside this call.
-    if tables.is_empty() {
-        heap::collect_fresh(host).map_err(heap_fault)?;
-    } else {
-        let frame = heap::with_heap(host, |heap| {
-            let frame = heap.enter_roots(width)?;
-            for (index, table) in (0..width).zip(tables) {
-                if let Err(error) = heap.write_root(frame, index, table) {
-                    heap.leave_roots(frame)?;
-                    return Err(error);
-                }
-            }
-            Ok(frame)
-        })
-        .map_err(heap_fault)?;
-        let result = heap::collect_fresh(host);
-        heap::with_heap(host, |heap| heap.leave_roots(frame)).map_err(heap_fault)?;
-        result.map_err(heap_fault)?;
-    }
+    heap::scheduler_collect_with_roots(host, &tables).map_err(heap_fault)?;
     Ok(Value::Float(0.0))
 }
 
