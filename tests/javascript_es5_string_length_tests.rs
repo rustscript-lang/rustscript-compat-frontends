@@ -7162,11 +7162,6 @@ fn range_error_distinct_from_type_error() {
 
 #[test]
 fn range_error_shadow_local() {
-    // The local call returns 7, but bootstrap currently installs code 308.
-    // Resolution probes (such as the call-arity check) can set the demand
-    // flag via the RangeError fallback in resolve_from. Explicit demand
-    // paths in ident_fact and note_builtin_name can also set it. Fixing the
-    // extra allocation requires auditing the scope used by each path.
     let source = "function f(){var RangeError=function(){return 7;};return RangeError();}f()===7;";
     guest_flag(source);
     let ir = parse(source).expect("shadowed local RangeError");
@@ -7183,6 +7178,33 @@ fn range_error_shadow_script() {
     let roots = range_error_roots(&ir);
     assert!(roots.is_empty(), "script-shadowed RangeError must not install code 308: {roots:?}");
     eprintln!("RANGE_ERROR_SHADOW_SCRIPT roots={roots:?}");
+}
+
+#[test]
+fn range_error_shadow_manifest_controls() {
+    for source in [
+        "function f(RangeError){return typeof RangeError;}f(9);",
+        "var RangeError=function(a){return a;};RangeError('local');",
+        "function f(){function RangeError(a){return a;}return RangeError('local');}f();",
+        "function f(){function RangeError(a,b){return b;}return RangeError(3,7);}f();",
+    ] {
+        let ir = parse(source).unwrap_or_else(|err| panic!("{source}: {err:?}"));
+        let roots = range_error_roots(&ir);
+        assert!(
+            roots.is_empty(),
+            "{source}: unexpected permanent roots {roots:?}"
+        );
+        assert!(
+            !range_error_allocator_installed(&ir),
+            "{source}: unexpected RangeError allocator"
+        );
+        assert!(
+            !ir.functions
+                .iter()
+                .any(|f| f.name == "__compat_es5_range_error_one"),
+            "{source}: unexpected one-argument RangeError helper"
+        );
+    }
 }
 
 #[test]

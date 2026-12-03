@@ -121,7 +121,7 @@ fn resolve_from(lower: &Lowerer<'_>, name: &str, mut scope: ScopeId) -> NameHit 
     } else if name == "TypeError" {
         NameHit::BuiltinTypeError
     } else if name == "RangeError" {
-        lower.range_error_used.set(true);
+        // Classification can be speculative. Only confirmed uses select the realm.
         NameHit::BuiltinRangeError
     } else if let Some(error) = OptionalError::named(name) {
         NameHit::BuiltinOptionalError(error)
