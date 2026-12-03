@@ -26,6 +26,7 @@ use super::{
 
 #[path = "table/mark.rs"]
 mod mark;
+pub(super) use mark::RootSubmission;
 #[path = "table/pending_close.rs"]
 mod pending_close;
 #[path = "table/sweep.rs"]
@@ -138,9 +139,6 @@ pub enum HeapError {
     /// itself, and any weak edges that pulse already published, are not rolled
     /// back. This is not an allocation refusal.
     SafepointPulseFailed(String),
-    /// A saved mark already accepted a root packet, so an explicit step cannot
-    /// re-enter it without the cross-call hand-off contract.
-    CommittedBatch,
 }
 
 impl HeapError {
@@ -330,9 +328,6 @@ impl fmt::Display for HeapError {
                     formatter,
                     "lua allocation safepoint pulse failed after commit: {message}"
                 )
-            }
-            Self::CommittedBatch => {
-                write!(formatter, "lua step refused a committed collection batch")
             }
         }
     }
@@ -1127,6 +1122,10 @@ pub struct ScanMeter {
     /// counted here or in `node_slot_visits`. Not a pulse unit. A full collect
     /// leaves this at zero.
     pub parked_root_batch_accepts: u64,
+    /// Scheduler packets submitted, including exact empty packets.
+    pub ordinary_root_submissions: u64,
+    /// First discoveries from scheduler packets, excluding other barriers.
+    pub ordinary_root_discoveries: u64,
     /// Chain-head reads of an owner whose weak-value scan already started and
     /// whose metatable later became strong. Not an ordinary first coloring,
     /// and not the setter that only recorded the request.
@@ -1382,13 +1381,8 @@ pub struct LuaHeap {
     sweep_tail: Option<sweep::SweepTail>,
     /// Production scheduler record for this scope. See [`SchedulerState`].
     scheduler: SchedulerState,
-    /// A finished mark whose close-plus-Owners interval has not run yet.
-    /// The interval cannot be split, so it is admitted as one unit.
-    scheduler_close: Option<MarkSnapshot>,
     /// Outer threshold of the single certified finalizer dispatch, if open.
     scheduler_finalizer_saved: Option<u64>,
-    /// True once the currently saved mark accepted its borrowed root batch.
-    scheduler_batch_committed: bool,
     /// Bytes this scheduler cycle has freed through edge release. Completion
     /// reduces `estimate` by this amount instead of overwriting it with the
     /// current total, which would hide allocations made after the atomic phase.
@@ -2205,9 +2199,7 @@ impl LuaHeap {
             rescan_epoch: 0,
             sweep_tail: None,
             scheduler: SchedulerState::fresh(),
-            scheduler_close: None,
             scheduler_finalizer_saved: None,
-            scheduler_batch_committed: false,
             scheduler_released_bytes: 0,
             scheduler_cycle_open: false,
             payload_bytes: 0,
@@ -4854,50 +4846,24 @@ impl LuaHeap {
             .saturating_add(roots)
     }
 
-    /// One unit of the saved mark. The caller passes the borrowed root batch
-    /// until `scheduler_root_accepts` moves, then the empty slice. Returns the
-    /// finished snapshot without enumerating or closing tokens.
-    pub(super) fn scheduler_mark_step(
-        &mut self,
-        batch: &[Rooted],
-    ) -> Result<Option<MarkSnapshot>, HeapError> {
-        let accepts_before = self.scan.parked_root_batch_accepts;
-        let (_view, snapshot) = self.advance_saved_mark_with_root_batch(1, batch)?;
-        if self.scan.parked_root_batch_accepts != accepts_before {
-            self.scheduler_batch_committed = true;
-        }
-        if snapshot.is_some() {
-            self.scheduler_batch_committed = false;
-            // The atomic phase: the estimate is the heap total then, and the
-            // following release only reduces it by bytes actually freed.
-            self.scheduler.estimate = self.logical_bytes();
-            self.scheduler_released_bytes = 0;
-            self.scheduler_cycle_open = true;
-            self.scheduler.logical_total = self.logical_bytes();
-        }
-        Ok(snapshot)
+    /// Called only after the full close/Owners allowance is reserved. The
+    /// snapshot and token list are owned by this synchronous invocation.
+    pub(super) fn scheduler_take_close(&mut self) -> DoomedMark {
+        let modes = self.take_drained_ordinary_mark();
+        self.scheduler_freeze_cycle();
+        self.drain_pending_close(modes)
     }
 
-    /// True once the saved mark accepted its borrowed root packet.
-    pub(crate) fn scheduler_batch_committed(&self) -> bool {
-        self.scheduler_batch_committed
+    fn scheduler_freeze_cycle(&mut self) {
+        self.scheduler.estimate = self.logical_bytes();
+        self.scheduler_released_bytes = 0;
+        self.scheduler_cycle_open = true;
+        self.scheduler.logical_total = self.logical_bytes();
     }
 
-    /// True while a finished mark waits for its indivisible close interval.
-    pub(crate) fn scheduler_pending_close(&self) -> bool {
-        self.scheduler_close.is_some()
-    }
-
-    /// Stores a finished mark for the indivisible close interval.
-    pub(super) fn scheduler_store_close(&mut self, snapshot: MarkSnapshot) {
-        self.scheduler_close = Some(snapshot);
-    }
-
-    /// Takes the finished mark and runs the enumeration, so the caller can
-    /// close its tokens and publish Owners as one interval.
-    pub(super) fn scheduler_take_close(&mut self) -> Option<DoomedMark> {
-        let modes = self.scheduler_close.take()?;
-        Some(self.drain_pending_close(modes))
+    #[cfg(test)]
+    pub(crate) fn scheduler_release_accounting(&self) -> (u64, bool) {
+        (self.scheduler_released_bytes, self.scheduler_cycle_open)
     }
 
     /// Upstream completion rule: `threshold = (estimate/100)*pause`, debt 0.
@@ -4917,39 +4883,22 @@ impl LuaHeap {
         self.scheduler.logical_total = total;
         self.scheduler_released_bytes = 0;
         self.scheduler_cycle_open = false;
-        self.scheduler_close = None;
     }
 
-    /// Drops a finished mark that no budget could close in this call.
-    ///
-    /// A saved close batch must never cross a guest call: the next call can
-    /// write new roots with no write barrier, and closing against the old
-    /// snapshot would free an object that became reachable in between. The
-    /// next run therefore re-marks from the roots it is given then.
-    pub(crate) fn scheduler_discard_finished_mark(&mut self) {
-        self.scheduler_close = None;
-        self.scheduler_batch_committed = false;
-        self.scheduler_released_bytes = 0;
-        self.scheduler_cycle_open = false;
-        self.abandon_mark();
+    pub(super) fn scheduler_checkpoint(&self) -> (SchedulerState, u64, bool) {
+        (
+            self.scheduler,
+            self.scheduler_released_bytes,
+            self.scheduler_cycle_open,
+        )
     }
 
-    /// Restores the exact scheduler record a failed run found. Used on the
-    /// error exit after the pre-loop debt commit, so a refused root packet or
-    /// a close failure leaves no half-committed threshold, debt or total.
-    pub(crate) fn scheduler_restore_record(&mut self, threshold: u64, debt: u64, total: u64) {
-        self.scheduler.threshold = threshold;
-        self.scheduler.debt = debt;
-        self.scheduler.logical_total = total;
-    }
-
-    /// Restores the threshold and debt a zero-progress `step` found. The
-    /// converted `step(d)` threshold write is undone exactly, so a call that
-    /// admitted no slice leaves no trace.
-    pub(crate) fn scheduler_restore_after_zero_progress(&mut self, threshold: u64, debt: u64) {
-        self.scheduler.threshold = threshold;
-        self.scheduler.debt = debt;
-        self.scheduler.logical_total = self.logical_bytes();
+    pub(super) fn scheduler_restore_record(&mut self, record: (SchedulerState, u64, bool)) {
+        (
+            self.scheduler,
+            self.scheduler_released_bytes,
+            self.scheduler_cycle_open,
+        ) = record;
     }
 
     /// Upstream post-loop rule. A zero-progress hard stop changes nothing.
@@ -6511,16 +6460,12 @@ impl LuaHeap {
     }
 
     pub(super) fn open_scheduler_mark(&mut self) -> Result<(), HeapError> {
-        mark::ParkedMark::open_ordinary(self)?;
-        self.scheduler_batch_committed = false;
-        Ok(())
+        mark::ParkedMark::open_ordinary(self)
     }
 
     /// Saves one mark for a private step cycle. Does not scan.
     pub(super) fn open_private_step(&mut self) -> Result<(), HeapError> {
-        mark::ParkedMark::open_saved(self)?;
-        self.scheduler_batch_committed = false;
-        Ok(())
+        mark::ParkedMark::open_saved(self)
     }
 
     /// Marks once, then drains the pending-close enumerator. Each slot check
@@ -6528,8 +6473,6 @@ impl LuaHeap {
     /// still sees every doomed token and the original mark snapshot. A partial
     /// pulse is not returned from here and is not given to sweep.
     pub(super) fn mark_and_doomed_tokens(&mut self) -> DoomedMark {
-        self.scheduler_close = None;
-        self.scheduler_batch_committed = false;
         let modes = self.mark_reachable();
         self.drain_pending_close(modes)
     }
@@ -6609,9 +6552,7 @@ impl LuaHeap {
         // The atomic phase of a full cycle: the mark is done, so fix the
         // estimate at the heap total now. Release only reduces it by the bytes
         // it actually frees; completion never rebuilds it from the total.
-        self.scheduler.estimate = self.logical_bytes();
-        self.scheduler_released_bytes = 0;
-        self.scheduler_cycle_open = true;
+        self.scheduler_freeze_cycle();
         let mut session = SweepSession::start(self, modes);
         session.drain();
         session.report()

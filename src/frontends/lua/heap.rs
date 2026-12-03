@@ -476,8 +476,7 @@ pub(crate) enum SchedulerPulse {
         window_edges: u64,
     },
     /// The ceiling ran out, or the next indivisible slice did not fit.
-    /// `remaining` is the unused part of this call's one shared budget, so an
-    /// explicit `step` can take further slices without a second `lim`.
+    /// `remaining` is the unused part of this call's one shared budget.
     Paused { progressed: bool, remaining: u64 },
     /// Maintenance ends the invocation, even when no edge remained.
     CleanupOnly { removed: u64 },
@@ -489,34 +488,9 @@ pub(crate) enum SchedulerPulse {
     TailPending,
 }
 
-/// Advances the production scheduler by at most `lim` Rust visit units.
-///
-/// Slices are atomic and their cost is known before they run: one saved-mark
-/// unit (cost 1), the indivisible close-plus-Owners interval (whole bound
-/// admitted or nothing), and the existing budgeted sweep driver (one unit per
-/// visited node, edge, release or root slot). The host cap is checked between
-/// slices. Only `resume_tail` (explicit `step`) continues a published tail;
-/// the automatic marking path stops at publication. An automatic pulse
-/// entering over a tail uses the separate root-free continuation.
-#[cfg(test)]
-pub(crate) fn scheduler_run(
-    host: &mut HostContext,
-    lim: u64,
-    roots: &[TableRef],
-    extra: Option<TableRef>,
-    resume_tail: bool,
-    due: bool,
-) -> Result<SchedulerPulse, HeapError> {
-    scheduler_run_with_roots(
-        host,
-        lim,
-        SchedulerRoots::Missing(roots),
-        extra,
-        resume_tail,
-        due,
-    )
-}
-
+/// Runs one scheduler invocation. All work shares `lim`, including any
+/// published tail reached by an explicit step. An automatic mark stops at
+/// publication; an allocation entering over a tail has a separate route.
 pub(super) fn scheduler_run_with_roots(
     host: &mut HostContext,
     lim: u64,
@@ -525,18 +499,11 @@ pub(super) fn scheduler_run_with_roots(
     resume_tail: bool,
     due: bool,
 ) -> Result<SchedulerPulse, HeapError> {
-    // The entry record is captured before any debt commit. An error exit —
-    // a refused root packet, a close failure or anything else after the
-    // pre-loop debt was committed — restores exactly this threshold, debt and
-    // total, so a failed run cannot leave a half-committed scheduler behind.
-    let (entry_threshold, entry_debt, entry_total) = with_heap(host, |heap| {
-        let state = heap.scheduler_state();
-        Ok((state.threshold, state.debt, state.logical_total))
-    })?;
+    let entry = with_heap(host, |heap| Ok(heap.scheduler_checkpoint()))?;
     let outcome = scheduler_run_inner(host, lim, roots, extra, resume_tail, due);
     if outcome.is_err() {
         with_heap(host, |heap| {
-            heap.scheduler_restore_record(entry_threshold, entry_debt, entry_total);
+            heap.scheduler_restore_record(entry);
             Ok(())
         })?;
     }
@@ -551,11 +518,12 @@ fn scheduler_run_inner(
     resume_tail: bool,
     due: bool,
 ) -> Result<SchedulerPulse, HeapError> {
-    let (stopped, tail, cleanup) = with_heap(host, |heap| {
+    let (stopped, origin, cleanup, private) = with_heap(host, |heap| {
         Ok((
             heap.scheduler_state().stopped(),
-            heap.has_sweep_tail(),
+            heap.sweep_tail_origin(),
             heap.has_mark_cleanup(),
+            heap.has_private_mark(),
         ))
     })?;
     if stopped {
@@ -564,9 +532,30 @@ fn scheduler_run_inner(
     if !due {
         return Ok(SchedulerPulse::NotDue);
     }
-    if tail && !resume_tail {
-        return Ok(SchedulerPulse::TailPending);
+    if let Some(origin) = origin {
+        if !resume_tail {
+            return Ok(SchedulerPulse::TailPending);
+        }
+        if origin == TailOrigin::Finalizer {
+            return Err(HeapError::SweepPending);
+        }
+        return if lim == 0 {
+            Ok(SchedulerPulse::Paused {
+                progressed: false,
+                remaining: 0,
+            })
+        } else {
+            with_heap(host, |heap| {
+                heap.scheduler_commit_debt(heap.scheduler_next_debt());
+                Ok(())
+            })?;
+            scheduler_continue_tail(host, lim)
+        };
     }
+    if private {
+        return Err(HeapError::MarkActive);
+    }
+    roots.require_exact()?;
     if lim == 0 {
         return Ok(SchedulerPulse::Paused {
             progressed: false,
@@ -574,7 +563,6 @@ fn scheduler_run_inner(
         });
     }
     if cleanup {
-        roots.require_exact()?;
         return with_heap(host, |heap| {
             let removed = heap.clean_cancelled_mark(lim);
             if resume_tail && removed > 0 {
@@ -584,156 +572,98 @@ fn scheduler_run_inner(
             Ok(SchedulerPulse::CleanupOnly { removed })
         });
     }
-    let batch: Vec<table::Rooted> = roots
+    let batch: Vec<_> = roots
         .tables()
         .iter()
         .copied()
         .chain(extra)
         .map(table::Rooted::Table)
         .collect();
-    let next_debt = with_heap(host, |heap| Ok(heap.scheduler_next_debt()))?;
-    let mut remaining = lim;
-    let mut progressed = false;
-    let mut debt_committed = false;
-    // A saved mark keeps the packet it already accepted; a fresh mark starts
-    // with no batch committed.
-    let mut batch_committed = with_heap(host, |heap| Ok(heap.scheduler_batch_committed()))?;
-    loop {
-        if remaining == 0 {
-            break;
+    let mut submission = table::RootSubmission::NotSubmitted;
+    let (used, close) = with_heap(host, |heap| {
+        heap.root_batch_fits(batch.len())?;
+        if !heap.has_saved_mark() {
+            heap.open_scheduler_mark()?;
         }
-        let tail = with_heap(host, |heap| Ok(heap.has_sweep_tail()))?;
-        if tail {
-            if !resume_tail {
-                break;
-            }
-            if !debt_committed {
-                with_heap(host, |heap| {
-                    heap.scheduler_commit_debt(next_debt);
-                    Ok(())
-                })?;
-                debt_committed = true;
-            }
-            match resume_scheduler_tail(host, remaining)? {
-                PublishedResume::Paused => {
-                    // A positive budget spent real release/root work; the
-                    // post-loop rule must settle this as progress.
-                    progressed = true;
-                    remaining = 0;
-                }
-                PublishedResume::Completed(report) => {
-                    return Ok(SchedulerPulse::Completed(report));
-                }
-            }
-            continue;
+        let used = heap.advance_ordinary_mark(lim, &batch, &mut submission);
+        let remaining = lim - used;
+        let close_balance = if remaining > 0 && heap.scheduler_mark_drained() {
+            remaining.checked_sub(heap.scheduler_close_bound())
+        } else {
+            None
+        };
+        if used > 0 || close_balance.is_some() {
+            heap.scheduler_commit_debt(heap.scheduler_next_debt());
         }
-        if with_heap(host, |heap| Ok(heap.scheduler_pending_close()))? {
-            let bound = with_heap(host, |heap| Ok(heap.scheduler_close_bound()))?;
-            if bound > remaining {
-                // The whole interval is one unit. It cannot fit, and a saved
-                // close batch must never cross a guest call: discard the
-                // finished mark so the next run re-marks from the roots it is
-                // given then. No binding is cleared and no edge is rewritten.
-                with_heap(host, |heap| {
-                    heap.scheduler_discard_finished_mark();
-                    Ok(())
-                })?;
-                break;
-            }
-            if !debt_committed {
-                with_heap(host, |heap| {
-                    heap.scheduler_commit_debt(next_debt);
-                    Ok(())
-                })?;
-                debt_committed = true;
-            }
-            let doomed = with_heap(host, |heap| Ok(heap.scheduler_take_close()))?
-                .ok_or(HeapError::MarkDenied)?;
-            for token in doomed.tokens {
-                retire_doomed_token(host, token)?;
-            }
-            let halt = with_heap(host, |heap| Ok(heap.halt_at_publish(doomed.modes)))?;
-            remaining -= bound;
-            progressed = true;
-            match halt {
-                table::PublishHalt::Completed(report) => {
-                    with_heap(host, |heap| {
-                        heap.scheduler_complete_cycle();
-                        Ok(())
-                    })?;
-                    return Ok(SchedulerPulse::Completed(report));
-                }
-                table::PublishHalt::Published { heads, edges } => {
-                    if !resume_tail {
-                        with_heap(host, |heap| {
-                            heap.scheduler_settle_pause(true);
-                            Ok(())
-                        })?;
-                        return Ok(SchedulerPulse::Published {
-                            window_heads: heads,
-                            window_edges: edges,
-                        });
-                    }
-                }
-            }
-            continue;
-        }
-        if !with_heap(host, |heap| Ok(heap.has_saved_mark()))? {
-            with_heap(host, LuaHeap::open_scheduler_mark)?;
-            batch_committed = false;
-            continue;
-        }
-        if !debt_committed {
-            with_heap(host, |heap| {
-                heap.scheduler_commit_debt(next_debt);
-                Ok(())
-            })?;
-            debt_committed = true;
-        }
-        let offered = if batch_committed { &[][..] } else { &batch[..] };
-        let snapshot = with_heap(host, |heap| heap.scheduler_mark_step(offered))?;
-        batch_committed = with_heap(host, |heap| Ok(heap.scheduler_batch_committed()))?;
-        remaining -= 1;
-        progressed = true;
-        if let Some(snapshot) = snapshot {
-            with_heap(host, |heap| {
-                heap.scheduler_store_close(snapshot);
-                Ok(())
-            })?;
-            // The admission decision happens here, in this same call, while
-            // the finished snapshot still exists: if the whole indivisible
-            // interval does not fit the remaining ceiling, the marking
-            // progress is discarded and the committed batch cleared, so no
-            // close batch can cross into a later guest call. This includes
-            // the boundary where the last marking unit exhausts the budget
-            // exactly (`remaining == 0`).
-            let bound = with_heap(host, |heap| Ok(heap.scheduler_close_bound()))?;
-            if bound > remaining {
-                with_heap(host, |heap| {
-                    heap.scheduler_discard_finished_mark();
-                    Ok(())
-                })?;
-                break;
-            }
-        }
-    }
-    with_heap(host, |heap| {
-        heap.scheduler_settle_pause(progressed);
-        Ok(())
+        // Reserve the whole interval before taking any close authority.
+        let close = close_balance.map(|left| (left, heap.scheduler_take_close()));
+        Ok((used, close))
     })?;
-    Ok(SchedulerPulse::Paused {
-        progressed,
-        remaining,
-    })
+    let Some((remaining, doomed)) = close else {
+        with_heap(host, |heap| {
+            heap.scheduler_settle_pause(used > 0);
+            Ok(())
+        })?;
+        return Ok(SchedulerPulse::Paused {
+            progressed: used > 0,
+            remaining: lim - used,
+        });
+    };
+    for token in doomed.tokens {
+        retire_doomed_token(host, token)?;
+    }
+    match with_heap(host, |heap| Ok(heap.halt_at_publish(doomed.modes)))? {
+        table::PublishHalt::Completed(report) => {
+            with_heap(host, |heap| {
+                heap.scheduler_complete_cycle();
+                Ok(())
+            })?;
+            Ok(SchedulerPulse::Completed(report))
+        }
+        table::PublishHalt::Published { heads, edges } if !resume_tail => {
+            with_heap(host, |heap| {
+                heap.scheduler_settle_pause(true);
+                Ok(())
+            })?;
+            Ok(SchedulerPulse::Published {
+                window_heads: heads,
+                window_edges: edges,
+            })
+        }
+        table::PublishHalt::Published { .. } if remaining == 0 => {
+            with_heap(host, |heap| {
+                heap.scheduler_settle_pause(true);
+                Ok(())
+            })?;
+            Ok(SchedulerPulse::Paused {
+                progressed: true,
+                remaining: 0,
+            })
+        }
+        table::PublishHalt::Published { .. } => scheduler_continue_tail(host, remaining),
+    }
 }
 
-/// Guest `step(data)`: one converted allowance, one shared ceiling across the
-/// whole call, and the upstream `total >= threshold` re-entry loop.
-///
-/// No round ever grants a second `lim`: every slice is charged to the same
-/// remaining budget. A round that admits nothing exits immediately, and a
-/// call that did no work at all restores the threshold and debt it found, so
-/// a zero-progress step leaves no trace.
+fn scheduler_continue_tail(
+    host: &mut HostContext,
+    remaining: u64,
+) -> Result<SchedulerPulse, HeapError> {
+    match resume_scheduler_tail(host, remaining)? {
+        PublishedResume::Completed(report) => Ok(SchedulerPulse::Completed(report)),
+        PublishedResume::Paused => {
+            with_heap(host, |heap| {
+                heap.scheduler_settle_pause(true);
+                Ok(())
+            })?;
+            Ok(SchedulerPulse::Paused {
+                progressed: true,
+                remaining: 0,
+            })
+        }
+    }
+}
+
+/// Guest `step(data)` gets one converted threshold and one allowance.
 #[cfg(test)]
 pub(crate) fn scheduler_step(
     host: &mut HostContext,
@@ -748,84 +678,62 @@ pub(super) fn scheduler_step_with_roots(
     data: i32,
     roots: SchedulerRoots<'_>,
 ) -> Result<bool, HeapError> {
-    let (entry_threshold, entry_debt) = with_heap(host, |heap| {
-        let state = heap.scheduler_state();
-        Ok((state.threshold, state.debt))
+    let (origin, cleanup, private, bracket) = with_heap(host, |heap| {
+        Ok((
+            heap.sweep_tail_origin(),
+            heap.has_mark_cleanup(),
+            heap.has_private_mark(),
+            heap.scheduler_finalizer_open(),
+        ))
     })?;
-    // Restart can change the visible threshold without lifting the callback's
-    // suppression of incremental work.
-    if with_heap(host, |heap| Ok(heap.scheduler_finalizer_open()))? {
+    if bracket {
         return Ok(false);
     }
-    // Only the finalizer handoff can resume its private sweep tail.
-    if with_heap(host, |heap| Ok(heap.sweep_tail_origin()))? == Some(TailOrigin::Finalizer) {
+    if origin == Some(TailOrigin::Finalizer) {
         return Err(HeapError::SweepPending);
     }
-    // A saved mark that already accepted its root packet cannot be re-entered
-    // by a source step: no cross-call root hand-off exists in this slice. The
-    // refusal happens before the converted threshold write, before any frame
-    // opens and before the mark is touched, so the record and mark are left
-    // exactly as found.
-    if with_heap(host, |heap| Ok(heap.scheduler_batch_committed()))? {
-        return Err(HeapError::CommittedBatch);
+    if private {
+        return Err(HeapError::MarkActive);
     }
-    // The no-tail path opens a fresh mark and offers this packet to it, so the
-    // existing root-frame occupancy is charged here — before the converted
-    // threshold write, before any debt commit and before the mark is opened.
-    // A refusal therefore leaves the record and the mark exactly as found.
-    // A published tail opens no frame and marks nothing, so it owes no root
-    // occupancy and is not refused here.
-    if with_heap(host, |heap| Ok(heap.has_mark_cleanup()))? {
+    if origin.is_none() {
         roots.require_exact()?;
-    } else if !with_heap(host, |heap| Ok(heap.has_sweep_tail()))? {
-        with_heap(host, |heap| heap.root_batch_fits(roots.tables().len()))?;
+        if !cleanup {
+            with_heap(host, |heap| heap.root_batch_fits(roots.tables().len()))?;
+        }
     }
-    with_heap(host, |heap| {
+    let (entry, lim, due) = with_heap(host, |heap| {
+        let entry = heap.scheduler_checkpoint();
         heap.scheduler_step_threshold(data);
-        Ok(())
+        Ok((
+            entry,
+            heap.scheduler_state().lim(),
+            heap.scheduler_at_or_over_threshold(),
+        ))
     })?;
-    // One ceiling for the whole call, read once after the threshold write.
-    let mut remaining = with_heap(host, |heap| Ok(heap.scheduler_state().lim()))?;
-    let mut progressed = false;
-    loop {
-        let reenter = with_heap(host, |heap| Ok(heap.scheduler_at_or_over_threshold()))?;
-        if !reenter {
-            break;
+    // There is no useful second slice: the driver spent the allowance or
+    // reached a boundary where nothing else fits. No retry can reoffer roots.
+    let outcome = scheduler_run_inner(host, lim, roots, None, true, due);
+    match outcome {
+        Ok(SchedulerPulse::Completed(_)) => Ok(true),
+        Ok(SchedulerPulse::Paused {
+            progressed: true, ..
+        })
+        | Ok(SchedulerPulse::CleanupOnly { removed: 1.. }) => Ok(false),
+        Ok(_) => {
+            with_heap(host, |heap| {
+                heap.scheduler_restore_record(entry);
+                Ok(())
+            })?;
+            Ok(false)
         }
-        match scheduler_run_with_roots(host, remaining, roots, None, true, true)? {
-            SchedulerPulse::Completed(_) => return Ok(true),
-            SchedulerPulse::Paused {
-                progressed: slice,
-                remaining: left,
-            } => {
-                if !slice {
-                    // Nothing of the next slice fit: exit, not retry.
-                    break;
-                }
-                progressed = true;
-                remaining = left;
-                if remaining == 0 {
-                    break;
-                }
-            }
-            SchedulerPulse::CleanupOnly { removed } => {
-                progressed |= removed > 0;
-                break;
-            }
-            SchedulerPulse::Published { .. } => break,
-            SchedulerPulse::Stopped | SchedulerPulse::NotDue | SchedulerPulse::TailPending => {
-                break;
-            }
+        Err(error) => {
+            with_heap(host, |heap| {
+                heap.scheduler_restore_record(entry);
+                Ok(())
+            })?;
+            Err(error)
         }
     }
-    if !progressed {
-        // Zero-progress call: restore exactly the entry threshold and debt.
-        with_heap(host, |heap| {
-            heap.scheduler_restore_after_zero_progress(entry_threshold, entry_debt);
-            Ok(())
-        })?;
-    }
-    Ok(false)
 }
 
 /// Observe the production packet preflight without finishing the parked tail.
@@ -885,16 +793,11 @@ fn resume_scheduler_tail(
 
 /// One fresh full cycle and its own record settlement.
 ///
-/// The fresh mark discards any surviving scheduler close batch and starts from
-/// the roots that exist at entry, so this call returns with no tail and no
-/// pending close. The record is captured at this boundary: a failure restores
-/// exactly that record, which is the already-settled record of a parked cycle
-/// this same call finished, never the pre-tail snapshot.
+/// The fresh mark starts from the roots that exist at entry and finishes
+/// without saving a tail. A failure restores the record at this boundary:
+/// when this call finished a parked cycle, that means its settled record.
 pub(crate) fn collect_fresh(host: &mut HostContext) -> Result<table::CollectReport, HeapError> {
-    let (threshold, debt, total) = with_heap(host, |heap| {
-        let state = heap.scheduler_state();
-        Ok((state.threshold, state.debt, state.logical_total))
-    })?;
+    let entry = with_heap(host, |heap| Ok(heap.scheduler_checkpoint()))?;
     let outcome = collect(host).and_then(|report| {
         with_heap(host, |heap| {
             heap.scheduler_complete_cycle();
@@ -903,7 +806,7 @@ pub(crate) fn collect_fresh(host: &mut HostContext) -> Result<table::CollectRepo
     });
     if outcome.is_err() {
         with_heap(host, |heap| {
-            heap.scheduler_restore_record(threshold, debt, total);
+            heap.scheduler_restore_record(entry);
             Ok(())
         })?;
     }
@@ -949,26 +852,6 @@ pub(crate) fn scheduler_restore_finalizer(host: &mut HostContext) -> bool {
         .is_some_and(LuaHeap::scheduler_restore_finalizer)
 }
 
-/// Test control: advance the saved mark to its finished snapshot without
-/// running the close interval, so a later admission can be tested directly.
-#[cfg(test)]
-pub fn scheduler_finish_mark_for_test(
-    host: &mut HostContext,
-    budget: u64,
-) -> Result<bool, HeapError> {
-    for _ in 0..budget {
-        let snapshot = with_heap(host, |heap| heap.scheduler_mark_step(&[]))?;
-        if let Some(snapshot) = snapshot {
-            with_heap(host, |heap| {
-                heap.scheduler_store_close(snapshot);
-                Ok(())
-            })?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// The single-element numeric constructor's production allocation.
 ///
 /// The exact root packet and reserved result room are checked before a heap
@@ -979,7 +862,7 @@ pub fn scheduler_finish_mark_for_test(
 /// one scheduler allowance and no root packet. Private finalizer tails
 /// refuse before allocation. The marking path still needs the small-graph
 /// preflight and room for the following numeric write;
-/// a committed mark batch remains ineligible. Pulse errors after commit are
+/// a saved mark remains ineligible. Pulse errors after commit are
 /// reported as [`HeapError::SafepointPulseFailed`] and never roll the table,
 /// its token, or any already-published weak edge back.
 #[cfg(test)]
@@ -997,17 +880,13 @@ pub(super) fn publish_with_safepoint_roots(
     if host.scope_state::<LuaHeap>().is_none() {
         return publish_guest(host);
     }
-    let (origin, batch_committed) = with_heap(host, |heap| {
+    let origin = with_heap(host, |heap| {
         heap.safepoint_roots_fit(roots.tables())?;
-        Ok((heap.sweep_tail_origin(), heap.scheduler_batch_committed()))
+        Ok(heap.sweep_tail_origin())
     })?;
     let (table, value) = match origin {
         Some(table::TailOrigin::Finalizer) => return Err(HeapError::SweepPending),
         Some(table::TailOrigin::Ordinary) => {
-            if batch_committed {
-                return Err(HeapError::CommittedBatch);
-            }
-            debug_assert!(!batch_committed);
             // Release uses dead indices, not generations. The dead list was
             // live at publication; its only indices now eligible for reuse
             // are in the released prefix, disjoint from the pending suffix.
@@ -1055,10 +934,10 @@ fn pulse_allocation_mark(
     table: TableRef,
     lim: u64,
 ) -> Result<bool, HeapError> {
-    // A mark that already accepted its root packet cannot take the new result
-    // table as a root. Leave that mark alone until an explicit collect.
+    // Saved ordinary and private marks belong to their explicit drivers.
+    // A skipped pulse does not service the pending allocation trigger.
     let eligible = with_heap(host, |heap| {
-        Ok(!heap.scheduler_batch_committed() && heap.safepoint_pulse_preflight().is_ok())
+        Ok(!heap.has_saved_mark() && heap.safepoint_pulse_preflight().is_ok())
     })?;
     if !eligible {
         return Ok(false);

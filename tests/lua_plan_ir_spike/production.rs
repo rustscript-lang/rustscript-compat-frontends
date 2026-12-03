@@ -1514,7 +1514,6 @@ return 9.0
             &mut host,
             Some(&Value::string(option)),
             Some(&Value::Float(data)),
-            &[],
         )
         .expect("scheduler option");
     };
@@ -3780,10 +3779,11 @@ fn strict_scheduler_source_options_reach_the_same_engine() {
         "a completed collect leaves no saved mark"
     );
     assert!(
-        !crate::heap::with_heap(&mut collected.host_context(), |heap| Ok(
-            heap.scheduler_pending_close()
+        crate::heap::with_heap(&mut collected.host_context(), |heap| Ok(
+            heap.scheduler_release_accounting()
         ))
-        .expect("pending close at the boundary"),
+        .unwrap()
+            == (0, false),
         "a completed collect leaves no pending close batch"
     );
 
@@ -4873,10 +4873,11 @@ fn strict_source_collect_finishes_a_parked_tail() {
         "the source collect returns with no saved mark"
     );
     assert!(
-        !crate::heap::with_heap(&mut stepped.host_context(), |heap| Ok(
-            heap.scheduler_pending_close()
+        crate::heap::with_heap(&mut stepped.host_context(), |heap| Ok(
+            heap.scheduler_release_accounting()
         ))
-        .expect("finished pending close"),
+        .unwrap()
+            == (0, false),
         "the source collect returns with no pending close batch"
     );
     assert_eq!(

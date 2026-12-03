@@ -21878,6 +21878,7 @@ fn cleanup_middle_delete_then_slot_reuse() {
     let frame = heap.enter_roots(1).unwrap();
     heap.write_root(frame, 0, owner).unwrap();
     heap.open_scheduler_mark().unwrap();
+    let mut submission = super::RootSubmission::NotSubmitted;
     for _ in 0..32 {
         if heap
             .saved_mark_query()
@@ -21886,7 +21887,7 @@ fn cleanup_middle_delete_then_slot_reuse() {
         {
             break;
         }
-        assert!(heap.scheduler_mark_step(&[]).unwrap().is_none());
+        assert_eq!(heap.advance_ordinary_mark(1, &[], &mut submission), 1);
     }
     assert!(heap.table_marked(owner));
     heap.set_metatable(owner, Some(metatable)).unwrap();
