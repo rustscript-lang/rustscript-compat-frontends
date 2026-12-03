@@ -66,6 +66,7 @@ const SAFEPOINT: u16 = 21;
 const SAFEPOINT_NAME: &str = "lua_internal::new_table_at_safepoint";
 const STEP_IMPORT: u16 = 21;
 const STEP_NAME: &str = "lua_internal::collectgarbage_step";
+const STEP_ABSENT_NAME: &str = "lua_internal::collectgarbage_step_absent";
 const ARITIES: [u8; 21] = [
     0, 3, 2, 1, 1, 1, 2, 1, 1, 3, 3, 3, 1, 1, 1, 1, 2, 1, 1, 0, 2,
 ];
@@ -181,7 +182,7 @@ struct Code {
     safepoint_import: bool,
     /// Append the private source-step import. When both private imports are
     /// present the step takes index 22; alone it keeps index 21.
-    step_import: bool,
+    step_import: Option<(&'static str, u8)>,
     /// Byte offsets of every emitted step-call import index, patched when the
     /// program carries both private imports.
     step_call_offsets: Vec<usize>,
@@ -265,12 +266,24 @@ impl Code {
     /// boolean. The import index is patched in `program` when the same fixture
     /// also carries the allocation constructor.
     fn step(&mut self, data: Value, roots: &[u8]) -> usize {
-        self.step_import = true;
         self.constant(data);
         self.roots(roots);
+        self.step_call(true)
+    }
+
+    // The fixture binds one of the two step imports. Stage the packet first so
+    // the same entry can also be exercised with malformed operands.
+    fn step_call(&mut self, explicit_data: bool) -> usize {
+        let import = if explicit_data {
+            (STEP_NAME, 2)
+        } else {
+            (STEP_ABSENT_NAME, 1)
+        };
+        assert!(self.step_import.is_none() || self.step_import == Some(import));
+        self.step_import = Some(import);
         let position = self.call_ips.len();
         self.step_call_offsets.push(self.bytes.len() + 1);
-        self.call(STEP_IMPORT, 2);
+        self.call(STEP_IMPORT, import.1);
         position
     }
 
@@ -284,7 +297,7 @@ impl Code {
 
     fn program(self, exact: bool) -> Program {
         let mut code = self.bytes;
-        if self.safepoint_import && self.step_import {
+        if self.safepoint_import && self.step_import.is_some() {
             // The constructor keeps index 21; the step import lands after it.
             for offset in &self.step_call_offsets {
                 let index = (STEP_IMPORT + 1).to_le_bytes();
@@ -312,8 +325,8 @@ impl Code {
         if self.safepoint_import {
             names.push((SAFEPOINT_NAME, 1, ValueType::Unknown));
         }
-        if self.step_import {
-            names.push((STEP_NAME, 2, ValueType::Bool));
+        if let Some((name, arity)) = self.step_import {
+            names.push((name, arity, ValueType::Bool));
         }
         let program = Program::with_imports_and_debug(
             self.constants,
@@ -1643,6 +1656,10 @@ fn final_call_pause(code: &Code) -> (u64, usize) {
 /// candidate is the static instruction count; the neighbours cover a VM that
 /// charges the boundary instruction differently.
 fn pause_before_final_call(program: Program, fuel: u64, ip: usize) -> Vm {
+    pause_before_call(program, fuel, ip, Collection::Enabled)
+}
+
+fn pause_before_call(program: Program, fuel: u64, ip: usize, collection: Collection) -> Vm {
     let mut last = None;
     for candidate in [
         fuel,
@@ -1651,7 +1668,7 @@ fn pause_before_final_call(program: Program, fuel: u64, ip: usize) -> Vm {
         fuel.saturating_sub(2),
         fuel + 2,
     ] {
-        let mut vm = bind(program.clone(), Collection::Enabled);
+        let mut vm = bind(program.clone(), collection);
         vm.set_fuel_check_interval(1).unwrap();
         vm.set_fuel(candidate);
         let status = vm.run().unwrap();
@@ -6683,7 +6700,7 @@ fn scheduler_finalizer_threshold_is_restored() {
         &gc_option(&mut vm, Some(Value::string("isrunning")), None).unwrap()
     ));
 
-    // `restart` inside is visible immediately and to a step in that callback.
+    // `restart` changes the readable threshold without admitting a step.
     gc_apply(&mut vm, "restart", -1.0);
     let restarted = scheduler_record(&mut vm);
     assert_eq!(
@@ -6694,24 +6711,12 @@ fn scheduler_finalizer_threshold_is_restored() {
     assert!(expect_bool(
         &gc_option(&mut vm, Some(Value::string("isrunning")), None).unwrap()
     ));
-    let meter_before = {
-        let mut host = vm.host_context();
-        heap::copy_scan_meter(&mut host).expect("meter before")
-    };
-    let step = gc_option(
-        &mut vm,
-        Some(Value::string("step")),
-        Some(Value::Float(0.0)),
-    )
-    .expect("a step inside the callback");
-    assert!(matches!(step, Value::Bool(_)));
-    let meter_after = {
-        let mut host = vm.host_context();
-        heap::copy_scan_meter(&mut host).expect("meter after")
-    };
-    assert!(
-        meter_after.node_slot_visits > meter_before.node_slot_visits,
-        "the restarted scheduler is visible to a step in the callback"
+    let before = step_snapshot(&mut vm);
+    assert_eq!(gc_apply(&mut vm, "step", 1.0), Value::Bool(false));
+    assert_eq!(
+        step_snapshot(&mut vm),
+        before,
+        "step must leave the bracket untouched"
     );
 
     // `pause` and `stepmul` written inside persist.
@@ -6781,17 +6786,7 @@ fn finalizer_at_child(fault: bool) -> (Vm, heap::SchedulerState) {
         ]);
         program = vm::decode_program(&vm::encode_program(&program).unwrap()).unwrap();
     }
-    let call = program
-        .imports
-        .iter()
-        .position(|i| i.name == "lua_internal::issue_rooted_finalizer")
-        .unwrap() as u16;
-    let [lo, hi] = call.to_le_bytes();
-    let issue = program
-        .code
-        .windows(4)
-        .position(|i| i == [OpCode::Call as u8, lo, hi, 1])
-        .unwrap();
+    let (issue, _) = finalizer_call_ips(&program, ISSUE_ROOTED);
     let mut vm = Vm::new_with_jit_config(
         program,
         vm::JitConfig {
@@ -6804,25 +6799,75 @@ fn finalizer_at_child(fault: bool) -> (Vm, heap::SchedulerState) {
     registry.bind_vm_cached(&mut vm).unwrap();
     vm.set_fuel_check_interval(1).unwrap();
     vm.set_fuel(1);
-    let advance = |vm: &mut Vm, target| {
-        for _ in 0..256 {
-            assert_eq!(Collection::run_vm(vm, None).unwrap(), VmStatus::Yielded);
-            assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
-            if vm.ip() == target {
-                return;
-            }
-            vm.recharge_fuel(1).unwrap();
-        }
-        panic!("missing Fuel yield at {target:#x}");
-    };
-    advance(&mut vm, issue);
+    run_to_fuel_ip(&mut vm, issue);
     assert!(crate::host_owner::finalizer_handoff(&vm.host_context()).is_some());
     let outer = scheduler_record(&mut vm);
     assert_ne!(outer.threshold, heap::LJ_MAX_MEM);
-    vm.recharge_fuel(1).unwrap();
-    advance(&mut vm, entry);
+    advance_to_fuel_ip(&mut vm, entry);
     assert_eq!(vm.call_depth(), 1);
     (vm, outer)
+}
+
+fn finalizer_call_ips(program: &Program, import: u16) -> (usize, usize) {
+    let name = NAMES[usize::from(import)];
+    let index = program.imports.iter().position(|i| i.name == name).unwrap();
+    let [lo, hi] = u16::try_from(index).unwrap().to_le_bytes();
+    let mut ip = 0;
+    while ip < program.script_functions[0].entry_ip as usize {
+        let op = OpCode::try_from(program.code[ip]).unwrap();
+        let next = ip + 1 + op.operand_len();
+        if op == OpCode::Call
+            && program.code[ip + 1..next] == [lo, hi, ARITIES[usize::from(import)]]
+        {
+            return (ip, next);
+        }
+        ip = next;
+    }
+    panic!("missing decoded root call to {name}");
+}
+
+fn run_to_fuel_ip(vm: &mut Vm, target: usize) {
+    for _ in 0..256 {
+        assert_eq!(Collection::run_vm(vm, None).unwrap(), VmStatus::Yielded);
+        assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+        if vm.ip() == target {
+            return;
+        }
+        vm.recharge_fuel(1).unwrap();
+    }
+    panic!("missing Fuel yield at {target:#x}");
+}
+
+fn advance_to_fuel_ip(vm: &mut Vm, target: usize) {
+    vm.recharge_fuel(1).unwrap();
+    run_to_fuel_ip(vm, target);
+}
+
+#[derive(Debug, PartialEq)]
+struct StepSnapshot {
+    tail: Option<SavedTailState>,
+    stats: HeapStats,
+    record: heap::SchedulerState,
+    frame: Option<heap::RootFrameId>,
+    mark: Option<SavedMarkWatch>,
+    committed: bool,
+    meter: ScanMeter,
+    resources: usize,
+}
+
+fn step_snapshot(vm: &mut Vm) -> StepSnapshot {
+    let (tail, stats, record, frame) = tail_contract(vm);
+    let mut host = vm.host_context();
+    StepSnapshot {
+        tail,
+        stats,
+        record,
+        frame,
+        mark: heap::saved_mark_watch(&host),
+        committed: heap::with_heap(&mut host, |heap| Ok(heap.scheduler_batch_committed())).unwrap(),
+        meter: heap::copy_scan_meter(&mut host).unwrap(),
+        resources: host.resource_count(),
+    }
 }
 
 fn finalizer_bracket_open(vm: &mut Vm) -> bool {
@@ -6850,7 +6895,7 @@ fn scheduler_finalizer_bracket_saves_and_restores_the_threshold() {
             Ok(heap.scheduler_at_or_over_threshold() && !heap.scheduler_due())
         })
         .unwrap(),
-        "restart enables explicit step but never the automatic pulse inside the bracket"
+        "restart is visible but does not authorize a pulse inside the bracket"
     );
     let duplicate =
         crate::host_owner::enter_finalizer_callback(&mut vm.host_context()).unwrap_err();
@@ -6859,14 +6904,42 @@ fn scheduler_finalizer_bracket_saves_and_restores_the_threshold() {
         "{duplicate:?}"
     );
     assert_eq!(scheduler_record(&mut vm), restarted);
-    let before = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
-    assert!(matches!(gc_apply(&mut vm, "step", 0.0), Value::Bool(_)));
-    let after = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
-    assert!(after.node_slot_visits > before.node_slot_visits);
+    let before = step_snapshot(&mut vm);
+    assert_eq!(gc_apply(&mut vm, "step", 1.0), Value::Bool(false));
+    assert_eq!(
+        step_snapshot(&mut vm),
+        before,
+        "step must leave the callback idle"
+    );
+    let (complete, after_complete) = finalizer_call_ips(vm.program(), COMPLETE_ROOTED);
+    advance_to_fuel_ip(&mut vm, complete);
+    assert_eq!(vm.call_depth(), 0);
+    assert!(finalizer_bracket_open(&mut vm));
+    let mut before = step_snapshot(&mut vm);
+    assert!(before.mark.is_none() && before.tail.is_none());
+    assert_eq!(gc_apply(&mut vm, "step", 1.0), Value::Bool(false));
+    assert_eq!(
+        step_snapshot(&mut vm),
+        before,
+        "child Ret must not admit step"
+    );
+    before.record.threshold = outer.threshold;
+    advance_to_fuel_ip(&mut vm, after_complete);
+    assert_eq!(vm.call_depth(), 0);
+    assert_eq!(vm.stack().last(), Some(&Value::Null));
+    assert_eq!(
+        crate::host_owner::finalizer_completion_state(&vm.host_context()),
+        Some("Completed")
+    );
+    assert!(!finalizer_bracket_open(&mut vm));
+    assert_eq!(
+        step_snapshot(&mut vm),
+        before,
+        "completion only restores the threshold"
+    );
     vm.recharge_fuel(256).unwrap();
     assert_eq!(Collection::run_vm(&mut vm, None).unwrap(), VmStatus::Halted);
-    assert_eq!(scheduler_record(&mut vm).threshold, outer.threshold);
-    assert!(!finalizer_bracket_open(&mut vm));
+    assert_eq!(step_snapshot(&mut vm), before);
 }
 
 #[test]
@@ -6918,6 +6991,164 @@ fn scheduler_finalizer_pause_and_stepmul_persist() {
         (after.threshold, after.pause, after.stepmul),
         (outer.threshold, 150, 75)
     );
+}
+
+#[test]
+fn scheduler_step_validates_the_bound_packet_before_data_or_admission() {
+    let mut other_scope = Code::default();
+    other_scope.host(NEW_TABLE);
+    let foreign = run(other_scope).stack()[0].clone();
+    for collection in [Collection::Enabled, Collection::Disabled] {
+        for explicit_data in [true, false] {
+            for packet in 0..=8 {
+                let mut code = Code::default();
+                code.table(0);
+                if explicit_data {
+                    code.constant(if packet == 6 {
+                        Value::Float(1.0)
+                    } else {
+                        Value::Bool(true)
+                    });
+                }
+                let error = match packet {
+                    0 => {
+                        code.constant(Value::Null);
+                        Some("collection requires a packed root set")
+                    }
+                    1 => {
+                        code.constant(Value::Bool(false));
+                        Some("collection requires a packed root set")
+                    }
+                    2 => {
+                        code.roots(&[0; 17]);
+                        Some("collection root limit exceeded")
+                    }
+                    3 => {
+                        code.call(BuiltinFunction::ArrayNew.call_index(), 0);
+                        code.constant(Value::Float(3.0));
+                        code.call(BuiltinFunction::ArrayPush.call_index(), 2);
+                        Some("collection requires a live table root")
+                    }
+                    4 => {
+                        code.roots(&[0, 0]);
+                        Some("duplicate root in collection")
+                    }
+                    7 => {
+                        code.roots(&[0]);
+                        code.constant(foreign.clone());
+                        code.call(BuiltinFunction::ArrayPush.call_index(), 2);
+                        Some("collection requires a live table root")
+                    }
+                    8 => {
+                        code.roots(&[0]);
+                        Some("collection requires a live table root")
+                    }
+                    _ => {
+                        code.roots(&[]);
+                        (packet == 5 && explicit_data).then_some("bad argument #2")
+                    }
+                };
+                code.step_call(explicit_data);
+                let (fuel, ip) = final_call_pause(&code);
+                let mut vm = pause_before_call(code.program(true), fuel, ip, collection);
+                if packet == 8 {
+                    // Collect the staged table without admitting the VM packet;
+                    // its carrier still exists but its original slot is stale.
+                    let stale = table_local(&mut vm, 0);
+                    heap::scheduler_collect(&mut vm.host_context()).unwrap();
+                    assert!(!table_alive(&mut vm, stale));
+                }
+                // Enabled would return false here on a valid packet. Neither
+                // this gate nor Disabled may conceal a malformed input.
+                crate::host_owner::enter_finalizer_callback(&mut vm.host_context()).unwrap();
+                gc_apply(&mut vm, "restart", 0.0);
+                let before = step_snapshot(&mut vm);
+                vm.set_fuel(1_000);
+                match error {
+                    Some(error) => assert_host_error(&mut vm, error),
+                    None => {
+                        assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+                        assert_eq!(vm.stack(), &[Value::Bool(false)]);
+                    }
+                }
+                assert_eq!(
+                    step_snapshot(&mut vm),
+                    before,
+                    "explicit data: {explicit_data}, packet: {packet}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn scheduler_step_checks_the_bracket_before_ordinary_admission() {
+    for state in ["committed mark", "ordinary tail", "no tail"] {
+        let mut code = if state == "ordinary tail" {
+            strong_and_weak_graph()
+        } else {
+            let mut code = Code::default();
+            for local in 0..16 {
+                code.table(local);
+            }
+            for local in 0..15 {
+                code.table_edge(local, Value::string("next"), local + 1);
+            }
+            code
+        };
+        let local = if state == "ordinary tail" { 3 } else { 0 };
+        let first = code.step(Value::Float(1.0), &[local]);
+        code.ignore();
+        let second = code.step(Value::Float(1.0), &[local]);
+        let (fuel, ip) = (code.call_instructions[first], code.call_ips[first]);
+        let second_ip = code.call_ips[second];
+        let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+        let root = table_local(&mut vm, usize::from(local));
+        if state == "committed mark" {
+            gc_apply(&mut vm, "setstepmul", 2.0);
+            assert!(!heap::scheduler_step(&mut vm.host_context(), 0, &[root]).unwrap());
+            assert!(step_snapshot(&mut vm).committed);
+            assert_eq!(
+                heap::saved_mark_query(&vm.host_context()),
+                Some(("gray", true))
+            );
+        }
+        // The staged packet is valid, but 16 occupied slots plus one root
+        // exceed the no-tail capacity. The ordinary tail retains this root.
+        root_graph(&mut vm, &[root], 16);
+        if state == "ordinary tail" {
+            publish_release_tail(&mut vm);
+            assert_eq!(saved_tail(&mut vm).unwrap().phase, SavedTailPhase::Release);
+            assert!(!saved_tail_releases(&mut vm, root));
+        }
+
+        crate::host_owner::enter_finalizer_callback(&mut vm.host_context()).unwrap();
+        gc_apply(&mut vm, "restart", 0.0);
+        let before = step_snapshot(&mut vm);
+        advance_to_fuel_ip(&mut vm, ip + 1 + OpCode::Call.operand_len());
+        assert_eq!(vm.stack(), &[Value::Bool(false)], "{state}");
+        assert_eq!(step_snapshot(&mut vm), before, "{state}");
+
+        advance_to_fuel_ip(&mut vm, second_ip);
+        crate::host_owner::leave_finalizer_callback(&mut vm.host_context()).unwrap();
+        let before = step_snapshot(&mut vm);
+        vm.set_fuel(1_000);
+        match state {
+            "committed mark" => assert_host_error(&mut vm, "committed collection batch"),
+            "no tail" => assert_host_error(&mut vm, "root capacity"),
+            _ => {
+                assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+                assert_eq!(vm.stack(), &[Value::Bool(true)]);
+                let after = step_snapshot(&mut vm);
+                assert!(after.tail.is_none() && after.mark.is_none());
+                assert_eq!(after.stats.collections, before.stats.collections + 1);
+                assert_eq!(after.frame, before.frame);
+                assert_eq!(after.stats.live_roots, before.stats.live_roots);
+                continue;
+            }
+        }
+        assert_eq!(step_snapshot(&mut vm), before, "{state}");
+    }
 }
 
 /// A step that accepts its root packet and pauses mid-mark commits the batch.
@@ -9373,11 +9604,13 @@ fn scheduler_collect_preflight_refuses_a_condemned_root() {
 }
 
 fn park_private_finalizer_tail(code: Code) -> (Vm, heap::FinalizerPublication) {
-    // The unlike-origin tail: one real pending-finalizer publication saves a
-    // Release tail with a zero cursor and no dead slot. Its private handoff
-    // requires exactly that, so an ordinary collect must not finish it.
     let (fuel, ip) = final_call_pause(&code);
-    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+    publish_private_finalizer_tail(pause_before_final_call(code.program(true), fuel, ip))
+}
+
+fn publish_private_finalizer_tail(mut vm: Vm) -> (Vm, heap::FinalizerPublication) {
+    // One real publication saves a private Release tail at cursor zero.
+    // Only the private handoff may finish it.
     let target = table_local(&mut vm, 0);
     let userdata = {
         let mut host = vm.host_context();
@@ -9431,6 +9664,88 @@ fn park_private_finalizer_tail(code: Code) -> (Vm, heap::FinalizerPublication) {
         .expect("tail origin");
     assert_eq!(origin, Some(heap::TailOrigin::Finalizer));
     (vm, publication)
+}
+
+#[test]
+fn scheduler_step_admission_over_a_private_finalizer_tail() {
+    for collection in [Collection::Enabled, Collection::Disabled] {
+        let mut code = Code::default();
+        code.table(0);
+        let first = code.step(Value::Float(1.0), &[0]);
+        let enabled = matches!(collection, Collection::Enabled);
+        let second_ip = if enabled {
+            code.ignore();
+            let second = code.step(Value::Float(1.0), &[0]);
+            Some(code.call_ips[second])
+        } else {
+            None
+        };
+        let (fuel, ip) = (code.call_instructions[first], code.call_ips[first]);
+        let vm = pause_before_call(code.program(true), fuel, ip, collection);
+        let (mut vm, publication) = publish_private_finalizer_tail(vm);
+        let userdata = publication.userdata();
+        let token = publication.raw();
+        assert!(!step_snapshot(&mut vm).committed);
+        assert_eq!(publication.observe(&vm.host_context()).unwrap(), 1);
+        assert_eq!(
+            heap::pending_finalizer_published_count(&mut vm.host_context()).unwrap(),
+            1
+        );
+
+        if let Some(second_ip) = second_ip {
+            crate::host_owner::enter_finalizer_callback(&mut vm.host_context()).unwrap();
+            gc_apply(&mut vm, "restart", 0.0);
+            let before = step_snapshot(&mut vm);
+            advance_to_fuel_ip(&mut vm, ip + 1 + OpCode::Call.operand_len());
+            assert_eq!(vm.stack(), &[Value::Bool(false)]);
+            assert_eq!(
+                step_snapshot(&mut vm),
+                before,
+                "open bracket precedes the private-tail error"
+            );
+            assert_eq!(publication.observe(&vm.host_context()).unwrap(), 1);
+
+            advance_to_fuel_ip(&mut vm, second_ip);
+            crate::host_owner::leave_finalizer_callback(&mut vm.host_context()).unwrap();
+            let before = step_snapshot(&mut vm);
+            vm.set_fuel(1_000);
+            assert_host_fault(&mut vm, "lua sweep is still pending");
+            assert_eq!(
+                step_snapshot(&mut vm),
+                before,
+                "closed-bracket refusal preserves the tail"
+            );
+        } else {
+            assert!(!finalizer_bracket_open(&mut vm));
+            let before = step_snapshot(&mut vm);
+            vm.set_fuel(1_000);
+            assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+            assert_eq!(vm.stack(), &[Value::Bool(false)]);
+            assert_eq!(
+                step_snapshot(&mut vm),
+                before,
+                "Disabled must bypass the private-tail gate"
+            );
+        }
+
+        let mut host = vm.host_context();
+        assert_eq!(publication.observe(&host).unwrap(), 1);
+        assert!(matches!(
+            heap::resume_published_sweep(&mut host, u64::MAX).unwrap(),
+            PublishedResume::Completed(_)
+        ));
+        let (head, frame) = publication.take_into_new_roots(&mut host).unwrap();
+        assert_eq!(head.userdata, userdata);
+        assert_eq!(
+            head.action,
+            heap::PendingFinalizerAction::Closure(publication.closure())
+        );
+        let graph = host.scope_state::<LuaHeap>().unwrap();
+        assert_eq!(graph.current_frame(), Some(frame));
+        assert_eq!(graph.stats().live_roots, 2);
+        assert_eq!(graph.published_userdata_token(userdata).unwrap(), token);
+        assert!(!heap::typed_userdata_closed(&host, token).unwrap());
+    }
 }
 
 #[test]

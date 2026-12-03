@@ -698,6 +698,15 @@ pub(crate) fn scheduler_step(
         let state = heap.scheduler_state();
         Ok((state.threshold, state.debt))
     })?;
+    // Restart can change the visible threshold without lifting the callback's
+    // suppression of incremental work.
+    if with_heap(host, |heap| Ok(heap.scheduler_finalizer_open()))? {
+        return Ok(false);
+    }
+    // Only the finalizer handoff can resume its private sweep tail.
+    if with_heap(host, |heap| Ok(heap.sweep_tail_origin()))? == Some(TailOrigin::Finalizer) {
+        return Err(HeapError::SweepPending);
+    }
     // A saved mark that already accepted its root packet cannot be re-entered
     // by a source step: no cross-call root hand-off exists in this slice. The
     // refusal happens before the converted threshold write, before any frame
