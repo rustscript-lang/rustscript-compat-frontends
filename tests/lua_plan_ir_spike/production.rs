@@ -195,6 +195,291 @@ fn strict_finalizer_callback_admits_one_literal_run_control() {
 }
 
 #[test]
+fn strict_finalizer_callback_admits_one_literal_pacing_change() {
+    use super::plan::{ExprPlan, HostOrigin, SiteOrigin};
+    use vm::{BuiltinFunction, HostParamPassing, HostTypeSchema, OpCode, Value};
+
+    const TARGET: &str = "lua_internal::collectgarbage_option";
+    let source = include_str!("../fixtures/luajit/strict-userdata/finalizer-complete.lua");
+    let catalog = super::catalog();
+    let baseline = super::plan::seal_source(source, &catalog).unwrap();
+    assert!(baseline.sites().is_empty());
+    let old = baseline.budget();
+    let terminal = r#"error("\000\255", 0)"#;
+
+    for option in ["setpause", "setstepmul"] {
+        for data in [0, 2_147_483_647] {
+            let call_text = format!("collectgarbage('{option}', {data})");
+            let added = format!("{call_text}\n        ");
+            let source = replace_requirement(source, terminal, &format!("{added}{terminal}"));
+            let plan = super::plan::seal_source(&source, &catalog)
+                .unwrap_or_else(|err| panic!("{call_text} must seal: {:?}: {err}", err.phase));
+            let [site] = plan.sites() else {
+                panic!("one source call: {call_text}");
+            };
+            let start = super::span_of(&source, &call_text);
+            assert_eq!(
+                (site.span.start, site.span.end),
+                (start, start + call_text.len() as u32)
+            );
+            assert_eq!((site.line, site.column), (8, 9));
+            assert_eq!(site.origin, SiteOrigin::FinalizerRunControl);
+            assert!(site.roots.is_empty());
+            let data_start = start + call_text.find(", ").unwrap() as u32 + 2;
+            assert!(matches!(site.args.as_slice(),
+                [ExprPlan::String { value: mode, .. }, ExprPlan::Number { value, span }]
+                if mode == option && *value == f64::from(data)
+                    && (span.start, span.end) == (data_start, start + call_text.len() as u32 - 1)));
+            let call = &plan.calls()[site.call as usize];
+            assert_eq!(call.origin, HostOrigin::Source(site.id));
+            assert_eq!(call.span, site.span);
+            assert_eq!(call.target.name, TARGET);
+            assert_eq!(
+                plan.budget(),
+                super::plan::Budget {
+                    source_bytes: old.source_bytes + added.len() as u32,
+                    ast_nodes: old.ast_nodes + 5,
+                    plan_nodes: old.plan_nodes + 5,
+                    call_sites: old.call_sites + 1,
+                    host_calls: old.host_calls + 1,
+                    instructions: old.instructions + 1,
+                    locals: old.locals + 1,
+                    ..old
+                }
+            );
+
+            let program = super::compile_source(&source);
+            let import = super::import_index(&program, TARGET);
+            assert_eq!(program.imports[import].arity, 2);
+            let schema = program.host_import_schemas()[import].as_ref().unwrap();
+            assert_eq!(schema, &call.target.schema);
+            assert_eq!(schema.return_type, HostTypeSchema::Unknown);
+            assert_eq!(
+                schema
+                    .params
+                    .iter()
+                    .map(|p| (p.name.as_str(), &p.schema, p.passing))
+                    .collect::<Vec<_>>(),
+                [
+                    ("option", &HostTypeSchema::String, HostParamPassing::Value),
+                    ("data", &HostTypeSchema::Unknown, HostParamPassing::Value),
+                ]
+            );
+            let [child] = program.script_functions.as_slice() else {
+                panic!("one callback");
+            };
+            let code = super::decode_vmbc(&program.code);
+            let calls = |index| {
+                code.iter().enumerate().filter(move |(_, (_, op, args))| {
+                    *op == OpCode::Call && super::call_import(args) == index
+                })
+            };
+            let [(option_pc, (ip, _, args))] = calls(import).collect::<Vec<_>>()[..] else {
+                panic!("one scheduler option call");
+            };
+            let [(assert_pc, (assert_ip, _, _))] =
+                calls(usize::from(BuiltinFunction::Assert.call_index()))
+                    .filter(|(_, (ip, _, args))| *ip >= child.entry_ip as usize && args[2] == 1)
+                    .collect::<Vec<_>>()[..]
+            else {
+                panic!("one callback assertion");
+            };
+            assert!(child.entry_ip as usize <= *assert_ip && assert_pc < option_pc);
+            assert!(*ip < child.end_ip as usize);
+            assert_eq!(args[2], 2);
+            let constant = |pc: usize| {
+                assert_eq!(code[pc].1, OpCode::Ldc);
+                &program.constants[super::jump_target(&code[pc].2)]
+            };
+            assert_eq!(constant(option_pc - 2), &Value::string(option));
+            assert_eq!(constant(option_pc - 1), &Value::Float(f64::from(data)));
+            assert_eq!(code[option_pc + 1].1, OpCode::Stloc);
+            let ret = code.len() - 1;
+            assert!(option_pc + 1 < ret);
+            assert_eq!(code[ret].1, OpCode::Ret);
+            assert!(
+                matches!(constant(ret - 1), Value::Bytes(bytes) if bytes.as_slice() == [1, 2, 2, 0, 0, 255])
+            );
+            println!(
+                "{call_text}: decoded call at {ip:#x}; budget {old:?} -> {:?}",
+                plan.budget()
+            );
+        }
+        let source = replace_requirement(
+            source,
+            terminal,
+            &format!("collectgarbage('{option}', 2147483648)\n        {terminal}"),
+        );
+        let (_, body) = source.split_once("local function check(proxy)\n").unwrap();
+        let (body, _) = body.split_once("\n    end\n").unwrap();
+        assert_planner_refusal(
+            &source,
+            body.trim_start(),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "userdata callable body",
+            },
+        );
+    }
+}
+
+#[test]
+fn strict_finalizer_callback_rejects_other_pacing_forms() {
+    use super::{Phase, ast::Span, plan, resolve::BindingKind};
+
+    let complete = include_str!("../fixtures/luajit/strict-userdata/finalizer-complete.lua");
+    let terminal = r#"error("\000\255", 0)"#;
+    let at_terminal = |source: &str, call: &str| {
+        replace_requirement(source, terminal, &format!("{call}\n        {terminal}"))
+    };
+    let catalog = super::catalog();
+    for option in ["setpause", "setstepmul"] {
+        let illegal_data = [
+            "", ", nil", ", -1", ", -0", ", 1.0", ", 1e0", ", (1)", ", 0x1", ", 0b1", ", 1LL",
+            ", 1ULL", ", '1'", ", 1 + 0", ", proxy", ", 1, nil",
+        ];
+        for call in illegal_data
+            .map(|data| format!("collectgarbage('{option}'{data})"))
+            .into_iter()
+            .chain([
+                format!("collectgarbage(('{option}'), 1)"),
+                format!("collectgarbage('set' .. '{}', 1)", &option[3..]),
+            ])
+        {
+            let source = at_terminal(complete, &call);
+            let (_, body) = source.split_once("local function check(proxy)\n").unwrap();
+            let (body, _) = body.split_once("\n    end\n").unwrap();
+            assert_planner_refusal(
+                &source,
+                body.trim_start(),
+                PlanErrorKind::UnsupportedStatement {
+                    shape: "userdata callable body",
+                },
+            );
+        }
+
+        let call = format!("collectgarbage('{option}', 1)");
+        let valid = at_terminal(complete, &call);
+        plan::seal_source(&valid, &catalog).expect("unbound callee must seal");
+        // Preserve the exact callback body shape and rebind only the unused peer.
+        let shadow = replace_requirement(
+            &valid,
+            "local other = newproxy(false)",
+            "local collectgarbage = newproxy(false)",
+        );
+        let unit = plan::analyze(&shadow).unwrap();
+        let start = shadow.find(&call).unwrap();
+        let callee_span = Span::new(start, start + "collectgarbage".len());
+        let resolution = unit.resolution();
+        let callee = resolution
+            .uses
+            .iter()
+            .find(|site| site.span == callee_span)
+            .unwrap();
+        let binding = callee.binding.expect("callee resolves to the rebound peer");
+        let peer = &resolution.bindings[binding];
+        let decl = shadow.find("local collectgarbage =").unwrap() + "local ".len();
+        assert_eq!(peer.span, Span::new(decl, decl + "collectgarbage".len()));
+        assert_eq!(peer.kind, BindingKind::Local);
+        assert_eq!(peer.function_id, callee.function_id);
+        let err = plan::seal_source(&shadow, &catalog).expect_err("shadowed callee");
+        assert_eq!(
+            (err.phase, err.span, err.kind),
+            (
+                Phase::Plan,
+                callee_span,
+                PlanErrorKind::ShadowedBuiltin {
+                    spelling: "collectgarbage".into(),
+                    binding
+                }
+            )
+        );
+
+        let assertion = "assert(rawequal(t[1], proxy))";
+        let ordinary = valid
+            .split_once("    local mt = getmetatable(u)")
+            .unwrap()
+            .0
+            .strip_prefix("do\n")
+            .unwrap()
+            .replace("newproxy(true)", "newproxy(false)")
+            + "return pcall(check, u)";
+        for (label, source) in [
+            (
+                "two setters",
+                at_terminal(
+                    complete,
+                    &format!("{call}\n        collectgarbage('setstepmul', 2)"),
+                ),
+            ),
+            (
+                "setter and stop",
+                at_terminal(complete, &format!("{call}\n        collectgarbage('stop')")),
+            ),
+            (
+                "extra statement",
+                at_terminal(complete, &format!("{call}\n        do end")),
+            ),
+            (
+                "before assertion",
+                replace_requirement(complete, assertion, &format!("{call}\n        {assertion}")),
+            ),
+            (
+                "after terminal",
+                replace_requirement(complete, terminal, &format!("{terminal}\n        {call}")),
+            ),
+            (
+                "expression",
+                replace_requirement(complete, terminal, &format!("return {call}")),
+            ),
+            (
+                "local initializer",
+                at_terminal(complete, &format!("local ignored = {call}")),
+            ),
+            (
+                "parenthesized callee",
+                at_terminal(complete, &format!("(collectgarbage)('{option}', 1)")),
+            ),
+            ("ordinary callable", ordinary),
+            (
+                "invoke",
+                at_terminal(
+                    include_str!("../fixtures/luajit/strict-userdata/finalizer-invoke.lua"),
+                    &call,
+                ),
+            ),
+            (
+                "child metatable write",
+                at_terminal(
+                    include_str!(
+                        "../fixtures/luajit/strict-userdata/finalizer-child-metatable-write.lua"
+                    ),
+                    &call,
+                ),
+            ),
+            (
+                "retire",
+                at_terminal(
+                    include_str!("../fixtures/luajit/strict-userdata/finalizer-retire.lua"),
+                    &call,
+                ),
+            ),
+            (
+                "fresh completion",
+                at_terminal(
+                    include_str!(
+                        "../fixtures/luajit/strict-userdata/finalizer-settled-fresh-complete.lua"
+                    ),
+                    &call,
+                ),
+            ),
+        ] {
+            let err = plan::seal_source(&source, &catalog).expect_err(label);
+            assert_eq!(err.phase, Phase::Plan, "{label}: {err}");
+        }
+    }
+}
+
+#[test]
 fn strict_finalizer_callback_keeps_other_option_forms_out_of_scope() {
     let complete = include_str!("../fixtures/luajit/strict-userdata/finalizer-complete.lua");
     let terminal = r#"error("\000\255", 0)"#;
@@ -205,8 +490,8 @@ fn strict_finalizer_callback_keeps_other_option_forms_out_of_scope() {
         "collectgarbage()",
         "collectgarbage('step')",
         "collectgarbage('collect')",
-        "collectgarbage('setpause', 155)",
-        "collectgarbage('setstepmul', 33)",
+        "collectgarbage('setpause', 155.0)",
+        "collectgarbage('setstepmul', '33')",
         "collectgarbage('stop', nil)",
         "collectgarbage('restart', 0)",
         "collectgarbage('restart')\n        collectgarbage('stop')",

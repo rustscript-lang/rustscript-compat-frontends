@@ -312,7 +312,7 @@ impl BuiltinOp {
                     | Self::UserdataRawEqualNumber
             ),
             // Scheduler options share this carrier. The completion seal
-            // separately proves the literal, absent-data source form.
+            // separately proves the exact source form and its operands.
             SiteOrigin::FinalizerRunControl => self == Self::SetMetatable,
             SiteOrigin::ReturnNilComparison | SiteOrigin::IfCondition => self == Self::NextIsEmpty,
             SiteOrigin::ProducerFloat => matches!(self, Self::RawLen | Self::CollectGarbageCollect),
