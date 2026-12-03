@@ -7683,25 +7683,144 @@ fn scheduler_auto_pulse_budget_stops_mid_tail() {
     assert_eq!(after_frame, frame);
     assert_eq!(safepoint_progress(&mut vm), pending + 2);
 
-    // A callback can restart the scheduler, but its bracket still bars the
-    // automatic tail pulse while allowing the sealed allocation to commit.
-    let (mut callback, _, _) = before_safepoints_over_tail();
-    heap::scheduler_enter_finalizer(&mut callback.host_context()).unwrap();
-    gc_apply(&mut callback, "restart", 0.0);
-    let (tail, before, record, frame) = tail_contract(&mut callback);
-    run_one_safepoint(&mut callback);
-    let (after_tail, after, after_record, after_frame) = tail_contract(&mut callback);
-    assert_eq!(
-        after_tail, tail,
-        "the callback bracket suppresses the pulse"
-    );
-    assert_eq!(after_record, record);
-    assert_eq!(after_frame, frame);
-    assert_eq!(after.collections, before.collections);
-    assert_eq!(after.live_nodes, before.live_nodes + 1);
-    assert!(heap::scheduler_restore_finalizer(
-        &mut callback.host_context()
-    ));
+    // Open the scheduler bracket by hand to exercise allocation scheduling,
+    // without claiming that a production callback can reach this safepoint.
+    for restore in [true, false] {
+        let (mut vm, orphan, second) = before_safepoints_over_tail();
+        gc_apply(&mut vm, "setstepmul", 1.0);
+        // Choose a due outer threshold distinct from the callback's restart.
+        gc_apply(&mut vm, "setpause", 50.0);
+        gc_apply(&mut vm, "restart", -1.0);
+        let outer = scheduler_record(&mut vm);
+        let due = |vm: &mut Vm| {
+            heap::with_heap(&mut vm.host_context(), |heap| Ok(heap.scheduler_due())).unwrap()
+        };
+        let origin = |vm: &mut Vm| {
+            heap::with_heap(&mut vm.host_context(), |heap| Ok(heap.sweep_tail_origin())).unwrap()
+        };
+        assert!(due(&mut vm), "the outer threshold is already due");
+        assert_eq!(origin(&mut vm), Some(heap::TailOrigin::Ordinary));
+
+        // Record the original identities in the unreleased suffix, not the
+        // slot numbers alone: either allocation may reuse a released slot.
+        let locals = vm.locals()[..26].to_vec();
+        let dead: Vec<_> = heap::with_heap(&mut vm.host_context(), |heap| {
+            Ok(locals
+                .iter()
+                .filter_map(|value| match heap.guest_class(value) {
+                    GuestClass::Table(table) if heap.saved_tail_releases(table) => Some(table),
+                    _ => None,
+                })
+                .collect())
+        })
+        .unwrap();
+
+        heap::scheduler_enter_finalizer(&mut vm.host_context()).unwrap();
+        gc_apply(&mut vm, "restart", 0.0);
+        let (tail, before, temporary, frame) = tail_contract(&mut vm);
+        let tail = tail.unwrap();
+        assert_eq!(dead.len(), tail.dead_len - tail.cursor);
+        assert_ne!(temporary.threshold, outer.threshold);
+        assert!(
+            heap::with_heap(&mut vm.host_context(), |heap| {
+                Ok(heap.scheduler_at_or_over_threshold() && !heap.scheduler_due())
+            })
+            .unwrap()
+        );
+        let pending = safepoint_progress(&mut vm);
+        let meter = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+        run_one_safepoint(&mut vm);
+        let first_value = vm.stack().last().unwrap().clone();
+        let first = table_of_value(&mut vm, &first_value);
+        let (after_tail, after, after_record, after_frame) = tail_contract(&mut vm);
+        assert_eq!(
+            after_tail,
+            Some(tail),
+            "the open bracket suppresses the pulse"
+        );
+        assert_eq!(after_record, temporary);
+        assert_eq!(after_frame, frame);
+        assert_eq!(after.collections, before.collections);
+        assert_eq!(after.live_nodes, before.live_nodes + 1);
+        assert_eq!(safepoint_progress(&mut vm), pending + 1);
+        assert_eq!(
+            heap::copy_scan_meter(&mut vm.host_context()).unwrap(),
+            meter
+        );
+
+        let expected_record = if restore {
+            assert!(heap::scheduler_restore_finalizer(&mut vm.host_context()));
+            heap::SchedulerState {
+                threshold: outer.threshold,
+                ..temporary
+            }
+        } else {
+            temporary
+        };
+        assert_eq!(
+            tail_contract(&mut vm),
+            (Some(tail), after, expected_record, frame),
+            "restore changes only the outer threshold, with no sweep work"
+        );
+        assert_eq!(safepoint_progress(&mut vm), pending + 1);
+        assert_eq!(
+            heap::copy_scan_meter(&mut vm.host_context()).unwrap(),
+            meter
+        );
+        assert!(
+            dead.iter()
+                .all(|&table| saved_tail_releases(&mut vm, table))
+        );
+
+        advance_to_safepoint(&mut vm, second);
+        assert_eq!(
+            due(&mut vm),
+            restore,
+            "eligibility uses the restored threshold"
+        );
+        assert_eq!(
+            tail_contract(&mut vm),
+            (Some(tail), after, expected_record, frame)
+        );
+        run_one_safepoint(&mut vm);
+        let second_value = vm.stack().last().unwrap().clone();
+        let second = table_of_value(&mut vm, &second_value);
+        assert_ne!(first, second);
+        assert!(table_alive(&mut vm, first) && table_alive(&mut vm, second));
+        assert_eq!(safepoint_progress(&mut vm), pending + 2);
+
+        let (next, after, record, after_frame) = tail_contract(&mut vm);
+        let visits = if restore { 10 } else { 0 };
+        assert_eq!(
+            next,
+            Some(SavedTailState {
+                cursor: tail.cursor + visits,
+                ..tail
+            }),
+            "only the next due allocation after restore advances Release by one budget"
+        );
+        assert_eq!(origin(&mut vm), Some(heap::TailOrigin::Ordinary));
+        assert_eq!(record, expected_record);
+        assert_eq!(after_frame, frame);
+        assert_eq!(after.live_roots, before.live_roots);
+        assert_eq!(after.live_nodes, before.live_nodes + 2 - visits as u32);
+        assert_eq!(after.collections, before.collections);
+        assert_eq!(heap::saved_mark_query(&vm.host_context()), None);
+        assert_eq!(
+            heap::copy_scan_meter(&mut vm.host_context()).unwrap(),
+            heap::ScanMeter {
+                node_slot_visits: meter.node_slot_visits + visits as u64,
+                ..meter
+            },
+            "only Release visits change: no marking, root handoff or repeat weak publication"
+        );
+        for (index, &table) in dead.iter().enumerate() {
+            assert_eq!(saved_tail_releases(&mut vm, table), index >= visits);
+            assert_eq!(table_alive(&mut vm, table), index >= visits);
+        }
+        assert!(saved_tail_releases(&mut vm, orphan));
+        assert!(!weak_orphan_present(&mut vm));
+    }
 }
 
 /// The automatic pulse steps aside while a source step's batch is committed.
