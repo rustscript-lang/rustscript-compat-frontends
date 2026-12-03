@@ -116,6 +116,259 @@ fn seal_gate_completion_requires_exact_marker_sequence_and_empty_return() {
 }
 
 #[test]
+fn strict_finalizer_callback_admits_one_literal_run_control() {
+    use super::plan::{ExprPlan, HostOrigin, SiteOrigin};
+    use vm::{HostParamPassing, HostTypeSchema};
+
+    const ABSENT: &str = "lua_internal::collectgarbage_option_absent";
+    let source = include_str!("../fixtures/luajit/strict-userdata/finalizer-complete.lua");
+    let baseline = super::plan::seal_source(source, &super::catalog()).unwrap();
+    assert!(baseline.sites().is_empty());
+    let original = super::emit::emit(&baseline).unwrap();
+    for option in ["stop", "restart"] {
+        let terminal = r#"error("\000\255", 0)"#;
+        let call_text = format!("collectgarbage('{option}')");
+        let added = format!("{call_text}\n        ");
+        let source = replace_requirement(source, terminal, &format!("{added}{terminal}"));
+        let plan = super::plan::seal_source(&source, &super::catalog())
+            .unwrap_or_else(|err| panic!("{option} must seal: {:?}: {err}", err.phase));
+        let [site] = plan.sites() else {
+            panic!("one source call: {option}");
+        };
+        let start = super::span_of(&source, &call_text);
+        assert_eq!(
+            (site.span.start, site.span.end),
+            (start, start + call_text.len() as u32)
+        );
+        assert_eq!((site.line, site.column), (8, 9));
+        assert_eq!(site.origin, SiteOrigin::FinalizerRunControl);
+        assert!(site.roots.is_empty());
+        assert!(matches!(&site.args[..], [ExprPlan::String { value, .. }] if value == option));
+        let call = &plan.calls()[site.call as usize];
+        assert_eq!(call.origin, HostOrigin::Source(site.id));
+        assert_eq!(call.span, site.span);
+        assert_eq!(call.target.name, ABSENT);
+        let schema = &call.target.schema;
+        let [parameter] = schema.params.as_slice() else {
+            panic!("no data argument in the bound schema");
+        };
+        assert_eq!(parameter.name, "option");
+        assert_eq!(parameter.schema, HostTypeSchema::String);
+        assert_eq!(parameter.passing, HostParamPassing::Value);
+        assert_eq!(schema.return_type, HostTypeSchema::Unknown);
+
+        let old = baseline.budget();
+        assert_eq!(
+            plan.budget(),
+            super::plan::Budget {
+                source_bytes: old.source_bytes + added.len() as u32,
+                call_sites: old.call_sites + 1,
+                host_calls: old.host_calls + 1,
+                ast_nodes: old.ast_nodes + 4, // statement, call, callee, literal
+                plan_nodes: old.plan_nodes + 4,
+                instructions: old.instructions + 1, // one child let, not VM opcodes
+                locals: old.locals + 1,             // the discarded result
+                ..old
+            }
+        );
+        let ir = super::emit::emit(&plan).unwrap();
+        assert_eq!(ir.stmts.len(), original.stmts.len());
+        assert_eq!(original.function_impls.len(), 1);
+        assert_eq!(ir.function_impls.len(), 1);
+        let base_child = original.function_impls.values().next().unwrap();
+        let child = ir.function_impls.values().next().unwrap();
+        assert_eq!(child.body_stmts.len(), base_child.body_stmts.len() + 1);
+        assert!(
+            matches!(child.body_expr, vm::Expr::Bytes(ref bytes) if bytes == &[1, 2, 2, 0, 0, 255])
+        );
+        assert!(
+            matches!(child.body_stmts.last(), Some(vm::Stmt::Let { expr: vm::Expr::Call(_, _, args, _, _), line: 8, .. })
+            if matches!(&args[..], [vm::Expr::String(value)] if value == option))
+        );
+        println!(
+            "{option}: exact source site {:?}, IR budget {:?} -> {:?}",
+            site.span,
+            old,
+            plan.budget()
+        );
+    }
+}
+
+#[test]
+fn strict_finalizer_callback_keeps_other_option_forms_out_of_scope() {
+    let complete = include_str!("../fixtures/luajit/strict-userdata/finalizer-complete.lua");
+    let terminal = r#"error("\000\255", 0)"#;
+    let at_terminal = |s: &str, option: &str| {
+        replace_requirement(s, terminal, &format!("{option}\n        {terminal}"))
+    };
+    for option in [
+        "collectgarbage()",
+        "collectgarbage('step')",
+        "collectgarbage('collect')",
+        "collectgarbage('setpause', 155)",
+        "collectgarbage('setstepmul', 33)",
+        "collectgarbage('stop', nil)",
+        "collectgarbage('restart', 0)",
+        "collectgarbage('restart')\n        collectgarbage('stop')",
+        "collectgarbage(('stop'))",
+        "collectgarbage('st' .. 'op')",
+        "collectgarbage 'stop'",
+        "local ignored = collectgarbage('stop')",
+        "do collectgarbage('stop') end",
+    ] {
+        let source = at_terminal(complete, option);
+        let (_, body) = source.split_once("local function check(proxy)\n").unwrap();
+        let (body, _) = body.split_once("\n    end\n").unwrap();
+        assert_planner_refusal(
+            &source,
+            body.trim_start(),
+            PlanErrorKind::UnsupportedStatement {
+                shape: "userdata callable body",
+            },
+        );
+    }
+    let valid = at_terminal(complete, "collectgarbage('stop')");
+    // Change only the unused peer's name, so the callback keeps its exact shape.
+    let shadow = replace_requirement(
+        &valid,
+        "local other = newproxy(false)",
+        "local collectgarbage = newproxy(false)",
+    );
+    let mut control_function = None;
+    for (source, shadowed) in [(&valid, false), (&shadow, true)] {
+        use super::{
+            ast::{Span, Stmt},
+            plan,
+            resolve::BindingKind,
+        };
+
+        let unit = plan::analyze(source).expect("callback source analyzes");
+        let Stmt::Do { body, .. } = &unit.chunk().body.stmts[0] else {
+            panic!("expected finalizer installation block");
+        };
+        let Stmt::LocalFunction { name, func, .. } = &body.stmts[1] else {
+            panic!("expected callback definition");
+        };
+        assert!(name.is("check"));
+        let [proxy] = func.params.as_slice() else {
+            panic!("expected one callback parameter");
+        };
+        assert!(proxy.is("proxy"));
+        assert_eq!(func.body.stmts.len(), 6);
+
+        let start = source.find("collectgarbage('stop')").unwrap();
+        let callee_span = Span::new(start, start + "collectgarbage".len());
+        let resolution = unit.resolution();
+        let callee = resolution
+            .uses
+            .iter()
+            .find(|site| site.span == callee_span)
+            .unwrap();
+        let param = resolution
+            .bindings
+            .iter()
+            .find(|binding| binding.span == proxy.span)
+            .unwrap();
+        assert_eq!(param.kind, BindingKind::Param);
+        assert_eq!(callee.function_id, param.function_id);
+        println!(
+            "callback function {}: callee {:?}, binding {:?}",
+            callee.function_id, callee.span, callee.binding
+        );
+        if shadowed {
+            assert_eq!(Some(callee.function_id), control_function);
+            let binding = callee
+                .binding
+                .expect("callee must resolve to the callback local");
+            let declaration = &resolution.bindings[binding];
+            let start = source.find("local collectgarbage =").unwrap() + "local ".len();
+            assert_eq!(
+                declaration.span,
+                Span::new(start, start + "collectgarbage".len())
+            );
+            assert_eq!(declaration.name, b"collectgarbage");
+            assert_eq!(declaration.kind, BindingKind::Local);
+            assert_eq!(declaration.function_id, callee.function_id);
+            let err = plan::seal_source(source, &super::catalog()).expect_err("shadowed callee");
+            assert_eq!(err.phase, super::Phase::Plan, "{err}");
+            assert_eq!(err.span, callee_span, "{err}");
+            assert_eq!(
+                err.kind,
+                PlanErrorKind::ShadowedBuiltin {
+                    spelling: "collectgarbage".into(),
+                    binding
+                },
+                "{err}"
+            );
+            println!("local declaration {:?}; {err}", declaration.span);
+        } else {
+            assert_eq!(callee.binding, None);
+            control_function = Some(callee.function_id);
+            plan::seal_source(source, &super::catalog()).expect("unbound callee must seal");
+        }
+    }
+
+    let ordinary = valid
+        .split_once("    local mt = getmetatable(u)")
+        .unwrap()
+        .0
+        .strip_prefix("do\n")
+        .unwrap()
+        .replace("newproxy(true)", "newproxy(false)")
+        + "return pcall(check, u)";
+    let moved = replace_requirement(
+        complete,
+        "assert(rawequal(t[1], proxy))",
+        "collectgarbage('stop')\n        assert(rawequal(t[1], proxy))",
+    );
+    let terminal_expr = replace_requirement(complete, terminal, "return collectgarbage('stop')");
+    for (label, source) in [
+        (
+            "parenthesized callee",
+            at_terminal(complete, "(collectgarbage)('stop')"),
+        ),
+        ("before assertion", moved),
+        ("expression", terminal_expr),
+        ("ordinary", ordinary),
+        (
+            "invoke",
+            at_terminal(
+                include_str!("../fixtures/luajit/strict-userdata/finalizer-invoke.lua"),
+                "collectgarbage('stop')",
+            ),
+        ),
+        (
+            "child metatable",
+            at_terminal(
+                include_str!(
+                    "../fixtures/luajit/strict-userdata/finalizer-child-metatable-write.lua"
+                ),
+                "collectgarbage('stop')",
+            ),
+        ),
+        (
+            "retire",
+            at_terminal(
+                include_str!("../fixtures/luajit/strict-userdata/finalizer-retire.lua"),
+                "collectgarbage('restart')",
+            ),
+        ),
+        (
+            "fresh completion",
+            at_terminal(
+                include_str!(
+                    "../fixtures/luajit/strict-userdata/finalizer-settled-fresh-complete.lua"
+                ),
+                "collectgarbage('restart')",
+            ),
+        ),
+    ] {
+        let err = super::plan::seal_source(&source, &super::catalog()).expect_err(label);
+        assert_eq!(err.phase, super::Phase::Plan, "{label}: {err}");
+    }
+}
+
+#[test]
 fn strict_finalizer_callback_rejects_gc_step_at_plan() {
     let source = include_str!("../fixtures/luajit/strict-userdata/finalizer-complete.lua");
     let terminal_error = r#"error("\000\255", 0)"#;

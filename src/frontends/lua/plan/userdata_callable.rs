@@ -36,6 +36,7 @@ pub(crate) struct NormalResult {
 
 #[derive(Debug)]
 pub(crate) struct FinalizerInstall {
+    pub run_control: Option<ExprPlan>,
     pub setup: BlockPlan,
     pub metatable: BindingId,
     pub write: HostCallId,
@@ -106,6 +107,7 @@ pub(crate) struct FinalizerRetire {
 
 #[derive(Clone, Copy)]
 struct FinalizerMarkers<'a> {
+    stage: Option<FinalizerStage>,
     handoff: Span,
     invoke: Option<Span>,
     complete: Option<Span>,
@@ -347,6 +349,7 @@ fn seal_handoff_shape<'a>(
         (*stmt, call),
         finish,
         Some(FinalizerMarkers {
+            stage: None,
             handoff: *marker,
             invoke: None,
             complete: None,
@@ -517,6 +520,7 @@ fn completion_seal_is_distinct_from_earlier_seals() {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum FinalizerStage {
     Invoke,
     Complete,
@@ -821,6 +825,7 @@ fn seal_invocation_stage<'a>(
         (*stmt, call),
         finish,
         Some(FinalizerMarkers {
+            stage: Some(stage),
             handoff,
             invoke: Some(invoke),
             complete,
@@ -960,6 +965,105 @@ struct CallableRoot<'a> {
     shared_table: Option<(&'a Stmt, &'a Stmt)>,
 }
 
+struct RunControlSource<'a> {
+    stmt_span: Span,
+    call: &'a Expr,
+    span: Span,
+    callee: &'a Expr,
+    option_span: Span,
+    option: &'a [u8],
+}
+
+fn completion_run_control<'a>(
+    unit: &Unit<'_>,
+    stage: Option<FinalizerStage>,
+    child: &'a ast::Block,
+) -> Option<RunControlSource<'a>> {
+    if stage != Some(FinalizerStage::Complete) {
+        return None;
+    }
+    let [
+        _,
+        _,
+        _,
+        Stmt::Call { .. },
+        Stmt::Call {
+            span: stmt_span,
+            call,
+        },
+        Stmt::Call { .. },
+    ] = child.stmts.as_slice()
+    else {
+        return None;
+    };
+    // The surrounding seal still proves the assertion and terminal error.
+    let (
+        callee,
+        [
+            Expr::String {
+                span: option_span,
+                bytes,
+            },
+        ],
+        span,
+    ) = direct_call(call)?
+    else {
+        return None;
+    };
+    if !matches!(bytes.as_slice(), b"stop" | b"restart")
+        || !matches!(callee, Expr::Name { name, span } if name.bytes == b"collectgarbage"
+            && unit.use_at(*span).is_some_and(|site| site.binding.is_none() && site.function_id == 1))
+    {
+        return None;
+    }
+    Some(RunControlSource {
+        stmt_span: *stmt_span,
+        call,
+        span,
+        callee,
+        option_span: *option_span,
+        option: bytes,
+    })
+}
+
+fn validate_run_control(
+    unit: &Unit<'_>,
+    stage: Option<FinalizerStage>,
+    child: &ast::Block,
+    draft: &PlanDraft<'_>,
+    planned: Option<&ExprPlan>,
+) -> Result<(), PlanError> {
+    let source = completion_run_control(unit, stage, child);
+    match (source, planned) {
+        (None, None) => Ok(()),
+        (Some(source), Some(ExprPlan::Call { span, site }))
+            if *span == source.span
+                && draft.sites.get(*site as usize).is_some_and(|site| {
+                    site.span == source.span
+                        && site.callee_span == source.callee.span()
+                        && site.origin == SiteOrigin::FinalizerRunControl
+                        && matches!(site.args.as_slice(), [ExprPlan::String { span, value }]
+                            if *span == source.option_span && value.as_bytes() == source.option)
+                        && draft
+                            .calls
+                            .get(site.call as usize)
+                            .is_some_and(|call| call.target.name == gc_option_absent_spec().name)
+                }) =>
+        {
+            Ok(())
+        }
+        (_, planned) => Err(error(
+            unit,
+            Phase::Validate,
+            planned.map_or(child.span, ExprPlan::span),
+            PlanErrorKind::ShapeMismatch {
+                ast_shape: "completion callback literal run-control statement".into(),
+                plan_shape: "mismatched run-control call site".into(),
+            },
+        )),
+    }
+}
+
 fn seal_callable<'a>(
     mut host: Planner<'a, 'a>,
     CallableRoot {
@@ -999,6 +1103,13 @@ fn seal_callable<'a>(
     };
     // Each terminal form seals its own observer and root invocation below.
     let writes_metatable = handoff.is_some_and(|markers| markers.child_metatable_write);
+    let stage = handoff.and_then(|markers| markers.stage);
+    let run_control_stmt = completion_run_control(unit, stage, child);
+    let tail = if run_control_stmt.is_some() {
+        &tail[1..]
+    } else {
+        tail
+    };
     let (terminal, metatable_write) = match (writes_metatable, tail) {
         (false, []) => (Terminal::Bool, None),
         (false, [result @ Stmt::Return { .. }]) => (Terminal::Normal(result), None),
@@ -1112,6 +1223,17 @@ fn seal_callable<'a>(
     )?;
     let assert_span = stmt_span(compare);
     let compare = host.push_call(compare_span, HostOrigin::UserdataCallableObserver, target)?;
+    let run_control = if let Some(option) = run_control_stmt {
+        uses.global(&host, option.callee, 1, b"collectgarbage")?;
+        node(&mut host, option.stmt_span)?;
+        // One emitted let discards the scheduler result in a child local.
+        host.add_instruction(option.stmt_span)?;
+        host.budget
+            .add_local(profile.caps, option.stmt_span, unit)?;
+        Some(host.plan_call_expr(option.call, SiteOrigin::FinalizerRunControl)?)
+    } else {
+        None
+    };
 
     let invoke = if install.is_some() {
         if !matches!(terminal, Terminal::Error(..)) {
@@ -1151,6 +1273,7 @@ fn seal_callable<'a>(
         }
         let mut install =
             finalizer_install(&mut host, &mut uses, metatable, write, caller, binding)?;
+        install.run_control = run_control;
         if let Some((keep, alias)) = retained {
             install.retained_metatable = Some((
                 keep,
@@ -1406,18 +1529,27 @@ fn seal_callable<'a>(
     });
     check_caps(unit, &draft)?;
     draft.budget.locals -= 1; // Hidden slot belongs to Core, not the frontend builder.
-    let shared_site = match &callable {
+    let (shared_site, run_control) = match &callable {
         CallablePlan::UserdataFinalizer(_, _, install) => {
-            install.shared_table.as_ref().map(|block| {
+            let shared = install.shared_table.as_ref().map(|block| {
                 let [_, PlanStmt::Call { call, .. }] = block.stmts.as_slice() else {
                     unreachable!("sealed shared table setup")
                 };
-                std::slice::from_ref(call)
-            })
+                call
+            });
+            (shared, install.run_control.as_ref())
         }
-        _ => None,
+        _ => (None, None),
     };
-    validate_site_references(unit, &draft, shared_site.unwrap_or_default())?;
+    validate_run_control(unit, stage, child, &draft, run_control)?;
+    // Shared-table exclusion and completion run control are disjoint stages.
+    validate_site_references(
+        unit,
+        &draft,
+        shared_site
+            .or(run_control)
+            .map_or(&[], std::slice::from_ref),
+    )?;
     validate_sites_and_calls(unit, catalog, profile, &draft, Some(&callable))?;
     validate_imports(unit, catalog, profile, &draft)?;
     Ok(PlannedUnit {
@@ -1571,6 +1703,7 @@ fn finalizer_install(
     // The common root terminal instruction accounts for the non-returning write.
     let write = host.compiler_call(CompilerOp::InstallUserdataGc, *write_span)?;
     Ok(FinalizerInstall {
+        run_control: None,
         setup: BlockPlan {
             span,
             stmts: vec![PlanStmt::Local {

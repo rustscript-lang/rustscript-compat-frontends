@@ -311,6 +311,9 @@ impl BuiltinOp {
                     | Self::NextIsEmpty
                     | Self::UserdataRawEqualNumber
             ),
+            // Scheduler options share this carrier. The completion seal
+            // separately proves the literal, absent-data source form.
+            SiteOrigin::FinalizerRunControl => self == Self::SetMetatable,
             SiteOrigin::ReturnNilComparison | SiteOrigin::IfCondition => self == Self::NextIsEmpty,
             SiteOrigin::ProducerFloat => matches!(self, Self::RawLen | Self::CollectGarbageCollect),
             SiteOrigin::ForLimit => self == Self::RawLen,
@@ -991,6 +994,7 @@ pub enum SkipReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SiteOrigin {
     CallStatement,
+    FinalizerRunControl,
     ReturnValue,
     ReturnNilComparison,
     /// The `next(owner) == nil` condition of the single-arm `if`. It shares
@@ -8254,6 +8258,16 @@ fn validate_sites_and_calls(
         }
         Some(CallablePlan::UserdataFinalizer(plan, _, install)) => {
             plan.validate_calls(unit, draft, &mut referenced)?;
+            if let Some(ExprPlan::Call { span, site }) = &install.run_control {
+                mark_source_call(
+                    unit,
+                    draft,
+                    &mut referenced,
+                    *site,
+                    *span,
+                    SiteOrigin::FinalizerRunControl,
+                )?;
+            }
             mark_block_calls(unit, draft, &install.setup, &mut referenced)?;
             mark_call(
                 unit,

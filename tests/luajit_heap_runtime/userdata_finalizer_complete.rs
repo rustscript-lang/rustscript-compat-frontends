@@ -398,6 +398,220 @@ fn production_records_one_sealed_completion() {
     );
 }
 
+#[test]
+fn production_callback_stop_and_restart_restore_outer_threshold() {
+    let source = fs::read_to_string(fixture()).unwrap();
+    let baseline = vm::compile_source_file_with_options(
+        &fixture(),
+        pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+    )
+    .unwrap()
+    .program;
+    for option in ["stop", "restart"] {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("finalizer.lua");
+        let terminal = r#"error("\000\255", 0)"#;
+        let variant = source.replacen(
+            terminal,
+            &format!("collectgarbage('{option}')\n        {terminal}"),
+            1,
+        );
+        assert_ne!(variant, source);
+        fs::write(&path, variant).unwrap();
+        let program = vm::compile_source_file_with_options(
+            &path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .unwrap()
+        .program;
+        validate_program(&program, 0).unwrap();
+        let entry = program.script_functions[0].entry_ip as usize;
+        let param = program.callable_prototypes[0].parameter_slots[0] as usize;
+        let code = decode(&program);
+        let (root, child) = code.split_at(code.partition_point(|i| i.ip < entry));
+        let issue = root[named_call(&program, root, "lua_internal::issue_rooted_finalizer", 1)].ip;
+        let complete = named_call(&program, root, COMPLETE, 2);
+        let (before_complete, after_complete) = (root[complete].ip, root[complete + 1].ip);
+        let resume = root[root.iter().position(|i| i.op == OpCode::CallValue).unwrap() + 1].ip;
+        let control = named_call(
+            &program,
+            child,
+            "lua_internal::collectgarbage_option_absent",
+            1,
+        );
+        let import = program
+            .imports
+            .iter()
+            .position(|i| i.name == "lua_internal::collectgarbage_option_absent")
+            .unwrap();
+        let [lo, hi] = u16::try_from(import).unwrap().to_le_bytes();
+        assert_eq!(exact_call(&code, [lo, hi, 1]), root.len() + control);
+        let assert_call = exact_call(child, {
+            let [lo, hi] = BuiltinFunction::Assert.call_index().to_le_bytes();
+            [lo, hi, 1]
+        });
+        assert!(assert_call < control);
+        assert_eq!(child[control - 1].op, OpCode::Ldc);
+        assert_eq!(
+            program.constants[child[control - 1].addr()],
+            Value::string(option)
+        );
+        assert_eq!(child[control + 1].op, OpCode::Stloc);
+        let baseline_code = decode(&baseline);
+        let baseline_entry = baseline.script_functions[0].entry_ip as usize;
+        let baseline_entry = baseline_code.partition_point(|i| i.ip < baseline_entry);
+        // Ldc option, Call, Stloc discard; Core also schedules local clears
+        // and compacts the logical discard into the existing physical slots.
+        assert_eq!(
+            without_local_clears(child, &program).len(),
+            without_local_clears(&baseline_code[baseline_entry..], &baseline).len() + 3
+        );
+        assert_eq!(code.len(), baseline_code.len() + 7);
+        assert_eq!(program.local_count, baseline.local_count);
+        println!(
+            "decoded child option at {:#x}; baseline/candidate local counts {}/{} and decoded sizes {}/{}",
+            child[control].ip,
+            baseline.local_count,
+            program.local_count,
+            decode(&baseline).len(),
+            code.len()
+        );
+        let (before_option, after_option) = (child[control].ip, child[control + 1].ip);
+        let ret = child.last().unwrap();
+        assert_eq!(ret.op, OpCode::Ret);
+        let ret = ret.ip;
+        let table_return = child[ordinary_child_table(&program, child) + 1].ip;
+
+        for stopped in [false, true] {
+            let mut vm = bind(program.clone());
+            pause(&mut vm, issue, 0);
+            let root_locals = vm.locals().len();
+            let handoff = snapshot(&mut vm);
+            heap::with_heap(&mut vm.host_context(), |graph| {
+                graph.scheduler_set_pause(155);
+                graph.scheduler_set_stepmul(33);
+                if stopped {
+                    graph.scheduler_stop();
+                }
+                Ok(())
+            })
+            .unwrap();
+            let outer = observe_idle_gc(&mut vm);
+            assert_eq!(outer.scheduler.stopped(), stopped);
+            assert!(!outer.bracket_open);
+            assert_eq!(state(&mut vm), None);
+
+            let advance = |vm: &mut Vm, ip, depth| {
+                vm.recharge_fuel(1).unwrap();
+                pause(vm, ip, depth);
+            };
+            advance(&mut vm, entry, 1);
+            assert_rooted(&mut vm, &handoff, 1);
+            assert_eq!(vm.locals()[root_locals + param], Value::Float(0.0));
+            let entered = observe_idle_gc(&mut vm);
+            assert!(entered.bracket_open);
+            assert_eq!(entered.scheduler.threshold, heap::LJ_MAX_MEM);
+            assert_eq!(state(&mut vm), Some("CompletionIssued"));
+
+            advance(&mut vm, table_return, 1);
+            let (table, token) = returned_table(&mut vm);
+            advance(&mut vm, before_option, 1);
+            assert!(matches!(vm.stack(), [Value::String(value)] if value.as_str() == option));
+            let before = observe_idle_gc(&mut vm);
+            let current_total =
+                heap::with_heap(&mut vm.host_context(), |graph| Ok(graph.logical_bytes())).unwrap();
+            assert_eq!(before.scheduler.threshold, heap::LJ_MAX_MEM);
+            assert_rooted(&mut vm, &handoff, 2);
+
+            advance(&mut vm, after_option, 1);
+            assert_eq!(vm.stack(), &[Value::Float(0.0)]);
+            let callback = observe_idle_gc(&mut vm);
+            assert!(callback.bracket_open);
+            let (threshold, logical_total) = if option == "stop" {
+                (heap::LJ_MAX_MEM, before.scheduler.logical_total)
+            } else {
+                assert!((1..heap::LJ_MAX_MEM).contains(&current_total));
+                (current_total, current_total)
+            };
+            assert_eq!(callback.scheduler.threshold, threshold);
+            assert_eq!(
+                callback.scheduler,
+                heap::SchedulerState {
+                    threshold,
+                    logical_total,
+                    ..before.scheduler
+                }
+            );
+            assert_eq!(callback.stats, before.stats);
+            assert_eq!(callback.scan, before.scan);
+            assert_eq!(callback.resources, before.resources);
+            assert_rooted(&mut vm, &handoff, 2);
+            assert_table_token(&vm.host_context(), table, token);
+            assert!(
+                heap::with_heap(&mut vm.host_context(), |graph| {
+                    assert_eq!(graph.scheduler_at_or_over_threshold(), option == "restart");
+                    Ok(!graph.scheduler_due())
+                })
+                .unwrap()
+            );
+            assert_eq!(
+                host_owner::collectgarbage_option(
+                    &mut vm.host_context(),
+                    Some(&Value::string("step")),
+                    Some(&Value::Float(1.0)),
+                )
+                .unwrap(),
+                Value::Bool(false)
+            );
+            assert_eq!(observe_idle_gc(&mut vm), callback);
+
+            advance(&mut vm, ret, 1);
+            assert!(matches!(vm.stack(), [Value::Bytes(bytes)] if bytes.as_slice() == ERR_BYTES));
+            advance(&mut vm, resume, 0);
+            assert!(matches!(vm.stack(), [Value::Bytes(bytes)] if bytes.as_slice() == ERR_BYTES));
+            advance(&mut vm, before_complete, 0);
+            assert!(
+                matches!(vm.stack(), [Value::Float(0.0), Value::Bytes(bytes)] if bytes.as_slice() == ERR_BYTES)
+            );
+            assert_eq!(state(&mut vm), Some("CompletionIssued"));
+            assert_eq!(observe_idle_gc(&mut vm), callback);
+
+            advance(&mut vm, after_complete, 0);
+            assert_eq!(state(&mut vm), Some("Completed"));
+            assert_eq!(vm.stack(), &[Value::Null]);
+            let completed = observe_idle_gc(&mut vm);
+            assert_eq!(
+                completed,
+                IdleGc {
+                    scheduler: heap::SchedulerState {
+                        threshold: outer.scheduler.threshold,
+                        ..callback.scheduler
+                    },
+                    bracket_open: false,
+                    ..callback
+                }
+            );
+            assert_eq!(
+                (completed.scheduler.pause, completed.scheduler.stepmul),
+                (155, 33)
+            );
+            assert_rooted(&mut vm, &handoff, 2);
+            assert_table_token(&vm.host_context(), table, token);
+            vm.recharge_fuel(128).unwrap();
+            assert_eq!(
+                host_owner::Collection::run_vm(&mut vm, None).unwrap(),
+                VmStatus::Halted
+            );
+            assert!(vm.stack().is_empty());
+            assert_eq!(observe_idle_gc(&mut vm), completed);
+            println!(
+                "{option}, outer stopped={stopped}: threshold {} -> {} -> {}; child guest error {:?}",
+                outer.scheduler.threshold, threshold, completed.scheduler.threshold, ERR_BYTES
+            );
+        }
+    }
+}
+
 fn root_insert(program: &mut Program, at: usize, bytes: &[u8]) {
     let entry = program.script_functions[0].entry_ip;
     let delta = bytes.len() as u32;
