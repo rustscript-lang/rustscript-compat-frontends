@@ -579,6 +579,35 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_unpacks_a_local_before_and_after_collection() {
+        let prefix = "collectgarbage('stop')\nlocal t = {10, 20}\nlocal weak = {}\nlocal mt = {}\nmt.__mode = 'v'\nsetmetatable(weak, mt)\ndo\n  local orphan = {}\n  weak[1] = orphan\nend\n";
+        for (action, collect, stack) in [
+            ("omit", "", "[Float(10.0)]"),
+            ("collect", "collectgarbage('collect')\n", "[Float(110.0)]"),
+        ] {
+            for (reader, value) in [
+                ("direct", "t[1]"),
+                ("default", "table.unpack(t)"),
+                ("explicit", "table.unpack(t, nil, 4)"),
+            ] {
+                let source = format!(
+                    "{prefix}{collect}local n = {value}\nif next(weak) == nil then\n  n = n + 100\nend\nreturn n\n"
+                );
+                let path = control_file(
+                    &format!("unpack-local-{action}-{reader}.lua"),
+                    source.as_bytes(),
+                );
+                assert_halted(
+                    &run_cli(|command| {
+                        command.arg(path);
+                    }),
+                    stack,
+                );
+            }
+        }
+    }
+
+    #[test]
     fn strict_file_runner_packs_a_local_with_named_and_number_reads() {
         let path = control_file("pack-local.lua", b"local t = table.pack(10, nil, 20, nil)\nlocal n = t.n\nlocal v = t[3]\nlocal result = n + v\nreturn result\n");
         assert_halted(

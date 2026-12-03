@@ -1687,6 +1687,178 @@ fn named_number_field_tracks_flow_and_metatable_direction() {
 }
 
 #[test]
+fn unpack_local_reads_the_first_adjusted_number() {
+    for (source, expected) in [
+        ("local t = {10, 20}\nlocal n = table.unpack(t)\nreturn n", 10.0),
+        ("local t = {10, 20}; local n = table.unpack(t, 2); return n", 20.0),
+        ("local t = {10, 20}; t.n = 0; local n = table.unpack(t, nil, nil); return n", 10.0),
+        ("local t = {}; t[0] = 30; local n = table.unpack(t, 0, 0); return n", 30.0),
+        ("local t = {}; t[2147483647] = 40; local n = table.unpack(t, 2147483647, 2147483647); return n", 40.0),
+        ("local t = {}; t[1] = 10; t[3] = 30; local n = table.unpack(t, 1, 32); return n", 10.0),
+        ("local t = {10}; t[2] = 'other'; local n = table.unpack(t, 1, 2); return n", 10.0),
+    ] {
+        assert_eq!(run_value(source), Value::Float(expected), "{source}");
+    }
+    // More than one independent single-local declaration is still scalar.
+    assert_eq!(run_value("local t = {10, 20}; local a = table.unpack(t); local b = table.unpack(t, 2); local n = a + b; return n"), Value::Float(30.0));
+}
+
+#[test]
+fn unpack_local_adjusts_empty_and_missing_to_nil() {
+    for source in [
+        "local t = {}; local n = table.unpack(t); local m = {}; m[1] = 7; m[1] = n; return rawlen(m)",
+        "local t = {}; t[1] = 'other'; local n = table.unpack(t, 1, 0); local m = {}; m[1] = 7; m[1] = n; return rawlen(m)",
+        "local t = {10, 20}; t[1] = nil; local n = table.unpack(t, 1, 2); local m = {}; m[1] = 7; m[1] = n; return rawlen(m)",
+        "local t = {}; t[2] = 20; local n = table.unpack(t, 1, 2); local m = {}; m[1] = 7; m[1] = n; return rawlen(m)",
+    ] {
+        assert_eq!(run_value(source), Value::Float(0.0), "{source}");
+        // The witness uses rawlen(m) to observe deletion. In a separate
+        // program without the observer, unpack must emit neither operation.
+        let no_observer = source.replace("return rawlen(m)", "return 0");
+        let program = compile_source(&no_observer);
+        assert!(!program.imports.iter().any(|import| matches!(import.name.as_str(), NUMBER_READ_HOST | "lua_internal::raw_len")));
+    }
+}
+
+#[test]
+fn unpack_explicit_range_keeps_legacy_scalar_rawlen_loop() {
+    let prefix = "local t = {1}; t[3] = 3; local n = 0; for i = 1, rawlen(t) do n = n + 1 end;";
+    assert_eq!(run_value(&format!("{prefix} return n")), Value::Float(1.0));
+    assert_eq!(run_value(&format!("{prefix} local x = t[1]; return x")), Value::Float(1.0));
+    for result in ["n", "x"] {
+        let source = format!("{prefix} local x = table.unpack(t, 1, 1); return {result}");
+        assert_eq!(run_value(&source), Value::Float(1.0), "{source}");
+    }
+    let default_end = format!("{prefix} local x = table.unpack(t); return x");
+    assert_unpack_refusal(&default_end, "t", "table.unpack default end requires a proven unique sequence border");
+
+    let dense = "local t = {1, 2}; local dst = {}; for i = 1, rawlen(t) do dst[i] = i end; local x = table.unpack(dst, 2, 2); return x";
+    assert_eq!(run_value(dense), Value::Float(2.0));
+    let sparse = "local t = {1}; t[3] = 3; local dst = {}; for i = 1, rawlen(t) do dst[i] = i end; local x = table.unpack(dst, 1, 1); return x";
+    assert_unpack_refusal(sparse, "rawlen(t)", "numeric for rawlen bound requires a proven unique table border: a key above the border is present");
+    let length = format!("{prefix} local x = table.unpack(t, 1, 1); return #t");
+    assert_unpack_refusal(&length, "rawlen(t)", "numeric for rawlen bound requires a proven unique table border: a key above the border is present");
+}
+
+#[test]
+fn unpack_numeric_read_shares_the_numeric_string_write_guard() {
+    let prefix = "local t = {10}; t[\"1\"] = 'x';";
+    let shape = "numeric-looking string write key is not admitted with numeric table reads";
+    let direct = format!("{prefix} local n = t[1]; return n");
+    assert_unpack_refusal(&direct, "\"1\"", shape);
+    let unpack = format!("{prefix} local n = table.unpack(t); return n");
+    assert_unpack_refusal(&unpack, "\"1\"", shape);
+
+    for range in ["2, 1", "2, 2"] {
+        let source = format!("{prefix} local n = table.unpack(t, {range}); local m = {{7}}; m[1] = n; return rawlen(m)");
+        assert_eq!(run_value(&source), Value::Float(0.0), "{source}");
+        let program = compile_source(&source);
+        assert!(!program.imports.iter().any(|import| import.name == NUMBER_READ_HOST));
+    }
+}
+
+fn assert_unpack_refusal(source: &str, offending: &str, shape: &'static str) {
+    let refusal = seal_refusal(source);
+    let start = if offending == "t" {
+        source.find("table.unpack(t").unwrap() + "table.unpack(".len()
+    } else if offending == "table" {
+        source.rfind("table.unpack").unwrap()
+    } else {
+        source.rfind(offending).unwrap()
+    } as u32;
+    assert_eq!(refusal.phase, Phase::Plan, "{source}: {refusal}");
+    assert_eq!((refusal.span.start, refusal.span.end), (start, start + offending.len() as u32), "{source}: {refusal}");
+    assert_eq!(refusal.kind, PlanErrorKind::UnsupportedExpression { shape }, "{source}");
+}
+
+#[test]
+fn unpack_local_checks_bounds_before_adjusting() {
+    let start = "table.unpack start requires nil or a nonnegative decimal i32 integer literal";
+    let end = "table.unpack end requires nil or a nonnegative decimal i32 integer literal";
+    for value in ["-1", "1.0", "1e0", "0x1", "2147483648", "'1'", "(1)", "true", "1LL"] {
+        let source = format!("local t = {{}}; local n = table.unpack(t, {value}, false); return 0");
+        assert_unpack_refusal(&source, value, start);
+        let source = format!("local t = {{}}; local n = table.unpack(t, 9, {value}); return 0");
+        assert_unpack_refusal(&source, value, end);
+    }
+    for constructor in ["{}", "{10}"] {
+        let source = format!("local t = {constructor}; local n = table.unpack(t, 1, 33); return 0");
+        assert_unpack_refusal(&source, "table.unpack(t, 1, 33)", "table.unpack range width exceeds 32");
+    }
+    let source = "local t = {}; local n = table.unpack(t, 0, 2147483647); return 0";
+    assert_unpack_refusal(source, "table.unpack(t, 0, 2147483647)", "table.unpack range width exceeds 32");
+}
+
+#[test]
+fn unpack_local_limits_scope_receiver_and_layout() {
+    for source in [
+        "local t = {}; local n = (table.unpack(t)); return 0",
+        "local t = {}; local n = table['unpack'](t); return 0",
+        "local t = {}; local n = table:unpack(t); return 0",
+        "local t = {}; local n = table.unpack(t)[1]; return 0",
+        "local t = {}; local n = table.unpack(t), 2; return 0",
+        "local t = {}; local n, m = table.unpack(t); return 0",
+        "local t = {}; do local n = table.unpack(t) end; return 0",
+        "local t = {}; local n = 1; n = table.unpack(t); return n",
+        "local t = {}; return table.unpack(t)",
+        "local t = {}; local n = table.unpack(t); return n",
+    ] {
+        assert_eq!(seal_refusal(source).phase, Phase::Plan, "{source}");
+    }
+    assert_unpack_refusal("local table = {}; local t = {}; local n = table.unpack(t); return 0", "table", "table.unpack requires an unshadowed table namespace");
+    for (source, receiver) in [
+        ("local n = table.unpack(global); return 0", "global"),
+        ("local n = table.unpack({10}, true); return 0", "{10}"),
+        ("local t = table.pack(10); local n = table.unpack(t); return 0", "t"),
+        ("local t = 5; local n = table.unpack(t); return 0", "t"),
+    ] {
+        assert_unpack_refusal(source, receiver, "table.unpack requires an ordinary table local in the same block");
+    }
+    assert_eq!(seal_refusal("local t = {10}; local alias = t; local n = table.unpack(alias); return 0").phase, Phase::Plan);
+    for prefix in ["setmetatable(t, m);", "setmetatable(t, m); setmetatable(t, nil);"] {
+        let source = format!("local t = {{10}}; local m = {{}}; {prefix} local n = table.unpack(t, 2, 1); return 0");
+        assert_unpack_refusal(&source, "t", "table.unpack receiver may have had a metatable set");
+    }
+    assert_unpack_refusal(
+        "local t = {10}; local m = {}; setmetatable(t, m); local n = table.unpack(t, false); return 0",
+        "t", "table.unpack receiver may have had a metatable set",
+    );
+    let sparse = "local t = {10}; t[3] = 30; local n = table.unpack(t, 1, nil); return n";
+    assert_unpack_refusal(sparse, "nil", "table.unpack default end requires a proven unique sequence border");
+    let mixed = "local t = {}; local k = 1; if k < 2 then t[1] = 10 end; local n = table.unpack(t, 1, 2); return 0";
+    let refusal = seal_refusal(mixed);
+    assert_eq!(refusal.phase, Phase::Plan);
+    assert_eq!(refusal.kind, PlanErrorKind::UnsupportedExpression { shape: "table.unpack first key must be definitely numeric or absent" });
+}
+
+#[test]
+fn unpack_local_revalidates_proof_route_and_shape() {
+    use plan::UnpackMutation::{ChangeKey, ChangeResult, SwapBounds};
+
+    let source = "local t = {10, 20}; local n = table.unpack(t, 1, 2); return n";
+    let unit = analyzed(source);
+    let catalog = catalog();
+    let draft = || plan::plan(&unit, &catalog, profile()).unwrap();
+    let span = span_of(source, "table.unpack");
+    let check = |refusal: PlanError| {
+        assert_eq!(refusal.phase, Phase::Validate);
+        assert_eq!((refusal.span.start, refusal.span.end), (span, span + "table.unpack(t, 1, 2)".len() as u32));
+        refusal.kind
+    };
+    let refused = plan::validate_plan(&unit, &catalog, profile(), plan::mutate_unpack_for_test(draft(), SwapBounds)).unwrap_err();
+    assert!(matches!(check(refused), PlanErrorKind::ShapeMismatch { .. }));
+    let refused = plan::validate_plan(&unit, &catalog, profile(), plan::mutate_unpack_for_test(draft(), ChangeKey)).unwrap_err();
+    let disagreement = PlanErrorKind::UnsupportedExpression { shape: "table.unpack result disagrees with the first-key proof" };
+    assert_eq!(check(refused), disagreement);
+    // Bypass inventory/refcount validation to reach the result proof even
+    // when changing the result also removes the reference to its call.
+    let refused = plan::validate_number_reads(&plan::mutate_unpack_for_test(draft(), ChangeResult)).unwrap_err();
+    assert_eq!(check(refused), disagreement);
+    let refused = plan::validate_unpack_in_special_route_for_test(&draft()).unwrap_err();
+    assert_eq!(check(refused), PlanErrorKind::UnsupportedExpression { shape: "table.unpack requires a direct top-level local initializer in an ordinary chunk" });
+}
+
+#[test]
 fn pack_local_preserves_arity_positions_and_mutable_n() {
     assert_eq!(run_value("local t = table.pack(10, nil, 20, nil); local n = t.n; local v = t[3]; local result = n + v; return result"), Value::Float(24.0));
     assert_eq!(run_value("local t = table.pack(); local n = t.n; return n"), Value::Float(0.0));
@@ -2354,17 +2526,46 @@ fn numeric_table_read_after_native_loop_preserves_values_and_call_order() {
 
 #[test]
 fn numeric_table_read_observes_a_heap_write_after_the_source_store() {
+    assert_live_number_read(NUMBER_READ_FORWARDING, 11.0);
+}
+
+#[test]
+fn unpack_local_reads_live_heap_through_existing_schema() {
+    let source = "local t = {10, 20}; local n = table.unpack(t); return n";
+    let direct = "local t = {10, 20}; local n = t[1]; return n";
+    let catalog = catalog();
+    let unpack = plan::seal_source(source, &catalog).unwrap();
+    let ordinary = plan::seal_source(direct, &catalog).unwrap();
+    assert_eq!(unpack.budget().host_calls, ordinary.budget().host_calls);
+    assert_eq!(unpack.budget().call_sites, ordinary.budget().call_sites);
+    assert_eq!(unpack.budget().instructions, ordinary.budget().instructions);
+    assert_eq!(unpack.budget().blocks, ordinary.budget().blocks);
+    assert_eq!(unpack.budget().bindings, ordinary.budget().bindings);
+    assert_eq!(unpack.budget().locals, ordinary.budget().locals);
+    assert_eq!(catalog.fingerprint().as_u64(), 0x4d4e_d1ac_8a4d_eade);
+    let unpacked = compile_source(source);
+    let ordinary = compile_source(direct);
+    assert_eq!(unpacked.imports, ordinary.imports);
+    assert_eq!(unpacked.host_import_schemas(), ordinary.host_import_schemas());
+    assert_eq!(decode_vmbc(&unpacked.code), decode_vmbc(&ordinary.code));
+    assert_live_number_read(source, 10.0);
+}
+
+fn assert_live_number_read(source: &str, initial: f64) {
     use crate::heap::{GuestClass, LuaHeap};
 
-    let program = compile_source(NUMBER_READ_FORWARDING);
+    let program = compile_source(source);
     let read = import_index(&program, NUMBER_READ_HOST);
     let instructions = decode_vmbc(&program.code);
     let [(ip, _, args)] = instructions.iter().filter(|(_, op, args)| {
         *op == vm::OpCode::Call && call_import(args) == read
     }).collect::<Vec<_>>()[..] else { panic!("expected exactly one read call") };
     assert_eq!(args[2], 2);
-    assert!(!program.constants.iter().any(|value| matches!(value, Value::Float(11.0 | 37.5))));
-    assert_eq!(run_value(NUMBER_READ_FORWARDING), Value::Float(11.0));
+    assert!(!program.constants.iter().any(|value| matches!(value, Value::Float(37.5))));
+    if source == NUMBER_READ_FORWARDING {
+        assert!(!program.constants.iter().any(|value| matches!(value, Value::Float(11.0))));
+    }
+    assert_eq!(run_value(source), Value::Float(initial));
 
     // Bind the included production owner so the test can access its private
     // heap type; the library's separately compiled type has a different TypeId.
@@ -2390,7 +2591,7 @@ fn numeric_table_read_observes_a_heap_write_after_the_source_store() {
         let mut host = paused.host_context();
         let heap = host.scope_state_mut::<LuaHeap>().unwrap();
         let GuestClass::Table(table) = heap.guest_class(&owner) else { panic!("expected issued table") };
-        assert_eq!(heap.number_value(table, 1.0).unwrap(), Value::Float(11.0));
+        assert_eq!(heap.number_value(table, 1.0).unwrap(), Value::Float(initial));
         heap.set_number_scalar(table, 1.0, Value::Float(37.5)).unwrap();
     }
     paused.set_fuel(1_000);

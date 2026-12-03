@@ -27,6 +27,8 @@ pub(super) use pack::extra_instructions as pack_extra_instructions;
 pub(super) mod pending_table_argument;
 #[path = "plan/producer.rs"]
 pub(super) mod producer;
+#[path = "plan/unpack.rs"]
+pub(super) mod unpack;
 #[path = "plan/userdata_callable.rs"]
 pub(super) mod userdata_callable;
 #[path = "plan/zero_arg_collect.rs"]
@@ -1103,6 +1105,11 @@ pub enum ExprPlan {
         args: Vec<(ast::Span, Option<f64>)>,
         call: HostCallId,
     },
+    Unpack {
+        span: ast::Span,
+        operands: unpack::Operands,
+        result: unpack::ResultPlan,
+    },
     String {
         span: ast::Span,
         value: String,
@@ -1194,6 +1201,7 @@ impl ExprPlan {
             | Self::Table { span, .. }
             | Self::NumericList { span, .. }
             | Self::PackTable { span, .. }
+            | Self::Unpack { span, .. }
             | Self::String { span, .. }
             | Self::Number { span, .. }
             | Self::BinaryAdd { span, .. }
@@ -1215,6 +1223,7 @@ impl ExprPlan {
         match self {
             Self::Table { .. } | Self::NumericList { .. } => NodeKind::ExprTable,
             Self::PackTable { .. } => NodeKind::ExprPackTable,
+            Self::Unpack { .. } => NodeKind::ExprUnpack,
             Self::String { value, .. } => NodeKind::ExprString(value.as_bytes().to_vec()),
             Self::Number { value, .. } => NodeKind::ExprNumber(value.to_bits()),
             Self::BinaryAdd { .. } => NodeKind::ExprBinaryAdd,
@@ -2619,11 +2628,60 @@ pub(super) fn swap_pack_arguments_for_test(mut draft: TestDraft<'_>) -> TestDraf
     draft
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum UnpackMutation {
+    SwapBounds,
+    ChangeKey,
+    ChangeResult,
+}
+
+#[cfg(test)]
+pub(super) fn mutate_unpack_for_test(
+    mut draft: TestDraft<'_>,
+    mutation: UnpackMutation,
+) -> TestDraft<'_> {
+    let (operands, result) = draft
+        .0
+        .chunk
+        .stmts
+        .iter_mut()
+        .find_map(|stmt| match stmt {
+            PlanStmt::Local {
+                value: ExprPlan::Unpack {
+                    operands, result, ..
+                },
+                ..
+            } => Some((operands, result)),
+            _ => None,
+        })
+        .expect("unpack local in test draft");
+    match mutation {
+        UnpackMutation::SwapBounds => operands.swap_bounds_for_test(),
+        UnpackMutation::ChangeKey => {
+            let unpack::ResultPlan::Number { key, .. } = result else {
+                panic!("test needs a numeric result")
+            };
+            *key += 1;
+        }
+        UnpackMutation::ChangeResult => *result = unpack::ResultPlan::Nil,
+    }
+    draft
+}
+
+#[cfg(test)]
+pub(super) fn validate_unpack_in_special_route_for_test(
+    draft: &TestDraft<'_>,
+) -> Result<(), PlanError> {
+    let draft = &draft.0;
+    validate_block_exprs(draft.unit, draft, &draft.chunk, false)
+}
+
 /// Exercise the read proof on a forged draft without an earlier seal guard.
 #[cfg(test)]
 pub(super) fn validate_number_reads(draft: &TestDraft<'_>) -> Result<(), PlanError> {
     let draft = &draft.0;
-    let trips = prove_bounded_while(draft.unit, &draft.chunk, Phase::Validate)?;
+    let trips = prove_bounded_while(draft.unit, &draft.chunk.stmts, Phase::Validate)?;
     validate_numeric_for_structure(draft, Phase::Validate)?;
     number_read::prove(draft, trips, Phase::Validate).map(|_| ())
 }
@@ -2688,7 +2746,7 @@ fn build_chunk_draft<'u>(
     planner.ordinary_chunk = ordinary_chunk;
     planner.safepoint_alloc = safepoint_alloc;
     let chunk = planner.plan_block(&unit.chunk().body, true)?;
-    let trips = prove_bounded_while(unit, &chunk, Phase::Plan)?;
+    let trips = prove_bounded_while(unit, &chunk.stmts, Phase::Plan)?;
     validate_ignored_slot_declaration(unit, &chunk, Phase::Plan)?;
     let draft = planner.into_draft(chunk);
     validate_numeric_for_structure(&draft, Phase::Plan)?;
@@ -2944,7 +3002,12 @@ impl<'a, 'u> Planner<'a, 'u> {
         let mut stmts = Vec::with_capacity(block.stmts.len());
         let last = block.stmts.len().saturating_sub(1);
         for (index, stmt) in block.stmts.iter().enumerate() {
-            stmts.push(self.plan_stmt(stmt, top, index == last)?);
+            let planned = if self.ordinary_chunk && top {
+                self.plan_stmt_with_prefix(stmt, top, index == last, &stmts)?
+            } else {
+                self.plan_stmt(stmt, top, index == last)?
+            };
+            stmts.push(planned);
         }
         self.scopes.pop();
         Ok(BlockPlan {
@@ -2958,6 +3021,16 @@ impl<'a, 'u> Planner<'a, 'u> {
         stmt: &ast::Stmt,
         top: bool,
         is_last: bool,
+    ) -> Result<PlanStmt, PlanError> {
+        self.plan_stmt_with_prefix(stmt, top, is_last, &[])
+    }
+
+    fn plan_stmt_with_prefix(
+        &mut self,
+        stmt: &ast::Stmt,
+        top: bool,
+        is_last: bool,
+        prefix: &[PlanStmt],
     ) -> Result<PlanStmt, PlanError> {
         let span = stmt_span(stmt);
         self.add_ast(span)?;
@@ -2992,6 +3065,9 @@ impl<'a, 'u> Planner<'a, 'u> {
                     }
                     _ if self.ordinary_chunk && pack::syntax(initializer).is_some() => {
                         pack::plan(self, initializer, top)?
+                    }
+                    _ if self.ordinary_chunk && unpack::syntax(initializer).is_some() => {
+                        unpack::plan(self, initializer, *span, top, prefix)?
                     }
                     _ => self.plan_local_initializer(initializer)?,
                 };
@@ -5004,6 +5080,11 @@ fn stmt_span(stmt: &ast::Stmt) -> ast::Span {
 /// in kind and span.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NodeKind {
+    ExprUnpack,
+    UnpackNamespace,
+    UnpackMember,
+    UnpackName,
+    UnpackArguments,
     ExprPackTable,
     PackReceiver,
     PackMember,
@@ -5415,7 +5496,7 @@ fn loop_literal(unit: &Unit<'_>, expr: &ExprPlan) -> Option<u32> {
 /// proof's premises are recorded as trusted metadata in `PlanStmt::While`.
 fn prove_bounded_while(
     unit: &Unit<'_>,
-    chunk: &BlockPlan,
+    chunk: &[PlanStmt],
     phase: Phase,
 ) -> Result<Option<u32>, PlanError> {
     let stmt_error = |span, shape| {
@@ -5435,7 +5516,7 @@ fn prove_bounded_while(
         )
     };
     let mut loop_parts = None;
-    for (index, stmt) in chunk.stmts.iter().enumerate() {
+    for (index, stmt) in chunk.iter().enumerate() {
         if let Some(span) = nested_loop(stmt, |stmt| matches!(stmt, PlanStmt::While { .. })) {
             return Err(stmt_error(span, "while must be at chunk top level"));
         }
@@ -5457,7 +5538,7 @@ fn prove_bounded_while(
     else {
         return Err(expr_error(lhs.span(), WHILE_COUNTER_SHAPE));
     };
-    let start = chunk.stmts[..index]
+    let start = chunk[..index]
         .iter()
         .find_map(|stmt| match stmt {
             PlanStmt::Local { binding, value, .. } if binding == counter => Some(value),
@@ -5509,7 +5590,7 @@ fn prove_bounded_while(
     if loop_literal(unit, rhs) != Some(1) {
         return Err(expr_error(rhs.span(), WHILE_STEP_SHAPE));
     }
-    if let Some(write) = other_counter_write(&chunk.stmts, *counter, &mut Some(update_span)) {
+    if let Some(write) = other_counter_write(chunk, *counter, &mut Some(update_span)) {
         return Err(stmt_error(write, "while counter permits no other write"));
     }
     // The straight-line body advances the counter exactly once per iteration.
@@ -5828,6 +5909,14 @@ pub(super) fn seal_branch_structure(unit: &Unit<'_>) -> Result<(), PlanError> {
 }
 
 fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
+    if let Some((spans, args)) = unpack::syntax(expr) {
+        out.push((NodeKind::ExprUnpack, expr.span()));
+        unpack::ledger(spans, out);
+        for arg in args {
+            ast_expr_shape(arg, out);
+        }
+        return;
+    }
     if let Some((spans, args)) = pack::syntax(expr) {
         out.push((NodeKind::ExprPackTable, expr.span()));
         pack::ledger(spans, out);
@@ -6061,6 +6150,7 @@ fn plan_expr_shape(
 ) -> Result<(), PlanError> {
     out.push((expr.kind(), expr.span()));
     match expr {
+        ExprPlan::Unpack { operands, .. } => operands.ledger(out),
         ExprPlan::PackTable { spans, args, .. } => {
             pack::ledger(*spans, out);
             for (span, value) in args {
@@ -6342,6 +6432,10 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
         ExprPlan::String { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::String)),
         ExprPlan::Bool { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Bool)),
         ExprPlan::Nil { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Nil)),
+        ExprPlan::Unpack { result, .. } => Some(BindingKindPlan::ScalarLocal(match result {
+            unpack::ResultPlan::Number { .. } => ScalarClass::Number,
+            unpack::ResultPlan::Nil => ScalarClass::Nil,
+        })),
         ExprPlan::UserdataLocal { .. }
         | ExprPlan::UserdataNumberIndex { .. }
         | ExprPlan::Local { .. }
@@ -6373,6 +6467,7 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
         ExprPlan::Table { .. }
         | ExprPlan::NumericList { .. }
         | ExprPlan::PackTable { .. }
+        | ExprPlan::Unpack { .. }
         | ExprPlan::AllocUserdataLocal { .. }
         | ExprPlan::String { .. }
         | ExprPlan::Number { .. }
@@ -6712,6 +6807,12 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
             validate_expr(unit, draft, lhs)?;
             validate_expr(unit, draft, rhs)
         }
+        ExprPlan::Unpack { span, .. } => Err(unpack::refuse(
+            unit,
+            Phase::Validate,
+            *span,
+            unpack::POSITION,
+        )),
         ExprPlan::PackTable { span, .. } => Err(error(
             unit,
             Phase::Validate,
@@ -6822,6 +6923,10 @@ fn expr_class(bindings: &[BindingPlan], expr: &ExprPlan) -> Option<ExprClass> {
         ExprPlan::String { .. } => Some(ExprClass::String),
         ExprPlan::Bool { .. } => Some(ExprClass::Bool),
         ExprPlan::Nil { .. } => Some(ExprClass::Nil),
+        ExprPlan::Unpack { result, .. } => Some(match result {
+            unpack::ResultPlan::Number { .. } => ExprClass::Number,
+            unpack::ResultPlan::Nil => ExprClass::Nil,
+        }),
         ExprPlan::UserdataLocal { .. } => Some(ExprClass::Userdata),
         ExprPlan::Local { binding, .. } => local_expr_class(bindings, *binding),
         _ => None,
@@ -7271,6 +7376,18 @@ fn validate_block_exprs(
 ) -> Result<(), PlanError> {
     for stmt in &block.stmts {
         match stmt {
+            PlanStmt::Local {
+                span: statement,
+                value: ExprPlan::Unpack { span, operands, .. },
+                ..
+            } => unpack::validate(
+                unit,
+                draft,
+                *statement,
+                *span,
+                operands,
+                ordinary_chunk && std::ptr::eq(block, &draft.chunk),
+            )?,
             PlanStmt::Local {
                 value: ExprPlan::PackTable { .. },
                 ..
@@ -7852,6 +7969,7 @@ fn validate_site_references(
             ExprPlan::Table { .. }
             | ExprPlan::NumericList { .. }
             | ExprPlan::PackTable { .. }
+            | ExprPlan::Unpack { .. }
             | ExprPlan::String { .. }
             | ExprPlan::Number { .. }
             | ExprPlan::Bool { .. }
@@ -8751,6 +8869,15 @@ fn mark_block_calls(
                 )?;
             }
             PlanStmt::Local {
+                value:
+                    ExprPlan::Unpack {
+                        span,
+                        result: unpack::ResultPlan::Number { call, .. },
+                        ..
+                    },
+                ..
+            }
+            | PlanStmt::Local {
                 value: ExprPlan::ReadNumber { call, span, .. },
                 ..
             }
@@ -8997,7 +9124,15 @@ fn mark_block_calls(
                 // Visit the body once, independently of the runtime trip count.
                 mark_block_calls(unit, draft, body, next)?;
             }
-            PlanStmt::Skipped { .. } => {}
+            PlanStmt::Local {
+                value:
+                    ExprPlan::Unpack {
+                        result: unpack::ResultPlan::Nil,
+                        ..
+                    },
+                ..
+            }
+            | PlanStmt::Skipped { .. } => {}
             _ => {
                 return Err(error(
                     unit,
@@ -9522,7 +9657,7 @@ fn seal_draft(
     // Check slot definiteness independently, including in forged drafts with
     // statements the source planner would refuse in a while body.
     validate_ignored_slot_declaration(unit, &draft.chunk, Phase::Validate)?;
-    let while_trips = prove_bounded_while(unit, &draft.chunk, Phase::Validate)?;
+    let while_trips = prove_bounded_while(unit, &draft.chunk.stmts, Phase::Validate)?;
     validate_numeric_for_structure(&draft, Phase::Validate)?;
     validate_site_references(unit, &draft, &[])?;
     validate_bindings(unit, &draft, BindingCoverage::WholeChunk)?;
