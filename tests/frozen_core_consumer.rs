@@ -579,6 +579,75 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_halts_after_saving_gc_count() {
+        // The weak controls match the locked LuaJIT baseline byte for byte.
+        // The delta cases use a local because strict returns do not admit arithmetic.
+        let weak_prefix = "collectgarbage('stop')\nlocal weak = {}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\ndo\n  local item = {}\n  weak[1] = item\nend\n";
+        let sampled =
+            format!("{weak_prefix}local n = collectgarbage('count')\nreturn rawlen(weak)\n");
+        let unsampled = format!("{weak_prefix}return rawlen(weak)\n");
+        let collected = format!("{weak_prefix}collectgarbage('collect')\nreturn rawlen(weak)\n");
+        for (name, source, expected) in [
+            (
+                "two-samples-idle",
+                "collectgarbage('stop')\nlocal before = collectgarbage('count')\nlocal after = collectgarbage('count')\nlocal delta = after - before\nreturn delta\n",
+                Some("[Float(0.0)]"),
+            ),
+            (
+                "two-samples-allocated",
+                "collectgarbage('stop')\nlocal before = collectgarbage('count')\nlocal holder = {}\nholder.payload = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'\nlocal after = collectgarbage('count')\nlocal delta = after - before\nreturn delta\n",
+                None,
+            ),
+            ("weak-no-collection", sampled.as_str(), Some("[Float(1.0)]")),
+            (
+                "weak-no-sample-control",
+                unsampled.as_str(),
+                Some("[Float(1.0)]"),
+            ),
+            (
+                "weak-collect-control",
+                collected.as_str(),
+                Some("[Float(0.0)]"),
+            ),
+        ] {
+            let path = control_file(&format!("{name}.lua"), source.as_bytes());
+            let result = run_cli(|cmd| {
+                cmd.arg(&path);
+            });
+            if let Some(stack) = expected {
+                assert_halted(&result, stack);
+            } else {
+                assert!(result.status.success(), "{name}: {}", result.stderr);
+                assert!(result.stderr.is_empty(), "{name}: {}", result.stderr);
+                let delta = halted_stack(&result.stdout)
+                    .and_then(|s| s.strip_prefix("[Float("))
+                    .and_then(|s| s.strip_suffix(")]"))
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .expect("one Float on the Halt stack");
+                assert!(delta.is_finite() && delta > 0.0, "{name}: {delta}");
+            }
+        }
+
+        let source = "collectgarbage('stop')\nlocal n = collectgarbage('count', 0)\nreturn n\n";
+        let path = control_file("second-count-argument.lua", source.as_bytes());
+        let result = run_cli(|cmd| {
+            cmd.arg(path);
+        });
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(
+            result.stderr.contains("Plan refusal at bytes 33..59 "),
+            "{}",
+            result.stderr
+        );
+        assert!(
+            result.stderr.contains("non-table local initializer"),
+            "{}",
+            result.stderr
+        );
+    }
+
+    #[test]
     fn strict_file_runner_halts_with_terminal_decimal_literal() {
         // A bare unsuffixed decimal token is the only numeric literal shape a
         // terminal return admits. Integer, fraction, exponent and leading-dot

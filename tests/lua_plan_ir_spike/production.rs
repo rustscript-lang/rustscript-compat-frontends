@@ -419,21 +419,206 @@ fn strict_heap_count_returns_logical_kib() {
 }
 
 #[test]
+fn strict_heap_count_local_samples_live_logical_kib() {
+    use vm::{OpCode, Value, ValueType};
+
+    // Same-VM samples from the locked LuaJIT baseline. Compare the trend,
+    // not LuaJIT's absolute KiB, which includes runtime overhead. Compute the
+    // delta in a local to keep the existing terminal return grammar.
+    let idle = "collectgarbage('stop')\nlocal before = collectgarbage('count')\nlocal after = collectgarbage('count')\nlocal delta = after - before\nreturn delta\n";
+    let allocated = "collectgarbage('stop')\nlocal before = collectgarbage('count')\nlocal holder = {}\nholder.payload = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'\nlocal after = collectgarbage('count')\nlocal delta = after - before\nreturn delta\n";
+    for (source, grows, slots) in [(idle, false, 4), (allocated, true, 5)] {
+        let program = super::compile_source(source);
+        let [(index, import)] = program
+            .imports
+            .iter()
+            .enumerate()
+            .filter(|(_, import)| import.name == "lua_internal::count")
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("expected one canonical count import");
+        };
+        assert_eq!((import.arity, &import.return_type), (0, &ValueType::Float));
+        assert_eq!(program.local_count, slots);
+        let code = super::decode_vmbc(&program.code);
+        let count_stores: Vec<_> = code
+            .windows(2)
+            .filter(|pair| pair[0].1 == OpCode::Call && super::call_import(&pair[0].2) == index)
+            .map(|pair| {
+                assert_eq!(pair[0].2[2], 0);
+                assert_eq!(pair[1].1, OpCode::Stloc);
+                (pair[0].0, &pair[1].2)
+            })
+            .collect();
+        let [(before, before_slot), (after, after_slot)] = count_stores[..] else {
+            panic!("expected two count instructions");
+        };
+        assert!(before < after);
+        assert_ne!(before_slot, after_slot);
+        if grows {
+            for name in ["lua_internal::new_table", "lua_internal::set_edge"] {
+                let allocation = super::import_index(&program, name);
+                assert!(
+                    code.iter().any(|(ip, op, args)| {
+                        before < *ip
+                            && *ip < after
+                            && *op == OpCode::Call
+                            && super::call_import(args) == allocation
+                    }),
+                    "{name} must execute between the samples"
+                );
+            }
+        }
+
+        let mut vm = super::bind_program(program, LuaCollection::Enabled);
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+        if grows {
+            assert!(matches!(vm.stack(), [Value::Float(n)] if n.is_finite() && *n > 0.0));
+        } else {
+            assert_eq!(vm.stack(), &[Value::Float(0.0)]);
+        }
+    }
+
+    let reassigned = "collectgarbage('stop')\nlocal n = collectgarbage('count')\nn = n + 2\nlocal after = collectgarbage('count')\nlocal delta = n - after\nreturn delta\n";
+    // A scoped declaration can shadow the spelling after its initializer.
+    let nested = "local n = 0\ndo\n  local collectgarbage = collectgarbage('count')\n  n = collectgarbage + 1\nend\nreturn n\n";
+    for (source, expected) in [(reassigned, 2.0), (nested, 1.0)] {
+        let mut vm = super::bind_program(super::compile_source(source), LuaCollection::Enabled);
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+        assert_eq!(vm.stack(), &[Value::Float(expected)]);
+    }
+
+    let weak_prefix = "collectgarbage('stop')\nlocal weak = {}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\ndo\n  local item = {}\n  weak[1] = item\nend\n";
+    for (sample, length, collections) in [
+        ("local n = collectgarbage('count')\n", 1.0, 0),
+        ("", 1.0, 0),
+        ("collectgarbage('collect')\n", 0.0, 1),
+    ] {
+        let source = format!("{weak_prefix}{sample}return rawlen(weak)\n");
+        let mut vm = vm::Vm::new(super::compile_source(&source));
+        // Use the included production owner for observations of its heap type.
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled).unwrap();
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+        assert_eq!(vm.stack(), &[Value::Float(length)]);
+        let stats = crate::heap::stats(&mut vm.host_context()).unwrap();
+        assert_eq!(stats.collections, collections);
+        if collections == 0 {
+            assert_eq!(stats.last_marked, 0);
+            assert!(crate::heap::saved_mark_query(&vm.host_context()).is_none());
+        }
+        assert!(!crate::heap::saved_sweep_tail(&mut vm.host_context()).unwrap());
+    }
+}
+
+#[test]
+fn strict_heap_count_initializer_preserves_the_seal() {
+    use super::plan::{self, BindingKindPlan, ExprPlan, PlanStmt, ScalarClass, SiteOrigin};
+
+    let source = "local n = collectgarbage('count')\nreturn n\n";
+    let sealed = plan::seal_source(source, &super::catalog()).unwrap();
+    let [site] = sealed.sites() else {
+        panic!("expected one count site");
+    };
+    assert_eq!(site.origin, SiteOrigin::LocalInitializer);
+    assert_eq!(site.decision.op(), super::BuiltinOp::CollectGarbageCount);
+    assert!(site.roots.is_empty());
+    let [binding] = sealed.bindings() else {
+        panic!("expected one declared local");
+    };
+    assert_eq!(
+        binding.kind,
+        BindingKindPlan::ScalarLocal(ScalarClass::Number)
+    );
+    assert_eq!(sealed.budget().locals, 1);
+    assert!(matches!(
+        &sealed.chunk().stmts[0],
+        PlanStmt::Local { binding: id, value: ExprPlan::Call { site: init, .. }, .. }
+            if *id == binding.id && *init == site.id
+    ));
+
+    let original = super::analyzed(source);
+    let changed_source = source.replace("'count'", "'other'");
+    let changed = super::analyzed(&changed_source);
+    let catalog = super::catalog();
+    let profile = super::profile();
+    let draft = plan::plan(&original, &catalog, profile).expect("valid initializer draft");
+    let forged = plan::retarget_count_initializer_draft(draft, &changed);
+    let error = plan::validate_plan(&changed, &catalog, profile, forged)
+        .expect_err("a count decision must match the source mode");
+    assert_eq!(error.phase, super::Phase::Validate);
+    assert!(
+        matches!(error.kind, PlanErrorKind::ShapeMismatch { .. }),
+        "{error}"
+    );
+    let mode = super::span_of(&changed_source, "'other'");
+    assert_eq!((error.span.start, error.span.end), (mode, mode + 7));
+
+    let shadowed = "local collectgarbage = {}; local n = collectgarbage('count')";
+    let error = plan::seal_source(shadowed, &catalog).unwrap_err();
+    assert_eq!(error.phase, super::Phase::Plan);
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::ShadowedBuiltin {
+            spelling: "collectgarbage".into(),
+            binding: 0,
+        }
+    );
+    let callee = super::span_of(shadowed, "collectgarbage('count')");
+    assert_eq!((error.span.start, error.span.end), (callee, callee + 14));
+
+    for (source, call) in [
+        (
+            "local n = collectgarbage('count', 0)",
+            "collectgarbage('count', 0)",
+        ),
+        (
+            "local mode = 'count'; local n = collectgarbage(mode)",
+            "collectgarbage(mode)",
+        ),
+    ] {
+        assert_planner_refusal(
+            source,
+            call,
+            PlanErrorKind::UnsupportedExpression {
+                shape: "non-table local initializer",
+            },
+        );
+    }
+    assert_planner_refusal(
+        "collectgarbage('count')",
+        "collectgarbage('count')",
+        PlanErrorKind::UnsupportedCall {
+            shape: "collectgarbage('count') requires a terminal return or a local initializer",
+        },
+    );
+    assert_planner_refusal(
+        "local n = 0; n = 1 + collectgarbage('count')",
+        "collectgarbage('count')",
+        PlanErrorKind::UnsupportedExpression {
+            shape: "number operand is a call",
+        },
+    );
+    assert_planner_refusal(
+        "local t = {}\nlocal function produce(state, phase)\n  return state - phase, 99\nend\nlocal observed = produce(collectgarbage('count'), 2)\nreturn 'producer'\n",
+        "collectgarbage('count')",
+        PlanErrorKind::UnsupportedCall {
+            shape: "producer Float expressions do not admit collectgarbage('count')",
+        },
+    );
+}
+
+#[test]
 fn terminal_only_calls_name_their_rule_in_local_initializers() {
     use super::{Phase, PlanErrorKind, catalog, plan};
 
-    for (prefix, call, shape) in [
-        (
-            "",
-            "collectgarbage(\"count\")",
-            "collectgarbage('count') requires a terminal return",
-        ),
-        (
-            "local t = {}; local u = newproxy(false); ",
-            "rawequal(t[1], u)",
-            "rawequal requires a terminal return",
-        ),
-    ] {
+    for (prefix, call, shape) in [(
+        "local t = {}; local u = newproxy(false); ",
+        "rawequal(t[1], u)",
+        "rawequal requires a terminal return",
+    )] {
         let source = format!("{prefix}local x = {call}");
         let error = plan::seal_source(&source, &catalog()).unwrap_err();
         assert_eq!(error.phase, Phase::Plan);
@@ -567,12 +752,6 @@ fn strict_heap_count_preserves_mode_and_context_refusals() {
     }
     for (source, expected) in [
         (
-            "local n = collectgarbage('count')",
-            PlanErrorKind::UnsupportedCall {
-                shape: "collectgarbage('count') requires a terminal return",
-            },
-        ),
-        (
             "local t = {}\nt[collectgarbage('count')] = 1",
             PlanErrorKind::UnsupportedTarget {
                 shape: "non-literal index key",
@@ -629,7 +808,7 @@ fn strict_heap_count_statement_requires_terminal_return() {
     assert_eq!(
         error.kind,
         super::PlanErrorKind::UnsupportedCall {
-            shape: "collectgarbage('count') requires a terminal return",
+            shape: "collectgarbage('count') requires a terminal return or a local initializer",
         },
     );
 }

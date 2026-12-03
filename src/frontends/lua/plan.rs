@@ -309,7 +309,9 @@ impl BuiltinOp {
             SiteOrigin::ReturnNilComparison | SiteOrigin::IfCondition => self == Self::NextIsEmpty,
             SiteOrigin::ProducerFloat => matches!(self, Self::RawLen | Self::CollectGarbageCollect),
             SiteOrigin::ForLimit => self == Self::RawLen,
-            SiteOrigin::LocalInitializer => self == Self::RawGetObject,
+            SiteOrigin::LocalInitializer => {
+                matches!(self, Self::RawGetObject | Self::CollectGarbageCount)
+            }
         }
     }
 }
@@ -2157,7 +2159,8 @@ fn scan_shadowed_builtin_calls_except(
 }
 
 const LOCAL_INITIALIZER_ALIAS: &str = "local initializer aliases another local";
-const COUNT_TERMINAL_RETURN: &str = "collectgarbage('count') requires a terminal return";
+const COUNT_VALUE_POSITION: &str =
+    "collectgarbage('count') requires a terminal return or a local initializer";
 const RAWGET_TERMINAL_RETURN: &str = "rawget requires a terminal return";
 const RAWEQUAL_TERMINAL_RETURN: &str = "rawequal requires a terminal return";
 
@@ -3517,8 +3520,8 @@ impl<'a, 'u> Planner<'a, 'u> {
             return self.plan_table_literal(expr);
         };
         if name.bytes != b"newproxy" {
-            // Select the checked rawget form here; other direct builtin
-            // calls keep their existing initializer refusals.
+            // Route only the admitted direct count and rawget forms through
+            // the shared call planner. Other calls keep their initializer refusals.
             if let [
                 ast::Suffix::Call {
                     args: ast::Args::List(list),
@@ -3533,7 +3536,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             {
                 let refusal = match (name.bytes.as_slice(), list.exprs.as_slice()) {
                     (b"collectgarbage", [ast::Expr::String { bytes, .. }]) if bytes == b"count" => {
-                        Some(COUNT_TERMINAL_RETURN)
+                        return self.plan_call_expr(expr, SiteOrigin::LocalInitializer);
                     }
                     (b"rawget", [_, key]) if self.allow_typed_table_reads => {
                         let object_local = self
@@ -4322,7 +4325,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 SiteOrigin::ProducerFloat => {
                     "producer Float expressions do not admit collectgarbage('count')"
                 }
-                _ => COUNT_TERMINAL_RETURN,
+                _ => COUNT_VALUE_POSITION,
             };
             return Err(self.unsupported_call(*span, shape));
         }
@@ -6030,17 +6033,21 @@ fn validate_bindings_in(
 /// Both the planning pass and the seal re-derivation call this, so the two
 /// cannot drift. The admitted initializers are the empty constructor,
 /// `newproxy(false)`, scalar literals, admitted arithmetic, and checked table
-/// reads, table length or string concatenation. Other call results and
-/// binding aliases are not admitted here.
+/// reads, table length, string concatenation, or a checked GC count sample.
+/// Other call results and binding aliases are not admitted here.
 fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindPlan> {
     match value {
-        ExprPlan::Call { site, .. }
-            if sites.get(*site as usize).is_some_and(|site| {
-                site.origin == SiteOrigin::LocalInitializer
-                    && site.decision.op() == BuiltinOp::RawGetObject
-            }) =>
-        {
-            Some(BindingKindPlan::ProvenStringLocal)
+        ExprPlan::Call { site, .. } => {
+            let site = sites.get(*site as usize)?;
+            match (site.origin, site.decision.op()) {
+                (SiteOrigin::LocalInitializer, BuiltinOp::RawGetObject) => {
+                    Some(BindingKindPlan::ProvenStringLocal)
+                }
+                (SiteOrigin::LocalInitializer, BuiltinOp::CollectGarbageCount) => {
+                    Some(BindingKindPlan::ScalarLocal(ScalarClass::Number))
+                }
+                _ => None,
+            }
         }
         ExprPlan::ConcatStrings { .. } => Some(BindingKindPlan::ProvenStringLocal),
         ExprPlan::Table { .. } | ExprPlan::NumericList { .. } => Some(BindingKindPlan::TableLocal),
@@ -6057,7 +6064,6 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
         | ExprPlan::UserdataNumberIndex { .. }
         | ExprPlan::Local { .. }
         | ExprPlan::GlobalName { .. }
-        | ExprPlan::Call { .. }
         | ExprPlan::NumericLt { .. }
         | ExprPlan::StringLength { .. }
         | ExprPlan::NextIsEmpty { .. } => None,
@@ -9318,6 +9324,18 @@ pub(super) fn retarget_table_length_delete_draft<'u>(
 /// source token's suffix spelled at those bytes changes.
 #[cfg(test)]
 pub(super) fn retarget_terminal_decimal_draft<'u>(
+    draft: TestDraft<'u>,
+    unit: &'u Unit<'u>,
+) -> TestDraft<'u> {
+    let TestDraft(mut draft) = draft;
+    draft.unit = unit;
+    TestDraft(draft)
+}
+
+/// Keep a valid count initializer draft intact but check its ledger against
+/// a source unit with a different literal mode at the same span.
+#[cfg(test)]
+pub(super) fn retarget_count_initializer_draft<'u>(
     draft: TestDraft<'u>,
     unit: &'u Unit<'u>,
 ) -> TestDraft<'u> {
