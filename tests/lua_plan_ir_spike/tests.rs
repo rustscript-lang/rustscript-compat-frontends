@@ -1720,6 +1720,43 @@ fn unpack_local_adjusts_empty_and_missing_to_nil() {
     }
 }
 
+#[test]
+fn unpack_explicit_range_keeps_legacy_scalar_rawlen_loop() {
+    let prefix = "local t = {1}; t[3] = 3; local n = 0; for i = 1, rawlen(t) do n = n + 1 end;";
+    assert_eq!(run_value(&format!("{prefix} return n")), Value::Float(1.0));
+    assert_eq!(run_value(&format!("{prefix} local x = t[1]; return x")), Value::Float(1.0));
+    for result in ["n", "x"] {
+        let source = format!("{prefix} local x = table.unpack(t, 1, 1); return {result}");
+        assert_eq!(run_value(&source), Value::Float(1.0), "{source}");
+    }
+    let default_end = format!("{prefix} local x = table.unpack(t); return x");
+    assert_unpack_refusal(&default_end, "t", "table.unpack default end requires a proven unique sequence border");
+
+    let dense = "local t = {1, 2}; local dst = {}; for i = 1, rawlen(t) do dst[i] = i end; local x = table.unpack(dst, 2, 2); return x";
+    assert_eq!(run_value(dense), Value::Float(2.0));
+    let sparse = "local t = {1}; t[3] = 3; local dst = {}; for i = 1, rawlen(t) do dst[i] = i end; local x = table.unpack(dst, 1, 1); return x";
+    assert_unpack_refusal(sparse, "rawlen(t)", "numeric for rawlen bound requires a proven unique table border: a key above the border is present");
+    let length = format!("{prefix} local x = table.unpack(t, 1, 1); return #t");
+    assert_unpack_refusal(&length, "rawlen(t)", "numeric for rawlen bound requires a proven unique table border: a key above the border is present");
+}
+
+#[test]
+fn unpack_numeric_read_shares_the_numeric_string_write_guard() {
+    let prefix = "local t = {10}; t[\"1\"] = 'x';";
+    let shape = "numeric-looking string write key is not admitted with numeric table reads";
+    let direct = format!("{prefix} local n = t[1]; return n");
+    assert_unpack_refusal(&direct, "\"1\"", shape);
+    let unpack = format!("{prefix} local n = table.unpack(t); return n");
+    assert_unpack_refusal(&unpack, "\"1\"", shape);
+
+    for range in ["2, 1", "2, 2"] {
+        let source = format!("{prefix} local n = table.unpack(t, {range}); local m = {{7}}; m[1] = n; return rawlen(m)");
+        assert_eq!(run_value(&source), Value::Float(0.0), "{source}");
+        let program = compile_source(&source);
+        assert!(!program.imports.iter().any(|import| import.name == NUMBER_READ_HOST));
+    }
+}
+
 fn assert_unpack_refusal(source: &str, offending: &str, shape: &'static str) {
     let refusal = seal_refusal(source);
     let start = if offending == "t" {
@@ -2502,6 +2539,9 @@ fn unpack_local_reads_live_heap_through_existing_schema() {
     assert_eq!(unpack.budget().host_calls, ordinary.budget().host_calls);
     assert_eq!(unpack.budget().call_sites, ordinary.budget().call_sites);
     assert_eq!(unpack.budget().instructions, ordinary.budget().instructions);
+    assert_eq!(unpack.budget().blocks, ordinary.budget().blocks);
+    assert_eq!(unpack.budget().bindings, ordinary.budget().bindings);
+    assert_eq!(unpack.budget().locals, ordinary.budget().locals);
     assert_eq!(catalog.fingerprint().as_u64(), 0x4d4e_d1ac_8a4d_eade);
     let unpacked = compile_source(source);
     let ordinary = compile_source(direct);

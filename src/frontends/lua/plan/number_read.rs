@@ -491,35 +491,26 @@ impl State {
     }
 }
 
+fn is_unpack_initializer(stmt: &PlanStmt) -> bool {
+    matches!(
+        stmt,
+        PlanStmt::Local {
+            value: ExprPlan::Unpack { .. },
+            ..
+        }
+    )
+}
+
 pub(super) fn prove(
     draft: &PlanDraft<'_>,
     trips: Option<u32>,
     phase: Phase,
 ) -> Result<Option<NumericForProof>, PlanError> {
-    let mut has_unpack = false;
-    let unpack_reads = draft
-        .chunk
-        .stmts
-        .iter()
-        .filter(|stmt| {
-            if let PlanStmt::Local {
-                value: ExprPlan::Unpack { result, .. },
-                ..
-            } = stmt
-            {
-                has_unpack = true;
-                result.key().is_some()
-            } else {
-                false
-            }
-        })
-        .count();
+    let has_unpack = draft.chunk.stmts.iter().any(is_unpack_initializer);
     let has_reads = draft
         .calls
         .iter()
-        .filter(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNumber))
-        .count()
-        > unpack_reads;
+        .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNumber));
     let has_named_reads = draft
         .calls
         .iter()
@@ -563,7 +554,7 @@ pub(super) fn prove(
         numeric_for: None,
         has_reads,
         has_named_reads,
-        require_unique_loop_border: has_table_length || has_unpack,
+        has_table_length,
         phase,
     };
     proof.block(&draft.chunk, &mut state)?;
@@ -590,10 +581,13 @@ pub(super) fn unpack_receiver(
             .calls
             .iter()
             .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNamedNumber)),
-        require_unique_loop_border: true,
+        has_table_length: planner
+            .calls
+            .iter()
+            .any(|call| call.origin == HostOrigin::TableLength),
         phase: Phase::Plan,
     };
-    proof.statements(prefix, &mut state)?;
+    proof.statements(prefix, &mut state, true)?;
     checked_unpack_table(planner.unit, Phase::Plan, receiver, &state)?;
     Ok(UnpackReceiver(state.tables.swap_remove(receiver.1)))
 }
@@ -606,7 +600,7 @@ struct Proof<'a, 'u> {
     numeric_for: Option<NumericForProof>,
     has_reads: bool,
     has_named_reads: bool,
-    require_unique_loop_border: bool,
+    has_table_length: bool,
     phase: Phase,
 }
 
@@ -810,20 +804,25 @@ impl Proof<'_, '_> {
             }))
     }
 
-    fn for_limit(&self, limit: &ExprPlan, state: &State) -> Result<Option<u32>, PlanError> {
+    fn for_limit(
+        &self,
+        limit: &ExprPlan,
+        state: &State,
+        unpack_depends_on_loop: bool,
+    ) -> Result<Option<u32>, PlanError> {
         let ExprPlan::Call { span, site } = limit else {
             return Ok(None);
         };
         // The planner and seal checked the call's identity, arity and order.
         let site = &self.sites[*site as usize];
-        // If the chunk has a table-length expression, the loop's trip count
-        // must agree across runtimes: its writes can affect the proven border
-        // at a length read. Other chunks keep the first-prefix behavior.
+        // Keep the existing policy for `#` and packed tables. An unpack
+        // proof also needs a portable trip count if it can use table facts
+        // established by this loop's writes.
         let length = for_limit_receiver(self.bindings, &site.args[0]).and_then(|binding| {
             let table = &state.tables[binding];
             if table.packed {
                 table.unique_border()
-            } else if self.require_unique_loop_border {
+            } else if self.has_table_length || unpack_depends_on_loop {
                 table.unique_border_for_rawlen_loop()
             } else {
                 table.exact_length()
@@ -852,11 +851,16 @@ impl Proof<'_, '_> {
     }
 
     fn block(&mut self, block: &BlockPlan, state: &mut State) -> Result<(), PlanError> {
-        self.statements(&block.stmts, state)
+        self.statements(&block.stmts, state, false)
     }
 
-    fn statements(&mut self, statements: &[PlanStmt], state: &mut State) -> Result<(), PlanError> {
-        for stmt in statements {
+    fn statements(
+        &mut self,
+        statements: &[PlanStmt],
+        state: &mut State,
+        unpack_follows_prefix: bool,
+    ) -> Result<(), PlanError> {
+        for (index, stmt) in statements.iter().enumerate() {
             match stmt {
                 PlanStmt::Local { binding, value, .. } => {
                     if let ExprPlan::Unpack {
@@ -1042,7 +1046,17 @@ impl Proof<'_, '_> {
                     step,
                     body,
                 } => {
-                    let exact_length = self.for_limit(limit, state)?;
+                    // The checked numeric-for grammar permits only scalar
+                    // local assignments and indexed table writes. Be
+                    // conservative about any table write, but do not tighten
+                    // scalar-only loops or loops after the last unpack.
+                    let unpack_depends_on_loop = body
+                        .stmts
+                        .iter()
+                        .any(|stmt| matches!(stmt, PlanStmt::Assign { .. }))
+                        && (unpack_follows_prefix
+                            || statements[index + 1..].iter().any(is_unpack_initializer));
+                    let exact_length = self.for_limit(limit, state, unpack_depends_on_loop)?;
                     let proof = numeric_for_header(
                         self.unit,
                         *span,
@@ -1128,7 +1142,7 @@ mod tests {
             numeric_for: None,
             has_reads: false,
             has_named_reads: false,
-            require_unique_loop_border: false,
+            has_table_length: false,
             phase: Phase::Validate,
         }
         .block(&draft.chunk, &mut state)
