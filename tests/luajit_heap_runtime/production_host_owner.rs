@@ -180,6 +180,7 @@ struct Code {
     call_instructions: Vec<u64>,
     /// Append the private allocation-safepoint constructor import.
     safepoint_import: bool,
+    option_absent: bool,
     /// Append the private source-step import. When both private imports are
     /// present the step takes index 22; alone it keeps index 21.
     step_import: Option<(&'static str, u8)>,
@@ -327,6 +328,9 @@ impl Code {
         }
         if let Some((name, arity)) = self.step_import {
             names.push((name, arity, ValueType::Bool));
+        }
+        if self.option_absent {
+            names.push((crate::host_owner::GC_OPTION_ABSENT, 1, ValueType::Unknown));
         }
         let program = Program::with_imports_and_debug(
             self.constants,
@@ -7372,9 +7376,12 @@ fn scheduler_step_checks_the_bracket_before_ordinary_admission() {
                 Some(("gray", true))
             );
         }
-        // The staged packet is valid, but 16 occupied slots plus one root
-        // exceed the no-tail capacity. The ordinary tail retains this root.
-        root_graph(&mut vm, &[root], 16);
+        // Growing the frame would cancel the committed mark. Qualify that
+        // refusal with its original frame layout, and charge full occupancy
+        // separately for the ordinary-tail and no-tail controls.
+        if state != "committed mark" {
+            root_graph(&mut vm, &[root], 16);
+        }
         if state == "ordinary tail" {
             publish_release_tail(&mut vm);
             assert_eq!(saved_tail(&mut vm).unwrap().phase, SavedTailPhase::Release);
@@ -7499,40 +7506,6 @@ fn scheduler_step_refuses_a_committed_batch() {
         "a committed batch is not a close batch"
     );
 
-    // A full root frame cannot mask the committed-batch refusal: the heap
-    // decides the batch before it charges any occupancy, so the diagnosis
-    // stays the batch and no threshold is written.
-    let frame = {
-        let mut host = vm.host_context();
-        heap::with_heap(&mut host, |heap| heap.enter_roots(16)).expect("full root frame")
-    };
-    let record = scheduler_record(&mut vm);
-    let error = {
-        let mut host = vm.host_context();
-        crate::host_owner::collectgarbage_option(
-            &mut host,
-            Some(&Value::string("step")),
-            Some(&Value::Float(400.0)),
-            &roots,
-        )
-    }
-    .expect_err("a full frame does not turn the batch refusal into a capacity refusal");
-    assert!(
-        matches!(&error, VmError::HostError(message)
-            if message.contains("committed collection batch")
-                && !message.contains("root capacity")),
-        "the committed-batch diagnosis outranks the occupancy charge: {error:?}"
-    );
-    assert_eq!(
-        scheduler_record(&mut vm),
-        record,
-        "the refused conversion writes no threshold"
-    );
-    {
-        let mut host = vm.host_context();
-        heap::with_heap(&mut host, |heap| heap.leave_roots(frame)).expect("leave full root frame");
-    }
-
     // `collect` discards the paused batch and completes exactly one cycle.
     assert_eq!(
         gc_option(&mut vm, Some(Value::string("collect")), None).unwrap(),
@@ -7616,52 +7589,16 @@ fn scheduler_step_refuses_a_committed_batch() {
         "the disabled step writes no threshold"
     );
 
-    // The source adapter itself no longer masks the batch diagnosis: a second
-    // bytecode step refuses on the committed batch even while every root slot
-    // is occupied.
-    let mut code = Code::default();
-    for local in 0..16u8 {
-        code.table(local);
-    }
-    for local in 0..15u8 {
-        code.table_edge(local, Value::string("next"), local + 1);
-    }
-    code.step(Value::Float(0.0), &[0]);
-    code.ignore();
-    let second = code.step(Value::Float(400.0), &[0]);
-    let second_ip = code.call_ips[second];
-    let second_fuel = code.call_instructions[second];
-    let program = code.program(true);
-    let mut paused = None;
-    for candidate in [
-        second_fuel,
-        second_fuel.saturating_sub(1),
-        second_fuel + 1,
-        second_fuel.saturating_sub(2),
-        second_fuel + 2,
-    ] {
-        let mut candidate_vm = bind(program.clone(), Collection::Enabled);
-        gc_apply(&mut candidate_vm, "setstepmul", 2.0);
-        candidate_vm
-            .set_fuel_check_interval(1)
-            .expect("one-instruction fuel checks");
-        candidate_vm.set_fuel(candidate);
-        let status = candidate_vm.run().expect("run to the second source step");
-        if status == VmStatus::Yielded && candidate_vm.ip() == second_ip {
-            paused = Some(candidate_vm);
-            break;
-        }
-    }
-    let mut stepping = paused.expect("no fuel budget paused before the second source step");
-    assert!(
-        heap::with_heap(&mut stepping.host_context(), |heap| Ok(
-            heap.scheduler_batch_committed()
-        ))
-        .expect("batch after the first step"),
-        "the first source step commits its root packet"
-    );
-    root_graph(&mut stepping, &[], 16);
-    let record = scheduler_record(&mut stepping);
+    // The first bound packet fits; the second has two live roots and would
+    // exceed the existing 15-slot frame. No structural change can cancel the
+    // live committed mark in between, so it still outranks the capacity check.
+    let (mut stepping, _) = stage_one_graph(15, 4.0, 0, |code| {
+        code.step(Value::Float(400.0), &[0, 1]);
+    });
+    let before = step_snapshot(&mut stepping);
+    assert!(before.committed);
+    assert_eq!(before.stats.root_slots, 15);
+    assert_eq!(stage_one_cleanup(&mut stepping), None);
     stepping.set_fuel(1_000);
     let error = stepping
         .run()
@@ -7672,11 +7609,7 @@ fn scheduler_step_refuses_a_committed_batch() {
                 && !message.contains("root capacity")),
         "the adapter reports the batch, not the full frame: {error:?}"
     );
-    assert_eq!(
-        scheduler_record(&mut stepping),
-        record,
-        "the adapter refusal writes no threshold"
-    );
+    assert_eq!(step_snapshot(&mut stepping), before);
 }
 
 /// After a published Release tail, the source step continues the tail: it
@@ -10463,4 +10396,670 @@ fn allocation_safepoint_respects_the_exact_occupied_edge_limit() {
         assert_eq!(number_value(&mut vm, 7, 1.0), Value::Float(7.0));
         assert_eq!(heap_stats(&mut vm).edge_slots, occupied_edges + 1);
     }
+}
+
+fn stage_one_graph(
+    width: u32,
+    stepmul: f64,
+    entries: usize,
+    suffix: impl FnOnce(&mut Code),
+) -> (Vm, heap::RootFrameId) {
+    stage_one_graph_bound(width, stepmul, entries, true, suffix)
+}
+
+fn stage_one_graph_bound(
+    width: u32,
+    stepmul: f64,
+    entries: usize,
+    with_data: bool,
+    suffix: impl FnOnce(&mut Code),
+) -> (Vm, heap::RootFrameId) {
+    let mut code = Code::default();
+    for local in 0..16 {
+        code.table(local);
+    }
+    for local in 0..11 {
+        code.table_edge(local, Value::string("next"), local + 1);
+    }
+    let packet = if width < 16 { &[0][..] } else { &[] };
+    let first = if !with_data {
+        code.roots(packet);
+        code.step_call(false)
+    } else {
+        code.step(Value::Float(0.0), packet)
+    };
+    code.ignore();
+    suffix(&mut code);
+    let ip = code.call_ips[first];
+    let fuel = code.call_instructions[first];
+    let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+    let owner = table_local(&mut vm, 0);
+    let frame = heap::with_heap(&mut vm.host_context(), |heap| {
+        let frame = heap.enter_roots(width)?;
+        heap.write_root(frame, 0, owner)?;
+        Ok(frame)
+    })
+    .unwrap();
+    gc_apply(&mut vm, "setstepmul", stepmul);
+    advance_to_fuel_ip(&mut vm, ip + 4);
+    assert_eq!(vm.stack().last(), Some(&Value::Bool(false)));
+    if entries > 0 {
+        let metatable = table_local(&mut vm, 12);
+        let target = table_local(&mut vm, 13);
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            assert_eq!(heap.saved_mark_query().unwrap().0, "gray");
+            assert!(heap.table_marked(owner));
+            heap.set_metatable(owner, Some(metatable))?;
+            heap.set_mode_scalar(metatable, Value::string("x"))?;
+            for i in 0..entries {
+                heap.set_number_edge(owner, (i + 1) as f64, target)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    (vm, frame)
+}
+
+#[test]
+fn root_frame_growth_cancels_a_scanned_mark() {
+    let (mut vm, _) = stage_one_graph(1, 2.0, 3, |_| {});
+    let before = step_snapshot(&mut vm);
+    assert!(before.committed);
+    let chain = heap::with_heap(&mut vm.host_context(), |heap| {
+        Ok(heap.saved_deferred_edges().unwrap())
+    })
+    .unwrap();
+    assert!(
+        chain.1.is_some() && chain.2.is_some() && chain.1 != chain.2,
+        "real deferred entries: {chain:?}"
+    );
+    heap::with_heap(&mut vm.host_context(), |heap| heap.enter_roots(1)).unwrap();
+    let after = step_snapshot(&mut vm);
+    assert!(
+        after.mark.is_none(),
+        "frame growth must cancel the scanned ordinary mark"
+    );
+    assert!(!after.committed);
+    assert_eq!(stage_one_cleanup(&mut vm), Some(chain));
+    println!("transferred {chain:?}");
+    assert_eq!(after.record, before.record);
+    assert_eq!(after.meter, before.meter);
+    assert_eq!(after.resources, before.resources);
+    assert_eq!(after.stats.collections, before.stats.collections);
+}
+
+#[test]
+fn root_frame_shrink_then_restore_width_cancels_once() {
+    let (mut vm, frame) = stage_one_graph(16, 2.0, 0, |_| {});
+    let cursor =
+        heap::with_heap(&mut vm.host_context(), |heap| Ok(heap.saved_root_cursor())).unwrap();
+    assert!(
+        matches!(cursor, Some(1..=16)),
+        "must cross an actual Roots cursor: {cursor:?}"
+    );
+    heap::with_heap(&mut vm.host_context(), |heap| heap.leave_roots(frame)).unwrap();
+    assert!(
+        step_snapshot(&mut vm).mark.is_none(),
+        "shrink across the Roots cursor must cancel"
+    );
+    let cleanup = stage_one_cleanup(&mut vm).unwrap();
+    assert_eq!((cleanup.1, cleanup.2), (None, None));
+    heap::with_heap(&mut vm.host_context(), |heap| heap.enter_roots(16)).unwrap();
+    assert!(step_snapshot(&mut vm).mark.is_none());
+    assert_eq!(stage_one_cleanup(&mut vm), Some(cleanup));
+    println!("Roots cursor {cursor:?} -> {cleanup:?}");
+}
+
+fn stage_one_cleanup(vm: &mut Vm) -> Option<(u64, Option<u32>, Option<u32>)> {
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        Ok(heap.cleanup_deferred_edges())
+    })
+    .unwrap()
+}
+
+fn stage_one_cancel(vm: &mut Vm) -> heap::RootFrameId {
+    heap::with_heap(&mut vm.host_context(), |heap| heap.enter_roots(1)).unwrap()
+}
+
+fn stage_one_run(vm: &mut Vm) {
+    vm.set_fuel(10_000);
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+}
+
+#[test]
+fn root_frame_growth_keeps_a_private_mark() {
+    let mut code = Code::default();
+    code.table(0);
+    code.table_edge(0, Value::string("self"), 0);
+    let mut vm = run(code);
+    heap::open_fixed_step(&mut vm.host_context()).unwrap();
+    let owner = heap::live_tables(&vm.host_context())[0];
+    let frame = stage_one_cancel(&mut vm);
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        heap.write_root(frame, 0, owner)
+    })
+    .unwrap();
+    for _ in 0..16 {
+        heap::step_fixed_frames(&mut vm.host_context(), 1).unwrap();
+        if heap::with_heap(&mut vm.host_context(), |heap| Ok(heap.saved_root_cursor())).unwrap()
+            == Some(1)
+        {
+            break;
+        }
+    }
+    let before = step_snapshot(&mut vm);
+    assert_eq!(before.mark.as_ref().unwrap().phase, "roots");
+    let watch = |vm: &mut Vm| {
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            Ok(heap.saved_deferred_edges())
+        })
+        .unwrap()
+    };
+    let origin = watch(&mut vm);
+    stage_one_cancel(&mut vm);
+    let after = step_snapshot(&mut vm);
+    assert_eq!(
+        (after.mark, after.meter, after.record),
+        (before.mark, before.meter, before.record)
+    );
+    assert_eq!(watch(&mut vm), origin);
+    assert_eq!(stage_one_cleanup(&mut vm), None);
+}
+
+#[test]
+fn root_frame_growth_in_early_phase_keeps_the_round() {
+    let (mut vm, _) = stage_one_graph(1, 1.0, 0, |code| {
+        code.step(Value::Float(0.0), &[]);
+    });
+    let before = step_snapshot(&mut vm);
+    assert_eq!(before.mark.unwrap().phase, "reset");
+    let table = table_local(&mut vm, 15);
+    let frame = stage_one_cancel(&mut vm);
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        heap.write_root(frame, 0, table)
+    })
+    .unwrap();
+    assert_eq!(stage_one_cleanup(&mut vm), None);
+    gc_apply(&mut vm, "setstepmul", 0.0);
+    stage_one_run(&mut vm);
+    assert_eq!(vm.stack(), &[Value::Bool(true)]);
+    assert!(table_alive(&mut vm, table));
+    let after = step_snapshot(&mut vm);
+    assert_eq!(after.meter.mark_passes, before.meter.mark_passes);
+    assert_eq!(after.stats.collections, before.stats.collections + 1);
+}
+
+#[test]
+fn frame_change_rejection_leaves_the_mark_and_cleanup_alone() {
+    let (mut vm, frame) = stage_one_graph(1, 2.0, 3, |_| {});
+    let mut stale = frame;
+    for cleaning in [false, true] {
+        let before = step_snapshot(&mut vm);
+        let queue = stage_one_cleanup(&mut vm);
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            assert_eq!(heap.enter_roots(16), Err(HeapError::RootCapacity));
+            assert_eq!(heap.enter_roots(0), Err(HeapError::StaleFrame));
+            if cleaning {
+                assert_eq!(heap.leave_roots(frame), Err(HeapError::StaleFrame));
+                assert_eq!(heap.leave_roots(stale), Err(HeapError::StaleFrame));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(step_snapshot(&mut vm), before);
+        assert_eq!(stage_one_cleanup(&mut vm), queue);
+        println!(
+            "frame refusals: cleaning={cleaning}, frame={:?}, queue={queue:?}",
+            before.frame
+        );
+        if !cleaning {
+            stale = stage_one_cancel(&mut vm);
+            heap::with_heap(&mut vm.host_context(), |heap| heap.leave_roots(stale)).unwrap();
+            stage_one_cancel(&mut vm);
+        }
+    }
+}
+
+#[test]
+fn cleanup_empty_chain_consumes_the_invocation() {
+    let (mut vm, _) = stage_one_graph(1, 2.0, 0, |code| {
+        code.step(Value::Float(-1.0), &[]);
+        code.ignore();
+        code.step(Value::Float(0.0), &[15]);
+    });
+    stage_one_cancel(&mut vm);
+    let before = step_snapshot(&mut vm);
+    let fresh = table_local(&mut vm, 15);
+    let calls = stage_one_call_ips(&vm, STEP_IMPORT, 2);
+    assert_eq!(calls.len(), 3);
+    advance_to_fuel_ip(&mut vm, calls[1] + 4);
+    assert_eq!(
+        vm.stack().last(),
+        Some(&Value::Bool(false)),
+        "empty cleanup consumes the invocation"
+    );
+    assert_eq!(step_snapshot(&mut vm), before);
+    assert_eq!(stage_one_cleanup(&mut vm), None);
+    gc_apply(&mut vm, "setstepmul", 0.0);
+    stage_one_run(&mut vm);
+    assert_eq!(vm.stack(), &[Value::Bool(true)]);
+    assert!(table_alive(&mut vm, fresh));
+    assert_eq!(
+        step_snapshot(&mut vm).meter.mark_passes,
+        before.meter.mark_passes + 1
+    );
+}
+
+#[test]
+fn cleanup_skips_root_occupancy_but_not_identity() {
+    let mut other = Code::default();
+    other.host(NEW_TABLE);
+    let foreign = run(other).stack()[0].clone();
+    for packet in 0..5 {
+        let (mut vm, _) = stage_one_graph(15, 4.0, 3, |code| {
+            code.constant(Value::Float(-1.0));
+            match packet {
+                0 => code.constant(Value::Null),
+                1 => code.roots(&[15, 15]),
+                2 => {
+                    code.roots(&[]);
+                    code.constant(foreign.clone());
+                    code.call(BuiltinFunction::ArrayPush.call_index(), 2);
+                }
+                3 | 4 => code.roots(&[15]),
+                _ => unreachable!(),
+            }
+            code.step_call(true);
+        });
+        stage_one_cancel(&mut vm);
+        if packet == 3 {
+            // The issued local still stages its original carrier after the
+            // installed heap retires that slot. No fresh cycle drains cleanup.
+            let stale = table_local(&mut vm, 15);
+            heap::with_heap(&mut vm.host_context(), |heap| heap.rollback(stale)).unwrap();
+            assert!(!table_alive(&mut vm, stale));
+        }
+        let before = step_snapshot(&mut vm);
+        let queue = stage_one_cleanup(&mut vm);
+        vm.set_fuel(10_000);
+        if let Some(error) = [
+            "packed root set",
+            "duplicate root",
+            "live table root",
+            "live table root",
+        ]
+        .get(packet)
+        {
+            assert_host_error(&mut vm, error);
+            assert_eq!(step_snapshot(&mut vm), before);
+            assert_eq!(stage_one_cleanup(&mut vm), queue);
+        } else {
+            stage_one_run(&mut vm);
+            assert_eq!(vm.stack(), &[Value::Bool(false)]);
+            assert_eq!(stage_one_cleanup(&mut vm), None);
+            assert_eq!(
+                step_snapshot(&mut vm).meter.mark_passes,
+                before.meter.mark_passes
+            );
+        }
+    }
+}
+
+#[test]
+fn cleanup_missing_packet_is_refused() {
+    for (disabled, bracket) in [(true, true), (false, true), (false, false)] {
+        let (mut vm, _) = stage_one_graph(1, 2.0, 3, |code| {
+            code.option_absent = true;
+            code.constant(Value::string("step"));
+            code.call(STEP_IMPORT + 1, 1);
+        });
+        stage_one_cancel(&mut vm);
+        if bracket {
+            crate::host_owner::enter_finalizer_callback(&mut vm.host_context()).unwrap();
+        }
+        if disabled {
+            crate::host_owner::set_collection_for_test(
+                &mut vm.host_context(),
+                Collection::Disabled,
+            );
+        }
+        let before = step_snapshot(&mut vm);
+        let queue = stage_one_cleanup(&mut vm);
+        if disabled || bracket {
+            stage_one_run(&mut vm);
+            assert_eq!(vm.stack(), &[Value::Bool(false)]);
+        } else {
+            vm.set_fuel(10_000);
+            assert_host_error(&mut vm, &HeapError::MarkDenied.to_string());
+        }
+        assert_eq!(step_snapshot(&mut vm), before);
+        assert_eq!(stage_one_cleanup(&mut vm), queue);
+    }
+    for absent in [false, true] {
+        let (mut vm, _) = stage_one_graph_bound(1, 2.0, 3, !absent, |code| {
+            if !absent {
+                code.constant(Value::Float(0.0));
+            }
+            code.roots(&[]);
+            code.step_call(!absent);
+        });
+        stage_one_cancel(&mut vm);
+        crate::host_owner::enter_finalizer_callback(&mut vm.host_context()).unwrap();
+        let bracketed = step_snapshot(&mut vm);
+        assert_eq!(gc_apply(&mut vm, "step", 0.0), Value::Bool(false));
+        assert_eq!(step_snapshot(&mut vm), bracketed);
+        crate::host_owner::leave_finalizer_callback(&mut vm.host_context()).unwrap();
+        let before = step_snapshot(&mut vm);
+        let queue = stage_one_cleanup(&mut vm);
+        let refusal = gc_option(&mut vm, Some(Value::string("step")), None);
+        assert!(
+            refusal.is_err(),
+            "generic option must refuse cleanup: {refusal:?}"
+        );
+        assert_eq!(
+            heap::scheduler_step(&mut vm.host_context(), 0, &[]),
+            Err(HeapError::MarkDenied)
+        );
+        assert_eq!(step_snapshot(&mut vm), before);
+        assert_eq!(stage_one_cleanup(&mut vm), queue);
+        stage_one_run(&mut vm);
+        assert_eq!(vm.stack(), &[Value::Bool(false)]);
+        assert_eq!(stage_one_cleanup(&mut vm), None);
+        assert_eq!(
+            step_snapshot(&mut vm).meter.mark_passes,
+            before.meter.mark_passes
+        );
+    }
+}
+
+#[test]
+fn cleanup_private_entries_leave_ownership_unchanged() {
+    let (mut vm, _) = stage_one_graph(1, 2.0, 3, |_| {});
+    let frame = stage_one_cancel(&mut vm);
+    let userdata = heap::publish_userdata(&mut vm.host_context()).unwrap();
+    let before = step_snapshot(&mut vm);
+    let queue = stage_one_cleanup(&mut vm);
+    let mut host = vm.host_context();
+    assert!(matches!(
+        heap::collect_until_published(&mut host),
+        Err(HeapError::MarkActive)
+    ));
+    assert!(matches!(
+        heap::collect_pending_finalizers(&mut host),
+        Err(HeapError::MarkActive)
+    ));
+    assert!(matches!(
+        heap::FinalizerPublication::preflight(&host, userdata),
+        Err(HeapError::MarkActive)
+    ));
+    assert!(matches!(
+        heap::take_published_pending_finalizer(&mut host, frame, 0),
+        Err(HeapError::MarkActive)
+    ));
+    assert_eq!(heap::open_fixed_step(&mut host), Err(HeapError::MarkActive));
+    assert_eq!(heap::fixed_step_idle(&mut host), Err(HeapError::MarkActive));
+    assert!(matches!(
+        heap::step_fixed_frames(&mut host, 1),
+        Err(HeapError::MarkDenied)
+    ));
+    assert!(matches!(
+        heap::take_published_pending_finalizer_action(&mut host, frame, &[0]),
+        Err(HeapError::MarkActive)
+    ));
+    assert!(matches!(
+        heap::retire_saved_tail_frame(&mut host, frame),
+        Err(HeapError::SweepDenied)
+    ));
+    assert_eq!(step_snapshot(&mut vm), before);
+    assert_eq!(stage_one_cleanup(&mut vm), queue);
+}
+
+#[test]
+fn cleanup_full_collect_bad_then_good() {
+    for packet in [0, 1, 2, 3] {
+        let (mut vm, _) = stage_one_graph(
+            if packet == 1 { 15 } else { 1 },
+            if packet == 1 { 4.0 } else { 2.0 },
+            3,
+            |code| {
+                match packet {
+                    0 => code.roots(&[15, 15]),
+                    1 | 2 => code.roots(&[15]),
+                    _ => code.roots(&[]),
+                }
+                code.host(COLLECT);
+            },
+        );
+        let frame = stage_one_cancel(&mut vm);
+        let owner = table_local(&mut vm, 15);
+        let child = table_local(&mut vm, 14);
+        let orphan = table_local(&mut vm, 13);
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            heap.set_named_edge(owner, "child", child)?;
+            Ok(())
+        })
+        .unwrap();
+        let independent = heap::publish_guest(&mut vm.host_context()).unwrap();
+        let independent = table_of_value(&mut vm, &independent);
+        let before = step_snapshot(&mut vm);
+        let queue = stage_one_cleanup(&mut vm);
+        vm.set_fuel(10_000);
+        if packet < 2 {
+            assert_host_error(
+                &mut vm,
+                if packet == 0 {
+                    "duplicate root"
+                } else {
+                    "root capacity"
+                },
+            );
+            assert_eq!(step_snapshot(&mut vm), before);
+            assert_eq!(stage_one_cleanup(&mut vm), queue);
+        } else {
+            if packet == 2 {
+                stage_one_run(&mut vm);
+            } else {
+                assert_eq!(gc_apply(&mut vm, "collect", 0.0), Value::Float(0.0));
+            }
+            let after = step_snapshot(&mut vm);
+            assert_eq!(after.frame, Some(frame));
+            assert_eq!(after.stats.collections, before.stats.collections + 1);
+            assert_eq!(after.meter.mark_passes, before.meter.mark_passes + 1);
+            assert_eq!(
+                stage_one_cleanup(&mut vm),
+                None,
+                "full collect drains the queue"
+            );
+            assert!(!table_alive(&mut vm, independent));
+            assert_eq!(table_alive(&mut vm, owner), packet == 2);
+            assert_eq!(table_alive(&mut vm, child), packet == 2);
+            assert!(table_alive(&mut vm, orphan));
+        }
+    }
+}
+
+// Use the real packet decoder for the installed scheduler's budget seam.
+fn stage_one_budget(vm: &mut Vm, lim: u64) -> heap::SchedulerPulse {
+    let mut host = vm.host_context();
+    let packet = crate::host_owner::step_root_tables(&host, &Value::array(Vec::new())).unwrap();
+    heap::scheduler_run_with_roots(
+        &mut host,
+        lim,
+        crate::host_owner::SchedulerRoots::Exact(&packet),
+        None,
+        true,
+        true,
+    )
+    .unwrap()
+}
+
+#[test]
+fn cleanup_step_charges_one_edge_per_unit() {
+    let (mut vm, _) = stage_one_graph(1, 2.0, 3, |_| {});
+    stage_one_cancel(&mut vm);
+    let chain = stage_one_cleanup(&mut vm).unwrap();
+    let before = step_snapshot(&mut vm);
+    assert_eq!(
+        stage_one_budget(&mut vm, 1),
+        heap::SchedulerPulse::CleanupOnly { removed: 1 }
+    );
+    let middle = stage_one_cleanup(&mut vm).unwrap();
+    assert_eq!((middle.0, middle.2), (chain.0, chain.2));
+    assert_ne!(middle.1, chain.1);
+    assert_ne!(middle.1, middle.2);
+    let mut meter = before.meter;
+    meter.scheduler_cleanup_edges += 1;
+    assert_eq!(step_snapshot(&mut vm).meter, meter);
+    assert_eq!(
+        stage_one_budget(&mut vm, 9),
+        heap::SchedulerPulse::CleanupOnly { removed: 2 }
+    );
+    meter.scheduler_cleanup_edges += 2;
+    let after = step_snapshot(&mut vm);
+    assert_eq!(after.meter, meter);
+    assert_eq!(after.stats, before.stats);
+    assert!(after.mark.is_none() && after.tail.is_none());
+    assert_eq!(stage_one_cleanup(&mut vm), None);
+    println!("{chain:?} -> {middle:?} -> none; removed 1 + 2");
+}
+
+#[test]
+fn cleanup_zero_budget_and_no_reentry() {
+    let (mut vm, _) = stage_one_graph(1, 2.0, 3, |code| {
+        code.step(Value::Float(-1.0), &[15]);
+    });
+    stage_one_cancel(&mut vm);
+    gc_apply(&mut vm, "setstepmul", 0.0);
+    let before = step_snapshot(&mut vm);
+    let chain = stage_one_cleanup(&mut vm);
+    assert_eq!(
+        stage_one_budget(&mut vm, 0),
+        heap::SchedulerPulse::Paused {
+            progressed: false,
+            remaining: 0
+        }
+    );
+    assert_eq!(stage_one_cleanup(&mut vm), chain);
+    assert_eq!(step_snapshot(&mut vm), before);
+    stage_one_run(&mut vm);
+    assert_eq!(vm.stack(), &[Value::Bool(false)]);
+    assert_eq!(stage_one_cleanup(&mut vm), None);
+    let after = step_snapshot(&mut vm);
+    let mut meter = before.meter;
+    meter.scheduler_cleanup_edges += 3;
+    assert_eq!(after.meter, meter);
+    assert_eq!(after.stats, before.stats);
+    assert!(after.mark.is_none() && after.tail.is_none());
+    let debt = before.record.debt + after.record.logical_total;
+    if debt >= 1024 {
+        assert_eq!(
+            (after.record.threshold, after.record.debt),
+            (after.record.logical_total, debt - 1024)
+        );
+    } else {
+        assert_eq!(
+            (after.record.threshold, after.record.debt),
+            (after.record.logical_total + 1024, debt)
+        );
+    }
+    println!(
+        "zero budget unchanged; unlimited cleanup removed 3; debt {debt} settled once: {:?}",
+        after.record
+    );
+}
+
+#[test]
+fn cleanup_allocation_pulse_then_first_write() {
+    for mode in ["due", "full", "stopped", "not-due"] {
+        let (mut vm, _) = stage_one_graph(
+            if mode == "full" { 15 } else { 1 },
+            if mode == "full" { 4.0 } else { 2.0 },
+            3,
+            |code| {
+                code.safepoint(16, &[]);
+                code.edge(16, Value::Float(1.0), Value::Float(7.0));
+                code.ignore();
+                code.load(16);
+                code.constant(Value::Float(1.0));
+                code.host(READ_NUMBER);
+                code.op(OpCode::Stloc, 17);
+                code.step(Value::Float(0.0), &[16]);
+            },
+        );
+        stage_one_cancel(&mut vm);
+        match mode {
+            "due" => {
+                gc_apply(&mut vm, "restart", 0.0);
+            }
+            "stopped" => {
+                gc_apply(&mut vm, "stop", 0.0);
+            }
+            "not-due" => {
+                gc_apply(&mut vm, "setpause", 1000.0);
+                gc_apply(&mut vm, "restart", -1.0);
+            }
+            _ => {}
+        }
+        let before = step_snapshot(&mut vm);
+        let chain = stage_one_cleanup(&mut vm);
+        let trigger = safepoint_progress(&mut vm);
+        if mode == "full" {
+            vm.set_fuel(10_000);
+            assert_host_error(&mut vm, "root capacity");
+            assert_eq!(step_snapshot(&mut vm), before);
+            assert_eq!(stage_one_cleanup(&mut vm), chain);
+            assert_eq!(safepoint_progress(&mut vm), trigger);
+            continue;
+        }
+        let read_ip = stage_one_call_ips(&vm, READ_NUMBER, 2)[0];
+        advance_to_fuel_ip(&mut vm, read_ip + 4);
+        assert_eq!(vm.stack().last(), Some(&Value::Float(7.0)));
+        assert_eq!(safepoint_progress(&mut vm), trigger + 1);
+        assert_eq!(
+            stage_one_cleanup(&mut vm),
+            if mode == "due" { None } else { chain }
+        );
+        let after = step_snapshot(&mut vm);
+        assert_eq!(after.record.threshold, before.record.threshold);
+        assert_eq!(after.record.debt, before.record.debt);
+        assert_eq!(after.stats.collections, before.stats.collections);
+        assert_eq!(after.meter.mark_passes, before.meter.mark_passes);
+        assert_eq!(
+            after.meter.scheduler_cleanup_edges - before.meter.scheduler_cleanup_edges,
+            if mode == "due" { 3 } else { 0 }
+        );
+        if mode == "due" {
+            let result = table_local(&mut vm, 16);
+            gc_apply(&mut vm, "setstepmul", 0.0);
+            stage_one_run(&mut vm);
+            assert_eq!(vm.stack(), &[Value::Bool(true)]);
+            assert!(table_alive(&mut vm, result));
+            assert_eq!(
+                step_snapshot(&mut vm).meter.mark_passes,
+                before.meter.mark_passes + 1
+            );
+        }
+        println!(
+            "{mode}: {chain:?}; cleanup removals {}, trigger {}",
+            after.meter.scheduler_cleanup_edges - before.meter.scheduler_cleanup_edges,
+            trigger + 1
+        );
+    }
+}
+
+fn stage_one_call_ips(vm: &Vm, import: u16, arity: u8) -> Vec<usize> {
+    let mut calls = Vec::new();
+    let code = &vm.program().code;
+    let mut ip = 0;
+    let [lo, hi] = import.to_le_bytes();
+    while ip < code.len() {
+        let op = OpCode::try_from(code[ip]).unwrap();
+        let next = ip + 1 + op.operand_len();
+        if op == OpCode::Call && code[ip + 1..next] == [lo, hi, arity] {
+            calls.push(ip);
+        }
+        ip = next;
+    }
+    calls
 }

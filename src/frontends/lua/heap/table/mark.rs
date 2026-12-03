@@ -75,7 +75,20 @@ struct PendingGcLookup {
     cursor: Option<u32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MarkOrigin {
+    Ordinary,
+    Private,
+}
+
+pub(super) struct MarkCleanup {
+    epoch: u64,
+    head: Option<u32>,
+    tail: Option<u32>,
+}
+
 pub(super) struct MarkState {
+    origin: MarkOrigin,
     phase: MarkPhase,
     /// Head and tail of the ordinary Gray LIFO. The head carries the exact
     /// slot generation that was linked, so a pop never opens a successor
@@ -263,8 +276,9 @@ pub(super) struct ParkedMark<'a> {
 }
 
 impl MarkState {
-    fn new(rescan_epoch: u64) -> Self {
+    fn new(rescan_epoch: u64, origin: MarkOrigin) -> Self {
         Self {
+            origin,
             phase: MarkPhase::Start,
             gray_head: None,
             gray_tail: None,
@@ -358,13 +372,16 @@ impl MarkState {
 
 impl<'a> MarkSession<'a> {
     pub(super) fn start(heap: &'a mut LuaHeap) -> Self {
-        debug_assert!(heap.mark.is_none(), "a mark is already parked");
+        debug_assert!(
+            heap.mark.is_none() && !heap.has_mark_cleanup(),
+            "a mark owns deferred work"
+        );
         debug_assert!(
             !heap.has_sweep_tail(),
             "a published sweep tail and a mark session cannot coexist"
         );
         let rescan_epoch = heap.advance_rescan_epoch();
-        let mut state = MarkState::new(rescan_epoch);
+        let mut state = MarkState::new(rescan_epoch, MarkOrigin::Private);
         state.pending_offer = heap.pending_finalizer_head();
         heap.mark = Some(state);
         Self { heap }
@@ -461,14 +478,18 @@ impl Drop for MarkSession<'_> {
 
 impl<'a> ParkedMark<'a> {
     pub(super) fn start(heap: &'a mut LuaHeap) -> Result<Self, HeapError> {
-        if heap.mark.is_some() {
+        Self::start_with_origin(heap, MarkOrigin::Private)
+    }
+
+    fn start_with_origin(heap: &'a mut LuaHeap, origin: MarkOrigin) -> Result<Self, HeapError> {
+        if heap.mark.is_some() || heap.has_mark_cleanup() {
             return Err(HeapError::MarkActive);
         }
         if heap.has_sweep_tail() {
             return Err(HeapError::SweepPending);
         }
         let rescan_epoch = heap.advance_rescan_epoch();
-        let mut state = MarkState::new(rescan_epoch);
+        let mut state = MarkState::new(rescan_epoch, origin);
         state.pending_offer = heap.pending_finalizer_head();
         heap.mark = Some(state);
         Ok(Self {
@@ -482,7 +503,9 @@ impl<'a> ParkedMark<'a> {
     /// Borrows a mark this heap already holds. Absent is `None`.
     /// This does not create, reset, write, or replace that mark.
     pub(super) fn resume(heap: &'a mut LuaHeap) -> Option<Self> {
-        heap.mark.as_ref()?;
+        if !heap.has_private_mark() {
+            return None;
+        }
         Some(Self {
             heap,
             done: None,
@@ -506,6 +529,10 @@ impl<'a> ParkedMark<'a> {
     /// Refusal leaves the heap unchanged.
     pub(super) fn open_saved(heap: &'a mut LuaHeap) -> Result<(), HeapError> {
         Self::start(heap)?.park()
+    }
+
+    pub(super) fn open_ordinary(heap: &mut LuaHeap) -> Result<(), HeapError> {
+        ParkedMark::start_with_origin(heap, MarkOrigin::Ordinary)?.park()
     }
 
     pub(super) fn meter(&self) -> super::ScanMeter {
@@ -1799,48 +1826,170 @@ pub(super) fn release_late_slot(state: Option<&mut MarkState>, slots: &mut [Slot
     }
 }
 
-/// Remove one released edge record from the deferred-edge queue.
+/// Only the current owner may repair the intrusive links on release.
+pub(super) enum DeferredEdgeOwner<'a> {
+    None,
+    Live(&'a mut MarkState),
+    Cleanup(&'a mut MarkCleanup),
+}
+
 pub(super) fn release_late_edge(
-    mark: Option<&mut MarkState>,
-    edge_slots: &mut [super::EdgeSlot],
+    owner: DeferredEdgeOwner<'_>,
+    edges: &mut [super::EdgeSlot],
     index: u32,
 ) {
-    let Some(state) = mark else {
-        if let Some(record) = edge_slots.get_mut(index as usize) {
-            clear_late_edge(record);
+    match owner {
+        DeferredEdgeOwner::None => {}
+        DeferredEdgeOwner::Live(state) => {
+            unlink_deferred_edge(
+                edges,
+                index,
+                state.rescan_epoch,
+                &mut state.late_edge_head,
+                &mut state.late_edge_tail,
+            );
         }
-        return;
-    };
-    let epoch = state.rescan_epoch;
-    let Some(record) = edge_slots.get(index as usize) else {
-        return;
-    };
-    if record.late_epoch == epoch {
-        let prev = record.late_prev;
-        let next = record.late_next;
-        match prev {
-            Some(prev) => {
-                if let Some(prev) = edge_slots.get_mut(prev as usize) {
-                    prev.late_next = next;
-                }
-            }
-            None => state.late_edge_head = next,
-        }
-        match next {
-            Some(next) => {
-                if let Some(next) = edge_slots.get_mut(next as usize) {
-                    next.late_prev = prev;
-                }
-            }
-            None => state.late_edge_tail = prev,
+        DeferredEdgeOwner::Cleanup(cleanup) => {
+            unlink_deferred_edge(
+                edges,
+                index,
+                cleanup.epoch,
+                &mut cleanup.head,
+                &mut cleanup.tail,
+            );
         }
     }
-    if let Some(record) = edge_slots.get_mut(index as usize) {
-        clear_late_edge(record);
+    clear_late_edge(&mut edges[index as usize]);
+}
+
+fn unlink_deferred_edge(
+    edges: &mut [super::EdgeSlot],
+    index: u32,
+    epoch: u64,
+    head: &mut Option<u32>,
+    tail: &mut Option<u32>,
+) -> bool {
+    let Some(record) = edges.get(index as usize) else {
+        return false;
+    };
+    if record.edge.is_none() || record.late_epoch != epoch {
+        return false;
     }
+    let (prev, next) = (record.late_prev, record.late_next);
+    let member = |neighbor: u32| {
+        edges
+            .get(neighbor as usize)
+            .filter(|r| neighbor != index && r.edge.is_some() && r.late_epoch == epoch)
+    };
+    if (prev.is_some() && prev == next)
+        || !match prev {
+            None => *head == Some(index),
+            Some(p) => {
+                *head != Some(index) && member(p).is_some_and(|r| r.late_next == Some(index))
+            }
+        }
+        || !match next {
+            None => *tail == Some(index),
+            Some(n) => {
+                *tail != Some(index) && member(n).is_some_and(|r| r.late_prev == Some(index))
+            }
+        }
+    {
+        return false;
+    }
+    match prev {
+        Some(p) => edges[p as usize].late_next = next,
+        None => *head = next,
+    }
+    match next {
+        Some(n) => edges[n as usize].late_prev = prev,
+        None => *tail = prev,
+    }
+    clear_late_edge(&mut edges[index as usize]);
+    true
 }
 
 impl LuaHeap {
+    pub(super) fn root_frame_changed(&mut self) {
+        let Some(state) = self.mark.as_ref() else {
+            return;
+        };
+        if state.origin != MarkOrigin::Ordinary
+            || !matches!(
+                state.phase,
+                MarkPhase::Roots | MarkPhase::Gray | MarkPhase::ModeLate
+            )
+        {
+            return;
+        }
+        debug_assert!(
+            self.mark_cleanup.is_none()
+                && !self.has_sweep_tail()
+                && !self.scheduler_pending_close()
+        );
+        // Move just the chain header. Dropping the marker frees its two plain
+        // buffers without visiting any graph or queue record.
+        let state = self.mark.take().expect("ordinary saved mark");
+        self.mark_cleanup = Some(MarkCleanup {
+            epoch: state.rescan_epoch,
+            head: state.late_edge_head,
+            tail: state.late_edge_tail,
+        });
+        self.scheduler_batch_committed = false;
+    }
+
+    pub(crate) fn has_mark_cleanup(&self) -> bool {
+        self.mark_cleanup.is_some()
+    }
+
+    pub(crate) fn clean_cancelled_mark(&mut self, budget: u64) -> u64 {
+        debug_assert!(
+            self.mark.is_none() && !self.has_sweep_tail() && !self.scheduler_pending_close()
+        );
+        if budget == 0 {
+            return 0;
+        }
+        let Some(cleanup) = self.mark_cleanup.as_mut() else {
+            return 0;
+        };
+        let mut removed = 0;
+        while removed < budget {
+            let Some(index) = cleanup.head else { break };
+            assert!(
+                unlink_deferred_edge(
+                    &mut self.edge_slots,
+                    index,
+                    cleanup.epoch,
+                    &mut cleanup.head,
+                    &mut cleanup.tail
+                ),
+                "invalid cancelled mark edge chain"
+            );
+            removed += 1;
+        }
+        if cleanup.head.is_none() {
+            debug_assert!(cleanup.tail.is_none());
+            self.mark_cleanup = None;
+        }
+        #[cfg(test)]
+        {
+            self.scan.scheduler_cleanup_edges += removed;
+        }
+        removed
+    }
+
+    pub(crate) fn has_private_mark(&self) -> bool {
+        self.mark
+            .as_ref()
+            .is_some_and(|mark| mark.origin == MarkOrigin::Private)
+    }
+
+    #[cfg(test)]
+    pub fn cleanup_deferred_edges(&self) -> Option<(u64, Option<u32>, Option<u32>)> {
+        let cleanup = self.mark_cleanup.as_ref()?;
+        Some((cleanup.epoch, cleanup.head, cleanup.tail))
+    }
+
     /// Drop the saved mark, clearing the deferred-edge sites it still holds.
     ///
     /// An abandoned mark never replays those sites, but the records are live
@@ -3305,6 +3454,22 @@ impl LuaHeap {
                 || state.discover_on
                 || state.has_late_work(),
         ))
+    }
+
+    #[cfg(test)]
+    pub fn saved_deferred_edges(&self) -> Option<(u64, Option<u32>, Option<u32>)> {
+        let state = self.mark.as_ref()?;
+        Some((
+            state.rescan_epoch,
+            state.late_edge_head,
+            state.late_edge_tail,
+        ))
+    }
+
+    #[cfg(test)]
+    pub fn saved_root_cursor(&self) -> Option<usize> {
+        let state = self.mark.as_ref()?;
+        matches!(state.phase, MarkPhase::Roots).then_some(state.index)
     }
 
     /// Late-mode queue ends. Reads the saved header only. Does not walk, unlink,

@@ -21863,3 +21863,78 @@ fn late_owner_independent_same_round_tail_release_keeps_the_prefix() {
     );
     assert!(!heap.alive(owners.orphan));
 }
+
+#[test]
+fn cleanup_middle_delete_then_slot_reuse() {
+    let mut heap = LuaHeap::new(HeapLimits::production());
+    let owner = heap.alloc().unwrap();
+    let metatable = heap.alloc().unwrap();
+    let deferred = heap.alloc().unwrap();
+    let replacement = heap.alloc().unwrap();
+    let orphan = heap.alloc().unwrap();
+    let fresh = heap.alloc().unwrap();
+    let child = heap.alloc().unwrap();
+    heap.set_named_edge(fresh, "child", child).unwrap();
+    let frame = heap.enter_roots(1).unwrap();
+    heap.write_root(frame, 0, owner).unwrap();
+    heap.open_scheduler_mark().unwrap();
+    for _ in 0..32 {
+        if heap
+            .saved_mark_query()
+            .is_some_and(|(phase, _)| phase == "roots")
+            && heap.table_marked(owner)
+        {
+            break;
+        }
+        assert!(heap.scheduler_mark_step(&[]).unwrap().is_none());
+    }
+    assert!(heap.table_marked(owner));
+    heap.set_metatable(owner, Some(metatable)).unwrap();
+    heap.set_mode_scalar(metatable, Value::string("x")).unwrap();
+    let [first, middle, last] = ["first", "middle", "last"].map(|key| {
+        heap.set_named_edge(owner, key, deferred).unwrap();
+        heap.locate_named(owner.slot(), key).unwrap().1
+    });
+    let chain = heap.saved_deferred_edges().unwrap();
+    assert_eq!((chain.1, chain.2), (Some(first), Some(last)));
+    let fresh_frame = heap.enter_roots(1).unwrap();
+    let meter = heap.scan_meter();
+    assert!(!heap.table_marked(replacement) && !heap.table_marked(fresh));
+    heap.write_root(fresh_frame, 0, fresh).unwrap();
+    heap.set_named_scalar(owner, "middle", Value::Null).unwrap();
+    assert_eq!(
+        edge_late_snapshot(&heap, first).next,
+        Some(last),
+        "unlink must repair the predecessor before reuse"
+    );
+    assert_eq!(edge_late_snapshot(&heap, last).prev, Some(first));
+    assert_eq!(edge_late_snapshot(&heap, middle).tag, 0);
+    heap.set_named_edge(owner, "replacement", replacement)
+        .unwrap();
+    assert_eq!(
+        heap.locate_named(owner.slot(), "replacement").unwrap().1,
+        middle
+    );
+    assert!(!heap.table_marked(replacement) && !heap.table_marked(fresh));
+    assert_eq!(heap.scan_meter().mode_late_events, meter.mode_late_events);
+    assert_eq!(heap.clean_cancelled_mark(1), 1);
+    assert_eq!(
+        heap.cleanup_deferred_edges(),
+        Some((chain.0, Some(last), Some(last)))
+    );
+    assert_eq!(heap.clean_cancelled_mark(1), 1);
+    assert_eq!(heap.cleanup_deferred_edges(), None);
+    assert_eq!(heap.named_edge(owner, "replacement"), Ok(Some(replacement)));
+    assert_eq!(
+        heap.scan_meter().scheduler_cleanup_edges,
+        meter.scheduler_cleanup_edges + 2
+    );
+    assert!(heap.alive(orphan) && heap.alive(child));
+    heap.collect();
+    assert!(!heap.alive(orphan));
+    assert!(heap.alive(replacement) && heap.alive(child));
+    println!(
+        "epoch {}: {first} -> {middle} -> {last}; reused {middle}, removed {first}, {last}",
+        chain.0
+    );
+}

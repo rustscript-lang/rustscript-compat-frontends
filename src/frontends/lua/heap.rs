@@ -137,6 +137,7 @@ pub use table::{
 #[cfg(test)]
 pub use table::{SavedTailPhase, SavedTailState};
 
+use super::host_owner::SchedulerRoots;
 use vm::{HostContext, Value};
 
 use super::host_owner::HeapOwnerCapability;
@@ -478,6 +479,8 @@ pub(crate) enum SchedulerPulse {
     /// `remaining` is the unused part of this call's one shared budget, so an
     /// explicit `step` can take further slices without a second `lim`.
     Paused { progressed: bool, remaining: u64 },
+    /// Maintenance ends the invocation, even when no edge remained.
+    CleanupOnly { removed: u64 },
     /// `total <= threshold`; no work was owed.
     NotDue,
     /// `threshold == LJ_MAX_MEM`; the guest stopped the scheduler.
@@ -495,10 +498,29 @@ pub(crate) enum SchedulerPulse {
 /// slices. Only `resume_tail` (explicit `step`) continues a published tail;
 /// the automatic marking path stops at publication. An automatic pulse
 /// entering over a tail uses the separate root-free continuation.
+#[cfg(test)]
 pub(crate) fn scheduler_run(
     host: &mut HostContext,
     lim: u64,
     roots: &[TableRef],
+    extra: Option<TableRef>,
+    resume_tail: bool,
+    due: bool,
+) -> Result<SchedulerPulse, HeapError> {
+    scheduler_run_with_roots(
+        host,
+        lim,
+        SchedulerRoots::Missing(roots),
+        extra,
+        resume_tail,
+        due,
+    )
+}
+
+pub(super) fn scheduler_run_with_roots(
+    host: &mut HostContext,
+    lim: u64,
+    roots: SchedulerRoots<'_>,
     extra: Option<TableRef>,
     resume_tail: bool,
     due: bool,
@@ -524,18 +546,17 @@ pub(crate) fn scheduler_run(
 fn scheduler_run_inner(
     host: &mut HostContext,
     lim: u64,
-    roots: &[TableRef],
+    roots: SchedulerRoots<'_>,
     extra: Option<TableRef>,
     resume_tail: bool,
     due: bool,
 ) -> Result<SchedulerPulse, HeapError> {
-    let batch: Vec<table::Rooted> = roots
-        .iter()
-        .map(|root| table::Rooted::Table(*root))
-        .chain(extra.map(table::Rooted::Table))
-        .collect();
-    let (stopped, tail) = with_heap(host, |heap| {
-        Ok((heap.scheduler_state().stopped(), heap.has_sweep_tail()))
+    let (stopped, tail, cleanup) = with_heap(host, |heap| {
+        Ok((
+            heap.scheduler_state().stopped(),
+            heap.has_sweep_tail(),
+            heap.has_mark_cleanup(),
+        ))
     })?;
     if stopped {
         return Ok(SchedulerPulse::Stopped);
@@ -546,6 +567,30 @@ fn scheduler_run_inner(
     if tail && !resume_tail {
         return Ok(SchedulerPulse::TailPending);
     }
+    if lim == 0 {
+        return Ok(SchedulerPulse::Paused {
+            progressed: false,
+            remaining: 0,
+        });
+    }
+    if cleanup {
+        roots.require_exact()?;
+        return with_heap(host, |heap| {
+            let removed = heap.clean_cancelled_mark(lim);
+            if resume_tail && removed > 0 {
+                heap.scheduler_commit_debt(heap.scheduler_next_debt());
+                heap.scheduler_settle_pause(true);
+            }
+            Ok(SchedulerPulse::CleanupOnly { removed })
+        });
+    }
+    let batch: Vec<table::Rooted> = roots
+        .tables()
+        .iter()
+        .copied()
+        .chain(extra)
+        .map(table::Rooted::Table)
+        .collect();
     let next_debt = with_heap(host, |heap| Ok(heap.scheduler_next_debt()))?;
     let mut remaining = lim;
     let mut progressed = false;
@@ -634,7 +679,7 @@ fn scheduler_run_inner(
             continue;
         }
         if !with_heap(host, |heap| Ok(heap.has_saved_mark()))? {
-            open_private_step_cycle(host)?;
+            with_heap(host, LuaHeap::open_scheduler_mark)?;
             batch_committed = false;
             continue;
         }
@@ -689,10 +734,19 @@ fn scheduler_run_inner(
 /// remaining budget. A round that admits nothing exits immediately, and a
 /// call that did no work at all restores the threshold and debt it found, so
 /// a zero-progress step leaves no trace.
+#[cfg(test)]
 pub(crate) fn scheduler_step(
     host: &mut HostContext,
     data: i32,
     roots: &[TableRef],
+) -> Result<bool, HeapError> {
+    scheduler_step_with_roots(host, data, SchedulerRoots::Missing(roots))
+}
+
+pub(super) fn scheduler_step_with_roots(
+    host: &mut HostContext,
+    data: i32,
+    roots: SchedulerRoots<'_>,
 ) -> Result<bool, HeapError> {
     let (entry_threshold, entry_debt) = with_heap(host, |heap| {
         let state = heap.scheduler_state();
@@ -721,8 +775,10 @@ pub(crate) fn scheduler_step(
     // A refusal therefore leaves the record and the mark exactly as found.
     // A published tail opens no frame and marks nothing, so it owes no root
     // occupancy and is not refused here.
-    if !with_heap(host, |heap| Ok(heap.has_sweep_tail()))? {
-        with_heap(host, |heap| heap.root_batch_fits(roots.len()))?;
+    if with_heap(host, |heap| Ok(heap.has_mark_cleanup()))? {
+        roots.require_exact()?;
+    } else if !with_heap(host, |heap| Ok(heap.has_sweep_tail()))? {
+        with_heap(host, |heap| heap.root_batch_fits(roots.tables().len()))?;
     }
     with_heap(host, |heap| {
         heap.scheduler_step_threshold(data);
@@ -736,7 +792,7 @@ pub(crate) fn scheduler_step(
         if !reenter {
             break;
         }
-        match scheduler_run(host, remaining, roots, None, true, true)? {
+        match scheduler_run_with_roots(host, remaining, roots, None, true, true)? {
             SchedulerPulse::Completed(_) => return Ok(true),
             SchedulerPulse::Paused {
                 progressed: slice,
@@ -751,6 +807,10 @@ pub(crate) fn scheduler_step(
                 if remaining == 0 {
                     break;
                 }
+            }
+            SchedulerPulse::CleanupOnly { removed } => {
+                progressed |= removed > 0;
+                break;
             }
             SchedulerPulse::Published { .. } => break,
             SchedulerPulse::Stopped | SchedulerPulse::NotDue | SchedulerPulse::TailPending => {
@@ -922,15 +982,23 @@ pub fn scheduler_finish_mark_for_test(
 /// a committed mark batch remains ineligible. Pulse errors after commit are
 /// reported as [`HeapError::SafepointPulseFailed`] and never roll the table,
 /// its token, or any already-published weak edge back.
+#[cfg(test)]
 pub(crate) fn publish_at_allocation_safepoint(
     host: &mut HostContext,
     roots: &[TableRef],
+) -> Result<Value, HeapError> {
+    publish_with_safepoint_roots(host, SchedulerRoots::Missing(roots))
+}
+
+pub(super) fn publish_with_safepoint_roots(
+    host: &mut HostContext,
+    roots: SchedulerRoots<'_>,
 ) -> Result<Value, HeapError> {
     if host.scope_state::<LuaHeap>().is_none() {
         return publish_guest(host);
     }
     let (origin, batch_committed) = with_heap(host, |heap| {
-        heap.safepoint_roots_fit(roots)?;
+        heap.safepoint_roots_fit(roots.tables())?;
         Ok((heap.sweep_tail_origin(), heap.scheduler_batch_committed()))
     })?;
     let (table, value) = match origin {
@@ -959,7 +1027,11 @@ pub(crate) fn publish_at_allocation_safepoint(
     if !due {
         return Ok(value);
     }
+    let cleanup = with_heap(host, |heap| Ok(heap.has_mark_cleanup()))?;
     let pulse = match table {
+        Some(_) if cleanup => {
+            scheduler_run_with_roots(host, lim, roots, None, false, true).map(|_| false)
+        }
         Some(table) => pulse_allocation_mark(host, roots, table, lim),
         // A partial walk keeps the scheduler record and pending trigger.
         // Completion ends this pulse even if the allowance has room left.
@@ -979,7 +1051,7 @@ pub(crate) fn publish_at_allocation_safepoint(
 
 fn pulse_allocation_mark(
     host: &mut HostContext,
-    roots: &[TableRef],
+    roots: SchedulerRoots<'_>,
     table: TableRef,
     lim: u64,
 ) -> Result<bool, HeapError> {
@@ -993,10 +1065,13 @@ fn pulse_allocation_mark(
     }
     // The issued result joins the live root packet for this marking pulse.
     Ok(
-        match scheduler_run(host, lim, roots, Some(table), false, true)? {
+        match scheduler_run_with_roots(host, lim, roots, Some(table), false, true)? {
             SchedulerPulse::Completed(_) | SchedulerPulse::Published { .. } => true,
             SchedulerPulse::Paused { progressed, .. } => progressed,
-            SchedulerPulse::Stopped | SchedulerPulse::NotDue | SchedulerPulse::TailPending => false,
+            SchedulerPulse::CleanupOnly { .. }
+            | SchedulerPulse::Stopped
+            | SchedulerPulse::NotDue
+            | SchedulerPulse::TailPending => false,
         },
     )
 }
@@ -1419,7 +1494,12 @@ pub fn collect(host: &mut HostContext) -> Result<table::CollectReport, HeapError
     {
         return Err(HeapError::SweepPending);
     }
-    let marked = with_heap(host, |heap| Ok(heap.mark_and_doomed_tokens()))?;
+    let marked = with_heap(host, |heap| {
+        if heap.has_mark_cleanup() {
+            heap.install_collect_roots(None);
+        }
+        Ok(heap.mark_and_doomed_tokens())
+    })?;
     for token in marked.tokens {
         retire_doomed_token(host, token)?;
     }
@@ -1466,7 +1546,7 @@ pub(crate) fn collect_until_published(
     if heap.has_sweep_tail() {
         return Err(HeapError::SweepPending);
     }
-    if heap.has_saved_mark() {
+    if heap.has_saved_mark() || heap.has_mark_cleanup() {
         return Err(HeapError::MarkActive);
     }
     let marked = with_heap(host, |heap| Ok(heap.mark_and_doomed_tokens()))?;
@@ -1566,7 +1646,7 @@ pub(crate) fn collect_pending_finalizers(
     if heap.has_sweep_tail() {
         return Err(HeapError::SweepPending);
     }
-    if heap.has_saved_mark() {
+    if heap.has_saved_mark() || heap.has_mark_cleanup() {
         return Err(HeapError::MarkActive);
     }
     // Capture the queue's own round-start boundary before this pass can
@@ -1619,7 +1699,7 @@ impl FinalizerPublication {
         if heap.has_sweep_tail() {
             return Err(HeapError::SweepPending);
         }
-        if heap.has_saved_mark() {
+        if heap.has_saved_mark() || heap.has_mark_cleanup() {
             return Err(HeapError::MarkActive);
         }
         if heap.current_frame().is_some()
@@ -1712,7 +1792,7 @@ impl FinalizerPublication {
         if heap.has_sweep_tail() {
             return Err(HeapError::SweepPending);
         }
-        if heap.has_saved_mark() {
+        if heap.has_saved_mark() || heap.has_mark_cleanup() {
             return Err(HeapError::MarkActive);
         }
         if heap.pending_finalizer_count() != 0 || heap.pending_finalizer_published_count() != 0 {
@@ -1777,6 +1857,9 @@ impl FinalizerPublication {
             .ok_or(HeapError::SweepDenied)?;
         if heap.has_sweep_tail() {
             return Err(HeapError::SweepPending);
+        }
+        if heap.has_mark_cleanup() {
+            return Err(HeapError::MarkActive);
         }
         let head = self.checked_head(host, heap)?;
         with_heap(host, |heap| {
@@ -1879,7 +1962,7 @@ pub(crate) fn take_published_pending_finalizer(
     if heap.has_sweep_tail() {
         return Err(HeapError::SweepPending);
     }
-    if heap.has_saved_mark() {
+    if heap.has_saved_mark() || heap.has_mark_cleanup() {
         return Err(HeapError::MarkActive);
     }
     let head = heap.pending_finalizer_published_front()?;
@@ -2053,7 +2136,7 @@ pub(crate) fn take_published_pending_finalizer_action(
     if heap.has_sweep_tail() {
         return Err(HeapError::SweepPending);
     }
-    if heap.has_saved_mark() {
+    if heap.has_saved_mark() || heap.has_mark_cleanup() {
         return Err(HeapError::MarkActive);
     }
     let head = heap.pending_finalizer_published_front()?;
@@ -2246,7 +2329,7 @@ fn step_private_cycle(
         let Some(heap) = host.scope_state::<LuaHeap>() else {
             return Err(HeapError::SweepDenied);
         };
-        (heap.has_sweep_tail(), heap.has_saved_mark())
+        (heap.has_sweep_tail(), heap.has_private_mark())
     };
     if tail {
         return match resume_published_sweep(host, budget)? {
@@ -2643,7 +2726,7 @@ fn resume_private_cycle<R>(
     if budget == 0 {
         let saved = host
             .scope_state::<LuaHeap>()
-            .is_some_and(LuaHeap::has_saved_mark);
+            .is_some_and(LuaHeap::has_private_mark);
         if !saved {
             return Err(HeapError::MarkDenied);
         }
@@ -2880,6 +2963,9 @@ pub fn fixed_step_idle(host: &mut HostContext) -> Result<bool, HeapError> {
     let Some(heap) = host.scope_state::<LuaHeap>() else {
         return Err(HeapError::SweepDenied);
     };
+    if heap.has_mark_cleanup() {
+        return Err(HeapError::MarkActive);
+    }
     Ok(!heap.has_sweep_tail() && !heap.has_saved_mark())
 }
 
