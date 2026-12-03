@@ -354,6 +354,42 @@ impl MarkState {
             || self.late_edge_head.is_some()
     }
 
+    // The ordinary marker remains writable until the scheduler owns the
+    // entire close interval. No queue, cursor or pending scan may cross it.
+    fn ordinary_drained(&self, root_slots: usize) -> bool {
+        self.origin == MarkOrigin::Ordinary
+            && self.phase == MarkPhase::Gray
+            && self.index == root_slots
+            && self.pending_reservation_checked
+            && self.pending_offer.is_none()
+            && !self.select_pending
+            && self.pending_live.is_none()
+            && self.pending_lookup.is_none()
+            && self.gray_head.is_none()
+            && self.gray_tail.is_none()
+            && self.gray_len == 0
+            && self.owner.is_none()
+            && self.cursor.is_none()
+            && self.late_target_head.is_none()
+            && self.late_target_tail.is_none()
+            && self.rescan_head.is_none()
+            && self.rescan_owner.is_none()
+            && self.rescan_cursor.is_none()
+            && !self.discover_on
+            && !self.discover_next
+            && self.discover_at == 0
+            && self.late_mode_head.is_none()
+            && self.late_mode_tail.is_none()
+            && self.late_slot.is_none()
+            && self.late_edge.is_none()
+            && self.late_byte_at == 0
+            && self.late_owner_head.is_none()
+            && self.late_owner_tail.is_none()
+            && self.late_edge_head.is_none()
+            && self.late_edge_tail.is_none()
+            && self.late_return.is_none()
+    }
+
     fn phase_name(&self) -> &'static str {
         match self.phase {
             MarkPhase::Start => "start",
@@ -977,7 +1013,50 @@ impl Drop for ParkedMark<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in super::super) enum RootSubmission {
+    NotSubmitted,
+    Submitted(u64),
+}
+
 impl LuaHeap {
+    pub(crate) fn scheduler_mark_drained(&self) -> bool {
+        self.mark
+            .as_ref()
+            .is_some_and(|state| state.ordinary_drained(self.roots.len()))
+    }
+
+    pub(in super::super) fn advance_ordinary_mark(
+        &mut self,
+        budget: u64,
+        batch: &[Rooted],
+        submission: &mut RootSubmission,
+    ) -> u64 {
+        let mut state = self.mark.take().expect("open ordinary mark");
+        debug_assert!(state.origin == MarkOrigin::Ordinary);
+        let used = drive_mark(self, &mut state, budget, |heap, state| match *submission {
+            RootSubmission::NotSubmitted => {
+                let before = heap.scan.parked_barrier_marks;
+                commit_root_batch(heap, state, batch);
+                heap.scan.ordinary_root_submissions += 1;
+                heap.scan.ordinary_root_discoveries += heap.scan.parked_barrier_marks - before;
+                *submission = RootSubmission::Submitted(state.rescan_epoch);
+            }
+            RootSubmission::Submitted(round) => debug_assert_eq!(round, state.rescan_epoch),
+        });
+        self.mark = Some(state);
+        used
+    }
+
+    pub(super) fn take_drained_ordinary_mark(&mut self) -> MarkSnapshot {
+        assert!(self.scheduler_mark_drained());
+        let state = self.mark.take().expect("drained ordinary mark");
+        MarkSnapshot {
+            modes: state.modes,
+            round: state.rescan_epoch,
+        }
+    }
+
     /// Checked `roots.len() + extra` against `limits.roots`.
     /// Does not read handles, open a mark, or scan.
     pub(crate) fn root_batch_fits(&self, extra: usize) -> Result<(), HeapError> {
@@ -1067,8 +1146,24 @@ fn pulse_budget(
     budget: u64,
     batch: Option<&[Rooted]>,
 ) -> MarkView {
+    let mut batch = batch;
+    drive_mark(heap, state, budget, |heap, state| {
+        if let Some(batch) = batch.take() {
+            commit_root_batch(heap, state, batch);
+        }
+    });
+    view(heap, state)
+}
+
+/// Returns actual work units. Empty cursors and phase changes cost nothing.
+fn drive_mark(
+    heap: &mut LuaHeap,
+    state: &mut MarkState,
+    budget: u64,
+    mut submit: impl FnMut(&mut LuaHeap, &mut MarkState),
+) -> u64 {
     if budget == 0 || matches!(state.phase, MarkPhase::Done) {
-        return view(heap, state);
+        return 0;
     }
     if matches!(state.phase, MarkPhase::Start) {
         heap.scan.mark_passes += 1;
@@ -1078,16 +1173,12 @@ fn pulse_budget(
     let mut left = budget;
     let mut spins = 0u32;
     while left > 0 && !matches!(state.phase, MarkPhase::Done) {
-        if !handed
-            && matches!(
-                state.phase,
-                MarkPhase::Roots | MarkPhase::Gray | MarkPhase::ModeLate
-            )
-        {
-            if let Some(batch) = batch {
-                commit_root_batch(heap, state, batch);
-            }
+        if !handed && state.write_barriers_open() {
+            submit(heap, state);
             handed = true;
+        }
+        if state.ordinary_drained(heap.roots.len()) {
+            break;
         }
         if step(heap, state) {
             left -= 1;
@@ -1097,7 +1188,7 @@ fn pulse_budget(
             debug_assert!(spins <= 4, "mark phase did not advance");
         }
     }
-    view(heap, state)
+    budget - left
 }
 
 fn view(heap: &LuaHeap, state: &MarkState) -> MarkView {
@@ -1554,6 +1645,7 @@ fn finish_late_mode(heap: &mut LuaHeap, state: &mut MarkState, parsed: WeakMode)
     let generation = state.late_generation;
     pop_late_mode(heap, state);
     state.late_slot = None;
+    state.late_edge = None;
     state.late_byte_at = 0;
     state.late_pending_mode = WeakMode::default();
     if parsed.keys || parsed.values {
@@ -1922,11 +2014,7 @@ impl LuaHeap {
         {
             return;
         }
-        debug_assert!(
-            self.mark_cleanup.is_none()
-                && !self.has_sweep_tail()
-                && !self.scheduler_pending_close()
-        );
+        debug_assert!(self.mark_cleanup.is_none() && !self.has_sweep_tail());
         // Move just the chain header. Dropping the marker frees its two plain
         // buffers without visiting any graph or queue record.
         let state = self.mark.take().expect("ordinary saved mark");
@@ -1935,7 +2023,6 @@ impl LuaHeap {
             head: state.late_edge_head,
             tail: state.late_edge_tail,
         });
-        self.scheduler_batch_committed = false;
     }
 
     pub(crate) fn has_mark_cleanup(&self) -> bool {
@@ -1943,9 +2030,7 @@ impl LuaHeap {
     }
 
     pub(crate) fn clean_cancelled_mark(&mut self, budget: u64) -> u64 {
-        debug_assert!(
-            self.mark.is_none() && !self.has_sweep_tail() && !self.scheduler_pending_close()
-        );
+        debug_assert!(self.mark.is_none() && !self.has_sweep_tail());
         if budget == 0 {
             return 0;
         }
@@ -2294,6 +2379,10 @@ fn step_gray(heap: &mut LuaHeap, state: &mut MarkState) -> bool {
         state.phase = MarkPhase::Pending;
         return false;
     }
+    assert!(
+        state.origin == MarkOrigin::Private,
+        "ordinary Gray must be drained before close"
+    );
     state.phase = MarkPhase::Done;
     false
 }

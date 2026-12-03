@@ -1013,15 +1013,13 @@ impl HostOwnedFunction for Adapter {
             return Ok(CallOutcome::Return(CallReturn::one(count)));
         }
         if let (Op::GcOption, [option, data]) = (self.op, args.as_slice()) {
-            let roots = guest_stack_tables(vm);
             let mut host = vm.host_context();
-            let value = collectgarbage_option(&mut host, Some(option), Some(data), &roots)?;
+            let value = collectgarbage_option(&mut host, Some(option), Some(data))?;
             return Ok(CallOutcome::Return(CallReturn::one(value)));
         }
         if let (Op::GcOptionAbsent, [option]) = (self.op, args.as_slice()) {
-            let roots = guest_stack_tables(vm);
             let mut host = vm.host_context();
-            let value = collectgarbage_option(&mut host, Some(option), None, &roots)?;
+            let value = collectgarbage_option(&mut host, Some(option), None)?;
             return Ok(CallOutcome::Return(CallReturn::one(value)));
         }
         if let (Op::GcStep, [data, roots]) = (self.op, args.as_slice()) {
@@ -1155,36 +1153,6 @@ fn checked_table(heap: &LuaHeap, value: &Value, error: &'static str) -> Result<T
         GuestClass::Table(table) => Ok(table),
         _ => Err(fault(error)),
     }
-}
-
-/// Live guest tables visible on the VM stack and in its locals, in slot
-/// order. The helper entry has no compiler root packet, so it roots the
-/// mark from these live guest values instead of collecting tables the running
-/// chunk still holds. The source `('step', d)` form never uses this path: it
-/// projects a private import carrying its exactly proven root packet.
-/// Duplicates are removed so the mark is offered each identity once.
-fn guest_stack_tables(vm: &mut Vm) -> Vec<TableRef> {
-    let values: Vec<Value> = vm
-        .stack()
-        .iter()
-        .chain(vm.locals().iter())
-        .cloned()
-        .collect();
-    let host = vm.host_context();
-    let Ok(heap) = checked_heap(&host) else {
-        return Vec::new();
-    };
-    let mut roots = Vec::new();
-    for value in &values {
-        if let GuestClass::Table(table) = heap.guest_class(value)
-            && !roots.iter().any(|seen: &TableRef| {
-                seen.slot() == table.slot() && seen.generation() == table.generation()
-            })
-        {
-            roots.push(table);
-        }
-    }
-    roots
 }
 
 fn userdata_id(value: &Value) -> Result<u32, VmError> {
@@ -4685,7 +4653,6 @@ pub(crate) fn collectgarbage_option(
     host: &mut HostContext<'_>,
     option: Option<&Value>,
     data: Option<&Value>,
-    roots: &[TableRef],
 ) -> Result<Value, VmError> {
     let option = parse_gc_option(option)?;
     let data = parse_gc_data(data)?;
@@ -4719,7 +4686,7 @@ pub(crate) fn collectgarbage_option(
         }
         GcOption::Count => Ok(Value::Float(checked_heap(host)?.logical_kib())),
         GcOption::Step => {
-            step_after_validation(host, collection, data, SchedulerRoots::Missing(roots))
+            step_after_validation(host, collection, data, SchedulerRoots::Missing(&[]))
         }
         GcOption::SetPause => {
             let previous = heap::with_heap(host, |heap| Ok(heap.scheduler_set_pause(data as u32)))

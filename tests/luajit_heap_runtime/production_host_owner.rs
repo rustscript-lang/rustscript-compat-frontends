@@ -4226,11 +4226,24 @@ struct SafepointPause {
     vm: Vm,
     slot: u32,
     generation: u32,
-    mark: SavedMarkWatch,
+    mark: Option<SavedMarkWatch>,
     stats: HeapStats,
 }
 
 fn safepoint_pause(packet: &[u8], frame_width: u32) -> SafepointPause {
+    safepoint_pause_with(packet, frame_width, true, false)
+}
+
+fn fresh_safepoint_pause(packet: &[u8], frame_width: u32) -> SafepointPause {
+    safepoint_pause_with(packet, frame_width, false, false)
+}
+
+fn safepoint_pause_with(
+    packet: &[u8],
+    frame_width: u32,
+    private: bool,
+    step_after: bool,
+) -> SafepointPause {
     let mut code = strong_and_weak_graph();
     if packet.contains(&30) {
         // A valid local carrying a non-table value: the packet decoder must
@@ -4244,6 +4257,9 @@ fn safepoint_pause(packet: &[u8], frame_width: u32) -> SafepointPause {
     let dest = packet.iter().copied().max().unwrap_or(5) + 1;
     let position = code.safepoint(dest, packet);
     code.edge(dest, Value::Float(1.0), Value::Float(7.0));
+    if step_after {
+        code.step(Value::Float(0.0), &[]);
+    }
     let ip = code.call_ips[position];
     let fuel = code.call_instructions[position];
     assert_eq!(
@@ -4273,9 +4289,14 @@ fn safepoint_pause(packet: &[u8], frame_width: u32) -> SafepointPause {
             heap::with_heap(&mut host, |heap| heap.enter_roots(frame_width))
                 .expect("one empty occupied root frame");
         }
-        heap::open_fixed_step(&mut host).expect("open a private fixed-frame step");
-        let mark = heap::saved_mark_watch(&host).expect("a saved mark");
-        assert!(mark.phase != "done", "the opened mark is not done");
+        if private {
+            heap::open_fixed_step(&mut host).expect("open a private fixed-frame step");
+        }
+        let mark = heap::saved_mark_watch(&host);
+        assert_eq!(
+            mark.as_ref().map(|mark| mark.phase),
+            private.then_some("start")
+        );
         let stats = heap::stats(&mut host).expect("stats before the call");
         (slot, generation, mark, stats)
     };
@@ -4301,7 +4322,7 @@ fn scheduler_record(vm: &mut Vm) -> heap::SchedulerState {
 
 fn gc_option(vm: &mut Vm, option: Option<Value>, data: Option<Value>) -> Result<Value, VmError> {
     let mut host = vm.host_context();
-    crate::host_owner::collectgarbage_option(&mut host, option.as_ref(), data.as_ref(), &[])
+    crate::host_owner::collectgarbage_option(&mut host, option.as_ref(), data.as_ref())
 }
 
 fn gc_apply(vm: &mut Vm, option: &str, data: f64) -> Value {
@@ -4327,10 +4348,10 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
 
     // --- empty frame: 15 packet roots plus the result fit; 16 plus the
     // result is refused before any allocation or GC effect. ---
-    let mut accepted = safepoint_pause(&fifteen, 0);
+    let mut accepted = fresh_safepoint_pause(&fifteen, 0);
     {
         // Due under the default scheduler (threshold starts at zero) and a
-        // ten-visit ceiling leaves the setup mark saved rather than complete.
+        // ten-visit ceiling opens and parks the ordinary mark in Reset.
         gc_apply(&mut accepted.vm, "setstepmul", 1.0);
         accepted.vm.set_fuel(1);
         assert_eq!(
@@ -4348,8 +4369,7 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
                 .expect("slot state"),
             "the accepted allocation reuses the known free Lua slot"
         );
-        // The pulse ran with a one-unit budget, so the setup's real saved mark
-        // is still there and the borrowed packet was not faked as persistent.
+        // The pulse spends its allowance in Reset and does not submit roots yet.
         assert!(
             heap::saved_mark_watch(&host).is_some_and(|watch| watch.phase != "done"),
             "the borrowed packet's pulse leaves a real saved mark"
@@ -4395,7 +4415,7 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
         assert_eq!(after, refused.stats, "the heap graph is unchanged");
         assert_eq!(
             heap::saved_mark_watch(&host),
-            Some(refused.mark),
+            refused.mark,
             "the saved mark cursor and pending work are unchanged"
         );
         assert!(
@@ -4419,7 +4439,7 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
     // result, and refuse 14 plus the result. ---
     let thirteen: Vec<u8> = (6..19).collect();
     let fourteen: Vec<u8> = (6..20).collect();
-    let mut framed = safepoint_pause(&thirteen, 2);
+    let mut framed = fresh_safepoint_pause(&thirteen, 2);
     {
         gc_apply(&mut framed.vm, "setstepmul", 1.0);
         framed.vm.set_fuel(1);
@@ -4447,7 +4467,7 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
             framed_refused.stats,
             "the occupied-frame refusal changes no heap state"
         );
-        assert_eq!(heap::saved_mark_watch(&host), Some(framed_refused.mark));
+        assert_eq!(heap::saved_mark_watch(&host), framed_refused.mark);
     }
 
     // --- direct edge room: a full edge store commits the allocation but skips
@@ -4490,7 +4510,7 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
         );
         assert_eq!(
             heap::saved_mark_watch(&host),
-            Some(edge_full.mark),
+            edge_full.mark,
             "no pulse runs and the saved mark is untouched"
         );
         assert!(
@@ -4533,7 +4553,7 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
             bad.stats,
             "the expired root changes no heap state"
         );
-        assert_eq!(heap::saved_mark_watch(&host), Some(bad.mark));
+        assert_eq!(heap::saved_mark_watch(&host), bad.mark);
         assert!(
             !heap::with_heap(&mut host, |heap| Ok(heap.slot_is_live(bad.slot)))
                 .expect("slot state")
@@ -4818,19 +4838,6 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
     // halts normally.
     let mut retry = safepoint_gray_pause(&twelve);
     assert_safepoint_gray_pause_isomorphic(&retry, &full);
-    // Ten extra self-edges on the rooted target keep the Gray queue's
-    // remaining work above a ten-visit ceiling, so the pulse parks in Gray
-    // instead of completing the mark.
-    {
-        let mut host = retry.vm.host_context();
-        let target = retry.target;
-        for key in 0..10 {
-            heap::with_heap(&mut host, |heap| {
-                heap.set_number_edge(target, 50.0 + f64::from(key), target)
-            })
-            .expect("one extra self edge");
-        }
-    }
     let filled = {
         let mut host = retry.vm.host_context();
         fill_resource_table(&mut host, vm::resource::handle::DEFAULT_MAX_RESOURCES - 1);
@@ -4931,28 +4938,18 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
             "the continuation keeps the strong edge, both weak value edges, the weak metatable, \
              its raw __mode bytes, the root frame, and every table identity"
         );
+        assert_eq!(heap::saved_mark_watch(&host), Some(retry.mark));
         assert_eq!(
-            heap::saved_mark_query(&host).map(|query| query.0),
-            Some("gray"),
-            "the served pulse still holds the saved mark in Gray"
+            heap::copy_scan_meter(&mut host).unwrap(),
+            retry.work,
+            "a scalar first write on the new owner adds no marking work"
         );
-        let after_pulse = heap::copy_scan_meter(&mut host).expect("meter after the served pulse");
-        assert_ne!(
-            after_pulse, retry.work,
-            "the served pulse really charged one mark unit before parking again"
-        );
-    }
-    {
-        let mut host = retry.vm.host_context();
-        assert!(
-            !heap::saved_sweep_tail(&mut host).expect("tail query"),
-            "one Gray unit publishes no Release tail"
-        );
+        assert!(!heap::saved_sweep_tail(&mut host).unwrap());
     }
     assert_eq!(
         safepoint_progress(&mut retry.vm),
-        0,
-        "the served pulse clears the one-allocation window"
+        1,
+        "the skipped pulse keeps the trigger"
     );
     assert_eq!(
         retry.slot, full.slot,
@@ -4975,72 +4972,31 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
     // The first call is active but below the threshold: it validates the
     // packet, publishes a real slot/token/carrier, and accrues one committed
     // allocation without running a pulse. The second call is then due and
-    // really advances the private cycle, which clears the window.
-    let mut two = safepoint_pause(&[0], 0);
-    // A pause-scaled threshold well above the total keeps the first call (a
-    // reused slot) below threshold. After it, a pause of 100 makes the
-    // threshold equal the current total, and the expiry test is `total >=
-    // threshold`, so the second call is due.
-    gc_apply(&mut two.vm, "setpause", 400.0);
-    gc_apply(&mut two.vm, "restart", -1.0);
-    let roots_one = {
-        let host = two.vm.host_context();
-        heap::live_tables(&host)
-    };
-    {
-        let mut host = two.vm.host_context();
-        let value = heap::publish_at_allocation_safepoint(&mut host, &roots_one)
-            .expect("the first active allocation registers");
-        assert!(
-            matches!(value, Value::Array(_)),
-            "the first table is issued"
-        );
-    }
-    assert_eq!(
-        safepoint_progress(&mut two.vm),
-        1,
-        "an active below-threshold registration accrues one committed allocation"
+    // starts a fresh ordinary cycle, which clears the window.
+    let mut code = strong_and_weak_graph();
+    let first = code.safepoint(6, &[3]);
+    let second = code.safepoint(7, &[3, 6]);
+    let (fuel, first_ip, second_ip) = (
+        code.call_instructions[first],
+        code.call_ips[first],
+        code.call_ips[second],
     );
-    {
-        let host = two.vm.host_context();
-        assert_eq!(
-            heap::saved_mark_watch(&host),
-            Some(two.mark),
-            "the below-threshold registration does not run a pulse"
-        );
-    }
-    // Pause 100 makes the threshold equal the current total; with the
-    // `total >= threshold` expiry the next registration is due.
-    gc_apply(&mut two.vm, "setpause", 100.0);
-    gc_apply(&mut two.vm, "restart", -1.0);
-    let roots_two = {
-        let host = two.vm.host_context();
-        heap::live_tables(&host)
-    };
-    {
-        let mut host = two.vm.host_context();
-        let before = heap::saved_mark_watch(&host);
-        heap::publish_at_allocation_safepoint(&mut host, &roots_two)
-            .expect("the second active allocation registers");
-        assert_ne!(
-            heap::saved_mark_watch(&host),
-            before,
-            "the second registration is due and really advances the pulse"
-        );
-    }
-    assert_eq!(
-        safepoint_progress(&mut two.vm),
-        0,
-        "a real pulse advance clears the committed window"
-    );
-    {
-        let host = two.vm.host_context();
-        assert_eq!(
-            heap::live_tables(&host).len(),
-            roots_two.len() + 1,
-            "both registrations issued real tables"
-        );
-    }
+    let mut two = pause_before_final_call(code.program(true), fuel, first_ip);
+    gc_apply(&mut two, "setpause", 400.0);
+    gc_apply(&mut two, "restart", -1.0);
+    advance_to_fuel_ip(&mut two, second_ip);
+    assert_eq!(safepoint_progress(&mut two), 1);
+    assert!(heap::saved_mark_watch(&two.host_context()).is_none());
+    let first_table = table_local(&mut two, 6);
+    assert!(table_alive(&mut two, first_table));
+    gc_apply(&mut two, "setpause", 100.0);
+    gc_apply(&mut two, "restart", -1.0);
+    stage_one_run(&mut two);
+    assert_eq!(safepoint_progress(&mut two), 0);
+    assert!(saved_tail(&mut two).is_some());
+    assert_eq!(table_local(&mut two, 6), first_table);
+    let second_table = table_local(&mut two, 7);
+    assert!(table_alive(&mut two, second_table));
 
     // --- real registration refusal does not accrue ------------------------
     let mut denied = safepoint_pause(&[0], 0);
@@ -5067,7 +5023,7 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
         let host = denied.vm.host_context();
         assert_eq!(
             heap::saved_mark_watch(&host),
-            Some(denied.mark),
+            denied.mark,
             "the refused registration leaves the saved mark untouched"
         );
     }
@@ -5150,7 +5106,7 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
         );
         assert_eq!(
             heap::saved_mark_watch(&host),
-            Some(slots.mark),
+            slots.mark,
             "the refused pulse leaves the exact saved mark"
         );
         assert!(
@@ -5269,7 +5225,7 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
     // pending-close pass fail after the allocation was already committed. The
     // error must be the dedicated pulse attribution, the committed accounting
     // must stay, and the published table must not be rolled back.
-    let mut failed = safepoint_pause(&[0], 0);
+    let mut failed = fresh_safepoint_pause(&[0], 0);
     {
         let mut host = failed.vm.host_context();
         let foreign = host
@@ -5728,15 +5684,10 @@ fn scheduler_options_report_upstream_returns_and_defaults() {
         gc_option(&mut vm, Some(Value::string("count")), None).unwrap(),
         Value::Float(_)
     ));
-    assert!(matches!(
-        gc_option(
-            &mut vm,
-            Some(Value::string("step")),
-            Some(Value::Float(0.0))
-        )
-        .unwrap(),
-        Value::Bool(_)
-    ));
+    let mut bound = Code::default();
+    bound.table(0);
+    bound.step(Value::Float(0.0), &[]);
+    assert!(matches!(run(bound).stack(), [Value::Bool(_)]));
     assert!(matches!(
         gc_option(
             &mut vm,
@@ -5885,7 +5836,7 @@ fn scheduler_options_report_upstream_returns_and_defaults() {
 
 #[test]
 fn scheduler_stop_restart_and_isrunning() {
-    let mut vm = safepoint_pause(&[0], 0).vm;
+    let mut vm = safepoint_pause_with(&[0], 0, false, true).vm;
     root_weak_owner(&mut vm);
     let stats = heap_stats(&mut vm);
     assert!(stats.node_slots <= 32 && stats.edge_slots <= 32);
@@ -5975,13 +5926,8 @@ fn scheduler_stop_restart_and_isrunning() {
         let mut host = vm.host_context();
         heap::copy_scan_meter(&mut host).expect("meter before")
     };
-    let step = gc_option(
-        &mut vm,
-        Some(Value::string("step")),
-        Some(Value::Float(0.0)),
-    )
-    .expect("explicit step after restart");
-    assert!(matches!(step, Value::Bool(_)));
+    stage_one_run(&mut vm);
+    assert!(matches!(vm.stack().last(), Some(Value::Bool(_))));
     let meter_after = {
         let mut host = vm.host_context();
         heap::copy_scan_meter(&mut host).expect("meter after")
@@ -5998,7 +5944,7 @@ fn scheduler_stop_restart_and_isrunning() {
 #[test]
 fn scheduler_auto_check_runs_only_on_the_sealed_safepoint() {
     // --- due arm: the default threshold is due and the pulse publishes -----
-    let mut due = safepoint_pause(&[0], 0).vm;
+    let mut due = fresh_safepoint_pause(&[0], 0).vm;
     root_weak_owner(&mut due);
     let due_stats = heap_stats(&mut due);
     assert!(due_stats.node_slots <= 32 && due_stats.edge_slots <= 32);
@@ -6029,7 +5975,7 @@ fn scheduler_auto_check_runs_only_on_the_sealed_safepoint() {
     );
 
     // --- below-threshold arm: pause-scaled threshold above the total --------
-    let mut below = safepoint_pause(&[0], 0).vm;
+    let mut below = fresh_safepoint_pause(&[0], 0).vm;
     root_weak_owner(&mut below);
     gc_apply(&mut below, "restart", -1.0);
     run_one_safepoint(&mut below);
@@ -6047,7 +5993,7 @@ fn scheduler_auto_check_runs_only_on_the_sealed_safepoint() {
     );
 
     // --- stopped arm -------------------------------------------------------
-    let mut stopped = safepoint_pause(&[0], 0).vm;
+    let mut stopped = fresh_safepoint_pause(&[0], 0).vm;
     root_weak_owner(&mut stopped);
     gc_apply(&mut stopped, "stop", 0.0);
     run_one_safepoint(&mut stopped);
@@ -6057,7 +6003,7 @@ fn scheduler_auto_check_runs_only_on_the_sealed_safepoint() {
     assert_eq!(scheduler_record(&mut stopped).threshold, heap::LJ_MAX_MEM);
 
     // --- multiplier arm: a ten-visit ceiling parks the mark ----------------
-    let mut limited = safepoint_pause(&[0], 0).vm;
+    let mut limited = fresh_safepoint_pause(&[0], 0).vm;
     root_weak_owner(&mut limited);
     gc_apply(&mut limited, "setstepmul", 1.0);
     run_one_safepoint(&mut limited);
@@ -6076,7 +6022,7 @@ fn scheduler_auto_check_runs_only_on_the_sealed_safepoint() {
     // --- zero multiplier arm: unlimited, but the graph must fit the preflight
     // Physical slots and occupied edges are the preflight components; both
     // stay inside the 32/32 bound, so `setstepmul(0)` really completes.
-    let mut unlimited = safepoint_pause(&[0], 0).vm;
+    let mut unlimited = fresh_safepoint_pause(&[0], 0).vm;
     root_weak_owner(&mut unlimited);
     let bound_stats = heap_stats(&mut unlimited);
     assert!(
@@ -6121,667 +6067,111 @@ fn scheduler_auto_check_runs_only_on_the_sealed_safepoint() {
     assert_eq!(scheduler_record(&mut ordinary).threshold, 0);
 }
 
+fn scheduler_ceiling(suffix: impl FnOnce(&mut Code)) -> Vm {
+    let (mut vm, _) = stage_one_graph(16, 1.0, 0, suffix);
+    assert_eq!(
+        heap::saved_mark_query(&vm.host_context()).unwrap().0,
+        "reset"
+    );
+    // Grow during Reset so the real driver sees all physical records.
+    while heap_stats(&mut vm).node_slots < 32 {
+        heap::publish_guest(&mut vm.host_context()).unwrap();
+    }
+    let owner = table_local(&mut vm, 0);
+    for key in 1..=21 {
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            heap.set_number_scalar(owner, f64::from(key), Value::Float(1.0))
+        })
+        .unwrap();
+    }
+    let stats = heap_stats(&mut vm);
+    assert_eq!(
+        (stats.node_slots, stats.edge_slots, stats.root_slots),
+        (32, 32, 16)
+    );
+    assert_eq!(
+        heap::with_heap(&mut vm.host_context(), |heap| Ok(heap.free_slot_count())).unwrap(),
+        0
+    );
+    vm
+}
+
+fn scheduler_drained(vm: &mut Vm) -> bool {
+    let mut host = vm.host_context();
+    let meter = heap::copy_scan_meter(&mut host).unwrap();
+    let drained = heap::with_heap(&mut host, |heap| Ok(heap.scheduler_mark_drained())).unwrap();
+    assert_eq!(
+        heap::copy_scan_meter(&mut host).unwrap(),
+        meter,
+        "quiescence does no work"
+    );
+    drained
+}
+
 #[test]
 fn scheduler_hard_cap_keeps_the_phase_and_advances_later() {
-    // A real 32-slot / 32-edge graph whose extra slots carry typed tokens and
-    // are grown only after the fixture mark finished. The indivisible
-    // interval is four slot walks, one unit per edge, ten per typed close and
-    // one per drained root slot. At the 32-slot / 16-root ceiling that is
-    // `4*32 + 32 + 10*32 + 16 = 496`, and the measured interval charge (all
-    // four walks plus edges, closes and root slots) must stay inside it.
-    fn grow_to_ceiling(vm: &mut Vm) {
-        let mut host = vm.host_context();
-        let root = crate::heap::live_tables(&host)[0];
-        while crate::heap::stats(&mut host).expect("stats").node_slots < 32 {
-            crate::heap::publish_guest(&mut host).expect("one typed table slot");
-        }
-        assert_eq!(
-            crate::heap::with_heap(&mut host, |heap| Ok(heap.free_slot_count()))
-                .expect("free records"),
-            0,
-            "the grown graph uses every physical slot, so no free record hides a slot"
-        );
-        let mut key = 100;
-        while crate::heap::stats(&mut host).expect("stats").edge_slots < 32 {
-            crate::heap::with_heap(&mut host, |heap| {
-                heap.set_number_scalar(root, f64::from(key as i32), Value::Float(1.0))
-            })
-            .expect("one scalar edge");
-            key += 1;
-        }
-        let stats = crate::heap::stats(&mut host).expect("stats");
-        assert_eq!(stats.node_slots, 32, "the graph holds exactly 32 slots");
-        assert_eq!(stats.edge_slots, 32, "the graph holds exactly 32 edges");
-        assert_eq!(
-            stats.root_slots, 16,
-            "the graph holds exactly 16 root slots"
-        );
-    }
-
-    fn root_slots(vm: &mut Vm, width: u32) -> heap::RootFrameId {
-        let mut host = vm.host_context();
-        heap::with_heap(&mut host, |heap| heap.enter_roots(width)).expect("root frame")
-    }
-
-    fn finish_mark(vm: &mut Vm) {
-        let mut host = vm.host_context();
-        assert!(
-            heap::scheduler_finish_mark_for_test(&mut host, 4096)
-                .expect("the saved mark reaches its finished snapshot"),
-            "the fixture mark completes"
-        );
-    }
-
-    fn meter(vm: &mut Vm) -> heap::ScanMeter {
-        let mut host = vm.host_context();
-        heap::take_scan_meter(&mut host).expect("scan meter")
-    }
-
-    fn meter_copy(vm: &mut Vm) -> heap::ScanMeter {
-        let mut host = vm.host_context();
-        heap::copy_scan_meter(&mut host).expect("scan meter")
-    }
-
-    /// The real interval charge of one scan-meter delta: three slot-record
-    /// walks (`node_slot_visits`), the Owners head walk, edges, typed closes
-    /// at ten units each, and the root slots the interval drains.
-    fn interval_charge(delta: &heap::ScanMeter) -> u64 {
-        delta
-            .node_slot_visits
-            .saturating_add(delta.owner_head_checks)
-            .saturating_add(delta.sweep_edge_checks)
-            .saturating_add(delta.token_closes.saturating_mul(10))
-            .saturating_add(delta.root_slot_visits)
-    }
-
-    // --- exactly at 496: the whole interval runs ---------------------------
-    let mut vm = safepoint_pause(&[0], 0).vm;
-    root_weak_owner(&mut vm);
-    assert!(weak_orphan_present(&mut vm));
-    // The mark finishes first, over the small graph; only then does the graph
-    // grow to the ceiling with typed tokens, so every added slot is a real
-    // pending-close candidate at its own generation.
-    finish_mark(&mut vm);
-    root_slots(&mut vm, 15);
-    grow_to_ceiling(&mut vm);
-    let (bound, before_state, before_stats, resources, visits) = {
-        let mut host = vm.host_context();
-        let bound =
-            heap::with_heap(&mut host, |heap| Ok(heap.scheduler_close_bound())).expect("bound");
-        let state = heap::with_heap(&mut host, |heap| Ok(heap.scheduler_state()))
-            .expect("scheduler record");
-        let stats = heap::stats(&mut host).expect("stats");
-        let resources = host.resource_count();
-        let visits = heap::copy_scan_meter(&mut host).expect("meter");
-        (bound, state, stats, resources, visits)
-    };
+    let mut vm = scheduler_ceiling(|code| {
+        code.step(Value::Float(0.0), &[]);
+    });
+    let _ = stage_one_budget(&mut vm, 240);
+    assert!(scheduler_drained(&mut vm));
+    let before = step_snapshot(&mut vm);
     assert_eq!(
-        bound,
-        4 * 32 + 32 + 10 * 32 + 16,
-        "the interval bound is four slot walks, edges, one close per slot and root slots"
-    );
-    assert_eq!(bound, 496, "the small-graph ceiling is 496, not 470 or 384");
-    assert!(resources > 0 && before_stats.node_slots <= 4096);
-    let exact = {
-        let mut host = vm.host_context();
-        heap::scheduler_run(&mut host, bound, &[], None, false, true).expect("exact admission")
-    };
-    assert!(
-        matches!(exact, heap::SchedulerPulse::Published { .. }),
-        "the whole interval fits at 496: {exact:?}"
-    );
-    let delta = {
-        let after = meter(&mut vm);
-        heap::ScanMeter {
-            node_slot_visits: after.node_slot_visits - visits.node_slot_visits,
-            owner_head_checks: after.owner_head_checks - visits.owner_head_checks,
-            sweep_edge_checks: after.sweep_edge_checks - visits.sweep_edge_checks,
-            token_closes: after.token_closes - visits.token_closes,
-            root_slot_visits: after.root_slot_visits - visits.root_slot_visits,
-            ..after
-        }
-    };
-    assert!(
-        delta.node_slot_visits >= 3 * 32,
-        "the enumeration, select and snapshot walks each visit every slot: {delta:?}"
-    );
-    assert!(
-        delta.owner_head_checks >= 32,
-        "the Owners pass reads one head per slot: {delta:?}"
-    );
-    assert!(
-        delta.sweep_edge_checks >= 32,
-        "every occupied edge record is read: {delta:?}"
-    );
-    assert!(
-        delta.token_closes > 0,
-        "the grown typed slots really close: {delta:?}"
-    );
-    let charged = interval_charge(&delta);
-    assert!(
-        charged <= bound,
-        "the measured four walks plus edges, closes and roots total {charged}, inside {bound}"
-    );
-    assert!(
-        !weak_orphan_present(&mut vm),
-        "the exact admission clears the weak orphan"
-    );
-    assert!(
-        saved_tail(&mut vm).is_some(),
-        "the exact admission publishes"
-    );
-    assert!(
-        !heap::with_heap(&mut vm.host_context(), |heap| Ok(
-            heap.scheduler_pending_close()
-        ))
-        .expect("pending close consumed"),
-        "the finished mark was consumed exactly once"
-    );
-    let _ = before_state;
-
-    // --- an explicit step spends one ceiling across the whole call ----------
-    // `setstepmul(50)` makes this call's single allowance 500 units. The
-    // indivisible close interval is admitted at its exact 496-unit bound, so
-    // only the four units that admission leaves may advance the published
-    // Release tail. A call that granted a second `lim` would move the saved
-    // cursor by another whole budget; it must be exactly 4 while more dead
-    // slots than that remain, so four released slots are the budget stop.
-    let mut stepped = safepoint_pause(&[0], 0).vm;
-    root_weak_owner(&mut stepped);
-    finish_mark(&mut stepped);
-    root_slots(&mut stepped, 15);
-    grow_to_ceiling(&mut stepped);
-    let interval_bound = {
-        let mut host = stepped.host_context();
-        heap::with_heap(&mut host, |heap| Ok(heap.scheduler_close_bound())).expect("stepped bound")
-    };
-    assert_eq!(
-        interval_bound, 496,
-        "the explicit step faces the four-walk, edges and closes interval"
-    );
-    assert!(
-        saved_tail(&mut stepped).is_none(),
-        "the finished mark waits for its interval"
-    );
-    gc_apply(&mut stepped, "setstepmul", 50.0);
-    assert_eq!(
-        scheduler_record(&mut stepped).lim(),
-        500,
-        "one step call is allowed 10*stepmul = 500 units"
-    );
-    let _ = meter(&mut stepped);
-    let result = gc_option(
-        &mut stepped,
-        Some(Value::string("step")),
-        Some(Value::Float(0.0)),
-    )
-    .expect("explicit step");
-    assert_eq!(
-        result,
-        Value::Bool(false),
-        "the step pauses with four units left instead of finishing the cycle"
-    );
-    let tail = saved_tail(&mut stepped).expect("the interval publishes a Release tail");
-    assert_eq!(
-        tail.phase,
-        SavedTailPhase::Release,
-        "the step resumes into Release: {tail:?}"
-    );
-    assert_eq!(
-        tail.cursor, 4,
-        "only the four units left by the 496-unit admission advance Release, because one call never grants a second lim: {tail:?}"
-    );
-    assert!(
-        tail.dead_len >= 5,
-        "more dead slots than four remain, so the cursor is the budget stop and not exhaustion: {tail:?}"
-    );
-    let delta = meter(&mut stepped);
-    assert!(
-        delta.node_slot_visits >= 3 * 32 + 4,
-        "the interval's three slot walks plus exactly the four release visits: {delta:?}"
-    );
-
-    // --- no dead slot: the interval drains its 16 root slots in this call ---
-    // Every live table is rooted in a 16-slot frame and marked before the
-    // close interval starts. There is no dead slot, so the interval completes
-    // by draining the root slots itself; those visits must be inside the same
-    // 496-unit admission and visible in the charge.
-    let mut framed = safepoint_pause(&[0], 0).vm;
-    root_weak_owner(&mut framed);
-    let tables = {
-        let host = framed.host_context();
-        heap::live_tables(&host)
-    };
-    let framed_visits = {
-        let mut host = framed.host_context();
-        heap::with_heap(&mut host, |heap| {
-            let frame = heap.enter_roots(15)?;
-            for (index, table) in tables.iter().enumerate() {
-                heap.write_root(frame, u32::try_from(index).expect("root index"), *table)?;
-            }
-            Ok(())
-        })
-        .expect("16 root slots with every live table rooted");
-        assert!(
-            heap::scheduler_finish_mark_for_test(&mut host, 4096)
-                .expect("the framed mark finishes"),
-            "the framed mark reaches its snapshot"
-        );
-        heap::copy_scan_meter(&mut host).expect("framed meter")
-    };
-    let framed_bound = {
-        let mut host = framed.host_context();
-        heap::with_heap(&mut host, |heap| Ok(heap.scheduler_close_bound())).expect("framed bound")
-    };
-    let framed_pulse = {
-        let mut host = framed.host_context();
-        heap::scheduler_run(&mut host, framed_bound, &[], None, false, true)
-            .expect("the framed admission")
-    };
-    assert!(
-        matches!(framed_pulse, heap::SchedulerPulse::Completed(_)),
-        "a no-dead-slot interval completes after draining the root slots: {framed_pulse:?}"
-    );
-    let framed_delta = {
-        let after = meter(&mut framed);
-        heap::ScanMeter {
-            node_slot_visits: after.node_slot_visits - framed_visits.node_slot_visits,
-            owner_head_checks: after.owner_head_checks - framed_visits.owner_head_checks,
-            sweep_edge_checks: after.sweep_edge_checks - framed_visits.sweep_edge_checks,
-            token_closes: after.token_closes - framed_visits.token_closes,
-            root_slot_visits: after.root_slot_visits - framed_visits.root_slot_visits,
-            ..after
-        }
-    };
-    assert_eq!(
-        framed_delta.root_slot_visits, 16,
-        "the interval drained exactly the 16 root slots in this call: {framed_delta:?}"
-    );
-    assert!(
-        interval_charge(&framed_delta) <= framed_bound,
-        "the root-slot drain is charged inside the {framed_bound}-unit admission"
-    );
-    assert!(
-        saved_tail(&mut framed).is_none(),
-        "a no-dead-slot interval completes without a tail"
-    );
-
-    // --- boundary: the last marking unit exactly exhausts the budget -------
-    // A fresh identical fixture is measured to find its exact marking-unit
-    // count, then a second fixture runs with lim equal to that count. The
-    // snapshot produced by the very last unit must be discarded in this same
-    // call: neither the pending close nor a tail may survive to be consumed
-    // against stale roots by the next call.
-    fn marking_units() -> u64 {
-        let mut vm = safepoint_pause(&[0], 0).vm;
-        root_weak_owner(&mut vm);
-        let mut host = vm.host_context();
-        for units in 1..=4096u64 {
-            if heap::scheduler_finish_mark_for_test(&mut host, 1).expect("one marking unit") {
-                return units;
-            }
-        }
-        panic!("the fixture mark never completes");
-    }
-    let units = marking_units();
-    assert!(units > 0);
-    let mut boundary = safepoint_pause(&[0], 0).vm;
-    root_weak_owner(&mut boundary);
-    let pulse = {
-        let mut host = boundary.host_context();
-        heap::scheduler_run(&mut host, units, &[], None, false, true)
-            .expect("the exact-budget marking run")
-    };
-    assert_eq!(
-        pulse,
-        heap::SchedulerPulse::Paused {
-            progressed: true,
-            remaining: 0,
-        },
-        "the last marking unit exactly exhausted the budget and the run paused"
-    );
-    assert!(
-        !heap::with_heap(&mut boundary.host_context(), |heap| Ok(
-            heap.scheduler_pending_close()
-        ))
-        .expect("pending close at the boundary"),
-        "the completed snapshot was discarded instead of parked"
-    );
-    assert!(
-        heap::saved_mark_query(&boundary.host_context()).is_none(),
-        "the discarded mark leaves no saved mark for the next call"
-    );
-    assert!(
-        saved_tail(&mut boundary).is_none(),
-        "the boundary run publishes no tail"
-    );
-    assert!(
-        !heap::with_heap(&mut boundary.host_context(), |heap| Ok(
-            heap.scheduler_batch_committed()
-        ))
-        .expect("committed batch at the boundary"),
-        "the boundary discard cleared the committed root batch"
-    );
-
-    // --- the zero-margin discard clears an accepted non-empty packet --------
-    // The same zero-margin branch, but with a non-empty packet that the saved
-    // mark really accepted: the meter records the acceptance and the batch is
-    // committed before the single unit that finishes the mark exhausts the
-    // budget. The finished snapshot is then discarded in that call, and the
-    // accepted batch must go with it instead of being parked for a later call.
-    assert!(units >= 2, "the fixture mark needs more than one unit");
-    let mut packet = safepoint_pause(&[0], 0).vm;
-    root_weak_owner(&mut packet);
-    let weak = table_local(&mut packet, 3);
-    let packet_before = meter_copy(&mut packet);
-    let partial = {
-        let mut host = packet.host_context();
-        heap::scheduler_run(
-            &mut host,
-            units.saturating_sub(1),
-            &[weak],
-            None,
-            false,
-            true,
-        )
-        .expect("the packet run")
-    };
-    assert_eq!(
-        partial,
-        heap::SchedulerPulse::Paused {
-            progressed: true,
-            remaining: 0,
-        },
-        "the packet run spends its budget with the mark unfinished"
-    );
-    assert!(
-        heap::saved_mark_query(&packet.host_context()).is_some(),
-        "the unfinished mark is still saved"
-    );
-    let packet_after = meter_copy(&mut packet);
-    assert!(
-        packet_after.parked_root_batch_accepts > packet_before.parked_root_batch_accepts,
-        "the saved mark accepted the non-empty packet: {packet_after:?}"
-    );
-    assert!(
-        heap::with_heap(&mut packet.host_context(), |heap| Ok(
-            heap.scheduler_batch_committed()
-        ))
-        .expect("committed packet"),
-        "the accepted packet is committed to the saved mark"
-    );
-    let final_unit = {
-        let mut host = packet.host_context();
-        heap::scheduler_run(&mut host, 1, &[weak], None, false, true)
-            .expect("the last marking unit")
-    };
-    assert_eq!(
-        final_unit,
-        heap::SchedulerPulse::Paused {
-            progressed: true,
-            remaining: 0,
-        },
-        "the last unit exactly exhausts the budget and the run pauses"
-    );
-    assert!(
-        !heap::with_heap(&mut packet.host_context(), |heap| Ok(
-            heap.scheduler_pending_close()
-        ))
-        .expect("pending close on the zero margin"),
-        "the finished snapshot on the zero margin was discarded, not parked"
-    );
-    assert!(
-        heap::saved_mark_query(&packet.host_context()).is_none(),
-        "the discarded mark leaves no saved mark"
-    );
-    assert!(
-        !heap::with_heap(&mut packet.host_context(), |heap| Ok(
-            heap.scheduler_batch_committed()
-        ))
-        .expect("committed packet after the discard"),
-        "the discard cleared the accepted packet"
-    );
-    assert!(
-        saved_tail(&mut packet).is_none(),
-        "the zero margin publishes no tail"
-    );
-    assert!(
-        weak_orphan_present(&mut packet),
-        "no binding or edge was touched"
-    );
-    assert_eq!(
-        meter_copy(&mut packet).token_closes,
-        packet_before.token_closes,
-        "no typed token was closed"
-    );
-
-    // --- one unit short: nothing of the interval runs, no batch survives ----
-    let mut short = safepoint_pause(&[0], 0).vm;
-    root_weak_owner(&mut short);
-    finish_mark(&mut short);
-    let short_frame = root_slots(&mut short, 15);
-    grow_to_ceiling(&mut short);
-    let (state, stats, tail_before) = {
-        let mut host = short.host_context();
-        (
-            heap::with_heap(&mut host, |heap| Ok(heap.scheduler_state())).expect("record"),
-            heap::stats(&mut host).expect("stats"),
-            heap::saved_sweep_tail(&mut host).expect("tail"),
-        )
-    };
-    let meter_before = meter_copy(&mut short);
-    let short_pulse = {
-        let mut host = short.host_context();
-        heap::scheduler_run(&mut host, 495, &[], None, false, true).expect("short admission")
-    };
-    assert_eq!(
-        short_pulse,
+        stage_one_budget(&mut vm, 495),
         heap::SchedulerPulse::Paused {
             progressed: false,
-            remaining: 495,
-        },
-        "one unit short of 496 is a zero-progress hard stop"
-    );
-    let after_state = scheduler_record(&mut short);
-    assert_eq!(
-        (
-            after_state.threshold,
-            after_state.debt,
-            after_state.logical_total
-        ),
-        (state.threshold, state.debt, state.logical_total),
-        "the short arm truly restores the entry threshold, debt and total"
-    );
-    assert_eq!(
-        heap_stats(&mut short),
-        stats,
-        "no slot, binding or edge changed"
-    );
-    assert!(!tail_before, "no tail existed before the short arm");
-    assert!(
-        saved_tail(&mut short).is_none(),
-        "the short arm publishes no tail"
-    );
-    let meter_after = meter(&mut short);
-    assert_eq!(
-        meter_after.node_slot_visits, meter_before.node_slot_visits,
-        "no four-pass slot walk of the interval ran"
-    );
-    assert!(
-        weak_orphan_present(&mut short),
-        "the weak edge is unchanged"
-    );
-    assert!(
-        !heap::with_heap(&mut short.host_context(), |heap| Ok(
-            heap.scheduler_pending_close()
-        ))
-        .expect("pending close discarded"),
-        "no saved close batch may cross a call"
-    );
-    assert!(
-        !heap::with_heap(&mut short.host_context(), |heap| Ok(
-            heap.scheduler_batch_committed()
-        ))
-        .expect("committed batch"),
-        "the discarded mark cleared its committed root batch"
-    );
-    assert!(
-        heap::saved_mark_query(&short.host_context()).is_none(),
-        "the finished mark was discarded so the next run re-marks from its roots"
-    );
-
-    // --- the next call keeps a new root alive and publishes -----------------
-    let new_value = {
-        let mut host = short.host_context();
-        heap::publish_guest(&mut host).expect("one new typed root table")
-    };
-    let new_root = table_of_value(&mut short, &new_value);
-    {
-        let mut host = short.host_context();
-        heap::with_heap(&mut host, |heap| heap.write_root(short_frame, 0, new_root))
-            .expect("root the new table in the fixed frame");
-    }
-    let meter_before = meter_copy(&mut short);
-    let later = {
-        let mut host = short.host_context();
-        heap::scheduler_run(&mut host, 1000, &[], None, false, true).expect("the later admission")
-    };
-    assert!(
-        matches!(later, heap::SchedulerPulse::Published { .. }),
-        "the next call re-marks from its own roots and publishes: {later:?}"
-    );
-    let meter_after = meter(&mut short);
-    assert!(
-        meter_after.node_slot_visits > meter_before.node_slot_visits,
-        "the later call visits real slots"
-    );
-    assert!(
-        heap::with_heap(&mut short.host_context(), |heap| Ok(
-            heap.slot_is_live(new_root.slot())
-        ))
-        .expect("new root slot"),
-        "the new root survives the publication"
-    );
-    assert!(
-        saved_tail(&mut short).is_some(),
-        "the later admission makes a real publication"
-    );
-    for _ in 0..8 {
-        let pulse = {
-            let mut host = short.host_context();
-            heap::scheduler_run(&mut host, 1000, &[], None, true, true)
-                .expect("drain the published tail")
-        };
-        if let heap::SchedulerPulse::Completed(_) = pulse {
-            break;
+            remaining: 495
         }
-    }
-    assert!(
-        heap::with_heap(&mut short.host_context(), |heap| Ok(
-            heap.slot_is_live(new_root.slot())
-        ))
-        .expect("new root slot after completion"),
-        "the new root stays alive through the completed cycle"
     );
-    assert!(heap_stats(&mut short).collections >= 1);
-
-    // --- an error after the debt commit restores the entry record ----------
-    // The stale root makes the root-batch validation fail after `scheduler_run`
-    // already committed the pre-loop debt; the error exit must restore the
-    // exact entry threshold, debt and total instead of leaking the commit.
-    let mut errored = safepoint_pause(&[0], 0).vm;
-    root_weak_owner(&mut errored);
-    let entry = scheduler_record(&mut errored);
-    let stale = {
-        let mut host = errored.host_context();
-        let stale = heap::with_heap(&mut host, LuaHeap::alloc).expect("one staged table");
-        heap::with_heap(&mut host, |heap| {
-            heap.rollback(stale)?;
-            Ok(stale)
-        })
-        .expect("the staged table is released")
-    };
-    let error = {
-        let mut host = errored.host_context();
-        heap::scheduler_run(&mut host, 1000, &[stale], None, false, true)
-            .expect_err("an expired root packet must be refused")
-    };
-    assert!(
-        matches!(error, HeapError::StaleHandle),
-        "the refused root packet is a stale handle, got {error:?}"
-    );
-    let restored = scheduler_record(&mut errored);
+    let after = step_snapshot(&mut vm);
+    assert_eq!(after.record, before.record);
+    assert_eq!(after.accounting, before.accounting);
+    assert_eq!(after.mark, before.mark);
+    assert_eq!(after.stats, before.stats);
+    assert_eq!(after.resources, before.resources);
     assert_eq!(
-        (restored.threshold, restored.debt, restored.logical_total),
-        (entry.threshold, entry.debt, entry.logical_total),
-        "an error exit after the debt commit restores the entry threshold, debt and total"
+        after.meter,
+        ScanMeter {
+            ordinary_root_submissions: before.meter.ordinary_root_submissions + 1,
+            ..before.meter
+        }
     );
-    assert!(
-        saved_tail(&mut errored).is_none(),
-        "the refused root packet publishes no tail"
-    );
-
-    // --- a zero-progress step restores the threshold and debt --------------
-    // The weak orphan exists before the explicit step fixture is built.
-    let mut zero = safepoint_pause(&[0], 0).vm;
-    root_weak_owner(&mut zero);
-    finish_mark(&mut zero);
-    root_slots(&mut zero, 15);
-    grow_to_ceiling(&mut zero);
-    gc_apply(&mut zero, "setstepmul", 1.0);
-    let entry = scheduler_record(&mut zero);
-    assert_eq!(entry.stepmul, 1);
-    let result = gc_option(
-        &mut zero,
-        Some(Value::string("step")),
-        Some(Value::Float(0.0)),
-    )
-    .expect("zero-progress step");
-    assert_eq!(result, Value::Bool(false), "a 10-unit step admits no slice");
-    let after_zero = scheduler_record(&mut zero);
+    assert!(after.tail.is_none());
     assert_eq!(
-        (after_zero.threshold, after_zero.debt),
-        (entry.threshold, entry.debt),
-        "a zero-progress step leaves threshold and debt exactly as it found them"
+        stage_one_budget(&mut vm, 10),
+        heap::SchedulerPulse::Paused {
+            progressed: false,
+            remaining: 10
+        }
     );
-    assert!(
-        saved_tail(&mut zero).is_none(),
-        "a zero-progress step publishes no tail"
+    assert_eq!(scheduler_record(&mut vm), before.record);
+    assert_eq!(
+        stage_one_budget(&mut vm, 496),
+        heap::SchedulerPulse::Paused {
+            progressed: true,
+            remaining: 0
+        }
     );
-    assert!(
-        !heap::with_heap(&mut zero.host_context(), |heap| Ok(
-            heap.scheduler_pending_close()
-        ))
-        .expect("pending close discarded by the step"),
-        "the step discarded the finished mark instead of parking it"
+    let published = step_snapshot(&mut vm);
+    let tail = published.tail.unwrap();
+    assert_eq!(
+        (tail.phase, tail.cursor, tail.dead_len),
+        (SavedTailPhase::Release, 0, 20)
     );
-
-    // --- one step call never grants a second lim ---------------------------
-    let mut budget = safepoint_pause(&[0], 0).vm;
-    root_weak_owner(&mut budget);
-    finish_mark(&mut budget);
-    root_slots(&mut budget, 15);
-    grow_to_ceiling(&mut budget);
-    gc_apply(&mut budget, "setstepmul", 50.0);
-    let single = scheduler_record(&mut budget).lim();
-    assert_eq!(single, 500, "lim = 10*stepmul");
-    let before = meter_copy(&mut budget);
-    let stepped = gc_option(
-        &mut budget,
-        Some(Value::string("step")),
-        Some(Value::Float(0.0)),
-    )
-    .expect("one budgeted step call");
-    assert!(matches!(stepped, Value::Bool(_)));
-    let after = meter(&mut budget);
-    let spent = after.node_slot_visits - before.node_slot_visits;
-    assert!(
-        spent > 0 && spent <= single,
-        "the whole step call shares one {single}-unit ceiling, spent {spent}"
-    );
-    assert!(
-        saved_tail(&mut budget).is_some(),
-        "the 496-unit interval fits inside one 500-unit lim and publishes"
+    assert!(published.mark.is_none());
+    assert_eq!(published.resources + 20, before.resources);
+    assert_eq!(published.stats.collections, before.stats.collections);
+    let charged = (published.meter.node_slot_visits - after.meter.node_slot_visits)
+        + (published.meter.owner_head_checks - after.meter.owner_head_checks)
+        + (published.meter.sweep_edge_checks - after.meter.sweep_edge_checks)
+        + (published.meter.token_closes - after.meter.token_closes) * 10;
+    assert!(charged > 0 && charged <= 496);
+    gc_apply(&mut vm, "setstepmul", 50.0);
+    stage_one_run(&mut vm);
+    assert_eq!(vm.stack(), &[Value::Bool(true)]);
+    assert_eq!(
+        heap_stats(&mut vm).collections,
+        before.stats.collections + 1
     );
 }
 
@@ -6810,7 +6200,7 @@ fn scheduler_collect_reports_one_cycle() {
     // The former live-tail refusal is gone: the call first resumes the parked
     // publication to completion and then runs one fresh cycle from its own
     // roots, so the completion counter rises by exactly two.
-    let mut pending = safepoint_pause(&[0], 0).vm;
+    let mut pending = fresh_safepoint_pause(&[0], 0).vm;
     root_weak_owner(&mut pending);
     run_one_safepoint(&mut pending);
     assert!(
@@ -6838,107 +6228,35 @@ fn scheduler_collect_reports_one_cycle() {
         "the parked cycle's weak clear is published exactly once"
     );
 
-    // --- step sequences reach one Completed over a grown typed ceiling ------
-    let mut stepped = safepoint_pause(&[0], 0).vm;
-    root_weak_owner(&mut stepped);
-    // The mark completes first over the small graph; the graph is expanded
-    // afterwards with typed tokens, so the 32-slot interval carries real
-    // pending-close tokens (496 units at the ceiling).
-    {
-        let mut host = stepped.host_context();
-        assert!(
-            heap::scheduler_finish_mark_for_test(&mut host, 4096)
-                .expect("the fixture mark completes"),
-            "the saved mark reaches its finished snapshot"
-        );
-        heap::with_heap(&mut host, |heap| heap.enter_roots(15)).expect("root slots");
-        while crate::heap::stats(&mut host).expect("stats").node_slots < 32 {
-            heap::publish_guest(&mut host).expect("one typed table slot");
-        }
-        let root = crate::heap::live_tables(&host)[0];
-        let mut key = 100;
-        while crate::heap::stats(&mut host).expect("stats").edge_slots < 32 {
-            heap::with_heap(&mut host, |heap| {
-                heap.set_number_scalar(root, f64::from(key as i32), Value::Float(1.0))
-            })
-            .expect("one scalar edge");
-            key += 1;
-        }
-        let stats = crate::heap::stats(&mut host).expect("stats");
-        assert_eq!(
-            (stats.node_slots, stats.edge_slots, stats.root_slots),
-            (32, 32, 16)
-        );
-    }
-    // lim = 500: a positive ceiling that admits the indivisible 496-unit close
-    // interval. Each call still shares exactly one ceiling, so a sequence of
-    // calls reaches one completion.
+    // A genuine ordinary mark and bound steps share one budget each.
+    let mut ip_after_close = None;
+    let mut stepped = scheduler_ceiling(|code| {
+        let close = code.step(Value::Float(0.0), &[]);
+        ip_after_close = Some(code.call_ips[close] + 4);
+        code.ignore();
+        code.step(Value::Float(0.0), &[]);
+    });
+    let _ = stage_one_budget(&mut stepped, 240);
+    assert!(scheduler_drained(&mut stepped));
     gc_apply(&mut stepped, "setstepmul", 50.0);
-    let first_visits = {
-        let mut host = stepped.host_context();
-        heap::copy_scan_meter(&mut host).expect("meter before the first step")
-    };
-    let mut completions = 0u32;
-    let mut completion_round = None;
-    let mut cleared_at = None;
-    for round in 0..64 {
-        let before = heap_stats(&mut stepped).collections;
-        let result = gc_option(
-            &mut stepped,
-            Some(Value::string("step")),
-            Some(Value::Float(0.0)),
-        )
-        .expect("a bounded explicit step");
-        let finished = expect_bool(&result);
-        let after = heap_stats(&mut stepped).collections;
-        if round == 0 {
-            // The first call pays the whole 496-unit interval out of its one
-            // 500-unit lim: four slot walks, edges, typed closes and root
-            // slots together stay inside the ceiling.
-            let mut host = stepped.host_context();
-            let delta = heap::copy_scan_meter(&mut host).expect("meter after the first step");
-            let charged = (delta.node_slot_visits - first_visits.node_slot_visits)
-                + (delta.owner_head_checks - first_visits.owner_head_checks)
-                + (delta.sweep_edge_checks - first_visits.sweep_edge_checks)
-                + (delta.token_closes - first_visits.token_closes).saturating_mul(10)
-                + (delta.root_slot_visits - first_visits.root_slot_visits);
-            assert!(
-                delta.node_slot_visits >= first_visits.node_slot_visits + 3 * 32,
-                "the first step visits every slot in three record walks"
-            );
-            assert!(
-                delta.token_closes > first_visits.token_closes,
-                "the grown typed slots really close inside the first step"
-            );
-            assert!(
-                charged <= 500,
-                "four walks, edges, closes and roots total {charged}, inside one 500-unit lim"
-            );
-        }
-        if !weak_orphan_present(&mut stepped) && cleared_at.is_none() {
-            cleared_at = Some(round);
-        }
-        if finished {
-            assert_eq!(
-                after,
-                before + 1,
-                "the completing step reports exactly one completion"
-            );
-            completions += 1;
-            completion_round = Some(round);
-            assert!(saved_tail(&mut stepped).is_none(), "the tail finished");
-            break;
-        }
-        assert_eq!(after, before, "a paused step reports no completion");
-    }
-    assert_eq!(completions, 1, "exactly one Completed step");
-    let cleared_at = cleared_at.expect("the weak clear is published");
-    let completion_round = completion_round.expect("one later completion");
-    assert!(
-        cleared_at <= completion_round,
-        "the weak clearing is published at or before completion"
+    let before = step_snapshot(&mut stepped);
+    advance_to_fuel_ip(&mut stepped, ip_after_close.unwrap());
+    assert_eq!(stepped.stack().last(), Some(&Value::Bool(false)));
+    let partial = step_snapshot(&mut stepped);
+    assert_eq!(partial.stats.collections, before.stats.collections);
+    assert!(partial.meter.token_closes > before.meter.token_closes);
+    let tail = partial.tail.unwrap();
+    assert_eq!((tail.phase, tail.cursor), (SavedTailPhase::Release, 4));
+    stage_one_run(&mut stepped);
+    assert_eq!(stepped.stack(), &[Value::Bool(true)]);
+    let after = step_snapshot(&mut stepped);
+    assert_eq!(after.stats.collections, before.stats.collections + 1);
+    assert_eq!(
+        after.meter.ordinary_root_submissions,
+        partial.meter.ordinary_root_submissions
     );
-    assert!(!weak_orphan_present(&mut stepped));
+    assert_eq!(after.meter.mark_passes, before.meter.mark_passes);
+    assert!(after.tail.is_none());
 }
 
 #[test]
@@ -7113,7 +6431,7 @@ struct StepSnapshot {
     record: heap::SchedulerState,
     frame: Option<heap::RootFrameId>,
     mark: Option<SavedMarkWatch>,
-    committed: bool,
+    accounting: (u64, bool),
     meter: ScanMeter,
     resources: usize,
 }
@@ -7127,7 +6445,8 @@ fn step_snapshot(vm: &mut Vm) -> StepSnapshot {
         record,
         frame,
         mark: heap::saved_mark_watch(&host),
-        committed: heap::with_heap(&mut host, |heap| Ok(heap.scheduler_batch_committed())).unwrap(),
+        accounting: heap::with_heap(&mut host, |heap| Ok(heap.scheduler_release_accounting()))
+            .unwrap(),
         meter: heap::copy_scan_meter(&mut host).unwrap(),
         resources: host.resource_count(),
     }
@@ -7346,7 +6665,7 @@ fn scheduler_step_validates_the_bound_packet_before_data_or_admission() {
 
 #[test]
 fn scheduler_step_checks_the_bracket_before_ordinary_admission() {
-    for state in ["committed mark", "ordinary tail", "no tail"] {
+    for state in ["saved mark", "ordinary tail", "no tail"] {
         let mut code = if state == "ordinary tail" {
             strong_and_weak_graph()
         } else {
@@ -7360,17 +6679,27 @@ fn scheduler_step_checks_the_bracket_before_ordinary_admission() {
             code
         };
         let local = if state == "ordinary tail" { 3 } else { 0 };
+        let init = if state == "saved mark" {
+            let init = code.step(Value::Float(0.0), &[local]);
+            code.ignore();
+            Some(init)
+        } else {
+            None
+        };
         let first = code.step(Value::Float(1.0), &[local]);
         code.ignore();
         let second = code.step(Value::Float(1.0), &[local]);
         let (fuel, ip) = (code.call_instructions[first], code.call_ips[first]);
         let second_ip = code.call_ips[second];
-        let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+        let (start_fuel, start_ip) = init.map_or((fuel, ip), |i| {
+            (code.call_instructions[i], code.call_ips[i])
+        });
+        let mut vm = pause_before_final_call(code.program(true), start_fuel, start_ip);
         let root = table_local(&mut vm, usize::from(local));
-        if state == "committed mark" {
+        if state == "saved mark" {
             gc_apply(&mut vm, "setstepmul", 2.0);
-            assert!(!heap::scheduler_step(&mut vm.host_context(), 0, &[root]).unwrap());
-            assert!(step_snapshot(&mut vm).committed);
+            advance_to_fuel_ip(&mut vm, ip);
+            assert_eq!(step_snapshot(&mut vm).meter.ordinary_root_submissions, 1);
             assert_eq!(
                 heap::saved_mark_query(&vm.host_context()),
                 Some(("gray", true))
@@ -7379,7 +6708,7 @@ fn scheduler_step_checks_the_bracket_before_ordinary_admission() {
         // Growing the frame would cancel the committed mark. Qualify that
         // refusal with its original frame layout, and charge full occupancy
         // separately for the ordinary-tail and no-tail controls.
-        if state != "committed mark" {
+        if state != "saved mark" {
             root_graph(&mut vm, &[root], 16);
         }
         if state == "ordinary tail" {
@@ -7400,7 +6729,19 @@ fn scheduler_step_checks_the_bracket_before_ordinary_admission() {
         let before = step_snapshot(&mut vm);
         vm.set_fuel(1_000);
         match state {
-            "committed mark" => assert_host_error(&mut vm, "committed collection batch"),
+            "saved mark" => {
+                gc_apply(&mut vm, "setstepmul", 200.0);
+                assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+                assert_eq!(vm.stack(), &[Value::Bool(true)]);
+                let after = step_snapshot(&mut vm);
+                assert_eq!(after.meter.mark_passes, before.meter.mark_passes);
+                assert_eq!(
+                    after.meter.ordinary_root_submissions,
+                    before.meter.ordinary_root_submissions + 1
+                );
+                assert_eq!(after.stats.collections, before.stats.collections + 1);
+                continue;
+            }
             "no tail" => assert_host_error(&mut vm, "root capacity"),
             _ => {
                 assert_eq!(vm.run().unwrap(), VmStatus::Halted);
@@ -7417,117 +6758,398 @@ fn scheduler_step_checks_the_bracket_before_ordinary_admission() {
     }
 }
 
-/// A step that accepts its root packet and pauses mid-mark commits the batch.
-/// The next source step refuses that committed batch with a named diagnostic
-/// and leaves the record and the mark exactly as it found them; a `collect`
-/// then discards the batch, completes one cycle and reports one completion.
 #[test]
-fn scheduler_step_refuses_a_committed_batch() {
-    // Sixteen tables in one strong chain: a short ceiling commits the
-    // borrowed root packet after the Reset pass and still cannot finish the
-    // Gray walk.
-    fn chained_graph() -> Code {
-        let mut code = Code::default();
-        for local in 0..16u8 {
-            code.table(local);
-        }
-        for local in 0..15u8 {
-            code.table_edge(local, Value::string("next"), local + 1);
-        }
-        code
+fn scheduler_step_exact_empty_packet_submits_once() {
+    for explicit in [false, true] {
+        let (mut vm, _) = stage_one_graph_bound(16, 1.0, 0, explicit, |code| {
+            if explicit {
+                code.step(Value::Float(0.0), &[]);
+            } else {
+                code.roots(&[]);
+                code.step_call(false);
+            }
+        });
+        let before = step_snapshot(&mut vm);
+        assert_eq!(before.meter.ordinary_root_submissions, 0);
+        assert_eq!(
+            stage_one_budget(&mut vm, 0),
+            heap::SchedulerPulse::Paused {
+                progressed: false,
+                remaining: 0
+            }
+        );
+        assert_eq!(step_snapshot(&mut vm), before);
+        gc_apply(&mut vm, "setstepmul", 20.0);
+        stage_one_run(&mut vm);
+        assert_eq!(vm.stack(), &[Value::Bool(false)]);
+        let after = step_snapshot(&mut vm);
+        assert_eq!(after.meter.ordinary_root_submissions, 1);
+        assert_eq!(after.meter.parked_root_batch_accepts, 0);
+        assert_eq!(after.meter.ordinary_root_discoveries, 0);
+        assert_eq!(after.meter.mark_passes, before.meter.mark_passes);
+        assert!(scheduler_drained(&mut vm));
+        assert!(after.tail.is_none());
     }
+}
 
-    let code = chained_graph();
+#[test]
+fn scheduler_close_admission_recomputes_the_bound_after_the_packet() {
+    let (mut vm, _) = stage_one_graph(1, 2.0, 0, |_| {});
+    let _ = stage_one_budget(&mut vm, 128);
+    assert!(scheduler_drained(&mut vm));
+    // 16 slots + 11 occupied edges + 1 physical root. One additional
+    // physical slot raises the bound by 14; one additional edge raises it by 1.
+    assert_eq!(close_bound(&mut vm), 236);
+    let root = heap::publish_guest(&mut vm.host_context()).unwrap();
+    let root_ref = table_of_value(&mut vm, &root);
+    let child = table_local(&mut vm, 13);
+    let before = step_snapshot(&mut vm);
+    assert_eq!(close_bound(&mut vm), 250);
+    assert_eq!(
+        stage_one_budget(&mut vm, 236),
+        heap::SchedulerPulse::Paused {
+            progressed: false,
+            remaining: 236
+        }
+    );
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        heap.set_named_edge(root_ref, "child", child)
+    })
+    .unwrap();
+    assert_eq!(close_bound(&mut vm), 251);
+    assert_eq!(
+        stage_one_budget(&mut vm, 250),
+        heap::SchedulerPulse::Paused {
+            progressed: false,
+            remaining: 250
+        }
+    );
+    assert_eq!(
+        step_snapshot(&mut vm).meter.token_slot_checks,
+        before.meter.token_slot_checks
+    );
+    let pulse = scheduler_budget_packet(&mut vm, 251, vec![root]);
+    assert_eq!(
+        pulse,
+        heap::SchedulerPulse::Paused {
+            progressed: true,
+            remaining: 248
+        }
+    );
+    let after = step_snapshot(&mut vm);
+    assert_eq!(
+        after.meter.ordinary_root_discoveries,
+        before.meter.ordinary_root_discoveries + 1
+    );
+    assert_eq!(
+        after.meter.parked_root_batch_accepts,
+        before.meter.parked_root_batch_accepts + 1
+    );
+    assert_eq!(
+        after.meter.token_slot_checks,
+        before.meter.token_slot_checks
+    );
+    assert!(scheduler_drained(&mut vm));
+    assert_eq!(
+        stage_one_budget(&mut vm, 251),
+        heap::SchedulerPulse::Paused {
+            progressed: true,
+            remaining: 0
+        }
+    );
+    heap::finish_parked_tail(&mut vm.host_context()).unwrap();
+    assert!(table_alive(&mut vm, root_ref));
+    assert!(table_alive(&mut vm, child));
+}
+
+fn close_bound(vm: &mut Vm) -> u64 {
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        Ok(heap.scheduler_close_bound())
+    })
+    .unwrap()
+}
+
+#[test]
+fn scheduler_close_rejects_b_minus_one_and_exhausted_allowance() {
+    let (mut vm, _) = stage_one_graph(1, 2.0, 0, |_| {});
+    // Use a real quiescent marker, then feed one new leaf. Opening its empty
+    // owner consumes exactly one marking unit and leaves no close allowance.
+    let _ = stage_one_budget(&mut vm, 128);
+    assert!(scheduler_drained(&mut vm));
+    let new = vm.locals()[15].clone();
+    let before = step_snapshot(&mut vm);
+    assert_eq!(
+        scheduler_budget_packet(&mut vm, 1, vec![new]),
+        heap::SchedulerPulse::Paused {
+            progressed: true,
+            remaining: 0
+        }
+    );
+    let exhausted = step_snapshot(&mut vm);
+    assert!(exhausted.mark.is_some() && exhausted.tail.is_none());
+    assert_eq!(exhausted.accounting, before.accounting);
+    assert_eq!(exhausted.record.estimate, before.record.estimate);
+    assert_eq!(
+        exhausted.meter.token_slot_checks,
+        before.meter.token_slot_checks
+    );
+    assert_eq!(
+        exhausted.meter.ordinary_root_submissions,
+        before.meter.ordinary_root_submissions + 1
+    );
+    let bound = close_bound(&mut vm);
+    assert_eq!(
+        stage_one_budget(&mut vm, bound - 1),
+        heap::SchedulerPulse::Paused {
+            progressed: false,
+            remaining: bound - 1
+        }
+    );
+    assert!(scheduler_drained(&mut vm));
+    let short = step_snapshot(&mut vm);
+    assert_eq!(short.record, exhausted.record);
+    assert_eq!(short.accounting, before.accounting);
+    assert_eq!(short.stats.collections, before.stats.collections);
+    assert_eq!(
+        short.meter.token_slot_checks,
+        before.meter.token_slot_checks
+    );
+    assert_eq!(
+        short.meter.weak_values_cleared,
+        before.meter.weak_values_cleared
+    );
+    assert!(short.tail.is_none());
+}
+
+#[test]
+fn scheduler_step_close_failure_keeps_the_closed_prefix() {
+    let (mut vm, _) = stage_one_graph(1, 2.0, 0, |code| {
+        code.step(Value::Float(400.0), &[]);
+    });
+    let [owner, meta, prefix, failing, suffix] =
+        [0, 12, 13, 14, 15].map(|local| table_local(&mut vm, local));
+    let (prefix_token, foreign, suffix_token) = {
+        let mut host = vm.host_context();
+        let foreign = host.push_resource(QuotaFill).unwrap().handle();
+        heap::with_heap(&mut host, |heap| {
+            heap.set_metatable(owner, Some(meta))?;
+            heap.set_mode_scalar(meta, Value::string("v"))?;
+            heap.set_number_edge(owner, 1.0, prefix)?;
+            heap.unbind_token(failing)?;
+            heap.bind_token(failing, foreign.raw())?;
+            Ok((
+                heap.published_token(prefix)?,
+                foreign,
+                heap.published_token(suffix)?,
+            ))
+        })
+        .unwrap()
+    };
+    let _ = stage_one_budget(&mut vm, 180);
+    assert!(scheduler_drained(&mut vm));
+    gc_apply(&mut vm, "restart", -1.0);
+    gc_apply(&mut vm, "setstepmul", 100.0);
+    let before = step_snapshot(&mut vm);
+    let original = vm
+        .host_context()
+        .close_resource::<LuaTableResource>(foreign, vm::ResourceCloseReason::Requested)
+        .err()
+        .unwrap();
+    let expected = HeapError::Scope(original.to_string()).to_string();
+    vm.set_fuel(1_000);
+    assert_host_error(&mut vm, &expected);
+    let after = step_snapshot(&mut vm);
+    assert_eq!(after.record, before.record);
+    assert_eq!(after.accounting, before.accounting);
+    assert_eq!(after.frame, before.frame);
+    assert_eq!(after.stats, before.stats);
+    assert_eq!(after.resources + 1, before.resources);
+    assert_eq!(
+        after.meter.weak_values_cleared,
+        before.meter.weak_values_cleared
+    );
+    // The meter counts attempted typed calls, including the faulting call.
+    assert_eq!(after.meter.token_closes, before.meter.token_closes + 2);
+    assert!(after.mark.is_none() && after.tail.is_none());
+    let value = number_value(&mut vm, 0, 1.0);
+    assert_eq!(table_of_value(&mut vm, &value), prefix);
+    let mut host = vm.host_context();
+    assert!(
+        host.borrow_resource_with_key::<LuaTableResource>(
+            ResourceHandle::from_raw(prefix_token).unwrap(),
+            &LuaTableResource::key()
+        )
+        .is_err()
+    );
+    heap::with_heap(&mut host, |heap| {
+        assert!(heap.alive(prefix) && heap.alive(failing) && heap.alive(suffix));
+        assert!(heap.published_token(prefix).is_err());
+        assert_eq!(heap.published_token(failing)?, foreign.raw());
+        assert_eq!(heap.published_token(suffix)?, suffix_token);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn root_frame_growth_after_drained_gray_cancels_before_close() {
+    let (mut vm, _) = stage_one_graph(1, 2.0, 0, |_| {});
+    let _ = stage_one_budget(&mut vm, 128);
+    assert!(scheduler_drained(&mut vm));
+    let before = step_snapshot(&mut vm);
+    let frame = stage_one_cancel(&mut vm);
+    let after = step_snapshot(&mut vm);
+    assert_eq!(after.frame, Some(frame));
+    assert!(after.mark.is_none());
+    assert_eq!(after.record, before.record);
+    assert_eq!(after.meter, before.meter);
+    assert_eq!(
+        stage_one_budget(&mut vm, 1_000),
+        heap::SchedulerPulse::CleanupOnly { removed: 0 }
+    );
+    assert_eq!(step_snapshot(&mut vm), after);
+    assert!(matches!(
+        stage_one_budget(&mut vm, 1_000),
+        heap::SchedulerPulse::Completed(_)
+    ));
+    let completed = step_snapshot(&mut vm);
+    assert_eq!(completed.meter.mark_passes, before.meter.mark_passes + 1);
+    assert_eq!(completed.stats.collections, before.stats.collections + 1);
+}
+
+#[test]
+fn scheduler_step_continues_a_published_tail_without_a_packet() {
+    let (mut vm, _, _) = before_safepoints_over_tail();
+    let before = step_snapshot(&mut vm);
+    gc_apply(&mut vm, "setstepmul", 100.0);
+    assert_eq!(gc_apply(&mut vm, "step", 0.0), Value::Bool(true));
+    let after = step_snapshot(&mut vm);
+    assert!(after.tail.is_none() && after.mark.is_none());
+    assert_eq!(after.frame, before.frame);
+    assert_eq!(
+        after.meter.ordinary_root_submissions,
+        before.meter.ordinary_root_submissions
+    );
+    assert_eq!(
+        after.meter.parked_root_batch_accepts,
+        before.meter.parked_root_batch_accepts
+    );
+    assert_eq!(after.meter.mark_passes, before.meter.mark_passes);
+    assert_eq!(after.stats.collections, before.stats.collections + 1);
+}
+
+#[test]
+fn scheduler_step_missing_packet_precedes_ordinary_records() {
+    let mut vm = run({
+        let mut code = Code::default();
+        code.table(0);
+        code
+    });
+    let before = step_snapshot(&mut vm);
+    assert!(
+        gc_option(
+            &mut vm,
+            Some(Value::string("step")),
+            Some(Value::Float(400.0))
+        )
+        .is_err()
+    );
+    assert_eq!(step_snapshot(&mut vm), before);
+}
+
+#[test]
+fn scheduler_drained_gray_stays_writable_after_a_short_close() {
+    let (mut vm, frame) = stage_one_graph(1, 2.0, 0, |_| {});
+    let target = table_local(&mut vm, 15);
+    let before = step_snapshot(&mut vm);
+    let _ = stage_one_budget(&mut vm, 128);
+    let after = step_snapshot(&mut vm);
+    assert_eq!(after.mark.as_ref().map(|_| ()), Some(()));
+    assert_eq!(
+        heap::saved_mark_query(&vm.host_context()).unwrap().0,
+        "gray"
+    );
+    assert_eq!(
+        after.meter.token_slot_checks,
+        before.meter.token_slot_checks
+    );
+    assert_eq!(after.record.estimate, before.record.estimate);
+    assert!(after.tail.is_none());
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        heap.write_root(frame, 0, target)?;
+        assert!(heap.table_marked(target));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn scheduler_step_resumes_with_current_packet() {
+    let (mut vm, frame) = stage_one_graph(1, 2.0, 0, |code| {
+        code.step(Value::Float(0.0), &[14]);
+    });
+    let before = step_snapshot(&mut vm);
+    assert_eq!(before.meter.ordinary_root_submissions, 1);
+    assert_eq!(before.meter.parked_root_batch_accepts, 1);
+    let fresh_root = table_local(&mut vm, 14);
+    let child = table_local(&mut vm, 13);
+    let orphan = table_local(&mut vm, 15);
+    let weak = table_local(&mut vm, 0);
+    let metatable = table_local(&mut vm, 12);
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        heap.set_named_edge(fresh_root, "child", child)?;
+        heap.set_metatable(weak, Some(metatable))?;
+        heap.set_mode_scalar(metatable, Value::string("v"))?;
+        heap.set_number_edge(weak, 1.0, fresh_root)?;
+        heap.set_number_edge(weak, 2.0, child)?;
+        heap.set_number_edge(weak, 3.0, orphan)?;
+        Ok(())
+    })
+    .unwrap();
+    gc_apply(&mut vm, "setstepmul", 200.0);
+    stage_one_run(&mut vm);
+    assert_eq!(vm.stack(), &[Value::Bool(true)]);
+    let after = step_snapshot(&mut vm);
+    assert_eq!(after.frame, Some(frame));
+    assert_eq!(after.meter.mark_passes, before.meter.mark_passes);
+    assert_eq!(after.meter.ordinary_root_submissions, 2);
+    assert_eq!(after.meter.parked_root_batch_accepts, 2);
+    assert_eq!(
+        after.meter.ordinary_root_discoveries,
+        before.meter.ordinary_root_discoveries + 1
+    );
+    assert_eq!(after.stats.collections, before.stats.collections + 1);
+    assert!(table_alive(&mut vm, fresh_root));
+    assert!(table_alive(&mut vm, child));
+    assert!(!table_alive(&mut vm, orphan));
+    let first = number_value(&mut vm, 0, 1.0);
+    let second = number_value(&mut vm, 0, 2.0);
+    assert_eq!(table_of_value(&mut vm, &first), fresh_root);
+    assert_eq!(table_of_value(&mut vm, &second), child);
+    assert_eq!(number_value(&mut vm, 0, 3.0), Value::Null);
+}
+
+#[test]
+fn scheduler_ordinary_drivers_keep_private_marks_and_cleanup_separate() {
+    let mut code = Code::default();
+    code.table(0);
+    code.step(Value::Float(0.0), &[]);
     let (fuel, ip) = final_call_pause(&code);
     let mut vm = pause_before_final_call(code.program(true), fuel, ip);
-    assert_eq!(vm.ip(), ip, "paused immediately before the final edge");
-
-    let roots = [table_local(&mut vm, 0)];
-    // A short ceiling reaches Roots (so the packet commits) but cannot finish
-    // the sixteen-slot Gray walk, so the first step parks the committed batch.
-    gc_apply(&mut vm, "setstepmul", 2.0);
-    let first = {
-        let mut host = vm.host_context();
-        crate::host_owner::collectgarbage_option(
-            &mut host,
-            Some(&Value::string("step")),
-            Some(&Value::Float(0.0)),
-            &roots,
-        )
-    }
-    .expect("the preceding step runs");
+    heap::open_fixed_step(&mut vm.host_context()).unwrap();
+    let before = step_snapshot(&mut vm);
+    vm.set_fuel(1_000);
+    assert_host_error(&mut vm, &HeapError::MarkActive.to_string());
+    assert_eq!(step_snapshot(&mut vm), before);
+    let (mut cleanup, _) = stage_one_graph(1, 2.0, 3, |_| {});
+    stage_one_cancel(&mut cleanup);
+    let queue = stage_one_cleanup(&mut cleanup);
+    assert!(queue.is_some());
     assert_eq!(
-        first,
-        Value::Bool(false),
-        "the tiny ceiling parks the mark instead of finishing it"
+        heap::open_fixed_step(&mut cleanup.host_context()),
+        Err(HeapError::MarkActive)
     );
-    assert!(
-        heap::with_heap(&mut vm.host_context(), |heap| Ok(
-            heap.scheduler_batch_committed()
-        ))
-        .expect("batch flag"),
-        "the preceding step committed its root packet"
-    );
-    let record = scheduler_record(&mut vm);
-    let mark = heap::saved_mark_query(&vm.host_context());
-    assert!(mark.is_some(), "the preceding step parked a real mark");
-
-    // The next step's data would move the threshold; the refusal must come
-    // before that write, before a frame and before any mark touch.
-    let error = {
-        let mut host = vm.host_context();
-        crate::host_owner::collectgarbage_option(
-            &mut host,
-            Some(&Value::string("step")),
-            Some(&Value::Float(400.0)),
-            &roots,
-        )
-        .expect_err("a committed batch cannot be resumed")
-    };
-    assert!(
-        matches!(&error, VmError::HostError(message) if message.contains("committed collection batch")),
-        "the refusal names the committed batch: {error:?}"
-    );
-    assert_eq!(
-        scheduler_record(&mut vm),
-        record,
-        "the refusal leaves threshold, debt, estimate and logical_total untouched"
-    );
-    assert_eq!(
-        heap::saved_mark_query(&vm.host_context()),
-        mark,
-        "the refusal touches no mark"
-    );
-    assert!(
-        !heap::with_heap(&mut vm.host_context(), |heap| Ok(
-            heap.scheduler_pending_close()
-        ))
-        .expect("pending close"),
-        "a committed batch is not a close batch"
-    );
-
-    // `collect` discards the paused batch and completes exactly one cycle.
-    assert_eq!(
-        gc_option(&mut vm, Some(Value::string("collect")), None).unwrap(),
-        Value::Float(0.0)
-    );
-    let stats = heap_stats(&mut vm);
-    assert_eq!(
-        stats.collections, 1,
-        "the collect completes one cycle and reports it once: {stats:?}"
-    );
-    assert_eq!(
-        heap::saved_mark_query(&vm.host_context()),
-        None,
-        "the collect discarded the paused batch"
-    );
-    assert!(
-        !heap::with_heap(&mut vm.host_context(), |heap| Ok(
-            heap.scheduler_batch_committed()
-        ))
-        .expect("batch after collect"),
-        "no committed batch survives the collect"
-    );
+    assert_eq!(stage_one_cleanup(&mut cleanup), queue);
 
     // A disabled collection returns false from a source step even when the
     // root frame is full: the adapter checks only the packet, and the disabled
@@ -7591,23 +7213,22 @@ fn scheduler_step_refuses_a_committed_batch() {
 
     // The first bound packet fits; the second has two live roots and would
     // exceed the existing 15-slot frame. No structural change can cancel the
-    // live committed mark in between, so it still outranks the capacity check.
+    // mark in between; capacity refusal preserves the live mark.
     let (mut stepping, _) = stage_one_graph(15, 4.0, 0, |code| {
         code.step(Value::Float(400.0), &[0, 1]);
     });
     let before = step_snapshot(&mut stepping);
-    assert!(before.committed);
+    assert!(before.mark.is_some());
     assert_eq!(before.stats.root_slots, 15);
     assert_eq!(stage_one_cleanup(&mut stepping), None);
     stepping.set_fuel(1_000);
     let error = stepping
         .run()
-        .expect_err("the second step refuses the committed batch");
+        .expect_err("the second step refuses the over-capacity packet");
     assert!(
         matches!(&error, VmError::HostError(message)
-            if message.contains("committed collection batch")
-                && !message.contains("root capacity")),
-        "the adapter reports the batch, not the full frame: {error:?}"
+            if message.contains("root capacity")),
+        "the adapter reports the full frame: {error:?}"
     );
     assert_eq!(step_snapshot(&mut stepping), before);
 }
@@ -7672,10 +7293,7 @@ fn scheduler_step_continues_a_published_tail() {
         "the finished tail records exactly one completion"
     );
     assert!(
-        !heap::with_heap(&mut vm.host_context(), |heap| Ok(
-            heap.scheduler_pending_close()
-        ))
-        .expect("pending close"),
+        heap::saved_mark_watch(&vm.host_context()).is_none(),
         "the tail path stores no close batch"
     );
     let settled = scheduler_record(&mut vm);
@@ -7706,8 +7324,15 @@ fn before_safepoints_over_tail() -> (Vm, TableRef, usize) {
     let orphan = table_local(&mut vm, 25);
     let weak = table_local(&mut vm, 3);
     root_graph(&mut vm, &[weak], 14);
-    // Marking (including the weak-mode cache) and publication take most
-    // of these 460 units, leaving at most four Release visits.
+    // Two opaque scalar entries on an unmarked owner add to the close
+    // allowance, not to marking, while leaving root room for allocation.
+    let dead = table_local(&mut vm, 0);
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        heap.set_number_scalar(dead, 1.0, Value::Float(1.0))?;
+        heap.set_number_scalar(dead, 2.0, Value::Float(2.0))
+    })
+    .unwrap();
+    // The 460-unit allowance leaves three Release visits.
     gc_apply(&mut vm, "setstepmul", 46.0);
     vm.set_fuel(1);
     assert_eq!(vm.run().expect("source step"), VmStatus::Yielded);
@@ -7716,7 +7341,7 @@ fn before_safepoints_over_tail() -> (Vm, TableRef, usize) {
     assert_eq!(tail.phase, SavedTailPhase::Release);
     assert_eq!(tail.dead_len, 24);
     assert!(
-        tail.cursor <= 4,
+        tail.cursor == 3,
         "source step left a long Release suffix: {tail:?}"
     );
     assert!(saved_tail_releases(&mut vm, orphan));
@@ -7771,12 +7396,7 @@ fn scheduler_auto_pulse_continues_a_parked_tail() {
         mark_after.parked_root_batch_accepts,
         mark_before.parked_root_batch_accepts
     );
-    assert!(
-        !heap::with_heap(&mut vm.host_context(), |heap| Ok(
-            heap.scheduler_pending_close()
-        ))
-        .unwrap()
-    );
+    assert_eq!(step_snapshot(&mut vm).accounting, (0, false));
     assert!(
         settled.estimate <= record.estimate,
         "late tables do not inflate the estimate"
@@ -8015,185 +7635,55 @@ fn scheduler_auto_pulse_budget_stops_mid_tail() {
     }
 }
 
-/// The automatic pulse steps aside while a source step's batch is committed.
-///
-/// A source step with a tiny ceiling accepts its root packet and parks mid-mark.
-/// Raising the budget and restarting makes the next sealed allocation due; the
-/// pulse must not advance that mark, because the freshly allocated result table
-/// was never offered to it and publishing would let the close/free path treat
-/// the result as garbage. The skipped pulse keeps the batch, the mark and the
-/// pending trigger untouched, and only the explicit `collect` discards the
-/// batch and reports one completion.
 #[test]
-fn scheduler_auto_pulse_skips_a_committed_batch() {
-    let mut code = Code::default();
-    for local in 0..16u8 {
-        code.table(local);
-    }
-    for local in 0..15u8 {
-        code.table_edge(local, Value::string("next"), local + 1);
-    }
-    let step = code.step(Value::Float(0.0), &[0]);
-    let step_instruction = code.call_instructions[step];
-    let allocation = code.safepoint(17, &[0]);
-    let alloc_ip = code.call_ips[allocation];
-    let alloc_instruction = code.call_instructions[allocation];
-    assert!(step_instruction < alloc_instruction);
-    code.edge(17, Value::Float(1.0), Value::Float(7.0));
-    let program = code.program(true);
-
-    // A short stepmul configured before the run reaches Roots (so the source
-    // step commits its root packet) but cannot finish the sixteen-slot Gray
-    // walk; the fuel budget stops immediately before the sealed allocation, so
-    // no automatic pulse has run yet.
-    let mut paused = None;
-    for candidate in [
-        alloc_instruction,
-        alloc_instruction.saturating_sub(1),
-        alloc_instruction + 1,
-        alloc_instruction.saturating_sub(2),
-        alloc_instruction + 2,
-    ] {
-        let mut vm = bind(program.clone(), Collection::Enabled);
-        gc_apply(&mut vm, "setstepmul", 2.0);
-        vm.set_fuel_check_interval(1)
-            .expect("one-instruction fuel checks");
-        vm.set_fuel(candidate);
-        let status = vm.run().expect("run to the sealed allocation");
-        if status == VmStatus::Yielded && vm.ip() == alloc_ip {
-            paused = Some(vm);
-            break;
+fn scheduler_auto_pulse_skips_a_saved_mark() {
+    for (stepmul, phase, submissions) in [(1.0, "reset", 0), (2.0, "gray", 1)] {
+        let mut code = Code::default();
+        for local in 0..16u8 {
+            code.table(local);
         }
+        for local in 0..15u8 {
+            code.table_edge(local, Value::string("next"), local + 1);
+        }
+        let step = code.step(Value::Float(0.0), &[0]);
+        code.ignore();
+        let allocation = code.safepoint(17, &[0]);
+        code.edge(17, Value::Float(1.0), Value::Float(7.0));
+        let (fuel, ip, alloc_ip) = (
+            code.call_instructions[step],
+            code.call_ips[step],
+            code.call_ips[allocation],
+        );
+        let mut vm = pause_before_final_call(code.program(true), fuel, ip);
+        gc_apply(&mut vm, "setstepmul", stepmul);
+        advance_to_fuel_ip(&mut vm, alloc_ip);
+        let mark = heap::saved_mark_watch(&vm.host_context()).unwrap();
+        assert_eq!(mark.phase, phase);
+        gc_apply(&mut vm, "setstepmul", 0.0);
+        gc_apply(&mut vm, "restart", 0.0);
+        let before = step_snapshot(&mut vm);
+        assert_eq!(before.meter.ordinary_root_submissions, submissions);
+        assert_eq!(before.stats.node_slots, 16);
+        assert_eq!(before.stats.edge_slots, 15);
+        run_one_safepoint(&mut vm);
+        let after = step_snapshot(&mut vm);
+        assert_eq!(after.mark, before.mark);
+        assert_eq!(after.meter, before.meter);
+        assert_eq!(after.record, before.record);
+        assert_eq!(after.resources, before.resources + 1);
+        assert_eq!(after.stats.node_slots, 17);
+        assert_eq!(after.stats.collections, 0);
+        assert!(after.tail.is_none());
+        assert_eq!(safepoint_progress(&mut vm), 1);
+        let result_value = vm.stack().last().unwrap().clone();
+        let result = table_of_value(&mut vm, &result_value);
+        assert!(table_alive(&mut vm, result));
+        stage_one_run(&mut vm);
+        assert_eq!(number_value(&mut vm, 17, 1.0), Value::Float(7.0));
+        assert_eq!(table_local(&mut vm, 17), result);
+        assert_eq!(gc_apply(&mut vm, "collect", 0.0), Value::Float(0.0));
+        assert_eq!(heap_stats(&mut vm).collections, 1);
     }
-    let mut vm = paused.expect("no fuel budget paused before the sealed allocation");
-
-    assert!(
-        heap::with_heap(&mut vm.host_context(), |heap| Ok(
-            heap.scheduler_batch_committed()
-        ))
-        .expect("batch flag"),
-        "the source step committed its root packet"
-    );
-    let mark = heap::saved_mark_query(&vm.host_context());
-    assert!(mark.is_some(), "the source step parked a real mark");
-    assert_eq!(
-        heap_stats(&mut vm).collections,
-        0,
-        "the parked step did not complete a cycle"
-    );
-
-    // Raise the budget and restart so the very next sealed allocation is due.
-    gc_apply(&mut vm, "setstepmul", 0.0);
-    gc_apply(&mut vm, "restart", 0.0);
-    let record = scheduler_record(&mut vm);
-    run_one_safepoint(&mut vm);
-
-    assert!(
-        saved_tail(&mut vm).is_none(),
-        "the automatic pulse neither advanced nor published the committed batch"
-    );
-    assert_eq!(
-        heap_stats(&mut vm).collections,
-        0,
-        "the skipped pulse completes no cycle"
-    );
-    assert!(
-        heap::with_heap(&mut vm.host_context(), |heap| Ok(
-            heap.scheduler_batch_committed()
-        ))
-        .expect("batch after the allocation"),
-        "the committed batch is still parked"
-    );
-    assert_eq!(
-        heap::saved_mark_query(&vm.host_context()),
-        mark,
-        "the skipped pulse touches no mark"
-    );
-    assert_eq!(
-        scheduler_record(&mut vm),
-        record,
-        "the skipped pulse leaves threshold, debt, estimate and total alone"
-    );
-    assert_eq!(
-        safepoint_progress(&mut vm),
-        1,
-        "the skipped pulse keeps the pending trigger"
-    );
-    // The fuel budget stops right after the call, before its Stloc, so the
-    // issued result is still the guest stack top.
-    let result_value = vm
-        .stack()
-        .last()
-        .cloned()
-        .expect("the allocation result is on the guest stack");
-    let result = table_of_value(&mut vm, &result_value);
-    assert!(
-        heap::with_heap(&mut vm.host_context(), |heap| Ok(
-            heap.slot_is_live(result.slot())
-        ))
-        .expect("result slot"),
-        "the freshly allocated result table is still live"
-    );
-
-    // Only the explicit collect may discard the batch; it completes once.
-    assert_eq!(
-        gc_option(&mut vm, Some(Value::string("collect")), None).expect("collect"),
-        Value::Float(0.0)
-    );
-    assert_eq!(
-        heap_stats(&mut vm).collections,
-        1,
-        "the collect reports exactly one completion"
-    );
-    assert_eq!(
-        heap::saved_mark_query(&vm.host_context()),
-        None,
-        "the collect discarded the parked batch"
-    );
-    assert!(
-        !heap::with_heap(&mut vm.host_context(), |heap| Ok(
-            heap.scheduler_batch_committed()
-        ))
-        .expect("batch after collect"),
-        "no committed batch survives the collect"
-    );
-
-    // --- the frame occupancy preflight runs before any record write ---
-    // One fresh issued table plus a frame that occupies every root slot: the
-    // no-tail step owes that occupancy plus its packet, so it is refused before
-    // the threshold write, the debt commit or a mark open.
-    let root_value = {
-        let mut host = vm.host_context();
-        heap::publish_guest(&mut host).expect("one fresh issued table")
-    };
-    let root = table_of_value(&mut vm, &root_value);
-    root_graph(&mut vm, &[root], 16);
-    let record = scheduler_record(&mut vm);
-    let mark = heap::saved_mark_query(&vm.host_context());
-    let error = {
-        let mut host = vm.host_context();
-        crate::host_owner::collectgarbage_option(
-            &mut host,
-            Some(&Value::string("step")),
-            Some(&Value::Float(400.0)),
-            &[root],
-        )
-    }
-    .expect_err("an occupied root frame refuses the step");
-    assert!(
-        matches!(&error, VmError::HostError(message) if message.contains("root capacity") || message.contains("root limit")),
-        "the refusal names the root capacity: {error:?}"
-    );
-    assert_eq!(
-        scheduler_record(&mut vm),
-        record,
-        "the occupancy refusal writes no threshold or debt"
-    );
-    assert_eq!(
-        heap::saved_mark_query(&vm.host_context()),
-        mark,
-        "the occupancy refusal opens no mark"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -8389,10 +7879,10 @@ fn scheduler_late_allocation_does_not_advance_the_parked_cycle() {
     let vm = &mut fixture.vm;
     assert_eq!(vm.host_context().resource_count(), resources + 2);
     assert_eq!(
-        heap::scheduler_run(
+        heap::scheduler_run_with_roots(
             &mut vm.host_context(),
             1_000,
-            &[],
+            crate::host_owner::SchedulerRoots::Missing(&[]),
             Some(rooted),
             false,
             true
@@ -9345,7 +8835,7 @@ fn paused_collect_over_mark(packet: &[u8]) -> Vm {
     let state = step_snapshot(&mut vm);
     let mark = state.mark.expect("the bound step parks a mark");
     assert_eq!(mark.phase, "gray", "the root write barrier is open");
-    assert!(mark.pending && state.committed);
+    assert!(mark.pending && state.meter.ordinary_root_submissions == 1);
     assert_eq!(state.tail, None);
     assert_eq!(state.stats.collections, 0);
     assert_eq!(state.stats.root_slots, 1);
@@ -9371,7 +8861,7 @@ fn scheduler_full_collect_installs_packet_only_for_the_fresh_round() {
     assert_eq!(after.meter.mark_passes, before.meter.mark_passes + 1);
     assert_eq!(after.mark, None);
     assert_eq!(after.tail, None);
-    assert!(!after.committed);
+    assert!(!after.accounting.1);
     assert_eq!(after.frame, before.frame);
     assert_eq!(after.stats.root_slots, before.stats.root_slots);
     assert_eq!(table_local(&mut vm, 16), root);
@@ -9489,13 +8979,7 @@ fn scheduler_collect_finishes_a_parked_tail_then_runs_fresh() {
         None,
         "the call returns with no saved mark"
     );
-    assert!(
-        !heap::with_heap(&mut vm.host_context(), |heap| Ok(
-            heap.scheduler_pending_close()
-        ))
-        .expect("pending close after the call"),
-        "the call returns with no pending close batch"
-    );
+    assert_eq!(step_snapshot(&mut vm).accounting, (0, false));
     assert!(
         !weak_orphan_present(&mut vm),
         "the parked cycle's weak clear appears exactly once and stays"
@@ -9660,6 +9144,10 @@ fn scheduler_collect_finishes_a_parked_tail_then_runs_fresh() {
     );
     let control_record = scheduler_record(&mut control);
     let broken_record = scheduler_record(&mut failed);
+    assert_eq!(
+        step_snapshot(&mut failed).accounting,
+        step_snapshot(&mut control).accounting
+    );
     assert_eq!(
         broken_record, control_record,
         "the failed call restores the full phase-2 record: {broken_record:?} != {control_record:?}"
@@ -10102,7 +9590,7 @@ fn scheduler_step_admission_over_a_private_finalizer_tail() {
         let (mut vm, publication) = publish_private_finalizer_tail(vm);
         let userdata = publication.userdata();
         let token = publication.raw();
-        assert!(!step_snapshot(&mut vm).committed);
+        assert_eq!(step_snapshot(&mut vm).meter.ordinary_root_submissions, 0);
         assert_eq!(publication.observe(&vm.host_context()).unwrap(), 1);
         assert_eq!(
             heap::pending_finalizer_published_count(&mut vm.host_context()).unwrap(),
@@ -10344,7 +9832,6 @@ fn allocation_safepoint_respects_the_exact_occupied_edge_limit() {
             assert_eq!(heap.free_slot_count(), 3);
             assert!(heap.safepoint_direct_edge_room());
             assert!(heap.scheduler_due());
-            assert!(!heap.scheduler_batch_committed());
             heap.safepoint_roots_fit(&[weak, strong])
         })
         .expect("both arms can issue the result with the same roots and first-write room");
@@ -10465,7 +9952,7 @@ fn stage_one_graph_bound(
 fn root_frame_growth_cancels_a_scanned_mark() {
     let (mut vm, _) = stage_one_graph(1, 2.0, 3, |_| {});
     let before = step_snapshot(&mut vm);
-    assert!(before.committed);
+    assert!(before.mark.is_some());
     let chain = heap::with_heap(&mut vm.host_context(), |heap| {
         Ok(heap.saved_deferred_edges().unwrap())
     })
@@ -10480,7 +9967,7 @@ fn root_frame_growth_cancels_a_scanned_mark() {
         after.mark.is_none(),
         "frame growth must cancel the scanned ordinary mark"
     );
-    assert!(!after.committed);
+    assert!(!after.accounting.1);
     assert_eq!(stage_one_cleanup(&mut vm), Some(chain));
     println!("transferred {chain:?}");
     assert_eq!(after.record, before.record);
@@ -10881,8 +10368,12 @@ fn cleanup_full_collect_bad_then_good() {
 
 // Use the real packet decoder for the installed scheduler's budget seam.
 fn stage_one_budget(vm: &mut Vm, lim: u64) -> heap::SchedulerPulse {
+    scheduler_budget_packet(vm, lim, Vec::new())
+}
+
+fn scheduler_budget_packet(vm: &mut Vm, lim: u64, values: Vec<Value>) -> heap::SchedulerPulse {
     let mut host = vm.host_context();
-    let packet = crate::host_owner::step_root_tables(&host, &Value::array(Vec::new())).unwrap();
+    let packet = crate::host_owner::step_root_tables(&host, &Value::array(values)).unwrap();
     heap::scheduler_run_with_roots(
         &mut host,
         lim,
@@ -11030,7 +10521,7 @@ fn cleanup_allocation_pulse_then_first_write() {
             let root = table_local(&mut vm, 15);
             let (_, head, tail) = chain.expect("the cancelled mark has deferred edges");
             assert!(head.is_some() && tail.is_some() && head != tail);
-            assert!(before.mark.is_none() && before.tail.is_none() && !before.committed);
+            assert!(before.mark.is_none() && before.tail.is_none() && !before.accounting.1);
             assert!(before.record.lim() > 3, "the pulse has spare budget");
             heap::with_heap(&mut vm.host_context(), |heap| {
                 let bound = heap.safepoint_work_bound();
@@ -11079,7 +10570,7 @@ fn cleanup_allocation_pulse_then_first_write() {
             let mut meter = before.meter;
             meter.scheduler_cleanup_edges += removed;
             assert_eq!(after.meter, meter, "only deferred cleanup may do work");
-            assert!(after.mark.is_none() && after.tail.is_none() && !after.committed);
+            assert!(after.mark.is_none() && after.tail.is_none() && !after.accounting.1);
             assert_eq!(after.frame, before.frame);
             assert_eq!(after.resources, before.resources + 1);
             assert_eq!(
