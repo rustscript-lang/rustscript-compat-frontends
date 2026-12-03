@@ -116,6 +116,28 @@ fn seal_gate_completion_requires_exact_marker_sequence_and_empty_return() {
 }
 
 #[test]
+fn strict_finalizer_callback_rejects_gc_step_at_plan() {
+    let source = include_str!("../fixtures/luajit/strict-userdata/finalizer-complete.lua");
+    let terminal_error = r#"error("\000\255", 0)"#;
+    let with_step = replace_requirement(
+        source,
+        terminal_error,
+        &format!("collectgarbage(\"step\")\n        {terminal_error}"),
+    );
+    let (_, callback) = with_step
+        .split_once("local function check(proxy)\n")
+        .unwrap();
+    let (body, _) = callback.split_once("\n    end\n").unwrap();
+    assert_planner_refusal(
+        &with_step,
+        body.trim_start(),
+        PlanErrorKind::UnsupportedStatement {
+            shape: "userdata callable body",
+        },
+    );
+}
+
+#[test]
 fn seal_gate_retirement_requires_exact_marker_sequence_and_empty_return() {
     let source = include_str!("../fixtures/luajit/strict-userdata/finalizer-retire.lua");
     for (from, to) in [
@@ -2141,12 +2163,7 @@ return 9.0
     assert_eq!(low_stats.collections, 1);
 }
 
-#[test]
-fn strict_pending_table_argument_survives_child_collection_and_then_retires() {
-    use super::{BuiltinOp, plan};
-    use vm::{OpCode, Value, VmStatus};
-
-    let source = "\
+const PENDING_TABLE_ARGUMENT_SOURCE: &str = "\
 local weak = {}
 local mode = {}
 mode.__mode = 'v'
@@ -2170,6 +2187,29 @@ setmetatable(rawget(weak, 1), (sweep()))
 collectgarbage('collect')
 return 41
 ";
+
+#[test]
+fn strict_pending_table_argument_rejects_child_gc_step_at_plan() {
+    let with_step = replace_requirement(
+        PENDING_TABLE_ARGUMENT_SOURCE,
+        "local function sweep()\n  collectgarbage('collect')",
+        "local function sweep()\n  collectgarbage('step')",
+    );
+    assert_planner_refusal(
+        &with_step,
+        "'step'",
+        PlanErrorKind::UnsupportedStatement {
+            shape: "collectgarbage mode",
+        },
+    );
+}
+
+#[test]
+fn strict_pending_table_argument_survives_child_collection_and_then_retires() {
+    use super::{BuiltinOp, plan};
+    use vm::{OpCode, Value, VmStatus};
+
+    let source = PENDING_TABLE_ARGUMENT_SOURCE;
     let sealed = plan::seal_source(source, &super::catalog()).expect("pending-table source seals");
     let collect_sites = sealed
         .sites()
