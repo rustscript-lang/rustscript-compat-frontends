@@ -550,6 +550,35 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_halts_with_local_table_length() {
+        for (name, source, stack) in [
+            (
+                "arithmetic",
+                "local t = {10,20}; local n = #t; n = n + 1; return n",
+                "[Float(3.0)]",
+            ),
+            (
+                "shadow",
+                "local rawlen = 99; local t = {1, 2}; local n = #t; return n",
+                "[Float(2.0)]",
+            ),
+            (
+                "empty",
+                "local t = {}; local n = #t; return n",
+                "[Float(0.0)]",
+            ),
+        ] {
+            let path = control_file(&format!("local-table-length-{name}.lua"), source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                stack,
+            );
+        }
+    }
+
+    #[test]
     fn strict_file_runner_halts_with_terminal_decimal_literal() {
         // A bare unsuffixed decimal token is the only numeric literal shape a
         // terminal return admits. Integer, fraction, exponent and leading-dot

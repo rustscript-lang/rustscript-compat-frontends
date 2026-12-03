@@ -1101,9 +1101,9 @@ pub enum ExprPlan {
         call: HostCallId,
     },
     /// One `#` over a local declared with a fresh table constructor whose
-    /// unique sequence border the draft proves, used only as the terminal
-    /// return value. The operand is a `Local`; the border is re-derived from
-    /// the statement walk rather than carried here.
+    /// unique sequence border the draft proves. Admitted as a whole local
+    /// initializer or terminal return value. The operand is a `Local`; the
+    /// border is re-derived from the statement walk rather than carried here.
     TableLength {
         span: ast::Span,
         operand: Box<ExprPlan>,
@@ -3462,6 +3462,15 @@ impl<'a, 'u> Planner<'a, 'u> {
     }
 
     fn plan_local_initializer(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        if let ast::Expr::Unary {
+            span,
+            op: ast::UnOp::Len,
+            expr: operand,
+        } = expr
+            && let Some(length) = self.plan_table_length(*span, operand)?
+        {
+            return Ok(length);
+        }
         if let Some(concat) = self.plan_concat(expr)? {
             return Ok(concat);
         }
@@ -4503,6 +4512,57 @@ impl<'a, 'u> Planner<'a, 'u> {
         })
     }
 
+    fn plan_table_length(
+        &mut self,
+        span: ast::Span,
+        operand: &ast::Expr,
+    ) -> Result<Option<ExprPlan>, PlanError> {
+        // A constructor or parenthesized operand cannot use this path.
+        if !matches!(operand, ast::Expr::Name { .. })
+            || self.length_operand_class(operand) != Some(ExprClass::Table)
+        {
+            return Ok(None);
+        }
+        let (operand, call) = self.plan_length_call(span, operand, HostOrigin::TableLength)?;
+        Ok(Some(ExprPlan::TableLength {
+            span,
+            operand,
+            call,
+        }))
+    }
+
+    fn length_operand_class(&self, operand: &ast::Expr) -> Option<ExprClass> {
+        match operand {
+            ast::Expr::String { .. } => Some(ExprClass::String),
+            ast::Expr::Name { span, .. } => self
+                .unit
+                .use_at(*span)
+                .and_then(|site| site.binding)
+                .and_then(|binding| local_expr_class(&self.bindings, binding)),
+            _ => None,
+        }
+    }
+
+    fn plan_length_call(
+        &mut self,
+        span: ast::Span,
+        operand: &ast::Expr,
+        origin: HostOrigin,
+    ) -> Result<(Box<ExprPlan>, HostCallId), PlanError> {
+        self.add_ast(span)?;
+        self.add_plan_node(span)?;
+        let operand = Box::new(self.plan_value(operand)?);
+        let target = resolve_target(
+            self.catalog,
+            self.profile,
+            RAW_LEN_HOST,
+            span,
+            diagnostic_position(self.unit, span),
+        )?;
+        let call = self.push_call(span, origin, target)?;
+        Ok((operand, call))
+    }
+
     fn plan_return_value(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
         if let ast::Expr::Unary {
             span,
@@ -4510,42 +4570,14 @@ impl<'a, 'u> Planner<'a, 'u> {
             expr: operand,
         } = expr
         {
-            let class = match operand.as_ref() {
-                ast::Expr::String { .. } => Some(ExprClass::String),
-                ast::Expr::Name { span, .. } => self
-                    .unit
-                    .use_at(*span)
-                    .and_then(|site| site.binding)
-                    .and_then(|binding| local_expr_class(&self.bindings, binding)),
-                _ => None,
-            };
-            // Only a name can carry a table here: an inline constructor and a
-            // parenthesized operand stay outside this operator, and the draft
-            // re-derives the border rather than trusting this walk.
-            let table = class == Some(ExprClass::Table)
-                && matches!(operand.as_ref(), ast::Expr::Name { .. });
-            if class != Some(ExprClass::String) && !table {
+            if let Some(length) = self.plan_table_length(*span, operand)? {
+                return Ok(length);
+            }
+            if self.length_operand_class(operand) != Some(ExprClass::String) {
                 return Err(self.unsupported_expr(operand.span(), STRING_LENGTH_OPERAND));
             }
-            self.add_ast(*span)?;
-            self.add_plan_node(*span)?;
-            let operand = Box::new(self.plan_value(operand)?);
-            let target = resolve_target(
-                self.catalog,
-                self.profile,
-                RAW_LEN_HOST,
-                *span,
-                diagnostic_position(self.unit, *span),
-            )?;
-            if table {
-                let call = self.push_call(*span, HostOrigin::TableLength, target)?;
-                return Ok(ExprPlan::TableLength {
-                    span: *span,
-                    operand,
-                    call,
-                });
-            }
-            let call = self.push_call(*span, HostOrigin::StringLength, target)?;
+            let (operand, call) =
+                self.plan_length_call(*span, operand, HostOrigin::StringLength)?;
             return Ok(ExprPlan::StringLength {
                 span: *span,
                 operand,
@@ -5998,8 +6030,8 @@ fn validate_bindings_in(
 /// Both the planning pass and the seal re-derivation call this, so the two
 /// cannot drift. The admitted initializers are the empty constructor,
 /// `newproxy(false)`, scalar literals, admitted arithmetic, and checked table
-/// reads or string concatenation. Other call results and binding aliases
-/// are not admitted here.
+/// reads, table length or string concatenation. Other call results and
+/// binding aliases are not admitted here.
 fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindPlan> {
     match value {
         ExprPlan::Call { site, .. }
@@ -6016,7 +6048,8 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
         ExprPlan::Number { .. }
         | ExprPlan::BinaryAdd { .. }
         | ExprPlan::BinarySub { .. }
-        | ExprPlan::ReadNumber { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Number)),
+        | ExprPlan::ReadNumber { .. }
+        | ExprPlan::TableLength { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Number)),
         ExprPlan::String { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::String)),
         ExprPlan::Bool { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Bool)),
         ExprPlan::Nil { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Nil)),
@@ -6027,7 +6060,6 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
         | ExprPlan::Call { .. }
         | ExprPlan::NumericLt { .. }
         | ExprPlan::StringLength { .. }
-        | ExprPlan::TableLength { .. }
         | ExprPlan::NextIsEmpty { .. } => None,
     }
 }
@@ -6045,7 +6077,6 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
         ExprPlan::NextIsEmpty { .. } => "local initializer is a call comparison",
         ExprPlan::NumericLt { .. } => "local initializer is a numeric comparison",
         ExprPlan::StringLength { .. } => STRING_LENGTH_POSITION,
-        ExprPlan::TableLength { .. } => TABLE_LENGTH_POSITION,
         ExprPlan::GlobalName { .. } => "local initializer is a global name",
         ExprPlan::UserdataLocal { .. } => "local initializer is a userdata handle",
         ExprPlan::UserdataNumberIndex { .. } => "local initializer is an index",
@@ -6057,6 +6088,7 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
         | ExprPlan::String { .. }
         | ExprPlan::Number { .. }
         | ExprPlan::ReadNumber { .. }
+        | ExprPlan::TableLength { .. }
         | ExprPlan::BinaryAdd { .. }
         | ExprPlan::BinarySub { .. }
         | ExprPlan::ConcatStrings { .. }
@@ -6455,7 +6487,8 @@ const STRING_LENGTH_OPERAND: &str =
 const STRING_LENGTH_POSITION: &str = "string length is only admitted as a terminal return value";
 const TABLE_LENGTH_OPERAND: &str =
     "table length requires a table local declared with a fresh table constructor";
-const TABLE_LENGTH_POSITION: &str = "table length is only admitted as a terminal return value";
+const TABLE_LENGTH_POSITION: &str =
+    "table length is only admitted as a local initializer or terminal return value";
 
 fn local_expr_class(bindings: &[BindingPlan], binding: BindingId) -> Option<ExprClass> {
     Some(match bindings.get(binding)?.kind {
@@ -6476,7 +6509,8 @@ fn expr_class(bindings: &[BindingPlan], expr: &ExprPlan) -> Option<ExprClass> {
         ExprPlan::Number { .. }
         | ExprPlan::BinaryAdd { .. }
         | ExprPlan::BinarySub { .. }
-        | ExprPlan::ReadNumber { .. } => Some(ExprClass::Number),
+        | ExprPlan::ReadNumber { .. }
+        | ExprPlan::TableLength { .. } => Some(ExprClass::Number),
         ExprPlan::String { .. } => Some(ExprClass::String),
         ExprPlan::Bool { .. } => Some(ExprClass::Bool),
         ExprPlan::Nil { .. } => Some(ExprClass::Nil),
@@ -6900,6 +6934,27 @@ fn validate_local_value(
     }
 }
 
+fn validate_table_length_operand(
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
+    operand: &ExprPlan,
+) -> Result<(), PlanError> {
+    validate_expr(unit, draft, operand)?;
+    // The resolver checks the use at the operand span. The declaration walk
+    // checks that the corresponding slot really holds a fresh table local.
+    if !is_table_local(&draft.bindings, operand) {
+        return Err(error(
+            unit,
+            Phase::Validate,
+            operand.span(),
+            PlanErrorKind::UnsupportedExpression {
+                shape: TABLE_LENGTH_OPERAND,
+            },
+        ));
+    }
+    Ok(())
+}
+
 fn validate_block_exprs(
     unit: &Unit<'_>,
     draft: &PlanDraft<'_>,
@@ -6937,6 +6992,10 @@ fn validate_block_exprs(
             } => {
                 validate_concat_or_expr(unit, draft, value)?;
             }
+            PlanStmt::Local {
+                value: ExprPlan::TableLength { operand, .. },
+                ..
+            } => validate_table_length_operand(unit, draft, operand)?,
             PlanStmt::Local { value, .. } => validate_local_value(unit, draft, value)?,
             PlanStmt::Assign { target, value, .. } => {
                 // The receiver first: a scalar or userdata handle faults before
@@ -7099,19 +7158,7 @@ fn validate_block_exprs(
                 .last()
                 .is_some_and(|last| std::ptr::eq(last, stmt)) =>
             {
-                validate_expr(unit, draft, operand)?;
-                // The draft's own declaration walk decides the class, so a
-                // forged operand cannot stand in for a fresh table local.
-                if !is_table_local(&draft.bindings, operand) {
-                    return Err(error(
-                        unit,
-                        Phase::Validate,
-                        operand.span(),
-                        PlanErrorKind::UnsupportedExpression {
-                            shape: TABLE_LENGTH_OPERAND,
-                        },
-                    ));
-                }
+                validate_table_length_operand(unit, draft, operand)?;
             }
             PlanStmt::Return { value, .. } => validate_concat_or_expr(unit, draft, value)?,
             PlanStmt::Do { block, .. } => validate_block_exprs(unit, draft, block)?,
@@ -8333,6 +8380,10 @@ fn mark_block_calls(
                     *span,
                 )?;
             }
+            PlanStmt::Local {
+                value: ExprPlan::TableLength { span, call, .. },
+                ..
+            } => mark_call(unit, draft, next, *call, HostOrigin::TableLength, *span)?,
             PlanStmt::Local {
                 value: ExprPlan::Call { site, span },
                 ..

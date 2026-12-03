@@ -586,20 +586,17 @@ impl Proof<'_, '_> {
         };
         // The planner and seal checked the call's identity, arity and order.
         let site = &self.draft.sites[*site as usize];
-        // A chunk whose terminal `#t` needs a unique border reads the same
-        // table through this loop bound. The bound is evaluated here, before
-        // the loop runs, so it must name that border on both runtimes. The
-        // check covers every rawlen loop in such a chunk conservatively (the
-        // chunk budget admits only one) and leaves ordinary rawlen chunks on
-        // their first-prefix reading.
-        let terminal_table_length = self
+        // If the chunk has a table-length expression, the loop's trip count
+        // must agree across runtimes: its writes can affect the proven border
+        // at a length read. Other chunks keep the first-prefix behavior.
+        let has_table_length = self
             .draft
             .calls
             .iter()
             .any(|call| call.origin == HostOrigin::TableLength);
         let length = for_limit_receiver(&self.draft.bindings, &site.args[0]).and_then(|binding| {
             let table = &state.tables[binding];
-            if terminal_table_length {
+            if has_table_length {
                 table.unique_border_for_rawlen_loop()
             } else {
                 table.exact_length()
@@ -620,6 +617,7 @@ impl Proof<'_, '_> {
             match stmt {
                 PlanStmt::Local { binding, value, .. } => {
                     self.check(value, state)?;
+                    self.check_table_length(value, state)?;
                     let string_read = self.check_rawget(value, state)?;
                     let concat = self.concat_bound(value, state)?;
                     state.bind(*binding, value);
