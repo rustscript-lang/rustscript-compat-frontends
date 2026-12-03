@@ -579,6 +579,85 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_halts_after_assigning_table_length() {
+        for (name, source, want) in [
+            (
+                "live-dense",
+                "local t = {10, 20}\nlocal n = 90\nt[3] = 30\nn = #t\nn = n + 1\nreturn n\n",
+                "[Float(4.0)]",
+            ),
+            (
+                "branch",
+                "local t = {10, 20}\nlocal n = 90\nif n < 100 then\n  n = #t\nend\nreturn n\n",
+                "[Float(2.0)]",
+            ),
+            (
+                "empty-shadow",
+                "local rawlen = 99\nlocal t = {}\nlocal n = 90\nlocal n = 80\nn = #t\nreturn n\n",
+                "[Float(0.0)]",
+            ),
+            (
+                "match-initializer",
+                "local t = {10, 20}\nlocal n = #t\nreturn n\n",
+                "[Float(2.0)]",
+            ),
+        ] {
+            let path = control_file(
+                &format!("assigned-table-length-{name}.lua"),
+                source.as_bytes(),
+            );
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                want,
+            );
+        }
+
+        for (name, source, anchor, offset, width, reason) in [
+            (
+                "hole",
+                "local t = {10, 20, 30, 40}\nt[2] = nil\nlocal n = 90\nn = #t\nreturn n\n",
+                "#t",
+                1,
+                1,
+                "a key above the border is present",
+            ),
+            (
+                "boolean-target",
+                "local t = {10, 20}\nlocal n = false\nn = #t\nreturn n\n",
+                "n = #",
+                0,
+                1,
+                "boolean local is not a number assignment target",
+            ),
+        ] {
+            let path = control_file(
+                &format!("assigned-table-length-refuse-{name}.lua"),
+                source.as_bytes(),
+            );
+            let result = run_cli(|command| {
+                command.arg(path);
+            });
+            assert_eq!(result.status.code(), Some(1), "{name}: {}", result.stderr);
+            assert!(result.stdout.is_empty(), "{name}: {}", result.stdout);
+            let start = source.find(anchor).unwrap() + offset;
+            let end = start + width;
+            let span = format!("Plan refusal at bytes {start}..{end}");
+            assert!(
+                result.stderr.contains(&span),
+                "{name}: expected {span}: {}",
+                result.stderr
+            );
+            assert!(
+                result.stderr.contains(reason),
+                "{name}: expected {reason}: {}",
+                result.stderr
+            );
+        }
+    }
+
+    #[test]
     fn strict_file_runner_halts_after_saving_gc_count() {
         // The weak controls match the locked LuaJIT baseline byte for byte.
         // The delta cases use a local because strict returns do not admit arithmetic.

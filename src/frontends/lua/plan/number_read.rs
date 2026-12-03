@@ -639,6 +639,7 @@ impl Proof<'_, '_> {
                     ..
                 } => {
                     self.check(value, state)?;
+                    self.check_table_length(value, state)?;
                     state.bind(*binding, value);
                     if let Some((counter, n)) = &mut state.counter
                         && binding == counter
