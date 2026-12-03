@@ -16,15 +16,9 @@ pub struct Observer {
     /// in the given order. Selector 6 is allocations-since-GC, 5 collections,
     /// 0 live nodes, 12 active roots; see `src/javascript/heap.rs`.
     pub extra_selectors: Vec<i64>,
-    /// Abort through the real builtin `assert` as soon as the real
-    /// `__compat_es5_node_begin` helper is entered for this node kind. Node
-    /// begin is observed at helper entry, before its guards and before any
-    /// collection, so this sees a reservation *attempt* rather than a
-    /// post-collection live count. The control arm proves the trigger fires;
-    /// the same trigger over a throwing source proves that kind is never
-    /// reserved after an abrupt completion, even transiently, because entry
-    /// itself would abort.
-    pub fail_on_kind: Option<i64>,
+    /// Abort with the Core assertion immediately before the unique source
+    /// `node_begin` call at (line, kind), excluding realm bootstrap and helpers.
+    pub fail_on_allocation: Option<(u32, i64)>,
     /// Test-only lifetime proof: push `OBSERVE_ROW_STATE` (13) and
     /// `OBSERVE_ROW_GENERATION` (14) for the named script binding's own
     /// `ref_slot`, plus that `ref_slot`/`generation` pair as plain tail
@@ -158,6 +152,114 @@ fn assert(e: Expr) -> Stmt {
     Stmt::Expr {
         expr: call(B::Assert.call_index(), vec![e]),
         line: 1,
+    }
+}
+
+fn trap_allocation(ir: &mut FrontendIr, line: u32, kind: i64) -> Result<(), ParseError> {
+    let begin = helper(ir, "__compat_es5_node_begin")?;
+    let mut sites = AllocationTrap {
+        begin,
+        line,
+        kind,
+        hits: 0,
+    };
+    sites.statements(&mut ir.stmts);
+    for decl in ir
+        .functions
+        .iter()
+        .filter(|f| f.name.starts_with("__compat_es5_fn_"))
+    {
+        let body = ir
+            .function_impls
+            .get_mut(&decl.index)
+            .ok_or_else(|| error("source function body"))?;
+        sites.statements(&mut body.body_stmts);
+        sites.expression(&mut body.body_expr);
+    }
+    if sites.hits != 1 {
+        return Err(error(&format!(
+            "allocation probe requires one source node_begin at line {line} for kind {kind}, found {}",
+            sites.hits
+        )));
+    }
+    Ok(())
+}
+
+struct AllocationTrap {
+    begin: u16,
+    line: u32,
+    kind: i64,
+    hits: usize,
+}
+
+impl AllocationTrap {
+    fn statements(&mut self, stmts: &mut Vec<Stmt>) {
+        let mut index = 0;
+        while index < stmts.len() {
+            match &mut stmts[index] {
+                Stmt::Let {
+                    line,
+                    expr: Expr::Call(target, _, args, _, _),
+                    ..
+                } if *line == self.line
+                    && *target == self.begin
+                    && matches!(args.as_slice(), [Expr::Var(_), Expr::Int(_), Expr::Int(kind)] if *kind == self.kind) =>
+                {
+                    stmts.insert(index, assert(Expr::Bool(false)));
+                    self.hits += 1;
+                    index += 1;
+                }
+                Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Expr { expr, .. } => {
+                    self.expression(expr);
+                }
+                Stmt::IfElse {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    self.expression(condition);
+                    self.statements(then_branch);
+                    self.statements(else_branch);
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+
+    fn expression(&mut self, expr: &mut Expr) {
+        match expr {
+            Expr::Block { stmts, expr } => {
+                self.statements(stmts);
+                self.expression(expr);
+            }
+            Expr::IfElse {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                self.expression(condition);
+                self.expression(then_expr);
+                self.expression(else_expr);
+            }
+            Expr::ResultMatch {
+                value,
+                ok_expr,
+                err_expr,
+                ..
+            } => {
+                self.expression(value);
+                self.expression(ok_expr);
+                self.expression(err_expr);
+            }
+            Expr::Call(_, _, args, _, _) => {
+                for arg in args {
+                    self.expression(arg);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1411,36 +1513,8 @@ impl SourcePlugin for Observer {
                 },
             );
         }
-        if let Some(kind) = self.fail_on_kind {
-            // Trigger on entry to the real reservation helper for one node
-            // kind, before its guards and before any collection. Entry is the
-            // earliest possible observation of an allocation attempt, so this
-            // sees a transient reservation that a post-GC live count hides.
-            let begin = helper(&ir, "__compat_es5_node_begin")?;
-            let param_kind = ir
-                .function_impls
-                .get(&begin)
-                .ok_or_else(|| error("node begin"))?
-                .param_slots
-                .get(2)
-                .copied()
-                .ok_or_else(|| error("node begin arity"))?;
-            let body = ir
-                .function_impls
-                .get_mut(&begin)
-                .ok_or_else(|| error("node begin"))?;
-            body.body_stmts.insert(
-                0,
-                Stmt::IfElse {
-                    condition: Expr::Eq(Box::new(Expr::Var(param_kind)), Box::new(Expr::Int(kind))),
-                    then_branch: vec![Stmt::Expr {
-                        expr: call(B::Assert.call_index(), vec![Expr::Bool(false)]),
-                        line: 1,
-                    }],
-                    else_branch: Vec::new(),
-                    line: 1,
-                },
-            );
+        if let Some((line, kind)) = self.fail_on_allocation {
+            trap_allocation(&mut ir, line, kind)?;
         }
         if self.drop_saved_roots {
             apply_drop_saved_roots(&mut ir)?;

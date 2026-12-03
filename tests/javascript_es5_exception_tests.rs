@@ -1213,72 +1213,44 @@ fn script_try_catches_callee_throw_seven() {
     );
 }
 
-/// Control for the allocation-attempt probes: a plain object literal in the
-/// same admitted profile really does enter the real `__compat_es5_node_begin`
-/// helper with the OBJECT kind, and the heap records the allocation. Without
-/// this arm the absence assertions below would be vacuous.
+/// Control for each reservation kind: the literal on line 2 runs only after
+/// the bootstrap and has a single source reservation of each kind.
 #[test]
 fn node_begin_entry_trigger_fires_for_real_object_literal() {
-    let control = run_observed(
-        "function caller(){'use strict';var o={a:1,b:2};return o.a;}caller();",
-        observer::Observer {
-            fail_on_kind: Some(KIND_OBJECT),
-            ..Default::default()
-        },
-    );
+    const SOURCE: &str = "function caller(){'use strict';\nvar o={a:1};\nreturn o.a;}caller();";
+    assert_number(&run_halted(SOURCE), 1.0);
+    for kind in [KIND_STRING, KIND_OBJECT] {
+        assert_host_assertion(&run_observed(SOURCE, allocation_trap(2, kind)));
+    }
+}
+
+fn allocation_trap(line: u32, kind: i64) -> observer::Observer {
+    observer::Observer {
+        fail_on_allocation: Some((line, kind)),
+        ..Default::default()
+    }
+}
+
+fn assert_host_assertion(observed: &Observed) {
     assert!(
-        control.refusal_text().contains("assertion failed"),
-        "control must abort on entry to the real object reservation, got {}",
-        control.refusal_text()
-    );
-    // Object literals also reserve their key strings through the same helper,
-    // so a STRING trigger is an independent non-vacuity check that must not
-    // fire on a source with no string nodes.
-    let strings = run_observed(
-        "function caller(){'use strict';var o={a:1,b:2};return o.a;}caller();",
-        observer::Observer {
-            fail_on_kind: Some(KIND_STRING),
-            ..Default::default()
-        },
-    );
-    assert!(
-        strings.refusal_text().contains("assertion failed"),
-        "control must abort on entry to a real key-string reservation, got {}",
-        strings.refusal_text()
+        matches!(&observed.status, Err(vm::VmError::HostError(message)) if message == "assertion failed"),
+        "expected Core Assert, got {:?}",
+        observed.status
     );
 }
 
 /// Matched pair over IDENTICAL object-literal bytes. The only difference is
 /// whether the property-value callee throws, so the key set, property count and
-/// literal shape are the same in both arms. `__compat_es5_node_begin` is
-/// triggered at helper entry — the reservation attempt itself, before its own
-/// guards and before any collection — so this rules out an allocation that a
-/// post-collection live count would hide.
+/// literal shape are the same in both arms. Trap the literal's reservation
+/// call, before its guards or a collection could hide a transient allocation.
 #[test]
 fn object_literal_after_throwing_property_never_reserves_object() {
-    const NORMAL: &str = "function caller(){'use strict';function f(){'use strict';return 7;}var x=1;try{var o={a:f(),b:(x=2)};}catch(e){return x;}return 0;}caller();";
+    let throwing = OBJECT_AFTER_THROW.replace("try{var o", "try{\nvar o");
+    let normal = throwing.replace("throw 7", "return 7");
     // The normal arm proves the trigger reaches this exact literal's own
     // OBJECT reservation; otherwise the throwing arm's silence proves nothing.
-    let normal = run_observed(
-        NORMAL,
-        observer::Observer {
-            fail_on_kind: Some(KIND_OBJECT),
-            ..Default::default()
-        },
-    );
-    assert!(
-        normal.refusal_text().contains("assertion failed"),
-        "normal arm must abort on the literal's real object reservation, got {}",
-        normal.refusal_text()
-    );
-    let throwing = run_observed(
-        OBJECT_AFTER_THROW,
-        observer::Observer {
-            fail_on_kind: Some(KIND_OBJECT),
-            ..Default::default()
-        },
-    )
-    .halted();
+    assert_host_assertion(&run_observed(&normal, allocation_trap(2, KIND_OBJECT)));
+    let throwing = run_observed(&throwing, allocation_trap(2, KIND_OBJECT)).halted();
     assert_eq!(
         throwing.last().and_then(boxed_number),
         Some(1.0),
@@ -1549,56 +1521,34 @@ fn finally_replacement_drops_old_payload_and_keeps_new_one() {
     );
 }
 
-/// Real representation/assertion fatal produced by the source itself inside a
-/// protected region: an own-property miss on a plain object reaches the real
-/// `__compat_ref_get` deferred capability guard, which aborts with the builtin
-/// `assertion failed` host error. The phase marker written immediately before
-/// the fatal proves the source really reached that point inside the Try, and
-/// the catch marker stays untouched because the handler never ran.
+/// A real Core Assert at a source allocation site inside Try aborts the VM
+/// before either the next statement or the guest catch runs.
 #[test]
 fn real_assertion_fatal_inside_try_is_not_caught() {
-    // `phase` is written right before the fatal; `x` is only written by the
-    // handler. Both are script bindings, read back from the live VM state.
+    // A missing property is ordinary guest Undefined even inside Try.
+    let missing = run_halted("var o={a:1};var q=1;try{q=o.zzz;}catch(e){q=2;}q;");
+    assert_eq!(field(&missing, "tag"), Value::Int(0), "{missing:?}");
+
     const SOURCE: &str =
-        "var o={a:1};var x=0;var phase=0;try{phase=5;var q=o.zzz;x=1;}catch(e){x=2;}";
-    let observed = run_observed(
-        SOURCE,
-        observer::Observer {
-            reads: vec!["phase".to_owned(), "x".to_owned()],
-            ..Default::default()
-        },
-    );
-    let text = observed.refusal_text();
-    eprintln!("P6B_FATAL assertion arm: {text}");
-    assert!(
-        text.contains("assertion failed"),
-        "real capability guard must abort the VM, got {text}"
-    );
+        "var x=0;var phase=0;try{phase=907.5;\nvar q={a:1};\nx=908.5;}catch(e){x=909.5;}x;";
+    assert_number(&run_halted(SOURCE), 908.5);
+    let mut probe = allocation_trap(2, KIND_OBJECT);
+    probe.reads = vec!["phase".to_owned(), "x".to_owned()];
+    let observed = run_observed(SOURCE, probe);
+    assert_host_assertion(&observed);
     let locals: Vec<f64> = observed.locals.iter().filter_map(boxed_number).collect();
-    eprintln!("P6B_FATAL assertion arm locals: {locals:?}");
     assert!(
-        locals.contains(&5.0),
-        "phase 5 must have been written inside the Try before the fatal, locals: {locals:?}"
+        locals.contains(&907.5),
+        "phase marker must be written inside Try before the fatal: {locals:?}"
     );
     assert!(
-        !locals.contains(&2.0),
-        "catch handler must not run for a real fatal, locals: {locals:?}"
+        !locals.contains(&908.5) && !locals.contains(&909.5),
+        "neither the next statement nor catch may run for a host fatal: {locals:?}"
     );
     // Positive control on the same shape: an actual guest throw IS caught and
     // does write the handler marker, so the arm above is not vacuous.
-    let control = run_observed(
-        "var x=0;var phase=0;try{phase=5;throw 7;}catch(e){x=2;}",
-        observer::Observer {
-            reads: vec!["x".to_owned()],
-            ..Default::default()
-        },
-    )
-    .halted();
-    let control_locals: Vec<f64> = control.iter().filter_map(boxed_number).collect();
-    assert!(
-        control_locals.contains(&2.0),
-        "guest throw control must run the handler, stack: {control:?}"
-    );
+    let control = SOURCE.replace("var q={a:1};", "throw 7;");
+    assert_number(&run_halted(&control), 909.5);
 }
 
 /// Real quota fatal inside a protected region. The source is a genuine script
@@ -2009,117 +1959,31 @@ fn p6b_if_condition_throw_skips_both_branches() {
 /// no OBJECT reservation attempt after the abrupt prefix.
 #[test]
 fn p6b_logical_or_skips_object_allocation_after_throw() {
-    const NORMAL: &str = "function caller(){'use strict';function f(){'use strict';return 0;}try{var o=f()||{a:1};return o.a;}catch(e){return 7;}return 0;}caller();";
-    let normal = run_observed(
-        NORMAL,
-        observer::Observer {
-            fail_on_kind: Some(KIND_OBJECT),
-            ..Default::default()
-        },
-    );
-    assert!(
-        normal.refusal_text().contains("assertion failed"),
-        "normal || arm must abort on the right object reservation, got {}",
-        normal.refusal_text()
-    );
-    const THROWING: &str = "function caller(){'use strict';function f(){'use strict';throw 7;}try{var o=f()||{a:1};return 0;}catch(e){return 1;}return 0;}caller();";
-    let throwing = run_observed(
-        THROWING,
-        observer::Observer {
-            fail_on_kind: Some(KIND_OBJECT),
-            ..Default::default()
-        },
-    )
-    .halted();
-    assert_eq!(
-        throwing.last().and_then(boxed_number),
-        Some(1.0),
-        "throwing || arm must halt with catch 1 and no right allocation, stack: {throwing:?}"
-    );
-    // Precise key-attempt observation: the right literal's UTF-16 key must
-    // never be reserved after the abrupt prefix.
-    let normal_key = run_observed(
-        NORMAL,
-        observer::Observer {
-            fail_on_kind: Some(KIND_STRING),
-            ..Default::default()
-        },
-    );
-    assert!(
-        normal_key.refusal_text().contains("assertion failed"),
-        "normal || arm must abort on the right key reservation, got {}",
-        normal_key.refusal_text()
-    );
-    let throwing_key = run_observed(
-        THROWING,
-        observer::Observer {
-            fail_on_kind: Some(KIND_STRING),
-            ..Default::default()
-        },
-    )
-    .halted();
-    assert_eq!(
-        throwing_key.last().and_then(boxed_number),
-        Some(1.0),
-        "throwing || arm must halt with catch 1 and no right key reservation, stack: {throwing_key:?}"
-    );
+    const THROWING: &str = "function caller(){'use strict';function f(){'use strict';throw 7;}try{\nvar o=f()||{a:1};\nreturn 0;}catch(e){return 1;}}caller();";
+    let normal = THROWING.replace("throw 7", "return 0");
+    assert_rhs_reservation_barrier(&normal, THROWING);
 }
 
 /// Throwing left of === must not evaluate the right object literal.
 #[test]
 fn p6b_strict_equal_skips_object_allocation_after_throw() {
-    const NORMAL: &str = "function caller(){'use strict';function f(){'use strict';return 7;}try{var r=(f()==={a:1});return 1;}catch(e){return 7;}return 0;}caller();";
-    let normal = run_observed(
-        NORMAL,
-        observer::Observer {
-            fail_on_kind: Some(KIND_OBJECT),
-            ..Default::default()
-        },
-    );
-    assert!(
-        normal.refusal_text().contains("assertion failed"),
-        "normal === arm must abort on the right object reservation, got {}",
-        normal.refusal_text()
-    );
-    const THROWING: &str = "function caller(){'use strict';function f(){'use strict';throw 7;}try{var r=(f()==={a:1});return 0;}catch(e){return 1;}return 0;}caller();";
-    let throwing = run_observed(
-        THROWING,
-        observer::Observer {
-            fail_on_kind: Some(KIND_OBJECT),
-            ..Default::default()
-        },
-    )
-    .halted();
-    assert_eq!(
-        throwing.last().and_then(boxed_number),
-        Some(1.0),
-        "throwing === arm must halt with catch 1 and no right allocation, stack: {throwing:?}"
-    );
-    let normal_key = run_observed(
-        NORMAL,
-        observer::Observer {
-            fail_on_kind: Some(KIND_STRING),
-            ..Default::default()
-        },
-    );
-    assert!(
-        normal_key.refusal_text().contains("assertion failed"),
-        "normal === arm must abort on the right key reservation, got {}",
-        normal_key.refusal_text()
-    );
-    let throwing_key = run_observed(
-        THROWING,
-        observer::Observer {
-            fail_on_kind: Some(KIND_STRING),
-            ..Default::default()
-        },
-    )
-    .halted();
-    assert_eq!(
-        throwing_key.last().and_then(boxed_number),
-        Some(1.0),
-        "throwing === arm must halt with catch 1 and no right key reservation, stack: {throwing_key:?}"
-    );
+    const THROWING: &str = "function caller(){'use strict';function f(){'use strict';throw 7;}try{\nvar r=(f()==={a:1});\nreturn 0;}catch(e){return 1;}}caller();";
+    let normal = THROWING.replace("throw 7", "return 7");
+    assert_rhs_reservation_barrier(&normal, THROWING);
+}
+
+fn assert_rhs_reservation_barrier(normal: &str, throwing: &str) {
+    assert_number(&run_halted(normal), 0.0);
+    // Each trap is independent: a key-only reservation must also be seen.
+    for kind in [KIND_OBJECT, KIND_STRING] {
+        assert_host_assertion(&run_observed(normal, allocation_trap(2, kind)));
+        let stack = run_observed(throwing, allocation_trap(2, kind)).halted();
+        assert_eq!(
+            stack.last().and_then(boxed_number),
+            Some(1.0),
+            "catch must return 1 without reserving kind {kind}: {stack:?}"
+        );
+    }
 }
 
 /// P6B-PENDING-RELEASE probe: thrown payload must survive forced GC while
@@ -2275,50 +2139,37 @@ fn compile_outcome(source: &str, with_catalog: bool) -> Result<(), String> {
         .map_err(|error| format!("{error:?}"))
 }
 
-/// Readiness controls for the uniform producer/consumer rule. The rule is a
-/// conjunction: a Script-level call AND an explicit Throw anywhere. Neither
-/// half alone may add the callee adapter, and the one explicitly approved
-/// conservative case (an unused throwing definition beside an unrelated
-/// nonthrowing Script call) requires the existing checked catalog while its
-/// runtime completion stays Normal. No throw is executed or claimed here.
+/// Script member access and calls may throw at runtime, so they require the
+/// checked throw adapter even without a source Throw in the Script.
 #[test]
 fn p6b_uniform_readiness_producer_consumer_controls() {
-    // Accepted non-Throw programs keep their old catalog-free compilation.
-    for source in [
+    const SCALAR: &str = "var x=1;x;";
+    compile_outcome(SCALAR, false).expect("scalar Script needs no throw adapter");
+    // A deferred Throw belongs to its own activation and does not by itself
+    // provision the Script's throw channel.
+    const DEFERRED: &str = "function g(){'use strict';throw 7;}var x=1;x;";
+    compile_outcome(DEFERRED, false).expect("unused function body needs no Script adapter");
+
+    let requires_adapter = [
         "var o={a:1};o.a;",
         "function f(c){'use strict';return c;}f(1);",
-    ] {
-        compile_outcome(source, false).unwrap_or_else(|text| {
-            panic!("accepted non-Throw source needs no catalog: {source}\n{text}")
-        });
-        compile_outcome(source, true).unwrap_or_else(|text| {
-            panic!("accepted non-Throw source must compile: {source}\n{text}")
-        });
+        "function g(){'use strict';throw 7;}function h(){'use strict';return 1;}h();",
+    ];
+    for source in requires_adapter {
+        let refused = compile_outcome(source, false)
+            .expect_err("a potentially throwing Script needs the checked catalog");
+        assert!(
+            refused.contains("requires the exact typescript::throw_error(message: string): null host catalog entry"),
+            "{source}: expected the exact adapter diagnostic, got {refused}"
+        );
+        assert!(
+            !refused.contains("ReferenceError") && !refused.contains("TypeError"),
+            "{source}: an adapter prerequisite is not a guest exception: {refused}"
+        );
     }
-    // An unused throwing definition with no Script call needs no callee
-    // adapter, so it keeps compiling without the catalog.
-    compile_outcome("function g(){'use strict';throw 7;}var x=1;x;", false)
-        .expect("an unused throwing definition with no Script call needs no callee adapter");
-    // A Script-level call with no Throw anywhere also needs no callee adapter.
-    compile_outcome("function h(){'use strict';return 1;}h();", false)
-        .expect("a nonthrowing program needs no callee adapter");
-    // Approved conservative tradeoff: unused throwing definition plus an
-    // unrelated nonthrowing Script call. Without the catalog the existing
-    // exact diagnostic refuses; with it the program compiles and its runtime
-    // completion remains Normal because nothing throws.
-    const MIXED: &str =
-        "function g(){'use strict';throw 7;}function h(){'use strict';return 1;}h();";
-    let refused = compile_outcome(MIXED, false)
-        .expect_err("the mixed shape conservatively requires the checked catalog");
-    assert!(
-        refused.contains("typescript::throw_error"),
-        "the refusal must be the existing exact catalog diagnostic, got {refused}"
-    );
-    assert!(
-        !refused.contains("ReferenceError") && !refused.contains("TypeError"),
-        "the conservative prerequisite must not be labelled as a JS exception: {refused}"
-    );
-    assert_number(&run_halted(MIXED), 1.0);
+    for source in requires_adapter {
+        assert_number(&run_halted(source), 1.0);
+    }
 }
 
 /// Row-state constant from `src/javascript/heap.rs`: 2 == ACTIVE.
