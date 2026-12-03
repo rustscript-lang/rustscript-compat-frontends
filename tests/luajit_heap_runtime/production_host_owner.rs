@@ -8310,7 +8310,7 @@ fn saved_tail_releases(vm: &mut Vm, table: TableRef) -> bool {
 
 fn packet_admitted(vm: &mut Vm, tables: &[TableRef]) -> Result<(), HeapError> {
     let mut host = vm.host_context();
-    heap::collect_packet_admission(&mut host, tables.len(), tables)
+    heap::collect_packet_admission(&mut host, tables)
 }
 
 fn resume_tail(vm: &mut Vm, budget: u64) -> heap::PublishedResume {
@@ -9380,6 +9380,112 @@ fn scheduler_late_allocation_inside_a_parked_collect() {
         host.borrow_resource_with_key::<LuaTableResource>(unrooted_token, &key)
             .is_err()
     );
+}
+
+/// Pause at the real Collect import after a short, bound step. The late
+/// graph was issued after that step and is reachable only via this packet.
+fn paused_collect_over_mark(packet: &[u8]) -> Vm {
+    let mut code = Code::default();
+    for local in 0..16u8 {
+        code.table(local);
+    }
+    for local in 0..15u8 {
+        code.table_edge(local, Value::string("next"), local + 1);
+    }
+    let step = code.step(Value::Float(0.0), &[0]);
+    code.ignore();
+    for local in 16..19u8 {
+        code.table(local);
+    }
+    code.table_edge(16, Value::string("child"), 17);
+    code.roots(packet);
+    let collect = code.call_ips.len();
+    code.host(COLLECT);
+    code.ignore();
+    let collect_ip = code.call_ips[collect];
+    let (step_fuel, step_ip) = (code.call_instructions[step], code.call_ips[step]);
+    let mut vm = pause_before_final_call(code.program(true), step_fuel, step_ip);
+    gc_apply(&mut vm, "setstepmul", 2.0);
+    let head = table_local(&mut vm, 0);
+    root_graph(&mut vm, &[head], 1);
+    advance_to_fuel_ip(&mut vm, collect_ip);
+    let state = step_snapshot(&mut vm);
+    let mark = state.mark.expect("the bound step parks a mark");
+    assert_eq!(mark.phase, "gray", "the root write barrier is open");
+    assert!(mark.pending && state.committed);
+    assert_eq!(state.tail, None);
+    assert_eq!(state.stats.collections, 0);
+    assert_eq!(state.stats.root_slots, 1);
+    vm
+}
+
+#[test]
+fn scheduler_full_collect_installs_packet_only_for_the_fresh_round() {
+    let mut vm = paused_collect_over_mark(&[16]);
+    let root = table_local(&mut vm, 16);
+    let child = table_local(&mut vm, 17);
+    let orphan = table_local(&mut vm, 18);
+    let before = step_snapshot(&mut vm);
+
+    vm.set_fuel(1_000);
+    assert_eq!(
+        vm.run().expect("the real Collect succeeds"),
+        VmStatus::Halted
+    );
+
+    let after = step_snapshot(&mut vm);
+    assert_eq!(after.stats.collections, before.stats.collections + 1);
+    assert_eq!(after.meter.mark_passes, before.meter.mark_passes + 1);
+    assert_eq!(after.mark, None);
+    assert_eq!(after.tail, None);
+    assert!(!after.committed);
+    assert_eq!(after.frame, before.frame);
+    assert_eq!(after.stats.root_slots, before.stats.root_slots);
+    assert_eq!(table_local(&mut vm, 16), root);
+    let retained_child = named_value(&mut vm, 16, "child");
+    assert_eq!(table_of_value(&mut vm, &retained_child), child);
+    assert!(!table_alive(&mut vm, orphan));
+    assert_eq!(after.resources + 1, before.resources);
+    assert_eq!(
+        after.meter.parked_root_writes, before.meter.parked_root_writes,
+        "the Collect packet must not write roots into the abandoned mark"
+    );
+}
+
+#[test]
+fn scheduler_full_collect_bad_packet_keeps_the_saved_mark() {
+    for (packet, full, error) in [
+        (&[16, 16][..], false, "duplicate root in collection"),
+        (&[16][..], true, "root capacity"),
+    ] {
+        let mut vm = paused_collect_over_mark(packet);
+        if full {
+            // Fill the remaining quota after Step has admitted its own packet.
+            heap::with_heap(&mut vm.host_context(), |heap| {
+                heap.enter_roots(crate::host_owner::ROOT_LIMIT - 1)
+            })
+            .expect("reserve the remaining root slots before Collect");
+        }
+        let tables = [16, 17, 18].map(|local| table_local(&mut vm, local));
+        let before = step_snapshot(&mut vm);
+        let gray = |vm: &mut Vm| {
+            heap::with_heap(&mut vm.host_context(), |heap| {
+                Ok(heap.saved_mark_gray_snapshot())
+            })
+            .expect("saved Gray queue")
+        };
+        let queue = gray(&mut vm);
+
+        vm.set_fuel(1_000);
+        assert_host_error(&mut vm, error);
+
+        assert_eq!(step_snapshot(&mut vm), before, "refusal for {error}");
+        assert_eq!(gray(&mut vm), queue);
+        assert_eq!(
+            [16, 17, 18].map(|local| table_local(&mut vm, local)),
+            tables
+        );
+    }
 }
 
 #[test]
