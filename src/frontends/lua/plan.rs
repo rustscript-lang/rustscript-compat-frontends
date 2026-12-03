@@ -3846,12 +3846,11 @@ impl<'a, 'u> Planner<'a, 'u> {
         })
     }
 
-    /// Plan a rebinding of a number local from a decimal number literal or a
-    /// single `+` or `-` over number operands.
+    /// Plan a number-to-number store. The RHS may be a decimal number literal,
+    /// a supported numeric read, a single `+` or `-` over number operands, or
+    /// a direct length read of a proven table local.
     ///
-    /// The subset admits only a number-to-number store: the target binding must
-    /// be a `ScalarLocal(Number)` and the value must be a number, which here
-    /// means a decimal literal, addition, or subtraction. Each target class
+    /// The target binding must be a `ScalarLocal(Number)`. Each target class
     /// other than number is named in the refusal, because a table, userdata,
     /// string, boolean or nil local is a distinct declared kind and the
     /// diagnostic should say which one was seen.
@@ -3904,7 +3903,15 @@ impl<'a, 'u> Planner<'a, 'u> {
                 ));
             }
         }
-        let value = if let Some(read) = self.plan_number_read(rhs)? {
+        let value = if let ast::Expr::Unary {
+            span,
+            op: ast::UnOp::Len,
+            expr: operand,
+        } = rhs
+            && let Some(length) = self.plan_table_length(*span, operand)?
+        {
+            length
+        } else if let Some(read) = self.plan_number_read(rhs)? {
             read
         } else {
             if let Some(shape) = self.set_local_value_refusal(rhs) {
@@ -6487,8 +6494,7 @@ const STRING_LENGTH_OPERAND: &str =
 const STRING_LENGTH_POSITION: &str = "string length is only admitted as a terminal return value";
 const TABLE_LENGTH_OPERAND: &str =
     "table length requires a table local declared with a fresh table constructor";
-const TABLE_LENGTH_POSITION: &str =
-    "table length is only admitted as a local initializer or terminal return value";
+const TABLE_LENGTH_POSITION: &str = "table length is only admitted as a local initializer, number local assignment value, or terminal return value";
 
 fn local_expr_class(bindings: &[BindingPlan], binding: BindingId) -> Option<ExprClass> {
     Some(match bindings.get(binding)?.kind {
@@ -7108,6 +7114,33 @@ fn validate_block_exprs(
                             shape: "name local is not a number scalar",
                         },
                     ));
+                }
+                if let ExprPlan::TableLength { operand, .. } = value {
+                    let span = target.span();
+                    if !unit
+                        .use_at(span)
+                        .is_some_and(|site| site.binding == Some(*binding) && site.function_id == 0)
+                        || !binding_visible_at(unit, *binding, span.start)?
+                    {
+                        return Err(error(
+                            unit,
+                            Phase::Validate,
+                            span,
+                            PlanErrorKind::ForeignBinding { binding: *binding },
+                        ));
+                    }
+                    if unit.resolution().bindings[*binding].kind == resolve::BindingKind::ForIndex {
+                        return Err(error(
+                            unit,
+                            Phase::Validate,
+                            span,
+                            PlanErrorKind::UnsupportedTarget {
+                                shape: "numeric for index is read-only",
+                            },
+                        ));
+                    }
+                    validate_table_length_operand(unit, draft, operand)?;
+                    continue;
                 }
                 if !matches!(
                     value,
@@ -8381,6 +8414,10 @@ fn mark_block_calls(
                 )?;
             }
             PlanStmt::Local {
+                value: ExprPlan::TableLength { span, call, .. },
+                ..
+            }
+            | PlanStmt::SetLocal {
                 value: ExprPlan::TableLength { span, call, .. },
                 ..
             } => mark_call(unit, draft, next, *call, HostOrigin::TableLength, *span)?,
