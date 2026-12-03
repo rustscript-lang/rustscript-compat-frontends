@@ -2047,8 +2047,8 @@ return 9.0
             host.scope_state::<LuaHeap>()
                 .expect("owner heap")
                 .safepoint_committed(),
-            0,
-            "the served pulse clears the one-allocation window"
+            1,
+            "pre-Roots work leaves the allocation pending"
         );
         assert!(
             !crate::heap::table_marked(&host, result),
