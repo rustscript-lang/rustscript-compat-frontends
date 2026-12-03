@@ -663,6 +663,13 @@ fn install_runtime(host: &mut HostContext<'_>, collection: Collection) -> Result
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) fn set_collection_for_test(host: &mut HostContext<'_>, collection: Collection) {
+    host.scope_state_mut::<RuntimeState>()
+        .expect("installed runtime")
+        .collection = collection;
+}
+
 fn runtime_collection(host: &mut HostContext<'_>) -> Result<Collection, VmError> {
     if let Some(state) = host.scope_state::<RuntimeState>() {
         checked_heap(host)?;
@@ -675,13 +682,39 @@ fn runtime_collection(host: &mut HostContext<'_>) -> Result<Collection, VmError>
     Ok(collection)
 }
 
+/// The tuple field stays private to this owner; plain host slices do not
+/// carry the authority of the bound packed packet, even at width zero.
+pub(super) struct ValidatedPacket(Vec<TableRef>);
+
+#[derive(Clone, Copy)]
+pub(super) enum SchedulerRoots<'a> {
+    Missing(&'a [TableRef]),
+    Exact(&'a ValidatedPacket),
+}
+
+impl<'a> SchedulerRoots<'a> {
+    pub(super) fn tables(self) -> &'a [TableRef] {
+        match self {
+            Self::Missing(tables) => tables,
+            Self::Exact(packet) => &packet.0,
+        }
+    }
+
+    pub(super) fn require_exact(self) -> Result<(), HeapError> {
+        match self {
+            Self::Exact(_) => Ok(()),
+            Self::Missing(_) => Err(HeapError::MarkDenied),
+        }
+    }
+}
+
 /// Decodes the compiler-owned packed root packet for the safepoint import.
 /// Each entry must be a live issued table and the packet admits no duplicate
 /// identity. It performs no heap write and no collection.
 fn allocation_safepoint_roots(
     host: &mut HostContext<'_>,
     roots: &Value,
-) -> Result<Vec<TableRef>, VmError> {
+) -> Result<ValidatedPacket, VmError> {
     let Value::Array(values) = roots else {
         return Err(fault("allocation safepoint requires a packed root set"));
     };
@@ -701,7 +734,7 @@ fn allocation_safepoint_roots(
         }
         tables.push(table);
     }
-    Ok(tables)
+    Ok(ValidatedPacket(tables))
 }
 
 #[derive(Clone, Copy)]
@@ -978,20 +1011,14 @@ impl HostOwnedFunction for Adapter {
             // ordinary entry bootstraps it before any heap is inspected.
             let _ = runtime_collection(&mut host)?;
             let tables = step_root_tables(&host, roots)?;
-            let value = collectgarbage_option(
-                &mut host,
-                Some(&Value::string("step")),
-                Some(data),
-                &tables,
-            )?;
+            let value = collectgarbage_step(&mut host, Some(data), SchedulerRoots::Exact(&tables))?;
             return Ok(CallOutcome::Return(CallReturn::one(value)));
         }
         if let (Op::GcStepAbsent, [roots]) = (self.op, args.as_slice()) {
             let mut host = vm.host_context();
             let _ = runtime_collection(&mut host)?;
             let tables = step_root_tables(&host, roots)?;
-            let value =
-                collectgarbage_option(&mut host, Some(&Value::string("step")), None, &tables)?;
+            let value = collectgarbage_step(&mut host, None, SchedulerRoots::Exact(&tables))?;
             return Ok(CallOutcome::Return(CallReturn::one(value)));
         }
         if let (Op::Collect, [roots]) = (self.op, args.as_slice()) {
@@ -1055,7 +1082,8 @@ impl HostOwnedFunction for Adapter {
             let value = if matches!(collection, Collection::Disabled) {
                 heap::publish_guest(&mut host).map_err(heap_fault)?
             } else {
-                heap::publish_at_allocation_safepoint(&mut host, &tables).map_err(heap_fault)?
+                heap::publish_with_safepoint_roots(&mut host, SchedulerRoots::Exact(&tables))
+                    .map_err(heap_fault)?
             };
             return Ok(CallOutcome::Return(CallReturn::one(value)));
         }
@@ -4660,13 +4688,7 @@ pub(crate) fn collectgarbage_option(
         }
         GcOption::Count => Ok(Value::Float(checked_heap(host)?.logical_kib())),
         GcOption::Step => {
-            // `Collection::Disabled` refuses the explicit step path too, not
-            // only automatic runs and `collect`.
-            if matches!(collection, Collection::Disabled) {
-                return Ok(Value::Bool(false));
-            }
-            let finished = heap::scheduler_step(host, data, roots).map_err(heap_fault)?;
-            Ok(Value::Bool(finished))
+            step_after_validation(host, collection, data, SchedulerRoots::Missing(roots))
         }
         GcOption::SetPause => {
             let previous = heap::with_heap(host, |heap| Ok(heap.scheduler_set_pause(data as u32)))
@@ -4685,6 +4707,30 @@ pub(crate) fn collectgarbage_option(
             Ok(Value::Bool(running))
         }
     }
+}
+
+fn collectgarbage_step(
+    host: &mut HostContext<'_>,
+    data: Option<&Value>,
+    roots: SchedulerRoots<'_>,
+) -> Result<Value, VmError> {
+    let data = parse_gc_data(data)?;
+    let collection = runtime_collection(host)?;
+    step_after_validation(host, collection, data, roots)
+}
+
+fn step_after_validation(
+    host: &mut HostContext<'_>,
+    collection: Collection,
+    data: i32,
+    roots: SchedulerRoots<'_>,
+) -> Result<Value, VmError> {
+    if matches!(collection, Collection::Disabled) {
+        return Ok(Value::Bool(false));
+    }
+    heap::scheduler_step_with_roots(host, data, roots)
+        .map(Value::Bool)
+        .map_err(heap_fault)
 }
 
 /// Called after all issuance checks, before publishing the dispatch state.
@@ -4706,7 +4752,10 @@ pub(crate) fn leave_finalizer_callback(host: &mut HostContext<'_>) -> Result<(),
 /// disabled short-circuit, before any threshold, debt or mark write, so this
 /// preflight can never mask those diagnostics. A published tail opens no frame
 /// and marks nothing, so its step never consumes root occupancy.
-fn step_root_tables(host: &HostContext<'_>, roots: &Value) -> Result<Vec<TableRef>, VmError> {
+pub(super) fn step_root_tables(
+    host: &HostContext<'_>,
+    roots: &Value,
+) -> Result<ValidatedPacket, VmError> {
     let Value::Array(values) = roots else {
         return Err(fault("collection requires a packed root set"));
     };
@@ -4723,7 +4772,7 @@ fn step_root_tables(host: &HostContext<'_>, roots: &Value) -> Result<Vec<TableRe
         }
         tables.push(table);
     }
-    Ok(tables)
+    Ok(ValidatedPacket(tables))
 }
 
 fn collect(

@@ -1180,6 +1180,8 @@ pub struct ScanMeter {
     /// released is not counted. The drain follows the intrusive queue once,
     /// allocates nothing, and does not sweep the edge table.
     pub mode_late_abandoned_edges: u64,
+    #[cfg(test)]
+    pub scheduler_cleanup_edges: u64,
     /// Live slot records read by the private pending-finalizer selection scan.
     /// One per live-userdata chain node in the separate selection phase; a
     /// node that cannot be selected still counts, while a table, closure,
@@ -1371,6 +1373,7 @@ pub struct LuaHeap {
     /// Mark progress saved between pulses. Absent unless a session or the
     /// parked driver is active. Done is not stored for the parked caller.
     mark: Option<mark::MarkState>,
+    mark_cleanup: Option<mark::MarkCleanup>,
     /// Source of the per-mark rescan epoch stored on slot records. It never
     /// returns to zero, so an old tag cannot match a new mark after reuse.
     rescan_epoch: u64,
@@ -2198,6 +2201,7 @@ impl LuaHeap {
             release_return_count: 0,
             safepoint_committed: 0,
             mark: None,
+            mark_cleanup: None,
             rescan_epoch: 0,
             sweep_tail: None,
             scheduler: SchedulerState::fresh(),
@@ -4370,7 +4374,9 @@ impl LuaHeap {
     pub fn enter_roots(&mut self, width: u32) -> Result<RootFrameId, HeapError> {
         let frame = self.check_root_frame(width)?;
         self.ensure_sweep_open()?;
-        Ok(self.install_root_frame(frame, &[]))
+        let frame = self.install_root_frame(frame, &[]);
+        self.root_frame_changed();
+        Ok(frame)
     }
 
     fn check_root_frame(&self, width: u32) -> Result<Frame, HeapError> {
@@ -4441,6 +4447,9 @@ impl LuaHeap {
     ) -> Option<RootFrameId> {
         debug_assert!(!self.has_sweep_tail());
         self.abandon_mark();
+        if self.has_mark_cleanup() {
+            self.clean_cancelled_mark(u64::MAX);
+        }
         roots.map(|roots| self.install_root_frame(roots.frame, roots.tables))
     }
 
@@ -5125,6 +5134,7 @@ impl LuaHeap {
         let start = top.start as usize;
         self.roots.truncate(start);
         self.frames.pop();
+        self.root_frame_changed();
         Ok(())
     }
 
@@ -5151,6 +5161,7 @@ impl LuaHeap {
             }
             (top.start as usize, top.width as usize)
         };
+        debug_assert!(!self.has_mark_cleanup());
         let mut tail = self.sweep_tail.take().expect("published tail");
         let retirement = tail.retire_frame_prefix(&self.roots, start, width);
         self.sweep_tail = Some(tail);
@@ -5877,6 +5888,9 @@ impl LuaHeap {
         head: PendingFinalizer,
     ) -> Result<UserdataRef, HeapError> {
         self.deny_unbarriered()?;
+        if self.has_mark_cleanup() {
+            return Err(HeapError::MarkActive);
+        }
         let indices = self.pending_finalizer_root_indices(frame, &[slot], 1)?;
         let userdata = self.pending_finalizer_head_identity(head)?;
         self.commit_published_finalizer(head, userdata, &[(indices[0], Rooted::Userdata(userdata))])
@@ -5911,6 +5925,9 @@ impl LuaHeap {
         prepared: PendingFinalizerAction,
     ) -> Result<TakenPendingFinalizer, HeapError> {
         self.deny_unbarriered()?;
+        if self.has_mark_cleanup() {
+            return Err(HeapError::MarkActive);
+        }
         let userdata = self.pending_finalizer_head_identity(head)?;
         let action = self.pending_finalizer_action(userdata);
         if action != prepared {
@@ -6493,10 +6510,17 @@ impl LuaHeap {
         }
     }
 
+    pub(super) fn open_scheduler_mark(&mut self) -> Result<(), HeapError> {
+        mark::ParkedMark::open_ordinary(self)?;
+        self.scheduler_batch_committed = false;
+        Ok(())
+    }
+
     /// Saves one mark for a private step cycle. Does not scan.
     pub(super) fn open_private_step(&mut self) -> Result<(), HeapError> {
+        mark::ParkedMark::open_saved(self)?;
         self.scheduler_batch_committed = false;
-        mark::ParkedMark::open_saved(self)
+        Ok(())
     }
 
     /// Marks once, then drains the pending-close enumerator. Each slot check
@@ -6536,6 +6560,9 @@ impl LuaHeap {
         budget: u64,
         batch: &[Rooted],
     ) -> Result<Option<DoomedMark>, HeapError> {
+        if !self.has_private_mark() {
+            return Err(HeapError::MarkDenied);
+        }
         let (_view, snapshot) = self.advance_saved_mark_with_root_batch(budget, batch)?;
         Ok(snapshot.map(|modes| self.drain_pending_close(modes)))
     }
@@ -6565,6 +6592,7 @@ impl LuaHeap {
     /// closes every doomed token first and clears the binding.
     pub fn collect(&mut self) -> CollectReport {
         self.drain_sweep_tail();
+        self.install_collect_roots(None);
         let modes = self.mark_reachable();
         self.sweep_marked(modes)
     }
@@ -6592,7 +6620,7 @@ impl LuaHeap {
     /// Refuses a parked mark without clearing it. Otherwise the same fresh
     /// mark and pending-close enumeration as [`Self::mark_and_doomed_tokens`].
     pub(super) fn begin_private_cycle(&mut self) -> Result<DoomedMark, HeapError> {
-        if self.mark.is_some() {
+        if self.mark.is_some() || self.has_mark_cleanup() {
             return Err(HeapError::MarkActive);
         }
         if self.sweep_tail.is_some() {
@@ -7324,7 +7352,13 @@ impl LuaHeap {
     }
 
     fn free_edge_record(&mut self, index: u32) {
-        mark::release_late_edge(self.mark.as_mut(), &mut self.edge_slots, index);
+        let owner = match (self.mark.as_mut(), self.mark_cleanup.as_mut()) {
+            (None, None) => mark::DeferredEdgeOwner::None,
+            (Some(mark), None) => mark::DeferredEdgeOwner::Live(mark),
+            (None, Some(cleanup)) => mark::DeferredEdgeOwner::Cleanup(cleanup),
+            (Some(_), Some(_)) => unreachable!("deferred edge chain has two owners"),
+        };
+        mark::release_late_edge(owner, &mut self.edge_slots, index);
         let edge = self.edge_slots[index as usize]
             .edge
             .take()
