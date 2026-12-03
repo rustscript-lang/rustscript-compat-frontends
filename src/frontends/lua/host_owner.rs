@@ -127,6 +127,7 @@ pub(crate) fn finalizer_read_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
         .map_err(|message| fault(message.clone()))
 }
 
+pub(crate) const READ_NAMED_NUMBER: &str = "lua_internal::read_named_number";
 pub(crate) const CONCAT_STRINGS: &str = "lua_internal::concat_strings";
 pub(crate) const CONCAT_MAX_BYTES: usize = 8192;
 pub(crate) const PENDING_TABLE_READ: &str = "lua_internal::read_pending_table";
@@ -253,6 +254,19 @@ pub(crate) fn string_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
         .map_err(|message| fault(message.clone()))
 }
 
+pub(crate) fn named_number_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
+    static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            builder.function(Op::ReadNamedNumber.schema());
+            builder.build().map(Arc::new).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|message| fault(message.clone()))
+}
+
 pub use register as register_lua_hosts;
 
 /// Appends Lua's exact host adapters to Core's registry without binding a VM.
@@ -294,7 +308,9 @@ fn register_adapters(
     register_adapter(registry, &options, Op::GcOptionAbsent, make)?;
     let steps = scheduler_step_catalog()?;
     register_adapter(registry, &steps, Op::GcStep, make)?;
-    register_adapter(registry, &steps, Op::GcStepAbsent, make)
+    register_adapter(registry, &steps, Op::GcStepAbsent, make)?;
+    let named = named_number_catalog()?;
+    register_adapter(registry, &named, Op::ReadNamedNumber, make)
 }
 
 fn register_adapter(
@@ -765,6 +781,7 @@ enum Op {
     SelectFreshFinalizer,
     CollectCount,
     ReadNumber,
+    ReadNamedNumber,
     ConcatStrings,
     ReadPendingTable,
     GcOption,
@@ -826,6 +843,7 @@ impl Op {
             Self::SelectFreshFinalizer => FINALIZER_FRESH_SELECT,
             Self::CollectCount => "lua_internal::count",
             Self::ReadNumber => "lua_internal::read_number",
+            Self::ReadNamedNumber => READ_NAMED_NUMBER,
             Self::ConcatStrings => CONCAT_STRINGS,
             Self::ReadPendingTable => PENDING_TABLE_READ,
             Self::GcOption => GC_OPTION,
@@ -862,6 +880,7 @@ impl Op {
             Self::Collect => (&[("roots", Unknown)], Float),
             Self::CollectCount => (&[], Float),
             Self::ReadNumber => (&[("owner", Unknown), ("key", Float)], Float),
+            Self::ReadNamedNumber => (&[("owner", Unknown), ("key", String)], Float),
             Self::ConcatStrings => (&[("left", String), ("right", String)], String),
             Self::ReadPendingTable => (&[("owner", Unknown), ("key", Float)], Unknown),
             Self::RawLen => (&[("value", Unknown)], Float),
@@ -1096,6 +1115,9 @@ impl HostOwnedFunction for Adapter {
             (Op::Collect, [roots]) => collect(&mut host, roots, collection)?,
             (Op::CollectCount, []) => collect_count(&host)?,
             (Op::ReadNumber, [owner, Value::Float(key)]) => read_number(&host, owner, *key)?,
+            (Op::ReadNamedNumber, [owner, Value::String(key)]) => {
+                read_named_number(&host, owner, key)?
+            }
             (Op::RawLen, [value]) => raw_len(&host, value)?,
             (Op::RawGetObject, [owner, key]) => raw_get_object(&host, owner, key)?,
             (Op::NextIsEmpty, [owner]) => next_is_empty(&host, owner)?,
@@ -4449,6 +4471,15 @@ fn read_number(host: &HostContext<'_>, owner: &Value, key: f64) -> Result<Value,
     match heap.number_value(owner, key).map_err(heap_fault)? {
         value @ Value::Float(_) => Ok(value),
         _ => Err(fault("numeric table read requires a stored number")),
+    }
+}
+
+fn read_named_number(host: &HostContext<'_>, owner: &Value, key: &str) -> Result<Value, VmError> {
+    let heap = checked_heap(host)?;
+    let owner = checked_table(heap, owner, "named read owner is not a live Lua table")?;
+    match heap.named_value(owner, key).map_err(heap_fault)? {
+        value @ Value::Float(_) => Ok(value),
+        _ => Err(fault("named table read requires a stored number")),
     }
 }
 

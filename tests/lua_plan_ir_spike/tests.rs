@@ -1512,6 +1512,397 @@ const NUMBER_READ_ARITHMETIC: &str = include_str!("../fixtures/luajit/strict-num
 const NUMBER_READ_FORWARDING: &str = include_str!("../fixtures/luajit/strict-number-read/anti-forwarding.lua");
 const NUMBER_READ_HOST: &str = "lua_internal::read_number";
 
+#[test]
+fn named_number_field_binds_from_dot_and_literal_writes() {
+    for (source, want) in [
+        ("local t = {}; t.n = 11; local n = t.n; return n", 11.0),
+        ("local t = {}; t['n'] = 21; local n = t.n; return n", 21.0),
+        (
+            "local t = {}; t.n = 1; t['n'] = 31; local n = t.n; return n",
+            31.0,
+        ),
+        (
+            "local t = {}; do t.n = 41 end; local n = t.n; return n",
+            41.0,
+        ),
+    ] {
+        assert_eq!(run_value(source), Value::Float(want), "{source}");
+    }
+}
+
+const NAMED_READ_HOST: &str = "lua_internal::read_named_number";
+
+fn assert_named_read_refusal(source: &str, error: PlanError, phase: Phase, shape: &'static str) {
+    let start = source.rfind("t.n").unwrap() as u32;
+    assert_eq!(error.phase, phase, "{source}: {error}");
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (start, start + 3),
+        "{source}: {error}"
+    );
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedExpression { shape },
+        "{source}: {error}"
+    );
+}
+
+#[test]
+fn named_number_field_proves_presence_type_and_binding_identity() {
+    let missing = "this key is missing at the read";
+    let non_number = "this key holds a non-number at the read";
+    for (source, why) in [
+        ("local t = {}; local n = t.n; return n", missing),
+        (
+            "local t = {}; t.n = 7; t['n'] = nil; local n = t.n; return n",
+            missing,
+        ),
+        (
+            "local t = {}; t['n'] = 7; t.n = '7'; local n = t.n; return n",
+            non_number,
+        ),
+        (
+            "local t = {}; t.n = true; local n = t.n; return n",
+            non_number,
+        ),
+        (
+            "local t = {}; t.n = 1; do local t = {}; local n = t.n end; return 4",
+            missing,
+        ),
+        (
+            "local t = {}; do local t = {}; t.n = 1 end; local n = t.n; return n",
+            missing,
+        ),
+        (
+            "local t = {}; local k = 'n'; t[k] = 7; local n = t.n; return n",
+            "not every path establishes a number at this key",
+        ),
+        (
+            "local t = {}; t.n = 7; local k = 'n'; t[k] = nil; local n = t.n; return n",
+            "not every path establishes a number at this key",
+        ),
+    ] {
+        assert_named_read_refusal(source, seal_refusal(source), Phase::Plan, why);
+    }
+    for (source, want) in [
+        (
+            "local t = {}; t.n = 7; do local t = {}; t.n = 8 end; local n = t.n; return n",
+            7.0,
+        ),
+        (
+            "local t = {}; t['\\110'] = 29; local n = t.n; return n",
+            29.0,
+        ),
+        (
+            "local t = { 7 }; t.n = 8; t['1'] = 'x'; local n = t.n; return n",
+            8.0,
+        ),
+        (
+            "local t = {}; local k = 'n'; t[k] = nil; t.n = 3; local n = t.n; return n",
+            3.0,
+        ),
+    ] {
+        assert_eq!(run_value(source), Value::Float(want), "{source}");
+    }
+    let both = "local t = { 7 }; t.n = 8; t['1'] = 'x'; local n = t.n; local a = t[1]; return a";
+    assert_eq!(
+        seal_refusal(both).kind,
+        PlanErrorKind::UnsupportedExpression {
+            shape: "numeric-looking string write key is not admitted with numeric table reads",
+        }
+    );
+}
+
+#[test]
+fn named_number_field_tracks_flow_and_metatable_direction() {
+    for (control, source, want) in [
+        (
+            include_str!("../fixtures/luajit/strict-named-read/loop-write-control.lua"),
+            include_str!("../fixtures/luajit/strict-named-read/loop-write-read.lua"),
+            Some(7.0),
+        ),
+        (
+            include_str!("../fixtures/luajit/strict-named-read/loop-no-trip-control.lua"),
+            include_str!("../fixtures/luajit/strict-named-read/loop-no-trip-read.lua"),
+            None,
+        ),
+        (
+            include_str!("../fixtures/luajit/strict-named-read/branch-scalar-control.lua"),
+            include_str!("../fixtures/luajit/strict-named-read/branch-scalar-read.lua"),
+            Some(7.0),
+        ),
+        (
+            include_str!("../fixtures/luajit/strict-named-read/nested-write-control.lua"),
+            include_str!("../fixtures/luajit/strict-named-read/nested-write-read.lua"),
+            Some(7.0),
+        ),
+    ] {
+        assert_eq!(run_value(control), Value::Float(4.0));
+        if let Some(want) = want {
+            assert_eq!(run_value(source), Value::Float(want));
+        } else {
+            assert_named_read_refusal(
+                source,
+                seal_refusal(source),
+                Phase::Plan,
+                "this key is missing at the read",
+            );
+        }
+    }
+    // The same one-armed prefix halts without a read. The proof must not
+    // turn its conditional write into an unconditional numeric fact.
+    let branch = "local t = {}\nlocal k = 1\nif k < 2 then t.n = 7 end\n";
+    assert_eq!(run_value(&format!("{branch}return 4")), Value::Float(4.0));
+    let source = format!("{branch}local n = t.n; return n");
+    assert_named_read_refusal(
+        &source,
+        seal_refusal(&source),
+        Phase::Plan,
+        "not every path establishes a number at this key",
+    );
+    let source = branch.replace("local k", "t.n = 3\nlocal k") + "local n = t.n; return n";
+    assert_eq!(run_value(&source), Value::Float(7.0));
+
+    let source = "local t = {}; local m = {}; local v = {}; v.n = 7; m.__index = v; setmetatable(t, m); local n = t.n; return n";
+    let weak = "local t = {}; local m = {}; t.n = 7; m.__mode = 'v'; setmetatable(t, m); local n = t.n; return n";
+    let detached = "local t = {}; local m = {}; t.n = 7; setmetatable(t, m); setmetatable(t, nil); local n = t.n; return n";
+    for source in [source, weak, detached] {
+        assert_eq!(
+            run_value(&source.replace("local n = t.n; return n", "return 4")),
+            Value::Float(4.0)
+        );
+        assert_named_read_refusal(
+            source,
+            seal_refusal(source),
+            Phase::Plan,
+            "the read table may have had a metatable set",
+        );
+    }
+    assert_eq!(
+        run_value(
+            "local t = {}; local m = {}; m.n = 7; setmetatable(t, m); local n = m.n; return n"
+        ),
+        Value::Float(7.0)
+    );
+}
+
+#[test]
+fn named_number_field_observes_live_heap_and_keeps_exact_schemas() {
+    use crate::heap::{GuestClass, LuaHeap};
+    use vm::{HostImportSchema, HostTypeSchema};
+    let source = "local t = {2}; t.n = 11; local n = t.n; local v = t[1]; return n";
+    let sealed = planned(source);
+    assert!(sealed.sites().is_empty());
+    assert_eq!(sealed.budget().call_sites, 2);
+    let [call] = sealed
+        .calls()
+        .iter()
+        .filter(|call| call.target.name == NAMED_READ_HOST)
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("expected exactly one named read call");
+    };
+    assert_eq!(
+        call.origin,
+        plan::HostOrigin::Compiler(plan::CompilerOp::ReadNamedNumber)
+    );
+    let start = span_of(source, " = t.n") + 3;
+    assert_eq!((call.span.start, call.span.end), (start, start + 3));
+    let program = compile_source(source);
+    let named = import_index(&program, NAMED_READ_HOST);
+    let numeric = import_index(&program, NUMBER_READ_HOST);
+    assert_ne!(named, numeric);
+    for (index, key_type, catalog) in [
+        (
+            named,
+            HostTypeSchema::String,
+            host_owner::named_number_catalog().unwrap(),
+        ),
+        (numeric, HostTypeSchema::Float, catalog()),
+    ] {
+        let schema = program.host_import_schemas()[index].as_ref().unwrap();
+        let function = catalog.function(&program.imports[index].name).unwrap();
+        assert_eq!(schema, &HostImportSchema::from_function(&catalog, function));
+        assert_eq!(schema.return_type, HostTypeSchema::Float);
+        let [owner, key] = schema.params.as_slice() else {
+            panic!("expected two parameters")
+        };
+        assert_eq!(
+            (owner.name.as_str(), &owner.schema),
+            ("owner", &HostTypeSchema::Unknown)
+        );
+        assert_eq!((key.name.as_str(), &key.schema), ("key", &key_type));
+    }
+    let decoded = decode_vmbc(&program.code);
+    let [(ip, _, args)] = decoded
+        .iter()
+        .filter(|(_, op, args)| *op == vm::OpCode::Call && call_import(args) == named)
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("expected one VMBC named call");
+    };
+    assert_eq!(args[2], 2);
+    assert_eq!(run_value(source), Value::Float(11.0));
+    let mut registry = HostFunctionRegistry::empty();
+    host_owner::register(&mut registry).unwrap();
+    let mut paused = (1..=96)
+        .find_map(|fuel| {
+            let mut vm = Vm::new(program.clone());
+            registry.bind_vm_cached(&mut vm).unwrap();
+            host_owner::install(&mut vm, host_owner::Collection::Enabled).unwrap();
+            vm.set_fuel_check_interval(1).unwrap();
+            vm.set_fuel(fuel);
+            (vm.run().unwrap() == VmStatus::Yielded && vm.ip() == *ip).then_some(vm)
+        })
+        .expect("yield immediately before the named read");
+    assert_eq!(paused.last_yield_reason(), Some(VmYieldReason::Fuel));
+    assert_eq!(paused.call_depth(), 0);
+    let [owner, Value::String(key)] = paused.stack() else {
+        panic!("expected staged receiver and name")
+    };
+    assert_eq!(key.as_ref(), "n");
+    let owner = owner.clone();
+    {
+        let mut host = paused.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        let GuestClass::Table(table) = heap.guest_class(&owner) else {
+            panic!("expected issued table")
+        };
+        assert_eq!(heap.named_value(table, "n").unwrap(), Value::Float(11.0));
+        heap.set_named_scalar(table, "n", Value::Float(37.5))
+            .unwrap();
+    }
+    paused.set_fuel(1_000);
+    assert_eq!(paused.run().unwrap(), VmStatus::Halted);
+    assert_eq!(paused.stack(), &[Value::Float(37.5)]);
+}
+
+#[test]
+fn named_number_field_reproves_shape_routes_and_value_at_validate() {
+    let catalog = catalog();
+    let source = "local t = {}; t.n = 7; t.m = 8; local n = t.n; return n";
+    let unit = analyzed(source);
+    let draft = || plan::plan(&unit, &catalog, profile()).unwrap();
+    plan::validate_plan(&unit, &catalog, profile(), draft()).unwrap();
+    let wrong_name = plan::retarget_named_read_for_test(draft(), &unit, "m", false);
+    let error = plan::validate_plan(&unit, &catalog, profile(), wrong_name).unwrap_err();
+    let start = source.rfind("t.n").unwrap() as u32;
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!((error.span.start, error.span.end), (start, start + 3));
+    assert!(
+        matches!(error.kind, PlanErrorKind::ShapeMismatch { .. }),
+        "{error}"
+    );
+
+    let changed = source.replacen("t.n = 7", "t.z = 7", 1);
+    let changed_unit = analyzed(&changed);
+    let missing = "this key is missing at the read";
+    assert_named_read_refusal(&changed, seal_refusal(&changed), Phase::Plan, missing);
+    let matching_shape = plan::retarget_named_read_for_test(draft(), &changed_unit, "z", true);
+    let error =
+        plan::validate_plan(&changed_unit, &catalog, profile(), matching_shape).unwrap_err();
+    assert_named_read_refusal(&changed, error, Phase::Validate, missing);
+
+    const PREFIX: &str = "local t = {}\nt.n = 7\nlocal n =   1\n";
+    const SCOPE: &str =
+        "named number reads require a local initializer in the ordinary whole-chunk seal";
+    for (route, tail) in [
+        (
+            "producer",
+            include_str!("../fixtures/luajit/strict-float-producer/w1.lua"),
+        ),
+        (
+            "zero-argument collect",
+            "local function sweep()\n  collectgarbage('collect')\n  return 41\nend\nreturn sweep()\n",
+        ),
+        (
+            "pending table argument",
+            "\
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local target = {}
+  weak[1] = target
+end
+local function sweep()
+  collectgarbage('collect')
+  return nil
+end
+setmetatable(rawget(weak, 1), (sweep()))
+collectgarbage('collect')
+return 41
+",
+        ),
+        ("allocation safepoint", ASSIGNMENT_SAFEPOINT_TAIL),
+    ] {
+        let control = format!("{PREFIX}{tail}");
+        let sealed = plan::plan_specialized_prefix_for_test(&control, &catalog, route)
+            .unwrap_or_else(|error| panic!("{route} control: {error}"));
+        assert!(matches!(
+            (route, sealed.callable()),
+            ("producer", Some(plan::CallablePlan::FloatProducer(_)))
+                | (
+                    "zero-argument collect",
+                    Some(plan::CallablePlan::ZeroArgCollect(_))
+                )
+                | (
+                    "pending table argument",
+                    Some(plan::CallablePlan::PendingTableArgument(_))
+                )
+                | (
+                    "allocation safepoint",
+                    Some(plan::CallablePlan::AllocationSafepoint(_))
+                )
+        ));
+        let source = control.replacen("  1", "t.n", 1);
+        let error = plan::plan_specialized_prefix_for_test(&source, &catalog, route).unwrap_err();
+        assert_named_read_refusal(&source, error, Phase::Plan, SCOPE);
+        if route == "allocation safepoint" {
+            let unit = analyzed(&source);
+            let draft = || plan::plan(&unit, &catalog, profile()).unwrap();
+            assert!(
+                plan::validate_plan(&unit, &catalog, profile(), draft())
+                    .unwrap()
+                    .callable()
+                    .is_none()
+            );
+            let error =
+                plan::validate_prefix_in_safepoint_for_test(&catalog, draft(), sealed).unwrap_err();
+            assert_named_read_refusal(&source, error, Phase::Validate, SCOPE);
+        }
+    }
+}
+
+#[test]
+fn named_number_field_refuses_other_source_positions() {
+    for tail in [
+        "local n = t['n']; return n",
+        "local n = 0; n = t.n; return n",
+        "return t.n",
+        "return rawlen(t.n)",
+        "local n = t.n + 1; return n",
+        "local n = (t.n); return n",
+        "local n = t.n.other; return n",
+        "local n = (t).n; return n",
+        "local n = t.__n; return n",
+    ] {
+        let source = format!("local t = {{}}; t.n = 7; t.__n = 9; {tail}");
+        let error = seal_refusal(&source);
+        assert_eq!(error.phase, Phase::Plan, "{source}: {error}");
+        assert!(
+            matches!(
+                error.kind,
+                PlanErrorKind::UnsupportedExpression { .. } | PlanErrorKind::UnsupportedCall { .. }
+            ),
+            "{source}: {error}"
+        );
+        let start = source.len() - tail.len();
+        assert!(error.span.start as usize >= start, "{source}: {error}");
+    }
+}
+
 const RAWGET_STRING_WITNESS: &str = "local t = {}\nlocal k1 = {}\nlocal k2 = {}\nt[k1] = 'left'\nt[k2] = 'tail'\nlocal a = rawget(t, k1)\nlocal b = rawget(t, k2)\nreturn a\n";
 
 #[test]
@@ -6549,7 +6940,7 @@ fn assigned_table_length_specialized_seal_rejects_the_assignment_draft() {
     let draft = || plan::plan(&unit, &catalog, profile()).expect("ordinary assignment plans");
     plan::validate_plan(&unit, &catalog, profile(), draft()).expect("ordinary assignment seals");
     let safepoint = plan::seal_source(&control, &catalog).expect("safepoint control seals");
-    let error = plan::validate_assignment_in_safepoint_for_test(&catalog, draft(), safepoint)
+    let error = plan::validate_prefix_in_safepoint_for_test(&catalog, draft(), safepoint)
         .expect_err("allocation safepoint Validate admitted the ordinary n = #t draft");
     let start = span_of(&source, "#t");
     assert_eq!(error.phase, Phase::Validate);

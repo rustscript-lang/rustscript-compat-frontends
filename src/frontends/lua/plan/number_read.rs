@@ -14,6 +14,27 @@ pub(super) const POSITION: &str =
 pub(super) const RECEIVER: &str = "a numeric table read requires a local initialized with {}";
 pub(super) const KEY: &str = "a numeric table read requires a finite decimal literal key";
 
+pub(super) const NAMED_POSITION: &str =
+    "named number reads require a local initializer in the ordinary whole-chunk seal";
+pub(super) const NAMED_RECEIVER: &str = "a named number read requires a fresh table local";
+pub(super) const NAMED_KEY: &str =
+    "a named number read requires a UTF-8 field not starting with __";
+
+pub(super) fn field(expr: &ast::Expr) -> Option<(&ast::Expr, &ast::Name)> {
+    let ast::Expr::SuffixChain { base, steps, .. } = expr else {
+        return None;
+    };
+    let [
+        ast::Suffix::Field {
+            name, nav: false, ..
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    Some((base, name))
+}
+
 pub(super) fn index(expr: &ast::Expr) -> Option<(&ast::Expr, &ast::Expr)> {
     let ast::Expr::SuffixChain { base, steps, .. } = expr else {
         return None;
@@ -135,8 +156,55 @@ impl Entry {
     }
 }
 
+// Lua strings are a separate key domain. A dynamic string write can modify
+// any named entry but cannot establish presence at a particular field.
+#[derive(Clone)]
+struct NamedEntries {
+    entries: HashMap<String, u8>,
+    default: u8,
+}
+
+impl Default for NamedEntries {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            default: MISSING,
+        }
+    }
+}
+
+impl NamedEntries {
+    fn at(&self, key: &str) -> u8 {
+        self.entries.get(key).copied().unwrap_or(self.default)
+    }
+
+    fn write(&mut self, key: &str, classes: u8) {
+        self.entries.insert(key.to_owned(), classes);
+    }
+
+    fn maybe_write(&mut self, classes: u8) {
+        self.default |= classes;
+        for entry in self.entries.values_mut() {
+            *entry |= classes;
+        }
+    }
+
+    fn join(&mut self, rhs: &Self) {
+        for (key, entry) in &mut self.entries {
+            *entry |= rhs.at(key);
+        }
+        for (key, entry) in &rhs.entries {
+            self.entries
+                .entry(key.clone())
+                .or_insert(self.default | entry);
+        }
+        self.default |= rhs.default;
+    }
+}
+
 #[derive(Clone)]
 struct Table {
+    named: NamedEntries,
     entries: HashMap<u64, Entry>,
     object_entries: HashMap<BindingId, Entry>,
     empty_constructor: bool,
@@ -148,6 +216,7 @@ struct Table {
 impl Default for Table {
     fn default() -> Self {
         Self {
+            named: NamedEntries::default(),
             entries: HashMap::new(),
             object_entries: HashMap::new(),
             empty_constructor: false,
@@ -197,6 +266,7 @@ impl Table {
                 .entry(key)
                 .or_insert(Entry::scalar(MISSING).join(possibilities));
         }
+        self.named.join(&rhs.named);
         self.empty_constructor &= rhs.empty_constructor;
         self.default = self.default.join(rhs.default);
         self.metatable |= rhs.metatable;
@@ -407,6 +477,10 @@ pub(super) fn prove(
         .calls
         .iter()
         .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNumber));
+    let has_named_reads = draft
+        .calls
+        .iter()
+        .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::ReadNamedNumber));
     let has_concat = draft
         .calls
         .iter()
@@ -416,6 +490,7 @@ pub(super) fn prove(
         .iter()
         .any(|call| call.origin == HostOrigin::TableLength);
     if !has_reads
+        && !has_named_reads
         && !has_concat
         && !has_table_length
         && !draft
@@ -442,6 +517,7 @@ pub(super) fn prove(
         trips,
         numeric_for: None,
         has_reads,
+        has_named_reads,
         phase,
     };
     proof.block(&draft.chunk, &mut state)?;
@@ -454,29 +530,39 @@ struct Proof<'a, 'u> {
     trips: Option<u32>,
     numeric_for: Option<NumericForProof>,
     has_reads: bool,
+    has_named_reads: bool,
     phase: Phase,
 }
 
 impl Proof<'_, '_> {
     fn check(&self, expr: &ExprPlan, state: &State) -> Result<(), PlanError> {
-        let ExprPlan::ReadNumber {
-            span, table, key, ..
-        } = expr
-        else {
-            return Ok(());
+        let (span, table, key) = match expr {
+            ExprPlan::ReadNumber {
+                span, table, key, ..
+            } => {
+                let ExprPlan::Number { value, .. } = key.as_ref() else {
+                    unreachable!("checked numeric read key");
+                };
+                (*span, table.as_ref(), Ok(key_bits(*value)))
+            }
+            ExprPlan::ReadNamedNumber {
+                span, table, name, ..
+            } => (*span, table.as_ref(), Err(name.as_str())),
+            _ => return Ok(()),
         };
-        // The planner and the seal have already checked the operand shapes
-        // and resolved the receiver to the declaration of a fresh table.
-        let (ExprPlan::Local { binding, .. }, ExprPlan::Number { value, .. }) =
-            (table.as_ref(), key.as_ref())
-        else {
-            unreachable!("checked read operands")
+        // Both walks check the receiver resolves to a fresh table declaration.
+        let ExprPlan::Local { binding, .. } = table else {
+            unreachable!("checked read receiver");
         };
         let table = &state.tables[*binding];
         let shape = if table.metatable {
             "the read table may have had a metatable set"
         } else {
-            match table.at(key_bits(*value)).classes {
+            let classes = match key {
+                Ok(bits) => table.at(bits).classes,
+                Err(name) => table.named.at(name),
+            };
+            match classes {
                 NUMBER => return Ok(()),
                 absent if absent & PRESENT == 0 => "this key is missing at the read",
                 non_number if non_number & !(STRING | OTHER) == 0 => {
@@ -488,7 +574,7 @@ impl Proof<'_, '_> {
         Err(error(
             self.unit,
             self.phase,
-            *span,
+            span,
             PlanErrorKind::UnsupportedExpression { shape },
         ))
     }
@@ -612,6 +698,18 @@ impl Proof<'_, '_> {
         })
     }
 
+    fn write_entry(&self, value: &ExprPlan, state: &State) -> Entry {
+        match state.class(value) {
+            Some(ExprClass::Number) => Entry::scalar(NUMBER),
+            Some(ExprClass::String) => Entry {
+                classes: STRING,
+                string_bytes: state.string_bound(value),
+            },
+            Some(ExprClass::Nil) => Entry::scalar(MISSING),
+            _ => Entry::scalar(OTHER),
+        }
+    }
+
     fn block(&mut self, block: &BlockPlan, state: &mut State) -> Result<(), PlanError> {
         for stmt in &block.stmts {
             match stmt {
@@ -674,15 +772,14 @@ impl Proof<'_, '_> {
                             },
                         ));
                     }
-                    let entry = match state.class(value) {
-                        Some(ExprClass::Number) => Entry::scalar(NUMBER),
-                        Some(ExprClass::String) => Entry {
-                            classes: STRING,
-                            string_bytes: state.string_bound(value),
-                        },
-                        Some(ExprClass::Nil) => Entry::scalar(MISSING),
-                        _ => Entry::scalar(OTHER),
-                    };
+                    let entry = self.write_entry(value, state);
+                    if self.has_named_reads {
+                        if let ExprPlan::String { value: name, .. } = key.as_ref() {
+                            state.tables[*owner].named.write(name, entry.classes);
+                        } else if state.class(key) == Some(ExprClass::String) {
+                            state.tables[*owner].named.maybe_write(entry.classes);
+                        }
+                    }
                     let concrete_key = match key.as_ref() {
                         ExprPlan::Number { value, .. } => Some(*value),
                         ExprPlan::Local { binding, .. } => state
@@ -702,6 +799,16 @@ impl Proof<'_, '_> {
                         table
                             .object_entries
                             .insert(*binding, entry.after_write(table.object_at(*binding)));
+                    }
+                }
+                PlanStmt::Assign {
+                    target: TargetPlan::Field { table, name, .. },
+                    value,
+                    ..
+                } if self.has_named_reads => {
+                    if let ExprPlan::Local { binding, .. } = table.as_ref() {
+                        let entry = self.write_entry(value, state);
+                        state.tables[*binding].named.write(name, entry.classes);
                     }
                 }
                 PlanStmt::Call {
@@ -844,6 +951,7 @@ mod tests {
             trips: None,
             numeric_for: None,
             has_reads: false,
+            has_named_reads: false,
             phase: Phase::Validate,
         }
         .block(&draft.chunk, &mut state)

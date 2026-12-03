@@ -579,6 +579,18 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_halts_after_reading_named_number_field() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/luajit/strict-named-read/live.lua");
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(42.0)]",
+        );
+    }
+
+    #[test]
     fn strict_file_runner_halts_after_assigning_table_length() {
         for (name, source, want) in [
             (
