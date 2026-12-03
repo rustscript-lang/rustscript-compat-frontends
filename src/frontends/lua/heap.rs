@@ -401,6 +401,10 @@ pub fn publish(host: &mut HostContext) -> Result<Value, HeapError> {
 /// The returned array is the only guest table value for that slot. The token
 /// stays on the existing host boundary and is not the guest identity.
 pub fn publish_guest(host: &mut HostContext) -> Result<Value, HeapError> {
+    publish_issued_guest(host).map(|(_, value)| value)
+}
+
+pub(super) fn publish_issued_guest(host: &mut HostContext) -> Result<(TableRef, Value), HeapError> {
     match host
         .scope_state::<LuaHeap>()
         .and_then(LuaHeap::sweep_tail_origin)
@@ -409,7 +413,7 @@ pub fn publish_guest(host: &mut HostContext) -> Result<Value, HeapError> {
         Some(table::TailOrigin::Finalizer) => return Err(HeapError::SweepPending),
         None => {}
     }
-    publish_fresh_guest(host).map(|(_, value)| value)
+    publish_fresh_guest(host)
 }
 
 fn publish_fresh_guest(host: &mut HostContext) -> Result<(TableRef, Value), HeapError> {
@@ -429,7 +433,7 @@ fn publish_fresh_guest(host: &mut HostContext) -> Result<(TableRef, Value), Heap
 }
 
 /// Commits an unmarked guest table without resuming an ordinary published tail.
-fn publish_late_guest(host: &mut HostContext) -> Result<Value, HeapError> {
+fn publish_late_guest(host: &mut HostContext) -> Result<(TableRef, Value), HeapError> {
     let heap = host
         .scope_state_mut::<LuaHeap>()
         .expect("the ordinary tail keeps its heap installed");
@@ -451,7 +455,7 @@ fn publish_late_guest(host: &mut HostContext) -> Result<Value, HeapError> {
     match resource {
         Ok(resource) => {
             heap.commit_late(reservation, resource.handle().raw());
-            Ok(value)
+            Ok((table, value))
         }
         Err(error) => {
             heap.abandon_late(reservation);
@@ -1011,7 +1015,7 @@ pub(super) fn publish_with_safepoint_roots(
             // Release uses dead indices, not generations. The dead list was
             // live at publication; its only indices now eligible for reuse
             // are in the released prefix, disjoint from the pending suffix.
-            (None, publish_late_guest(host)?)
+            (None, publish_late_guest(host)?.1)
         }
         None => {
             let (table, value) = publish_fresh_guest(host)?;

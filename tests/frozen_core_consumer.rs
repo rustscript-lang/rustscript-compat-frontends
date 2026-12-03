@@ -579,6 +579,17 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_packs_a_local_with_named_and_number_reads() {
+        let path = control_file("pack-local.lua", b"local t = table.pack(10, nil, 20, nil)\nlocal n = t.n\nlocal v = t[3]\nlocal result = n + v\nreturn result\n");
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(24.0)]",
+        );
+    }
+
+    #[test]
     fn strict_file_runner_halts_after_reading_named_number_field() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/luajit/strict-named-read/live.lua");
