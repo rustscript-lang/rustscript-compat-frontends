@@ -636,6 +636,20 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_unpacks_sparse_packed_local_with_nil_start() {
+        let path = control_file(
+            "unpack-sparse-packed-local-nil-start.lua",
+            b"local t = table.pack(11, nil, 33)\nlocal a, b, c = table.unpack(t, nil, 3)\nreturn c\n",
+        );
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(33.0)]",
+        );
+    }
+
+    #[test]
     fn strict_file_runner_unpacks_sparse_packed_local() {
         let path = control_file(
             "unpack-sparse-packed-local.lua",
