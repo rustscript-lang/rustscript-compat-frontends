@@ -1,6 +1,6 @@
 //! Public Object.setPrototypeOf on the certified, JIT-disabled interpreter.
 use pd_vm_compat_frontends::{JAVASCRIPT_ES5_PLUGIN, javascript_es5_flavor};
-use vm::{HostFunctionRegistry, Value, VmStatus};
+use vm::{BuiltinFunction, CallableTarget, HostFunctionRegistry, OpCode, Value, VmStatus};
 
 fn free_floor() {
     let text = std::fs::read_to_string("/proc/meminfo").expect("meminfo");
@@ -26,6 +26,41 @@ fn field(value: &Value, name: &str) -> Value {
     map.get(&Value::string(name))
         .unwrap_or_else(|| panic!("boxed field {name}"))
         .clone()
+}
+
+fn allow_program_builtins(registry: &mut HostFunctionRegistry, program: &vm::Program) {
+    // Match the restricted binder's two reference forms. An emitted index
+    // can select only a reviewed grant; the binder still rejects any other
+    // explicit capability.
+    let mut referenced = std::collections::BTreeSet::new();
+    let mut code = program.code.as_slice();
+    while let Some((&raw, rest)) = code.split_first() {
+        let opcode = OpCode::try_from(raw).expect("valid certified opcode");
+        let (operands, next) = rest
+            .split_at_checked(opcode.operand_len())
+            .expect("complete certified operands");
+        if opcode == OpCode::Call {
+            referenced.insert(u16::from_le_bytes([operands[0], operands[1]]));
+        }
+        code = next;
+    }
+    for prototype in &program.callable_prototypes {
+        if let CallableTarget::HostImport(index) = prototype.target {
+            referenced.insert(index);
+        }
+    }
+    for (builtin, name) in [
+        (BuiltinFunction::MathFloor, "math::floor"),
+        (BuiltinFunction::BytesFromUtf8, "bytes::from_utf8"),
+        (BuiltinFunction::MathIsFinite, "math::is_finite"),
+        (BuiltinFunction::MathPowF, "math::powf"),
+        (BuiltinFunction::MathTrunc, "math::trunc"),
+    ] {
+        if referenced.contains(&builtin.call_index()) {
+            assert_eq!(BuiltinFunction::from_namespaced_name(name), Some(builtin));
+            registry.allow_builtin(name).expect(name);
+        }
+    }
 }
 
 fn prepare(source: &str) -> vm::Vm {
@@ -64,13 +99,7 @@ fn prepare(source: &str) -> vm::Vm {
             .install_from_catalog(&mut registry, &catalog)
             .expect("exact catalog");
     }
-    registry.allow_builtin("math::floor").expect("floor");
-    // The ordinary realm's bootstrap publishes its fixed ASCII strings through
-    // the Core bytes initializer, so this capability is part of every emitted
-    // realm program (the Object.keys harness allows the same builtin).
-    registry
-        .allow_builtin("bytes::from_utf8")
-        .expect("bootstrap strings");
+    allow_program_builtins(&mut registry, machine.program());
     registry.bind_vm_cached(&mut machine).expect("bind");
     machine.set_fuel(10_000_000);
     machine
@@ -522,7 +551,9 @@ impl vm::SourcePlugin for ProtoObserver {
                 ));
                 push_expr(&mut ir, vm::Expr::String("PROTO_ARRAY".into()));
                 let read = proto_helper(&ir, "__compat_ref_read");
-                for offset in [2, 3, 4, 5, 6] {
+                // Read length and the prototype pair, then skip the physical
+                // present + 1 header cell before reading the two packed elements.
+                for offset in [2, 3, 4, 6, 7] {
                     push_expr(
                         &mut ir,
                         proto_call(
@@ -588,22 +619,7 @@ fn execute_stack(source: &str, mode: u8) -> Vec<Value> {
                     .install_from_catalog(&mut registry, &catalog)
                     .expect("exact catalog");
             }
-            registry.allow_builtin("math::floor").expect("floor");
-            // The ordinary realm's bootstrap publishes its fixed ASCII strings through
-            // the Core bytes initializer, so this capability is part of every emitted
-            // realm program (the Object.keys harness allows the same builtin).
-            registry
-                .allow_builtin("bytes::from_utf8")
-                .expect("bootstrap strings");
-            registry
-                .allow_builtin("math::is_finite")
-                .expect("String adapter capability");
-            registry
-                .allow_builtin("math::powf")
-                .expect("String adapter capability");
-            registry
-                .allow_builtin("math::trunc")
-                .expect("String adapter capability");
+            allow_program_builtins(&mut registry, machine.program());
             registry.bind_vm_cached(&mut machine).expect("bind");
             machine.set_fuel(10_000_000);
             let status = machine.run();
@@ -905,13 +921,7 @@ fn run_d08_source(mode: u8, source: &str) -> (VmStatus, Option<u64>, Vec<Value>)
             .install_from_catalog(&mut registry, &catalog)
             .expect("catalog");
     }
-    registry.allow_builtin("math::floor").expect("floor");
-    // The ordinary realm's bootstrap publishes its fixed ASCII strings through
-    // the Core bytes initializer, so this capability is part of every emitted
-    // realm program (the Object.keys harness allows the same builtin).
-    registry
-        .allow_builtin("bytes::from_utf8")
-        .expect("bootstrap strings");
+    allow_program_builtins(&mut registry, machine.program());
     registry.bind_vm_cached(&mut machine).expect("bind");
     machine.set_fuel(10_000_000);
     let before = machine.get_fuel();
