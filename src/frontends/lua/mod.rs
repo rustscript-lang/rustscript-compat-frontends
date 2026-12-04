@@ -18,6 +18,8 @@ mod resolve;
 #[cfg(not(test))]
 mod emit;
 #[cfg(not(test))]
+pub(super) mod fixed_module;
+#[cfg(not(test))]
 mod plan;
 #[cfg(not(test))]
 #[allow(dead_code)] // The shared heap also defines APIs outside the strict profile.

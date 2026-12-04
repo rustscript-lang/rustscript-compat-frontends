@@ -9924,3 +9924,52 @@ fn strict_pending_table_argument_reproves_packet_and_suffix() {
         "the test-only reverse control evaluates the child before the read"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_compiles_real_sources_and_certifies_both_arms() {
+    use fixed_module::{compile_bundle, read_and_seal_bundle};
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/luajit/strict-fixed-module");
+    let input = read_and_seal_bundle(&base.join("write-first-read-second.lua"), "pd_fixed_bundle_fixture", &base.join("module.lua")).unwrap();
+    let bundle = compile_bundle(input).unwrap();
+    let program = bundle.program();
+    let decoded = decode_vmbc(&program.code);
+    let [first, second] = bundle.request_sites();
+    assert_eq!(program.script_functions.len(), 1);
+    assert_eq!(program.callable_prototypes.len(), 1);
+    assert_eq!(program.root_callable_bindings.len(), 1);
+    assert!(first.begin < first.commit && first.commit < first.hit && first.hit < second.begin);
+    let array = vm::HostTypeSchema::Array(Box::new(vm::HostTypeSchema::Unknown));
+    for (name, args, result, ips) in [
+        ("module_begin", vec![vm::HostTypeSchema::Int], vm::HostTypeSchema::Bool, [first.begin, second.begin]),
+        ("module_commit", vec![vm::HostTypeSchema::Int, array.clone()], array.clone(), [first.commit, second.commit]),
+        ("module_hit", vec![vm::HostTypeSchema::Int], array, [first.hit, second.hit]),
+    ] {
+        let id = import_index(program, &format!("lua_internal::{name}"));
+        let schema = program.host_import_schemas()[id].as_ref().unwrap();
+        assert_eq!(schema.params.iter().map(|p| p.schema.clone()).collect::<Vec<_>>(), args);
+        assert_eq!(schema.return_type, result);
+        for resume in ips {
+            let (_, op, operands) = decoded.iter().find(|(ip, _, _)| *ip + 4 == resume).unwrap();
+            assert_eq!((*op, call_import(operands), usize::from(operands[2])), (vm::OpCode::Call, id, args.len()));
+        }
+    }
+    assert_eq!(decoded.iter().filter(|(_, op, args)| *op == vm::OpCode::CallValue && args == &[0]).count(), 2);
+    println!("fixed module: {first:?}, {second:?}; one child and exact typed imports\n{}", vm::disassemble_program(program));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_compiles_snapshot_without_reopening_sources() {
+    use fixed_module::{compile_bundle, read_and_seal_bundle};
+    let root = std::env::temp_dir().join(format!("sealed-module-snapshot-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&root).unwrap();
+    let main = root.join("main.lua");
+    let module = root.join("module.lua");
+    std::fs::write(&main, include_str!("../fixtures/luajit/strict-fixed-module/write-first-read-second.lua")).unwrap();
+    std::fs::write(&module, include_str!("../fixtures/luajit/strict-fixed-module/module.lua")).unwrap();
+    let snapshot = read_and_seal_bundle(&main, "pd_fixed_bundle_fixture", &module).unwrap();
+    std::fs::write(&main, "not the original main").unwrap();
+    std::fs::remove_file(&module).unwrap();
+    assert_eq!(compile_bundle(snapshot).unwrap().program().script_functions.len(), 1);
+}

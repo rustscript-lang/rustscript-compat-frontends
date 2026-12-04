@@ -13,6 +13,8 @@ mod analysis;
 mod ast;
 #[path = "../../src/frontends/lua/emit.rs"]
 mod emit;
+#[path = "../../src/frontends/lua/fixed_module.rs"]
+mod fixed_module;
 #[path = "../../src/frontends/lua/lexer.rs"]
 mod lexer;
 #[path = "../../src/frontends/lua/parser.rs"]

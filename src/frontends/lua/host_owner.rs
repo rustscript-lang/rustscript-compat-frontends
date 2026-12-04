@@ -745,7 +745,7 @@ impl<'a> SchedulerRoots<'a> {
 /// Decodes the compiler-owned packed root packet for the safepoint import.
 /// Each entry must be a live issued table and the packet admits no duplicate
 /// identity. It performs no heap write and no collection.
-fn allocation_safepoint_roots(
+pub(super) fn allocation_safepoint_roots(
     host: &mut HostContext<'_>,
     roots: &Value,
 ) -> Result<ValidatedPacket, VmError> {
@@ -4907,4 +4907,122 @@ mod tests {
             0
         );
     }
+}
+
+pub(crate) fn fixed_module_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
+    static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            let array = HostTypeSchema::Array(Box::new(HostTypeSchema::Unknown));
+            for (index, name) in MODULE_OPS.into_iter().enumerate() {
+                let mut params = vec![HostParamSchema::value("slot", HostTypeSchema::Int)];
+                if index == 1 {
+                    params.push(HostParamSchema::value("value", array.clone()));
+                }
+                builder.function(HostFunctionSchema::with_return(
+                    name,
+                    params,
+                    if index == 0 {
+                        HostTypeSchema::Bool
+                    } else {
+                        array.clone()
+                    },
+                ));
+            }
+            builder.build().map(Arc::new).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|err| fault(err.clone()))
+}
+
+const MODULE_OPS: [&str; 3] = [
+    "lua_internal::module_begin",
+    "lua_internal::module_commit",
+    "lua_internal::module_hit",
+];
+
+pub(crate) fn bind_fixed_module_hosts(vm: &mut Vm) -> Result<(), VmError> {
+    let mut registry = HostFunctionRegistry::new();
+    register(&mut registry)?;
+    register_fixed_module(&mut registry)?;
+    registry.bind_vm_cached(vm)
+}
+
+fn register_fixed_module(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
+    let catalog = fixed_module_catalog()?;
+    for (op, name) in MODULE_OPS.into_iter().enumerate() {
+        let function = catalog
+            .function(name)
+            .ok_or_else(|| fault("missing fixed-module schema"))?;
+        let schema = HostImportSchema::from_function(&catalog, function);
+        registry.register_exact_owned(name, schema.arity() as u8, schema, move |_| {
+            Box::new(ModuleAdapter(op))
+        })?;
+        registry.authorize_registered_builtin_import(name);
+    }
+    Ok(())
+}
+
+struct ModuleAdapter(usize);
+impl HostOwnedFunction for ModuleAdapter {
+    fn call(&mut self, call: &mut OwnedHostCall<'_>) -> Result<CallOutcome, VmError> {
+        let value = match (self.0, call.args()) {
+            (0 | 2, [Value::Int(0)]) => None,
+            (1, [Value::Int(0), value]) => Some(value.clone()),
+            _ => return Err(fault("invalid module slot or arguments")),
+        };
+        let vm = call.vm();
+        let ip = vm.ip();
+        // Owned Core host dispatch includes its own frame in call_depth.
+        let depth = vm
+            .call_depth()
+            .checked_sub(1)
+            .ok_or_else(|| fault("missing owned host frame"))?;
+        let scope = vm.execution_scope().resources().arena_id();
+        let program = std::ptr::from_ref(vm.program());
+        let mut host = vm.host_context();
+        let owner = host
+            .scope_state_mut::<LuaHeap>()
+            .ok_or_else(|| fault("missing fixed-module heap"))?;
+        let result = owner
+            .module_cache_dispatch(program, scope, depth, ip, self.0, value.as_ref())
+            .map_err(heap_fault)?;
+        Ok(CallOutcome::Return(CallReturn::one(result)))
+    }
+}
+
+pub(crate) fn authorize_fixed_module(
+    vm: &mut Vm,
+    program: &Arc<vm::Program>,
+    scope: u64,
+    sites: [[usize; 3]; 2],
+) -> Result<(), VmError> {
+    if !std::ptr::eq(vm.program(), program.as_ref())
+        || vm.execution_scope().resources().arena_id() != scope
+        || vm.ip() != 0
+        || vm.call_depth() != 0
+    {
+        return Err(fault(
+            "fixed-module authorization does not match the VM entry",
+        ));
+    }
+    let mut host = vm.host_context();
+    host.scope_state_mut::<LuaHeap>()
+        .ok_or_else(|| fault("missing fixed-module heap"))?
+        .install_module_cache(Arc::clone(program), scope, sites)
+        .map_err(heap_fault)
+}
+
+pub(crate) fn abandon_fixed_module(vm: &mut Vm) {
+    if let Some(owner) = vm.host_context().scope_state_mut::<LuaHeap>() {
+        owner.abandon_module_cache();
+    }
+}
+
+pub(crate) fn fixed_module_finished(vm: &mut Vm) -> bool {
+    vm.host_context()
+        .scope_state::<LuaHeap>()
+        .is_some_and(LuaHeap::module_cache_finished)
 }

@@ -5879,3 +5879,762 @@ fn strict_source_collect_finishes_a_parked_tail() {
         userdata_file.message
     );
 }
+
+#[cfg(target_os = "linux")]
+mod fixed_module_support {
+    use super::super::fixed_module::{
+        FixedModuleRun, SealedBundle, compile_bundle, read_and_seal_bundle,
+    };
+    use crate::heap::{GuestClass, LuaHeap, TableRef};
+    use std::{num::NonZeroU64, path::PathBuf, sync::Arc};
+    use vm::{OpCode, Value, Vm, VmStatus};
+
+    pub(super) const NAME: &str = "pd_fixed_bundle_fixture";
+    pub(super) const SCOPE_CASE: &str = "after-last-local-and-collect.lua";
+    pub(super) fn path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/luajit/strict-fixed-module")
+            .join(name)
+    }
+    pub(super) fn bundle(main: &str) -> SealedBundle {
+        compile_bundle(read_and_seal_bundle(&path(main), NAME, &path("module.lua")).unwrap())
+            .unwrap()
+    }
+    pub(super) fn stepper(bundle: SealedBundle) -> FixedModuleRun {
+        let mut run = FixedModuleRun::prepare(bundle).unwrap();
+        run.probe_vm().set_fuel_check_interval(1).unwrap();
+        run.probe_vm().set_fuel(1);
+        assert_eq!(run.run().unwrap(), VmStatus::Yielded);
+        run
+    }
+    pub(super) fn to(run: &mut FixedModuleRun, ip: usize, depth: usize) {
+        for _ in 0..512 {
+            let vm = run.probe_vm();
+            if (vm.ip(), vm.call_depth()) == (ip, depth) {
+                return;
+            }
+            assert_eq!(
+                run.resume_fuel(NonZeroU64::MIN).unwrap(),
+                VmStatus::Yielded,
+                "target {ip} depth {depth}"
+            );
+        }
+        panic!("missing fuel boundary {ip} at depth {depth}");
+    }
+    pub(super) fn finish(run: &mut FixedModuleRun, expected: f64) {
+        for _ in 0..512 {
+            if run.resume_fuel(NonZeroU64::MIN).unwrap() == VmStatus::Halted {
+                assert_eq!(run.probe_vm().stack(), &[Value::Float(expected)]);
+                return;
+            }
+        }
+        panic!("no halt");
+    }
+    pub(super) fn ips(bundle: &SealedBundle, name: &str) -> Vec<usize> {
+        let program = bundle.program();
+        let import = program.imports.iter().position(|i| i.name == name).unwrap();
+        super::super::decode_vmbc(&program.code)
+            .into_iter()
+            .filter_map(|(ip, op, args)| {
+                (op == OpCode::Call && super::super::call_import(&args) == import).then_some(ip)
+            })
+            .collect()
+    }
+    pub(super) fn root(vm: &mut Vm) -> Option<TableRef> {
+        let host = vm.host_context();
+        let heap = host.scope_state::<LuaHeap>().unwrap();
+        heap.rooted_table(heap.current_frame().unwrap(), 0).unwrap()
+    }
+    pub(super) fn class(vm: &mut Vm, value: &Value) -> GuestClass {
+        vm.host_context()
+            .scope_state::<LuaHeap>()
+            .unwrap()
+            .guest_class(value)
+    }
+    pub(super) fn same(vm: &mut Vm, value: &Value, table: TableRef) {
+        let original = vm
+            .host_context()
+            .scope_state::<LuaHeap>()
+            .unwrap()
+            .issued_value(table)
+            .unwrap();
+        let (Value::Array(a), Value::Array(b)) = (value, original) else {
+            panic!("expected table carrier");
+        };
+        assert!(Arc::ptr_eq(a, &b));
+        assert_eq!(class(vm, value), GuestClass::Table(table));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_owner_keeps_original_carrier() {
+    use crate::heap;
+    use fixed_module_support::*;
+    let bundle = bundle("write-first-read-second.lua");
+    let [cold, hot] = bundle.request_sites();
+    let child = bundle.program().script_functions[0].entry_ip as usize;
+    let child_collect = ips(&bundle, "lua_internal::collect")[0];
+    let mut run = stepper(bundle);
+    assert!(root(run.probe_vm()).is_none());
+    to(&mut run, cold.begin, 0);
+    assert!(root(run.probe_vm()).is_none());
+    assert_eq!(run.probe_vm().stack(), &[vm::Value::Bool(true)]);
+    to(&mut run, child, 1);
+    assert!(root(run.probe_vm()).is_none());
+    to(&mut run, child_collect, 1);
+    let before_collect = heap::stats(&mut run.probe_vm().host_context())
+        .unwrap()
+        .collections;
+    to(&mut run, cold.commit - 4, 0);
+    let [vm::Value::Int(0), staged] = run.probe_vm().stack() else {
+        panic!("missing staged original table");
+    };
+    let staged = staged.clone();
+    let heap::GuestClass::Table(table) = class(run.probe_vm(), &staged) else {
+        panic!("child table is not live");
+    };
+    assert!(root(run.probe_vm()).is_none());
+    assert_eq!(
+        heap::stats(&mut run.probe_vm().host_context())
+            .unwrap()
+            .collections,
+        before_collect + 1
+    );
+    to(&mut run, cold.commit, 0);
+    assert_eq!(root(run.probe_vm()), Some(table));
+    let committed = run.probe_vm().stack().last().unwrap().clone();
+    same(run.probe_vm(), &committed, table);
+    to(&mut run, hot.begin, 0);
+    assert_eq!(run.probe_vm().stack(), &[vm::Value::Bool(false)]);
+    to(&mut run, hot.hit, 0);
+    let hit = run.probe_vm().stack().last().unwrap().clone();
+    same(run.probe_vm(), &hit, table);
+    finish(&mut run, 73.0);
+    let stats = heap::stats(&mut run.probe_vm().host_context()).unwrap();
+    assert_eq!(
+        (stats.live_nodes, stats.collections, stats.live_roots),
+        (1, before_collect + 1, 1)
+    );
+    println!(
+        "cold entries=1 hits=0; hot entries=1 hits=1; original {table:?}; same carrier at commit and hit"
+    );
+    run.close().unwrap();
+    assert!(
+        run.probe_vm()
+            .host_context()
+            .scope_state::<heap::LuaHeap>()
+            .is_none()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_owner_survives_alias_scope_collection() {
+    use crate::heap;
+    use fixed_module_support::*;
+    let bundle = bundle(SCOPE_CASE);
+    let [cold, hot] = bundle.request_sites();
+    let collect = ips(&bundle, "lua_internal::collect")[0];
+    let mut run = stepper(bundle);
+    to(&mut run, cold.commit, 0);
+    let table = root(run.probe_vm()).unwrap();
+    let value = run.probe_vm().stack().last().unwrap().clone();
+    to(&mut run, collect, 0);
+    assert_eq!(run.probe_vm().stack(), &[vm::Value::array(vec![])]);
+    let locals = run.probe_vm().locals().to_vec();
+    assert!(
+        locals
+            .iter()
+            .all(|v| class(run.probe_vm(), v) != heap::GuestClass::Table(table)),
+        "a guest local is still a strong alias at collect"
+    );
+    let before = heap::stats(&mut run.probe_vm().host_context()).unwrap();
+    to(&mut run, collect + 4, 0);
+    let after = heap::stats(&mut run.probe_vm().host_context()).unwrap();
+    assert_eq!(after.collections, before.collections + 1);
+    assert_eq!(after.live_roots, 1);
+    to(&mut run, hot.hit, 0);
+    same(run.probe_vm(), &value, table);
+    let hit = run.probe_vm().stack().last().unwrap().clone();
+    same(run.probe_vm(), &hit, table);
+    finish(&mut run, 73.0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_owner_reset_is_cold_after_scope_quiescence() {
+    use crate::heap::{GuestClass, LuaHeap};
+    use fixed_module_support::*;
+    use std::task::{Context, Poll, Waker};
+    use vm::{Value, VmStatus};
+    let bundle = bundle("write-first-read-second.lua");
+    let [cold, _] = bundle.request_sites();
+    let mut old = stepper(bundle.clone());
+    to(&mut old, cold.commit, 0);
+    let first_scope = old.probe_vm().execution_scope().resources().arena_id();
+    let first_table = root(old.probe_vm()).unwrap();
+    let first_value = old.probe_vm().stack().last().unwrap().clone();
+    let mut other = stepper(bundle);
+    to(&mut other, cold.commit, 0);
+    assert_ne!(
+        other.probe_vm().execution_scope().resources().arena_id(),
+        first_scope
+    );
+    assert_ne!(root(other.probe_vm()), Some(first_table));
+    assert!(!matches!(
+        class(other.probe_vm(), &first_value),
+        GuestClass::Table(_)
+    ));
+    finish(&mut old, 73.0);
+    old.probe_vm().reset_for_reuse().unwrap();
+    assert!(old.run().is_err());
+    assert!(matches!(
+        old.probe_vm()
+            .poll_reset_for_reuse(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(old.run().is_err());
+    assert!(
+        old.probe_vm()
+            .host_context()
+            .scope_state::<LuaHeap>()
+            .is_none()
+    );
+    old.probe_restart_after_reset().unwrap();
+    assert_ne!(
+        old.probe_vm().execution_scope().resources().arena_id(),
+        first_scope
+    );
+    assert!(root(old.probe_vm()).is_none());
+    assert!(!matches!(
+        class(old.probe_vm(), &first_value),
+        GuestClass::Table(_)
+    ));
+    old.probe_vm().set_fuel(1000);
+    assert_eq!(old.run().unwrap(), VmStatus::Halted);
+    assert_eq!(old.probe_vm().stack(), &[Value::Float(73.0)]);
+    assert_eq!(
+        crate::heap::stats(&mut old.probe_vm().host_context())
+            .unwrap()
+            .collections,
+        2
+    );
+    old.close().unwrap();
+    assert!(old.probe_vm().execution_scope().is_quiescent());
+    assert!(
+        old.probe_vm()
+            .host_context()
+            .scope_state::<LuaHeap>()
+            .is_none()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_owner_failure_clears_only_loading() {
+    use fixed_module_support::*;
+    use std::num::NonZeroU64;
+    use vm::VmError;
+    let bundle = bundle("write-first-read-second.lua");
+    let [cold, _] = bundle.request_sites();
+    for (ip, ready) in [(cold.begin, false), (cold.commit, true)] {
+        let mut run = stepper(bundle.clone());
+        to(&mut run, ip, 0);
+        let root_before = root(run.probe_vm());
+        assert_eq!(root_before.is_some(), ready);
+        let expected = VmError::HostError("injected candidate error".into());
+        let got = run.probe_fail(expected).unwrap_err();
+        assert!(matches!(got, VmError::HostError(s) if s == "injected candidate error"));
+        assert_eq!(root(run.probe_vm()), root_before);
+        assert!(run.run().is_err());
+        assert!(run.resume_fuel(NonZeroU64::MIN).is_err());
+        run.close().unwrap();
+    }
+    let mut cancelled = stepper(bundle);
+    to(&mut cancelled, cold.begin, 0);
+    cancelled.cancel();
+    assert_eq!(root(cancelled.probe_vm()), None);
+    assert!(cancelled.resume_fuel(NonZeroU64::MIN).is_err());
+    cancelled.close().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_owner_enters_allocation_with_an_ordinary_release_tail() {
+    use crate::heap::{self, GuestClass, SavedTailPhase};
+    use fixed_module_support::*;
+    let bundle = bundle("write-first-read-second.lua");
+    let [cold, _] = bundle.request_sites();
+    let allocate = ips(&bundle, "lua_internal::new_table_at_safepoint")[0];
+    let write = *ips(&bundle, "lua_internal::set_edge").last().unwrap();
+    let collect = ips(&bundle, "lua_internal::collect")[0];
+    let mut run = stepper(bundle);
+    to(&mut run, allocate, 1);
+    let dead = heap::publish_guest(&mut run.probe_vm().host_context()).unwrap();
+    let GuestClass::Table(dead_table) = class(run.probe_vm(), &dead) else {
+        panic!("orphan not issued");
+    };
+    heap::with_heap(&mut run.probe_vm().host_context(), |heap| {
+        heap.scheduler_stop();
+        Ok(())
+    })
+    .unwrap();
+    heap::collect_until_published(&mut run.probe_vm().host_context()).unwrap();
+    let tail = heap::saved_tail_state(&mut run.probe_vm().host_context())
+        .unwrap()
+        .unwrap();
+    assert_eq!(tail.phase, SavedTailPhase::Release);
+    assert!(tail.cursor < tail.dead_len);
+    assert!(
+        heap::with_heap(&mut run.probe_vm().host_context(), |h| h.set_number_scalar(
+            dead_table,
+            1.0,
+            vm::Value::Float(1.0)
+        ))
+        .is_err()
+    );
+    let before = heap::stats(&mut run.probe_vm().host_context())
+        .unwrap()
+        .collections;
+    to(&mut run, write, 1);
+    let value = run.probe_vm().stack()[0].clone();
+    let GuestClass::Table(table) = class(run.probe_vm(), &value) else {
+        panic!("late table not issued");
+    };
+    assert_ne!(dead_table.slot(), table.slot());
+    assert_eq!(
+        heap::saved_tail_state(&mut run.probe_vm().host_context()).unwrap(),
+        Some(tail)
+    );
+    to(&mut run, collect, 1);
+    assert_eq!(
+        heap::with_heap(&mut run.probe_vm().host_context(), |h| h
+            .number_value(table, 1.0))
+        .unwrap(),
+        vm::Value::Float(41.0)
+    );
+    to(&mut run, cold.commit, 0);
+    assert_eq!(
+        heap::stats(&mut run.probe_vm().host_context())
+            .unwrap()
+            .collections,
+        before + 2
+    );
+    assert!(
+        heap::saved_tail_state(&mut run.probe_vm().host_context())
+            .unwrap()
+            .is_none()
+    );
+    let committed = run.probe_vm().stack()[0].clone();
+    same(run.probe_vm(), &value, table);
+    same(run.probe_vm(), &committed, table);
+    finish(&mut run, 73.0);
+    println!(
+        "ordinary tail before allocation: {tail:?}, old slot {}, new slot {}, child collection delta=2",
+        dead_table.slot(),
+        table.slot()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_owner_scheduler_retains_only_reachable_graph() {
+    use crate::heap::{self, GuestClass, LuaHeap};
+    use fixed_module_support::*;
+    for (mode, expected_delta) in [
+        ("full", 1),
+        ("omitted", 0),
+        ("saved-mark", 1),
+        ("ordinary-tail", 2),
+        ("auto-due", 2),
+    ] {
+        let bundle = bundle(SCOPE_CASE);
+        let [cold, hot] = bundle.request_sites();
+        let caller_collect = ips(&bundle, "lua_internal::collect")[0];
+        let mut run = stepper(bundle);
+        to(&mut run, cold.commit, 0);
+        let value = run.probe_vm().stack().last().unwrap().clone();
+        let GuestClass::Table(cache) = class(run.probe_vm(), &value) else {
+            panic!("commit did not return the issued table");
+        };
+        to(&mut run, caller_collect, 0);
+        let [watch, child, unrelated] = std::array::from_fn(|_| {
+            let v = heap::publish_guest(&mut run.probe_vm().host_context()).unwrap();
+            let GuestClass::Table(table) = class(run.probe_vm(), &v) else {
+                panic!("diagnostic table not issued");
+            };
+            table
+        });
+        let watcher_frame = heap::with_heap(&mut run.probe_vm().host_context(), |h| {
+            let mode = h.alloc()?;
+            h.set_mode_scalar(mode, vm::Value::string("v"))?;
+            h.set_metatable(watch, Some(mode))?;
+            let frame = h.enter_roots(1)?;
+            h.write_root(frame, 0, watch)?;
+            h.set_number_edge(cache, 2.0, child)?;
+            h.set_number_edge(watch, 1.0, cache)?;
+            h.set_number_edge(watch, 2.0, child)?;
+            h.set_number_edge(watch, 3.0, unrelated)?;
+            Ok(frame)
+        })
+        .unwrap();
+        let before = heap::stats(&mut run.probe_vm().host_context())
+            .unwrap()
+            .collections;
+        let packet = crate::host_owner::allocation_safepoint_roots(
+            &mut run.probe_vm().host_context(),
+            &vm::Value::array(vec![]),
+        )
+        .unwrap();
+        let exact = crate::host_owner::SchedulerRoots::Exact(&packet);
+        match mode {
+            "omitted" => {}
+            "full" => to(&mut run, caller_collect + 4, 0),
+            "saved-mark" => {
+                heap::with_heap(&mut run.probe_vm().host_context(), |h| {
+                    h.scheduler_set_stepmul(1);
+                    Ok(())
+                })
+                .unwrap();
+                assert!(
+                    !heap::scheduler_step_with_roots(&mut run.probe_vm().host_context(), 1, exact)
+                        .unwrap()
+                );
+                assert!(heap::saved_mark_watch(&run.probe_vm().host_context()).is_some());
+                to(&mut run, caller_collect + 4, 0);
+            }
+            "ordinary-tail" => {
+                heap::collect_until_published(&mut run.probe_vm().host_context()).unwrap();
+                let tail = heap::saved_tail_state(&mut run.probe_vm().host_context())
+                    .unwrap()
+                    .unwrap();
+                assert!(tail.cursor < tail.dead_len);
+                let fresh = heap::publish_guest(&mut run.probe_vm().host_context()).unwrap();
+                assert!(matches!(
+                    class(run.probe_vm(), &fresh),
+                    GuestClass::Table(_)
+                ));
+                to(&mut run, caller_collect + 4, 0);
+                assert!(!matches!(
+                    class(run.probe_vm(), &fresh),
+                    GuestClass::Table(_)
+                ));
+            }
+            "auto-due" => {
+                heap::with_heap(&mut run.probe_vm().host_context(), |h| {
+                    h.scheduler_restart(0);
+                    h.scheduler_step_threshold(0);
+                    Ok(())
+                })
+                .unwrap();
+                heap::publish_with_safepoint_roots(&mut run.probe_vm().host_context(), exact)
+                    .unwrap();
+                let mut host = run.probe_vm().host_context();
+                assert_eq!(heap::stats(&mut host).unwrap().collections, before);
+                assert_eq!(
+                    heap::saved_tail_state(&mut host).unwrap().unwrap().phase,
+                    heap::SavedTailPhase::Release
+                );
+                assert_eq!(
+                    heap::number_edge_watch(&host, watch, 1.0).and_then(|e| e.value_slot),
+                    Some(cache.slot())
+                );
+                assert_eq!(
+                    heap::number_edge_watch(&host, watch, 2.0).and_then(|e| e.value_slot),
+                    Some(child.slot())
+                );
+                assert_eq!(
+                    heap::number_edge_watch(&host, watch, 3.0).and_then(|e| e.value_slot),
+                    None
+                );
+                to(&mut run, caller_collect + 4, 0);
+            }
+            _ => unreachable!(),
+        }
+        let host = run.probe_vm().host_context();
+        let observed =
+            |key| heap::number_edge_watch(&host, watch, key).and_then(|edge| edge.value_slot);
+        assert_eq!(observed(1.0), Some(cache.slot()), "{mode}: cache weak cell");
+        assert_eq!(
+            observed(2.0),
+            Some(child.slot()),
+            "{mode}: strong descendant weak cell"
+        );
+        assert_eq!(
+            observed(3.0),
+            (expected_delta == 0).then_some(unrelated.slot()),
+            "{mode}: orphan weak cell"
+        );
+        assert_eq!(
+            host.scope_state::<LuaHeap>().unwrap().stats().collections,
+            before + expected_delta,
+            "{mode}"
+        );
+        println!(
+            "{mode}: cache/subtree reachable; complete delta {expected_delta}; orphan {:?}",
+            observed(3.0)
+        );
+        heap::with_heap(&mut run.probe_vm().host_context(), |h| {
+            h.leave_roots(watcher_frame)
+        })
+        .unwrap();
+        to(&mut run, hot.hit, 0);
+        let hit = run.probe_vm().stack()[0].clone();
+        same(run.probe_vm(), &hit, cache);
+        finish(&mut run, 73.0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_owner_root_cap_rejects_allocation_without_mutation() {
+    use crate::heap::{self, LuaHeap};
+    use fixed_module_support::*;
+    use std::num::NonZeroU64;
+    for width in [14, 15] {
+        let bundle = bundle("write-first-read-second.lua");
+        let allocate = ips(&bundle, "lua_internal::new_table_at_safepoint")[0];
+        let mut run = stepper(bundle);
+        to(&mut run, allocate, 1);
+        let (frame, before, scheduler) = heap::with_heap(&mut run.probe_vm().host_context(), |h| {
+            let frame = h.enter_roots(width)?;
+            Ok((frame, h.stats(), h.scheduler_state()))
+        })
+        .unwrap();
+        if width == 14 {
+            to(&mut run, allocate + 4, 1);
+            heap::with_heap(&mut run.probe_vm().host_context(), |h| h.leave_roots(frame)).unwrap();
+            finish(&mut run, 73.0);
+        } else {
+            let error = (0..8)
+                .find_map(|_| run.resume_fuel(NonZeroU64::MIN).err())
+                .expect("allocation escaped cap");
+            assert!(
+                error.to_string().contains("lua heap root capacity"),
+                "{error}"
+            );
+            let host = run.probe_vm().host_context();
+            let heap = host.scope_state::<LuaHeap>().unwrap();
+            assert_eq!(heap.stats(), before);
+            assert_eq!(heap.scheduler_state(), scheduler);
+            assert!(run.run().is_err());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_owner_fails_closed_on_tail_at_commit() {
+    use crate::heap;
+    use fixed_module_support::*;
+    use std::num::NonZeroU64;
+    let bundle = bundle("write-first-read-second.lua");
+    let [cold, _] = bundle.request_sites();
+    let mut run = stepper(bundle);
+    to(&mut run, cold.commit - 4, 0);
+    let host = &mut run.probe_vm().host_context();
+    heap::publish_guest(host).unwrap();
+    heap::collect_until_published(host).unwrap();
+    let tail = heap::saved_tail_state(host).unwrap().unwrap();
+    assert_eq!(tail.phase, heap::SavedTailPhase::Release);
+    let error = (0..8)
+        .find_map(|_| run.resume_fuel(NonZeroU64::MIN).err())
+        .expect("commit accepted a published tail");
+    assert!(error.to_string().contains("sweep"), "{error}");
+    assert!(root(run.probe_vm()).is_none());
+    assert_eq!(
+        heap::saved_tail_state(&mut run.probe_vm().host_context()).unwrap(),
+        Some(tail)
+    );
+    assert!(run.run().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_owner_commit_rejects_wrong_carrier_and_wrong_site() {
+    use crate::heap::{self, HeapError};
+    use fixed_module_support::*;
+    use std::sync::Arc;
+    use vm::Value;
+    let bundle = bundle("write-first-read-second.lua");
+    let [cold, hot] = bundle.request_sites();
+    let mut foreign = stepper(bundle.clone());
+    to(&mut foreign, cold.commit - 4, 0);
+    let foreign = foreign.probe_vm().stack()[1].clone();
+    let mut run = stepper(bundle);
+    to(&mut run, cold.commit - 4, 0);
+    let vm = run.probe_vm();
+    let original = vm.stack()[1].clone();
+    let Value::Array(carrier) = &original else {
+        panic!("missing child return")
+    };
+    let forged = Value::Array(Arc::new(carrier.as_ref().clone()));
+    let program = std::ptr::from_ref(vm.program());
+    let scope = vm.execution_scope().resources().arena_id();
+    for value in [&foreign, &forged, &Value::Bool(false)] {
+        assert_eq!(
+            heap::with_heap(&mut vm.host_context(), |h| h.module_cache_dispatch(
+                program,
+                scope,
+                0,
+                cold.commit,
+                1,
+                Some(value)
+            )),
+            Err(HeapError::StaleHandle)
+        );
+    }
+    for (ip, op, depth, data) in [
+        (cold.begin, 0, 0, None),
+        (hot.commit, 1, 0, Some(&original)),
+        (cold.commit, 1, 1, Some(&original)),
+    ] {
+        assert!(
+            heap::with_heap(&mut vm.host_context(), |h| h
+                .module_cache_dispatch(program, scope, depth, ip, op, data))
+            .is_err()
+        );
+    }
+    assert!(root(vm).is_none());
+    to(&mut run, cold.commit, 0);
+    assert!(root(run.probe_vm()).is_some());
+    finish(&mut run, 73.0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_owner_rejects_private_tail_before_allocation() {
+    use crate::heap::{self, LuaHeap, TailOrigin};
+    use fixed_module_support::*;
+    use std::num::NonZeroU64;
+    let bundle = bundle("write-first-read-second.lua");
+    let allocate = ips(&bundle, "lua_internal::new_table_at_safepoint")[0];
+    let mut run = stepper(bundle);
+    to(&mut run, allocate, 1);
+    let host = &mut run.probe_vm().host_context();
+    heap::publish_guest(host).unwrap();
+    heap::collect_pending_finalizers(host).unwrap();
+    assert_eq!(
+        host.scope_state::<LuaHeap>().unwrap().sweep_tail_origin(),
+        Some(TailOrigin::Finalizer)
+    );
+    let tail = heap::saved_tail_state(host).unwrap().unwrap();
+    assert!(tail.cursor < tail.dead_len);
+    let before = heap::stats(host).unwrap();
+    let error = (0..8)
+        .find_map(|_| run.resume_fuel(NonZeroU64::MIN).err())
+        .expect("allocation crossed a private tail");
+    assert_eq!(error.to_string(), "host error: lua sweep is still pending");
+    let mut host = run.probe_vm().host_context();
+    assert_eq!(heap::stats(&mut host).unwrap(), before);
+    assert_eq!(heap::saved_tail_state(&mut host).unwrap(), Some(tail));
+    assert!(root(run.probe_vm()).is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_owner_preserves_original_full_collect_error() {
+    use crate::heap::{self, LuaHeap};
+    use fixed_module_support::*;
+    use std::num::NonZeroU64;
+    let bundle = bundle("write-first-read-second.lua");
+    let collect = ips(&bundle, "lua_internal::collect")[0];
+    let mut run = stepper(bundle);
+    to(&mut run, collect, 1);
+    let frame = run
+        .probe_vm()
+        .host_context()
+        .scope_state::<LuaHeap>()
+        .unwrap()
+        .current_frame()
+        .unwrap();
+    let before = heap::with_heap(&mut run.probe_vm().host_context(), |h| {
+        h.enter_roots(15)?;
+        Ok(h.stats())
+    })
+    .unwrap();
+    let error = (0..8)
+        .find_map(|_| run.resume_fuel(NonZeroU64::MIN).err())
+        .expect("child full accepted a 17-slot packet");
+    assert_eq!(error.to_string(), "host error: lua heap root capacity");
+    let mut host = run.probe_vm().host_context();
+    assert_eq!(heap::stats(&mut host).unwrap(), before);
+    assert_eq!(
+        host.scope_state::<LuaHeap>()
+            .unwrap()
+            .rooted_table(frame, 0),
+        Ok(None)
+    );
+    assert!(run.resume_fuel(NonZeroU64::MIN).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_owner_keeps_ready_root_on_guest_caller_error() {
+    use crate::heap;
+    use fixed_module_support::*;
+    use std::num::NonZeroU64;
+    let bundle = bundle("write-first-read-second.lua");
+    let [_, hot] = bundle.request_sites();
+    let read = ips(&bundle, "lua_internal::read_number")[0];
+    let mut run = stepper(bundle);
+    to(&mut run, hot.hit, 0);
+    let table = root(run.probe_vm()).unwrap();
+    let value = run.probe_vm().stack()[0].clone();
+    to(&mut run, read, 0);
+    heap::with_heap(&mut run.probe_vm().host_context(), |h| {
+        h.clear_number_edge(table, 1.0)
+    })
+    .unwrap();
+    let error = (0..8)
+        .find_map(|_| run.resume_fuel(NonZeroU64::MIN).err())
+        .expect("checked numeric read accepted missing field");
+    assert!(matches!(error, vm::VmError::HostError(_)));
+    assert_eq!(root(run.probe_vm()), Some(table));
+    same(run.probe_vm(), &value, table);
+    assert!(run.resume_fuel(NonZeroU64::MIN).is_err());
+    run.close().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_owner_rejects_a_reused_slot_generation() {
+    use crate::heap::{self, GuestClass, HeapError};
+    use fixed_module_support::*;
+    let bundle = bundle("write-first-read-second.lua");
+    let [cold, _] = bundle.request_sites();
+    let allocate = ips(&bundle, "lua_internal::new_table_at_safepoint")[0];
+    let mut run = stepper(bundle);
+    to(&mut run, allocate, 1);
+    let old = heap::publish_guest(&mut run.probe_vm().host_context()).unwrap();
+    let GuestClass::Table(old_table) = class(run.probe_vm(), &old) else {
+        panic!("old carrier was not issued");
+    };
+    heap::scheduler_collect(&mut run.probe_vm().host_context()).unwrap();
+    to(&mut run, cold.commit - 4, 0);
+    let issued = run.probe_vm().stack()[1].clone();
+    let GuestClass::Table(new_table) = class(run.probe_vm(), &issued) else {
+        panic!("new carrier was not issued");
+    };
+    assert_eq!(old_table.slot(), new_table.slot());
+    assert_ne!(old_table, new_table);
+    let vm = run.probe_vm();
+    let program = std::ptr::from_ref(vm.program());
+    let scope = vm.execution_scope().resources().arena_id();
+    assert_eq!(
+        heap::with_heap(&mut vm.host_context(), |h| h.module_cache_dispatch(
+            program,
+            scope,
+            0,
+            cold.commit,
+            1,
+            Some(&old)
+        )),
+        Err(HeapError::StaleHandle)
+    );
+    assert!(root(vm).is_none());
+    to(&mut run, cold.commit, 0);
+    assert_eq!(root(run.probe_vm()), Some(new_table));
+    finish(&mut run, 73.0);
+}

@@ -179,3 +179,15 @@ pub fn strict_lua_compile_options() -> Result<vm::CompileSourceFileOptions, vm::
         .with_source_plugin(&JAVASCRIPT_PLUGIN)
         .with_source_plugin(&STRICT_LUA_PLUGIN))
 }
+
+/// Internal bridge for the Compat file runner's opt-in mode.
+#[cfg(not(test))]
+#[doc(hidden)]
+pub fn run_strict_module_files(
+    main: &Path,
+    name: &str,
+    module: &Path,
+    fuel: Option<std::num::NonZeroU64>,
+) -> Result<Vec<vm::Value>, Box<dyn std::error::Error>> {
+    lua::fixed_module::run_files(main, name, module, fuel)
+}

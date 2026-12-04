@@ -1335,6 +1335,24 @@ pub enum GuestClass {
     Unissued,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachePhase {
+    Empty,
+    Loading,
+    Ready(TableRef),
+}
+
+struct ModuleCache {
+    program: Arc<vm::Program>,
+    scope: u64,
+    domain: u64,
+    frame: RootFrameId,
+    sites: [[usize; 3]; 2],
+    phase: CachePhase,
+    hot_ticket: bool,
+    finished: bool,
+}
+
 /// One scope's table nodes, edges, roots, and scan state.
 pub struct LuaHeap {
     #[cfg(not(test))]
@@ -1354,6 +1372,7 @@ pub struct LuaHeap {
     metatable_edges: u32,
     roots: Vec<Option<Rooted>>,
     frames: Vec<Frame>,
+    module_cache: Option<ModuleCache>,
     next_frame_generation: u32,
     collections: u32,
     last_marked: u32,
@@ -2196,6 +2215,7 @@ impl LuaHeap {
             safepoint_committed: 0,
             mark: None,
             mark_cleanup: None,
+            module_cache: None,
             rescan_epoch: 0,
             sweep_tail: None,
             scheduler: SchedulerState::fresh(),
@@ -6296,7 +6316,6 @@ impl LuaHeap {
         self.scan
     }
     /// The table in one frame slot, if that slot holds a table. Does not scan.
-    #[cfg(test)]
     pub fn rooted_table(
         &self,
         frame: RootFrameId,
@@ -8103,3 +8122,111 @@ mod step_cycle;
 #[cfg(test)]
 #[path = "../../../../tests/luajit_heap_runtime/userdata_identity.rs"]
 mod userdata_identity;
+
+impl LuaHeap {
+    pub(crate) fn install_module_cache(
+        &mut self,
+        program: Arc<vm::Program>,
+        scope: u64,
+        sites: [[usize; 3]; 2],
+    ) -> Result<(), HeapError> {
+        if self.module_cache.is_some() || !self.frames.is_empty() {
+            return Err(HeapError::AlreadyInstalled);
+        }
+        let frame = self.enter_roots(1)?;
+        self.module_cache = Some(ModuleCache {
+            program,
+            scope,
+            domain: self.domain,
+            frame,
+            sites,
+            phase: CachePhase::Empty,
+            hot_ticket: false,
+            finished: false,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn module_cache_dispatch(
+        &mut self,
+        program: *const vm::Program,
+        scope: u64,
+        depth: usize,
+        ip: usize,
+        operation: usize,
+        value: Option<&Value>,
+    ) -> Result<Value, HeapError> {
+        let unauthorized = || HeapError::Scope("unauthorized fixed-module cache operation".into());
+        let cache = self.module_cache.as_ref().ok_or_else(unauthorized)?;
+        if Arc::as_ptr(&cache.program) != program
+            || cache.scope != scope
+            || cache.domain != self.domain
+            || depth != 0
+            || cache.finished
+        {
+            return Err(unauthorized());
+        }
+        let phase = cache.phase;
+        let frame = cache.frame;
+        let which = usize::from(matches!(phase, CachePhase::Ready(_)));
+        if cache.sites[which][operation] != ip {
+            return Err(unauthorized());
+        }
+        let root = self.rooted_table(frame, 0)?;
+        match (operation, phase, value) {
+            (0, CachePhase::Empty, None) if root.is_none() => {
+                self.module_cache.as_mut().unwrap().phase = CachePhase::Loading;
+                Ok(Value::Bool(true))
+            }
+            (0, CachePhase::Ready(table), None) if root == Some(table) && !cache.hot_ticket => {
+                self.require_live(table)?;
+                self.module_cache.as_mut().unwrap().hot_ticket = true;
+                Ok(Value::Bool(false))
+            }
+            (1, CachePhase::Loading, Some(value)) if root.is_none() => {
+                if self.has_saved_mark() || self.has_mark_cleanup() {
+                    return Err(HeapError::MarkActive);
+                }
+                if self.sweep_tail.is_some() {
+                    return Err(HeapError::SweepPending);
+                }
+                let GuestClass::Table(table) = self.guest_class(value) else {
+                    return Err(HeapError::StaleHandle);
+                };
+                let issued = self.issued_value(table)?;
+                // guest_class and issued_value check current domain, generation and original Arc.
+                self.write_root(frame, 0, table)?;
+                self.module_cache.as_mut().unwrap().phase = CachePhase::Ready(table);
+                Ok(issued)
+            }
+            (2, CachePhase::Ready(table), None) if root == Some(table) && cache.hot_ticket => {
+                let issued = self.issued_value(table)?;
+                let cache = self.module_cache.as_mut().unwrap();
+                cache.hot_ticket = false;
+                cache.finished = true;
+                Ok(issued)
+            }
+            _ => Err(unauthorized()),
+        }
+    }
+
+    pub(crate) fn abandon_module_cache(&mut self) {
+        if let Some(cache) = &mut self.module_cache {
+            if cache.phase == CachePhase::Loading {
+                cache.phase = CachePhase::Empty;
+            }
+            cache.hot_ticket = false;
+        }
+    }
+
+    pub(crate) fn module_cache_finished(&self) -> bool {
+        self.module_cache
+            .as_ref()
+            .is_some_and(|cache| match cache.phase {
+                CachePhase::Ready(table) => {
+                    cache.finished && self.rooted_table(cache.frame, 0) == Ok(Some(table))
+                }
+                _ => false,
+            })
+    }
+}
