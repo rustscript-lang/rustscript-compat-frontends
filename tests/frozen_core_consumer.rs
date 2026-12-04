@@ -530,7 +530,7 @@ mod lua_cli {
             ("hole", "local t = {1, 2, 3, 4}; t[2] = nil; return #t"),
             (
                 "metatable",
-                "local t = {1, 2}; local m = {}; setmetatable(t, m); return #t",
+                "local t = {1, 2}; local m = {}; setmetatable(t, m); m.__len = false; return #t",
             ),
         ] {
             let path = control_file(
@@ -545,6 +545,28 @@ mod lua_cli {
                 result.stdout.is_empty() && result.stderr.contains("Plan refusal"),
                 "{name}: {}",
                 result.stderr
+            );
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_halts_with_absent_length_metamethod() {
+        for (name, prefix) in [
+            ("empty", ""),
+            ("cleared", r#"m.__len = false; m["__l\x65n"] = nil;"#),
+        ] {
+            let source = format!(
+                "local t = {{1, 2}}; local m = {{}}; setmetatable(t, m); {prefix} return #t"
+            );
+            let path = control_file(
+                &format!("absent-length-metamethod-{name}.lua"),
+                source.as_bytes(),
+            );
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                "[Float(2.0)]",
             );
         }
     }

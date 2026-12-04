@@ -319,7 +319,12 @@ impl Table {
     /// Keys of another type are distinct heap keys and cannot move that
     /// border, so only positive integral keys are read here.
     fn unique_border(&self) -> Result<u32, &'static str> {
-        self.unique_border_conflict().map_err(|conflict| match conflict {
+        self.unique_border_conflict()
+            .map_err(Self::border_diagnostic)
+    }
+
+    fn border_diagnostic(conflict: BorderConflict) -> &'static str {
+        match conflict {
             BorderConflict::Metatable => {
                 "table length requires a proven unique sequence border: the table may have had a metatable set"
             }
@@ -335,7 +340,7 @@ impl Table {
             BorderConflict::AboveIsPresent => {
                 "table length requires a proven unique sequence border: a key above the border is present"
             }
-        })
+        }
     }
 
     /// The same unique border, reported as a numeric-for `rawlen` bound. A
@@ -366,6 +371,10 @@ impl Table {
         if self.metatable {
             return Err(BorderConflict::Metatable);
         }
+        self.numeric_border()
+    }
+
+    fn numeric_border(&self) -> Result<u32, BorderConflict> {
         // An unknown-key write may create any key, including one above the
         // border this walk could stop at, so no border is provable then.
         if self.default.classes & PRESENT != 0 {
@@ -505,6 +514,7 @@ pub(super) fn prove(
     draft: &PlanDraft<'_>,
     trips: Option<u32>,
     phase: Phase,
+    ordinary_chunk: bool,
 ) -> Result<Option<NumericForProof>, PlanError> {
     let has_unpack = draft.chunk.stmts.iter().any(is_unpack_initializer);
     let has_reads = draft
@@ -557,7 +567,7 @@ pub(super) fn prove(
         has_table_length,
         phase,
     };
-    proof.block(&draft.chunk, &mut state)?;
+    proof.statements(&draft.chunk.stmts, &mut state, false, ordinary_chunk)?;
     Ok(proof.numeric_for)
 }
 
@@ -587,7 +597,7 @@ pub(super) fn unpack_receiver(
             .any(|call| call.origin == HostOrigin::TableLength),
         phase: Phase::Plan,
     };
-    proof.statements(prefix, &mut state, true)?;
+    proof.statements(prefix, &mut state, true, false)?;
     checked_unpack_table(planner.unit, Phase::Plan, receiver, &state)?;
     Ok(UnpackReceiver(state.tables.swap_remove(receiver.1)))
 }
@@ -731,7 +741,12 @@ impl Proof<'_, '_> {
         ))
     }
 
-    fn check_table_length(&self, expr: &ExprPlan, state: &State) -> Result<(), PlanError> {
+    fn check_table_length(
+        &self,
+        expr: &ExprPlan,
+        state: &State,
+        terminal_prefix: Option<&[PlanStmt]>,
+    ) -> Result<(), PlanError> {
         let ExprPlan::TableLength { operand, .. } = expr else {
             return Ok(());
         };
@@ -748,7 +763,14 @@ impl Proof<'_, '_> {
                 PlanErrorKind::ForeignBinding { binding: *binding },
             )
         })?;
-        table.unique_border().map(|_| ()).map_err(|shape| {
+        let border = if table.metatable
+            && terminal_prefix.is_some_and(|prefix| self.absent_length_metamethod(prefix, *binding))
+        {
+            table.numeric_border().map_err(Table::border_diagnostic)
+        } else {
+            table.unique_border()
+        };
+        border.map(|_| ()).map_err(|shape| {
             error(
                 self.unit,
                 self.phase,
@@ -756,6 +778,104 @@ impl Proof<'_, '_> {
                 PlanErrorKind::UnsupportedExpression { shape },
             )
         })
+    }
+
+    /// Recognize a closed straight-line prefix. The unique attachment tells
+    /// us whose raw field matters. Nothing else may alias either local,
+    /// change write dispatch, or call into the runtime (apart from the
+    /// existing constructor and direct store operations).
+    fn absent_length_metamethod(&self, prefix: &[PlanStmt], receiver: BindingId) -> bool {
+        let [site] = self.sites else {
+            return false;
+        };
+        let [
+            ExprPlan::Local { binding: owner, .. },
+            ExprPlan::Local { binding: meta, .. },
+        ] = site.args.as_slice()
+        else {
+            return false;
+        };
+        if *owner != receiver
+            || owner == meta
+            || site.origin != SiteOrigin::CallStatement
+            || site.decision.op() != BuiltinOp::SetMetatable
+            || !matches!(&site.callee, ExprPlan::GlobalName { name, .. } if name == "setmetatable")
+            || !self
+                .unit
+                .use_at(site.callee_span)
+                .is_some_and(|name| name.binding.is_none() && name.function_id == 0)
+        {
+            return false;
+        }
+
+        let mut fresh = std::collections::HashSet::new();
+        let mut attached = false;
+        let mut present = false;
+        let literal = |expr: &ExprPlan| {
+            matches!(
+                expr,
+                ExprPlan::Nil { .. }
+                    | ExprPlan::Bool { .. }
+                    | ExprPlan::Number { .. }
+                    | ExprPlan::String { .. }
+            )
+        };
+        for stmt in prefix {
+            match stmt {
+                PlanStmt::Local { binding, value, .. } => match value {
+                    ExprPlan::Table { .. } => {
+                        fresh.insert(*binding);
+                    }
+                    ExprPlan::NumericList { .. } if binding != meta => {
+                        fresh.insert(*binding);
+                    }
+                    _ if literal(value) => {}
+                    _ => return false,
+                },
+                PlanStmt::Call {
+                    call: ExprPlan::Call { site: id, .. },
+                    ..
+                } if *id == site.id
+                    && !attached
+                    && fresh.contains(owner)
+                    && fresh.contains(meta) =>
+                {
+                    attached = true;
+                }
+                PlanStmt::Assign { target, value, .. } if literal(value) => {
+                    // The plan carries decoded string bytes. An unmodeled
+                    // key could name a metamethod, so never skip that write.
+                    let (table, name) = match target {
+                        TargetPlan::Field { table, name, .. } => (table, Some(name.as_str())),
+                        TargetPlan::Index { table, key, .. } => match key.as_ref() {
+                            ExprPlan::Number { .. } => (table, None),
+                            ExprPlan::String { value, .. } => (table, Some(value.as_str())),
+                            _ => return false,
+                        },
+                        TargetPlan::Name { .. } => return false,
+                    };
+                    let ExprPlan::Local { binding, .. } = table.as_ref() else {
+                        return false;
+                    };
+                    if !fresh.contains(binding) {
+                        return false;
+                    }
+                    if binding == meta {
+                        match name {
+                            Some("__len") => present = !matches!(value, ExprPlan::Nil { .. }),
+                            Some(name) if name.starts_with("__") => return false,
+                            _ => {}
+                        }
+                    }
+                }
+                PlanStmt::Skipped {
+                    reason: super::SkipReason::EmptyStatement,
+                    ..
+                } => {}
+                _ => return false,
+            }
+        }
+        attached && !present
     }
 
     fn check_rawget(&self, expr: &ExprPlan, state: &State) -> Result<Option<Entry>, PlanError> {
@@ -865,7 +985,7 @@ impl Proof<'_, '_> {
     }
 
     fn block(&mut self, block: &BlockPlan, state: &mut State) -> Result<(), PlanError> {
-        self.statements(&block.stmts, state, false)
+        self.statements(&block.stmts, state, false, false)
     }
 
     fn statements(
@@ -873,6 +993,7 @@ impl Proof<'_, '_> {
         statements: &[PlanStmt],
         state: &mut State,
         unpack_follows_prefix: bool,
+        ordinary_terminal: bool,
     ) -> Result<(), PlanError> {
         for (index, stmt) in statements.iter().enumerate() {
             match stmt {
@@ -897,7 +1018,7 @@ impl Proof<'_, '_> {
                         }
                     }
                     self.check(value, state)?;
-                    self.check_table_length(value, state)?;
+                    self.check_table_length(value, state, None)?;
                     let string_read = self.check_rawget(value, state)?;
                     let concat = self.concat_bound(value, state)?;
                     state.bind(*binding, value);
@@ -937,7 +1058,9 @@ impl Proof<'_, '_> {
                 }
                 PlanStmt::Return { value, .. } => {
                     self.concat_bound(value, state)?;
-                    self.check_table_length(value, state)?;
+                    let prefix = (ordinary_terminal && index + 1 == statements.len())
+                        .then_some(&statements[..index]);
+                    self.check_table_length(value, state, prefix)?;
                     if let ExprPlan::Call { span, site } = value {
                         let site = &self.sites[*site as usize];
                         if site.decision.op() == BuiltinOp::RawLen
@@ -961,7 +1084,7 @@ impl Proof<'_, '_> {
                     ..
                 } => {
                     self.check(value, state)?;
-                    self.check_table_length(value, state)?;
+                    self.check_table_length(value, state, None)?;
                     state.bind(*binding, value);
                     if let Some((counter, n)) = &mut state.counter
                         && binding == counter
