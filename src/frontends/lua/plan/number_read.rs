@@ -579,6 +579,7 @@ pub(super) fn unpack_receiver(
     planner: &super::Planner<'_, '_>,
     prefix: &[PlanStmt],
     receiver: (ast::Span, BindingId),
+    origin: unpack::ReceiverOrigin,
 ) -> Result<UnpackReceiver, PlanError> {
     let mut state = State::new(planner.bindings.len());
     let mut proof = Proof {
@@ -600,7 +601,7 @@ pub(super) fn unpack_receiver(
         phase: Phase::Plan,
     };
     proof.statements(prefix, &mut state, true, false)?;
-    checked_unpack_table(planner.unit, Phase::Plan, receiver, &state)?;
+    checked_unpack_table(planner.unit, Phase::Plan, receiver, origin, &state)?;
     Ok(UnpackReceiver(state.tables.swap_remove(receiver.1)))
 }
 
@@ -623,6 +624,7 @@ fn checked_unpack_table<'a>(
     unit: &Unit<'_>,
     phase: Phase,
     (receiver, binding): (ast::Span, BindingId),
+    origin: unpack::ReceiverOrigin,
     state: &'a State,
 ) -> Result<&'a Table, PlanError> {
     let refuse = |shape| unpack::refuse(unit, phase, receiver, shape);
@@ -630,7 +632,9 @@ fn checked_unpack_table<'a>(
         .tables
         .get(binding)
         .ok_or_else(|| refuse(unpack::RECEIVER))?;
-    if table.packed || state.locals[binding] != Some(ExprClass::Table) {
+    if table.packed != (origin == unpack::ReceiverOrigin::Pack)
+        || state.locals[binding] != Some(ExprClass::Table)
+    {
         return Err(refuse(unpack::RECEIVER));
     }
     if table.metatable {
@@ -1149,6 +1153,16 @@ impl Proof<'_, '_> {
         }
     }
 
+    fn reprove_unpack_table<'s>(
+        &self,
+        statement: ast::Span,
+        operands: &unpack::Operands,
+        state: &'s State,
+    ) -> Result<&'s Table, PlanError> {
+        let origin = unpack::reprove_origin(self.unit, self.phase, statement, operands)?;
+        checked_unpack_table(self.unit, self.phase, operands.receiver, origin, state)
+    }
+
     fn block(&mut self, block: &BlockPlan, state: &mut State) -> Result<(), PlanError> {
         self.statements(&block.stmts, state, false, false)
     }
@@ -1162,15 +1176,18 @@ impl Proof<'_, '_> {
     ) -> Result<(), PlanError> {
         for (index, stmt) in statements.iter().enumerate() {
             match stmt {
-                PlanStmt::Local { binding, value, .. } => {
+                PlanStmt::Local {
+                    span: statement,
+                    binding,
+                    value,
+                } => {
                     if let ExprPlan::Unpack {
                         span,
                         operands,
                         result,
                     } = value
                     {
-                        let table =
-                            checked_unpack_table(self.unit, self.phase, operands.receiver, state)?;
+                        let table = self.reprove_unpack_table(*statement, operands, state)?;
                         if unpack_keys(table, self.unit, self.phase, *span, operands)?
                             != [result.key()]
                         {
@@ -1196,13 +1213,12 @@ impl Proof<'_, '_> {
                     }
                 }
                 PlanStmt::UnpackLocals {
+                    span,
                     expr_span,
                     operands,
                     positions,
-                    ..
                 } => {
-                    let table =
-                        checked_unpack_table(self.unit, self.phase, operands.receiver, state)?;
+                    let table = self.reprove_unpack_table(*span, operands, state)?;
                     let expected = match positions {
                         unpack::Fixed::Pair(_) => {
                             "table.unpack results disagree with the two-position proof"

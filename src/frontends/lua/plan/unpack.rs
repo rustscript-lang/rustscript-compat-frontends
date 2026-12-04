@@ -1,7 +1,7 @@
 //! Source recognition and sealed operands for fixed-local unpack.
 use super::{
     BindingId, CompilerOp, ExprPlan, HostCallId, NodeKind, Phase, PlanDraft, PlanError,
-    PlanErrorKind, PlanStmt, Planner, Unit, ast, error, number_read,
+    PlanErrorKind, PlanStmt, Planner, Unit, ast, error, number_read, pack,
 };
 
 pub(super) const POSITION: &str =
@@ -20,6 +20,12 @@ pub(in super::super) struct Operands {
 }
 
 type Bound = (ast::Span, Option<i32>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReceiverOrigin {
+    Constructor,
+    Pack,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) enum Fixed<T> {
@@ -141,12 +147,94 @@ pub(super) fn refuse(
     )
 }
 
+// Source identity is independent of the table class in the draft. In
+// particular, the new declaration may shadow the receiver after its use.
+fn source_receiver(
+    unit: &Unit<'_>,
+    declaration: ast::Span,
+    receiver: &ast::Expr,
+) -> Option<(BindingId, ReceiverOrigin)> {
+    let ast::Expr::Name { span, .. } = receiver else {
+        return None;
+    };
+    let site = unit.use_at(*span).filter(|site| site.function_id == 0)?;
+    let id = site.binding?;
+    let binding = unit.resolution().bindings.get(id)?;
+    let origin = unit
+        .chunk()
+        .body
+        .stmts
+        .iter()
+        .take_while(|stmt| super::stmt_span(stmt).start < declaration.start)
+        .find_map(|stmt| match stmt {
+            ast::Stmt::Local { names, values, .. }
+                if matches!(names.as_slice(), [name] if name.name.span == binding.span) =>
+            {
+                match values.exprs.as_slice() {
+                    [ast::Expr::Table { .. }] => Some(ReceiverOrigin::Constructor),
+                    [expr] if pack::syntax(expr).is_some_and(|(spans, _)| {
+                        unit.use_at(spans[0])
+                            .is_some_and(|site| site.binding.is_none() && site.function_id == 0)
+                    }) => Some(ReceiverOrigin::Pack),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })?;
+    Some((id, origin))
+}
+
+fn source_initializer<'a>(
+    unit: &'a Unit<'_>,
+    statement: ast::Span,
+) -> Option<(&'a [ast::LocalName], &'a ast::Expr)> {
+    unit.chunk().body.stmts.iter().find_map(|stmt| match stmt {
+        ast::Stmt::Local {
+            span,
+            names,
+            values,
+        } if *span == statement => match values.exprs.as_slice() {
+            [expr] => Some((names.as_slice(), expr)),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+pub(super) fn reprove_origin(
+    unit: &Unit<'_>,
+    phase: Phase,
+    statement: ast::Span,
+    operands: &Operands,
+) -> Result<ReceiverOrigin, PlanError> {
+    let refuse = || refuse(unit, phase, operands.receiver.0, RECEIVER);
+    let (_, expr) = source_initializer(unit, statement).ok_or_else(refuse)?;
+    let (_, args) = syntax(expr).ok_or_else(refuse)?;
+    let receiver = args.first().ok_or_else(refuse)?;
+    let (id, origin) = source_receiver(unit, statement, receiver).ok_or_else(refuse)?;
+    if (receiver.span(), id) != operands.receiver {
+        return Err(refuse());
+    }
+    Ok(origin)
+}
+
+fn explicit_integer(arg: &ast::Expr) -> Option<i32> {
+    match arg {
+        ast::Expr::Number {
+            raw,
+            kind: ast::NumberKind::Integer,
+            ..
+        } if raw.bytes().all(|byte| byte.is_ascii_digit()) => raw.parse().ok(),
+        _ => None,
+    }
+}
+
 fn read<T>(
     unit: &Unit<'_>,
     phase: Phase,
     expr: &ast::Expr,
     declaration: ast::Span,
-    check_receiver: impl FnOnce((ast::Span, BindingId)) -> Result<T, PlanError>,
+    check_receiver: impl FnOnce((ast::Span, BindingId), ReceiverOrigin) -> Result<T, PlanError>,
 ) -> Result<(Operands, T), PlanError> {
     let fail = |span, shape| refuse(unit, phase, span, shape);
     let (syntax, args) = syntax(expr).ok_or_else(|| fail(expr.span(), POSITION))?;
@@ -159,52 +247,47 @@ fn read<T>(
     let [receiver, rest @ ..] = args else {
         return Err(fail(syntax.arguments, ARITY));
     };
-    // Check the resolved source declaration rather than accepting any handle
-    // that happens to have a table type in the draft.
     let receiver_span = receiver.span();
-    let binding = unit
-        .use_at(receiver_span)
-        .filter(|site| matches!(receiver, ast::Expr::Name { .. }) && site.function_id == 0)
-        .and_then(|site| site.binding)
-        .filter(|&id| {
-            let Some(binding) = unit.resolution().bindings.get(id) else {
-                return false;
-            };
-            unit.chunk()
-                .body
-                .stmts
-                .iter()
-                .take_while(|stmt| super::stmt_span(stmt).start < declaration.start)
-                .any(|stmt| {
-                    matches!(stmt, ast::Stmt::Local { names, values, .. }
-                    if matches!(names.as_slice(), [name] if name.name.span == binding.span)
-                        && matches!(values.exprs.as_slice(), [ast::Expr::Table { .. }]))
-                })
-        })
+    let (binding, origin) = source_receiver(unit, declaration, receiver)
         .ok_or_else(|| fail(receiver_span, RECEIVER))?;
-    let witness = check_receiver((receiver_span, binding))?;
-    if rest.len() > 2 {
-        return Err(fail(syntax.arguments, ARITY));
-    }
-    let mut bounds = [None, None];
-    for ((bound, shape), arg) in bounds.iter_mut().zip([START, END]).zip(rest) {
-        let value = match arg {
-            ast::Expr::Nil { .. } => None,
-            ast::Expr::Number {
-                raw,
-                kind: ast::NumberKind::Integer,
-                ..
-            } if raw.bytes().all(|byte| byte.is_ascii_digit()) => {
-                Some(raw.parse().map_err(|_| fail(arg.span(), shape))?)
+    let receiver = (receiver_span, binding);
+    let (bounds, witness) = match origin {
+        ReceiverOrigin::Pack => {
+            let [start, end] = rest else {
+                return Err(fail(receiver_span, RECEIVER));
+            };
+            let (Some(first), Some(last)) = (explicit_integer(start), explicit_integer(end)) else {
+                return Err(fail(receiver_span, RECEIVER));
+            };
+            (
+                [
+                    Some((start.span(), Some(first))),
+                    Some((end.span(), Some(last))),
+                ],
+                check_receiver(receiver, origin)?,
+            )
+        }
+        ReceiverOrigin::Constructor => {
+            let witness = check_receiver(receiver, origin)?;
+            if rest.len() > 2 {
+                return Err(fail(syntax.arguments, ARITY));
             }
-            _ => return Err(fail(arg.span(), shape)),
-        };
-        *bound = Some((arg.span(), value));
-    }
+            let mut bounds = [None, None];
+            for ((bound, shape), arg) in bounds.iter_mut().zip([START, END]).zip(rest) {
+                let value = if matches!(arg, ast::Expr::Nil { .. }) {
+                    None
+                } else {
+                    Some(explicit_integer(arg).ok_or_else(|| fail(arg.span(), shape))?)
+                };
+                *bound = Some((arg.span(), value));
+            }
+            (bounds, witness)
+        }
+    };
     Ok((
         Operands {
             syntax,
-            receiver: (receiver_span, binding),
+            receiver,
             bounds,
         },
         witness,
@@ -339,9 +422,13 @@ fn plan_results<const N: usize>(
     if !top || !planner.ordinary_chunk {
         return Err(planner.unsupported_expr(span, POSITION));
     }
-    let (operands, facts) = read(planner.unit, Phase::Plan, expr, statement, |receiver| {
-        number_read::unpack_receiver(planner, prefix, receiver)
-    })?;
+    let (operands, facts) = read(
+        planner.unit,
+        Phase::Plan,
+        expr,
+        statement,
+        |receiver, origin| number_read::unpack_receiver(planner, prefix, receiver, origin),
+    )?;
     let keys: [_; N] = facts.keys(planner.unit, Phase::Plan, span, &operands)?;
     let mut shape = vec![(NodeKind::ExprUnpack, span)];
     operands.ledger(&mut shape);
@@ -375,23 +462,7 @@ pub(super) fn validate(
     if !ordinary_top {
         return Err(position());
     }
-    let (names, expr) = unit
-        .chunk()
-        .body
-        .stmts
-        .iter()
-        .find_map(|stmt| match stmt {
-            ast::Stmt::Local {
-                span,
-                names,
-                values,
-            } if *span == statement => match values.exprs.as_slice() {
-                [expr] => Some((names.as_slice(), expr)),
-                _ => None,
-            },
-            _ => None,
-        })
-        .ok_or_else(position)?;
+    let (names, expr) = source_initializer(unit, statement).ok_or_else(position)?;
     match (names, destinations) {
         ([name], None) if !name.const_binding => {}
         (names, Some(destinations))
@@ -418,7 +489,7 @@ pub(super) fn validate(
         }
         _ => return Err(position()),
     }
-    let (actual, ()) = read(unit, Phase::Validate, expr, statement, |(span, id)| {
+    let (actual, ()) = read(unit, Phase::Validate, expr, statement, |(span, id), _| {
         if draft
             .bindings
             .get(id)

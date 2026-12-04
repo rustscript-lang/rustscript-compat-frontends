@@ -2792,6 +2792,26 @@ pub(super) fn mutate_unpack_triple_for_test(
     TestDraft(draft)
 }
 
+// Swap only the producer expression. The unpack, source, receiver binding and
+// selected-entry facts remain unchanged, isolating the producer-origin proof.
+#[cfg(test)]
+pub(super) fn swap_unpack_producer_for_test<'u>(
+    TestDraft(mut draft): TestDraft<'u>,
+    donor: &TestDraft<'_>,
+) -> TestDraft<'u> {
+    let PlanStmt::Local { value, .. } = &mut draft.chunk.stmts[0] else {
+        panic!("expected receiver declaration");
+    };
+    let PlanStmt::Local {
+        value: replacement, ..
+    } = &donor.0.chunk.stmts[0]
+    else {
+        panic!("expected donor declaration");
+    };
+    *value = replacement.clone();
+    TestDraft(draft)
+}
+
 /// Exercise the read proof on a forged draft without an earlier seal guard.
 #[cfg(test)]
 pub(super) fn validate_number_reads(draft: &TestDraft<'_>) -> Result<(), PlanError> {
