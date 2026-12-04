@@ -165,6 +165,35 @@ Object.getPrototypeOf(a) === Array.prototype && Object.getPrototypeOf(Object.pro
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn object_prototype_to_string_tags_ordinary_object_and_source_function() {
+    compare(
+        r#"'use strict';
+
+var ordinary = {};
+var sourceFunction = function () {};
+sourceFunction.objectTag = Object.prototype.toString;
+
+var ordinaryTagMatches = ordinary.toString() === '[object Object]';
+var functionTagMatches = sourceFunction.objectTag() === '[object Function]';
+ordinaryTagMatches && functionTagMatches;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn object_prototype_to_string_extracted_bare_call_tags_undefined() {
+    compare(
+        r#"var objectTag = Object.prototype.toString;
+objectTag() === '[object Undefined]';
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn define_property_writable_data() {
     compare(
         r#"var o = {};
