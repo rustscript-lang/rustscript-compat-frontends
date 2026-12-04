@@ -1687,6 +1687,169 @@ fn named_number_field_tracks_flow_and_metatable_direction() {
 }
 
 #[test]
+fn unpack_three_locals_reads_three_ordered_positions() {
+    let source = "\
+        local t = {1, 2, 30, 400, 5}\n\
+        local t, b, c = table.unpack(t, 2, 4)\n\
+        local n = t + t\n\
+        n = n + t\n\
+        n = n + b\n\
+        n = n + b\n\
+        n = n + c\n\
+        return n\n";
+    assert_eq!(run_value(source), Value::Float(466.0));
+    let catalog = catalog();
+    let sealed = plan::seal_source(source, &catalog).unwrap();
+    let budget = sealed.budget();
+    assert_eq!((budget.bindings, budget.locals, budget.instructions), (5, 8, 19));
+    assert_eq!((budget.call_sites, budget.host_calls), (3, 10));
+    let plan::PlanStmt::UnpackLocals { operands, positions: plan::unpack::Fixed::Triple(positions), .. } = &sealed.chunk().stmts[1] else {
+        panic!("expected a single three-position unpack statement");
+    };
+    assert_eq!(operands.receiver.1, 0);
+    assert_eq!(positions.map(|(binding, _)| binding), [1, 2, 3]);
+    assert!(matches!(positions.map(|(_, result)| result), [
+        plan::unpack::ResultPlan::Number { key: 2, .. },
+        plan::unpack::ResultPlan::Number { key: 3, .. },
+        plan::unpack::ResultPlan::Number { key: 4, .. },
+    ]));
+    for (names, expr) in [("t, b, c", "t - b"), ("a, t, c", "a - t"), ("a, b, t", "a - b")] {
+        let third = if names.ends_with('t') { "t" } else { "c" };
+        let source = format!("local t = {{11, 23, 47}}; local {names} = table.unpack(t); local n = {expr}; n = n + {third}; return n");
+        assert_eq!(run_value(&source), Value::Float(35.0), "{source}");
+    }
+}
+
+#[test]
+fn unpack_three_locals_applies_ordered_nil_adjustment() {
+    for (prefix, args, lengths, reads) in [
+        ("local t = {0, 2, 3};", "t, nil, nil", [1, 1, 1], 3),
+        ("local t = {0, 2};", "t", [1, 1, 0], 2),
+        ("local t = {0, 2, 3}; t[2] = nil;", "t, 1, 3", [1, 0, 1], 2),
+        ("local t = {0, 2, 3};", "t, 3, 2", [0, 0, 0], 0),
+        ("local t = {0, 2, 3}; t[4] = 'ignored';", "t, 1, 32", [1, 1, 1], 3),
+        ("local t = {}; t[2147483647] = 0;", "t, 2147483647, 2147483647", [1, 0, 0], 1),
+        ("local t = {}; t[2147483646] = 0;", "t, 2147483647, 2147483647", [0, 0, 0], 0),
+    ] {
+        for (position, len) in ["a", "b", "c"].into_iter().zip(lengths) {
+            let source = format!("{prefix} local a, b, c = table.unpack({args}); local m = {{7}}; m[1] = {position}; return rawlen(m)");
+            assert_eq!(run_value(&source), Value::Float(f64::from(len)), "{source}");
+            let program = compile_source(&source);
+            let import = program.imports.iter().position(|item| item.name == NUMBER_READ_HOST);
+            let actual = decode_vmbc(&program.code).iter().filter(|(_, op, args)| {
+                *op == vm::OpCode::Call && import == Some(call_import(args))
+            }).count();
+            assert_eq!(actual, reads, "{source}");
+        }
+    }
+}
+
+#[test]
+fn unpack_three_locals_checks_source_positions_and_bounds() {
+    for statement in [
+        "local a, b, c = 1, 2, 3",
+        "local a, b, c, d = table.unpack(t)",
+        "local a, b, a = table.unpack(t)",
+        "local a, b, c = (table.unpack(t))",
+        "local a, b, c = table.unpack(t), 1",
+    ] {
+        let source = format!("local t = {{}}; {statement}; return 0");
+        let err = seal_refusal(&source);
+        let start = span_of(&source, statement);
+        assert_eq!(err.phase, Phase::Plan, "{source}");
+        assert_eq!((err.span.start, err.span.end), (start, start + statement.len() as u32));
+        assert_eq!(err.kind, PlanErrorKind::UnsupportedStatement { shape: "local declaration width" });
+    }
+    let statement = "local a, b, c = table.unpack(t)";
+    let source = format!("local t = {{}}; do {statement} end; return 0");
+    let err = seal_refusal(&source);
+    let start = span_of(&source, statement);
+    assert_eq!(err.phase, Phase::Plan);
+    assert_eq!((err.span.start, err.span.end), (start, start + statement.len() as u32));
+    assert_eq!(err.kind, PlanErrorKind::UnsupportedStatement { shape: "local declaration width" });
+
+    let source = "local t = {}; const dest, b, c = table.unpack(t); return 0";
+    let err = seal_refusal(source);
+    let start = span_of(source, "dest");
+    assert_eq!(err.phase, Phase::Plan);
+    assert_eq!((err.span.start, err.span.end), (start, start + 4));
+    assert_eq!(err.kind, PlanErrorKind::UnsupportedStatement { shape: "const local" });
+
+    for (source, span, shape) in [
+        ("local t = table.pack(10); local a, b, c = table.unpack(t); return 0", "t", "table.unpack requires an ordinary table local in the same block"),
+        ("local t = {}; local m = {}; setmetatable(t, m); local a, b, c = table.unpack(t); return 0", "t", "table.unpack receiver may have had a metatable set"),
+        ("local t = {0, 2, 3}; t[4] = 'ignored'; local a, b, c = table.unpack(t, 1, 33); return 0", "table.unpack(t, 1, 33)", "table.unpack range width exceeds 32"),
+        ("local t = {0, 2}; t[3] = 'bad'; local a, b, c = table.unpack(t, 1, 33); return 0", "table.unpack(t, 1, 33)", "table.unpack range width exceeds 32"),
+        ("local t = {0, 2}; t[3] = 'bad'; local a, b, c = table.unpack(t, 1, 32); return 0", "table.unpack(t, 1, 32)", "table.unpack third key must be definitely numeric or absent"),
+        ("local t = {0, 2, 3}; t['1'] = 7; local a, b, c = table.unpack(t); return 0", "'1'", "numeric-looking string write key is not admitted with numeric table reads"),
+    ] {
+        assert_unpack_refusal(source, span, shape);
+    }
+    for source in [
+        "local t = {}; local a = 1; local b = 2; local c = 3; a, b, c = table.unpack(t); return 0",
+        "local t = {}; return table.unpack(t)",
+        "local t = {}; return rawlen(table.unpack(t))",
+    ] {
+        assert_eq!(seal_refusal(source).phase, Phase::Plan, "{source}");
+    }
+}
+
+#[test]
+fn unpack_three_locals_revalidates_bindings_keys_and_read_order() {
+    use plan::UnpackTripleMutation::{SwapLastReads, ThirdBinding, ThirdKey};
+    let source = "local t = {10, 20, 30}; local t, b, dest = table.unpack(t); return dest";
+    let unit = analyzed(source);
+    let catalog = catalog();
+    let make_draft = || plan::plan(&unit, &catalog, profile()).unwrap();
+    let expr = "table.unpack(t)";
+    let err = plan::validate_unpack_in_special_route_for_test(&make_draft()).unwrap_err();
+    assert_eq!(err.phase, Phase::Validate);
+    assert_eq!((err.span.start, err.span.end), (span_of(source, expr), span_of(source, expr) + expr.len() as u32));
+    assert_eq!(err.kind, PlanErrorKind::UnsupportedExpression { shape: "table.unpack requires a direct top-level local initializer in an ordinary chunk" });
+    for (mutation, offending, expected) in [
+        (ThirdBinding(2), "dest", PlanErrorKind::LocalDeclarationMismatch { binding: 2 }),
+        (ThirdKey(4), expr, PlanErrorKind::UnsupportedExpression { shape: "table.unpack results disagree with the three-position proof" }),
+        (SwapLastReads, expr, PlanErrorKind::CallOwnerMismatch { call: 6 }),
+    ] {
+        let forged = plan::mutate_unpack_triple_for_test(make_draft(), mutation);
+        let err = plan::validate_plan(&unit, &catalog, profile(), forged).unwrap_err();
+        let start = span_of(source, offending);
+        assert_eq!(err.phase, Phase::Validate);
+        assert_eq!((err.span.start, err.span.end), (start, start + offending.len() as u32));
+        assert_eq!(err.kind, expected);
+    }
+}
+
+#[test]
+fn unpack_three_locals_revalidates_zero_read_proof() {
+    let call = "table.unpack(t, 2147483647, 2147483647)";
+    let source = format!("local t = {{}}; t[2147483646] = 0; t[2147483647] = nil; local a, b, c = {call}; return 0");
+    let catalog = catalog();
+    let sealed = plan::seal_source(&source, &catalog).unwrap();
+    assert_eq!(sealed.budget().call_sites, 0);
+    for binding in &sealed.bindings()[1..] {
+        assert_eq!(binding.kind, plan::BindingKindPlan::ScalarLocal(plan::ScalarClass::Nil));
+    }
+    let program = compile_source(&source);
+    assert!(!program.imports.iter().any(|item| item.name == NUMBER_READ_HOST));
+    assert_eq!(run_value(&source), Value::Float(0.0));
+    let unit = analyzed(&source);
+    let draft = plan::plan(&unit, &catalog, profile()).unwrap();
+    plan::validate_number_reads(&draft).unwrap();
+    let forged = plan::mutate_unpack_triple_for_test(draft, plan::UnpackTripleMutation::PopulateMissingKey);
+    let err = plan::validate_number_reads(&forged).unwrap_err();
+    let start = span_of(&source, call);
+    assert_eq!(err.phase, Phase::Validate);
+    assert_eq!((err.span.start, err.span.end), (start, start + call.len() as u32));
+    assert_eq!(err.kind, PlanErrorKind::UnsupportedExpression { shape: "table.unpack results disagree with the three-position proof" });
+
+    let source = "local t = {11, 23}; local dst = {}; for i = 1, rawlen(t) do dst[i] = i end; local a, b, c = table.unpack(dst, 4, 6); return 0";
+    assert_eq!(run_value(source), Value::Float(0.0));
+    let ambiguous = "local t = {11}; t[3] = 23; local dst = {}; for i = 1, rawlen(t) do dst[i] = i end; local a, b, c = table.unpack(dst, 4, 6); return 0";
+    assert_eq!(seal_refusal(ambiguous).phase, Phase::Plan);
+}
+
+#[test]
 fn unpack_two_locals_reads_two_ordered_positions() {
     let source =
         "local t = {10, 20, 30}; local a, b = table.unpack(t, 2, 3); local n = a - b; return n";
@@ -1703,21 +1866,20 @@ fn unpack_two_locals_reads_two_ordered_positions() {
         .chunk()
         .stmts
         .iter()
-        .find(|stmt| matches!(stmt, plan::PlanStmt::UnpackPair { .. }))
+        .find(|stmt| matches!(stmt, plan::PlanStmt::UnpackLocals { .. }))
         .unwrap();
-    let plan::PlanStmt::UnpackPair {
-        bindings,
+    let plan::PlanStmt::UnpackLocals {
         operands,
-        results,
+        positions: plan::unpack::Fixed::Pair(positions),
         ..
     } = pair
     else {
         unreachable!()
     };
-    assert_eq!(*bindings, [1, 2]);
+    assert_eq!(positions.map(|(binding, _)| binding), [1, 2]);
     assert_eq!(operands.receiver.1, 0);
     assert!(matches!(
-        results,
+        positions.map(|(_, result)| result),
         [
             plan::unpack::ResultPlan::Number { key: 2, .. },
             plan::unpack::ResultPlan::Number { key: 3, .. }
@@ -1792,7 +1954,7 @@ fn unpack_two_locals_checks_binding_shape_and_bounds() {
     for source in [
         "local a, b = 1, 2; return 0",
         "local t = {}; local a, a = table.unpack(t); return 0",
-        "local t = {}; local a, b, c = table.unpack(t); return 0",
+        "local t = {}; local a, b, c, d = table.unpack(t); return 0",
         "local t = {}; local a, b = table.unpack(t), 1; return 0",
         "local t = {}; local a, b = (table.unpack(t)); return 0",
         "local t = {}; do local a, b = table.unpack(t) end; return 0",
@@ -2010,7 +2172,7 @@ fn unpack_local_limits_scope_receiver_and_layout() {
         "local t = {}; local n = table:unpack(t); return 0",
         "local t = {}; local n = table.unpack(t)[1]; return 0",
         "local t = {}; local n = table.unpack(t), 2; return 0",
-        "local t = {}; local n, m, p = table.unpack(t); return 0",
+        "local t = {}; local n, m, p, q = table.unpack(t); return 0",
         "local t = {}; do local n = table.unpack(t) end; return 0",
         "local t = {}; local n = 1; n = table.unpack(t); return n",
         "local t = {}; return table.unpack(t)",
@@ -2845,6 +3007,75 @@ fn unpack_two_locals_stages_live_reads_before_publishing() {
     paused.set_fuel(1_000);
     assert_eq!(paused.run().unwrap(), VmStatus::Halted);
     assert_eq!(paused.stack(), &[Value::Float(14.5)]);
+}
+
+#[test]
+fn unpack_three_locals_stages_live_reads_before_publishing() {
+    use crate::heap::{GuestClass, LuaHeap};
+    use vm::OpCode::{Call, Ldloc, Stloc};
+
+    let source = "local t = {10, 20, 30}; local t, b, c = table.unpack(t); local n = t - b; n = n + c; return n";
+    assert_eq!(run_value(source), Value::Float(20.0));
+    let program = compile_source(source);
+    let read = import_index(&program, NUMBER_READ_HOST);
+    let code = decode_vmbc(&program.code);
+    let reads = code.iter().enumerate().filter(|(_, (_, op, args))| {
+        *op == Call && call_import(args) == read
+    }).collect::<Vec<_>>();
+    let [(first, (_, _, a)), (second, (_, _, b)), (third, (_, _, c))] = reads.as_slice() else {
+        panic!("expected exactly three reads");
+    };
+    assert_eq!([a[2], b[2], c[2]], [2; 3]);
+    let owner_slot = &code[*first - 2].2;
+    let stages = [*first, *second, *third].map(|i| {
+        assert_eq!(code[i - 2].1, Ldloc);
+        assert_eq!(&code[i - 2].2, owner_slot);
+        assert_eq!(code[i + 1].1, Stloc);
+        code[i + 1].2.clone()
+    });
+    assert!(stages[0] != stages[1] && stages[0] != stages[2] && stages[1] != stages[2]);
+    let published = code[*third + 2..].windows(2).filter(|w| w[0].1 == Ldloc && w[1].1 == Stloc).take(3).collect::<Vec<_>>();
+    assert_eq!(published.iter().map(|w| &w[0].2).collect::<Vec<_>>(), stages.iter().collect::<Vec<_>>());
+    let targets = published.iter().map(|w| &w[1].2).collect::<Vec<_>>();
+    assert!(targets[0] != targets[1] && targets[0] != targets[2] && targets[1] != targets[2]);
+    for (_, op, args) in &code[*first + 1..=*third] {
+        assert!(*op != Stloc || !targets.contains(&args), "premature destination store");
+    }
+
+    let mut registry = HostFunctionRegistry::empty();
+    host_owner::register(&mut registry).unwrap();
+    let mut paused = (1..=96).find_map(|fuel| {
+        let mut vm = Vm::new(program.clone());
+        registry.bind_vm_cached(&mut vm).unwrap();
+        host_owner::install(&mut vm, host_owner::Collection::Enabled).unwrap();
+        vm.set_fuel_check_interval(1).unwrap();
+        vm.set_fuel(fuel);
+        (vm.run().unwrap() == VmStatus::Yielded && vm.ip() == code[*first].0).then_some(vm)
+    }).expect("fuel stop at first read");
+    let [owner, Value::Float(1.0)] = paused.stack() else { panic!("first read operands") };
+    let owner = owner.clone();
+    for (i, key) in [(*second, 2.0), (*third, 3.0)] {
+        for _ in 0..64 {
+            if paused.ip() == code[i].0 { break; }
+            paused.set_fuel(2);
+            assert_eq!(paused.run().unwrap(), VmStatus::Yielded);
+        }
+        assert_eq!(paused.ip(), code[i].0);
+        assert_eq!(paused.last_yield_reason(), Some(VmYieldReason::Fuel));
+        assert_eq!(paused.stack(), &[owner.clone(), Value::Float(key)]);
+    }
+    {
+        let mut host = paused.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        let GuestClass::Table(table) = heap.guest_class(&owner) else { panic!("expected issued table") };
+        assert_eq!(heap.number_value(table, 3.0).unwrap(), Value::Float(30.0));
+        heap.set_number_scalar(table, 3.0, Value::Float(47.5)).unwrap();
+    }
+    assert_eq!(paused.locals()[usize::from(stages[0][0])], Value::Float(10.0));
+    assert_eq!(paused.locals()[usize::from(stages[1][0])], Value::Float(20.0));
+    paused.set_fuel(1_000);
+    assert_eq!(paused.run().unwrap(), VmStatus::Halted);
+    assert_eq!(paused.stack(), &[Value::Float(37.5)]);
 }
 
 fn assert_live_number_read(source: &str, initial: f64) {

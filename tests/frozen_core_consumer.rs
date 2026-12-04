@@ -636,6 +636,26 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_unpacks_three_locals() {
+        let source = b"\
+            local t = {1, 2, 30, 400, 5}\n\
+            local t, b, c = table.unpack(t, 2, 4)\n\
+            local n = t + t\n\
+            n = n + t\n\
+            n = n + b\n\
+            n = n + b\n\
+            n = n + c\n\
+            return n\n";
+        let path = control_file("unpack-three-locals.lua", source);
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(466.0)]",
+        );
+    }
+
+    #[test]
     fn strict_file_runner_unpacks_two_locals() {
         let prefix = "collectgarbage('stop')\nlocal t = {10, 20}\nlocal weak = {}\nlocal mt = {}\nmt.__mode = 'v'\nsetmetatable(weak, mt)\ndo\n  local orphan = {}\n  weak[1] = orphan\nend\n";
         for (action, collect, stack) in [

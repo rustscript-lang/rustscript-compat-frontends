@@ -506,7 +506,7 @@ fn is_unpack_initializer(stmt: &PlanStmt) -> bool {
         PlanStmt::Local {
             value: ExprPlan::Unpack { .. },
             ..
-        } | PlanStmt::UnpackPair { .. }
+        } | PlanStmt::UnpackLocals { .. }
     )
 }
 
@@ -658,6 +658,19 @@ fn unpack_keys<const N: usize>(
     span: ast::Span,
     operands: &unpack::Operands,
 ) -> Result<[Option<i32>; N], PlanError> {
+    let mut keys = [None; N];
+    prove_unpack_keys(table, unit, phase, span, operands, &mut keys)?;
+    Ok(keys)
+}
+
+fn prove_unpack_keys(
+    table: &Table,
+    unit: &Unit<'_>,
+    phase: Phase,
+    span: ast::Span,
+    operands: &unpack::Operands,
+    keys: &mut [Option<i32>],
+) -> Result<(), PlanError> {
     let refuse = |at, shape| unpack::refuse(unit, phase, at, shape);
     let end = match operands.end() {
         Some(end) => i64::from(end),
@@ -672,7 +685,6 @@ fn unpack_keys<const N: usize>(
     if end - start + 1 > 32 {
         return Err(refuse(span, "table.unpack range width exceeds 32"));
     }
-    let mut keys = [None; N];
     for ((position, result), key) in keys.iter_mut().enumerate().zip(start..=end) {
         // Padded positions never enter the loop. A default border is bounded
         // by the admitted table writes, not by the syntax of explicit bounds.
@@ -682,21 +694,24 @@ fn unpack_keys<const N: usize>(
             NUMBER => *result = Some(key),
             classes if classes & PRESENT == 0 => {}
             _ => {
-                return Err(if position == 0 {
-                    refuse(
+                return Err(match position {
+                    0 => refuse(
                         operands.start_span(),
                         "table.unpack first key must be definitely numeric or absent",
-                    )
-                } else {
-                    refuse(
+                    ),
+                    1 => refuse(
                         span,
                         "table.unpack second key must be definitely numeric or absent",
-                    )
+                    ),
+                    _ => refuse(
+                        span,
+                        "table.unpack third key must be definitely numeric or absent",
+                    ),
                 });
             }
         }
     }
-    Ok(keys)
+    Ok(())
 }
 
 impl Proof<'_, '_> {
@@ -1180,27 +1195,35 @@ impl Proof<'_, '_> {
                         state.string_bytes[*binding] = Some(bytes);
                     }
                 }
-                PlanStmt::UnpackPair {
+                PlanStmt::UnpackLocals {
                     expr_span,
                     operands,
-                    results,
-                    bindings,
+                    positions,
                     ..
                 } => {
                     let table =
                         checked_unpack_table(self.unit, self.phase, operands.receiver, state)?;
-                    if unpack_keys(table, self.unit, self.phase, *expr_span, operands)?
-                        != results.map(unpack::ResultPlan::key)
+                    let expected = match positions {
+                        unpack::Fixed::Pair(_) => {
+                            "table.unpack results disagree with the two-position proof"
+                        }
+                        unpack::Fixed::Triple(_) => {
+                            "table.unpack results disagree with the three-position proof"
+                        }
+                    };
+                    let positions = positions.as_slice();
+                    let mut keys = [None; 3];
+                    let keys = &mut keys[..positions.len()];
+                    prove_unpack_keys(table, self.unit, self.phase, *expr_span, operands, keys)?;
+                    if !keys
+                        .iter()
+                        .copied()
+                        .eq(positions.iter().map(|(_, result)| result.key()))
                     {
-                        return Err(unpack::refuse(
-                            self.unit,
-                            self.phase,
-                            *expr_span,
-                            "table.unpack results disagree with the two-position proof",
-                        ));
+                        return Err(unpack::refuse(self.unit, self.phase, *expr_span, expected));
                     }
-                    for (binding, result) in bindings.iter().zip(results) {
-                        state.locals[*binding] = Some(match result {
+                    for &(binding, result) in positions {
+                        state.locals[binding] = Some(match result {
                             unpack::ResultPlan::Number { .. } => ExprClass::Number,
                             unpack::ResultPlan::Nil => ExprClass::Nil,
                         });

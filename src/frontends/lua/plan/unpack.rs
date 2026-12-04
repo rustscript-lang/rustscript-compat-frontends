@@ -22,6 +22,45 @@ pub(in super::super) struct Operands {
 type Bound = (ast::Span, Option<i32>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum Fixed<T> {
+    Pair([T; 2]),
+    Triple([T; 3]),
+}
+
+impl<T> Fixed<T> {
+    pub(in super::super) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Pair(items) => items,
+            Self::Triple(items) => items,
+        }
+    }
+
+    pub(super) fn map<U>(self, f: impl FnMut(T) -> U) -> Fixed<U> {
+        match self {
+            Self::Pair(items) => Fixed::Pair(items.map(f)),
+            Self::Triple(items) => Fixed::Triple(items.map(f)),
+        }
+    }
+}
+
+fn distinct(names: &[ast::LocalName]) -> bool {
+    names.iter().enumerate().all(|(i, name)| {
+        names[..i]
+            .iter()
+            .all(|prev| prev.name.bytes != name.name.bytes)
+    })
+}
+
+pub(super) fn destinations(names: &[ast::LocalName]) -> Option<Fixed<&ast::LocalName>> {
+    let fixed = match names {
+        [a, b] => Fixed::Pair([a, b]),
+        [a, b, c] => Fixed::Triple([a, b, c]),
+        _ => return None,
+    };
+    distinct(names).then_some(fixed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) enum ResultPlan {
     Number { key: i32, call: HostCallId },
     Nil,
@@ -227,7 +266,69 @@ pub(super) fn plan(
     })
 }
 
-pub(super) fn plan_results<const N: usize>(
+pub(super) fn plan_multi(
+    planner: &mut Planner<'_, '_>,
+    expr: &ast::Expr,
+    statement: ast::Span,
+    top: bool,
+    prefix: &[PlanStmt],
+    names: Fixed<&ast::LocalName>,
+) -> Result<PlanStmt, PlanError> {
+    fn positions<const N: usize>(
+        planner: &mut Planner<'_, '_>,
+        expr: &ast::Expr,
+        statement: ast::Span,
+        top: bool,
+        prefix: &[PlanStmt],
+        names: [&ast::LocalName; N],
+    ) -> Result<(Operands, [(BindingId, ResultPlan); N]), PlanError> {
+        let (operands, results) = plan_results::<N>(planner, expr, statement, top, prefix)?;
+        planner.add_plan_node(statement)?;
+        let mut positions = [(0, ResultPlan::Nil); N];
+        for ((position, name), result) in positions.iter_mut().zip(names).zip(results) {
+            let binding = planner.declare_binding(
+                &name.name,
+                result.binding_kind(),
+                super::resolve::BindingKind::Local,
+            )?;
+            *position = (binding, result);
+        }
+        // Each destination has one scratch local; each slot gets one IR Let.
+        for _ in 0..N {
+            planner
+                .budget
+                .add_local(planner.profile.caps, statement, planner.unit)?;
+        }
+        for _ in 0..2 * N {
+            planner.add_instruction(statement)?;
+        }
+        Ok((operands, positions))
+    }
+
+    for name in names.as_slice() {
+        if name.const_binding {
+            return Err(planner.unsupported_stmt(name.name.span, "const local"));
+        }
+    }
+    let (operands, positions) = match names {
+        Fixed::Pair(names) => {
+            let (operands, positions) = positions(planner, expr, statement, top, prefix, names)?;
+            (operands, Fixed::Pair(positions))
+        }
+        Fixed::Triple(names) => {
+            let (operands, positions) = positions(planner, expr, statement, top, prefix, names)?;
+            (operands, Fixed::Triple(positions))
+        }
+    };
+    Ok(PlanStmt::UnpackLocals {
+        span: statement,
+        expr_span: expr.span(),
+        operands,
+        positions,
+    })
+}
+
+fn plan_results<const N: usize>(
     planner: &mut Planner<'_, '_>,
     expr: &ast::Expr,
     statement: ast::Span,
@@ -267,7 +368,7 @@ pub(super) fn validate(
     statement: ast::Span,
     span: ast::Span,
     operands: &Operands,
-    destinations: Option<[BindingId; 2]>,
+    destinations: Option<Fixed<BindingId>>,
     ordinary_top: bool,
 ) -> Result<(), PlanError> {
     let position = || refuse(unit, Phase::Validate, span, POSITION);
@@ -293,8 +394,10 @@ pub(super) fn validate(
         .ok_or_else(position)?;
     match (names, destinations) {
         ([name], None) if !name.const_binding => {}
-        ([first, second], Some(destinations)) if first.name.bytes != second.name.bytes => {
-            for (name, binding) in [first, second].into_iter().zip(destinations) {
+        (names, Some(destinations))
+            if names.len() == destinations.as_slice().len() && distinct(names) =>
+        {
+            for (name, &binding) in names.iter().zip(destinations.as_slice()) {
                 if name.const_binding
                     || !unit.resolution().bindings.get(binding).is_some_and(|site| {
                         site.span == name.name.span
