@@ -1687,6 +1687,219 @@ fn named_number_field_tracks_flow_and_metatable_direction() {
 }
 
 #[test]
+fn unpack_two_locals_reads_two_ordered_positions() {
+    let source =
+        "local t = {10, 20, 30}; local a, b = table.unpack(t, 2, 3); local n = a - b; return n";
+    assert_eq!(run_value(source), Value::Float(-10.0));
+    let catalog = catalog();
+    let sealed = plan::seal_source(source, &catalog).unwrap();
+    let budget = sealed.budget();
+    assert_eq!(
+        (budget.bindings, budget.locals, budget.instructions),
+        (4, 6, 11)
+    );
+    assert_eq!((budget.call_sites, budget.host_calls), (2, 7));
+    let pair = sealed
+        .chunk()
+        .stmts
+        .iter()
+        .find(|stmt| matches!(stmt, plan::PlanStmt::UnpackPair { .. }))
+        .unwrap();
+    let plan::PlanStmt::UnpackPair {
+        bindings,
+        operands,
+        results,
+        ..
+    } = pair
+    else {
+        unreachable!()
+    };
+    assert_eq!(*bindings, [1, 2]);
+    assert_eq!(operands.receiver.1, 0);
+    assert!(matches!(
+        results,
+        [
+            plan::unpack::ResultPlan::Number { key: 2, .. },
+            plan::unpack::ResultPlan::Number { key: 3, .. }
+        ]
+    ));
+    assert_eq!(
+        run_value(
+            "local t = {11, 20, 30}; local a, b = table.unpack(t); t[1] = 91; t[2] = 92; local n = a - b; return n"
+        ),
+        Value::Float(-9.0)
+    );
+    let source = "local t = {11, 23}; local dst = {}; for i = 1, rawlen(t) do dst[i] = i end; local a, b = table.unpack(dst); local n = a - b; return n";
+    assert_eq!(run_value(source), Value::Float(-1.0));
+    let source = "local t = {1}; t[3] = 3; local n = 0; for i = 1, rawlen(t) do n = n + 1 end; local a, b = table.unpack(t, 2, 1); return n";
+    assert_eq!(run_value(source), Value::Float(1.0));
+}
+
+#[test]
+fn unpack_two_locals_pads_and_ignores_unselected_positions() {
+    for (prefix, args, position, expected, reads) in [
+        ("local t = {10, 20};", "t, nil, 1", "b", 0.0, 1),
+        ("local t = {10, 20}; t.n = 0;", "t, 2, nil", "b", 0.0, 1),
+        ("local t = {10, 20}; t[1] = nil;", "t, 1, 2", "a", 0.0, 1),
+        ("local t = {10, 20}; t[2] = nil;", "t, 1, 2", "b", 0.0, 1),
+        ("local t = {10, 20}; t['1'] = 99;", "t, 2, 1", "a", 0.0, 0),
+        ("local t = {10, 20}; t['1'] = 99;", "t, 2, 1", "b", 0.0, 0),
+        ("local t = {};", "t", "a", 0.0, 0),
+        (
+            "local t = {}; t[2147483647] = 71;",
+            "t, 2147483647, 2147483647",
+            "b",
+            0.0,
+            1,
+        ),
+        (
+            "local t = {10, 20}; t[3] = 'ignored';",
+            "t, 1, 32",
+            "b",
+            1.0,
+            2,
+        ),
+    ] {
+        let source = format!(
+            "{prefix} local a, b = table.unpack({args}); local m = {{7}}; m[1] = {position}; return rawlen(m)"
+        );
+        assert_eq!(run_value(&source), Value::Float(expected), "{source}");
+        let program = compile_source(&source);
+        let import = program
+            .imports
+            .iter()
+            .position(|item| item.name == NUMBER_READ_HOST);
+        let actual = decode_vmbc(&program.code)
+            .iter()
+            .filter(|(_, op, args)| *op == vm::OpCode::Call && import == Some(call_import(args)))
+            .count();
+        assert_eq!(actual, reads, "{source}");
+    }
+    assert_eq!(
+        run_value(
+            "local t = {}; t[2147483646] = 71; t[2147483647] = 83; local a, b = table.unpack(t, 2147483646, 2147483647); local n = a - b; return n"
+        ),
+        Value::Float(-12.0)
+    );
+    assert_eq!(
+        run_value("local t = {10, 20}; t[4] = 40; local a, b = table.unpack(t, 1, 2); return b"),
+        Value::Float(20.0)
+    );
+}
+
+#[test]
+fn unpack_two_locals_checks_binding_shape_and_bounds() {
+    for source in [
+        "local a, b = 1, 2; return 0",
+        "local t = {}; local a, a = table.unpack(t); return 0",
+        "local t = {}; local a, b, c = table.unpack(t); return 0",
+        "local t = {}; local a, b = table.unpack(t), 1; return 0",
+        "local t = {}; local a, b = (table.unpack(t)); return 0",
+        "local t = {}; do local a, b = table.unpack(t) end; return 0",
+        "local t = {}; local a = 1; local b = 2; a, b = table.unpack(t); return 0",
+        "local t = {}; return table.unpack(t)",
+    ] {
+        assert_eq!(seal_refusal(source).phase, Phase::Plan, "{source}");
+    }
+    let source = "local t = {}; const dest, b = table.unpack(t); return 0";
+    let err = seal_refusal(source);
+    assert_eq!(err.phase, Phase::Plan);
+    assert_eq!(
+        (err.span.start, err.span.end),
+        (span_of(source, "dest"), span_of(source, "dest") + 4)
+    );
+    assert_eq!(
+        err.kind,
+        PlanErrorKind::UnsupportedStatement {
+            shape: "const local"
+        }
+    );
+    for (source, span, shape) in [
+        (
+            "local table = {}; local t = {}; local a, b = table.unpack(t); return 0",
+            "table",
+            "table.unpack requires an unshadowed table namespace",
+        ),
+        (
+            "local t = table.pack(10); local a, b = table.unpack(t); return 0",
+            "t",
+            "table.unpack requires an ordinary table local in the same block",
+        ),
+        (
+            "local t = {}; local m = {}; setmetatable(t, m); local a, b = table.unpack(t, 2, 1); return 0",
+            "t",
+            "table.unpack receiver may have had a metatable set",
+        ),
+        (
+            "local t = {10, 20}; t[4] = 40; local a, b = table.unpack(t); return 0",
+            "t",
+            "table.unpack default end requires a proven unique sequence border",
+        ),
+        (
+            "local t = {10, 20}; local a, b = table.unpack(t, 1, 33); return 0",
+            "table.unpack(t, 1, 33)",
+            "table.unpack range width exceeds 32",
+        ),
+        (
+            "local t = {}; local a, b = table.unpack(t, 9, -1); return 0",
+            "-1",
+            "table.unpack end requires nil or a nonnegative decimal i32 integer literal",
+        ),
+        (
+            "local t = {10}; t[2] = 'bad'; local a, b = table.unpack(t, 1, 2); return 0",
+            "table.unpack(t, 1, 2)",
+            "table.unpack second key must be definitely numeric or absent",
+        ),
+        (
+            "local t = {10, 20}; t[\"1\"] = 99; local a, b = table.unpack(t); return 0",
+            "\"1\"",
+            "numeric-looking string write key is not admitted with numeric table reads",
+        ),
+    ] {
+        assert_unpack_refusal(source, span, shape);
+    }
+
+    let source = "local t = {10, 20}; local t, b = table.unpack(t); local n = t - b; return n";
+    assert_eq!(run_value(source), Value::Float(-10.0));
+    let unit = analyzed(source);
+    let catalog = catalog();
+    let make_draft = || plan::plan(&unit, &catalog, profile()).unwrap();
+    let route = plan::validate_unpack_in_special_route_for_test(&make_draft()).unwrap_err();
+    let start = span_of(source, "table.unpack(t)");
+    assert_eq!(route.phase, Phase::Validate);
+    assert_eq!((route.span.start, route.span.end), (start, start + 15));
+    assert_eq!(
+        route.kind,
+        PlanErrorKind::UnsupportedExpression {
+            shape: "table.unpack requires a direct top-level local initializer in an ordinary chunk"
+        }
+    );
+
+    use plan::UnpackPairMutation::{ReverseCalls, SecondBinding, SecondKey};
+    for (mutation, expected) in [
+        (
+            SecondBinding(1),
+            PlanErrorKind::LocalDeclarationMismatch { binding: 1 },
+        ),
+        (
+            SecondKey(3),
+            PlanErrorKind::UnsupportedExpression {
+                shape: "table.unpack results disagree with the two-position proof",
+            },
+        ),
+        (ReverseCalls, PlanErrorKind::CallOwnerMismatch { call: 4 }),
+    ] {
+        let invalid = plan::mutate_unpack_pair_for_test(make_draft(), mutation);
+        let err = plan::validate_plan(&unit, &catalog, profile(), invalid).unwrap_err();
+        assert_eq!(err.phase, Phase::Validate);
+        assert_eq!(err.kind, expected);
+        if !matches!(mutation, SecondBinding(_)) {
+            assert_eq!((err.span.start, err.span.end), (start, start + 15));
+        }
+    }
+}
+
+#[test]
 fn unpack_local_reads_the_first_adjusted_number() {
     for (source, expected) in [
         ("local t = {10, 20}\nlocal n = table.unpack(t)\nreturn n", 10.0),
@@ -1797,7 +2010,7 @@ fn unpack_local_limits_scope_receiver_and_layout() {
         "local t = {}; local n = table:unpack(t); return 0",
         "local t = {}; local n = table.unpack(t)[1]; return 0",
         "local t = {}; local n = table.unpack(t), 2; return 0",
-        "local t = {}; local n, m = table.unpack(t); return 0",
+        "local t = {}; local n, m, p = table.unpack(t); return 0",
         "local t = {}; do local n = table.unpack(t) end; return 0",
         "local t = {}; local n = 1; n = table.unpack(t); return n",
         "local t = {}; return table.unpack(t)",
@@ -2549,6 +2762,89 @@ fn unpack_local_reads_live_heap_through_existing_schema() {
     assert_eq!(unpacked.host_import_schemas(), ordinary.host_import_schemas());
     assert_eq!(decode_vmbc(&unpacked.code), decode_vmbc(&ordinary.code));
     assert_live_number_read(source, 10.0);
+}
+
+#[test]
+fn unpack_two_locals_stages_live_reads_before_publishing() {
+    use crate::heap::{GuestClass, LuaHeap};
+
+    let source = "local t = {10, 20}; local t, b = table.unpack(t); local n = t - b; return n";
+    assert_eq!(run_value(source), Value::Float(-10.0));
+    let program = compile_source(source);
+    let read = import_index(&program, NUMBER_READ_HOST);
+    let instructions = decode_vmbc(&program.code);
+    let reads: Vec<_> = instructions
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, op, args))| *op == vm::OpCode::Call && call_import(args) == read)
+        .collect();
+    let [
+        (first, (first_ip, _, first_args)),
+        (second, (second_ip, _, second_args)),
+    ] = reads.as_slice()
+    else {
+        panic!("expected exactly two numeric reads");
+    };
+    assert_eq!((first_args[2], second_args[2]), (2, 2));
+    assert_eq!(instructions[*first + 1].1, vm::OpCode::Stloc);
+    assert_eq!(instructions[*second + 1].1, vm::OpCode::Stloc);
+    let first_stage = &instructions[*first + 1].2;
+    let second_stage = &instructions[*second + 1].2;
+    assert_ne!(first_stage, second_stage);
+    let publish: Vec<_> = instructions[*second + 2..]
+        .windows(2)
+        .filter(|window| window[0].1 == vm::OpCode::Ldloc && window[1].1 == vm::OpCode::Stloc)
+        .take(2)
+        .collect();
+    assert_eq!(publish.len(), 2);
+    assert_eq!(
+        (&publish[0][0].2, &publish[1][0].2),
+        (first_stage, second_stage)
+    );
+
+    let mut registry = HostFunctionRegistry::empty();
+    host_owner::register(&mut registry).unwrap();
+    let mut paused = (1..=64)
+        .find_map(|fuel| {
+            let mut vm = Vm::new(program.clone());
+            registry.bind_vm_cached(&mut vm).unwrap();
+            host_owner::install(&mut vm, host_owner::Collection::Enabled).unwrap();
+            vm.set_fuel_check_interval(1).unwrap();
+            vm.set_fuel(fuel);
+            (vm.run().unwrap() == VmStatus::Yielded && vm.ip() == *first_ip).then_some(vm)
+        })
+        .expect("fuel stop at the first numeric read");
+    assert_eq!(paused.last_yield_reason(), Some(VmYieldReason::Fuel));
+    let [owner, Value::Float(1.0)] = paused.stack() else {
+        panic!("first read operands not staged")
+    };
+    let owner = owner.clone();
+    {
+        let mut host = paused.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        let GuestClass::Table(table) = heap.guest_class(&owner) else {
+            panic!("expected issued table")
+        };
+        assert_eq!(heap.number_value(table, 1.0).unwrap(), Value::Float(10.0));
+        assert_eq!(heap.number_value(table, 2.0).unwrap(), Value::Float(20.0));
+        heap.set_number_scalar(table, 1.0, Value::Float(37.5))
+            .unwrap();
+        heap.set_number_scalar(table, 2.0, Value::Float(23.0))
+            .unwrap();
+    }
+    for _ in 0..64 {
+        if paused.ip() == *second_ip {
+            break;
+        }
+        paused.set_fuel(2);
+        assert_eq!(paused.run().unwrap(), VmStatus::Yielded);
+    }
+    assert_eq!(paused.ip(), *second_ip);
+    assert_eq!(paused.last_yield_reason(), Some(VmYieldReason::Fuel));
+    assert_eq!(paused.stack(), &[owner, Value::Float(2.0)]);
+    paused.set_fuel(1_000);
+    assert_eq!(paused.run().unwrap(), VmStatus::Halted);
+    assert_eq!(paused.stack(), &[Value::Float(14.5)]);
 }
 
 fn assert_live_number_read(source: &str, initial: f64) {

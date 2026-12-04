@@ -1246,6 +1246,31 @@ impl<'a> Emitter<'a> {
 
     fn emit_stmt(&mut self, stmt: &PlanStmt) -> Result<(), EmitError> {
         match stmt {
+            PlanStmt::UnpackPair {
+                span,
+                bindings,
+                operands,
+                results,
+                ..
+            } => {
+                let line = self.line(*span)?;
+                let mut staged = Vec::with_capacity(2);
+                for (position, &result) in results.iter().enumerate() {
+                    let name = format!("$lua.unpack.{}.{position}", bindings[0]);
+                    let slot = self
+                        .builder
+                        .alloc_local_named(&name)
+                        .map_err(|error| EmitError::Builder(error.message))?;
+                    let value = self.emit_unpack_result(operands, result)?;
+                    self.stmts.push(bind(slot, None, value, line));
+                    staged.push(slot);
+                }
+                for (&binding, slot) in bindings.iter().zip(staged) {
+                    let dest = self.declare_slot(binding)?;
+                    self.stmts.push(bind(dest, None, Expr::Var(slot), line));
+                }
+                self.instructions = self.instructions.saturating_add(4);
+            }
             PlanStmt::Local {
                 span,
                 binding,
@@ -1511,17 +1536,7 @@ impl<'a> Emitter<'a> {
             }
             ExprPlan::Unpack {
                 operands, result, ..
-            } => match result {
-                super::plan::unpack::ResultPlan::Number { key, call } => {
-                    let table = Expr::Var(self.binding_slot(operands.receiver.1)?);
-                    self.call_expr(
-                        self.call(*call)?,
-                        vec![table, Expr::Float(f64::from(*key))],
-                        None,
-                    )
-                }
-                super::plan::unpack::ResultPlan::Nil => Ok(Expr::Null),
-            },
+            } => self.emit_unpack_result(operands, *result),
             ExprPlan::ReadNamedNumber {
                 table, name, call, ..
             } => {
@@ -1662,6 +1677,24 @@ impl<'a> Emitter<'a> {
             Some(Box::new(resolution)),
             None,
         ))
+    }
+
+    fn emit_unpack_result(
+        &mut self,
+        operands: &super::plan::unpack::Operands,
+        result: super::plan::unpack::ResultPlan,
+    ) -> Result<Expr, EmitError> {
+        match result {
+            super::plan::unpack::ResultPlan::Number { key, call } => {
+                let table = Expr::Var(self.binding_slot(operands.receiver.1)?);
+                self.call_expr(
+                    self.call(call)?,
+                    vec![table, Expr::Float(f64::from(key))],
+                    None,
+                )
+            }
+            super::plan::unpack::ResultPlan::Nil => Ok(Expr::Null),
+        }
     }
 
     fn binding_slot(&self, binding: BindingId) -> Result<LocalSlot, EmitError> {

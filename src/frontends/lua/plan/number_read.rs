@@ -498,6 +498,7 @@ fn is_unpack_initializer(stmt: &PlanStmt) -> bool {
             value: ExprPlan::Unpack { .. },
             ..
         }
+        | PlanStmt::UnpackPair { .. }
     )
 }
 
@@ -627,24 +628,24 @@ fn checked_unpack_table<'a>(
 }
 
 impl UnpackReceiver {
-    pub(super) fn key(
+    pub(super) fn keys<const N: usize>(
         &self,
         unit: &Unit<'_>,
         phase: Phase,
         span: ast::Span,
         operands: &unpack::Operands,
-    ) -> Result<Option<i32>, PlanError> {
-        unpack_key(&self.0, unit, phase, span, operands)
+    ) -> Result<[Option<i32>; N], PlanError> {
+        unpack_keys(&self.0, unit, phase, span, operands)
     }
 }
 
-fn unpack_key(
+fn unpack_keys<const N: usize>(
     table: &Table,
     unit: &Unit<'_>,
     phase: Phase,
     span: ast::Span,
     operands: &unpack::Operands,
-) -> Result<Option<i32>, PlanError> {
+) -> Result<[Option<i32>; N], PlanError> {
     let refuse = |at, shape| unpack::refuse(unit, phase, at, shape);
     let end = match operands.end() {
         Some(end) => i64::from(end),
@@ -655,21 +656,35 @@ fn unpack_key(
             )
         })?),
     };
-    let start = operands.start();
-    let width = end - i64::from(start) + 1;
-    match width {
-        ..=0 => return Ok(None),
-        1..=32 => {}
-        _ => return Err(refuse(span, "table.unpack range width exceeds 32")),
+    let start = i64::from(operands.start());
+    if end - start + 1 > 32 {
+        return Err(refuse(span, "table.unpack range width exceeds 32"));
     }
-    match table.at(key_bits(f64::from(start))).classes {
-        NUMBER => Ok(Some(start)),
-        classes if classes & PRESENT == 0 => Ok(None),
-        _ => Err(refuse(
-            operands.start_span(),
-            "table.unpack first key must be definitely numeric or absent",
-        )),
+    let mut keys = [None; N];
+    for ((position, result), key) in keys.iter_mut().enumerate().zip(start..=end) {
+        // Padded positions never enter the loop. A default border is bounded
+        // by the admitted table writes, not by the syntax of explicit bounds.
+        let key = i32::try_from(key)
+            .map_err(|_| refuse(span, "table.unpack selected key exceeds i32"))?;
+        match table.at(key_bits(f64::from(key))).classes {
+            NUMBER => *result = Some(key),
+            classes if classes & PRESENT == 0 => {}
+            _ => {
+                return Err(if position == 0 {
+                    refuse(
+                        operands.start_span(),
+                        "table.unpack first key must be definitely numeric or absent",
+                    )
+                } else {
+                    refuse(
+                        span,
+                        "table.unpack second key must be definitely numeric or absent",
+                    )
+                });
+            }
+        }
     }
+    Ok(keys)
 }
 
 impl Proof<'_, '_> {
@@ -871,8 +886,8 @@ impl Proof<'_, '_> {
                     {
                         let table =
                             checked_unpack_table(self.unit, self.phase, operands.receiver, state)?;
-                        if unpack_key(table, self.unit, self.phase, *span, operands)?
-                            != result.key()
+                        if unpack_keys(table, self.unit, self.phase, *span, operands)?
+                            != [result.key()]
                         {
                             return Err(unpack::refuse(
                                 self.unit,
@@ -893,6 +908,32 @@ impl Proof<'_, '_> {
                     } else if let Some(bytes) = concat {
                         state.locals[*binding] = Some(ExprClass::String);
                         state.string_bytes[*binding] = Some(bytes);
+                    }
+                }
+                PlanStmt::UnpackPair {
+                    expr_span,
+                    operands,
+                    results,
+                    bindings,
+                    ..
+                } => {
+                    let table =
+                        checked_unpack_table(self.unit, self.phase, operands.receiver, state)?;
+                    if unpack_keys(table, self.unit, self.phase, *expr_span, operands)?
+                        != results.map(unpack::ResultPlan::key)
+                    {
+                        return Err(unpack::refuse(
+                            self.unit,
+                            self.phase,
+                            *expr_span,
+                            "table.unpack results disagree with the two-position proof",
+                        ));
+                    }
+                    for (binding, result) in bindings.iter().zip(results) {
+                        state.locals[*binding] = Some(match result {
+                            unpack::ResultPlan::Number { .. } => ExprClass::Number,
+                            unpack::ResultPlan::Nil => ExprClass::Nil,
+                        });
                     }
                 }
                 PlanStmt::Return { value, .. } => {
