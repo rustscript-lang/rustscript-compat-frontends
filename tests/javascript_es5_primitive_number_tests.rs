@@ -658,31 +658,50 @@ fn primitive135_es5_radix_policy() {
 }
 #[test]
 fn primitive135_parser_demand_reuse() {
-    for source in [
-        "+'1';",
-        "var s='2';+s;",
-        "if(false){+'3';}",
-        "function f(){return +'4';}f();",
-        "function outer(){function inner(){return +'5';}return inner();}outer();",
+    for (source, realm, globals, owner) in [
+        ("+'1';", 0, 0, None),
+        ("var s='2';+s;", 0, 0, None),
+        ("if(false){+'3';}", 0, 0, None),
+        (
+            "function f(){return +'4';}f();",
+            1,
+            0,
+            Some("__compat_es5_fn_0"),
+        ),
+        (
+            "function outer(){function inner(){return +'5';}return inner();}outer();",
+            1,
+            0,
+            Some("__compat_es5_fn_1"),
+        ),
+        ("Math.abs(-1);+'2';", 1, 1, None),
+        ("isNaN(+undefined);+'3';", 1, 1, None),
+        (
+            "function f(){return +'4';}Math.abs(-1);f();",
+            1,
+            1,
+            Some("__compat_es5_fn_0"),
+        ),
     ] {
         let ir = parse(source).unwrap();
-        let names: Vec<_> = ir.functions.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(
-            names.iter().filter(|n| n.contains("numeric_scan")).count(),
-            1,
-            "{source}: {names:?}"
-        );
-        assert_eq!(
-            names.iter().filter(|n| n.contains("round_decimal")).count(),
-            1,
-            "{source}: {names:?}"
-        );
-        assert!(
-            !names
-                .iter()
-                .any(|n| n.contains("numeric_call") || n.contains("numeric_primitive")),
-            "{source}: {names:?}"
-        );
+        let helper = |name: &str, count| {
+            let declarations: Vec<_> = ir.functions.iter().filter(|f| f.name == name).collect();
+            assert_eq!(declarations.len(), count, "{source}: {name}");
+            declarations.first().map(|f| {
+                assert!(
+                    ir.function_impls.contains_key(&f.index),
+                    "{source}: {name} missing body"
+                );
+                f.index
+            })
+        };
+        let scan = helper("__compat_es5_numeric_scan", 1).unwrap();
+        let round = helper("__compat_es5_round_decimal", 1).unwrap();
+        let realm_scan = helper("__compat_es5_char_code_at_numeric_scan", realm);
+        let realm_round = helper("__compat_es5_char_code_at_round_decimal", realm);
+        let numeric_call = helper("__compat_es5_numeric_call", globals);
+        helper("__compat_es5_numeric_primitive", globals);
+        let char_code_at = helper("__compat_es5_string_char_code_at", realm);
         let mut indices = std::collections::HashSet::new();
         assert!(
             ir.functions.iter().all(|f| indices.insert(f.index)),
@@ -691,35 +710,177 @@ fn primitive135_parser_demand_reuse() {
         for f in ir.function_impls.values() {
             assert!(f.param_slots.iter().all(|s| usize::from(*s) < ir.locals));
         }
-        eprintln!(
-            "PRIM135_DEMAND source={source:?} names={names:?} locals={}",
-            ir.locals
+
+        let scanners = [Some(scan), realm_scan];
+        let rounders = [Some(round), realm_round];
+        let body_calls = |index| {
+            let body = &ir.function_impls[&index];
+            numeric_calls(&body.body_stmts, Some(&body.body_expr))
+        };
+        let check_source_calls = |name: &str, mut calls: Vec<u16>, expected| {
+            calls.retain(|target| scanners.contains(&Some(*target)));
+            assert_eq!(calls, expected, "{source}: scanner calls in {name}");
+        };
+        check_source_calls(
+            "script",
+            numeric_calls(&ir.stmts, None),
+            owner
+                .is_none()
+                .then_some(scan)
+                .into_iter()
+                .collect::<Vec<_>>(),
         );
+        if let Some(owner) = owner {
+            helper(owner, 1);
+        }
+        for f in ir
+            .functions
+            .iter()
+            .filter(|f| f.name.starts_with("__compat_es5_fn_"))
+        {
+            check_source_calls(
+                &f.name,
+                body_calls(f.index),
+                (owner == Some(f.name.as_str()))
+                    .then_some(scan)
+                    .into_iter()
+                    .collect(),
+            );
+        }
+
+        // A declaration in the other family cannot satisfy a call edge.
+        for (caller, targets, callee) in [
+            (Some(scan), &rounders, Some(round)),
+            (realm_scan, &rounders, realm_round),
+            (numeric_call, &scanners, Some(scan)),
+            (char_code_at, &scanners, realm_scan),
+        ] {
+            if let Some(caller) = caller {
+                let actual: std::collections::BTreeSet<_> = body_calls(caller)
+                    .into_iter()
+                    .filter(|target| targets.contains(&Some(*target)))
+                    .collect();
+                let name = &ir
+                    .functions
+                    .iter()
+                    .find(|f| f.index == caller)
+                    .unwrap()
+                    .name;
+                assert_eq!(
+                    actual,
+                    callee.into_iter().collect(),
+                    "{source}: call targets in {name}"
+                );
+            }
+        }
     }
-    for source in [
-        "Math.abs(-1);+'2';",
-        "isNaN(+undefined);+'3';",
-        "function f(){return +'4';}Math.abs(-1);f();",
-    ] {
-        let ir = parse(source).unwrap();
-        let names: Vec<_> = ir.functions.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(
-            names.iter().filter(|n| n.contains("numeric_scan")).count(),
-            1,
-            "{source}: {names:?}"
-        );
-        assert_eq!(
-            names.iter().filter(|n| n.contains("round_decimal")).count(),
-            1,
-            "{source}: {names:?}"
-        );
-        assert_eq!(
-            names.iter().filter(|n| n.contains("numeric_call")).count(),
-            1,
-            "{source}: {names:?}"
-        );
-        eprintln!("PRIM135_REUSE source={source:?} names={names:?}");
+}
+
+fn numeric_calls(stmts: &[vm::Stmt], tail: Option<&vm::Expr>) -> Vec<u16> {
+    use vm::{Expr as E, Stmt as S};
+    fn expr(node: &E, calls: &mut Vec<u16>) {
+        match node {
+            E::Call(target, _, args, _, _) => {
+                calls.push(*target);
+                for arg in args {
+                    expr(arg, calls);
+                }
+            }
+            E::LocalCall(_, _, args, _) | E::ModuleCall(_, _, args, _) => {
+                for arg in args {
+                    expr(arg, calls);
+                }
+            }
+            E::Add(a, b)
+            | E::Sub(a, b)
+            | E::Mul(a, b)
+            | E::Div(a, b)
+            | E::Mod(a, b)
+            | E::Eq(a, b)
+            | E::Lt(a, b)
+            | E::Gt(a, b)
+            | E::And(a, b)
+            | E::Or(a, b) => {
+                expr(a, calls);
+                expr(b, calls);
+            }
+            E::Neg(a)
+            | E::Not(a)
+            | E::ToOwned(a)
+            | E::Borrow(a)
+            | E::BorrowMut(a)
+            | E::ResultConstruct { payload: a, .. }
+            | E::ResultQuery { value: a, .. }
+            | E::ResultTry { value: a, .. }
+            | E::ResultConvert { value: a, .. } => expr(a, calls),
+            E::IfElse {
+                condition,
+                then_expr,
+                else_expr,
+            }
+            | E::ResultMatch {
+                value: condition,
+                ok_expr: then_expr,
+                err_expr: else_expr,
+                ..
+            } => {
+                expr(condition, calls);
+                expr(then_expr, calls);
+                expr(else_expr, calls);
+            }
+            E::Block { stmts, expr: tail } => {
+                stmts.iter().for_each(|s| stmt(s, calls));
+                expr(tail, calls);
+            }
+            _ => {}
+        }
     }
+    fn stmt(node: &S, calls: &mut Vec<u16>) {
+        match node {
+            S::Let { expr: value, .. }
+            | S::Assign { expr: value, .. }
+            | S::Expr { expr: value, .. } => {
+                expr(value, calls);
+            }
+            S::IfElse {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                expr(condition, calls);
+                then_branch
+                    .iter()
+                    .chain(else_branch)
+                    .for_each(|s| stmt(s, calls));
+            }
+            S::While {
+                condition, body, ..
+            } => {
+                expr(condition, calls);
+                body.iter().for_each(|s| stmt(s, calls));
+            }
+            S::For {
+                init,
+                condition,
+                post,
+                body,
+                ..
+            } => {
+                stmt(init, calls);
+                expr(condition, calls);
+                stmt(post, calls);
+                body.iter().for_each(|s| stmt(s, calls));
+            }
+            _ => {}
+        }
+    }
+    let mut calls = Vec::new();
+    stmts.iter().for_each(|s| stmt(s, &mut calls));
+    if let Some(tail) = tail {
+        expr(tail, &mut calls);
+    }
+    calls
 }
 #[test]
 fn primitive135_numeric_boundaries() {
