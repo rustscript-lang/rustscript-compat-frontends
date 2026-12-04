@@ -22,7 +22,27 @@ fn assert_p8_frozen_snapshot(relative: &str, actual: &str) {
     let (_, expected) = text
         .split_once("\n\n")
         .expect("frozen fixture provenance header");
-    assert_eq!(actual, expected, "frozen P8 fixture {relative}");
+    if actual != expected {
+        let common = actual
+            .bytes()
+            .zip(expected.bytes())
+            .take_while(|(actual, expected)| actual == expected)
+            .count();
+        let line = expected.as_bytes()[..common]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count()
+            + 1;
+        let excerpt = |text: &str| {
+            String::from_utf8_lossy(&text.as_bytes()[common..text.len().min(common + 120)])
+                .into_owned()
+        };
+        panic!(
+            "frozen P8 fixture {relative}: payload line {line}, byte {common} differs\nactual: {:?}\nexpected: {:?}",
+            excerpt(actual),
+            excerpt(expected)
+        );
+    }
 }
 
 fn field(value: &Value, name: &str) -> Value {
@@ -412,10 +432,6 @@ fn p8_root_selected_gc_and_alias_interpreter() {
     assert_eq!(machine.aot_exec_count(), 0);
     assert_eq!(machine.jit_native_exec_count(), 0);
     if let Err(error) = &outcome {
-        let path = std::path::PathBuf::from(std::env::var_os("TMPDIR").unwrap())
-            .join("fix20-reissued/rounder-factor10/bootstrap-constant-attributes18/address21/OUT/captures")
-            .join(format!("p8-root-failure-{}.txt", std::process::id()));
-        std::fs::write(path, vm::vmbc::disassemble_program(machine.program())).unwrap();
         panic!(
             "root positive: {error:?} ip={} frames={:?} locals={:?}",
             machine.ip(),
@@ -2501,8 +2517,7 @@ fn p8_f09_discarded_number_write_sink_static_ir() {
             Vec::new()
         ))]
     );
-    let bootstrap_impl = ir
-        .function_impls
+    ir.function_impls
         .get(&bootstrap.index)
         .expect("bootstrap impl joined by declaration index");
 
@@ -2630,20 +2645,6 @@ fn p8_f09_discarded_number_write_sink_static_ir() {
                 .any(|(name, slot)| name == &item.function && *slot == item.destination)
         })
         .collect();
-    let mut lines = vec![format!(
-        "BOOTSTRAP name={} index={} arity={}",
-        bootstrap.name, bootstrap.index, bootstrap.arity
-    )];
-    lines.push(format!(
-        "WRITE_HELPER name={} index={} arity={} same_arity={same_arity} first_arity={} escaped={escaped} let_form={let_form} assign_form={} emit_form={} locals={}",
-        write.name,
-        write.index,
-        write.arity,
-        first_arity.name,
-        writes.len(),
-        emit.len(),
-        ir.locals
-    ));
     let mut functions: Vec<_> = emit.iter().map(|item| item.function.clone()).collect();
     functions.sort();
     functions.dedup();
@@ -2652,38 +2653,19 @@ fn p8_f09_discarded_number_write_sink_static_ir() {
         let mut destinations: Vec<_> = group.iter().map(|item| item.destination).collect();
         destinations.sort_unstable();
         destinations.dedup();
-        lines.push(format!(
-            "COUNT fn={name} emit_writes={} destinations={} float0_lets={} while={} arm={}",
-            group.len(),
-            destinations.len(),
-            float0.iter().filter(|(owner, _)| owner == name).count(),
-            group.iter().filter(|item| item.in_while).count(),
-            group.iter().filter(|item| item.in_if_arm).count()
-        ));
         for item in group {
             let mut map = Vec::new();
-            lines.push(format!(
-                "ALPHA fn={} ord={} {}",
+            let alpha = p8_f09_alpha(&item.expr, &destinations, &mut map);
+            assert!(
+                !alpha.contains("Var(S)")
+                    && !alpha.contains("MoveVar(S)")
+                    && !alpha.contains("MoveField(S"),
+                "sink escaped into a write argument: {} #{} {alpha}",
                 item.function,
-                item.ordinal,
-                p8_f09_alpha(&item.expr, &destinations, &mut map)
-            ));
+                item.ordinal
+            );
         }
     }
-    let witness = lines.join("\n") + "\n";
-    let witness_path = std::path::PathBuf::from(std::env::var("TMPDIR").expect("TMPDIR"))
-        .join("fix20-reissued/rounder-factor10/bootstrap-constant-attributes18/address21/OUT/captures")
-        .join("p8-f09-write-sink-witness.txt");
-    std::fs::write(&witness_path, &witness).expect("persist write-sink witness");
-    eprintln!("P8_F09_WITNESS {}", witness_path.display());
-    for line in lines.iter().filter(|line| {
-        line.starts_with("COUNT ")
-            || line.starts_with("BOOTSTRAP ")
-            || line.starts_with("WRITE_HELPER ")
-    }) {
-        eprintln!("{line}");
-    }
-    let _ = bootstrap_impl;
 
     assert!(
         emit.len() > 1,
@@ -2698,24 +2680,16 @@ fn p8_f09_discarded_number_write_sink_static_ir() {
         emit.iter().any(|item| item.in_if_arm),
         "need an arm-contained write"
     );
-    for line in lines.iter().filter(|line| line.starts_with("ALPHA ")) {
-        assert!(
-            !line.contains("Var(S)")
-                && !line.contains("MoveVar(S)")
-                && !line.contains("MoveField(S"),
-            "sink escaped into a write argument: {line}"
-        );
-    }
+
     assert_eq!(escaped, 0, "write call escaped into a value");
     let bootstrap_writes = emit
         .iter()
         .filter(|item| item.function == "__compat_es5_intrinsic_bootstrap")
         .count();
     assert_eq!(
-        bootstrap_writes, 359,
+        bootstrap_writes, P8_DIRECT_WRITES,
         "bootstrap direct carrier-write call count"
     );
-    let mut shared = Vec::new();
     let mut mismatches = Vec::new();
     for name in &functions {
         let group: Vec<_> = emit.iter().filter(|item| &item.function == name).collect();
@@ -2727,17 +2701,6 @@ fn p8_f09_discarded_number_write_sink_static_ir() {
                     .any(|(owner, slot, _)| owner == &item.function && *slot == item.destination)
             })
             .collect();
-        for item in group.iter().filter(|item| {
-            uses.iter()
-                .any(|(owner, slot, _)| owner == &item.function && *slot == item.destination)
-        }) {
-            if let Some((_, _, kind)) = uses
-                .iter()
-                .find(|(owner, slot, _)| owner == &item.function && *slot == item.destination)
-            {
-                shared.push((item.function.clone(), item.destination, *kind));
-            }
-        }
         if pure_writes.len() < 2 {
             continue;
         }
@@ -2761,12 +2724,6 @@ fn p8_f09_discarded_number_write_sink_static_ir() {
             ));
         }
     }
-    shared.sort();
-    shared.dedup();
-    eprintln!("P8_F09_SHARED {shared:?}");
-    let mut witness_note = witness;
-    witness_note.push_str(&format!("SHARED {shared:?}\n"));
-    std::fs::write(&witness_path, &witness_note).expect("persist shared-sink note");
     assert!(
         mismatches.is_empty(),
         "discarded Number write sinks are not reused: {mismatches:?}"
@@ -2915,7 +2872,6 @@ fn p8_bootstrap_literal_payloads_are_materialized_once_static_ir() {
         &mut bindings,
         false,
     );
-    let binding_ids: Vec<u16> = bindings.keys().copied().collect();
     let mut defined = std::collections::BTreeSet::<u16>::new();
     let mut dominance = Vec::<String>::new();
     check_stmts(
@@ -2930,17 +2886,8 @@ fn p8_bootstrap_literal_payloads_are_materialized_once_static_ir() {
             dominance.push(format!("binding {slot} captured"));
         }
     }
-    let mut effect = String::new();
-    emit_stmts(&bootstrap.body_stmts, &bindings, &binding_ids, &mut effect);
-    emit_expr_line(
-        "BODY",
-        &bootstrap.body_expr,
-        &bindings,
-        &binding_ids,
-        &mut effect,
-    );
     let counts_line = format!(
-        "expr={} stmt={} direct_call={} map_new={} set={} get={} eligible_ctor={} direct_get_reconstruction={} bound_let={} whole_use={} effect_bytes={}",
+        "expr={} stmt={} direct_call={} map_new={} set={} get={} eligible_ctor={} direct_get_reconstruction={} bound_let={} whole_use={}",
         counts.exprs,
         counts.stmts,
         counts.direct_calls,
@@ -2950,22 +2897,9 @@ fn p8_bootstrap_literal_payloads_are_materialized_once_static_ir() {
         counts.eligible_ctors,
         counts.direct_get_reconstructions,
         counts.bound_lets,
-        counts.whole_uses,
-        effect.len()
+        counts.whole_uses
     );
     eprintln!("P8_LITERAL_PAYLOAD_COUNTS {counts_line}");
-    if let Ok(dir) = std::env::var("TMPDIR") {
-        let tag = if counts.direct_get_reconstructions == 0 {
-            "after"
-        } else {
-            "before"
-        };
-        let path = std::path::Path::new(&dir)
-            .join("fix20-reissued/rounder-factor10/bootstrap-constant-attributes18/address21/OUT/captures")
-            .join(format!("p8-literal-payload-{tag}.effect"));
-        std::fs::write(&path, &effect).expect("effect evidence");
-        eprintln!("P8_LITERAL_PAYLOAD_EFFECT {}", path.display());
-    }
     assert!(
         counts.eligible_ctors > 0,
         "visitor saw no canonical literal payload in bootstrap: {counts_line}"
@@ -3890,304 +3824,6 @@ fn count_slot(expr: &vm::Expr, slot: u16, count: &mut u64) {
     }
 }
 
-fn emit_stmts(
-    stmts: &[vm::Stmt],
-    bindings: &std::collections::BTreeMap<u16, vm::Expr>,
-    ids: &[u16],
-    out: &mut String,
-) {
-    for stmt in stmts {
-        match stmt {
-            vm::Stmt::Let { index, expr, .. } if bindings.contains_key(index) => {
-                let _ = expr;
-            }
-            vm::Stmt::Let { index, expr, .. } => {
-                emit_expr_line(
-                    &format!("LET {}", norm_slot(*index, ids)),
-                    expr,
-                    bindings,
-                    ids,
-                    out,
-                );
-            }
-            vm::Stmt::Assign { index, expr, .. } => {
-                emit_expr_line(
-                    &format!("ASSIGN {}", norm_slot(*index, ids)),
-                    expr,
-                    bindings,
-                    ids,
-                    out,
-                );
-            }
-            vm::Stmt::Drop { index, .. } => {
-                out.push_str(&format!("DROP {}\n", norm_slot(*index, ids)));
-            }
-            vm::Stmt::Expr { expr, .. } => emit_expr_line("EXPR", expr, bindings, ids, out),
-            vm::Stmt::IfElse {
-                condition,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                emit_expr_line("IF", condition, bindings, ids, out);
-                emit_stmts(then_branch, bindings, ids, out);
-                out.push_str("ELSE\n");
-                emit_stmts(else_branch, bindings, ids, out);
-                out.push_str("END\n");
-            }
-            vm::Stmt::While {
-                condition, body, ..
-            } => {
-                emit_expr_line("WHILE", condition, bindings, ids, out);
-                emit_stmts(body, bindings, ids, out);
-                out.push_str("END\n");
-            }
-            vm::Stmt::For {
-                init,
-                condition,
-                post,
-                body,
-                ..
-            } => {
-                emit_stmts(std::slice::from_ref(init), bindings, ids, out);
-                emit_expr_line("FOR", condition, bindings, ids, out);
-                emit_stmts(std::slice::from_ref(post), bindings, ids, out);
-                emit_stmts(body, bindings, ids, out);
-            }
-            vm::Stmt::ClosureLet { closure, .. } => {
-                emit_expr_line("CLOSURE", &closure.body, bindings, ids, out);
-            }
-            vm::Stmt::Noop { .. } => out.push_str("NOOP\n"),
-            vm::Stmt::FuncDecl { name, index, .. } => {
-                out.push_str(&format!("FUNC {name} {index}\n"));
-            }
-            vm::Stmt::Break { .. } => out.push_str("BREAK\n"),
-            vm::Stmt::Continue { .. } => out.push_str("CONTINUE\n"),
-        }
-    }
-}
-
-fn emit_expr_line(
-    kind: &str,
-    expr: &vm::Expr,
-    bindings: &std::collections::BTreeMap<u16, vm::Expr>,
-    ids: &[u16],
-    out: &mut String,
-) {
-    out.push_str(kind);
-    out.push(' ');
-    out.push_str(&ser_expr(expr, bindings, ids));
-    out.push('\n');
-}
-
-fn ser_expr(
-    expr: &vm::Expr,
-    bindings: &std::collections::BTreeMap<u16, vm::Expr>,
-    ids: &[u16],
-) -> String {
-    if let Some(text) = ser_bound_get(expr, bindings, ids) {
-        return text;
-    }
-    if canonical_literal_primitive(
-        expr,
-        vm::BuiltinFunction::MapNew.call_index(),
-        vm::BuiltinFunction::Set.call_index(),
-    ) {
-        return ser_ctor_fields(expr);
-    }
-    match expr {
-        vm::Expr::Null => "null".to_string(),
-        vm::Expr::Unit => "unit".to_string(),
-        vm::Expr::Int(n) => format!("i{n}"),
-        vm::Expr::Float(n) => format!("f{:x}", n.to_bits()),
-        vm::Expr::Bool(b) => format!("b{b}"),
-        vm::Expr::String(s) => format!("s{}", escape_text(s)),
-        vm::Expr::Bytes(b) => format!("bytes{}", b.len()),
-        vm::Expr::Var(slot) => format!("v{}", norm_slot(*slot, ids)),
-        vm::Expr::MoveVar(slot) => format!("mv{}", norm_slot(*slot, ids)),
-        vm::Expr::MoveField { root, key } => {
-            format!("mf{}:{}", norm_slot(*root, ids), escape_text(key))
-        }
-        vm::Expr::MoveIndex { root, index } => format!("mi{}:{index}", norm_slot(*root, ids)),
-        vm::Expr::Borrow(inner) => format!("&{}", ser_expr(inner, bindings, ids)),
-        vm::Expr::BorrowMut(inner) => format!("&mut{}", ser_expr(inner, bindings, ids)),
-        vm::Expr::ToOwned(inner) => format!("own{}", ser_expr(inner, bindings, ids)),
-        vm::Expr::Neg(inner) => format!("neg{}", ser_expr(inner, bindings, ids)),
-        vm::Expr::Not(inner) => format!("not{}", ser_expr(inner, bindings, ids)),
-        vm::Expr::Add(a, b) => bin("add", a, b, bindings, ids),
-        vm::Expr::Sub(a, b) => bin("sub", a, b, bindings, ids),
-        vm::Expr::Mul(a, b) => bin("mul", a, b, bindings, ids),
-        vm::Expr::Div(a, b) => bin("div", a, b, bindings, ids),
-        vm::Expr::Mod(a, b) => bin("mod", a, b, bindings, ids),
-        vm::Expr::And(a, b) => bin("and", a, b, bindings, ids),
-        vm::Expr::Or(a, b) => bin("or", a, b, bindings, ids),
-        vm::Expr::Eq(a, b) => bin("eq", a, b, bindings, ids),
-        vm::Expr::Lt(a, b) => bin("lt", a, b, bindings, ids),
-        vm::Expr::Gt(a, b) => bin("gt", a, b, bindings, ids),
-        vm::Expr::IfElse {
-            condition,
-            then_expr,
-            else_expr,
-        } => format!(
-            "if({},{},{})",
-            ser_expr(condition, bindings, ids),
-            ser_expr(then_expr, bindings, ids),
-            ser_expr(else_expr, bindings, ids)
-        ),
-        vm::Expr::Call(index, type_args, args, _, _) => format!(
-            "c{index}/{}({})",
-            type_args.len(),
-            args.iter()
-                .map(|arg| ser_expr(arg, bindings, ids))
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        vm::Expr::LocalCall(slot, type_args, args, _) => format!(
-            "lc{}/{}({})",
-            norm_slot(*slot, ids),
-            type_args.len(),
-            args.iter()
-                .map(|arg| ser_expr(arg, bindings, ids))
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        vm::Expr::ModuleCall(_, type_args, args, _) => format!(
-            "mc{}({})",
-            type_args.len(),
-            args.iter()
-                .map(|arg| ser_expr(arg, bindings, ids))
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        vm::Expr::FunctionRef(index, type_args) => format!("fn{index}/{}", type_args.len()),
-        vm::Expr::ModuleFunctionRef(_, type_args) => format!("mfn{}", type_args.len()),
-        vm::Expr::UnresolvedFunctionRef { name, type_args } => {
-            format!("ufn{}:{}", escape_text(name), type_args.len())
-        }
-        vm::Expr::Closure(closure) => format!("closure{}", ser_expr(&closure.body, bindings, ids)),
-        vm::Expr::ClosureCall(closure, args) => format!(
-            "ccall{}({})",
-            ser_expr(&closure.body, bindings, ids),
-            args.iter()
-                .map(|arg| ser_expr(arg, bindings, ids))
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        vm::Expr::OptionalGet { container, key, .. } => format!(
-            "opt({},{})",
-            ser_expr(container, bindings, ids),
-            ser_expr(key, bindings, ids)
-        ),
-        vm::Expr::OptionUnwrapOr {
-            value, fallback, ..
-        } => format!(
-            "unwrap({},{})",
-            ser_expr(value, bindings, ids),
-            ser_expr(fallback, bindings, ids)
-        ),
-        vm::Expr::Match {
-            value,
-            arms,
-            default,
-            ..
-        } => format!(
-            "match({},{},{})",
-            ser_expr(value, bindings, ids),
-            arms.len(),
-            ser_expr(default, bindings, ids)
-        ),
-        vm::Expr::Block { expr, .. } => format!("block{}", ser_expr(expr, bindings, ids)),
-        vm::Expr::ResultConstruct { payload, .. } => {
-            format!("result{}", ser_expr(payload, bindings, ids))
-        }
-        vm::Expr::ResultQuery { value, .. } | vm::Expr::ResultTry { value, .. } => {
-            format!("resultuse{}", ser_expr(value, bindings, ids))
-        }
-        vm::Expr::ResultMatch {
-            value,
-            ok_expr,
-            err_expr,
-            ..
-        } => format!(
-            "resultmatch({},{},{})",
-            ser_expr(value, bindings, ids),
-            ser_expr(ok_expr, bindings, ids),
-            ser_expr(err_expr, bindings, ids)
-        ),
-        vm::Expr::ResultConvert { ok, value, .. } => format!(
-            "resultconvert{ok}{}",
-            ser_expr(value, bindings, ids)
-        ),
-        vm::Expr::ResultMethod {
-            method,
-            receiver,
-            argument,
-            ..
-        } => format!(
-            "resultmethod{:?}({},{})",
-            method,
-            ser_expr(receiver, bindings, ids),
-            ser_expr(argument, bindings, ids)
-        ),
-        vm::Expr::OptionMethod {
-            method,
-            receiver,
-            argument,
-            ..
-        } => format!(
-            "optionmethod{:?}({},{})",
-            method,
-            ser_expr(receiver, bindings, ids),
-            ser_expr(argument, bindings, ids)
-        ),
-        vm::Expr::OptionConstruct { some, payload, .. } => format!(
-            "optionconstruct{some}{}",
-            payload
-                .as_ref()
-                .map(|payload| ser_expr(payload, bindings, ids))
-                .unwrap_or_default()
-        ),
-        vm::Expr::OptionMatch {
-            value,
-            some_expr,
-            none_expr,
-            ..
-        } => format!(
-            "optionmatch({},{},{})",
-            ser_expr(value, bindings, ids),
-            ser_expr(some_expr, bindings, ids),
-            ser_expr(none_expr, bindings, ids)
-        ),
-    }
-}
-
-fn ser_bound_get(
-    expr: &vm::Expr,
-    bindings: &std::collections::BTreeMap<u16, vm::Expr>,
-    ids: &[u16],
-) -> Option<String> {
-    let vm::Expr::Call(index, _, args, _, _) = expr else {
-        return None;
-    };
-    if *index != vm::BuiltinFunction::Get.call_index() || args.len() != 2 {
-        return None;
-    }
-    let vm::Expr::String(key) = &args[1] else {
-        return None;
-    };
-    let slot = match &args[0] {
-        vm::Expr::Var(slot) => Some(*slot),
-        vm::Expr::Borrow(inner) => match inner.as_ref() {
-            vm::Expr::Var(slot) => Some(*slot),
-            _ => None,
-        },
-        _ => None,
-    }?;
-    let ctor = bindings.get(&slot)?;
-    let _ = ids;
-    Some(format!("F:{}:{}", escape_text(key), ser_ctor_fields(ctor)))
-}
-
 fn ser_ctor_fields(expr: &vm::Expr) -> String {
     let set = vm::BuiltinFunction::Set.call_index();
     let (inner, generation) = literal_set(expr, "generation", set).expect("generation");
@@ -4212,30 +3848,6 @@ fn ser_leaf(expr: &vm::Expr) -> String {
         vm::Expr::Bool(b) => format!("b{b}"),
         _ => "nonliteral".to_string(),
     }
-}
-
-fn bin(
-    op: &str,
-    a: &vm::Expr,
-    b: &vm::Expr,
-    bindings: &std::collections::BTreeMap<u16, vm::Expr>,
-    ids: &[u16],
-) -> String {
-    format!(
-        "{op}({},{})",
-        ser_expr(a, bindings, ids),
-        ser_expr(b, bindings, ids)
-    )
-}
-
-fn norm_slot(slot: u16, ids: &[u16]) -> u16 {
-    slot - ids.iter().filter(|id| **id < slot).count() as u16
-}
-
-fn escape_text(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace(',', "\\,")
-        .replace(')', "\\)")
 }
 
 // Independent traversal: raw slots and complete Call metadata are never alpha-renamed.
@@ -4538,10 +4150,25 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
             && helper.capture_copies.is_empty()
     );
     same(&helper.body_expr, &E::Int(0));
-    assert!(
-        ir.functions.iter().filter(|f| f.arity == 9).count() > 1,
-        "arity cannot identify this helper"
+    // Date's private payload extended object allocation to ten parameters.
+    // Keep selecting the suffix by name and check the other bootstrap target
+    // by its own ABI, without requiring an incidental same-arity peer.
+    let allocate = id(&ir, "__compat_es5_object_allocate");
+    assert_eq!(
+        ir.functions
+            .iter()
+            .find(|f| f.index == allocate)
+            .unwrap()
+            .arity,
+        10
     );
+    assert!(count(&bn, allocate) > 0);
+    for allocation in bn
+        .iter()
+        .filter(|e| matches!(e, E::Call(i, ..) if *i == allocate))
+    {
+        args(allocation, allocate, 10);
+    }
     let bd = ir
         .functions
         .iter()
@@ -4557,8 +4184,8 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
     let identity = id(&ir, "__compat_es5_int_identity");
     let hn = nodes(helper);
     assert_eq!(count(&hn, write_id), 6);
-    assert_eq!(count(&bn, write_id), 359);
-    assert_eq!(count(&bn, suffix), 177);
+    assert_eq!(count(&bn, write_id), P8_DIRECT_WRITES);
+    assert_eq!(count(&bn, suffix), P8_SUFFIX_ROWS);
     let ascii = id(&ir, "__compat_es5_bootstrap_ascii_init");
     let mut ascii_calls = 0;
     let mut ascii_units = 0;
@@ -4612,18 +4239,21 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
         ascii_calls += 1;
         ascii_units += bytes.len();
     }
-    assert_eq!((ascii_calls, ascii_units), (93, 600));
-    let expanded_writes =
-        count(&bn, write_id) + 177 * count(&hn, write_id) + ascii_calls + ascii_units;
+    assert_eq!((ascii_calls, ascii_units), (P8_ASCII_SITES, 600));
+    let expanded_writes = count(&bn, write_id)
+        + count(&bn, suffix) * count(&hn, write_id)
+        + ascii_calls
+        + ascii_units;
     assert_eq!(
-        expanded_writes, 2114,
+        expanded_writes, P8_EXPANDED_WRITES,
         "expanded manifest, not timed runtime counter"
     );
     assert_eq!(count(&hn, read_id), 1);
     assert_eq!(count(&hn, decoder), 1);
     assert_eq!(count(&hn, identity), 1);
     assert_eq!(hn.iter().filter(|e| matches!(e, E::Mod(..))).count(), 1);
-    assert_eq!(bn.iter().filter(|e| matches!(e, E::Mod(..))).count(), 0);
+    // The inline Error.prototype.message accessor publishes its own count.
+    assert_eq!(bn.iter().filter(|e| matches!(e, E::Mod(..))).count(), 1);
     // Every implementation and root expression is traversed; never follow FuncDecl into a body twice.
     for (owner, body) in &ir.function_impls {
         for e in nodes(body) {
@@ -4840,13 +4470,7 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
                 vec![receivers[0].clone(), E::String(key.into())],
             )
         };
-        let attributes = match rows {
-            3 => (true, true, true),
-            2 | 4..=7 | 79..=82 => (true, false, true),
-            n if (11..=78).contains(&n) && n % 2 == 1 => (true, false, true),
-            n if (84..=168).contains(&n) && n % 2 == 0 => (true, false, true),
-            _ => (false, false, false),
-        };
+        let attributes = p8_bootstrap_row_attributes(rows);
         let choose = |b: bool, n: i64| E::IfElse {
             condition: Box::new(E::Bool(b)),
             then_expr: Box::new(E::Int(n)),
@@ -4900,8 +4524,8 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
         }
         rows += 1;
     }
-    assert_eq!(rows, 177);
-    assert_eq!(literal_bindings, 56);
+    assert_eq!(rows, P8_SUFFIX_ROWS);
+    assert_eq!(literal_bindings, 57);
     let hc = hn.iter().filter(|e| matches!(e, E::Call(..))).count();
     eprintln!(
         "P8_SUFFIX_ACTUAL bootstrap_expr={} bootstrap_calls={} helper_expr={} helper_calls={hc} pair_expr={} pair_calls={} expanded_writes={}",
@@ -4913,12 +4537,15 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
         expanded_writes
     );
     assert_eq!((hn.len(), hc), (65, 9));
+    // Each inverse leaf adds three expressions. Each inlined length/unit
+    // write has eight expressions; an outlined ASCII site has five including
+    // its sink initializer. Neither changes the suffix helper inventory.
     assert_eq!(
         (
             bn.len() + hn.len() + inline_exprs - outlined_exprs,
             bc + hc + inline_calls - ascii_calls,
         ),
-        (32257, 5957),
+        (32350, 5958),
         "expanded inline AST inventory; helper ABI and ordered effects are checked separately"
     );
     let descriptor = parse("Object.getOwnPropertyDescriptor(Math,'PI');");
@@ -4948,7 +4575,7 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
 
 mod p8_ascii_proof {
     use super::{
-        assert_p8_frozen_snapshot,
+        P8_ASCII_SITES, P8_EXPANDED_WRITES, assert_p8_frozen_snapshot,
         p8_suffix_ir::{args, assign, get, id, same, unnum},
     };
     use std::collections::BTreeMap;
@@ -5258,6 +4885,10 @@ mod p8_ascii_proof {
             assert_eq!(c, carrier);
             let text = std::str::from_utf8(bytes).unwrap();
             assert!(text.is_ascii());
+            assert!(
+                !text.is_empty(),
+                "Math.random() does not select the name gate"
+            );
             let units: Vec<_> = text.encode_utf16().collect();
 
             // Derive the reference address from the allocation and check that
@@ -5279,11 +4910,11 @@ mod p8_ascii_proof {
                 assert!(allocation_field(operand, field));
             }
             same(&a[4], &E::Var(*stage));
-            // Error and TypeError names and the shared empty value use the
-            // secondary staging root. All other ASCII sites use entry zero.
+            // Error and TypeError names use the secondary staging root. The
+            // anonymous function name string is not allocated by this source.
             same(
                 &a[5],
-                &E::Int(i64::from(matches!(text, "Error" | "TypeError" | ""))),
+                &E::Int(i64::from(matches!(text, "Error" | "TypeError"))),
             );
 
             // Replay the existing scalar UTF-16 layout, independently of the
@@ -5307,9 +4938,12 @@ mod p8_ascii_proof {
             // Keep the helper's Int(0) result in the same effect sink.
             inline.env.insert(*sink, Term::Int(0));
         }
-        assert_eq!(sites, 93, "every outlined site was replayed inline");
-        assert_eq!(actual.writes, 2114);
-        assert_eq!(inline.writes, 2114);
+        assert_eq!(
+            sites, P8_ASCII_SITES,
+            "every outlined site was replayed inline"
+        );
+        assert_eq!(actual.writes, P8_EXPANDED_WRITES);
+        assert_eq!(inline.writes, P8_EXPANDED_WRITES);
         let lifecycle: Vec<_> = actual
             .effects
             .iter()
@@ -5334,9 +4968,9 @@ mod p8_ascii_proof {
         for (target, total) in [
             (enter, 2),
             (leave, 1),
-            (begin, 94),
-            (publish, 94),
-            (allocate, 89),
+            (begin, 93),
+            (publish, 93),
+            (allocate, 90),
         ] {
             assert_eq!(
                 lifecycle.iter().filter(|(i, _)| *i == target).count(),
@@ -5363,7 +4997,7 @@ mod p8_ascii_proof {
             write!(ordered, "{effect:?}").unwrap();
         }
         ordered.push('\n');
-        assert_eq!(ordered.lines().count(), 2114);
+        assert_eq!(ordered.lines().count(), P8_EXPANDED_WRITES);
         assert_p8_frozen_snapshot("bootstrap-ordered.effect", &ordered);
     }
 }
@@ -5397,7 +5031,7 @@ fn p8_bootstrap_ascii_bytes_initializer_ordered874_static_ir() {
     let bootstrap = id(&ir, "__compat_es5_intrinsic_bootstrap");
     let bn = nodes(&ir.function_impls[&bootstrap]);
     let hn = nodes(helper);
-    assert_eq!(count(&bn, decl.index), 93);
+    assert_eq!(count(&bn, decl.index), P8_ASCII_SITES);
     assert_eq!(count(&hn, id(&ir, "__compat_ref_write")), 2);
     let mut units = 0;
     for (owner, body) in &ir.function_impls {
@@ -5437,7 +5071,7 @@ fn p8_bootstrap_ascii_bytes_initializer_ordered874_static_ir() {
     );
     p8_ascii_proof::compare_inline_utf16(&ir, bootstrap, ascii);
     eprintln!(
-        "FIX20_ASCII strings=93 units={units} helper_expr={} helper_calls={}",
+        "FIX20_ASCII strings={P8_ASCII_SITES} units={units} helper_expr={} helper_calls={}",
         hn.len(),
         hn.iter().filter(|e| matches!(e, E::Call(..))).count()
     );
@@ -5636,6 +5270,29 @@ fn p8_rounder_common_suffix_factor_static_ir() {
     );
 }
 
+// Fixed Math.random() manifest: replace two Error-family message data rows
+// with the getter's length data row and one inline message accessor. The
+// accessor writes seven cells and publishes its count without the suffix.
+const P8_SUFFIX_ROWS: usize = 176;
+const P8_DIRECT_WRITES: usize = 365;
+// No function-name gate: the shared empty string contributes no length write.
+const P8_ASCII_SITES: usize = 92;
+const P8_EXPANDED_WRITES: usize = 2113; // 365 + 176 * 6 + 92 + 600
+
+fn p8_bootstrap_row_attributes(ordinal: usize) -> (bool, bool, bool) {
+    // After the getter length at ordinal 6, rows retain their old sequence
+    // shifted left by one. Writable/configurable rows alternate in the paired
+    // sections, with a parity change at the Math block (ordinal 82).
+    match ordinal {
+        3 => (true, true, true), // Function.prototype's constructor
+        2 | 4..=5 | 78..=81 => (true, false, true),
+        6 => (false, false, false), // Error message getter's length
+        n if (10..=77).contains(&n) && n % 2 == 0 => (true, false, true),
+        n if (83..=167).contains(&n) && n % 2 == 1 => (true, false, true),
+        _ => (false, false, false),
+    }
+}
+
 // Restore only selected attribute leaves, on a fresh historical-comparison copy.
 // Validation completes on the actual view before any copy mutation or tracing.
 fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
@@ -5679,17 +5336,7 @@ fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
         }
         let a = args(dispatch, suffix, 9);
         let ordinal = validated.len();
-        // 177-row manifest: primitive/Object/Function rows first, then the
-        // Math/JSON/global blocks; only the packed `constructor` row is
-        // enumerable. Rows are emitted in pairs, so the parity flips once at
-        // the Math block boundary (ordinal 83).
-        let attributes = match ordinal {
-            3 => (true, true, true),
-            2 | 4..=7 | 79..=82 => (true, false, true),
-            n if (11..=78).contains(&n) && n % 2 == 1 => (true, false, true),
-            n if (84..=168).contains(&n) && n % 2 == 0 => (true, false, true),
-            _ => (false, false, false),
-        };
+        let attributes = p8_bootstrap_row_attributes(ordinal);
         let (row, base, count_bits) = match (&a[1], &a[2], &a[3]) {
             (E::Var(r), E::Var(b), E::Int(n)) if *n > 0 && *n % 4 == 0 => (*r, *b, *n),
             _ => panic!("attribute inverse row ordinal ABI"),
@@ -5763,7 +5410,7 @@ fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
         }
         validated.push((at, attributes));
     }
-    assert_eq!(validated.len(), 177);
+    assert_eq!(validated.len(), P8_SUFFIX_ROWS);
     let mut total_calls = 0;
     for (owner, body) in &actual.function_impls {
         for e in nodes(body) {
@@ -5774,7 +5421,7 @@ fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
             assert!(!matches!(e, E::FunctionRef(i, _) if *i == suffix));
         }
     }
-    assert_eq!(total_calls, 177);
+    assert_eq!(total_calls, P8_SUFFIX_ROWS);
     let mut root = vec![];
     stmts(&actual.stmts, &mut root);
     assert_eq!(count(&root, suffix), 0);
@@ -5819,7 +5466,7 @@ fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
             restored += 1;
         }
     }
-    assert_eq!(restored, 531);
+    assert_eq!(restored, 528);
     eprintln!(
         "BOOTSTRAP_ATTRIBUTES_INVERSE suffix_calls={total_calls} restored_leaves={restored} before_comparison_and_trace=true"
     );
@@ -5857,7 +5504,7 @@ fn p8_bootstrap_literal_attribute_flags_static_ir() {
         .iter()
         .filter(|e| matches!(e, E::Call(i, _, _, _, _) if *i == suffix))
         .collect();
-    assert_eq!(calls.len(), 177);
+    assert_eq!(calls.len(), P8_SUFFIX_ROWS);
     let choices = calls.iter().map(|e| {
         let mut packed = vec![];
         exprs(&args(e, suffix, 9)[4], &mut packed);
@@ -5910,11 +5557,11 @@ fn p8_bootstrap_literal_attribute_flags_static_ir() {
             lets.len(),
             slots.len()
         ),
-        (2524, 25520, 5348, 983, 984)
+        (2525, 25625, 5349, 981, 982)
     );
     assert_eq!(
         ns.iter().filter(|e| matches!(e, E::IfElse { .. })).count(),
-        354
+        353
     );
     use std::fmt::Write as _;
     let historical = p8_inverse_bootstrap_attributes(&ir);
@@ -5924,12 +5571,12 @@ fn p8_bootstrap_literal_attribute_flags_static_ir() {
     for (id, body) in implementations {
         writeln!(snapshot, "{id}: {body:?}").unwrap();
     }
-    assert_p8_frozen_snapshot("attribute-implementations.debug", &snapshot);
     assert_eq!(
         nodes(&ir.function_impls[&bootstrap]).len(),
-        25520,
+        25625,
         "actual view remains unchanged"
     );
+    assert_p8_frozen_snapshot("attribute-implementations.debug", &snapshot);
 }
 
 #[test]
