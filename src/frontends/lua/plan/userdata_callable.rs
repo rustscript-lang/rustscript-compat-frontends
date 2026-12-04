@@ -1546,7 +1546,7 @@ fn seal_callable<'a>(
         if let Some(install) = install {
             host.add_instruction(error_span)?;
             (
-                CallablePlan::UserdataFinalizer(transport, result, install),
+                CallablePlan::UserdataFinalizer(transport, result, Box::new(install)),
                 None,
             )
         } else {

@@ -4815,11 +4815,7 @@ impl LuaHeap {
     pub(crate) fn scheduler_step_threshold(&mut self, data: i32) {
         let allowance = ((i64::from(data)) << 10) as u64;
         let total = self.logical_bytes();
-        self.scheduler.threshold = if allowance <= total {
-            total - allowance
-        } else {
-            0
-        };
+        self.scheduler.threshold = total.saturating_sub(allowance);
         self.scheduler.logical_total = total;
     }
 

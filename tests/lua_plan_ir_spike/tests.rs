@@ -8981,8 +8981,7 @@ fn strict_zero_arg_collect_value_call_refuses_unproved_shapes() {
     }
     crowded.push_str("local function sweep()\n  collectgarbage('collect')\n  return 41\nend\nreturn sweep()\n");
     let error = plan::seal_source(&crowded, &catalog())
-        .err()
-        .expect("seventeen roots must exceed the packet cap");
+        .expect_err("seventeen roots must exceed the packet cap");
     assert_eq!(error.phase, Phase::Plan, "{error}");
     assert_eq!(
         error.kind,
@@ -9528,9 +9527,7 @@ fn strict_pending_table_argument_reproves_packet_and_suffix() {
         sixteen.push_str(&format!("local fill{index} = {{}}\n"));
     }
     sixteen.push_str(&pending_table_source("sweep()"));
-    let error = plan::seal_source(&sixteen, &catalog())
-        .err()
-        .expect("16 + 1 must refuse");
+    let error = plan::seal_source(&sixteen, &catalog()).expect_err("16 + 1 must refuse");
     assert_eq!(error.phase, Phase::Plan, "{error}");
     assert_eq!(
         error.kind,
@@ -9607,18 +9604,14 @@ fn strict_pending_table_argument_reproves_packet_and_suffix() {
         ),
         (
             "target aliases a live root",
-            format!(
-                "local weak = {{}}\nlocal mode = {{}}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\nweak[1] = weak\nlocal function sweep()\n  collectgarbage('collect')\n  return nil\nend\nsetmetatable(rawget(weak, 1), sweep())\ncollectgarbage('collect')\nreturn 41\n"
-            ),
+            "local weak = {}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\nweak[1] = weak\nlocal function sweep()\n  collectgarbage('collect')\n  return nil\nend\nsetmetatable(rawget(weak, 1), sweep())\ncollectgarbage('collect')\nreturn 41\n".to_owned(),
             PlanErrorKind::UnsupportedStatement {
                 shape: "pending-table target aliases the live packet",
             },
         ),
         (
             "no weak-value metatable",
-            format!(
-                "local weak = {{}}\ndo\n  local target = {{}}\n  weak[1] = target\nend\nlocal function sweep()\n  collectgarbage('collect')\n  return nil\nend\nsetmetatable(rawget(weak, 1), sweep())\ncollectgarbage('collect')\nreturn 41\n"
-            ),
+            "local weak = {}\ndo\n  local target = {}\n  weak[1] = target\nend\nlocal function sweep()\n  collectgarbage('collect')\n  return nil\nend\nsetmetatable(rawget(weak, 1), sweep())\ncollectgarbage('collect')\nreturn 41\n".to_owned(),
             PlanErrorKind::UnsupportedStatement {
                 shape: "pending-table owner is not a weak-value table",
             },

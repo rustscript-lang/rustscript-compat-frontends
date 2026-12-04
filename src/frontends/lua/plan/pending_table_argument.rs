@@ -539,7 +539,7 @@ fn parse(unit: &Unit<'_>, profile: &Profile, phase: Phase) -> Result<Shape, Plan
     })
 }
 
-fn consumer_parts<'a>(expr: &'a Expr) -> Option<(Span, Span, &'a ast::Name, &'a [Expr])> {
+fn consumer_parts(expr: &Expr) -> Option<(Span, Span, &ast::Name, &[Expr])> {
     let (span, callee_span, name, args) = zero_arg_collect::direct_call_parts(expr)?;
     Some((span, callee_span, name, args))
 }
@@ -1265,12 +1265,8 @@ fn build<'u>(
     let child_collect_site = u32::try_from(host.sites.len()).unwrap_or(u32::MAX);
     let child_collect_call = push_collect_site(
         &mut host,
-        catalog,
-        profile,
-        unit,
         shape.child_collect_span,
         shape.child_collect_callee_span,
-        shape.child_collect_span,
         shape.child_collect_arg_span,
         roots.clone(),
     )?;
@@ -1313,12 +1309,8 @@ fn build<'u>(
     let source_collect_site = u32::try_from(host.sites.len()).unwrap_or(u32::MAX);
     let source_collect_call = push_collect_site(
         &mut host,
-        catalog,
-        profile,
-        unit,
         shape.source_collect_span,
         shape.source_collect_callee_span,
-        shape.source_collect_span,
         shape.source_collect_arg_span,
         roots.clone(),
     )?;
@@ -1394,28 +1386,24 @@ fn build<'u>(
 
 fn push_collect_site(
     host: &mut Planner<'_, '_>,
-    catalog: &HostApiCatalog,
-    profile: &Profile,
-    unit: &Unit<'_>,
-    site_span: Span,
+    span: Span,
     callee_span: Span,
-    call_span: Span,
     arg_span: Span,
     roots: Vec<BindingId>,
 ) -> Result<HostCallId, PlanError> {
     let site = u32::try_from(host.sites.len()).unwrap_or(u32::MAX);
-    let position = diagnostic_position(unit, callee_span);
+    let position = diagnostic_position(host.unit, callee_span);
     let target = resolve_target(
-        catalog,
-        profile,
+        host.catalog,
+        host.profile,
         "lua_internal::collect",
         callee_span,
         position,
     )?;
-    let call = host.push_call(call_span, HostOrigin::Source(site), target)?;
+    let call = host.push_call(span, HostOrigin::Source(site), target)?;
     host.sites.push(SitePlan {
         id: site,
-        span: site_span,
+        span,
         callee_span,
         line: position.line,
         column: position.column,
@@ -2018,8 +2006,11 @@ fn collect_prefix_facts<'a>(
                     field_writes.push((target.span(), target, value));
                 }
             }
-            PlanStmt::SetLocal { span, target, .. } if matches!(target, TargetPlan::Name { binding, .. } if *binding == weak) =>
-            {
+            PlanStmt::SetLocal {
+                span,
+                target: TargetPlan::Name { binding, .. },
+                ..
+            } if *binding == weak => {
                 *rebind = Some(*span);
             }
             PlanStmt::Call {

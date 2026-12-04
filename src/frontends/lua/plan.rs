@@ -2325,7 +2325,7 @@ pub(super) enum CallablePlan {
     UserdataFinalizer(
         userdata_callable::UserdataCallable,
         userdata_callable::CallableResult,
-        userdata_callable::FinalizerInstall,
+        Box<userdata_callable::FinalizerInstall>,
     ),
     ZeroArgCollect(zero_arg_collect::ZeroArgCollect),
     LexicalTableResult(lexical_table_result::LexicalTableResult),

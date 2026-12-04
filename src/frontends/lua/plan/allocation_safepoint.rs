@@ -179,7 +179,6 @@ fn build<'u>(
     // The binding walk needs the complete chunk because the penultimate local
     // is a real plan declaration; every block-shape, mark and import walk
     // below sees only the prefix.
-    let mut draft = draft;
     let full_chunk = draft.chunk.clone();
     let tail = draft.chunk.stmts.len().saturating_sub(2);
     draft.chunk.stmts.truncate(tail);

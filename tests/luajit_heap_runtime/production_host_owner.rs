@@ -4867,12 +4867,11 @@ fn allocation_safepoint_preflights_roots_and_keeps_failed_trigger() {
         let stale = {
             let mut host = bad.vm.host_context();
             let stale = heap::with_heap(&mut host, LuaHeap::alloc).expect("one staged table");
-            let stale = heap::with_heap(&mut host, |heap| {
+            heap::with_heap(&mut host, |heap| {
                 heap.rollback(stale)?;
                 Ok(stale)
             })
-            .expect("the staged table is released");
-            stale
+            .expect("the staged table is released")
         };
         let mut host = bad.vm.host_context();
         let error = heap::publish_at_allocation_safepoint(&mut host, &[tables[0], stale])

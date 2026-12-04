@@ -133,7 +133,7 @@ fn build<'u>(
             "terminal lexical call return",
         ));
     };
-    if func.params.len() != 0 || func.vararg || func.self_param {
+    if !func.params.is_empty() || func.vararg || func.self_param {
         return Err(unsupported(
             unit,
             Phase::Plan,
@@ -183,7 +183,7 @@ fn build<'u>(
             },
         ));
     }
-    if call_args.len() != 0 {
+    if !call_args.is_empty() {
         return Err(error(
             unit,
             Phase::Plan,
@@ -490,7 +490,7 @@ impl ZeroArgCollect {
         else {
             unreachable!("matched a local function")
         };
-        if *const_binding || func.params.len() != 0 || func.vararg || func.self_param {
+        if *const_binding || !func.params.is_empty() || func.vararg || func.self_param {
             return Err(error(
                 unit,
                 Phase::Validate,
@@ -845,9 +845,7 @@ pub(super) fn child_decimal_return(unit: &Unit<'_>, stmt: &Stmt) -> Result<(f64,
     Ok((value, *value_span))
 }
 
-pub(super) fn direct_call_parts<'a>(
-    expr: &'a Expr,
-) -> Option<(Span, Span, &'a ast::Name, &'a [Expr])> {
+pub(super) fn direct_call_parts(expr: &Expr) -> Option<(Span, Span, &ast::Name, &[Expr])> {
     let Expr::SuffixChain { span, base, steps } = expr else {
         return None;
     };

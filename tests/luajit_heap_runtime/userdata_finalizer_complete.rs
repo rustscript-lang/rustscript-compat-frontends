@@ -402,7 +402,7 @@ fn production_records_one_sealed_completion() {
 fn production_callback_stop_and_restart_restore_outer_threshold() {
     let source = fs::read_to_string(fixture()).unwrap();
     let baseline = vm::compile_source_file_with_options(
-        &fixture(),
+        fixture(),
         pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
     )
     .unwrap()

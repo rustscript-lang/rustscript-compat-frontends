@@ -1460,7 +1460,7 @@ return 9.0
         // The ordinary neighbouring entry is unchanged: the weak-cycle file
         // still projects no private constructor and halts at its own value.
         let neighbor = compile_source_file_with_options(
-            &weak_cycle_file(),
+            weak_cycle_file(),
             pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
         )
         .expect("strict weak-cycle file must compile")
@@ -1642,7 +1642,7 @@ end
             for index in 0..extra {
                 source.push_str(&format!("local fill{index} = {{}}\n"));
             }
-            source.push_str(&prefix);
+            source.push_str(prefix);
             source.push_str(&suffix("sweep()"));
             let path = control_file(
                 &format!("pending-table-width-{extra}.lua"),
@@ -1840,7 +1840,7 @@ return 9.0
         // The unchanged neighbour never projects the safepoint import and
         // halts at its own value.
         let neighbor = compile_source_file_with_options(
-            &weak_cycle_file(),
+            weak_cycle_file(),
             pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
         )
         .expect("strict weak-cycle neighbour must compile")

@@ -28,7 +28,7 @@ pub(crate) enum Test {
 #[derive(Debug)]
 pub(crate) enum Terminal<T> {
     Value(T),
-    Branch(Test, Box<Self>, Box<Self>),
+    Branch(Box<Test>, Box<Self>, Box<Self>),
 }
 
 #[derive(Debug)]
@@ -976,7 +976,7 @@ impl Check<'_> {
                     self.block(other.span)?;
                     let cond = self.test(&arm.cond, owner)?;
                     Ok(Terminal::Branch(
-                        cond,
+                        Box::new(cond),
                         Box::new(self.terminal(yes, owner, leaf)?),
                         Box::new(self.terminal(no, owner, leaf)?),
                     ))

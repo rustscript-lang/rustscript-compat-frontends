@@ -1152,21 +1152,17 @@ fn strict_heap_count_initializer_preserves_the_seal() {
 fn terminal_only_calls_name_their_rule_in_local_initializers() {
     use super::{Phase, PlanErrorKind, catalog, plan};
 
-    for (prefix, call, shape) in [(
-        "local t = {}; local u = newproxy(false); ",
-        "rawequal(t[1], u)",
-        "rawequal requires a terminal return",
-    )] {
-        let source = format!("{prefix}local x = {call}");
-        let error = plan::seal_source(&source, &catalog()).unwrap_err();
-        assert_eq!(error.phase, Phase::Plan);
-        assert_eq!(error.kind, PlanErrorKind::UnsupportedCall { shape });
-        let start = super::span_of(&source, call);
-        assert_eq!(
-            (error.span.start, error.span.end),
-            (start, start + call.len() as u32)
-        );
-    }
+    let call = "rawequal(t[1], u)";
+    let shape = "rawequal requires a terminal return";
+    let source = format!("local t = {{}}; local u = newproxy(false); local x = {call}");
+    let error = plan::seal_source(&source, &catalog()).unwrap_err();
+    assert_eq!(error.phase, Phase::Plan);
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedCall { shape });
+    let start = super::span_of(&source, call);
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (start, start + call.len() as u32)
+    );
 }
 
 #[test]
@@ -2177,7 +2173,7 @@ return 9.0
     let (due_root, due_weak) = discover(&mut due);
     let due_before = sample(&mut due, due_root, due_weak);
     assert!(
-        matches!(due_before.child, Some(_)) && matches!(due_before.orphan, Some(_)),
+        due_before.child.is_some() && due_before.orphan.is_some(),
         "the caller strong graph and the independently weak orphan exist before the call"
     );
 
@@ -2433,10 +2429,9 @@ return 9.0
     }
     let (deferred_root_probe, deferred_weak_probe) = discover(&mut deferred);
     assert!(
-        matches!(
-            sample(&mut deferred, deferred_root_probe, deferred_weak_probe).orphan,
-            Some(_)
-        ),
+        sample(&mut deferred, deferred_root_probe, deferred_weak_probe)
+            .orphan
+            .is_some(),
         "the weak orphan is still the original table"
     );
     deferred.clear_fuel();
@@ -2612,11 +2607,11 @@ return 9.0
         "the weak owner keeps its exact identity across the call"
     );
     assert!(
-        matches!(at_result.child, Some(_)),
+        at_result.child.is_some(),
         "the caller strong child edge survives the deferral"
     );
     assert!(
-        matches!(at_result.orphan, Some(_)),
+        at_result.orphan.is_some(),
         "the deferred pulse keeps the weak orphan"
     );
     let child = at_result.child.expect("the strong child edge identity");
@@ -2706,7 +2701,7 @@ return 9.0
     // result local. `child` and `mode` are omitted: the root holds `child` by
     // its strong named edge and the weak owner holds `mode` as its strong
     // metatable edge.
-    let fresh = vec![root_now, weak_now, result];
+    let fresh = [root_now, weak_now, result];
     assert_eq!(
         fresh.len(),
         3,
@@ -4125,7 +4120,7 @@ fn strict_scheduler_auto_pulse_bounded_by_the_safepoint_preflight() {
             crate::heap::with_heap(&mut host, LuaHeap::alloc).expect("one unrooted weak value");
         for key in 10..50 {
             crate::heap::with_heap(&mut host, |heap| {
-                heap.set_number_edge(weak, f64::from(key as i32), value)
+                heap.set_number_edge(weak, f64::from(key), value)
             })
             .expect("one weak value edge");
         }
