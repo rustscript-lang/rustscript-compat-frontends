@@ -837,9 +837,18 @@ fn utf16_escaped_separator_lookalike_stays_admitted() {
 // admits no loop syntax, so repetition is constructed at the IR level from
 // the actual emitted statements. A compile-time constant-base emitter must
 // fail this distinctness check; a genuine runtime allocator passes it.
-struct AllocStressPlugin;
+struct AllocStressPlugin {
+    native: bool,
+}
 
-static ALLOC_STRESS_PLUGIN: AllocStressPlugin = AllocStressPlugin;
+static ALLOC_STRESS_INTERPRETER: AllocStressPlugin = AllocStressPlugin { native: false };
+static ALLOC_STRESS_NATIVE: AllocStressPlugin = AllocStressPlugin { native: true };
+
+// Private observer selector and packed-array layout in src/javascript/heap.rs.
+const OBSERVE_COLLECTIONS: i64 = 5;
+const ARRAY_PRESENT_OFFSET: i64 = 5;
+const ARRAY_HEADER_CELLS: i64 = 6;
+const JS_OBJECT_TAG: i64 = 5; // Arrays carry the boxed Object tag.
 
 fn alloc_stress_flavor() -> vm::SourceFlavor {
     vm::SourceFlavor::Plugin(vm::FrontendId::new("javascript-es5-alloc-stress"))
@@ -854,7 +863,7 @@ fn stress_rejection(message: String) -> vm::ParseError {
 /// products in a real root frame, collect between iterations, then compare
 /// their distinct extents and actual payloads. Source loop syntax stays
 /// outside this explicitly test-owned IR driver.
-fn append_distinctness_driver(ir: &mut vm::FrontendIr) -> Result<(), vm::ParseError> {
+fn append_distinctness_driver(ir: &mut vm::FrontendIr, native: bool) -> Result<(), vm::ParseError> {
     let binding = ir
         .local_bindings
         .iter()
@@ -881,6 +890,9 @@ fn append_distinctness_driver(ir: &mut vm::FrontendIr) -> Result<(), vm::ParseEr
     let root_write = helper("__compat_es5_root_write")?;
     let checked_base = helper("__compat_es5_checked_base")?;
     let collect = helper("__compat_es5_heap_collect")?;
+    let observe = (!native)
+        .then(|| helper("__compat_es5_heap_observe"))
+        .transpose()?;
     let read = helper("__compat_ref_read")?;
     let carrier = ir
         .stmts
@@ -937,15 +949,11 @@ fn append_distinctness_driver(ir: &mut vm::FrontendIr) -> Result<(), vm::ParseEr
             None,
         )
     };
-    let resolve = || {
+    let resolve = |slot, generation| {
         vm::Expr::Call(
             checked_base,
             Vec::new(),
-            vec![
-                vm::Expr::Var(carrier),
-                field("ref_slot"),
-                field("generation"),
-            ],
+            vec![vm::Expr::Var(carrier), slot, generation],
             None,
             None,
         )
@@ -955,6 +963,12 @@ fn append_distinctness_driver(ir: &mut vm::FrontendIr) -> Result<(), vm::ParseEr
             .map_err(|_| stress_rejection("stress fixture slot space exhausted".to_owned()))?;
         ir.locals += 1;
         Ok(slot)
+    };
+    let bind_int = |index, expr| vm::Stmt::Let {
+        index,
+        declared_schema: Some(vm::TypeSchema::Int),
+        expr,
+        line: 1,
     };
     // Native SSA requires balanced stacks across loop edges, while bare
     // `Stmt::Expr` calls leave their results on the stack. Replay those
@@ -1020,18 +1034,8 @@ fn append_distinctness_driver(ir: &mut vm::FrontendIr) -> Result<(), vm::ParseEr
         ),
         line: 1,
     });
-    ir.stmts.push(vm::Stmt::Let {
-        index: base_slot,
-        declared_schema: Some(vm::TypeSchema::Int),
-        expr: vm::Expr::Int(0),
-        line: 1,
-    });
-    ir.stmts.push(vm::Stmt::Let {
-        index: ack,
-        declared_schema: Some(vm::TypeSchema::Int),
-        expr: vm::Expr::Int(0),
-        line: 1,
-    });
+    ir.stmts.push(bind_int(base_slot, vm::Expr::Int(0)));
+    ir.stmts.push(bind_int(ack, vm::Expr::Int(0)));
     let mut body = replay;
     // Both replay products remain logical roots across a real collection;
     // a retained scalar address alone would not keep a node alive.
@@ -1052,12 +1056,55 @@ fn append_distinctness_driver(ir: &mut vm::FrontendIr) -> Result<(), vm::ParseEr
         ),
         line: 1,
     });
-    body.push(vm::Stmt::Assign {
+    let set = |index, expr| vm::Stmt::Assign {
         kind: vm::AssignmentKind::Set,
-        index: base_slot,
-        expr: resolve(),
+        index,
+        expr,
         line: 1,
-    });
+    };
+    let is_first = || vm::Expr::Eq(Box::new(vm::Expr::Var(iter)), Box::new(vm::Expr::Int(0)));
+    let observation = if let Some(observe) = observe {
+        let mut identities = [[0; 3]; 2];
+        for identity in &mut identities {
+            for slot in identity {
+                *slot = fresh(ir)?;
+                ir.stmts.push(bind_int(*slot, vm::Expr::Int(0)));
+            }
+        }
+        let save = |identity: [u16; 3]| {
+            identity
+                .into_iter()
+                .zip(["tag", "ref_slot", "generation"])
+                .map(|(slot, name)| set(slot, field(name)))
+                .collect()
+        };
+        body.push(vm::Stmt::IfElse {
+            condition: is_first(),
+            then_branch: save(identities[0]),
+            else_branch: save(identities[1]),
+            line: 1,
+        });
+        let collections = vm::Expr::Call(
+            observe,
+            Vec::new(),
+            vec![
+                vm::Expr::Var(carrier),
+                vm::Expr::Int(OBSERVE_COLLECTIONS),
+                vm::Expr::Int(0), // Global counter ignores the slot.
+            ],
+            None,
+            None,
+        );
+        let before = fresh(ir)?;
+        ir.stmts.push(bind_int(before, collections.clone()));
+        Some((identities, before, collections))
+    } else {
+        body.push(set(
+            base_slot,
+            resolve(field("ref_slot"), field("generation")),
+        ));
+        None
+    };
     body.push(vm::Stmt::Assign {
         kind: vm::AssignmentKind::Set,
         index: ack,
@@ -1070,49 +1117,26 @@ fn append_distinctness_driver(ir: &mut vm::FrontendIr) -> Result<(), vm::ParseEr
         ),
         line: 1,
     });
-    body.push(vm::Stmt::Assign {
-        kind: vm::AssignmentKind::Set,
-        index: first,
-        expr: vm::Expr::IfElse {
-            condition: Box::new(vm::Expr::Eq(
-                Box::new(vm::Expr::Var(iter)),
-                Box::new(vm::Expr::Int(0)),
-            )),
-            then_expr: Box::new(vm::Expr::Var(base_slot)),
-            else_expr: Box::new(vm::Expr::Var(first)),
-        },
-        line: 1,
-    });
-    body.push(vm::Stmt::Assign {
-        kind: vm::AssignmentKind::Set,
-        index: second,
-        expr: vm::Expr::Var(base_slot),
-        line: 1,
-    });
+    if native {
+        body.push(set(
+            first,
+            vm::Expr::IfElse {
+                condition: Box::new(is_first()),
+                then_expr: Box::new(vm::Expr::Var(base_slot)),
+                else_expr: Box::new(vm::Expr::Var(first)),
+            },
+        ));
+        body.push(set(second, vm::Expr::Var(base_slot)));
+    }
     body.push(vm::Stmt::Assign {
         kind: vm::AssignmentKind::Set,
         index: iter,
         expr: vm::Expr::Add(Box::new(vm::Expr::Var(iter)), Box::new(vm::Expr::Int(1))),
         line: 1,
     });
-    ir.stmts.push(vm::Stmt::Let {
-        index: iter,
-        declared_schema: Some(vm::TypeSchema::Int),
-        expr: vm::Expr::Int(0),
-        line: 1,
-    });
-    ir.stmts.push(vm::Stmt::Let {
-        index: first,
-        declared_schema: Some(vm::TypeSchema::Int),
-        expr: vm::Expr::Int(0),
-        line: 1,
-    });
-    ir.stmts.push(vm::Stmt::Let {
-        index: second,
-        declared_schema: Some(vm::TypeSchema::Int),
-        expr: vm::Expr::Int(0),
-        line: 1,
-    });
+    for slot in [iter, first, second] {
+        ir.stmts.push(bind_int(slot, vm::Expr::Int(0)));
+    }
     ir.stmts.push(vm::Stmt::While {
         condition: vm::Expr::Lt(
             Box::new(vm::Expr::Div(
@@ -1128,36 +1152,78 @@ fn append_distinctness_driver(ir: &mut vm::FrontendIr) -> Result<(), vm::ParseEr
         Box::new(vm::Expr::Var(first)),
         Box::new(vm::Expr::Var(second)),
     )));
-    let payload_matches = |base: u16| {
-        vm::Expr::Eq(
-            Box::new(vm::Expr::Div(
-                Box::new(vm::Expr::Call(
-                    read,
-                    Vec::new(),
-                    vec![
-                        vm::Expr::Var(carrier),
-                        vm::Expr::Div(
-                            Box::new(vm::Expr::Add(
-                                Box::new(vm::Expr::Var(base)),
-                                Box::new(vm::Expr::Int(5)),
-                            )),
-                            Box::new(vm::Expr::Float(1.0)),
-                        ),
-                    ],
-                    None,
-                    None,
+    let number = |expr| vm::Expr::Div(Box::new(expr), Box::new(vm::Expr::Float(1.0)));
+    let read_cell = |base, offset| {
+        number(vm::Expr::Call(
+            read,
+            Vec::new(),
+            vec![
+                vm::Expr::Var(carrier),
+                number(vm::Expr::Add(
+                    Box::new(vm::Expr::Var(base)),
+                    Box::new(vm::Expr::Int(offset)),
                 )),
-                Box::new(vm::Expr::Float(1.0)),
-            )),
-            Box::new(vm::Expr::Float(1.0)),
-        )
+            ],
+            None,
+            None,
+        ))
     };
+    let (first_payload, second_payload) =
+        if let Some(([first_id, second_id], before, collections)) = observation {
+            let after = fresh(ir)?;
+            ir.stmts.push(bind_int(after, collections));
+            // Authenticate both saved identities after both collections. Do not
+            // assume an address sampled before a collection still describes the node.
+            let checked = |[_, slot, generation]: [u16; 3]| {
+                resolve(vm::Expr::Var(slot), vm::Expr::Var(generation))
+            };
+            ir.stmts.extend([
+                set(first, checked(first_id)),
+                set(second, checked(second_id)),
+            ]);
+            // These are real carrier reads through __compat_ref_read. Project the
+            // index and returned cell to Number with / 1.0, as in the native path.
+            let first_payload = fresh(ir)?;
+            let second_payload = fresh(ir)?;
+            for (slot, expr) in [
+                (first_payload, read_cell(first, ARRAY_HEADER_CELLS)),
+                (second_payload, read_cell(second, ARRAY_HEADER_CELLS)),
+            ] {
+                ir.stmts.push(vm::Stmt::Let {
+                    index: slot,
+                    declared_schema: Some(vm::TypeSchema::Number),
+                    expr,
+                    line: 1,
+                });
+            }
+            // Expose interpreter evidence without changing the trailing Bool.
+            for expr in [
+                vm::Expr::Var(iter),
+                vm::Expr::Var(first_id[0]),
+                vm::Expr::Var(second_id[0]),
+                vm::Expr::Var(first),
+                vm::Expr::Var(second),
+                read_cell(first, ARRAY_PRESENT_OFFSET),
+                read_cell(second, ARRAY_PRESENT_OFFSET),
+                vm::Expr::Var(first_payload),
+                vm::Expr::Var(second_payload),
+                vm::Expr::Var(before),
+                vm::Expr::Var(after),
+            ] {
+                ir.stmts.push(vm::Stmt::Expr { expr, line: 1 });
+            }
+            (vm::Expr::Var(first_payload), vm::Expr::Var(second_payload))
+        } else {
+            // Preserve the original native stress driver's emitted IR.
+            (read_cell(first, 5), read_cell(second, 5))
+        };
+    let payload_matches = |value| vm::Expr::Eq(Box::new(value), Box::new(vm::Expr::Float(1.0)));
     ir.stmts.push(vm::Stmt::Expr {
         expr: vm::Expr::And(
             Box::new(distinct),
             Box::new(vm::Expr::And(
-                Box::new(payload_matches(first)),
-                Box::new(payload_matches(second)),
+                Box::new(payload_matches(first_payload)),
+                Box::new(payload_matches(second_payload)),
             )),
         ),
         line: 1,
@@ -1181,15 +1247,20 @@ impl vm::SourcePlugin for AllocStressPlugin {
         context: &vm::SourceFrontendContext<'_>,
     ) -> Result<vm::FrontendIr, vm::ParseError> {
         let mut ir = pd_vm_compat_frontends::JAVASCRIPT_ES5_PLUGIN.parse_source(source, context)?;
-        append_distinctness_driver(&mut ir)?;
+        append_distinctness_driver(&mut ir, self.native)?;
         Ok(ir)
     }
 }
 
 fn alloc_stress_vm(source: &str, native: bool) -> Vm {
     let catalog = js_realm_catalog();
+    let plugin = if native {
+        &ALLOC_STRESS_NATIVE
+    } else {
+        &ALLOC_STRESS_INTERPRETER
+    };
     let options = vm::CompileSourceFileOptions::new()
-        .with_source_plugin(&ALLOC_STRESS_PLUGIN)
+        .with_source_plugin(plugin)
         .with_host_api_catalog(std::sync::Arc::clone(&catalog));
     let compilation = vm::compile_source_with_flavor_and_options_with_capture_certification(
         source,
@@ -1255,12 +1326,55 @@ fn alloc_stress_bool(machine: &mut Vm) -> Value {
 
 #[test]
 fn js_alloc_stress_same_site_replays_distinct_extents() {
-    // Genuine behavioral RED on compile-time constant bases: the same real
-    // emission region runs twice, so a static base observes equal extents.
-    // A length-backed runtime allocator observes distinct extents instead.
     let mut machine = alloc_stress_vm("var a=[1];a[0];", false);
+    let result = alloc_stress_bool(&mut machine);
+    let stack = machine.stack();
+    let [
+        ..,
+        iterations,
+        first_tag,
+        second_tag,
+        Value::Int(first_base),
+        Value::Int(second_base),
+        first_present,
+        second_present,
+        first_element,
+        second_element,
+        Value::Int(before),
+        Value::Int(after),
+        _,
+    ] = stack
+    else {
+        panic!("expected replay observations at Halt: {stack:?}");
+    };
+    eprintln!(
+        "ES5 replay: iterations={iterations:?} tags=({first_tag:?}, {second_tag:?}) \
+         bases=({first_base:?}, {second_base:?}) present=({first_present:?}, {second_present:?}) \
+         elements=({first_element:?}, {second_element:?}) collections={before}->{after}"
+    );
+    assert_eq!(iterations, &Value::Int(2), "two same-site replays");
+    assert_eq!(first_tag, &Value::Int(JS_OBJECT_TAG), "first array box tag");
     assert_eq!(
-        alloc_stress_bool(&mut machine),
+        second_tag,
+        &Value::Int(JS_OBJECT_TAG),
+        "second array box tag"
+    );
+    assert_ne!(first_base, second_base, "distinct checked array bases");
+    assert_eq!(
+        first_present,
+        &Value::Float(2.0),
+        "first array present header"
+    );
+    assert_eq!(
+        second_present,
+        &Value::Float(2.0),
+        "second array present header"
+    );
+    assert_eq!(first_element, &Value::Float(1.0), "first array element");
+    assert_eq!(second_element, &Value::Float(1.0), "second array element");
+    assert_eq!(after - before, 2, "two collections during replay");
+    assert_eq!(
+        result,
         Value::Bool(true),
         "same-site replay must observe distinct extents"
     );
