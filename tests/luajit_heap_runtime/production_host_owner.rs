@@ -10772,6 +10772,240 @@ fn allocation_safepoint_respects_the_exact_physical_slot_limit() {
 }
 
 #[test]
+fn allocation_safepoint_uses_physical_slots_when_reusing() {
+    let mut code = strong_and_weak_graph();
+    for local in 6..31 {
+        code.table(local);
+    }
+    let step = code.step(Value::Float(0.0), &[3]);
+    code.ignore();
+    let allocation = code.safepoint(31, &[3, 1]);
+    code.edge(31, Value::Float(1.0), Value::Float(7.0));
+    let [step_ip, alloc_ip, write_ip] =
+        [step, allocation, allocation + 1].map(|i| code.call_ips[i]);
+    let fuel = code.call_instructions[step];
+    let program = code.program(true);
+
+    let mut saved_phase = None;
+    for (slots, free, publishes) in [(32, 27, true), (33, 28, false)] {
+        let mut vm = pause_before_final_call(program.clone(), fuel, step_ip);
+        let [weak, strong, child, mode, orphan] =
+            [3, 1, 2, 4, 5].map(|local| table_local(&mut vm, local));
+        let mut fillers: Vec<_> = [0]
+            .into_iter()
+            .chain(6..31)
+            .map(|i| table_local(&mut vm, i))
+            .collect();
+        for _ in 31..slots {
+            fillers.push(heap::publish_table(&mut vm.host_context()).unwrap().0);
+        }
+        let initial = step_snapshot(&mut vm);
+        assert_eq!(
+            (initial.stats.node_slots, initial.stats.live_nodes),
+            (slots, slots)
+        );
+        assert!(initial.tail.is_none() && initial.mark.is_none() && initial.frame.is_none());
+        let initial_free =
+            heap::with_heap(&mut vm.host_context(), |heap| Ok(heap.free_slot_count())).unwrap();
+        assert_eq!(initial_free, 0);
+
+        // Retain the orphan only for preparation. The later sealed packet
+        // omits it, and no dead filler local is passed to another host call.
+        heap::scheduler_collect_with_roots(&mut vm.host_context(), &[weak, strong, orphan])
+            .expect("finish preparation with checked temporary roots");
+        let prepared = step_snapshot(&mut vm);
+        assert_eq!(prepared.stats.collections, initial.stats.collections + 1);
+        assert_eq!(
+            (prepared.stats.node_slots, prepared.stats.live_nodes),
+            (slots, 5)
+        );
+        assert_eq!(
+            (prepared.stats.edge_slots, prepared.stats.live_edges),
+            (4, 4)
+        );
+        assert_eq!(
+            (prepared.stats.root_slots, prepared.stats.live_roots),
+            (0, 0)
+        );
+        assert!(prepared.tail.is_none() && prepared.mark.is_none() && prepared.frame.is_none());
+        let (prepared_free, reclaimed) = heap::with_heap(&mut vm.host_context(), |heap| {
+            assert!(!heap.has_private_mark() && !heap.has_mark_cleanup());
+            assert!(!heap.scheduler_finalizer_open());
+            assert_eq!(heap.metatable(weak)?, Some(mode));
+            let reclaimed: Vec<_> = fillers
+                .iter()
+                .map(|old| {
+                    assert!(!heap.slot_is_live(old.slot()));
+                    let generation = heap
+                        .slot_generation(old.slot())
+                        .expect("physical record retained");
+                    assert_eq!(generation, old.generation() + 1);
+                    (old.slot(), generation)
+                })
+                .collect();
+            Ok((heap.free_slot_count(), reclaimed))
+        })
+        .unwrap();
+        assert_eq!(prepared_free, free);
+        assert_eq!(reclaimed.len(), free);
+        for table in [weak, strong, child, mode, orphan] {
+            assert_issued_table_token(&mut vm, table);
+        }
+        let observed = named_value(&mut vm, 3, "orphan");
+        assert_eq!(table_of_value(&mut vm, &observed), orphan);
+
+        gc_apply(&mut vm, "setstepmul", 1.0);
+        advance_to_fuel_ip(&mut vm, alloc_ip);
+        gc_apply(&mut vm, "setstepmul", 100.0);
+        gc_apply(&mut vm, "restart", 0.0);
+        let before = step_snapshot(&mut vm);
+        let mark = before.mark.expect("the small ordinary step saves its mark");
+        assert_eq!(*saved_phase.get_or_insert(mark.phase), mark.phase);
+        assert_eq!(before.stats, prepared.stats);
+        assert_eq!(before.meter.mark_passes, prepared.meter.mark_passes + 1);
+        assert_eq!(
+            before.meter.ordinary_root_submissions,
+            prepared.meter.ordinary_root_submissions
+        );
+        assert!(before.tail.is_none() && before.frame.is_none() && !before.accounting.1);
+        assert_eq!(before.record.lim(), 1_000);
+        assert_eq!(before.record.threshold, before.record.logical_total);
+        let before_pending = safepoint_progress(&mut vm);
+        assert_eq!(before_pending, 0);
+        let observed = named_value(&mut vm, 3, "orphan");
+        assert_eq!(table_of_value(&mut vm, &observed), orphan);
+        let before_free = heap::with_heap(&mut vm.host_context(), |heap| {
+            assert!(heap.scheduler_due() && !heap.scheduler_finalizer_open());
+            assert!(!heap.has_private_mark() && !heap.has_mark_cleanup());
+            assert!(heap.safepoint_direct_edge_room());
+            heap.safepoint_roots_fit(&[weak, strong])?;
+            Ok(heap.free_slot_count())
+        })
+        .expect("both arms are due and have identical packet and first-write room");
+        assert_eq!(before_free, prepared_free);
+        println!(
+            "slots {slots}: preparation slots/live/free {:?} -> {:?}, roots {:?}, before sealed call: phase {}, edges {}, threshold/total {}/{}, allowance {}, due, pending {before_pending}",
+            (
+                initial.stats.node_slots,
+                initial.stats.live_nodes,
+                initial_free
+            ),
+            (
+                prepared.stats.node_slots,
+                prepared.stats.live_nodes,
+                prepared_free
+            ),
+            prepared.frame,
+            mark.phase,
+            before.stats.edge_slots,
+            before.record.threshold,
+            before.record.logical_total,
+            before.record.lim(),
+        );
+
+        run_one_safepoint(&mut vm);
+        assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+        assert_eq!(vm.ip(), alloc_ip + 4, "inspect the returned allocation");
+        assert!(vm.ip() < write_ip);
+        let value = vm.stack().last().expect("allocation result").clone();
+        let issued = table_of_value(&mut vm, &value);
+        let old = fillers
+            .iter()
+            .find(|old| old.slot() == issued.slot())
+            .expect("reuse a reclaimed filler slot");
+        assert_ne!(issued.generation(), old.generation());
+        assert!(reclaimed.contains(&(issued.slot(), issued.generation())));
+        assert_issued_table_token(&mut vm, issued);
+        let after = step_snapshot(&mut vm);
+        let pending = safepoint_progress(&mut vm);
+        let after_free = heap::with_heap(&mut vm.host_context(), |heap| {
+            assert!(heap.slot_is_live(issued.slot()));
+            Ok(heap.free_slot_count())
+        })
+        .unwrap();
+        assert_eq!(after_free, before_free - 1);
+        assert_eq!(after.stats.node_slots, before.stats.node_slots);
+        assert_eq!(after.stats.live_nodes, before.stats.live_nodes + 1);
+        assert_eq!(after.stats.edge_slots, before.stats.edge_slots);
+        assert_eq!(after.stats.collections, before.stats.collections);
+        assert_eq!(after.frame, before.frame);
+        assert_eq!(after.meter.mark_passes, before.meter.mark_passes);
+        let weak_value = named_value(&mut vm, 3, "orphan");
+        if publishes {
+            assert!(
+                after.mark.is_none(),
+                "32 physical slots must advance the saved mark"
+            );
+            let tail = after
+                .tail
+                .expect("32 physical slots permit ordinary publication");
+            assert_eq!((tail.phase, tail.cursor), (SavedTailPhase::Release, 0));
+            assert_eq!(tail.dead_len, 1);
+            assert!(saved_tail_releases(&mut vm, orphan));
+            assert!(after.meter.node_slot_visits > before.meter.node_slot_visits);
+            assert_eq!(
+                after.meter.ordinary_root_submissions,
+                before.meter.ordinary_root_submissions + 1
+            );
+            assert_eq!(
+                after.meter.parked_root_batch_accepts,
+                before.meter.parked_root_batch_accepts + 3
+            );
+            assert_eq!(
+                after.meter.weak_values_cleared,
+                before.meter.weak_values_cleared + 1
+            );
+            assert_eq!(weak_value, Value::Null);
+            assert_eq!(after.resources + tail.dead_len, before.resources + 1);
+            assert_eq!(pending, 0, "publication serves the new allocation");
+        } else {
+            assert_eq!(
+                after.mark, before.mark,
+                "33 physical slots must not move the saved mark even with only six live tables"
+            );
+            assert_eq!(after.meter, before.meter);
+            assert_eq!(after.record, before.record);
+            assert_eq!(after.accounting, before.accounting);
+            assert_eq!(after.tail, before.tail);
+            assert_eq!(after.stats.live_edges, before.stats.live_edges);
+            assert_eq!(after.resources, before.resources + 1);
+            assert_eq!(table_of_value(&mut vm, &weak_value), orphan);
+            assert_eq!(pending, 1, "the committed allocation stays pending");
+        }
+        assert_eq!(heap::table_marked(&vm.host_context(), issued), publishes);
+        let kept = named_value(&mut vm, 3, "a");
+        assert_eq!(table_of_value(&mut vm, &kept), strong);
+        let linked = named_value(&mut vm, 1, "link");
+        assert_eq!(table_of_value(&mut vm, &linked), child);
+
+        stage_one_run(&mut vm);
+        assert_eq!(vm.stack(), &[value]);
+        assert_eq!(table_local(&mut vm, 31), issued);
+        let first_write = number_value(&mut vm, 31, 1.0);
+        assert_eq!(first_write, Value::Float(7.0));
+        assert_eq!(heap_stats(&mut vm).edge_slots, before.stats.edge_slots + 1);
+        println!(
+            "slots {slots}: committed slots/live/free {:?}, reused slot {} generation {}->{}, mark {:?}, tail {:?}, slot visits {}->{}, root submissions {}->{}, accepted roots {}->{}, cleared weak values {}->{}, orphan present {}, pending {pending}, first write {first_write:?}",
+            (after.stats.node_slots, after.stats.live_nodes, after_free),
+            issued.slot(),
+            old.generation(),
+            issued.generation(),
+            after.mark,
+            after.tail,
+            before.meter.node_slot_visits,
+            after.meter.node_slot_visits,
+            before.meter.ordinary_root_submissions,
+            after.meter.ordinary_root_submissions,
+            before.meter.parked_root_batch_accepts,
+            after.meter.parked_root_batch_accepts,
+            before.meter.weak_values_cleared,
+            after.meter.weak_values_cleared,
+            weak_value != Value::Null,
+        );
+    }
+}
+
+#[test]
 fn allocation_safepoint_respects_the_exact_occupied_edge_limit() {
     for (extra_weak_values, occupied_edges, pulse_runs) in [(28, 32, true), (29, 33, false)] {
         // The shared graph contributes four records, including weak.orphan.
