@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 const CORE_GIT: &str = "https://github.com/rustscript-lang/rustscript";
-const CORE_REV: &str = "31973aae3c417826dacedc82a6e5ea19e585bbbb";
+const CORE_REV: &str = "04205a6dc84dcf3568f01aeeea3f710bb50bae8e";
 const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 const REGISTRY_VERSION_ENV: &str = "PD_VM_EXPECTED_REGISTRY_VERSION";
 
