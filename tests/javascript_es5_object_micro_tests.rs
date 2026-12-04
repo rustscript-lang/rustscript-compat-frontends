@@ -183,6 +183,23 @@ removed && !("x" in o);
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn object_keys_first_key_reinsert_preserves_old_snapshot() {
+    compare(
+        r#"var o = {z: 1, a: 2, m: 3};
+var before = Object.keys(o);
+if (!delete o.z) throw "delete first key";
+o.z = 4;
+var after = Object.keys(o);
+if (before.length !== 3 || before[0] !== "z" || before[1] !== "a" || before[2] !== "m") throw "old key snapshot";
+if (after.length !== 3 || after[0] !== "a" || after[1] !== "m" || after[2] !== "z") throw "reinserted key order";
+true;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn define_property_accessor_functions() {
     compare(
         r#""use strict";
