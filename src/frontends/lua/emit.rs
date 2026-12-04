@@ -1246,17 +1246,17 @@ impl<'a> Emitter<'a> {
 
     fn emit_stmt(&mut self, stmt: &PlanStmt) -> Result<(), EmitError> {
         match stmt {
-            PlanStmt::UnpackPair {
+            PlanStmt::UnpackLocals {
                 span,
-                bindings,
                 operands,
-                results,
+                positions,
                 ..
             } => {
                 let line = self.line(*span)?;
-                let mut staged = Vec::with_capacity(2);
-                for (position, &result) in results.iter().enumerate() {
-                    let name = format!("$lua.unpack.{}.{position}", bindings[0]);
+                let positions = positions.as_slice();
+                let mut staged = Vec::with_capacity(positions.len());
+                for (position, &(_, result)) in positions.iter().enumerate() {
+                    let name = format!("$lua.unpack.{}.{position}", positions[0].0);
                     let slot = self
                         .builder
                         .alloc_local_named(&name)
@@ -1265,11 +1265,11 @@ impl<'a> Emitter<'a> {
                     self.stmts.push(bind(slot, None, value, line));
                     staged.push(slot);
                 }
-                for (&binding, slot) in bindings.iter().zip(staged) {
+                for (&(binding, _), slot) in positions.iter().zip(staged) {
                     let dest = self.declare_slot(binding)?;
                     self.stmts.push(bind(dest, None, Expr::Var(slot), line));
                 }
-                self.instructions = self.instructions.saturating_add(4);
+                self.instructions = self.instructions.saturating_add(2 * positions.len() as u32);
             }
             PlanStmt::Local {
                 span,

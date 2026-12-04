@@ -1305,12 +1305,11 @@ pub enum PlanStmt {
         binding: BindingId,
         value: ExprPlan,
     },
-    UnpackPair {
+    UnpackLocals {
         span: ast::Span,
         expr_span: ast::Span,
-        bindings: [BindingId; 2],
         operands: unpack::Operands,
-        results: [unpack::ResultPlan; 2],
+        positions: unpack::Fixed<(BindingId, unpack::ResultPlan)>,
     },
     Assign {
         span: ast::Span,
@@ -1371,7 +1370,7 @@ impl PlanStmt {
     pub fn span(&self) -> ast::Span {
         match self {
             Self::Local { span, .. }
-            | Self::UnpackPair { span, .. }
+            | Self::UnpackLocals { span, .. }
             | Self::Assign { span, .. }
             | Self::SetLocal { span, .. }
             | Self::Call { span, .. }
@@ -1386,7 +1385,7 @@ impl PlanStmt {
 
     fn kind(&self) -> NodeKind {
         match self {
-            Self::Local { .. } | Self::UnpackPair { .. } => NodeKind::StmtLocal,
+            Self::Local { .. } | Self::UnpackLocals { .. } => NodeKind::StmtLocal,
             Self::Assign { .. } | Self::SetLocal { .. } => NodeKind::StmtAssign,
             Self::Call { .. } => NodeKind::StmtCall,
             Self::Return { .. } => NodeKind::StmtReturn,
@@ -2702,28 +2701,93 @@ pub(super) fn mutate_unpack_pair_for_test(
     TestDraft(mut draft): TestDraft<'_>,
     mutation: UnpackPairMutation,
 ) -> TestDraft<'_> {
-    let (bindings, results) = draft
+    let positions = draft
         .chunk
         .stmts
         .iter_mut()
         .find_map(|stmt| match stmt {
-            PlanStmt::UnpackPair {
-                bindings, results, ..
-            } => Some((bindings, results)),
+            PlanStmt::UnpackLocals {
+                positions: unpack::Fixed::Pair(positions),
+                ..
+            } => Some(positions),
             _ => None,
         })
         .expect("two-local unpack in test draft");
     let [
-        unpack::ResultPlan::Number { call: first, .. },
-        unpack::ResultPlan::Number { key, call: second },
-    ] = results
+        (_, unpack::ResultPlan::Number { call: first, .. }),
+        (binding, unpack::ResultPlan::Number { key, call: second }),
+    ] = positions
     else {
         panic!("expected two numeric positions");
     };
     match mutation {
-        UnpackPairMutation::SecondBinding(id) => bindings[1] = id,
+        UnpackPairMutation::SecondBinding(id) => *binding = id,
         UnpackPairMutation::SecondKey(value) => *key = value,
         UnpackPairMutation::ReverseCalls => std::mem::swap(first, second),
+    }
+    TestDraft(draft)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum UnpackTripleMutation {
+    ThirdBinding(BindingId),
+    ThirdKey(i32),
+    SwapLastReads,
+    PopulateMissingKey,
+}
+
+#[cfg(test)]
+pub(super) fn mutate_unpack_triple_for_test(
+    TestDraft(mut draft): TestDraft<'_>,
+    mutation: UnpackTripleMutation,
+) -> TestDraft<'_> {
+    use UnpackTripleMutation::*;
+
+    if let PopulateMissingKey = mutation {
+        let value = draft
+            .chunk
+            .stmts
+            .iter_mut()
+            .find_map(|stmt| match stmt {
+                PlanStmt::Assign {
+                    value: value @ ExprPlan::Nil { .. },
+                    ..
+                } => Some(value),
+                _ => None,
+            })
+            .expect("nil table write in zero-read draft");
+        *value = ExprPlan::Number {
+            span: value.span(),
+            value: 7.0,
+        };
+    } else {
+        let [_, (_, second), (binding, third)] = draft
+            .chunk
+            .stmts
+            .iter_mut()
+            .find_map(|stmt| match stmt {
+                PlanStmt::UnpackLocals {
+                    positions: unpack::Fixed::Triple(positions),
+                    ..
+                } => Some(positions),
+                _ => None,
+            })
+            .expect("three-local unpack in test draft");
+        let unpack::ResultPlan::Number { key, call } = third else {
+            panic!("expected a numeric third position");
+        };
+        match mutation {
+            ThirdBinding(id) => *binding = id,
+            ThirdKey(value) => *key = value,
+            SwapLastReads => {
+                let unpack::ResultPlan::Number { call: second, .. } = second else {
+                    panic!("expected a numeric second position");
+                };
+                std::mem::swap(second, call);
+            }
+            PopulateMissingKey => unreachable!(),
+        }
     }
     TestDraft(draft)
 }
@@ -2885,7 +2949,7 @@ fn conditional_ignored_slot_declaration(
                     collect(body, Some(IgnoredSlotOwner::NumericFor(*span)), out);
                 }
                 PlanStmt::Local { .. }
-                | PlanStmt::UnpackPair { .. }
+                | PlanStmt::UnpackLocals { .. }
                 | PlanStmt::Return { .. }
                 | PlanStmt::Skipped { .. } => {}
             }
@@ -3103,43 +3167,11 @@ impl<'a, 'u> Planner<'a, 'u> {
             } => {
                 if self.ordinary_chunk
                     && top
-                    && let ([first, second], [expr]) = (names.as_slice(), values.exprs.as_slice())
-                    && first.name.bytes != second.name.bytes
+                    && let [expr] = values.exprs.as_slice()
+                    && let Some(destinations) = unpack::destinations(names)
                     && unpack::syntax(expr).is_some()
                 {
-                    for name in [first, second] {
-                        if name.const_binding {
-                            return Err(self.unsupported_stmt(name.name.span, "const local"));
-                        }
-                    }
-                    let (operands, results): (_, [_; 2]) =
-                        unpack::plan_results(self, expr, *span, top, prefix)?;
-                    self.add_plan_node(*span)?;
-                    let bindings = [
-                        self.declare_binding(
-                            &first.name,
-                            results[0].binding_kind(),
-                            resolve::BindingKind::Local,
-                        )?,
-                        self.declare_binding(
-                            &second.name,
-                            results[1].binding_kind(),
-                            resolve::BindingKind::Local,
-                        )?,
-                    ];
-                    for _ in 0..2 {
-                        self.budget.add_local(self.profile.caps, *span, self.unit)?;
-                    }
-                    for _ in 0..4 {
-                        self.add_instruction(*span)?;
-                    }
-                    return Ok(PlanStmt::UnpackPair {
-                        span: *span,
-                        expr_span: expr.span(),
-                        bindings,
-                        operands,
-                        results,
-                    });
+                    return unpack::plan_multi(self, expr, *span, top, prefix, destinations);
                 }
                 if names.len() != 1 || values.exprs.len() != 1 {
                     return Err(self.unsupported_stmt(*span, "local declaration width"));
@@ -6170,7 +6202,7 @@ fn plan_block_shape(
         out.push((stmt.kind(), stmt.span()));
         match stmt {
             PlanStmt::Local { value, .. } => plan_expr_shape(value, draft, out)?,
-            PlanStmt::UnpackPair {
+            PlanStmt::UnpackLocals {
                 expr_span,
                 operands,
                 ..
@@ -6631,10 +6663,17 @@ fn declare_walk(
                 }
                 out.push(*binding);
             }
-            PlanStmt::UnpackPair {
-                bindings, results, ..
-            } => {
-                for (&binding, result) in bindings.iter().zip(results) {
+            PlanStmt::UnpackLocals { positions, .. } => {
+                for &(binding, result) in positions.as_slice() {
+                    let declaration = draft.bindings.get(out.len());
+                    if matches!(positions, unpack::Fixed::Triple(_)) && binding != out.len() {
+                        return Err(error(
+                            draft.unit,
+                            Phase::Validate,
+                            declaration.map_or_else(|| stmt.span(), |item| item.decl_span),
+                            PlanErrorKind::LocalDeclarationMismatch { binding },
+                        ));
+                    }
                     if !draft
                         .bindings
                         .get(binding)
@@ -7513,19 +7552,18 @@ fn validate_block_exprs(
                 None,
                 ordinary_chunk && std::ptr::eq(block, &draft.chunk),
             )?,
-            PlanStmt::UnpackPair {
+            PlanStmt::UnpackLocals {
                 span,
                 expr_span,
                 operands,
-                bindings,
-                ..
+                positions,
             } => unpack::validate(
                 unit,
                 draft,
                 *span,
                 *expr_span,
                 operands,
-                Some(*bindings),
+                Some(positions.map(|(binding, _)| binding)),
                 ordinary_chunk && std::ptr::eq(block, &draft.chunk),
             )?,
             PlanStmt::Local {
@@ -7938,7 +7976,7 @@ fn scan_rawget_block(
                     *slot = initializer_class(value);
                 }
             }
-            PlanStmt::UnpackPair { .. } => {}
+            PlanStmt::UnpackLocals { .. } => {}
             // A rebinding only stores a number into a number local, so the
             // held class it could change is already `Scalar`: nothing to fold.
             PlanStmt::SetLocal { .. } => {}
@@ -8133,7 +8171,7 @@ fn validate_site_references(
         for stmt in &block.stmts {
             match stmt {
                 PlanStmt::Local { value, .. } => visit(unit, draft, value, counts)?,
-                PlanStmt::UnpackPair { .. } => {}
+                PlanStmt::UnpackLocals { .. } => {}
                 PlanStmt::Assign { target, value, .. } => {
                     match target {
                         TargetPlan::Name { .. } => {}
@@ -9285,16 +9323,18 @@ fn mark_block_calls(
                 ..
             }
             | PlanStmt::Skipped { .. } => {}
-            PlanStmt::UnpackPair {
-                expr_span, results, ..
+            PlanStmt::UnpackLocals {
+                expr_span,
+                positions,
+                ..
             } => {
-                for result in results {
+                for &(_, result) in positions.as_slice() {
                     if let unpack::ResultPlan::Number { call, .. } = result {
                         mark_call(
                             unit,
                             draft,
                             next,
-                            *call,
+                            call,
                             HostOrigin::Compiler(CompilerOp::ReadNumber),
                             *expr_span,
                         )?;
@@ -9485,12 +9525,15 @@ fn count_budget(
     budget.locals = budget
         .bindings
         .saturating_add(
-            2 * draft
+            draft
                 .chunk
                 .stmts
                 .iter()
-                .filter(|stmt| matches!(stmt, PlanStmt::UnpackPair { .. }))
-                .count() as u32,
+                .map(|stmt| match stmt {
+                    PlanStmt::UnpackLocals { positions, .. } => positions.as_slice().len() as u32,
+                    _ => 0,
+                })
+                .sum::<u32>(),
         )
         .saturating_add(u32::from(draft.chunk.stmts.iter().any(|stmt| {
             matches!(
@@ -9559,7 +9602,7 @@ fn count_instructions(block: &BlockPlan, sites: &[SitePlan]) -> u32 {
                 value: ExprPlan::PackTable { args, .. },
                 ..
             } => 1 + pack::extra_instructions(args.len()),
-            PlanStmt::UnpackPair { .. } => 4,
+            PlanStmt::UnpackLocals { positions, .. } => 2 * positions.as_slice().len() as u32,
             PlanStmt::Local {
                 value: ExprPlan::NumericList { items, .. },
                 ..
