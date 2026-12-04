@@ -1,4 +1,4 @@
-//! Source recognition and sealed operands for the single-result unpack slice.
+//! Source recognition and sealed operands for fixed-local unpack.
 use super::{
     BindingId, CompilerOp, ExprPlan, HostCallId, NodeKind, Phase, PlanDraft, PlanError,
     PlanErrorKind, PlanStmt, Planner, Unit, ast, error, number_read,
@@ -28,6 +28,13 @@ pub(in super::super) enum ResultPlan {
 }
 
 impl ResultPlan {
+    pub(super) fn binding_kind(self) -> super::BindingKindPlan {
+        super::BindingKindPlan::ScalarLocal(match self {
+            Self::Number { .. } => super::ScalarClass::Number,
+            Self::Nil => super::ScalarClass::Nil,
+        })
+    }
+
     pub(super) fn key(self) -> Option<i32> {
         match self {
             Self::Number { key, .. } => Some(key),
@@ -212,6 +219,21 @@ pub(super) fn plan(
     top: bool,
     prefix: &[PlanStmt],
 ) -> Result<ExprPlan, PlanError> {
+    let (operands, [result]) = plan_results(planner, expr, statement, top, prefix)?;
+    Ok(ExprPlan::Unpack {
+        span: expr.span(),
+        operands,
+        result,
+    })
+}
+
+pub(super) fn plan_results<const N: usize>(
+    planner: &mut Planner<'_, '_>,
+    expr: &ast::Expr,
+    statement: ast::Span,
+    top: bool,
+    prefix: &[PlanStmt],
+) -> Result<(Operands, [ResultPlan; N]), PlanError> {
     let span = expr.span();
     if !top || !planner.ordinary_chunk {
         return Err(planner.unsupported_expr(span, POSITION));
@@ -219,27 +241,24 @@ pub(super) fn plan(
     let (operands, facts) = read(planner.unit, Phase::Plan, expr, statement, |receiver| {
         number_read::unpack_receiver(planner, prefix, receiver)
     })?;
-    let key = facts.key(planner.unit, Phase::Plan, span, &operands)?;
+    let keys: [_; N] = facts.keys(planner.unit, Phase::Plan, span, &operands)?;
     let mut shape = vec![(NodeKind::ExprUnpack, span)];
     operands.ledger(&mut shape);
     for (_, span) in shape {
         planner.add_ast(span)?;
         planner.add_plan_node(span)?;
     }
-    let result = if let Some(key) = key {
-        planner
-            .budget
-            .add_call_site(planner.profile.caps, span, planner.unit)?;
-        let call = planner.compiler_call(CompilerOp::ReadNumber, span)?;
-        ResultPlan::Number { key, call }
-    } else {
-        ResultPlan::Nil
-    };
-    Ok(ExprPlan::Unpack {
-        span,
-        operands,
-        result,
-    })
+    let mut results = [ResultPlan::Nil; N];
+    for (result, key) in results.iter_mut().zip(keys) {
+        if let Some(key) = key {
+            planner
+                .budget
+                .add_call_site(planner.profile.caps, span, planner.unit)?;
+            let call = planner.compiler_call(CompilerOp::ReadNumber, span)?;
+            *result = ResultPlan::Number { key, call };
+        }
+    }
+    Ok((operands, results))
 }
 
 pub(super) fn validate(
@@ -248,13 +267,14 @@ pub(super) fn validate(
     statement: ast::Span,
     span: ast::Span,
     operands: &Operands,
+    destinations: Option<[BindingId; 2]>,
     ordinary_top: bool,
 ) -> Result<(), PlanError> {
     let position = || refuse(unit, Phase::Validate, span, POSITION);
     if !ordinary_top {
         return Err(position());
     }
-    let expr = unit
+    let (names, expr) = unit
         .chunk()
         .body
         .stmts
@@ -264,17 +284,39 @@ pub(super) fn validate(
                 span,
                 names,
                 values,
-            } if *span == statement
-                && matches!(names.as_slice(), [name] if !name.const_binding) =>
-            {
+            } if *span == statement => {
                 match values.exprs.as_slice() {
-                    [expr] => Some(expr),
+                    [expr] => Some((names.as_slice(), expr)),
                     _ => None,
                 }
             }
             _ => None,
         })
         .ok_or_else(position)?;
+    match (names, destinations) {
+        ([name], None) if !name.const_binding => {}
+        ([first, second], Some(destinations)) if first.name.bytes != second.name.bytes => {
+            for (name, binding) in [first, second].into_iter().zip(destinations) {
+                if name.const_binding
+                    || !unit.resolution().bindings.get(binding).is_some_and(|site| {
+                        site.span == name.name.span
+                            && site.name == name.name.bytes
+                            && site.function_id == 0
+                            && site.kind == super::resolve::BindingKind::Local
+                            && !site.const_binding
+                    })
+                {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        name.name.span,
+                        PlanErrorKind::LocalDeclarationMismatch { binding },
+                    ));
+                }
+            }
+        }
+        _ => return Err(position()),
+    }
     let (actual, ()) = read(unit, Phase::Validate, expr, statement, |(span, id)| {
         if draft
             .bindings

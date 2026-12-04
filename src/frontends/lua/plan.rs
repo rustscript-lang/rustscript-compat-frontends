@@ -1305,6 +1305,13 @@ pub enum PlanStmt {
         binding: BindingId,
         value: ExprPlan,
     },
+    UnpackPair {
+        span: ast::Span,
+        expr_span: ast::Span,
+        bindings: [BindingId; 2],
+        operands: unpack::Operands,
+        results: [unpack::ResultPlan; 2],
+    },
     Assign {
         span: ast::Span,
         target: TargetPlan,
@@ -1364,6 +1371,7 @@ impl PlanStmt {
     pub fn span(&self) -> ast::Span {
         match self {
             Self::Local { span, .. }
+            | Self::UnpackPair { span, .. }
             | Self::Assign { span, .. }
             | Self::SetLocal { span, .. }
             | Self::Call { span, .. }
@@ -1378,7 +1386,7 @@ impl PlanStmt {
 
     fn kind(&self) -> NodeKind {
         match self {
-            Self::Local { .. } => NodeKind::StmtLocal,
+            Self::Local { .. } | Self::UnpackPair { .. } => NodeKind::StmtLocal,
             Self::Assign { .. } | Self::SetLocal { .. } => NodeKind::StmtAssign,
             Self::Call { .. } => NodeKind::StmtCall,
             Self::Return { .. } => NodeKind::StmtReturn,
@@ -2681,6 +2689,45 @@ pub(super) fn validate_unpack_in_special_route_for_test(
     validate_block_exprs(draft.unit, draft, &draft.chunk, false)
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum UnpackPairMutation {
+    SecondBinding(BindingId),
+    SecondKey(i32),
+    ReverseCalls,
+}
+
+#[cfg(test)]
+pub(super) fn mutate_unpack_pair_for_test(
+    TestDraft(mut draft): TestDraft<'_>,
+    mutation: UnpackPairMutation,
+) -> TestDraft<'_> {
+    let (bindings, results) = draft
+        .chunk
+        .stmts
+        .iter_mut()
+        .find_map(|stmt| match stmt {
+            PlanStmt::UnpackPair {
+                bindings, results, ..
+            } => Some((bindings, results)),
+            _ => None,
+        })
+        .expect("two-local unpack in test draft");
+    let [
+        unpack::ResultPlan::Number { call: first, .. },
+        unpack::ResultPlan::Number { key, call: second },
+    ] = results
+    else {
+        panic!("expected two numeric positions");
+    };
+    match mutation {
+        UnpackPairMutation::SecondBinding(id) => bindings[1] = id,
+        UnpackPairMutation::SecondKey(value) => *key = value,
+        UnpackPairMutation::ReverseCalls => std::mem::swap(first, second),
+    }
+    TestDraft(draft)
+}
+
 /// Exercise the read proof on a forged draft without an earlier seal guard.
 #[cfg(test)]
 pub(super) fn validate_number_reads(draft: &TestDraft<'_>) -> Result<(), PlanError> {
@@ -2837,7 +2884,10 @@ fn conditional_ignored_slot_declaration(
                 PlanStmt::NumericFor { span, body, .. } => {
                     collect(body, Some(IgnoredSlotOwner::NumericFor(*span)), out);
                 }
-                PlanStmt::Local { .. } | PlanStmt::Return { .. } | PlanStmt::Skipped { .. } => {}
+                PlanStmt::Local { .. }
+                | PlanStmt::UnpackPair { .. }
+                | PlanStmt::Return { .. }
+                | PlanStmt::Skipped { .. } => {}
             }
         }
     }
@@ -3051,6 +3101,46 @@ impl<'a, 'u> Planner<'a, 'u> {
                 names,
                 values,
             } => {
+                if self.ordinary_chunk
+                    && top
+                    && let ([first, second], [expr]) = (names.as_slice(), values.exprs.as_slice())
+                    && first.name.bytes != second.name.bytes
+                    && unpack::syntax(expr).is_some()
+                {
+                    for name in [first, second] {
+                        if name.const_binding {
+                            return Err(self.unsupported_stmt(name.name.span, "const local"));
+                        }
+                    }
+                    let (operands, results): (_, [_; 2]) =
+                        unpack::plan_results(self, expr, *span, top, prefix)?;
+                    self.add_plan_node(*span)?;
+                    let bindings = [
+                        self.declare_binding(
+                            &first.name,
+                            results[0].binding_kind(),
+                            resolve::BindingKind::Local,
+                        )?,
+                        self.declare_binding(
+                            &second.name,
+                            results[1].binding_kind(),
+                            resolve::BindingKind::Local,
+                        )?,
+                    ];
+                    for _ in 0..2 {
+                        self.budget.add_local(self.profile.caps, *span, self.unit)?;
+                    }
+                    for _ in 0..4 {
+                        self.add_instruction(*span)?;
+                    }
+                    return Ok(PlanStmt::UnpackPair {
+                        span: *span,
+                        expr_span: expr.span(),
+                        bindings,
+                        operands,
+                        results,
+                    });
+                }
                 if names.len() != 1 || values.exprs.len() != 1 {
                     return Err(self.unsupported_stmt(*span, "local declaration width"));
                 }
@@ -6080,6 +6170,14 @@ fn plan_block_shape(
         out.push((stmt.kind(), stmt.span()));
         match stmt {
             PlanStmt::Local { value, .. } => plan_expr_shape(value, draft, out)?,
+            PlanStmt::UnpackPair {
+                expr_span,
+                operands,
+                ..
+            } => {
+                out.push((NodeKind::ExprUnpack, *expr_span));
+                operands.ledger(out);
+            }
             PlanStmt::Assign { target, value, .. } | PlanStmt::SetLocal { target, value, .. } => {
                 plan_target_shape(target, draft, out)?;
                 plan_expr_shape(value, draft, out)?;
@@ -6436,10 +6534,7 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
         ExprPlan::String { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::String)),
         ExprPlan::Bool { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Bool)),
         ExprPlan::Nil { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Nil)),
-        ExprPlan::Unpack { result, .. } => Some(BindingKindPlan::ScalarLocal(match result {
-            unpack::ResultPlan::Number { .. } => ScalarClass::Number,
-            unpack::ResultPlan::Nil => ScalarClass::Nil,
-        })),
+        ExprPlan::Unpack { result, .. } => Some(result.binding_kind()),
         ExprPlan::UserdataLocal { .. }
         | ExprPlan::UserdataNumberIndex { .. }
         | ExprPlan::Local { .. }
@@ -6535,6 +6630,31 @@ fn declare_walk(
                     ));
                 }
                 out.push(*binding);
+            }
+            PlanStmt::UnpackPair {
+                bindings, results, ..
+            } => {
+                for (&binding, result) in bindings.iter().zip(results) {
+                    if !draft
+                        .bindings
+                        .get(binding)
+                        .is_some_and(|item| item.kind == result.binding_kind())
+                        || !draft
+                            .unit
+                            .resolution()
+                            .bindings
+                            .get(binding)
+                            .is_some_and(|item| item.kind == resolve::BindingKind::Local)
+                    {
+                        return Err(error(
+                            draft.unit,
+                            Phase::Validate,
+                            stmt.span(),
+                            PlanErrorKind::LocalDeclarationMismatch { binding },
+                        ));
+                    }
+                    out.push(binding);
+                }
             }
             PlanStmt::Do { block, .. } => declare_walk(block, draft, out)?,
             PlanStmt::If {
@@ -7390,6 +7510,22 @@ fn validate_block_exprs(
                 *statement,
                 *span,
                 operands,
+                None,
+                ordinary_chunk && std::ptr::eq(block, &draft.chunk),
+            )?,
+            PlanStmt::UnpackPair {
+                span,
+                expr_span,
+                operands,
+                bindings,
+                ..
+            } => unpack::validate(
+                unit,
+                draft,
+                *span,
+                *expr_span,
+                operands,
+                Some(*bindings),
                 ordinary_chunk && std::ptr::eq(block, &draft.chunk),
             )?,
             PlanStmt::Local {
@@ -7802,6 +7938,7 @@ fn scan_rawget_block(
                     *slot = initializer_class(value);
                 }
             }
+            PlanStmt::UnpackPair { .. } => {}
             // A rebinding only stores a number into a number local, so the
             // held class it could change is already `Scalar`: nothing to fold.
             PlanStmt::SetLocal { .. } => {}
@@ -7996,6 +8133,7 @@ fn validate_site_references(
         for stmt in &block.stmts {
             match stmt {
                 PlanStmt::Local { value, .. } => visit(unit, draft, value, counts)?,
+                PlanStmt::UnpackPair { .. } => {}
                 PlanStmt::Assign { target, value, .. } => {
                     match target {
                         TargetPlan::Name { .. } => {}
@@ -9147,6 +9285,22 @@ fn mark_block_calls(
                 ..
             }
             | PlanStmt::Skipped { .. } => {}
+            PlanStmt::UnpackPair {
+                expr_span, results, ..
+            } => {
+                for result in results {
+                    if let unpack::ResultPlan::Number { call, .. } = result {
+                        mark_call(
+                            unit,
+                            draft,
+                            next,
+                            *call,
+                            HostOrigin::Compiler(CompilerOp::ReadNumber),
+                            *expr_span,
+                        )?;
+                    }
+                }
+            }
             _ => {
                 return Err(error(
                     unit,
@@ -9330,6 +9484,14 @@ fn count_budget(
     });
     budget.locals = budget
         .bindings
+        .saturating_add(
+            2 * draft
+                .chunk
+                .stmts
+                .iter()
+                .filter(|stmt| matches!(stmt, PlanStmt::UnpackPair { .. }))
+                .count() as u32,
+        )
         .saturating_add(u32::from(draft.chunk.stmts.iter().any(|stmt| {
             matches!(
                 stmt,
@@ -9397,6 +9559,7 @@ fn count_instructions(block: &BlockPlan, sites: &[SitePlan]) -> u32 {
                 value: ExprPlan::PackTable { args, .. },
                 ..
             } => 1 + pack::extra_instructions(args.len()),
+            PlanStmt::UnpackPair { .. } => 4,
             PlanStmt::Local {
                 value: ExprPlan::NumericList { items, .. },
                 ..
