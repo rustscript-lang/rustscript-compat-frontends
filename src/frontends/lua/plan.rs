@@ -2734,7 +2734,7 @@ pub(super) fn validate_number_reads(draft: &TestDraft<'_>) -> Result<(), PlanErr
     let draft = &draft.0;
     let trips = prove_bounded_while(draft.unit, &draft.chunk.stmts, Phase::Validate)?;
     validate_numeric_for_structure(draft, Phase::Validate)?;
-    number_read::prove(draft, trips, Phase::Validate).map(|_| ())
+    number_read::prove(draft, trips, Phase::Validate, true).map(|_| ())
 }
 
 /// Shape-ledger probe: the exact entries `ast_block_shape` pushes for a chunk,
@@ -2801,7 +2801,7 @@ fn build_chunk_draft<'u>(
     validate_ignored_slot_declaration(unit, &chunk, Phase::Plan)?;
     let draft = planner.into_draft(chunk);
     validate_numeric_for_structure(&draft, Phase::Plan)?;
-    number_read::prove(&draft, trips, Phase::Plan)?;
+    number_read::prove(&draft, trips, Phase::Plan, ordinary_chunk)?;
     Ok(draft)
 }
 
@@ -8604,8 +8604,8 @@ fn validate_sites_and_calls(
             PlanErrorKind::CallWithoutSite { call: call.id },
         ));
     }
-    // Only the ordinary seal has no callable and re-proves the table border
-    // and absence of a metatable after this walk. Do not trust the draft.
+    // Only the ordinary seal has no callable and re-proves a table length's
+    // numeric border and metatable constraints after this walk.
     validate_block_exprs(unit, draft, &draft.chunk, callable.is_none())?;
 
     for site in &draft.sites {
@@ -9839,7 +9839,7 @@ fn seal_draft(
     validate_site_references(unit, &draft, &[])?;
     validate_bindings(unit, &draft, BindingCoverage::WholeChunk)?;
     validate_sites_and_calls(unit, catalog, profile, &draft, None)?;
-    let numeric_for = number_read::prove(&draft, while_trips, Phase::Validate)?;
+    let numeric_for = number_read::prove(&draft, while_trips, Phase::Validate, true)?;
     validate_rawget_values(
         unit,
         &draft,

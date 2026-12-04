@@ -7254,6 +7254,99 @@ fn terminal_table_length_reads_the_live_prefix() {
     }
 }
 
+#[test]
+fn terminal_table_length_with_absent_metamethod_reads_live_border() {
+    let source = "local t = {1, 2}; local m = {}; setmetatable(t, m); return #t";
+    assert_eq!(run_value(source), Value::Float(2.0));
+    let program = compile_source(source);
+    let [read_ip] = decode_vmbc(&program.code)
+        .iter()
+        .filter(|(_, op, args)| {
+            *op == vm::OpCode::Call && program.imports[call_import(args)].name == catalogs::RAW_LEN
+        })
+        .map(|(ip, _, _)| *ip)
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("expected exactly one runtime length call");
+    };
+    assert_eq!(
+        run_with_appended_length_key(program, read_ip),
+        [Value::Float(3.0)]
+    );
+
+    for (prefix, want) in [
+        (r#"m.__len = 41; m["__l\x65n"] = nil;"#, 2.0),
+        (r#"m["__l\x65n"] = false; m.__len = nil;"#, 2.0),
+        ("local other = {}; other.__len = 41;", 2.0),
+        ("t[3] = 3;", 3.0),
+    ] {
+        let source = format!("local t = {{1, 2}}; local m = {{}}; setmetatable(t, m); {prefix} return #t");
+        assert_eq!(run_value(&source), Value::Float(want), "{source}");
+    }
+}
+
+#[test]
+fn terminal_table_length_with_absent_metamethod_limits_effects() {
+    let declarations = "local t = {1, 2}; local m = {};";
+    let attached = format!("{declarations} setmetatable(t, m);");
+    for prefix in [
+        format!("{attached} m.__len = false;"),
+        format!(r#"{attached} m["__l\x65n"] = 41;"#),
+        format!(r#"{attached} local k = "__len"; m[k] = 41; m.__len = nil;"#),
+        format!("{attached} local other = {{}}; m.__len = 41; other.__len = nil;"),
+        format!("{attached} setmetatable(t, nil);"),
+        format!("{attached} local other = {{}}; setmetatable(t, other);"),
+        format!("{declarations} setmetatable(t, t);"),
+        format!("{attached} local other = {{}}; setmetatable(m, other);"),
+        format!("{declarations} m.__metatable = false; setmetatable(t, m);"),
+        format!("{attached} m.__mode = 'v';"),
+        format!("{attached} collectgarbage('collect');"),
+        format!("{attached} local n = 0; if n < 1 then m.__len = nil end;"),
+        format!("{attached} for i = 1, 2 do t[i] = i end;"),
+    ] {
+        assert_eq!(run_value(&format!("{prefix} return 7")), Value::Float(7.0));
+        let source = format!("{prefix} return #t");
+        let refusal = plan_error(&source);
+        let receiver = source.len() as u32 - 1;
+        assert_eq!(refusal.phase, Phase::Plan, "{source}");
+        assert_eq!((refusal.span.start, refusal.span.end), (receiver, receiver + 1), "{source}");
+        assert_eq!(refusal.kind, PlanErrorKind::UnsupportedExpression { shape: BORDER_METATABLE }, "{source}");
+    }
+
+    for suffix in [
+        "local n = #t; return n",
+        "local n = 0; n = #t; return n",
+        "local n = t[1]; return n",
+        "local n = t.x; return n",
+        "local n = table.unpack(t); return n",
+        "for i = 1, rawlen(t) do t[i] = i end; return 7",
+    ] {
+        let source = format!("local t = {{}}; t[1] = 1; t.x = 5; local m = {{}}; setmetatable(t, m); {suffix}");
+        let refusal = plan_error(&source);
+        assert_eq!(refusal.phase, Phase::Plan, "{source}");
+        assert!(matches!(refusal.kind, PlanErrorKind::UnsupportedExpression { shape } if shape.contains("may have had a metatable set")), "{source}: {refusal}");
+    }
+}
+
+#[test]
+fn terminal_table_length_with_absent_metamethod_reproved_at_seal() {
+    let source = "local t = {1, 2, 3}; local m = {}; setmetatable(t, m); t[4] = nil; return #t";
+    let changed = "local t = {1, 2, 3}; local m = {}; setmetatable(t, m); t[2] = nil; return #t";
+    let unit = analyzed(source);
+    let changed_unit = analyzed(changed);
+    let catalog = catalog();
+    let draft = || plan::plan(&unit, &catalog, profile()).expect("valid fallback draft");
+    plan::validate_plan(&unit, &catalog, profile(), draft()).expect("original draft seals");
+    let forged = plan::retarget_table_length_delete_draft(draft(), &changed_unit, 2.0);
+    let refusal = plan::validate_plan(&changed_unit, &catalog, profile(), forged)
+        .expect_err("a matching prefix with a numeric hole must not seal");
+    assert_eq!(refusal.phase, Phase::Validate);
+    let receiver = span_of(changed, "#t") + 1;
+    assert_eq!((refusal.span.start, refusal.span.end), (receiver, receiver + 1));
+    assert_eq!(refusal.kind, PlanErrorKind::UnsupportedExpression { shape: BORDER_ABOVE_PRESENT });
+    assert_eq!(plan_error(changed).kind, refusal.kind);
+}
+
 fn pause_before_length(program: &vm::Program, read_ip: usize) -> Vm {
     let mut registry = HostFunctionRegistry::empty();
     host_owner::register(&mut registry).unwrap();
@@ -7710,9 +7803,9 @@ fn terminal_table_length_refuses_ambiguous_or_metatable_shapes() {
             "local t = {1, 2}; local n = 1; t[n] = 1; return #t",
             BORDER_UNKNOWN,
         ),
-        // An attached metatable replaces the checked numeric body.
+        // A present __len prevents the raw numeric fallback.
         (
-            "local t = {1, 2}; local m = {}; setmetatable(t, m); return #t",
+            "local t = {1, 2}; local m = {}; setmetatable(t, m); m.__len = false; return #t",
             BORDER_METATABLE,
         ),
         // A branch may attach one on one path only.
