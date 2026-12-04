@@ -1,12 +1,12 @@
 //! Must-analysis for typed table reads and exact table lengths. Nothing
 //! from this walk is stored in the draft: sealing repeats it on the plan.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
-    BindingId, BindingPlan, BlockPlan, BuiltinOp, CompilerOp, ExprClass, ExprPlan, HostOrigin,
-    NumericForProof, Phase, PlanDraft, PlanError, PlanErrorKind, PlanStmt, SiteOrigin, TargetPlan,
-    Unit, ast, error, for_limit_receiver, loop_literal, numeric_for_header, unpack,
+    BindingId, BindingPlan, BlockPlan, BuiltinOp, CompilerOp, ExprClass, ExprPlan, HostCallPlan,
+    HostOrigin, NumericForProof, Phase, PlanDraft, PlanError, PlanErrorKind, PlanStmt, SiteOrigin,
+    TargetPlan, Unit, ast, error, for_limit_receiver, loop_literal, numeric_for_header, unpack,
 };
 
 pub(super) const POSITION: &str =
@@ -559,6 +559,7 @@ pub(super) fn prove(
     let mut proof = Proof {
         unit: draft.unit,
         sites: &draft.sites,
+        calls: &draft.calls,
         bindings: &draft.bindings,
         trips,
         numeric_for: None,
@@ -583,6 +584,7 @@ pub(super) fn unpack_receiver(
     let mut proof = Proof {
         unit: planner.unit,
         sites: &planner.sites,
+        calls: &planner.calls,
         bindings: &planner.bindings,
         trips: super::prove_bounded_while(planner.unit, prefix, Phase::Plan)?,
         numeric_for: None,
@@ -605,6 +607,7 @@ pub(super) fn unpack_receiver(
 struct Proof<'a, 'u> {
     unit: &'a Unit<'u>,
     sites: &'a [super::SitePlan],
+    calls: &'a [HostCallPlan],
     bindings: &'a [BindingPlan],
     trips: Option<u32>,
     numeric_for: Option<NumericForProof>,
@@ -764,8 +767,10 @@ impl Proof<'_, '_> {
             )
         })?;
         let border = if table.metatable
-            && terminal_prefix.is_some_and(|prefix| self.absent_length_metamethod(prefix, *binding))
-        {
+            && terminal_prefix.is_some_and(|prefix| {
+                self.absent_length_metamethod(prefix, *binding)
+                    || self.detaches_metatable(prefix, *binding)
+            }) {
             table.numeric_border().map_err(Table::border_diagnostic)
         } else {
             table.unique_border()
@@ -876,6 +881,151 @@ impl Proof<'_, '_> {
             }
         }
         attached && !present
+    }
+
+    /// Prove only this terminal receiver's detach, without clearing the
+    /// sticky metatable fact or replacing the separate numeric border walk.
+    fn detaches_metatable(&self, prefix: &[PlanStmt], receiver: BindingId) -> bool {
+        let meta = match self.sites {
+            [_detach] => None,
+            [attach, _detach] => match attach.args.as_slice() {
+                [_, ExprPlan::Local { binding, .. }] if *binding != receiver => Some(*binding),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let mut source_calls = self
+            .calls
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| matches!(call.origin, HostOrigin::Source(_)));
+        let mut fresh = HashSet::new();
+        let mut next_site = 0;
+        let literal = |expr: &ExprPlan| {
+            matches!(
+                expr,
+                ExprPlan::Nil { .. }
+                    | ExprPlan::Bool { .. }
+                    | ExprPlan::Number { .. }
+                    | ExprPlan::String { .. }
+            )
+        };
+
+        for stmt in prefix {
+            match stmt {
+                PlanStmt::Local { binding, value, .. } => match value {
+                    ExprPlan::Table { .. } => {
+                        if !fresh.insert(*binding) {
+                            return false;
+                        }
+                    }
+                    ExprPlan::NumericList { .. } if Some(*binding) != meta => {
+                        if !fresh.insert(*binding) {
+                            return false;
+                        }
+                    }
+                    _ if literal(value) => {}
+                    _ => return false,
+                },
+                PlanStmt::Call {
+                    span: stmt_span,
+                    call: ExprPlan::Call { site: id, span },
+                } => {
+                    let (Some(site), Some((ordinal, call))) =
+                        (self.sites.get(next_site), source_calls.next())
+                    else {
+                        return false;
+                    };
+                    if *id as usize != next_site
+                        || site.id != *id
+                        || *stmt_span != *span
+                        || site.span != *span
+                        || site.origin != SiteOrigin::CallStatement
+                        || site.decision.op() != BuiltinOp::SetMetatable
+                        || ordinal != site.call as usize
+                        || call.id != site.call
+                        || call.span != *span
+                        || call.origin != HostOrigin::Source(*id)
+                        || call.target.name != "lua_internal::set_metatable"
+                        || call.target.params.len() != 2
+                        || !matches!(&site.callee, ExprPlan::GlobalName { name, span }
+                            if name == "setmetatable" && *span == site.callee_span)
+                        || !self.resolves_to(site.callee_span, None)
+                    {
+                        return false;
+                    }
+                    let [
+                        ExprPlan::Local {
+                            binding, use_span, ..
+                        },
+                        target,
+                    ] = site.args.as_slice()
+                    else {
+                        return false;
+                    };
+                    if *binding != receiver
+                        || !fresh.contains(binding)
+                        || !self.resolves_to(*use_span, Some(receiver))
+                    {
+                        return false;
+                    }
+                    let expected_attach = meta.filter(|_| next_site == 0);
+                    match (expected_attach, target) {
+                        (
+                            Some(meta),
+                            ExprPlan::Local {
+                                binding, use_span, ..
+                            },
+                        ) if *binding == meta
+                            && fresh.contains(binding)
+                            && self.resolves_to(*use_span, Some(meta)) => {}
+                        (None, ExprPlan::Nil { .. }) => {}
+                        _ => return false,
+                    }
+                    next_site += 1;
+                }
+                PlanStmt::Assign { target, value, .. } if literal(value) => {
+                    let (table, name) = match target {
+                        TargetPlan::Field { table, name, .. } => (table, Some(name.as_str())),
+                        TargetPlan::Index { table, key, .. } => match key.as_ref() {
+                            ExprPlan::Number { .. } => (table, None),
+                            ExprPlan::String { value, .. } => (table, Some(value.as_str())),
+                            _ => return false,
+                        },
+                        TargetPlan::Name { .. } => return false,
+                    };
+                    let ExprPlan::Local {
+                        binding, use_span, ..
+                    } = table.as_ref()
+                    else {
+                        return false;
+                    };
+                    if !fresh.contains(binding) || !self.resolves_to(*use_span, Some(*binding)) {
+                        return false;
+                    }
+                    // Protection is checked on the currently attached table
+                    // even when the second argument is nil. No weak modes or
+                    // other metamethod writes are modeled by this proof.
+                    if Some(*binding) == meta
+                        && name.is_some_and(|name| name.starts_with("__") && name != "__len")
+                    {
+                        return false;
+                    }
+                }
+                PlanStmt::Skipped {
+                    reason: super::SkipReason::EmptyStatement,
+                    ..
+                } => {}
+                _ => return false,
+            }
+        }
+        next_site == self.sites.len() && source_calls.next().is_none()
+    }
+
+    fn resolves_to(&self, span: ast::Span, binding: Option<BindingId>) -> bool {
+        self.unit
+            .use_at(span)
+            .is_some_and(|name| name.binding == binding && name.function_id == 0)
     }
 
     fn check_rawget(&self, expr: &ExprPlan, state: &State) -> Result<Option<Entry>, PlanError> {
@@ -1300,6 +1450,7 @@ mod tests {
         Proof {
             unit: &unit,
             sites: &draft.sites,
+            calls: &draft.calls,
             bindings: &draft.bindings,
             trips: None,
             numeric_for: None,

@@ -7294,7 +7294,6 @@ fn terminal_table_length_with_absent_metamethod_limits_effects() {
         format!(r#"{attached} m["__l\x65n"] = 41;"#),
         format!(r#"{attached} local k = "__len"; m[k] = 41; m.__len = nil;"#),
         format!("{attached} local other = {{}}; m.__len = 41; other.__len = nil;"),
-        format!("{attached} setmetatable(t, nil);"),
         format!("{attached} local other = {{}}; setmetatable(t, other);"),
         format!("{declarations} setmetatable(t, t);"),
         format!("{attached} local other = {{}}; setmetatable(m, other);"),
@@ -7345,6 +7344,119 @@ fn terminal_table_length_with_absent_metamethod_reproved_at_seal() {
     assert_eq!((refusal.span.start, refusal.span.end), (receiver, receiver + 1));
     assert_eq!(refusal.kind, PlanErrorKind::UnsupportedExpression { shape: BORDER_ABOVE_PRESENT });
     assert_eq!(plan_error(changed).kind, refusal.kind);
+}
+
+#[test]
+fn terminal_table_length_after_detach_reads_live_border() {
+    use crate::heap::{GuestClass, LuaHeap};
+
+    let source = "local t={10,20}\nlocal m={}\nm.__len=41\nsetmetatable(t,m)\nsetmetatable(t,nil)\nreturn #t\n";
+    let program = compile_source(source);
+    let set = import_index(&program, catalogs::SET_METATABLE);
+    let read = import_index(&program, catalogs::RAW_LEN);
+    let instructions = decode_vmbc(&program.code);
+    let calls = instructions
+        .iter()
+        .filter(|(_, op, args)| *op == vm::OpCode::Call && [set, read].contains(&call_import(args)))
+        .map(|(ip, _, args)| (*ip, call_import(args), args[2]))
+        .collect::<Vec<_>>();
+    let [(_, attach, 2), (detach_ip, detach, 2), (read_ip, length, 1)] = calls[..] else {
+        panic!("expected two metatable calls followed by the single length read: {calls:?}");
+    };
+    assert_eq!((attach, detach, length), (set, set, read));
+    let mut paused = pause_before_length(&program, detach_ip);
+    let [table_value, Value::Null] = paused.stack() else {
+        panic!("expected the issued receiver and nil staged for detach");
+    };
+    let table_value = table_value.clone();
+    let (table, old_meta) = {
+        let mut host = paused.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        let GuestClass::Table(table) = heap.guest_class(&table_value) else {
+            panic!("expected the issued receiver");
+        };
+        let old_meta = heap.metatable(table).unwrap().expect("attached before detach");
+        assert_eq!(heap.named_value(old_meta, "__len").unwrap(), Value::Float(41.0));
+        (table, old_meta)
+    };
+    // In this straight-line span each opcode, including the bound host
+    // detach, consumes one interpreter tick before decode.
+    let ticks = instructions
+        .iter()
+        .filter(|(ip, _, _)| (detach_ip..read_ip).contains(ip))
+        .count();
+    paused.set_fuel(ticks as u64);
+    assert_eq!(paused.run().unwrap(), VmStatus::Yielded);
+    assert_eq!(paused.last_yield_reason(), Some(VmYieldReason::Fuel));
+    assert_eq!(paused.ip(), read_ip);
+    assert_eq!(paused.call_depth(), 0);
+    assert_eq!(paused.stack(), [table_value]);
+    {
+        let mut host = paused.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        assert_eq!(heap.metatable(table).unwrap(), None);
+        assert_eq!(heap.named_value(old_meta, "__len").unwrap(), Value::Float(41.0));
+    }
+    append_length_key(&mut paused);
+    paused.set_fuel(1_000);
+    assert_eq!(paused.run().unwrap(), VmStatus::Halted);
+    assert_eq!(paused.stack(), [Value::Float(3.0)]);
+    println!("same VM: detach at {detach_ip}, raw_len at {read_ip}; metatable nil, original __len = 41; appended key 3, Halt {:?}", paused.stack());
+}
+
+#[test]
+fn terminal_table_length_after_detach_limits_effects() {
+    let setup = "local t = {10, 20}; local m = {};";
+    let detach = "setmetatable(t, m); setmetatable(t, nil);";
+    for (prefix, want) in [
+        (format!("{setup} {detach}"), 2.0),
+        (format!("{setup} t[4] = 40; {detach} t[4] = nil;"), 2.0),
+        (format!("{setup} t[1] = nil; {detach} t[1] = 10; t[3] = 30;"), 3.0),
+    ] {
+        assert_eq!(run_value(&format!("{prefix} return #t")), Value::Float(want));
+    }
+    for (prefix, shape) in [
+        (format!("{setup} t[4] = 40; {detach}"), BORDER_ABOVE_PRESENT),
+        (format!("{setup} {detach} t[4] = 40;"), BORDER_ABOVE_PRESENT),
+        (format!("{setup} {detach} t[1] = nil;"), BORDER_ABOVE_PRESENT),
+        (format!("{setup} m.__metatable = false; {detach}"), BORDER_METATABLE),
+        (format!("{setup} m.__mode = 'v'; {detach}"), BORDER_METATABLE),
+        (format!("{setup} m.__len = 41; setmetatable(t, m); setmetatable(m, nil);"), BORDER_METATABLE),
+        (format!("{setup} {detach} m.__len = 41; setmetatable(t, m);"), BORDER_METATABLE),
+        (format!("{setup} {detach} setmetatable(t, nil);"), BORDER_METATABLE),
+        (format!("{setup} collectgarbage('stop'); {detach}"), BORDER_METATABLE),
+        (format!("{setup} {detach} collectgarbage('restart');"), BORDER_METATABLE),
+        (format!("{setup} do {detach} end"), BORDER_METATABLE),
+    ] {
+        let source = format!("{prefix} return #t");
+        let refusal = seal_refusal(&source);
+        let receiver = span_of(&source, "#t") + 1;
+        assert_eq!(refusal.phase, Phase::Plan, "{source}");
+        assert_eq!((refusal.span.start, refusal.span.end), (receiver, receiver + 1), "{source}");
+        assert_eq!(refusal.kind, PlanErrorKind::UnsupportedExpression { shape }, "{source}");
+    }
+    let source = format!("{setup} {detach} local n = #t; return n");
+    let refusal = seal_refusal(&source);
+    assert_eq!(refusal.phase, Phase::Plan);
+    assert_eq!(refusal.kind, PlanErrorKind::UnsupportedExpression { shape: BORDER_METATABLE });
+}
+
+#[test]
+fn terminal_table_length_after_detach_reproves_at_seal() {
+    let source = "local t = {1, 2, 3}; local m = {}; m.__len = 41; setmetatable(t, m); setmetatable(t, nil); t[4] = nil; return #t";
+    let changed = source.replace("t[4]", "t[2]");
+    let unit = analyzed(source);
+    let changed_unit = analyzed(&changed);
+    let catalog = catalog();
+    let draft = || plan::plan(&unit, &catalog, profile()).expect("valid detach draft");
+    plan::validate_plan(&unit, &catalog, profile(), draft()).expect("original draft seals");
+    let forged = plan::retarget_table_length_delete_draft(draft(), &changed_unit, 2.0);
+    let refusal = plan::validate_plan(&changed_unit, &catalog, profile(), forged)
+        .expect_err("a detached table with a numeric hole must not seal");
+    let receiver = span_of(&changed, "#t") + 1;
+    assert_eq!(refusal.phase, Phase::Validate);
+    assert_eq!((refusal.span.start, refusal.span.end), (receiver, receiver + 1));
+    assert_eq!(refusal.kind, PlanErrorKind::UnsupportedExpression { shape: BORDER_ABOVE_PRESENT });
 }
 
 fn pause_before_length(program: &vm::Program, read_ip: usize) -> Vm {
