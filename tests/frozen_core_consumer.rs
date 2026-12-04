@@ -572,6 +572,41 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_halts_with_detached_length_metamethod() {
+        for (case, prefix, stack) in [
+            (
+                "numeric",
+                "local t={10,20}\nlocal m={}\nm.__len=41\nsetmetatable(t,m)\nsetmetatable(t,nil)\n",
+                "[Float(2.0)]",
+            ),
+            (
+                "false",
+                "local t={10,20}\nlocal m={}\nm.__len=false\nsetmetatable(t,m)\nsetmetatable(t,nil)\n",
+                "[Float(2.0)]",
+            ),
+            (
+                "append",
+                "local t={10,20}\nlocal m={}\nsetmetatable(t,m)\nsetmetatable(t,nil)\nt[3]=30\n",
+                "[Float(3.0)]",
+            ),
+        ] {
+            for (reader, expression) in [("raw", "rawlen(t)"), ("operator", "#t")] {
+                let source = format!("{prefix}return {expression}\n");
+                let path = control_file(
+                    &format!("detached-length-{case}-{reader}.lua"),
+                    source.as_bytes(),
+                );
+                assert_halted(
+                    &run_cli(|command| {
+                        command.arg(path);
+                    }),
+                    stack,
+                );
+            }
+        }
+    }
+
+    #[test]
     fn strict_file_runner_halts_with_local_table_length() {
         for (name, source, stack) in [
             (
