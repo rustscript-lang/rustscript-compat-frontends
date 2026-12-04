@@ -1687,6 +1687,102 @@ fn named_number_field_tracks_flow_and_metatable_direction() {
 }
 
 #[test]
+fn unpack_packed_default_ignores_mutated_n_and_reads_in_order() {
+    let source = "local t = table.pack(11, 22, 33); t.n = 1; local a, b, c = table.unpack(t); return c";
+    assert_eq!(run_value(source), Value::Float(33.0));
+    let catalog = catalog();
+    let sealed = plan::seal_source(source, &catalog).unwrap();
+    let [.., plan::PlanStmt::UnpackLocals {
+        operands,
+        positions: plan::unpack::Fixed::Triple(positions),
+        ..
+    }, plan::PlanStmt::Return { .. }] = sealed.chunk().stmts.as_slice() else {
+        panic!("expected a three-position unpack statement");
+    };
+    assert_eq!(operands.receiver.1, 0);
+    assert!(matches!(positions.map(|(_, result)| result), [
+        plan::unpack::ResultPlan::Number { key: 1, .. },
+        plan::unpack::ResultPlan::Number { key: 2, .. },
+        plan::unpack::ResultPlan::Number { key: 3, .. },
+    ]));
+}
+
+#[test]
+fn unpack_packed_optional_end_preserves_border_refusal_spans() {
+    let shape = "table.unpack default end requires a proven unique sequence border";
+    for (args, span) in [("t", "t"), ("t, nil", "t"), ("t, nil, nil", "nil")] {
+        let source = format!(
+            "local t = table.pack(11, nil, 33); local a, b, c = table.unpack({args}); return 0"
+        );
+        assert_unpack_refusal(&source, span, shape);
+    }
+    let prefix = "local t = table.pack(11, 22, 33); local k = 4; t[k] = 44;";
+    let refused = format!("{prefix} local a, b, c = table.unpack(t, nil, nil); return 0");
+    assert_unpack_refusal(&refused, "nil", shape);
+    let explicit = format!(
+        "{prefix} t[1] = 11; t[2] = 22; t[3] = 33; local a, b, c = table.unpack(t, nil, 3); return c"
+    );
+    assert_eq!(run_value(&explicit), Value::Float(33.0));
+}
+
+#[test]
+fn unpack_packed_optional_bounds_follow_writes_and_pad_with_nil() {
+    for (prefix, args, result, expected) in [
+        ("table.pack(11, nil, 33); t[2] = 22", "t, nil, nil", "c", 33.0),
+        ("table.pack(11, 22, 33); t.n = 1", "t, nil", "c", 33.0),
+        ("table.pack(11, 22); t[0] = 7", "t", "b", 22.0),
+        ("table.pack(11, 22); t[0] = 7", "t, 0, nil", "a", 7.0),
+        ("table.pack(11); t[0] = 7", "t, 0, 0", "a", 7.0),
+        ("table.pack(11); t[2147483647] = 77", "t, 2147483647, 2147483647", "a", 77.0),
+    ] {
+        let source = format!(
+            "local t = {prefix}; local a, b, c = table.unpack({args}); return {result}"
+        );
+        assert_eq!(run_value(&source), Value::Float(expected), "{source}");
+    }
+    for (prefix, args, result, length) in [
+        ("table.pack(11, 22, 33); t[3] = nil", "t, nil", "c", 0.0),
+        ("table.pack(11); t[1] = nil", "t, nil, nil", "a", 0.0),
+        ("table.pack(11, nil, 33)", "t, nil, 3", "b", 0.0),
+        ("table.pack(11, 0, 33)", "t, nil, 3", "b", 1.0),
+        ("table.pack(11); t[2147483647] = 77", "t, 2147483647, 2147483647", "c", 0.0),
+    ] {
+        let source = format!(
+            "local t = {prefix}; local a, b, c = table.unpack({args}); local m = {{7}}; m[1] = {result}; return rawlen(m)"
+        );
+        assert_eq!(run_value(&source), Value::Float(length), "{source}");
+    }
+}
+
+#[test]
+fn unpack_packed_default_end_checks_full_width_before_selected_keys() {
+    let call = "table.unpack(t, nil, nil)";
+    for end in [32, 33] {
+        // The nonnumeric last key establishes the border even though no
+        // destination selects it.
+        let mut prefix = String::from("local t = table.pack(11, 22, 33);");
+        for key in 4..end {
+            prefix.push_str(&format!(" t[{key}] = 7;"));
+        }
+        prefix.push_str(&format!(" t[{end}] = 'unselected';"));
+        let source = format!("{prefix} local a, b, c = {call}; return c");
+        let width = "table.unpack range width exceeds 32";
+        if end == 32 {
+            assert_eq!(run_value(&source), Value::Float(33.0));
+        } else {
+            assert_unpack_refusal(&source, call, width);
+        }
+        let source = format!("{prefix} t[3] = 'selected'; local a, b, c = {call}; return 0");
+        let shape = if end == 32 {
+            "table.unpack third key must be definitely numeric or absent"
+        } else {
+            width
+        };
+        assert_unpack_refusal(&source, call, shape);
+    }
+}
+
+#[test]
 fn unpack_packed_bounds_ignore_mutated_n_and_unselected_strings() {
     for init in ["{11, 22, 33}", "table.pack(11, 22, 33)"] {
         let source = format!(
@@ -1732,16 +1828,18 @@ fn unpack_packed_checks_explicit_bounds_before_receiver_state() {
     let meta = "table.unpack receiver may have had a metatable set";
     for prefix in ["", "local m = {}; setmetatable(t, m);"] {
         for args in [
-            "t", "t, 1", "t, nil, 2", "t, 1, nil", "t, 1.5, 2", "t, 1, 2147483648",
-            "t, 1, 2, 3", "t, 0x1, 2", "t, 1 + 0, 2", "t, -1, 2",
+            "t, false", "t, 1.5, 2", "t, 1, 2147483648", "t, nil, false",
+            "t, nil, nil, nil", "t, 0x1, 2", "t, 1 + 0, 2", "t, -1, 2",
         ] {
             let source = format!("local t = table.pack(11); {prefix} local a = table.unpack({args}); return 0");
             assert_unpack_refusal(&source, "t", receiver);
         }
     }
     for prefix in ["setmetatable(t, m);", "setmetatable(t, m); setmetatable(t, nil);"] {
-        let source = format!("local t = table.pack(11); local m = {{}}; {prefix} local a = table.unpack(t, 1, 33); return 0");
-        assert_unpack_refusal(&source, "t", meta);
+        for args in ["t", "t, nil, nil", "t, nil, 33", "t, 1, 33"] {
+            let source = format!("local t = table.pack(11, nil, 33); local m = {{}}; {prefix} local a = table.unpack({args}); return 0");
+            assert_unpack_refusal(&source, "t", meta);
+        }
     }
     let source = "local t = table.pack(11); local table = {}; local a = table.unpack(t, 1, 1); return 0";
     assert_unpack_refusal(source, "table", "table.unpack requires an unshadowed table namespace");
@@ -1815,6 +1913,23 @@ fn unpack_revalidates_packed_and_constructor_origin_independently() {
 fn unpack_packed_revalidates_zero_read_proof() {
     let call = "table.unpack(t, 2, 2)";
     let source = format!("local t = table.pack(11, nil); t[2] = nil; local a, b, c = {call}; return 0");
+    let catalog = catalog();
+    let unit = analyzed(&source);
+    let draft = plan::plan(&unit, &catalog, profile()).unwrap();
+    plan::validate_number_reads(&draft).unwrap();
+    assert!(!compile_source(&source).imports.iter().any(|i| i.name == NUMBER_READ_HOST));
+    let forged = plan::mutate_unpack_triple_for_test(draft, plan::UnpackTripleMutation::PopulateMissingKey);
+    let err = plan::validate_number_reads(&forged).unwrap_err();
+    let start = span_of(&source, call);
+    assert_eq!(err.phase, Phase::Validate);
+    assert_eq!((err.span.start, err.span.end), (start, start + call.len() as u32));
+    assert_eq!(err.kind, PlanErrorKind::UnsupportedExpression { shape: "table.unpack results disagree with the three-position proof" });
+}
+
+#[test]
+fn unpack_packed_revalidates_all_nil_bounds_with_zero_reads() {
+    let call = "table.unpack(t, nil, nil)";
+    let source = format!("local t = table.pack(11); t[1] = nil; local a, b, c = {call}; return 0");
     let catalog = catalog();
     let unit = analyzed(&source);
     let draft = plan::plan(&unit, &catalog, profile()).unwrap();
@@ -1918,7 +2033,7 @@ fn unpack_three_locals_checks_source_positions_and_bounds() {
     assert_eq!(err.kind, PlanErrorKind::UnsupportedStatement { shape: "const local" });
 
     for (source, span, shape) in [
-        ("local t = table.pack(10); local a, b, c = table.unpack(t); return 0", "t", "table.unpack requires an ordinary table local in the same block"),
+        ("local t = table.pack(10, nil, 30); local a, b, c = table.unpack(t); return 0", "t", "table.unpack default end requires a proven unique sequence border"),
         ("local t = {}; local m = {}; setmetatable(t, m); local a, b, c = table.unpack(t); return 0", "t", "table.unpack receiver may have had a metatable set"),
         ("local t = {0, 2, 3}; t[4] = 'ignored'; local a, b, c = table.unpack(t, 1, 33); return 0", "table.unpack(t, 1, 33)", "table.unpack range width exceeds 32"),
         ("local t = {0, 2}; t[3] = 'bad'; local a, b, c = table.unpack(t, 1, 33); return 0", "table.unpack(t, 1, 33)", "table.unpack range width exceeds 32"),
@@ -2125,9 +2240,9 @@ fn unpack_two_locals_checks_binding_shape_and_bounds() {
             "table.unpack requires an unshadowed table namespace",
         ),
         (
-            "local t = table.pack(10); local a, b = table.unpack(t); return 0",
+            "local t = table.pack(10, nil, 30); local a, b = table.unpack(t); return 0",
             "t",
-            "table.unpack requires an ordinary table local in the same block",
+            "table.unpack default end requires a proven unique sequence border",
         ),
         (
             "local t = {}; local m = {}; setmetatable(t, m); local a, b = table.unpack(t, 2, 1); return 0",
@@ -2326,7 +2441,7 @@ fn unpack_local_limits_scope_receiver_and_layout() {
     for (source, receiver) in [
         ("local n = table.unpack(global); return 0", "global"),
         ("local n = table.unpack({10}, true); return 0", "{10}"),
-        ("local t = table.pack(10); local n = table.unpack(t); return 0", "t"),
+        ("local t = table.pack(10); local n = table.unpack(t, false); return 0", "t"),
         ("local t = 5; local n = table.unpack(t); return 0", "t"),
     ] {
         assert_unpack_refusal(source, receiver, "table.unpack requires an ordinary table local in the same block");

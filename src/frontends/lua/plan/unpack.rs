@@ -253,19 +253,19 @@ fn read<T>(
     let receiver = (receiver_span, binding);
     let (bounds, witness) = match origin {
         ReceiverOrigin::Pack => {
-            let [start, end] = rest else {
+            if rest.len() > 2 {
                 return Err(fail(receiver_span, RECEIVER));
-            };
-            let (Some(first), Some(last)) = (explicit_integer(start), explicit_integer(end)) else {
-                return Err(fail(receiver_span, RECEIVER));
-            };
-            (
-                [
-                    Some((start.span(), Some(first))),
-                    Some((end.span(), Some(last))),
-                ],
-                check_receiver(receiver, origin)?,
-            )
+            }
+            let mut bounds = [None, None];
+            for (bound, arg) in bounds.iter_mut().zip(rest) {
+                let value = if matches!(arg, ast::Expr::Nil { .. }) {
+                    None
+                } else {
+                    Some(explicit_integer(arg).ok_or_else(|| fail(receiver_span, RECEIVER))?)
+                };
+                *bound = Some((arg.span(), value));
+            }
+            (bounds, check_receiver(receiver, origin)?)
         }
         ReceiverOrigin::Constructor => {
             let witness = check_receiver(receiver, origin)?;
