@@ -194,6 +194,38 @@ objectTag() === '[object Undefined]';
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn has_own_property_distinguishes_undefined_and_empty_names() {
+    compare(
+        r#"var named = {"undefined": 1};
+var empty = {"": 1};
+var omitted = named.hasOwnProperty();
+var explicit = named.hasOwnProperty(undefined);
+var literal = named.hasOwnProperty("undefined");
+var missingEmpty = empty.hasOwnProperty();
+var presentEmpty = empty.hasOwnProperty("");
+omitted === true && explicit === true && literal === true && missingEmpty === false && presentEmpty === true;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn has_own_property_excludes_inherited_row_until_assignment() {
+    compare(
+        r#"var parent = {"undefined": 1};
+var child = Object.create(parent);
+var before = child.hasOwnProperty("undefined");
+var inherited = child.undefined;
+child.undefined = 2;
+before === false && inherited === 1 && child.hasOwnProperty("undefined") === true && child.undefined === 2 && parent.undefined === 1;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn define_property_writable_data() {
     compare(
         r#"var o = {};
