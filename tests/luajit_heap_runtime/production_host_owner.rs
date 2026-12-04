@@ -6789,6 +6789,569 @@ fn step_snapshot(vm: &mut Vm) -> StepSnapshot {
     }
 }
 
+#[test]
+fn production_bound_step_weak_value_scan_meter() {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    const ROOT_WIDTH: u32 = 12;
+    const ROOT_SLOT: u32 = 11;
+    const MARK_STEPS: usize = 64;
+    const TAIL_STEPS: usize = 3;
+    const CALLS: usize = 1 + MARK_STEPS + 2 + TAIL_STEPS;
+
+    fn observe(vm: &mut Vm, frame: heap::RootFrameId, w: TableRef) -> (StepSnapshot, bool) {
+        let meter = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+        let snapshot = step_snapshot(vm);
+        let drained = scheduler_drained(vm);
+        assert_eq!(snapshot.frame, Some(frame));
+        assert_eq!(
+            (snapshot.stats.root_slots, snapshot.stats.live_roots),
+            (ROOT_WIDTH, 1)
+        );
+        let mut roots = [None; ROOT_WIDTH as usize];
+        roots[ROOT_SLOT as usize] = Some(w);
+        assert_eq!(
+            heap::top_frame_tables(&mut vm.host_context())
+                .unwrap()
+                .as_slice(),
+            &roots
+        );
+        assert_eq!(
+            snapshot.meter, meter,
+            "the snapshot must not change the meter"
+        );
+        assert_eq!(
+            heap::copy_scan_meter(&mut vm.host_context()).unwrap(),
+            meter,
+            "the remaining observations must not change the meter"
+        );
+        (snapshot, drained)
+    }
+
+    fn check_staged(vm: &Vm, ip: usize) {
+        assert_eq!(vm.ip(), ip);
+        assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+        assert_eq!(vm.call_depth(), 0);
+        let [Value::Float(data), Value::Array(packet)] = vm.stack() else {
+            panic!(
+                "step at {ip:#x} did not stage data and a packed root set: {:?}",
+                vm.stack()
+            );
+        };
+        assert_eq!(data.to_bits(), 0.0f64.to_bits());
+        assert!(packet.is_empty());
+    }
+
+    fn step_to_adjacent(vm: &mut Vm, ip: usize, next: usize, before: &StepSnapshot) -> bool {
+        // Core may stop again at the same IP while charging the call. Such
+        // stops may not submit roots or do any collector work.
+        for _ in 0..16 {
+            vm.recharge_fuel(1).unwrap();
+            assert_eq!(Collection::run_vm(vm, None).unwrap(), VmStatus::Yielded);
+            assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+            assert_eq!(vm.call_depth(), 0);
+            if vm.ip() == ip {
+                check_staged(vm, ip);
+                assert_eq!(&step_snapshot(vm), before, "work before the Call advanced");
+                continue;
+            }
+            assert_eq!(
+                vm.ip(),
+                next,
+                "step at {ip:#x} must stop before its adjacent instruction"
+            );
+            let [Value::Bool(done)] = vm.stack() else {
+                panic!(
+                    "step at {ip:#x} did not return one boolean: {:?}",
+                    vm.stack()
+                );
+            };
+            return *done;
+        }
+        panic!("step at {ip:#x} did not reach adjacent Fuel stop at {next:#x}");
+    }
+
+    fn phase(s: &StepSnapshot) -> &str {
+        match s.tail.map(|tail| tail.phase) {
+            Some(SavedTailPhase::Release) => "release",
+            Some(SavedTailPhase::Roots) => "roots",
+            Some(SavedTailPhase::Done) => "done",
+            None => s.mark.map_or("idle", |mark| mark.phase),
+        }
+    }
+
+    fn cursor_fields(s: &StepSnapshot) -> (i64, i64, i64) {
+        match (s.tail, s.mark) {
+            (Some(tail), _) => (tail.cursor as i64, -1, -1),
+            (None, Some(mark)) => (
+                -1,
+                mark.cursor_owner.map_or(-1, i64::from),
+                mark.cursor_index.map_or(-1, i64::from),
+            ),
+            (None, None) => (-1, -1, -1),
+        }
+    }
+
+    fn exact_live_tables(vm: &mut Vm, expected: &[TableRef]) {
+        let actual = heap::live_tables(&vm.host_context());
+        assert_eq!(actual.len(), expected.len());
+        assert!(
+            expected.iter().all(|table| actual.contains(table)),
+            "live table identities: {actual:?}"
+        );
+        for &table in expected {
+            assert_issued_table_token(vm, table);
+        }
+    }
+
+    fn strong_graph(vm: &mut Vm, kept: &[TableRef]) {
+        let (w, mt, t) = (kept[0], kept[1], kept[2]);
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            assert_eq!(heap.metatable(w)?, Some(mt));
+            assert_eq!(heap.named_value(mt, "__mode")?, Value::string("v"));
+            assert_eq!(issued_table_at(heap, mt, "keep"), t);
+            if let [_, _, _, first, second] = kept {
+                assert_eq!(issued_table_at(heap, t, "first"), *first);
+                assert_eq!(issued_table_at(heap, *first, "second"), *second);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // Each row freezes independently derived admission and scan expectations.
+    // Meter regressions here include clearing before admission, re-marking on
+    // tail continuation, and counting weak publication as cycle completion.
+    for (case, slots, live, edges, bound, low, high, roots_cursor, nodes, heads, sweep_edges) in [
+        (
+            "compact", 8u8, 4u32, 3u32, 127u64, 120u64, 130u64, 2usize, 25u64, 8u64, 3u64,
+        ),
+        ("sparse", 32, 4, 3, 463, 460, 470, 6, 97, 32, 3),
+        ("more_live", 32, 6, 5, 465, 460, 470, 4, 97, 32, 5),
+    ] {
+        println!("weak_step_case case={case} close_bound_expected={bound}");
+        assert!(low < bound && bound <= high && high == low + 10);
+        let kept_len = (live - 1) as usize;
+        let mut code = Code::default();
+        for local in 0..slots {
+            code.table(local);
+        }
+        code.edge(1, Value::string("__mode"), Value::string("v"));
+        code.ignore();
+        code.table_edge(1, Value::string("keep"), 2);
+        code.load(0);
+        code.load(1);
+        code.host(METATABLE);
+        code.ignore();
+        if kept_len == 5 {
+            code.table_edge(2, Value::string("first"), 3);
+            code.table_edge(3, Value::string("second"), 4);
+        }
+        for _ in 0..CALLS {
+            code.step(Value::Float(0.0), &[]);
+            code.ignore();
+        }
+        let mut vm = Vm::new_with_jit_config(
+            code.program(true),
+            vm::JitConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        registry().bind_vm_cached(&mut vm).unwrap();
+        install(&mut vm, Collection::Enabled).unwrap();
+        assert!(vm.host_context().scope_state::<LuaHeap>().is_some());
+        vm.set_fuel_check_interval(1).unwrap();
+        vm.set_fuel(1);
+
+        let import = &vm.program().imports[usize::from(STEP_IMPORT)];
+        assert_eq!(
+            (import.name.as_str(), import.arity, import.return_type),
+            (STEP_NAME, 2, ValueType::Bool)
+        );
+        let catalog = crate::host_owner::scheduler_step_catalog().unwrap();
+        let schema =
+            HostImportSchema::from_function(&catalog, catalog.function(STEP_NAME).unwrap());
+        assert_eq!(schema.arity(), 2);
+        assert_eq!(
+            vm.program().host_import_schemas()[usize::from(STEP_IMPORT)].as_ref(),
+            Some(&schema)
+        );
+        let ips = stage_one_call_ips(&vm, STEP_IMPORT, 2);
+        assert_eq!(ips.len(), CALLS);
+        let adjacent = |vm: &Vm, ip| {
+            let next = ip + 1 + OpCode::Call.operand_len();
+            assert_eq!(
+                OpCode::try_from(vm.program().code[next]).unwrap(),
+                OpCode::Pop
+            );
+            next
+        };
+        let seed_ip = ips[0];
+        let seed_next = adjacent(&vm, seed_ip);
+        run_to_fuel_ip(&mut vm, seed_ip);
+        check_staged(&vm, seed_ip);
+        let initial = step_snapshot(&mut vm);
+        assert_eq!(
+            (initial.stats.node_slots, initial.stats.live_nodes),
+            (u32::from(slots), u32::from(slots))
+        );
+        assert_eq!(
+            (initial.stats.edge_slots, initial.stats.live_edges),
+            (edges - 1, edges - 1)
+        );
+        assert_eq!(
+            (
+                initial.stats.root_slots,
+                initial.stats.live_roots,
+                initial.stats.collections
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(initial.resources, usize::from(slots));
+        assert!(initial.frame.is_none() && initial.mark.is_none() && initial.tail.is_none());
+        assert_eq!(initial.meter.mark_passes, 0);
+
+        let tables: Vec<_> = (0..usize::from(slots))
+            .map(|local| table_local(&mut vm, local))
+            .collect();
+        let (kept, fillers) = tables.split_at(kept_len);
+        let w = kept[0];
+        let frame = heap::with_heap(&mut vm.host_context(), |heap| {
+            let frame = heap.enter_roots(ROOT_WIDTH)?;
+            heap.write_root(frame, ROOT_SLOT, w)?;
+            Ok(frame)
+        })
+        .unwrap();
+        gc_apply(&mut vm, "setstepmul", 0.0);
+        let (seed, _) = observe(&mut vm, frame, w);
+        assert_eq!(seed.record.lim(), heap::LJ_MAX_MEM);
+        assert!(step_to_adjacent(&mut vm, seed_ip, seed_next, &seed));
+        let (burned, _) = observe(&mut vm, frame, w);
+        assert_eq!(burned.stats.collections, initial.stats.collections + 1);
+        assert_eq!(burned.stats.node_slots, initial.stats.node_slots);
+        assert_eq!(burned.stats.live_nodes, live - 1);
+        assert_eq!(
+            (burned.stats.live_edges, burned.stats.edge_slots),
+            (edges - 1, edges - 1)
+        );
+        assert_eq!(burned.resources, kept_len);
+        assert!(burned.mark.is_none() && burned.tail.is_none());
+        exact_live_tables(&mut vm, kept);
+        strong_graph(&mut vm, kept);
+        assert_eq!(named_value(&mut vm, 0, "orphan"), Value::Null);
+
+        let carrier = heap::publish_guest(&mut vm.host_context()).unwrap();
+        let orphan = table_of_value(&mut vm, &carrier);
+        let old = fillers
+            .iter()
+            .find(|table| table.slot() == orphan.slot())
+            .expect("reuse a filler slot");
+        assert_eq!(orphan.generation(), old.generation() + 1);
+        assert!(!table_alive(&mut vm, *old));
+        let orphan_token = heap::with_heap(&mut vm.host_context(), |heap| {
+            heap.set_named_edge(w, "orphan", orphan)?;
+            heap.published_token(orphan)
+        })
+        .unwrap();
+        let orphan_token = ResourceHandle::from_raw(orphan_token).unwrap();
+        let edge =
+            heap::utf8_edge_watch(&vm.host_context(), w, "orphan").expect("the live weak edge");
+        assert_eq!(edge.value_slot, Some(orphan.slot()));
+        let before_value = |vm: &mut Vm| {
+            // These graph reads are outside any sample window.
+            let meter = heap::copy_scan_meter(&mut vm.host_context()).unwrap();
+            let seen = named_value(vm, 0, "orphan");
+            let (Value::Array(stored), Value::Array(issued)) = (&seen, &carrier) else {
+                panic!("{case}: orphan value must still be the issued carrier: {seen:?}");
+            };
+            assert!(Arc::ptr_eq(stored, issued));
+            assert_eq!(table_of_value(vm, &seen), orphan);
+            assert_issued_table_token(vm, orphan);
+            assert_eq!(
+                heap::copy_scan_meter(&mut vm.host_context()).unwrap(),
+                meter
+            );
+        };
+        before_value(&mut vm);
+        let (ready, _) = observe(&mut vm, frame, w);
+        assert_eq!(
+            (ready.stats.node_slots, ready.stats.live_nodes),
+            (u32::from(slots), live)
+        );
+        assert_eq!(
+            (ready.stats.edge_slots, ready.stats.live_edges),
+            (edges, edges)
+        );
+        assert_eq!(ready.stats.collections, burned.stats.collections);
+        assert_eq!(ready.resources, kept_len + 1);
+        assert!(ready.mark.is_none() && ready.tail.is_none());
+        println!(
+            "weak_step_fixture case={case} old_slot={} old_generation={} orphan_slot={} orphan_generation={}",
+            old.slot(),
+            old.generation(),
+            orphan.slot(),
+            orphan.generation()
+        );
+
+        let mut sites = ips.into_iter().enumerate().skip(1);
+        let mut groups = BTreeMap::<&str, (usize, usize)>::new();
+        let mut totals = BTreeMap::<(&str, &str), (u64, u64)>::new();
+        let mut sample = |vm: &mut Vm, stage: &'static str, limit: u64| {
+            let (ordinal, ip) = sites.next().expect("enough step sites for the bounded run");
+            let next = adjacent(vm, ip);
+            advance_to_fuel_ip(vm, ip);
+            check_staged(vm, ip);
+            if scheduler_record(vm).lim() != limit {
+                assert_eq!(limit % 10, 0);
+                gc_apply(vm, "setstepmul", u32::try_from(limit / 10).unwrap().into());
+            }
+            let (before, was_drained) = observe(vm, frame, w);
+            assert_eq!(before.record.lim(), limit);
+            // Print the exact entry before dispatch so a failed window has a locator.
+            println!(
+                "weak_step_entry case={case} stage={stage} call={ordinal} ip={ip} next={next} budget={limit}"
+            );
+            let done = step_to_adjacent(vm, ip, next, &before);
+            let (after, drained) = observe(vm, frame, w);
+            let after_ip = vm.ip();
+            println!(
+                "weak_step_raw case={case} stage={stage} call={ordinal} before={before:?} after={after:?}"
+            );
+            let done_count = groups.entry(stage).or_default();
+            done_count.0 += 1;
+            done_count.1 += usize::from(done);
+            let mut deltas = String::new();
+            macro_rules! field_deltas {
+                ($($field:ident),+ $(,)?) => {
+                    $({
+                        let name = stringify!($field);
+                        let delta = after.meter.$field.checked_sub(before.meter.$field).expect(name);
+                        let (max, total) = totals.entry((stage, name)).or_default();
+                        *max = (*max).max(delta);
+                        *total += delta;
+                        write!(deltas, " {name}={delta}").unwrap();
+                    })+
+                };
+            }
+            field_deltas!(
+                mark_passes,
+                node_slot_visits,
+                root_slot_visits,
+                owner_head_checks,
+                outgoing_edge_checks,
+                outgoing_gap_checks,
+                sweep_edge_checks,
+                metatable_edge_checks,
+                weak_mode_slot_checks,
+                weak_mode_edge_checks,
+                weak_mode_lookups,
+                weak_mode_bytes,
+                weak_values_cleared,
+                token_slot_checks,
+                token_closes,
+                ordinary_root_submissions,
+                ordinary_root_discoveries
+            );
+            let state = |s: &StepSnapshot| {
+                let (tail_cursor, mark_owner, mark_cursor) = cursor_fields(s);
+                let stats = s.stats;
+                format!(
+                    "{},{tail_cursor},{mark_owner},{mark_cursor},{},{},{},{},{},{},{},{}",
+                    phase(s),
+                    stats.collections,
+                    s.resources,
+                    stats.live_nodes,
+                    stats.node_slots,
+                    stats.live_edges,
+                    stats.edge_slots,
+                    stats.live_roots,
+                    stats.root_slots
+                )
+            };
+            println!(
+                "weak_step_sample case={case} stage={stage} call={ordinal} before_ip={ip} after_ip={after_ip} budget={limit} done={done} before_drained={was_drained} after_drained={drained} before={} after={}{deltas}",
+                state(&before),
+                state(&after)
+            );
+            (done, before, after, drained)
+        };
+
+        let mut quiescent = false;
+        for _ in 0..MARK_STEPS {
+            let (done, before, after, drained) = sample(&mut vm, "mark", 20);
+            assert!(
+                !done && after.tail.is_none() && after.mark.is_some(),
+                "{case}: mark only"
+            );
+            assert_eq!(after.stats, ready.stats);
+            assert_eq!(after.resources, ready.resources);
+            assert_eq!(after.meter.token_closes, before.meter.token_closes);
+            assert_eq!(
+                after.meter.weak_values_cleared,
+                before.meter.weak_values_cleared
+            );
+            assert_eq!(after.meter.mark_passes, ready.meter.mark_passes + 1);
+            before_value(&mut vm);
+            if drained {
+                quiescent = true;
+                break;
+            }
+        }
+        assert!(
+            quiescent,
+            "{case}: mark not quiescent within {MARK_STEPS} steps"
+        );
+        assert!(!heap::table_marked(&vm.host_context(), orphan));
+
+        let (done, before, after, drained) = sample(&mut vm, "low", low);
+        assert!(!done && drained && after.mark.is_some() && after.tail.is_none());
+        assert_eq!(
+            after,
+            StepSnapshot {
+                meter: ScanMeter {
+                    ordinary_root_submissions: before.meter.ordinary_root_submissions + 1,
+                    ..before.meter
+                },
+                ..before
+            },
+            "{case}: rejected close only submits the exact empty packet"
+        );
+        before_value(&mut vm);
+
+        let (done, before, published, drained) = sample(&mut vm, "high", high);
+        assert!(
+            !done && !drained && published.mark.is_none(),
+            "{case}: publication precedes completion"
+        );
+        assert_eq!(
+            published.tail,
+            Some(SavedTailState {
+                phase: SavedTailPhase::Roots,
+                cursor: roots_cursor,
+                live_roots: 0,
+                dead_len: 1,
+            })
+        );
+        assert_eq!(
+            published.stats,
+            HeapStats {
+                live_nodes: live - 1,
+                live_edges: edges - 1,
+                ..before.stats
+            }
+        );
+        assert_eq!(published.resources + 1, before.resources);
+        let (a, b) = (published.meter, before.meter);
+        assert_eq!(
+            (
+                a.node_slot_visits - b.node_slot_visits,
+                a.owner_head_checks - b.owner_head_checks,
+                a.sweep_edge_checks - b.sweep_edge_checks,
+                a.root_slot_visits - b.root_slot_visits
+            ),
+            (nodes, heads, sweep_edges, roots_cursor as u64),
+            "{case}: raw high sample"
+        );
+        assert_eq!(
+            (
+                a.weak_values_cleared - b.weak_values_cleared,
+                a.token_closes - b.token_closes,
+                a.ordinary_root_submissions - b.ordinary_root_submissions
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(a.mark_passes, b.mark_passes);
+        assert_eq!(named_value(&mut vm, 0, "orphan"), Value::Null);
+        let gap =
+            heap::utf8_edge_watch(&vm.host_context(), w, "orphan").expect("the retained weak gap");
+        assert_eq!((gap.index, gap.value_slot), (edge.index, None));
+        assert!(!table_alive(&mut vm, orphan));
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            assert!(!heap.slot_is_live(orphan.slot()));
+            assert_eq!(
+                heap.slot_generation(orphan.slot()),
+                Some(orphan.generation() + 1)
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            vm.host_context()
+                .borrow_resource_with_key::<LuaTableResource>(
+                    orphan_token,
+                    &LuaTableResource::key()
+                )
+                .is_err()
+        );
+        exact_live_tables(&mut vm, kept);
+        strong_graph(&mut vm, kept);
+
+        let expected_roots = [ROOT_WIDTH as usize - roots_cursor, 0];
+        let mut completed = false;
+        for tail_index in 0..TAIL_STEPS {
+            let (done, before, after, drained) = sample(&mut vm, "tail", 10);
+            let roots = *expected_roots
+                .get(tail_index)
+                .expect("extra tail step before completion");
+            let node = u64::from(tail_index == 0);
+            assert!(!drained && after.mark.is_none());
+            assert_eq!(
+                after.meter,
+                ScanMeter {
+                    root_slot_visits: before.meter.root_slot_visits + roots as u64,
+                    node_slot_visits: before.meter.node_slot_visits + node,
+                    ..before.meter
+                },
+                "{case}: tail only visits remaining root slots"
+            );
+            assert_eq!(after.resources, published.resources);
+            let finishes = case != "compact" || tail_index == 1;
+            assert_eq!(done, finishes);
+            assert_eq!(
+                after.stats,
+                if done {
+                    HeapStats {
+                        collections: published.stats.collections + 1,
+                        last_marked: live - 1,
+                        ..published.stats
+                    }
+                } else {
+                    published.stats
+                }
+            );
+            if done {
+                assert!(after.tail.is_none());
+                completed = true;
+                break;
+            }
+            assert_eq!(
+                after.tail,
+                Some(SavedTailState {
+                    phase: SavedTailPhase::Roots,
+                    cursor: ROOT_WIDTH as usize,
+                    live_roots: 1,
+                    dead_len: 1,
+                })
+            );
+        }
+        assert!(
+            completed,
+            "{case}: no completed cycle within {TAIL_STEPS} tail steps"
+        );
+        assert_eq!(groups["low"], (1, 0));
+        assert_eq!(groups["high"], (1, 0));
+        assert_eq!(groups.values().map(|(_, done)| done).sum::<usize>(), 1);
+        for ((stage, field), (max, total)) in totals {
+            println!(
+                "weak_step_summary case={case} stage={stage} calls={} field={field} max={max} total={total}",
+                groups[stage].0
+            );
+        }
+    }
+}
+
 fn finalizer_bracket_open(vm: &mut Vm) -> bool {
     heap::with_heap(&mut vm.host_context(), |heap| {
         Ok(heap.scheduler_finalizer_open())
