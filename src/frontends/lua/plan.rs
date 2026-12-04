@@ -23,6 +23,8 @@ mod number_read;
 #[path = "plan/pack.rs"]
 mod pack;
 pub(super) use pack::extra_instructions as pack_extra_instructions;
+#[path = "plan/lexical_table_result.rs"]
+pub(super) mod lexical_table_result;
 #[path = "plan/pending_table_argument.rs"]
 pub(super) mod pending_table_argument;
 #[path = "plan/producer.rs"]
@@ -2326,6 +2328,7 @@ pub(super) enum CallablePlan {
         userdata_callable::FinalizerInstall,
     ),
     ZeroArgCollect(zero_arg_collect::ZeroArgCollect),
+    LexicalTableResult(lexical_table_result::LexicalTableResult),
     AllocationSafepoint(allocation_safepoint::AllocationSafepoint),
     PendingTableArgument(pending_table_argument::PendingTableArgument),
 }
@@ -2462,6 +2465,9 @@ pub(super) fn seal_source(
     }
     if producer::has_producer_shape(&unit) {
         return producer::seal(&unit, catalog, profile);
+    }
+    if lexical_table_result::has_shape(&unit, profile) {
+        return lexical_table_result::seal(&unit, catalog);
     }
     if zero_arg_collect::has_shape(&unit) {
         return zero_arg_collect::seal(&unit, catalog, profile);
@@ -8446,6 +8452,9 @@ fn validate_sites_and_calls(
         Some(CallablePlan::ZeroArgCollect(plan)) => {
             plan.validate_calls(unit, draft, &mut referenced, profile)?;
         }
+        Some(CallablePlan::LexicalTableResult(plan)) => {
+            plan.validate_calls(unit, draft, &mut referenced, profile)?;
+        }
         Some(CallablePlan::AllocationSafepoint(plan)) => {
             plan.validate_calls(unit, draft, &mut referenced, profile)?;
         }
@@ -8872,6 +8881,12 @@ fn validate_sites_and_calls(
             op,
             BuiltinOp::CollectGarbageCollect | BuiltinOp::CollectGarbageStep
         ) {
+            // The lexical table-result seal has already checked each packet
+            // against its own activation. The ordinary walk sees only root
+            // frame locals and would omit the child-owned table.
+            if matches!(callable, Some(CallablePlan::LexicalTableResult(_))) {
+                continue;
+            }
             // The producer path builds its roots from the plan's bindings rather
             // than from the resolution, so it gets the same unfiltered visible
             // set the resolution path reports. The userdata check runs on that
