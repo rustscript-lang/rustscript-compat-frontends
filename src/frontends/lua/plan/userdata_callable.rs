@@ -972,6 +972,38 @@ struct RunControlSource<'a> {
     callee: &'a Expr,
     option_span: Span,
     option: &'a [u8],
+    data: Option<(Span, i32)>,
+}
+
+impl RunControlSource<'_> {
+    fn matches_args(&self, args: &[ExprPlan]) -> bool {
+        let Some((ExprPlan::String { span, value }, rest)) = args.split_first() else {
+            return false;
+        };
+        *span == self.option_span
+            && value.as_bytes() == self.option
+            && match (self.data, rest) {
+                (None, []) => true,
+                (
+                    Some((span, value)),
+                    [
+                        ExprPlan::Number {
+                            span: planned,
+                            value: number,
+                        },
+                    ],
+                ) => *planned == span && number.to_bits() == f64::from(value).to_bits(),
+                _ => false,
+            }
+    }
+
+    fn target(&self) -> &'static str {
+        if self.data.is_some() {
+            super::super::host_owner::GC_OPTION
+        } else {
+            super::super::host_owner::GC_OPTION_ABSENT
+        }
+    }
 }
 
 fn completion_run_control<'a>(
@@ -997,25 +1029,38 @@ fn completion_run_control<'a>(
         return None;
     };
     // The surrounding seal still proves the assertion and terminal error.
-    let (
-        callee,
-        [
-            Expr::String {
-                span: option_span,
-                bytes,
-            },
-        ],
-        span,
-    ) = direct_call(call)?
+    let (callee, option, data, span) = if let Some((callee, [option], span)) = direct_call(call) {
+        (callee, option, None, span)
+    } else {
+        let (callee, [option, data], span) = direct_call(call)?;
+        (callee, option, Some(data), span)
+    };
+    let Expr::String {
+        span: option_span,
+        bytes,
+    } = option
     else {
         return None;
     };
-    if !matches!(bytes.as_slice(), b"stop" | b"restart")
-        || !matches!(callee, Expr::Name { name, span } if name.bytes == b"collectgarbage"
+    if !matches!(callee, Expr::Name { name, span } if name.bytes == b"collectgarbage"
             && unit.use_at(*span).is_some_and(|site| site.binding.is_none() && site.function_id == 1))
     {
         return None;
     }
+    let data = match (bytes.as_slice(), data) {
+        (b"stop" | b"restart", None) => None,
+        (
+            b"setpause" | b"setstepmul",
+            Some(Expr::Number {
+                span,
+                raw,
+                kind: ast::NumberKind::Integer,
+            }),
+        ) if unit.text(*span) == raw && raw.bytes().all(|byte| byte.is_ascii_digit()) => {
+            Some((*span, raw.parse::<i32>().ok()?))
+        }
+        _ => return None,
+    };
     Some(RunControlSource {
         stmt_span: *stmt_span,
         call,
@@ -1023,6 +1068,7 @@ fn completion_run_control<'a>(
         callee,
         option_span: *option_span,
         option: bytes,
+        data,
     })
 }
 
@@ -1042,12 +1088,12 @@ fn validate_run_control(
                     site.span == source.span
                         && site.callee_span == source.callee.span()
                         && site.origin == SiteOrigin::FinalizerRunControl
-                        && matches!(site.args.as_slice(), [ExprPlan::String { span, value }]
-                            if *span == source.option_span && value.as_bytes() == source.option)
+                        && site.roots.is_empty()
+                        && source.matches_args(&site.args)
                         && draft
                             .calls
                             .get(site.call as usize)
-                            .is_some_and(|call| call.target.name == gc_option_absent_spec().name)
+                            .is_some_and(|call| call.target.name == source.target())
                 }) =>
         {
             Ok(())
