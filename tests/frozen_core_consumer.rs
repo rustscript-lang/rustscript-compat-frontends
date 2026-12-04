@@ -1198,6 +1198,114 @@ mod lua_cli {
         }
     }
 
+    const LEXICAL_TABLE_RESULT: &str = "\
+local function make()
+  local t = {41}
+  collectgarbage('collect')
+  return t
+end
+local result = make()
+collectgarbage('collect')
+return result[1]
+";
+
+    #[test]
+    fn strict_file_runner_halts_after_lexical_table_result_collection() {
+        let path = control_file(
+            "child-returns-table-across-collection.lua",
+            LEXICAL_TABLE_RESULT.as_bytes(),
+        );
+        let artifact = path.with_extension("vmbc");
+        let emission = run_cli(|command| {
+            command.arg("--emit-vmbc").arg(&artifact).arg(&path);
+        });
+        if !emission.status.success() {
+            assert!(!artifact.exists(), "refused source emitted an artifact");
+            panic!("source failed to compile: {}", emission.stderr);
+        }
+        assert!(emission.stderr.is_empty(), "{}", emission.stderr);
+        assert!(artifact.is_file());
+        let result = run_cli(|command| {
+            command.arg(&path);
+        });
+        assert_halted(&result, "[Float(41.0)]");
+    }
+
+    #[test]
+    fn strict_file_runner_refuses_unproved_lexical_table_results_without_artifacts() {
+        let source = LEXICAL_TABLE_RESULT;
+        let tail = "zero-argument collect function tail";
+        for (case, mutant, start, shape) in [
+            (
+                "capture",
+                format!(
+                    "local outside = {{}}\n{}",
+                    source.replace("return t", "return outside")
+                ),
+                19,
+                tail,
+            ),
+            (
+                "alternate-result",
+                source.replace("return t", "return make"),
+                0,
+                tail,
+            ),
+            (
+                "parenthesized-call",
+                source.replace("= make()", "= (make())"),
+                0,
+                tail,
+            ),
+            (
+                "missing-child-collection",
+                source.replacen("  collectgarbage('collect')\n", "", 1),
+                0,
+                tail,
+            ),
+            (
+                "missing-caller-collection",
+                source.replace("\ncollectgarbage('collect')\n", "\n"),
+                0,
+                tail,
+            ),
+            (
+                "ordinary-chunk-return",
+                "local t = {41}\nreturn t\n".into(),
+                22,
+                "non-call return value",
+            ),
+        ] {
+            let end = if case == "ordinary-chunk-return" {
+                start + 1
+            } else {
+                mutant.find("\nend\n").unwrap() + 4
+            };
+            let path = control_file(
+                &format!("lexical-table-result-{case}.lua"),
+                mutant.as_bytes(),
+            );
+            let artifact = path.with_extension("vmbc");
+            let result = run_cli(|command| {
+                command.arg("--emit-vmbc").arg(&artifact).arg(&path);
+            });
+            assert_eq!(result.status.code(), Some(1), "{case}: {}", result.stderr);
+            assert!(
+                result.stdout.is_empty() && !artifact.exists(),
+                "{case}: {}",
+                result.stdout
+            );
+            assert!(
+                result
+                    .stderr
+                    .contains(&format!("Plan refusal at bytes {start}..{end} "))
+                    && result.stderr.contains(shape),
+                "{case}: {}",
+                result.stderr
+            );
+        }
+    }
+
     #[test]
     fn strict_file_runner_halts_after_zero_arg_collect_value_call() {
         // A lexical zero-parameter local function collects once through the

@@ -8703,6 +8703,109 @@ fn zero_arg_source(body: &str, tail: &str) -> String {
     )
 }
 
+const LEXICAL_TABLE_RESULT_SOURCE: &str = "\
+local function make()
+  local t = {41}
+  collectgarbage('collect')
+  return t
+end
+local result = make()
+collectgarbage('collect')
+return result[1]
+";
+
+#[test]
+fn strict_lexical_table_result_compiles_across_child_and_caller_collection() {
+    use vm::{OpCode, TypeSchema};
+
+    let program = compile_source(LEXICAL_TABLE_RESULT_SOURCE);
+    let code = decode_vmbc(&program.code);
+    let regions = &program.function_regions;
+    assert_eq!(regions.len(), 2, "one caller and one lexical child");
+    let caller = regions
+        .iter()
+        .find(|region| region.prototype_id.is_none())
+        .expect("caller region");
+    let child = regions
+        .iter()
+        .find(|region| region.prototype_id.is_some())
+        .expect("child region");
+    let prototype = &program.callable_prototypes[child.prototype_id.unwrap() as usize];
+    assert!(
+        prototype.capture_slots.is_empty(),
+        "the child has no captures"
+    );
+    let Some(TypeSchema::Callable { result, .. }) = &prototype.schema else {
+        panic!("expected a typed child prototype: {prototype:?}");
+    };
+    assert_eq!(
+        result.as_ref(),
+        &TypeSchema::Array(Box::new(TypeSchema::Unknown))
+    );
+
+    let in_region = |ip: usize, region: &vm::FunctionRegion| {
+        (region.start_ip as usize..region.end_ip as usize).contains(&ip)
+    };
+    let calls: Vec<_> = code
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, op, _))| matches!(op, OpCode::CallValue | OpCode::CallScript))
+        .collect();
+    let [(call_index, (call_ip, OpCode::CallValue, args))] = calls.as_slice() else {
+        panic!("expected one lexical CallValue, got {calls:?}");
+    };
+    assert!(in_region(*call_ip, caller));
+    assert_eq!(prototype.arity, 0);
+    assert_eq!(args.as_slice(), &[0]);
+    let (store_ip, store_op, _) = &code[call_index + 1];
+    assert!(in_region(*store_ip, caller));
+    assert_eq!(
+        *store_op,
+        OpCode::Stloc,
+        "store the returned value in the caller"
+    );
+
+    let collect_import = import_index(&program, "lua_internal::collect");
+    let collections: Vec<_> = code
+        .iter()
+        .filter_map(|(ip, op, args)| {
+            (*op == OpCode::Call && call_import(args) == collect_import).then_some(*ip)
+        })
+        .collect();
+    assert_eq!(
+        collections.len(),
+        2,
+        "one explicit collection per activation"
+    );
+    assert_eq!(
+        collections
+            .iter()
+            .filter(|&&ip| in_region(ip, child))
+            .count(),
+        1
+    );
+    assert_eq!(
+        collections
+            .iter()
+            .filter(|&&ip| in_region(ip, caller) && ip > *store_ip)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn strict_lexical_table_result_reproves_return_binding_before_emission() {
+    let validate = plan::lexical_table_result::validate_return_binding_for_test;
+    let source = LEXICAL_TABLE_RESULT_SOURCE;
+    let catalog = catalog();
+    validate(source, &catalog, false).expect("unmodified draft");
+    let err = validate(source, &catalog, true).unwrap_err();
+    let start = span_of(source, "return t") + "return ".len() as u32;
+    assert_eq!(err.phase, Phase::Validate);
+    assert!(matches!(err.kind, PlanErrorKind::ShapeMismatch { .. }));
+    assert_eq!((err.span.start, err.span.end), (start, start + 1));
+}
+
 #[test]
 fn strict_zero_arg_collect_value_call_refuses_unproved_shapes() {
     let good_body = "  collectgarbage('collect')\n  return 41";

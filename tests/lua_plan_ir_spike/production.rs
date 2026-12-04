@@ -2931,6 +2931,316 @@ fn strict_pending_table_argument_rejects_child_gc_step_at_plan() {
 }
 
 #[test]
+fn strict_lexical_table_result_keeps_issued_identity_through_both_collections() {
+    observe_lexical_table_result(false, None);
+}
+
+#[test]
+fn strict_lexical_table_result_distinguishes_parked_completion_from_child_collection() {
+    observe_lexical_table_result(true, None);
+}
+
+#[test]
+fn strict_lexical_table_result_each_collection_reclaims_its_own_weak_target() {
+    use crate::host_owner::Collection;
+    observe_lexical_table_result(false, Some(Collection::Enabled));
+    observe_lexical_table_result(false, Some(Collection::Disabled));
+}
+
+fn observe_lexical_table_result(parked: bool, weak_probe: Option<crate::host_owner::Collection>) {
+    use crate::heap::{self, GuestClass, LuaHeap, TableRef};
+    use crate::host_owner::Collection;
+    use std::sync::Arc;
+    use vm::{BuiltinFunction, JitConfig, OpCode, Value, Vm, VmYieldReason};
+
+    fn pause(vm: &mut Vm, ip: usize, depth: usize) {
+        for _ in 0..256 {
+            vm.set_fuel(1);
+            assert_eq!(vm.run().expect("fuel step"), VmStatus::Yielded);
+            assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+            if (vm.ip(), vm.call_depth()) == (ip, depth) {
+                return;
+            }
+        }
+        panic!("did not reach IP {ip} at depth {depth}");
+    }
+
+    // Cloning a Value for comparison does not install a guest heap root.
+    fn checked(vm: &mut Vm, value: &Value) -> TableRef {
+        let host = vm.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("production heap");
+        let GuestClass::Table(table) = heap.guest_class(value) else {
+            panic!("not a live issued table: {value:?}");
+        };
+        table
+    }
+
+    fn packet(vm: &Vm) -> &[Value] {
+        let [Value::Array(packet)] = vm.stack() else {
+            panic!("expected exactly one staged roots packet: {:?}", vm.stack());
+        };
+        packet
+    }
+
+    fn state(vm: &mut Vm) -> (u32, Option<heap::SavedTailState>) {
+        let mut host = vm.host_context();
+        assert!(heap::saved_mark_query(&host).is_none());
+        let stats = heap::stats(&mut host).unwrap();
+        assert_eq!(stats.live_roots, 0, "no persistent or observer roots");
+        (
+            stats.collections,
+            heap::saved_tail_state(&mut host).unwrap(),
+        )
+    }
+
+    // Diagnostic graph only: no observer roots, and no external collection.
+    fn weak_target(vm: &mut Vm, table: TableRef, key: f64, attach_mode: bool) -> TableRef {
+        let carrier = heap::publish_guest(&mut vm.host_context()).unwrap();
+        let target = checked(vm, &carrier);
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            if attach_mode {
+                let mt = heap.alloc()?;
+                heap.set_mode_scalar(mt, Value::string("v"))?;
+                heap.set_metatable(table, Some(mt))?;
+            }
+            heap.set_number_edge(table, key, target)
+        })
+        .unwrap();
+        assert_weak_target(vm, table, key, target, true);
+        target
+    }
+
+    fn assert_weak_target(vm: &mut Vm, table: TableRef, key: f64, target: TableRef, alive: bool) {
+        let host = vm.host_context();
+        let heap = host.scope_state::<LuaHeap>().unwrap();
+        let value = heap.number_value(table, key).unwrap();
+        if alive {
+            assert!(
+                matches!(heap.guest_class(&value), GuestClass::Table(found) if found == target)
+            );
+        } else {
+            assert_eq!(value, Value::Null, "weak edge {key} was cleared");
+        }
+        assert_eq!(
+            heap.slot_generation(target.slot()) == Some(target.generation()),
+            alive
+        );
+    }
+
+    let program = super::compile_source(super::LEXICAL_TABLE_RESULT_SOURCE);
+    let code = super::decode_vmbc(&program.code);
+    let child = program
+        .function_regions
+        .iter()
+        .find(|r| r.prototype_id.is_some())
+        .unwrap();
+    let in_child = |ip: usize| (child.start_ip as usize..child.end_ip as usize).contains(&ip);
+    let host_calls = |name: &str| {
+        let import = super::import_index(&program, name);
+        code.iter()
+            .enumerate()
+            .filter_map(|(i, (_, op, args))| {
+                (*op == OpCode::Call && super::call_import(args) == import).then_some(i)
+            })
+            .collect::<Vec<_>>()
+    };
+    let allocation = host_calls("lua_internal::new_table_at_safepoint");
+    let edge = host_calls("lua_internal::set_edge");
+    let collect = host_calls("lua_internal::collect");
+    let read = host_calls("lua_internal::read_number");
+    let [alloc] = allocation.as_slice() else {
+        panic!("one allocation")
+    };
+    let [edge] = edge.as_slice() else {
+        panic!("one initialization write")
+    };
+    let [read] = read.as_slice() else {
+        panic!("one final read")
+    };
+    let [caller_collect, child_collect] = collect.as_slice() else {
+        panic!("two collection sites")
+    };
+    let child_ret = code
+        .iter()
+        .position(|(ip, op, _)| *op == OpCode::Ret && in_child(*ip))
+        .unwrap();
+    let call = code
+        .iter()
+        .position(|(_, op, _)| *op == OpCode::CallValue)
+        .unwrap();
+    let result_store = call + 1;
+    assert_eq!(code[result_store].1, OpCode::Stloc);
+    let result_slot = usize::from(code[result_store].2[0]);
+    let assert_builtin = |i: usize, builtin: BuiltinFunction, arity| {
+        let (_, op, args) = &code[i];
+        assert_eq!(*op, OpCode::Call);
+        assert_eq!(super::call_import(args), usize::from(builtin.call_index()));
+        assert_eq!(args[2], arity);
+    };
+    assert_builtin(alloc - 1, BuiltinFunction::ArrayNew, 0);
+    assert_eq!(code[alloc + 1].1, OpCode::Stloc);
+    let table_operand = &code[alloc + 1].2;
+    for (collect, operand) in [
+        (*child_collect, table_operand),
+        (*caller_collect, &code[result_store].2),
+    ] {
+        assert_builtin(collect - 3, BuiltinFunction::ArrayNew, 0);
+        assert_eq!(code[collect - 2].1, OpCode::Ldloc);
+        assert_eq!(&code[collect - 2].2, operand);
+        assert_builtin(collect - 1, BuiltinFunction::ArrayPush, 2);
+        assert_eq!(code[collect].2[2], 1);
+    }
+    assert!(
+        in_child(code[*alloc].0) && in_child(code[*edge].0) && in_child(code[*child_collect].0)
+    );
+    assert!(!in_child(code[*caller_collect].0));
+    assert!(*alloc < *edge && *edge < *child_collect && *child_collect < child_ret);
+    assert!(result_store < *caller_collect && *caller_collect < *read);
+    let child_return_ip = code[child_ret].0;
+
+    let mut vm = Vm::new_with_jit_config(
+        program,
+        JitConfig {
+            enabled: false,
+            ..JitConfig::default()
+        },
+    );
+    let mut registry = vm::HostFunctionRegistry::empty();
+    crate::host_owner::register(&mut registry).unwrap();
+    registry.bind_vm_cached(&mut vm).unwrap();
+    crate::host_owner::install(&mut vm, weak_probe.unwrap_or(Collection::Enabled)).unwrap();
+    vm.set_fuel_check_interval(1).unwrap();
+    let unrooted = if parked {
+        // The guest allocation pulse itself parks the Release tail.
+        let value = heap::publish_guest(&mut vm.host_context()).unwrap();
+        let orphan = checked(&mut vm, &value);
+        heap::with_heap(&mut vm.host_context(), |heap| {
+            heap.scheduler_restart(0);
+            Ok(())
+        })
+        .unwrap();
+        Some(orphan)
+    } else {
+        None
+    };
+
+    pause(&mut vm, code[call].0, 0);
+    assert!(matches!(vm.stack(), [Value::Callable(_)]));
+    pause(&mut vm, code[*alloc].0, 1);
+    assert!(
+        packet(&vm).is_empty(),
+        "no caller table exists before allocation"
+    );
+    assert_eq!(state(&mut vm), (0, None));
+    pause(&mut vm, code[*alloc + 1].0, 1);
+    let [issued @ Value::Array(carrier)] = vm.stack() else {
+        panic!("original allocation result")
+    };
+    let issued = issued.clone();
+    let carrier = Arc::clone(carrier);
+    let table = checked(&mut vm, &issued);
+    let assert_same = |vm: &mut Vm, value: &Value| {
+        let Value::Array(actual) = value else {
+            panic!("expected issued array")
+        };
+        assert!(Arc::ptr_eq(&carrier, actual));
+        // TableRef equality includes the domain, slot, generation and kind.
+        assert_eq!(checked(vm, value), table);
+    };
+    if parked {
+        let (completed, tail) = state(&mut vm);
+        let tail = tail.expect("allocation pulse publishes parked tail");
+        assert_eq!(completed, 0);
+        assert_eq!(tail.phase, heap::SavedTailPhase::Release);
+        assert_eq!((tail.cursor, tail.dead_len), (0, 1));
+        assert!(
+            heap::table_marked(&vm.host_context(), table),
+            "allocation's own extra root"
+        );
+    }
+
+    pause(&mut vm, code[*child_collect].0, 1);
+    let [child_root] = packet(&vm) else {
+        panic!("one child root")
+    };
+    let child_root = child_root.clone();
+    assert_same(&mut vm, &child_root);
+    let weak_child = weak_probe.map(|_| weak_target(&mut vm, table, 2.0, true));
+    let (before_child, child_tail) = state(&mut vm);
+    assert_eq!(child_tail.is_some(), parked);
+    let collection_enabled = !matches!(weak_probe, Some(Collection::Disabled));
+    let child_delta = u32::from(collection_enabled) + u32::from(parked);
+    pause(&mut vm, code[*child_collect + 1].0, 1);
+    assert_eq!(state(&mut vm), (before_child + child_delta, None));
+    if let Some(orphan) = unrooted {
+        let host = vm.host_context();
+        let heap = host.scope_state::<LuaHeap>().unwrap();
+        assert_ne!(
+            heap.slot_generation(orphan.slot()),
+            Some(orphan.generation())
+        );
+    }
+    if let Some(weak) = weak_child {
+        assert_weak_target(&mut vm, table, 2.0, weak, !collection_enabled);
+    }
+    assert_same(&mut vm, &issued);
+    pause(&mut vm, child_return_ip, 1);
+    let [returned] = vm.stack() else {
+        panic!("one child result")
+    };
+    let returned = returned.clone();
+    assert_same(&mut vm, &returned);
+
+    pause(&mut vm, code[result_store].0, 0);
+    let [returned] = vm.stack() else {
+        panic!("one result before caller store")
+    };
+    let returned = returned.clone();
+    assert_same(&mut vm, &returned);
+    pause(&mut vm, code[result_store + 1].0, 0);
+    let stored = vm.locals()[result_slot].clone();
+    assert_same(&mut vm, &stored);
+    pause(&mut vm, code[*caller_collect].0, 0);
+    let [caller_root] = packet(&vm) else {
+        panic!("one caller root")
+    };
+    let caller_root = caller_root.clone();
+    assert_same(&mut vm, &caller_root);
+    let weak_caller = weak_probe.map(|_| weak_target(&mut vm, table, 3.0, false));
+    if let Some(weak) = weak_caller {
+        assert_ne!(
+            Some(weak),
+            weak_child,
+            "independent caller target and generation"
+        );
+    }
+    let before_caller = before_child + child_delta;
+    assert_eq!(
+        state(&mut vm),
+        (before_caller, None),
+        "no intervening collection"
+    );
+    pause(&mut vm, code[*caller_collect + 1].0, 0);
+    let completed = before_caller + u32::from(collection_enabled);
+    assert_eq!(state(&mut vm), (completed, None));
+    if let Some(weak) = weak_caller {
+        assert_weak_target(&mut vm, table, 3.0, weak, !collection_enabled);
+    }
+    let stored = vm.locals()[result_slot].clone();
+    assert_same(&mut vm, &stored);
+    pause(&mut vm, code[*read].0, 0);
+    let [receiver, Value::Float(1.0)] = vm.stack() else {
+        panic!("final numeric read operands")
+    };
+    let receiver = receiver.clone();
+    assert_same(&mut vm, &receiver);
+    vm.clear_fuel();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.stack(), &[Value::Float(41.0)]);
+    assert_eq!(state(&mut vm), (completed, None));
+}
+
+#[test]
 fn strict_pending_table_argument_survives_child_collection_and_then_retires() {
     use super::{BuiltinOp, plan};
     use vm::{OpCode, Value, VmStatus};

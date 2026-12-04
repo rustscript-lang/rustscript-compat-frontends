@@ -11,6 +11,7 @@ use vm::BuiltinFunction;
 use vm::compiler::ir::{FunctionImpl, ResolvedHostCall, ResolvedHostParam};
 
 use super::plan::allocation_safepoint::AllocationSafepoint;
+use super::plan::lexical_table_result::LexicalTableResult;
 use super::plan::pending_table_argument::PendingTableArgument;
 use super::plan::producer::{Float, Located, Producer, Root, Terminal, Test};
 use super::plan::userdata_callable::{
@@ -89,6 +90,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
             emitter.emit_userdata_callable(plan, UserdataExit::Finalizer(result, install))
         }
         Some(CallablePlan::ZeroArgCollect(plan)) => emitter.emit_zero_arg_collect(plan),
+        Some(CallablePlan::LexicalTableResult(plan)) => emitter.emit_lexical_table_result(plan),
         Some(CallablePlan::AllocationSafepoint(_)) => Err(EmitError::TargetShapeMismatch(
             "the allocation safepoint is emitted with its prefix",
         )),
@@ -908,6 +910,103 @@ impl<'a> Emitter<'a> {
         decl.arg_schemas = vec![Some(array_schema)];
         decl.return_type = ValueType::Float;
         decl.return_schema = Some(TypeSchema::Float);
+        ir.function_impls.insert(index, implementation);
+        Ok(ir)
+    }
+
+    fn emit_lexical_table_result(
+        mut self,
+        plan: &LexicalTableResult,
+    ) -> Result<FrontendIr, EmitError> {
+        const NAME: &str = "__strict_lexical_table_result";
+        self.builder
+            .declare_function(NAME, Some(0))
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let index = self
+            .builder
+            .function_index(NAME)
+            .ok_or_else(|| EmitError::Builder(NAME.into()))?;
+        let schema = LexicalTableResult::schema();
+        let lexical = self.declare_slot(plan.lexical())?;
+        let result = self.declare_slot(plan.result())?;
+        let table = self.declare_slot(plan.table())?;
+
+        self.stmts.push(bind(
+            lexical,
+            None,
+            Expr::FunctionRef(index, vec![]),
+            self.line(plan.declaration())?,
+        ));
+        self.stmts.push(bind(
+            result,
+            Some(schema.clone()),
+            Expr::LocalCall(lexical, vec![], vec![], None),
+            self.line(plan.initializer())?,
+        ));
+        let caller_collect = self.emit_site(plan.caller_collect)?;
+        self.push_ignored(
+            caller_collect,
+            self.line(self.site(plan.caller_collect)?.span)?,
+        )?;
+        let read = self.call_expr(
+            self.call(plan.read)?,
+            vec![Expr::Var(result), Expr::Float(1.0)],
+            None,
+        )?;
+        let finish = self.call_expr(self.call(plan.finish)?, vec![read], None)?;
+        self.stmts.push(Stmt::Expr {
+            expr: finish,
+            line: self.line(self.call(plan.finish)?.span)?,
+        });
+        self.instructions += 4;
+
+        // There are no pre-existing table roots. The allocation host issues
+        // this carrier and accounts for it as the pulse's own extra root.
+        // Over an ordinary published tail the owner instead keeps the late
+        // allocation out of the pending dead suffix; the explicit child
+        // collect drains that tail before installing its fresh packet.
+        let alloc = self.call_expr(self.call(plan.allocation)?, vec![pack_array(vec![])], None)?;
+        let edge = self.call_expr(
+            self.call(plan.edge)?,
+            vec![
+                Expr::Var(table),
+                Expr::Float(1.0),
+                Expr::Float(plan.value()),
+            ],
+            None,
+        )?;
+        let child_collect = self.emit_site(plan.child_collect)?;
+        let discard = self
+            .builder
+            .alloc_local_named("$lua.child.collect.discard")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let implementation = FunctionImpl {
+            param_slots: vec![],
+            capture_copies: vec![],
+            body_stmts: vec![
+                bind(
+                    table,
+                    Some(schema.clone()),
+                    alloc,
+                    self.line(self.call(plan.allocation)?.span)?,
+                ),
+                bind(discard, None, edge, self.line(plan.field())?),
+                Stmt::Assign {
+                    kind: AssignmentKind::Set,
+                    index: discard,
+                    expr: child_collect,
+                    line: self.line(self.site(plan.child_collect)?.span)?,
+                },
+            ],
+            body_expr: Expr::Var(self.binding_slot(plan.returned())?),
+            body_expr_line: self.line(plan.child_return())?,
+        };
+        self.instructions += 3;
+
+        let mut ir = self.finish()?;
+        let decl = &mut ir.functions[index as usize];
+        decl.return_type = ValueType::Array;
+        decl.return_schema = Some(schema);
         ir.function_impls.insert(index, implementation);
         Ok(ir)
     }
