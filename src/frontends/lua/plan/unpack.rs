@@ -284,12 +284,10 @@ pub(super) fn validate(
                 span,
                 names,
                 values,
-            } if *span == statement => {
-                match values.exprs.as_slice() {
-                    [expr] => Some((names.as_slice(), expr)),
-                    _ => None,
-                }
-            }
+            } if *span == statement => match values.exprs.as_slice() {
+                [expr] => Some((names.as_slice(), expr)),
+                _ => None,
+            },
             _ => None,
         })
         .ok_or_else(position)?;

@@ -497,8 +497,7 @@ fn is_unpack_initializer(stmt: &PlanStmt) -> bool {
         PlanStmt::Local {
             value: ExprPlan::Unpack { .. },
             ..
-        }
-        | PlanStmt::UnpackPair { .. }
+        } | PlanStmt::UnpackPair { .. }
     )
 }
 
