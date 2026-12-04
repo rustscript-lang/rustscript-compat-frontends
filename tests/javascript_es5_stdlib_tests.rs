@@ -4998,7 +4998,7 @@ mod p8_ascii_proof {
         }
         ordered.push('\n');
         assert_eq!(ordered.lines().count(), P8_EXPANDED_WRITES);
-        assert_p8_frozen_snapshot("bootstrap-ordered.effect", &ordered);
+        assert_p8_frozen_snapshot("bootstrap-ordered.245ee9b.effect", &ordered);
     }
 }
 
@@ -5264,7 +5264,7 @@ fn p8_rounder_common_suffix_factor_static_ir() {
     for (id, body) in impls {
         writeln!(snapshot, "{id}: {body:?}").unwrap();
     }
-    assert_p8_frozen_snapshot("rounder-address07-implementations.debug", &snapshot);
+    assert_p8_frozen_snapshot("rounder-address07-implementations.245ee9b.debug", &snapshot);
     eprintln!(
         "ROUNDER_FACTOR10 phases={phases:?} full_old_implementation_map_equal=true removed=(127,776,108) loops=1 lets=57 slots=65"
     );
@@ -5576,7 +5576,7 @@ fn p8_bootstrap_literal_attribute_flags_static_ir() {
         25625,
         "actual view remains unchanged"
     );
-    assert_p8_frozen_snapshot("attribute-implementations.debug", &snapshot);
+    assert_p8_frozen_snapshot("attribute-implementations.245ee9b.debug", &snapshot);
 }
 
 #[test]
