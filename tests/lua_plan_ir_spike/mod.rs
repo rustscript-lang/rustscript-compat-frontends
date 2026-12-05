@@ -29,5 +29,6 @@ mod close_permit;
 
 mod catalogs;
 mod production;
+mod running_call_gc;
 
 include!("tests.rs");

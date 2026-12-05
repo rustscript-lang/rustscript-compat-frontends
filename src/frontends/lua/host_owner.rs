@@ -239,6 +239,56 @@ pub(crate) fn allocation_safepoint_catalog() -> Result<Arc<HostApiCatalog>, VmEr
         .map_err(|message| fault(message.clone()))
 }
 
+pub(crate) const NEW_TABLE_WITH_CALL_ROOTS: &str = "lua_internal::new_table_with_call_roots";
+
+pub(crate) fn running_call_gc_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
+    static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            builder.resource(ResourceTypeSchema::new(
+                heap::LuaTableResource::key(),
+                "Lua table",
+            ));
+            let packet = HostTypeSchema::Array(Box::new(HostTypeSchema::Unknown));
+            builder.function(HostFunctionSchema::with_return(
+                NEW_TABLE_WITH_CALL_ROOTS,
+                vec![HostParamSchema::value("roots", packet.clone())],
+                packet,
+            ));
+            builder.build().map(Arc::new).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|message| fault(message.clone()))
+}
+
+struct RunningCallAllocation;
+
+impl HostOwnedFunction for RunningCallAllocation {
+    fn call(&mut self, call: &mut OwnedHostCall<'_>) -> Result<CallOutcome, VmError> {
+        let [roots @ Value::Array(values)] = call.args() else {
+            return Err(fault(
+                "running-call allocation requires one exact root packet",
+            ));
+        };
+        if values.len() > 4 {
+            return Err(fault("running-call allocation root width exceeds four"));
+        }
+        let roots = roots.clone();
+        let mut host = call.vm().host_context();
+        let collection = runtime_collection(&mut host)?;
+        let roots = allocation_safepoint_roots(&mut host, &roots)?;
+        let value = heap::publish_with_call_roots(
+            &mut host,
+            &roots,
+            matches!(collection, Collection::Enabled),
+        )
+        .map_err(heap_fault)?;
+        Ok(CallOutcome::Return(CallReturn::one(value)))
+    }
+}
+
 // Use an independent schema identity so programs without this operator retain
 // exactly the same catalog fingerprints and import operands.
 pub(crate) fn string_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
@@ -328,7 +378,17 @@ fn register_adapters(
     let named = named_number_catalog()?;
     register_adapter(registry, &named, Op::ReadNamedNumber, make)?;
     let pack = pack_table_catalog()?;
-    register_adapter(registry, &pack, Op::PackTable, make)
+    register_adapter(registry, &pack, Op::PackTable, make)?;
+    let running_calls = running_call_gc_catalog()?;
+    let function = running_calls
+        .function(NEW_TABLE_WITH_CALL_ROOTS)
+        .ok_or_else(|| fault("missing running-call allocation schema"))?;
+    let schema = HostImportSchema::from_function(&running_calls, function);
+    registry.register_exact_owned(NEW_TABLE_WITH_CALL_ROOTS, 1, schema, |_| {
+        Box::new(RunningCallAllocation)
+    })?;
+    registry.authorize_registered_builtin_import(NEW_TABLE_WITH_CALL_ROOTS);
+    Ok(())
 }
 
 fn register_adapter(

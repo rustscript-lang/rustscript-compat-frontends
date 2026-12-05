@@ -31,6 +31,8 @@ pub(super) mod lexical_table_result;
 pub(super) mod pending_table_argument;
 #[path = "plan/producer.rs"]
 pub(super) mod producer;
+#[path = "plan/running_call_gc.rs"]
+pub(super) mod running_call_gc;
 #[path = "plan/unpack.rs"]
 pub(super) mod unpack;
 #[path = "plan/userdata_callable.rs"]
@@ -1464,6 +1466,8 @@ pub enum HostOrigin {
     /// `CompilerOp`: the ordinary operation enum keeps its exact original
     /// variants, and only the seal's own checked call record uses this origin.
     SafepointNewTable,
+    RunningCallAllocation,
+    RunningCallControl,
     Source(SiteId),
     StringLength,
     TableLength,
@@ -2331,6 +2335,7 @@ pub(super) enum CallablePlan {
     ),
     ZeroArgCollect(zero_arg_collect::ZeroArgCollect),
     LexicalTableResult(lexical_table_result::LexicalTableResult),
+    RunningCallGc(Box<running_call_gc::RunningCallGc>),
     AllocationSafepoint(allocation_safepoint::AllocationSafepoint),
     PendingTableArgument(pending_table_argument::PendingTableArgument),
 }
@@ -2464,6 +2469,9 @@ pub(super) fn seal_source(
     // ordinary planner, which reports the local function at its own span.
     if userdata_callable::has_callable_root_shape(&unit) {
         return userdata_callable::seal(&unit, catalog, profile);
+    }
+    if running_call_gc::has_shape(&unit) {
+        return running_call_gc::seal(&unit, catalog, profile);
     }
     if producer::has_producer_shape(&unit) {
         return producer::seal(&unit, catalog, profile);
@@ -8418,7 +8426,9 @@ fn validate_sites_and_calls(
                 call.span,
                 diagnostic_position(unit, call.span),
             )?),
-            HostOrigin::Source(_) => None,
+            HostOrigin::RunningCallAllocation
+            | HostOrigin::RunningCallControl
+            | HostOrigin::Source(_) => None,
         };
         if let Some(target) = expected
             && target != call.target
@@ -8456,6 +8466,9 @@ fn validate_sites_and_calls(
         }
         Some(CallablePlan::LexicalTableResult(plan)) => {
             plan.validate_calls(unit, draft, &mut referenced, profile)?;
+        }
+        Some(CallablePlan::RunningCallGc(plan)) => {
+            plan.validate_calls(unit, catalog, draft, &mut referenced, profile)?;
         }
         Some(CallablePlan::AllocationSafepoint(plan)) => {
             plan.validate_calls(unit, draft, &mut referenced, profile)?;

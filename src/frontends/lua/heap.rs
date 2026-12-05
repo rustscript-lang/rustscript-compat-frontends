@@ -883,13 +883,65 @@ pub(super) fn publish_with_safepoint_roots(
     host: &mut HostContext,
     roots: SchedulerRoots<'_>,
 ) -> Result<Value, HeapError> {
+    publish_safepoint(host, roots, SafepointPolicy::StopAtPublication)
+}
+
+#[derive(Clone, Copy)]
+enum SafepointPolicy {
+    StopAtPublication,
+    CallRootsBounded { enabled: bool },
+}
+
+pub(super) fn publish_with_call_roots(
+    host: &mut HostContext,
+    roots: &super::host_owner::ValidatedPacket,
+    enabled: bool,
+) -> Result<Value, HeapError> {
+    publish_safepoint(
+        host,
+        SchedulerRoots::Exact(roots),
+        SafepointPolicy::CallRootsBounded { enabled },
+    )
+}
+
+fn publish_safepoint(
+    host: &mut HostContext,
+    roots: SchedulerRoots<'_>,
+    policy: SafepointPolicy,
+) -> Result<Value, HeapError> {
     if host.scope_state::<LuaHeap>().is_none() {
         return publish_guest(host);
     }
+    let bounded = matches!(policy, SafepointPolicy::CallRootsBounded { .. });
     let origin = with_heap(host, |heap| {
+        let origin = heap.sweep_tail_origin();
+        if bounded {
+            if heap.root_slot_count() != 0 {
+                return Err(HeapError::RootCapacity);
+            }
+            match origin {
+                Some(table::TailOrigin::Finalizer) => return Err(HeapError::SweepPending),
+                Some(table::TailOrigin::Ordinary) => {
+                    let bound = heap.safepoint_work_bound();
+                    if bound.slot_records >= 32
+                        || bound.edge_records > 32
+                        || roots
+                            .tables()
+                            .iter()
+                            .any(|root| heap.saved_tail_releases(*root))
+                    {
+                        return Err(HeapError::SweepPending);
+                    }
+                }
+                None => {}
+            }
+        }
         heap.safepoint_roots_fit(roots.tables())?;
-        Ok(heap.sweep_tail_origin())
+        Ok(origin)
     })?;
+    if matches!(policy, SafepointPolicy::CallRootsBounded { enabled: false }) {
+        return publish_guest(host);
+    }
     let (table, value) = match origin {
         Some(table::TailOrigin::Finalizer) => return Err(HeapError::SweepPending),
         Some(table::TailOrigin::Ordinary) => {
@@ -912,12 +964,13 @@ pub(super) fn publish_with_safepoint_roots(
     if !due {
         return Ok(value);
     }
+    let lim = if bounded { lim.min(2000) } else { lim };
     let cleanup = with_heap(host, |heap| Ok(heap.has_mark_cleanup()))?;
     let pulse = match table {
         Some(_) if cleanup => {
             scheduler_run_with_roots(host, lim, roots, None, false, true).map(|_| false)
         }
-        Some(table) => pulse_allocation_mark(host, roots, table, lim),
+        Some(table) => pulse_allocation_mark(host, roots, table, lim, bounded),
         // A partial walk keeps the scheduler record and pending trigger.
         // Completion ends this pulse even if the allowance has room left.
         None => resume_scheduler_tail(host, lim)
@@ -939,6 +992,7 @@ fn pulse_allocation_mark(
     roots: SchedulerRoots<'_>,
     table: TableRef,
     lim: u64,
+    bounded: bool,
 ) -> Result<bool, HeapError> {
     // Only a bound packet can drive an ordinary mark. A private mark keeps
     // its own close authority and must not be advanced here.
@@ -949,12 +1003,14 @@ fn pulse_allocation_mark(
     {
         return Ok(false);
     }
-    // Checkpoint after commitment; submit the issued result after the caller
-    // packet with this pulse's single allowance, stopping at publication.
+    // Checkpoint after commitment and submit the issued result after the
+    // caller's exact packet. Only the running-call route can spend the
+    // same allowance's balance on the freshly published release tail.
+    let outcome = scheduler_run_with_roots(host, lim, roots, Some(table), bounded, true)?;
     Ok(matches!(
-        scheduler_run_with_roots(host, lim, roots, Some(table), false, true)?,
+        outcome,
         SchedulerPulse::Completed(_) | SchedulerPulse::Published { .. }
-    ))
+    ) || (bounded && with_heap(host, |heap| Ok(heap.sweep_tail_origin().is_some()))?))
 }
 
 pub(super) fn publish_table(host: &mut HostContext) -> Result<(TableRef, i64), HeapError> {

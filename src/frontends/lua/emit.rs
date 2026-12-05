@@ -14,6 +14,7 @@ use super::plan::allocation_safepoint::AllocationSafepoint;
 use super::plan::lexical_table_result::LexicalTableResult;
 use super::plan::pending_table_argument::PendingTableArgument;
 use super::plan::producer::{Float, Located, Producer, Root, Terminal, Test};
+use super::plan::running_call_gc::{Action, Operand, RunningCallGc, Slot};
 use super::plan::userdata_callable::{
     CallableResult, Completion, FinalizerInstall, NormalResult, UserdataCallable, UserdataOperand,
 };
@@ -91,6 +92,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         }
         Some(CallablePlan::ZeroArgCollect(plan)) => emitter.emit_zero_arg_collect(plan),
         Some(CallablePlan::LexicalTableResult(plan)) => emitter.emit_lexical_table_result(plan),
+        Some(CallablePlan::RunningCallGc(plan)) => emitter.emit_running_call_gc(plan),
         Some(CallablePlan::AllocationSafepoint(_)) => Err(EmitError::TargetShapeMismatch(
             "the allocation safepoint is emitted with its prefix",
         )),
@@ -1009,6 +1011,168 @@ impl<'a> Emitter<'a> {
         decl.return_schema = Some(schema);
         ir.function_impls.insert(index, implementation);
         Ok(ir)
+    }
+
+    fn emit_running_call_gc(mut self, plan: &RunningCallGc) -> Result<FrontendIr, EmitError> {
+        const NAME: &str = "__strict_running_call_gc";
+        self.builder
+            .declare_function(NAME, Some(4))
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let index = self
+            .builder
+            .function_index(NAME)
+            .ok_or_else(|| EmitError::Builder(NAME.into()))?;
+        let schema = TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let mut slots = std::collections::HashMap::new();
+        for slot in plan.params {
+            self.running_call_slot(&mut slots, slot)?;
+        }
+        for action in &plan.caller {
+            let stmt = self.running_call_action(&mut slots, action, index, &schema)?;
+            self.stmts.push(stmt);
+        }
+        let finish = self.running_call_operand(&slots, &plan.finish)?;
+        self.stmts.push(Stmt::Expr {
+            expr: finish,
+            line: self.line(plan.finish_span)?,
+        });
+        self.instructions += 1;
+        let body_stmts = plan
+            .callee
+            .iter()
+            .map(|action| self.running_call_action(&mut slots, action, index, &schema))
+            .collect::<Result<Vec<_>, _>>()?;
+        let slot = |key| {
+            slots
+                .get(&key)
+                .copied()
+                .ok_or_else(|| EmitError::Builder(format!("missing running-call slot {key:?}")))
+        };
+        let implementation = FunctionImpl {
+            param_slots: plan
+                .params
+                .into_iter()
+                .map(slot)
+                .collect::<Result<_, _>>()?,
+            capture_copies: vec![],
+            body_stmts,
+            body_expr: Expr::Var(slot(plan.returned)?),
+            body_expr_line: self.line(plan.return_span)?,
+        };
+        let mut ir = self.finish()?;
+        let decl = &mut ir.functions[index as usize];
+        decl.arg_schemas = vec![Some(schema.clone()); 4];
+        decl.return_type = ValueType::Array;
+        decl.return_schema = Some(schema);
+        ir.function_impls.insert(index, implementation);
+        Ok(ir)
+    }
+
+    fn running_call_slot(
+        &mut self,
+        slots: &mut std::collections::HashMap<Slot, LocalSlot>,
+        slot: Slot,
+    ) -> Result<LocalSlot, EmitError> {
+        if let Some(&index) = slots.get(&slot) {
+            return Ok(index);
+        }
+        let index = match slot {
+            Slot::Source(binding) => self.declare_slot(binding)?,
+            _ => self
+                .builder
+                .alloc_local_named(&format!("$lua.running_call.{slot:?}"))
+                .map_err(|error| EmitError::Builder(error.message))?,
+        };
+        slots.insert(slot, index);
+        Ok(index)
+    }
+
+    fn running_call_action(
+        &mut self,
+        slots: &mut std::collections::HashMap<Slot, LocalSlot>,
+        action: &Action,
+        function: u16,
+        schema: &TypeSchema,
+    ) -> Result<Stmt, EmitError> {
+        self.instructions += 1;
+        match action {
+            Action::Closure { slot, at } => Ok(bind(
+                self.running_call_slot(slots, *slot)?,
+                None,
+                Expr::FunctionRef(function, vec![]),
+                self.line(*at)?,
+            )),
+            Action::Bind {
+                slot,
+                at,
+                value,
+                table,
+            } => {
+                let value = self.running_call_operand(slots, value)?;
+                let existing = slots.get(slot).copied();
+                let index = self.running_call_slot(slots, *slot)?;
+                let line = self.line(*at)?;
+                if existing.is_some() {
+                    Ok(Stmt::Assign {
+                        kind: AssignmentKind::Set,
+                        index,
+                        expr: value,
+                        line,
+                    })
+                } else {
+                    Ok(bind(index, table.then_some(schema.clone()), value, line))
+                }
+            }
+        }
+    }
+
+    fn running_call_operand(
+        &mut self,
+        slots: &std::collections::HashMap<Slot, LocalSlot>,
+        value: &Operand,
+    ) -> Result<Expr, EmitError> {
+        let lookup = |key| {
+            slots
+                .get(&key)
+                .copied()
+                .ok_or_else(|| EmitError::Builder(format!("missing running-call operand {key:?}")))
+        };
+        let var = |key| lookup(key).map(Expr::Var);
+        match value {
+            Operand::Local(slot) => var(*slot),
+            Operand::Integer(n) => Ok(Expr::Float(f64::from(*n))),
+            Operand::String(text) => Ok(Expr::String((*text).into())),
+            Operand::Packet(roots) => Ok(pack_array(
+                roots.iter().copied().map(var).collect::<Result<_, _>>()?,
+            )),
+            Operand::Sum(values) => {
+                let mut terms = values.iter();
+                let first = terms
+                    .next()
+                    .ok_or_else(|| EmitError::Builder("empty running-call sum".into()))?;
+                let mut sum = self.running_call_operand(slots, first)?;
+                for value in terms {
+                    sum = Expr::Add(
+                        Box::new(sum),
+                        Box::new(self.running_call_operand(slots, value)?),
+                    );
+                }
+                Ok(sum)
+            }
+            Operand::Host(id, args) => {
+                let args = args
+                    .iter()
+                    .map(|arg| self.running_call_operand(slots, arg))
+                    .collect::<Result<_, _>>()?;
+                self.call_expr(self.call(*id)?, args, None)
+            }
+            Operand::Child(callee, args) => Ok(Expr::LocalCall(
+                lookup(*callee)?,
+                vec![],
+                args.iter().copied().map(var).collect::<Result<_, _>>()?,
+                None,
+            )),
+        }
     }
 
     fn emit_pending_table_argument(
