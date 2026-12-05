@@ -3096,6 +3096,16 @@ fn preflight_release_return<'a>(
     Ok((value, table, next_count))
 }
 
+/// Read the installed raw edge without exposing the slot carrier.
+#[cfg(test)]
+pub(crate) fn observe_installed_userdata_gc(
+    heap: &LuaHeap,
+    userdata: UserdataRef,
+) -> Result<(TableRef, ClosureRef, std::sync::Arc<vm::CallableValue>), HeapError> {
+    let (metatable, closure) = heap.installed_userdata_gc(userdata)?;
+    Ok((metatable, closure, heap.closure_callable(closure)?))
+}
+
 /// Borrows the typed token. Does not take ownership and does not write a root.
 fn admit_open_table_token(host: &HostContext, table: TableRef, raw: u64) -> Result<(), HeapError> {
     let handle = vm::ResourceHandle::from_raw(raw).map_err(|_| HeapError::CarrierOutOfRange)?;

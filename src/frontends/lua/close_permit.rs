@@ -1,0 +1,864 @@
+//! Tests-only transaction. This module is included by the compiler harness,
+//! never by the library or any public execution mode.
+
+use super::{emit, host_owner, plan};
+use plan::userdata_callable::InstallOnlyShape;
+use std::{path::Path, sync::Arc};
+use vm::{
+    CallableKind, CallableTarget, CallableValue, CompileSourceFileOptions, FrontendImportSyntax,
+    FrontendIr, HostApiCatalog, OpCode, ParseError, Program, SourceFlavor, SourcePathError,
+    SourcePlugin, TypeSchema, Value, Vm, VmStatus,
+};
+
+fn seal(source: &str, catalog: &HostApiCatalog) -> Result<plan::PlannedUnit, ParseError> {
+    let plan = plan::seal_source(source, catalog).map_err(|error| ParseError {
+        line: error.line as usize,
+        message: error.to_string(),
+        span: Some(vm::Span::new(
+            0,
+            error.span.start as usize,
+            error.span.end as usize,
+        )),
+        code: None,
+    })?;
+    if InstallOnlyShape::from_plan(&plan).is_none() {
+        return Err(ParseError::at_line(1, "not a sealed install-only source"));
+    }
+    Ok(plan)
+}
+
+struct InstallPlugin;
+
+impl SourcePlugin for InstallPlugin {
+    fn flavor(&self) -> SourceFlavor {
+        SourceFlavor::Lua
+    }
+    fn extensions(&self) -> &'static [&'static str] {
+        &["lua"]
+    }
+    fn import_syntax(&self) -> FrontendImportSyntax {
+        FrontendImportSyntax::Lua
+    }
+
+    fn parse_module_imports(
+        &self,
+        source: &str,
+        _: &Path,
+    ) -> Result<Vec<vm::ModuleImport>, SourcePathError> {
+        let catalog = host_owner::catalog()
+            .map_err(|error| ParseError::at_line(1, error.to_string()))
+            .map_err(|error| SourcePathError::Source(vm::SourceError::Parse(error)))?;
+        seal(source, &catalog)
+            .map_err(|error| SourcePathError::Source(vm::SourceError::Parse(error)))?;
+        Ok(Vec::new())
+    }
+
+    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+        let catalog =
+            host_owner::catalog().map_err(|error| ParseError::at_line(1, error.to_string()))?;
+        let plan = seal(source, &catalog)?;
+        let ir = emit::emit(&plan).map_err(|error| ParseError::at_line(1, error.to_string()))?;
+        check_slots(
+            InstallOnlyShape::from_plan(&plan).expect("checked seal"),
+            &ir,
+        )
+        .map_err(|error| ParseError::at_line(1, error))?;
+        Ok(ir)
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Role {
+    Caller,
+    Lexical,
+    Parameter,
+    Metatable,
+    InstallDiscard,
+    Table,
+    Peer,
+    StoreDiscard,
+}
+
+const DATA_SLOTS: usize = 8;
+
+fn check_slots(shape: &InstallOnlyShape, ir: &FrontendIr) -> Result<(), &'static str> {
+    if ir.locals > DATA_SLOTS {
+        return Err("IR exceeds eight data slots");
+    }
+    if ir.locals != DATA_SLOTS || ir.local_bindings.len() != DATA_SLOTS {
+        return Err("IR data local inventory");
+    }
+    for (slot, binding) in shape.slots.iter().enumerate() {
+        let expected = match binding {
+            Some(id) => format!("$lua.binding.{id}"),
+            None if slot == Role::InstallDiscard as usize => "$lua.ignored".into(),
+            None if slot == Role::StoreDiscard as usize => "__userdata_store_result".into(),
+            None => return Err("IR data local role"),
+        };
+        if !ir
+            .local_bindings
+            .iter()
+            .any(|(name, physical)| name == &expected && *physical as usize == slot)
+        {
+            return Err("IR data local role");
+        }
+    }
+    Ok(())
+}
+
+struct SealedInstallRun {
+    source: Box<str>,
+    shape: InstallOnlyShape,
+    program: Arc<Program>,
+    sites: CertifiedSites,
+}
+
+fn issue(path: &Path, source: Box<str>) -> Result<SealedInstallRun, Box<dyn std::error::Error>> {
+    if path.extension().and_then(std::ffi::OsStr::to_str) != Some("lua") {
+        return Err("expected a single .lua source snapshot".into());
+    }
+    // catalog() returns clones of the same immutable catalog in discovery,
+    // lowering and here. Only the successful in-compiler seal emits IR.
+    let catalog = host_owner::catalog()?;
+    let plan = seal(&source, &catalog).map_err(|error| error.message)?;
+    let compiled = vm::compile_source_at_path_with_flavor_and_options(
+        path,
+        &source,
+        SourceFlavor::Lua,
+        CompileSourceFileOptions::new().with_source_plugin(&InstallPlugin),
+    )?;
+    let program = Arc::new(compiled.program.with_local_count(compiled.locals));
+    let sites = certify(&plan, &program)?;
+    let shape = InstallOnlyShape::from_plan(&plan)
+        .expect("checked seal")
+        .clone();
+    Ok(SealedInstallRun {
+        source,
+        shape,
+        program,
+        sites,
+    })
+}
+
+#[derive(Debug)]
+struct CertifiedSites {
+    root_ret: usize,
+    post_ret: usize,
+    child_end: usize,
+    first_child_call: usize,
+}
+
+fn certify(plan: &plan::PlannedUnit, program: &Program) -> Result<CertifiedSites, String> {
+    let shape = InstallOnlyShape::from_plan(plan).ok_or("missing install-only shape")?;
+    let imports = plan.project_imports().map_err(|error| error.to_string())?;
+    if imports.len() != program.imports.len()
+        || imports.len() != program.host_import_schemas().len()
+    {
+        return Err("ordered import inventory".into());
+    }
+    for (index, expected) in imports.iter().enumerate() {
+        let import = &program.imports[index];
+        if import.name != expected.name
+            || import.arity != expected.arity
+            || !matches!(
+                (&expected.return_type, import.return_type),
+                (vm::HostTypeSchema::Null, vm::ValueType::Null)
+                    | (vm::HostTypeSchema::Bool, vm::ValueType::Bool)
+                    | (vm::HostTypeSchema::Unknown, vm::ValueType::Unknown)
+            )
+            || program.host_import_schemas()[index].as_ref() != Some(&expected.schema)
+        {
+            return Err(format!("ordered import {index}"));
+        }
+    }
+    let import = |id| {
+        let target = &plan.call(id).ok_or("missing sealed call")?.target;
+        let index = imports
+            .iter()
+            .position(|import| import.name == target.name && import.schema == target.schema)
+            .ok_or("sealed call does not map to an import")?;
+        Ok::<_, &str>(Expected::Call(
+            u16::try_from(index).map_err(|_| "import index overflow")?,
+            imports[index].arity,
+        ))
+    };
+    let [caller, meta, install, table, peer, store, compare] = shape.calls.map(import);
+
+    let [binding] = program.root_callable_bindings.as_slice() else {
+        return Err("root callable binding inventory".into());
+    };
+    let [prototype] = program.callable_prototypes.as_slice() else {
+        return Err("child prototype inventory".into());
+    };
+    let [child] = program.script_functions.as_slice() else {
+        return Err("script function inventory".into());
+    };
+    let hidden = DATA_SLOTS as u8;
+    let entry = child.entry_ip as usize;
+    let end = child.end_ip as usize;
+    if !program.exported_callables.is_empty()
+        || binding.prototype_id != 0
+        || binding.local_slot != u16::from(hidden)
+        || program.local_count != DATA_SLOTS + 1
+    {
+        return Err("root callable metadata".into());
+    }
+    if prototype.kind != CallableKind::FunctionItem
+        || prototype.target != CallableTarget::ScriptFunction(0)
+        || prototype.arity != 1
+        || prototype.self_slot != Some(binding.local_slot)
+        || prototype.parameter_slots != [Role::Parameter as u16]
+        || prototype.frame_local_count != DATA_SLOTS + 1
+        || !prototype.capture_slots.is_empty()
+        || !prototype.capture_source_slots.is_empty()
+        || !prototype.capture_modes.is_empty()
+        || prototype.schema
+            != Some(TypeSchema::Callable {
+                params: vec![TypeSchema::Float],
+                result: Box::new(TypeSchema::Bytes),
+            })
+    {
+        return Err(format!("child frame metadata: {prototype:?}"));
+    }
+    if !(0 < entry && entry < end && end == program.code.len()) {
+        return Err("child code range".into());
+    }
+    let caller_id = binding_bits(shape, Role::Caller);
+    let peer_id = binding_bits(shape, Role::Peer);
+    use Expected::{Bytes, Call, Float, Load, Ret, Store};
+    use Role::{Caller, InstallDiscard, Lexical, Metatable, Parameter, Peer, StoreDiscard, Table};
+    let root = certify_frame(
+        program,
+        0..entry,
+        1 << hidden,
+        &[
+            Float(caller_id),
+            caller?,
+            Store(Caller as u8),
+            Load(hidden),
+            Store(Lexical as u8),
+            meta?,
+            Store(Metatable as u8),
+            Float(caller_id),
+            Load(Metatable as u8),
+            Load(Lexical as u8),
+            install?,
+            Store(InstallDiscard as u8),
+            Ret,
+        ],
+    )?;
+    let child = certify_frame(
+        program,
+        entry..end,
+        1 << Parameter as u8,
+        &[
+            table?,
+            Store(Table as u8),
+            Float(peer_id),
+            peer?,
+            Store(Peer as u8),
+            Load(Table as u8),
+            Float(1.0_f64.to_bits()),
+            Load(Parameter as u8),
+            store?,
+            Store(StoreDiscard as u8),
+            Load(Table as u8),
+            Float(1.0_f64.to_bits()),
+            Load(Parameter as u8),
+            compare?,
+            Call(0xFFA1, 1),
+            Bytes,
+            Ret,
+        ],
+    )?;
+    Ok(CertifiedSites {
+        root_ret: root.ret,
+        post_ret: entry,
+        child_end: end,
+        first_child_call: child.first_call,
+    })
+}
+
+fn binding_bits(shape: &InstallOnlyShape, role: Role) -> u64 {
+    (shape.slots[role as usize].expect("sealed binding role") as f64).to_bits()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Expected {
+    Load(u8),
+    Store(u8),
+    Call(u16, u8),
+    Float(u64),
+    Bytes,
+    Ret,
+}
+
+#[derive(Clone, Copy)]
+struct Insn<'a> {
+    op: OpCode,
+    args: &'a [u8],
+    next: usize,
+}
+
+impl<'a> Insn<'a> {
+    fn at(code: &'a [u8], ip: usize) -> Option<Self> {
+        let op = OpCode::try_from(*code.get(ip)?).ok()?;
+        let next = ip + 1 + op.operand_len();
+        Some(Self {
+            op,
+            args: code.get(ip + 1..next)?,
+            next,
+        })
+    }
+
+    fn constant(self, program: &Program) -> Option<&Value> {
+        (self.op == OpCode::Ldc).then_some(())?;
+        program
+            .constants
+            .get(u32::from_le_bytes(self.args.try_into().ok()?) as usize)
+    }
+
+    fn matches(self, op: Expected, program: &Program) -> bool {
+        match op {
+            Expected::Load(slot) => self.op == OpCode::Ldloc && self.args == [slot],
+            Expected::Store(slot) => self.op == OpCode::Stloc && self.args == [slot],
+            Expected::Call(id, arity) => {
+                let [lo, hi] = id.to_le_bytes();
+                self.op == OpCode::Call && self.args == [lo, hi, arity]
+            }
+            Expected::Float(bits) => {
+                matches!(self.constant(program), Some(Value::Float(value)) if value.to_bits() == bits)
+            }
+            Expected::Bytes => {
+                matches!(self.constant(program), Some(Value::Bytes(value)) if value.as_slice() == [1, 2, 2, 0, 0, 255])
+            }
+            Expected::Ret => self.op == OpCode::Ret,
+        }
+    }
+}
+
+struct FrameSites {
+    first_call: usize,
+    ret: usize,
+}
+
+fn certify_frame(
+    program: &Program,
+    range: std::ops::Range<usize>,
+    mut defined: u16,
+    expected: &[Expected],
+) -> Result<FrameSites, String> {
+    let code = &program.code[..range.end];
+    let mut ip = range.start;
+    let mut first_call = None;
+    let mut ret = None;
+    for (i, &step) in expected.iter().enumerate() {
+        loop {
+            let insn =
+                Insn::at(code, ip).ok_or_else(|| format!("decode at {ip}, expected {step:?}"))?;
+            if insn.matches(step, program) {
+                match step {
+                    Expected::Store(slot) => defined |= 1 << slot,
+                    Expected::Call(..) => {
+                        first_call.get_or_insert(ip);
+                    }
+                    Expected::Ret => ret = Some(ip),
+                    _ => {}
+                }
+                ip = insn.next;
+                break;
+            }
+            // Clearing is stack-neutral. A defined role can be nulled only
+            // once its remaining required uses in this frame are exhausted.
+            if matches!(insn.constant(program), Some(Value::Null))
+                && let Some(clear) = Insn::at(code, insn.next)
+                && clear.op == OpCode::Stloc
+                && let [slot] = clear.args
+                && *slot <= DATA_SLOTS as u8
+                && defined & (1 << slot) != 0
+                && !expected[i..]
+                    .iter()
+                    .any(|op| matches!(op, Expected::Load(read) if read == slot))
+            {
+                ip = clear.next;
+                continue;
+            }
+            return Err(format!(
+                "at {ip}: expected {step:?}, got {:?} {:?}",
+                insn.op, insn.args
+            ));
+        }
+    }
+    if ip != range.end {
+        return Err(format!("extra frame code at {ip}"));
+    }
+    Ok(FrameSites {
+        first_call: first_call.ok_or("missing first call")?,
+        ret: ret.ok_or("missing Ret")?,
+    })
+}
+
+enum RunState {
+    AwaitRootHalt,
+    Observed(host_owner::CloseRootGraph),
+    Spent,
+    Revoked,
+}
+
+struct CloseRun {
+    sealed: SealedInstallRun,
+    vm: Vm,
+    origin: host_owner::CloseRootOrigin,
+    state: RunState,
+}
+
+impl CloseRun {
+    fn new(sealed: SealedInstallRun) -> Result<Self, vm::VmError> {
+        let (vm, origin) = host_owner::CloseRootOrigin::bind(Arc::clone(&sealed.program))?;
+        if vm.ip() != 0 || !std::ptr::eq(vm.program(), sealed.program.as_ref()) {
+            return Err(vm::VmError::HostError(
+                "close permit original VM entry".into(),
+            ));
+        }
+        Ok(Self {
+            sealed,
+            vm,
+            origin,
+            state: RunState::AwaitRootHalt,
+        })
+    }
+
+    fn run_root(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        match self.state {
+            RunState::AwaitRootHalt => self.state = RunState::Revoked,
+            RunState::Observed(_) => {
+                self.state = RunState::Revoked;
+                return Err("close permit root already ran".into());
+            }
+            RunState::Spent | RunState::Revoked => return Err("close permit is terminal".into()),
+        }
+        // Moving out of Await before any work makes every early return terminal.
+        if !std::ptr::eq(self.vm.program(), self.sealed.program.as_ref()) || self.vm.ip() != 0 {
+            return Err("close permit original VM entry".into());
+        }
+        self.origin.check(&mut self.vm)?;
+        match host_owner::Collection::run_vm(&mut self.vm, None)? {
+            VmStatus::Halted => self.state = RunState::Observed(self.read_halt_graph()?),
+            status => return Err(format!("close permit expected root Halt, got {status:?}").into()),
+        }
+        Ok(())
+    }
+
+    fn read_halt_graph(
+        &mut self,
+    ) -> Result<host_owner::CloseRootGraph, Box<dyn std::error::Error>> {
+        if !std::ptr::eq(self.vm.program(), self.sealed.program.as_ref()) {
+            return Err("close permit original Program Arc".into());
+        }
+        if self.vm.ip() != self.sealed.sites.post_ret
+            || !self.vm.execution_frames().is_empty()
+            || !self.vm.stack().is_empty()
+        {
+            return Err("close permit certified root halt boundary".into());
+        }
+        // The live hidden slot was checked by the unchanged install adapter.
+        // Complete code certification and exclusive VM ownership connect that
+        // input to the raw closure at this Halt; the hidden slot may be gone.
+        Ok(self
+            .origin
+            .observe(&mut self.vm, binding_bits(&self.sealed.shape, Role::Caller))?)
+    }
+
+    fn take(&mut self) -> Result<(Arc<CallableValue>, Value), Box<dyn std::error::Error>> {
+        if !matches!(self.state, RunState::Observed(_)) {
+            return Err("close permit has no unspent observation".into());
+        }
+        let current = match self.read_halt_graph() {
+            Ok(graph) => graph,
+            Err(error) => {
+                self.state = RunState::Revoked;
+                return Err(error);
+            }
+        };
+        if !matches!(&self.state, RunState::Observed(original) if *original == current) {
+            self.state = RunState::Revoked;
+            return Err("close permit original installed graph changed".into());
+        }
+        let RunState::Observed(original) = std::mem::replace(&mut self.state, RunState::Spent)
+        else {
+            unreachable!("observed immediately before spending");
+        };
+        Ok(original.into_observation())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const INSTALL: &str =
+        include_str!("../../../tests/fixtures/luajit/strict-userdata/finalizer-install.lua");
+
+    #[test]
+    fn close_permit_real_root_halt_is_consumed_once() {
+        let mut run = fresh_run();
+        let hidden = run.sealed.program.root_callable_bindings[0].local_slot as usize;
+        let Value::Callable(issued) = &run.vm.locals()[hidden] else {
+            panic!("VM issuance")
+        };
+        let issued = Arc::downgrade(issued);
+        assert!(run.take().is_err());
+        run.run_root().unwrap();
+        let RunState::Observed(graph) = &run.state else {
+            panic!("missing Halt observation")
+        };
+        println!(
+            "root Ret={} post-Ret={} child end={} first child call={}; graph={graph:?}",
+            run.sealed.sites.root_ret,
+            run.sealed.sites.post_ret,
+            run.sealed.sites.child_end,
+            run.sealed.sites.first_child_call
+        );
+        let (callable, id) = run.take().unwrap();
+        assert!(std::ptr::eq(issued.as_ptr(), Arc::as_ptr(&callable)));
+        assert_eq!(callable.prototype_id, 0);
+        assert_eq!(id, Value::Float(0.0));
+        assert!(matches!(run.state, RunState::Spent));
+        assert!(run.take().is_err());
+        assert!(run.run_root().is_err());
+        assert!(matches!(run.state, RunState::Spent));
+        println!("original VM-issued Arc observed; one take; replay refused");
+    }
+
+    fn fresh_run() -> CloseRun {
+        CloseRun::new(issue(Path::new("finalizer-install.lua"), INSTALL.into()).unwrap()).unwrap()
+    }
+
+    fn ordinary(path: &Path, source: &str) -> Result<Program, SourcePathError> {
+        let compiled = vm::compile_source_at_path_with_flavor_and_options(
+            path,
+            source,
+            SourceFlavor::Lua,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )?;
+        Ok(compiled.program.with_local_count(compiled.locals))
+    }
+
+    #[test]
+    fn close_permit_snapshot_and_ordinary_strict_agree() {
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/luajit/strict-userdata/finalizer-install.lua"
+        ));
+        let copy = path.with_file_name("renamed-install.lua");
+        assert!(!copy.exists());
+        let (original, renamed) = std::thread::scope(|scope| {
+            let original = scope.spawn(|| issue(path, INSTALL.into()).unwrap());
+            let renamed = scope.spawn(|| issue(&copy, INSTALL.into()).unwrap());
+            (original.join().unwrap(), renamed.join().unwrap())
+        });
+        assert_eq!(&*original.source, INSTALL);
+        assert_eq!(&*renamed.source, INSTALL);
+        assert_eq!(original.shape, renamed.shape);
+        assert!(!Arc::ptr_eq(&original.program, &renamed.program));
+        for (path, sealed) in [(path, original), (copy.as_path(), renamed)] {
+            assert_eq!(
+                vm::encode_program(&sealed.program).unwrap(),
+                vm::encode_program(&ordinary(path, INSTALL).unwrap()).unwrap()
+            );
+        }
+
+        let complete =
+            include_str!("../../../tests/fixtures/luajit/strict-userdata/finalizer-complete.lua");
+        assert!(ordinary(path, complete).is_ok());
+        assert!(issue(path, complete.into()).is_err()); // Existing file still holds the install source.
+        assert!(issue(&path.with_extension("rss"), INSTALL.into()).is_err());
+        for (from, to) in [
+            ("newproxy(true)", "newproxy(false)"),
+            ("newproxy(false)", "newproxy(true)"),
+            ("getmetatable(u)", "getmetatable(check)"),
+            ("t[1] = proxy", "t[1] = other"),
+            ("rawequal(t[1], proxy)", "rawequal(t[2], proxy)"),
+            ("mt.__gc = check", "local alias = check\nmt.__gc = alias"),
+            ("\nreturn", "\nreturn u"),
+            (r#"error("\000\255", 0)"#, r#"error("\000\254", 0)"#),
+            (r#"error("\000\255", 0)"#, r#"error("\000\255", 1)"#),
+        ] {
+            let changed = INSTALL.replace(from, to);
+            assert_ne!(changed, INSTALL);
+            assert!(issue(path, changed.clone().into()).is_err(), "{to}");
+            let private = InstallPlugin.parse_source(&changed).unwrap_err();
+            let ordinary = pd_vm_compat_frontends::STRICT_LUA_PLUGIN
+                .parse_source(&changed)
+                .unwrap_err();
+            assert_eq!(
+                (private.message, private.span, private.line),
+                (ordinary.message, ordinary.span, ordinary.line)
+            );
+        }
+    }
+
+    #[test]
+    fn close_permit_cannot_import_another_program_or_vm() {
+        let mut run = fresh_run();
+        let bytes = vm::encode_program(&run.sealed.program).unwrap();
+        let different = Arc::new(vm::decode_program(&bytes).unwrap());
+        assert_eq!(vm::encode_program(&different).unwrap(), bytes);
+        let (vm, _) = host_owner::CloseRootOrigin::bind(different).unwrap();
+        run.vm = vm;
+        assert!(
+            run.run_root()
+                .unwrap_err()
+                .to_string()
+                .contains("original VM entry")
+        );
+        assert!(matches!(run.state, RunState::Revoked));
+
+        let mut run = fresh_run();
+        let (vm, _) = host_owner::CloseRootOrigin::bind(Arc::clone(&run.sealed.program)).unwrap();
+        run.vm = vm;
+        assert!(
+            run.run_root()
+                .unwrap_err()
+                .to_string()
+                .contains("original active arena")
+        );
+        assert_eq!(run.vm.ip(), 0);
+        assert!(run.take().is_err());
+    }
+
+    #[test]
+    fn close_permit_requires_the_current_real_root_halt() {
+        let mut run = fresh_run();
+        run.sealed.sites.post_ret = 0;
+        assert!(!run.vm.execution_frames().is_empty());
+        assert!(
+            run.read_halt_graph()
+                .unwrap_err()
+                .to_string()
+                .contains("root halt boundary")
+        );
+        assert!(
+            run.run_root()
+                .unwrap_err()
+                .to_string()
+                .contains("root halt boundary")
+        );
+        assert!(run.take().is_err());
+
+        let mut run = fresh_run();
+        assert_eq!(
+            host_owner::Collection::run_vm(&mut run.vm, None).unwrap(),
+            VmStatus::Halted
+        );
+        assert!(run.vm.execution_frames().is_empty());
+        assert!(run.take().is_err());
+        assert!(run.run_root().is_err());
+        assert!(matches!(run.state, RunState::Revoked));
+
+        let mut run = fresh_run();
+        run.run_root().unwrap();
+        assert!(
+            run.run_root()
+                .unwrap_err()
+                .to_string()
+                .contains("root already ran")
+        );
+        assert!(matches!(run.state, RunState::Revoked));
+        assert!(run.take().is_err());
+    }
+
+    #[test]
+    fn close_permit_revokes_on_reset_error_or_interrupt() {
+        let mut run = fresh_run();
+        run.run_root().unwrap();
+        run.vm.reset_for_reuse().unwrap();
+        assert!(
+            run.take()
+                .unwrap_err()
+                .to_string()
+                .contains("root halt boundary")
+        );
+        assert!(matches!(run.state, RunState::Revoked));
+
+        let mut run = fresh_run();
+        let hidden = run.sealed.program.root_callable_bindings[0].local_slot as u8;
+        // The actual adapter must reject an equal-shape but unissued input to
+        // this fixture. Invalidate the source slot so the live test faults.
+        run.vm.set_local(hidden, Value::Null).unwrap();
+        let error = run.run_root().unwrap_err();
+        assert!(error.to_string().contains("callable"), "{error}");
+        assert!(matches!(run.state, RunState::Revoked));
+        assert!(run.take().is_err());
+
+        for reason in [vm::VmYieldReason::Fuel, vm::VmYieldReason::Epoch] {
+            let mut run = fresh_run();
+            match reason {
+                vm::VmYieldReason::Fuel => {
+                    run.vm.set_fuel_check_interval(1).unwrap();
+                    run.vm.set_fuel(1);
+                }
+                vm::VmYieldReason::Epoch => {
+                    run.vm.set_epoch_check_interval(1).unwrap();
+                    run.vm.set_epoch_deadline(1).unwrap();
+                    run.vm.increment_epoch();
+                }
+                _ => unreachable!(),
+            }
+            assert!(run.run_root().unwrap_err().to_string().contains("Yielded"));
+            assert_eq!(run.vm.last_yield_reason(), Some(reason));
+            assert!(matches!(run.state, RunState::Revoked));
+            assert!(run.take().is_err());
+            assert!(run.run_root().is_err());
+        }
+    }
+
+    #[test]
+    fn close_permit_certifies_ordered_imports_and_complete_metadata() {
+        let source = INSTALL;
+        let catalog = host_owner::catalog().unwrap();
+        let plan = seal(source, &catalog).unwrap();
+        let sealed = issue(Path::new("metadata.lua"), source.into()).unwrap();
+        let program = &sealed.program;
+        let mut swapped = (**program).clone();
+        swapped.imports.swap(0, 1);
+        assert!(
+            certify(&plan, &swapped)
+                .unwrap_err()
+                .contains("ordered import 0")
+        );
+        let mut appended = (**program).clone();
+        appended.imports.push(appended.imports[0].clone());
+        assert_eq!(
+            certify(&plan, &appended).unwrap_err(),
+            "ordered import inventory"
+        );
+        let mut schema = program
+            .host_import_schemas()
+            .iter()
+            .cloned()
+            .map(Option::unwrap)
+            .collect::<Vec<_>>();
+        schema[0].params[0].schema = vm::HostTypeSchema::Unknown;
+        let changed = (**program)
+            .clone()
+            .with_host_import_schemas(schema)
+            .unwrap();
+        assert_eq!(certify(&plan, &changed).unwrap_err(), "ordered import 0");
+        let mut bad = (**program).clone();
+        bad.callable_prototypes[0].self_slot = Some(2);
+        assert!(
+            certify(&plan, &bad)
+                .unwrap_err()
+                .contains("child frame metadata")
+        );
+        let mut bad = (**program).clone();
+        bad.root_callable_bindings[0].local_slot = 1;
+        assert_eq!(certify(&plan, &bad).unwrap_err(), "root callable metadata");
+        let mut ir = emit::emit(&plan).unwrap();
+        ir.locals = 9;
+        assert_eq!(
+            check_slots(&sealed.shape, &ir),
+            Err("IR exceeds eight data slots")
+        );
+        ir.locals = 8;
+        ir.local_bindings.swap_remove(0);
+        assert_eq!(
+            check_slots(&sealed.shape, &ir),
+            Err("IR data local inventory")
+        );
+    }
+
+    #[test]
+    fn close_permit_certifies_every_instruction_and_only_dead_slot_clears() {
+        let catalog = host_owner::catalog().unwrap();
+        let plan = seal(INSTALL, &catalog).unwrap();
+        let sealed = issue(Path::new("instructions.lua"), INSTALL.into()).unwrap();
+        let program = &sealed.program;
+        let mut ip = 0;
+        let mut calls = Vec::new();
+        let mut stores = Vec::new();
+        while ip < program.code.len() {
+            let insn = Insn::at(&program.code, ip).unwrap();
+            if insn.op == OpCode::Call {
+                calls.push(ip);
+            }
+            if insn.op == OpCode::Stloc {
+                stores.push(ip);
+            }
+            ip = insn.next;
+        }
+        assert_eq!(calls.len(), 8);
+        let mut swapped = (**program).clone();
+        swapped.code[calls[1] + 1] = 4;
+        swapped.code[calls[2] + 1] = 1;
+        assert!(
+            certify(&plan, &swapped)
+                .unwrap_err()
+                .contains("expected Call")
+        );
+        let mut local_instead_of_float = (**program).clone();
+        let install_id_ip = calls[1] + 4 + 2; // CALL new_table then Stloc.
+        assert_eq!(program.code[install_id_ip], OpCode::Ldc as u8);
+        local_instead_of_float.code[install_id_ip..install_id_ip + 2]
+            .copy_from_slice(&[OpCode::Ldloc as u8, 0]);
+        assert!(
+            certify(&plan, &local_instead_of_float)
+                .unwrap_err()
+                .contains("expected Float")
+        );
+        let mut builtin = (**program).clone();
+        builtin.code[calls[7] + 1] ^= 1;
+        assert!(
+            certify(&plan, &builtin)
+                .unwrap_err()
+                .contains("expected Call(65441, 1)")
+        );
+        for at in stores {
+            let mut clobber = (**program).clone();
+            clobber.code[at + 1] = 9;
+            assert!(certify(&plan, &clobber).is_err(), "store at {at}");
+        }
+        for op in [OpCode::Ret, OpCode::Nop] {
+            let mut early = (**program).clone();
+            early.code[0] = op as u8;
+            assert!(
+                certify(&plan, &early)
+                    .unwrap_err()
+                    .contains("expected Float")
+            );
+        }
+        let mut trailing = (**program).clone();
+        trailing.code.push(OpCode::Nop as u8);
+        assert_eq!(certify(&plan, &trailing).unwrap_err(), "child code range");
+
+        // Insert a decoded, pure Null/store pair at controlled root positions.
+        // These static controls never enter a VM and use no decode cache.
+        let insert_clear = |at: usize, slot: u8| {
+            let mut control = (**program).clone();
+            let index = (control.constants.len() as u32).to_le_bytes();
+            control.constants.push(Value::Null);
+            let clear = [
+                OpCode::Ldc as u8,
+                index[0],
+                index[1],
+                index[2],
+                index[3],
+                OpCode::Stloc as u8,
+                slot,
+            ];
+            control.code.splice(at..at, clear.into_iter().chain(clear));
+            let delta = (clear.len() * 2) as u32;
+            control.script_functions[0].entry_ip += delta;
+            control.script_functions[0].end_ip += delta;
+            control
+        };
+        assert!(certify(&plan, &insert_clear(sealed.sites.root_ret, 4)).is_ok());
+        assert!(certify(&plan, &insert_clear(sealed.sites.root_ret, 1)).is_ok());
+        assert!(certify(&plan, &insert_clear(0, 0)).is_err());
+        assert!(certify(&plan, &insert_clear(0, 8)).is_err());
+        assert!(certify(&plan, &insert_clear(sealed.sites.root_ret, 2)).is_err());
+    }
+}

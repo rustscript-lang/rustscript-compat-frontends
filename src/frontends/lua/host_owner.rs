@@ -1325,6 +1325,126 @@ fn checked_userdata_local(
     Ok(token)
 }
 
+// The compiler harness holds the only permit runner. These helpers expose
+// neither a host adapter nor writable access to its installed graph.
+#[cfg(test)]
+pub(crate) struct CloseRootOrigin {
+    arena: u64,
+    heap: *const LuaHeap,
+}
+
+#[cfg(test)]
+impl CloseRootOrigin {
+    pub(crate) fn bind(program: Arc<vm::Program>) -> Result<(Vm, Self), VmError> {
+        let mut vm = Vm::new_shared_with_jit_config(
+            program,
+            vm::JitConfig {
+                enabled: false,
+                ..vm::JitConfig::default()
+            },
+        );
+        let mut registry = HostFunctionRegistry::empty();
+        register(&mut registry)?;
+        registry.bind_vm_cached(&mut vm)?;
+        install(&mut vm, Collection::Enabled)?;
+        let host = vm.host_context();
+        if !host.is_scope_active() || host.scope_state::<RuntimeState>().is_none() {
+            return Err(fault("close permit requires an active original owner"));
+        }
+        let origin = Self {
+            arena: host.execution_scope().resources().arena_id(),
+            heap: std::ptr::from_ref(checked_heap(&host)?),
+        };
+        Ok((vm, origin))
+    }
+
+    fn original_heap<'a>(&self, host: &'a HostContext<'_>) -> Result<&'a LuaHeap, VmError> {
+        if !host.is_scope_active()
+            || host.execution_scope().resources().arena_id() != self.arena
+            || host.scope_state::<RuntimeState>().is_none()
+        {
+            return Err(fault("close permit original active arena"));
+        }
+        let heap = checked_heap(host)?;
+        if !std::ptr::eq(heap, self.heap) {
+            return Err(fault("close permit original heap"));
+        }
+        Ok(heap)
+    }
+
+    pub(crate) fn check(&self, vm: &mut Vm) -> Result<(), VmError> {
+        self.original_heap(&vm.host_context()).map(|_| ())
+    }
+
+    pub(crate) fn observe(&self, vm: &mut Vm, bits: u64) -> Result<CloseRootGraph, VmError> {
+        let host = vm.host_context();
+        let heap = self.original_heap(&host)?;
+        let binding = Value::Float(f64::from_bits(bits));
+        let id = userdata_id(&binding)?;
+        let userdata = checked_userdata_local(&host, heap, &binding)?;
+        if !matches!(
+            heap.published_userdata_token(userdata),
+            Err(HeapError::StaleHandle)
+        ) {
+            return Err(fault("close permit expected bare userdata without token"));
+        }
+        let (metatable, closure, callable) =
+            heap::observe_installed_userdata_gc(heap, userdata).map_err(heap_fault)?;
+        let raw = heap.published_token(metatable).map_err(heap_fault)?;
+        let handle = ResourceHandle::from_raw(raw).map_err(|error| fault(error.to_string()))?;
+        let token = host
+            .borrow_resource_with_key::<heap::LuaTableResource>(
+                handle,
+                &heap::LuaTableResource::key(),
+            )
+            .map_err(|error| fault(format!("close permit metatable token: {error}")))?;
+        if token.get().table() != metatable {
+            return Err(fault("close permit token payload"));
+        }
+        Ok(CloseRootGraph {
+            bits,
+            id,
+            userdata,
+            metatable,
+            closure,
+            raw,
+            callable,
+        })
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct CloseRootGraph {
+    bits: u64,
+    id: u32,
+    userdata: UserdataRef,
+    metatable: TableRef,
+    closure: heap::ClosureRef,
+    raw: u64,
+    callable: Arc<CallableValue>,
+}
+
+#[cfg(test)]
+impl PartialEq for CloseRootGraph {
+    fn eq(&self, other: &Self) -> bool {
+        self.bits == other.bits
+            && self.id == other.id
+            && self.userdata == other.userdata
+            && self.metatable == other.metatable
+            && self.closure == other.closure
+            && self.raw == other.raw
+            && Arc::ptr_eq(&self.callable, &other.callable)
+    }
+}
+
+#[cfg(test)]
+impl CloseRootGraph {
+    pub(crate) fn into_observation(self) -> (Arc<CallableValue>, Value) {
+        (self.callable, Value::Float(f64::from_bits(self.bits)))
+    }
+}
+
 fn install_userdata_gc(
     vm: &mut Vm,
     id: &Value,

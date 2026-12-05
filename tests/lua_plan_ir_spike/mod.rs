@@ -24,6 +24,9 @@ mod plan;
 #[path = "../../src/frontends/lua/resolve.rs"]
 mod resolve;
 
+#[path = "../../src/frontends/lua/close_permit.rs"]
+mod close_permit;
+
 mod catalogs;
 mod production;
 

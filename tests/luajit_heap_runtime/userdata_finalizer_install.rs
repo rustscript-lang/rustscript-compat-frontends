@@ -289,17 +289,23 @@ fn userdata_finalizer_install_graph_retains_lexical_arc() {
     for (program, installs) in [(program, true), (omitted, false)] {
         let program = vm::decode_program(&vm::encode_program(&program).unwrap()).unwrap();
         vm::validate_program(&program, 0).unwrap();
-        let mut registry = HostFunctionRegistry::empty();
-        // This harness links the production owner source with its read-only test accessors.
-        host_owner::register(&mut registry).unwrap();
-        let mut vm = Vm::new_with_jit_config(
-            program,
-            JitConfig {
-                enabled: false,
-                ..JitConfig::default()
-            },
-        );
-        registry.bind_vm_cached(&mut vm).unwrap();
+        let (mut vm, origin) = if installs {
+            let (mut vm, origin) = host_owner::CloseRootOrigin::bind(Arc::new(program)).unwrap();
+            origin.check(&mut vm).unwrap();
+            (vm, Some(origin))
+        } else {
+            let mut registry = HostFunctionRegistry::empty();
+            host_owner::register(&mut registry).unwrap();
+            let mut vm = Vm::new_with_jit_config(
+                program,
+                JitConfig {
+                    enabled: false,
+                    ..JitConfig::default()
+                },
+            );
+            registry.bind_vm_cached(&mut vm).unwrap();
+            (vm, None)
+        };
         vm.set_fuel_check_interval(1).unwrap();
         vm.set_fuel(1);
         for _ in 0..128 {
@@ -352,8 +358,81 @@ fn userdata_finalizer_install_graph_retains_lexical_arc() {
             "the executed omission must fail the graph identity proof"
         );
         vm.recharge_fuel(32).unwrap();
-        assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+        assert_eq!(
+            host_owner::Collection::run_vm(&mut vm, None).unwrap(),
+            VmStatus::Halted
+        );
         assert!(vm.stack().is_empty());
+        if let Some(origin) = origin {
+            let bits = 0.0_f64.to_bits();
+            let original = origin.observe(&mut vm, bits).unwrap();
+            let duplicate = origin.observe(&mut vm, bits).unwrap();
+            assert_eq!(original, duplicate);
+            let (observed, id) = duplicate.into_observation();
+            assert!(Arc::ptr_eq(&observed, &lexical));
+            assert_eq!(id, Value::Float(0.0));
+
+            // Independently challenge the Halt-side checker on the real heap.
+            // Neither control can issue a permit or run any guest operation.
+            let mut host = vm.host_context();
+            let raw = heap::with_heap(&mut host, |heap| heap.published_token(metatable)).unwrap();
+            let (different_table, wrong_raw) = heap::publish_table(&mut host).unwrap();
+            assert_ne!(metatable, different_table);
+            heap::with_heap(&mut host, |heap| {
+                heap.unbind_token(metatable)?;
+                heap.bind_token(metatable, wrong_raw as u64)
+            })
+            .unwrap();
+            assert!(
+                origin
+                    .observe(&mut vm, bits)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("token payload")
+            );
+            let mut host = vm.host_context();
+            heap::with_heap(&mut host, |heap| {
+                heap.unbind_token(metatable)?;
+                heap.bind_token(metatable, raw)
+            })
+            .unwrap();
+            assert_eq!(origin.observe(&mut vm, bits).unwrap(), original);
+
+            let mut host = vm.host_context();
+            heap::with_heap(&mut host, |heap| {
+                let userdata = heap.alloc_userdata()?;
+                heap.install_userdata_gc(userdata, different_table, Arc::clone(&lexical))?;
+                let replacement = heap.named_closure_edge(different_table, "__gc")?;
+                heap.set_named_closure(metatable, "__gc", replacement)
+            })
+            .unwrap();
+            assert_ne!(
+                origin.observe(&mut vm, bits).unwrap(),
+                original,
+                "a replacement closure carrying the same Arc is not the original edge"
+            );
+            assert!(
+                origin
+                    .observe(&mut vm, 79.0_f64.to_bits())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("missing userdata local")
+            );
+
+            vm.host_context()
+                .close_resource::<heap::LuaTableResource>(
+                    vm::ResourceHandle::from_raw(raw).unwrap(),
+                    vm::ResourceCloseReason::Requested,
+                )
+                .unwrap();
+            assert!(
+                origin
+                    .observe(&mut vm, bits)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("metatable token")
+            );
+        }
         println!(
             "installs={installs}; graph identity={identity}; depth=0; Halt stack=[]; metatable={metatable:?}"
         );

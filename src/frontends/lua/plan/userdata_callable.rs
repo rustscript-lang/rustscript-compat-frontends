@@ -36,6 +36,8 @@ pub(crate) struct NormalResult {
 
 #[derive(Debug)]
 pub(crate) struct FinalizerInstall {
+    #[cfg(test)]
+    install_only: Option<InstallOnlyShape>,
     pub run_control: Option<ExprPlan>,
     pub setup: BlockPlan,
     pub metatable: BindingId,
@@ -225,7 +227,9 @@ pub(super) fn seal<'a>(
             "one userdata initializer, callable and terminal invocation or finalizer installation",
         )),
     };
-    seal_callable(
+    #[cfg(test)]
+    let install_only = install.is_some();
+    let plan = seal_callable(
         host,
         CallableRoot {
             init,
@@ -236,7 +240,133 @@ pub(super) fn seal<'a>(
             handoff: None,
             shared_table: None,
         },
-    )
+    )?;
+    #[cfg(test)]
+    let mut plan = plan;
+    #[cfg(test)]
+    if install_only {
+        let shape = InstallOnlyShape::project(&plan);
+        if let Some(CallablePlan::UserdataFinalizer(_, _, install)) = &mut plan.callable {
+            install.install_only = shape;
+        }
+    }
+    Ok(plan)
+}
+
+/// Only the completed, top-level five-statement seal can produce this projection.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstallOnlyShape {
+    // LocalIrBuilder declaration order, not resolver BindingId order. None is
+    // an emitter-owned discard local. The hidden callable is a Core local.
+    pub slots: [Option<BindingId>; 8],
+    // Instruction order; these IDs resolve through the independent import list.
+    pub calls: [HostCallId; 7],
+}
+
+#[cfg(test)]
+impl InstallOnlyShape {
+    pub(crate) fn from_plan(plan: &PlannedUnit) -> Option<&Self> {
+        match plan.callable()? {
+            CallablePlan::UserdataFinalizer(_, _, install) => install.install_only.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn project(plan: &PlannedUnit) -> Option<Self> {
+        let CallablePlan::UserdataFinalizer(
+            child,
+            CallableResult::ErrBytes { payload, len, .. },
+            install,
+        ) = plan.callable()?
+        else {
+            return None;
+        };
+        let [
+            PlanStmt::Local {
+                binding: caller,
+                value:
+                    ExprPlan::AllocUserdataLocal {
+                        with_metatable: true,
+                        finalizable: false,
+                        alloc: caller_alloc,
+                        ..
+                    },
+                ..
+            },
+        ] = plan.chunk.stmts.as_slice()
+        else {
+            return None;
+        };
+        let [
+            PlanStmt::Local {
+                binding: meta,
+                value: ExprPlan::Table {
+                    alloc: meta_alloc, ..
+                },
+                ..
+            },
+        ] = install.setup.stmts.as_slice()
+        else {
+            return None;
+        };
+        let [
+            PlanStmt::Local {
+                binding: table,
+                value:
+                    ExprPlan::Table {
+                        alloc: table_alloc, ..
+                    },
+                ..
+            },
+            PlanStmt::Local {
+                binding: peer,
+                value:
+                    ExprPlan::AllocUserdataLocal {
+                        with_metatable: false,
+                        finalizable: false,
+                        alloc: peer_alloc,
+                        ..
+                    },
+                ..
+            },
+        ] = child.child_setup.stmts.as_slice()
+        else {
+            return None;
+        };
+        if *caller != child.caller
+            || *meta != install.metatable
+            || *table != child.table
+            || caller == peer
+            || child.key != 1.0
+            || *len != 2
+            || payload != &[0, 255]
+            || !matches!(child.stored, UserdataOperand::UserdataParam(id) if id == child.param)
+        {
+            return None;
+        }
+        Some(Self {
+            slots: [
+                Some(*caller),
+                Some(child.binding),
+                Some(child.param),
+                Some(*meta),
+                None,
+                Some(*table),
+                Some(*peer),
+                None,
+            ],
+            calls: [
+                *caller_alloc,
+                *meta_alloc,
+                install.write,
+                *table_alloc,
+                *peer_alloc,
+                child.store,
+                child.compare,
+            ],
+        })
+    }
 }
 
 pub(super) fn seal_publication<'a>(
@@ -1749,6 +1879,8 @@ fn finalizer_install(
     // The common root terminal instruction accounts for the non-returning write.
     let write = host.compiler_call(CompilerOp::InstallUserdataGc, *write_span)?;
     Ok(FinalizerInstall {
+        #[cfg(test)]
+        install_only: None,
         run_control: None,
         setup: BlockPlan {
             span,
