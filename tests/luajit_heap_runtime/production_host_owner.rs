@@ -6877,7 +6877,7 @@ fn advance_to_fuel_ip(vm: &mut Vm, target: usize) {
     run_to_fuel_ip(vm, target);
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct StepSnapshot {
     tail: Option<SavedTailState>,
     stats: HeapStats,
@@ -6924,7 +6924,57 @@ fn production_aot_step_weak_value_reclamation() {
     run_weak_value_scan_meter(WeakStepLane::Aot, &mut frozen_vmbc);
 }
 
+#[test]
+fn production_aot_step_weak_value_reclamation_sparse() {
+    assert_wide_weak_step_parity("sparse");
+}
+
+#[test]
+fn production_aot_step_weak_value_reclamation_more_live() {
+    assert_wide_weak_step_parity("more_live");
+}
+
+fn assert_wide_weak_step_parity(case: &str) {
+    let mut frozen_vmbc = None;
+    let interpreter = run_selected_weak_step(
+        WeakStepLane::InterpreterControl,
+        &mut frozen_vmbc,
+        Some(case),
+    );
+    assert_eq!(interpreter.len(), 8, "{case}: interpreter windows");
+    let aot = run_selected_weak_step(WeakStepLane::Aot, &mut frozen_vmbc, Some(case));
+    assert_eq!(aot.len(), 8, "{case}: AOT windows");
+    for (interpreted, native) in interpreter.iter().zip(&aot) {
+        assert_eq!(
+            interpreted, native,
+            "{case}: {} call {}",
+            interpreted.stage, interpreted.ordinal
+        );
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct WeakStepObservation {
+    stage: &'static str,
+    ordinal: usize,
+    ip: usize,
+    next: usize,
+    done: bool,
+    drained_before: bool,
+    drained_after: bool,
+    before: StepSnapshot,
+    after: StepSnapshot,
+}
+
 fn run_weak_value_scan_meter(lane: WeakStepLane, frozen_vmbc: &mut Option<Vec<u8>>) {
+    run_selected_weak_step(lane, frozen_vmbc, None);
+}
+
+fn run_selected_weak_step(
+    lane: WeakStepLane,
+    frozen_vmbc: &mut Option<Vec<u8>>,
+    selected_case: Option<&str>,
+) -> Vec<WeakStepObservation> {
     use std::collections::BTreeMap;
     use std::fmt::Write as _;
 
@@ -7027,6 +7077,7 @@ fn run_weak_value_scan_meter(lane: WeakStepLane, frozen_vmbc: &mut Option<Vec<u8
         ip: usize,
         next: usize,
         before: &StepSnapshot,
+        location: &str,
     ) -> bool {
         if lane == WeakStepLane::Legacy {
             return step_to_adjacent(vm, ip, next, before);
@@ -7035,9 +7086,9 @@ fn run_weak_value_scan_meter(lane: WeakStepLane, frozen_vmbc: &mut Option<Vec<u8
         assert_eq!(vm.jit_native_exec_count(), 0);
         if lane == WeakStepLane::Aot {
             vm.compile_aot()
-                .expect("compile compact step VMBC on the pinned Core");
+                .expect("compile step VMBC on the pinned Core");
             let info = vm.dump_aot_info();
-            println!("weak_step_aot_dispatch ip={ip} next={next}\n{info}");
+            println!("weak_step_aot_dispatch ip={ip} next={next}{location}\n{info}");
             assert!(info.lines().any(|line| line.trim() == "lowering=ssa"));
             let checkpoints = vm.aot_resume_ips().expect("AOT resume checkpoints");
             assert!(checkpoints.contains(&ip) && checkpoints.contains(&next));
@@ -7062,9 +7113,17 @@ fn run_weak_value_scan_meter(lane: WeakStepLane, frozen_vmbc: &mut Option<Vec<u8
         };
         let entries = vm.aot_exec_count().checked_sub(entries_before).unwrap();
         let calls = call_hits(vm).checked_sub(calls_before).unwrap();
-        assert_eq!(vm.jit_native_exec_count(), 0);
+        let jit_execs = vm.jit_native_exec_count();
+        assert_eq!(jit_execs, 0);
+        let wide_details = if location.is_empty() {
+            String::new()
+        } else {
+            let fuel = vm.get_fuel();
+            assert_eq!(fuel, Some(0));
+            format!("{location} fuel={fuel:?} jit_execs={jit_execs}")
+        };
         println!(
-            "weak_step_route lane={lane:?} ip={ip} next={next} done={done} aot_entries={entries} native_call_hits={calls}"
+            "weak_step_route lane={lane:?} ip={ip} next={next} done={done} aot_entries={entries} native_call_hits={calls}{wide_details}"
         );
         let route = require_aot_step_route(entries, calls);
         match lane {
@@ -7137,6 +7196,7 @@ fn run_weak_value_scan_meter(lane: WeakStepLane, frozen_vmbc: &mut Option<Vec<u8
     // Each row freezes independently derived admission and scan expectations.
     // Meter regressions here include clearing before admission, re-marking on
     // tail continuation, and counting weak publication as cycle completion.
+    let mut observations = Vec::new();
     for (case, slots, live, edges, bound, low, high, roots_cursor, nodes, heads, sweep_edges) in [
         (
             "compact", 8u8, 4u32, 3u32, 127u64, 120u64, 130u64, 2usize, 25u64, 8u64, 3u64,
@@ -7144,9 +7204,14 @@ fn run_weak_value_scan_meter(lane: WeakStepLane, frozen_vmbc: &mut Option<Vec<u8
         ("sparse", 32, 4, 3, 463, 460, 470, 6, 97, 32, 3),
         ("more_live", 32, 6, 5, 465, 460, 470, 4, 97, 32, 5),
     ] {
-        if lane != WeakStepLane::Legacy && case != "compact" {
+        if lane != WeakStepLane::Legacy && case != selected_case.unwrap_or("compact") {
             continue;
         }
+        let lane_label = if selected_case.is_some() {
+            format!(" lane={lane:?}")
+        } else {
+            String::new()
+        };
         if lane != WeakStepLane::Legacy {
             println!("weak_step_replay lane={lane:?} case={case}");
         }
@@ -7168,13 +7233,13 @@ fn run_weak_value_scan_meter(lane: WeakStepLane, frozen_vmbc: &mut Option<Vec<u8
             code.table_edge(2, Value::string("first"), 3);
             code.table_edge(3, Value::string("second"), 4);
         }
-        // The compact control has a seed, two mark calls, low, high, and
-        // two tail calls. No unused sites in the AOT proof program.
-        const COMPACT_CALLS: usize = 7;
+        // Freeze the post-seed counts from the Legacy observations: each
+        // graph also has one low and one high call. No spare native sites.
+        let (mark_calls, tail_calls) = if case == "compact" { (2, 2) } else { (5, 1) };
         let call_count = if lane == WeakStepLane::Legacy {
             CALLS
         } else {
-            COMPACT_CALLS
+            1 + mark_calls + 2 + tail_calls
         };
         for ordinal in 0..call_count {
             code.step(Value::Float(0.0), &[]);
@@ -7197,7 +7262,11 @@ fn run_weak_value_scan_meter(lane: WeakStepLane, frozen_vmbc: &mut Option<Vec<u8
                     "native and interpreter must use identical VMBC"
                 );
             } else {
-                println!("weak_step_vmbc bytes={bytes:02x?}");
+                if selected_case.is_some() {
+                    println!("weak_step_vmbc case={case}{lane_label} bytes={bytes:02x?}");
+                } else {
+                    println!("weak_step_vmbc bytes={bytes:02x?}");
+                }
                 *frozen_vmbc = Some(bytes.clone());
             }
             vm::vmbc::decode_program(&bytes).expect("decode the exact fixture to execute")
@@ -7237,7 +7306,7 @@ fn run_weak_value_scan_meter(lane: WeakStepLane, frozen_vmbc: &mut Option<Vec<u8
                 (sentinel.name.as_str(), sentinel.arity, sentinel.return_type),
                 (NAMES[usize::from(COUNT)], 0, ValueType::Float)
             );
-            assert_eq!(sentinels.len(), COMPACT_CALLS - 1);
+            assert_eq!(sentinels.len(), call_count - 1);
             vm.set_jit_native_bridge_stats_enabled(true);
         }
         let seed_ip = ips[0];
@@ -7378,13 +7447,18 @@ fn run_weak_value_scan_meter(lane: WeakStepLane, frozen_vmbc: &mut Option<Vec<u8
             assert_eq!(before.record.lim(), limit);
             // Print the exact entry before dispatch so a failed window has a locator.
             println!(
-                "weak_step_entry case={case} stage={stage} call={ordinal} ip={ip} next={next} budget={limit}"
+                "weak_step_entry case={case}{lane_label} stage={stage} call={ordinal} ip={ip} next={next} budget={limit}"
             );
-            let done = sample_window(vm, lane, ip, next, &before);
+            let location = if selected_case.is_some() {
+                format!(" case={case} stage={stage} call={ordinal}")
+            } else {
+                String::new()
+            };
+            let done = sample_window(vm, lane, ip, next, &before, &location);
             let (after, drained) = observe(vm, frame, w);
             let after_ip = vm.ip();
             println!(
-                "weak_step_raw case={case} stage={stage} call={ordinal} before={before:?} after={after:?}"
+                "weak_step_raw case={case}{lane_label} stage={stage} call={ordinal} before={before:?} after={after:?}"
             );
             let done_count = groups.entry(stage).or_default();
             done_count.0 += 1;
@@ -7438,10 +7512,23 @@ fn run_weak_value_scan_meter(lane: WeakStepLane, frozen_vmbc: &mut Option<Vec<u8
                 )
             };
             println!(
-                "weak_step_sample case={case} stage={stage} call={ordinal} before_ip={ip} after_ip={after_ip} budget={limit} done={done} before_drained={was_drained} after_drained={drained} before={} after={}{deltas}",
+                "weak_step_sample case={case}{lane_label} stage={stage} call={ordinal} before_ip={ip} after_ip={after_ip} budget={limit} done={done} before_drained={was_drained} after_drained={drained} before={} after={}{deltas}",
                 state(&before),
                 state(&after)
             );
+            if selected_case.is_some() {
+                observations.push(WeakStepObservation {
+                    stage,
+                    ordinal,
+                    ip,
+                    next: after_ip,
+                    done,
+                    drained_before: was_drained,
+                    drained_after: drained,
+                    before,
+                    after,
+                });
+            }
             (done, before, after, drained)
         };
 
@@ -7611,8 +7698,8 @@ fn run_weak_value_scan_meter(lane: WeakStepLane, frozen_vmbc: &mut Option<Vec<u8
         assert_eq!(groups["high"], (1, 0));
         assert_eq!(groups.values().map(|(_, done)| done).sum::<usize>(), 1);
         if lane != WeakStepLane::Legacy {
-            assert_eq!(groups["mark"], (2, 0));
-            assert_eq!(groups["tail"], (2, 1));
+            assert_eq!(groups["mark"], (mark_calls, 0));
+            assert_eq!(groups["tail"], (tail_calls, 1));
             assert!(sites.next().is_none());
             let completed = step_snapshot(&mut vm);
             vm.clear_fuel();
@@ -7622,11 +7709,12 @@ fn run_weak_value_scan_meter(lane: WeakStepLane, frozen_vmbc: &mut Option<Vec<u8
         }
         for ((stage, field), (max, total)) in totals {
             println!(
-                "weak_step_summary case={case} stage={stage} calls={} field={field} max={max} total={total}",
+                "weak_step_summary case={case}{lane_label} stage={stage} calls={} field={field} max={max} total={total}",
                 groups[stage].0
             );
         }
     }
+    observations
 }
 
 fn finalizer_bracket_open(vm: &mut Vm) -> bool {
