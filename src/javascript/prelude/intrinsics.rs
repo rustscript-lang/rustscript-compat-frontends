@@ -1319,6 +1319,12 @@ pub(crate) fn boolean_prototype_root(lower: &Lowerer<'_>) -> i64 {
     number_prototype_root(lower) + 1
 }
 
+// The String carrier publishes the existing prototype even when only a
+// primitive `.constructor` read selects the minimal carrier.
+fn string_constructor_installed(lower: &Lowerer<'_>) -> bool {
+    lower.string_namespace_used.get() || lower.primitive_constructor_read.get()
+}
+
 pub(crate) fn bootstrap_request_cells(lower: &Lowerer<'_>) -> u64 {
     bootstrap_request_cells_with_function_api(
         lower,
@@ -1344,6 +1350,7 @@ pub(crate) fn bootstrap_request_cells_with_function_api(
         lower.string_match_used.get(),
     ) + bootstrap_function_api_request_cells(function_names_used, function_to_string_used)
         + bootstrap_function_prototype_request_cells(lower.function_prototype_used.get())
+        + layout::ROW_CELLS as u64 * u64::from(string_constructor_installed(lower))
         + bootstrap_primitive_carrier_request_cells(
             lower.primitive_constructor_read.get(),
             lower.number_namespace_used.get(),
@@ -1745,6 +1752,7 @@ pub(crate) fn append(
     let function_names = lower.function_name_used.get() || lower.function_to_string_used.get();
     let function_to_string = lower.function_to_string_used.get();
     let function_prototype = lower.function_prototype_used.get();
+    let string_constructor = string_constructor_installed(lower);
     // Intrinsic reads never allocate. The pointer is a raw frame base with
     // exact bottom-frame topology, not a second tracing root.
     {
@@ -2941,6 +2949,10 @@ pub(crate) fn append(
         // general String/Number/Boolean prototype surface, so the mutable
         // Object.prototype overrides are never exposed through a primitive
         // receiver. A missing name therefore stays Undefined.
+        let string_method_rows = 18
+            + i64::from(e.lower.string_replace_all_used.get())
+            + i64::from(e.lower.string_search_used.get())
+            + i64::from(e.lower.string_match_used.get());
         for (i, entry) in [
             string_prototype_root(e.lower),
             number_prototype_root(e.lower),
@@ -2962,18 +2974,12 @@ pub(crate) fn append(
             // carrier condition includes `primitive_constructor_read`.
             let primitive_carrier = e.lower.primitive_constructor_read.get();
             let rows = match i {
+                // Append `length` after the existing method and optional
+                // `constructor` rows, without renumbering either.
                 0 => {
-                     // String prototype rows: the eighteen fixed rows plus
-                    // every selected gated row, in installation order
-                    // `replaceAll`, `search`, `match`, plus the gated
-                    // `constructor` row.
-                    18 + i64::from(e.lower.string_replace_all_used.get())
-                        + i64::from(e.lower.string_search_used.get())
-                        + i64::from(e.lower.string_match_used.get())
-                        + i64::from(
-                            function_prototype
-                                && (e.lower.string_namespace_used.get() || primitive_carrier),
-                        )
+                    string_method_rows
+                        + i64::from(function_prototype && string_constructor)
+                        + i64::from(string_constructor)
                 }
                 1 => {
                     1 + i64::from(e.lower.number_to_string_used.get())
@@ -4039,7 +4045,7 @@ pub(crate) fn append(
         // when the source spells `String`, or the minimal two-row carrier a
         // `.constructor` read needs, rooted in the stage frame while the
         // private String prototype's back-link row is published.
-        if e.lower.string_namespace_used.get() || primitive_carrier {
+        if string_constructor {
             let full = e.lower.string_namespace_used.get();
             let rows = if full { STRING_NAMESPACE_ROWS } else { 2 };
             let namespace = e.boxed()?;
@@ -4124,20 +4130,25 @@ pub(crate) fn append(
             // `String.prototype.constructor === String` on the private String
             // prototype, again reusing the fixed `constructor` key String.
             if function_prototype {
-                let constructor_row = 18
-                    + i64::from(e.lower.string_replace_all_used.get())
-                    + i64::from(e.lower.string_search_used.get())
-                    + i64::from(e.lower.string_match_used.get());
                 trusted_data(
                     &mut e,
                     var(objects[5]),
-                    constructor_row,
+                    string_method_rows,
                     var(constructor),
                     var(namespace),
                     (true, true, true),
                     &mut body,
                 )?;
             }
+            trusted_data(
+                &mut e,
+                var(objects[5]),
+                string_method_rows + i64::from(function_prototype),
+                var(length_key),
+                value::number(E::Float(0.0)),
+                (false, false, false),
+                &mut body,
+            )?;
             // The String carrier owns its bootstrap `prototype` row exactly
             // like Number: it is an ordinary enumerable, writable and
             // configurable row, never a lazily materialized accessor answer.
@@ -5670,7 +5681,8 @@ mod budget_tests {
     /// (47 cells / 2 nodes) and the three back-link rows cost the same 21
     /// cells; the extra 81 cells / 3 nodes are the minimal two-row carriers,
     /// and at this node count their three nodes open one more directory page.
-    /// A source that never reads `constructor` keeps the exact 3874 manifest.
+    /// The carrier also exposes the String prototype's 7-cell `length` row.
+    /// The ordinary non-selecting control keeps the exact 3874 manifest.
     #[test]
     fn primitive_constructor_read_budget_and_gating() {
         let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
@@ -5722,7 +5734,7 @@ mod budget_tests {
         assert_eq!(rows, 21);
         assert_eq!(
             constructor_read.0 - none.0,
-            accessor + carriers + rows + layout::DIR_PAGE_CELLS as u64
+            accessor + carriers + rows + 7 + layout::DIR_PAGE_CELLS as u64
         );
         assert_eq!(constructor_read.1 - none.1, 2 + 3);
         // Naming one carrier drops that class's minimal node and keeps the
@@ -5737,6 +5749,7 @@ mod budget_tests {
                 + bootstrap_primitive_carrier_request_cells(true, true, false)
                 + BOOLEAN_FUNCTION_CELLS
                 + rows
+                + 7
         );
         // No new permanent root: the carriers live in the private prototypes'
         // back-link rows, so the root frame keeps its eleven entries.
@@ -5985,14 +5998,14 @@ mod budget_tests {
         );
         assert_eq!(none, (3874, 126));
         assert_eq!(number, (4702, 141));
-        assert_eq!(text, (4446, 131));
+        assert_eq!(text, (4453, 131));
         // Naming `toString` also buys the Function-prototype name accessor and
         // the `toString` row: 60 feature cells, three feature nodes and the
         // 3-cell private empty-String root entry.
         assert_eq!(row, (4476, 133));
         assert_eq!(number_row, (4853, 148));
-        assert_eq!(string_row, (4597, 138));
-        assert_eq!(all, (4974, 153));
+        assert_eq!(string_row, (4604, 138));
+        assert_eq!(all, (4981, 153));
         let range_charge = RANGE_ERROR_EXTRA_CELLS + layout::FRAME_CELLS_PER_ENTRY as u64;
         let function_api = bootstrap_function_api_request_cells(true, true);
         let name_empty_root = layout::FRAME_CELLS_PER_ENTRY as u64;
@@ -6007,7 +6020,7 @@ mod budget_tests {
         // through the `Number`/`String` carriers before this feature existed:
         // naming `toString` adds only the 60-cell Function-prototype share,
         // its three nodes and the 3-cell private empty-String root entry.
-        assert_eq!(all.0 - 4911, 60 + name_empty_root);
+        assert_eq!(all.0 - 4918, 60 + name_empty_root);
         assert_eq!(all.1 - 150, 3);
         eprintln!(
             "NUMBER_TO_STRING_EMIT capacity={base_capacity}->{selected_capacity} row_entry={} kind={} rows={}->{} code300={base_code300}->{selected_code300}",
@@ -6117,6 +6130,8 @@ mod budget_tests {
         let nodes = bootstrap_node_count(false, true, false, false, false) - bootstrap_node_count(false, false, false, false, false);
         let root_cells = layout::FRAME_CELLS_PER_ENTRY as u64;
         // Carrier 4 rows = 41, two one-row methods = 40, keys 18+19, one root = 3.
+        // This partial manifest excludes the public prototype's length row;
+        // bootstrap_request_cells_with_function_api separately charges it.
         assert_eq!((base_cells, selected_cells - base_cells, nodes, root_cells), (2989, 121, 5, 3));
         eprintln!(
             "STRING_NS_BUDGET roots=1 property_rows=3 function_nodes=3 key_nodes=2 cells_delta={} nodes_delta={nodes} carrier_code=312 fromCharCode=310 fromCodePoint=311 root_cells={root_cells}",
@@ -6954,6 +6969,133 @@ mod function_name_budget_tests {
         super::intrinsic_budget()
     }
 
+    #[test]
+    fn string_prototype_length_manifest_gating() {
+        let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
+        let context = vm::SourceFrontendContext {
+            source_id: 0,
+            original_path: None,
+            phase: vm::ParsePhase::Standalone,
+            host_api_catalog: Some(&catalog),
+            imports: &[],
+        };
+        for (source, prior_cells, nodes, roots, method_rows, length_rows) in [
+            ("var o={};", 3874, 126, 11, 18, 0),
+            (r#"var o={}; "ab".length;"#, 3874, 126, 11, 18, 0),
+            (r#"var o={}; "ab".charAt(1);"#, 3874, 126, 11, 18, 0),
+            ("String;", 4446, 131, 12, 18, 1),
+            ("String.prototype;", 4500, 133, 12, 19, 1),
+            (
+                "function read(){var c=('ab').constructor;var k='prototype';return c[k];}read();",
+                4474,
+                131,
+                11,
+                19,
+                1,
+            ),
+        ] {
+            let ir =
+                vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, source, &context)
+                    .unwrap_or_else(|error| panic!("{source}: {error:?}"));
+            assert_eq!(
+                intrinsic_budget(),
+                (prior_cells + 7 * length_rows, nodes),
+                "{source}"
+            );
+            let helper = |name| ir.functions.iter().find(|f| f.name == name).unwrap().index;
+            let enter = helper(layout::ROOT_ENTER_HELPER);
+            let allocate = helper(ALLOC_NAME);
+            let body = &ir.function_impls[&helper(BOOTSTRAP_NAME)].body_stmts;
+            let (permanent, capacity) = body
+                .iter()
+                .find_map(|stmt| match stmt {
+                    S::Assign {
+                        index,
+                        expr: E::Call(id, _, args, _, _),
+                        ..
+                    } if *id == enter => {
+                        let E::Int(capacity) = args[1] else {
+                            panic!("nonconstant root capacity")
+                        };
+                        Some((*index, capacity))
+                    }
+                    _ => None,
+                })
+                .expect("permanent root frame");
+            assert_eq!(capacity, roots, "{source}");
+            // None of these lanes selects Math, numeric globals, or URI,
+            // so the String prototype follows the packed Array root at 5.
+            // Match the permanent entry, not the row count: Array's
+            // separate method table can be larger than the String prototype.
+            let string_entry = 6;
+            let rows = body
+                .iter()
+                .filter_map(|stmt| match stmt {
+                    S::Assign {
+                        expr: E::Call(id, _, args, _, _),
+                        ..
+                    } if *id == allocate => match args.as_slice() {
+                        [
+                            _,
+                            E::Int(kind),
+                            _,
+                            E::Int(rows),
+                            _,
+                            _,
+                            _,
+                            E::Var(frame),
+                            E::Int(entry),
+                            _,
+                        ] if *kind == layout::KIND_OBJECT
+                            && *frame == permanent
+                            && *entry == string_entry =>
+                        {
+                            Some(*rows)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rows, [method_rows + length_rows as i64], "{source}");
+        }
+    }
+
+    #[test]
+    fn string_prototype_length_selected_quota_edge() {
+        use crate::javascript::lowerer::realm_budget_witness;
+
+        let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
+        let context = vm::SourceFrontendContext {
+            source_id: 0,
+            original_path: None,
+            phase: vm::ParsePhase::Standalone,
+            host_api_catalog: Some(&catalog),
+            imports: &[],
+        };
+        let lower = |last: &str, count: usize| {
+            let entries = std::iter::repeat_n("o", count - 1)
+                .chain(std::iter::once(last))
+                .collect::<Vec<_>>()
+                .join(",");
+            let source = format!("var o={{}};[{entries}];");
+            vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, &source, &context)
+        };
+        lower("o", 7704).expect("unchanged default tagged Array edge");
+        assert_eq!(realm_budget_witness(), (65535, false));
+        // Both identifiers take the tagged/rooted path. The direct String
+        // carrier costs 572 bootstrap cells before this change; its row adds 7.
+        // 65535 + 572 + 7 - (7704 - 7631) * 8 = 65530.
+        lower("String", 7631).expect("last admitted String-selected tagged Array");
+        assert_eq!(realm_budget_witness(), (65530, false));
+        let error = lower("String", 7632).expect_err("one more tagged element exceeds budget");
+        assert!(
+            format!("{error:?}").contains("65536 cell budget"),
+            "{error:?}"
+        );
+        assert_eq!(realm_budget_witness(), (65538, true));
+    }
+
     /// `.prototype` is one static member-name gate: one 7-cell get/set
     /// accessor row on `Function.prototype` plus two 20-cell one-row function
     /// nodes. It adds no permanent root entry, no key String and no directory
@@ -7139,6 +7281,8 @@ mod function_name_budget_tests {
         let source_fn = parse("function f(){};f.prototype;");
         let number = parse("Number;");
         let number_prototype = parse("Number.prototype;");
+        let string = parse("String;");
+        let string_prototype = parse("String.prototype;");
         let array = parse("Array.isArray();");
         let array_prototype = parse("Array.prototype;");
         let boolean = parse("Boolean;");
@@ -7155,6 +7299,13 @@ mod function_name_budget_tests {
         for (name, base_source, probe_source, base_ir, probe_ir) in [
             ("source_fn", "function f(){};f();", "function f(){};f.prototype;", &base, &source_fn),
             ("number", "Number;", "Number.prototype;", &number, &number_prototype),
+            (
+                "string",
+                "String;",
+                "String.prototype;",
+                &string,
+                &string_prototype,
+            ),
             ("array", "Array.isArray();", "Array.prototype;", &array, &array_prototype),
             ("boolean", "Boolean;", "Boolean.prototype;", &boolean, &boolean_prototype),
         ] {

@@ -162,6 +162,195 @@ fn oracle(source: &str, expected: serde_json::Value) {
 }
 
 #[test]
+fn string_prototype_length_reads_positive_zero() {
+    boxed("String.prototype.length;", 3, 0.0, false);
+}
+
+#[test]
+fn string_prototype_length_sloppy_descriptor() {
+    boxed(
+        r#"var p = String.prototype;
+           var own = p.hasOwnProperty('length');
+           var keys = Object.keys(p);
+           var listed = false;
+           for (var i = 0; i < keys.length; i++) {
+               if (keys[i] === 'length') listed = true;
+           }
+           p.length = 7;
+           var after = p.length;
+           var deleted = delete p.length;
+           var finalValue = p.length;
+           own && !listed && after === 0 && 1 / after === 1 / 0 && deleted === false
+               && p.hasOwnProperty('length') && finalValue === 0 && 1 / finalValue === 1 / 0;"#,
+        2,
+        0.0,
+        true,
+    );
+}
+
+#[test]
+fn string_prototype_length_strict_write_delete() {
+    boxed(
+        r#"'use strict';
+           var p = String.prototype;
+           var write = false;
+           var drop = false;
+           try { p.length = 7; } catch (e) { write = e.name === 'TypeError'; }
+           var after = p.length;
+           try { delete p.length; } catch (e) { drop = e.name === 'TypeError'; }
+           var finalValue = p.length;
+           write && after === 0 && 1 / after === 1 / 0 && drop && p.hasOwnProperty('length')
+               && finalValue === 0 && 1 / finalValue === 1 / 0;"#,
+        2,
+        0.0,
+        true,
+    );
+}
+
+#[test]
+fn string_prototype_length_via_primitive_constructor_computed_keys() {
+    boxed(
+        r#"function readPrototype(){
+               var ctor=('ab').constructor;
+               var key='prototype';
+               return ctor[key];
+           }
+           var p=readPrototype();
+           var key='length';
+           typeof p==='object' && p!==null && p.hasOwnProperty('charAt')
+               && p.hasOwnProperty(key) && p[key]===0 && 1/p[key]===1/0;"#,
+        2,
+        0.0,
+        true,
+    );
+}
+
+const STRING_PROTOTYPE_LENGTH_GC_ID: &str = "string-prototype-length-gc";
+
+struct StringPrototypeLengthGcObserver;
+
+impl vm::SourcePlugin for StringPrototypeLengthGcObserver {
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        let mut descriptor =
+            vm::SourcePlugin::descriptor(&pd_vm_compat_frontends::JAVASCRIPT_ES5_PLUGIN);
+        descriptor.id = vm::FrontendId::new(STRING_PROTOTYPE_LENGTH_GC_ID);
+        descriptor
+    }
+
+    fn parse_source(
+        &self,
+        source: &str,
+        context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<vm::FrontendIr, vm::ParseError> {
+        use vm::{Expr as E, Stmt as S, TypeSchema as T};
+        let mut ir = vm::SourcePlugin::parse_source(
+            &pd_vm_compat_frontends::JAVASCRIPT_ES5_PLUGIN,
+            source,
+            context,
+        )?;
+        let bootstrap = helper(&ir, "__compat_es5_intrinsic_bootstrap");
+        let observe = helper(&ir, "__compat_es5_heap_observe");
+        let collect = helper(&ir, "__compat_es5_heap_collect");
+        let sites = ir
+            .stmts
+            .iter()
+            .enumerate()
+            .filter_map(|(at, stmt)| match stmt {
+                S::Let {
+                    declared_schema: Some(T::Null),
+                    expr: E::Call(id, _, args, _, _),
+                    ..
+                } if *id == bootstrap => {
+                    let [E::Var(carrier)] = args.as_slice() else {
+                        panic!("typed bootstrap carrier")
+                    };
+                    Some((at, *carrier))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [(at, carrier)] = sites.as_slice() else {
+            panic!("exactly one typed bootstrap call: {sites:?}")
+        };
+        let before = u16::try_from(ir.locals).unwrap();
+        let ack = before.checked_add(1).unwrap();
+        ir.locals += 2;
+        // Selector 5 is the completed collection count. At this point the
+        // bootstrap stage frame is gone and guest code has not read the row.
+        let count = || call(observe, vec![E::Var(*carrier), E::Int(5), E::Int(0)]);
+        ir.stmts.splice(
+            at + 1..at + 1,
+            [
+                S::Let {
+                    index: before,
+                    declared_schema: Some(T::Int),
+                    expr: count(),
+                    line: 1,
+                },
+                S::Let {
+                    index: ack,
+                    declared_schema: Some(T::Int),
+                    expr: call(collect, vec![E::Var(*carrier)]),
+                    line: 1,
+                },
+                check(eq(count(), plus(E::Var(before), E::Int(1)))),
+            ],
+        );
+        Ok(ir)
+    }
+}
+
+#[test]
+fn string_prototype_length_survives_collection() {
+    std::thread::Builder::new()
+        .stack_size(33_554_432)
+        .spawn(|| {
+            let source = "var p=String.prototype; p.hasOwnProperty('length') ? p.length : 1;";
+            let mut machine = probe_vm(
+                source,
+                &StringPrototypeLengthGcObserver,
+                STRING_PROTOTYPE_LENGTH_GC_ID,
+            );
+            assert_eq!(machine.run().unwrap(), vm::VmStatus::Halted);
+            print_probe_fuel(&machine, PROBE_FUEL);
+            assert_eq!(
+                (machine.aot_exec_count(), machine.jit_native_exec_count()),
+                (0, 0)
+            );
+            let result = machine.stack().last().expect("post-collection completion");
+            let vm::Value::Map(map) = result else {
+                panic!("full box: {result:?}")
+            };
+            assert_eq!(map.len(), 5);
+            assert_eq!(map.get(&vm::Value::string("tag")), Some(&vm::Value::Int(3)));
+            let Some(vm::Value::Float(length)) = map.get(&vm::Value::string("number")) else {
+                panic!("post-collection Number payload: {map:?}")
+            };
+            assert_eq!(
+                length.to_bits(),
+                0.0_f64.to_bits(),
+                "post-collection own length"
+            );
+            assert_eq!(
+                map.get(&vm::Value::string("ref_slot")),
+                Some(&vm::Value::Int(0))
+            );
+            assert_eq!(
+                map.get(&vm::Value::string("generation")),
+                Some(&vm::Value::Int(0))
+            );
+            assert_eq!(
+                map.get(&vm::Value::string("flag")),
+                Some(&vm::Value::Bool(false))
+            );
+            reset(&mut machine);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn string_length115_empty_public() {
     boxed("\"\".length;", 3, 0.0, false);
 }
