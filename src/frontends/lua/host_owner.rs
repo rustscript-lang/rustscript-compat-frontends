@@ -955,6 +955,67 @@ struct Adapter {
     op: Op,
 }
 
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct CloseChildNewTableFault {
+    pub(crate) program: Arc<vm::Program>,
+    pub(crate) post_call_ip: usize,
+    pub(crate) frame: vm::vm::VmExecutionFrameSnapshot,
+    pub(crate) parameter_slot: usize,
+    pub(crate) self_slot: usize,
+    pub(crate) caller_bits: u64,
+    pub(crate) issued: std::sync::Weak<CallableValue>,
+    pub(crate) hit: bool,
+}
+
+#[cfg(test)]
+impl CloseChildNewTableFault {
+    pub(crate) const MESSAGE: &str = "close child test fault before new_table commit";
+
+    fn matches(&self, vm: &Vm) -> bool {
+        if self.hit
+            || !std::ptr::eq(vm.program(), self.program.as_ref())
+            || vm.ip() != self.post_call_ip
+            || vm.call_depth() != 2
+            || vm.execution_frames() != std::slice::from_ref(&self.frame)
+            || self.frame.continuation != vm::vm::VmFrameContinuation::ReturnToHost
+            || vm.stack().len() != self.frame.operand_stack_base
+        {
+            return false;
+        }
+        let Some(locals) = vm.locals().get(self.frame.local_base..) else {
+            return false;
+        };
+        locals.len() == self.frame.local_count
+            && matches!(locals.get(self.parameter_slot), Some(Value::Float(value)) if value.to_bits() == self.caller_bits)
+            && matches!(locals.get(self.self_slot), Some(Value::Callable(this)) if std::ptr::eq(Arc::as_ptr(this), self.issued.as_ptr()))
+    }
+
+    fn hit_in(vm: &mut Vm) -> bool {
+        // Snapshot only an armed scope's marker; the VM and its scope
+        // cannot be borrowed together through Core's mutable scope accessor.
+        let expected = vm.execution_scope().scope_state::<Self>().cloned();
+        let Some(expected) = expected else {
+            return false;
+        };
+        if !expected.matches(vm) {
+            return false;
+        }
+        let mut host = vm.host_context();
+        if !host
+            .scope_state::<LuaHeap>()
+            .is_some_and(LuaHeap::scheduler_finalizer_open)
+        {
+            return false;
+        }
+        let Some(fault) = host.scope_state_mut::<Self>() else {
+            return false;
+        };
+        fault.hit = true;
+        true
+    }
+}
+
 impl HostOwnedFunction for Adapter {
     fn call(&mut self, call: &mut OwnedHostCall<'_>) -> Result<CallOutcome, VmError> {
         let args = call.args().to_vec();
@@ -977,6 +1038,11 @@ impl HostOwnedFunction for Adapter {
             return Ok(CallOutcome::Return(CallReturn::one(Value::string(result))));
         }
         let vm = call.vm();
+        #[cfg(test)]
+        if matches!(self.op, Op::NewTable) && args.is_empty() && CloseChildNewTableFault::hit_in(vm)
+        {
+            return Err(fault(CloseChildNewTableFault::MESSAGE));
+        }
         if let (Op::ReadPendingTable, [owner, Value::Float(key)]) = (self.op, args.as_slice()) {
             let value = read_pending_table(vm, owner, *key)?;
             return Ok(CallOutcome::Return(CallReturn::one(value)));

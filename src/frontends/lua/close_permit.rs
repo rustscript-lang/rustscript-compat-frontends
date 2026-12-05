@@ -2624,4 +2624,719 @@ mod tests {
         );
         Ok(Some(bytes))
     }
+
+    use vm::VmError;
+
+    #[test]
+    fn close_permit_original_child_invoke_returns_guest_error_bytes_and_restores_scheduler() {
+        check_atomic_child(AtomicExit::GuestBytes);
+    }
+
+    #[test]
+    fn close_permit_original_child_invoke_propagates_host_fault_and_restores_scheduler() {
+        check_atomic_child(AtomicExit::HostError);
+        drive_scheduler_child(fresh_run(), SchedulerLane::StagedHostError)
+            .unwrap_or_else(|error| panic!("staged HostError: {error}"));
+    }
+
+    #[test]
+    fn close_permit_original_child_invoke_fuel_exits_restore_scheduler() {
+        check_atomic_child(AtomicExit::FuelEntry);
+        check_atomic_child(AtomicExit::FuelYield);
+    }
+
+    #[test]
+    fn close_permit_original_child_invoke_epoch_entry_error_restores_scheduler() {
+        check_atomic_child(AtomicExit::EpochEntry);
+    }
+
+    #[test]
+    fn close_permit_original_child_staged_yields_keep_bracket_until_halt() {
+        drive_scheduler_child(fresh_run(), SchedulerLane::StagedHalt)
+            .unwrap_or_else(|error| panic!("staged Fuel/Epoch/Halt: {error}"));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum AtomicExit {
+        GuestBytes,
+        HostError,
+        FuelEntry,
+        FuelYield,
+        EpochEntry,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SchedulerLane {
+        Atomic(AtomicExit),
+        StagedHostError,
+        StagedHalt,
+    }
+
+    fn check_atomic_child(exit: AtomicExit) {
+        drive_scheduler_child(fresh_run(), SchedulerLane::Atomic(exit))
+            .unwrap_or_else(|error| panic!("atomic {exit:?}: {error}"));
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SchedulerRecord {
+        state: heap::SchedulerState,
+        release: (u64, bool),
+        bracket_open: bool,
+        due: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SchedulerChildSample {
+        scheduler: SchedulerRecord,
+        stats: heap::HeapStats,
+        resources: usize,
+        scan: (u64, u64, u64),
+    }
+
+    impl SchedulerChildSample {
+        fn read(run: &mut CloseRun) -> ChildResult<Self> {
+            run.check_child_vm()?;
+            run.origin.check(&mut run.vm)?;
+            let mut host = run.vm.host_context();
+            require([
+                (
+                    "no pending or published finalizer",
+                    heap::pending_finalizer_count(&mut host).map_err(child_heap_error)? == 0
+                        && heap::pending_finalizer_published_count(&mut host)
+                            .map_err(child_heap_error)?
+                            == 0,
+                ),
+                (
+                    "no host operations",
+                    host.execution_scope().operations().is_empty(),
+                ),
+            ])?;
+            let heap = installed_heap(&host)?;
+            require([("no saved sweep tail", !heap.has_sweep_tail())])?;
+            let scan = heap.scan_meter();
+            Ok(Self {
+                scheduler: SchedulerRecord {
+                    state: heap.scheduler_state(),
+                    release: heap.scheduler_release_accounting(),
+                    bracket_open: heap.scheduler_finalizer_open(),
+                    due: heap.scheduler_due(),
+                },
+                stats: heap.stats(),
+                resources: host.resource_count(),
+                scan: (
+                    scan.mark_passes,
+                    scan.pending_finalizer_scan_slots,
+                    scan.pending_finalizers_selected,
+                ),
+            })
+        }
+
+        fn check_no_collection(&self, after: &Self) -> ChildResult<()> {
+            require([(
+                "no collection, mark, or finalizer selection during callback",
+                self.stats.collections == after.stats.collections && self.scan == after.scan,
+            )])?;
+            Ok(())
+        }
+    }
+
+    struct SchedulerChild {
+        child: ChildFrame,
+        cuts: ChildCuts,
+        bases: EntryBases,
+        graph: ChildGraph,
+        peer_bits: u64,
+        issued: std::sync::Weak<CallableValue>,
+    }
+
+    impl SchedulerChild {
+        fn prepare(run: &mut CloseRun) -> ChildResult<(Self, Arc<CallableValue>, Value)> {
+            let [binding] = run.sealed.program.root_callable_bindings.as_slice() else {
+                return Err("scheduler child: expected one issuance".into());
+            };
+            let Some(Value::Callable(issued)) = run.vm.locals().get(binding.local_slot as usize)
+            else {
+                return Err("scheduler child: missing pre-root issuance".into());
+            };
+            let issued = Arc::downgrade(issued);
+            run.run_root()?;
+            run.require_unspent_child_permit()?;
+            let halt = run.read_halt_graph()?;
+            require([(
+                "original observed Halt graph",
+                matches!(&run.state, RunState::Observed(graph) if *graph == halt),
+            )])?;
+            let (original, parameter) = run.take()?;
+            let child = ChildFrame::certified(&run.sealed.program)?;
+            let cuts = ChildCuts::from_certified(&run.sealed.program, &run.sealed.sites, &child)?;
+            let bits = binding_bits(&run.sealed.shape, Role::Caller);
+            let peer_bits = binding_bits(&run.sealed.shape, Role::Peer);
+            let bases = EntryBases::read(&run.vm);
+            require([
+                (
+                    "one spent permit holds the original Arc and Float",
+                    matches!(run.state, RunState::Spent)
+                        && std::ptr::eq(issued.as_ptr(), Arc::as_ptr(&original))
+                        && original.prototype_id == child.prototype_id
+                        && matches!(parameter, Value::Float(value) if value.to_bits() == bits),
+                ),
+                (
+                    "Peer absent at root Halt",
+                    binding_ref(&mut run.vm, peer_bits).is_none(),
+                ),
+            ])?;
+            Self::check_core_exit(run, bases)?;
+            let caller = binding_ref(&mut run.vm, bits).ok_or("missing original Caller binding")?;
+            let (mt, closure, installed) = with_child_heap(&mut run.vm, |heap| {
+                heap::observe_installed_userdata_gc(heap, caller)
+            })?;
+            let metatable = OpenTable::read(&mut run.vm, mt)?;
+            require([
+                (
+                    "original installed closure and metatable token",
+                    Arc::ptr_eq(&installed, &original)
+                        && metatable.token == halt.metatable_handle()?,
+                ),
+                (
+                    "no original Lua roots or selected Caller",
+                    with_child_heap(&mut run.vm, |heap| {
+                        Ok(heap.current_frame().is_none()
+                            && heap.finalizer_flags(caller)? == (false, false))
+                    })?,
+                ),
+            ])?;
+            let graph = ChildGraph {
+                halt,
+                caller,
+                metatable,
+                closure,
+                bits,
+            };
+            println!(
+                "original root Halt and single permit take; original Program/arena/heap and Arc; Caller bits={bits:#x}; entry={}, new_table={:?}, Ret={}, end={}",
+                child.entry_ip, cuts.table, cuts.ret, cuts.end
+            );
+            Ok((
+                Self {
+                    child,
+                    cuts,
+                    bases,
+                    graph,
+                    peer_bits,
+                    issued,
+                },
+                original,
+                parameter,
+            ))
+        }
+
+        fn check_core_exit(run: &mut CloseRun, bases: EntryBases) -> ChildResult<()> {
+            require([
+                (
+                    "Core returned to root frame/stack/local bases",
+                    run.vm.call_depth() == 0
+                        && run.vm.execution_frames().is_empty()
+                        && EntryBases::read(&run.vm) == bases,
+                ),
+                (
+                    "Core result slot empty",
+                    run.vm.take_callable_result().is_none(),
+                ),
+            ])?;
+            Ok(())
+        }
+
+        fn check_root(&self, run: &mut CloseRun, frame: RootFrameId) -> ChildResult<()> {
+            require([(
+                "one current root slot contains the original Caller",
+                with_child_heap(&mut run.vm, |heap| {
+                    let stats = heap.stats();
+                    Ok(heap.current_frame() == Some(frame)
+                        && (stats.root_slots, stats.live_roots) == (1, 1)
+                        && heap.rooted_userdata(frame, 0)? == Some(self.graph.caller))
+                })?,
+            )])?;
+            self.graph.check(run)
+        }
+
+        fn check_effects(
+            &self,
+            run: &mut CloseRun,
+            before: &SchedulerChildSample,
+            after: &SchedulerChildSample,
+            completed: bool,
+        ) -> ChildResult<()> {
+            before.check_no_collection(after)?;
+            self.graph.check(run)?;
+            if !completed {
+                require([
+                    (
+                        "no child allocation or store committed",
+                        before.stats == after.stats && before.resources == after.resources,
+                    ),
+                    (
+                        "no Peer binding committed",
+                        binding_ref(&mut run.vm, self.peer_bits).is_none(),
+                    ),
+                ])?;
+                return Ok(());
+            }
+            let peer = binding_ref(&mut run.vm, self.peer_bits).ok_or("missing allocated Peer")?;
+            let table = with_child_heap(&mut run.vm, |heap| {
+                heap.require_userdata(peer)?;
+                let table = heap
+                    .live_table_refs()
+                    .into_iter()
+                    .find(|table| *table != self.graph.metatable.table);
+                Ok((
+                    table,
+                    heap.userdata_metatable(peer)?.is_none()
+                        && heap.finalizer_flags(peer)? == (false, false)
+                        && heap.published_userdata_token(peer).is_err(),
+                ))
+            })?;
+            let (Some(table), true) = table else {
+                return Err("missing actual child table or bare Peer".into());
+            };
+            let table = OpenTable::read(&mut run.vm, table)?;
+            require([
+                ("actual Ret end IP", run.vm.ip() == self.cuts.end),
+                (
+                    "two live allocations, one resource and one edge",
+                    after.stats.live_nodes == before.stats.live_nodes + 2
+                        && after.resources == before.resources + 1
+                        && after.stats.live_edges == before.stats.live_edges + 1,
+                ),
+                (
+                    "fresh Peer and table token; actual table[1] is the original Caller",
+                    peer != self.graph.caller
+                        && table.token != self.graph.metatable.token
+                        && with_child_heap(&mut run.vm, |heap| {
+                            heap.number_userdata(table.table, 1.0)
+                        })? == Some(self.graph.caller),
+                ),
+            ])?;
+            Ok(())
+        }
+
+        fn arm_fault(&self, run: &mut CloseRun) -> ChildResult<()> {
+            let fault = host_owner::CloseChildNewTableFault {
+                program: Arc::clone(&run.sealed.program),
+                post_call_ip: self.cuts.table.next,
+                frame: VmExecutionFrameSnapshot {
+                    continuation: vm::vm::VmFrameContinuation::ReturnToHost,
+                    operand_stack_base: self.bases.stack,
+                    local_base: self.bases.locals,
+                    local_count: self.child.local_count,
+                    prototype_id: Some(self.child.prototype_id),
+                },
+                parameter_slot: self.child.parameter_slot,
+                self_slot: self.child.self_slot,
+                caller_bits: self.graph.bits,
+                issued: self.issued.clone(),
+                hit: false,
+            };
+            let mut host = run.vm.host_context();
+            require([(
+                "unarmed original scope",
+                host.scope_state::<host_owner::CloseChildNewTableFault>()
+                    .is_none(),
+            )])?;
+            host.scope_state_or_insert_with(|| fault)?;
+            Ok(())
+        }
+
+        fn check_fault(run: &mut CloseRun, expected: Option<bool>) -> ChildResult<()> {
+            let actual = run
+                .vm
+                .host_context()
+                .scope_state::<host_owner::CloseChildNewTableFault>()
+                .map(|fault| fault.hit);
+            println!("first new_table one-shot fault: hit={actual:?}");
+            require([("actual fault presence and hit", actual == expected)])?;
+            Ok(())
+        }
+    }
+
+    fn combine_child_cleanup<T>(
+        outcome: ChildResult<T>,
+        context: &str,
+        cleanup: ChildResult<()>,
+    ) -> ChildResult<T> {
+        match (outcome, cleanup) {
+            (outcome, Ok(())) => outcome,
+            (Ok(_), Err(cleanup)) => Err(format!("{context}: {cleanup}").into()),
+            (Err(outcome), Err(cleanup)) => Err(format!("{outcome}; {context}: {cleanup}").into()),
+        }
+    }
+
+    fn drive_scheduler_child(mut run: CloseRun, lane: SchedulerLane) -> ChildResult<()> {
+        let (child, original, parameter) = SchedulerChild::prepare(&mut run)?;
+        let baseline = SchedulerChildSample::read(&mut run)?;
+        require([(
+            "root Halt has only the original installed graph",
+            (
+                baseline.stats.live_nodes,
+                baseline.stats.root_slots,
+                baseline.stats.live_roots,
+                baseline.resources,
+            ) == (3, 0, 0, 1),
+        )])?;
+        let frame = with_child_heap(&mut run.vm, |heap| heap.enter_roots(1))?;
+        let mut needs_leave = false;
+        let outcome = (|| {
+            with_child_heap(&mut run.vm, |heap| {
+                heap.write_userdata_root(frame, 0, child.graph.caller)?;
+                heap.scheduler_set_pause(155);
+                heap.scheduler_set_stepmul(33);
+                heap.scheduler_restart(0);
+                Ok(())
+            })?;
+            child.check_root(&mut run, frame)?;
+            let outer = SchedulerChildSample::read(&mut run)?;
+            require([(
+                "outer scheduler is nondefault, due, running, and unbracketed",
+                outer.scheduler.state.pause == 155
+                    && outer.scheduler.state.stepmul == 33
+                    && !outer.scheduler.state.stopped()
+                    && outer.scheduler.due
+                    && !outer.scheduler.bracket_open
+                    && !outer.scheduler.release.1,
+            )])?;
+            host_owner::enter_finalizer_callback(&mut run.vm.host_context())?;
+            needs_leave = true;
+            let entered = SchedulerChildSample::read(&mut run)?;
+            let mut stopped = outer.scheduler.state;
+            stopped.threshold = heap::LJ_MAX_MEM;
+            require([(
+                "enter changes only threshold, bracket and due",
+                entered.scheduler
+                    == SchedulerRecord {
+                        state: stopped,
+                        release: outer.scheduler.release,
+                        bracket_open: true,
+                        due: false,
+                    },
+            )])?;
+            println!(
+                "{lane:?} S_outer={:?}; S_entered={:?}",
+                outer.scheduler, entered.scheduler
+            );
+
+            match lane {
+                SchedulerLane::Atomic(exit) => {
+                    let config = configure_atomic(&mut run, &child.cuts, exit)?;
+                    if matches!(exit, AtomicExit::HostError) {
+                        child.arm_fault(&mut run)?;
+                    }
+                    let raw = run
+                        .vm
+                        .invoke_callable(Value::Callable(original), &[parameter]);
+                    let raw_sample = SchedulerChildSample::read(&mut run);
+                    let core_exit = SchedulerChild::check_core_exit(&mut run, child.bases);
+                    let leave = host_owner::leave_finalizer_callback(&mut run.vm.host_context());
+                    needs_leave = false; // Exactly one explicit restoration attempt after invoke.
+                    let clean = SchedulerChildSample::read(&mut run);
+                    println!(
+                        "{exit:?} raw={raw:?}; S_raw={:?}; leave={leave:?}; S_clean={:?}",
+                        raw_sample.as_ref().map(|sample| &sample.scheduler),
+                        clean.as_ref().map(|sample| &sample.scheduler)
+                    );
+                    let outcome = (|| {
+                        check_atomic_result(&raw, exit, config)?;
+                        core_exit?;
+                        let raw_sample = raw_sample?;
+                        require([(
+                            "raw invoke preserves the entered bracket",
+                            raw_sample.scheduler == entered.scheduler,
+                        )])?;
+                        let clean = clean?;
+                        require([(
+                            "atomic scheduler restore after real invoke (S_clean == S_outer)",
+                            clean.scheduler == outer.scheduler,
+                        )])?;
+                        child.check_effects(
+                            &mut run,
+                            &outer,
+                            &raw_sample,
+                            matches!(exit, AtomicExit::GuestBytes),
+                        )?;
+                        SchedulerChild::check_fault(
+                            &mut run,
+                            matches!(exit, AtomicExit::HostError).then_some(true),
+                        )
+                    })();
+                    combine_child_cleanup(
+                        outcome,
+                        "atomic explicit leave",
+                        leave.map_err(Into::into),
+                    )?;
+                }
+                SchedulerLane::StagedHostError | SchedulerLane::StagedHalt => {
+                    let staged = StagedSchedulerChild {
+                        child: &child,
+                        outer: &outer,
+                        entered: &entered,
+                    };
+                    staged.drive(
+                        &mut run,
+                        original,
+                        parameter,
+                        matches!(lane, SchedulerLane::StagedHostError),
+                    )?;
+                }
+            }
+            child.check_root(&mut run, frame)
+        })();
+
+        // Only faulted setup or staged failures can leave an open bracket here.
+        // The sampled outcome is kept even if this fallback successfully cleans it.
+        let bracket_cleanup: ChildResult<()> = (|| {
+            if needs_leave && installed_heap(&run.vm.host_context())?.scheduler_finalizer_open() {
+                host_owner::leave_finalizer_callback(&mut run.vm.host_context())?;
+            }
+            Ok(())
+        })();
+        let root_cleanup: ChildResult<()> = (|| {
+            with_child_heap(&mut run.vm, |heap| heap.leave_roots(frame))?;
+            let host = run.vm.host_context();
+            let heap = installed_heap(&host)?;
+            let stats = heap.stats();
+            require([(
+                "original test frame retired; root occupancy restored",
+                heap.current_frame().is_none()
+                    && (stats.root_slots, stats.live_roots) == (0, 0)
+                    && matches!(heap.rooted_userdata(frame, 0), Err(HeapError::StaleFrame)),
+            )])?;
+            println!(
+                "{lane:?} retired original test root; slots={}, live={}",
+                stats.root_slots, stats.live_roots
+            );
+            Ok(())
+        })();
+        let outcome =
+            combine_child_cleanup(outcome, "fallback bracket retirement", bracket_cleanup);
+        combine_child_cleanup(outcome, "Caller root retirement", root_cleanup)
+    }
+
+    fn configure_atomic(
+        run: &mut CloseRun,
+        cuts: &ChildCuts,
+        exit: AtomicExit,
+    ) -> ChildResult<Option<u64>> {
+        let vm = &mut run.vm;
+        if matches!(exit, AtomicExit::EpochEntry) {
+            vm.clear_fuel();
+            vm.set_epoch_check_interval(1)?;
+            vm.set_epoch_deadline(0)?;
+            let deadline = vm.current_epoch();
+            require([(
+                "zero-delta epoch deadline established",
+                vm.epoch_deadline() == Some(deadline)
+                    && vm.epoch_deadline_delta() == Some(0)
+                    && vm.epoch_check_interval() == 1
+                    && vm.get_fuel().is_none(),
+            )])?;
+            return Ok(Some(deadline));
+        }
+        vm.set_fuel_check_interval(1)?;
+        vm.set_fuel(match exit {
+            AtomicExit::FuelEntry => 0,
+            AtomicExit::FuelYield => 1,
+            _ => 1 + cuts.starts.len() as u64,
+        });
+        Ok(None)
+    }
+
+    fn check_atomic_result(
+        raw: &Result<Value, VmError>,
+        exit: AtomicExit,
+        epoch: Option<u64>,
+    ) -> ChildResult<()> {
+        let correct = match (exit, raw) {
+            (AtomicExit::GuestBytes, Ok(Value::Bytes(bytes))) => bytes.as_slice() == CHILD_ERROR,
+            (AtomicExit::HostError, Err(VmError::HostError(message))) => {
+                message == host_owner::CloseChildNewTableFault::MESSAGE
+            }
+            (
+                AtomicExit::FuelEntry,
+                Err(VmError::OutOfFuel {
+                    needed: 1,
+                    remaining: 0,
+                }),
+            ) => true,
+            (AtomicExit::FuelYield, Err(VmError::InvalidFrameState("host invocation yielded"))) => {
+                true
+            }
+            (AtomicExit::EpochEntry, Err(VmError::EpochDeadlineReached { current, deadline })) => {
+                Some(*current) == epoch && current == deadline
+            }
+            _ => false,
+        };
+        if !correct {
+            return Err(format!("wrong atomic {exit:?} result: {raw:?}").into());
+        }
+        Ok(())
+    }
+
+    struct StagedSchedulerChild<'a> {
+        child: &'a SchedulerChild,
+        outer: &'a SchedulerChildSample,
+        entered: &'a SchedulerChildSample,
+    }
+
+    impl StagedSchedulerChild<'_> {
+        fn drive(
+            &self,
+            run: &mut CloseRun,
+            original: Arc<CallableValue>,
+            parameter: Value,
+            fault: bool,
+        ) -> ChildResult<()> {
+            let child = self.child;
+            if fault {
+                child.arm_fault(run)?;
+            }
+            run.vm.set_fuel_check_interval(1)?;
+            run.vm.set_fuel(1);
+            let original_self = Arc::clone(&original);
+            let status = run
+                .vm
+                .start_callable(Value::Callable(original), &[parameter])?;
+            let (frame, _, _) =
+                child
+                    .child
+                    .read_entry(&run.vm, child.bases, child.graph.bits, &original_self)?;
+            require([(
+                "actual Fuel pause before any child opcode",
+                matches!(status, VmStatus::Yielded)
+                    && run.vm.last_yield_reason() == Some(VmYieldReason::Fuel)
+                    && run.vm.get_fuel() == Some(0)
+                    && run.vm.take_callable_result().is_none(),
+            )])?;
+            self.check_pause(run, "Fuel", &frame)?;
+
+            if fault {
+                let from = run.vm.ip();
+                let to = child.cuts.table.ip;
+                let budget = child.cuts.budget_to(from, to)?;
+                if budget != 0 {
+                    run.vm.set_fuel(budget);
+                    let stopped = host_owner::Collection::run_vm(&mut run.vm, None)?;
+                    require([(
+                        "actual pre-new_table Fuel pause",
+                        matches!(stopped, VmStatus::Yielded)
+                            && run.vm.ip() == to
+                            && run.vm.last_yield_reason() == Some(VmYieldReason::Fuel)
+                            && run.vm.get_fuel() == Some(0),
+                    )])?;
+                    self.check_pause(run, "pre-new_table Fuel", &frame)?;
+                }
+                run.vm.set_fuel(1);
+                let raw = host_owner::Collection::run_vm(&mut run.vm, None);
+                let clean = SchedulerChildSample::read(run)?;
+                println!(
+                    "staged HostError raw={raw:?}; S_clean={:?}; IP={}, depth={}, frames={:?}",
+                    clean.scheduler,
+                    run.vm.ip(),
+                    run.vm.call_depth(),
+                    run.vm.execution_frames()
+                );
+                require([
+                    (
+                        "actual staged first-new_table HostError",
+                        matches!(&raw, Err(VmError::HostError(message)) if message == host_owner::CloseChildNewTableFault::MESSAGE),
+                    ),
+                    (
+                        "staged error restored scheduler through Collection::run_vm",
+                        clean.scheduler == self.outer.scheduler,
+                    ),
+                    (
+                        "staged error leaves the real child frame, with no host result",
+                        run.vm.ip() == child.cuts.table.next
+                            && run.vm.call_depth() == 1
+                            && run.vm.execution_frames() == std::slice::from_ref(&frame)
+                            && run.vm.take_callable_result().is_none(),
+                    ),
+                ])?;
+                child.check_effects(run, self.outer, &clean, false)?;
+                return SchedulerChild::check_fault(run, Some(true));
+            }
+
+            let locals = run.vm.locals().to_vec();
+            run.vm.clear_fuel();
+            run.vm.set_epoch_check_interval(1)?;
+            run.vm.set_epoch_deadline(0)?;
+            require([(
+                "Epoch armed on the live Fuel-paused frame",
+                run.vm.get_fuel().is_none()
+                    && run.vm.epoch_deadline() == Some(run.vm.current_epoch())
+                    && run.vm.epoch_check_interval() == 1,
+            )])?;
+            let status = host_owner::Collection::run_vm(&mut run.vm, None)?;
+            let (epoch_frame, _, _) =
+                child
+                    .child
+                    .read_entry(&run.vm, child.bases, child.graph.bits, &original_self)?;
+            require([(
+                "actual Epoch pause without advancing IP, frame, stack or locals",
+                matches!(status, VmStatus::Yielded)
+                    && run.vm.last_yield_reason() == Some(VmYieldReason::Epoch)
+                    && epoch_frame == frame
+                    && run.vm.locals() == locals
+                    && run.vm.take_callable_result().is_none(),
+            )])?;
+            self.check_pause(run, "Epoch", &frame)?;
+
+            run.vm.clear_epoch_deadline();
+            run.vm.set_fuel_check_interval(1)?;
+            let budget = child.cuts.budget_to(run.vm.ip(), child.cuts.ret)? + 1;
+            run.vm.set_fuel(budget);
+            let raw = host_owner::Collection::run_vm(&mut run.vm, None);
+            let clean = SchedulerChildSample::read(run)?;
+            let result = run.vm.take_callable_result();
+            println!(
+                "staged Halt raw={raw:?}; S_clean={:?}; result={result:?}",
+                clean.scheduler
+            );
+            require([
+                (
+                    "real Halt after resuming the same child",
+                    matches!(raw, Ok(VmStatus::Halted)) && run.vm.get_fuel() == Some(0),
+                ),
+                (
+                    "staged Halt restored scheduler through Collection::run_vm",
+                    clean.scheduler == self.outer.scheduler,
+                ),
+                (
+                    "real host return contains guest error envelope",
+                    matches!(result, Some(Value::Bytes(bytes)) if bytes.as_slice() == CHILD_ERROR),
+                ),
+            ])?;
+            SchedulerChild::check_core_exit(run, child.bases)?;
+            child.check_effects(run, self.outer, &clean, true)?;
+            SchedulerChild::check_fault(run, None)
+        }
+
+        fn check_pause(
+            &self,
+            run: &mut CloseRun,
+            reason: &str,
+            frame: &VmExecutionFrameSnapshot,
+        ) -> ChildResult<()> {
+            let pause = SchedulerChildSample::read(run)?;
+            println!(
+                "actual {reason} yield at IP {}; frame={frame:?}; scheduler={:?}",
+                run.vm.ip(),
+                pause.scheduler
+            );
+            if pause.scheduler != self.entered.scheduler {
+                return Err(format!(
+                    "{reason} yield must preserve the original open scheduler bracket"
+                )
+                .into());
+            }
+            self.child.check_effects(run, self.entered, &pause, false)
+        }
+    }
 }
