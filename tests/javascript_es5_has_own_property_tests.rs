@@ -238,6 +238,74 @@ fn has_own_property_function_own_and_borrowed_receiver() {
 }
 
 #[test]
+fn has_own_property_borrowed_call_literal_and_omitted_key() {
+    execute_true(
+        r"var o = {'01': 5};
+var hasOwn = Object.prototype.hasOwnProperty;
+if (hasOwn.call(o) !== false) throw 'omitted key';
+if (hasOwn.call(o, '01') !== true) throw 'own key';
+hasOwn.call(o, 'missing') === false;",
+    );
+}
+
+#[test]
+fn has_own_property_borrowed_call_converts_only_key_after_actuals() {
+    execute_true(
+        r"var target = {'01': 5};
+var method = Object.prototype.hasOwnProperty;
+var key = {
+    phase: 0,
+    calls: 0,
+    observed: 0,
+    toString: function () {
+        'use strict';
+        this.calls = this.calls + 1;
+        this.observed = this.phase;
+        return '01';
+    }
+};
+var extra = {
+    calls: 0,
+    toString: function () {
+        'use strict';
+        this.calls = this.calls + 1;
+        throw 91;
+    }
+};
+var result = method.call(target, (key.phase = 1, key), (key.phase = 2, extra));
+result === true && key.phase === 2 && key.calls === 1 && key.observed === 2 && extra.calls === 0;
+",
+    );
+}
+
+#[test]
+fn has_own_property_borrowed_call_preserves_key_conversion_throw() {
+    execute_true(
+        r"var target = {'01': 5};
+var hasOwn = Object.prototype.hasOwnProperty;
+var marker = {marker: 91};
+var key = {calls: 0, payload: marker, toString: function () {
+    'use strict';
+    this.calls = this.calls + 1;
+    throw this.payload;
+}};
+var result = 99;
+var caught = false;
+var finalized = 0;
+try {
+    result = hasOwn.call(target, key);
+} catch (e) {
+    caught = e === marker;
+} finally {
+    finalized = finalized + 1;
+}
+if (result !== 99) throw 'assignment completed';
+if (key.calls !== 1) throw 'conversion count';
+caught && finalized === 1;",
+    );
+}
+
+#[test]
 fn has_own_property_arity_alias_and_descriptor() {
     let code = case_code(
         "var n=0;if(Object.prototype.hasOwnProperty.length!==1)n=1;var d=Object.getOwnPropertyDescriptor(Object.prototype,'hasOwnProperty');if(n===0&&!(d.writable===true&&d.enumerable===false&&d.configurable===true&&d.value.length===1))n=2;var g=Object.prototype.hasOwnProperty;var t=0;try{g('a');}catch(e){if(e.name==='TypeError')t=1;}if(n===0&&t!==1)n=3;var box={f:g,a:1};if(n===0&&!box.f('a'))n=4;n;",

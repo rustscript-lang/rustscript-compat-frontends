@@ -8042,10 +8042,11 @@ fn append_proto_call(
 /// is exactly the activation's `arguments`/parameter vector. The target's code
 /// cell selects the shape: source functions carry their zero-based dispatch
 /// id, every intrinsic node a fixed code at or above `OBJECT_CODE`.
-/// The intrinsic path keeps the pre-existing admission. The four TypedArray
-/// method codes forward arguments after thisArg; `Error.prototype.toString`
-/// (code 286) has arity 0, so `.call` admits extra arguments and dispatch
-/// ignores them, matching upstream `ts.call(e, 1, 2)` returning `Error: boom`.
+/// Borrowed `hasOwnProperty` on an object forwards only its first key. The
+/// four TypedArray method codes forward arguments after thisArg;
+/// `Error.prototype.toString` (code 286) has arity 0, so `.call` admits extra
+/// arguments and dispatch ignores them, matching upstream `ts.call(e, 1, 2)`
+/// returning `Error: boom`.
 fn append_function_call(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -8073,6 +8074,7 @@ fn append_function_call(
     let kind = e.integer()?;
     let target = e.integer()?;
     let source = e.boolean()?;
+    let forward_own_key = e.boolean()?;
     let cursor = e.integer()?;
     let typed_method = e.boolean()?;
     let count = e.integer()?;
@@ -8106,9 +8108,8 @@ fn append_function_call(
     // argument after thisArg is appended in order. A bound product forwards
     // it in exactly the same way; its own stored arguments are prepended by
     // the bind adapter one dispatch level down. The gate below keys on the
-    // target's code cell, so intrinsic method nodes keep the old
-    // single-argument admission and the existing 286/353 TypedArray
-    // carve-outs remain the only intrinsic shapes that see extra arguments.
+    // target's code cell, so this whole-vector path stays limited to source
+    // functions and bound products.
     prefix.push(branch(
         or(
             var(source),
@@ -8141,6 +8142,27 @@ fn append_function_call(
         Vec::new(),
         l,
     ));
+    // The caller has already evaluated and rooted its actuals. Forward only
+    // the key; the existing hasOwnProperty adapter roots and converts it.
+    prefix.push(branch(
+        var(forward_own_key),
+        vec![assign(
+            empty,
+            call(
+                B::ArrayPush.call_index(),
+                vec![
+                    E::MoveVar(empty),
+                    call(
+                        B::Get.call_index(),
+                        vec![E::Borrow(Box::new(var(args))), int(1)],
+                    ),
+                ],
+            ),
+            l,
+        )],
+        Vec::new(),
+        l,
+    ));
     let mut callable = vec![
         assign(base, e.base(var(receiver)), l),
         assign(kind, e.decoded(var(base)), l),
@@ -8150,8 +8172,7 @@ fn append_function_call(
     // `0..=255` are the closed source-function ids; `source` uses the
     // exclusive 256 boundary, which deliberately excludes Function.prototype
     // (code 256, a function node that is not callable) from the forwarding
-    // arm. The gate below keeps the old single-argument admission for the
-    // intrinsic method nodes.
+    // arm. The intrinsic exceptions below are selected by exact code.
     let mut function = vec![
         assign(target, e.decoded(add(var(base), int(5))), l),
         assign(
@@ -8159,6 +8180,14 @@ fn append_function_call(
             lt(
                 var(target),
                 int(super::intrinsics::SOURCE_FUNCTION_CODE_LIMIT),
+            ),
+            l,
+        ),
+        assign(
+            forward_own_key,
+            and(
+                eq(var(target), int(super::intrinsics::HAS_OWN_PROPERTY_CODE)),
+                and(lt(int(1), var(count)), tag_is(var(this_arg), value::OBJECT)),
             ),
             l,
         ),
@@ -8250,6 +8279,7 @@ fn append_function_call(
             eq(var(target), int(super::intrinsics::FUNCTION_TO_STRING_CODE)),
         ),
     );
+    let accepts_args = or(eq(var(count), int(1)), var(forward_own_key));
     let can_invoke = if e.lower.typed_array_used() {
         // `Error.prototype.toString` is a zero-arity method: upstream ignores
         // extra arguments, so `.call(e, 1, 2)` must reach the brand check with
@@ -8263,7 +8293,7 @@ fn append_function_call(
                 ),
                 or(
                     var(typed_method),
-                    or(drops_actuals.clone(), eq(var(count), int(1))),
+                    or(drops_actuals.clone(), accepts_args.clone()),
                 ),
             ),
         )
@@ -8275,7 +8305,7 @@ fn append_function_call(
                     var(source),
                     eq(var(target), int(super::intrinsics::FUNCTION_BIND_CODE)),
                 ),
-                or(eq(var(count), int(1)), drops_actuals),
+                or(accepts_args, drops_actuals),
             ),
         )
     };
