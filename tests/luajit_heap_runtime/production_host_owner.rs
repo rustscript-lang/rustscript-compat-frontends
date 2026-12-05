@@ -6905,8 +6905,26 @@ fn step_snapshot(vm: &mut Vm) -> StepSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WeakStepLane {
+    Legacy,
+    InterpreterControl,
+    Aot,
+}
+
 #[test]
 fn production_bound_step_weak_value_scan_meter() {
+    run_weak_value_scan_meter(WeakStepLane::Legacy, &mut None);
+}
+
+#[test]
+fn production_aot_step_weak_value_reclamation() {
+    let mut frozen_vmbc = None;
+    run_weak_value_scan_meter(WeakStepLane::InterpreterControl, &mut frozen_vmbc);
+    run_weak_value_scan_meter(WeakStepLane::Aot, &mut frozen_vmbc);
+}
+
+fn run_weak_value_scan_meter(lane: WeakStepLane, frozen_vmbc: &mut Option<Vec<u8>>) {
     use std::collections::BTreeMap;
     use std::fmt::Write as _;
 
@@ -6988,6 +7006,86 @@ fn production_bound_step_weak_value_scan_meter() {
         panic!("step at {ip:#x} did not reach adjacent Fuel stop at {next:#x}");
     }
 
+    fn call_hits(vm: &Vm) -> u64 {
+        vm.jit_native_bridge_stats_snapshot()
+            .into_iter()
+            .find_map(|(name, count)| (name == "call").then_some(count))
+            .unwrap_or(0)
+    }
+
+    fn require_aot_step_route(entries: u64, calls: u64) -> Result<(), (u64, u64)> {
+        // The Call returns CONTINUE; the following Call re-enters AOT and
+        // yields at its interrupt check, before entering the bridge itself.
+        (entries == 2 && calls == 1)
+            .then_some(())
+            .ok_or((entries, calls))
+    }
+
+    fn sample_window(
+        vm: &mut Vm,
+        lane: WeakStepLane,
+        ip: usize,
+        next: usize,
+        before: &StepSnapshot,
+    ) -> bool {
+        if lane == WeakStepLane::Legacy {
+            return step_to_adjacent(vm, ip, next, before);
+        }
+        assert!(!vm.has_aot_program());
+        assert_eq!(vm.jit_native_exec_count(), 0);
+        if lane == WeakStepLane::Aot {
+            vm.compile_aot()
+                .expect("compile compact step VMBC on the pinned Core");
+            let info = vm.dump_aot_info();
+            println!("weak_step_aot_dispatch ip={ip} next={next}\n{info}");
+            assert!(info.lines().any(|line| line.trim() == "lowering=ssa"));
+            let checkpoints = vm.aot_resume_ips().expect("AOT resume checkpoints");
+            assert!(checkpoints.contains(&ip) && checkpoints.contains(&next));
+        }
+        vm.clear_jit_native_bridge_stats();
+        let (entries_before, calls_before) = (vm.aot_exec_count(), call_hits(vm));
+        let done = if lane == WeakStepLane::Aot {
+            // Exact two adjacent host Calls, no intervening bytecode. Pay just
+            // the first call-boundary charge, leaving COUNT unexecuted.
+            vm.set_fuel(1);
+            assert_eq!(Collection::run_vm(vm, None).unwrap(), VmStatus::Yielded);
+            assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+            assert_eq!(vm.get_fuel(), Some(0));
+            assert_eq!(vm.ip(), next, "AOT must stop before the COUNT sentinel");
+            assert_eq!(vm.call_depth(), 0);
+            let [Value::Bool(done)] = vm.stack() else {
+                panic!("expected only the step Bool, got {:?}", vm.stack());
+            };
+            *done
+        } else {
+            step_to_adjacent(vm, ip, next, before)
+        };
+        let entries = vm.aot_exec_count().checked_sub(entries_before).unwrap();
+        let calls = call_hits(vm).checked_sub(calls_before).unwrap();
+        assert_eq!(vm.jit_native_exec_count(), 0);
+        println!(
+            "weak_step_route lane={lane:?} ip={ip} next={next} done={done} aot_entries={entries} native_call_hits={calls}"
+        );
+        let route = require_aot_step_route(entries, calls);
+        match lane {
+            WeakStepLane::Aot => assert_eq!(route, Ok(()), "missing native step at {ip:#x}"),
+            WeakStepLane::InterpreterControl => {
+                assert_eq!(
+                    route,
+                    Err((0, 0)),
+                    "interpreter must fail the native oracle"
+                );
+            }
+            WeakStepLane::Legacy => unreachable!(),
+        }
+        // Advance through sentinel/argument preparation in the interpreter;
+        // keep binding, Lua heap, collector cursor and execution on this VM.
+        if lane == WeakStepLane::Aot {
+            vm.clear_aot();
+        }
+        done
+    }
+
     fn phase(s: &StepSnapshot) -> &str {
         match s.tail.map(|tail| tail.phase) {
             Some(SavedTailPhase::Release) => "release",
@@ -7046,6 +7144,12 @@ fn production_bound_step_weak_value_scan_meter() {
         ("sparse", 32, 4, 3, 463, 460, 470, 6, 97, 32, 3),
         ("more_live", 32, 6, 5, 465, 460, 470, 4, 97, 32, 5),
     ] {
+        if lane != WeakStepLane::Legacy && case != "compact" {
+            continue;
+        }
+        if lane != WeakStepLane::Legacy {
+            println!("weak_step_replay lane={lane:?} case={case}");
+        }
         println!("weak_step_case case={case} close_bound_expected={bound}");
         assert!(low < bound && bound <= high && high == low + 10);
         let kept_len = (live - 1) as usize;
@@ -7064,12 +7168,42 @@ fn production_bound_step_weak_value_scan_meter() {
             code.table_edge(2, Value::string("first"), 3);
             code.table_edge(3, Value::string("second"), 4);
         }
-        for _ in 0..CALLS {
+        // The compact control has a seed, two mark calls, low, high, and
+        // two tail calls. No unused sites in the AOT proof program.
+        const COMPACT_CALLS: usize = 7;
+        let call_count = if lane == WeakStepLane::Legacy {
+            CALLS
+        } else {
+            COMPACT_CALLS
+        };
+        for ordinal in 0..call_count {
             code.step(Value::Float(0.0), &[]);
-            code.ignore();
+            if lane != WeakStepLane::Legacy && ordinal != 0 {
+                code.host(COUNT);
+                code.ignore(); // discard the sentinel's Float between samples
+            }
+            if lane == WeakStepLane::Legacy || ordinal + 1 != call_count {
+                code.ignore(); // retain the final step Bool at Halt in the new lanes
+            }
         }
+        let program = code.program(true);
+        let program = if lane == WeakStepLane::Legacy {
+            program
+        } else {
+            let bytes = vm::vmbc::encode_program(&program).expect("encode exact fixture VMBC");
+            if let Some(frozen) = frozen_vmbc.as_ref() {
+                assert_eq!(
+                    &bytes, frozen,
+                    "native and interpreter must use identical VMBC"
+                );
+            } else {
+                println!("weak_step_vmbc bytes={bytes:02x?}");
+                *frozen_vmbc = Some(bytes.clone());
+            }
+            vm::vmbc::decode_program(&bytes).expect("decode the exact fixture to execute")
+        };
         let mut vm = Vm::new_with_jit_config(
-            code.program(true),
+            program,
             vm::JitConfig {
                 enabled: false,
                 ..Default::default()
@@ -7095,16 +7229,33 @@ fn production_bound_step_weak_value_scan_meter() {
             Some(&schema)
         );
         let ips = stage_one_call_ips(&vm, STEP_IMPORT, 2);
-        assert_eq!(ips.len(), CALLS);
+        assert_eq!(ips.len(), call_count);
+        let sentinels = stage_one_call_ips(&vm, COUNT, 0);
+        if lane != WeakStepLane::Legacy {
+            let sentinel = &vm.program().imports[usize::from(COUNT)];
+            assert_eq!(
+                (sentinel.name.as_str(), sentinel.arity, sentinel.return_type),
+                (NAMES[usize::from(COUNT)], 0, ValueType::Float)
+            );
+            assert_eq!(sentinels.len(), COMPACT_CALLS - 1);
+            vm.set_jit_native_bridge_stats_enabled(true);
+        }
+        let seed_ip = ips[0];
         let adjacent = |vm: &Vm, ip| {
             let next = ip + 1 + OpCode::Call.operand_len();
-            assert_eq!(
-                OpCode::try_from(vm.program().code[next]).unwrap(),
-                OpCode::Pop
-            );
+            if lane == WeakStepLane::Legacy || ip == seed_ip {
+                assert_eq!(
+                    OpCode::try_from(vm.program().code[next]).unwrap(),
+                    OpCode::Pop
+                );
+            } else {
+                assert!(
+                    sentinels.contains(&next),
+                    "step must immediately precede a COUNT Call"
+                );
+            }
             next
         };
-        let seed_ip = ips[0];
         let seed_next = adjacent(&vm, seed_ip);
         run_to_fuel_ip(&mut vm, seed_ip);
         check_staged(&vm, seed_ip);
@@ -7229,7 +7380,7 @@ fn production_bound_step_weak_value_scan_meter() {
             println!(
                 "weak_step_entry case={case} stage={stage} call={ordinal} ip={ip} next={next} budget={limit}"
             );
-            let done = step_to_adjacent(vm, ip, next, &before);
+            let done = sample_window(vm, lane, ip, next, &before);
             let (after, drained) = observe(vm, frame, w);
             let after_ip = vm.ip();
             println!(
@@ -7459,6 +7610,16 @@ fn production_bound_step_weak_value_scan_meter() {
         assert_eq!(groups["low"], (1, 0));
         assert_eq!(groups["high"], (1, 0));
         assert_eq!(groups.values().map(|(_, done)| done).sum::<usize>(), 1);
+        if lane != WeakStepLane::Legacy {
+            assert_eq!(groups["mark"], (2, 0));
+            assert_eq!(groups["tail"], (2, 1));
+            assert!(sites.next().is_none());
+            let completed = step_snapshot(&mut vm);
+            vm.clear_fuel();
+            assert_eq!(Collection::run_vm(&mut vm, None).unwrap(), VmStatus::Halted);
+            assert_eq!(vm.stack(), &[Value::Bool(true)]);
+            assert_eq!(step_snapshot(&mut vm), completed);
+        }
         for ((stage, field), (max, total)) in totals {
             println!(
                 "weak_step_summary case={case} stage={stage} calls={} field={field} max={max} total={total}",
