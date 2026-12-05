@@ -1713,4 +1713,915 @@ mod tests {
         assert!(certify(&plan, &insert_clear(0, 8)).is_err());
         assert!(certify(&plan, &insert_clear(sealed.sites.root_ret, 2)).is_err());
     }
+
+    #[test]
+    fn close_permit_original_child_survives_both_allocation_collections() {
+        let completion = drive_child_collections(fresh_run(), None)
+            .unwrap_or_else(|error| panic!("original child completion: {error}"));
+        assert_eq!(completion, Some([1, 2, 2, 0, 0, 255]));
+    }
+
+    #[test]
+    fn close_permit_original_child_caller_root_is_required_at_each_allocation() {
+        for cut in [AllocationCut::Table, AllocationCut::Peer] {
+            let completion = drive_child_collections(fresh_run(), Some(cut))
+                .unwrap_or_else(|error| panic!("{cut:?} caller omission: {error}"));
+            assert_eq!(completion, None, "{cut:?} must end at the collection");
+        }
+    }
+
+    use crate::heap::{self, ClosureRef, GuestClass, HeapError, LuaHeap, RootFrameId, UserdataRef};
+    use vm::vm::VmExecutionFrameSnapshot;
+    use vm::{HostContext, ResourceHandle, VmYieldReason};
+
+    type ChildResult<T> = Result<T, Box<dyn std::error::Error>>;
+    const CHILD_ERROR: [u8; 6] = [1, 2, 2, 0, 0, 255];
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AllocationCut {
+        Table,
+        Peer,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct CallCut {
+        ip: usize,
+        next: usize,
+    }
+
+    #[derive(Debug)]
+    struct ChildCuts {
+        starts: Vec<usize>,
+        table: CallCut,
+        peer: CallCut,
+        store: CallCut,
+        compare: CallCut,
+        ret: usize,
+        end: usize,
+    }
+
+    impl ChildCuts {
+        fn from_certified(
+            program: &Program,
+            sites: &CertifiedSites,
+            child: &ChildFrame,
+        ) -> ChildResult<Self> {
+            let code = program.code.get(..child.end_ip).ok_or("child code range")?;
+            let mut starts = Vec::new();
+            let mut calls = Vec::new();
+            let mut ret = None;
+            let mut ip = child.entry_ip;
+            while ip < child.end_ip {
+                let insn = Insn::at(code, ip).ok_or("decode certified child")?;
+                starts.push(ip);
+                match insn.op {
+                    OpCode::Call => {
+                        let [lo, hi, arity]: [u8; 3] = insn.args.try_into()?;
+                        calls.push((
+                            CallCut {
+                                ip,
+                                next: insn.next,
+                            },
+                            u16::from_le_bytes([lo, hi]),
+                            arity,
+                        ));
+                    }
+                    OpCode::Ret if insn.next == child.end_ip => ret = Some(ip),
+                    OpCode::Ret => return Err("premature child Ret".into()),
+                    _ => {}
+                }
+                ip = insn.next;
+            }
+            let [
+                (table, _, _),
+                (peer, _, _),
+                (store, _, _),
+                (compare, _, _),
+                (assert, 0xFFA1, 1),
+            ] = calls.as_slice()
+            else {
+                return Err("certified child Call inventory".into());
+            };
+            for ((_, id, arity), (name, count)) in calls.iter().zip([
+                ("lua_internal::new_table", 0),
+                ("lua_internal::alloc_userdata_local", 1),
+                ("lua_internal::set_number_userdata", 3),
+                ("lua_internal::userdata_rawequal_number", 3),
+            ]) {
+                let import = program
+                    .imports
+                    .get(usize::from(*id))
+                    .ok_or("child Call import")?;
+                if import.name != name || import.arity != count || *arity != count {
+                    return Err(format!("child Call does not match {name}/{count}").into());
+                }
+            }
+            let ret = ret.ok_or("missing child Ret")?;
+            require([
+                (
+                    "certified child bounds",
+                    ip == sites.child_end && table.ip == sites.first_child_call,
+                ),
+                (
+                    "unfused allocation and host Calls",
+                    calls.iter().all(|(cut, _, _)| cut.next < ret),
+                ),
+                ("compare is followed by Assert", compare.next == assert.ip),
+            ])?;
+            Ok(Self {
+                starts,
+                table: *table,
+                peer: *peer,
+                store: *store,
+                compare: *compare,
+                ret,
+                end: ip,
+            })
+        }
+
+        fn budget_to(&self, from: usize, to: usize) -> ChildResult<u64> {
+            let from = self
+                .starts
+                .binary_search(&from)
+                .map_err(|_| "not a child opcode start")?;
+            let to = self
+                .starts
+                .binary_search(&to)
+                .map_err(|_| "not a child opcode target")?;
+            Ok(to.checked_sub(from).ok_or("backward child fuel segment")? as u64)
+        }
+    }
+
+    fn installed_heap<'a>(host: &'a HostContext<'_>) -> ChildResult<&'a LuaHeap> {
+        host.scope_state::<LuaHeap>()
+            .ok_or_else(|| "missing installed Lua heap".into())
+    }
+
+    fn child_heap_error(error: HeapError) -> Box<dyn std::error::Error> {
+        format!("child heap: {error:?}").into()
+    }
+
+    fn with_child_heap<T>(
+        vm: &mut Vm,
+        use_heap: impl FnOnce(&mut LuaHeap) -> Result<T, HeapError>,
+    ) -> ChildResult<T> {
+        heap::with_heap(&mut vm.host_context(), use_heap).map_err(child_heap_error)
+    }
+
+    fn binding_ref(vm: &mut Vm, bits: u64) -> Option<UserdataRef> {
+        host_owner::userdata_local_tokens(&vm.host_context())
+            .get(&(f64::from_bits(bits) as u32))
+            .copied()
+    }
+
+    #[derive(Clone, Copy)]
+    struct OpenTable {
+        table: TableRef,
+        token: ResourceHandle,
+    }
+
+    impl OpenTable {
+        fn read(vm: &mut Vm, table: TableRef) -> ChildResult<Self> {
+            let host = vm.host_context();
+            let token = ResourceHandle::from_raw(
+                installed_heap(&host)?
+                    .published_token(table)
+                    .map_err(child_heap_error)?,
+            )?;
+            let borrowed =
+                host.borrow_resource_with_key::<LuaTableResource>(token, &LuaTableResource::key())?;
+            require([(
+                "original typed table token and payload",
+                borrowed.handle() == token && borrowed.get().table() == table,
+            )])?;
+            Ok(Self { table, token })
+        }
+
+        fn check(self, vm: &mut Vm) -> ChildResult<()> {
+            require([(
+                "unchanged published table token",
+                Self::read(vm, self.table)?.token == self.token,
+            )])?;
+            Ok(())
+        }
+    }
+
+    struct ChildGraph {
+        halt: host_owner::CloseRootGraph,
+        caller: UserdataRef,
+        metatable: OpenTable,
+        closure: ClosureRef,
+        bits: u64,
+    }
+
+    impl ChildGraph {
+        fn check(&self, run: &mut CloseRun) -> ChildResult<()> {
+            require([(
+                "original graph readback",
+                run.origin.observe(&mut run.vm, self.bits)? == self.halt,
+            )])?;
+            self.metatable.check(&mut run.vm)
+        }
+
+        fn check_reclaimed(&self, run: &mut CloseRun) -> ChildResult<()> {
+            let graph = self.check(run);
+            let host = run.vm.host_context();
+            let heap = installed_heap(&host)?;
+            let token_refused = host
+                .borrow_resource_with_key::<LuaTableResource>(
+                    self.metatable.token,
+                    &LuaTableResource::key(),
+                )
+                .is_err();
+            let token_state = host
+                .execution_scope()
+                .resources()
+                .typed::<LuaTableResource>(self.metatable.token);
+            require([
+                ("original graph oracle refuses", graph.is_err()),
+                (
+                    "original Caller reclaimed",
+                    matches!(
+                        heap.require_userdata(self.caller),
+                        Err(HeapError::StaleHandle)
+                    ),
+                ),
+                (
+                    "original metatable reclaimed",
+                    matches!(
+                        heap.published_token(self.metatable.table),
+                        Err(HeapError::StaleHandle)
+                    ),
+                ),
+                (
+                    "original closure reclaimed",
+                    matches!(
+                        heap.closure_callable(self.closure),
+                        Err(HeapError::StaleHandle)
+                    ),
+                ),
+                (
+                    "original typed metatable token closed",
+                    token_refused
+                        && matches!(token_state, Err(error) if error.code() == ResourceErrorCode::ResourceAlreadyClosed),
+                ),
+            ])?;
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct ChildHeapSample {
+        stats: heap::HeapStats,
+        mark_passes: u64,
+        selection: (u64, u64), // candidate slots scanned, finalizers selected
+        scheduler: heap::SchedulerState,
+        release: (u64, bool),
+        resources: usize,
+        logical_bytes: u64,
+    }
+
+    impl ChildHeapSample {
+        fn read(run: &mut CloseRun) -> ChildResult<Self> {
+            run.check_child_vm()?;
+            run.origin.check(&mut run.vm)?;
+            let mut host = run.vm.host_context();
+            require([
+                (
+                    "no pending finalizers",
+                    heap::pending_finalizer_count(&mut host).map_err(child_heap_error)? == 0,
+                ),
+                (
+                    "no published finalizers",
+                    heap::pending_finalizer_published_count(&mut host).map_err(child_heap_error)?
+                        == 0,
+                ),
+            ])?;
+            let heap = installed_heap(&host)?;
+            let scheduler = heap.scheduler_state();
+            let scan = heap.scan_meter();
+            require([
+                ("no saved sweep tail", !heap.has_sweep_tail()),
+                (
+                    "unbracketed running scheduler",
+                    !heap.scheduler_finalizer_open() && !scheduler.stopped(),
+                ),
+                (
+                    "no suspended host operations",
+                    host.execution_scope().operations().is_empty(),
+                ),
+            ])?;
+            Ok(Self {
+                stats: heap.stats(),
+                mark_passes: scan.mark_passes,
+                selection: (
+                    scan.pending_finalizer_scan_slots,
+                    scan.pending_finalizers_selected,
+                ),
+                scheduler,
+                release: heap.scheduler_release_accounting(),
+                resources: host.execution_scope().resources().len(),
+                logical_bytes: heap.logical_bytes(),
+            })
+        }
+
+        fn check_no_collection(&self, after: &Self) -> ChildResult<()> {
+            require([
+                (
+                    "no implicit collection",
+                    after.stats.collections == self.stats.collections
+                        && after.mark_passes == self.mark_passes,
+                ),
+                (
+                    "unchanged scheduler accounting",
+                    after.scheduler == self.scheduler && after.release == self.release,
+                ),
+            ])?;
+            self.check_no_selection(after)
+        }
+
+        fn check_no_selection(&self, after: &Self) -> ChildResult<()> {
+            require([("no finalizer selection", after.selection == self.selection)])?;
+            Ok(())
+        }
+    }
+
+    struct ChildExecution {
+        child: ChildFrame,
+        cuts: ChildCuts,
+        bases: EntryBases,
+        frame: VmExecutionFrameSnapshot,
+        original: Arc<CallableValue>,
+    }
+
+    impl ChildExecution {
+        fn operands<'a>(&self, vm: &'a Vm) -> ChildResult<&'a [Value]> {
+            vm.stack()
+                .get(self.bases.stack..)
+                .ok_or_else(|| "missing child operand range".into())
+        }
+
+        fn check_paused(
+            &self,
+            run: &mut CloseRun,
+            status: VmStatus,
+            target: usize,
+        ) -> ChildResult<()> {
+            if !matches!(status, VmStatus::Yielded) {
+                return Err(
+                    format!("expected Yielded at child IP {target}, got {status:?}").into(),
+                );
+            }
+            self.check_paused_frame(run, target)
+        }
+
+        fn check_paused_frame(&self, run: &mut CloseRun, target: usize) -> ChildResult<()> {
+            run.check_child_vm()?;
+            run.origin.check(&mut run.vm)?;
+            let vm = &run.vm;
+            if vm.ip() != target
+                || vm.call_depth() != 1
+                || vm.last_yield_reason() != Some(VmYieldReason::Fuel)
+                || vm.get_fuel() != Some(0)
+                || vm.fuel_check_interval() != 1
+                || vm.execution_frames() != std::slice::from_ref(&self.frame)
+                || vm.locals().len() != self.frame.local_base + self.frame.local_count
+                || !matches!(vm.locals().get(self.frame.local_base + self.child.self_slot), Some(Value::Callable(this)) if Arc::ptr_eq(this, &self.original))
+            {
+                return Err(format!(
+                    "expected original Fuel pause at {target}, got IP {} (fuel {:?})",
+                    vm.ip(),
+                    vm.get_fuel()
+                )
+                .into());
+            }
+            Ok(())
+        }
+
+        fn pause_at(&self, run: &mut CloseRun, target: usize) -> ChildResult<()> {
+            let from = run.vm.ip();
+            let budget = self.cuts.budget_to(from, target)?;
+            if budget != 0 {
+                run.vm.set_fuel(budget);
+                let status = host_owner::Collection::run_vm(&mut run.vm, None)?;
+                self.check_paused(run, status, target)?;
+                println!(
+                    "child Fuel pause: {from} -> {target}, credits={budget}, remaining=0, original frame and self"
+                );
+            }
+            Ok(())
+        }
+
+        fn allocation(&self, run: &mut CloseRun, cut: CallCut) -> ChildResult<()> {
+            require([(
+                "single exact allocation opcode",
+                run.vm.ip() == cut.ip && self.cuts.budget_to(cut.ip, cut.next)? == 1,
+            )])?;
+            self.pause_at(run, cut.next)
+        }
+
+        fn check_parameter(&self, vm: &Vm, bits: u64) -> ChildResult<()> {
+            require([(
+                "original frame-relative Caller Float",
+                matches!(vm.locals().get(self.frame.local_base + self.child.parameter_slot), Some(Value::Float(value)) if value.to_bits() == bits),
+            )])?;
+            Ok(())
+        }
+    }
+
+    fn check_child_roots(
+        vm: &mut Vm,
+        frame: RootFrameId,
+        caller: Option<UserdataRef>,
+        table: Option<TableRef>,
+    ) -> ChildResult<()> {
+        let host = vm.host_context();
+        let heap = installed_heap(&host)?;
+        let stats = heap.stats();
+        require([
+            (
+                "same explicit root frame",
+                heap.current_frame() == Some(frame) && stats.root_slots == 2,
+            ),
+            (
+                "only expected occupied root slots",
+                stats.live_roots == u32::from(caller.is_some()) + u32::from(table.is_some()),
+            ),
+            (
+                "Caller root slot",
+                heap.rooted_userdata(frame, 0).map_err(child_heap_error)? == caller,
+            ),
+            (
+                "child table root slot",
+                heap.rooted_table(frame, 1).map_err(child_heap_error)? == table,
+            ),
+        ])?;
+        Ok(())
+    }
+
+    fn collect_at(
+        run: &mut CloseRun,
+        cut: AllocationCut,
+        frame: RootFrameId,
+        graph: &ChildGraph,
+        table: OpenTable,
+        omit_caller: bool,
+    ) -> ChildResult<ChildHeapSample> {
+        graph.check(run)?;
+        table.check(&mut run.vm)?;
+        check_child_roots(&mut run.vm, frame, Some(graph.caller), Some(table.table))?;
+        require([(
+            "collection before table-to-Caller store",
+            with_child_heap(&mut run.vm, |heap| heap.number_userdata(table.table, 1.0))?.is_none(),
+        )])?;
+        if omit_caller {
+            with_child_heap(&mut run.vm, |heap| heap.clear_root(frame, 0))?;
+        }
+        let caller = (!omit_caller).then_some(graph.caller);
+        check_child_roots(&mut run.vm, frame, caller, Some(table.table))?;
+        let before = ChildHeapSample::read(run)?;
+        let report =
+            heap::scheduler_collect(&mut run.vm.host_context()).map_err(child_heap_error)?;
+        let after = ChildHeapSample::read(run)?;
+        if after.stats.collections != before.stats.collections + 1 {
+            return Err(format!(
+                "{cut:?} collection delta: {} -> {} (expected +1)",
+                before.stats.collections, after.stats.collections
+            )
+            .into());
+        }
+        let (nodes, roots) = if omit_caller { (1, 1) } else { (4, 2) };
+        require([
+            (
+                "one actual ordinary mark",
+                after.mark_passes == before.mark_passes + 1,
+            ),
+            (
+                "exact ordinary report",
+                (report.marked_nodes, report.live_nodes, report.live_roots)
+                    == (nodes, nodes, roots),
+            ),
+            (
+                "exact actual post-GC occupancy",
+                after.stats.live_nodes == nodes
+                    && after.stats.last_marked == nodes
+                    && after.stats.live_roots == roots
+                    && after.resources == roots as usize,
+            ),
+            (
+                "scheduler retained pause and stepmul",
+                (after.scheduler.pause, after.scheduler.stepmul)
+                    == (before.scheduler.pause, before.scheduler.stepmul),
+            ),
+            (
+                "scheduler cycle settled",
+                after.scheduler.threshold
+                    == (after.scheduler.estimate / 100) * u64::from(after.scheduler.pause)
+                    && after.scheduler.logical_total == after.logical_bytes
+                    && after.scheduler.debt == 0
+                    && after.release == (0, false),
+            ),
+        ])?;
+        before.check_no_selection(&after)?;
+        check_child_roots(&mut run.vm, frame, caller, Some(table.table))?;
+        table.check(&mut run.vm)?;
+        if omit_caller {
+            graph.check_reclaimed(run)?;
+        } else {
+            graph.check(run)?;
+        }
+        println!(
+            "{cut:?} explicit ordinary GC at IP {}: omitted_caller={omit_caller}, report={report:?}, before={before:?}, after={after:?}; exact root slots and typed table token checked; original graph {}",
+            run.vm.ip(),
+            if omit_caller {
+                "reclaimed, original token closed"
+            } else {
+                "live, original token open"
+            }
+        );
+        Ok(after)
+    }
+
+    fn drive_child_collections(
+        mut run: CloseRun,
+        omission: Option<AllocationCut>,
+    ) -> ChildResult<Option<[u8; 6]>> {
+        let [binding] = run.sealed.program.root_callable_bindings.as_slice() else {
+            return Err("expected one original issuance".into());
+        };
+        let Some(Value::Callable(issued)) = run.vm.locals().get(binding.local_slot as usize) else {
+            return Err("missing original pre-root issuance".into());
+        };
+        let issued = Arc::downgrade(issued);
+        run.run_root()?;
+        run.require_unspent_child_permit()?;
+        let halt = run.read_halt_graph()?;
+        require([(
+            "unchanged observed Halt graph",
+            matches!(&run.state, RunState::Observed(graph) if *graph == halt),
+        )])?;
+        let (original, parameter) = run.take()?;
+        let bits = binding_bits(&run.sealed.shape, Role::Caller);
+        let peer_bits = binding_bits(&run.sealed.shape, Role::Peer);
+        let child = ChildFrame::certified(&run.sealed.program)?;
+        let cuts = ChildCuts::from_certified(&run.sealed.program, &run.sealed.sites, &child)?;
+        require([
+            (
+                "single spent original permit",
+                matches!(run.state, RunState::Spent),
+            ),
+            (
+                "original VM-issued callable",
+                std::ptr::eq(issued.as_ptr(), Arc::as_ptr(&original))
+                    && original.prototype_id == child.prototype_id
+                    && original.kind == CallableKind::FunctionItem
+                    && original.env.is_none(),
+            ),
+            (
+                "original permit parameter",
+                matches!(parameter, Value::Float(value) if value.to_bits() == bits),
+            ),
+            (
+                "root Halt Core bases",
+                run.vm.call_depth() == 0 && run.vm.take_callable_result().is_none(),
+            ),
+            (
+                "Peer initially unallocated",
+                binding_ref(&mut run.vm, peer_bits).is_none(),
+            ),
+        ])?;
+        let bases = EntryBases::read(&run.vm);
+        let caller = binding_ref(&mut run.vm, bits).ok_or("missing original Caller binding")?;
+        let (mt, closure, installed) = {
+            let host = run.vm.host_context();
+            let heap = installed_heap(&host)?;
+            require([
+                ("no initial Lua roots", heap.current_frame().is_none()),
+                (
+                    "Caller finalizer not selected or settled",
+                    heap.finalizer_flags(caller).map_err(child_heap_error)? == (false, false),
+                ),
+            ])?;
+            heap::observe_installed_userdata_gc(heap, caller).map_err(child_heap_error)?
+        };
+        let metatable = OpenTable::read(&mut run.vm, mt)?;
+        require([(
+            "same installed callable and token",
+            Arc::ptr_eq(&original, &installed) && metatable.token == halt.metatable_handle()?,
+        )])?;
+        let graph = ChildGraph {
+            halt,
+            caller,
+            metatable,
+            closure,
+            bits,
+        };
+        let baseline = ChildHeapSample::read(&mut run)?;
+        require([(
+            "original graph only at root Halt",
+            (
+                baseline.stats.live_nodes,
+                baseline.stats.root_slots,
+                baseline.stats.live_roots,
+                baseline.resources,
+            ) == (3, 0, 0, 1),
+        )])?;
+        let frame = with_child_heap(&mut run.vm, |heap| heap.enter_roots(2))?;
+
+        // All normal exits after entering the frame retire that exact frame.
+        let outcome = (|| {
+            with_child_heap(&mut run.vm, |heap| {
+                heap.write_userdata_root(frame, 0, caller)
+            })?;
+            run.vm.set_fuel_check_interval(1)?;
+            run.vm.set_fuel(1);
+            let self_witness = Arc::clone(&original);
+            let status = run
+                .vm
+                .start_callable(Value::Callable(original), &[parameter])?;
+            let (core_frame, _, _) = child.read_entry(&run.vm, bases, bits, &self_witness)?;
+            let exec = ChildExecution {
+                child,
+                cuts,
+                bases,
+                frame: core_frame,
+                original: self_witness,
+            };
+            exec.check_paused(&mut run, status, exec.child.entry_ip)?;
+            println!(
+                "original root Halt, original Program/arena/heap and one permit take; child cuts={:?}, entry={}, frame={:?}, original Caller bits={bits:#x}",
+                exec.cuts, exec.child.entry_ip, exec.frame
+            );
+            drive_child_cuts(
+                &mut run, &exec, frame, &graph, peer_bits, omission, &baseline,
+            )
+        })();
+        let cleanup: ChildResult<()> = (|| {
+            with_child_heap(&mut run.vm, |heap| heap.leave_roots(frame))?;
+            let host = run.vm.host_context();
+            let heap = installed_heap(&host)?;
+            let stats = heap.stats();
+            require([(
+                "exact child root frame retired",
+                heap.current_frame().is_none()
+                    && (stats.root_slots, stats.live_roots)
+                        == (baseline.stats.root_slots, baseline.stats.live_roots)
+                    && matches!(heap.rooted_userdata(frame, 0), Err(HeapError::StaleFrame)),
+            )])?;
+            println!(
+                "retired original test root frame: slots={}, live={}",
+                stats.root_slots, stats.live_roots
+            );
+            Ok(())
+        })();
+        match (outcome, cleanup) {
+            (outcome, Ok(())) => outcome,
+            (Ok(_), Err(cleanup)) => Err(format!("child root retirement: {cleanup}").into()),
+            (Err(error), Err(cleanup)) => {
+                Err(format!("child execution: {error}; root retirement: {cleanup}").into())
+            }
+        }
+    }
+
+    fn drive_child_cuts(
+        run: &mut CloseRun,
+        exec: &ChildExecution,
+        frame: RootFrameId,
+        graph: &ChildGraph,
+        peer_bits: u64,
+        omission: Option<AllocationCut>,
+        baseline: &ChildHeapSample,
+    ) -> ChildResult<Option<[u8; 6]>> {
+        exec.pause_at(run, exec.cuts.table.ip)?;
+        exec.check_parameter(&run.vm, graph.bits)?;
+        graph.check(run)?;
+        check_child_roots(&mut run.vm, frame, Some(graph.caller), None)?;
+        require([(
+            "empty stack before new_table",
+            exec.operands(&run.vm)?.is_empty(),
+        )])?;
+        let pre = ChildHeapSample::read(run)?;
+        baseline.check_no_collection(&pre)?;
+        require([(
+            "A1 begins with original occupancy",
+            (pre.stats.live_nodes, pre.resources)
+                == (baseline.stats.live_nodes, baseline.resources),
+        )])?;
+        exec.allocation(run, exec.cuts.table)?;
+        exec.check_parameter(&run.vm, graph.bits)?;
+        check_child_roots(&mut run.vm, frame, Some(graph.caller), None)?;
+        let table = {
+            let [value @ Value::Array(_)] = exec.operands(&run.vm)? else {
+                return Err("new_table did not return its Array carrier".into());
+            };
+            let carrier = value.clone();
+            let host = run.vm.host_context();
+            let GuestClass::Table(table) = installed_heap(&host)?.guest_class(&carrier) else {
+                return Err("new_table result is not an original heap table".into());
+            };
+            table
+        };
+        let table = OpenTable::read(&mut run.vm, table)?;
+        let post = ChildHeapSample::read(run)?;
+        pre.check_no_collection(&post)?;
+        require([
+            (
+                "new table and token differ from original metatable",
+                table.table != graph.metatable.table && table.token != graph.metatable.token,
+            ),
+            (
+                "new table allocation commits one node and resource",
+                (post.stats.live_nodes, post.resources)
+                    == (pre.stats.live_nodes + 1, pre.resources + 1),
+            ),
+        ])?;
+        println!(
+            "Table allocation {:?}: before={pre:?}, after={post:?}; actual issued carrier, open token, identical Caller and self",
+            exec.cuts.table
+        );
+        with_child_heap(&mut run.vm, |heap| heap.write_root(frame, 1, table.table))?;
+        let after_gc1 = collect_at(
+            run,
+            AllocationCut::Table,
+            frame,
+            graph,
+            table,
+            omission == Some(AllocationCut::Table),
+        )?;
+        exec.check_paused_frame(run, exec.cuts.table.next)?;
+        exec.check_parameter(&run.vm, graph.bits)?;
+        if omission == Some(AllocationCut::Table) {
+            return Ok(None);
+        }
+
+        exec.pause_at(run, exec.cuts.peer.ip)?;
+        exec.check_parameter(&run.vm, graph.bits)?;
+        graph.check(run)?;
+        table.check(&mut run.vm)?;
+        check_child_roots(&mut run.vm, frame, Some(graph.caller), Some(table.table))?;
+        require([
+            (
+                "original Peer operand staged",
+                matches!(exec.operands(&run.vm)?, [Value::Float(value)] if value.to_bits() == peer_bits),
+            ),
+            (
+                "Peer not allocated before Call",
+                binding_ref(&mut run.vm, peer_bits).is_none(),
+            ),
+            (
+                "no table-to-Caller edge before Peer allocation",
+                with_child_heap(&mut run.vm, |heap| heap.number_userdata(table.table, 1.0))?
+                    .is_none(),
+            ),
+        ])?;
+        let saved_table = run
+            .vm
+            .locals()
+            .get(exec.frame.local_base + Role::Table as usize)
+            .ok_or("child table local")?
+            .clone();
+        require([(
+            "frame-relative child table local",
+            with_child_heap(&mut run.vm, |heap| Ok(heap.guest_class(&saved_table)))?
+                == GuestClass::Table(table.table),
+        )])?;
+        let pre = ChildHeapSample::read(run)?;
+        after_gc1.check_no_collection(&pre)?;
+        exec.allocation(run, exec.cuts.peer)?;
+        exec.check_parameter(&run.vm, graph.bits)?;
+        let peer =
+            binding_ref(&mut run.vm, peer_bits).ok_or("allocation did not publish Peer binding")?;
+        require([(
+            "real bare Peer allocation",
+            matches!(exec.operands(&run.vm)?, [Value::Null])
+                && graph.caller != peer
+                && with_child_heap(&mut run.vm, |heap| {
+                    Ok(heap.userdata_metatable(peer)?.is_none()
+                        && heap.finalizer_flags(peer)? == (false, false)
+                        && matches!(
+                            heap.published_userdata_token(peer),
+                            Err(HeapError::StaleHandle)
+                        ))
+                })?,
+        )])?;
+        let post = ChildHeapSample::read(run)?;
+        pre.check_no_collection(&post)?;
+        require([(
+            "Peer allocation commits one bare node",
+            (post.stats.live_nodes, post.resources) == (pre.stats.live_nodes + 1, pre.resources),
+        )])?;
+        println!(
+            "Peer allocation {:?}: before={pre:?}, after={post:?}; new bare Peer, identical Caller and self",
+            exec.cuts.peer
+        );
+        let after_gc2 = collect_at(
+            run,
+            AllocationCut::Peer,
+            frame,
+            graph,
+            table,
+            omission == Some(AllocationCut::Peer),
+        )?;
+        exec.check_paused_frame(run, exec.cuts.peer.next)?;
+        exec.check_parameter(&run.vm, graph.bits)?;
+        require([(
+            "GC2 reclaimed the unrooted Peer, keeping its stale binding",
+            binding_ref(&mut run.vm, peer_bits) == Some(peer)
+                && with_child_heap(&mut run.vm, |heap| {
+                    Ok(matches!(
+                        heap.require_userdata(peer),
+                        Err(HeapError::StaleHandle)
+                    ))
+                })?,
+        )])?;
+        println!(
+            "GC2 reclaimed the real unrooted Peer; original binding still holds that stale generation"
+        );
+        if omission == Some(AllocationCut::Peer) {
+            return Ok(None);
+        }
+
+        exec.pause_at(run, exec.cuts.store.ip)?;
+        let [value, Value::Float(key), Value::Float(caller)] = exec.operands(&run.vm)? else {
+            return Err("original store operands have wrong shape".into());
+        };
+        require([(
+            "original store numeric operands",
+            key.to_bits() == 1.0_f64.to_bits() && caller.to_bits() == graph.bits,
+        )])?;
+        let carrier = value.clone();
+        require([(
+            "original store table operand",
+            with_child_heap(&mut run.vm, |heap| Ok(heap.guest_class(&carrier)))?
+                == GuestClass::Table(table.table),
+        )])?;
+        exec.pause_at(run, exec.cuts.compare.next)?;
+        require([
+            (
+                "real comparison result",
+                matches!(exec.operands(&run.vm)?, [Value::Bool(true)]),
+            ),
+            (
+                "real stored edge to Caller",
+                with_child_heap(&mut run.vm, |heap| heap.number_userdata(table.table, 1.0))?
+                    == Some(graph.caller),
+            ),
+        ])?;
+        println!(
+            "original store and compare: table[1] is the original Caller; Bool(true) at IP {}",
+            run.vm.ip()
+        );
+        exec.pause_at(run, exec.cuts.ret)?;
+        require([
+            (
+                "in-flight Bytes before Ret",
+                matches!(exec.operands(&run.vm)?, [Value::Bytes(bytes)] if bytes.as_slice() == CHILD_ERROR),
+            ),
+            (
+                "no host result before Ret",
+                run.vm.take_callable_result().is_none(),
+            ),
+        ])?;
+        run.vm.set_fuel(1);
+        let status = host_owner::Collection::run_vm(&mut run.vm, None)?;
+        require([
+            (
+                "actual child Ret/Halt",
+                matches!(status, VmStatus::Halted)
+                    && run.vm.ip() == exec.cuts.end
+                    && run.vm.get_fuel() == Some(0),
+            ),
+            (
+                "child continuation retired to root bases",
+                run.vm.call_depth() == 0
+                    && run.vm.execution_frames().is_empty()
+                    && EntryBases::read(&run.vm) == exec.bases,
+            ),
+        ])?;
+        let Some(Value::Bytes(returned)) = run.vm.take_callable_result() else {
+            return Err("actual child Halt did not publish Bytes".into());
+        };
+        let bytes: [u8; 6] = returned.as_slice().try_into()?;
+        require([
+            (
+                "guest error envelope and binary payload",
+                bytes == CHILD_ERROR,
+            ),
+            (
+                "host return drained exactly once",
+                run.vm.take_callable_result().is_none(),
+            ),
+        ])?;
+        graph.check(run)?;
+        table.check(&mut run.vm)?;
+        check_child_roots(&mut run.vm, frame, Some(graph.caller), Some(table.table))?;
+        let halt = ChildHeapSample::read(run)?;
+        after_gc2.check_no_collection(&halt)?;
+        println!(
+            "actual child Halt at IP {}, Core bases {:?} restored; returned {bytes:?} once, original graph and typed tokens still live",
+            run.vm.ip(),
+            exec.bases
+        );
+        Ok(Some(bytes))
+    }
 }
