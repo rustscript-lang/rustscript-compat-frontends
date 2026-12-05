@@ -136,6 +136,52 @@ fn integrated_date_typed_array_json_regexp_and_object() {
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn object_call_identity_left_to_right() {
+    compare(
+        r#"var left = {};
+var right = {};
+var firstCalls = 0;
+var tailCalls = 0;
+var tailSaw = -1;
+
+var result = Object(
+    (firstCalls += 1, left),
+    (tailCalls += 1, tailSaw = firstCalls, right)
+);
+
+left !== right && result === left && firstCalls === 1 && tailCalls === 1 && tailSaw === 1;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn object_call_first_throw_skips_tail() {
+    compare(
+        r#"var marker = {};
+var caught;
+var firstCalls = 0;
+var tailCalls = 0;
+
+function fail(value) {
+    throw value;
+}
+
+try {
+    Object((firstCalls += 1, fail(marker)), (tailCalls += 1, 0));
+} catch (error) {
+    caught = error;
+}
+
+caught === marker && firstCalls === 1 && tailCalls === 0;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn create_single_argument_prototypes() {
     compare(
         r#"var bare = Object.create(null);
