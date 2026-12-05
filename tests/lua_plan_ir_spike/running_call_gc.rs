@@ -448,12 +448,237 @@ fn sealed_root_recipe_refuses_wrong_roles() {
     halt(&mut vm, 579.0);
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Omission {
+    Arg0,
+    A,
+    B,
+    Keep,
+    Result,
+    Newborn,
+}
+
+impl Omission {
+    const ALL: [Self; 6] = [
+        Self::Arg0,
+        Self::A,
+        Self::B,
+        Self::Keep,
+        Self::Result,
+        Self::Newborn,
+    ];
+}
+
+fn observe_omission(program: Program, omission: Omission) {
+    let layout = cuts(&program);
+    let [a1, a2, a3] = layout.sites;
+    let (site, cut, column, later_allocation, import, refusal) = match omission {
+        Omission::Arg0 => (
+            0,
+            a1,
+            Some(2),
+            Some(a2),
+            NEW_TABLE_WITH_CALL_ROOTS,
+            "allocation safepoint requires a live issued table root",
+        ),
+        Omission::A => (
+            1,
+            a2,
+            Some(2),
+            None,
+            "lua_internal::read_number",
+            "numeric read owner is not a live Lua table",
+        ),
+        Omission::B => (
+            1,
+            a2,
+            Some(3),
+            None,
+            "lua_internal::raw_len",
+            "rawlen operand is not a live Lua table",
+        ),
+        Omission::Keep => (
+            1,
+            a2,
+            Some(1),
+            Some(a3),
+            NEW_TABLE_WITH_CALL_ROOTS,
+            "allocation safepoint requires a live issued table root",
+        ),
+        Omission::Result => (
+            2,
+            a3,
+            Some(2),
+            None,
+            "lua_internal::read_number",
+            "numeric read owner is not a live Lua table",
+        ),
+        Omission::Newborn => (
+            1,
+            a2,
+            None,
+            None,
+            "lua_internal::set_edge",
+            "edge source is not a live Lua table",
+        ),
+    };
+    let mut vm = bound(program, Collection::Enabled);
+    pause(&mut vm, cut.ip, cut.depth);
+    let roots = packet(&vm);
+    assert_eq!(
+        roots.len(),
+        [3, 4, 3][site],
+        "{omission:?}: original packet width"
+    );
+    let control = checked(&mut vm, &roots[0]);
+    let control_token = token(&mut vm, control);
+    let original = column.map(|index| {
+        let table = checked(&mut vm, &roots[index]);
+        assert_ne!(table, control);
+        (table, token(&mut vm, table))
+    });
+    let before = sample(&mut vm);
+    assert_eq!(before.stats.collections, site as u32);
+    assert_eq!(before.committed, 0);
+    assert!(
+        heap::saved_tail_state(&mut vm.host_context())
+            .unwrap()
+            .is_none()
+    );
+    assert!(heap::saved_mark_query(&vm.host_context()).is_none());
+    vm.host_context()
+        .scope_state_or_insert_with(|| {
+            heap::CallRootOmission::from(original.map(|(table, _)| table))
+        })
+        .unwrap();
+
+    pause(&mut vm, cut.next, cut.depth);
+    let after = sample(&mut vm);
+    assert_eq!(
+        after.stats.collections,
+        before.stats.collections + 1,
+        "{omission:?}: completed collection"
+    );
+    assert_eq!(after.meter.mark_passes, before.meter.mark_passes + 1);
+    assert_eq!(
+        after.meter.ordinary_root_submissions,
+        before.meter.ordinary_root_submissions + 1
+    );
+    let (table, handle) = vm
+        .host_context()
+        .scope_state::<heap::CallRootOmission>()
+        .unwrap()
+        .as_ref()
+        .unwrap();
+    if let Some(original) = original {
+        assert_eq!((table, handle), original);
+    }
+    let carrier = column.map_or_else(|| output(&vm), |index| roots[index].clone());
+    {
+        let host = vm.host_context();
+        let owner = host.scope_state::<LuaHeap>().unwrap();
+        assert_ne!(
+            owner.slot_generation(table.slot()),
+            Some(table.generation()),
+            "{omission:?}: omitted generation should be reclaimed"
+        );
+        assert!(
+            !matches!(owner.guest_class(&carrier), GuestClass::Table(_)),
+            "{omission:?}: stale carrier"
+        );
+        let Err(error) =
+            host.borrow_resource_with_key::<LuaTableResource>(handle, &LuaTableResource::key())
+        else {
+            panic!("{omission:?}: original typed token still open");
+        };
+        assert!(
+            matches!(error.kind(), vm::HostContextErrorKind::Resource(error) if error.code() == vm::resource::ResourceErrorCode::ResourceAlreadyClosed),
+            "{omission:?}: {error}"
+        );
+    }
+    assert_eq!(checked(&mut vm, &roots[0]), control);
+    assert_eq!(token(&mut vm, control), control_token);
+    assert_eq!(get(&mut vm, control), Value::Null);
+    assert_eq!(
+        after.meter.parked_root_batch_accepts,
+        before.meter.parked_root_batch_accepts + roots.len() as u64
+    );
+    let live = [4, 5, 4][site];
+    assert_eq!(
+        (
+            after.stats.live_nodes,
+            after.stats.last_marked,
+            after.resources
+        ),
+        (live, live, live as usize)
+    );
+    assert_eq!(
+        (
+            after.stats.root_slots,
+            after.stats.live_roots,
+            after.committed
+        ),
+        (0, 0, 0)
+    );
+
+    // The first access to arg0/keep is validation at the *next* allocation;
+    // it must reject the stale entry before committing another allocation.
+    let staged = if let Some(next) = later_allocation {
+        pause(&mut vm, next.ip, next.depth);
+        packet(&vm).iter().any(|arg| same_carrier(arg, &carrier))
+    } else {
+        let import_index = super::import_index(vm.program(), import);
+        let (ip, _, operands) = super::decode_vmbc(&vm.program().code)
+            .into_iter()
+            .find(|(ip, op, args)| {
+                *ip >= cut.next && *op == OpCode::Call && super::call_import(args) == import_index
+            })
+            .expect("decoded access to the omitted table");
+        pause(&mut vm, ip, cut.depth);
+        let argc = usize::from(operands[2]);
+        let schema = vm.program().host_import_schemas()[import_index]
+            .as_ref()
+            .expect("typed host import schema");
+        assert_eq!(argc, schema.arity(), "{omission:?}: {import} arity");
+        // Nested calls can have pending outer-call operands below their arguments.
+        let stack = vm.stack();
+        let arg_start = stack
+            .len()
+            .checked_sub(argc)
+            .expect("current host arguments staged on the stack");
+        let owner = stack[arg_start..]
+            .first()
+            .expect("current host owner argument");
+        same_carrier(owner, &carrier)
+    };
+    assert!(staged, "{omission:?}: original carrier staged at {import}");
+    let pre_access = sample(&mut vm);
+    vm.clear_fuel();
+    let error = Collection::run_vm(&mut vm, None)
+        .expect_err("later typed access must reject the stale carrier");
+    assert!(
+        matches!(&error, vm::VmError::HostError(message) if message == refusal),
+        "{omission:?}: unexpected error from {import}: {error}"
+    );
+    assert_eq!(
+        sample(&mut vm),
+        pre_access,
+        "{omission:?}: rejected access must not change the heap"
+    );
+    println!(
+        "{omission:?} at A{}: collection +1, original generation and typed token retired, live control retained; {import}: {error}",
+        site + 1
+    );
+}
+
 #[test]
 fn omissions_reclaim_original_live_tables() {
-    // Independently observe the lifetime of the early arguments after their
-    // final child use, and of the scoped orphan whose only live incoming edge
-    // belongs to a value-weak table. The snapshots themselves add no roots.
-    observe_three_cycles(compile());
+    let program = compile();
+    observe_three_cycles(program.clone());
+    for omission in Omission::ALL {
+        observe_omission(program.clone(), omission);
+    }
+    observe_three_cycles(program);
 }
 
 #[test]

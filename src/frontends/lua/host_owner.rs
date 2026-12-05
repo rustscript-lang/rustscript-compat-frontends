@@ -800,6 +800,20 @@ impl<'a> SchedulerRoots<'a> {
             Self::Missing(_) => Err(HeapError::MarkDenied),
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn without_call_root_for_test(self, entry: TableRef) -> ValidatedPacket {
+        let Self::Exact(packet) = self else {
+            panic!("test omission requires an already validated packet");
+        };
+        let mut tables = packet.0.clone();
+        let index = tables
+            .iter()
+            .position(|table| *table == entry)
+            .expect("test omission must name an original packet entry");
+        tables.remove(index);
+        ValidatedPacket(tables)
+    }
 }
 
 /// Decodes the compiler-owned packed root packet for the safepoint import.

@@ -987,6 +987,52 @@ fn publish_safepoint(
     Ok(value)
 }
 
+/// A single omission request stored in the test VM's execution scope.
+#[cfg(test)]
+pub(crate) struct CallRootOmission {
+    request: Option<Option<TableRef>>,
+    observed: Option<(TableRef, vm::ResourceHandle)>,
+}
+
+#[cfg(test)]
+impl From<Option<TableRef>> for CallRootOmission {
+    /// `None` selects the newborn extra rather than an entry in the packet.
+    fn from(packet_entry: Option<TableRef>) -> Self {
+        Self {
+            request: Some(packet_entry),
+            observed: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl AsRef<Option<(TableRef, vm::ResourceHandle)>> for CallRootOmission {
+    fn as_ref(&self) -> &Option<(TableRef, vm::ResourceHandle)> {
+        &self.observed
+    }
+}
+
+#[cfg(test)]
+impl CallRootOmission {
+    fn take(host: &mut HostContext<'_>, newborn: TableRef) -> Option<Option<TableRef>> {
+        let request = host.scope_state_mut::<Self>()?.request.take()?;
+        let table = request.unwrap_or(newborn);
+        let raw = host
+            .scope_state::<LuaHeap>()
+            .unwrap()
+            .published_token(table)
+            .unwrap();
+        let handle = vm::ResourceHandle::from_raw(raw).unwrap();
+        let payload = host
+            .borrow_resource_with_key::<LuaTableResource>(handle, &LuaTableResource::key())
+            .unwrap();
+        assert_eq!(payload.get().table(), table);
+        drop(payload);
+        host.scope_state_mut::<Self>().unwrap().observed = Some((table, handle));
+        Some(request)
+    }
+}
+
 fn pulse_allocation_mark(
     host: &mut HostContext,
     roots: SchedulerRoots<'_>,
@@ -1006,7 +1052,22 @@ fn pulse_allocation_mark(
     // Checkpoint after commitment and submit the issued result after the
     // caller's exact packet. Only the running-call route can spend the
     // same allowance's balance on the freshly published release tail.
-    let outcome = scheduler_run_with_roots(host, lim, roots, Some(table), bounded, true)?;
+    let extra = Some(table);
+    #[cfg(test)]
+    let projected;
+    #[cfg(test)]
+    let (roots, extra) = match bounded
+        .then(|| CallRootOmission::take(host, table))
+        .flatten()
+    {
+        Some(Some(entry)) => {
+            projected = roots.without_call_root_for_test(entry);
+            (SchedulerRoots::Exact(&projected), extra)
+        }
+        Some(None) => (roots, None),
+        None => (roots, extra),
+    };
+    let outcome = scheduler_run_with_roots(host, lim, roots, extra, bounded, true)?;
     Ok(matches!(
         outcome,
         SchedulerPulse::Completed(_) | SchedulerPulse::Published { .. }
