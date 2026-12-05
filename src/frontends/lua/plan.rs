@@ -23,6 +23,8 @@ mod number_read;
 #[path = "plan/pack.rs"]
 mod pack;
 pub(super) use pack::extra_instructions as pack_extra_instructions;
+#[path = "plan/fixed_module.rs"]
+pub(super) mod fixed_module;
 #[path = "plan/lexical_table_result.rs"]
 pub(super) mod lexical_table_result;
 #[path = "plan/pending_table_argument.rs"]

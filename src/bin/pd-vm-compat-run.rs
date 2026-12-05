@@ -9,6 +9,9 @@ const NAME: &str = "pd-vm-compat-run";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--strict-module") {
+        return run_strict_module(&args);
+    }
     if let Some(config) = Execution::parse(&args)? {
         config.run()
     } else {
@@ -22,6 +25,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             register_lua_hosts,
         )
     }
+}
+
+fn run_strict_module(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::path::Path;
+    let usage = || io::Error::other("expected --strict-module NAME MODULE.lua MAIN.lua [--fuel N]");
+    let [flag, name, module, main, rest @ ..] = args else {
+        return Err(usage().into());
+    };
+    if flag != "--strict-module" || [name, module, main].iter().any(|arg| arg.starts_with('-')) {
+        return Err(usage().into());
+    }
+    let fuel = match rest {
+        [] => None,
+        [flag, count] if flag == "--fuel" => Some(number::<std::num::NonZeroU64>(flag, count)?),
+        _ => return Err(usage().into()),
+    };
+    let stack = pd_vm_compat_frontends::run_strict_module_files(
+        Path::new(main),
+        name,
+        Path::new(module),
+        fuel,
+    )?;
+    println!("vm halted\nstack: {stack:?}");
+    Ok(())
 }
 
 fn strict_compile_options() -> vm::CompileSourceFileOptions {

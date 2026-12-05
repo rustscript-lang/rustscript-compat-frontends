@@ -1961,3 +1961,208 @@ fn pack_array(values: Vec<Expr>) -> Expr {
         |array, value| Expr::Call(push, Vec::new(), vec![array, value], None, None),
     )
 }
+
+/// Emit only the independently sealed bundle. Each generated line indexes
+/// the origin map, not the envelope's text.
+pub(super) fn emit_bundle(
+    plan: &super::plan::fixed_module::FixedModulePlan,
+) -> Result<(FrontendIr, Vec<super::plan::fixed_module::At>), EmitError> {
+    use super::plan::fixed_module::{Action, Scalar};
+    let mut builder = LocalIrBuilder::new();
+    let mut schemas = HashMap::new();
+    for (name, schema) in
+        super::fixed_module::imports().map_err(|e| EmitError::Builder(e.to_string()))?
+    {
+        let arity = u8::try_from(schema.arity()).map_err(|e| EmitError::Builder(e.to_string()))?;
+        builder
+            .declare_function(name, Some(arity))
+            .map_err(|e| EmitError::Builder(e.message))?;
+        schemas.insert(name, (builder.function_index(name).unwrap(), schema));
+    }
+    let call = |name: &str, args| {
+        let (index, schema) = &schemas[name];
+        Expr::Call(
+            *index,
+            vec![],
+            args,
+            Some(Box::new(resolution_from_schema(schema))),
+            None,
+        )
+    };
+    const CHILD: &str = "__strict_fixed_module";
+    builder
+        .declare_function(CHILD, Some(0))
+        .map_err(|e| EmitError::Builder(e.message))?;
+    let function = builder.function_index(CHILD).unwrap();
+    let mut local = |name: &str| {
+        builder
+            .alloc_local_named(name)
+            .map_err(|e| EmitError::Builder(e.message))
+    };
+    let lexical = local("$module.prototype")?;
+    let stage = [local("$module.stage0")?, local("$module.stage1")?];
+    let result = [local("$module.result0")?, local("$module.result1")?];
+    let discard = local("$module.discard")?;
+    let child_discard = local("$module.child.discard")?;
+    let table = local("$module.table")?;
+    let array = TypeSchema::Array(Box::new(TypeSchema::Unknown));
+    let mut origins = Vec::new();
+    let mut locate = |at| {
+        origins.push(at);
+        origins.len() as u32
+    };
+    let assign = |index, expr, line| Stmt::Assign {
+        kind: AssignmentKind::Set,
+        index,
+        expr,
+        line,
+    };
+    let mut slots = HashMap::new();
+    let first = locate(plan.entry()[0].0);
+    let mut body = vec![
+        bind(lexical, None, Expr::FunctionRef(function, vec![]), first),
+        bind(discard, None, Expr::Null, first),
+    ];
+    for (at, action) in plan.entry() {
+        let line = locate(*at);
+        match *action {
+            Action::Request {
+                binding,
+                site,
+                slot,
+            } => {
+                slots.insert(binding, result[site]);
+                body.push(bind(
+                    result[site],
+                    Some(array.clone()),
+                    pack_array(vec![]),
+                    line,
+                ));
+                body.push(Stmt::IfElse {
+                    condition: call("lua_internal::module_begin", vec![Expr::Int(slot)]),
+                    then_branch: vec![
+                        bind(
+                            stage[site],
+                            Some(array.clone()),
+                            Expr::LocalCall(lexical, vec![], vec![], None),
+                            line,
+                        ),
+                        assign(
+                            result[site],
+                            call(
+                                "lua_internal::module_commit",
+                                vec![Expr::Int(slot), Expr::Var(stage[site])],
+                            ),
+                            line,
+                        ),
+                    ],
+                    else_branch: vec![assign(
+                        result[site],
+                        call("lua_internal::module_hit", vec![Expr::Int(slot)]),
+                        line,
+                    )],
+                    line,
+                });
+            }
+            Action::Write {
+                binding,
+                key,
+                value,
+            } => body.push(assign(
+                discard,
+                call(
+                    "lua_internal::set_edge",
+                    vec![
+                        Expr::Var(slots[&binding]),
+                        Expr::Float(f64::from_bits(key)),
+                        Expr::Float(f64::from_bits(value)),
+                    ],
+                ),
+                line,
+            )),
+            Action::Clear(binding) => body.push(Stmt::Drop {
+                index: slots[&binding],
+                line,
+            }),
+            Action::Collect(ref roots) => body.push(assign(
+                discard,
+                call(
+                    "lua_internal::collect",
+                    vec![pack_array(
+                        roots.iter().map(|b| Expr::Var(slots[b])).collect(),
+                    )],
+                ),
+                line,
+            )),
+            Action::Return(scalar) => {
+                let value = match scalar {
+                    Scalar::Literal(v) => Expr::Float(f64::from_bits(v)),
+                    Scalar::Read { binding, key } => call(
+                        "lua_internal::read_number",
+                        vec![Expr::Var(slots[&binding]), Expr::Float(f64::from_bits(key))],
+                    ),
+                };
+                body.push(Stmt::Expr {
+                    expr: call("lua_internal::return_scalar", vec![value]),
+                    line,
+                });
+            }
+        }
+    }
+    let child = plan.child();
+    let mut child_body = vec![bind(
+        table,
+        Some(array.clone()),
+        call(
+            super::host_owner::NEW_TABLE_AT_SAFEPOINT,
+            vec![pack_array(vec![])],
+        ),
+        locate(child.allocate),
+    )];
+    for (index, (at, value)) in child.fields.iter().enumerate() {
+        let expr = call(
+            "lua_internal::set_edge",
+            vec![
+                Expr::Var(table),
+                Expr::Float((index + 1) as f64),
+                Expr::Float(f64::from_bits(*value)),
+            ],
+        );
+        let line = locate(*at);
+        child_body.push(if index == 0 {
+            bind(child_discard, None, expr, line)
+        } else {
+            assign(child_discard, expr, line)
+        });
+    }
+    let packet = pack_array(
+        child
+            .roots
+            .iter()
+            .map(|binding| {
+                debug_assert_eq!(*binding, child.binding);
+                Expr::Var(table)
+            })
+            .collect(),
+    );
+    child_body.push(assign(
+        child_discard,
+        call("lua_internal::collect", vec![packet]),
+        locate(child.collect),
+    ));
+    let implementation = FunctionImpl {
+        param_slots: vec![],
+        capture_copies: vec![],
+        body_stmts: child_body,
+        body_expr: Expr::Var(table),
+        body_expr_line: locate(child.finish),
+    };
+    let mut ir = builder.finish(body);
+    for (index, schema) in schemas.values() {
+        ir.functions[*index as usize].return_type = coarse_value_type(&schema.return_type);
+    }
+    ir.functions[function as usize].return_type = ValueType::Array;
+    ir.functions[function as usize].return_schema = Some(array);
+    ir.function_impls.insert(function, implementation);
+    Ok((ir, origins))
+}

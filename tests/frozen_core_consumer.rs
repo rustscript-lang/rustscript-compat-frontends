@@ -1198,6 +1198,176 @@ mod lua_cli {
         }
     }
 
+    const FIXED_MODULE_NAME: &str = "pd_fixed_bundle_fixture";
+
+    fn fixed_module_fixtures() -> PathBuf {
+        manifest_dir().join("tests/fixtures/luajit/strict-fixed-module")
+    }
+
+    #[test]
+    fn strict_fixed_module_plain_emit_refuses_without_artifact() {
+        let output = exclusive_subroot_at(&std::env::temp_dir().join("g5-lua-fixed-module"));
+        for (file, phase, reason) in [
+            ("write-first-read-second.lua", "Analyze", "ImportRefused"),
+            ("write-second-read-first.lua", "Analyze", "ImportRefused"),
+            (
+                "after-last-local-and-collect.lua",
+                "Analyze",
+                "ImportRefused",
+            ),
+            ("module.lua", "Plan", "non-call return value"),
+        ] {
+            let source = fixed_module_fixtures().join(file);
+            let artifact = output.join(file).with_extension("vmbc");
+            let result = run_cli(|command| {
+                command.arg("--emit-vmbc").arg(&artifact).arg(&source);
+            });
+            assert_eq!(result.status.code(), Some(1), "{file}: {}", result.stderr);
+            assert!(result.stdout.is_empty(), "{file}: {}", result.stdout);
+            assert!(!artifact.exists(), "{file}: refused source emitted VMBC");
+            assert!(
+                result.stderr.contains(&format!("{phase} refusal"))
+                    && result.stderr.contains(reason)
+                    && result
+                        .stderr
+                        .contains(source.to_str().expect("UTF-8 fixture path")),
+                "{file}: {}",
+                result.stderr
+            );
+        }
+    }
+
+    #[test]
+    fn strict_fixed_module_plain_runner_halts_without_require() {
+        let path = fixed_module_fixtures().join("unused-registration.lua");
+        let artifact = exclusive_subroot_at(&std::env::temp_dir().join("g5-lua-fixed-module"))
+            .join("unused-registration.vmbc");
+        let emission = run_cli(|command| {
+            command.arg("--emit-vmbc").arg(&artifact).arg(&path);
+        });
+        assert_eq!(emission.status.code(), Some(0), "{}", emission.stderr);
+        assert!(emission.stderr.is_empty(), "{}", emission.stderr);
+        assert!(artifact.is_file(), "default Strict emit produced no VMBC");
+        let result = run_cli(|command| {
+            command.arg(&path);
+        });
+        assert_halted(&result, "[Float(17.0)]");
+    }
+
+    fn run_fixed_module_fixture(main: &str) -> CliResult {
+        let fixtures = fixed_module_fixtures();
+        run_cli(|command| {
+            command
+                .arg("--strict-module")
+                .arg(FIXED_MODULE_NAME)
+                .arg(fixtures.join("module.lua"))
+                .arg(fixtures.join(main));
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_fixed_module_file_boundary_rejects_bad_input_without_artifact() {
+        let fixtures = fixed_module_fixtures();
+        let temp = exclusive_subroot_at(&std::env::temp_dir().join("g5-module-boundary"));
+        let main = fixtures.join("write-first-read-second.lua");
+        let module = fixtures.join("module.lua");
+        let artifact = temp.join("unwanted.vmbc");
+        let result = run_cli(|c| {
+            c.arg("--emit-vmbc")
+                .arg(&artifact)
+                .args(["--strict-module", "pd_fixed_bundle_fixture"])
+                .arg(&module)
+                .arg(&main);
+        });
+        assert!(!result.status.success() && !artifact.exists());
+        let result = run_cli(|c| {
+            c.args(["--strict-module", "pd_fixed_bundle_fixture"])
+                .arg(&module)
+                .arg(&main)
+                .args(["--fuel", "0"]);
+        });
+        assert!(!result.status.success());
+        let result = run_cli(|c| {
+            c.args(["--strict-module", "pd_fixed_bundle_fixture"])
+                .arg(&module)
+                .arg(&main)
+                .args(["--fuel", "1"])
+                .current_dir(&temp);
+        });
+        assert_halted(&result, "[Float(73.0)]");
+
+        let bad_main = temp.join("main.lua");
+        let missing = temp.join("missing.lua");
+        std::fs::write(&bad_main, "local a = require('pd_fixed_bundle_fixture')\nlocal b = require('wrong')\nreturn b[1]\n").unwrap();
+        let result = run_cli(|c| {
+            c.args(["--strict-module", "pd_fixed_bundle_fixture"])
+                .arg(&missing)
+                .arg(&bad_main);
+        });
+        let error = result.stderr;
+        assert!(
+            !result.status.success()
+                && error.contains("request name is not registered")
+                && error.contains("(line 2)")
+                && !error.contains("missing.lua"),
+            "{error}"
+        );
+
+        let alias = temp.join("alias.lua");
+        std::fs::hard_link(&main, &alias)
+            .or_else(|_| std::os::unix::fs::symlink(&main, &alias))
+            .unwrap();
+        let result = run_cli(|c| {
+            c.args(["--strict-module", "pd_fixed_bundle_fixture"])
+                .arg(&alias)
+                .arg(&main);
+        });
+        assert!(!result.status.success() && result.stderr.contains("distinct files"));
+        let bad_module = temp.join("badmodule.lua");
+        std::fs::write(
+            &bad_module,
+            "local t = {41}\ncollectgarbage('collect')\nreturn 41\n",
+        )
+        .unwrap();
+        let result = run_cli(|c| {
+            c.args(["--strict-module", "pd_fixed_bundle_fixture"])
+                .arg(&bad_module)
+                .arg(&main);
+        });
+        let error = result.stderr;
+        assert!(
+            !result.status.success()
+                && error.contains("badmodule.lua: Plan refusal at bytes 48..50 (line 3)"),
+            "{error}"
+        );
+        std::fs::write(&bad_module, vec![b'x'; 16 * 1024 + 1]).unwrap();
+        let result = run_cli(|c| {
+            c.args(["--strict-module", "pd_fixed_bundle_fixture"])
+                .arg(&bad_module)
+                .arg(&main);
+        });
+        assert!(!result.status.success() && result.stderr.contains("source exceeds 16384 bytes"));
+    }
+
+    #[test]
+    fn strict_fixed_module_second_request_observes_first_write() {
+        let result = run_fixed_module_fixture("write-first-read-second.lua");
+        assert_halted(&result, "[Float(73.0)]");
+    }
+
+    #[test]
+    fn strict_fixed_module_first_alias_observes_second_write() {
+        let result = run_fixed_module_fixture("write-second-read-first.lua");
+        assert_halted(&result, "[Float(74.0)]");
+    }
+
+    #[test]
+    fn strict_fixed_module_cache_survives_collection_after_alias_scope() {
+        let result = run_fixed_module_fixture("after-last-local-and-collect.lua");
+        assert_halted(&result, "[Float(73.0)]");
+    }
+
     const LEXICAL_TABLE_RESULT: &str = "\
 local function make()
   local t = {41}
