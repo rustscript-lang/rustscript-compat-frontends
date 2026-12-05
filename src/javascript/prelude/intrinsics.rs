@@ -5886,8 +5886,20 @@ mod budget_tests {
                 if *id != allocate {
                     continue;
                 }
-                if let [_, E::Int(kind), _, E::Int(rows_), E::Int(code), _, _, E::Var(frame), E::Int(entry)] =
-                    args.as_slice()
+                // Match the fields this test observes; the final payload
+                // argument is not part of the allocation identity.
+                if let [
+                    _,
+                    E::Int(kind),
+                    _,
+                    E::Int(rows_),
+                    E::Int(code),
+                    _,
+                    _,
+                    E::Var(frame),
+                    E::Int(entry),
+                    ..,
+                ] = args.as_slice()
                 {
                     if *code == super::NUMBER_TO_STRING_CODE {
                         code300 += 1;
