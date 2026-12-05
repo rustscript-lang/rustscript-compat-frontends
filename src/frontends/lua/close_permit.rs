@@ -536,6 +536,427 @@ mod tests {
         CloseRun::new(issue(Path::new("finalizer-install.lua"), INSTALL.into()).unwrap()).unwrap()
     }
 
+    #[test]
+    fn close_permit_child_entry_observes_original_parameter_and_self() {
+        let mut run = fresh_run();
+        let hidden = run.sealed.program.root_callable_bindings[0].local_slot as usize;
+        let Value::Callable(issued) = &run.vm.locals()[hidden] else {
+            panic!("missing pre-root issuance")
+        };
+        let issued = Arc::downgrade(issued);
+        run.run_root().unwrap();
+        let observation = run.observe_child_entry().expect("observe real child entry");
+        assert!(observation.frame.local_base > 0);
+        assert_eq!(observation.parameter_bits, 0.0_f64.to_bits());
+        assert!(
+            observation.self_address == issued.as_ptr().addr(),
+            "self does not match pre-root issuance"
+        );
+        println!(
+            "{}; self matches pre-root issuance; original graph and token match; VM dropped without resume",
+            observation.boundary
+        );
+    }
+
+    struct ChildEntryObservation {
+        frame: vm::vm::VmExecutionFrameSnapshot,
+        parameter_bits: u64,
+        self_address: usize,
+        boundary: String,
+    }
+
+    struct ChildFrame {
+        entry_ip: usize,
+        end_ip: usize,
+        prototype_id: u32,
+        local_count: usize,
+        parameter_slot: usize,
+        self_slot: usize,
+    }
+
+    impl ChildFrame {
+        // Read from the exact Program already checked by certify. In particular,
+        // neither post-Ret nor the first Call serves as the child entry oracle.
+        fn certified(program: &Program) -> Result<Self, &'static str> {
+            let [binding] = program.root_callable_bindings.as_slice() else {
+                return Err("child metadata: expected one root binding");
+            };
+            let prototype = program
+                .callable_prototypes
+                .get(binding.prototype_id as usize)
+                .ok_or("child metadata: missing prototype")?;
+            let CallableTarget::ScriptFunction(index) = prototype.target else {
+                return Err("child metadata: missing script target");
+            };
+            let child = program
+                .script_functions
+                .get(index as usize)
+                .ok_or("child metadata: missing script function")?;
+            let [parameter_slot] = prototype.parameter_slots.as_slice() else {
+                return Err("child metadata: expected one parameter slot");
+            };
+            Ok(Self {
+                entry_ip: child.entry_ip as usize,
+                end_ip: child.end_ip as usize,
+                prototype_id: binding.prototype_id,
+                local_count: prototype.frame_local_count,
+                parameter_slot: usize::from(*parameter_slot),
+                self_slot: usize::from(
+                    prototype
+                        .self_slot
+                        .ok_or("child metadata: missing self slot")?,
+                ),
+            })
+        }
+
+        fn read_entry(
+            &self,
+            vm: &Vm,
+            before: EntryBases,
+            expected_bits: u64,
+            original: &Arc<CallableValue>,
+        ) -> Result<(vm::vm::VmExecutionFrameSnapshot, u64, usize), &'static str> {
+            use vm::vm::VmFrameContinuation::ReturnToHost;
+
+            let [frame] = vm
+                .execution_frames()
+                .try_into()
+                .map_err(|_| "child frame: expected one live frame")?;
+            if vm.ip() != self.entry_ip
+                || vm.call_depth() != 1
+                || frame.continuation != ReturnToHost
+                || frame.prototype_id != Some(self.prototype_id)
+                || frame.local_count != self.local_count
+                || frame.local_base != before.locals
+                || frame.operand_stack_base != before.stack
+                || vm.stack().len() != before.stack
+            {
+                return Err("child frame: incorrect entry boundary");
+            }
+            let end = frame
+                .local_base
+                .checked_add(frame.local_count)
+                .ok_or("child frame: local range overflow")?;
+            if end != vm.locals().len() || self.parameter_slot == self.self_slot {
+                return Err("child frame: incorrect local range or overlapping slots");
+            }
+            let locals = vm
+                .locals()
+                .get(frame.local_base..end)
+                .ok_or("child frame: missing frame locals")?;
+            let Some(Value::Float(parameter)) = locals.get(self.parameter_slot) else {
+                return Err("child parameter: expected Float in certified slot");
+            };
+            let actual_bits = parameter.to_bits();
+            if actual_bits != expected_bits {
+                return Err("child parameter: original Float bits changed");
+            }
+            let Some(Value::Callable(actual_self)) = locals.get(self.self_slot) else {
+                return Err("child self: expected callable in certified slot");
+            };
+            if actual_self.prototype_id != self.prototype_id || !Arc::ptr_eq(actual_self, original)
+            {
+                return Err("child self: expected original issued Arc");
+            }
+            Ok((frame, actual_bits, Arc::as_ptr(actual_self).addr()))
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct EntryBases {
+        locals: usize,
+        stack: usize,
+    }
+
+    impl EntryBases {
+        fn read(vm: &Vm) -> Self {
+            Self {
+                locals: vm.locals().len(),
+                stack: vm.stack().len(),
+            }
+        }
+    }
+
+    impl CloseRun {
+        fn require_unspent_child_permit(&self) -> Result<(), &'static str> {
+            if !matches!(self.state, RunState::Observed(_)) {
+                return Err("child permit: no unspent original root Halt");
+            }
+            Ok(())
+        }
+
+        fn check_child_vm(&self) -> Result<(), &'static str> {
+            if !std::ptr::eq(self.vm.program(), self.sealed.program.as_ref())
+                || self.vm.jit_config().enabled
+                || self.vm.has_aot_program()
+            {
+                return Err("child origin: expected original interpreter Program");
+            }
+            Ok(())
+        }
+
+        fn observe_child_entry(
+            mut self,
+        ) -> Result<ChildEntryObservation, Box<dyn std::error::Error>> {
+            self.require_unspent_child_permit()?;
+            let halt_graph = self.read_halt_graph()?;
+            if !matches!(&self.state, RunState::Observed(original) if *original == halt_graph) {
+                return Err("child permit: original root Halt graph changed".into());
+            }
+            let (original, parameter) = self.take()?;
+            let child = ChildFrame::certified(&self.sealed.program)?;
+            let certified_bits = binding_bits(&self.sealed.shape, Role::Caller);
+            let Value::Float(number) = parameter else {
+                return Err("child parameter: permit did not return a Float".into());
+            };
+            let original_bits = number.to_bits();
+            if original_bits != certified_bits {
+                return Err("child parameter: permit did not return certified Caller bits".into());
+            }
+            if original.prototype_id != child.prototype_id
+                || original.kind != CallableKind::FunctionItem
+                || original.env.is_some()
+            {
+                return Err(
+                    "child self: permit did not return certified uncaptured FunctionItem".into(),
+                );
+            }
+
+            self.check_child_vm()?;
+            // Both Halt graph reads verified the original Active arena/heap,
+            // empty frames and empty stack. Check Core's depth as well.
+            if self.vm.call_depth() != 0 {
+                return Err("child frame: expected root Halt depth zero".into());
+            }
+            let before = EntryBases::read(&self.vm);
+            self.vm
+                .set_fuel_check_interval(1)
+                .map_err(|error| format!("child Fuel setup: {error}"))?;
+            self.vm.set_fuel(1);
+            let interval = self.vm.fuel_check_interval();
+            let initial_fuel = self.vm.get_fuel();
+            if interval != 1 || initial_fuel != Some(1) {
+                return Err("child Fuel setup: fixed budget readback differed".into());
+            }
+            // One tick enters the frame. The next tick must yield before the
+            // first opcode, with the real ReturnToHost continuation installed.
+            let status = self
+                .vm
+                .start_callable(Value::Callable(Arc::clone(&original)), &[parameter]);
+            let Ok(VmStatus::Yielded) = status else {
+                return Err(format!("child start: expected Yielded, got {status:?}").into());
+            };
+            let reason = self.vm.last_yield_reason();
+            let remaining = self.vm.get_fuel();
+            if reason != Some(vm::VmYieldReason::Fuel)
+                || self.vm.fuel_check_interval() != interval
+                || remaining != Some(0)
+            {
+                return Err(format!(
+                    "child start: unexpected Fuel pause: {reason:?}, remaining={remaining:?}"
+                )
+                .into());
+            }
+            let (frame, parameter_bits, self_address) =
+                child.read_entry(&self.vm, before, original_bits, &original)?;
+            self.check_child_vm()?;
+            let paused_graph = self
+                .origin
+                .observe(&mut self.vm, certified_bits)
+                .map_err(|error| format!("child origin/graph: {error}"))?;
+            if paused_graph != halt_graph {
+                return Err("child graph: original installed graph or token changed".into());
+            }
+            let sites = &self.sealed.sites;
+            let boundary = format!(
+                "root Ret={} post-Ret={} frames=0 depth=0 locals={} stack={}; child=[{},{}) first Call={} ip={} frames=1 depth={} locals={} stack={} {frame:?}; status=Yielded reason={reason:?} interval={interval} fuel={initial_fuel:?}->{remaining:?}; parameter slot={} bits={parameter_bits:#018x} certified={certified_bits:#018x}; self slot={} original Arc matches",
+                sites.root_ret,
+                sites.post_ret,
+                before.locals,
+                before.stack,
+                child.entry_ip,
+                child.end_ip,
+                sites.first_child_call,
+                self.vm.ip(),
+                self.vm.call_depth(),
+                self.vm.locals().len(),
+                self.vm.stack().len(),
+                child.parameter_slot,
+                child.self_slot,
+            );
+            // The runner and all graph handles die here, even on early return.
+            Ok(ChildEntryObservation {
+                frame,
+                parameter_bits,
+                self_address,
+                boundary,
+            })
+        }
+    }
+
+    #[test]
+    fn close_permit_child_entry_rejects_bad_fuel_setup() {
+        let mut run = fresh_run();
+        run.run_root().unwrap();
+        let _taken = run.take().unwrap();
+        let before = EntryBases::read(&run.vm);
+        assert!(matches!(
+            run.vm.set_fuel_check_interval(0),
+            Err(vm::VmError::InvalidFuelCheckInterval(0))
+        ));
+        assert!(run.vm.execution_frames().is_empty());
+        assert_eq!(run.vm.call_depth(), 0);
+        assert_eq!(EntryBases::read(&run.vm), before);
+        println!("InvalidFuelCheckInterval(0) before start; no child call; bases={before:?}");
+
+        let mut run = fresh_run();
+        run.run_root().unwrap();
+        let (original, parameter) = run.take().unwrap();
+        let before = EntryBases::read(&run.vm);
+        run.vm.set_fuel_check_interval(1).unwrap();
+        run.vm.set_fuel(0);
+        assert_eq!(run.vm.fuel_check_interval(), 1);
+        assert_eq!(run.vm.get_fuel(), Some(0));
+        assert!(matches!(
+            run.vm
+                .start_callable(Value::Callable(original), &[parameter]),
+            Err(vm::VmError::OutOfFuel {
+                needed: 1,
+                remaining: 0
+            })
+        ));
+        assert!(run.vm.execution_frames().is_empty());
+        assert_eq!(run.vm.call_depth(), 0);
+        assert_eq!(EntryBases::read(&run.vm), before);
+        println!(
+            "OutOfFuel {{ needed: 1, remaining: 0 }} at entry; abort cleared frames/depth and restored bases={before:?}"
+        );
+    }
+
+    #[test]
+    fn close_permit_child_entry_rejects_missing_frame_and_wrong_identity() {
+        let mut run = fresh_run();
+        run.run_root().unwrap();
+        let (original, _) = run.take().unwrap();
+        let child = ChildFrame::certified(&run.sealed.program).unwrap();
+        let before = EntryBases::read(&run.vm);
+        let bits = binding_bits(&run.sealed.shape, Role::Caller);
+        assert_eq!(run.vm.ip(), child.entry_ip);
+        assert_eq!(
+            child
+                .read_entry(&run.vm, before, bits, &original)
+                .unwrap_err(),
+            "child frame: expected one live frame"
+        );
+        println!(
+            "root Halt shares child entry IP {}, but has no live child frame",
+            run.vm.ip()
+        );
+
+        // Each faulty expectation is checked against its own real pause,
+        // after the same VM has passed the checker with the original operands.
+        for check_parameter in [true, false] {
+            let mut run = fresh_run();
+            run.run_root().unwrap();
+            let (original, parameter) = run.take().unwrap();
+            let child = ChildFrame::certified(&run.sealed.program).unwrap();
+            let before = EntryBases::read(&run.vm);
+            let bits = binding_bits(&run.sealed.shape, Role::Caller);
+            run.vm.set_fuel_check_interval(1).unwrap();
+            run.vm.set_fuel(1);
+            assert_eq!(
+                run.vm
+                    .start_callable(Value::Callable(Arc::clone(&original)), &[parameter])
+                    .unwrap(),
+                VmStatus::Yielded
+            );
+            assert_eq!(run.vm.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
+            assert_eq!(run.vm.fuel_check_interval(), 1);
+            assert_eq!(run.vm.get_fuel(), Some(0));
+            let (_, actual_bits, _) = child.read_entry(&run.vm, before, bits, &original).unwrap();
+            if check_parameter {
+                assert_eq!(actual_bits, 0.0_f64.to_bits());
+                let wrong_bits = (-0.0_f64).to_bits();
+                assert_eq!(f64::from_bits(actual_bits), f64::from_bits(wrong_bits));
+                assert_ne!(actual_bits, wrong_bits);
+                assert_eq!(
+                    child
+                        .read_entry(&run.vm, before, wrong_bits, &original)
+                        .unwrap_err(),
+                    "child parameter: original Float bits changed"
+                );
+                println!("live frame accepted +0.0 bits and rejected the -0.0 expectation");
+            } else {
+                // Never start the second VM's callable; only change the checker expectation.
+                let (other_vm, _) =
+                    host_owner::CloseRootOrigin::bind(Arc::clone(&run.sealed.program)).unwrap();
+                let hidden = usize::from(run.sealed.program.root_callable_bindings[0].local_slot);
+                let Value::Callable(other) = &other_vm.locals()[hidden] else {
+                    panic!("missing second VM's issuance")
+                };
+                assert!(std::ptr::eq(run.vm.program(), other_vm.program()));
+                assert_eq!(other.prototype_id, original.prototype_id);
+                assert_eq!(other.kind, original.kind);
+                assert!(other.env.is_none() && original.env.is_none());
+                assert!(!Arc::ptr_eq(other, &original));
+                assert_eq!(
+                    child.read_entry(&run.vm, before, bits, other).unwrap_err(),
+                    "child self: expected original issued Arc"
+                );
+                println!(
+                    "live frame accepted original self and rejected another VM's same-shape Arc expectation"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn close_permit_child_entry_requires_unspent_original_halt() {
+        let await_halt = fresh_run();
+        assert!(matches!(await_halt.state, RunState::AwaitRootHalt));
+        let mut spent = fresh_run();
+        spent.run_root().unwrap();
+        spent.take().unwrap();
+        assert!(matches!(spent.state, RunState::Spent));
+        let mut revoked = fresh_run();
+        revoked.run_root().unwrap();
+        assert_eq!(
+            revoked.run_root().unwrap_err().to_string(),
+            "close permit root already ran"
+        );
+        assert!(matches!(revoked.state, RunState::Revoked));
+
+        for (state, run) in [
+            ("AwaitRootHalt", await_halt),
+            ("Spent", spent),
+            ("Revoked", revoked),
+        ] {
+            let before = EntryBases::read(&run.vm);
+            let frames = run.vm.execution_frames();
+            let depth = run.vm.call_depth();
+            let ip = run.vm.ip();
+            let rejected = "child permit: no unspent original root Halt";
+            // Observe the read-only first gate before consuming the runner,
+            // then require the entry point itself to fail at that same gate.
+            assert_eq!(run.require_unspent_child_permit(), Err(rejected));
+            assert_eq!(EntryBases::read(&run.vm), before);
+            assert_eq!(run.vm.execution_frames(), frames);
+            assert_eq!(run.vm.call_depth(), depth);
+            assert_eq!(run.vm.ip(), ip);
+            assert_eq!(
+                run.observe_child_entry()
+                    .err()
+                    .expect("permit state must reject")
+                    .to_string(),
+                rejected
+            );
+            println!(
+                "{state} rejected at permit state gate before start; frames={}, depth={depth}, ip={ip}, bases={before:?}",
+                frames.len()
+            );
+        }
+    }
+
     fn ordinary(path: &Path, source: &str) -> Result<Program, SourcePathError> {
         let compiled = vm::compile_source_at_path_with_flavor_and_options(
             path,
