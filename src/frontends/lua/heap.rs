@@ -127,6 +127,8 @@ mod table;
 pub use handle::{ClosureRef, HandleKind, TableRef, UpvalueRef, UserdataRef};
 pub use resource::{LuaTableResource, LuaUserdataResource};
 #[cfg(test)]
+pub(crate) use resource::{TableCloseEvent, TableCloseProbe};
+#[cfg(test)]
 pub(crate) use table::SelectingPendingMark;
 pub(crate) use table::TailOrigin;
 pub use table::{

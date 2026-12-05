@@ -2,8 +2,11 @@
 //! never by the library or any public execution mode.
 
 use super::{emit, host_owner, plan};
+use crate::heap::{HandleKind, LuaTableResource, TableCloseEvent, TableRef};
 use plan::userdata_callable::InstallOnlyShape;
 use std::{path::Path, sync::Arc};
+use vm::execution_scope::{ScopeCloseOutcome, ScopeState};
+use vm::resource::{ResourceCloseReason, ResourceErrorCode};
 use vm::{
     CallableKind, CallableTarget, CallableValue, CompileSourceFileOptions, FrontendImportSyntax,
     FrontendIr, HostApiCatalog, OpCode, ParseError, Program, SourceFlavor, SourcePathError,
@@ -413,6 +416,192 @@ struct CloseRun {
     state: RunState,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TableIdentity {
+    domain: u64,
+    slot: u32,
+    generation: u32,
+    kind: HandleKind,
+}
+
+impl From<TableRef> for TableIdentity {
+    fn from(table: TableRef) -> Self {
+        Self {
+            domain: table.domain(),
+            slot: table.slot(),
+            generation: table.generation(),
+            kind: table.kind(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseEventSnapshot {
+    Begin {
+        table: TableIdentity,
+        reason: ResourceCloseReason,
+    },
+    Poll {
+        table: TableIdentity,
+    },
+}
+
+impl From<TableCloseEvent> for CloseEventSnapshot {
+    fn from(event: TableCloseEvent) -> Self {
+        match event {
+            TableCloseEvent::Begin { table, reason } => Self::Begin {
+                table: table.into(),
+                reason,
+            },
+            TableCloseEvent::Poll { table } => Self::Poll {
+                table: table.into(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ScopeSnapshot {
+    arena: u64,
+    state: ScopeState,
+    terminal: Option<ScopeCloseOutcome>,
+    reason: Option<ResourceCloseReason>,
+    failed: usize,
+    resources: (usize, bool), // occupied, is_empty
+    operations: (usize, bool),
+    original: Result<(), ResourceErrorCode>,
+    events: Vec<CloseEventSnapshot>,
+}
+
+impl ScopeSnapshot {
+    fn read(vm: &mut Vm, original: &host_owner::OriginalMetatableClose) -> Self {
+        let scope = &*vm.execution_scope();
+        let resources = scope.resources();
+        let operations = scope.operations();
+        Self {
+            arena: resources.arena_id(),
+            state: scope.state(),
+            terminal: scope.terminal().cloned(),
+            reason: scope.close_reason(),
+            failed: scope.failed_count(),
+            resources: (resources.len(), resources.is_empty()),
+            operations: (operations.len(), operations.is_empty()),
+            original: resources
+                .typed::<LuaTableResource>(original.handle)
+                .map(|_| ())
+                .map_err(|error| error.code()),
+            events: original
+                .probe
+                .lock()
+                .unwrap()
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect(),
+        }
+    }
+
+    fn check_before(&self, arena: u64) -> Result<(), &'static str> {
+        require([
+            ("original_arena", self.arena == arena),
+            ("scope_active", self.state == ScopeState::Active),
+            (
+                "scope_not_closing",
+                self.terminal.is_none() && self.reason.is_none() && self.failed == 0,
+            ),
+            ("one_resource", self.resources == (1, false)),
+            ("no_operations", self.operations == (0, true)),
+            ("original_handle_open", self.original == Ok(())),
+            ("probe_initially_empty", self.events.is_empty()),
+        ])
+    }
+
+    fn check_after(&self, arena: u64, table: TableIdentity) -> Result<(), &'static str> {
+        let mut begins = self
+            .events
+            .iter()
+            .filter(|event| matches!(event, CloseEventSnapshot::Begin { .. }));
+        let begin_once = begins.next()
+            == Some(&CloseEventSnapshot::Begin {
+                table,
+                reason: ResourceCloseReason::VmDrop,
+            })
+            && begins.next().is_none();
+        require([
+            ("same_arena", self.arena == arena),
+            ("scope_quiescent", self.state == ScopeState::Quiescent),
+            (
+                "scope_success",
+                self.terminal == Some(ScopeCloseOutcome::Success),
+            ),
+            (
+                "scope_reason_vm_drop",
+                self.reason == Some(ResourceCloseReason::VmDrop),
+            ),
+            ("scope_no_cleanup_failures", self.failed == 0),
+            ("resource_registry_empty", self.resources == (0, true)),
+            ("operation_registry_empty", self.operations == (0, true)),
+            (
+                "original_handle_closed",
+                self.original == Err(ResourceErrorCode::ResourceAlreadyClosed),
+            ),
+            ("original_begin_once_vm_drop", begin_once),
+            (
+                "original_poll_zero",
+                !self
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, CloseEventSnapshot::Poll { .. })),
+            ),
+        ])
+    }
+}
+
+fn require<const N: usize>(conditions: [(&'static str, bool); N]) -> Result<(), &'static str> {
+    conditions
+        .into_iter()
+        .find_map(|(name, holds)| (!holds).then_some(name))
+        .map_or(Ok(()), Err)
+}
+
+#[derive(Debug)]
+struct ShutdownObservation {
+    before: ScopeSnapshot,
+    after: ScopeSnapshot,
+    table: TableIdentity,
+}
+
+impl ShutdownObservation {
+    fn validate(&self) -> Result<(), &'static str> {
+        self.after.check_after(self.before.arena, self.table)
+    }
+}
+
+#[derive(Debug)]
+enum ShutdownError {
+    NotRootHalted,
+    Spent,
+    Revoked,
+    Revalidate(Box<dyn std::error::Error>),
+    Arm(vm::VmError),
+    Preflight(&'static str, Box<ScopeSnapshot>),
+    Postcondition(&'static str, Box<ShutdownObservation>),
+}
+
+impl std::fmt::Display for ShutdownError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRootHalted | Self::Spent | Self::Revoked => write!(f, "{self:?}"),
+            Self::Revalidate(error) => write!(f, "revalidate: {error}"),
+            Self::Arm(error) => write!(f, "arm: {error}"),
+            Self::Preflight(name, before) => write!(f, "preflight {name}: {before:?}"),
+            Self::Postcondition(name, observation) => {
+                write!(f, "postcondition {name}: {observation:?}")
+            }
+        }
+    }
+}
+
 impl CloseRun {
     fn new(sealed: SealedInstallRun) -> Result<Self, vm::VmError> {
         let (vm, origin) = host_owner::CloseRootOrigin::bind(Arc::clone(&sealed.program))?;
@@ -471,6 +660,11 @@ impl CloseRun {
     }
 
     fn take(&mut self) -> Result<(Arc<CallableValue>, Value), Box<dyn std::error::Error>> {
+        self.take_graph()
+            .map(host_owner::CloseRootGraph::into_observation)
+    }
+
+    fn take_graph(&mut self) -> Result<host_owner::CloseRootGraph, Box<dyn std::error::Error>> {
         if !matches!(self.state, RunState::Observed(_)) {
             return Err("close permit has no unspent observation".into());
         }
@@ -489,7 +683,51 @@ impl CloseRun {
         else {
             unreachable!("observed immediately before spending");
         };
-        Ok(original.into_observation())
+        Ok(original)
+    }
+
+    fn shutdown_after_install(&mut self) -> Result<ShutdownObservation, ShutdownError> {
+        match self.state {
+            RunState::AwaitRootHalt => {
+                self.state = RunState::Revoked;
+                return Err(ShutdownError::NotRootHalted);
+            }
+            RunState::Spent => return Err(ShutdownError::Spent),
+            RunState::Revoked => return Err(ShutdownError::Revoked),
+            RunState::Observed(_) => {}
+        }
+        let original = {
+            let graph = self.take_graph().map_err(ShutdownError::Revalidate)?;
+            let original = self
+                .origin
+                .arm_original_metatable_close(&mut self.vm, &graph)
+                .map_err(ShutdownError::Arm)?;
+            println!(
+                "certified real root Halt: Ret={} post-Ret={} frames={} stack={} original Program/graph verified; arena={} raw={:?} checked key=lua.table; graph={graph:?}",
+                self.sealed.sites.root_ret,
+                self.vm.ip(),
+                self.vm.execution_frames().len(),
+                self.vm.stack().len(),
+                original.arena,
+                original.handle,
+            );
+            original
+        };
+        let before = ScopeSnapshot::read(&mut self.vm, &original);
+        if let Err(name) = before.check_before(original.arena) {
+            return Err(ShutdownError::Preflight(name, Box::new(before)));
+        }
+        self.vm.shutdown();
+        let after = ScopeSnapshot::read(&mut self.vm, &original);
+        let observation = ShutdownObservation {
+            before,
+            after,
+            table: original.table.into(),
+        };
+        if let Err(name) = observation.validate() {
+            return Err(ShutdownError::Postcondition(name, Box::new(observation)));
+        }
+        Ok(observation)
     }
 }
 
@@ -534,6 +772,199 @@ mod tests {
 
     fn fresh_run() -> CloseRun {
         CloseRun::new(issue(Path::new("finalizer-install.lua"), INSTALL.into()).unwrap()).unwrap()
+    }
+
+    fn observe_first_shutdown() -> ShutdownObservation {
+        let mut run = fresh_run();
+        run.run_root().expect("real install-only root Halt");
+        let observation = run.shutdown_after_install().unwrap_or_else(|error| {
+            panic!("first shutdown rejected: {error}");
+        });
+        assert!(matches!(run.state, RunState::Spent));
+        assert!(run.take().is_err(), "shutdown must consume the only permit");
+        println!("first shutdown observed before VM Drop: {observation:?}");
+        observation
+    }
+
+    #[test]
+    fn close_permit_first_shutdown_closes_original_install_resource_once() {
+        observe_first_shutdown();
+    }
+
+    #[test]
+    fn close_permit_first_shutdown_refuses_unproved_or_spent_run() {
+        fn original_handle(run: &CloseRun) -> vm::ResourceHandle {
+            let RunState::Observed(graph) = &run.state else {
+                panic!("missing original Halt observation");
+            };
+            graph.metatable_handle().unwrap()
+        }
+
+        fn assert_untouched(label: &str, run: &mut CloseRun, handle: Option<vm::ResourceHandle>) {
+            let scope = &*run.vm.execution_scope();
+            assert_eq!(scope.state(), ScopeState::Active, "{label}");
+            assert_eq!(scope.close_reason(), None, "{label}");
+            assert_eq!(scope.terminal(), None, "{label}");
+            if let Some(handle) = handle {
+                scope
+                    .resources()
+                    .typed::<LuaTableResource>(handle)
+                    .expect("original token still open");
+            }
+            println!(
+                "{label}: scope Active; no close reason or terminal; original token open if installed"
+            );
+        }
+
+        {
+            let mut run = fresh_run();
+            assert!(matches!(
+                run.shutdown_after_install(),
+                Err(ShutdownError::NotRootHalted)
+            ));
+            assert!(matches!(run.state, RunState::Revoked));
+            assert!(matches!(
+                run.shutdown_after_install(),
+                Err(ShutdownError::Revoked)
+            ));
+            assert_untouched("awaiting_root_halt", &mut run, None);
+        }
+        {
+            let mut run = fresh_run();
+            run.run_root().unwrap();
+            let handle = original_handle(&run);
+            run.take().unwrap();
+            assert!(matches!(
+                run.shutdown_after_install(),
+                Err(ShutdownError::Spent)
+            ));
+            assert!(matches!(run.state, RunState::Spent));
+            assert_untouched("spent_by_take", &mut run, Some(handle));
+        }
+        {
+            let mut run = fresh_run();
+            run.vm.set_fuel_check_interval(1).unwrap();
+            run.vm.set_fuel(1);
+            assert!(run.run_root().unwrap_err().to_string().contains("Yielded"));
+            assert_eq!(run.vm.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
+            assert!(matches!(
+                run.shutdown_after_install(),
+                Err(ShutdownError::Revoked)
+            ));
+            assert!(matches!(run.state, RunState::Revoked));
+            assert_untouched("root_fuel_interrupted", &mut run, None);
+        }
+        {
+            let mut run = fresh_run();
+            run.run_root().unwrap();
+            let handle = original_handle(&run);
+            run.sealed.sites.post_ret += 1;
+            let Err(ShutdownError::Revalidate(error)) = run.shutdown_after_install() else {
+                panic!("invalidated post-Ret certificate must fail revalidation");
+            };
+            assert!(error.to_string().contains("root halt boundary"), "{error}");
+            assert!(matches!(run.state, RunState::Revoked));
+            assert_untouched("halt_certificate_changed", &mut run, Some(handle));
+        }
+    }
+
+    #[test]
+    fn close_permit_first_shutdown_oracle_rejects_independent_defects() {
+        use vm::execution_scope::{ScopeCloseError, ScopeCloseFailure};
+        use vm::resource::ResourceError;
+
+        let observation = observe_first_shutdown();
+        let original = &observation.after;
+        let table = observation.table;
+        let arena = observation.before.arena;
+
+        let mut labels = std::collections::HashSet::new();
+        let mut check = |label, expected, delta: fn(&mut ScopeSnapshot)| {
+            assert!(labels.insert(label), "duplicate control label: {label}");
+            let mut mutated = original.clone();
+            delta(&mut mutated);
+            assert_eq!(
+                mutated.check_after(arena, table),
+                Err(expected),
+                "{label}: {mutated:?}"
+            );
+            println!("oracle control {label}: {expected}");
+        };
+        check("different_arena", "same_arena", |s| s.arena ^= 1);
+        check("scope_still_closing", "scope_quiescent", |s| {
+            s.state = ScopeState::Closing
+        });
+        check("terminal_missing", "scope_success", |s| s.terminal = None);
+        check("terminal_success_with_error", "scope_success", |s| {
+            s.terminal = Some(ScopeCloseOutcome::SuccessWithErrors(ScopeCloseFailure {
+                first: ScopeCloseError::Resource(ResourceError::new(
+                    ResourceErrorCode::ResourceCleanupFailed,
+                    "test",
+                    "injected outcome only",
+                )),
+                failed: 1,
+            }));
+        });
+        check("wrong_scope_reason", "scope_reason_vm_drop", |s| {
+            s.reason = Some(ResourceCloseReason::Requested)
+        });
+        check("cleanup_failure_count", "scope_no_cleanup_failures", |s| {
+            s.failed = 1
+        });
+        check(
+            "resource_registry_occupied",
+            "resource_registry_empty",
+            |s| s.resources = (1, false),
+        );
+        check("resource_is_empty_false", "resource_registry_empty", |s| {
+            s.resources.1 = false
+        });
+        check(
+            "operation_registry_occupied",
+            "operation_registry_empty",
+            |s| s.operations = (1, false),
+        );
+        check(
+            "operation_is_empty_false",
+            "operation_registry_empty",
+            |s| s.operations.1 = false,
+        );
+        check("original_open", "original_handle_closed", |s| {
+            s.original = Ok(())
+        });
+        check("original_wrong_table", "original_handle_closed", |s| {
+            s.original = Err(ResourceErrorCode::ResourceHandleWrongTable)
+        });
+        check("original_stale", "original_handle_closed", |s| {
+            s.original = Err(ResourceErrorCode::ResourceStale)
+        });
+        check("original_wrong_type", "original_handle_closed", |s| {
+            s.original = Err(ResourceErrorCode::ResourceTypeMismatch)
+        });
+        check("begin_missing", "original_begin_once_vm_drop", |s| {
+            s.events.clear()
+        });
+        check("begin_duplicated", "original_begin_once_vm_drop", |s| {
+            s.events.push(s.events[0])
+        });
+        check("begin_wrong_reason", "original_begin_once_vm_drop", |s| {
+            let CloseEventSnapshot::Begin { reason, .. } = &mut s.events[0] else {
+                unreachable!()
+            };
+            *reason = ResourceCloseReason::Requested;
+        });
+        check("resource_polled", "original_poll_zero", |s| {
+            let CloseEventSnapshot::Begin { table, .. } = s.events[0] else {
+                unreachable!()
+            };
+            s.events.push(CloseEventSnapshot::Poll { table });
+        });
+        check("begin_wrong_payload", "original_begin_once_vm_drop", |s| {
+            let CloseEventSnapshot::Begin { table, .. } = &mut s.events[0] else {
+                unreachable!()
+            };
+            table.generation ^= 1;
+        });
     }
 
     #[test]

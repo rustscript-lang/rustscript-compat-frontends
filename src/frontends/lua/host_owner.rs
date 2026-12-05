@@ -1376,6 +1376,38 @@ impl CloseRootOrigin {
         self.original_heap(&vm.host_context()).map(|_| ())
     }
 
+    pub(crate) fn arm_original_metatable_close(
+        &self,
+        vm: &mut Vm,
+        graph: &CloseRootGraph,
+    ) -> Result<OriginalMetatableClose, VmError> {
+        let mut host = vm.host_context();
+        let heap = self.original_heap(&host)?;
+        if heap.published_token(graph.metatable).map_err(heap_fault)? != graph.raw {
+            return Err(fault("close permit original published token changed"));
+        }
+        let handle = graph.metatable_handle()?;
+        let mut token = host
+            .borrow_resource_mut_with_key::<heap::LuaTableResource>(
+                handle,
+                &heap::LuaTableResource::key(),
+            )
+            .map_err(|error| fault(format!("close permit original metatable token: {error}")))?;
+        if token.handle() != handle || token.get().table() != graph.metatable {
+            return Err(fault("close permit original metatable token identity"));
+        }
+        let probe = token
+            .get()
+            .arm_close_probe()
+            .ok_or_else(|| fault("close permit original metatable probe already attached"))?;
+        Ok(OriginalMetatableClose {
+            arena: self.arena,
+            handle,
+            table: graph.metatable,
+            probe,
+        })
+    }
+
     pub(crate) fn observe(&self, vm: &mut Vm, bits: u64) -> Result<CloseRootGraph, VmError> {
         let host = vm.host_context();
         let heap = self.original_heap(&host)?;
@@ -1414,6 +1446,14 @@ impl CloseRootOrigin {
 }
 
 #[cfg(test)]
+pub(crate) struct OriginalMetatableClose {
+    pub(crate) arena: u64,
+    pub(crate) handle: ResourceHandle,
+    pub(crate) table: TableRef,
+    pub(crate) probe: heap::TableCloseProbe,
+}
+
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct CloseRootGraph {
     bits: u64,
@@ -1440,6 +1480,10 @@ impl PartialEq for CloseRootGraph {
 
 #[cfg(test)]
 impl CloseRootGraph {
+    pub(crate) fn metatable_handle(&self) -> Result<ResourceHandle, VmError> {
+        ResourceHandle::from_raw(self.raw).map_err(|error| fault(error.to_string()))
+    }
+
     pub(crate) fn into_observation(self) -> (Arc<CallableValue>, Value) {
         (self.callable, Value::Float(f64::from_bits(self.bits)))
     }
@@ -5110,6 +5154,73 @@ pub(crate) fn fixed_module_finished(vm: &mut Vm) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_metatable_close_probe_refuses_rebinding_on_the_published_slot() {
+        use vm::resource::{CloseProgress, HostResource, ResourceCloseReason};
+
+        // Unit coverage for probe attachment in every harness sharing the owner.
+        // The compiler harness separately proves admission from a real root Halt.
+        let (mut vm, origin) = CloseRootOrigin::bind(Arc::new(
+            vm::Program::with_imports_and_debug(vec![], vec![], vec![], None),
+        ))
+        .unwrap();
+        let binding = Value::Float(0.0);
+        {
+            let mut host = vm.host_context();
+            alloc_userdata_local(&mut host, &binding).unwrap();
+            let carrier = heap::publish_guest(&mut host).unwrap();
+            let heap = checked_heap(&host).unwrap();
+            let userdata = checked_userdata_local(&host, heap, &binding).unwrap();
+            let metatable = checked_table(heap, &carrier, "missing published table").unwrap();
+            heap::with_heap(&mut host, |heap| {
+                heap.install_userdata_gc(
+                    userdata,
+                    metatable,
+                    Arc::new(CallableValue {
+                        prototype_id: 0,
+                        kind: CallableKind::FunctionItem,
+                        env: None,
+                    }),
+                )
+            })
+            .unwrap();
+        }
+        let graph = origin.observe(&mut vm, 0.0_f64.to_bits()).unwrap();
+        let original = origin
+            .arm_original_metatable_close(&mut vm, &graph)
+            .unwrap();
+        assert!(matches!(
+            origin.arm_original_metatable_close(&mut vm, &graph),
+            Err(VmError::HostError(message)) if message.contains("probe already attached")
+        ));
+        assert!(original.probe.lock().unwrap().is_empty());
+        let mut host = vm.host_context();
+        assert_eq!(
+            host.execution_scope().resources().arena_id(),
+            original.arena
+        );
+        let mut token = host
+            .borrow_resource_mut_with_key::<heap::LuaTableResource>(
+                original.handle,
+                &heap::LuaTableResource::key(),
+            )
+            .unwrap();
+        assert_eq!(
+            token
+                .get()
+                .begin_close(ResourceCloseReason::Requested)
+                .unwrap(),
+            CloseProgress::Ready
+        );
+        assert_eq!(
+            *original.probe.lock().unwrap(),
+            [heap::TableCloseEvent::Begin {
+                table: original.table,
+                reason: ResourceCloseReason::Requested,
+            }]
+        );
+    }
 
     #[test]
     fn userdata_registry_does_not_adopt_foreign_identity() {

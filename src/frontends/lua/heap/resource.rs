@@ -10,15 +10,54 @@ use vm::resource::HostResource;
 
 use super::handle::{TableRef, UserdataRef};
 
+#[cfg(test)]
+use std::{
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+};
+#[cfg(test)]
+use vm::resource::{CloseProgress, ResourceCloseReason, ResourceResult};
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableCloseEvent {
+    Begin {
+        table: TableRef,
+        reason: ResourceCloseReason,
+    },
+    Poll {
+        table: TableRef,
+    },
+}
+
+#[cfg(test)]
+pub(crate) type TableCloseProbe = Arc<Mutex<Vec<TableCloseEvent>>>;
+
 /// Public object capability for one private table node.
 #[derive(Debug)]
 pub struct LuaTableResource {
     table: TableRef,
+    #[cfg(test)]
+    close_probe: Option<TableCloseProbe>,
 }
 
 impl LuaTableResource {
     pub(super) fn new(table: TableRef) -> Self {
-        Self { table }
+        Self {
+            table,
+            #[cfg(test)]
+            close_probe: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_close_probe(&mut self) -> Option<TableCloseProbe> {
+        if self.close_probe.is_some() {
+            return None;
+        }
+        let probe = TableCloseProbe::default();
+        self.close_probe = Some(Arc::clone(&probe));
+        Some(probe)
     }
 
     /// The private handle stored in this token.
@@ -35,6 +74,28 @@ impl LuaTableResource {
 impl HostResource for LuaTableResource {
     fn resource_type_key() -> Option<ResourceTypeKey> {
         Some(Self::key())
+    }
+
+    #[cfg(test)]
+    fn begin_close(&mut self, reason: ResourceCloseReason) -> ResourceResult<CloseProgress> {
+        if let Some(probe) = &self.close_probe {
+            probe.lock().unwrap().push(TableCloseEvent::Begin {
+                table: self.table,
+                reason,
+            });
+        }
+        Ok(CloseProgress::Ready)
+    }
+
+    #[cfg(test)]
+    fn poll_close(&mut self, _: &mut Context<'_>) -> Poll<ResourceResult<()>> {
+        if let Some(probe) = &self.close_probe {
+            probe
+                .lock()
+                .unwrap()
+                .push(TableCloseEvent::Poll { table: self.table });
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
