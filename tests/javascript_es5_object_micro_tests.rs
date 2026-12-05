@@ -182,6 +182,61 @@ caught === marker && firstCalls === 1 && tailCalls === 0;
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn new_object_preserves_adjacent_local_identity() {
+    compare(
+        r#"function checkIdentity() {
+    var o = { marker: 5 };
+    var r = new Object(o);
+    return r === o && r.marker === 5;
+}
+checkIdentity();
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+fn new_object_local_identity_refuses_unproved_sources() {
+    let catalog = pd_vm_compat_frontends::reference_array_effective_catalog();
+    let context = vm::SourceFrontendContext {
+        source_id: 0,
+        original_path: None,
+        phase: vm::ParsePhase::Standalone,
+        host_api_catalog: Some(&catalog),
+        imports: &[],
+    };
+    for (case, source, construct) in [
+        ("for-of write", "function f() { var o = {}; for (o of [1]) {} var r = new Object(o); } f();", "new Object(o)"),
+        ("skipped initializer", "function f() { if (false) { var o = {}; } var r = new Object(o); } f();", "new Object(o)"),
+        ("caught initializer throw", "function f() { function fail() { throw 1; } try { var o = { x: fail() }; } catch (e) {} var r = new Object(o); } f();", "new Object(o)"),
+        ("nested list", "function f() { { var o = {}; var r = new Object(o); } } f();", "new Object(o)"),
+        ("Script", "var o = {}; var r = new Object(o);", "new Object(o)"),
+        (
+            "mutable global Object",
+            "Object = 1; function f() { Object; var o = {}; var r = new Object(o); } f();",
+            "new Object(o)",
+        ),
+        ("alias", "function f() { var O = Object; var o = {}; var r = new O(o); } f();", "new O(o)"),
+        ("dead pair", "function f() { return 0; var o = {}; var r = new Object(o); } f();", "new Object(o)"),
+        ("formal", "function f(o) { var o = {}; var r = new Object(o); } f();", "new Object(o)"),
+        ("same binding", "function f() { var o = {}; var o = new Object(o); } f();", "new Object(o)"),
+        ("parenthesized argument", "function f() { var o = {}; var r = new Object((o)); } f();", "new Object((o))"),
+    ] {
+        let Err(error) = vm::SourcePlugin::parse_source(
+            &pd_vm_compat_frontends::JAVASCRIPT_ES5_PLUGIN,
+            source,
+            &context,
+        ) else {
+            panic!("{case}: admitted {source}");
+        };
+        let start = source.find(construct).unwrap();
+        assert_eq!(error.span, Some(vm::Span::new(0, start, start + construct.len())), "{case}: {error:?}");
+        assert_eq!(error.message, "unsupported JavaScript ES5 P0 primitive expression", "{case}: {source}");
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn create_single_argument_prototypes() {
     compare(
         r#"var bare = Object.create(null);

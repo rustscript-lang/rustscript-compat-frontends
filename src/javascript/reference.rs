@@ -628,7 +628,7 @@ pub(super) fn lower_script_statements(
 ) -> Result<(), ParseError> {
     let scope = lower.graph.script;
     lower.active_scope = scope;
-    validate_statements(lower, statements)?;
+    validate_statements(lower, statements, false)?;
     instantiate(lower, scope, out)?;
     // The scan borrows `lower` only for binding-resolved `new` classification;
     // end that borrow before the enhanced-flow check mutates the iteration
@@ -1822,14 +1822,19 @@ pub(super) fn lower_function_body(
     statements: &[ast::Stmt],
     out: &mut Vec<Stmt>,
 ) -> Result<Option<Expr>, ParseError> {
-    validate_statements(lower, statements)?;
-    instantiate(lower, lower.active_scope, out)?;
-    // P6B-NESTED-CALLEE-PROPAGATION: every activation owns pending
-    // Completion and a distinct rooted payload, even a legacy-shaped
-    // return/expression-only wrapper. Own-body Throw/Try detection alone
-    // must not drop intermediate Err propagation.
-    instantiate_catch_bindings(lower, out)?;
-    Ok(Some(lower_function_controlled(lower, statements, out)?))
+    let saved_sites = lower.object_identity_sites.take();
+    let result = (|| {
+        validate_statements(lower, statements, true)?;
+        instantiate(lower, lower.active_scope, out)?;
+        // P6B-NESTED-CALLEE-PROPAGATION: every activation owns pending
+        // Completion and a distinct rooted payload, even a legacy-shaped
+        // return/expression-only wrapper. Own-body Throw/Try detection alone
+        // must not drop intermediate Err propagation.
+        instantiate_catch_bindings(lower, out)?;
+        Ok(Some(lower_function_controlled(lower, statements, out)?))
+    })();
+    lower.object_identity_sites.replace(saved_sites);
+    result
 }
 
 fn instantiate_catch_bindings(
@@ -4528,7 +4533,7 @@ pub(super) fn script_needs_ordinary_realm(
         lower.needs_ordinary_realm.set(true);
     }
     note_function_builtin_uses(lower, statements)?;
-    validate_statements(lower, statements)?;
+    validate_statements(lower, statements, false)?;
     // Validate first: the primitive-key proofs are only known afterwards.
     Ok(lower.ordinary_realm_demand())
 }
@@ -4570,10 +4575,19 @@ pub(super) fn validate_function_feature_body(
     lower: &Lowerer<'_>,
     statements: &[ast::Stmt],
 ) -> Result<(), ParseError> {
-    validate_statements(lower, statements)
+    // Feature collection can inspect a clone. Its node identities must expire
+    // before that clone is dropped; emission proves its own body again.
+    let saved_sites = lower.object_identity_sites.take();
+    let result = validate_statements(lower, statements, true);
+    lower.object_identity_sites.replace(saved_sites);
+    result
 }
 
-fn validate_statements(lower: &Lowerer<'_>, statements: &[ast::Stmt]) -> Result<(), ParseError> {
+fn validate_statements(
+    lower: &Lowerer<'_>,
+    statements: &[ast::Stmt],
+    function_body: bool,
+) -> Result<(), ParseError> {
     lower.set_validation_abrupt(false);
     let mut facts = lower
         .graph
@@ -4611,7 +4625,7 @@ fn validate_statements(lower: &Lowerer<'_>, statements: &[ast::Stmt]) -> Result<
             (*id, ProfileFact::scalar(kind))
         })
         .collect();
-    validate_list(lower, statements, &mut facts)?;
+    validate_statement_list(lower, statements, &mut facts, function_body)?;
     Ok(())
 }
 
@@ -4905,6 +4919,15 @@ fn validate_list(
     statements: &[ast::Stmt],
     facts: &mut ProfileFacts,
 ) -> Result<StmtFlow, ParseError> {
+    validate_statement_list(lower, statements, facts, false)
+}
+
+fn validate_statement_list(
+    lower: &Lowerer<'_>,
+    statements: &[ast::Stmt],
+    facts: &mut ProfileFacts,
+    function_body: bool,
+) -> Result<StmtFlow, ParseError> {
     // An abrupt statement ends fall-through publication for this list. Later
     // text is still checked, on an isolated fact copy, so a skipped store
     // cannot reach a finally, catch, or post-try successor. This validates
@@ -4920,6 +4943,11 @@ fn validate_list(
             continue;
         }
         let flow = validate_stmt(lower, statement, facts)?;
+        if function_body && flow.completes_normally
+            && let Some(next) = statements.get(index + 1)
+        {
+            note_object_identity_pair(lower, statement, next);
+        }
         exits.merge(flow.exits);
         if !flow.completes_normally {
             if index + 1 < statements.len() {
@@ -7375,7 +7403,101 @@ pub(super) fn admit_optional_error_args(
     }
 }
 
-/// The one admitted empty-object construction, `new Object()`.
+/// Recognize a single initialized `var` owned by this function activation.
+fn ordinary_local_initializer<'a>(
+    lower: &Lowerer<'_>,
+    stmt: &'a ast::Stmt,
+) -> Option<(BindingId, &'a ast::Expr)> {
+    let ast::Stmt::Decl(ast::Decl::Var(declaration)) = stmt else {
+        return None;
+    };
+    let [declarator] = declaration.decls.as_slice() else {
+        return None;
+    };
+    let ast::Pat::Ident(ident) = &declarator.name else {
+        return None;
+    };
+    let scope = lower.graph.scope(lower.active_scope);
+    if declaration.kind != ast::VarDeclKind::Var
+        || scope.kind != super::scope::ScopeKind::Function
+        || lower.catch_overlay.get().is_some()
+    {
+        return None;
+    }
+    let NameHit::Local(id) = resolve(lower, ident.id.sym.as_str()) else {
+        return None;
+    };
+    let binding = lower.graph.binding(id);
+    if binding.scope != lower.active_scope
+        || !binding.fn_sites.is_empty()
+        || scope.formals.iter().any(|(formal, _, _)| *formal == id)
+    {
+        return None;
+    }
+    Some((id, declarator.init.as_deref()?))
+}
+
+fn builtin_object_local_arg<'a>(
+    lower: &Lowerer<'_>,
+    construct: &'a ast::NewExpr,
+) -> Option<(&'a ast::Ident, BindingId)> {
+    let ast::Expr::Ident(callee) = construct.callee.as_ref() else {
+        return None;
+    };
+    if !matches!(resolve(lower, callee.sym.as_str()), NameHit::BuiltinObject)
+        || construct.type_args.is_some()
+    {
+        return None;
+    }
+    let [actual] = construct.args.as_deref()? else {
+        return None;
+    };
+    let ast::Expr::Ident(argument) = actual.expr.as_ref() else {
+        return None;
+    };
+    let NameHit::Local(id) = resolve(lower, argument.sym.as_str()) else {
+        return None;
+    };
+    (actual.spread.is_none() && lower.graph.binding(id).scope == lower.active_scope)
+        .then_some((argument, id))
+}
+
+fn note_object_identity_pair(lower: &Lowerer<'_>, previous: &ast::Stmt, next: &ast::Stmt) {
+    let Some((source, ast::Expr::Object(_))) = ordinary_local_initializer(lower, previous) else {
+        return;
+    };
+    let Some((destination, ast::Expr::New(construct))) = ordinary_local_initializer(lower, next)
+    else {
+        return;
+    };
+    if source != destination
+        && let Some((_, argument)) = builtin_object_local_arg(lower, construct)
+        && source == argument
+    {
+        // Entering the second initializer requires the first store (including
+        // its binding root refresh) to have completed normally. No guest code
+        // runs between that store and this read.
+        lower
+            .object_identity_sites
+            .borrow_mut()
+            .insert(std::ptr::from_ref(construct).addr(), source);
+    }
+}
+
+pub(super) fn proved_object_identity_arg<'a>(
+    lower: &Lowerer<'_>,
+    construct: &'a ast::NewExpr,
+) -> Option<&'a ast::Ident> {
+    let source = *lower
+        .object_identity_sites
+        .borrow()
+        .get(&std::ptr::from_ref(construct).addr())?;
+    let (argument, resolved) = builtin_object_local_arg(lower, construct)?;
+    (source == resolved).then_some(argument)
+}
+
+/// The admitted builtin Object constructors: a fresh empty object or a proved
+/// read of the immediately preceding local object binding.
 fn validate_new_object(
     lower: &Lowerer<'_>,
     construct: &ast::NewExpr,
@@ -7389,10 +7511,10 @@ fn validate_new_object(
     let Some(args) = construct.args.as_ref() else {
         return Err(refused());
     };
-    if !args.is_empty() {
+    if !args.is_empty() && proved_object_identity_arg(lower, construct).is_none() {
         return Err(refused());
     }
-    // The constructed value is an ordinary realm object, so the object runtime
+    // This route produces an ordinary realm object, so the object runtime
     // is required exactly as for a plain object literal.
     lower.needs_ordinary_realm.set(true);
     Ok(ProfileFact::scalar(Kind::Object))

@@ -351,6 +351,8 @@ pub(super) struct Lowerer<'a> {
     pub(super) next_target: u32,
     /// Validation-only catch scope. Emission uses `active_scope` instead.
     pub(super) catch_overlay: std::cell::Cell<Option<scope::ScopeId>>,
+    /// AST identities valid only during one function body's validation and emission.
+    pub(super) object_identity_sites: std::cell::RefCell<HashMap<usize, scope::BindingId>>,
     /// Set by the complete binding-aware admission walk, not identifier spelling.
     pub(super) needs_ordinary_realm: std::cell::Cell<bool>,
     /// Set only while lowering a function that can publish a pending throw.
@@ -6143,8 +6145,11 @@ impl Lowerer<'_> {
         })
     }
 
-    /// The one admitted empty-object construction, `new Object()`.
+    /// Empty construction allocates; a proved local object is read in place.
     fn lower_new_object(&mut self, construct: &ast::NewExpr) -> Result<Lowered, ParseError> {
+        if let Some(argument) = reference::proved_object_identity_arg(self, construct) {
+            return reference::lower_get(self, argument);
+        }
         let refused = || {
             self.error(
                 construct.span,
@@ -7415,6 +7420,7 @@ helper_construct: None,
         iteration: iteration::IterationState::default(),
         next_target: 1,
         catch_overlay: std::cell::Cell::new(None),
+        object_identity_sites: Default::default(),
         needs_ordinary_realm: std::cell::Cell::new(false),
         pending_normal: None,
         pending_completion: None,
@@ -7942,6 +7948,7 @@ helper_construct: None,
         iteration: iteration::IterationState::default(),
         next_target: 1,
         catch_overlay: std::cell::Cell::new(None),
+        object_identity_sites: Default::default(),
         needs_ordinary_realm: std::cell::Cell::new(false),
         pending_normal: None,
         pending_completion: None,
