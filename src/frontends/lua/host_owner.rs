@@ -4869,46 +4869,6 @@ pub(super) fn table_identity(vm: &mut Vm, value: &Value) -> Option<(u64, u32, u3
     Some((table.domain(), table.slot(), table.generation()))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn userdata_registry_does_not_adopt_foreign_identity() {
-        let new_vm = || {
-            Vm::new(vm::Program::with_imports_and_debug(
-                vec![],
-                vec![],
-                vec![],
-                None,
-            ))
-        };
-        let (mut a, mut b) = (new_vm(), new_vm());
-        install(&mut a, Collection::Enabled).unwrap();
-        install(&mut b, Collection::Enabled).unwrap();
-        let id = Value::Float(1.0);
-        alloc_userdata_local(&mut a.host_context(), &id).unwrap();
-        let foreign = userdata_locals(&a.host_context()).unwrap().0[&1];
-        let mut host = b.host_context();
-        let table = heap::publish_guest(&mut host).unwrap();
-        host.scope_state_mut::<UserdataLocals>()
-            .unwrap()
-            .0
-            .insert(1, foreign);
-        let wrong_domain = HeapError::WrongDomain.to_string();
-        for error in [
-            store_number_userdata(&mut b, &table, 1.0, &id).unwrap_err(),
-            userdata_rawequal_number(&b.host_context(), &table, 1.0, &id).unwrap_err(),
-        ] {
-            assert!(matches!(error, VmError::HostError(message) if message == wrong_domain));
-        }
-        assert_eq!(
-            checked_heap(&b.host_context()).unwrap().stats().live_edges,
-            0
-        );
-    }
-}
-
 pub(crate) fn fixed_module_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
     static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
     CATALOG
@@ -5025,4 +4985,44 @@ pub(crate) fn fixed_module_finished(vm: &mut Vm) -> bool {
     vm.host_context()
         .scope_state::<LuaHeap>()
         .is_some_and(LuaHeap::module_cache_finished)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn userdata_registry_does_not_adopt_foreign_identity() {
+        let new_vm = || {
+            Vm::new(vm::Program::with_imports_and_debug(
+                vec![],
+                vec![],
+                vec![],
+                None,
+            ))
+        };
+        let (mut a, mut b) = (new_vm(), new_vm());
+        install(&mut a, Collection::Enabled).unwrap();
+        install(&mut b, Collection::Enabled).unwrap();
+        let id = Value::Float(1.0);
+        alloc_userdata_local(&mut a.host_context(), &id).unwrap();
+        let foreign = userdata_locals(&a.host_context()).unwrap().0[&1];
+        let mut host = b.host_context();
+        let table = heap::publish_guest(&mut host).unwrap();
+        host.scope_state_mut::<UserdataLocals>()
+            .unwrap()
+            .0
+            .insert(1, foreign);
+        let wrong_domain = HeapError::WrongDomain.to_string();
+        for error in [
+            store_number_userdata(&mut b, &table, 1.0, &id).unwrap_err(),
+            userdata_rawequal_number(&b.host_context(), &table, 1.0, &id).unwrap_err(),
+        ] {
+            assert!(matches!(error, VmError::HostError(message) if message == wrong_domain));
+        }
+        assert_eq!(
+            checked_heap(&b.host_context()).unwrap().stats().live_edges,
+            0
+        );
+    }
 }

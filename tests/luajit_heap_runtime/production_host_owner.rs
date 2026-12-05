@@ -435,6 +435,123 @@ fn metatable_ref(vm: &mut Vm, local: usize) -> Option<(u32, u32)> {
 }
 
 #[test]
+fn fixed_module_hosts_keep_the_issued_table_across_collection() {
+    use super::host_owner::{
+        abandon_fixed_module, authorize_fixed_module, bind_fixed_module_hosts,
+        fixed_module_finished,
+    };
+
+    fn pause(vm: &mut Vm, ip: usize) {
+        for _ in 0..512 {
+            vm.recharge_fuel(1).unwrap();
+            assert_eq!(Collection::run_vm(vm, None).unwrap(), VmStatus::Yielded);
+            assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+            if (vm.ip(), vm.call_depth()) == (ip, 0) {
+                return;
+            }
+        }
+        panic!("missing module call at {ip}");
+    }
+
+    // Frozen output of the production read_and_seal_bundle / compile_bundle,
+    // serialized with Core encode_program. Reuse the emitted Program rather
+    // than loading a second lexer/parser or using the library's distinct heap.
+    let program = Arc::new(
+        vm::decode_program(include_bytes!(
+            "../fixtures/luajit/strict-fixed-module/after-last-local-and-collect.vmbc"
+        ))
+        .unwrap(),
+    );
+    let main =
+        include_str!("../fixtures/luajit/strict-fixed-module/after-last-local-and-collect.lua");
+    let module = include_str!("../fixtures/luajit/strict-fixed-module/module.lua");
+    let name = "pd_fixed_bundle_fixture";
+    let source = format!(
+        "{}\n{}\n{}\n{name}{main}{module}",
+        name.len(),
+        main.len(),
+        module.len()
+    );
+    // Request return IPs from the same production activation proof.
+    let sites = [[26, 69, 92], [186, 257, 280]];
+    let [[_, cold_commit, _], [hot_begin, _, hot_hit]] = sites;
+    let prepare = || {
+        let mut vm = Vm::new_shared_with_jit_config(
+            Arc::clone(&program),
+            vm::JitConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        bind_fixed_module_hosts(&mut vm).unwrap();
+        install(&mut vm, Collection::Enabled).unwrap();
+        let scope = vm.execution_scope().resources().arena_id();
+        authorize_fixed_module(&mut vm, &program, scope, sites).unwrap();
+        vm.set_fuel_check_interval(1).unwrap();
+        vm.set_fuel(1);
+        vm
+    };
+
+    let mut vm = prepare();
+    assert_eq!(
+        vm.debug_info().unwrap().source.as_deref(),
+        Some(source.as_str())
+    );
+    // The certified sites are the return IPs observed by owned host calls.
+    pause(&mut vm, cold_commit);
+    let issued = vm.stack().last().unwrap().clone();
+    let Value::Array(carrier) = &issued else {
+        panic!("commit must return the issued carrier")
+    };
+    let table = table_of_value(&mut vm, &issued);
+    let (child, orphan, collections) = heap::with_heap(&mut vm.host_context(), |heap| {
+        let child = heap.alloc()?;
+        let orphan = heap.alloc()?;
+        heap.set_number_edge(table, 2.0, child)?;
+        Ok((child, orphan, heap.stats().collections))
+    })
+    .unwrap();
+
+    pause(&mut vm, hot_begin);
+    assert!(
+        !vm.locals()
+            .iter()
+            .chain(vm.stack())
+            .any(|value| matches!(value, Value::Array(alias) if Arc::ptr_eq(carrier, alias)))
+    );
+    heap::with_heap(&mut vm.host_context(), |heap| {
+        assert_eq!(heap.stats().collections, collections + 1);
+        assert_eq!(
+            heap.rooted_table(heap.current_frame().unwrap(), 0)?,
+            Some(table)
+        );
+        assert!(heap.alive(table) && heap.alive(child));
+        assert!(!heap.alive(orphan));
+        Ok(())
+    })
+    .unwrap();
+
+    pause(&mut vm, hot_hit - 4);
+    assert!(!fixed_module_finished(&mut vm));
+    pause(&mut vm, hot_hit);
+    assert!(matches!(vm.stack().last(), Some(Value::Array(hit)) if Arc::ptr_eq(carrier, hit)));
+    assert!(fixed_module_finished(&mut vm));
+    vm.recharge_fuel(128).unwrap();
+    assert_eq!(Collection::run_vm(&mut vm, None).unwrap(), VmStatus::Halted);
+    assert_eq!(vm.stack(), &[Value::Float(73.0)]);
+
+    // Abandon a live hit ticket in a separate execution scope. Without
+    // clearing it, resuming this very call would return the cached table.
+    let mut abandoned = prepare();
+    pause(&mut abandoned, hot_hit - 4);
+    assert!(!fixed_module_finished(&mut abandoned));
+    abandon_fixed_module(&mut abandoned);
+    abandoned.recharge_fuel(128).unwrap();
+    assert_host_error(&mut abandoned, "unauthorized fixed-module cache operation");
+    assert!(!fixed_module_finished(&mut abandoned));
+}
+
+#[test]
 fn userdata_identity_survives_fuel_and_reallocates_after_reset() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/luajit/strict-userdata/identity-same.lua");
