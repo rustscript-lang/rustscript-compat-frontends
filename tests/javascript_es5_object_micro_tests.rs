@@ -542,6 +542,93 @@ kind && Object.getPrototypeOf(o) === p && o.kept === 7 && o.n === 3;
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn set_prototype_of_throwing_target_skips_prototype_argument() {
+    compare(
+        r#"var n = 0;
+var seen = {n: 0};
+var bad = { get boom() { "use strict"; throw 9; } };
+try {
+    Object.setPrototypeOf(bad.boom, (seen.n = 1));
+    n = 1;
+} catch (err) {
+    if (!(err === 9 && seen.n === 0)) n = 2;
+}
+n === 0;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn set_prototype_of_evaluates_extra_argument_without_using_it_as_prototype() {
+    compare(
+        r#"var n = 0;
+var child = {};
+var poison = {
+    valueOf: function () { "use strict"; throw 71; },
+    toString: function () { "use strict"; throw 72; }
+};
+var linked = Object.setPrototypeOf(poison, child);
+var next = {mark: 1};
+var ran = {n: 0};
+if (!(linked === poison && Object.getPrototypeOf(poison) === child)) n = 1;
+if (n === 0) {
+    try {
+        var result = Object.setPrototypeOf(child, next, (ran.n = 1, poison));
+        if (result !== child) n = 2;
+        else if (ran.n !== 1) n = 3;
+        else if (Object.getPrototypeOf(child) !== next) n = 5;
+        else if (child.mark !== 1) n = 6;
+    } catch (err) {
+        if (err === 71) n = 71;
+        else if (err === 72) n = 72;
+        else if (ran.n !== 1) n = 7;
+        else n = 9;
+    }
+}
+n === 0;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn set_prototype_of_evaluates_both_arguments_before_rejecting_primitive_target() {
+    compare(
+        r#"var left = {n: 0}; var right = {n: 0}; var box = {valueOf: function () { "use strict"; throw 71; }, toString: function () { "use strict"; throw 72; }};
+var after = false;
+var typeError = false;
+var marker71 = false;
+var marker72 = false;
+try {
+    Object.setPrototypeOf((left.n = 1, 1), (right.n = 1, box));
+    after = true;
+} catch (err) {
+    if (err === 71) {
+        marker71 = true;
+    } else if (err === 72) {
+        marker72 = true;
+    } else if (err !== null && err !== undefined && err.name === "TypeError") {
+        typeError = true;
+    }
+}
+var score = 0;
+if (left.n === 1) score = score + 1;
+if (right.n === 1) score = score + 2;
+if (after) score = score + 4;
+if (typeError) score = score + 8;
+if (marker71) score = score + 16;
+if (marker72) score = score + 32;
+score === 11;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn object_prototype_to_string_tags_ordinary_object_and_source_function() {
     compare(
         r#"'use strict';
