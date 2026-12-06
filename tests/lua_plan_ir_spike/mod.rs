@@ -28,6 +28,7 @@ mod resolve;
 mod close_permit;
 
 mod catalogs;
+mod parallel_assignment_gc;
 mod production;
 mod running_call_gc;
 

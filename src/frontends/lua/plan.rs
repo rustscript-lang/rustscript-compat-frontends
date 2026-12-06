@@ -27,6 +27,8 @@ pub(super) use pack::extra_instructions as pack_extra_instructions;
 pub(super) mod fixed_module;
 #[path = "plan/lexical_table_result.rs"]
 pub(super) mod lexical_table_result;
+#[path = "plan/parallel_assignment_gc.rs"]
+pub(super) mod parallel_assignment_gc;
 #[path = "plan/pending_table_argument.rs"]
 pub(super) mod pending_table_argument;
 #[path = "plan/producer.rs"]
@@ -2336,6 +2338,7 @@ pub(super) enum CallablePlan {
     ZeroArgCollect(zero_arg_collect::ZeroArgCollect),
     LexicalTableResult(lexical_table_result::LexicalTableResult),
     RunningCallGc(Box<running_call_gc::RunningCallGc>),
+    ParallelAssignmentGc(Box<parallel_assignment_gc::ParallelAssignmentGc>),
     AllocationSafepoint(allocation_safepoint::AllocationSafepoint),
     PendingTableArgument(pending_table_argument::PendingTableArgument),
 }
@@ -2469,6 +2472,9 @@ pub(super) fn seal_source(
     // ordinary planner, which reports the local function at its own span.
     if userdata_callable::has_callable_root_shape(&unit) {
         return userdata_callable::seal(&unit, catalog, profile);
+    }
+    if parallel_assignment_gc::has_shape(&unit) {
+        return parallel_assignment_gc::seal(&unit, catalog, profile);
     }
     if running_call_gc::has_shape(&unit) {
         return running_call_gc::seal(&unit, catalog, profile);
@@ -8469,6 +8475,9 @@ fn validate_sites_and_calls(
         }
         Some(CallablePlan::RunningCallGc(plan)) => {
             plan.validate_calls(unit, catalog, draft, &mut referenced, profile)?;
+        }
+        Some(CallablePlan::ParallelAssignmentGc(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::AllocationSafepoint(plan)) => {
             plan.validate_calls(unit, draft, &mut referenced, profile)?;

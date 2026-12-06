@@ -12,6 +12,7 @@ use vm::compiler::ir::{FunctionImpl, ResolvedHostCall, ResolvedHostParam};
 
 use super::plan::allocation_safepoint::AllocationSafepoint;
 use super::plan::lexical_table_result::LexicalTableResult;
+use super::plan::parallel_assignment_gc as assignment;
 use super::plan::pending_table_argument::PendingTableArgument;
 use super::plan::producer::{Float, Located, Producer, Root, Terminal, Test};
 use super::plan::running_call_gc::{Action, Operand, RunningCallGc, Slot};
@@ -93,6 +94,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ZeroArgCollect(plan)) => emitter.emit_zero_arg_collect(plan),
         Some(CallablePlan::LexicalTableResult(plan)) => emitter.emit_lexical_table_result(plan),
         Some(CallablePlan::RunningCallGc(plan)) => emitter.emit_running_call_gc(plan),
+        Some(CallablePlan::ParallelAssignmentGc(plan)) => emitter.emit_parallel_assignment(plan),
         Some(CallablePlan::AllocationSafepoint(_)) => Err(EmitError::TargetShapeMismatch(
             "the allocation safepoint is emitted with its prefix",
         )),
@@ -138,6 +140,16 @@ struct Emitter<'a> {
     stmts: Vec<Stmt>,
     instructions: u32,
     producer_temps: u32,
+}
+
+fn assignment_lookup(
+    slots: &std::collections::HashMap<assignment::Slot, LocalSlot>,
+    slot: assignment::Slot,
+) -> Result<LocalSlot, EmitError> {
+    slots
+        .get(&slot)
+        .copied()
+        .ok_or_else(|| EmitError::Builder(format!("missing assignment slot {slot:?}")))
 }
 
 impl<'a> Emitter<'a> {
@@ -1011,6 +1023,153 @@ impl<'a> Emitter<'a> {
         decl.return_schema = Some(schema);
         ir.function_impls.insert(index, implementation);
         Ok(ir)
+    }
+
+    fn emit_parallel_assignment(
+        mut self,
+        plan: &assignment::ParallelAssignmentGc,
+    ) -> Result<FrontendIr, EmitError> {
+        const NAME: &str = "__strict_parallel_assignment_gc";
+        self.builder
+            .declare_function(NAME, Some(plan.params.len() as u8))
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let index = self
+            .builder
+            .function_index(NAME)
+            .ok_or_else(|| EmitError::Builder(NAME.into()))?;
+        let carrier = TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let mut slots = std::collections::HashMap::new();
+        let param_slots = plan
+            .params
+            .iter()
+            .map(|&slot| self.assignment_slot(&mut slots, slot))
+            .collect::<Result<_, _>>()?;
+        for action in &plan.caller {
+            let stmt = self.assignment_action(&mut slots, action, index, &carrier)?;
+            self.stmts.push(stmt);
+        }
+        let body_stmts = plan
+            .child
+            .iter()
+            .map(|action| self.assignment_action(&mut slots, action, index, &carrier))
+            .collect::<Result<_, _>>()?;
+        let implementation = FunctionImpl {
+            param_slots,
+            capture_copies: vec![],
+            body_stmts,
+            body_expr: Expr::Var(assignment_lookup(&slots, plan.returned.1)?),
+            body_expr_line: self.line(plan.returned.0)?,
+        };
+        let mut ir = self.finish()?;
+        let declaration = &mut ir.functions[index as usize];
+        declaration.arg_schemas = vec![Some(carrier.clone()); plan.params.len()];
+        declaration.return_type = ValueType::Array;
+        declaration.return_schema = Some(carrier);
+        ir.function_impls.insert(index, implementation);
+        Ok(ir)
+    }
+
+    fn assignment_slot(
+        &mut self,
+        slots: &mut std::collections::HashMap<assignment::Slot, LocalSlot>,
+        slot: assignment::Slot,
+    ) -> Result<LocalSlot, EmitError> {
+        use assignment::Slot::*;
+        if let Some(&index) = slots.get(&slot) {
+            return Ok(index);
+        }
+        let index = match slot {
+            Local(id) | Before(id) => self.declare_slot(id)?,
+            // The certified versions denote different values, but the same
+            // physical lexical slot on opposite sides of the local commit.
+            After(id) => assignment_lookup(slots, Before(id))?,
+            _ => self
+                .builder
+                .alloc_local_named(&format!("$lua.assignment.{slot:?}"))
+                .map_err(|error| EmitError::Builder(error.message))?,
+        };
+        slots.insert(slot, index);
+        Ok(index)
+    }
+
+    fn assignment_action(
+        &mut self,
+        slots: &mut std::collections::HashMap<assignment::Slot, LocalSlot>,
+        action: &assignment::Action,
+        function: u16,
+        carrier: &TypeSchema,
+    ) -> Result<Stmt, EmitError> {
+        use assignment::Effect::*;
+        let line = self.line(action.0)?;
+        self.instructions += 1;
+        Ok(match &action.1 {
+            Closure(slot) => bind(
+                self.assignment_slot(slots, *slot)?,
+                None,
+                Expr::FunctionRef(function, vec![]),
+                line,
+            ),
+            Table(slot, value) => {
+                let expr = self.assignment_value(slots, value)?;
+                bind(
+                    self.assignment_slot(slots, *slot)?,
+                    Some(carrier.clone()),
+                    expr,
+                    line,
+                )
+            }
+            Rebind(slot, value) | Discard(slot, value) => {
+                let expr = self.assignment_value(slots, value)?;
+                let first_discard = matches!(&action.1, Discard(..)) && !slots.contains_key(slot);
+                let index = self.assignment_slot(slots, *slot)?;
+                if first_discard {
+                    bind(index, None, expr, line)
+                } else {
+                    Stmt::Assign {
+                        kind: AssignmentKind::Set,
+                        index,
+                        expr,
+                        line,
+                    }
+                }
+            }
+            Finish(value) => Stmt::Expr {
+                expr: self.assignment_value(slots, value)?,
+                line,
+            },
+        })
+    }
+
+    fn assignment_value(
+        &mut self,
+        slots: &std::collections::HashMap<assignment::Slot, LocalSlot>,
+        value: &assignment::ValuePlan,
+    ) -> Result<Expr, EmitError> {
+        use assignment::ValuePlan::*;
+        let var = |slot| assignment_lookup(slots, slot).map(Expr::Var);
+        Ok(match value {
+            Read(slot) => var(*slot)?,
+            Integer(n) => Expr::Float(f64::from(*n)),
+            Text(text) => Expr::String((*text).into()),
+            Packet(roots) => pack_array(roots.iter().copied().map(var).collect::<Result<_, _>>()?),
+            Host(call, args) => {
+                let args = args
+                    .iter()
+                    .map(|v| self.assignment_value(slots, v))
+                    .collect::<Result<_, _>>()?;
+                return self.call_expr(self.call(*call)?, args, None);
+            }
+            Add(left, right) => Expr::Add(
+                Box::new(self.assignment_value(slots, left)?),
+                Box::new(self.assignment_value(slots, right)?),
+            ),
+            Invoke(callee, args) => Expr::LocalCall(
+                assignment_lookup(slots, *callee)?,
+                vec![],
+                args.iter().copied().map(var).collect::<Result<_, _>>()?,
+                None,
+            ),
+        })
     }
 
     fn emit_running_call_gc(mut self, plan: &RunningCallGc) -> Result<FrontendIr, EmitError> {
