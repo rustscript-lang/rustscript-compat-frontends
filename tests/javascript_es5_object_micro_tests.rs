@@ -12,7 +12,9 @@
 //! messages). The `getPrototypeOf` cases also check a source function's
 //! prototype identity, method arity, and two argument-evaluation paths.
 //! `getPrototypeOf` rejects primitives in ES5.1; boxing them is later
-//! ECMAScript behavior. No exotic targets, arbitrary
+//! ECMAScript behavior. The single Uint8Array prototype-change Script checks
+//! return identity, direct prototype identity, an inherited read, an indexed
+//! read, and the '01' named-key read. No other exotic targets, arbitrary
 //! descriptor conversion, or full API equivalence is inferred. Micro lacks
 //! `getOwnPropertyDescriptor`, `getOwnPropertyNames`, `isExtensible`, and
 //! `preventExtensions`; none is used as a shared observation.
@@ -484,6 +486,22 @@ fn set_prototype_of_array_retains_indexed_elements() {
 var p = { z: 3 };
 var result = Object.setPrototypeOf(a, p);
 result === a && Object.getPrototypeOf(a) === p && a[0] === 7 && a[1] === 8;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn set_prototype_of_uint8array_retains_indexed_and_named_reads() {
+    compare(
+        r#"var buffer = new ArrayBuffer(4);
+var view = new Uint8Array(buffer);
+var p = {inherited: 9};
+view[0] = 7;
+view['01'] = 5;
+var result = Object.setPrototypeOf(view, p);
+result === view && Object.getPrototypeOf(view) === p && view.inherited === 9 && view[0] === 7 && view['01'] === 5;
 "#,
         (true, true),
     );
