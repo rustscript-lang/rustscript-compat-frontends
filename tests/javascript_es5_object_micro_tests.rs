@@ -449,3 +449,53 @@ writeThrew;
         (false, true),
     );
 }
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn define_property_true_key_is_stringified() {
+    compare(
+        r#"var o = {};
+var r = Object.defineProperty(o, true, {value: 19});
+r === o && o.hasOwnProperty('true') && o['true'] === 19 && !o.hasOwnProperty('1');
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn define_property_false_key_is_stringified() {
+    compare(
+        r#"var o = {};
+var r = Object.defineProperty(o, false, {value: 23});
+r === o && o.hasOwnProperty('false') && o['false'] === 23 && !o.hasOwnProperty('0');
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn define_property_null_key_is_stringified() {
+    compare(
+        r#"var o = {};
+var r = Object.defineProperty(o, null, {value: 29});
+r === o && o.hasOwnProperty('null') && o['null'] === 29 && !o.hasOwnProperty('undefined');
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn define_property_string_and_undefined_keys_keep_existing_behavior() {
+    compare(
+        r#"var o = {};
+Object.defineProperty(o, 'x', {value: 7});
+Object.defineProperty(o, undefined, {value: 11});
+o.hasOwnProperty('x') && o['x'] === 7 &&
+    o.hasOwnProperty('undefined') && o['undefined'] === 11 && !o.hasOwnProperty('');
+"#,
+        (true, true),
+    );
+}

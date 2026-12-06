@@ -9576,7 +9576,25 @@ fn append_api(
             l,
         )],
     ));
-    let mut define = key_conversion.clone();
+    // Publish the fixed-scalar name in the existing key root before to_desc.
+    let fixed_string = e.lower.fixed_scalar_string();
+    let mut define = vec![branch(
+        or(
+            tag_is(var(key), value::BOOLEAN),
+            tag_is(var(key), value::NULL),
+        ),
+        vec![assign(
+            key,
+            call(
+                fixed_string,
+                vec![var(carrier), var(key), var(frame), int(1)],
+            ),
+            l,
+        )],
+        Vec::new(),
+        l,
+    )];
+    define.extend(key_conversion.clone());
     define.push(assign(
         desc_raw,
         call(h.to_desc, vec![var(carrier), var(attrs)]),
