@@ -769,9 +769,8 @@ pub(crate) fn append_dispatch(
         )];
     }
     // Admitted `JSON.stringify`: the function found by ordinary Get on the
-    // `JSON` global object's one own data row. The adapter receives the real
-    // `JSON` object as receiver and the real argument container, and admits
-    // only the one-argument `{a:1}` shape.
+    // `JSON` global object's own data row. Pass the actual receiver and
+    // argument container; the adapter checks arity, brand and value scope.
     tail = vec![branch(
         eq(var(code), int(super::intrinsics::JSON_STRINGIFY_CODE)),
         vec![assign(

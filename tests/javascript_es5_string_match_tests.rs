@@ -50,10 +50,8 @@ fn assert_boolean(source: &str, expected: bool) {
 
 /// `"abc".match(/a/)` is the real Array `["a"]`: length one, element `"a"`,
 /// `Array.isArray` true and `typeof` object, which is the upstream shape for
-/// the array half of the result. (`JSON.stringify` on an Array is outside this
-/// frontend's admitted `{"a":1}`-only JSON domain, a pre-existing limitation
-/// that is not part of the match domain.) The public length is 1 and the row
-/// is a real function.
+/// the array half of the result. The public length is 1 and the row is a
+/// real function.
 #[test]
 fn micro_string_match_returns_real_array() {
     let source = concat!(

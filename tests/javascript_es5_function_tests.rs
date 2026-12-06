@@ -1270,12 +1270,112 @@ fn json_stringify_top_level_string_dispatch() {
     assert_eq!(unboxed_number(&mut machine), Value::Float(0.0));
 }
 
+fn json_dense_bool(machine: &mut Vm) {
+    assert!(!machine.jit_config().enabled);
+    let result = machine.run();
+    assert_eq!(
+        result.unwrap_or_else(|error| panic!(
+            "JSON array run: {error:?} ip={} frames={:?} stack={:?}",
+            machine.ip(),
+            machine.execution_frames(),
+            machine.stack()
+        )),
+        VmStatus::Halted
+    );
+    let Some(Value::Map(value)) = machine.stack().last() else {
+        panic!("expected boxed Boolean completion");
+    };
+    assert_eq!(value.get(&Value::string("tag")), Some(&Value::Int(2)));
+    assert_eq!(value.get(&Value::string("flag")), Some(&Value::Bool(true)));
+    assert_eq!(
+        (machine.aot_exec_count(), machine.jit_native_exec_count()),
+        (0, 0)
+    );
+}
+
+#[test]
+fn json_stringify_dense_array_runtime_utf16_and_shortening() {
+    let source = r#"
+        function encode(x) { return JSON.stringify(x); }
+        var p = [-0, 0, 2147483647, -2147483648, -0];
+        var x = 'é\ud83d\ude00"\\\b\t\n\f\r\x00\x1f';
+        var t = [false, null, x, '', '\ud800', '\udc00', x];
+        var a = encode(p);
+        var b = encode(t);
+        p[1] = 7;
+        p.length = 2;
+        t.length = 6;
+        var expected = '[false,null,"é\ud83d\ude00\\\"\\\\\\b\\t\\n\\f\\r\\u0000\\u001f","","\\ud800","\\udc00"';
+        var after = encode(t);
+        var ok = a === '[0,0,2147483647,-2147483648,0]' && encode(p) === '[0,7]'
+            && b === expected + ',"é\ud83d\ude00\\\"\\\\\\b\\t\\n\\f\\r\\u0000\\u001f"]'
+            && after === expected + ']';
+        var i = 0;
+        while (i < expected.length) {
+            if (after.charCodeAt(i) !== expected.charCodeAt(i)) ok = false;
+            i = i + 1;
+        }
+        ok;
+    "#;
+    let mut machine = pd_vm_compat_frontends::compile_javascript_es5_source(source)
+        .expect("compile dense runtime arrays");
+    assert!(
+        machine
+            .capture_certification_stats()
+            .is_some_and(|s| s.valid)
+    );
+    // The code-unit loop exercises the full guest charCodeAt call path.
+    machine.set_fuel(100_000_000);
+    json_dense_bool(&mut machine);
+}
+
+#[test]
+fn json_stringify_dense_array_scope_and_argument_evaluation() {
+    let source = r#"
+        function rejected(x) {
+            try { JSON.stringify(x); } catch (error) { return error.name === 'TypeError'; }
+            return false;
+        }
+        function wrap(x) { return [1, x]; }
+        var sparse = [1];
+        sparse.length = 2;
+        var borrowed = {s: JSON.stringify};
+        var extracted = JSON.stringify;
+        var count = 0;
+        var invalid = [undefined, {}, function() { return 0; }, 2.5, 2147483648,
+            -2147483649, NaN, Infinity, -Infinity];
+        var ok = rejected(sparse) && rejected(wrap([2]))
+            && rejected({length: 1, '0': 1}) && rejected(new Uint8Array(1));
+        var i = 0;
+        while (i < invalid.length) {
+            if (!rejected(wrap(invalid[i]))) ok = false;
+            i = i + 1;
+        }
+        try { borrowed.s([1]); } catch (error) { if (error.name === 'TypeError') count = count + 1; }
+        try { extracted([1]); } catch (error) { if (error.name === 'TypeError') count = count + 2; }
+        var side = 0;
+        try { JSON.stringify([1], (side = side + 1, undefined), (side = side + 2, undefined)); }
+        catch (error) { if (error.name === 'TypeError') count = count + 4; }
+        Object.prototype.toJSON = function() { throw 'unexpected callback'; };
+        ok && count === 7 && side === 3 && JSON.stringify([1]) === '[1]' && JSON.stringify(7) === '7';
+    "#;
+    let mut machine = pd_vm_compat_frontends::compile_javascript_es5_source(source)
+        .expect("compile array scope checks");
+    assert!(
+        machine
+            .capture_certification_stats()
+            .is_some_and(|s| s.valid)
+    );
+    machine.set_fuel(100_000_000);
+    json_dense_bool(&mut machine);
+}
+
 #[test]
 fn json_stringify_top_level_scalar_scope_boundary() {
-    // Compat scope checks, not Micro parity: Array, finite non-integer,
+    // Compat scope checks, not Micro parity: nested Array, finite non-integer,
     // finite outside i32 and a general object still throw here.
-    let source = "var n=0;\
-        try{JSON.stringify([1]);}catch(e){if(e.name===\"TypeError\")n=n+2;}\
+    let source = "function nested(x){return [x];}var n=0;\
+        try{JSON.stringify(nested([1]));}catch(e){if(e.name===\"TypeError\")n=n+2;}\
         try{JSON.stringify(1.5);}catch(e){if(e.name===\"TypeError\")n=n+4;}\
         try{JSON.stringify(2147483648);}catch(e){if(e.name===\"TypeError\")n=n+8;}\
         try{JSON.stringify(-2147483649);}catch(e){if(e.name===\"TypeError\")n=n+16;}\
@@ -1386,12 +1486,48 @@ fn json_scalar_gc_run(source: &str) -> (bool, i64) {
 }
 
 fn json_gc_run(source: &str, fuel: u64) -> (bool, i64) {
+    let mut machine = json_observer_vm(
+        source,
+        fuel,
+        &JSON_SCALAR_GC_PLUGIN,
+        "javascript-es5-json-scalar-gc-observer",
+    );
+    assert_eq!(
+        machine.run().expect("JSON GC observer run should finish"),
+        VmStatus::Halted,
+        "JSON GC observer program should halt"
+    );
+    let stack = machine.stack().to_vec();
+    assert!(stack.len() >= 2, "completion plus collection counter");
+    let collections = match &stack[stack.len() - 1] {
+        Value::Int(n) => *n,
+        other => panic!("heap observer must return Int, got {other:?}"),
+    };
+    let Value::Map(fields) = &stack[stack.len() - 2] else {
+        panic!(
+            "expected boxed boolean completion, got {:?}",
+            stack[stack.len() - 2]
+        );
+    };
+    assert_eq!(fields.get(&Value::string("tag")), Some(&Value::Int(2)));
+    let flag = match fields.get(&Value::string("flag")) {
+        Some(Value::Bool(flag)) => *flag,
+        other => panic!("boolean completion must carry a Bool flag, got {other:?}"),
+    };
+    (flag, collections)
+}
+
+fn json_observer_vm(
+    source: &str,
+    fuel: u64,
+    plugin: &'static dyn vm::SourcePlugin,
+    id: &'static str,
+) -> Vm {
     let catalog = function_catalog();
     let options = vm::CompileSourceFileOptions::new()
-        .with_source_plugin(&JSON_SCALAR_GC_PLUGIN)
+        .with_source_plugin(plugin)
         .with_host_api_catalog(std::sync::Arc::clone(&catalog));
-    let flavor =
-        vm::SourceFlavor::Plugin(vm::FrontendId::new("javascript-es5-json-scalar-gc-observer"));
+    let flavor = vm::SourceFlavor::Plugin(vm::FrontendId::new(id));
     let compilation = vm::compile_source_with_flavor_and_options_with_capture_certification(
         source, flavor, options,
     )
@@ -1446,26 +1582,7 @@ fn json_gc_run(source: &str, fuel: u64) -> (bool, i64) {
     registry
         .bind_vm_cached(&mut machine)
         .expect("production adapters should bind to this VM");
-    assert_eq!(
-        machine.run().expect("JSON GC observer run should finish"),
-        VmStatus::Halted,
-        "JSON GC observer program should halt"
-    );
-    let stack = machine.stack().to_vec();
-    assert!(stack.len() >= 2, "completion plus collection counter");
-    let collections = match &stack[stack.len() - 1] {
-        Value::Int(n) => *n,
-        other => panic!("heap observer must return Int, got {other:?}"),
-    };
-    let Value::Map(fields) = &stack[stack.len() - 2] else {
-        panic!("expected boxed boolean completion, got {:?}", stack[stack.len() - 2]);
-    };
-    assert_eq!(fields.get(&Value::string("tag")), Some(&Value::Int(2)));
-    let flag = match fields.get(&Value::string("flag")) {
-        Some(Value::Bool(flag)) => *flag,
-        other => panic!("boolean completion must carry a Bool flag, got {other:?}"),
-    };
-    (flag, collections)
+    machine
 }
 
 #[test]
@@ -1586,6 +1703,458 @@ fn json_stringify_top_level_utf16_expansion_quota_is_fatal() {
     assert!(
         matches!(outcome, Err(vm::VmError::HostError(message)) if message == "assertion failed")
     );
+}
+
+// Test-only instrumentation inserted in completed frontend IR, before Core
+// certification. The actual allocator, collector, scanner, and writer run.
+struct JsonArrayHeapProbe;
+static JSON_ARRAY_HEAP_PROBE: JsonArrayHeapProbe = JsonArrayHeapProbe;
+const JSON_ARRAY_HEAP_ID: &str = "javascript-es5-json-array-heap-observer";
+const JSON_ARRAY_MEASURED: &str = "JSON array measured before its output preflight";
+const JSON_ARRAY_BEGIN: &str = "JSON array reached the output reservation";
+const JSON_ARRAY_BEGUN: &str = "JSON array opened a pending String";
+
+impl vm::SourcePlugin for JsonArrayHeapProbe {
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        let mut descriptor =
+            vm::SourcePlugin::descriptor(&pd_vm_compat_frontends::JAVASCRIPT_ES5_PLUGIN);
+        descriptor.id = vm::FrontendId::new(JSON_ARRAY_HEAP_ID);
+        descriptor
+    }
+
+    fn parse_source(
+        &self,
+        source: &str,
+        context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<vm::FrontendIr, vm::ParseError> {
+        use vm::{BuiltinFunction as B, Expr as E, Stmt as S, TypeSchema as T};
+        fn call(id: u16, args: Vec<E>) -> E {
+            E::Call(id, vec![], args, None, None)
+        }
+        fn expr(expr: E) -> S {
+            S::Expr { expr, line: 1 }
+        }
+        fn assert(cond: E) -> S {
+            expr(call(B::Assert.call_index(), vec![cond]))
+        }
+        fn eq(a: E, b: E) -> E {
+            E::Eq(Box::new(a), Box::new(b))
+        }
+        fn add(a: E, b: i64) -> E {
+            E::Add(Box::new(a), Box::new(E::Int(b)))
+        }
+        fn field(value: E, name: &str) -> E {
+            call(
+                B::Get.call_index(),
+                vec![E::Borrow(Box::new(value)), E::String(name.into())],
+            )
+        }
+        fn set(index: u16, expr: E) -> S {
+            S::Assign {
+                kind: vm::AssignmentKind::Set,
+                index,
+                expr,
+                line: 1,
+            }
+        }
+        fn assigned(s: &S, target: u16) -> Option<(u16, &[E])> {
+            match s {
+                S::Assign {
+                    index,
+                    expr: E::Call(id, _, args, _, _),
+                    ..
+                } if *id == target => Some((*index, args)),
+                _ => None,
+            }
+        }
+        fn element_read(body: &[S], get: u16) -> Option<&[E]> {
+            body.iter().find_map(|s| {
+                assigned(s, get).map(|(_, args)| args).or_else(|| match s {
+                    S::While { body, .. } => element_read(body, get),
+                    _ => None,
+                })
+            })
+        }
+        fn render_arm(body: &mut Vec<S>, begin: u16, get: u16) -> Option<&mut Vec<S>> {
+            if body.iter().any(|s| assigned(s, begin).is_some())
+                && element_read(body, get).is_some()
+            {
+                return Some(body);
+            }
+            for s in body {
+                if let S::IfElse {
+                    then_branch,
+                    else_branch,
+                    ..
+                } = s
+                {
+                    if let Some(block) = render_arm(then_branch, begin, get) {
+                        return Some(block);
+                    }
+                    if let Some(block) = render_arm(else_branch, begin, get) {
+                        return Some(block);
+                    }
+                }
+            }
+            None
+        }
+        fn reject_checks(body: &mut Vec<S>, type_error: u16, checks: &[S]) {
+            let mut i = 0;
+            while i < body.len() {
+                if assigned(&body[i], type_error).is_some() {
+                    body.splice(i..i, checks.iter().cloned());
+                    i += checks.len();
+                }
+                if let S::IfElse {
+                    then_branch,
+                    else_branch,
+                    ..
+                } = &mut body[i]
+                {
+                    reject_checks(then_branch, type_error, checks);
+                    reject_checks(else_branch, type_error, checks);
+                }
+                i += 1;
+            }
+        }
+
+        let mut ir = pd_vm_compat_frontends::JAVASCRIPT_ES5_PLUGIN.parse_source(source, context)?;
+        let helper = |name: &str| {
+            ir.functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .index
+        };
+        let stringify = helper("__compat_es5_json_stringify");
+        let begin = helper("__compat_es5_node_begin");
+        let publish = helper("__compat_es5_node_publish");
+        let observe = helper("__compat_es5_heap_observe");
+        let enter = helper("__compat_es5_root_enter");
+        let leave = helper("__compat_es5_root_leave");
+        let get = helper("__compat_es5_array_get");
+        let read = helper("__compat_ref_read");
+        let write = helper("__compat_ref_write");
+        let checked_base = helper("__compat_es5_checked_base");
+        let decode = helper("__compat_es5_decode_int");
+        let decode_u32 = helper("__compat_es5_decode_u32");
+        let type_error = helper("__compat_es5_new_type_error");
+        let imp = ir
+            .function_impls
+            .get_mut(&stringify)
+            .expect("JSON helper body");
+        let c = E::Var(imp.param_slots[0]);
+        let body = &mut imp.body_stmts;
+        let stat = |which| call(observe, vec![c.clone(), E::Int(which), E::Int(0)]);
+        let cell = |addr| {
+            E::Div(
+                Box::new(call(read, vec![c.clone(), addr])),
+                Box::new(E::Float(1.0)),
+            )
+        };
+        let slot_int = |value| call(decode, vec![value]);
+        let gen_int = |value| call(decode_u32, vec![value]);
+        let check = |which, want| assert(eq(stat(which), want));
+        let mut declare = |declared_schema, expr| {
+            let index = u16::try_from(ir.locals).unwrap();
+            ir.locals += 1;
+            (
+                index,
+                S::Let {
+                    index,
+                    declared_schema: Some(declared_schema),
+                    expr,
+                    line: 1,
+                },
+            )
+        };
+
+        let at = body
+            .iter()
+            .position(|s| assigned(s, enter).is_some())
+            .expect("one JSON frame");
+        let (frame, args) = assigned(&body[at], enter).unwrap();
+        assert!(matches!(args, [_, E::Int(4)]));
+        let (roots, root_count) = declare(T::Int, stat(4));
+        let (debt, debt_at_entry) = declare(T::Int, stat(6));
+        let (gc, collections_at_entry) = declare(T::Int, stat(5));
+        let root_entry = |i: i64| add(E::Var(frame), 4 + 3 * i);
+        body.splice(at..at, [root_count, debt_at_entry, collections_at_entry]);
+        body.insert(at + 4, check(4, add(E::Var(roots), 4)));
+        let at = body
+            .iter()
+            .rposition(|s| assigned(s, leave).is_some())
+            .expect("common exit");
+        body.splice(
+            at + 1..at + 1,
+            [check(4, E::Var(roots)), check(8, E::Int(0))],
+        );
+        reject_checks(
+            body,
+            type_error,
+            &[
+                check(6, E::Var(debt)),
+                check(5, E::Var(gc)),
+                check(8, E::Int(0)),
+                assert(eq(cell(root_entry(2)), E::Float(0.0))),
+            ],
+        );
+
+        let render = render_arm(body, begin, get).expect("array render arm owns one output begin");
+        let pos = render
+            .iter()
+            .position(|s| assigned(s, begin).is_some())
+            .unwrap();
+        let (allocation, args) = assigned(&render[pos], begin).unwrap();
+        assert!(matches!(args, [_, _, E::Int(2)]));
+        let data_cells = args[1].clone();
+        let [_, E::Var(array_base), _] = element_read(render, get).unwrap() else {
+            panic!("array read signature")
+        };
+        let array_base = *array_base;
+        let var_type = |v| cell(add(E::Var(array_base), v));
+        // Length 3 designates the forced case in this fixture; both arms run
+        // the real begin with identical observation checks. The only injected
+        // write raises the allocator's actual collection-debt header cell.
+        let (force, forced) = declare(T::Bool, E::Bool(false));
+        let (after_begin_debt, begun) = declare(T::Int, E::Int(0));
+        let (string_slot, slot_local) = declare(T::Number, E::Float(0.0));
+        let (string_gen, gen_local) = declare(T::Number, E::Float(0.0));
+        let (live, live_local) = declare(T::Int, E::Int(0));
+        let mut before = vec![
+            check(4, add(E::Var(roots), 4)),
+            check(8, E::Int(0)),
+            check(6, E::Var(debt)),
+            check(5, E::Var(gc)),
+            assert(eq(cell(root_entry(0)), E::Float(5.0))),
+            assert(eq(cell(root_entry(1)), E::Float(5.0))),
+            assert(eq(cell(root_entry(2)), E::Float(0.0))),
+            assert(eq(cell(root_entry(3)), E::Float(0.0))),
+            set(force, eq(var_type(2), E::Float(3.0))),
+            expr(E::String(JSON_ARRAY_MEASURED.into())),
+            expr(add(data_cells, 3)),
+        ];
+        let resolve_array = call(
+            checked_base,
+            vec![
+                c.clone(),
+                slot_int(cell(add(root_entry(1), 1))),
+                gen_int(cell(add(root_entry(1), 2))),
+            ],
+        );
+        let tagged_string = |slot, generation| {
+            call(
+                checked_base,
+                vec![c.clone(), slot_int(slot), gen_int(generation)],
+            )
+        };
+        before.push(S::IfElse {
+            condition: E::Var(force),
+            then_branch: vec![
+                assert(eq(var_type(0), E::Float(6.0))),
+                assert(eq(var_type(6), E::Float(4.0))),
+                set(string_slot, var_type(9)),
+                set(string_gen, var_type(10)),
+                assert(eq(
+                    cell(tagged_string(E::Var(string_slot), E::Var(string_gen))),
+                    E::Float(2.0),
+                )),
+                expr(call(write, vec![c.clone(), E::Float(10.0), E::Float(32.0)])),
+            ],
+            else_branch: vec![],
+            line: 1,
+        });
+        assert!(
+            matches!(render[pos - 1], S::Expr { expr: E::Call(id, ..), .. } if id == B::Assert.call_index())
+        );
+        render.splice(pos - 1..pos - 1, before);
+        let at = render
+            .iter()
+            .position(|s| assigned(s, begin).is_some())
+            .unwrap();
+        render.insert(at, expr(E::String(JSON_ARRAY_BEGIN.into())));
+        let resolve_twice = |off| cell(add(resolve_array.clone(), off));
+        let conditional = |yes, no| E::IfElse {
+            condition: Box::new(E::Var(force)),
+            then_expr: Box::new(yes),
+            else_expr: Box::new(no),
+        };
+        render.splice(
+            at + 2..at + 2,
+            [
+                expr(E::String(JSON_ARRAY_BEGUN.into())),
+                check(8, E::Int(1)),
+                set(after_begin_debt, stat(6)),
+                set(live, stat(0)),
+                // Only the small fixture uses this forced callback; other calls
+                // can collect naturally when the true shared capacity is tight.
+                S::IfElse {
+                    condition: E::Lt(Box::new(resolve_twice(2)), Box::new(E::Float(4.0))),
+                    then_branch: vec![check(5, conditional(add(E::Var(gc), 1), E::Var(gc)))],
+                    else_branch: vec![],
+                    line: 1,
+                },
+                S::IfElse {
+                    condition: E::Var(force),
+                    then_branch: vec![
+                        assert(eq(resolve_twice(9), E::Var(string_slot))),
+                        assert(eq(resolve_twice(10), E::Var(string_gen))),
+                        assert(eq(
+                            cell(tagged_string(E::Var(string_slot), E::Var(string_gen))),
+                            E::Float(2.0),
+                        )),
+                    ],
+                    else_branch: vec![],
+                    line: 1,
+                },
+            ],
+        );
+        let at = render
+            .iter()
+            .position(|s| assigned(s, publish).is_some())
+            .expect("one publish");
+        let (_, args) = assigned(&render[at], publish).unwrap();
+        assert!(matches!(args, [_, _, _, _, E::Var(f), E::Int(2)] if *f == frame));
+        render.splice(
+            at + 1..at + 1,
+            [
+                check(8, E::Int(0)),
+                check(6, add(E::Var(after_begin_debt), 1)),
+                check(0, add(E::Var(live), 1)),
+                check(4, add(E::Var(roots), 4)),
+                assert(eq(cell(root_entry(2)), E::Float(4.0))),
+                assert(eq(
+                    slot_int(cell(add(root_entry(2), 1))),
+                    field(E::Var(allocation), "slot"),
+                )),
+                assert(eq(
+                    gen_int(cell(add(root_entry(2), 2))),
+                    field(E::Var(allocation), "generation"),
+                )),
+            ],
+        );
+        render.splice(
+            at..at,
+            [
+                check(8, E::Int(1)),
+                check(6, E::Var(after_begin_debt)),
+                check(0, E::Var(live)),
+            ],
+        );
+        body.splice(0..0, [forced, begun, slot_local, gen_local, live_local]);
+        Ok(ir)
+    }
+}
+
+fn json_array_heap_vm(source: &str) -> Vm {
+    let machine = json_observer_vm(
+        source,
+        100_000_000,
+        &JSON_ARRAY_HEAP_PROBE,
+        JSON_ARRAY_HEAP_ID,
+    );
+    assert!(
+        machine
+            .capture_certification_stats()
+            .is_some_and(|s| s.valid)
+    );
+    machine
+}
+
+#[test]
+fn json_stringify_dense_array_collection_at_output_begin() {
+    let source = r#"
+        function make(x, force) {
+            if (force) return [x + 'tail', 17, true];
+            return [x + 'tail', 17];
+        }
+        var normal = JSON.stringify(make('pre', false));
+        var forced = JSON.stringify(make('pre', true));
+        function churn() { var i = 0; while (i < 64) { var o = {a: i}; i = i + 1; } }
+        churn();
+        normal === '["pretail",17]' && forced === '["pretail",17,true]';
+    "#;
+    let mut machine = json_array_heap_vm(source);
+    json_dense_bool(&mut machine);
+}
+
+#[test]
+fn json_stringify_dense_array_capacity_and_late_rejection() {
+    let source = format!(
+        r#"{JSON_REPEAT_HIGH_SURROGATE}
+        var x = repeatHigh(1500);
+        var y = JSON.stringify([x, x, x, x]);
+        var ok = y.length === 36013 && y.charCodeAt(0) === 91 && y.charCodeAt(36012) === 93;
+        var i = 0;
+        while (i < 4) {{
+            var start = 1 + i * 9003;
+            if (y.charCodeAt(start) !== 34 || y.charCodeAt(start + 1) !== 92 || y.charCodeAt(start + 9001) !== 34) ok = false;
+            if (i < 3 && y.charCodeAt(start + 9002) !== 44) ok = false;
+            i = i + 1;
+        }}
+        y = null;
+        x = repeatHigh(2731);
+        var rejected = false;
+        try {{ JSON.stringify([x, x, x, x, undefined]); }} catch (e) {{ rejected = e.name === 'TypeError'; }}
+        ok && rejected && JSON.stringify(7) === '7';
+    "#
+    );
+    let mut machine = json_array_heap_vm(&source);
+    json_dense_bool(&mut machine);
+}
+
+fn assert_json_array_output_fatal(input_len: i64, raw: i64, opens_reservation: bool) {
+    let source = format!(
+        r#"{JSON_REPEAT_HIGH_SURROGATE}
+        var x = repeatHigh({input_len});
+        if (x.length !== {input_len}) throw 'bad input';
+        var caught = false;
+        try {{ JSON.stringify([x, x, x, x]); }} catch (e) {{ caught = true; }}
+        caught;
+    "#
+    );
+    let mut machine = json_array_heap_vm(&source);
+    let result = machine.run();
+    let stack = machine.stack();
+    let frames = machine.execution_frames();
+    eprintln!(
+        "JSON_ARRAY_FATAL input={input_len} outcome={result:?} ip={} frames={frames:?} stack={stack:?}",
+        machine.ip()
+    );
+    assert!(
+        matches!(&result, Err(vm::VmError::HostError(s)) if s == "assertion failed"),
+        "{result:?}"
+    );
+    let measured = stack
+        .iter()
+        .position(|v| *v == Value::string(JSON_ARRAY_MEASURED))
+        .expect("constructed and measured the array");
+    assert_eq!(stack.get(measured + 1), Some(&Value::Int(raw)));
+    assert_eq!(
+        stack.contains(&Value::string(JSON_ARRAY_BEGIN)),
+        opens_reservation
+    );
+    assert!(!stack.contains(&Value::string(JSON_ARRAY_BEGUN)));
+    if opens_reservation {
+        assert!(frames.len() > 2, "refusal must occur inside the allocator");
+    }
+    assert_eq!(
+        (machine.aot_exec_count(), machine.jit_native_exec_count()),
+        (0, 0)
+    );
+}
+
+#[test]
+fn json_stringify_dense_array_physical_quota_is_fatal() {
+    // The production size accumulator saturates at the first impossible size.
+    assert_json_array_output_fatal(2731, 65537, false);
+}
+
+#[test]
+fn json_stringify_dense_array_shared_allocator_refusal_is_fatal() {
+    // 65,515 requested cells are below the hard physical cap, but leave only
+    // 21 cells, less than even the realm's 80-cell physical prefix.
+    assert_json_array_output_fatal(2729, 65515, true);
 }
 
 #[test]

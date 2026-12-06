@@ -16,7 +16,8 @@
 //! return identity, direct prototype identity, an inherited read, an indexed
 //! read, and the '01' named-key read. Separate Scripts check the borrowed
 //! `Object.prototype.toString` label for a fresh Uint8Array and an ordinary
-//! object, and the label for a Uint8Array after changing its prototype. No
+//! object. The three JSON array Scripts check exact compact text for empty,
+//! mixed scalar and escaped String elements. A separate Script checks the label for a Uint8Array after changing its prototype. No
 //! other exotic targets, arbitrary
 //! descriptor conversion, or full API equivalence is inferred. Micro lacks
 //! `getOwnPropertyDescriptor`, `getOwnPropertyNames`, `isExtensible`, and
@@ -108,6 +109,36 @@ fn compare(source: &'static str, expected: (bool, bool)) {
     let frontend = frontend_bool(source);
     eprintln!("mqjs={micro} frontend={frontend}");
     assert_eq!((micro, frontend), expected, "(mqjs, frontend)\n{source}");
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn json_stringify_dense_array_empty() {
+    compare(r#"var result;
+try { result = JSON.stringify([]); }
+catch (error) { result = error.name; }
+result === '[]';
+"#, (true, true));
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn json_stringify_dense_array_mixed() {
+    compare(r#"var result;
+try { result = JSON.stringify([1, true, null, 'x']); }
+catch (error) { result = error.name; }
+result === '[1,true,null,"x"]';
+"#, (true, true));
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn json_stringify_dense_array_escaped() {
+    compare(r#"var result;
+try { result = JSON.stringify(['"\\\n\x00', -2147483648]); }
+catch (error) { result = error.name; }
+result === '["\\\"\\\\\\n\\u0000",-2147483648]';
+"#, (true, true));
 }
 
 #[test]

@@ -9856,216 +9856,527 @@ fn append_api(
     Ok(())
 }
 
-/// Quote a primitive UTF-16 String. The caller roots the argument at entry 1;
-/// this arm publishes the completed node at entry 2.
+struct JsonQuote {
+    input: u16,
+    length: u16,
+    i: u16,
+    unit: u16,
+    tail: u16,
+    suffix: u16,
+    width: u16,
+}
+
+impl JsonQuote {
+    fn new(e: &mut Emit<'_, '_>) -> Result<Self, ParseError> {
+        Ok(Self {
+            input: e.integer()?,
+            length: e.integer()?,
+            i: e.integer()?,
+            unit: e.integer()?,
+            tail: e.integer()?,
+            suffix: e.integer()?,
+            width: e.integer()?,
+        })
+    }
+
+    // Resolve the current String independently in each pass. In particular,
+    // the surrogate lookahead is bounded by this String, not the outer array.
+    fn scan(&self, e: &Emit<'_, '_>, string: u16, mut visit: Vec<S>) -> Vec<S> {
+        let Self {
+            input,
+            length,
+            i,
+            unit,
+            tail,
+            suffix,
+            width,
+        } = *self;
+        let l = e.line;
+        let mut escape = int(0);
+        for (byte, escaped) in [
+            (b'"', b'"'),
+            (b'\\', b'\\'),
+            (8, b'b'),
+            (9, b't'),
+            (10, b'n'),
+            (12, b'f'),
+            (13, b'r'),
+        ] {
+            escape = choose(
+                eq(var(unit), int(i64::from(byte))),
+                int(i64::from(escaped)),
+                escape,
+            );
+        }
+        let read_unit = |offset| {
+            e.decoded(add(
+                add(var(input), int(layout::STRING_HEADER_CELLS)),
+                offset,
+            ))
+        };
+        let in_range = |v: E, first, end| and(not(lt(v.clone(), int(first))), lt(v, int(end)));
+        let mut body = vec![
+            assign(unit, read_unit(var(i)), l),
+            assign(tail, int(0), l),
+            branch(
+                and(
+                    in_range(var(unit), 0xd800, 0xdc00),
+                    lt(add(var(i), int(1)), var(length)),
+                ),
+                vec![
+                    assign(tail, read_unit(add(var(i), int(1))), l),
+                    branch(
+                        not(in_range(var(tail), 0xdc00, 0xe000)),
+                        vec![assign(tail, int(0), l)],
+                        vec![],
+                        l,
+                    ),
+                ],
+                vec![],
+                l,
+            ),
+            assign(suffix, escape, l),
+            assign(
+                width,
+                choose(
+                    or(not(eq(var(suffix), int(0))), not(eq(var(tail), int(0)))),
+                    int(2),
+                    choose(
+                        or(lt(var(unit), int(32)), in_range(var(unit), 0xd800, 0xe000)),
+                        int(6),
+                        int(1),
+                    ),
+                ),
+                l,
+            ),
+        ];
+        body.append(&mut visit);
+        body.push(assign(
+            i,
+            add(var(i), choose(eq(var(tail), int(0)), int(1), int(2))),
+            l,
+        ));
+        vec![
+            assign(input, e.base(var(string)), l),
+            assert_stmt(eq(e.decoded(var(input)), int(layout::KIND_STRING)), l),
+            assign(length, e.decoded(add(var(input), int(2))), l),
+            assign(i, int(0), l),
+            S::While {
+                condition: lt(var(i), var(length)),
+                body,
+                line: l,
+            },
+        ]
+    }
+
+    fn measure(&self, e: &Emit<'_, '_>, string: u16, size: u16) -> Vec<S> {
+        let l = e.line;
+        let mut body = vec![assign(size, int(2), l)];
+        body.extend(self.scan(
+            e,
+            string,
+            vec![assign(size, add(var(size), var(self.width)), l)],
+        ));
+        body
+    }
+
+    fn render(&self, e: &mut Emit<'_, '_>, string: u16, dst: u16) -> Result<Vec<S>, ParseError> {
+        let l = e.line;
+        let mut put = |unit| json_put_unit(e, dst, unit);
+        let quote = put(int(i64::from(b'"')))?;
+        let backslash = put(int(i64::from(b'\\')))?;
+        let mut short = backslash.clone();
+        short.extend(put(var(self.suffix))?);
+        let mut hex = backslash;
+        hex.extend(put(int(i64::from(b'u')))?);
+        for place in [4096, 256, 16, 1] {
+            let value = if place == 1 {
+                var(self.unit)
+            } else {
+                E::Div(Box::new(var(self.unit)), Box::new(int(place)))
+            };
+            let digit = E::Mod(Box::new(value), Box::new(int(16)));
+            hex.extend(put(choose(
+                lt(digit.clone(), int(10)),
+                add(digit.clone(), int(48)),
+                add(digit, int(87)),
+            ))?);
+        }
+        let mut literal = put(var(self.unit))?;
+        literal.push(branch(
+            not(eq(var(self.tail), int(0))),
+            put(var(self.tail))?,
+            vec![],
+            l,
+        ));
+        let mut body = quote.clone();
+        body.extend(self.scan(
+            e,
+            string,
+            vec![branch(
+                not(eq(var(self.suffix), int(0))),
+                short,
+                vec![branch(eq(var(self.width), int(6)), hex, literal, l)],
+                l,
+            )],
+        ));
+        body.extend(quote);
+        Ok(body)
+    }
+}
+
+fn json_put_unit(e: &mut Emit<'_, '_>, dst: u16, unit: E) -> Result<Vec<S>, ParseError> {
+    Ok(vec![
+        e.write(var(dst), unit)?,
+        assign(dst, add(var(dst), int(1)), e.line),
+    ])
+}
+
+struct JsonOutput {
+    size: u16,
+    alloc: u16,
+    base: u16,
+    dst: u16,
+    result: u16,
+}
+
+impl JsonOutput {
+    fn new(e: &mut Emit<'_, '_>) -> Result<Self, ParseError> {
+        Ok(Self {
+            size: e.integer()?,
+            alloc: e.temp(
+                value::allocation_schema(),
+                value::allocation(int(0), int(0), int(0)),
+            )?,
+            base: e.integer()?,
+            dst: e.integer()?,
+            result: e.boxed()?,
+        })
+    }
+
+    fn begin(&self, e: &mut Emit<'_, '_>) -> Result<Vec<S>, ParseError> {
+        let heap = e.lower.heap_ref(e.span)?.helpers;
+        let l = e.line;
+        let cells = add(int(layout::STRING_HEADER_CELLS), var(self.size));
+        Ok(vec![
+            // This is only a bound on the request, not on shared free space.
+            assert_stmt(
+                not(lt(
+                    int(layout::PHYSICAL_CEILING),
+                    add(cells.clone(), int(layout::RAW_HEADER_CELLS)),
+                )),
+                l,
+            ),
+            assign(
+                self.alloc,
+                call(
+                    heap.node_begin,
+                    vec![var(e.carrier), cells, int(layout::KIND_STRING)],
+                ),
+                l,
+            ),
+            assign(self.base, field(var(self.alloc), "base"), l),
+            e.write(add(var(self.base), int(2)), var(self.size))?,
+            assign(
+                self.dst,
+                add(var(self.base), int(layout::STRING_HEADER_CELLS)),
+                l,
+            ),
+        ])
+    }
+
+    fn finish(&self, e: &Emit<'_, '_>, frame: u16, out: u16) -> Result<Vec<S>, ParseError> {
+        let heap = e.lower.heap_ref(e.span)?.helpers;
+        let l = e.line;
+        Ok(vec![
+            assert_stmt(
+                eq(
+                    var(self.dst),
+                    add(
+                        add(var(self.base), int(layout::STRING_HEADER_CELLS)),
+                        var(self.size),
+                    ),
+                ),
+                l,
+            ),
+            assign(
+                self.result,
+                call(
+                    heap.node_publish,
+                    vec![
+                        var(e.carrier),
+                        field(var(self.alloc), "slot"),
+                        field(var(self.alloc), "generation"),
+                        var(self.base),
+                        var(frame),
+                        int(2),
+                    ],
+                ),
+                l,
+            ),
+            assign(
+                out,
+                value::result_ok(
+                    value::completion_return(var(self.result)),
+                    e.lower.ir_span(e.span),
+                ),
+                l,
+            ),
+        ])
+    }
+}
+
 fn json_quote_utf16(
     e: &mut Emit<'_, '_>,
+    quote: &JsonQuote,
+    output: &JsonOutput,
     argument: u16,
     frame: u16,
     out: u16,
 ) -> Result<Vec<S>, ParseError> {
-    let heap = e.lower.heap_ref(e.span)?.helpers;
+    let mut body = quote.measure(e, argument, output.size);
+    body.extend(output.begin(e)?);
+    body.extend(quote.render(e, argument, output.dst)?);
+    body.extend(output.finish(e, frame, out)?);
+    Ok(body)
+}
+
+fn json_integer_in_i32(number: E) -> E {
+    and(
+        eq(
+            number.clone(),
+            call(B::MathFloor.call_index(), vec![number.clone()]),
+        ),
+        and(
+            not(lt(number.clone(), E::Float(-2_147_483_648.0))),
+            not(lt(E::Float(2_147_483_647.0), number)),
+        ),
+    )
+}
+
+fn json_dense_array_utf16(
+    e: &mut Emit<'_, '_>,
+    quote: &JsonQuote,
+    output: &JsonOutput,
+    argument: u16,
+    base: u16,
+    kind: u16,
+    frame: u16,
+    out: u16,
+    fail: &[S],
+) -> Result<Vec<S>, ParseError> {
     let l = e.line;
-    let sp = e.lower.ir_span(e.span);
-    let input = e.integer()?;
+    let heap = e.lower.heap_ref(e.span)?.helpers;
+    let units_entry = e.lower.number_string_units();
     let length = e.integer()?;
-    let i = e.integer()?;
-    let unit = e.integer()?;
-    let tail = e.integer()?;
-    let suffix = e.integer()?;
+    let present_plus_one = e.integer()?;
+    let index = e.integer()?;
+    let element = e.boxed()?;
+    let valid = e.boolean()?;
     let width = e.integer()?;
-    let quoted_length = e.integer()?;
-    let alloc = e.temp(
-        value::allocation_schema(),
-        value::allocation(int(0), int(0), int(0)),
+    let number_units = e.temp(
+        T::Array(Box::new(T::Int)),
+        call(B::ArrayNew.call_index(), vec![]),
     )?;
-    let base = e.integer()?;
-    let dst = e.integer()?;
-    let result = e.boxed()?;
-    let mut escape = int(0);
-    for (byte, suffix) in [
-        (b'"', b'"'),
-        (b'\\', b'\\'),
-        (8, b'b'),
-        (9, b't'),
-        (10, b'n'),
-        (12, b'f'),
-        (13, b'r'),
-    ] {
-        escape = choose(
-            eq(var(unit), int(i64::from(byte))),
-            int(i64::from(suffix)),
-            escape,
-        );
-    }
-    let read_unit = |offset: E| {
-        e.decoded(add(
-            add(var(input), int(layout::STRING_HEADER_CELLS)),
-            offset,
-        ))
-    };
-    let in_range = |v: E, first, end| and(not(lt(v.clone(), int(first))), lt(v, int(end)));
-    let short = not(eq(var(suffix), int(0)));
-    let pair = not(eq(var(tail), int(0)));
-    // Classify the same span in both passes. A high surrogate consumes its
-    // successor only when it is a low surrogate in bounds. A low surrogate
-    // reached by the scan was not consumed by a pair, so it must be escaped.
-    let classify = vec![
-        assign(unit, read_unit(var(i)), l),
-        assign(tail, int(0), l),
-        branch(
-            and(
-                in_range(var(unit), 0xd800, 0xdc00),
-                lt(add(var(i), int(1)), var(length)),
-            ),
-            vec![
-                assign(tail, read_unit(add(var(i), int(1))), l),
-                branch(
-                    not(in_range(var(tail), 0xdc00, 0xe000)),
-                    vec![assign(tail, int(0), l)],
-                    vec![],
-                    l,
+    let digit = e.integer()?;
+    let number = num(field(var(element), "number"));
+    let read = assign(
+        element,
+        call(heap.array_get, vec![var(e.carrier), var(base), var(index)]),
+        l,
+    );
+    let advance = assign(index, add(var(index), int(1)), l);
+    let more = lt(var(index), var(length));
+    let comma = lt(int(0), var(index));
+    let dst = output.dst;
+
+    // The two passes dispatch on the same token classes. The units entry
+    // accepts only a Core Number, and uses only Core builtins (no carrier,
+    // managed wrapper, Compat allocation, or guest calls). One local holds
+    // at most the current i32's 11 units; moving GC cannot affect it.
+    let mut tokens = |render: bool| -> Result<Vec<S>, ParseError> {
+        let mut fixed = |text: &[u8]| -> Result<Vec<S>, ParseError> {
+            if render {
+                let mut body = vec![];
+                for byte in text {
+                    body.extend(json_put_unit(e, dst, int(i64::from(*byte)))?);
+                }
+                Ok(body)
+            } else {
+                Ok(vec![assign(width, int(text.len() as i64), l)])
+            }
+        };
+        let null = fixed(b"null")?;
+        let boolean = vec![branch(
+            field(var(element), "flag"),
+            fixed(b"true")?,
+            fixed(b"false")?,
+            l,
+        )];
+        let mut digits = vec![
+            assign(number_units, call(units_entry, vec![number.clone()]), l),
+            assign(
+                width,
+                call(
+                    B::Len.call_index(),
+                    vec![E::Borrow(Box::new(var(number_units)))],
                 ),
-            ],
+                l,
+            ),
+            assert_stmt(and(lt(int(0), var(width)), lt(var(width), int(12))), l),
+        ];
+        let invalid = if render {
+            vec![assert_stmt(E::Bool(false), l)]
+        } else {
+            vec![assign(valid, E::Bool(false), l)]
+        };
+        if render {
+            let mut copy = json_put_unit(
+                e,
+                dst,
+                call(
+                    B::Get.call_index(),
+                    vec![E::Borrow(Box::new(var(number_units))), var(digit)],
+                ),
+            )?;
+            copy.push(assign(digit, add(var(digit), int(1)), l));
+            digits.push(assign(digit, int(0), l));
+            digits.push(S::While {
+                condition: lt(var(digit), var(width)),
+                body: copy,
+                line: l,
+            });
+        } else {
+            digits = vec![branch(
+                json_integer_in_i32(number.clone()),
+                digits,
+                invalid.clone(),
+                l,
+            )];
+        }
+        let string = if render {
+            quote.render(e, element, dst)?
+        } else {
+            quote.measure(e, element, width)
+        };
+        Ok(vec![branch(
+            tag_is(var(element), value::NULL),
+            null,
+            vec![branch(
+                tag_is(var(element), value::BOOLEAN),
+                boolean,
+                vec![branch(
+                    tag_is(var(element), value::NUMBER),
+                    digits,
+                    vec![branch(
+                        tag_is(var(element), value::STRING),
+                        string,
+                        invalid,
+                        l,
+                    )],
+                    l,
+                )],
+                l,
+            )],
+            l,
+        )])
+    };
+
+    let measure_tokens = tokens(false)?;
+    let render_tokens = tokens(true)?;
+    let mut measure = vec![read.clone(), assign(width, int(0), l)];
+    measure.extend(measure_tokens);
+    // Single-token width is bounded by six times a heap String's length.
+    // Cap total size at the first impossible size and keep checking types.
+    // Even at saturation this addition fits comfortably in a typed Int.
+    const SIZE_LIMIT: i64 =
+        layout::PHYSICAL_CEILING - layout::RAW_HEADER_CELLS - layout::STRING_HEADER_CELLS;
+    measure.extend([
+        assign(
+            output.size,
+            add(
+                add(var(output.size), var(width)),
+                choose(comma.clone(), int(1), int(0)),
+            ),
+            l,
+        ),
+        branch(
+            lt(int(SIZE_LIMIT), var(output.size)),
+            vec![assign(output.size, int(SIZE_LIMIT + 1), l)],
             vec![],
             l,
         ),
-        assign(suffix, escape, l),
-        assign(
-            width,
-            choose(
-                or(short.clone(), pair.clone()),
-                int(2),
-                choose(
-                    or(lt(var(unit), int(32)), in_range(var(unit), 0xd800, 0xe000)),
-                    int(6),
-                    int(1),
-                ),
-            ),
-            l,
-        ),
+        advance.clone(),
+    ]);
+    let mut render_element = vec![
+        read,
+        branch(comma, json_put_unit(e, dst, int(44))?, vec![], l),
     ];
-    let advance = assign(i, add(var(i), choose(pair.clone(), int(2), int(1))), l);
-    let cells = add(int(layout::STRING_HEADER_CELLS), var(quoted_length));
-    let mut render = vec![
-        // Reject an impossible raw extent before opening a node. The allocator
-        // still enforces the actual shared-heap limit; exhaustion remains fatal.
-        assert_stmt(
-            not(lt(
-                int(layout::PHYSICAL_CEILING),
-                add(cells.clone(), int(layout::RAW_HEADER_CELLS)),
-            )),
-            l,
-        ),
-        assign(
-            alloc,
-            call(
-                heap.node_begin,
-                vec![var(e.carrier), cells, int(layout::KIND_STRING)],
-            ),
-            l,
-        ),
-        // `node_begin` can collect. Resolve the rooted input again afterwards.
-        assign(input, e.base(var(argument)), l),
-        assign(base, field(var(alloc), "base"), l),
-        e.write(add(var(base), int(2)), var(quoted_length))?,
-        assign(dst, add(var(base), int(layout::STRING_HEADER_CELLS)), l),
-    ];
-    let mut put = |payload: E| -> Result<Vec<S>, ParseError> {
-        Ok(vec![
-            e.write(var(dst), payload)?,
-            assign(dst, add(var(dst), int(1)), l),
-        ])
-    };
-    let quote = put(int(i64::from(b'"')))?;
-    render.extend(quote.clone());
-    let backslash = put(int(i64::from(b'\\')))?;
-    let mut short_text = backslash.clone();
-    short_text.extend(put(var(suffix))?);
-    let mut hex_text = backslash;
-    hex_text.extend(put(int(i64::from(b'u')))?);
-    for place in [4096, 256, 16, 1] {
-        let quotient = if place == 1 {
-            var(unit)
-        } else {
-            E::Div(Box::new(var(unit)), Box::new(int(place)))
-        };
-        let nibble = E::Mod(Box::new(quotient), Box::new(int(16)));
-        hex_text.extend(put(choose(
-            lt(nibble.clone(), int(10)),
-            add(nibble.clone(), int(i64::from(b'0'))),
-            add(nibble, int(i64::from(b'a') - 10)),
-        ))?);
-    }
-    let mut literal_text = put(var(unit))?;
-    literal_text.push(branch(pair, put(var(tail))?, vec![], l));
-    let mut emit_unit = classify.clone();
-    emit_unit.push(branch(
-        short,
-        short_text,
-        vec![branch(eq(var(width), int(6)), hex_text, literal_text, l)],
-        l,
-    ));
-    emit_unit.push(advance.clone());
-    render.push(assign(i, int(0), l));
+    render_element.extend(render_tokens);
+    render_element.push(advance);
+    let mut render = output.begin(e)?;
+    // The output reservation can move both the Array and its String elements.
+    // Only the original rooted handle and scalar measurements cross it.
+    render.push(assign(base, e.base(var(argument)), l));
+    render.extend(json_put_unit(e, dst, int(91))?);
+    render.push(assign(index, int(0), l));
     render.push(S::While {
-        condition: lt(var(i), var(length)),
-        body: emit_unit,
+        condition: more.clone(),
+        body: render_element,
         line: l,
     });
-    render.extend(quote);
-    render.push(assert_stmt(
-        eq(
-            var(dst),
-            add(
-                add(var(base), int(layout::STRING_HEADER_CELLS)),
-                var(quoted_length),
-            ),
-        ),
-        l,
-    ));
-    render.push(assign(
-        result,
-        call(
-            heap.node_publish,
-            vec![
-                var(e.carrier),
-                field(var(alloc), "slot"),
-                field(var(alloc), "generation"),
-                var(base),
-                var(frame),
-                int(2),
-            ],
-        ),
-        l,
-    ));
-    render.push(assign(
-        out,
-        value::result_ok(value::completion_return(var(result)), sp),
-        l,
-    ));
+    render.extend(json_put_unit(e, dst, int(93))?);
+    render.extend(output.finish(e, frame, out)?);
 
-    // Preflight the whole input before opening a node. Both passes use the
-    // same width classification, and Strings are immutable between passes.
-    let mut scan = classify;
-    scan.push(assign(
-        quoted_length,
-        add(var(quoted_length), var(width)),
+    let mut body = vec![
+        assign(length, e.generation(add(var(base), int(2))), l),
+        assign(
+            present_plus_one,
+            e.generation(add(var(base), int(layout::ARRAY_PRESENT_OFFSET))),
+            l,
+        ),
+        assert_stmt(lt(int(0), var(present_plus_one)), l),
+    ];
+    // Check backing against all physically present entries, not just the
+    // logical prefix. Spare raw cells are allowed; invalid extents are fatal.
+    let stride = choose(
+        eq(var(kind), int(layout::KIND_ARRAY)),
+        int(1),
+        int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY),
+    );
+    let physical_cells = E::Mul(
+        Box::new(sub(var(present_plus_one), int(1))),
+        Box::new(stride),
+    );
+    let raw_size = e.decoded(sub(var(base), int(layout::RAW_HEADER_CELLS)));
+    body.push(assert_stmt(
+        not(lt(
+            raw_size,
+            add(
+                int(layout::RAW_HEADER_CELLS + layout::ARRAY_HEADER_CELLS),
+                physical_cells,
+            ),
+        )),
         l,
     ));
-    scan.push(advance);
-    let mut body = vec![
-        assign(input, e.base(var(argument)), l),
-        assert_stmt(eq(e.decoded(var(input)), int(layout::KIND_STRING)), l),
-        assign(length, e.decoded(add(var(input), int(2))), l),
-        assign(quoted_length, int(2), l),
-        S::While {
-            condition: lt(var(i), var(length)),
-            body: scan,
-            line: l,
-        },
-    ];
-    body.extend(render);
+    body.push(branch(
+        // Shrinking may retain a physical tail; growth without materialized
+        // entries is outside the dense domain. No property lookup is involved.
+        lt(var(length), var(present_plus_one)),
+        vec![
+            assign(valid, E::Bool(true), l),
+            assign(output.size, int(2), l),
+            assign(index, int(0), l),
+            S::While {
+                condition: and(var(valid), more),
+                body: measure,
+                line: l,
+            },
+            branch(var(valid), render, fail.to_vec(), l),
+        ],
+        fail.to_vec(),
+        l,
+    ));
     Ok(body)
 }
 
@@ -10073,7 +10384,7 @@ fn json_quote_utf16(
 ///
 /// `JSON` is an ordinary global object and `stringify` its one own data
 /// property, so the unchanged ordinary Get finds this function on the real
-/// object. Two shapes are admitted:
+/// object. Three shapes are admitted:
 ///
 /// * an ordinary Object node or the admitted `/a/` RegExp node whose whole own
 ///   row set is empty (the guest String `{}`) or one data property whose key
@@ -10089,12 +10400,13 @@ fn json_quote_utf16(
 ///   read only the first argument, ignore trailing values (already evaluated
 ///   by call lowering) and do not read the receiver brand, so an extracted
 ///   `var s=JSON.stringify; s(x)` reaches the same runtime tags.
+/// * a dense packed or tagged Array of null, Booleans, signed i32 Numbers
+///   and primitive Strings. It requires the installed JSON receiver and one
+///   actual argument. It reads own indexed payloads without guest calls,
+///   validates the entire input and publishes only the finished String.
 ///
-/// Everything else — Array, other finite numbers,
-/// functions, general objects, accessor or exotic rows, other keys, nested
-/// objects and values, replacer/space — keeps the existing TypeError instead
-/// of growing the method. Array elements are never enumerated and no Core
-/// array is rooted here.
+/// Unsupported values and shapes keep the existing guest TypeError. Neither
+/// object route runs `toJSON`, a replacer or a space conversion.
 fn append_json_stringify(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -10197,16 +10509,6 @@ fn append_json_stringify(
         ),
     ];
     let number = num(field(var(argument), "number"));
-    let integer_in_i32 = and(
-        eq(
-            number.clone(),
-            call(B::MathFloor.call_index(), vec![number.clone()]),
-        ),
-        and(
-            not(lt(number.clone(), E::Float(-2_147_483_648.0))),
-            not(lt(E::Float(2_147_483_647.0), number.clone())),
-        ),
-    );
     let number_arm = vec![branch(
         or(
             not(eq(number.clone(), number.clone())),
@@ -10217,7 +10519,7 @@ fn append_json_stringify(
         ),
         null_text.clone(),
         vec![branch(
-            integer_in_i32,
+            json_integer_in_i32(number),
             number_text,
             fail.clone(),
             l,
@@ -10338,28 +10640,36 @@ fn append_json_stringify(
         l,
     ));
     body.push(e.root(var(frame), int(1), var(argument))?);
-    let admitted = vec![
-        assign(base, e.base(var(argument)), l),
-        assign(kind, e.decoded(var(base)), l),
-        branch(
-            // The admitted `/a/` RegExp value carries its own private node
-            // kind. Its own row set stays ordinary guest-visible data (the
-            // non-enumerable `test` row and any row the source adds), so the
-            // unchanged shape check below still decides success; only the
-            // kind acceptance widens from the ordinary Object node to it.
-            or(
-                eq(var(kind), int(layout::KIND_OBJECT)),
-                eq(var(kind), int(layout::KIND_REGEXP)),
-            ),
-            ordinary,
-            fail.clone(),
-            l,
-        ),
-    ];
-    // The legacy object path requires the exact installed JSON receiver.
-    // Compare both slot and generation for object identity.
+    // Object and Array inputs require the installed JSON receiver. Compare
+    // slot and generation, then dispatch by the checked private node kind.
     if e.lower.json_used.get() {
-        let quote = json_quote_utf16(&mut e, argument, frame, out)?;
+        let quote = JsonQuote::new(&mut e)?;
+        let output = JsonOutput::new(&mut e)?;
+        let quoted = json_quote_utf16(&mut e, &quote, &output, argument, frame, out)?;
+        let array = json_dense_array_utf16(
+            &mut e, &quote, &output, argument, base, kind, frame, out, &fail,
+        )?;
+        let admitted = vec![
+            assign(base, e.base(var(argument)), l),
+            assign(kind, e.decoded(var(base)), l),
+            branch(
+                or(
+                    eq(var(kind), int(layout::KIND_OBJECT)),
+                    eq(var(kind), int(layout::KIND_REGEXP)),
+                ),
+                ordinary,
+                vec![branch(
+                    or(
+                        eq(var(kind), int(layout::KIND_ARRAY)),
+                        eq(var(kind), int(layout::KIND_TAGGED_ARRAY)),
+                    ),
+                    array,
+                    fail.clone(),
+                    l,
+                )],
+                l,
+            ),
+        ];
         let json = e.boxed()?;
         let mut non_string = vec![assign(
             json,
@@ -10407,7 +10717,7 @@ fn append_json_stringify(
         ));
         body.push(branch(
             tag_is(var(argument), value::STRING),
-            quote,
+            quoted,
             non_string,
             l,
         ));

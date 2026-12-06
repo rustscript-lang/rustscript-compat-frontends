@@ -1443,6 +1443,14 @@ impl Lowerer<'_> {
             .managed
     }
 
+    /// Core UTF-16 units only, with no Compat heap carrier or publication.
+    pub(super) fn number_string_units(&self) -> u16 {
+        self.number_string_entries
+            .as_ref()
+            .expect("ordinary prototype requires Number-to-String")
+            .units
+    }
+
     /// Accepted fixed scalar (Boolean/Null/Undefined) String producer.
     pub(super) fn fixed_scalar_string(&self) -> u16 {
         self.helper_fixed_scalar_string
