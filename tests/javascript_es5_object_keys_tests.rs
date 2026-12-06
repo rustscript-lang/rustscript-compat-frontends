@@ -95,6 +95,34 @@ fn prepare(
     }
     registry.allow_builtin("math::floor").expect("floor");
     registry.allow_builtin("bytes::from_utf8").expect("utf8");
+    // Binding checks references throughout the program, including prelude
+    // helpers that the guest may not execute. Grant only these math builtins
+    // and only when the compiled program references them.
+    let program = machine.program();
+    let mut referenced = std::collections::HashSet::new();
+    let mut ip = 0;
+    while let Some(&raw) = program.code.get(ip) {
+        let opcode = vm::OpCode::try_from(raw).expect("opcode");
+        let end = ip + 1 + opcode.operand_len();
+        assert!(end <= program.code.len(), "truncated instruction at {ip}");
+        if opcode == vm::OpCode::Call {
+            referenced.insert(u16::from_le_bytes(
+                program.code[ip + 1..ip + 3].try_into().expect("Call index"),
+            ));
+        }
+        ip = end;
+    }
+    for prototype in &program.callable_prototypes {
+        if let vm::CallableTarget::HostImport(index) = prototype.target {
+            referenced.insert(index);
+        }
+    }
+    for name in ["math::is_finite", "math::trunc", "math::powf"] {
+        let builtin = vm::BuiltinFunction::from_namespaced_name(name).expect(name);
+        if referenced.contains(&builtin.call_index()) {
+            registry.allow_builtin(name).expect(name);
+        }
+    }
     registry.bind_vm_cached(&mut machine).expect("bind");
     machine.set_fuel(10_000_000);
     machine
