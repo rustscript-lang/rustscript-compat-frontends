@@ -255,6 +255,65 @@ Object.keys(child).length === 0 && !child.hasOwnProperty("inherited");
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn create_arity() {
+    compare(r#"Object.create.length === 2;"#, (true, true));
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn create_array_prototype() {
+    compare(
+        r#"var proto = [];
+var child = Object.create(proto);
+child !== proto && typeof child === "object" && Object.getPrototypeOf(child) === proto;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn create_function_prototype() {
+    compare(
+        r#"function proto() { return 7; }
+var child = Object.create(proto);
+child !== proto && typeof child === "object" && Object.getPrototypeOf(child) === proto;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn create_boolean_and_undefined_throw_type_error() {
+    compare(
+        r#"var booleanRejected = false;
+try { Object.create(true); } catch (booleanError) { booleanRejected = booleanError.name === "TypeError"; }
+if (!booleanRejected) throw "boolean prototype";
+var undefinedRejected = false;
+try { Object.create(undefined); } catch (undefinedError) { undefinedRejected = undefinedError.name === "TypeError"; }
+undefinedRejected;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn create_throwing_first_argument_skips_second() {
+    compare(
+        r#"var proto = { get value() { throw 9; } };
+var n = 0;
+var caught = false;
+try { Object.create(proto.value, (n = 7)); } catch (err) { caught = err === 9; }
+caught && n === 0;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn get_prototype_of_object_and_array() {
     compare(
         r#"var o = {};
