@@ -20,6 +20,8 @@ use super::{ast, lexer, resolve};
 pub(super) mod allocation_safepoint;
 #[path = "plan/closure_capture_gc.rs"]
 pub(super) mod closure_capture_gc;
+#[path = "plan/nested_table_field_chain.rs"]
+pub(super) mod nested_table_field_chain;
 #[path = "plan/number_read.rs"]
 mod number_read;
 #[path = "plan/pack.rs"]
@@ -1479,6 +1481,7 @@ pub enum HostOrigin {
     ClosureQualification,
     SharedUpvalueQualification,
     TableFieldCallable,
+    NestedTableFieldChain,
     Source(SiteId),
     StringLength,
     TableLength,
@@ -2332,6 +2335,7 @@ pub(super) enum CallablePlan {
     ClosureQualification(Box<closure_capture_gc::Witness>),
     SharedUpvalueQualification(Box<shared_upvalue_gc::Witness>),
     TableFieldCallable(Box<table_field_callable::Witness>),
+    NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     FloatProducer(producer::Producer),
     UserdataBool(userdata_callable::UserdataCallable, HostCallId),
     UserdataCompletion(
@@ -2422,6 +2426,9 @@ pub(super) fn seal_source(
     let unit = analyze_with_caps(source, profile.caps)?;
     if let Some(witness) = table_field_callable::derive(&unit) {
         return table_field_callable::seal(&unit, catalog, profile, witness);
+    }
+    if let Some(witness) = nested_table_field_chain::derive(&unit) {
+        return nested_table_field_chain::seal(&unit, catalog, profile, witness);
     }
     if userdata_callable::has_metatable_root_shape(&unit) {
         return userdata_callable::seal_metatable_root(&unit, catalog, profile);
@@ -8458,6 +8465,7 @@ fn validate_sites_and_calls(
             | HostOrigin::ClosureQualification
             | HostOrigin::SharedUpvalueQualification
             | HostOrigin::TableFieldCallable
+            | HostOrigin::NestedTableFieldChain
             | HostOrigin::Source(_) => None,
         };
         if let Some(target) = expected
@@ -8481,6 +8489,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TableFieldCallable(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::NestedTableFieldChain(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::FloatProducer(plan)) => {

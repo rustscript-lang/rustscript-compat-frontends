@@ -2395,6 +2395,129 @@ impl LuaHeap {
         Ok((closure, cell))
     }
 
+    pub(crate) fn install_nested_table_field_chain(
+        &mut self,
+        owner: TableRef,
+        captured: TableRef,
+        callable: Arc<CallableValue>,
+    ) -> Result<(ClosureRef, UpvalueRef), HeapError> {
+        self.check_table_field_idle()?;
+        self.require_live(owner)?;
+        self.require_live(captured)?;
+        let outer_key = EdgeKey::named("inner");
+        let inner_key = EdgeKey::named("run");
+        let inner_slot = &self.slots[captured.slot() as usize];
+        if owner == captured
+            || self.metatable(owner)?.is_some()
+            || self.metatable(captured)?.is_some()
+            || self.slots[owner.slot() as usize].edge_head.is_some()
+            || self.stored_from(owner.slot(), &outer_key).is_some()
+            || self.stored_from(captured.slot(), &inner_key).is_some()
+            || inner_slot.edge_head != inner_slot.edge_tail
+            || !matches!(self.stored_from(captured.slot(), &EdgeKey::number(1.0)),
+                         Some(EdgeValue::Scalar(Value::Float(value))) if *value == 42.0)
+        {
+            return Err(HeapError::WrongKind);
+        }
+        let grow = 2usize.saturating_sub(self.free_list.len());
+        if self
+            .slots
+            .len()
+            .checked_add(grow)
+            .is_none_or(|n| n > self.limits.nodes as usize)
+        {
+            return Err(HeapError::NodeCapacity);
+        }
+        if grow != 0 && self.limits.max_generation == 0 {
+            return Err(HeapError::GenerationExhausted);
+        }
+        if self.free_list.iter().rev().take(2).any(|&i| {
+            !matches!(
+                self.slots.get(i as usize).map(|s| &s.state),
+                Some(SlotState::Free)
+            )
+        }) {
+            return Err(HeapError::StaleHandle);
+        }
+        if self
+            .occupied_edges
+            .checked_add(4)
+            .is_none_or(|n| n > self.limits.edges)
+        {
+            return Err(HeapError::EdgeCapacity);
+        }
+        // Commit exclusively through vacant-edge inserts. Occupied slots
+        // include cursor gaps belonging to other owners; none is reclaimed.
+        let closure = self.alloc_closure().expect("preflight closure slot");
+        let cell = self.alloc_upvalue().expect("preflight upvalue slot");
+        self.slots[closure.slot() as usize].carrier = Some(SlotCarrier::Callable(callable));
+        self.insert_edge_with_room(
+            closure.slot(),
+            EdgeKey::Field(UPVALUE_EDGE),
+            EdgeValue::Upvalue {
+                slot: cell.slot(),
+                generation: cell.generation(),
+            },
+        );
+        self.insert_edge_with_room(
+            cell.slot(),
+            EdgeKey::Field(CURRENT_EDGE),
+            EdgeValue::Table {
+                slot: captured.slot(),
+                generation: captured.generation(),
+            },
+        );
+        self.insert_edge_with_room(
+            captured.slot(),
+            inner_key,
+            EdgeValue::Closure {
+                slot: closure.slot(),
+                generation: closure.generation(),
+            },
+        );
+        self.insert_edge_with_room(
+            owner.slot(),
+            outer_key,
+            EdgeValue::Table {
+                slot: captured.slot(),
+                generation: captured.generation(),
+            },
+        );
+        Ok((closure, cell))
+    }
+
+    pub(crate) fn read_nested_chain_inner(
+        &self,
+        outer: TableRef,
+        key: &str,
+    ) -> Result<TableRef, HeapError> {
+        let Some(value) = self.read_edge(outer, |stored| stored.matches_name(key))? else {
+            return Err(HeapError::StaleHandle);
+        };
+        let EdgeValue::Table { slot, generation } = value else {
+            return Err(HeapError::WrongKind);
+        };
+        let inner = TableRef::table(self.domain, *slot, *generation);
+        self.require_live(inner)?;
+        Ok(inner)
+    }
+
+    pub(crate) fn read_nested_chain_callable(
+        &self,
+        inner: TableRef,
+        key: &str,
+    ) -> Result<(ClosureRef, Arc<CallableValue>), HeapError> {
+        self.require_live(inner)?;
+        let Some(value) = self.stored_from(inner.slot(), &EdgeKey::named(key)) else {
+            return Err(HeapError::StaleHandle);
+        };
+        let EdgeValue::Closure { slot, generation } = value else {
+            return Err(HeapError::WrongKind);
+        };
+        let closure = ClosureRef::closure(self.domain, *slot, *generation);
+        Ok((closure, self.closure_callable(closure)?))
+    }
+
     pub(crate) fn read_table_field_callable(
         &self,
         owner: TableRef,
@@ -7076,6 +7199,39 @@ impl LuaHeap {
             .map(|stored| stored.generation)
     }
 
+    #[cfg(test)]
+    pub(crate) fn cancel_root_mark_for_test(
+        &mut self,
+        frame: RootFrameId,
+        rooted: TableRef,
+    ) -> Result<(), HeapError> {
+        self.open_scheduler_mark()?;
+        let mut submission = RootSubmission::NotSubmitted;
+        for _ in 0..1024 {
+            if self
+                .saved_mark_query()
+                .is_some_and(|(phase, _)| phase == "roots")
+                && self.table_marked(rooted)
+            {
+                return self.leave_roots(frame);
+            }
+            self.advance_ordinary_mark(1, &[], &mut submission);
+        }
+        Err(HeapError::MarkDenied)
+    }
+
+    /// Physical cursor gap in this exact table generation, before and after publication.
+    #[cfg(test)]
+    pub(crate) fn number_cursor_gap(&self, owner: TableRef, number: f64) -> Option<(u32, u32)> {
+        self.require_live(owner).ok()?;
+        let key = EdgeKey::number(number);
+        let index = self.find_matching(owner.slot(), |stored| stored == &key)?;
+        let edge = self.edge_slots[index as usize].edge.as_ref()?;
+        edge.value
+            .is_cursor_gap()
+            .then_some((index, self.slots[owner.slot() as usize].generation))
+    }
+
     /// Whether one slot is physically live. Test-only.
     #[cfg(test)]
     pub(crate) fn slot_is_live(&self, slot: u32) -> bool {
@@ -8433,7 +8589,8 @@ mod raw_call_field_units {
         heap.collect();
         heap.leave_roots(frame).unwrap();
         assert!(!heap.alive(dead));
-        let cursor = heap.slots[weak.slot() as usize].edge_head.unwrap();
+        let (cursor, generation) = heap.number_cursor_gap(weak, 1.0).unwrap();
+        assert_eq!(generation, weak.generation());
         assert!(
             heap.edge_slots[cursor as usize]
                 .edge
@@ -8487,20 +8644,8 @@ mod raw_call_field_units {
         let captured = heap.alloc().unwrap();
         let frame = heap.enter_roots(1).unwrap();
         heap.write_root(frame, 0, captured).unwrap();
-        ParkedMark::open_ordinary(&mut heap).unwrap();
-        let mut submission = RootSubmission::NotSubmitted;
-        for _ in 0..32 {
-            if heap
-                .saved_mark_query()
-                .is_some_and(|(phase, _)| phase == "roots")
-                && heap.table_marked(captured)
-            {
-                break;
-            }
-            assert_eq!(heap.advance_ordinary_mark(1, &[], &mut submission), 1);
-        }
+        heap.cancel_root_mark_for_test(frame, captured).unwrap();
         assert!(heap.table_marked(captured));
-        heap.leave_roots(frame).unwrap();
         assert!(!heap.has_saved_mark() && heap.has_mark_cleanup());
         let before = (heap.stats(), heap.scan_meter(), heap.scheduler_state());
         assert_eq!(

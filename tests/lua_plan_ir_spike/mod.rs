@@ -29,6 +29,7 @@ mod close_permit;
 
 mod catalogs;
 mod closure_capture_gc;
+mod nested_table_field_chain;
 mod parallel_assignment_gc;
 mod production;
 mod running_call_gc;
