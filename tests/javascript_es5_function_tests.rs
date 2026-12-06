@@ -1330,6 +1330,46 @@ fn json_stringify_dense_array_runtime_utf16_and_shortening() {
 }
 
 #[test]
+fn json_stringify_dense_array_runtime_null_normalization() {
+    let source = r#"
+        function encode(x) {
+            try { return JSON.stringify(x); } catch (e) { return e.name; }
+        }
+        function matches(text, expected) {
+            if (text !== expected || text.length !== expected.length) return false;
+            var i = 0;
+            while (i < expected.length) {
+                if (text.charCodeAt(i) !== expected.charCodeAt(i)) return false;
+                i = i + 1;
+            }
+            return true;
+        }
+        function tagged(missing, nonfinite, negative) {
+            return [1, missing, true, nonfinite, null, 'é\ud83d\ude00', negative];
+        }
+        var packed = [NaN, Infinity, -Infinity, 0, -0];
+        var mixed = tagged(undefined, NaN, -Infinity);
+        var materialized = new Array(undefined);
+        var sparse = new Array(1);
+        var ok = sparse.length === 1 && encode(sparse) === 'TypeError';
+        if (packed.length !== 5 || !matches(encode(packed), '[null,null,null,0,0]')) ok = false;
+        if (mixed.length !== 7 || !matches(encode(mixed), '[1,null,true,null,null,"é\ud83d\ude00",null]')) ok = false;
+        if (materialized.length !== 1 || !matches(encode(materialized), '[null]')) ok = false;
+        var after = encode([false, 7, null]);
+        ok && after === '[false,7,null]';
+    "#;
+    let mut machine = pd_vm_compat_frontends::compile_javascript_es5_source(source)
+        .expect("compile dense array null normalization");
+    assert!(
+        machine
+            .capture_certification_stats()
+            .is_some_and(|s| s.valid)
+    );
+    machine.set_fuel(100_000_000);
+    json_dense_bool(&mut machine);
+}
+
+#[test]
 fn json_stringify_dense_array_scope_and_argument_evaluation() {
     let source = r#"
         function rejected(x) {
@@ -1342,8 +1382,7 @@ fn json_stringify_dense_array_scope_and_argument_evaluation() {
         var borrowed = {s: JSON.stringify};
         var extracted = JSON.stringify;
         var count = 0;
-        var invalid = [undefined, {}, function() { return 0; }, 2.5, 2147483648,
-            -2147483649, NaN, Infinity, -Infinity];
+        var invalid = [{}, function() { return 0; }, 2.5, 2147483648, -2147483649];
         var ok = rejected(sparse) && rejected(wrap([2]))
             && rejected({length: 1, '0': 1}) && rejected(new Uint8Array(1));
         var i = 0;
@@ -2095,7 +2134,7 @@ fn json_stringify_dense_array_capacity_and_late_rejection() {
         y = null;
         x = repeatHigh(2731);
         var rejected = false;
-        try {{ JSON.stringify([x, x, x, x, undefined]); }} catch (e) {{ rejected = e.name === 'TypeError'; }}
+        try {{ JSON.stringify([x, x, x, x, 2.5]); }} catch (e) {{ rejected = e.name === 'TypeError'; }}
         ok && rejected && JSON.stringify(7) === '7';
     "#
     );

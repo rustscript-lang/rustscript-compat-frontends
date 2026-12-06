@@ -10190,6 +10190,24 @@ fn json_dense_array_utf16(
     let comma = lt(int(0), var(index));
     let dst = output.dst;
 
+    // Only materialized Undefined and non-finite Numbers join the null token.
+    let null_token = or(
+        tag_is(var(element), value::NULL),
+        or(
+            tag_is(var(element), value::UNDEFINED),
+            and(
+                tag_is(var(element), value::NUMBER),
+                or(
+                    not(eq(number.clone(), number.clone())),
+                    or(
+                        eq(number.clone(), E::Float(f64::INFINITY)),
+                        eq(number.clone(), E::Float(f64::NEG_INFINITY)),
+                    ),
+                ),
+            ),
+        ),
+    );
+
     // The two passes dispatch on the same token classes. The units entry
     // accepts only a Core Number, and uses only Core builtins (no carrier,
     // managed wrapper, Compat allocation, or guest calls). One local holds
@@ -10260,7 +10278,7 @@ fn json_dense_array_utf16(
             quote.measure(e, element, width)
         };
         Ok(vec![branch(
-            tag_is(var(element), value::NULL),
+            null_token.clone(),
             null,
             vec![branch(
                 tag_is(var(element), value::BOOLEAN),

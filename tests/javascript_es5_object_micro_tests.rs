@@ -16,8 +16,10 @@
 //! return identity, direct prototype identity, an inherited read, an indexed
 //! read, and the '01' named-key read. Separate Scripts check the borrowed
 //! `Object.prototype.toString` label for a fresh Uint8Array and an ordinary
-//! object. The three JSON array Scripts check exact compact text for empty,
-//! mixed scalar and escaped String elements. A separate Script checks the label for a Uint8Array after changing its prototype. No
+//! object. The JSON array Scripts check exact compact text for empty arrays,
+//! mixed scalar and escaped String elements, and normalization of explicit
+//! undefined and non-finite Numbers to null. A separate Script checks the
+//! label for a Uint8Array after changing its prototype. No
 //! other exotic targets, arbitrary
 //! descriptor conversion, or full API equivalence is inferred. Micro lacks
 //! `getOwnPropertyDescriptor`, `getOwnPropertyNames`, `isExtensible`, and
@@ -139,6 +141,45 @@ try { result = JSON.stringify(['"\\\n\x00', -2147483648]); }
 catch (error) { result = error.name; }
 result === '["\\\"\\\\\\n\\u0000",-2147483648]';
 "#, (true, true));
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn json_stringify_dense_array_undefined_as_null() {
+    compare(
+        r#"var result;
+try { result = JSON.stringify([undefined]); }
+catch (error) { result = error.name; }
+result === '[null]';
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn json_stringify_dense_array_nonfinite_as_null() {
+    compare(
+        r#"var result;
+try { result = JSON.stringify([NaN, Infinity, -Infinity]); }
+catch (error) { result = error.name; }
+result === '[null,null,null]';
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn json_stringify_dense_array_mixed_null_normalization() {
+    compare(
+        r#"var result;
+try { result = JSON.stringify([1, undefined, true, NaN, null, Infinity, 'x', -Infinity]); }
+catch (error) { result = error.name; }
+result === '[1,null,true,null,null,null,"x",null]';
+"#,
+        (true, true),
+    );
 }
 
 #[test]
