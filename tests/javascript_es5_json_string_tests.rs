@@ -19,7 +19,12 @@ fn machine(source: &str) -> vm::Vm {
 }
 
 fn assert_guest(source: &str) {
+    assert_guest_with_fuel(source, FUEL);
+}
+
+fn assert_guest_with_fuel(source: &str, fuel: u64) {
     let mut machine = machine(source);
+    machine.set_fuel(fuel);
     assert_eq!(
         machine
             .run()
@@ -371,6 +376,7 @@ fn json_parse_preserves_exact_object_and_call_boundaries() {
         var object='{"a":'+7+'}';
         var a=JSON.parse(object), b=JSON.parse(object), text='"true"';
         if(a===b||a.a!==7||b.a!==7)throw 'exact object';
+        if(JSON.parse(' {"a":7}').a!==7)throw 'padded object';
         if(JSON.parse(text)!=='true')throw 'string';
         if(JSON.parse('1e00')!==1)throw 'zero exponent';
         if(JSON.parse('1e-10')!==0.0000000001)throw 'negative exponent';
@@ -379,8 +385,7 @@ fn json_parse_preserves_exact_object_and_call_boundaries() {
         var other={parse:JSON.parse}, hits=0;
         var inputs=['-.5','-.5e2','1e309',
             '2.147483648e9','-2.147483649e9','21474836470e-1','0.1234567890e1',
-            '2147483648','-2147483649','2147483647.000000000000000001','-2147483648.000000000000000001',
-            ' {"a":7}'];
+            '2147483648','-2147483649','2147483647.000000000000000001','-2147483648.000000000000000001'];
         var i=0;
         while(i<inputs.length){
             try{JSON.parse(inputs[i]);}catch(e){if(e.name==='TypeError'&&e.message==='')hits=hits+1;}
@@ -393,4 +398,111 @@ fn json_parse_preserves_exact_object_and_call_boundaries() {
         hits===inputs.length+4;
     "#,
     );
+}
+#[test]
+fn json_parse_flat_objects() {
+    assert_guest(
+        r#"
+        var empty = JSON.parse('{}');
+        if (empty === JSON.parse('{}') || Object.keys(empty).length !== 0 ||
+            Object.getPrototypeOf(empty) !== Object.prototype) throw 'empty object';
+        if (JSON.parse('{"b":1}').b !== 1) throw 'single member';
+        var obj = JSON.parse(' \v{\f"2":null, "01":true, "1":false, "a":[1,2], "b":[], "n":-0, "s":"x" }\r');
+        var keys = Object.keys(obj);
+        if (keys.length !== 7 || keys[0] !== '2' || keys[1] !== '01' || keys[2] !== '1' ||
+            keys[3] !== 'a' || keys[4] !== 'b' || keys[5] !== 'n' || keys[6] !== 's') throw 'row order';
+        if (obj['2'] !== null || obj['01'] !== true || obj['1'] !== false ||
+            1 / obj.n !== -Infinity || obj.s !== 'x') throw 'scalars';
+        if (!Array.isArray(obj.a) || Object.getPrototypeOf(obj.a) !== Array.prototype ||
+            obj.a.length !== 2 || obj.a[0] !== 1 || obj.a[1] !== 2 ||
+            !Array.isArray(obj.b) || obj.b.length !== 0) throw 'arrays';
+        var escaped = JSON.parse('{"":0,"\\u0000":1,"\\uD800":2,"\\u{1F600}":3,"__proto__":4}');
+        var desc = Object.getOwnPropertyDescriptor(escaped, '__proto__');
+        if (escaped[''] !== 0 || escaped['\u0000'] !== 1 || escaped['\ud800'] !== 2 ||
+            escaped['\ud83d\ude00'] !== 3 || Object.getPrototypeOf(escaped) !== Object.prototype ||
+            desc.value !== 4 || !desc.writable || !desc.enumerable || !desc.configurable) throw 'own keys';
+        var text = '{"a":1,"b":[1,2]}';
+        if (JSON.stringify(JSON.parse(text)) !== text) throw 'round trip';
+        true;
+    "#,
+    );
+}
+
+#[test]
+fn json_parse_flat_object_errors_recover() {
+    assert_guest(
+        r#"
+        var syntax = [
+            '{', 'unexpected character', '{"a"}', 'unexpected character',
+            '{a:1}', 'unexpected character', '{,tr}', 'unexpected character',
+            '{"a":1,}', 'unexpected character', '{"a":1', 'unexpected character',
+            '{"a":truex}', 'unexpected character', '{"a":[1,]}', 'unexpected character',
+            '{"a":[]} tail', 'unexpected character', '{"a":1e+}', 'invalid number literal',
+            '{"\\xG0":1}', 'invalid escape sequence', '{"a":"x', 'unexpected end of string'];
+        var unsupported = ['{"a":1,"a":2}', '{"a":1,"\\u0061":["x"]}',
+            '{"a":{"b":1}}', '{"a":[{"b":1}]}', '{"a":[[1]]}', '[{"a":7}]',
+            '{"a":2147483648}'];
+        function check(text, name, message) {
+            var caught = false;
+            try { JSON.parse(text); }
+            catch (e) { caught = e.name === name && e.message === message; }
+            if (!caught) throw text;
+            var recovered = JSON.parse('{"ready":["ok",2]}');
+            if (recovered.ready.length !== 2 || recovered.ready[0] !== 'ok' || recovered.ready[1] !== 2) throw 'recovery';
+        }
+        var i = 0;
+        while (i < syntax.length) { check(syntax[i], 'SyntaxError', syntax[i+1]); i = i+2; }
+        i = 0;
+        while (i < unsupported.length) { check(unsupported[i], 'TypeError', ''); i = i+1; }
+        true;
+    "#,
+    );
+}
+
+#[test]
+fn json_parse_flat_object_survives_real_collection() {
+    // Nine results of over 8K units each exceed the realm ceiling even
+    // without counting the input. Check early rows and the array member key.
+    assert_guest_with_fuel(&format!(
+        r#"
+        {REPEAT}
+        var text = '{{"first":"live","\\u0061":["'+repeat('z\ud800',4096)+'","end"],"last":"done"}}';
+        var saved = JSON.parse(text), i = 0;
+        function check(obj) {{
+            var keys = Object.keys(obj), a = obj.a;
+            if (keys[0] !== 'first' || keys[1] !== 'a' || keys[2] !== 'last' ||
+                obj.first !== 'live' || obj.last !== 'done') throw 'object rows';
+            if (a.length !== 2 || a[1] !== 'end' || a[0].length !== 8192 ||
+                a[0].charCodeAt(0) !== 122 || a[0].charCodeAt(8191) !== 55296) throw 'array strings';
+        }}
+        while (i < 8) {{ check(JSON.parse(text)); i = i + 1; }}
+        check(saved);
+        true;
+    "#
+    ), 200_000_000);
+}
+
+#[test]
+fn json_parse_flat_object_row_quota_is_fatal() {
+    let source = |n| {
+        let text = (0..n)
+            .map(|index| format!(r#""k{index}":{index}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"
+            var caught = false, obj;
+            try {{ obj = JSON.parse('{{{text}}}'); }} catch (e) {{ caught = true; }}
+            !caught && Object.keys(obj).length === {n} && obj.k0 === 0 && obj.k255 === 255;
+        "#
+        )
+    };
+    assert_guest(&source(256));
+    let mut vm = machine(&source(257));
+    let result = vm.run();
+    assert!(
+        matches!(&result, Err(vm::VmError::HostError(s)) if s == "assertion failed"),
+        "expected fatal row quota assertion without guest catch, got {result:?}"
+    );
+    assert_eq!((vm.aot_exec_count(), vm.jit_native_exec_count()), (0, 0));
 }

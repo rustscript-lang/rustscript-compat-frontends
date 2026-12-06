@@ -11365,11 +11365,12 @@ fn json_number_range(
 /// `JSON` is an ordinary global object and `parse` its second own data
 /// property, so the unchanged ordinary Get finds this function on the real
 /// object. With the real `JSON` receiver and exactly one String argument,
-/// accept the exact object text `{"a":7}`, a supported scalar, or a dense array
-/// of those scalars. Scalars are strings, keywords, and canonical decimals
-/// in the signed i32 source range. Except for the exact object, allow
-/// MicroQuickJS whitespace. Exponent form allows up to ten mantissa digits and one or
-/// two exponent digits with an optional sign. Also admit unsigned integers
+/// accept the exact object text `{"a":7}`, supported scalars, dense scalar
+/// arrays, or flat objects with unique keys and scalar or dense scalar array
+/// values. Scalars are strings, keywords, and canonical decimals in the
+/// signed i32 source range. Allow MicroQuickJS whitespace. Exponent form allows
+/// up to ten mantissa digits and one or two exponent digits with an optional
+/// sign. Also admit unsigned integers
 /// with leading zeros and canonical signed integers with a final dot, in
 /// the same source range and without any combined extensions. Other JSON
 /// categories and invalid call shapes retain the existing TypeError. Invalid
@@ -11623,6 +11624,10 @@ fn append_json_parse(
     // then revisit Strings after publication. A String slot is initialized to
     // Undefined until the rooted String can be written into it in place.
     let phase = e.integer()?;
+    let in_object = e.boolean()?;
+    let scan_array_only = e.boolean()?;
+    let member_scalar = e.boolean()?;
+    let member_key = e.boxed()?;
     let array_start = e.integer()?;
     let item_start = e.integer()?;
     let item_end = e.integer()?;
@@ -11650,7 +11655,11 @@ fn append_json_parse(
         frame,
         parse_state,
         item,
-        Some((phase, item_end)),
+        Some((
+            or(patch_strings.clone(), and(var(member_scalar), fill.clone())),
+            item_end,
+            choose(var(member_scalar), int(4), int(3)),
+        )),
     )?;
     let mut array_keyword = vec![assign(parse_state, int(JSON_UNEXPECTED_CHARACTER), l)];
     for (text, value) in [
@@ -11790,7 +11799,7 @@ fn append_json_parse(
         ),
         assign(base, e.base(var(argument)), l),
     ];
-    let items = vec![
+    let mut scan_item = vec![
         assign(item, value::undefined(), l),
         assign(string_item, is_unit(b'"'), l),
         assign(parse_state, int(JSON_DECIMAL_ACCEPTED), l),
@@ -11804,7 +11813,8 @@ fn append_json_parse(
                     or(is_unit(b'['), is_unit(b'{')),
                     vec![
                         assign(parse_state, int(JSON_DECIMAL_UNSUPPORTED), l),
-                        stop.clone(),
+                        // Preserve the container rejection at the opener.
+                        assign(item_end, var(item_start), l),
                     ],
                     array_keyword,
                     l,
@@ -11813,6 +11823,20 @@ fn append_json_parse(
             )],
             l,
         ),
+    ];
+    // An unsupported number still needs its delimiter checked. An
+    // unsupported container, unlike a number, ends right at its opener.
+    scan_item.push(branch(
+        and(
+            eq(var(parse_state), int(JSON_DECIMAL_UNSUPPORTED)),
+            eq(var(item_start), var(item_end)),
+        ),
+        vec![stop.clone()],
+        vec![],
+        l,
+    ));
+    let mut items = scan_item.clone();
+    items.extend([
         branch(
             lt(int(JSON_DECIMAL_ACCEPTED), var(parse_state)),
             vec![stop.clone()],
@@ -11852,7 +11876,7 @@ fn append_json_parse(
         branch(is_unit(b']'), vec![stop.clone()], vec![], l),
         skip_space(&e, item_start),
         load_unit(&e, item_start),
-    ];
+    ]);
     // The item loop is entered only after the special empty-array check.
     let item_loop = S::While {
         condition: E::Bool(true),
@@ -11879,8 +11903,21 @@ fn append_json_parse(
                     vec![],
                     l,
                 ),
-                skip_space(&e, item_start),
-                branch(lt(var(item_start), var(length)), bad_separator, vec![], l),
+                branch(
+                    not(var(in_object)),
+                    vec![
+                        skip_space(&e, item_start),
+                        branch(
+                            lt(var(item_start), var(length)),
+                            bad_separator.clone(),
+                            vec![],
+                            l,
+                        ),
+                    ],
+                    vec![],
+                    l,
+                ),
+                branch(var(scan_array_only), vec![stop.clone()], vec![], l),
             ],
             vec![assert_stmt(
                 and(
@@ -11915,25 +11952,29 @@ fn append_json_parse(
                 ),
                 branch(not(var(has_strings)), vec![stop.clone()], vec![], l),
             ],
-            vec![stop],
+            vec![stop.clone()],
             l,
         )],
         l,
     ));
     array_pass.push(assign(phase, add(var(phase), int(1)), l));
-    let array_lane = vec![
-        assign(array_start, add(var(start), int(1)), l),
+    let array_token = vec![
+        assign(member_scalar, E::Bool(false), l),
+        assign(phase, int(0), l),
+        assign(has_strings, E::Bool(false), l),
         assign(parse_state, int(JSON_DECIMAL_ACCEPTED), l),
         S::While {
             condition: E::Bool(true),
             body: array_pass,
             line: l,
         },
+    ];
+    let finish_container = |result| {
         branch(
             eq(var(parse_state), int(JSON_DECIMAL_ACCEPTED)),
             vec![assign(
                 out,
-                value::result_ok(value::completion_return(var(array)), sp),
+                value::result_ok(value::completion_return(var(result)), sp),
                 l,
             )],
             vec![branch(
@@ -11943,7 +11984,201 @@ fn append_json_parse(
                 l,
             )],
             l,
+        )
+    };
+    let mut array_lane = vec![assign(array_start, add(var(start), int(1)), l)];
+    array_lane.extend(array_token.clone());
+    array_lane.push(finish_container(array));
+
+    // Object preflight uses the scalar-token scanner and the array count pass
+    // without publishing anything. The array lane leaves item_start just past
+    // the closing bracket; only the object parser checks its own delimiter.
+    let build_object = e.boolean()?;
+    let render_key = e.boolean()?;
+    let member = e.integer()?;
+    let key_start = e.integer()?;
+    let key_end = e.integer()?;
+    let object_base = e.integer()?;
+    let payload = e.boxed()?;
+    let key_token = json_unquote_utf16(
+        &mut e,
+        argument,
+        length,
+        key_start,
+        frame,
+        parse_state,
+        member_key,
+        Some((var(render_key), key_end, int(3))),
+    )?;
+    let append_at = add(
+        add(var(object_base), int(layout::OBJECT_HEADER_CELLS)),
+        mul(var(member), int(layout::OBJECT_CELLS_PER_PROPERTY)),
+    );
+    let mut append_member = vec![
+        branch(
+            field(
+                call(helpers.own, vec![var(c), var(parsed), var(member_key)]),
+                "found",
+            ),
+            vec![
+                assign(parse_state, int(JSON_DECIMAL_UNSUPPORTED), l),
+                stop.clone(),
+            ],
+            vec![],
+            l,
         ),
+        assign(object_base, e.base(var(parsed)), l),
+    ];
+    store_row(
+        &mut e,
+        append_at,
+        var(member_key),
+        data_descriptor(var(payload), E::Bool(true), E::Bool(true), E::Bool(true)),
+        &mut append_member,
+    )?;
+    append_member.push(e.write(
+        add(var(object_base), int(2)),
+        add(
+            mul(add(var(member), int(1)), int(layout::OBJECT_COUNT_FACTOR)),
+            int(layout::OBJECT_EXTENSIBLE_FLAG),
+        ),
+    )?);
+    let stop_on_error = branch(
+        not(eq(var(parse_state), int(JSON_DECIMAL_ACCEPTED))),
+        vec![stop.clone()],
+        vec![],
+        l,
+    );
+    let mut array_member = vec![
+        assign(array_start, add(var(item_start), int(1)), l),
+        assign(scan_array_only, not(var(build_object)), l),
+    ];
+    array_member.extend(array_token.clone());
+    array_member.extend([
+        stop_on_error.clone(),
+        assign(item_end, var(item_start), l),
+        assign(payload, var(array), l),
+    ]);
+    let mut scalar_member = vec![
+        assign(member_scalar, E::Bool(true), l),
+        assign(phase, choose(var(build_object), int(1), int(0)), l),
+    ];
+    scalar_member.extend(scan_item);
+    scalar_member.extend([
+        assign(payload, var(item), l),
+        assign(base, e.base(var(argument)), l),
+    ]);
+    // Each member first scans the key token without allocating. In the build
+    // pass, finish the value before materializing the key: array elements can
+    // use entry 3 freely while entry 4 holds the published array or String.
+    let member_step = S::While {
+        condition: E::Bool(true),
+        body: [
+            key_token,
+            vec![
+                stop_on_error.clone(),
+                assign(base, e.base(var(argument)), l),
+                branch(
+                    var(render_key),
+                    [append_member, vec![stop.clone()]].concat(),
+                    vec![],
+                    l,
+                ),
+                skip_space(&e, key_end),
+                load_unit(&e, key_end),
+                branch(not(is_unit(b':')), bad_separator.clone(), vec![], l),
+                assign(item_start, add(var(key_end), int(1)), l),
+                skip_space(&e, item_start),
+                load_unit(&e, item_start),
+                branch(is_unit(b'['), array_member, scalar_member, l),
+                branch(
+                    lt(int(JSON_DECIMAL_ACCEPTED), var(parse_state)),
+                    vec![stop.clone()],
+                    vec![],
+                    l,
+                ),
+                skip_space(&e, item_end),
+                load_unit(&e, item_end),
+                branch(
+                    not(or(is_unit(b','), is_unit(b'}'))),
+                    bad_separator.clone(),
+                    vec![],
+                    l,
+                ),
+                stop_on_error.clone(),
+                branch(not(var(build_object)), vec![stop.clone()], vec![], l),
+                // The array now traces any String that was in the scratch
+                // entry. Root the completed value before the key allocates.
+                e.root(var(frame), int(4), var(payload))?,
+                e.root(var(frame), int(3), value::undefined())?,
+                assign(render_key, E::Bool(true), l),
+            ],
+        ]
+        .concat(),
+        line: l,
+    };
+    let members = S::While {
+        condition: E::Bool(true),
+        body: vec![
+            branch(not(is_unit(b'"')), bad_separator.clone(), vec![], l),
+            assign(render_key, E::Bool(false), l),
+            member_step,
+            stop_on_error.clone(),
+            assign(member, add(var(member), int(1)), l),
+            assign(key_start, add(var(item_end), int(1)), l),
+            branch(is_unit(b'}'), vec![stop.clone()], vec![], l),
+            skip_space(&e, key_start),
+            load_unit(&e, key_start),
+        ],
+        line: l,
+    };
+    let object_lane = vec![
+        assign(in_object, E::Bool(true), l),
+        assign(parse_state, int(JSON_DECIMAL_ACCEPTED), l),
+        S::While {
+            condition: E::Bool(true),
+            body: vec![
+                assign(key_start, add(var(start), int(1)), l),
+                assign(member, int(0), l),
+                skip_space(&e, key_start),
+                load_unit(&e, key_start),
+                branch(
+                    is_unit(b'}'),
+                    vec![assign(key_start, add(var(key_start), int(1)), l)],
+                    vec![members],
+                    l,
+                ),
+                stop_on_error,
+                branch(var(build_object), vec![stop.clone()], vec![], l),
+                skip_space(&e, key_start),
+                branch(lt(var(key_start), var(length)), bad_separator, vec![], l),
+                // Capacity is the prospective row count; accepted inputs have
+                // one row per member. The allocator enforces both fatal quotas.
+                assign(
+                    parsed,
+                    call(
+                        intrinsic.allocate,
+                        vec![
+                            var(c),
+                            int(layout::KIND_OBJECT),
+                            call(intrinsic.root, vec![var(c), int(0)]),
+                            var(member),
+                            int(0),
+                            int(0),
+                            int(0),
+                            var(frame),
+                            int(2),
+                            E::Float(0.0),
+                        ],
+                    ),
+                    l,
+                ),
+                assign(base, e.base(var(argument)), l),
+                assign(build_object, E::Bool(true), l),
+            ],
+            line: l,
+        },
+        finish_container(parsed),
     ];
     let mut string = json_unquote_utf16(
         &mut e,
@@ -11973,7 +12208,7 @@ fn append_json_parse(
             array_lane,
             vec![branch(
                 eq(var(unit), E::Float(f64::from(b'{'))),
-                fail.clone(),
+                object_lane,
                 scalar,
                 l,
             )],
@@ -12086,8 +12321,8 @@ fn append_json_parse(
 
 /// Preflight and render with the same UTF-16 scanner. The two passes share
 /// code as well as rules; only the second pass writes to a managed node.
-/// In array mode, return the token end without examining the delimiter, and
-/// render only in the final (String installation) array pass.
+/// Token mode returns the end without checking the following delimiter. The
+/// caller selects whether to render and where to publish the resulting String.
 #[allow(clippy::too_many_arguments)]
 fn json_unquote_utf16(
     e: &mut Emit<'_, '_>,
@@ -12097,7 +12332,7 @@ fn json_unquote_utf16(
     frame: u16,
     parse_state: u16,
     result: u16,
-    array: Option<(u16, u16)>,
+    token: Option<(E, u16, E)>,
 ) -> Result<Vec<S>, ParseError> {
     let heap = e.lower.heap_ref(e.span)?.helpers;
     let l = e.line;
@@ -12286,11 +12521,12 @@ fn json_unquote_utf16(
 
     let cells = add(int(layout::STRING_HEADER_CELLS), var(size));
     let mut reserve = vec![assign(closed, var(cursor), l)];
-    if let Some((phase, end)) = array {
+    let root = if let Some((materialize, end, root)) = token {
         reserve.extend([
             assign(end, var(closed), l),
-            branch(not(eq(var(phase), int(2))), vec![stop.clone()], vec![], l),
+            branch(not(materialize), vec![stop.clone()], vec![], l),
         ]);
+        root
     } else {
         reserve.push(S::While {
             condition: in_bounds,
@@ -12310,7 +12546,8 @@ fn json_unquote_utf16(
             line: l,
         });
         reserve.push(branch(has_error.clone(), vec![stop.clone()], vec![], l));
-    }
+        int(2)
+    };
     reserve.extend([
         assign(size, var(written), l),
         assert_stmt(not(lt(sub(var(length), int(2)), var(size))), l),
@@ -12351,7 +12588,7 @@ fn json_unquote_utf16(
                     field(var(alloc), "generation"),
                     var(base),
                     var(frame),
-                    int(if array.is_some() { 3 } else { 2 }),
+                    root,
                 ],
             ),
             l,

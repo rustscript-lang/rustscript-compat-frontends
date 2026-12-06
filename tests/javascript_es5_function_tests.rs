@@ -3050,6 +3050,7 @@ fn json_parse_malformed_numeric_prefix_throws_syntax_error() {
 fn json_parse_preserves_exact_object_and_call_boundaries() {
     let source = r#"
 var s='{"a":'+7+'}';var a=JSON.parse(s);var b=JSON.parse(s);
+if(JSON.parse(' {"a":7}').a!==7)throw 'padded object';
 var text='"true"';var parsed=JSON.parse(text);
 if(parsed!=='true')throw 'top-level JSON string';
 if(typeof parsed!=='string')throw 'top-level JSON string type';
@@ -3064,8 +3065,7 @@ var one = JSON.parse('[1]');
 if (!Array.isArray(one) || one.length !== 1 || one[0] !== 1) throw 'singleton array';
 var inputs=['-.5','-.5e2','1e309',
     '2.147483648e9','-2.147483649e9','21474836470e-1','0.1234567890e1',
-    '2147483648','-2147483649','2147483647.000000000000000001','-2147483648.000000000000000001',
-    ' {"a":7}'];
+    '2147483648','-2147483649','2147483647.000000000000000001','-2147483648.000000000000000001'];
 var hits=0;var i=0;
 while(i<inputs.length){
     try{JSON.parse(inputs[i]);}
