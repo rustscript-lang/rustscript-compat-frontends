@@ -7159,6 +7159,33 @@ fn range_error_shadow_script() {
 }
 
 #[test]
+fn range_error_shadow_manifest_controls() {
+    for source in [
+        "function f(RangeError){return typeof RangeError;}f(9);",
+        "var RangeError=function(a){return a;};RangeError('local');",
+        "function f(){function RangeError(a){return a;}return RangeError('local');}f();",
+        "function f(){function RangeError(a,b){return b;}return RangeError(3,7);}f();",
+    ] {
+        let ir = parse(source).unwrap_or_else(|err| panic!("{source}: {err:?}"));
+        let roots = range_error_roots(&ir);
+        assert!(
+            roots.is_empty(),
+            "{source}: unexpected permanent roots {roots:?}"
+        );
+        assert!(
+            !range_error_allocator_installed(&ir),
+            "{source}: unexpected RangeError allocator"
+        );
+        assert!(
+            !ir.functions
+                .iter()
+                .any(|f| f.name == "__compat_es5_range_error_one"),
+            "{source}: unexpected one-argument RangeError helper"
+        );
+    }
+}
+
+#[test]
 fn range_error_arity_zero_only() {
     for source in ["RangeError(\"x\", \"y\");", "new RangeError(\"x\", \"y\");"] {
         let err = parse(source).expect_err("frontend rejects multiple arguments");
