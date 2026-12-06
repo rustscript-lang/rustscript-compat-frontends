@@ -906,12 +906,20 @@ fn outer_binding_is_p4_not_a_copied_local() {
 }
 
 #[test]
-fn nonliteral_if_and_exceptions_stay_outside_this_profile() {
-    // P6-A admits non-literal if. The old scope refusal is obsolete; branch
-    // behavior is covered by javascript_es5_control_flow_tests.
-    compile_text("if(1){var x=1;}").expect("runtime if is admitted");
-    let _throw = must_refuse("throw 1;");
-    let _catch = must_refuse("try{throw 1;}catch(e){e;}");
+fn nonliteral_if_and_exceptions_are_admitted() {
+    let (values, _, _) = run_realm("if(1){var x=1;}", &["x"], None, false, false);
+    assert_number(&values[0], 1.0);
+
+    compile_text("throw 1;").expect("uncaught throw is admitted at compile time");
+    compile_text("try{throw 1;}catch(e){e;}").expect("try/catch is admitted");
+    let (values, _, _) = run_realm(
+        "var r=0;try{throw 1;}catch(e){r=e;}",
+        &["r"],
+        None,
+        false,
+        false,
+    );
+    assert_number(&values[0], 1.0);
 }
 
 const ADDRESS01_RECLAIM_ID: &str = "javascript-es5-address01-reclaim";
@@ -1473,14 +1481,75 @@ fn address01_i_dead_outer_reference_is_refused() {
 
 #[test]
 fn address01_i_dead_nonzero_call_is_validated_without_execution() {
-    let (values, _, _) = run_realm(
-        "function g(){\"use strict\";return 1;var f=function(){\"use strict\";return 1;};f(1);}var r=g();",
-        &["r"],
-        None,
-        false,
-        false,
+    let source = |body| {
+        format!(
+            r#"function g(){{"use strict";var f=function(){{"use strict";throw 97;}};{body}}}var r=0;try{{r=g();}}catch(e){{r=e;}}"#
+        )
+    };
+    for (body, expected) in [("return 1;f(1);", 1.0), ("f(1);return 1;", 97.0)] {
+        let source = source(body);
+        let catalog = catalog();
+        let compiled = vm::compile_source_with_flavor_and_options_with_capture_certification(
+            &source,
+            flavor(),
+            vm::CompileSourceFileOptions::new()
+                .with_source_plugin(observe_plugin(&["r"], None, false))
+                .with_host_api_catalog(std::sync::Arc::clone(&catalog)),
+        )
+        .unwrap_or_else(|error| panic!("valid nonzero call must compile: {source}\n{error:?}"));
+        let mut machine = compiled.into_vm().expect("source-certified VM");
+        machine.set_jit_config(vm::JitConfig {
+            enabled: false,
+            ..vm::JitConfig::default()
+        });
+        pd_vm_compat_frontends::runtime::array::initialize_typescript_owned_arrays(
+            &mut machine,
+            pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
+        )
+        .expect("owned arrays");
+        let mut registry = HostFunctionRegistry::restricted();
+        install_production(&mut registry, &catalog);
+        // The throwing-call realm uses the exception harness's string
+        // bootstrap and conversion helpers. Keep their permissions local.
+        registry
+            .allow_builtin("bytes::from_utf8")
+            .expect("bootstrap strings");
+        registry
+            .allow_builtin("math::is_finite")
+            .expect("string conversion finite check");
+        registry
+            .allow_builtin("math::powf")
+            .expect("string conversion exponent scaling");
+        registry
+            .allow_builtin("math::trunc")
+            .expect("string conversion integer part");
+        registry
+            .bind_vm_cached(&mut machine)
+            .expect("realm adapters");
+        machine.set_fuel(10_000_000);
+        assert_eq!(
+            machine.run().expect("scope program should run"),
+            VmStatus::Halted
+        );
+        assert!(
+            machine
+                .capture_certification_stats()
+                .is_some_and(|stats| stats.valid)
+        );
+        assert!(!machine.jit_config().enabled);
+        assert_eq!(
+            (machine.aot_exec_count(), machine.jit_native_exec_count()),
+            (0, 0)
+        );
+        assert_number(machine.stack().last().expect("observed result r"), expected);
+    }
+
+    let rejected = source("return 1;f((1)());");
+    let text = must_refuse(&rejected);
+    assert!(
+        text.contains("P0 bare calls require a function binding"),
+        "dead call must still validate its argument, got {text}"
     );
-    assert_number(&values[0], 1.0);
 }
 
 #[test]
@@ -1906,18 +1975,19 @@ fn numeric_literal_keys_dead_profiles_admitted() {
 
 #[test]
 fn address02_i_dead_and_reachable_profile_refusals() {
-    for source in [
-        "function f(){\"use strict\";return 1;(1)();}",
-        "(1)();",
-        "if(false){var a=[true];}",
-        "var a=[true];",
-    ] {
+    for source in ["function f(){\"use strict\";return 1;(1)();}", "(1)();"] {
         let text = must_refuse(source);
         assert!(
-            text.contains("P0") || text.contains("admit") || text.contains("reject"),
-            "profile refusal must name the capability guard, got {text} for {source}"
+            text.contains("P0 bare calls require a function binding"),
+            "noncallable callee must be refused, got {text} for {source}"
         );
     }
+
+    let (values, _, _) = run_realm("if(false){var a=[true];}", &["a"], None, false, false);
+    assert_undefined(&values[0]);
+    let (values, _, _) = run_realm("var a=[true];var r=a[0];", &["r"], None, false, false);
+    assert_bool(&values[0], true);
+
     // Ordinary property writes are admitted in both reachable and dead code.
     for source in [
         "function f(){\"use strict\";return 1;var o={};o.x=1;}",
@@ -2138,14 +2208,53 @@ fn p3_restart_i_dead_binding_facts_refuse_calls() {
     for source in [
         "function f(){\"use strict\";var x=1;return 1;x();}",
         "function f(){\"use strict\";var x=1;x();return 1;}",
+    ] {
+        let text = must_refuse(source);
+        assert!(
+            text.contains("P0 bare calls require a function binding"),
+            "numeric binding must remain noncallable, got {text} for {source}"
+        );
+    }
+
+    let (values, _, _) = run_realm(
         "if(false){var x=true;var a=[x];}",
-        "var x=true;var a=[x];",
+        &["a"],
+        None,
+        false,
+        false,
+    );
+    assert_undefined(&values[0]);
+    let (values, _, _) = run_realm(
+        "var x=true;var a=[x];var r=a[0];",
+        &["r"],
+        None,
+        false,
+        false,
+    );
+    assert_bool(&values[0], true);
+    let (values, _, _) = run_realm(
         "if(false){var a=[1];var r=a[true];}",
-        "var a=[1];var r=a[true];",
+        &["r"],
+        None,
+        false,
+        false,
+    );
+    assert_undefined(&values[0]);
+    let text = must_refuse("var a=[1];var r=a[true];");
+    assert!(
+        text.contains("P0 dense array indexes must be numeric in this scope"),
+        "reachable Boolean index must hit the numeric index guard, got {text}"
+    );
+
+    for source in [
         "function f(){\"use strict\";return 1;var o={a:[1]};}",
         "var o={a:[1]};",
     ] {
-        must_refuse(source);
+        let text = must_refuse(source);
+        assert!(
+            text.contains("numeric arrays stay separate bindings"),
+            "array-valued object property must be refused, got {text} for {source}"
+        );
     }
 }
 
