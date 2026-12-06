@@ -454,6 +454,29 @@ true;
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn object_keys_empty_string_reinsert_preserves_old_snapshot() {
+    compare(
+        r#"var o = {};
+o[""] = 7;
+o.tail = 9;
+var before = Object.keys(o);
+if (before.length !== 2 || before[0] !== "" || before[1] !== "tail") throw "initial key order";
+if (o[""] !== 7) throw "initial empty-key value";
+if (delete o[""] !== true) throw "delete empty key";
+var without = Object.keys(o);
+if (without.length !== 1 || without[0] !== "tail") throw "keys after delete";
+o[""] = 11;
+var after = Object.keys(o);
+if (after.length !== 2 || after[0] !== "tail" || after[1] !== "") throw "reinserted key order";
+if (before.length !== 2 || before[0] !== "" || before[1] !== "tail") throw "old key snapshot";
+o[""] === 11;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn object_keys_source_function_delete_preserves_snapshot() {
     compare(
         r#"function f() { return 11; }
