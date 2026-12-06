@@ -661,6 +661,35 @@ changed && result === o && Object.getPrototypeOf(o) === p && o.x === 3;
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn set_prototype_of_restores_clears_and_reattaches_prototype() {
+    compare(
+        r#"var old={n:1};var neu={n:2};var o={};var n=0;if(!(Object.setPrototypeOf(o,old)===o&&o.n===1&&("n" in o)))n=1;else if(!(Object.setPrototypeOf(o,neu)===o&&o.n===2&&Object.getPrototypeOf(o)===neu&&Object.getPrototypeOf(o)!==old))n=2;else if(!(Object.setPrototypeOf(o,old)===o&&o.n===1&&Object.getPrototypeOf(o)===old))n=3;else if(!(Object.setPrototypeOf(o,null)===o&&Object.getPrototypeOf(o)===null&&o.n===undefined&&!("n" in o)))n=4;else if(!(Object.setPrototypeOf(o,neu)===o&&o.n===2&&Object.setPrototypeOf(o,neu)===o))n=5;n === 0;"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn set_prototype_of_rejects_direct_self_cycle_without_mutation() {
+    compare(
+        r#"var o = {kept: 7};
+var original = Object.getPrototypeOf(o);
+var kind = false;
+try {
+    Object.setPrototypeOf(o, o);
+} catch (e) {
+    kind = e.name === "TypeError" && Object.getPrototypeOf(e) === TypeError.prototype;
+}
+var intact = Object.getPrototypeOf(o) === original;
+var kept = o.kept === 7;
+(kind ? 1 : 0) + (intact ? 2 : 0) + (kept ? 4 : 0) === 7;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn object_prototype_to_string_tags_ordinary_object_and_source_function() {
     compare(
         r#"'use strict';
