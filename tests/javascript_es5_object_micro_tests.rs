@@ -9,8 +9,10 @@
 //! The common domain is the finite set of Scripts below: direct calls on the
 //! tested ordinary objects/arrays, null or ordinary prototypes, simple data
 //! and callable accessor descriptors, and the tested TypeError classes (not
-//! messages). In particular, `getPrototypeOf` rejects primitives in ES5.1;
-//! boxing them is later ECMAScript behavior. No exotic targets, arbitrary
+//! messages). The `getPrototypeOf` cases also check a source function's
+//! prototype identity, method arity, and two argument-evaluation paths.
+//! `getPrototypeOf` rejects primitives in ES5.1; boxing them is later
+//! ECMAScript behavior. No exotic targets, arbitrary
 //! descriptor conversion, or full API equivalence is inferred. Micro lacks
 //! `getOwnPropertyDescriptor`, `getOwnPropertyNames`, `isExtensible`, and
 //! `preventExtensions`; none is used as a shared observation.
@@ -259,6 +261,96 @@ fn get_prototype_of_object_and_array() {
 var a = [1];
 if (Object.getPrototypeOf(o) !== Object.prototype) throw "Object.prototype";
 Object.getPrototypeOf(a) === Array.prototype && Object.getPrototypeOf(Object.prototype) === null;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn get_prototype_of_source_function_identity() {
+    compare(
+        r#"function f() { return 1; }
+var p = Object.getPrototypeOf(f);
+p !== undefined && p !== null && p !== f && p !== Object && p === Object.getPrototypeOf(Object);
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn get_prototype_of_null_throws_type_error() {
+    compare(
+        r#"var rejected = false;
+try { Object.getPrototypeOf(null); } catch (err) { rejected = err.name === "TypeError"; }
+rejected;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn get_prototype_of_boolean_throws_type_error() {
+    compare(
+        r#"var rejected = false;
+try { Object.getPrototypeOf(true); } catch (err) { rejected = err.name === "TypeError"; }
+rejected;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn get_prototype_of_undefined_throws_type_error() {
+    compare(
+        r#"var rejected = false;
+try { Object.getPrototypeOf(undefined); } catch (err) { rejected = err.name === "TypeError"; }
+rejected;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn get_prototype_of_missing_argument_throws_type_error() {
+    compare(
+        r#"var rejected = false;
+try { Object.getPrototypeOf(); } catch (err) { rejected = err.name === "TypeError"; }
+rejected;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn get_prototype_of_arity_and_extra_argument_evaluation() {
+    compare(
+        r#"if (Object.getPrototypeOf.length !== 1) throw "getPrototypeOf arity";
+var n = 0;
+var o = {};
+var p = Object.getPrototypeOf(o, (n = 7));
+if (p !== Object.prototype) throw "prototype with extra argument";
+n === 7;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn get_prototype_of_throwing_first_argument_skips_second() {
+    compare(
+        r#"var o = {get boom() { "use strict"; throw 9; }};
+var n = 0;
+var caught = false;
+try { Object.getPrototypeOf(o.boom, (n = 7)); } catch (err) { caught = err === 9; }
+if (!caught) throw "first argument payload";
+n === 0;
 "#,
         (true, true),
     );
