@@ -12,9 +12,12 @@
 //! messages). The `getPrototypeOf` cases also check a source function's
 //! prototype identity, method arity, and two argument-evaluation paths.
 //! `getPrototypeOf` rejects primitives in ES5.1; boxing them is later
-//! ECMAScript behavior. The single Uint8Array prototype-change Script checks
+//! ECMAScript behavior. The Uint8Array prototype-change read Script checks
 //! return identity, direct prototype identity, an inherited read, an indexed
-//! read, and the '01' named-key read. No other exotic targets, arbitrary
+//! read, and the '01' named-key read. Separate Scripts check the borrowed
+//! `Object.prototype.toString` label for a fresh Uint8Array and an ordinary
+//! object, and the label for a Uint8Array after changing its prototype. No
+//! other exotic targets, arbitrary
 //! descriptor conversion, or full API equivalence is inferred. Micro lacks
 //! `getOwnPropertyDescriptor`, `getOwnPropertyNames`, `isExtensible`, and
 //! `preventExtensions`; none is used as a shared observation.
@@ -502,6 +505,45 @@ view[0] = 7;
 view['01'] = 5;
 var result = Object.setPrototypeOf(view, p);
 result === view && Object.getPrototypeOf(view) === p && view.inherited === 9 && view[0] === 7 && view['01'] === 5;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn borrowed_object_to_string_uint8array_and_object_labels() {
+    compare(
+        r#"var toString = Object.prototype.toString;
+var view = new Uint8Array(1);
+var viewBrand = toString.call(view);
+var objectBrand = toString.call({});
+var viewScore = viewBrand === "[object Uint8Array]" ? 1 : (viewBrand === "[object Object]" ? 2 : 3);
+var objectScore = objectBrand === "[object Uint8Array]" ? 1 : (objectBrand === "[object Object]" ? 2 : 3);
+viewScore * 10 + objectScore === 22;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn borrowed_object_to_string_uint8array_label_after_set_prototype_of() {
+    compare(
+        r#"var objectToString = Object.prototype.toString;
+var view = new Uint8Array(1);
+var original = Object.getPrototypeOf(view);
+var replacement = {};
+var updated = Object.setPrototypeOf(view, replacement);
+var distinct = original !== replacement;
+var sameView = updated === view;
+var changed = Object.getPrototypeOf(view) === replacement;
+var afterBrand = objectToString.call(view);
+var brandScore = afterBrand === "[object Object]" ? 1 : (afterBrand === "[object Uint8Array]" ? 2 : 3);
+var distinctScore = distinct ? 1000 : 0;
+var sameViewScore = sameView ? 100 : 0;
+var changedScore = changed ? 10 : 0;
+distinctScore + sameViewScore + changedScore + brandScore === 1111;
 "#,
         (true, true),
     );
