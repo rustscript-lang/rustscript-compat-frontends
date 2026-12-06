@@ -212,6 +212,41 @@ result === "[[],[null,null],[true,\"a\"]]";
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn json_stringify_flat_object_micro_keys_and_values() {
+    compare(
+        r#"function stringify(x) { return JSON.stringify(x); }
+var obj = {skip: undefined, z: 1, '10': 2, '2': 3, middle: undefined, '': false};
+obj['2'] = -2147483648;
+delete obj['10'];
+obj['10'] = Infinity;
+obj['\ud800'] = '\n';
+obj['\ud83d\ude00'] = null;
+obj.end = undefined;
+var result;
+try { result = stringify(obj); } catch (e) { result = e.name; }
+result === '{"z":1,"2":-2147483648,"":false,"10":null,"\\ud800":"\\n","\ud83d\ude00":null}';
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn json_stringify_flat_object_micro_dense_containers() {
+    compare(
+        r#"function make(x, y) { return {a: x, b: y}; }
+function pair(x, y) { return [x, y]; }
+var input = pair(make([1, 2], []), {s: 'x', skip: undefined, n: NaN});
+var result;
+try { result = JSON.stringify(input); } catch (e) { result = e.name; }
+result === '[{"a":[1,2],"b":[]},{"s":"x","n":null}]';
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn integrated_date_typed_array_json_regexp_and_object() {
     const SCRIPT: &str = r#"var d=new Date(0);var a=new Uint8Array(2);a['01']=7;var s=JSON.stringify('\ud800');var p=JSON.parse('true');var r=/a/;var ok=d.valueOf()===0&&a.length===2&&a['01']===7&&s==='"\\ud800"'&&p===true&&r.test('a')===true&&Object.create({x:1}).x===1;ok;"#;
     let (_, input) = SCRIPT.split_once("JSON.stringify('").unwrap();

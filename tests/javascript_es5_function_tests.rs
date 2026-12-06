@@ -1024,10 +1024,8 @@ fn json_stringify_inventory_object_equals_text() {
 
 #[test]
 fn json_stringify_regexp_with_one_added_row_equals_text() {
-    // The admitted `/a/` value is a real guest object whose own rows the
-    // guest can mutate. Deleting the non-enumerable `test` row and adding the
-    // one enumerable data row `a` is exactly the ordinary single-row shape, so
-    // the private node kind must not be rejected before that shape is read.
+    // RegExp uses the same own-row emitter after deleting its non-enumerable
+    // test row and adding an enumerable data row.
     let source = r#"var r=/a/;delete r.test;r.a=1;JSON.stringify(r)==='{"a":1}';"#;
     let mut machine = pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(source)
         .unwrap_or_else(|error| {
@@ -1054,9 +1052,7 @@ fn json_stringify_regexp_with_one_added_row_equals_text() {
 
 #[test]
 fn json_stringify_regexp_without_own_rows_equals_empty_text() {
-    // Once the non-enumerable `test` row is deleted the admitted `/a/` value
-    // owns no row at all, so the empty-text shape applies instead of the
-    // one-row shape and no row cell is ever read.
+    // A RegExp with its last own row removed emits an empty object.
     let source = "var r=/a/;delete r.test;JSON.stringify(r)==='{}';";
     let mut machine = pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(source)
         .unwrap_or_else(|error| {
@@ -1465,9 +1461,11 @@ fn json_stringify_dense_array_scope_and_argument_evaluation() {
         var borrowed = {s: JSON.stringify};
         var extracted = JSON.stringify;
         var count = 0;
-        var invalid = [{}, function() { return 0; }, 2.5, 2147483648, -2147483649];
+        var invalid = [function() { return 0; }, 2.5, 2147483648, -2147483649];
         var ok = rejected(sparse) && JSON.stringify(wrap([2])) === '[1,[2]]'
-            && rejected({length: 1, '0': 1}) && rejected(new Uint8Array(1));
+            && JSON.stringify(wrap({})) === '[1,{}]'
+            && JSON.stringify({length: 1, '0': 1}) === '{"length":1,"0":1}'
+            && rejected(new Uint8Array(1));
         var i = 0;
         while (i < invalid.length) {
             if (!rejected(wrap(invalid[i]))) ok = false;
@@ -1494,21 +1492,92 @@ fn json_stringify_dense_array_scope_and_argument_evaluation() {
 
 #[test]
 fn json_stringify_top_level_scalar_scope_boundary() {
-    // Compat scope checks, not Micro parity: an object element, finite
-    // non-integer, finite outside i32 and a general object still throw here.
-    let source = "function bad(x){return JSON.stringify([x]);}var n=0;\
-        try{bad({a:1});}catch(e){if(e.name===\"TypeError\")n=n+2;}\
-        try{JSON.stringify(1.5);}catch(e){if(e.name===\"TypeError\")n=n+4;}\
-        try{JSON.stringify(2147483648);}catch(e){if(e.name===\"TypeError\")n=n+8;}\
-        try{JSON.stringify(-2147483649);}catch(e){if(e.name===\"TypeError\")n=n+16;}\
-        try{JSON.stringify({b:2});}catch(e){if(e.name===\"TypeError\")n=n+32;}\
-        n;";
+    let source = r#"
+        function bad(x) { return JSON.stringify([x]); }
+        var n = 0;
+        if (bad({a: 1}) !== '[{"a":1}]') throw 'array object result';
+        try { JSON.stringify(1.5); } catch (e) { if (e.name === 'TypeError') n = n + 4; }
+        try { JSON.stringify(2147483648); } catch (e) { if (e.name === 'TypeError') n = n + 8; }
+        try { JSON.stringify(-2147483649); } catch (e) { if (e.name === 'TypeError') n = n + 16; }
+        if (JSON.stringify({b: 2}) !== '{"b":2}') throw 'flat object result';
+        n;
+    "#;
     let (mut machine, _) = function_vm(source, false);
-    assert_eq!(
-        unboxed_number(&mut machine),
-        Value::Float(62.0),
-        "out-of-scope values changed their existing behavior; source={source:?}"
+    assert_eq!(unboxed_number(&mut machine), Value::Float(28.0));
+}
+
+fn assert_flat_json(source: &str) {
+    let mut machine = pd_vm_compat_frontends::compile_javascript_es5_source(source)
+        .expect("compile flat object JSON checks");
+    assert!(
+        machine
+            .capture_certification_stats()
+            .is_some_and(|s| s.valid)
     );
+    machine.set_fuel(100_000_000);
+    json_dense_bool(&mut machine);
+}
+
+#[test]
+fn json_stringify_flat_object_runtime() {
+    assert_flat_json(r#"
+        function stringify(x) { return JSON.stringify(x); }
+        function arrays(x, y) { return {a: x, b: y}; }
+        function pair(x, y) { return [x, y]; }
+        var mixed = {a: 1, b: 'x', c: true, d: null, e: undefined};
+        stringify(mixed) === '{"a":1,"b":"x","c":true,"d":null}'
+            && stringify(arrays([1, 2], [])) === '{"a":[1,2],"b":[]}'
+            && stringify(pair({a: 1}, {b: 'x'})) === '[{"a":1},{"b":"x"}]'
+            && stringify(pair(arrays([undefined, Infinity], []), [7])) === '[{"a":[null,null],"b":[]},[7]]';
+    "#);
+}
+
+#[test]
+fn json_stringify_flat_object_own_rows() {
+    assert_flat_json(r#"
+        function stringify(x) { return JSON.stringify(x); }
+        Object.prototype.toJSON = function() { throw 'unexpected toJSON'; };
+        var obj = Object.create({inherited: 1});
+        obj.skip = undefined;
+        obj.z = 1;
+        obj['10'] = 2;
+        obj.middle = undefined;
+        obj['2'] = 3;
+        Object.defineProperty(obj, 'hidden', {value: 7, enumerable: false});
+        obj['2'] = 4;
+        delete obj['10'];
+        obj['10'] = 5;
+        var r = /a/;
+        var d = new Date(0);
+        var emptyDate = stringify(d);
+        d.a = 1;
+        stringify(obj) === '{"z":1,"2":4,"10":5}'
+            && typeof r.test === 'function' && stringify(r) === '{}'
+            && emptyDate === '{}' && stringify(d) === '{"a":1}';
+    "#);
+}
+
+#[test]
+fn json_stringify_flat_object_scope_and_recovery() {
+    assert_flat_json(r#"
+        function stringify(x) { return JSON.stringify(x); }
+        function wrap(x) { return [x]; }
+        function row(x) { return {a: x}; }
+        function rejected(x) {
+            try { JSON.stringify(x); } catch (e) { return e.name === 'TypeError'; }
+            return false;
+        }
+        var accessor = {};
+        Object.defineProperty(accessor, 'value', {
+            get: function() { throw 'unexpected getter'; }, enumerable: true
+        });
+        var ok = rejected(accessor)
+            && rejected(row({b: 1})) && rejected(wrap(wrap({a: 1})))
+            && rejected(row(wrap({a: 1}))) && rejected(row(wrap([1])))
+            && rejected(row(new Array(1))) && rejected(row(2.5))
+            && rejected(row(function() { return 1; }));
+        ok && stringify({b: 2}) === '{"b":2}';
+    "#);
 }
 
 // ---- JSON scalar real-collection observer (test-only) ----
@@ -2166,6 +2235,158 @@ impl vm::SourcePlugin for JsonArrayHeapProbe {
         body.splice(0..0, [forced, begun, slot_local, gen_local, live_local]);
         Ok(ir)
     }
+}
+
+// Locate the object reservation by its post-begin reload of the boxed
+// argument, followed immediately by the checked base lookup. The array
+// probe above remains pointed at the original array reservation.
+struct JsonObjectHeapProbe {
+    expect_collection: bool,
+}
+static JSON_OBJECT_GC_PROBE: JsonObjectHeapProbe = JsonObjectHeapProbe {
+    expect_collection: true,
+};
+static JSON_OBJECT_REJECTION_PROBE: JsonObjectHeapProbe = JsonObjectHeapProbe {
+    expect_collection: false,
+};
+const JSON_OBJECT_HEAP_ID: &str = "javascript-es5-json-object-heap-observer";
+
+impl vm::SourcePlugin for JsonObjectHeapProbe {
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        let mut descriptor = JSON_ARRAY_HEAP_PROBE.descriptor();
+        descriptor.id = vm::FrontendId::new(JSON_OBJECT_HEAP_ID);
+        descriptor
+    }
+
+    fn parse_source(
+        &self,
+        source: &str,
+        context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<vm::FrontendIr, vm::ParseError> {
+        use vm::{BuiltinFunction as B, Expr as E, Stmt as S, TypeSchema as T};
+        fn reservation(body: &mut Vec<S>, begin: u16, base: u16) -> Option<(&mut Vec<S>, usize)> {
+            if let Some(i) = body.windows(6).position(|stmts| {
+                matches!(&stmts[0], S::Assign { expr: E::Call(id, _, args, _, _), .. }
+                    if *id == begin && matches!(args.as_slice(), [_, _, E::Int(2)]))
+                    && matches!(&stmts[4], S::Assign { expr: E::Var(_), .. })
+                    && matches!(&stmts[5], S::Assign { expr: E::Call(id, ..), .. } if *id == base)
+            }) {
+                return Some((body, i));
+            }
+            for s in body {
+                if let S::IfElse { then_branch, else_branch, .. } = s {
+                    if let Some(found) = reservation(then_branch, begin, base) {
+                        return Some(found);
+                    }
+                    if let Some(found) = reservation(else_branch, begin, base) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        let mut ir = JSON_ARRAY_HEAP_PROBE.parse_source(source, context)?;
+        let helper = |name: &str| ir.functions.iter().find(|f| f.name == name).unwrap().index;
+        let stringify = helper("__compat_es5_json_stringify");
+        let begin = helper("__compat_es5_node_begin");
+        let base = helper("__compat_es5_checked_base");
+        let observe = helper("__compat_es5_heap_observe");
+        let write = helper("__compat_ref_write");
+        let gc = u16::try_from(ir.locals).unwrap();
+        let saw_collection = gc + 1;
+        ir.locals += 2;
+        let imp = ir.function_impls.get_mut(&stringify).unwrap();
+        let c = E::Var(imp.param_slots[0]);
+        let call = |id, args| E::Call(id, vec![], args, None, None);
+        let expr = |expr| S::Expr { expr, line: 1 };
+        let assert_eq = |actual, expected| {
+            expr(call(
+                B::Assert.call_index(),
+                vec![E::Eq(Box::new(actual), Box::new(expected))],
+            ))
+        };
+        let stat = |selector| call(observe, vec![c.clone(), E::Int(selector), E::Int(0)]);
+        let check = |selector, expected| assert_eq(stat(selector), expected);
+        let body = &mut imp.body_stmts;
+        let (render, at) = reservation(body, begin, base).expect("object output begin");
+        assert!(matches!(render[at - 1], S::Expr { expr: E::Call(id, ..), .. }
+            if id == B::Assert.call_index()));
+        render.splice(
+            at + 1..at + 1,
+            [
+                check(5, E::Add(Box::new(E::Var(gc)), Box::new(E::Int(1)))),
+                check(8, E::Int(1)),
+                S::Assign {
+                    kind: vm::AssignmentKind::Set,
+                    index: saw_collection,
+                    expr: E::Bool(true),
+                    line: 1,
+                },
+            ],
+        );
+        render.splice(
+            at - 1..at - 1,
+            [
+                check(8, E::Int(0)),
+                S::Let {
+                    index: gc,
+                    declared_schema: Some(T::Int),
+                    expr: stat(5),
+                    line: 1,
+                },
+                expr(call(write, vec![c, E::Float(10.0), E::Float(32.0)])),
+            ],
+        );
+        // Check the witness at the helper exit; intermediate operand-stack
+        // values need not survive the successful return to its caller.
+        body.insert(0, S::Let {
+            index: saw_collection,
+            declared_schema: Some(T::Bool),
+            expr: E::Bool(false),
+            line: 1,
+        });
+        body.push(assert_eq(E::Var(saw_collection), E::Bool(self.expect_collection)));
+        Ok(ir)
+    }
+}
+
+fn json_object_heap_vm(source: &str, probe: &'static JsonObjectHeapProbe) -> Vm {
+    json_observer_vm(source, 100_000_000, probe, JSON_OBJECT_HEAP_ID)
+}
+
+#[test]
+fn json_stringify_flat_object_collection_at_output_begin() {
+    // The temporary object's dynamic key and child String have no source
+    // binding of their own across the stringify call.
+    let source = r#"
+        function child(x) { return [x + 'tail', 17]; }
+        function make(x, value) {
+            var obj = {omit: undefined};
+            obj[x + '\n'] = value;
+            return obj;
+        }
+        var result = JSON.stringify(make('pre', child('pre')));
+        result === '{"pre\\n":["pretail",17]}';
+    "#;
+    let mut machine = json_object_heap_vm(source, &JSON_OBJECT_GC_PROBE);
+    json_dense_bool(&mut machine);
+}
+
+#[test]
+fn json_stringify_flat_object_late_rejection() {
+    let source = format!(
+        r#"{JSON_REPEAT_HIGH_SURROGATE}
+        function make(prefix, bad) {{ return {{first: prefix, last: bad}}; }}
+        function stringify(x) {{ return JSON.stringify(x); }}
+        var x = repeatHigh(2731);
+        var rejected = false;
+        try {{ stringify(make([x, x, x, x], 2.5)); }}
+        catch (e) {{ rejected = e.name === 'TypeError'; }}
+        rejected && stringify(7) === '7';
+    "#
+    );
+    let mut machine = json_object_heap_vm(&source, &JSON_OBJECT_REJECTION_PROBE);
+    json_dense_bool(&mut machine);
 }
 
 fn json_array_heap_vm(source: &str) -> Vm {

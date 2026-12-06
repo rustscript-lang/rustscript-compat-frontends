@@ -10154,7 +10154,7 @@ fn json_integer_in_i32(number: E) -> E {
     )
 }
 
-fn json_dense_array_utf16(
+fn json_container_utf16(
     e: &mut Emit<'_, '_>,
     quote: &JsonQuote,
     output: &JsonOutput,
@@ -10164,7 +10164,7 @@ fn json_dense_array_utf16(
     frame: u16,
     out: u16,
     fail: &[S],
-) -> Result<Vec<S>, ParseError> {
+) -> Result<(Vec<S>, Vec<S>), ParseError> {
     let l = e.line;
     let heap = e.lower.heap_ref(e.span)?.helpers;
     let units_entry = e.lower.number_string_units();
@@ -10430,8 +10430,121 @@ fn json_dense_array_utf16(
 
     let measure_inner = tokens(e, false, false, vec![])?;
     let render_inner = tokens(e, true, false, vec![])?;
-    let measure_tokens = tokens(e, false, true, measure_inner)?;
-    let render_tokens = tokens(e, true, true, render_inner)?;
+    // Object properties and outer array elements share scalar and dense
+    // scalar-array tokens. The inner array never gets the object lane.
+    let measure_value = tokens(e, false, true, measure_inner)?;
+    let render_value = tokens(e, true, true, render_inner)?;
+    let object_base = e.integer()?;
+    let object_index = e.integer()?;
+    let emitted = e.integer()?;
+    let row = e.integer()?;
+    let key = e.boxed()?;
+    let property_width = e.integer()?;
+    let object_size = e.integer()?;
+    let object_token = |e: &mut Emit<'_, '_>, render| -> Result<Vec<S>, ParseError> {
+        // Resolve from the boxed handle in this pass, not from a saved base.
+        let mut body = vec![assign(object_base, e.base(var(element)), l)];
+        let header = property_header(e, object_base, &mut body)?;
+        let mut rows = vec![assign(
+            row,
+            add(
+                add(var(object_base), var(header.header)),
+                mul(int(layout::OBJECT_CELLS_PER_PROPERTY), var(object_index)),
+            ),
+            l,
+        )];
+        let (desc, _) = decode_row(e, row, &mut rows)?;
+        let mut keep = vec![assign(
+            key,
+            value::dynamic_value(
+                int(value::STRING),
+                E::Float(0.0),
+                E::Bool(false),
+                e.decoded(var(row)),
+                e.generation(add(var(row), int(1))),
+            ),
+            l,
+        )];
+        if render {
+            keep.push(branch(
+                lt(int(0), var(emitted)),
+                json_put_unit(e, dst, int(44))?,
+                vec![],
+                l,
+            ));
+            keep.extend(quote.render(e, key, dst)?);
+            keep.extend(json_put_unit(e, dst, int(58))?);
+            keep.extend(render_value.clone());
+        } else {
+            keep.extend(quote.measure(e, key, width));
+            keep.push(assign(property_width, add(var(width), int(1)), l));
+            keep.push(assign(width, int(0), l));
+            keep.extend(measure_value.clone());
+            keep.push(assign(width, add(var(property_width), var(width)), l));
+            keep.extend(accumulate(object_size, emitted));
+        }
+        keep.push(assign(emitted, add(var(emitted), int(1)), l));
+        let invalid = if render {
+            vec![assert_stmt(E::Bool(false), l)]
+        } else {
+            vec![assign(valid, E::Bool(false), l)]
+        };
+        rows.push(branch(
+            field(var(desc), "enumerable"),
+            vec![branch(
+                eq(num(field(var(desc), "present")), num(int(51))),
+                vec![
+                    assign(element, field(var(desc), "value"), l),
+                    branch(not(tag_is(var(element), value::UNDEFINED)), keep, vec![], l),
+                ],
+                invalid.clone(),
+                l,
+            )],
+            vec![],
+            l,
+        ));
+        rows.push(assign(object_index, add(var(object_index), int(1)), l));
+        let mut walk = vec![
+            assign(object_index, int(0), l),
+            assign(emitted, int(0), l),
+        ];
+        if render {
+            walk.extend(json_put_unit(e, dst, int(123))?);
+        } else {
+            walk.push(assign(object_size, int(2), l));
+        }
+        walk.push(S::While {
+            condition: and(var(valid), lt(var(object_index), var(header.count))),
+            body: rows,
+            line: l,
+        });
+        if render {
+            walk.extend(json_put_unit(e, dst, int(125))?);
+        } else {
+            walk.push(assign(width, var(object_size), l));
+        }
+        body.push(branch(not(var(header.error)), walk, invalid, l));
+        Ok(body)
+    };
+    let measure_object = object_token(e, false)?;
+    let render_object = object_token(e, true)?;
+    let outer_tokens = |object: Vec<S>, value: Vec<S>| {
+        let kind = e.decoded(e.base(var(element)));
+        vec![branch(
+            and(
+                tag_is(var(element), value::OBJECT),
+                or(
+                    eq(kind.clone(), int(layout::KIND_OBJECT)),
+                    eq(kind, int(layout::KIND_REGEXP)),
+                ),
+            ),
+            object,
+            value,
+            l,
+        )]
+    };
+    let measure_tokens = outer_tokens(measure_object.clone(), measure_value);
+    let render_tokens = outer_tokens(render_object.clone(), render_value);
     let read = read_element(base, index);
     let mut measure = vec![read.clone(), assign(width, int(0), l)];
     measure.extend(measure_tokens);
@@ -10476,7 +10589,20 @@ fn json_dense_array_utf16(
         fail.to_vec(),
         l,
     ));
-    Ok(body)
+    let mut object = vec![
+        assign(valid, E::Bool(true), l),
+        assign(element, var(argument), l),
+    ];
+    object.extend(measure_object);
+    object.push(assign(output.size, var(width), l));
+    let mut render = output.begin(e)?;
+    // Slot 1 retains the argument and all of its key and value edges. The
+    // render walk resolves the object and every referenced String anew.
+    render.push(assign(element, var(argument), l));
+    render.extend(render_object);
+    render.extend(output.finish(e, frame, out)?);
+    object.push(branch(var(valid), render, fail.to_vec(), l));
+    Ok((body, object))
 }
 
 /// Admitted `JSON.stringify` behind dispatch code 271.
@@ -10485,11 +10611,9 @@ fn json_dense_array_utf16(
 /// property, so the unchanged ordinary Get finds this function on the real
 /// object. Three shapes are admitted:
 ///
-/// * an ordinary Object node or the admitted `/a/` RegExp node whose whole own
-///   row set is empty (the guest String `{}`) or one data property whose key
-///   is the one-unit String `a` and whose value is the Number 1 (the guest
-///   String `{"a":1}` with no spaces). This shape still requires the ordinary
-///   `JSON` object receiver and exactly one argument.
+/// * an Object or RegExp with own enumerable String keys in insertion order,
+///   scalar data values and dense scalar-array values. Undefined properties
+///   are omitted. Accessors and Error objects are outside this route.
 /// * a top-level scalar: `null`, a Boolean, Undefined (including a missing
 ///   argument), a non-finite Number, either zero sign, or a signed i32. The
 ///   text is `null`, `true`, `false`, `0`, or the decimal integer produced by
@@ -10502,10 +10626,12 @@ fn json_dense_array_utf16(
 /// * a dense packed or tagged Array of null, materialized Undefined,
 ///   non-finite Numbers (all emitted as `null`), Booleans, signed i32 Numbers
 ///   and primitive Strings. Its elements may also be dense arrays of those
-///   scalars, one level deep; holes, other objects, functions and deeper arrays
-///   are excluded. This route requires the installed JSON receiver and one
-///   actual argument. It reads own indexed payloads without guest calls,
-///   validates the entire input and publishes only the finished String.
+///   scalars or admitted flat objects. Inner arrays contain only scalars;
+///   holes, functions and deeper nesting are excluded.
+///
+/// Both container routes require the installed JSON receiver and one actual
+/// argument. They validate the entire input without guest calls, reserve the
+/// result once, then render and publish it.
 ///
 /// Unsupported values and shapes keep the existing guest TypeError. Neither
 /// object route runs `toJSON`, a replacer or a space conversion.
@@ -10536,9 +10662,6 @@ fn append_json_stringify(
     let argument = e.boxed()?;
     let base = e.integer()?;
     let kind = e.integer()?;
-    let row = e.integer()?;
-    let key_length = e.temp(T::Number, E::Float(0.0))?;
-    let unit = e.integer()?;
     let error = e.boxed()?;
     let formatted = e.boxed()?;
     let mut body = vec![
@@ -10554,15 +10677,6 @@ fn append_json_stringify(
         e.root(var(frame), int(3), var(error))?,
         assign(out, value::result_err(var(error), sp), l),
     ];
-    // The admitted result is a real guest String, published into this helper's
-    // own root frame before the completion escapes.
-    let mut succeed = Vec::new();
-    let text = super::intrinsics::string(&mut e, "{\"a\":1}", frame, 2, &mut succeed)?;
-    succeed.push(assign(
-        out,
-        value::result_ok(value::completion_return(var(text)), sp),
-        l,
-    ));
     // Top-level scalar lexemes are real guest Strings published into the same
     // root entry. The dispatch is by runtime tag, so a parameter, conditional
     // or alias reaches these arms exactly like a source literal.
@@ -10654,73 +10768,6 @@ fn append_json_stringify(
         )],
         l,
     )];
-    // Only two own row sets are admitted: the empty set and the single data
-    // row `a` with the Number 1. The header is decoded once and the row set is
-    // never read before its exact count is known.
-    let mut ordinary = Vec::new();
-    let header = property_header(&mut e, base, &mut ordinary)?;
-    // The object must have exactly one own row before that row may be read: a
-    // multi-row object never touches row cells. The single row must be a data
-    // descriptor whose key is the one-unit String `a` and whose value is the
-    // Number 1. The key unit is read only after the one-unit length check, so
-    // a shorter or longer key never reads outside its node.
-    let mut single = Vec::new();
-    single.push(assign(row, add(var(base), var(header.header)), l));
-    let (desc, key_base) = decode_row(&mut e, row, &mut single)?;
-    single.push(assign(key_length, e.read(add(var(key_base), int(2))), l));
-    single.push(assign(unit, int(0), l));
-    let mut keyed = Vec::new();
-    keyed.push(branch(
-        and(
-            eq(
-                read_string_unit(e.read, e.carrier, key_base, unit),
-                E::Float(97.0),
-            ),
-            and(
-                eq(num(field(var(desc), "present")), num(int(51))),
-                and(
-                    tag_is(field(var(desc), "value"), value::NUMBER),
-                    eq(
-                        num(field(field(var(desc), "value"), "number")),
-                        E::Float(1.0),
-                    ),
-                ),
-            ),
-        ),
-        succeed,
-        fail.clone(),
-        l,
-    ));
-    single.push(branch(
-        eq(var(key_length), E::Float(1.0)),
-        keyed,
-        fail.clone(),
-        l,
-    ));
-    // The empty shape is the only sibling of the unchanged single-row shape:
-    // an empty own row set stringifies to the empty text `{}` without touching
-    // any row cell, exactly like the admitted RegExp value once its one
-    // non-enumerable `test` row is deleted. Its success arm falls out of the
-    // helper; every non-empty row set still runs the same one-row check (and
-    // its same failures) as the else arm.
-    let mut empty = Vec::new();
-    let empty_text = super::intrinsics::string(&mut e, "{}", frame, 2, &mut empty)?;
-    empty.push(assign(
-        out,
-        value::result_ok(value::completion_return(var(empty_text)), sp),
-        l,
-    ));
-    ordinary.push(branch(
-        and(eq(var(header.count), int(0)), not(var(header.error))),
-        empty,
-        vec![branch(
-            and(eq(var(header.count), int(1)), not(var(header.error))),
-            single,
-            fail.clone(),
-            l,
-        )],
-        l,
-    ));
     body.push(assign(
         count,
         call(B::Len.call_index(), vec![E::Borrow(Box::new(var(args)))]),
@@ -10748,7 +10795,7 @@ fn append_json_stringify(
         let quote = JsonQuote::new(&mut e)?;
         let output = JsonOutput::new(&mut e)?;
         let quoted = json_quote_utf16(&mut e, &quote, &output, argument, frame, out)?;
-        let array = json_dense_array_utf16(
+        let (array, object) = json_container_utf16(
             &mut e, &quote, &output, argument, base, kind, frame, out, &fail,
         )?;
         let admitted = vec![
@@ -10756,16 +10803,16 @@ fn append_json_stringify(
             assign(kind, e.decoded(var(base)), l),
             branch(
                 or(
-                    eq(var(kind), int(layout::KIND_OBJECT)),
-                    eq(var(kind), int(layout::KIND_REGEXP)),
+                    eq(var(kind), int(layout::KIND_ARRAY)),
+                    eq(var(kind), int(layout::KIND_TAGGED_ARRAY)),
                 ),
-                ordinary,
+                array,
                 vec![branch(
                     or(
-                        eq(var(kind), int(layout::KIND_ARRAY)),
-                        eq(var(kind), int(layout::KIND_TAGGED_ARRAY)),
+                        eq(var(kind), int(layout::KIND_OBJECT)),
+                        eq(var(kind), int(layout::KIND_REGEXP)),
                     ),
-                    array,
+                    object,
                     fail.clone(),
                     l,
                 )],
