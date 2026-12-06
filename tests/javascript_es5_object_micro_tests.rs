@@ -629,6 +629,38 @@ score === 11;
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn set_prototype_of_saved_reference_survives_public_replacement() {
+    compare(
+        r#"var saved = Object.setPrototypeOf;
+var o = {};
+var p = {x: 3};
+Object.setPrototypeOf = function () { "use strict"; return 19; };
+var changed = Object.setPrototypeOf() === 19 && Object.setPrototypeOf !== saved;
+var result = saved(o, p);
+changed && result === o && Object.getPrototypeOf(o) === p && o.x === 3;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn set_prototype_of_saved_reference_survives_public_deletion() {
+    compare(
+        r#"var saved = Object.setPrototypeOf;
+var o = {};
+var p = {x: 3};
+var removed = delete Object.setPrototypeOf;
+var changed = removed === true && Object.setPrototypeOf === undefined;
+var result = saved(o, p);
+changed && result === o && Object.getPrototypeOf(o) === p && o.x === 3;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn object_prototype_to_string_tags_ordinary_object_and_source_function() {
     compare(
         r#"'use strict';
