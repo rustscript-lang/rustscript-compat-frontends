@@ -18,9 +18,9 @@
 //! `Object.prototype.toString` label for a fresh Uint8Array and an ordinary
 //! object. The JSON array Scripts check exact compact text for empty arrays,
 //! mixed scalar and escaped String elements, and normalization of explicit
-//! undefined and non-finite Numbers to null. A separate Script checks the
-//! label for a Uint8Array after changing its prototype. No
-//! other exotic targets, arbitrary
+//! undefined and non-finite Numbers to null, including in arrays nested one
+//! level deep. A separate Script checks the label for a Uint8Array after
+//! changing its prototype. No other exotic targets, arbitrary
 //! descriptor conversion, or full API equivalence is inferred. Micro lacks
 //! `getOwnPropertyDescriptor`, `getOwnPropertyNames`, `isExtensible`, and
 //! `preventExtensions`; none is used as a shared observation.
@@ -177,6 +177,34 @@ fn json_stringify_dense_array_mixed_null_normalization() {
 try { result = JSON.stringify([1, undefined, true, NaN, null, Infinity, 'x', -Infinity]); }
 catch (error) { result = error.name; }
 result === '[1,null,true,null,null,null,"x",null]';
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn json_stringify_dense_array_nested_packed() {
+    compare(
+        r#"function pair(x, y) { return [x, y]; }
+var a = pair([1, 2], [3]);
+var result;
+try { result = JSON.stringify(a); } catch (error) { result = error.name; }
+result === "[[1,2],[3]]";
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn json_stringify_dense_array_nested_null_normalization() {
+    compare(
+        r#"function triple(x, y, z) { return [x, y, z]; }
+var a = triple([], [undefined, NaN], [true, 'a']);
+var result;
+try { result = JSON.stringify(a); } catch (error) { result = error.name; }
+result === "[[],[null,null],[true,\"a\"]]";
 "#,
         (true, true),
     );

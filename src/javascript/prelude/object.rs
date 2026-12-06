@@ -10171,6 +10171,12 @@ fn json_dense_array_utf16(
     let length = e.integer()?;
     let present_plus_one = e.integer()?;
     let index = e.integer()?;
+    let inner_base = e.integer()?;
+    let inner_kind = e.integer()?;
+    let inner_length = e.integer()?;
+    let inner_present_plus_one = e.integer()?;
+    let inner_index = e.integer()?;
+    let inner_size = e.integer()?;
     let element = e.boxed()?;
     let valid = e.boolean()?;
     let width = e.integer()?;
@@ -10180,15 +10186,76 @@ fn json_dense_array_utf16(
     )?;
     let digit = e.integer()?;
     let number = num(field(var(element), "number"));
-    let read = assign(
-        element,
-        call(heap.array_get, vec![var(e.carrier), var(base), var(index)]),
-        l,
-    );
+    let carrier = e.carrier;
+    let read_element = |base, index| {
+        assign(
+            element,
+            call(heap.array_get, vec![var(carrier), var(base), var(index)]),
+            l,
+        )
+    };
     let advance = assign(index, add(var(index), int(1)), l);
     let more = lt(var(index), var(length));
     let comma = lt(int(0), var(index));
     let dst = output.dst;
+
+    let header = |e: &Emit<'_, '_>, base, kind, length, present_plus_one| {
+        let stride = choose(
+            eq(var(kind), int(layout::KIND_ARRAY)),
+            int(1),
+            int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY),
+        );
+        let physical_cells = E::Mul(
+            Box::new(sub(var(present_plus_one), int(1))),
+            Box::new(stride),
+        );
+        let raw_size = e.decoded(sub(var(base), int(layout::RAW_HEADER_CELLS)));
+        vec![
+            assign(length, e.generation(add(var(base), int(2))), l),
+            assign(
+                present_plus_one,
+                e.generation(add(var(base), int(layout::ARRAY_PRESENT_OFFSET))),
+                l,
+            ),
+            assert_stmt(lt(int(0), var(present_plus_one)), l),
+            // Check backing against all physically present entries, even
+            // when shrinking left a tail beyond the logical length.
+            assert_stmt(
+                not(lt(
+                    raw_size,
+                    add(
+                        int(layout::RAW_HEADER_CELLS + layout::ARRAY_HEADER_CELLS),
+                        physical_cells,
+                    ),
+                )),
+                l,
+            ),
+        ]
+    };
+
+    // Cap each accumulator at the first impossible size but keep checking
+    // elements. A scalar token fits in six times a heap String's length;
+    // a nested array token is already capped by the inner accumulator.
+    const SIZE_LIMIT: i64 =
+        layout::PHYSICAL_CEILING - layout::RAW_HEADER_CELLS - layout::STRING_HEADER_CELLS;
+    let accumulate = |size, index| {
+        [
+            assign(
+                size,
+                add(
+                    add(var(size), var(width)),
+                    choose(lt(int(0), var(index)), int(1), int(0)),
+                ),
+                l,
+            ),
+            branch(
+                lt(int(SIZE_LIMIT), var(size)),
+                vec![assign(size, int(SIZE_LIMIT + 1), l)],
+                vec![],
+                l,
+            ),
+        ]
+    };
 
     // Only materialized Undefined and non-finite Numbers join the null token.
     let null_token = or(
@@ -10212,7 +10279,11 @@ fn json_dense_array_utf16(
     // accepts only a Core Number, and uses only Core builtins (no carrier,
     // managed wrapper, Compat allocation, or guest calls). One local holds
     // at most the current i32's 11 units; moving GC cannot affect it.
-    let mut tokens = |render: bool| -> Result<Vec<S>, ParseError> {
+    let tokens = |e: &mut Emit<'_, '_>,
+                  render: bool,
+                  allow_array: bool,
+                  inner_tokens: Vec<S>|
+     -> Result<Vec<S>, ParseError> {
         let mut fixed = |text: &[u8]| -> Result<Vec<S>, ParseError> {
             if render {
                 let mut body = vec![];
@@ -10277,55 +10348,95 @@ fn json_dense_array_utf16(
         } else {
             quote.measure(e, element, width)
         };
-        Ok(vec![branch(
-            null_token.clone(),
-            null,
+        let scalar = vec![branch(
+            tag_is(var(element), value::BOOLEAN),
+            boolean,
             vec![branch(
-                tag_is(var(element), value::BOOLEAN),
-                boolean,
+                tag_is(var(element), value::NUMBER),
+                digits,
                 vec![branch(
-                    tag_is(var(element), value::NUMBER),
-                    digits,
-                    vec![branch(
-                        tag_is(var(element), value::STRING),
-                        string,
-                        invalid,
-                        l,
-                    )],
+                    tag_is(var(element), value::STRING),
+                    string,
+                    invalid.clone(),
                     l,
                 )],
                 l,
             )],
             l,
-        )])
+        )];
+        let after_null = if allow_array {
+            // Resolve each child in the pass that reads it. During rendering
+            // its handle comes from the re-resolved outer array, after begin.
+            let mut inner = header(e, inner_base, inner_kind, inner_length, inner_present_plus_one);
+            let mut body = vec![assign(inner_index, int(0), l)];
+            let mut item = vec![read_element(inner_base, inner_index)];
+            if render {
+                body.extend(json_put_unit(e, dst, int(91))?);
+                item.push(branch(
+                    lt(int(0), var(inner_index)),
+                    json_put_unit(e, dst, int(44))?,
+                    vec![],
+                    l,
+                ));
+            } else {
+                body.push(assign(inner_size, int(2), l));
+                item.push(assign(width, int(0), l));
+            }
+            item.extend(inner_tokens);
+            if !render {
+                item.extend(accumulate(inner_size, inner_index));
+            }
+            item.push(assign(inner_index, add(var(inner_index), int(1)), l));
+            body.push(S::While {
+                condition: and(var(valid), lt(var(inner_index), var(inner_length))),
+                body: item,
+                line: l,
+            });
+            if render {
+                body.extend(json_put_unit(e, dst, int(93))?);
+            } else {
+                body.push(assign(width, var(inner_size), l));
+            }
+            // array_get would turn a hole into Undefined; reject before reads.
+            inner.push(branch(
+                lt(var(inner_length), var(inner_present_plus_one)),
+                body,
+                invalid.clone(),
+                l,
+            ));
+            vec![branch(
+                tag_is(var(element), value::OBJECT),
+                vec![
+                    assign(inner_base, e.base(var(element)), l),
+                    assign(inner_kind, e.decoded(var(inner_base)), l),
+                    branch(
+                        or(
+                            eq(var(inner_kind), int(layout::KIND_ARRAY)),
+                            eq(var(inner_kind), int(layout::KIND_TAGGED_ARRAY)),
+                        ),
+                        inner,
+                        invalid,
+                        l,
+                    ),
+                ],
+                scalar,
+                l,
+            )]
+        } else {
+            scalar
+        };
+        Ok(vec![branch(null_token.clone(), null, after_null, l)])
     };
 
-    let measure_tokens = tokens(false)?;
-    let render_tokens = tokens(true)?;
+    let measure_inner = tokens(e, false, false, vec![])?;
+    let render_inner = tokens(e, true, false, vec![])?;
+    let measure_tokens = tokens(e, false, true, measure_inner)?;
+    let render_tokens = tokens(e, true, true, render_inner)?;
+    let read = read_element(base, index);
     let mut measure = vec![read.clone(), assign(width, int(0), l)];
     measure.extend(measure_tokens);
-    // Single-token width is bounded by six times a heap String's length.
-    // Cap total size at the first impossible size and keep checking types.
-    // Even at saturation this addition fits comfortably in a typed Int.
-    const SIZE_LIMIT: i64 =
-        layout::PHYSICAL_CEILING - layout::RAW_HEADER_CELLS - layout::STRING_HEADER_CELLS;
-    measure.extend([
-        assign(
-            output.size,
-            add(
-                add(var(output.size), var(width)),
-                choose(comma.clone(), int(1), int(0)),
-            ),
-            l,
-        ),
-        branch(
-            lt(int(SIZE_LIMIT), var(output.size)),
-            vec![assign(output.size, int(SIZE_LIMIT + 1), l)],
-            vec![],
-            l,
-        ),
-        advance.clone(),
-    ]);
+    measure.extend(accumulate(output.size, index));
+    measure.push(advance.clone());
     let mut render_element = vec![
         read,
         branch(comma, json_put_unit(e, dst, int(44))?, vec![], l),
@@ -10333,8 +10444,8 @@ fn json_dense_array_utf16(
     render_element.extend(render_tokens);
     render_element.push(advance);
     let mut render = output.begin(e)?;
-    // The output reservation can move both the Array and its String elements.
-    // Only the original rooted handle and scalar measurements cross it.
+    // The reservation can move the outer array, its children and Strings.
+    // Re-resolve the handle held in root 1; the outer edges retain the children.
     render.push(assign(base, e.base(var(argument)), l));
     render.extend(json_put_unit(e, dst, int(91))?);
     render.push(assign(index, int(0), l));
@@ -10346,37 +10457,7 @@ fn json_dense_array_utf16(
     render.extend(json_put_unit(e, dst, int(93))?);
     render.extend(output.finish(e, frame, out)?);
 
-    let mut body = vec![
-        assign(length, e.generation(add(var(base), int(2))), l),
-        assign(
-            present_plus_one,
-            e.generation(add(var(base), int(layout::ARRAY_PRESENT_OFFSET))),
-            l,
-        ),
-        assert_stmt(lt(int(0), var(present_plus_one)), l),
-    ];
-    // Check backing against all physically present entries, not just the
-    // logical prefix. Spare raw cells are allowed; invalid extents are fatal.
-    let stride = choose(
-        eq(var(kind), int(layout::KIND_ARRAY)),
-        int(1),
-        int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY),
-    );
-    let physical_cells = E::Mul(
-        Box::new(sub(var(present_plus_one), int(1))),
-        Box::new(stride),
-    );
-    let raw_size = e.decoded(sub(var(base), int(layout::RAW_HEADER_CELLS)));
-    body.push(assert_stmt(
-        not(lt(
-            raw_size,
-            add(
-                int(layout::RAW_HEADER_CELLS + layout::ARRAY_HEADER_CELLS),
-                physical_cells,
-            ),
-        )),
-        l,
-    ));
+    let mut body = header(e, base, kind, length, present_plus_one);
     body.push(branch(
         // Shrinking may retain a physical tail; growth without materialized
         // entries is outside the dense domain. No property lookup is involved.
@@ -10418,8 +10499,11 @@ fn json_dense_array_utf16(
 ///   read only the first argument, ignore trailing values (already evaluated
 ///   by call lowering) and do not read the receiver brand, so an extracted
 ///   `var s=JSON.stringify; s(x)` reaches the same runtime tags.
-/// * a dense packed or tagged Array of null, Booleans, signed i32 Numbers
-///   and primitive Strings. It requires the installed JSON receiver and one
+/// * a dense packed or tagged Array of null, materialized Undefined,
+///   non-finite Numbers (all emitted as `null`), Booleans, signed i32 Numbers
+///   and primitive Strings. Its elements may also be dense arrays of those
+///   scalars, one level deep; holes, other objects, functions and deeper arrays
+///   are excluded. This route requires the installed JSON receiver and one
 ///   actual argument. It reads own indexed payloads without guest calls,
 ///   validates the entire input and publishes only the finished String.
 ///

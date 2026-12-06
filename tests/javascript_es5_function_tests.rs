@@ -1370,6 +1370,89 @@ fn json_stringify_dense_array_runtime_null_normalization() {
 }
 
 #[test]
+fn json_stringify_dense_array_nested_runtime() {
+    let source = r#"
+        function f(x) { return JSON.stringify([x]); }
+        function pair(x, y) { return [x, y]; }
+        var child = [NaN, -Infinity, 1, true, null, undefined, 'a'];
+        f(child) === '[[null,null,1,true,null,null,"a"]]'
+            && JSON.stringify(7) === '7'
+            && f(new Array(undefined)) === '[[null]]'
+            && f([NaN]) === '[[null]]'
+            && JSON.stringify(pair(child, child)) === '[[null,null,1,true,null,null,"a"],[null,null,1,true,null,null,"a"]]';
+    "#;
+    let mut machine = pd_vm_compat_frontends::compile_javascript_es5_source(source)
+        .expect("compile nested dense arrays");
+    assert!(
+        machine
+            .capture_certification_stats()
+            .is_some_and(|s| s.valid)
+    );
+    machine.set_fuel(100_000_000);
+    json_dense_bool(&mut machine);
+}
+
+#[test]
+fn json_stringify_dense_array_nested_scope() {
+    const PRELUDE: &str = r#"
+        function wrap(x) { return [x]; }
+        function rejected(x) {
+            var typeError = false;
+            try { JSON.stringify(x); } catch (e) { typeError = e.name === 'TypeError'; }
+            return typeError && JSON.stringify(7) === '7';
+        }
+    "#;
+    let cases = [
+        ("cycles", r#"
+        var self = wrap(1);
+        self[0] = self;
+        var a = wrap(null);
+        var b = wrap(a);
+        a[0] = b;
+        var ok = self[0] === self && a[0] === b && b[0] === a;
+        if (!rejected(self)) ok = false;
+        if (!rejected(a)) ok = false;
+        ok;
+    "#),
+        ("depth and density", r#"
+        var ok = rejected(wrap(wrap([1])));
+        if (!rejected(wrap(new Array(1)))) ok = false;
+        ok;
+    "#),
+        ("inner element kinds", r#"
+        var invalid = [{a: 1}, function() { return 7; }, /a/, new Uint8Array(1)];
+        var ok = true;
+        var i = 0;
+        while (i < invalid.length) {
+            if (!rejected(wrap(wrap(invalid[i])))) ok = false;
+            i = i + 1;
+        }
+        ok;
+    "#),
+    ];
+    // Keep the closed-subset compilation cost of each fixture independent.
+    for (label, body) in cases {
+        let start = std::time::Instant::now();
+        let source = format!("{PRELUDE}{body}");
+        let mut machine = pd_vm_compat_frontends::compile_javascript_es5_source(&source)
+            .unwrap_or_else(|error| panic!("compile nested array scope ({label}): {error}"));
+        assert!(
+            machine
+                .capture_certification_stats()
+                .is_some_and(|s| s.valid)
+        );
+        machine.set_fuel(100_000_000);
+        let run = std::time::Instant::now();
+        json_dense_bool(&mut machine);
+        eprintln!(
+            "JSON_NESTED_SCOPE {label}: compile/bind={:?} execution={:?}",
+            run - start,
+            run.elapsed(),
+        );
+    }
+}
+
+#[test]
 fn json_stringify_dense_array_scope_and_argument_evaluation() {
     let source = r#"
         function rejected(x) {
@@ -1383,7 +1466,7 @@ fn json_stringify_dense_array_scope_and_argument_evaluation() {
         var extracted = JSON.stringify;
         var count = 0;
         var invalid = [{}, function() { return 0; }, 2.5, 2147483648, -2147483649];
-        var ok = rejected(sparse) && rejected(wrap([2]))
+        var ok = rejected(sparse) && JSON.stringify(wrap([2])) === '[1,[2]]'
             && rejected({length: 1, '0': 1}) && rejected(new Uint8Array(1));
         var i = 0;
         while (i < invalid.length) {
@@ -1411,10 +1494,10 @@ fn json_stringify_dense_array_scope_and_argument_evaluation() {
 
 #[test]
 fn json_stringify_top_level_scalar_scope_boundary() {
-    // Compat scope checks, not Micro parity: nested Array, finite non-integer,
-    // finite outside i32 and a general object still throw here.
-    let source = "function nested(x){return [x];}var n=0;\
-        try{JSON.stringify(nested([1]));}catch(e){if(e.name===\"TypeError\")n=n+2;}\
+    // Compat scope checks, not Micro parity: an object element, finite
+    // non-integer, finite outside i32 and a general object still throw here.
+    let source = "function bad(x){return JSON.stringify([x]);}var n=0;\
+        try{bad({a:1});}catch(e){if(e.name===\"TypeError\")n=n+2;}\
         try{JSON.stringify(1.5);}catch(e){if(e.name===\"TypeError\")n=n+4;}\
         try{JSON.stringify(2147483648);}catch(e){if(e.name===\"TypeError\")n=n+8;}\
         try{JSON.stringify(-2147483649);}catch(e){if(e.name===\"TypeError\")n=n+16;}\
@@ -2109,9 +2192,12 @@ fn json_stringify_dense_array_collection_at_output_begin() {
         }
         var normal = JSON.stringify(make('pre', false));
         var forced = JSON.stringify(make('pre', true));
+        function nested(x, child) { return [x + 'tail', child, true]; }
+        var nestedForced = JSON.stringify(nested('pre', make('inner', false)));
         function churn() { var i = 0; while (i < 64) { var o = {a: i}; i = i + 1; } }
         churn();
-        normal === '["pretail",17]' && forced === '["pretail",17,true]';
+        normal === '["pretail",17]' && forced === '["pretail",17,true]'
+            && nestedForced === '["pretail",["innertail",17],true]';
     "#;
     let mut machine = json_array_heap_vm(source);
     json_dense_bool(&mut machine);
@@ -2142,13 +2228,43 @@ fn json_stringify_dense_array_capacity_and_late_rejection() {
     json_dense_bool(&mut machine);
 }
 
-fn assert_json_array_output_fatal(input_len: i64, raw: i64, opens_reservation: bool) {
+#[test]
+fn json_stringify_dense_array_nested_late_rejection() {
+    let source = format!(
+        r#"{JSON_REPEAT_HIGH_SURROGATE}
+        function rejected(a) {{
+            var typeError = false;
+            try {{ JSON.stringify(a); }} catch (e) {{ typeError = e.name === 'TypeError'; }}
+            return typeError && JSON.stringify(7) === '7';
+        }}
+        function pair(x, y) {{ return [x, y]; }}
+        function tail(x, y) {{ return [x, x, x, x, y]; }}
+        function wrap(x) {{ return [x]; }}
+        var x = repeatHigh(2731);
+        var prefix = [x, x, x, x];
+        rejected(wrap(tail(x, 2.5))) && rejected(pair(prefix, new Array(1)))
+            && rejected(wrap(tail(x, function() {{ return 0; }})))
+            && rejected(wrap(tail(x, [1])));
+    "#
+    );
+    let mut machine = json_array_heap_vm(&source);
+    json_dense_bool(&mut machine);
+    assert!(
+        !machine
+            .stack()
+            .contains(&Value::string(JSON_ARRAY_MEASURED))
+    );
+    assert!(!machine.stack().contains(&Value::string(JSON_ARRAY_BEGIN)));
+}
+
+fn assert_json_array_output_fatal(input_len: i64, payload: &str, raw: i64, opens_reservation: bool) {
     let source = format!(
         r#"{JSON_REPEAT_HIGH_SURROGATE}
         var x = repeatHigh({input_len});
         if (x.length !== {input_len}) throw 'bad input';
+        function wrap(a) {{ return [a]; }}
         var caught = false;
-        try {{ JSON.stringify([x, x, x, x]); }} catch (e) {{ caught = true; }}
+        try {{ JSON.stringify({payload}); }} catch (e) {{ caught = true; }}
         caught;
     "#
     );
@@ -2186,14 +2302,19 @@ fn assert_json_array_output_fatal(input_len: i64, raw: i64, opens_reservation: b
 #[test]
 fn json_stringify_dense_array_physical_quota_is_fatal() {
     // The production size accumulator saturates at the first impossible size.
-    assert_json_array_output_fatal(2731, 65537, false);
+    assert_json_array_output_fatal(2731, "[x, x, x, x]", 65537, false);
+}
+
+#[test]
+fn json_stringify_dense_array_nested_physical_quota_is_fatal() {
+    assert_json_array_output_fatal(2731, "wrap([x, x, x, x])", 65537, false);
 }
 
 #[test]
 fn json_stringify_dense_array_shared_allocator_refusal_is_fatal() {
     // 65,515 requested cells are below the hard physical cap, but leave only
     // 21 cells, less than even the realm's 80-cell physical prefix.
-    assert_json_array_output_fatal(2729, 65515, true);
+    assert_json_array_output_fatal(2729, "[x, x, x, x]", 65515, true);
 }
 
 #[test]
