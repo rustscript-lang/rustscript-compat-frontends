@@ -797,32 +797,54 @@ fn numeric138_source_nonprimitive_and_excluded() {
 }
 #[test]
 fn numeric138_demand_scope_and_reuse() {
-    for (source, want) in [
-        ("-true;", 0),
-        ("null-1;", 0),
-        ("~undefined;", 0),
-        ("true&false;", 0),
-        ("2*3;", 0),
-        ("'3'*2;", 1),
-        ("function f(x){return x*2;}f(true);", 1),
+    for (source, [conversion, object, numeric], owner) in [
+        ("-true;", [0, 0, 0], None),
+        ("null-1;", [0, 0, 0], None),
+        ("~undefined;", [0, 0, 0], None),
+        ("true&false;", [0, 0, 0], None),
+        ("2*3;", [0, 0, 0], None),
+        ("'3'*2;", [1, 0, 0], None),
+        (
+            "function f(x){return x*2;}f(true);",
+            [1, 1, 0],
+            Some("__compat_es5_fn_0"),
+        ),
         (
             "function outer(){function inner(x){return x*2;}return inner('3');}outer();",
-            1,
+            [1, 1, 0],
+            Some("__compat_es5_fn_1"),
         ),
-        ("function f(x){'use strict';return x*2;}f('3');'\\141';", 1),
-        ("'use strict';function f(x){return x*2;}f('3');", 1),
-        ("Math.abs(-1);'3'*2;", 1),
+        (
+            "function f(x){'use strict';return x*2;}f('3');'\\141';",
+            [1, 1, 0],
+            Some("__compat_es5_fn_0"),
+        ),
+        (
+            "'use strict';function f(x){return x*2;}f('3');",
+            [1, 1, 0],
+            Some("__compat_es5_fn_0"),
+        ),
+        ("Math.abs(-1);'3'*2;", [1, 1, 1], None),
     ] {
         let ir = parse(source).unwrap_or_else(|e| panic!("{source}: {e:?}"));
-        let count = |part: &str| {
-            ir.functions
-                .iter()
-                .filter(|f| f.name.contains(part))
-                .count()
+        let helper = |name: &str, count| {
+            let declarations: Vec<_> = ir.functions.iter().filter(|f| f.name == name).collect();
+            assert_eq!(declarations.len(), count, "{source}: {name}");
+            declarations.first().map(|f| {
+                assert!(
+                    ir.function_impls.contains_key(&f.index),
+                    "{source}: {name} missing body"
+                );
+                f.index
+            })
         };
-        assert_eq!(count("numeric_scan"), want, "{source}");
-        assert_eq!(count("round_decimal"), want, "{source}");
-        if want == 0 {
+        let scan = helper("__compat_es5_numeric_scan", conversion);
+        helper("__compat_es5_round_decimal", conversion);
+        let object_scan = helper("__compat_es5_char_code_at_numeric_scan", object);
+        helper("__compat_es5_char_code_at_round_decimal", object);
+        helper("__compat_es5_numeric_call", numeric);
+        helper("__compat_es5_numeric_primitive", numeric);
+        if conversion == 0 {
             assert!(
                 ir.functions
                     .iter()
@@ -836,10 +858,50 @@ fn numeric138_demand_scope_and_reuse() {
                 .values()
                 .all(|f| f.param_slots.iter().all(|s| usize::from(*s) < ir.locals))
         );
-        eprintln!(
-            "NUM138_DEMAND source={source:?} parser_count={want} locals={}",
-            ir.locals
+
+        // Inspect only the script and user bodies here; prelude calls are not
+        // evidence that the source conversion selected the right scanner.
+        let check_calls = |body: &str, mut stmts: Vec<_>, tail: Option<vm::Expr>, expected| {
+            let mut calls = Vec::new();
+            let mut collect = |expr: &mut vm::Expr| {
+                if let vm::Expr::Call(target, ..) = expr
+                    && [scan, object_scan].contains(&Some(*target))
+                {
+                    calls.push(*target);
+                }
+            };
+            visit_stmts(&mut stmts, &mut collect);
+            if let Some(mut tail) = tail {
+                visit_expr(&mut tail, &mut collect);
+            }
+            assert_eq!(calls, expected, "{source}: scanner calls in {body}");
+        };
+        check_calls(
+            "script",
+            ir.stmts.clone(),
+            None,
+            scan.filter(|_| owner.is_none())
+                .into_iter()
+                .collect::<Vec<_>>(),
         );
+        if let Some(owner) = owner {
+            helper(owner, 1);
+        }
+        for f in ir
+            .functions
+            .iter()
+            .filter(|f| f.name.starts_with("__compat_es5_fn_"))
+        {
+            let body = &ir.function_impls[&f.index];
+            check_calls(
+                &f.name,
+                body.body_stmts.clone(),
+                Some(body.body_expr.clone()),
+                scan.filter(|_| owner == Some(f.name.as_str()))
+                    .into_iter()
+                    .collect(),
+            );
+        }
     }
     scalar(
         "function f(x){'use strict';return x*2;}f('3');'\\141'.length;",
