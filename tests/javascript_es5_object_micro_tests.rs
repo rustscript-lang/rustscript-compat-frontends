@@ -567,6 +567,68 @@ result === 7;
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn object_keys_arity_and_extra_argument_order() {
+    compare(
+        r#"if (Object.keys.length !== 1) throw "Object.keys arity";
+var trace = 0;
+var keys = Object.keys({a: 1}, (trace = trace * 10 + 1), (trace = trace * 10 + 2));
+if (keys.length !== 1) throw "Object.keys result length";
+if (keys[0] !== "a") throw "Object.keys first key";
+trace === 12;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn object_keys_evaluates_extra_argument_before_rejecting_null() {
+    compare(
+        r#"var trace = 0;
+var rejected = false;
+try {
+    Object.keys(null, (trace = 7));
+} catch (targetError) {
+    rejected = targetError.name === "TypeError";
+}
+if (!rejected) throw "Object.keys null target error class";
+if (trace !== 7) throw "Object.keys extra argument before target rejection";
+function boom() {
+    throw 7;
+}
+var caught = false;
+try {
+    Object.keys(null, boom());
+} catch (extraError) {
+    caught = extraError === 7;
+}
+caught;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn object_keys_throwing_first_argument_skips_extra_argument() {
+    compare(
+        r#"var o = {get boom() { "use strict"; throw 9; }};
+var trace = 0;
+var caught = false;
+try {
+    Object.keys(o.boom, (trace = 7));
+} catch (firstError) {
+    caught = firstError === 9;
+}
+if (!caught) throw "Object.keys first argument payload";
+trace === 0;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn define_property_accessor_functions() {
     compare(
         r#""use strict";
