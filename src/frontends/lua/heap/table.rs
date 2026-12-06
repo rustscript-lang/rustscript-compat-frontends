@@ -2311,6 +2311,106 @@ impl LuaHeap {
         Ok(())
     }
 
+    pub(crate) fn check_table_field_idle(&self) -> Result<(), HeapError> {
+        self.check_capture_idle()?;
+        if self.pending_finalizer_count() != 0 {
+            return Err(HeapError::SweepDenied);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn install_table_field_callable(
+        &mut self,
+        owner: TableRef,
+        captured: TableRef,
+        callable: Arc<CallableValue>,
+    ) -> Result<(ClosureRef, UpvalueRef), HeapError> {
+        self.check_table_field_idle()?;
+        self.require_live(owner)?;
+        self.require_live(captured)?;
+        if owner == captured
+            || self.metatable(owner)?.is_some()
+            || self.slots[owner.slot() as usize].edge_head.is_some()
+        {
+            return Err(HeapError::WrongKind);
+        }
+        let grow = 2usize.saturating_sub(self.free_list.len());
+        if self
+            .slots
+            .len()
+            .checked_add(grow)
+            .is_none_or(|n| n > self.limits.nodes as usize)
+        {
+            return Err(HeapError::NodeCapacity);
+        }
+        if grow != 0 && self.limits.max_generation == 0 {
+            return Err(HeapError::GenerationExhausted);
+        }
+        if self.free_list.iter().rev().take(2).any(|&i| {
+            !matches!(
+                self.slots.get(i as usize).map(|s| &s.state),
+                Some(SlotState::Free)
+            )
+        }) {
+            return Err(HeapError::StaleHandle);
+        }
+        if self
+            .occupied_edges
+            .checked_add(3)
+            .is_none_or(|n| n > self.limits.edges)
+        {
+            return Err(HeapError::EdgeCapacity);
+        }
+        let key = EdgeKey::named("run");
+        // From here the preflight guarantees both nodes and all three vacant
+        // edges. No mark is active: no barrier runs at publication. During
+        // marking, table values obey weak-value mode; cell edges remain strong.
+        let closure = self.alloc_closure().expect("preflight closure slot");
+        let cell = self.alloc_upvalue().expect("preflight upvalue slot");
+        self.slots[closure.slot() as usize].carrier = Some(SlotCarrier::Callable(callable));
+        self.insert_edge_with_room(
+            closure.slot(),
+            EdgeKey::Field(UPVALUE_EDGE),
+            EdgeValue::Upvalue {
+                slot: cell.slot(),
+                generation: cell.generation(),
+            },
+        );
+        self.insert_edge_with_room(
+            cell.slot(),
+            EdgeKey::Field(CURRENT_EDGE),
+            EdgeValue::Table {
+                slot: captured.slot(),
+                generation: captured.generation(),
+            },
+        );
+        self.insert_edge_with_room(
+            owner.slot(),
+            key,
+            EdgeValue::Closure {
+                slot: closure.slot(),
+                generation: closure.generation(),
+            },
+        );
+        Ok((closure, cell))
+    }
+
+    pub(crate) fn read_table_field_callable(
+        &self,
+        owner: TableRef,
+        key: &str,
+    ) -> Result<(ClosureRef, Arc<CallableValue>), HeapError> {
+        self.require_live(owner)?;
+        let Some(value) = self.stored_from(owner.slot(), &EdgeKey::named(key)) else {
+            return Err(HeapError::StaleHandle);
+        };
+        let EdgeValue::Closure { slot, generation } = value else {
+            return Err(HeapError::WrongKind);
+        };
+        let closure = ClosureRef::closure(self.domain, *slot, *generation);
+        Ok((closure, self.closure_callable(closure)?))
+    }
+
     /// All recoverable checks precede allocation. Each of the three fresh
     /// owners has an empty edge chain and no access to another owner's gap.
     pub(crate) fn alloc_shared_table_capture(
@@ -4123,6 +4223,14 @@ impl LuaHeap {
         {
             return Err(HeapError::EdgeCapacity);
         }
+        self.insert_edge_with_room(from_slot, key, value);
+        Ok(())
+    }
+
+    // The caller has proved absence and room. This primitive does not reclaim
+    // cursor gaps or run recoverable admission checks midway through a commit.
+    fn insert_edge_with_room(&mut self, from_slot: u32, key: EdgeKey, value: EdgeValue) {
+        debug_assert!(self.occupied_edges < self.limits.edges);
         // A new live entry can add both a key and a value to the traced graph.
         let (key_target, value_target) = if self.mark.is_some() && !value.is_cursor_gap() {
             (key.target(), value.target())
@@ -4141,7 +4249,6 @@ impl LuaHeap {
         if key_target.is_some() || value_target.is_some() {
             self.barrier_table_write(from_slot, index, key_target, value_target);
         }
-        Ok(())
     }
 
     /// Drops one valueless cursor so a real edge can use that storage.

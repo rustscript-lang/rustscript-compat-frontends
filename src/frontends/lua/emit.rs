@@ -80,6 +80,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
     match plan.callable() {
         Some(CallablePlan::ClosureQualification(plan)) => emitter.emit_closure_qualification(plan),
         Some(CallablePlan::SharedUpvalueQualification(plan)) => emitter.emit_shared_upvalue(plan),
+        Some(CallablePlan::TableFieldCallable(plan)) => emitter.emit_table_field_callable(plan),
         Some(CallablePlan::FloatProducer(plan)) => emitter.emit_producer(plan),
         Some(CallablePlan::UserdataBool(plan, finish)) => {
             emitter.emit_userdata_callable(plan, UserdataExit::Bool(*finish))
@@ -155,6 +156,106 @@ fn assignment_lookup(
 }
 
 impl<'a> Emitter<'a> {
+    fn emit_table_field_callable(
+        mut self,
+        witness: &super::plan::table_field_callable::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|err| EmitError::Builder(err.message))
+        };
+        let receiver = local("$box")?;
+        let captured = local("$v")?;
+        let f = local("$f")?;
+        let child_capture = local("$capture")?;
+        let orphan = local("$orphan")?;
+        let installed = local("$installed")?;
+        let held = local("$held")?;
+        let callee = local("$callee")?;
+        let answer = local("$answer")?;
+        let retired = local("$retired")?;
+        let l = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let table = || TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let callable = || TypeSchema::Callable {
+            params: vec![],
+            result: Box::new(TypeSchema::Float),
+        };
+        let v = Expr::Var;
+        let n = Expr::Float;
+        let key = || Expr::String("run".into());
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let assign = |index, expr, line| Stmt::Assign {
+            index,
+            expr,
+            line,
+            kind: AssignmentKind::Set,
+        };
+        let clear = |index, line| Stmt::Drop { index, line };
+        let stmts = vec![
+            bind(receiver, Some(table()), host(0, vec![])?, l[0]),
+            bind(captured, Some(table()), host(1, vec![])?, l[1]),
+            assign(captured, host(2, vec![v(captured), n(1.0), n(42.0)])?, l[2]),
+            bind(
+                f,
+                Some(callable()),
+                Expr::Closure(vm::compiler::ir::ClosureExpr {
+                    param_slots: vec![],
+                    capture_copies: vec![(captured, child_capture)],
+                    body: Box::new(host(3, vec![v(child_capture), n(1.0)])?),
+                }),
+                l[3],
+            ),
+            bind(
+                installed,
+                Some(TypeSchema::Null),
+                host(4, vec![v(receiver), key(), v(f), v(captured)])?,
+                l[5],
+            ),
+            bind(orphan, Some(table()), host(5, vec![])?, l[7]),
+            assign(
+                orphan,
+                host(6, vec![v(orphan), Expr::String("self".into()), v(orphan)])?,
+                l[8],
+            ),
+            bind(
+                held,
+                Some(TypeSchema::Float),
+                Expr::Block {
+                    stmts: vec![clear(f, l[6]), clear(captured, l[6]), clear(orphan, l[9])],
+                    expr: Box::new(host(7, vec![v(receiver)])?),
+                },
+                l[10],
+            ),
+            bind(
+                callee,
+                Some(callable()),
+                host(8, vec![v(receiver), key()])?,
+                l[11],
+            ),
+            bind(
+                answer,
+                Some(TypeSchema::Float),
+                Expr::LocalCall(callee, vec![], vec![], None),
+                l[11],
+            ),
+            clear(callee, l[11]),
+            clear(receiver, l[12]),
+            bind(retired, Some(TypeSchema::Float), host(9, vec![])?, l[13]),
+            Stmt::Expr {
+                expr: v(answer),
+                line: l[13],
+            },
+        ];
+        self.instructions += stmts.len() as u32 + 3;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
     fn emit_shared_upvalue(
         mut self,
         witness: &super::plan::shared_upvalue_gc::Witness,

@@ -8,6 +8,8 @@ pub(crate) mod closure_capture_gc;
 mod gc_numeric_string;
 #[path = "host_owner/shared_upvalue_gc.rs"]
 pub(crate) mod shared_upvalue_gc;
+#[path = "host_owner/table_field_callable.rs"]
+pub(crate) mod table_field_callable;
 
 pub(crate) use gc_numeric_string::parse_gc_numeric_string;
 
@@ -48,6 +50,7 @@ impl Collection {
             if let Some(state) = vm.host_context().scope_state_mut::<RuntimeState>() {
                 state.capture.retire();
                 state.shared_capture.retire();
+                state.table_field.retire();
             }
         }
         outcome
@@ -133,6 +136,22 @@ pub(crate) fn finalizer_read_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
         .as_ref()
         .map(Arc::clone)
         .map_err(|message| fault(message.clone()))
+}
+
+/// Keep construction in the owner, while the dedicated schema stays isolated.
+fn build_table_field_catalog() -> Result<HostApiCatalog, VmError> {
+    let mut builder = HostApiBuilder::new();
+    for (name, params, result) in table_field_callable::specs() {
+        builder.function(HostFunctionSchema::with_return(
+            name,
+            params
+                .into_iter()
+                .map(|(name, ty)| HostParamSchema::value(name, ty))
+                .collect(),
+            result,
+        ));
+    }
+    builder.build().map_err(|error| fault(error.to_string()))
 }
 
 pub(crate) const READ_NAMED_NUMBER: &str = "lua_internal::read_named_number";
@@ -422,6 +441,19 @@ fn register_adapters(
         })?;
         registry.authorize_registered_builtin_import(name);
     }
+    let private = table_field_callable::catalog()?;
+    for (site, name) in table_field_callable::OPERATIONS {
+        let function = private
+            .function(name)
+            .ok_or_else(|| fault("missing table field callable schema"))?;
+        let schema = HostImportSchema::from_function(&private, function);
+        let argc =
+            u8::try_from(schema.arity()).map_err(|_| fault("table field callable host arity"))?;
+        registry.register_exact_owned(name, argc, schema, move |_| {
+            Box::new(table_field_callable::Adapter(site))
+        })?;
+        registry.authorize_registered_builtin_import(name);
+    }
     Ok(())
 }
 
@@ -490,6 +522,7 @@ struct RuntimeState {
     fresh: Option<FreshSite>,
     capture: closure_capture_gc::State,
     shared_capture: shared_upvalue_gc::State,
+    table_field: table_field_callable::State,
 }
 
 #[derive(Clone, Copy)]
@@ -827,6 +860,7 @@ fn install_runtime(host: &mut HostContext<'_>, collection: Collection) -> Result
         fresh: None,
         capture: closure_capture_gc::State::default(),
         shared_capture: shared_upvalue_gc::State::default(),
+        table_field: table_field_callable::State::default(),
     })
     .map_err(|error| fault(error.to_string()))?;
     Ok(())

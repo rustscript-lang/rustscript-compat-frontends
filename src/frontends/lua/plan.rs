@@ -26,6 +26,8 @@ mod number_read;
 mod pack;
 #[path = "plan/shared_upvalue_gc.rs"]
 pub(super) mod shared_upvalue_gc;
+#[path = "plan/table_field_callable.rs"]
+pub(super) mod table_field_callable;
 pub(super) use pack::extra_instructions as pack_extra_instructions;
 #[path = "plan/fixed_module.rs"]
 pub(super) mod fixed_module;
@@ -1476,6 +1478,7 @@ pub enum HostOrigin {
     RunningCallControl,
     ClosureQualification,
     SharedUpvalueQualification,
+    TableFieldCallable,
     Source(SiteId),
     StringLength,
     TableLength,
@@ -2328,6 +2331,7 @@ pub struct PlannedUnit {
 pub(super) enum CallablePlan {
     ClosureQualification(Box<closure_capture_gc::Witness>),
     SharedUpvalueQualification(Box<shared_upvalue_gc::Witness>),
+    TableFieldCallable(Box<table_field_callable::Witness>),
     FloatProducer(producer::Producer),
     UserdataBool(userdata_callable::UserdataCallable, HostCallId),
     UserdataCompletion(
@@ -2416,6 +2420,9 @@ pub(super) fn seal_source(
 ) -> Result<PlannedUnit, PlanError> {
     let profile = s1a_profile();
     let unit = analyze_with_caps(source, profile.caps)?;
+    if let Some(witness) = table_field_callable::derive(&unit) {
+        return table_field_callable::seal(&unit, catalog, profile, witness);
+    }
     if userdata_callable::has_metatable_root_shape(&unit) {
         return userdata_callable::seal_metatable_root(&unit, catalog, profile);
     }
@@ -8450,6 +8457,7 @@ fn validate_sites_and_calls(
             | HostOrigin::RunningCallControl
             | HostOrigin::ClosureQualification
             | HostOrigin::SharedUpvalueQualification
+            | HostOrigin::TableFieldCallable
             | HostOrigin::Source(_) => None,
         };
         if let Some(target) = expected
@@ -8470,6 +8478,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::SharedUpvalueQualification(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TableFieldCallable(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::FloatProducer(plan)) => {

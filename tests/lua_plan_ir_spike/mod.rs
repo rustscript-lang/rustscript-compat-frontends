@@ -33,5 +33,6 @@ mod parallel_assignment_gc;
 mod production;
 mod running_call_gc;
 mod shared_upvalue_gc;
+mod table_field_callable;
 
 include!("tests.rs");
