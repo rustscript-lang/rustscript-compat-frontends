@@ -11005,6 +11005,12 @@ fn json_decimal_scan(
     ]
     .concat();
     let mut stmts = vec![
+        // The array preflight re-enters this block for each decimal token.
+        assign(whole, E::Float(0.0), l),
+        assign(leading_zero, E::Bool(false), l),
+        assign(mantissa_digits, int(0), l),
+        assign(fraction_digits, E::Float(0.0), l),
+        assign(nonzero_fraction, E::Bool(false), l),
         assign(cursor, var(start), l),
         assign(limit, E::Float(2_147_483_647.0), l),
         assign(negative, eq(var(unit), E::Float(45.0)), l),
@@ -11197,13 +11203,171 @@ fn json_decimal_scan(
     })
 }
 
+/// Find the decimal token boundary without allocating. Only the fill pass,
+/// after `json_decimal_scan` has admitted this span, asks for its value.
+/// Integer magnitudes are exact in the admitted range. Fractions and exponents
+/// use the same decimal rounder as StringNumericLiteral, on the original span.
+#[allow(clippy::too_many_arguments)]
+fn json_number_range(
+    e: &mut Emit<'_, '_>,
+    round: u16,
+    base: u16,
+    start: u16,
+    length: u16,
+    end: u16,
+    convert: E,
+    item: u16,
+    valid: u16,
+) -> Result<Vec<S>, ParseError> {
+    let l = e.line;
+    let cursor = e.integer()?;
+    let unit = e.integer()?;
+    let negative = e.boolean()?;
+    let has_digits = e.boolean()?;
+    let has_dot = e.boolean()?;
+    let sig_start = e.integer()?;
+    let sig_end = e.integer()?;
+    let scale = e.integer()?;
+    let exponent = e.integer()?;
+    let negative_exponent = e.boolean()?;
+    let whole = e.temp(T::Float, E::Float(0.0))?;
+    let read = e.decoded(add(
+        add(var(base), int(layout::STRING_HEADER_CELLS)),
+        var(cursor),
+    ));
+    let load = assign(unit, choose(lt(var(cursor), var(length)), read, int(0)), l);
+    let advance = vec![assign(cursor, add(var(cursor), int(1)), l), load.clone()];
+    let is = |byte: u8| eq(var(unit), int(i64::from(byte)));
+    let digit = and(not(lt(var(unit), int(48))), lt(var(unit), int(58)));
+    let digits = |steps: Vec<S>| S::While {
+        condition: digit.clone(),
+        body: [steps, advance.clone()].concat(),
+        line: l,
+    };
+    let store_digit = assign(has_digits, E::Bool(true), l);
+    let fraction = [
+        advance.clone(),
+        vec![digits(vec![
+            store_digit.clone(),
+            assign(scale, sub(var(scale), int(1)), l),
+        ])],
+    ]
+    .concat();
+    let exp_scan = [
+        advance.clone(),
+        vec![
+            assign(negative_exponent, is(b'-'), l),
+            branch(
+                or(is(b'+'), var(negative_exponent)),
+                advance.clone(),
+                vec![],
+                l,
+            ),
+            assign(valid, and(var(valid), digit.clone()), l),
+            digits(vec![branch(
+                convert.clone(),
+                vec![assign(
+                    exponent,
+                    add(mul(var(exponent), int(10)), sub(var(unit), int(48))),
+                    l,
+                )],
+                vec![],
+                l,
+            )]),
+            assign(
+                scale,
+                add(
+                    var(scale),
+                    choose(
+                        var(negative_exponent),
+                        E::Neg(Box::new(var(exponent))),
+                        var(exponent),
+                    ),
+                ),
+                l,
+            ),
+        ],
+    ]
+    .concat();
+    let rounded = choose(
+        and(not(var(has_dot)), eq(var(scale), int(0))),
+        var(whole),
+        call(
+            round,
+            vec![
+                var(e.carrier),
+                int(0),
+                var(scale),
+                int(1),
+                var(base),
+                var(sig_start),
+                var(sig_end),
+                int(10),
+            ],
+        ),
+    );
+    // Even a zero magnitude must receive the sign, including on exponent form.
+    let result = e.temp(T::Float, E::Float(0.0))?;
+    Ok(vec![
+        assign(cursor, var(start), l),
+        load,
+        assign(negative, is(b'-'), l),
+        branch(var(negative), advance.clone(), vec![], l),
+        assign(sig_start, var(cursor), l),
+        assign(has_digits, E::Bool(false), l),
+        assign(whole, E::Float(0.0), l),
+        assign(scale, int(0), l),
+        assign(exponent, int(0), l),
+        digits(vec![
+            store_digit,
+            branch(
+                convert.clone(),
+                vec![assign(
+                    whole,
+                    add(
+                        mul(var(whole), E::Float(10.0)),
+                        num(sub(var(unit), int(48))),
+                    ),
+                    l,
+                )],
+                vec![],
+                l,
+            ),
+        ]),
+        assign(has_dot, is(b'.'), l),
+        branch(var(has_dot), fraction, vec![], l),
+        assign(sig_end, var(cursor), l),
+        assign(valid, var(has_digits), l),
+        branch(and(var(valid), or(is(b'e'), is(b'E'))), exp_scan, vec![], l),
+        assign(end, var(cursor), l),
+        branch(
+            convert,
+            vec![
+                assign(result, rounded, l),
+                assign(
+                    item,
+                    value::number(choose(
+                        var(negative),
+                        mul(E::Float(-1.0), var(result)),
+                        var(result),
+                    )),
+                    l,
+                ),
+            ],
+            vec![],
+            l,
+        ),
+    ])
+}
+
 /// Admitted `JSON.parse` behind dispatch code 272.
 ///
 /// `JSON` is an ordinary global object and `parse` its second own data
 /// property, so the unchanged ordinary Get finds this function on the real
 /// object. With the real `JSON` receiver and exactly one String argument,
-/// accept the exact object text `{"a":7}`, or a top-level string, keyword or
-/// canonical decimal in the signed i32 source range, surrounded by
+/// accept the exact object text `{"a":7}`, a supported scalar, or a dense array
+/// of those scalars. Scalars are strings, keywords, and canonical decimals
+/// in the signed i32 source range. Except for the exact object, allow
 /// MicroQuickJS whitespace. Exponent form allows up to ten mantissa digits and one or
 /// two exponent digits with an optional sign. Also admit unsigned integers
 /// with leading zeros and canonical signed integers with a final dot, in
@@ -11269,7 +11433,8 @@ fn append_json_parse(
                 call(intrinsic.root, vec![var(c), int(0)]),
                 int(1),
                 int(0),
-                int(0), int(0),
+                int(0),
+                int(0),
                 var(frame),
                 int(4),
                 E::Float(0.0),
@@ -11343,8 +11508,15 @@ fn append_json_parse(
     )];
     let name = super::intrinsics::string(&mut e, "name", frame, 3, &mut syntax_error)?;
     let name_text = super::intrinsics::string(&mut e, "SyntaxError", frame, 4, &mut syntax_error)?;
-    super::intrinsics::trusted_data(&mut e, var(error), 0, var(name), var(name_text),
-        (true, false, true), &mut syntax_error)?;
+    super::intrinsics::trusted_data(
+        &mut e,
+        var(error),
+        0,
+        var(name),
+        var(name_text),
+        (true, false, true),
+        &mut syntax_error,
+    )?;
     let text = e.boxed()?;
     let mut message_arm = |message| -> Result<Vec<S>, ParseError> {
         let mut arm = Vec::new();
@@ -11403,18 +11575,13 @@ fn append_json_parse(
             l,
         )];
     }
-    // Arrays and other objects stay out of scope. NUL is a real input unit
-    // and does not pass the whole-span decimal check.
+    // NUL is a real input unit and does not pass the whole-span decimal check.
     let number_category = or(
         eq(var(unit), E::Float(45.0)),
         and(
             not(lt(var(unit), E::Float(48.0))),
             lt(var(unit), E::Float(58.0)),
         ),
-    );
-    let other_category = or(
-        eq(var(unit), E::Float(123.0)),
-        eq(var(unit), E::Float(91.0)),
     );
     let scan = json_decimal_scan(&mut e, base, start, end, unit)?;
     let numeric = vec![
@@ -11451,12 +11618,367 @@ fn append_json_parse(
         line: l,
     }];
     let mut scalar = Vec::from(trim_end);
-    scalar.push(branch(number_category, numeric, keyword_result, l));
-    let string = json_unquote_utf16(&mut e, argument, length, start, frame, parse_state, out)?;
+    scalar.push(branch(number_category.clone(), numeric, keyword_result, l));
+    // Validate and count, fill the pending tagged extent with scalar values,
+    // then revisit Strings after publication. A String slot is initialized to
+    // Undefined until the rooted String can be written into it in place.
+    let phase = e.integer()?;
+    let array_start = e.integer()?;
+    let item_start = e.integer()?;
+    let item_end = e.integer()?;
+    let index = e.integer()?;
+    let has_strings = e.boolean()?;
+    let string_item = e.boolean()?;
+    let item = e.boxed()?;
+    let array = e.boxed()?;
+    let proto = e.boxed()?;
+    let array_base = e.integer()?;
+    let offset = e.integer()?;
+    let put_sink = e.temp(T::Null, E::Null)?;
+    let alloc = e.temp(
+        value::allocation_schema(),
+        value::allocation(int(0), int(0), int(0)),
+    )?;
+    let validate = eq(var(phase), int(0));
+    let fill = eq(var(phase), int(1));
+    let patch_strings = eq(var(phase), int(2));
+    let scan_array_string = json_unquote_utf16(
+        &mut e,
+        argument,
+        length,
+        item_start,
+        frame,
+        parse_state,
+        item,
+        Some((phase, item_end)),
+    )?;
+    let mut array_keyword = vec![assign(parse_state, int(JSON_UNEXPECTED_CHARACTER), l)];
+    for (text, value) in [
+        (b"null".as_slice(), value::null()),
+        (b"true".as_slice(), value::boolean(E::Bool(true))),
+        (b"false".as_slice(), value::boolean(E::Bool(false))),
+    ] {
+        let next = add(var(item_start), int(text.len() as i64));
+        array_keyword = vec![branch(
+            and(
+                not(lt(var(length), next.clone())),
+                matches_text(&e, var(item_start), int(text.len() as i64), text),
+            ),
+            vec![assign(item_end, next, l), assign(item, value, l)],
+            array_keyword,
+            l,
+        )];
+    }
+    let valid_number = e.boolean()?;
+    let mut array_number = json_number_range(
+        &mut e,
+        helpers.number_parser() + 1,
+        base,
+        item_start,
+        length,
+        item_end,
+        fill.clone(),
+        item,
+        valid_number,
+    )?;
+    let array_decimal = json_decimal_scan(&mut e, base, item_start, item_end, unit)?;
+    array_number.push(branch(
+        validate.clone(),
+        vec![branch(
+            var(valid_number),
+            vec![assign(parse_state, array_decimal, l)],
+            vec![assign(parse_state, int(JSON_INVALID_NUMBER_LITERAL), l)],
+            l,
+        )],
+        vec![],
+        l,
+    ));
+    let skip_space = |e: &Emit<'_, '_>, cursor| S::While {
+        condition: lt(var(cursor), var(length)),
+        body: vec![
+            assign(unit, read_unit(e, var(cursor)), l),
+            branch(not(whitespace(unit)), vec![S::Break { line: l }], vec![], l),
+            assign(cursor, add(var(cursor), int(1)), l),
+        ],
+        line: l,
+    };
+    let load_unit = |e: &Emit<'_, '_>, cursor| {
+        assign(
+            unit,
+            choose(
+                lt(var(cursor), var(length)),
+                read_unit(e, var(cursor)),
+                E::Float(0.0),
+            ),
+            l,
+        )
+    };
+    let is_unit = |byte: u8| eq(var(unit), E::Float(f64::from(byte)));
+    let stop = S::Break { line: l };
+    let bad_separator = vec![
+        assign(parse_state, int(JSON_UNEXPECTED_CHARACTER), l),
+        stop.clone(),
+    ];
+    let backing_size = add(
+        int(layout::ARRAY_HEADER_CELLS),
+        mul(var(count), int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY)),
+    );
+    let mut reserve = vec![
+        assign(count, var(index), l),
+        assert_stmt(
+            not(lt(
+                int(layout::PHYSICAL_CEILING),
+                add(int(layout::RAW_HEADER_CELLS), backing_size.clone()),
+            )),
+            l,
+        ),
+        assign(proto, call(intrinsic.array_proto, vec![var(c)]), l),
+        assign(
+            alloc,
+            call(
+                heap.node_begin,
+                vec![var(c), backing_size, int(layout::KIND_TAGGED_ARRAY)],
+            ),
+            l,
+        ),
+        assign(array_base, field(var(alloc), "base"), l),
+        assign(base, e.base(var(argument)), l),
+    ];
+    for (cell, value) in [
+        (2, var(count)),
+        (layout::ARRAY_PROTO_OFFSET, field(var(proto), "ref_slot")),
+        (
+            layout::ARRAY_PROTO_OFFSET + 1,
+            field(var(proto), "generation"),
+        ),
+        (layout::ARRAY_PRESENT_OFFSET, add(var(count), int(1))),
+    ] {
+        reserve.push(e.write(add(var(array_base), int(cell)), value)?);
+    }
+    let mut write_scalar = vec![assign(
+        offset,
+        add(
+            add(var(array_base), int(layout::ARRAY_HEADER_CELLS)),
+            mul(var(index), int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY)),
+        ),
+        l,
+    )];
+    for (cell, value) in [
+        (0, field(var(item), "tag")),
+        (1, field(var(item), "number")),
+        (2, choose(field(var(item), "flag"), int(1), int(0))),
+        (3, field(var(item), "ref_slot")),
+        (4, field(var(item), "generation")),
+    ] {
+        write_scalar.push(e.write(add(var(offset), int(cell)), value)?);
+    }
+    let write_string = vec![
+        assign(
+            put_sink,
+            call(
+                heap.array_put,
+                vec![
+                    var(c),
+                    e.base(var(array)),
+                    var(index),
+                    var(item),
+                    field(var(array), "ref_slot"),
+                    field(var(array), "generation"),
+                ],
+            ),
+            l,
+        ),
+        assign(base, e.base(var(argument)), l),
+    ];
+    let items = vec![
+        assign(item, value::undefined(), l),
+        assign(string_item, is_unit(b'"'), l),
+        assign(parse_state, int(JSON_DECIMAL_ACCEPTED), l),
+        branch(
+            var(string_item),
+            scan_array_string,
+            vec![branch(
+                number_category.clone(),
+                array_number,
+                vec![branch(
+                    or(is_unit(b'['), is_unit(b'{')),
+                    vec![
+                        assign(parse_state, int(JSON_DECIMAL_UNSUPPORTED), l),
+                        stop.clone(),
+                    ],
+                    array_keyword,
+                    l,
+                )],
+                l,
+            )],
+            l,
+        ),
+        branch(
+            lt(int(JSON_DECIMAL_ACCEPTED), var(parse_state)),
+            vec![stop.clone()],
+            vec![],
+            l,
+        ),
+        branch(
+            fill.clone(),
+            write_scalar,
+            vec![branch(
+                var(string_item),
+                vec![
+                    assign(has_strings, E::Bool(true), l),
+                    branch(patch_strings.clone(), write_string, vec![], l),
+                ],
+                vec![],
+                l,
+            )],
+            l,
+        ),
+        skip_space(&e, item_end),
+        load_unit(&e, item_end),
+        branch(
+            not(or(is_unit(b','), is_unit(b']'))),
+            bad_separator.clone(),
+            vec![],
+            l,
+        ),
+        branch(
+            eq(var(parse_state), int(JSON_DECIMAL_UNSUPPORTED)),
+            vec![stop.clone()],
+            vec![],
+            l,
+        ),
+        assign(index, add(var(index), int(1)), l),
+        assign(item_start, add(var(item_end), int(1)), l),
+        branch(is_unit(b']'), vec![stop.clone()], vec![], l),
+        skip_space(&e, item_start),
+        load_unit(&e, item_start),
+    ];
+    // The item loop is entered only after the special empty-array check.
+    let item_loop = S::While {
+        condition: E::Bool(true),
+        body: items,
+        line: l,
+    };
+    let mut array_pass = vec![
+        assign(item_start, var(array_start), l),
+        assign(index, int(0), l),
+        skip_space(&e, item_start),
+        load_unit(&e, item_start),
+        branch(
+            is_unit(b']'),
+            vec![assign(item_start, add(var(item_start), int(1)), l)],
+            vec![item_loop],
+            l,
+        ),
+        branch(
+            validate.clone(),
+            vec![
+                branch(
+                    not(eq(var(parse_state), int(JSON_DECIMAL_ACCEPTED))),
+                    vec![stop.clone()],
+                    vec![],
+                    l,
+                ),
+                skip_space(&e, item_start),
+                branch(lt(var(item_start), var(length)), bad_separator, vec![], l),
+            ],
+            vec![assert_stmt(
+                and(
+                    eq(var(index), var(count)),
+                    eq(var(parse_state), int(JSON_DECIMAL_ACCEPTED)),
+                ),
+                l,
+            )],
+            l,
+        ),
+    ];
+    array_pass.push(branch(
+        validate,
+        reserve,
+        vec![branch(
+            fill,
+            vec![
+                assign(
+                    array,
+                    call(
+                        heap.node_publish,
+                        vec![
+                            var(c),
+                            field(var(alloc), "slot"),
+                            field(var(alloc), "generation"),
+                            var(array_base),
+                            var(frame),
+                            int(4),
+                        ],
+                    ),
+                    l,
+                ),
+                branch(not(var(has_strings)), vec![stop.clone()], vec![], l),
+            ],
+            vec![stop],
+            l,
+        )],
+        l,
+    ));
+    array_pass.push(assign(phase, add(var(phase), int(1)), l));
+    let array_lane = vec![
+        assign(array_start, add(var(start), int(1)), l),
+        assign(parse_state, int(JSON_DECIMAL_ACCEPTED), l),
+        S::While {
+            condition: E::Bool(true),
+            body: array_pass,
+            line: l,
+        },
+        branch(
+            eq(var(parse_state), int(JSON_DECIMAL_ACCEPTED)),
+            vec![assign(
+                out,
+                value::result_ok(value::completion_return(var(array)), sp),
+                l,
+            )],
+            vec![branch(
+                eq(var(parse_state), int(JSON_DECIMAL_UNSUPPORTED)),
+                fail.clone(),
+                vec![],
+                l,
+            )],
+            l,
+        ),
+    ];
+    let mut string = json_unquote_utf16(
+        &mut e,
+        argument,
+        length,
+        start,
+        frame,
+        parse_state,
+        parsed,
+        None,
+    )?;
+    string.push(branch(
+        not(lt(int(JSON_DECIMAL_ACCEPTED), var(parse_state))),
+        vec![assign(
+            out,
+            value::result_ok(value::completion_return(var(parsed)), sp),
+            l,
+        )],
+        vec![],
+        l,
+    ));
     classify.push(branch(
         eq(var(unit), E::Float(f64::from(b'"'))),
         string,
-        vec![branch(other_category, fail.clone(), scalar, l)],
+        vec![branch(
+            eq(var(unit), E::Float(f64::from(b'['))),
+            array_lane,
+            vec![branch(
+                eq(var(unit), E::Float(f64::from(b'{'))),
+                fail.clone(),
+                scalar,
+                l,
+            )],
+            l,
+        )],
         l,
     ));
     classify.push(branch(
@@ -11564,6 +12086,9 @@ fn append_json_parse(
 
 /// Preflight and render with the same UTF-16 scanner. The two passes share
 /// code as well as rules; only the second pass writes to a managed node.
+/// In array mode, return the token end without examining the delimiter, and
+/// render only in the final (String installation) array pass.
+#[allow(clippy::too_many_arguments)]
 fn json_unquote_utf16(
     e: &mut Emit<'_, '_>,
     argument: u16,
@@ -11571,11 +12096,11 @@ fn json_unquote_utf16(
     start: u16,
     frame: u16,
     parse_state: u16,
-    out: u16,
+    result: u16,
+    array: Option<(u16, u16)>,
 ) -> Result<Vec<S>, ParseError> {
     let heap = e.lower.heap_ref(e.span)?.helpers;
     let l = e.line;
-    let sp = e.lower.ir_span(e.span);
     let input = e.integer()?;
     let cursor = e.integer()?;
     let unit = e.integer()?;
@@ -11592,7 +12117,6 @@ fn json_unquote_utf16(
         value::allocation(int(0), int(0), int(0)),
     )?;
     let base = e.integer()?;
-    let result = e.boxed()?;
 
     let read = e.decoded(add(
         add(var(input), int(layout::STRING_HEADER_CELLS)),
@@ -11761,9 +12285,14 @@ fn json_unquote_utf16(
     };
 
     let cells = add(int(layout::STRING_HEADER_CELLS), var(size));
-    let reserve = vec![
-        assign(closed, var(cursor), l),
-        S::While {
+    let mut reserve = vec![assign(closed, var(cursor), l)];
+    if let Some((phase, end)) = array {
+        reserve.extend([
+            assign(end, var(closed), l),
+            branch(not(eq(var(phase), int(2))), vec![stop.clone()], vec![], l),
+        ]);
+    } else {
+        reserve.push(S::While {
             condition: in_bounds,
             body: vec![
                 assign(next, read, l),
@@ -11779,8 +12308,10 @@ fn json_unquote_utf16(
                 step,
             ],
             line: l,
-        },
-        branch(has_error.clone(), vec![stop.clone()], vec![], l),
+        });
+        reserve.push(branch(has_error.clone(), vec![stop.clone()], vec![], l));
+    }
+    reserve.extend([
         assign(size, var(written), l),
         assert_stmt(not(lt(sub(var(length), int(2)), var(size))), l),
         assert_stmt(
@@ -11804,7 +12335,7 @@ fn json_unquote_utf16(
         assign(base, field(var(alloc), "base"), l),
         e.write(add(var(base), int(2)), var(size))?,
         assign(render, E::Bool(true), l),
-    ];
+    ]);
     let publish = vec![
         assert_stmt(
             and(eq(var(written), var(size)), eq(var(cursor), var(closed))),
@@ -11820,20 +12351,16 @@ fn json_unquote_utf16(
                     field(var(alloc), "generation"),
                     var(base),
                     var(frame),
-                    int(2),
+                    int(if array.is_some() { 3 } else { 2 }),
                 ],
             ),
-            l,
-        ),
-        assign(
-            out,
-            value::result_ok(value::completion_return(var(result)), sp),
             l,
         ),
         stop.clone(),
     ];
     Ok(vec![
         assign(input, e.base(var(argument)), l),
+        assign(render, E::Bool(false), l),
         S::While {
             condition: E::Bool(true),
             body: vec![

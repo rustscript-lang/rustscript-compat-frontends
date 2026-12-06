@@ -3060,10 +3060,12 @@ if(parsed.charCodeAt(2)!==0x0075)throw 'top-level JSON string unit 2';
 if(parsed.charCodeAt(3)!==0x0065)throw 'top-level JSON string unit 3';
 if(JSON.parse('1e00')!==1)throw 'zero exponent';
 if(JSON.parse('1e-10')!==0.0000000001)throw 'negative exponent';
+var one = JSON.parse('[1]');
+if (!Array.isArray(one) || one.length !== 1 || one[0] !== 1) throw 'singleton array';
 var inputs=['-.5','-.5e2','1e309',
     '2.147483648e9','-2.147483649e9','21474836470e-1','0.1234567890e1',
     '2147483648','-2147483649','2147483647.000000000000000001','-2147483648.000000000000000001',
-    '[1]',' {"a":7}'];
+    ' {"a":7}'];
 var hits=0;var i=0;
 while(i<inputs.length){
     try{JSON.parse(inputs[i]);}

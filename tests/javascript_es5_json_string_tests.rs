@@ -264,6 +264,107 @@ fn json_parse_top_level_string_matches_pinned_micro() {
 }
 
 #[test]
+fn json_parse_dense_scalar_arrays() {
+    assert_guest(
+        r#"
+        var empty = JSON.parse('\t\v[\f\r]\n');
+        if (!Array.isArray(empty) || empty.length !== 0 || empty === JSON.parse('[]')) throw 'empty';
+        var pair = JSON.parse('[1,2]');
+        if (!Array.isArray(pair) || Object.getPrototypeOf(pair) !== Array.prototype) throw 'array prototype';
+        if (pair.length !== 2 || pair[0] !== 1 || pair[1] !== 2) throw 'pair';
+        var round = JSON.parse(JSON.stringify(pair));
+        if (round === pair || round.length !== 2 || round[0] !== 1 || round[1] !== 2) throw 'round trip';
+        var a = JSON.parse(' \v[\t01,\fnull,true,false,7,-2147483648,"x",-0,-0.0,-0e0,1.25e-2,"a,b]","\\x41\\u{1F600}\\uD800",2147483647.0,1.,"",0.123456789012345678901,1.2e1] \r');
+        if (a.length !== 18 || a[0] !== 1 || a[1] !== null || a[2] !== true || a[3] !== false) throw 'scalar kinds';
+        if (a[4] !== 7 || a[5] !== -2147483648 || a[6] !== 'x' || a[10] !== 0.0125) throw 'scalar values';
+        if (1 / a[7] !== -Infinity || 1 / a[8] !== -Infinity || 1 / a[9] !== -Infinity) throw 'negative zero';
+        if (a[11] !== 'a,b]' || a[12].length !== 4 || a[12].charCodeAt(0) !== 65) throw 'escapes';
+        if (a[12].charCodeAt(1) !== 55357 || a[12].charCodeAt(2) !== 56832 ||
+            a[12].charCodeAt(3) !== 55296) throw 'surrogates';
+        if (a[13] !== 2147483647 || a[14] !== 1 || a[15] !== '' ||
+            a[16] !== JSON.parse('0.123456789012345678901') || a[17] !== 12) throw 'decimal conversion';
+        true;
+    "#,
+    );
+}
+
+#[test]
+fn json_parse_dense_scalar_array_errors_recover() {
+    assert_guest(
+        r#"
+        var syntax=[
+            '[1,]','unexpected character', '[,1]','unexpected character',
+            '[1,,2]','unexpected character', '[1 2]','unexpected character',
+            '[','unexpected character', '[1] tail','unexpected character',
+            '[truex]','unexpected character', '[0x1]','unexpected character',
+            '[-]','invalid number literal', '[1e+]','invalid number literal',
+            '["\\xG0"]','invalid escape sequence', '["a','unexpected end of string'];
+        var unsupported=['[[1]]','[{"a":7}]','[-.5]','[2147483648]','[2147483647.000000000000000001]','[1e309]'];
+        function check(text, name, message) {
+            var caught = false;
+            try { JSON.parse(text); }
+            catch (e) { caught = e.name === name && e.message === message; }
+            if (!caught) throw text;
+            var recovered = JSON.parse('["ok",2]');
+            if (recovered.length !== 2 || recovered[0] !== 'ok' || recovered[1] !== 2) throw 'recovery';
+        }
+        var i = 0;
+        while (i < syntax.length) { check(syntax[i], 'SyntaxError', syntax[i + 1]); i = i + 2; }
+        i = 0;
+        while (i < unsupported.length) { check(unsupported[i], 'TypeError', ''); i = i + 1; }
+        true;
+    "#,
+    );
+}
+
+#[test]
+fn json_parse_dense_scalar_array_survives_real_collection() {
+    // The input and each output hold roughly 8K code units. Keeping the first
+    // output while creating 16 more makes collection mandatory, including
+    // during element allocation on a partially filled, published array.
+    assert_guest(&format!(
+        r#"
+        {REPEAT}
+        var text='["first","'+repeat('z\ud800',4096)+'","last"]';
+        var saved=JSON.parse(text), i=0;
+        function check(a){{
+            if(a.length!==3||a[0]!=='first'||a[2]!=='last')throw 'array elements';
+            if(a[1].length!==8192||a[1].charCodeAt(0)!==122||a[1].charCodeAt(8191)!==55296)throw 'string units';
+        }}
+        while(i<16){{check(JSON.parse(text));i=i+1;}}
+        check(saved);
+        true;
+    "#
+    ));
+}
+
+#[test]
+fn json_parse_dense_scalar_array_physical_quota_is_fatal() {
+    // The tagged extent alone is raw header + 6 + 5*n cells. The legal
+    // control leaves room for the rooted input and the rest of the realm.
+    let source = |n| {
+        format!(
+            r#"
+            {REPEAT}
+            var text='['+repeat('0,', {n}-1)+'0]';
+            if(text.length!==2*{n}+1)throw 'quota input';
+            var caught=false, a;
+            try {{ a=JSON.parse(text); }} catch (e) {{ caught=true; }}
+            !caught&&a.length==={n}&&a[0]===0&&a[{n}-1]===0;
+        "#
+        )
+    };
+    assert_guest(&source(6000));
+    let mut vm = machine(&source(13_106));
+    let result = vm.run();
+    assert!(
+        matches!(&result, Err(vm::VmError::HostError(s)) if s == "assertion failed"),
+        "expected fatal quota assertion without guest catch, got {result:?}"
+    );
+    assert_eq!((vm.aot_exec_count(), vm.jit_native_exec_count()), (0, 0));
+}
+
+#[test]
 fn json_parse_preserves_exact_object_and_call_boundaries() {
     assert_guest(
         r#"
@@ -273,11 +374,13 @@ fn json_parse_preserves_exact_object_and_call_boundaries() {
         if(JSON.parse(text)!=='true')throw 'string';
         if(JSON.parse('1e00')!==1)throw 'zero exponent';
         if(JSON.parse('1e-10')!==0.0000000001)throw 'negative exponent';
+        var one = JSON.parse('[1]');
+        if (!Array.isArray(one) || one.length !== 1 || one[0] !== 1) throw 'singleton array';
         var other={parse:JSON.parse}, hits=0;
         var inputs=['-.5','-.5e2','1e309',
             '2.147483648e9','-2.147483649e9','21474836470e-1','0.1234567890e1',
             '2147483648','-2147483649','2147483647.000000000000000001','-2147483648.000000000000000001',
-            '[1]', ' {"a":7}'];
+            ' {"a":7}'];
         var i=0;
         while(i<inputs.length){
             try{JSON.parse(inputs[i]);}catch(e){if(e.name==='TypeError'&&e.message==='')hits=hits+1;}
