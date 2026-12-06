@@ -306,6 +306,79 @@ fn reset(machine: &mut vm::Vm) {
     assert!(pd_vm_compat_frontends::runtime::array::owned_array_runtime_stats(machine).is_none());
 }
 
+fn allow_corpus_observer_builtins(registry: &mut vm::HostFunctionRegistry, machine: &mut vm::Vm) {
+    // Core checks every Call and HostImport prototype, even for unused prelude code.
+    // Restrict the allowance to this list, and only grant entries the program references.
+    let mut candidates = ["math::log2", "math::log10", "math::signum", "math::exp2"].map(|name| {
+        let builtin = vm::BuiltinFunction::from_namespaced_name(name).unwrap();
+        (name, builtin, Vec::new(), Vec::new())
+    });
+    let program = machine.program();
+    let mut ip = 0;
+    while let Some(&raw) = program.code.get(ip) {
+        let opcode = vm::OpCode::try_from(raw).unwrap();
+        let end = ip + 1 + opcode.operand_len();
+        assert!(
+            end <= program.code.len(),
+            "truncated instruction at ip {ip}"
+        );
+        if opcode == vm::OpCode::Call {
+            let index = u16::from_le_bytes(program.code[ip + 1..ip + 3].try_into().unwrap());
+            if let Some((_, _, calls, _)) = candidates
+                .iter_mut()
+                .find(|(_, builtin, _, _)| builtin.call_index() == index)
+            {
+                calls.push(ip);
+            }
+        }
+        ip = end;
+    }
+    for (position, prototype) in program.callable_prototypes.iter().enumerate() {
+        if let vm::CallableTarget::HostImport(index) = prototype.target
+            && let Some((_, _, _, prototypes)) = candidates
+                .iter_mut()
+                .find(|(_, builtin, _, _)| builtin.call_index() == index)
+        {
+            prototypes.push(position);
+        }
+    }
+    let grants: Vec<_> = candidates
+        .iter()
+        .filter(|(_, _, calls, prototypes)| !calls.is_empty() || !prototypes.is_empty())
+        .collect();
+
+    // Each negative control binds the same unexecuted VM with just one grant omitted.
+    let entry_ip = machine.ip();
+    for (omitted, builtin, calls, prototypes) in &grants {
+        let mut control = registry.clone();
+        for (name, _, _, _) in &grants {
+            if name != omitted {
+                control.allow_builtin(*name).unwrap();
+            }
+        }
+        let error = control
+            .bind_vm_cached(machine)
+            .expect_err("observer bind must reject an omitted referenced builtin");
+        let expected = format!(
+            "capability profile does not allow builtin '{}'",
+            builtin.name()
+        );
+        assert!(
+            matches!(&error, vm::VmError::HostError(message) if message == &expected),
+            "omitted {omitted}: {error:?}"
+        );
+        assert_eq!(machine.ip(), entry_ip);
+        assert!(machine.stack().is_empty());
+        eprintln!(
+            "PRIM135_OBSERVER_BIND omitted={omitted} call_index=0x{:04x} call_ips={calls:?} host_import_prototypes={prototypes:?} guest_invocations=0 error={error:?}",
+            builtin.call_index(),
+        );
+    }
+    for (name, _, _, _) in grants {
+        registry.allow_builtin(*name).unwrap();
+    }
+}
+
 fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static str) -> vm::Vm {
     let catalog = pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog();
     let issued = vm::compile_source_with_flavor_and_options_with_capture_certification(
@@ -362,6 +435,9 @@ fn probe_vm(source: &str, observer: &'static dyn vm::SourcePlugin, id: &'static 
         "bytes::from_utf8",
     ] {
         registry.allow_builtin(name).unwrap();
+    }
+    if id == "javascript-es5-object-observer" {
+        allow_corpus_observer_builtins(&mut registry, &mut machine);
     }
     registry.bind_vm_cached(&mut machine).unwrap();
     machine.set_fuel(10_000_000);
