@@ -78,6 +78,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
     }
     emitter.emit_block(plan.chunk())?;
     match plan.callable() {
+        Some(CallablePlan::ClosureQualification(plan)) => emitter.emit_closure_qualification(plan),
         Some(CallablePlan::FloatProducer(plan)) => emitter.emit_producer(plan),
         Some(CallablePlan::UserdataBool(plan, finish)) => {
             emitter.emit_userdata_callable(plan, UserdataExit::Bool(*finish))
@@ -153,6 +154,117 @@ fn assignment_lookup(
 }
 
 impl<'a> Emitter<'a> {
+    fn emit_closure_qualification(
+        mut self,
+        witness: &super::plan::closure_capture_gc::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|err| EmitError::Builder(err.message))
+        };
+        let keep = local("$keep")?;
+        let observed = local("$observed")?;
+        let f = local("$f")?;
+        let t = local("$t")?;
+        let orphan = local("$orphan")?;
+        let k = local("$k")?;
+        let result = local("$result")?;
+        let control = local("$control")?;
+        let cap_t = local("$cap_t")?;
+        let issue = local("$issue")?;
+        let g1 = local("$g1")?;
+        let g2 = local("$g2")?;
+        let g3 = local("$g3")?;
+        let line = witness
+            .lines
+            .iter()
+            .map(|&span| self.line(span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let table = TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let callable = TypeSchema::Callable {
+            params: vec![table.clone()],
+            result: Box::new(table.clone()),
+        };
+        let v = Expr::Var;
+        let n = Expr::Float;
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let assign = |index, expr, line| Stmt::Assign {
+            index,
+            expr,
+            line,
+            kind: AssignmentKind::Set,
+        };
+        let drop = |index, line| Stmt::Drop { index, line };
+        let child = Expr::Block {
+            stmts: vec![bind(g2, None, host(8, vec![v(cap_t), v(k)])?, line[19])],
+            expr: Box::new(v(cap_t)),
+        };
+        let mut root = vec![
+            bind(keep, Some(table.clone()), host(0, vec![])?, line[0]),
+            assign(keep, host(1, vec![v(keep), n(1.0), n(7.0)])?, line[1]),
+            bind(observed, Some(TypeSchema::Float), n(0.0), line[2]),
+            bind(t, Some(table.clone()), host(2, vec![])?, line[3]),
+            assign(t, host(3, vec![v(t), n(1.0), n(42.0)])?, line[4]),
+            bind(orphan, Some(table.clone()), host(4, vec![])?, line[5]),
+            assign(
+                orphan,
+                host(5, vec![v(orphan), Expr::String("self".into()), v(orphan)])?,
+                line[6],
+            ),
+            bind(
+                f,
+                Some(callable),
+                Expr::Closure(vm::compiler::ir::ClosureExpr {
+                    param_slots: vec![k],
+                    capture_copies: vec![(t, cap_t)],
+                    body: Box::new(child),
+                }),
+                line[7],
+            ),
+            bind(issue, None, host(6, vec![v(f), v(t)])?, line[8]),
+            // Keep the typing state change local to this initializer: the
+            // pinned compiler rechecks the closure body at the later call.
+            bind(
+                g1,
+                None,
+                Expr::Block {
+                    stmts: vec![drop(t, line[9]), drop(orphan, line[10])],
+                    expr: Box::new(host(7, vec![v(f), v(keep)])?),
+                },
+                line[11],
+            ),
+            bind(
+                result,
+                Some(table),
+                Expr::LocalCall(f, vec![], vec![v(keep)], None),
+                line[12],
+            ),
+            assign(observed, host(9, vec![v(result), n(1.0)])?, line[13]),
+            drop(f, line[14]),
+            drop(result, line[15]),
+            bind(
+                g3,
+                None,
+                host(10, vec![pack_array(vec![v(keep)])])?,
+                line[16],
+            ),
+            bind(
+                control,
+                Some(TypeSchema::Float),
+                host(11, vec![v(keep), n(1.0)])?,
+                line[17],
+            ),
+            Stmt::Expr {
+                expr: Expr::Add(Box::new(v(observed)), Box::new(v(control))),
+                line: line[18],
+            },
+        ];
+        self.instructions += root.len() as u32 + 2 + 2; // G1 block drops and child actions.
+        self.stmts.append(&mut root);
+        self.finish()
+    }
+
     fn new(plan: &'a PlannedUnit, imports: Vec<PlannedImport>) -> Result<Self, EmitError> {
         let mut builder = LocalIrBuilder::new();
         let mut seen = HashMap::new();

@@ -2,6 +2,8 @@
 //! Core owns the registry and the bind; this module only appends the exact
 //! adapters and installs their execution-scope state.
 
+#[path = "host_owner/closure_capture_gc.rs"]
+pub(crate) mod closure_capture_gc;
 #[path = "gc_numeric_string.rs"]
 mod gc_numeric_string;
 
@@ -41,6 +43,9 @@ impl Collection {
         };
         if matches!(outcome, Err(_) | Ok(VmStatus::Halted)) {
             heap::scheduler_restore_finalizer(&mut vm.host_context());
+            if let Some(state) = vm.host_context().scope_state_mut::<RuntimeState>() {
+                state.capture.retire();
+            }
         }
         outcome
     }
@@ -388,7 +393,43 @@ fn register_adapters(
         Box::new(RunningCallAllocation)
     })?;
     registry.authorize_registered_builtin_import(NEW_TABLE_WITH_CALL_ROOTS);
+    let private = closure_capture_gc::catalog()?;
+    use closure_capture_gc::{ACTIVE, Adapter as CaptureAdapter, CLOSED, ISSUE, Operation};
+    for (name, op) in [
+        (ISSUE, Operation::Issue),
+        (CLOSED, Operation::Closed),
+        (ACTIVE, Operation::Active),
+    ] {
+        let function = private
+            .function(name)
+            .ok_or_else(|| fault("missing closed capture schema"))?;
+        let schema = HostImportSchema::from_function(&private, function);
+        registry.register_exact_owned(name, 2, schema, move |_| Box::new(CaptureAdapter(op)))?;
+        registry.authorize_registered_builtin_import(name);
+    }
     Ok(())
+}
+
+fn build_capture_catalog() -> Result<HostApiCatalog, VmError> {
+    let mut builder = HostApiBuilder::new();
+    for (name, params, result) in closure_capture_gc::specs() {
+        builder.function(HostFunctionSchema::with_return(
+            name,
+            params
+                .into_iter()
+                .map(|(name, ty)| HostParamSchema::value(name, ty))
+                .collect(),
+            result,
+        ));
+    }
+    builder.build().map_err(|error| fault(error.to_string()))
+}
+
+#[cfg(test)]
+fn bind_capture_test(vm: &mut Vm) -> Result<(), VmError> {
+    let mut registry = HostFunctionRegistry::empty();
+    register(&mut registry)?;
+    registry.bind_vm_cached(vm)
 }
 
 fn register_adapter(
@@ -417,6 +458,7 @@ struct RuntimeState {
     collection: Collection,
     finalizer: FinalizerState,
     fresh: Option<FreshSite>,
+    capture: closure_capture_gc::State,
 }
 
 #[derive(Clone, Copy)]
@@ -752,6 +794,7 @@ fn install_runtime(host: &mut HostContext<'_>, collection: Collection) -> Result
         collection,
         finalizer: FinalizerState::Idle,
         fresh: None,
+        capture: closure_capture_gc::State::default(),
     })
     .map_err(|error| fault(error.to_string()))?;
     Ok(())

@@ -18,6 +18,8 @@ use super::{ast, lexer, resolve};
 
 #[path = "plan/allocation_safepoint.rs"]
 pub(super) mod allocation_safepoint;
+#[path = "plan/closure_capture_gc.rs"]
+pub(super) mod closure_capture_gc;
 #[path = "plan/number_read.rs"]
 mod number_read;
 #[path = "plan/pack.rs"]
@@ -1470,6 +1472,7 @@ pub enum HostOrigin {
     SafepointNewTable,
     RunningCallAllocation,
     RunningCallControl,
+    ClosureQualification,
     Source(SiteId),
     StringLength,
     TableLength,
@@ -2320,6 +2323,7 @@ pub struct PlannedUnit {
 
 #[derive(Debug)]
 pub(super) enum CallablePlan {
+    ClosureQualification(Box<closure_capture_gc::Witness>),
     FloatProducer(producer::Producer),
     UserdataBool(userdata_callable::UserdataCallable, HostCallId),
     UserdataCompletion(
@@ -2497,6 +2501,9 @@ pub(super) fn seal_source(
         if let Some(planned) = allocation_safepoint::try_seal(&unit, catalog)? {
             return Ok(planned);
         }
+    }
+    if closure_capture_gc::has_shape(&unit) {
+        return closure_capture_gc::seal(&unit, catalog, profile);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -8434,6 +8441,7 @@ fn validate_sites_and_calls(
             )?),
             HostOrigin::RunningCallAllocation
             | HostOrigin::RunningCallControl
+            | HostOrigin::ClosureQualification
             | HostOrigin::Source(_) => None,
         };
         if let Some(target) = expected
@@ -8450,6 +8458,9 @@ fn validate_sites_and_calls(
     let mut referenced = 0;
     mark_block_calls(unit, draft, &draft.chunk, &mut referenced)?;
     match callable {
+        Some(CallablePlan::ClosureQualification(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
         Some(CallablePlan::FloatProducer(plan)) => {
             plan.validate_calls(unit, draft, &mut referenced)?;
         }

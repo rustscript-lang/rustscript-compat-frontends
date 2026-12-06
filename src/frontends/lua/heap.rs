@@ -828,6 +828,20 @@ pub(crate) fn scheduler_collect(host: &mut HostContext) -> Result<table::Collect
     scheduler_collect_with_roots(host, &[])
 }
 
+pub(crate) fn collect_closed_capture(
+    host: &mut HostContext,
+    closure: ClosureRef,
+    keep: TableRef,
+    include_closure: bool,
+) -> Result<table::CollectReport, HeapError> {
+    let frame = with_heap(host, |heap| {
+        heap.enter_capture_roots(closure, keep, include_closure)
+    })?;
+    let outcome = collect_fresh(host);
+    with_heap(host, |heap| heap.leave_roots(frame))?;
+    outcome
+}
+
 pub(crate) fn scheduler_collect_with_roots(
     host: &mut HostContext,
     tables: &[TableRef],

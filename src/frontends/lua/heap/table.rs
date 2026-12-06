@@ -2294,6 +2294,101 @@ impl LuaHeap {
         Ok(UpvalueRef::upvalue(self.domain, index, generation))
     }
 
+    fn check_capture_idle(&self) -> Result<(), HeapError> {
+        self.deny_unbarriered()?;
+        if self.has_mark_cleanup() {
+            return Err(HeapError::MarkDenied);
+        }
+        if self.current_frame().is_some() {
+            return Err(HeapError::StaleFrame);
+        }
+        Ok(())
+    }
+
+    /// Publish neither node until both strong edges can be installed without
+    /// borrowing space from another owner's cursor gap.
+    pub(crate) fn alloc_closed_table_capture(
+        &mut self,
+        table: TableRef,
+    ) -> Result<(ClosureRef, UpvalueRef), HeapError> {
+        self.check_capture_idle()?;
+        self.require_live(table)?;
+        self.check_root_frame(2)?;
+        let grow = 2usize.saturating_sub(self.free_list.len());
+        if self.slots.len() + grow > self.limits.nodes as usize {
+            return Err(HeapError::NodeCapacity);
+        }
+        if grow != 0 && self.limits.max_generation == 0 {
+            return Err(HeapError::GenerationExhausted);
+        }
+        if self
+            .occupied_edges
+            .checked_add(2)
+            .is_none_or(|n| n > self.limits.edges)
+        {
+            return Err(HeapError::EdgeCapacity);
+        }
+        let closure = self.alloc_closure()?;
+        let cell = match self.alloc_upvalue() {
+            Ok(cell) => cell,
+            Err(err) => {
+                self.release_slot(closure.slot());
+                return Err(err);
+            }
+        };
+        let closed = EdgeKey::Field(UPVALUE_EDGE);
+        let write = self
+            .write_from(
+                closure.slot(),
+                closed.clone(),
+                EdgeValue::Upvalue {
+                    slot: cell.slot(),
+                    generation: cell.generation(),
+                },
+            )
+            .and_then(|()| self.write_upvalue(cell, table));
+        if let Err(err) = write {
+            self.clear_upvalue(cell)?;
+            self.unlink_key(closure.slot(), &closed)?;
+            self.release_slot(cell.slot());
+            self.release_slot(closure.slot());
+            return Err(err);
+        }
+        Ok((closure, cell))
+    }
+
+    pub(super) fn enter_capture_roots(
+        &mut self,
+        closure: ClosureRef,
+        keep: TableRef,
+        include_closure: bool,
+    ) -> Result<RootFrameId, HeapError> {
+        self.check_capture_idle()?;
+        self.require_closure(closure)?;
+        self.require_live(keep)?;
+        let frame = self.enter_roots(2)?;
+        let write = (|| {
+            if include_closure {
+                self.write_closure_root(frame, 0, closure)?;
+            }
+            self.write_root(frame, 1, keep)
+        })();
+        if let Err(err) = write {
+            self.leave_roots(frame)?;
+            return Err(err);
+        }
+        Ok(frame)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unlink_closed_capture_edge(
+        &mut self,
+        closure: ClosureRef,
+    ) -> Result<(), HeapError> {
+        self.require_closure(closure)?;
+        self.unlink_key(closure.slot(), &EdgeKey::Field(UPVALUE_EDGE))
+    }
+
     /// Reserves a live, unrooted bare userdata. It uses the same node cap as a
     /// table. It has no guest carrier, finalizer, or resource token.
     ///
@@ -6858,6 +6953,11 @@ impl LuaHeap {
         self.limits
     }
 
+    #[cfg(test)]
+    pub(crate) fn constrain_capture_limits(&mut self, limits: HeapLimits) {
+        self.limits = limits;
+    }
+
     /// Current occupancy. Peaks count storage, not only live objects.
     /// Does not collect and does not add scan counts.
     pub fn stats(&self) -> HeapStats {
@@ -8040,6 +8140,136 @@ mod raw_call_field_units {
         assert!(!heap.alive(dead));
         heap.clear_root(frame, 0).expect("clear the owner root");
         heap.leave_roots(frame).expect("leave the owner root frame");
+    }
+
+    #[test]
+    fn closed_capture_quota_counts_another_owners_published_cursor_gap() {
+        let mut heap = new_test_heap(HeapLimits {
+            nodes: 8,
+            roots: 2,
+            edges: 8,
+            max_generation: 8,
+        });
+        let captured = heap.alloc().unwrap();
+        let weak = heap.alloc().unwrap();
+        let meta = heap.alloc().unwrap();
+        let dead = heap.alloc().unwrap();
+        heap.set_metatable(weak, Some(meta)).unwrap();
+        heap.set_mode_scalar(meta, Value::string("v")).unwrap();
+        heap.set_number_edge(weak, 1.0, dead).unwrap();
+        let frame = heap.enter_roots(2).unwrap();
+        heap.write_root(frame, 0, weak).unwrap();
+        heap.write_root(frame, 1, captured).unwrap();
+        heap.collect();
+        heap.leave_roots(frame).unwrap();
+        assert!(!heap.alive(dead));
+        let cursor = heap.slots[weak.slot() as usize].edge_head.unwrap();
+        assert!(
+            heap.edge_slots[cursor as usize]
+                .edge
+                .as_ref()
+                .unwrap()
+                .value
+                .is_cursor_gap()
+        );
+        let before = (heap.stats(), heap.scan_meter(), heap.scheduler_state());
+        assert_eq!(before.0.edge_slots - before.0.live_edges, 1);
+        heap.limits.edges = before.0.edge_slots + 1;
+        assert_eq!(
+            heap.alloc_closed_table_capture(captured),
+            Err(HeapError::EdgeCapacity)
+        );
+        assert_eq!(
+            (heap.stats(), heap.scan_meter(), heap.scheduler_state()),
+            before
+        );
+        assert_eq!(heap.slots[weak.slot() as usize].edge_head, Some(cursor));
+        assert!(
+            heap.edge_slots[cursor as usize]
+                .edge
+                .as_ref()
+                .unwrap()
+                .value
+                .is_cursor_gap()
+        );
+        heap.limits.edges += 1;
+        let (closure, cell) = heap.alloc_closed_table_capture(captured).unwrap();
+        assert_eq!(heap.upvalue_of(closure), Ok(cell));
+        assert_eq!(heap.read_upvalue(closure), Ok(captured));
+        assert!(
+            heap.edge_slots[cursor as usize]
+                .edge
+                .as_ref()
+                .unwrap()
+                .value
+                .is_cursor_gap()
+        );
+    }
+
+    #[test]
+    fn closed_capture_refuses_cancelled_mark_cleanup_and_finalizer_tail() {
+        let mut heap = new_test_heap(HeapLimits {
+            nodes: 8,
+            roots: 2,
+            edges: 8,
+            max_generation: 8,
+        });
+        let captured = heap.alloc().unwrap();
+        let frame = heap.enter_roots(1).unwrap();
+        heap.write_root(frame, 0, captured).unwrap();
+        ParkedMark::open_ordinary(&mut heap).unwrap();
+        let mut submission = RootSubmission::NotSubmitted;
+        for _ in 0..32 {
+            if heap
+                .saved_mark_query()
+                .is_some_and(|(phase, _)| phase == "roots")
+                && heap.table_marked(captured)
+            {
+                break;
+            }
+            assert_eq!(heap.advance_ordinary_mark(1, &[], &mut submission), 1);
+        }
+        assert!(heap.table_marked(captured));
+        heap.leave_roots(frame).unwrap();
+        assert!(!heap.has_saved_mark() && heap.has_mark_cleanup());
+        let before = (heap.stats(), heap.scan_meter(), heap.scheduler_state());
+        assert_eq!(
+            heap.alloc_closed_table_capture(captured),
+            Err(HeapError::MarkDenied)
+        );
+        assert_eq!(
+            (heap.stats(), heap.scan_meter(), heap.scheduler_state()),
+            before
+        );
+        assert!(heap.has_mark_cleanup());
+        heap.clean_cancelled_mark(u64::MAX);
+        let frame = heap.enter_roots(1).unwrap();
+        heap.write_root(frame, 0, captured).unwrap();
+        heap.alloc().unwrap();
+        let modes = heap.mark_reachable();
+        assert!(matches!(
+            heap.halt_at_publish_finalizer(modes),
+            PublishHalt::Published { .. }
+        ));
+        let before = (
+            heap.stats(),
+            heap.scan_meter(),
+            heap.scheduler_state(),
+            heap.saved_tail_state(),
+        );
+        assert_eq!(
+            heap.alloc_closed_table_capture(captured),
+            Err(HeapError::SweepPending)
+        );
+        assert_eq!(
+            (
+                heap.stats(),
+                heap.scan_meter(),
+                heap.scheduler_state(),
+                heap.saved_tail_state()
+            ),
+            before
+        );
     }
 
     #[test]
