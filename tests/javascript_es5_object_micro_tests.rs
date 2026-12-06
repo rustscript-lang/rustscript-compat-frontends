@@ -417,6 +417,67 @@ n === 0;
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn set_prototype_of_rejects_two_object_cycle_without_mutation() {
+    compare(
+        r#"var o = {};
+var p = {tag: 1};
+var original = Object.getPrototypeOf(o);
+Object.setPrototypeOf(p, o);
+var kind = '';
+try { Object.setPrototypeOf(o, p); } catch (failure) { kind = failure.name; }
+kind === 'TypeError' && Object.getPrototypeOf(o) === original && Object.getPrototypeOf(p) === o && p.tag === 1;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn set_prototype_of_rejects_three_object_cycle_without_mutation() {
+    compare(
+        r#"var o = {};
+var p = {tag: 1};
+var q = {};
+var original = Object.getPrototypeOf(o);
+Object.setPrototypeOf(p, o);
+Object.setPrototypeOf(q, p);
+var kind = false;
+try {
+    Object.setPrototypeOf(o, q);
+} catch (failure) {
+    kind = failure.name === 'TypeError' && Object.getPrototypeOf(failure) === TypeError.prototype;
+}
+kind && Object.getPrototypeOf(o) === original && Object.getPrototypeOf(p) === o && Object.getPrototypeOf(q) === p && p.tag === 1;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn set_prototype_of_accepts_three_link_acyclic_chain() {
+    compare(
+        r#"var o = {};
+var p = {tag: 1};
+var q = {};
+var tail = {};
+Object.setPrototypeOf(p, tail);
+Object.setPrototypeOf(q, p);
+var rejected = false;
+var result;
+try {
+    result = Object.setPrototypeOf(o, q);
+} catch (failure) {
+    rejected = true;
+}
+!rejected && result === o && Object.getPrototypeOf(o) === q && Object.getPrototypeOf(q) === p && Object.getPrototypeOf(p) === tail && p.tag === 1;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn object_prototype_to_string_tags_ordinary_object_and_source_function() {
     compare(
         r#"'use strict';
