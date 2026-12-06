@@ -478,6 +478,32 @@ try {
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn set_prototype_of_array_retains_indexed_elements() {
+    compare(
+        r#"var a = [7, 8];
+var p = { z: 3 };
+var result = Object.setPrototypeOf(a, p);
+result === a && Object.getPrototypeOf(a) === p && a[0] === 7 && a[1] === 8;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn set_prototype_of_source_function_remains_callable() {
+    compare(
+        r#"function g() { "use strict"; return 8; }
+var p = { x: 1 };
+var result = Object.setPrototypeOf(g, p);
+result === g && Object.getPrototypeOf(g) === p && g.x === 1 && g() === 8;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn object_prototype_to_string_tags_ordinary_object_and_source_function() {
     compare(
         r#"'use strict';
