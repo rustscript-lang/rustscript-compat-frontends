@@ -454,6 +454,25 @@ true;
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn object_keys_source_function_delete_preserves_snapshot() {
+    compare(
+        r#"function f() { return 11; }
+var initial = Object.keys(f);
+if (initial.length !== 0) throw "initial function keys";
+f.x = 7;
+var saved = Object.keys(f);
+if (saved.length !== 1 || saved[0] !== "x") throw "own function key";
+if (!delete f.x) throw "delete function key";
+var after = Object.keys(f);
+if (after.length !== 0) throw "keys after delete";
+saved.length === 1 && saved[0] === "x";
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn define_property_accessor_functions() {
     compare(
         r#""use strict";
