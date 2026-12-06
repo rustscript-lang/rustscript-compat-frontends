@@ -504,6 +504,44 @@ result === g && Object.getPrototypeOf(g) === p && g.x === 1 && g() === 8;
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn set_prototype_of_rejects_numeric_prototype_without_mutation() {
+    compare(
+        r#"var p = {n: 3};
+var o = {kept: 7};
+Object.setPrototypeOf(o, p);
+var kind = false;
+try {
+    Object.setPrototypeOf(o, 1);
+} catch (err) {
+    kind = err.name === "TypeError" && Object.getPrototypeOf(err) === TypeError.prototype;
+}
+kind && Object.getPrototypeOf(o) === p && o.kept === 7 && o.n === 3;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn set_prototype_of_rejects_missing_prototype_without_mutation() {
+    compare(
+        r#"var p = {n: 3};
+var o = {kept: 7};
+Object.setPrototypeOf(o, p);
+var kind = false;
+try {
+    Object.setPrototypeOf(o);
+} catch (err) {
+    kind = err.name === "TypeError" && Object.getPrototypeOf(err) === TypeError.prototype;
+}
+kind && Object.getPrototypeOf(o) === p && o.kept === 7 && o.n === 3;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn object_prototype_to_string_tags_ordinary_object_and_source_function() {
     compare(
         r#"'use strict';
