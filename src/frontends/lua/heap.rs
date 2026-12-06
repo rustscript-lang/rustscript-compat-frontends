@@ -842,6 +842,17 @@ pub(crate) fn collect_closed_capture(
     outcome
 }
 
+pub(crate) fn collect_shared_capture(
+    host: &mut HostContext,
+    tables: &[TableRef],
+    closures: &[ClosureRef],
+) -> Result<CollectReport, HeapError> {
+    let frame = with_heap(host, |heap| heap.enter_shared_roots(tables, closures))?;
+    let outcome = collect_fresh(host);
+    with_heap(host, |heap| heap.leave_roots(frame))?;
+    outcome
+}
+
 pub(crate) fn scheduler_collect_with_roots(
     host: &mut HostContext,
     tables: &[TableRef],

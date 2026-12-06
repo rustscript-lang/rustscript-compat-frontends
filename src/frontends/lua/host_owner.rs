@@ -6,6 +6,8 @@
 pub(crate) mod closure_capture_gc;
 #[path = "gc_numeric_string.rs"]
 mod gc_numeric_string;
+#[path = "host_owner/shared_upvalue_gc.rs"]
+pub(crate) mod shared_upvalue_gc;
 
 pub(crate) use gc_numeric_string::parse_gc_numeric_string;
 
@@ -45,6 +47,7 @@ impl Collection {
             heap::scheduler_restore_finalizer(&mut vm.host_context());
             if let Some(state) = vm.host_context().scope_state_mut::<RuntimeState>() {
                 state.capture.retire();
+                state.shared_capture.retire();
             }
         }
         outcome
@@ -407,7 +410,34 @@ fn register_adapters(
         registry.register_exact_owned(name, 2, schema, move |_| Box::new(CaptureAdapter(op)))?;
         registry.authorize_registered_builtin_import(name);
     }
+    let private = shared_upvalue_gc::catalog()?;
+    for (site, name) in shared_upvalue_gc::OPERATIONS {
+        let function = private
+            .function(name)
+            .ok_or_else(|| fault("missing shared upvalue schema"))?;
+        let schema = HostImportSchema::from_function(&private, function);
+        let argc = u8::try_from(schema.arity()).map_err(|_| fault("shared host arity"))?;
+        registry.register_exact_owned(name, argc, schema, move |_| {
+            Box::new(shared_upvalue_gc::Adapter(site))
+        })?;
+        registry.authorize_registered_builtin_import(name);
+    }
     Ok(())
+}
+
+fn build_shared_capture_catalog() -> Result<HostApiCatalog, VmError> {
+    let mut builder = HostApiBuilder::new();
+    for (name, params, result) in shared_upvalue_gc::specs() {
+        builder.function(HostFunctionSchema::with_return(
+            name,
+            params
+                .into_iter()
+                .map(|(name, ty)| HostParamSchema::value(name, ty))
+                .collect(),
+            result,
+        ));
+    }
+    builder.build().map_err(|error| fault(error.to_string()))
 }
 
 fn build_capture_catalog() -> Result<HostApiCatalog, VmError> {
@@ -459,6 +489,7 @@ struct RuntimeState {
     finalizer: FinalizerState,
     fresh: Option<FreshSite>,
     capture: closure_capture_gc::State,
+    shared_capture: shared_upvalue_gc::State,
 }
 
 #[derive(Clone, Copy)]
@@ -795,6 +826,7 @@ fn install_runtime(host: &mut HostContext<'_>, collection: Collection) -> Result
         finalizer: FinalizerState::Idle,
         fresh: None,
         capture: closure_capture_gc::State::default(),
+        shared_capture: shared_upvalue_gc::State::default(),
     })
     .map_err(|error| fault(error.to_string()))?;
     Ok(())

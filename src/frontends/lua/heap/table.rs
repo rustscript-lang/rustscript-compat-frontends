@@ -475,6 +475,12 @@ pub struct CollectReport {
     pub live_roots: u32,
 }
 
+pub(crate) struct SharedReplacement {
+    index: u32,
+    cell: UpvalueRef,
+    new: TableRef,
+}
+
 /// Accounting for one top frame removed during a saved published tail.
 ///
 /// Each field is this retirement only. None of them is a scan unit, and none
@@ -2294,7 +2300,7 @@ impl LuaHeap {
         Ok(UpvalueRef::upvalue(self.domain, index, generation))
     }
 
-    fn check_capture_idle(&self) -> Result<(), HeapError> {
+    pub(crate) fn check_capture_idle(&self) -> Result<(), HeapError> {
         self.deny_unbarriered()?;
         if self.has_mark_cleanup() {
             return Err(HeapError::MarkDenied);
@@ -2303,6 +2309,163 @@ impl LuaHeap {
             return Err(HeapError::StaleFrame);
         }
         Ok(())
+    }
+
+    /// All recoverable checks precede allocation. Each of the three fresh
+    /// owners has an empty edge chain and no access to another owner's gap.
+    pub(crate) fn alloc_shared_table_capture(
+        &mut self,
+        table: TableRef,
+    ) -> Result<([ClosureRef; 2], UpvalueRef), HeapError> {
+        self.check_capture_idle()?;
+        self.require_live(table)?;
+        self.check_root_frame(3)?;
+        let grow = 3usize.saturating_sub(self.free_list.len());
+        if self
+            .slots
+            .len()
+            .checked_add(grow)
+            .is_none_or(|n| n > self.limits.nodes as usize)
+        {
+            return Err(HeapError::NodeCapacity);
+        }
+        if grow != 0 && self.limits.max_generation == 0 {
+            return Err(HeapError::GenerationExhausted);
+        }
+        if self.free_list.iter().rev().take(3).any(|&i| {
+            !matches!(
+                self.slots.get(i as usize).map(|s| &s.state),
+                Some(SlotState::Free)
+            )
+        }) {
+            return Err(HeapError::StaleHandle);
+        }
+        if self
+            .occupied_edges
+            .checked_add(3)
+            .is_none_or(|n| n > self.limits.edges)
+        {
+            return Err(HeapError::EdgeCapacity);
+        }
+        let closures =
+            std::array::from_fn(|_| self.alloc_closure().expect("preflight closure slot"));
+        let cell = self.alloc_upvalue().expect("preflight upvalue slot");
+        for closure in closures {
+            self.write_from_open(
+                closure.slot(),
+                EdgeKey::Field(UPVALUE_EDGE),
+                EdgeValue::Upvalue {
+                    slot: cell.slot(),
+                    generation: cell.generation(),
+                },
+            )
+            .expect("preflight closure edge");
+        }
+        self.write_from_open(
+            cell.slot(),
+            EdgeKey::Field(CURRENT_EDGE),
+            EdgeValue::Table {
+                slot: table.slot(),
+                generation: table.generation(),
+            },
+        )
+        .expect("preflight current edge");
+        Ok((closures, cell))
+    }
+
+    pub(crate) fn check_shared_write_window(&self) -> Result<(), HeapError> {
+        self.ensure_sweep_open()?;
+        if self.has_mark_cleanup()
+            || self
+                .mark
+                .as_ref()
+                .is_some_and(|mark| !mark.write_barriers_open())
+        {
+            return Err(HeapError::MarkDenied);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_shared_replacement(
+        &self,
+        cell: UpvalueRef,
+        old: TableRef,
+        new: TableRef,
+    ) -> Result<SharedReplacement, HeapError> {
+        self.check_shared_write_window()?;
+        self.require_upvalue(cell)?;
+        self.require_live(old)?;
+        self.require_live(new)?;
+        let slot = &self.slots[cell.slot() as usize];
+        let index = slot
+            .edge_head
+            .filter(|i| Some(*i) == slot.edge_tail)
+            .ok_or(HeapError::StaleHandle)?;
+        let edge = self.edge_slots[index as usize]
+            .edge
+            .as_ref()
+            .ok_or(HeapError::StaleHandle)?;
+        if edge.key != EdgeKey::Field(CURRENT_EDGE)
+            || !matches!(edge.value, EdgeValue::Table { slot, generation }
+                if (slot, generation) == (old.slot(), old.generation()))
+        {
+            return Err(HeapError::StaleHandle);
+        }
+        Ok(SharedReplacement { index, cell, new })
+    }
+
+    /// Core's synchronous local store cannot change the prepared edge. Both
+    /// values are strong table references with identical edge accounting.
+    pub(crate) fn apply_shared_replacement(&mut self, prepared: SharedReplacement, barrier: bool) {
+        let SharedReplacement { index, cell, new } = prepared;
+        self.edge_slots[index as usize]
+            .edge
+            .as_mut()
+            .expect("prepared current edge")
+            .value = EdgeValue::Table {
+            slot: new.slot(),
+            generation: new.generation(),
+        };
+        if barrier {
+            self.barrier_strong_closed_cell(
+                cell.slot(),
+                cell.generation(),
+                new.slot(),
+                new.generation(),
+                mark::ClosedCellTarget::Table,
+            );
+        }
+    }
+
+    pub(super) fn enter_shared_roots(
+        &mut self,
+        tables: &[TableRef],
+        closures: &[ClosureRef],
+    ) -> Result<RootFrameId, HeapError> {
+        self.check_capture_idle()?;
+        for &table in tables {
+            self.require_live(table)?;
+        }
+        for &closure in closures {
+            self.require_closure(closure)?;
+        }
+        let width = u32::try_from(tables.len().saturating_add(closures.len()))
+            .map_err(|_| HeapError::RootCapacity)?;
+        let frame = self.enter_roots(width)?;
+        let write = (|| {
+            for (i, &table) in tables.iter().enumerate() {
+                self.write_root(frame, i as u32, table)?;
+            }
+            for (i, &closure) in closures.iter().enumerate() {
+                self.write_closure_root(frame, (tables.len() + i) as u32, closure)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = write {
+            self.leave_roots(frame)?;
+            return Err(err);
+        }
+        Ok(frame)
     }
 
     /// Publish neither node until both strong edges can be installed without

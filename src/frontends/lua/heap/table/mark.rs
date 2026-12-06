@@ -341,7 +341,7 @@ impl MarkState {
     /// The write hooks stay active through the late-mode sub-phase: a guest
     /// can write between any two pulses, and a late parse is still inside the
     /// roots/gray window rather than a new mark.
-    fn write_barriers_open(&self) -> bool {
+    pub(super) fn write_barriers_open(&self) -> bool {
         matches!(
             self.phase,
             MarkPhase::Roots | MarkPhase::Gray | MarkPhase::ModeLate

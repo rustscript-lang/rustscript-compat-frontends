@@ -24,6 +24,8 @@ pub(super) mod closure_capture_gc;
 mod number_read;
 #[path = "plan/pack.rs"]
 mod pack;
+#[path = "plan/shared_upvalue_gc.rs"]
+pub(super) mod shared_upvalue_gc;
 pub(super) use pack::extra_instructions as pack_extra_instructions;
 #[path = "plan/fixed_module.rs"]
 pub(super) mod fixed_module;
@@ -1473,6 +1475,7 @@ pub enum HostOrigin {
     RunningCallAllocation,
     RunningCallControl,
     ClosureQualification,
+    SharedUpvalueQualification,
     Source(SiteId),
     StringLength,
     TableLength,
@@ -2324,6 +2327,7 @@ pub struct PlannedUnit {
 #[derive(Debug)]
 pub(super) enum CallablePlan {
     ClosureQualification(Box<closure_capture_gc::Witness>),
+    SharedUpvalueQualification(Box<shared_upvalue_gc::Witness>),
     FloatProducer(producer::Producer),
     UserdataBool(userdata_callable::UserdataCallable, HostCallId),
     UserdataCompletion(
@@ -2482,6 +2486,9 @@ pub(super) fn seal_source(
     }
     if running_call_gc::has_shape(&unit) {
         return running_call_gc::seal(&unit, catalog, profile);
+    }
+    if let Some(witness) = shared_upvalue_gc::derive(&unit) {
+        return shared_upvalue_gc::seal(&unit, catalog, profile, witness);
     }
     if producer::has_producer_shape(&unit) {
         return producer::seal(&unit, catalog, profile);
@@ -8442,6 +8449,7 @@ fn validate_sites_and_calls(
             HostOrigin::RunningCallAllocation
             | HostOrigin::RunningCallControl
             | HostOrigin::ClosureQualification
+            | HostOrigin::SharedUpvalueQualification
             | HostOrigin::Source(_) => None,
         };
         if let Some(target) = expected
@@ -8459,6 +8467,9 @@ fn validate_sites_and_calls(
     mark_block_calls(unit, draft, &draft.chunk, &mut referenced)?;
     match callable {
         Some(CallablePlan::ClosureQualification(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::SharedUpvalueQualification(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::FloatProducer(plan)) => {

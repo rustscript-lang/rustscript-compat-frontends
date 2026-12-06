@@ -79,6 +79,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
     emitter.emit_block(plan.chunk())?;
     match plan.callable() {
         Some(CallablePlan::ClosureQualification(plan)) => emitter.emit_closure_qualification(plan),
+        Some(CallablePlan::SharedUpvalueQualification(plan)) => emitter.emit_shared_upvalue(plan),
         Some(CallablePlan::FloatProducer(plan)) => emitter.emit_producer(plan),
         Some(CallablePlan::UserdataBool(plan, finish)) => {
             emitter.emit_userdata_callable(plan, UserdataExit::Bool(*finish))
@@ -154,6 +155,180 @@ fn assignment_lookup(
 }
 
 impl<'a> Emitter<'a> {
+    fn emit_shared_upvalue(
+        mut self,
+        witness: &super::plan::shared_upvalue_gc::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|err| EmitError::Builder(err.message))
+        };
+        let keep = local("$keep")?;
+        let observed = local("$observed")?;
+        let held = local("$held")?;
+        let get = local("$get")?;
+        let set = local("$set")?;
+        let k = local("$keep_arg")?;
+        let get_cap = local("$get_capture")?;
+        let incoming = local("$replacement_arg")?;
+        let set_cap = local("$set_capture")?;
+        let old = local("$sampled_old")?;
+        let junk = local("$junk")?;
+        let orphan = local("$orphan")?;
+        let next = local("$next")?;
+        let result = local("$result")?;
+        let control = local("$control")?;
+        // Core expression statements leave their results on the operand
+        // stack; only the final scalar belongs there at root return.
+        let issued = local("$issued")?;
+        let pair_count = local("$pair_count")?;
+        let written = local("$written")?;
+        let closed_count = local("$closed_count")?;
+        let active_count = local("$active_count")?;
+        let retired_count = local("$retired_count")?;
+        let line = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let table = || TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let callable = |result| TypeSchema::Callable {
+            params: vec![table()],
+            result: Box::new(result),
+        };
+        let v = Expr::Var;
+        let n = Expr::Float;
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let put = |slot, value| vec![v(slot), n(1.0), n(value)];
+        let edge = |slot| vec![v(slot), Expr::String("self".into()), v(slot)];
+        let assign = |index, expr, line| Stmt::Assign {
+            index,
+            expr,
+            line,
+            kind: AssignmentKind::Set,
+        };
+        let drop = |index, line| Stmt::Drop { index, line };
+        let closure = |param, cap, body| {
+            Expr::Closure(vm::compiler::ir::ClosureExpr {
+                param_slots: vec![param],
+                capture_copies: vec![(held, cap)],
+                body: Box::new(body),
+            })
+        };
+        let getter = closure(
+            k,
+            get_cap,
+            Expr::Block {
+                stmts: vec![
+                    bind(junk, Some(table()), host(5, vec![])?, line[26]),
+                    assign(junk, host(6, edge(junk))?, line[27]),
+                    drop(junk, line[27]),
+                    bind(
+                        active_count,
+                        Some(TypeSchema::Float),
+                        host(7, vec![v(get_cap), v(k)])?,
+                        line[28],
+                    ),
+                ],
+                expr: Box::new(Expr::Borrow(Box::new(v(get_cap)))),
+            },
+        );
+        let setter = closure(
+            incoming,
+            set_cap,
+            Expr::Block {
+                stmts: vec![bind(
+                    old,
+                    Some(table()),
+                    Expr::BorrowMut(Box::new(v(set_cap))),
+                    line[29],
+                )],
+                expr: Box::new(host(8, vec![v(old), v(incoming)])?),
+            },
+        );
+        let root = vec![
+            bind(keep, Some(table()), host(0, vec![])?, line[0]),
+            assign(keep, host(1, put(keep, 7.0))?, line[1]),
+            bind(observed, Some(TypeSchema::Float), n(0.0), line[2]),
+            bind(held, Some(table()), host(2, vec![])?, line[3]),
+            assign(held, host(3, put(held, 11.0))?, line[4]),
+            assign(held, host(4, edge(held))?, line[5]),
+            bind(get, Some(callable(table())), getter, line[6]),
+            bind(set, Some(callable(TypeSchema::Null)), setter, line[7]),
+            bind(
+                issued,
+                Some(TypeSchema::Null),
+                Expr::Block {
+                    stmts: vec![],
+                    expr: Box::new(host(9, vec![v(get), v(set), Expr::MoveVar(held), v(keep)])?),
+                },
+                line[8],
+            ),
+            bind(orphan, Some(table()), host(10, vec![])?, line[9]),
+            assign(orphan, host(11, edge(orphan))?, line[10]),
+            drop(orphan, line[11]),
+            bind(
+                pair_count,
+                Some(TypeSchema::Float),
+                host(12, vec![v(keep), v(get), v(set)])?,
+                line[12],
+            ),
+            bind(next, Some(table()), host(13, vec![])?, line[13]),
+            assign(next, host(14, put(next, 35.0))?, line[14]),
+            assign(next, host(15, edge(next))?, line[15]),
+            bind(
+                written,
+                Some(TypeSchema::Null),
+                Expr::LocalCall(set, vec![], vec![v(next)], None),
+                line[16],
+            ),
+            drop(next, line[17]),
+            drop(set, line[18]),
+            bind(
+                closed_count,
+                Some(TypeSchema::Float),
+                host(16, vec![v(keep), v(get)])?,
+                line[19],
+            ),
+            bind(
+                result,
+                Some(table()),
+                Expr::LocalCall(
+                    get,
+                    vec![],
+                    vec![Expr::Block {
+                        stmts: vec![drop(get, line[20])],
+                        expr: Box::new(v(keep)),
+                    }],
+                    None,
+                ),
+                line[20],
+            ),
+            assign(observed, host(17, vec![v(result), n(1.0)])?, line[21]),
+            drop(result, line[22]),
+            bind(
+                retired_count,
+                Some(TypeSchema::Float),
+                host(18, vec![v(keep)])?,
+                line[23],
+            ),
+            bind(
+                control,
+                Some(TypeSchema::Float),
+                host(19, vec![v(keep), n(1.0)])?,
+                line[24],
+            ),
+            Stmt::Expr {
+                expr: Expr::Add(Box::new(v(observed)), Box::new(v(control))),
+                line: line[25],
+            },
+        ];
+        self.instructions += root.len() as u32 + 4 + 1 + 1; // Getter, setter, and argument block statements.
+        self.stmts.extend(root);
+        self.finish()
+    }
+
     fn emit_closure_qualification(
         mut self,
         witness: &super::plan::closure_capture_gc::Witness,

@@ -32,5 +32,6 @@ mod closure_capture_gc;
 mod parallel_assignment_gc;
 mod production;
 mod running_call_gc;
+mod shared_upvalue_gc;
 
 include!("tests.rs");
