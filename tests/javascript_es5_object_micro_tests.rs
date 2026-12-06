@@ -496,6 +496,77 @@ saved.length === 1 && saved[0] === "x";
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn object_keys_missing_and_null_throw_type_error() {
+    compare(
+        r#"var result = 0;
+try {
+    Object.keys();
+} catch (missingError) {
+    if (missingError.name === "TypeError") result = result + 1;
+}
+try {
+    Object.keys(null);
+} catch (nullError) {
+    if (nullError.name === "TypeError") result = result + 2;
+}
+result === 3;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn object_keys_undefined_and_boolean_throw_type_error() {
+    compare(
+        r#"var result = 0;
+try {
+    Object.keys(undefined);
+} catch (undefinedError) {
+    if (undefinedError.name === "TypeError") result = result + 1;
+}
+try {
+    Object.keys(true);
+} catch (booleanError) {
+    if (booleanError.name === "TypeError") result = result + 2;
+}
+result === 3;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
+fn object_keys_string_number_and_throwing_argument() {
+    compare(
+        r#"var result = 0;
+function boom() {
+    throw 7;
+}
+try {
+    Object.keys('ab');
+} catch (stringError) {
+    if (stringError.name === "TypeError") result = result + 1;
+}
+try {
+    Object.keys(5);
+} catch (numberError) {
+    if (numberError.name === "TypeError") result = result + 2;
+}
+try {
+    Object.keys(boom());
+} catch (argumentError) {
+    if (argumentError === 7) result = result + 4;
+}
+result === 7;
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn define_property_accessor_functions() {
     compare(
         r#""use strict";
