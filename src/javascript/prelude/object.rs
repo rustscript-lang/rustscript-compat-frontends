@@ -11840,6 +11840,11 @@ fn append_json_parse(
     // phase header after the epilogue.
     let item_done = e.boolean()?;
     let phase_restart = e.boolean()?;
+    // Invariant: the top-level item body contains only Break, IfElse, and
+    // While/For containers that can own or carry a Break, plus leaf statements
+    // that cannot contain one. Every variant is classified explicitly, so a
+    // new statement form fails to compile instead of silently keeping the
+    // fused loop as its Break target.
     fn retarget_item_breaks(stmts: Vec<S>, done: u16) -> Vec<S> {
         let mut out = Vec::with_capacity(stmts.len());
         for stmt in stmts {
@@ -11860,8 +11865,19 @@ fn append_json_parse(
                     line,
                 }),
                 // While and For breaks belong to the inner scanner. The item
-                // body has no Block or Switch.
-                other => out.push(other),
+                // body has no Block or Switch, so the whole subtree is kept
+                // verbatim and never recursed into.
+                loop_stmt @ (S::While { .. } | S::For { .. }) => out.push(loop_stmt),
+                // Statements that cannot contain a nested Break keep their
+                // original form.
+                S::Noop { .. }
+                | S::Let { .. }
+                | S::Assign { .. }
+                | S::ClosureLet { .. }
+                | S::FuncDecl { .. }
+                | S::Expr { .. }
+                | S::Continue { .. }
+                | S::Drop { .. } => out.push(stmt),
             }
         }
         out
