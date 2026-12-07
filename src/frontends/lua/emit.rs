@@ -84,6 +84,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
+        Some(CallablePlan::DetachedInnerCapture(plan)) => emitter.emit_detached_inner_capture(plan),
         Some(CallablePlan::FloatProducer(plan)) => emitter.emit_producer(plan),
         Some(CallablePlan::UserdataBool(plan, finish)) => {
             emitter.emit_userdata_callable(plan, UserdataExit::Bool(*finish))
@@ -359,6 +360,119 @@ impl<'a> Emitter<'a> {
             },
         ];
         self.instructions += stmts.len() as u32 + 3;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    fn emit_detached_inner_capture(
+        mut self,
+        witness: &super::plan::nested_table_field_chain::detached_inner_capture::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|err| EmitError::Builder(err.message))
+        };
+        let receiver = local("$outer")?;
+        let captured = local("$inner")?;
+        let f = local("$f")?;
+        let child_capture = local("$capture")?;
+        let orphan = local("$orphan")?;
+        // Reuse one explicit discard local. Eight logical slots keep the
+        // pinned Core allocator from coalescing the graph carrier slots.
+        let discard = local("$discard")?;
+        let callee = local("$callee")?;
+        let answer = local("$answer")?;
+        let l = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let table = || TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let callable = || TypeSchema::Callable {
+            params: vec![],
+            result: Box::new(TypeSchema::Float),
+        };
+        let v = Expr::Var;
+        let n = Expr::Float;
+        let outer_key = || Expr::String("inner".into());
+        let inner_key = || Expr::String("run".into());
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let assign = |index, expr, line| Stmt::Assign {
+            index,
+            expr,
+            line,
+            kind: AssignmentKind::Set,
+        };
+        let clear = |index, line| Stmt::Drop { index, line };
+        let stmts = vec![
+            bind(receiver, Some(table()), host(0, vec![])?, l[0]),
+            bind(captured, Some(table()), host(1, vec![])?, l[1]),
+            assign(captured, host(2, vec![v(captured), n(1.0), n(42.0)])?, l[2]),
+            bind(
+                f,
+                Some(callable()),
+                Expr::Closure(vm::compiler::ir::ClosureExpr {
+                    param_slots: vec![],
+                    capture_copies: vec![(captured, child_capture)],
+                    body: Box::new(host(3, vec![v(child_capture), n(1.0)])?),
+                }),
+                l[3],
+            ),
+            bind(
+                discard,
+                None,
+                host(
+                    4,
+                    vec![v(receiver), outer_key(), v(captured), inner_key(), v(f)],
+                )?,
+                l[6],
+            ),
+            bind(orphan, Some(table()), host(5, vec![])?, l[8]),
+            assign(
+                orphan,
+                host(6, vec![v(orphan), Expr::String("self".into()), v(orphan)])?,
+                l[9],
+            ),
+            bind(
+                callee,
+                Some(callable()),
+                host(7, vec![v(receiver), outer_key(), inner_key()])?,
+                l[11],
+            ),
+            assign(
+                receiver,
+                host(8, vec![v(receiver), outer_key(), Expr::Null])?,
+                l[12],
+            ),
+            bind(
+                discard,
+                None,
+                Expr::Block {
+                    stmts: vec![
+                        clear(f, l[7]),
+                        clear(captured, l[7]),
+                        clear(orphan, l[10]),
+                        clear(receiver, l[13]),
+                    ],
+                    expr: Box::new(host(9, vec![v(callee)])?),
+                },
+                l[14],
+            ),
+            bind(
+                answer,
+                Some(TypeSchema::Float),
+                Expr::LocalCall(callee, vec![], vec![], None),
+                l[15],
+            ),
+            clear(callee, l[16]),
+            bind(discard, None, host(10, vec![])?, l[17]),
+            Stmt::Expr {
+                expr: v(answer),
+                line: l[18],
+            },
+        ];
+        self.instructions += stmts.len() as u32 + 4;
         self.stmts.extend(stmts);
         self.finish()
     }

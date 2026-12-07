@@ -1216,3 +1216,6 @@ fn install_and_both_collections_refuse_non_idle_phases() {
         }
     }
 }
+
+#[path = "detached_inner_capture.rs"]
+mod detached_inner_capture;

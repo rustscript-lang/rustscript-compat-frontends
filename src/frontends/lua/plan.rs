@@ -1482,6 +1482,7 @@ pub enum HostOrigin {
     SharedUpvalueQualification,
     TableFieldCallable,
     NestedTableFieldChain,
+    DetachedInnerCapture,
     Source(SiteId),
     StringLength,
     TableLength,
@@ -2336,6 +2337,7 @@ pub(super) enum CallablePlan {
     SharedUpvalueQualification(Box<shared_upvalue_gc::Witness>),
     TableFieldCallable(Box<table_field_callable::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
+    DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     FloatProducer(producer::Producer),
     UserdataBool(userdata_callable::UserdataCallable, HostCallId),
     UserdataCompletion(
@@ -2429,6 +2431,11 @@ pub(super) fn seal_source(
     }
     if let Some(witness) = nested_table_field_chain::derive(&unit) {
         return nested_table_field_chain::seal(&unit, catalog, profile, witness);
+    }
+    if let Some(witness) = nested_table_field_chain::detached_inner_capture::derive(&unit) {
+        return nested_table_field_chain::detached_inner_capture::seal(
+            &unit, catalog, profile, witness,
+        );
     }
     if userdata_callable::has_metatable_root_shape(&unit) {
         return userdata_callable::seal_metatable_root(&unit, catalog, profile);
@@ -8466,6 +8473,7 @@ fn validate_sites_and_calls(
             | HostOrigin::SharedUpvalueQualification
             | HostOrigin::TableFieldCallable
             | HostOrigin::NestedTableFieldChain
+            | HostOrigin::DetachedInnerCapture
             | HostOrigin::Source(_) => None,
         };
         if let Some(target) = expected
@@ -8492,6 +8500,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::DetachedInnerCapture(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::FloatProducer(plan)) => {

@@ -590,3 +590,6 @@ fn verify_lookup(
     )?;
     Ok(found)
 }
+
+#[path = "detached_inner_capture.rs"]
+pub(crate) mod detached_inner_capture;

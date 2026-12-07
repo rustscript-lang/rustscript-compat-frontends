@@ -362,3 +362,6 @@ pub(super) fn seal(
         _seal: Seal,
     })
 }
+
+#[path = "detached_inner_capture.rs"]
+pub(in super::super) mod detached_inner_capture;
