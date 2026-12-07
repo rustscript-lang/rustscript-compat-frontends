@@ -11835,6 +11835,37 @@ fn append_json_parse(
         vec![],
         l,
     ));
+    // Both array lanes share these flags. The lanes do not nest, so one pair
+    // is enough. Item-level breaks set item_done; phase_restart reruns the
+    // phase header after the epilogue.
+    let item_done = e.boolean()?;
+    let phase_restart = e.boolean()?;
+    fn retarget_item_breaks(stmts: Vec<S>, done: u16) -> Vec<S> {
+        let mut out = Vec::with_capacity(stmts.len());
+        for stmt in stmts {
+            match stmt {
+                S::Break { line } => {
+                    out.push(assign(done, E::Bool(true), line));
+                    out.push(S::Continue { line });
+                }
+                S::IfElse {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    line,
+                } => out.push(S::IfElse {
+                    condition,
+                    then_branch: retarget_item_breaks(then_branch, done),
+                    else_branch: retarget_item_breaks(else_branch, done),
+                    line,
+                }),
+                // While and For breaks belong to the inner scanner. The item
+                // body has no Block or Switch.
+                other => out.push(other),
+            }
+        }
+        out
+    }
     let array_token = |e: &Emit<'_, '_>, mut items: Vec<S>, patch_error: Vec<S>| {
         items.extend([
             branch(
@@ -11877,26 +11908,30 @@ fn append_json_parse(
             skip_space(&e, item_start),
             load_unit(&e, item_start),
         ]);
-        // The item loop is entered only after the special empty-array check.
-        let item_loop = S::While {
-            condition: E::Bool(true),
-            body: items,
-            line: l,
-        };
-        let mut array_pass = vec![
+        // One loop covers the phase header, the item scan, and the epilogue.
+        // An item-level break must not skip the epilogue, so it sets item_done
+        // and continues. The empty-array check still skips the item body.
+        let items = retarget_item_breaks(items, item_done);
+        let phase_header = vec![
+            assign(phase_restart, E::Bool(false), l),
+            assign(item_done, E::Bool(false), l),
             assign(item_start, var(array_start), l),
             assign(index, int(0), l),
             skip_space(&e, item_start),
             load_unit(&e, item_start),
             branch(
                 is_unit(b']'),
-                vec![assign(item_start, add(var(item_start), int(1)), l)],
-                vec![item_loop],
+                vec![
+                    assign(item_start, add(var(item_start), int(1)), l),
+                    assign(item_done, E::Bool(true), l),
+                ],
+                vec![],
                 l,
             ),
+            S::Continue { line: l },
         ];
-        array_pass.extend(patch_error);
-        array_pass.push(branch(
+        let mut epilogue = patch_error;
+        epilogue.push(branch(
             validate.clone(),
             vec![
                 branch(
@@ -11930,7 +11965,7 @@ fn append_json_parse(
             )],
             l,
         ));
-        array_pass.push(branch(
+        epilogue.push(branch(
             validate.clone(),
             reserve.clone(),
             vec![branch(
@@ -11958,15 +11993,22 @@ fn append_json_parse(
             )],
             l,
         ));
-        array_pass.push(assign(phase, add(var(phase), int(1)), l));
+        epilogue.push(assign(phase, add(var(phase), int(1)), l));
+        epilogue.push(assign(phase_restart, E::Bool(true), l));
+        epilogue.push(S::Continue { line: l });
         vec![
             assign(member_scalar, E::Bool(false), l),
             assign(phase, int(0), l),
             assign(has_strings, E::Bool(false), l),
             assign(parse_state, int(JSON_DECIMAL_ACCEPTED), l),
+            assign(item_done, E::Bool(false), l),
+            assign(phase_restart, E::Bool(true), l),
             S::While {
                 condition: E::Bool(true),
-                body: array_pass,
+                body: vec![
+                    branch(var(phase_restart), phase_header, vec![], l),
+                    branch(var(item_done), epilogue, items, l),
+                ],
                 line: l,
             },
         ]
