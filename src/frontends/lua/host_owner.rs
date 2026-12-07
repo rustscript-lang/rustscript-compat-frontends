@@ -9,6 +9,8 @@ mod gc_numeric_string;
 #[path = "host_owner/nested_table_field_chain.rs"]
 pub(crate) mod nested_table_field_chain;
 use nested_table_field_chain::detached_inner_capture;
+#[path = "host_owner/mutable_number_upvalue.rs"]
+pub(crate) mod mutable_number_upvalue;
 #[path = "host_owner/shared_upvalue_gc.rs"]
 pub(crate) mod shared_upvalue_gc;
 #[path = "host_owner/table_field_callable.rs"]
@@ -56,6 +58,7 @@ impl Collection {
                 state.table_field.retire();
                 state.nested_table_chain.retire();
                 state.detached_inner_capture.retire();
+                state.mutable_number_upvalue.retire();
             }
         }
         outcome
@@ -177,6 +180,21 @@ fn build_nested_table_chain_catalog() -> Result<HostApiCatalog, VmError> {
 fn build_detached_inner_capture_catalog() -> Result<HostApiCatalog, VmError> {
     let mut builder = HostApiBuilder::new();
     for (name, params, result) in detached_inner_capture::specs() {
+        builder.function(HostFunctionSchema::with_return(
+            name,
+            params
+                .into_iter()
+                .map(|(name, ty)| HostParamSchema::value(name, ty))
+                .collect(),
+            result,
+        ));
+    }
+    builder.build().map_err(|error| fault(error.to_string()))
+}
+
+fn build_mutable_number_upvalue_catalog() -> Result<HostApiCatalog, VmError> {
+    let mut builder = HostApiBuilder::new();
+    for (name, params, result) in mutable_number_upvalue::specs() {
         builder.function(HostFunctionSchema::with_return(
             name,
             params
@@ -515,6 +533,19 @@ fn register_adapters(
         })?;
         registry.authorize_registered_builtin_import(name);
     }
+    let private = mutable_number_upvalue::catalog()?;
+    for (site, name) in mutable_number_upvalue::OPERATIONS {
+        let function = private
+            .function(name)
+            .ok_or_else(|| fault("missing mutable number upvalue schema"))?;
+        let schema = HostImportSchema::from_function(&private, function);
+        let argc =
+            u8::try_from(schema.arity()).map_err(|_| fault("mutable number upvalue host arity"))?;
+        registry.register_exact_owned(name, argc, schema, move |_| {
+            Box::new(mutable_number_upvalue::Adapter(site))
+        })?;
+        registry.authorize_registered_builtin_import(name);
+    }
     Ok(())
 }
 
@@ -586,6 +617,7 @@ struct RuntimeState {
     table_field: table_field_callable::State,
     nested_table_chain: nested_table_field_chain::State,
     detached_inner_capture: detached_inner_capture::State,
+    mutable_number_upvalue: mutable_number_upvalue::State,
 }
 
 #[derive(Clone, Copy)]
@@ -926,6 +958,7 @@ fn install_runtime(host: &mut HostContext<'_>, collection: Collection) -> Result
         table_field: table_field_callable::State::default(),
         nested_table_chain: nested_table_field_chain::State::default(),
         detached_inner_capture: detached_inner_capture::State::default(),
+        mutable_number_upvalue: mutable_number_upvalue::State::default(),
     })
     .map_err(|error| fault(error.to_string()))?;
     Ok(())

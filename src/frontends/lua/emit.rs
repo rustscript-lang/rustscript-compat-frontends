@@ -85,6 +85,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
             emitter.emit_nested_table_field_chain(plan)
         }
         Some(CallablePlan::DetachedInnerCapture(plan)) => emitter.emit_detached_inner_capture(plan),
+        Some(CallablePlan::MutableNumberUpvalue(plan)) => emitter.emit_mutable_number_upvalue(plan),
         Some(CallablePlan::FloatProducer(plan)) => emitter.emit_producer(plan),
         Some(CallablePlan::UserdataBool(plan, finish)) => {
             emitter.emit_userdata_callable(plan, UserdataExit::Bool(*finish))
@@ -360,6 +361,99 @@ impl<'a> Emitter<'a> {
             },
         ];
         self.instructions += stmts.len() as u32 + 3;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    fn emit_mutable_number_upvalue(
+        mut self,
+        witness: &super::plan::mutable_number_upvalue::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|e| EmitError::Builder(e.message))
+        };
+        let n = local("$n")?;
+        let f = local("$f")?;
+        let a = local("$a")?;
+        let b = local("$b")?;
+        let discard = local("$discard")?;
+        let capture = local("$capture")?;
+        let sample = local("$sample")?;
+        let child_discard = local("$child_discard")?;
+        let [
+            init,
+            function,
+            write,
+            _read,
+            first,
+            g1,
+            second,
+            clear,
+            g2,
+            result,
+        ] = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?
+            .try_into()
+            .expect("ten sealed spans");
+        let v = Expr::Var;
+        let plus = |x, y| Expr::Add(Box::new(x), Box::new(y));
+        let float = Some(TypeSchema::Float);
+        let callable = TypeSchema::Callable {
+            params: vec![],
+            result: Box::new(TypeSchema::Float),
+        };
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let child = Expr::Block {
+            stmts: vec![
+                bind(
+                    sample,
+                    float.clone(),
+                    Expr::BorrowMut(Box::new(v(capture))),
+                    write,
+                ),
+                bind(
+                    child_discard,
+                    Some(TypeSchema::Null),
+                    host(0, vec![v(sample), plus(v(sample), Expr::Float(1.0))])?,
+                    write,
+                ),
+            ],
+            expr: Box::new(host(1, vec![v(capture)])?),
+        };
+        let closure = Expr::Closure(vm::compiler::ir::ClosureExpr {
+            param_slots: vec![],
+            capture_copies: vec![(n, capture)],
+            body: Box::new(child),
+        });
+        let invoke = || Expr::LocalCall(f, vec![], vec![], None);
+        let stmts = vec![
+            bind(n, float.clone(), Expr::Float(1.0), init),
+            bind(f, Some(callable), closure, function),
+            bind(
+                discard,
+                Some(TypeSchema::Null),
+                host(2, vec![v(f), Expr::MoveVar(n)])?,
+                function,
+            ),
+            bind(a, float.clone(), invoke(), first),
+            bind(discard, float.clone(), host(3, vec![v(f)])?, g1),
+            bind(b, float.clone(), invoke(), second),
+            Stmt::Drop {
+                index: f,
+                line: clear,
+            },
+            bind(discard, float, host(4, vec![])?, g2),
+            Stmt::Expr {
+                expr: plus(v(a), v(b)),
+                line: result,
+            },
+        ];
+        self.instructions += stmts.len() as u32 + 2;
         self.stmts.extend(stmts);
         self.finish()
     }

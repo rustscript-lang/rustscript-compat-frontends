@@ -20,6 +20,8 @@ use super::{ast, lexer, resolve};
 pub(super) mod allocation_safepoint;
 #[path = "plan/closure_capture_gc.rs"]
 pub(super) mod closure_capture_gc;
+#[path = "plan/mutable_number_upvalue.rs"]
+pub(super) mod mutable_number_upvalue;
 #[path = "plan/nested_table_field_chain.rs"]
 pub(super) mod nested_table_field_chain;
 #[path = "plan/number_read.rs"]
@@ -1483,6 +1485,7 @@ pub enum HostOrigin {
     TableFieldCallable,
     NestedTableFieldChain,
     DetachedInnerCapture,
+    MutableNumberUpvalue,
     Source(SiteId),
     StringLength,
     TableLength,
@@ -2338,6 +2341,7 @@ pub(super) enum CallablePlan {
     TableFieldCallable(Box<table_field_callable::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
+    MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
     FloatProducer(producer::Producer),
     UserdataBool(userdata_callable::UserdataCallable, HostCallId),
     UserdataCompletion(
@@ -2532,6 +2536,9 @@ pub(super) fn seal_source(
     }
     if closure_capture_gc::has_shape(&unit) {
         return closure_capture_gc::seal(&unit, catalog, profile);
+    }
+    if let Some(witness) = mutable_number_upvalue::derive(&unit) {
+        return mutable_number_upvalue::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -8474,6 +8481,7 @@ fn validate_sites_and_calls(
             | HostOrigin::TableFieldCallable
             | HostOrigin::NestedTableFieldChain
             | HostOrigin::DetachedInnerCapture
+            | HostOrigin::MutableNumberUpvalue
             | HostOrigin::Source(_) => None,
         };
         if let Some(target) = expected
@@ -8503,6 +8511,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::DetachedInnerCapture(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::MutableNumberUpvalue(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::FloatProducer(plan)) => {

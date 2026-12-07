@@ -475,6 +475,11 @@ pub struct CollectReport {
     pub live_roots: u32,
 }
 
+pub(crate) struct PreparedNumberCaptureWrite {
+    index: u32,
+    cell: UpvalueRef,
+}
+
 pub(crate) struct SharedReplacement {
     index: u32,
     cell: UpvalueRef,
@@ -2317,6 +2322,108 @@ impl LuaHeap {
             return Err(HeapError::SweepDenied);
         }
         Ok(())
+    }
+
+    pub(crate) fn alloc_closed_number_capture(
+        &mut self,
+        callable: Arc<CallableValue>,
+        initial: f64,
+    ) -> Result<(ClosureRef, UpvalueRef), HeapError> {
+        self.check_table_field_idle()?;
+        let grow = 2usize.saturating_sub(self.free_list.len());
+        if self
+            .slots
+            .len()
+            .checked_add(grow)
+            .is_none_or(|n| n > self.limits.nodes as usize)
+        {
+            return Err(HeapError::NodeCapacity);
+        }
+        if grow != 0 && self.limits.max_generation == 0 {
+            return Err(HeapError::GenerationExhausted);
+        }
+        let mut free = self.free_list.iter().rev();
+        let first = free.next();
+        let second = free.next();
+        if (first.is_some() && first == second)
+            || first.into_iter().chain(second).any(|&index| {
+                !self.slots.get(index as usize).is_some_and(|slot| {
+                    matches!(slot.state, SlotState::Free)
+                        && slot.generation != 0
+                        && slot.generation <= self.limits.max_generation
+                })
+            })
+        {
+            return Err(HeapError::StaleHandle);
+        }
+        // Occupied includes cursor gaps; publication must not reclaim them.
+        if self
+            .occupied_edges
+            .checked_add(2)
+            .is_none_or(|n| n > self.limits.edges)
+        {
+            return Err(HeapError::EdgeCapacity);
+        }
+        let closure = self.alloc_closure().expect("preflight closure slot");
+        let cell = self.alloc_upvalue().expect("preflight upvalue slot");
+        self.slots[closure.slot() as usize].carrier = Some(SlotCarrier::Callable(callable));
+        self.insert_edge_with_room(
+            closure.slot(),
+            EdgeKey::Field(UPVALUE_EDGE),
+            EdgeValue::Upvalue {
+                slot: cell.slot(),
+                generation: cell.generation(),
+            },
+        );
+        self.insert_edge_with_room(
+            cell.slot(),
+            EdgeKey::Field(CURRENT_EDGE),
+            EdgeValue::Scalar(Value::Float(initial)),
+        );
+        Ok((closure, cell))
+    }
+
+    pub(crate) fn prepare_number_capture_write(
+        &self,
+        closure: ClosureRef,
+        cell: UpvalueRef,
+        expected: f64,
+    ) -> Result<PreparedNumberCaptureWrite, HeapError> {
+        if self.upvalue_of(closure)? != cell {
+            return Err(HeapError::StaleHandle);
+        }
+        self.check_table_field_idle()?;
+        let slot = &self.slots[cell.slot() as usize];
+        let index = slot
+            .edge_head
+            .filter(|i| Some(*i) == slot.edge_tail)
+            .ok_or(HeapError::StaleHandle)?;
+        let edge = self.edge_slots[index as usize]
+            .edge
+            .as_ref()
+            .ok_or(HeapError::StaleHandle)?;
+        if edge.key != EdgeKey::Field(CURRENT_EDGE) {
+            return Err(HeapError::StaleHandle);
+        }
+        let EdgeValue::Scalar(Value::Float(old)) = edge.value else {
+            return Err(HeapError::WrongKind);
+        };
+        if old.to_bits() != expected.to_bits() {
+            return Err(HeapError::StaleHandle);
+        }
+        Ok(PreparedNumberCaptureWrite { index, cell })
+    }
+
+    pub(crate) fn apply_number_capture_write(
+        &mut self,
+        prepared: PreparedNumberCaptureWrite,
+        value: f64,
+    ) {
+        self.replace_edge_value(
+            prepared.cell.slot(),
+            prepared.index,
+            EdgeValue::Scalar(Value::Float(value)),
+        );
     }
 
     pub(crate) fn install_table_field_callable(
