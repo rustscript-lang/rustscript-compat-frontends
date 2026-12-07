@@ -1,0 +1,1188 @@
+//! Source seal for weak-value table entry cleanup with a strong-owner control.
+//!
+//! The admitted closed chunk shape is:
+//!
+//! ```lua
+//! local weak = {}
+//! local mode = {}
+//! local strong = {}
+//! mode.__mode = "v"
+//! setmetatable(weak, mode)
+//! do
+//!     local orphan = {}
+//!     orphan.self = orphan
+//!     weak[1] = orphan
+//!     local held = {}
+//!     held.self = held
+//!     strong[1] = held
+//! end
+//! collectgarbage("collect")
+//! return rawget(weak, 1) == nil and rawget(strong, 1) ~= nil and 1 or 0
+//! ```
+//!
+//! Consistent variable renaming and equivalent quotes/whitespace are admitted;
+//! alternate operator spellings (`!=`, `&&`, `||`), extra statements, extra
+//! parentheses, other `__mode` strings, or different return shapes fall back to
+//! the parent's ordinary refusal path.
+//!
+//! Both `Plan` and `Validate` independently re-derive the closed prefix and
+//! re-lex the five operator gaps (`==`, `and`, `~=`, `and`, `or`) from the
+//! original `Unit`. The two read checks reuse the existing compiler-private
+//! `lua_internal::read_pending_table` host operation and `pending_table_catalog`
+//! without adding any host ABI item.
+
+use super::pending_table_argument;
+use super::*;
+use ast::{Args, AssignTarget, BinOp, BinStep, Expr, LocalName, NumberKind, Span, Stmt, Suffix};
+use lexer::Tok;
+use resolve::BindingKind;
+
+pub(super) const POSITION: &str = "weak-value entry check requires a terminal return";
+const SHAPE_ERR: &str = "weak-value entry check witness mismatch";
+
+/// One staged `rawget(owner, 1) == nil` / `~= nil` read-and-compare operand.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadCheck {
+    pub cmp_span: Span,
+    pub call_span: Span,
+    pub callee_span: Span,
+    pub owner_span: Span,
+    pub owner: BindingId,
+    pub key_span: Span,
+    pub key: f64,
+    pub nil_span: Span,
+    pub expect_nil: bool,
+    pub call: HostCallId,
+}
+
+/// Sealed terminal check for weak-value entry cleanup and strong-owner control.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    pub span: Span,
+    pub and_span: Span,
+    pub weak: ReadCheck,
+    pub strong: ReadCheck,
+    pub true_span: Span,
+    pub true_value: f64,
+    pub false_span: Span,
+    pub false_value: f64,
+    /// Exact lexical spans of the five operators: `[==, and, ~=, and, or]`.
+    pub operator_spans: [Span; 5],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReadSyntax<'a> {
+    cmp_span: Span,
+    call_span: Span,
+    callee: &'a ast::Name,
+    owner_span: Span,
+    key_span: Span,
+    key: f64,
+    nil_span: Span,
+    expect_nil: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Syntax<'a> {
+    span: Span,
+    and_span: Span,
+    weak: ReadSyntax<'a>,
+    strong: ReadSyntax<'a>,
+    true_span: Span,
+    true_value: f64,
+    false_span: Span,
+    false_value: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Witness<'a> {
+    weak: BindingId,
+    mode: BindingId,
+    strong: BindingId,
+    orphan: BindingId,
+    held: BindingId,
+    weak_decl_stmt: Span,
+    mode_decl_stmt: Span,
+    strong_decl_stmt: Span,
+    mode_write_stmt: Span,
+    setmeta_stmt: Span,
+    do_stmt: Span,
+    orphan_decl_stmt: Span,
+    orphan_self_stmt: Span,
+    weak_write_stmt: Span,
+    held_decl_stmt: Span,
+    held_self_stmt: Span,
+    strong_write_stmt: Span,
+    collect_stmt: Span,
+    return_stmt: Span,
+    syntax: Syntax<'a>,
+    operator_spans: [Span; 5],
+}
+
+/// Structural AST match for the closed terminal return expression.
+/// Used by both `ast_expr_shape` and `derive` so AST/plan shape ledgers stay 1:1.
+pub(super) fn syntax(expr: &Expr) -> Option<Syntax<'_>> {
+    let Expr::BinaryChain { span, base, steps } = expr else {
+        return None;
+    };
+    let [
+        BinStep {
+            op: BinOp::Or,
+            expr: false_expr,
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    let Expr::BinaryChain {
+        span: and_span,
+        base: left_cmp,
+        steps: and_steps,
+    } = base.as_ref()
+    else {
+        return None;
+    };
+    let [
+        BinStep {
+            op: BinOp::And,
+            expr: right_cmp,
+        },
+        BinStep {
+            op: BinOp::And,
+            expr: true_expr,
+        },
+    ] = and_steps.as_slice()
+    else {
+        return None;
+    };
+    let weak = read_cmp_syntax(left_cmp, true)?;
+    let strong = read_cmp_syntax(right_cmp, false)?;
+    let (true_span, true_value) = exact_int_literal(true_expr, "1", 1.0)?;
+    let (false_span, false_value) = exact_int_literal(false_expr, "0", 0.0)?;
+    Some(Syntax {
+        span: *span,
+        and_span: *and_span,
+        weak,
+        strong,
+        true_span,
+        true_value,
+        false_span,
+        false_value,
+    })
+}
+
+fn read_cmp_syntax(expr: &Expr, expect_nil: bool) -> Option<ReadSyntax<'_>> {
+    let Expr::BinaryChain {
+        span: cmp_span,
+        base,
+        steps,
+    } = expr
+    else {
+        return None;
+    };
+    let expected_op = if expect_nil { BinOp::Eq } else { BinOp::Ne };
+    let [
+        BinStep {
+            op,
+            expr: Expr::Nil { span: nil_span },
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    if *op != expected_op {
+        return None;
+    }
+    let Expr::SuffixChain {
+        span: call_span,
+        base: callee_expr,
+        steps: call_steps,
+    } = base.as_ref()
+    else {
+        return None;
+    };
+    let Expr::Name { name: callee, .. } = callee_expr.as_ref() else {
+        return None;
+    };
+    if callee.bytes != b"rawget" {
+        return None;
+    }
+    let [
+        Suffix::Call {
+            args: Args::List(list),
+            nav: false,
+            ..
+        },
+    ] = call_steps.as_slice()
+    else {
+        return None;
+    };
+    let [
+        Expr::Name {
+            span: owner_span, ..
+        },
+        key_expr,
+    ] = list.exprs.as_slice()
+    else {
+        return None;
+    };
+    let (key_span, key) = exact_int_literal(key_expr, "1", 1.0)?;
+    Some(ReadSyntax {
+        cmp_span: *cmp_span,
+        call_span: *call_span,
+        callee,
+        owner_span: *owner_span,
+        key_span,
+        key,
+        nil_span: *nil_span,
+        expect_nil,
+    })
+}
+
+fn exact_int_literal(expr: &Expr, raw_expected: &str, value_expected: f64) -> Option<(Span, f64)> {
+    let Expr::Number {
+        span,
+        raw,
+        kind: NumberKind::Integer,
+    } = expr
+    else {
+        return None;
+    };
+    if raw != raw_expected {
+        return None;
+    }
+    let parsed = raw.parse::<f64>().ok()?;
+    (parsed.to_bits() == value_expected.to_bits()).then_some((*span, parsed))
+}
+
+/// Push all 16 real AST nodes for the admitted terminal return expression.
+pub(super) fn ast_ledger(syntax: &Syntax<'_>, out: &mut Vec<(NodeKind, Span)>) {
+    out.push((NodeKind::ExprLogicalOr, syntax.span));
+    out.push((NodeKind::ExprLogicalAnd, syntax.and_span));
+    push_read_ast_ledger(&syntax.weak, out);
+    push_read_ast_ledger(&syntax.strong, out);
+    out.push((
+        NodeKind::ExprNumber(syntax.true_value.to_bits()),
+        syntax.true_span,
+    ));
+    out.push((
+        NodeKind::ExprNumber(syntax.false_value.to_bits()),
+        syntax.false_span,
+    ));
+}
+
+fn push_read_ast_ledger(read: &ReadSyntax<'_>, out: &mut Vec<(NodeKind, Span)>) {
+    let cmp_kind = if read.expect_nil {
+        NodeKind::ExprEqualsNil
+    } else {
+        NodeKind::ExprNotEqualsNil
+    };
+    out.push((cmp_kind, read.cmp_span));
+    out.push((NodeKind::ExprCall, read.call_span));
+    out.push((NodeKind::ExprName, read.callee.span));
+    out.push((NodeKind::ExprName, read.owner_span));
+    out.push((NodeKind::ExprNumber(read.key.to_bits()), read.key_span));
+    out.push((NodeKind::ExprNil, read.nil_span));
+}
+
+impl Plan {
+    /// Push the 15 child nodes matching `ast_ledger` after `plan_expr_shape`
+    /// pushes the root `(ExprLogicalOr, self.span)`.
+    pub(super) fn ledger(&self, out: &mut Vec<(NodeKind, Span)>) {
+        out.push((NodeKind::ExprLogicalAnd, self.and_span));
+        push_read_plan_ledger(&self.weak, out);
+        push_read_plan_ledger(&self.strong, out);
+        out.push((
+            NodeKind::ExprNumber(self.true_value.to_bits()),
+            self.true_span,
+        ));
+        out.push((
+            NodeKind::ExprNumber(self.false_value.to_bits()),
+            self.false_span,
+        ));
+    }
+}
+
+fn push_read_plan_ledger(read: &ReadCheck, out: &mut Vec<(NodeKind, Span)>) {
+    let cmp_kind = if read.expect_nil {
+        NodeKind::ExprEqualsNil
+    } else {
+        NodeKind::ExprNotEqualsNil
+    };
+    out.push((cmp_kind, read.cmp_span));
+    out.push((NodeKind::ExprCall, read.call_span));
+    out.push((NodeKind::ExprName, read.callee_span));
+    out.push((NodeKind::ExprName, read.owner_span));
+    out.push((NodeKind::ExprNumber(read.key.to_bits()), read.key_span));
+    out.push((NodeKind::ExprNil, read.nil_span));
+}
+
+/// Lex the exact source gap between adjacent operands and require a single
+/// non-EOF token matching the exact Lua 5.2 operator kind and spelling.
+fn exact_operator_span(
+    unit: &Unit<'_>,
+    left_end: u32,
+    right_start: u32,
+    expected: Tok,
+    spelling: &str,
+) -> Option<Span> {
+    if left_end > right_start {
+        return None;
+    }
+    let gap = unit.text(Span {
+        start: left_end,
+        end: right_start,
+    });
+    let bytes = gap.as_bytes();
+    if bytes.starts_with(b"#") || bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        return None;
+    }
+    let tokens = lexer::lex(bytes).ok()?.tokens;
+    let [token, eof] = tokens.as_slice() else {
+        return None;
+    };
+    if token.kind != expected || eof.kind != Tok::Eof {
+        return None;
+    }
+    let abs = Span {
+        start: left_end.checked_add(token.span.start)?,
+        end: left_end.checked_add(token.span.end)?,
+    };
+    (unit.text(abs) == spelling).then_some(abs)
+}
+
+fn local_table_decl(unit: &Unit<'_>, stmt: &Stmt) -> Option<(Span, BindingId)> {
+    let Stmt::Local {
+        span,
+        names,
+        values,
+    } = stmt
+    else {
+        return None;
+    };
+    let [
+        LocalName {
+            name,
+            const_binding: false,
+        },
+    ] = names.as_slice()
+    else {
+        return None;
+    };
+    let [Expr::Table { fields, .. }] = values.exprs.as_slice() else {
+        return None;
+    };
+    if !fields.is_empty() {
+        return None;
+    }
+    let binding =
+        unit.resolution().bindings.iter().position(|b| {
+            b.span == name.span && b.kind == BindingKind::Local && b.function_id == 0
+        })?;
+    Some((*span, binding))
+}
+
+fn resolved_local(unit: &Unit<'_>, expr: &Expr, expected: BindingId) -> bool {
+    let Expr::Name { span, .. } = expr else {
+        return false;
+    };
+    resolved_local_span(unit, *span, expected)
+}
+
+fn resolved_local_span(unit: &Unit<'_>, span: Span, expected: BindingId) -> bool {
+    let Some(use_site) = unit.use_at(span) else {
+        return false;
+    };
+    use_site.binding == Some(expected) && use_site.function_id == 0
+}
+
+fn unshadowed_global(unit: &Unit<'_>, expr: &Expr, expected_name: &[u8]) -> Option<Span> {
+    let Expr::Name { span, name } = expr else {
+        return None;
+    };
+    if name.bytes != expected_name {
+        return None;
+    }
+    unshadowed_global_span(unit, *span).then_some(*span)
+}
+
+fn unshadowed_global_span(unit: &Unit<'_>, span: Span) -> bool {
+    let Some(use_site) = unit.use_at(span) else {
+        return false;
+    };
+    use_site.binding.is_none() && use_site.function_id == 0
+}
+
+fn derive<'u>(unit: &'u Unit<'u>) -> Option<Witness<'u>> {
+    let stmts = &unit.chunk().body.stmts;
+    if stmts.len() != 8 || unit.resolution().bindings.len() != 5 {
+        return None;
+    }
+    let (weak_decl_stmt, weak) = local_table_decl(unit, &stmts[0])?;
+    let (mode_decl_stmt, mode) = local_table_decl(unit, &stmts[1])?;
+    let (strong_decl_stmt, strong) = local_table_decl(unit, &stmts[2])?;
+
+    // Statement 3: mode.__mode = "v"
+    let Stmt::Assign {
+        span: mode_write_stmt,
+        targets,
+        values,
+    } = &stmts[3]
+    else {
+        return None;
+    };
+    let [
+        AssignTarget::Field {
+            table,
+            name,
+            nav: false,
+            ..
+        },
+    ] = targets.as_slice()
+    else {
+        return None;
+    };
+    if !resolved_local(unit, table, mode) || name.bytes != b"__mode" {
+        return None;
+    }
+    let [Expr::String { bytes, .. }] = values.exprs.as_slice() else {
+        return None;
+    };
+    if bytes != b"v" {
+        return None;
+    }
+
+    // Statement 4: setmetatable(weak, mode)
+    let Stmt::Call {
+        span: setmeta_stmt,
+        call: setmeta_call,
+    } = &stmts[4]
+    else {
+        return None;
+    };
+    let Expr::SuffixChain {
+        base: setmeta_base,
+        steps: setmeta_steps,
+        ..
+    } = setmeta_call
+    else {
+        return None;
+    };
+    unshadowed_global(unit, setmeta_base, b"setmetatable")?;
+    let [
+        Suffix::Call {
+            args: Args::List(setmeta_args),
+            nav: false,
+            ..
+        },
+    ] = setmeta_steps.as_slice()
+    else {
+        return None;
+    };
+    let [sm_weak, sm_mode] = setmeta_args.exprs.as_slice() else {
+        return None;
+    };
+    if !resolved_local(unit, sm_weak, weak) || !resolved_local(unit, sm_mode, mode) {
+        return None;
+    }
+
+    // Statement 5: do ... end
+    let Stmt::Do {
+        span: do_stmt,
+        body: do_body,
+    } = &stmts[5]
+    else {
+        return None;
+    };
+    if do_body.stmts.len() != 6 {
+        return None;
+    }
+    let (orphan_decl_stmt, orphan) = local_table_decl(unit, &do_body.stmts[0])?;
+    let orphan_self_stmt = match_self_cycle_assign(unit, &do_body.stmts[1], orphan)?;
+    let weak_write_stmt = match_index_one_assign(unit, &do_body.stmts[2], weak, orphan)?;
+    let (held_decl_stmt, held) = local_table_decl(unit, &do_body.stmts[3])?;
+    let held_self_stmt = match_self_cycle_assign(unit, &do_body.stmts[4], held)?;
+    let strong_write_stmt = match_index_one_assign(unit, &do_body.stmts[5], strong, held)?;
+
+    // Five pairwise-distinct bindings; root bindings stay live through return,
+    // do bindings expire before collectgarbage.
+    let all = [weak, mode, strong, orphan, held];
+    for i in 0..all.len() {
+        for j in (i + 1)..all.len() {
+            if all[i] == all[j] {
+                return None;
+            }
+        }
+    }
+
+    // Statement 6: collectgarbage("collect")
+    let Stmt::Call {
+        span: collect_stmt,
+        call: collect_call,
+    } = &stmts[6]
+    else {
+        return None;
+    };
+    let Expr::SuffixChain {
+        base: collect_base,
+        steps: collect_steps,
+        ..
+    } = collect_call
+    else {
+        return None;
+    };
+    unshadowed_global(unit, collect_base, b"collectgarbage")?;
+    let [
+        Suffix::Call {
+            args: Args::List(collect_args),
+            nav: false,
+            ..
+        },
+    ] = collect_steps.as_slice()
+    else {
+        return None;
+    };
+    let [Expr::String { bytes: gc_arg, .. }] = collect_args.exprs.as_slice() else {
+        return None;
+    };
+    if gc_arg != b"collect" {
+        return None;
+    }
+
+    // Statement 7: return rawget(weak, 1) == nil and rawget(strong, 1) ~= nil and 1 or 0
+    let Stmt::Return {
+        span: return_stmt,
+        values: ret_values,
+    } = &stmts[7]
+    else {
+        return None;
+    };
+    let [ret_expr] = ret_values.exprs.as_slice() else {
+        return None;
+    };
+    let parsed = syntax(ret_expr)?;
+    if !unshadowed_global_span(unit, parsed.weak.callee.span)
+        || !unshadowed_global_span(unit, parsed.strong.callee.span)
+        || !resolved_local_span(unit, parsed.weak.owner_span, weak)
+        || !resolved_local_span(unit, parsed.strong.owner_span, strong)
+    {
+        return None;
+    }
+
+    // Lexical scope check: root bindings visible at collect & return; do
+    // bindings declared inside `do` and expired before collect.
+    let bindings = &unit.resolution().bindings;
+    for root in [weak, mode, strong] {
+        let b = &bindings[root];
+        if !(b.visible_from <= setmeta_stmt.start
+            && collect_stmt.start < b.visible_to
+            && return_stmt.start < b.visible_to)
+        {
+            return None;
+        }
+    }
+    for scoped in [orphan, held] {
+        let b = &bindings[scoped];
+        if !(do_stmt.start <= b.span.start
+            && b.span.end <= do_stmt.end
+            && b.visible_to <= do_stmt.end
+            && b.visible_to <= collect_stmt.start)
+        {
+            return None;
+        }
+    }
+
+    // Exact Lua 5.2 lexical operator admission on the five gaps.
+    let op_eq = exact_operator_span(
+        unit,
+        parsed.weak.call_span.end,
+        parsed.weak.nil_span.start,
+        Tok::Eq,
+        "==",
+    )?;
+    let op_and1 = exact_operator_span(
+        unit,
+        parsed.weak.cmp_span.end,
+        parsed.strong.cmp_span.start,
+        Tok::And,
+        "and",
+    )?;
+    let op_ne = exact_operator_span(
+        unit,
+        parsed.strong.call_span.end,
+        parsed.strong.nil_span.start,
+        Tok::Ne,
+        "~=",
+    )?;
+    let op_and2 = exact_operator_span(
+        unit,
+        parsed.strong.cmp_span.end,
+        parsed.true_span.start,
+        Tok::And,
+        "and",
+    )?;
+    let op_or = exact_operator_span(
+        unit,
+        parsed.and_span.end,
+        parsed.false_span.start,
+        Tok::Or,
+        "or",
+    )?;
+
+    Some(Witness {
+        weak,
+        mode,
+        strong,
+        orphan,
+        held,
+        weak_decl_stmt,
+        mode_decl_stmt,
+        strong_decl_stmt,
+        mode_write_stmt: *mode_write_stmt,
+        setmeta_stmt: *setmeta_stmt,
+        do_stmt: *do_stmt,
+        orphan_decl_stmt,
+        orphan_self_stmt,
+        weak_write_stmt,
+        held_decl_stmt,
+        held_self_stmt,
+        strong_write_stmt,
+        collect_stmt: *collect_stmt,
+        return_stmt: *return_stmt,
+        syntax: parsed,
+        operator_spans: [op_eq, op_and1, op_ne, op_and2, op_or],
+    })
+}
+
+fn match_self_cycle_assign(unit: &Unit<'_>, stmt: &Stmt, binding: BindingId) -> Option<Span> {
+    let Stmt::Assign {
+        span,
+        targets,
+        values,
+    } = stmt
+    else {
+        return None;
+    };
+    let [
+        AssignTarget::Field {
+            table,
+            name,
+            nav: false,
+            ..
+        },
+    ] = targets.as_slice()
+    else {
+        return None;
+    };
+    let [value] = values.exprs.as_slice() else {
+        return None;
+    };
+    if name.bytes != b"self"
+        || !resolved_local(unit, table, binding)
+        || !resolved_local(unit, value, binding)
+    {
+        return None;
+    }
+    Some(*span)
+}
+
+fn match_index_one_assign(
+    unit: &Unit<'_>,
+    stmt: &Stmt,
+    owner: BindingId,
+    value_binding: BindingId,
+) -> Option<Span> {
+    let Stmt::Assign {
+        span,
+        targets,
+        values,
+    } = stmt
+    else {
+        return None;
+    };
+    let [
+        AssignTarget::Index {
+            table,
+            key,
+            nav: false,
+            ..
+        },
+    ] = targets.as_slice()
+    else {
+        return None;
+    };
+    let [value] = values.exprs.as_slice() else {
+        return None;
+    };
+    exact_int_literal(key, "1", 1.0)?;
+    if !resolved_local(unit, table, owner) || !resolved_local(unit, value, value_binding) {
+        return None;
+    }
+    Some(*span)
+}
+
+/// Plan the closed terminal return expression if the chunk matches the exact
+/// witness. Returns `Ok(None)` for every non-match so the caller keeps the
+/// parent's exact refusal diagnostic.
+pub(super) fn plan_expr(
+    planner: &mut Planner<'_, '_>,
+    expr: &Expr,
+) -> Result<Option<ExprPlan>, PlanError> {
+    let Some(witness) = derive(planner.unit) else {
+        return Ok(None);
+    };
+    if expr.span() != witness.syntax.span {
+        return Ok(None);
+    }
+    let syntax = witness.syntax;
+    let mut nodes = Vec::with_capacity(16);
+    ast_ledger(&syntax, &mut nodes);
+    for (_, span) in nodes {
+        planner.add_ast(span)?;
+        planner.add_plan_node(span)?;
+    }
+    planner
+        .budget
+        .add_block(planner.profile.caps, syntax.span, planner.unit)?;
+    planner
+        .budget
+        .add_call_site(planner.profile.caps, syntax.weak.call_span, planner.unit)?;
+    planner
+        .budget
+        .add_call_site(planner.profile.caps, syntax.strong.call_span, planner.unit)?;
+    let weak_target =
+        pending_table_argument::read_target(planner.unit, syntax.weak.call_span, Phase::Plan)?;
+    let weak_call = planner.push_call(
+        syntax.weak.call_span,
+        HostOrigin::WeakValueEntryRead,
+        weak_target,
+    )?;
+    let strong_target =
+        pending_table_argument::read_target(planner.unit, syntax.strong.call_span, Phase::Plan)?;
+    let strong_call = planner.push_call(
+        syntax.strong.call_span,
+        HostOrigin::WeakValueEntryRead,
+        strong_target,
+    )?;
+    Ok(Some(ExprPlan::WeakValueEntryCheck(Box::new(Plan {
+        span: syntax.span,
+        and_span: syntax.and_span,
+        weak: ReadCheck {
+            cmp_span: syntax.weak.cmp_span,
+            call_span: syntax.weak.call_span,
+            callee_span: syntax.weak.callee.span,
+            owner_span: syntax.weak.owner_span,
+            owner: witness.weak,
+            key_span: syntax.weak.key_span,
+            key: syntax.weak.key,
+            nil_span: syntax.weak.nil_span,
+            expect_nil: true,
+            call: weak_call,
+        },
+        strong: ReadCheck {
+            cmp_span: syntax.strong.cmp_span,
+            call_span: syntax.strong.call_span,
+            callee_span: syntax.strong.callee.span,
+            owner_span: syntax.strong.owner_span,
+            owner: witness.strong,
+            key_span: syntax.strong.key_span,
+            key: syntax.strong.key,
+            nil_span: syntax.strong.nil_span,
+            expect_nil: false,
+            call: strong_call,
+        },
+        true_span: syntax.true_span,
+        true_value: syntax.true_value,
+        false_span: syntax.false_span,
+        false_value: syntax.false_value,
+        operator_spans: witness.operator_spans,
+    }))))
+}
+
+/// Independent `Validate` gate: re-derives the entire witness (including the
+/// five lexical operator spans) from `unit`, then checks the drafted prefix,
+/// root packet, terminal expression fields, and private read calls.
+pub(super) fn validate(
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
+    return_stmt: &PlanStmt,
+    plan: &Plan,
+    ordinary_top_level: bool,
+) -> Result<(), PlanError> {
+    let refuse = |span, shape| {
+        error(
+            unit,
+            Phase::Validate,
+            span,
+            PlanErrorKind::UnsupportedExpression { shape },
+        )
+    };
+    if !ordinary_top_level
+        || !draft
+            .chunk
+            .stmts
+            .last()
+            .is_some_and(|last| std::ptr::eq(last, return_stmt))
+    {
+        return Err(refuse(plan.span, POSITION));
+    }
+    let witness = derive(unit).ok_or_else(|| refuse(plan.span, SHAPE_ERR))?;
+
+    // Verify the eight drafted top-level statements and the six `do` statements.
+    if draft.chunk.stmts.len() != 8 {
+        return Err(refuse(plan.span, SHAPE_ERR));
+    }
+    check_plan_local_table(&draft.chunk.stmts[0], witness.weak_decl_stmt, witness.weak)
+        .ok_or_else(|| refuse(draft.chunk.stmts[0].span(), SHAPE_ERR))?;
+    check_plan_local_table(&draft.chunk.stmts[1], witness.mode_decl_stmt, witness.mode)
+        .ok_or_else(|| refuse(draft.chunk.stmts[1].span(), SHAPE_ERR))?;
+    check_plan_local_table(
+        &draft.chunk.stmts[2],
+        witness.strong_decl_stmt,
+        witness.strong,
+    )
+    .ok_or_else(|| refuse(draft.chunk.stmts[2].span(), SHAPE_ERR))?;
+
+    // mode.__mode = "v"
+    let PlanStmt::Assign {
+        span: mode_span,
+        target: TargetPlan::Field { table, name, .. },
+        value: ExprPlan::String { value: v, .. },
+        ..
+    } = &draft.chunk.stmts[3]
+    else {
+        return Err(refuse(draft.chunk.stmts[3].span(), SHAPE_ERR));
+    };
+    let ExprPlan::Local { binding: t, .. } = table.as_ref() else {
+        return Err(refuse(draft.chunk.stmts[3].span(), SHAPE_ERR));
+    };
+    if *mode_span != witness.mode_write_stmt || *t != witness.mode || name != "__mode" || v != "v" {
+        return Err(refuse(*mode_span, SHAPE_ERR));
+    }
+
+    // setmetatable(weak, mode)
+    let PlanStmt::Call {
+        span: sm_span,
+        call: ExprPlan::Call { site: sm_site, .. },
+    } = &draft.chunk.stmts[4]
+    else {
+        return Err(refuse(draft.chunk.stmts[4].span(), SHAPE_ERR));
+    };
+    if *sm_span != witness.setmeta_stmt {
+        return Err(refuse(*sm_span, SHAPE_ERR));
+    }
+    let sm = draft
+        .sites
+        .get(*sm_site as usize)
+        .ok_or_else(|| refuse(*sm_span, SHAPE_ERR))?;
+    let [
+        ExprPlan::Local {
+            binding: sm_weak, ..
+        },
+        ExprPlan::Local {
+            binding: sm_mode, ..
+        },
+    ] = sm.args.as_slice()
+    else {
+        return Err(refuse(*sm_span, SHAPE_ERR));
+    };
+    if sm.decision != SiteDecision::Admit(BuiltinOp::SetMetatable)
+        || *sm_weak != witness.weak
+        || *sm_mode != witness.mode
+    {
+        return Err(refuse(*sm_span, SHAPE_ERR));
+    }
+
+    // do ... end
+    let PlanStmt::Do {
+        span: do_span,
+        block: do_block,
+    } = &draft.chunk.stmts[5]
+    else {
+        return Err(refuse(draft.chunk.stmts[5].span(), SHAPE_ERR));
+    };
+    if *do_span != witness.do_stmt || do_block.stmts.len() != 6 {
+        return Err(refuse(*do_span, SHAPE_ERR));
+    }
+    check_plan_local_table(&do_block.stmts[0], witness.orphan_decl_stmt, witness.orphan)
+        .ok_or_else(|| refuse(do_block.stmts[0].span(), SHAPE_ERR))?;
+    check_plan_self_assign(&do_block.stmts[1], witness.orphan_self_stmt, witness.orphan)
+        .ok_or_else(|| refuse(do_block.stmts[1].span(), SHAPE_ERR))?;
+    check_plan_index_one(
+        &do_block.stmts[2],
+        witness.weak_write_stmt,
+        witness.weak,
+        witness.orphan,
+    )
+    .ok_or_else(|| refuse(do_block.stmts[2].span(), SHAPE_ERR))?;
+    check_plan_local_table(&do_block.stmts[3], witness.held_decl_stmt, witness.held)
+        .ok_or_else(|| refuse(do_block.stmts[3].span(), SHAPE_ERR))?;
+    check_plan_self_assign(&do_block.stmts[4], witness.held_self_stmt, witness.held)
+        .ok_or_else(|| refuse(do_block.stmts[4].span(), SHAPE_ERR))?;
+    check_plan_index_one(
+        &do_block.stmts[5],
+        witness.strong_write_stmt,
+        witness.strong,
+        witness.held,
+    )
+    .ok_or_else(|| refuse(do_block.stmts[5].span(), SHAPE_ERR))?;
+
+    // collectgarbage("collect") with exact root packet [weak, mode, strong]
+    let PlanStmt::Call {
+        span: gc_span,
+        call: ExprPlan::Call { site: gc_site, .. },
+    } = &draft.chunk.stmts[6]
+    else {
+        return Err(refuse(draft.chunk.stmts[6].span(), SHAPE_ERR));
+    };
+    if *gc_span != witness.collect_stmt {
+        return Err(refuse(*gc_span, SHAPE_ERR));
+    }
+    let gc = draft
+        .sites
+        .get(*gc_site as usize)
+        .ok_or_else(|| refuse(*gc_span, SHAPE_ERR))?;
+    if gc.decision != SiteDecision::Admit(BuiltinOp::CollectGarbageCollect)
+        || !matches!(
+            gc.args.as_slice(),
+            [ExprPlan::String { value, .. }] if value == "collect"
+        )
+        || gc.roots != [witness.weak, witness.mode, witness.strong]
+    {
+        return Err(refuse(*gc_span, SHAPE_ERR));
+    }
+
+    // Terminal return check against re-derived witness.
+    if return_stmt.span() != witness.return_stmt {
+        return Err(refuse(return_stmt.span(), SHAPE_ERR));
+    }
+    let syntax = witness.syntax;
+    if plan.span != syntax.span
+        || plan.and_span != syntax.and_span
+        || plan.operator_spans != witness.operator_spans
+        || plan.true_span != syntax.true_span
+        || plan.true_value.to_bits() != 1.0_f64.to_bits()
+        || plan.false_span != syntax.false_span
+        || plan.false_value.to_bits() != 0.0_f64.to_bits()
+        || plan.weak.call == plan.strong.call
+    {
+        return Err(refuse(plan.span, SHAPE_ERR));
+    }
+    validate_read_check(unit, draft, &plan.weak, &syntax.weak, witness.weak, true)?;
+    validate_read_check(
+        unit,
+        draft,
+        &plan.strong,
+        &syntax.strong,
+        witness.strong,
+        false,
+    )?;
+    Ok(())
+}
+
+fn validate_read_check(
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
+    check: &ReadCheck,
+    expected: &ReadSyntax<'_>,
+    expected_owner: BindingId,
+    expected_nil: bool,
+) -> Result<(), PlanError> {
+    let refuse = |span| {
+        error(
+            unit,
+            Phase::Validate,
+            span,
+            PlanErrorKind::UnsupportedExpression { shape: SHAPE_ERR },
+        )
+    };
+    if check.cmp_span != expected.cmp_span
+        || check.call_span != expected.call_span
+        || check.callee_span != expected.callee.span
+        || check.owner_span != expected.owner_span
+        || check.owner != expected_owner
+        || check.key_span != expected.key_span
+        || check.key.to_bits() != expected.key.to_bits()
+        || check.nil_span != expected.nil_span
+        || check.expect_nil != expected_nil
+    {
+        return Err(refuse(check.cmp_span));
+    }
+    let call = draft
+        .calls
+        .get(check.call as usize)
+        .ok_or_else(|| refuse(check.call_span))?;
+    let target = pending_table_argument::read_target(unit, check.call_span, Phase::Validate)?;
+    if call.id != check.call
+        || call.span != check.call_span
+        || call.origin != HostOrigin::WeakValueEntryRead
+        || call.target != target
+    {
+        return Err(refuse(check.call_span));
+    }
+    Ok(())
+}
+
+fn check_plan_local_table(stmt: &PlanStmt, expected_span: Span, expected: BindingId) -> Option<()> {
+    let PlanStmt::Local {
+        span,
+        binding,
+        value: ExprPlan::Table { .. },
+    } = stmt
+    else {
+        return None;
+    };
+    (*span == expected_span && *binding == expected).then_some(())
+}
+
+fn check_plan_self_assign(stmt: &PlanStmt, expected_span: Span, expected: BindingId) -> Option<()> {
+    let PlanStmt::Assign {
+        span,
+        target: TargetPlan::Field { table, name, .. },
+        value: ExprPlan::Local { binding: v, .. },
+        ..
+    } = stmt
+    else {
+        return None;
+    };
+    let ExprPlan::Local { binding: t, .. } = table.as_ref() else {
+        return None;
+    };
+    (*span == expected_span && *t == expected && *v == expected && name == "self").then_some(())
+}
+
+fn check_plan_index_one(
+    stmt: &PlanStmt,
+    expected_span: Span,
+    owner: BindingId,
+    value: BindingId,
+) -> Option<()> {
+    let PlanStmt::Assign {
+        span,
+        target: TargetPlan::Index { table, key, .. },
+        value: ExprPlan::Local { binding: v, .. },
+        ..
+    } = stmt
+    else {
+        return None;
+    };
+    let (ExprPlan::Local { binding: t, .. }, ExprPlan::Number { value: k, .. }) =
+        (table.as_ref(), key.as_ref())
+    else {
+        return None;
+    };
+    (*span == expected_span && *t == owner && k.to_bits() == 1.0_f64.to_bits() && *v == value)
+        .then_some(())
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Forgery {
+    SwapOwners,
+    ChangeKey,
+    SwapPolarity,
+    TamperOperatorSpan,
+    ReuseCallId,
+    SwapCallOrigin,
+    TamperImportSchema,
+    DropRightSide,
+    ExpandCollectRoots,
+}
+
+#[cfg(test)]
+pub(crate) fn seal_with_forgery<'u>(
+    unit: &'u Unit<'u>,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+    forgery: Forgery,
+) -> Result<PlannedUnit, PlanError> {
+    let mut draft = build_chunk_draft(unit, catalog, profile, None, true)?;
+    match forgery {
+        Forgery::SwapOwners => {
+            if let Some(PlanStmt::Return {
+                value: ExprPlan::WeakValueEntryCheck(plan),
+                ..
+            }) = draft.chunk.stmts.last_mut()
+            {
+                std::mem::swap(&mut plan.weak.owner, &mut plan.strong.owner);
+            }
+        }
+        Forgery::ChangeKey => {
+            if let Some(PlanStmt::Return {
+                value: ExprPlan::WeakValueEntryCheck(plan),
+                ..
+            }) = draft.chunk.stmts.last_mut()
+            {
+                plan.weak.key = 2.0;
+            }
+        }
+        Forgery::SwapPolarity => {
+            if let Some(PlanStmt::Return {
+                value: ExprPlan::WeakValueEntryCheck(plan),
+                ..
+            }) = draft.chunk.stmts.last_mut()
+            {
+                plan.weak.expect_nil = false;
+                plan.strong.expect_nil = true;
+            }
+        }
+        Forgery::TamperOperatorSpan => {
+            if let Some(PlanStmt::Return {
+                value: ExprPlan::WeakValueEntryCheck(plan),
+                ..
+            }) = draft.chunk.stmts.last_mut()
+            {
+                plan.operator_spans[2].end += 1;
+            }
+        }
+        Forgery::ReuseCallId => {
+            if let Some(PlanStmt::Return {
+                value: ExprPlan::WeakValueEntryCheck(plan),
+                ..
+            }) = draft.chunk.stmts.last_mut()
+            {
+                plan.strong.call = plan.weak.call;
+            }
+        }
+        Forgery::SwapCallOrigin => {
+            if let Some(PlanStmt::Return {
+                value: ExprPlan::WeakValueEntryCheck(plan),
+                ..
+            }) = draft.chunk.stmts.last()
+            {
+                let call_id = plan.weak.call as usize;
+                draft.calls[call_id].origin = HostOrigin::Compiler(CompilerOp::ReadNumber);
+            }
+        }
+        Forgery::TamperImportSchema => {
+            if let Some(PlanStmt::Return {
+                value: ExprPlan::WeakValueEntryCheck(plan),
+                ..
+            }) = draft.chunk.stmts.last()
+            {
+                let call_id = plan.weak.call as usize;
+                draft.calls[call_id].target.return_type = HostTypeSchema::Bool;
+            }
+        }
+        Forgery::DropRightSide => {
+            if let Some(PlanStmt::Return { value, .. }) = draft.chunk.stmts.last_mut()
+                && let ExprPlan::WeakValueEntryCheck(plan) = value
+            {
+                *value = ExprPlan::Number {
+                    span: plan.span,
+                    value: 1.0,
+                };
+            }
+        }
+        Forgery::ExpandCollectRoots => {
+            if let Some(PlanStmt::Call {
+                call: ExprPlan::Call { site, .. },
+                ..
+            }) = draft.chunk.stmts.get(6)
+            {
+                draft.sites[*site as usize].roots.push(3);
+            }
+        }
+    }
+    seal_draft(unit, catalog, profile, draft)
+}

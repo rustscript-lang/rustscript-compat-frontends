@@ -49,6 +49,8 @@ pub(super) mod running_call_gc;
 pub(super) mod unpack;
 #[path = "plan/userdata_callable.rs"]
 pub(super) mod userdata_callable;
+#[path = "plan/weak_value_entry.rs"]
+pub(super) mod weak_value_entry;
 #[path = "plan/zero_arg_collect.rs"]
 pub(super) mod zero_arg_collect;
 
@@ -1210,6 +1212,9 @@ pub enum ExprPlan {
         nil_span: ast::Span,
         site: SiteId,
     },
+    /// Closed terminal check for weak-value table entry cleanup with a
+    /// strong-owner control. Reuses the private `read_pending_table` host op.
+    WeakValueEntryCheck(Box<weak_value_entry::Plan>),
 }
 
 impl ExprPlan {
@@ -1238,6 +1243,7 @@ impl ExprPlan {
             | Self::GlobalName { span, .. }
             | Self::Call { span, .. }
             | Self::NextIsEmpty { span, .. } => *span,
+            Self::WeakValueEntryCheck(plan) => plan.span,
         }
     }
 
@@ -1267,6 +1273,7 @@ impl ExprPlan {
                 NodeKind::ExprNamedField(name.as_bytes().to_vec())
             }
             Self::NextIsEmpty { .. } => NodeKind::ExprEqualsNil,
+            Self::WeakValueEntryCheck(_) => NodeKind::ExprLogicalOr,
         }
     }
 }
@@ -1495,6 +1502,8 @@ pub enum HostOrigin {
     /// The real source-level `setmetatable` consumer, emitted directly from
     /// the staged read and the child's result.
     PendingTableConsume,
+    /// The compiler-private numeric-key read for the weak-value entry check.
+    WeakValueEntryRead,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -5198,6 +5207,9 @@ impl<'a, 'u> Planner<'a, 'u> {
         // number local or a call, and a chain is neither. Refusing it before
         // `plan_call_expr` keeps this diagnostic instead of the call-shaped one
         // that function would produce for a non-chain expression.
+        if let Some(check) = weak_value_entry::plan_expr(self, expr)? {
+            return Ok(check);
+        }
         if matches!(expr, ast::Expr::BinaryChain { .. }) {
             return Err(self.unsupported_expr(expr.span(), "non-call return value"));
         }
@@ -5319,6 +5331,9 @@ enum NodeKind {
     ExprIndex,
     ExprNamedField(Vec<u8>),
     ExprEqualsNil,
+    ExprNotEqualsNil,
+    ExprLogicalAnd,
+    ExprLogicalOr,
     // Distinct kinds keep the shape ledger from conflating `+` and `-`.
     ExprBinaryAdd,
     ExprBinarySub,
@@ -6270,6 +6285,8 @@ fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
                 out.push((NodeKind::ExprEqualsNil, span));
                 ast_expr_shape(lhs, out);
                 out.push((NodeKind::ExprNil, nil_span));
+            } else if let Some(check) = weak_value_entry::syntax(other) {
+                weak_value_entry::ast_ledger(&check, out);
             } else {
                 out.push((NodeKind::AstOther("expr"), other.span()));
             }
@@ -6411,6 +6428,7 @@ fn plan_expr_shape(
             plan_expr_shape(lhs, draft, out)?;
             plan_expr_shape(rhs, draft, out)?;
         }
+        ExprPlan::WeakValueEntryCheck(plan) => plan.ledger(out),
         _ => {}
     }
     if let ExprPlan::NextIsEmpty {
@@ -6657,7 +6675,8 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
         | ExprPlan::GlobalName { .. }
         | ExprPlan::NumericLt { .. }
         | ExprPlan::StringLength { .. }
-        | ExprPlan::NextIsEmpty { .. } => None,
+        | ExprPlan::NextIsEmpty { .. }
+        | ExprPlan::WeakValueEntryCheck(_) => None,
     }
 }
 
@@ -6674,6 +6693,7 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
         ExprPlan::NextIsEmpty { .. } => "local initializer is a call comparison",
         ExprPlan::NumericLt { .. } => "local initializer is a numeric comparison",
         ExprPlan::StringLength { .. } => STRING_LENGTH_POSITION,
+        ExprPlan::WeakValueEntryCheck(_) => weak_value_entry::POSITION,
         ExprPlan::GlobalName { .. } => "local initializer is a global name",
         ExprPlan::UserdataLocal { .. } => "local initializer is a userdata handle",
         ExprPlan::UserdataNumberIndex { .. } => "local initializer is an index",
@@ -6925,6 +6945,14 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
             *span,
             PlanErrorKind::UnsupportedExpression {
                 shape: number_read::NAMED_POSITION,
+            },
+        )),
+        ExprPlan::WeakValueEntryCheck(plan) => Err(error(
+            unit,
+            Phase::Validate,
+            plan.span,
+            PlanErrorKind::UnsupportedExpression {
+                shape: weak_value_entry::POSITION,
             },
         )),
         ExprPlan::ReadNumber { span, .. } => Err(error(
@@ -7920,6 +7948,18 @@ fn validate_block_exprs(
             {
                 validate_table_length_operand(unit, draft, operand)?;
             }
+            PlanStmt::Return {
+                value: ExprPlan::WeakValueEntryCheck(plan),
+                ..
+            } => {
+                weak_value_entry::validate(
+                    unit,
+                    draft,
+                    stmt,
+                    plan,
+                    ordinary_chunk && std::ptr::eq(block, &draft.chunk),
+                )?;
+            }
             PlanStmt::Return { value, .. } => validate_concat_or_expr(unit, draft, value)?,
             PlanStmt::Do { block, .. } => validate_block_exprs(unit, draft, block, ordinary_chunk)?,
             PlanStmt::If {
@@ -8243,7 +8283,8 @@ fn validate_site_references(
             | ExprPlan::UserdataLocal { .. }
             | ExprPlan::UserdataNumberIndex { .. }
             | ExprPlan::ReadNumber { .. }
-            | ExprPlan::ReadNamedNumber { .. } => Ok(()),
+            | ExprPlan::ReadNamedNumber { .. }
+            | ExprPlan::WeakValueEntryCheck(_) => Ok(()),
         }
     }
     fn walk(
@@ -8462,11 +8503,9 @@ fn validate_sites_and_calls(
                 call.span,
                 diagnostic_position(unit, call.span),
             )?),
-            HostOrigin::PendingTableRead => Some(pending_table_argument::read_target(
-                unit,
-                call.span,
-                Phase::Validate,
-            )?),
+            HostOrigin::PendingTableRead | HostOrigin::WeakValueEntryRead => Some(
+                pending_table_argument::read_target(unit, call.span, Phase::Validate)?,
+            ),
             HostOrigin::PendingTableConsume => Some(validate_target(
                 catalog,
                 profile,
@@ -9341,6 +9380,24 @@ fn mark_block_calls(
                     ExprPlan::Number { span, value } => {
                         prove_terminal_decimal_return(unit, *return_span, *span, *value)?;
                     }
+                    ExprPlan::WeakValueEntryCheck(plan) => {
+                        mark_call(
+                            unit,
+                            draft,
+                            next,
+                            plan.weak.call,
+                            HostOrigin::WeakValueEntryRead,
+                            plan.weak.call_span,
+                        )?;
+                        mark_call(
+                            unit,
+                            draft,
+                            next,
+                            plan.strong.call,
+                            HostOrigin::WeakValueEntryRead,
+                            plan.strong.call_span,
+                        )?;
+                    }
                     // A scalar local is returned through `ReturnScalar` alone:
                     // the value already lives in its slot, so there is no
                     // source call to mark, only the compiler call below. The
@@ -9633,7 +9690,7 @@ fn count_budget(
                                 CompilerOp::ReadNumber
                                     | CompilerOp::ReadNamedNumber
                                     | CompilerOp::PackTable
-                            )
+                            ) | HostOrigin::WeakValueEntryRead
                         )
                     })
                     .count(),
@@ -9708,6 +9765,10 @@ fn count_blocks(block: &BlockPlan) -> u32 {
             PlanStmt::While { body, .. } | PlanStmt::NumericFor { body, .. } => {
                 1 + count_blocks(body)
             }
+            PlanStmt::Return {
+                value: ExprPlan::WeakValueEntryCheck(_),
+                ..
+            } => 1,
             _ => 0,
         })
         .sum()
@@ -10060,7 +10121,30 @@ fn seal_draft(
         }
     }
     check_caps(unit, &draft)?;
-    validate_imports(unit, catalog, profile, &draft)?;
+    if let Some(PlanStmt::Return {
+        value: ExprPlan::WeakValueEntryCheck(plan),
+        ..
+    }) = draft.chunk.stmts.last()
+    {
+        let private_catalog = super::host_owner::pending_table_catalog().map_err(|_| {
+            error(
+                unit,
+                Phase::Validate,
+                plan.weak.call_span,
+                PlanErrorKind::MissingCatalogEntry {
+                    name: pending_table_argument::PENDING_READ_HOST.to_string(),
+                },
+            )
+        })?;
+        let private = [(
+            pending_table_argument::PENDING_READ_HOST,
+            private_catalog.as_ref(),
+            pending_table_argument::read_spec(),
+        )];
+        validate_imports_with(unit, catalog, profile, &draft, &private)?;
+    } else {
+        validate_imports(unit, catalog, profile, &draft)?;
+    }
 
     Ok(PlannedUnit {
         #[cfg(test)]

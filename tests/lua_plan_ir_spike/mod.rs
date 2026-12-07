@@ -36,5 +36,6 @@ mod production;
 mod running_call_gc;
 mod shared_upvalue_gc;
 mod table_field_callable;
+mod weak_value_entry;
 
 include!("tests.rs");

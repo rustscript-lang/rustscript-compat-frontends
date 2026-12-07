@@ -2710,6 +2710,30 @@ impl<'a> Emitter<'a> {
             ExprPlan::Call { site, .. } | ExprPlan::NextIsEmpty { site, .. } => {
                 self.emit_site(*site)
             }
+            ExprPlan::WeakValueEntryCheck(plan) => {
+                let emit_check =
+                    |emitter: &mut Self, check: &super::plan::weak_value_entry::ReadCheck| {
+                        let owner = Expr::Var(emitter.binding_slot(check.owner)?);
+                        let read = emitter.call_expr(
+                            emitter.call(check.call)?,
+                            vec![owner, Expr::Float(check.key)],
+                            None,
+                        )?;
+                        let is_nil = Expr::Eq(Box::new(read), Box::new(Expr::Null));
+                        Ok::<Expr, EmitError>(if check.expect_nil {
+                            is_nil
+                        } else {
+                            Expr::Not(Box::new(is_nil))
+                        })
+                    };
+                let left = emit_check(self, &plan.weak)?;
+                let right = emit_check(self, &plan.strong)?;
+                Ok(Expr::IfElse {
+                    condition: Box::new(Expr::And(Box::new(left), Box::new(right))),
+                    then_expr: Box::new(Expr::Float(plan.true_value)),
+                    else_expr: Box::new(Expr::Float(plan.false_value)),
+                })
+            }
         }
     }
 
