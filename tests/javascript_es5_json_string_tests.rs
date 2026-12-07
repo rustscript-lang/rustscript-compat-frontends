@@ -340,41 +340,39 @@ fn json_parse_array_flat_object_mixed_values() {
 #[test]
 fn json_parse_array_flat_object_errors_recover() {
     assert_guest_with_fuel(
-        &format!(
-            r#"
-        {REPEAT}
+        r#"
         var syntax = [
-            '[{{]', 'unexpected character', '[{{"a"}}]', 'unexpected character',
-            '[{{"a":1,]', 'unexpected character', '[{{"a":[1,]}}]', 'unexpected character',
-            '[{{"a":1}}x]', 'unexpected character', '[{{"a":1}}] x', 'unexpected character',
-            '[{{"a":1e+}}]', 'invalid number literal', '[{{"\\xG0":1}}]', 'invalid escape sequence',
-            '[{{"a":"x', 'unexpected end of string'];
+            '[{]', 'unexpected character', '[{"a"}]', 'unexpected character',
+            '[{"a":1,]', 'unexpected character', '[{"a":[1,]}]', 'unexpected character',
+            '[{"a":1}x]', 'unexpected character', '[{"a":1}] x', 'unexpected character',
+            '[{"a":1e+}]', 'invalid number literal', '[{"\\xG0":1}]', 'invalid escape sequence',
+            '[{"a":"x', 'unexpected end of string'];
         var unsupported = [
-            '[[1]]', '[[{{"a":1}}]]', '[{{"a":{{"b":1}}}}]', '[{{"a":[[1]]}}]',
-            '[{{"a":[{{"b":1}}]}}]', '{{"a":{{"b":1}}}}', '{{"a":[{{"b":1}}]}}', '{{"a":[[1]]}}',
-            '[{{"a":2147483648}}]', '[{{"a":1,"a":2}}]', '[{{"a":1}},{{"a":1,"\\u0061":["x"]}}]'];
-        function check(text, name, message) {{
-            var recovered = '[{{"ready":["ok",2]}}]';
+            '[[1]]', '[[{"a":1}]]', '[{"a":{"b":1}}]', '[{"a":[[1]]}]',
+            '[{"a":[{"b":1}]}]', '{"a":{"b":1}}', '{"a":[{"b":1}]}', '{"a":[[1]]}',
+            '[{"a":2147483648}]', '[{"a":1,"a":2}]', '[{"a":1},{"a":1,"\\u0061":["x"]}]'];
+        function check(text, name, message) {
+            var recovered = '[{"ready":["ok",2]}]';
             var pass = 0;
-            while (pass < 2) {{
+            while (pass < 2) {
                 var result, caught = false;
-                try {{ result = JSON.parse(pass === 0 ? text : recovered); }}
-                catch (e) {{ caught = e.name === name && e.message === message; }}
+                try { result = JSON.parse(pass === 0 ? text : recovered); }
+                catch (e) { caught = e.name === name && e.message === message; }
                 if (pass === 0 && !caught) throw text;
                 if (pass === 1 && (caught || result[0].ready[0] !== 'ok' || result[0].ready[1] !== 2)) throw 'recovery';
                 pass = pass + 1;
-            }}
-        }}
+            }
+        }
         var i = 0;
-        while (i < syntax.length) {{ check(syntax[i], 'SyntaxError', syntax[i+1]); i = i + 2; }}
+        while (i < syntax.length) { check(syntax[i], 'SyntaxError', syntax[i+1]); i = i + 2; }
         i = 0;
-        while (i < unsupported.length) {{ check(unsupported[i], 'TypeError', ''); i = i + 1; }}
-        // A backing extent for 13,106 items would exceed the whole heap.
-        // The invalid last element must be reported before that allocation.
-        check('[' + repeat('0,', 13105) + '{{"a"}}]', 'SyntaxError', 'unexpected character');
+        while (i < unsupported.length) { check(unsupported[i], 'TypeError', ''); i = i + 1; }
+        // Build the same input without a succession of large temporary Strings.
+        // The invalid 13,106th element must be reported before reserving the array.
+        var oversized = '['.concat('0,'.repeat(13105), '{"a"}]');
+        check(oversized, 'SyntaxError', 'unexpected character');
         true;
-    "#
-        ),
+    "#,
         200_000_000,
     );
 }
@@ -382,8 +380,10 @@ fn json_parse_array_flat_object_errors_recover() {
 #[test]
 fn json_parse_array_flat_object_row_limit() {
     let members = flat_object_members(256);
-    assert_guest(&format!(
-        r#"
+    // The two successful builds each check for duplicate keys across 256 rows.
+    assert_guest_with_fuel(
+        &format!(
+            r#"
         var legal = '[{{{members}}},{{"k0":7}}]';
         var oversized = '[{{{members},"k256":256}}]';
         var i = 0;
@@ -398,7 +398,9 @@ fn json_parse_array_flat_object_row_limit() {
         }}
         true;
     "#
-    ));
+        ),
+        1_000_000_000,
+    );
 }
 
 #[test]
