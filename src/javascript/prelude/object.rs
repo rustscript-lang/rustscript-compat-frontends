@@ -12125,6 +12125,16 @@ fn append_json_parse(
             member_step,
             stop_on_error.clone(),
             assign(member, add(var(member), int(1)), l),
+            // Reject the 257th input member before reserving any rows.
+            branch(
+                and(not(var(build_object)), lt(int(256), var(member))),
+                vec![
+                    assign(parse_state, int(JSON_DECIMAL_UNSUPPORTED), l),
+                    stop.clone(),
+                ],
+                vec![],
+                l,
+            ),
             assign(key_start, add(var(item_end), int(1)), l),
             branch(is_unit(b'}'), vec![stop.clone()], vec![], l),
             skip_space(&e, key_start),
@@ -12152,8 +12162,8 @@ fn append_json_parse(
                 branch(var(build_object), vec![stop.clone()], vec![], l),
                 skip_space(&e, key_start),
                 branch(lt(var(key_start), var(length)), bad_separator, vec![], l),
-                // Capacity is the prospective row count; accepted inputs have
-                // one row per member. The allocator enforces both fatal quotas.
+                // Preflight bounded the capacity; accepted inputs have one
+                // row per member. Physical heap exhaustion remains fatal.
                 assign(
                     parsed,
                     call(

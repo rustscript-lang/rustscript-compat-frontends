@@ -482,27 +482,39 @@ fn json_parse_flat_object_survives_real_collection() {
     ), 200_000_000);
 }
 
+fn flat_object_members(n: usize) -> String {
+    (0..n)
+        .map(|index| format!(r#""k{index}":{index}"#))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn assert_flat_object_type_error(members: &str) {
+    assert_guest(&format!(
+        r#"
+        var caught = false;
+        try {{ JSON.parse('{{{members}}}'); }}
+        catch (e) {{ caught = e.name === 'TypeError' && e.message === ''; }}
+        caught && JSON.parse('{{"ready":2}}').ready === 2;
+    "#
+    ));
+}
+
 #[test]
-fn json_parse_flat_object_row_quota_is_fatal() {
-    let source = |n| {
-        let text = (0..n)
-            .map(|index| format!(r#""k{index}":{index}"#))
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(
-            r#"
-            var caught = false, obj;
-            try {{ obj = JSON.parse('{{{text}}}'); }} catch (e) {{ caught = true; }}
-            !caught && Object.keys(obj).length === {n} && obj.k0 === 0 && obj.k255 === 255;
-        "#
-        )
-    };
-    assert_guest(&source(256));
-    let mut vm = machine(&source(257));
-    let result = vm.run();
-    assert!(
-        matches!(&result, Err(vm::VmError::HostError(s)) if s == "assertion failed"),
-        "expected fatal row quota assertion without guest catch, got {result:?}"
-    );
-    assert_eq!((vm.aot_exec_count(), vm.jit_native_exec_count()), (0, 0));
+fn json_parse_flat_object_row_limit_is_type_error() {
+    let text = flat_object_members(256);
+    assert_guest(&format!(
+        r#"
+        var caught = false, obj;
+        try {{ obj = JSON.parse('{{{text}}}'); }} catch (e) {{ caught = true; }}
+        !caught && Object.keys(obj).length === 256 && obj.k0 === 0 && obj.k255 === 255;
+    "#
+    ));
+    assert_flat_object_type_error(&flat_object_members(257));
+}
+
+#[test]
+fn json_parse_flat_object_257_members_with_duplicate_is_type_error() {
+    let members = flat_object_members(256);
+    assert_flat_object_type_error(&format!(r#"{members},"k0":257"#));
 }
