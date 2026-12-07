@@ -37,6 +37,7 @@ mod running_call_gc;
 mod shared_upvalue_gc;
 mod table_field_callable;
 mod weak_value_entry;
+mod weak_value_recollect;
 mod weak_value_refill;
 
 include!("tests.rs");

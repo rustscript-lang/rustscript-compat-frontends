@@ -47,10 +47,39 @@
 //! return rawget(weak, 1) ~= nil and rawget(strong, 1) ~= nil and 2 or 1
 //! ```
 //!
-//! The two variants are mutually exclusive: the eight-statement shape must
-//! carry `Eq(weak, nil) and Ne(strong, nil) and 1 or 0` and the nine-statement
-//! shape must carry `Ne(weak, nil) and Ne(strong, nil) and 2 or 1`. Every
-//! cross pairing (`Eq/Eq`, `Ne/Eq`) and every other literal pair is refused.
+//! and the recollect witness, which inserts a second `collectgarbage("collect")`
+//! between the refill block and the terminal return. The refilled value is
+//! collected again because `fresh` has already left its lexical scope:
+//!
+//! ```lua
+//! local weak = {}
+//! local mode = {}
+//! local strong = {}
+//! mode.__mode = "v"
+//! setmetatable(weak, mode)
+//! do
+//!     local orphan = {}
+//!     orphan.self = orphan
+//!     weak[1] = orphan
+//!     local held = {}
+//!     held.self = held
+//!     strong[1] = held
+//! end
+//! collectgarbage("collect")
+//! do
+//!     local fresh = {}
+//!     fresh.self = fresh
+//!     weak[1] = fresh
+//! end
+//! collectgarbage("collect")
+//! return rawget(weak, 1) ~= nil and rawget(strong, 1) ~= nil and 2 or 1
+//! ```
+//!
+//! The three variants are mutually exclusive: the eight-statement shape must
+//! carry `Eq(weak, nil) and Ne(strong, nil) and 1 or 0`; the nine-statement
+//! refill shape and the ten-statement recollect shape both carry
+//! `Ne(weak, nil) and Ne(strong, nil) and 2 or 1`. Every cross pairing
+//! (`Eq/Eq`, `Ne/Eq`) and every other literal pair is refused.
 //!
 //! Consistent variable renaming and equivalent quotes/whitespace are admitted;
 //! alternate operator spellings (`!=`, `&&`, `||`), extra statements, extra
@@ -150,14 +179,16 @@ struct Witness<'a> {
     held_self_stmt: Span,
     strong_write_stmt: Span,
     collect_stmt: Span,
+    /// The second real collection of the recollect shape, at statement index 8.
+    second_collect_stmt: Option<Span>,
     refill: Option<Refill>,
     return_stmt: Span,
     syntax: Syntax<'a>,
     operator_spans: [Span; 5],
 }
 
-/// The two admitted chunk shapes. Each one carries exactly one terminal
-/// variant, and the pairing is re-derived in both phases.
+/// The admitted chunk shapes. Each one carries exactly one terminal variant,
+/// and the pairing is re-derived in both phases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
     /// `8` top-level statements, `5` bindings, terminal `V0`.
@@ -165,6 +196,10 @@ enum Shape {
     /// `9` top-level statements, `6` bindings, terminal `V1`: the second `do`
     /// block re-uses the collected key `1` and writes a new live carrier.
     Refill,
+    /// `10` top-level statements, `6` bindings, terminal `V1`: the refill
+    /// block is followed by a second real collection that clears the key again
+    /// because `fresh` has left its lexical scope.
+    Recollect,
 }
 
 /// The second `do` block of the refill shape: `local fresh = {}`,
@@ -489,14 +524,47 @@ fn unshadowed_global_span(unit: &Unit<'_>, span: Span) -> bool {
     use_site.binding.is_none() && use_site.function_id == 0
 }
 
+/// Match one `collectgarbage("collect")` statement: an unshadowed global call
+/// with exactly one `"collect"` string argument. Both collection sites of the
+/// recollect shape go through this one matcher.
+fn match_collect(unit: &Unit<'_>, stmt: &Stmt) -> Option<Span> {
+    let Stmt::Call { span, call } = stmt else {
+        return None;
+    };
+    let Expr::SuffixChain { base, steps, .. } = call else {
+        return None;
+    };
+    unshadowed_global(unit, base, b"collectgarbage")?;
+    let [
+        Suffix::Call {
+            args: Args::List(args),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    let [Expr::String { bytes, .. }] = args.exprs.as_slice() else {
+        return None;
+    };
+    if bytes != b"collect" {
+        return None;
+    }
+    Some(*span)
+}
+
 fn derive<'u>(unit: &'u Unit<'u>) -> Option<Witness<'u>> {
     let stmts = &unit.chunk().body.stmts;
-    // Two mutually exclusive shapes: the original eight-statement witness or the
-    // nine-statement refill witness that appends the second `do` block. Any
-    // other statement/binding count is not this capability.
+    // Three mutually exclusive shapes: the original eight-statement witness,
+    // the nine-statement refill witness that appends the second `do` block, or
+    // the ten-statement recollect witness that appends a second real
+    // collection after that block. Any other statement/binding count is not
+    // this capability.
     let shape = match (stmts.len(), unit.resolution().bindings.len()) {
         (8, 5) => Shape::Entry,
         (9, 6) => Shape::Refill,
+        (10, 6) => Shape::Recollect,
         _ => return None,
     };
     let (weak_decl_stmt, weak) = local_table_decl(unit, &stmts[0])?;
@@ -586,42 +654,19 @@ fn derive<'u>(unit: &'u Unit<'u>) -> Option<Witness<'u>> {
     let strong_write_stmt = match_index_one_assign(unit, &do_body.stmts[5], strong, held)?;
 
     // Statement 6: collectgarbage("collect")
-    let Stmt::Call {
-        span: collect_stmt,
-        call: collect_call,
-    } = &stmts[6]
-    else {
-        return None;
-    };
-    let Expr::SuffixChain {
-        base: collect_base,
-        steps: collect_steps,
-        ..
-    } = collect_call
-    else {
-        return None;
-    };
-    unshadowed_global(unit, collect_base, b"collectgarbage")?;
-    let [
-        Suffix::Call {
-            args: Args::List(collect_args),
-            nav: false,
-            ..
-        },
-    ] = collect_steps.as_slice()
-    else {
-        return None;
-    };
-    let [Expr::String { bytes: gc_arg, .. }] = collect_args.exprs.as_slice() else {
-        return None;
-    };
-    if gc_arg != b"collect" {
-        return None;
-    }
+    let collect_stmt = match_collect(unit, &stmts[6])?;
 
-    // Statement 7 (refill shape only): the second `do` block that re-uses key 1.
-    let refill = if shape == Shape::Refill {
+    // Statement 7 (refill family only): the second `do` block that re-uses key 1.
+    let refill = if shape != Shape::Entry {
         Some(match_refill_block(unit, &stmts[7], weak)?)
+    } else {
+        None
+    };
+
+    // Statement 8 (recollect shape only): the second real collection. `fresh`
+    // has expired with the second `do` block, so it is not a root of this call.
+    let second_collect_stmt = if shape == Shape::Recollect {
+        Some(match_collect(unit, &stmts[8])?)
     } else {
         None
     };
@@ -637,11 +682,13 @@ fn derive<'u>(unit: &'u Unit<'u>) -> Option<Witness<'u>> {
         return None;
     }
 
-    // Statement 8 of the refill shape, statement 7 of the entry shape:
-    // either `Ne/Ne` with `2 or 1` or `Eq/Ne` with `1 or 0`.
+    // Statement 8 of the refill shape, statement 9 of the recollect shape,
+    // statement 7 of the entry shape: either `Ne/Ne` with `2 or 1` or `Eq/Ne`
+    // with `1 or 0`.
     let return_index = match shape {
         Shape::Entry => 7,
         Shape::Refill => 8,
+        Shape::Recollect => 9,
     };
     let Stmt::Return {
         span: return_stmt,
@@ -655,12 +702,15 @@ fn derive<'u>(unit: &'u Unit<'u>) -> Option<Witness<'u>> {
     };
     let parsed = syntax(ret_expr)?;
     // Bind each terminal variant to its own chunk shape in both directions: the
-    // eight-statement witness carries `V0` and the nine-statement witness
-    // carries `V1`, never the other way round.
+    // eight-statement witness carries `V0`; the nine-statement refill witness
+    // and the ten-statement recollect witness both carry `V1`, never the other
+    // way round.
     let terminal = (parsed.weak.expect_nil, parsed.strong.expect_nil);
     if !matches!(
         (shape, terminal),
-        (Shape::Entry, (true, false)) | (Shape::Refill, (false, false))
+        (Shape::Entry, (true, false))
+            | (Shape::Refill, (false, false))
+            | (Shape::Recollect, (false, false))
     ) {
         return None;
     }
@@ -698,9 +748,16 @@ fn derive<'u>(unit: &'u Unit<'u>) -> Option<Witness<'u>> {
     // and it expires with the second `do` block, before the terminal read.
     if let Some(refill) = refill {
         let b = &bindings[refill.fresh];
+        // Explicit even though `visible_to <= refill.do_stmt.end` already
+        // implies it: `fresh` must not be a root of the second collection.
+        let expires_before_second_collect = match second_collect_stmt {
+            Some(second) => b.visible_to <= second.start,
+            None => true,
+        };
         if !(refill.do_stmt.start <= b.span.start
             && b.span.end <= refill.do_stmt.end
             && b.visible_to <= refill.do_stmt.end
+            && expires_before_second_collect
             && b.visible_to <= return_stmt.start)
         {
             return None;
@@ -772,7 +829,8 @@ fn derive<'u>(unit: &'u Unit<'u>) -> Option<Witness<'u>> {
         held_decl_stmt,
         held_self_stmt,
         strong_write_stmt,
-        collect_stmt: *collect_stmt,
+        collect_stmt,
+        second_collect_stmt,
         refill,
         return_stmt: *return_stmt,
         syntax: parsed,
@@ -988,10 +1046,12 @@ pub(super) fn validate(
     let witness = derive(unit).ok_or_else(|| refuse(plan.span, SHAPE_ERR))?;
 
     // Verify the drafted top-level statements (eight for the entry shape, nine
-    // for the refill shape) and the six statements of the first `do` block.
+    // for the refill shape, ten for the recollect shape) and the six statements
+    // of the first `do` block.
     let expected_stmts = match witness.shape {
         Shape::Entry => 8,
         Shape::Refill => 9,
+        Shape::Recollect => 10,
     };
     if draft.chunk.stmts.len() != expected_stmts {
         return Err(refuse(plan.span, SHAPE_ERR));
@@ -1091,29 +1151,27 @@ pub(super) fn validate(
     )
     .ok_or_else(|| refuse(do_block.stmts[5].span(), SHAPE_ERR))?;
 
-    // collectgarbage("collect") with exact root packet [weak, mode, strong]
-    let PlanStmt::Call {
-        span: gc_span,
-        call: ExprPlan::Call { site: gc_site, .. },
-    } = &draft.chunk.stmts[6]
-    else {
-        return Err(refuse(draft.chunk.stmts[6].span(), SHAPE_ERR));
-    };
-    if *gc_span != witness.collect_stmt {
-        return Err(refuse(*gc_span, SHAPE_ERR));
-    }
-    let gc = draft
-        .sites
-        .get(*gc_site as usize)
-        .ok_or_else(|| refuse(*gc_span, SHAPE_ERR))?;
-    if gc.decision != SiteDecision::Admit(BuiltinOp::CollectGarbageCollect)
-        || !matches!(
-            gc.args.as_slice(),
-            [ExprPlan::String { value, .. }] if value == "collect"
-        )
-        || gc.roots != [witness.weak, witness.mode, witness.strong]
-    {
-        return Err(refuse(*gc_span, SHAPE_ERR));
+    // collectgarbage("collect") with exact root packet [weak, mode, strong].
+    // The recollect shape carries a second site at statement index 8 that must
+    // be the same decision and root packet, but its own site and host call.
+    let (first_site, first_call) = check_collect_site(
+        unit,
+        draft,
+        &draft.chunk.stmts[6],
+        witness.collect_stmt,
+        [witness.weak, witness.mode, witness.strong],
+    )?;
+    if let Some(second_collect_stmt) = witness.second_collect_stmt {
+        let (second_site, second_call) = check_collect_site(
+            unit,
+            draft,
+            &draft.chunk.stmts[8],
+            second_collect_stmt,
+            [witness.weak, witness.mode, witness.strong],
+        )?;
+        if second_site == first_site || second_call == first_call {
+            return Err(refuse(second_collect_stmt, SHAPE_ERR));
+        }
     }
 
     // Second `do` block: the refill write re-uses the collected key through the
@@ -1153,6 +1211,51 @@ pub(super) fn validate(
         syntax.strong.expect_nil,
     )?;
     Ok(())
+}
+
+/// Validate one drafted `collectgarbage("collect")` site: exact span, the
+/// collection decision, the `"collect"` argument and the three-element root
+/// packet `[weak, mode, strong]`. Returns the site/host-call identity so the
+/// recollect shape can require two distinct ones.
+fn check_collect_site(
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
+    stmt: &PlanStmt,
+    expected_span: Span,
+    roots: [BindingId; 3],
+) -> Result<(SiteId, HostCallId), PlanError> {
+    let refuse = |span| {
+        error(
+            unit,
+            Phase::Validate,
+            span,
+            PlanErrorKind::UnsupportedExpression { shape: SHAPE_ERR },
+        )
+    };
+    let PlanStmt::Call {
+        span,
+        call: ExprPlan::Call { site, .. },
+    } = stmt
+    else {
+        return Err(refuse(stmt.span()));
+    };
+    if *span != expected_span {
+        return Err(refuse(*span));
+    }
+    let site = draft
+        .sites
+        .get(*site as usize)
+        .ok_or_else(|| refuse(*span))?;
+    if site.decision != SiteDecision::Admit(BuiltinOp::CollectGarbageCollect)
+        || !matches!(
+            site.args.as_slice(),
+            [ExprPlan::String { value, .. }] if value == "collect"
+        )
+        || site.roots != roots
+    {
+        return Err(refuse(*span));
+    }
+    Ok((site.id, site.call))
 }
 
 /// Re-derive the refill block from the draft when the chunk carries one: the
@@ -1369,6 +1472,11 @@ pub(crate) enum Forgery {
     DropRefillWrite,
     ReuseRefillCall,
     TamperTerminalValue,
+    /// Recollect-shape forgeries: the second collection is dropped, re-spelled
+    /// as `"step"`, or moved before the refill block that it must follow.
+    DropSecondCollect,
+    SwapSecondCollectOp,
+    MoveSecondCollectBeforeRefill,
 }
 
 #[cfg(test)]
@@ -1534,6 +1642,27 @@ pub(crate) fn seal_with_forgery<'u>(
             }) = draft.chunk.stmts.last_mut()
             {
                 plan.true_value = 1.0;
+            }
+        }
+        Forgery::DropSecondCollect => {
+            if draft.chunk.stmts.len() == 10 {
+                draft.chunk.stmts.remove(8);
+            }
+        }
+        Forgery::SwapSecondCollectOp => {
+            if let Some(PlanStmt::Call {
+                call: ExprPlan::Call { site, .. },
+                ..
+            }) = draft.chunk.stmts.get(8)
+                && let Some(ExprPlan::String { value, .. }) =
+                    draft.sites[*site as usize].args.get_mut(0)
+            {
+                *value = "step".to_string();
+            }
+        }
+        Forgery::MoveSecondCollectBeforeRefill => {
+            if draft.chunk.stmts.len() == 10 {
+                draft.chunk.stmts.swap(7, 8);
             }
         }
     }
