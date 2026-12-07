@@ -11835,66 +11835,68 @@ fn append_json_parse(
         vec![],
         l,
     ));
-    let mut items = scan_item.clone();
-    items.extend([
-        branch(
-            lt(int(JSON_DECIMAL_ACCEPTED), var(parse_state)),
-            vec![stop.clone()],
-            vec![],
-            l,
-        ),
-        branch(
-            fill.clone(),
-            write_scalar,
-            vec![branch(
-                var(string_item),
-                vec![
-                    assign(has_strings, E::Bool(true), l),
-                    branch(patch_strings.clone(), write_string, vec![], l),
-                ],
+    let array_token = |e: &Emit<'_, '_>, mut items: Vec<S>, patch_error: Vec<S>| {
+        items.extend([
+            branch(
+                lt(int(JSON_DECIMAL_ACCEPTED), var(parse_state)),
+                vec![stop.clone()],
                 vec![],
                 l,
-            )],
-            l,
-        ),
-        skip_space(&e, item_end),
-        load_unit(&e, item_end),
-        branch(
-            not(or(is_unit(b','), is_unit(b']'))),
-            bad_separator.clone(),
-            vec![],
-            l,
-        ),
-        branch(
-            eq(var(parse_state), int(JSON_DECIMAL_UNSUPPORTED)),
-            vec![stop.clone()],
-            vec![],
-            l,
-        ),
-        assign(index, add(var(index), int(1)), l),
-        assign(item_start, add(var(item_end), int(1)), l),
-        branch(is_unit(b']'), vec![stop.clone()], vec![], l),
-        skip_space(&e, item_start),
-        load_unit(&e, item_start),
-    ]);
-    // The item loop is entered only after the special empty-array check.
-    let item_loop = S::While {
-        condition: E::Bool(true),
-        body: items,
-        line: l,
-    };
-    let mut array_pass = vec![
-        assign(item_start, var(array_start), l),
-        assign(index, int(0), l),
-        skip_space(&e, item_start),
-        load_unit(&e, item_start),
-        branch(
-            is_unit(b']'),
-            vec![assign(item_start, add(var(item_start), int(1)), l)],
-            vec![item_loop],
-            l,
-        ),
-        branch(
+            ),
+            branch(
+                fill.clone(),
+                write_scalar.clone(),
+                vec![branch(
+                    var(string_item),
+                    vec![
+                        assign(has_strings, E::Bool(true), l),
+                        branch(patch_strings.clone(), write_string.clone(), vec![], l),
+                    ],
+                    vec![],
+                    l,
+                )],
+                l,
+            ),
+            skip_space(&e, item_end),
+            load_unit(&e, item_end),
+            branch(
+                not(or(is_unit(b','), is_unit(b']'))),
+                bad_separator.clone(),
+                vec![],
+                l,
+            ),
+            branch(
+                eq(var(parse_state), int(JSON_DECIMAL_UNSUPPORTED)),
+                vec![stop.clone()],
+                vec![],
+                l,
+            ),
+            assign(index, add(var(index), int(1)), l),
+            assign(item_start, add(var(item_end), int(1)), l),
+            branch(is_unit(b']'), vec![stop.clone()], vec![], l),
+            skip_space(&e, item_start),
+            load_unit(&e, item_start),
+        ]);
+        // The item loop is entered only after the special empty-array check.
+        let item_loop = S::While {
+            condition: E::Bool(true),
+            body: items,
+            line: l,
+        };
+        let mut array_pass = vec![
+            assign(item_start, var(array_start), l),
+            assign(index, int(0), l),
+            skip_space(&e, item_start),
+            load_unit(&e, item_start),
+            branch(
+                is_unit(b']'),
+                vec![assign(item_start, add(var(item_start), int(1)), l)],
+                vec![item_loop],
+                l,
+            ),
+        ];
+        array_pass.extend(patch_error);
+        array_pass.push(branch(
             validate.clone(),
             vec![
                 branch(
@@ -11927,48 +11929,49 @@ fn append_json_parse(
                 l,
             )],
             l,
-        ),
-    ];
-    array_pass.push(branch(
-        validate,
-        reserve,
-        vec![branch(
-            fill,
-            vec![
-                assign(
-                    array,
-                    call(
-                        heap.node_publish,
-                        vec![
-                            var(c),
-                            field(var(alloc), "slot"),
-                            field(var(alloc), "generation"),
-                            var(array_base),
-                            var(frame),
-                            int(4),
-                        ],
+        ));
+        array_pass.push(branch(
+            validate.clone(),
+            reserve.clone(),
+            vec![branch(
+                fill.clone(),
+                vec![
+                    assign(
+                        array,
+                        call(
+                            heap.node_publish,
+                            vec![
+                                var(c),
+                                field(var(alloc), "slot"),
+                                field(var(alloc), "generation"),
+                                var(array_base),
+                                var(frame),
+                                int(4),
+                            ],
+                        ),
+                        l,
                     ),
-                    l,
-                ),
-                branch(not(var(has_strings)), vec![stop.clone()], vec![], l),
-            ],
-            vec![stop.clone()],
+                    branch(not(var(has_strings)), vec![stop.clone()], vec![], l),
+                ],
+                vec![stop.clone()],
+                l,
+            )],
             l,
-        )],
-        l,
-    ));
-    array_pass.push(assign(phase, add(var(phase), int(1)), l));
-    let array_token = vec![
-        assign(member_scalar, E::Bool(false), l),
-        assign(phase, int(0), l),
-        assign(has_strings, E::Bool(false), l),
-        assign(parse_state, int(JSON_DECIMAL_ACCEPTED), l),
-        S::While {
-            condition: E::Bool(true),
-            body: array_pass,
-            line: l,
-        },
-    ];
+        ));
+        array_pass.push(assign(phase, add(var(phase), int(1)), l));
+        vec![
+            assign(member_scalar, E::Bool(false), l),
+            assign(phase, int(0), l),
+            assign(has_strings, E::Bool(false), l),
+            assign(parse_state, int(JSON_DECIMAL_ACCEPTED), l),
+            S::While {
+                condition: E::Bool(true),
+                body: array_pass,
+                line: l,
+            },
+        ]
+    };
+    let scalar_array_token = array_token(&e, scan_item.clone(), vec![]);
     let finish_container = |result| {
         branch(
             eq(var(parse_state), int(JSON_DECIMAL_ACCEPTED)),
@@ -11987,7 +11990,559 @@ fn append_json_parse(
         )
     };
     let mut array_lane = vec![assign(array_start, add(var(start), int(1)), l)];
-    array_lane.extend(array_token.clone());
+    // Only this copy of the array loop recognizes object elements. The
+    // same object token loop scans in preflight and fill, then scans and
+    // builds under a child frame when the outer array is already published.
+    let child = e.integer()?;
+    let token_frame = e.integer()?;
+    let object_element = e.boolean()?;
+    let object = e.boxed()?;
+    let object_build = e.boolean()?;
+    let rows = e.integer()?;
+    let cursor = e.integer()?;
+    let next = e.integer()?;
+    let key_at = e.integer()?;
+    let after_value = e.integer()?;
+    let close_object = e.boolean()?;
+    let token = e.boxed()?;
+    let payload = e.boxed()?;
+    let role = e.integer()?;
+    let object_base = e.integer()?;
+    const KEY: i64 = 0;
+    const VALUE: i64 = 1;
+    const RENDER_KEY: i64 = 2;
+    const OUTER_ITEM: i64 = 3;
+    const ARRAY_ITEM: i64 = 4;
+    let is_role = |kind| eq(var(role), int(kind));
+    let bad = not(eq(var(parse_state), int(JSON_DECIMAL_ACCEPTED)));
+    let leave_on_error = branch(bad.clone(), vec![stop.clone()], vec![], l);
+    let resume = S::Continue { line: l };
+    // The property-array phases use the same lexer as the member keys and
+    // scalar values. Count without allocating, fill the pending extent, then
+    // allocate Strings only after all of the slots can be traced.
+    let inner_at = e.integer()?;
+    let inner_index = e.integer()?;
+    let inner_count = e.integer()?;
+    let inner_phase = e.integer()?;
+    let inner_has_strings = e.boolean()?;
+    let inner_string = e.boolean()?;
+    let inner_close = e.boolean()?;
+    let inner = e.boxed()?;
+    let inner_base = e.integer()?;
+    let inner_alloc = e.temp(
+        value::allocation_schema(),
+        value::allocation(int(0), int(0), int(0)),
+    )?;
+    let counting = eq(var(inner_phase), int(0));
+    let filling = eq(var(inner_phase), int(1));
+    let patching = eq(var(inner_phase), int(2));
+    let empty_inner = and(
+        and(is_role(ARRAY_ITEM), eq(var(inner_index), int(0))),
+        is_unit(b']'),
+    );
+    let start_inner = vec![
+        assign(inner_at, add(var(cursor), int(1)), l),
+        assign(cursor, var(inner_at), l),
+        assign(inner_index, int(0), l),
+        assign(inner_phase, int(0), l),
+        assign(inner_has_strings, E::Bool(false), l),
+        assign(role, int(ARRAY_ITEM), l),
+        resume.clone(),
+    ];
+    let inner_size = add(
+        int(layout::ARRAY_HEADER_CELLS),
+        mul(var(inner_index), int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY)),
+    );
+    let mut reserve_inner = vec![
+        assign(inner_count, var(inner_index), l),
+        assert_stmt(
+            not(lt(
+                int(layout::PHYSICAL_CEILING),
+                add(int(layout::RAW_HEADER_CELLS), inner_size.clone()),
+            )),
+            l,
+        ),
+        assign(
+            inner_alloc,
+            call(
+                heap.node_begin,
+                vec![var(c), inner_size, int(layout::KIND_TAGGED_ARRAY)],
+            ),
+            l,
+        ),
+        assign(inner_base, field(var(inner_alloc), "base"), l),
+        assign(base, e.base(var(argument)), l),
+        assign(proto, call(intrinsic.array_proto, vec![var(c)]), l),
+    ];
+    for (cell, value) in [
+        (2, var(inner_count)),
+        (layout::ARRAY_PROTO_OFFSET, field(var(proto), "ref_slot")),
+        (
+            layout::ARRAY_PROTO_OFFSET + 1,
+            field(var(proto), "generation"),
+        ),
+        (layout::ARRAY_PRESENT_OFFSET, add(var(inner_count), int(1))),
+    ] {
+        reserve_inner.push(e.write(add(var(inner_base), int(cell)), value)?);
+    }
+    let mut fill_inner = vec![assign(
+        offset,
+        add(
+            add(var(inner_base), int(layout::ARRAY_HEADER_CELLS)),
+            mul(var(inner_index), int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY)),
+        ),
+        l,
+    )];
+    for (cell, value) in [
+        (0, field(var(token), "tag")),
+        (1, field(var(token), "number")),
+        (2, choose(field(var(token), "flag"), int(1), int(0))),
+        (3, field(var(token), "ref_slot")),
+        (4, field(var(token), "generation")),
+    ] {
+        fill_inner.push(e.write(add(var(offset), int(cell)), value)?);
+    }
+    let patch_inner = assign(
+        put_sink,
+        call(
+            heap.array_put,
+            vec![
+                var(c),
+                e.base(var(inner)),
+                var(inner_index),
+                var(token),
+                field(var(inner), "ref_slot"),
+                field(var(inner), "generation"),
+            ],
+        ),
+        l,
+    );
+    let restart_inner = vec![
+        assign(inner_phase, add(var(inner_phase), int(1)), l),
+        assign(inner_index, int(0), l),
+        assign(cursor, var(inner_at), l),
+        resume.clone(),
+    ];
+    reserve_inner.extend(restart_inner.clone());
+    let publish_inner = vec![
+        assign(
+            inner,
+            call(
+                heap.node_publish,
+                vec![
+                    var(c),
+                    field(var(inner_alloc), "slot"),
+                    field(var(inner_alloc), "generation"),
+                    var(inner_base),
+                    var(child),
+                    int(2),
+                ],
+            ),
+            l,
+        ),
+        branch(var(inner_has_strings), restart_inner, vec![], l),
+    ];
+    let inner_element = vec![
+        skip_space(&e, next),
+        load_unit(&e, next),
+        branch(
+            not(or(is_unit(b','), is_unit(b']'))),
+            bad_separator.clone(),
+            vec![],
+            l,
+        ),
+        leave_on_error.clone(),
+        assign(inner_close, is_unit(b']'), l),
+        branch(filling.clone(), fill_inner, vec![], l),
+        branch(
+            var(inner_string),
+            vec![
+                assign(inner_has_strings, E::Bool(true), l),
+                branch(patching.clone(), vec![patch_inner], vec![], l),
+            ],
+            vec![],
+            l,
+        ),
+        assign(inner_index, add(var(inner_index), int(1)), l),
+    ];
+    let finish_inner = vec![
+        branch(
+            not(var(inner_close)),
+            vec![assign(cursor, add(var(next), int(1)), l), resume.clone()],
+            vec![],
+            l,
+        ),
+        branch(
+            var(object_build),
+            vec![
+                branch(counting, reserve_inner, vec![], l),
+                assert_stmt(eq(var(inner_count), var(inner_index)), l),
+                branch(filling.clone(), publish_inner, vec![], l),
+                assign(token, var(inner), l),
+            ],
+            vec![],
+            l,
+        ),
+        // Let the ordinary object-value path verify the next delimiter and
+        // render the key. The completed array stays rooted in child slot 2.
+        assign(next, add(var(next), int(1)), l),
+        assign(role, int(VALUE), l),
+    ];
+    let scan_string = json_unquote_utf16(
+        &mut e,
+        argument,
+        length,
+        cursor,
+        token_frame,
+        parse_state,
+        token,
+        Some((
+            choose(
+                is_role(OUTER_ITEM),
+                patch_strings.clone(),
+                and(
+                    var(object_build),
+                    or(
+                        or(is_role(VALUE), is_role(RENDER_KEY)),
+                        and(is_role(ARRAY_ITEM), patching),
+                    ),
+                ),
+            ),
+            next,
+            choose(
+                is_role(OUTER_ITEM),
+                int(3),
+                choose(is_role(VALUE), int(2), int(1)),
+            ),
+        )),
+    )?;
+    let valid = e.boolean()?;
+    let mut scan_number = json_number_range(
+        &mut e,
+        helpers.number_parser() + 1,
+        base,
+        cursor,
+        length,
+        next,
+        choose(
+            is_role(OUTER_ITEM),
+            fill.clone(),
+            and(var(object_build), or(not(is_role(ARRAY_ITEM)), filling)),
+        ),
+        token,
+        valid,
+    )?;
+    let decimal = json_decimal_scan(&mut e, base, cursor, next, unit)?;
+    scan_number.push(branch(
+        choose(
+            is_role(OUTER_ITEM),
+            validate.clone(),
+            not(var(object_build)),
+        ),
+        vec![assign(
+            parse_state,
+            choose(var(valid), decimal, int(JSON_INVALID_NUMBER_LITERAL)),
+            l,
+        )],
+        vec![],
+        l,
+    ));
+    let unsupported = vec![
+        assign(parse_state, int(JSON_DECIMAL_UNSUPPORTED), l),
+        stop.clone(),
+    ];
+    let mut keywords = vec![assign(parse_state, int(JSON_UNEXPECTED_CHARACTER), l)];
+    for (text, value) in [
+        (b"null".as_slice(), value::null()),
+        (b"true".as_slice(), value::boolean(E::Bool(true))),
+        (b"false".as_slice(), value::boolean(E::Bool(false))),
+    ] {
+        let size = int(text.len() as i64);
+        let end = add(var(cursor), size.clone());
+        keywords = vec![branch(
+            and(
+                not(lt(var(length), end.clone())),
+                matches_text(&e, var(cursor), size, text),
+            ),
+            vec![assign(next, end, l), assign(token, value, l)],
+            keywords,
+            l,
+        )];
+    }
+    let mut append_row = vec![
+        branch(
+            field(
+                call(helpers.own, vec![var(c), var(object), var(token)]),
+                "found",
+            ),
+            unsupported.clone(),
+            vec![],
+            l,
+        ),
+        assign(object_base, e.base(var(object)), l),
+    ];
+    store_row(
+        &mut e,
+        add(
+            add(var(object_base), int(layout::OBJECT_HEADER_CELLS)),
+            mul(var(rows), int(layout::OBJECT_CELLS_PER_PROPERTY)),
+        ),
+        var(token),
+        data_descriptor(var(payload), E::Bool(true), E::Bool(true), E::Bool(true)),
+        &mut append_row,
+    )?;
+    append_row.push(e.write(
+        add(var(object_base), int(2)),
+        add(
+            mul(add(var(rows), int(1)), int(layout::OBJECT_COUNT_FACTOR)),
+            int(layout::OBJECT_EXTENSIBLE_FLAG),
+        ),
+    )?);
+    let object_members = S::While {
+        condition: E::Bool(true),
+        body: vec![
+            skip_space(&e, cursor),
+            load_unit(&e, cursor),
+            branch(
+                and(is_role(KEY), not(is_unit(b'"'))),
+                bad_separator.clone(),
+                vec![],
+                l,
+            ),
+            branch(and(is_role(VALUE), is_unit(b'[')), start_inner, vec![], l),
+            assign(token, value::undefined(), l),
+            assign(inner_string, is_unit(b'"'), l),
+            branch(
+                empty_inner.clone(),
+                vec![
+                    assign(next, var(cursor), l),
+                    assign(inner_close, E::Bool(true), l),
+                ],
+                vec![branch(
+                    is_unit(b'"'),
+                    scan_string,
+                    vec![branch(
+                        number_category.clone(),
+                        scan_number,
+                        vec![branch(
+                            or(is_unit(b'{'), is_unit(b'[')),
+                            unsupported.clone(),
+                            keywords,
+                            l,
+                        )],
+                        l,
+                    )],
+                    l,
+                )],
+                l,
+            ),
+            branch(
+                lt(int(JSON_DECIMAL_ACCEPTED), var(parse_state)),
+                vec![stop.clone()],
+                vec![],
+                l,
+            ),
+            assign(base, e.base(var(argument)), l),
+            branch(
+                is_role(OUTER_ITEM),
+                vec![assign(cursor, var(next), l), stop.clone()],
+                vec![],
+                l,
+            ),
+            branch(
+                is_role(ARRAY_ITEM),
+                vec![
+                    branch(not(empty_inner), inner_element, vec![], l),
+                    // On a closing bracket either start the next phase or
+                    // send the finished value through the member epilogue.
+                    // On a comma, continue scanning this array.
+                ]
+                .into_iter()
+                .chain(finish_inner)
+                .collect(),
+                vec![],
+                l,
+            ),
+            branch(
+                is_role(KEY),
+                vec![
+                    assign(key_at, var(cursor), l),
+                    skip_space(&e, next),
+                    load_unit(&e, next),
+                    branch(not(is_unit(b':')), bad_separator.clone(), vec![], l),
+                    assign(cursor, add(var(next), int(1)), l),
+                    assign(role, int(VALUE), l),
+                    skip_space(&e, cursor),
+                    resume.clone(),
+                ],
+                vec![],
+                l,
+            ),
+            branch(
+                is_role(VALUE),
+                vec![
+                    skip_space(&e, next),
+                    load_unit(&e, next),
+                    branch(
+                        not(or(is_unit(b','), is_unit(b'}'))),
+                        bad_separator.clone(),
+                        vec![],
+                        l,
+                    ),
+                    leave_on_error.clone(),
+                    assign(close_object, is_unit(b'}'), l),
+                    assign(after_value, add(var(next), int(1)), l),
+                    branch(
+                        var(object_build),
+                        vec![
+                            assign(payload, var(token), l),
+                            assign(cursor, var(key_at), l),
+                            assign(role, int(RENDER_KEY), l),
+                            resume,
+                        ],
+                        vec![],
+                        l,
+                    ),
+                ],
+                append_row,
+                l,
+            ),
+            assign(rows, add(var(rows), int(1)), l),
+            branch(lt(int(256), var(rows)), unsupported, vec![], l),
+            assign(cursor, var(after_value), l),
+            branch(var(close_object), vec![stop.clone()], vec![], l),
+            assign(role, int(KEY), l),
+            skip_space(&e, cursor),
+        ],
+        line: l,
+    };
+    let object_token = S::While {
+        condition: E::Bool(true),
+        body: vec![
+            assign(rows, int(0), l),
+            assign(
+                role,
+                choose(var(object_element), int(KEY), int(OUTER_ITEM)),
+                l,
+            ),
+            assign(
+                cursor,
+                add(var(item_start), choose(var(object_element), int(1), int(0))),
+                l,
+            ),
+            skip_space(&e, cursor),
+            load_unit(&e, cursor),
+            branch(
+                and(var(object_element), is_unit(b'}')),
+                vec![assign(cursor, add(var(cursor), int(1)), l)],
+                vec![object_members],
+                l,
+            ),
+            branch(not(var(object_element)), vec![stop.clone()], vec![], l),
+            leave_on_error.clone(),
+            branch(
+                or(not(patch_strings.clone()), var(object_build)),
+                vec![stop.clone()],
+                vec![],
+                l,
+            ),
+            assign(
+                object,
+                call(
+                    intrinsic.allocate,
+                    vec![
+                        var(c),
+                        int(layout::KIND_OBJECT),
+                        call(intrinsic.root, vec![var(c), int(0)]),
+                        var(rows),
+                        int(0),
+                        int(0),
+                        int(0),
+                        var(child),
+                        int(0),
+                        E::Float(0.0),
+                    ],
+                ),
+                l,
+            ),
+            assign(base, e.base(var(argument)), l),
+            assign(object_build, E::Bool(true), l),
+        ],
+        line: l,
+    };
+    let install_object = [
+        vec![
+            e.root(var(frame), int(2), var(object))?,
+            assign(item, var(object), l),
+        ],
+        write_string.clone(),
+        vec![e.root(var(frame), int(2), value::undefined())?],
+    ]
+    .concat();
+    let build_child = and(var(object_element), patch_strings.clone());
+    let element = vec![
+        assign(parse_state, int(JSON_DECIMAL_ACCEPTED), l),
+        assign(object_element, is_unit(b'{'), l),
+        assign(string_item, is_unit(b'"'), l),
+        assign(token_frame, var(frame), l),
+        assign(next, var(item_start), l),
+        branch(
+            var(object_element),
+            vec![assign(has_strings, E::Bool(true), l)],
+            vec![],
+            l,
+        ),
+        assign(object_build, E::Bool(false), l),
+        branch(
+            build_child.clone(),
+            vec![
+                assign(child, call(heap.root_enter, vec![var(c), int(4)]), l),
+                assign(token_frame, var(child), l),
+                assign(base, e.base(var(argument)), l),
+            ],
+            vec![],
+            l,
+        ),
+        object_token,
+        branch(
+            build_child.clone(),
+            vec![
+                branch(not(bad.clone()), install_object, vec![], l),
+                e.effect(heap.root_leave, vec![var(c), var(child)])?,
+            ],
+            vec![],
+            l,
+        ),
+        // An unsupported outer numeric token, unlike a container, must
+        // reach the shared delimiter check before rejecting.
+        branch(
+            and(
+                bad.clone(),
+                or(var(object_element), eq(var(item_start), var(next))),
+            ),
+            vec![stop.clone()],
+            vec![],
+            l,
+        ),
+        // Fill sees only the placeholder. Backfill already installed the
+        // object and must not take the String patch path.
+        assign(
+            item,
+            choose(var(object_element), value::undefined(), var(token)),
+            l,
+        ),
+        assign(item_end, var(cursor), l),
+    ];
+    array_lane.extend(array_token(
+        &e,
+        element,
+        vec![branch(
+            and(patch_strings.clone(), bad),
+            vec![stop.clone()],
+            vec![],
+            l,
+        )],
+    ));
     array_lane.push(finish_container(array));
 
     // Object preflight uses the scalar-token scanner and the array count pass
@@ -12053,7 +12608,7 @@ fn append_json_parse(
         assign(array_start, add(var(item_start), int(1)), l),
         assign(scan_array_only, not(var(build_object)), l),
     ];
-    array_member.extend(array_token.clone());
+    array_member.extend(scalar_array_token);
     array_member.extend([
         stop_on_error.clone(),
         assign(item_end, var(item_start), l),

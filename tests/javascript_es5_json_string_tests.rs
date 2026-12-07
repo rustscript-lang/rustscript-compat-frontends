@@ -294,6 +294,114 @@ fn json_parse_dense_scalar_arrays() {
 }
 
 #[test]
+fn json_parse_array_flat_object_singleton() {
+    assert_guest(
+        r#"
+        var a = JSON.parse('[{"a":1}]');
+        a.length === 1 && a[0].a === 1;
+    "#,
+    );
+}
+
+#[test]
+fn json_parse_array_flat_object_round_trip() {
+    assert_guest(
+        r#"
+        var text = '[{"a":1},{"b":[1,2]}]';
+        var a = JSON.parse(text);
+        a.length === 2 && a[0].a === 1 && a[1].b.length === 2 &&
+            a[1].b[0] === 1 && a[1].b[1] === 2 && JSON.stringify(a) === text &&
+            Object.getPrototypeOf(a) === Array.prototype &&
+            Object.getPrototypeOf(a[0]) === Object.prototype &&
+            Object.getPrototypeOf(a[1].b) === Array.prototype;
+    "#,
+    );
+}
+
+#[test]
+fn json_parse_array_flat_object_mixed_values() {
+    assert_guest(
+        r#"
+        var a = JSON.parse('[1,{"2":null,"01":true,"1":false,"n":-0,"b":[],"__proto__":4},"x",null,true,{},{"b":["x"]},{"a":7}]');
+        if (a.length !== 8 || a[0] !== 1 || a[2] !== 'x' || a[3] !== null || a[4] !== true ||
+            Object.getPrototypeOf(a[5]) !== Object.prototype || Object.keys(a[5]).length !== 0 ||
+            a[6].b[0] !== 'x' || a[7].a !== 7) throw 'positions';
+        var obj = a[1], keys = Object.keys(obj), desc = Object.getOwnPropertyDescriptor(obj, '__proto__');
+        if (keys.length !== 6 || keys[0] !== '2' || keys[1] !== '01' || keys[2] !== '1' ||
+            keys[3] !== 'n' || keys[4] !== 'b' || keys[5] !== '__proto__') throw 'row order';
+        if (obj['2'] !== null || obj['01'] !== true || obj['1'] !== false || 1 / obj.n !== -Infinity ||
+            !Array.isArray(obj.b) || obj.b.length !== 0) throw 'member values';
+        Object.getPrototypeOf(obj) === Object.prototype && desc.value === 4 &&
+            desc.writable && desc.enumerable && desc.configurable;
+    "#,
+    );
+}
+
+#[test]
+fn json_parse_array_flat_object_errors_recover() {
+    assert_guest_with_fuel(
+        &format!(
+            r#"
+        {REPEAT}
+        var syntax = [
+            '[{{]', 'unexpected character', '[{{"a"}}]', 'unexpected character',
+            '[{{"a":1,]', 'unexpected character', '[{{"a":[1,]}}]', 'unexpected character',
+            '[{{"a":1}}x]', 'unexpected character', '[{{"a":1}}] x', 'unexpected character',
+            '[{{"a":1e+}}]', 'invalid number literal', '[{{"\\xG0":1}}]', 'invalid escape sequence',
+            '[{{"a":"x', 'unexpected end of string'];
+        var unsupported = [
+            '[[1]]', '[[{{"a":1}}]]', '[{{"a":{{"b":1}}}}]', '[{{"a":[[1]]}}]',
+            '[{{"a":[{{"b":1}}]}}]', '{{"a":{{"b":1}}}}', '{{"a":[{{"b":1}}]}}', '{{"a":[[1]]}}',
+            '[{{"a":2147483648}}]', '[{{"a":1,"a":2}}]', '[{{"a":1}},{{"a":1,"\\u0061":["x"]}}]'];
+        function check(text, name, message) {{
+            var recovered = '[{{"ready":["ok",2]}}]';
+            var pass = 0;
+            while (pass < 2) {{
+                var result, caught = false;
+                try {{ result = JSON.parse(pass === 0 ? text : recovered); }}
+                catch (e) {{ caught = e.name === name && e.message === message; }}
+                if (pass === 0 && !caught) throw text;
+                if (pass === 1 && (caught || result[0].ready[0] !== 'ok' || result[0].ready[1] !== 2)) throw 'recovery';
+                pass = pass + 1;
+            }}
+        }}
+        var i = 0;
+        while (i < syntax.length) {{ check(syntax[i], 'SyntaxError', syntax[i+1]); i = i + 2; }}
+        i = 0;
+        while (i < unsupported.length) {{ check(unsupported[i], 'TypeError', ''); i = i + 1; }}
+        // A backing extent for 13,106 items would exceed the whole heap.
+        // The invalid last element must be reported before that allocation.
+        check('[' + repeat('0,', 13105) + '{{"a"}}]', 'SyntaxError', 'unexpected character');
+        true;
+    "#
+        ),
+        200_000_000,
+    );
+}
+
+#[test]
+fn json_parse_array_flat_object_row_limit() {
+    let members = flat_object_members(256);
+    assert_guest(&format!(
+        r#"
+        var legal = '[{{{members}}},{{"k0":7}}]';
+        var oversized = '[{{{members},"k256":256}}]';
+        var i = 0;
+        while (i < 3) {{
+            var a, caught = false;
+            try {{ a = JSON.parse(i === 1 ? oversized : legal); }}
+            catch (e) {{ caught = e.name === 'TypeError' && e.message === ''; }}
+            if (i === 1) {{ if (!caught) throw 'expected TypeError for 257 rows'; }}
+            else if (caught || a.length !== 2 || Object.keys(a[0]).length !== 256 ||
+                a[0].k0 !== 0 || a[0].k255 !== 255 || a[1].k0 !== 7) throw '256 rows';
+            i = i + 1;
+        }}
+        true;
+    "#
+    ));
+}
+
+#[test]
 fn json_parse_dense_scalar_array_errors_recover() {
     assert_guest(
         r#"
@@ -304,7 +412,7 @@ fn json_parse_dense_scalar_array_errors_recover() {
             '[truex]','unexpected character', '[0x1]','unexpected character',
             '[-]','invalid number literal', '[1e+]','invalid number literal',
             '["\\xG0"]','invalid escape sequence', '["a','unexpected end of string'];
-        var unsupported=['[[1]]','[{"a":7}]','[-.5]','[2147483648]','[2147483647.000000000000000001]','[1e309]'];
+        var unsupported=['[[1]]','[-.5]','[2147483648]','[2147483647.000000000000000001]','[1e309]'];
         function check(text, name, message) {
             var caught = false;
             try { JSON.parse(text); }
@@ -440,7 +548,7 @@ fn json_parse_flat_object_errors_recover() {
             '{"a":[]} tail', 'unexpected character', '{"a":1e+}', 'invalid number literal',
             '{"\\xG0":1}', 'invalid escape sequence', '{"a":"x', 'unexpected end of string'];
         var unsupported = ['{"a":1,"a":2}', '{"a":1,"\\u0061":["x"]}',
-            '{"a":{"b":1}}', '{"a":[{"b":1}]}', '{"a":[[1]]}', '[{"a":7}]',
+            '{"a":{"b":1}}', '{"a":[{"b":1}]}', '{"a":[[1]]}',
             '{"a":2147483648}'];
         function check(text, name, message) {
             var caught = false;

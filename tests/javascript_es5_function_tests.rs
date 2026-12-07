@@ -1855,6 +1855,35 @@ const JSON_REPEAT_HIGH_SURROGATE: &str = r#"
 "#;
 
 #[test]
+fn json_parse_array_flat_object_survives_real_collection() {
+    // Nine results each owning over 8K code units require collection.
+    let source = format!(
+        r#"{JSON_REPEAT_HIGH_SURROGATE}
+        var text = '[{{"first":"live"}},{{"a":["z' + repeatHigh(8191) + '","end"],"last":"done"}},"tail"]';
+        var i = 0, saved;
+        function check(a) {{
+            if (a.length !== 3 || a[0].first !== 'live' || a[1].last !== 'done' || a[2] !== 'tail') throw 'outer array';
+            var b = a[1].a;
+            if (b.length !== 2 || b[1] !== 'end' || b[0].length !== 8192 ||
+                b[0].charCodeAt(0) !== 122 || b[0].charCodeAt(8191) !== 55296) throw 'inner array';
+        }}
+        while (i < 9) {{
+            var a = JSON.parse(text);
+            if (i === 0) saved = a;
+            check(a);
+            i = i + 1;
+        }}
+        check(saved);
+        true;
+        "#
+    );
+    let (ok, collections) = json_gc_run(&source, 200_000_000);
+    assert!(ok, "backfilled array elements must survive collection");
+    eprintln!("JSON_PARSE_ARRAY_OBJECT_GC collections={collections}");
+    assert!(collections > 0, "backfill churn must collect");
+}
+
+#[test]
 fn json_stringify_top_level_utf16_expansion_near_heap_limit() {
     // The 39,008-cell raw output fits alongside the rooted input and realm.
     // The 8,192-unit input can be built, but its 49,160-cell output fits
