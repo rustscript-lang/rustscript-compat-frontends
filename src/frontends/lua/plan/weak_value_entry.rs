@@ -75,11 +75,46 @@
 //! return rawget(weak, 1) ~= nil and rawget(strong, 1) ~= nil and 2 or 1
 //! ```
 //!
-//! The three variants are mutually exclusive: the eight-statement shape must
+//! and the refill-twice witness, which repeats the recollect shape's second
+//! collection and then writes a second new carrier under the re-cleared key:
+//!
+//! ```lua
+//! local weak = {}
+//! local mode = {}
+//! local strong = {}
+//! mode.__mode = "v"
+//! setmetatable(weak, mode)
+//! do
+//!     local orphan = {}
+//!     orphan.self = orphan
+//!     weak[1] = orphan
+//!     local held = {}
+//!     held.self = held
+//!     strong[1] = held
+//! end
+//! collectgarbage("collect")
+//! do
+//!     local first = {}
+//!     first.self = first
+//!     weak[1] = first
+//! end
+//! collectgarbage("collect")
+//! do
+//!     local second = {}
+//!     second.self = second
+//!     weak[1] = second
+//! end
+//! return rawget(weak, 1) ~= nil and rawget(strong, 1) ~= nil and 3 or 1
+//! ```
+//!
+//! The four variants are mutually exclusive: the eight-statement shape must
 //! carry `Eq(weak, nil) and Ne(strong, nil) and 1 or 0`; the nine-statement
 //! refill shape and the ten-statement recollect shape both carry
-//! `Ne(weak, nil) and Ne(strong, nil) and 2 or 1`. Every cross pairing
-//! (`Eq/Eq`, `Ne/Eq`) and every other literal pair is refused.
+//! `Ne(weak, nil) and Ne(strong, nil) and 2 or 1`; the eleven-statement
+//! refill-twice shape carries `Ne(weak, nil) and Ne(strong, nil) and 3 or 1`.
+//! Every cross pairing (`Eq/Eq`, `Ne/Eq`) and every other literal pair is
+//! refused, so a widened polarity arm never lets one shape swallow another
+//! shape's true literal.
 //!
 //! Consistent variable renaming and equivalent quotes/whitespace are admitted;
 //! alternate operator spellings (`!=`, `&&`, `||`), extra statements, extra
@@ -90,8 +125,10 @@
 //! re-lex the five operator gaps (`~=`, `and`, `~=`, `and`, `or`) from the
 //! original `Unit`. The two read checks reuse the existing compiler-private
 //! `lua_internal::read_pending_table` host operation and `pending_table_catalog`
-//! without adding any host ABI item. The refill statement plans through the
-//! ordinary `SetEdge` assignment path, so it needs no plan variant of its own.
+//! without adding any host ABI item. Both refill statements plan through the
+//! ordinary `SetEdge` assignment path, so the second write needs no plan
+//! variant, host operation or heap branch of its own; it hits the same keyed
+//! record the second collection turned into a cursor gap.
 
 use super::pending_table_argument;
 use super::*;
@@ -179,9 +216,12 @@ struct Witness<'a> {
     held_self_stmt: Span,
     strong_write_stmt: Span,
     collect_stmt: Span,
-    /// The second real collection of the recollect shape, at statement index 8.
+    /// The second real collection of the recollect and refill-twice shapes, at
+    /// statement index 8.
     second_collect_stmt: Option<Span>,
     refill: Option<Refill>,
+    /// The second refill block of the refill-twice shape, at statement index 9.
+    second_refill: Option<Refill>,
     return_stmt: Span,
     syntax: Syntax<'a>,
     operator_spans: [Span; 5],
@@ -200,6 +240,10 @@ enum Shape {
     /// block is followed by a second real collection that clears the key again
     /// because `fresh` has left its lexical scope.
     Recollect,
+    /// `11` top-level statements, `7` bindings, terminal `V2`: the second
+    /// collection clears the first refill, and a second refill block re-uses
+    /// the same key `1` with its own live carrier.
+    RefillTwice,
 }
 
 /// The second `do` block of the refill shape: `local fresh = {}`,
@@ -253,8 +297,9 @@ pub(super) fn syntax(expr: &Expr) -> Option<Syntax<'_>> {
     let strong = read_cmp_syntax(right_cmp)?;
     // Each terminal variant is pinned to its own polarity pair *and* its own
     // literal pair. `Eq/Eq`, `Ne/Eq`, and any other number pair are not
-    // admitted: `1 or 0` belongs to the eight-statement witness only and
-    // `2 or 1` belongs to the nine-statement one only.
+    // admitted: `1 or 0` belongs to the eight-statement witness only,
+    // `2 or 1` to the nine- and ten-statement ones, and `3 or 1` to the
+    // eleven-statement one.
     let (true_span, true_value, false_span, false_value) =
         match (weak.expect_nil, strong.expect_nil) {
             (true, false) => {
@@ -263,9 +308,18 @@ pub(super) fn syntax(expr: &Expr) -> Option<Syntax<'_>> {
                 (true_span, true_value, false_span, false_value)
             }
             (false, false) => {
-                let (true_span, true_value) = exact_int_literal(true_expr, "2", 2.0)?;
-                let (false_span, false_value) = exact_int_literal(false_expr, "1", 1.0)?;
-                (true_span, true_value, false_span, false_value)
+                // The shared `Ne/Ne` polarity pair is told apart by its true
+                // literal. `syntax` recognises both spellings because it also
+                // feeds the AST shape ledger; `derive` re-pins each literal to
+                // its own statement count, so recognition here never admits a
+                // pair the shape table does not carry.
+                let pair = |raw_true: &str, true_expected: f64| {
+                    let (true_span, true_value) =
+                        exact_int_literal(true_expr, raw_true, true_expected)?;
+                    let (false_span, false_value) = exact_int_literal(false_expr, "1", 1.0)?;
+                    Some((true_span, true_value, false_span, false_value))
+                };
+                pair("2", 2.0).or_else(|| pair("3", 3.0))?
             }
             _ => return None,
         };
@@ -556,15 +610,17 @@ fn match_collect(unit: &Unit<'_>, stmt: &Stmt) -> Option<Span> {
 
 fn derive<'u>(unit: &'u Unit<'u>) -> Option<Witness<'u>> {
     let stmts = &unit.chunk().body.stmts;
-    // Three mutually exclusive shapes: the original eight-statement witness,
-    // the nine-statement refill witness that appends the second `do` block, or
-    // the ten-statement recollect witness that appends a second real
-    // collection after that block. Any other statement/binding count is not
-    // this capability.
+    // Four mutually exclusive shapes: the original eight-statement witness,
+    // the nine-statement refill witness that appends the second `do` block, the
+    // ten-statement recollect witness that appends a second real collection
+    // after that block, and the eleven-statement refill-twice witness that
+    // appends a second refill block after the second collection. Any other
+    // statement/binding count is not this capability.
     let shape = match (stmts.len(), unit.resolution().bindings.len()) {
         (8, 5) => Shape::Entry,
         (9, 6) => Shape::Refill,
         (10, 6) => Shape::Recollect,
+        (11, 7) => Shape::RefillTwice,
         _ => return None,
     };
     let (weak_decl_stmt, weak) = local_table_decl(unit, &stmts[0])?;
@@ -663,32 +719,46 @@ fn derive<'u>(unit: &'u Unit<'u>) -> Option<Witness<'u>> {
         None
     };
 
-    // Statement 8 (recollect shape only): the second real collection. `fresh`
-    // has expired with the second `do` block, so it is not a root of this call.
-    let second_collect_stmt = if shape == Shape::Recollect {
+    // Statement 8 (recollect and refill-twice shapes only): the second real
+    // collection. `first` has expired with the second `do` block, so it is not
+    // a root of this call; `second` is not declared yet.
+    let second_collect_stmt = if matches!(shape, Shape::Recollect | Shape::RefillTwice) {
         Some(match_collect(unit, &stmts[8])?)
     } else {
         None
     };
 
-    // Five (entry) or six (refill) pairwise-distinct bindings; root bindings stay
-    // live through the return, `orphan`/`held` expire before `collectgarbage`,
-    // and `fresh` is declared after it.
+    // Statement 9 (refill-twice shape only): the second `do` block that re-uses
+    // key 1 after the second collection cleared the first refill.
+    let second_refill = if shape == Shape::RefillTwice {
+        Some(match_refill_block(unit, &stmts[9], weak)?)
+    } else {
+        None
+    };
+
+    // Five (entry), six (refill/recollect) or seven (refill-twice)
+    // pairwise-distinct bindings; root bindings stay live through the return,
+    // `orphan`/`held` expire before `collectgarbage`, and every refill binding
+    // is declared after the collection in front of it.
     let mut witnesses = vec![weak, mode, strong, orphan, held];
     if let Some(refill) = refill {
         witnesses.push(refill.fresh);
+    }
+    if let Some(second_refill) = second_refill {
+        witnesses.push(second_refill.fresh);
     }
     if !pairwise_distinct(&witnesses) {
         return None;
     }
 
     // Statement 8 of the refill shape, statement 9 of the recollect shape,
-    // statement 7 of the entry shape: either `Ne/Ne` with `2 or 1` or `Eq/Ne`
-    // with `1 or 0`.
+    // statement 7 of the entry shape, statement 10 of the refill-twice shape:
+    // `Ne/Ne` with `2 or 1` or `3 or 1`, or `Eq/Ne` with `1 or 0`.
     let return_index = match shape {
         Shape::Entry => 7,
         Shape::Refill => 8,
         Shape::Recollect => 9,
+        Shape::RefillTwice => 10,
     };
     let Stmt::Return {
         span: return_stmt,
@@ -701,17 +771,21 @@ fn derive<'u>(unit: &'u Unit<'u>) -> Option<Witness<'u>> {
         return None;
     };
     let parsed = syntax(ret_expr)?;
-    // Bind each terminal variant to its own chunk shape in both directions: the
-    // eight-statement witness carries `V0`; the nine-statement refill witness
-    // and the ten-statement recollect witness both carry `V1`, never the other
-    // way round.
-    let terminal = (parsed.weak.expect_nil, parsed.strong.expect_nil);
-    if !matches!(
-        (shape, terminal),
-        (Shape::Entry, (true, false))
-            | (Shape::Refill, (false, false))
-            | (Shape::Recollect, (false, false))
-    ) {
+    // Bind each terminal variant to its own chunk shape in both directions.
+    // The eight-statement witness carries `V0`; the nine- and ten-statement
+    // shapes carry `V1`; the eleven-statement witness carries `V2`. The true
+    // literal is part of the key because three shapes share `Ne/Ne`: a
+    // widened polarity arm must never let one shape swallow another shape's
+    // literal pair.
+    let expected_pair = match shape {
+        Shape::Entry => (1.0_f64, 0.0_f64, true, false),
+        Shape::Refill | Shape::Recollect => (2.0_f64, 1.0_f64, false, false),
+        Shape::RefillTwice => (3.0_f64, 1.0_f64, false, false),
+    };
+    if (parsed.weak.expect_nil, parsed.strong.expect_nil) != (expected_pair.2, expected_pair.3)
+        || parsed.true_value.to_bits() != expected_pair.0.to_bits()
+        || parsed.false_value.to_bits() != expected_pair.1.to_bits()
+    {
         return None;
     }
     if !unshadowed_global_span(unit, parsed.weak.callee.span)
@@ -744,20 +818,33 @@ fn derive<'u>(unit: &'u Unit<'u>) -> Option<Witness<'u>> {
             return None;
         }
     }
-    // `fresh` is declared after the collection: it is never a collection root,
-    // and it expires with the second `do` block, before the terminal read.
-    if let Some(refill) = refill {
-        let b = &bindings[refill.fresh];
-        // Explicit even though `visible_to <= refill.do_stmt.end` already
-        // implies it: `fresh` must not be a root of the second collection.
-        let expires_before_second_collect = match second_collect_stmt {
-            Some(second) => b.visible_to <= second.start,
-            None => true,
+    // `fresh` is declared after the collection that precedes its block: it is
+    // never a root of the next collection, and it expires with its `do` block,
+    // before the terminal read. The second refill block must additionally
+    // start after the second collection that cleared the first carrier.
+    for (refill, is_second) in [(refill, false), (second_refill, true)] {
+        let Some(refill) = refill else {
+            continue;
         };
-        if !(refill.do_stmt.start <= b.span.start
+        let b = &bindings[refill.fresh];
+        let placement_ok = if is_second {
+            match second_collect_stmt {
+                Some(second) => refill.do_stmt.start >= second.end,
+                None => false,
+            }
+        } else {
+            // Explicit even though `visible_to <= refill.do_stmt.end` already
+            // implies it: the first refill must expire before the second
+            // collection, so it is not a root of that call.
+            match second_collect_stmt {
+                Some(second) => b.visible_to <= second.start,
+                None => true,
+            }
+        };
+        if !(placement_ok
+            && refill.do_stmt.start <= b.span.start
             && b.span.end <= refill.do_stmt.end
             && b.visible_to <= refill.do_stmt.end
-            && expires_before_second_collect
             && b.visible_to <= return_stmt.start)
         {
             return None;
@@ -832,6 +919,7 @@ fn derive<'u>(unit: &'u Unit<'u>) -> Option<Witness<'u>> {
         collect_stmt,
         second_collect_stmt,
         refill,
+        second_refill,
         return_stmt: *return_stmt,
         syntax: parsed,
         operator_spans: [op_weak, op_and1, op_ne2, op_and2, op_or],
@@ -1046,12 +1134,13 @@ pub(super) fn validate(
     let witness = derive(unit).ok_or_else(|| refuse(plan.span, SHAPE_ERR))?;
 
     // Verify the drafted top-level statements (eight for the entry shape, nine
-    // for the refill shape, ten for the recollect shape) and the six statements
-    // of the first `do` block.
+    // for the refill shape, ten for the recollect shape, eleven for the
+    // refill-twice shape) and the six statements of the first `do` block.
     let expected_stmts = match witness.shape {
         Shape::Entry => 8,
         Shape::Refill => 9,
         Shape::Recollect => 10,
+        Shape::RefillTwice => 11,
     };
     if draft.chunk.stmts.len() != expected_stmts {
         return Err(refuse(plan.span, SHAPE_ERR));
@@ -1174,9 +1263,26 @@ pub(super) fn validate(
         }
     }
 
-    // Second `do` block: the refill write re-uses the collected key through the
-    // ordinary `SetEdge` leaf, and its call is a distinct one.
-    validate_refill(unit, draft, &witness)?;
+    // The refill blocks: each write re-uses the collected key through the
+    // ordinary `SetEdge` leaf, and the three `weak[1]` writes (orphan, first,
+    // second) keep pairwise-distinct calls that all import the same target.
+    let orphan_edge = refill_write_edge(draft, 5)
+        .ok_or_else(|| refuse(draft.chunk.stmts[5].span(), SHAPE_ERR))?;
+    if let Some(refill) = witness.refill {
+        validate_refill(unit, draft, &witness, 7, &refill, &[orphan_edge])?;
+    }
+    if let Some(second_refill) = witness.second_refill {
+        let first_edge = refill_write_edge(draft, 7)
+            .ok_or_else(|| refuse(draft.chunk.stmts[7].span(), SHAPE_ERR))?;
+        validate_refill(
+            unit,
+            draft,
+            &witness,
+            9,
+            &second_refill,
+            &[orphan_edge, first_edge],
+        )?;
+    }
 
     // Terminal return check against re-derived witness.
     if return_stmt.span() != witness.return_stmt {
@@ -1258,18 +1364,31 @@ fn check_collect_site(
     Ok((site.id, site.call))
 }
 
-/// Re-derive the refill block from the draft when the chunk carries one: the
-/// three statements keep their own spans and bindings, the write stays
-/// `weak[1] = fresh`, and its `set_edge` compiler call is present, distinct
-/// from the first `weak[1]` write, and the main catalog's `set_edge` target.
+/// The `SetEdge` compiler call of the `weak[1]` write inside top-level
+/// statement `index` (index 5 carries the orphan write, 7 the first refill and
+/// 9 the second refill). `None` means the draft does not have that write.
+fn refill_write_edge(draft: &PlanDraft<'_>, index: usize) -> Option<HostCallId> {
+    let PlanStmt::Do { block, .. } = draft.chunk.stmts.get(index)? else {
+        return None;
+    };
+    match block.stmts.get(2)? {
+        PlanStmt::Assign { edge, .. } => Some(*edge),
+        _ => None,
+    }
+}
+
+/// Re-derive one refill block from the draft: the three statements keep their
+/// own spans and bindings, the write stays `weak[1] = fresh`, and its
+/// `set_edge` compiler call is present, distinct from every earlier `weak[1]`
+/// write, and carries the main catalog's `set_edge` target.
 fn validate_refill(
     unit: &Unit<'_>,
     draft: &PlanDraft<'_>,
     witness: &Witness<'_>,
+    index: usize,
+    refill: &Refill,
+    earlier_edges: &[HostCallId],
 ) -> Result<(), PlanError> {
-    let Some(refill) = witness.refill else {
-        return Ok(());
-    };
     let refuse = |span| {
         error(
             unit,
@@ -1281,9 +1400,13 @@ fn validate_refill(
     let PlanStmt::Do {
         span: do_span,
         block,
-    } = &draft.chunk.stmts[7]
+    } = draft
+        .chunk
+        .stmts
+        .get(index)
+        .ok_or_else(|| refuse(witness.return_stmt))?
     else {
-        return Err(refuse(draft.chunk.stmts[7].span()));
+        return Err(refuse(witness.return_stmt));
     };
     if *do_span != refill.do_stmt || block.stmts.len() != 3 {
         return Err(refuse(*do_span));
@@ -1323,34 +1446,26 @@ fn validate_refill(
     {
         return Err(refuse(*write_span));
     }
-    // A re-use of the first write's call id would mean the draft mutated the
-    // existing call instead of planning the new one.
-    let first_edge = match &draft.chunk.stmts[5] {
-        PlanStmt::Do {
-            block: first_block, ..
-        } => match &first_block.stmts[2] {
-            PlanStmt::Assign { edge, .. } => Some(*edge),
-            _ => None,
-        },
-        _ => None,
-    }
-    .ok_or_else(|| refuse(refill.do_stmt))?;
-    if *edge == first_edge {
+    // A re-use of an earlier write's call id would mean the draft mutated that
+    // call instead of planning this one: all three `weak[1]` writes stay
+    // pairwise distinct.
+    if earlier_edges.contains(edge) {
         return Err(refuse(*write_span));
     }
     let call = draft
         .calls
         .get(*edge as usize)
         .ok_or_else(|| refuse(*write_span))?;
-    let first_call = draft
+    let reference_edge = earlier_edges.first().ok_or_else(|| refuse(*write_span))?;
+    let reference_call = draft
         .calls
-        .get(first_edge as usize)
+        .get(*reference_edge as usize)
         .ok_or_else(|| refuse(*write_span))?;
     if call.id != *edge
         || call.span != *target_span
         || call.origin != HostOrigin::Compiler(CompilerOp::SetEdge)
         || call.target.name != SET_EDGE_HOST
-        || call.target != first_call.target
+        || call.target != reference_call.target
     {
         return Err(refuse(*write_span));
     }
@@ -1477,6 +1592,14 @@ pub(crate) enum Forgery {
     DropSecondCollect,
     SwapSecondCollectOp,
     MoveSecondCollectBeforeRefill,
+    /// Refill-twice forgeries: the second refill block gets its own owner, key,
+    /// value, presence, call identity and placement seams.
+    SwapSecondRefillOwner,
+    ChangeSecondRefillKey,
+    SwapSecondRefillValue,
+    DropSecondRefillWrite,
+    ReuseSecondRefillCall,
+    MoveSecondRefillBeforeSecondCollect,
 }
 
 #[cfg(test)]
@@ -1645,7 +1768,7 @@ pub(crate) fn seal_with_forgery<'u>(
             }
         }
         Forgery::DropSecondCollect => {
-            if draft.chunk.stmts.len() == 10 {
+            if draft.chunk.stmts.len() >= 10 {
                 draft.chunk.stmts.remove(8);
             }
         }
@@ -1661,8 +1784,66 @@ pub(crate) fn seal_with_forgery<'u>(
             }
         }
         Forgery::MoveSecondCollectBeforeRefill => {
-            if draft.chunk.stmts.len() == 10 {
+            if draft.chunk.stmts.len() >= 10 {
                 draft.chunk.stmts.swap(7, 8);
+            }
+        }
+        Forgery::SwapSecondRefillOwner => {
+            // `weak[1] = second` becomes `second[1] = weak`.
+            if let Some(PlanStmt::Do { block, .. }) = draft.chunk.stmts.get_mut(9)
+                && let Some(PlanStmt::Assign {
+                    target: TargetPlan::Index { table, .. },
+                    value,
+                    ..
+                }) = block.stmts.get_mut(2)
+            {
+                let swapped = Box::new(value.clone());
+                *value = table.as_ref().clone();
+                *table = swapped;
+            }
+        }
+        Forgery::ChangeSecondRefillKey => {
+            if let Some(PlanStmt::Do { block, .. }) = draft.chunk.stmts.get_mut(9)
+                && let Some(PlanStmt::Assign {
+                    target: TargetPlan::Index { key, .. },
+                    ..
+                }) = block.stmts.get_mut(2)
+            {
+                let key_span = key.span();
+                **key = ExprPlan::Number {
+                    span: key_span,
+                    value: 2.0,
+                };
+            }
+        }
+        Forgery::SwapSecondRefillValue => {
+            // `weak[1] = second` becomes `weak[1] = weak`.
+            if let Some(PlanStmt::Do { block, .. }) = draft.chunk.stmts.get_mut(9)
+                && let Some(PlanStmt::Assign {
+                    target: TargetPlan::Index { table, .. },
+                    value,
+                    ..
+                }) = block.stmts.get_mut(2)
+            {
+                *value = table.as_ref().clone();
+            }
+        }
+        Forgery::DropSecondRefillWrite => {
+            if let Some(PlanStmt::Do { block, .. }) = draft.chunk.stmts.get_mut(9) {
+                block.stmts.truncate(2);
+            }
+        }
+        Forgery::ReuseSecondRefillCall => {
+            if let Some(first_edge) = refill_write_edge(&draft, 7)
+                && let Some(PlanStmt::Do { block, .. }) = draft.chunk.stmts.get_mut(9)
+                && let Some(PlanStmt::Assign { edge, .. }) = block.stmts.get_mut(2)
+            {
+                *edge = first_edge;
+            }
+        }
+        Forgery::MoveSecondRefillBeforeSecondCollect => {
+            if draft.chunk.stmts.len() == 11 {
+                draft.chunk.stmts.swap(8, 9);
             }
         }
     }

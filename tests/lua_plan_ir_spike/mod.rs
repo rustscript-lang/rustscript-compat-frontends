@@ -39,5 +39,6 @@ mod table_field_callable;
 mod weak_value_entry;
 mod weak_value_recollect;
 mod weak_value_refill;
+mod weak_value_refill_twice;
 
 include!("tests.rs");
