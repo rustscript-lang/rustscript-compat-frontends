@@ -20,6 +20,10 @@ use vm::{Expr, FrontendIr, ParseError, Stmt, TypeSchema, ValueType};
 
 pub(super) const MIN_UNITS: usize = 4;
 pub(super) const POOL_LIMIT: u16 = 64;
+/// Early reservation above the dispatch index. `append_declarations` rejects
+/// it unless the armed pool origin and every guest function already declared
+/// still leave exactly this slot free.
+pub(super) const JSON_DECODE_OFFSET: u16 = POOL_LIMIT + 64;
 const NAME_PREFIX: &str = "__compat_es5_utf16_init_";
 
 #[derive(Clone)]
@@ -37,6 +41,10 @@ pub(crate) struct Utf16InitPool {
     helpers: Vec<Outlined>,
     helper_write: Option<u16>,
     carrier_schema: Option<TypeSchema>,
+    /// First index passed to `arm`, kept after `next_index` advances.
+    armed_first: Option<u16>,
+    /// Reserved by `object::append`; declared here after the pool is armed.
+    pub(crate) json_decode: Option<u16>,
 }
 
 impl Utf16InitPool {
@@ -74,6 +82,7 @@ pub(crate) fn arm(
     debug_assert!(!pool.armed, "utf16 initializer pool armed twice");
     let remaining = reservable_utf16_indices(first);
     pool.armed = true;
+    pool.armed_first = first;
     pool.remaining = remaining;
     pool.next_index = if remaining == 0 { None } else { first };
     pool.helper_write = Some(helper_write);
@@ -114,7 +123,12 @@ pub(crate) fn append_declarations(
     insert_at: usize,
     span: swc_common::Span,
 ) -> Result<(), ParseError> {
-    if lower.utf16_inits.helpers.is_empty() {
+    // A pure-ASCII JSON source interns no UTF-16 initializer helper, but the
+    // shared `JSON.parse` decoder is still registered. Both a non-empty pool
+    // and a registered decoder need this declaration pass; skipping it would
+    // leave the two outlined parse-frame call sites with a dangling target.
+    let json_decode = lower.utf16_inits.json_decode.take();
+    if lower.utf16_inits.helpers.is_empty() && json_decode.is_none() {
         return Ok(());
     }
     let carrier_schema = lower
@@ -154,9 +168,65 @@ pub(crate) fn append_declarations(
             line,
         );
     }
+    if let Some(index) = json_decode {
+        pin_json_decode_index(lower, ir, span, index)?;
+        super::object::append_json_decode(lower, ir, &carrier_schema, span, index, &mut decls)?;
+    }
     let at = insert_at.min(statements.len());
     for (offset, decl) in decls.into_iter().enumerate() {
         statements.insert(at + offset, decl);
+    }
+    Ok(())
+}
+
+/// Reject a decoder reservation that is not the armed dispatch plus
+/// `JSON_DECODE_OFFSET`, that overlaps the pool, or that is not strictly
+/// above every guest function already declared. Host builtin indices live
+/// at the reserved floor and are not part of this guest-function maximum.
+fn pin_json_decode_index(
+    lower: &Lowerer<'_>,
+    ir: &FrontendIr,
+    span: swc_common::Span,
+    index: u16,
+) -> Result<(), ParseError> {
+    let origin = lower.utf16_inits.armed_first.ok_or_else(|| {
+        lower.error(
+            span,
+            "json decode reserved before the utf16 pool was armed",
+        )
+    })?;
+    let dispatch = origin.checked_sub(1).ok_or_else(|| {
+        lower.error(span, "utf16 pool origin has no dispatch predecessor")
+    })?;
+    let expected = dispatch.checked_add(JSON_DECODE_OFFSET).ok_or_else(|| {
+        lower.error(span, "json decode index overflow")
+    })?;
+    if index != expected {
+        return Err(lower.error(
+            span,
+            "json decode index is not the armed dispatch plus the reserved offset",
+        ));
+    }
+    let pool_end = origin.checked_add(POOL_LIMIT).ok_or_else(|| {
+        lower.error(span, "utf16 pool end overflow")
+    })?;
+    if index < pool_end {
+        return Err(lower.error(
+            span,
+            "json decode index overlaps the utf16 pool",
+        ));
+    }
+    let occupied = ir
+        .functions
+        .iter()
+        .any(|function| function.index >= index)
+        || ir.function_impls.keys().any(|key| *key >= index)
+        || ir.function_sources.keys().any(|key| *key >= index);
+    if occupied {
+        return Err(lower.error(
+            span,
+            "json decode index is not above every function declared before it",
+        ));
     }
     Ok(())
 }

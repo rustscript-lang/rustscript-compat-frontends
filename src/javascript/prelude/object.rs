@@ -11647,19 +11647,23 @@ fn append_json_parse(
     let validate = eq(var(phase), int(0));
     let fill = eq(var(phase), int(1));
     let patch_strings = eq(var(phase), int(2));
-    let scan_array_string = json_unquote_utf16(
+    let decode = json_decode_index(&mut e, ir);
+    let scan_array_string = json_decode(
         &mut e,
+        decode,
         argument,
         length,
         item_start,
         frame,
         parse_state,
         item,
-        Some((
-            or(patch_strings.clone(), and(var(member_scalar), fill.clone())),
-            item_end,
-            choose(var(member_scalar), int(4), int(3)),
+        Some(item_end),
+        Some(or(
+            patch_strings.clone(),
+            and(var(member_scalar), fill.clone()),
         )),
+        choose(var(member_scalar), int(4), int(3)),
+        false,
     )?;
     let mut array_keyword = vec![assign(parse_state, int(JSON_UNEXPECTED_CHARACTER), l)];
     for (text, value) in [
@@ -12246,33 +12250,37 @@ fn append_json_parse(
         assign(next, add(var(next), int(1)), l),
         assign(role, int(VALUE), l),
     ];
-    let scan_string = json_unquote_utf16(
+    // The child `token_frame` scanner stays inline: `node_publish` resolves
+    // the root entry against the frame that owns it, and this site runs
+    // under the child `root_enter(4)` with root 1. Only the two parse-frame
+    // positions are outlined.
+    let scan_string = json_decode(
         &mut e,
+        None,
         argument,
         length,
         cursor,
         token_frame,
         parse_state,
         token,
-        Some((
-            choose(
-                is_role(OUTER_ITEM),
-                patch_strings.clone(),
-                and(
-                    var(object_build),
-                    or(
-                        or(is_role(VALUE), is_role(RENDER_KEY)),
-                        and(is_role(ARRAY_ITEM), patching),
-                    ),
+        Some(next),
+        Some(choose(
+            is_role(OUTER_ITEM),
+            patch_strings.clone(),
+            and(
+                var(object_build),
+                or(
+                    or(is_role(VALUE), is_role(RENDER_KEY)),
+                    and(is_role(ARRAY_ITEM), patching),
                 ),
             ),
-            next,
-            choose(
-                is_role(OUTER_ITEM),
-                int(3),
-                choose(is_role(VALUE), int(2), int(1)),
-            ),
         )),
+        choose(
+            is_role(OUTER_ITEM),
+            int(3),
+            choose(is_role(VALUE), int(2), int(1)),
+        ),
+        false,
     )?;
     let valid = e.boolean()?;
     let mut scan_number = json_number_range(
@@ -12613,15 +12621,21 @@ fn append_json_parse(
     let key_end = e.integer()?;
     let object_base = e.integer()?;
     let payload = e.boxed()?;
-    let key_token = json_unquote_utf16(
+    // Member keys stay inline. This round outlines only the two parse-frame
+    // positions.
+    let key_token = json_decode(
         &mut e,
+        None,
         argument,
         length,
         key_start,
         frame,
         parse_state,
         member_key,
-        Some((var(render_key), key_end, int(3))),
+        Some(key_end),
+        Some(var(render_key)),
+        int(3),
+        false,
     )?;
     let append_at = add(
         add(var(object_base), int(layout::OBJECT_HEADER_CELLS)),
@@ -12803,8 +12817,9 @@ fn append_json_parse(
         },
         finish_container(parsed),
     ];
-    let mut string = json_unquote_utf16(
+    let mut string = json_decode(
         &mut e,
+        decode,
         argument,
         length,
         start,
@@ -12812,6 +12827,9 @@ fn append_json_parse(
         parse_state,
         parsed,
         None,
+        None,
+        int(2),
+        true,
     )?;
     string.push(branch(
         not(lt(int(JSON_DECIMAL_ACCEPTED), var(parse_state))),
@@ -12942,20 +12960,263 @@ fn append_json_parse(
     Ok(())
 }
 
+/// The outlined decode helper's private result record. `value` is the
+/// pending allocation handle, not a published JsValue. The caller publishes
+/// with the frame base and root entry it already holds; `node_publish`
+/// writes that passed entry and does not look up the executing frame.
+pub(crate) const JSON_DECODE: &str = "__compat_es5_json_decode";
+pub(crate) fn json_decode_schema() -> T {
+    T::Named(JSON_DECODE.into(), Vec::new())
+}
+pub(crate) fn json_decode_declaration() -> vm::compiler::ir::StructDecl {
+    vm::compiler::ir::StructDecl {
+        name: JSON_DECODE.into(),
+        type_params: Vec::new(),
+        body_schema: T::Object(std::collections::HashMap::from([
+            ("value".into(), value::allocation_schema()),
+            ("end".into(), T::Int),
+            ("state".into(), T::Int),
+        ])),
+        origin: vm::compiler::ir::StructDeclOrigin::Guest,
+    }
+}
+
+/// Late flat index of the shared UTF-16 decode helper, or `None` to keep the
+/// historical inline scanner. The index must be known while `JSON.parse`'s
+/// body is emitted. It is `helper_dispatch + JSON_DECODE_OFFSET`.
+/// `utf16_init::append_declarations` rejects that reservation unless it
+/// equals the armed pool origin minus one plus the same offset, clears the
+/// whole pool, and is strictly above every guest function already declared.
+/// `undefined_box::factor` runs after declarations and takes `max + 1` of
+/// the complete set, or declines.
+fn json_decode_index(e: &mut Emit<'_, '_>, ir: &FrontendIr) -> Option<u16> {
+    if !e.lower.json_used.get() {
+        return None;
+    }
+    let dispatch = e.lower.helper_dispatch?;
+    let index = dispatch.checked_add(super::utf16_init::JSON_DECODE_OFFSET)?;
+    if index >= 0xFF90
+        || ir.functions.iter().any(|function| function.index == index)
+        || ir.function_impls.contains_key(&index)
+    {
+        return None;
+    }
+    e.lower.utf16_inits.json_decode = Some(index);
+    Some(index)
+}
+
+/// Where the whole-value trailing check runs. `None` is the token scanner,
+/// `Always` the historical inline whole-value scanner, and `Guard` carries
+/// the outlined helper's runtime `tail` parameter.
+enum Tail {
+    None,
+    Always,
+    Guard(E),
+}
+
+/// How a successful scan publishes. `Inline` reproduces the historical
+/// scanner exactly: the caller's frame and root entry are passed to the
+/// publish helper. `Deferred` returns only the pending allocation handle;
+/// the caller then publishes in its own frame, whose root table owns the
+/// entry the role selected.
+enum DecodePublish {
+    Inline { frame: u16, result: u16, root: E },
+    Deferred { allocation: u16 },
+}
+
+/// One String decode. With a reserved helper index this is one guest call
+/// plus the caller-side copies: `state` on every path, the end cursor only
+/// when the first pass did not reject, and the published value only when
+/// the render pass ran. The `node_publish` stays in the caller, just as the
+/// inline scanner had it, so the child `token_frame` keeps its own root 1
+/// and the parse frame keeps roots 2/3/4. Without an index this is the
+/// historical inline scanner, byte for byte.
+#[allow(clippy::too_many_arguments)]
+fn json_decode(
+    e: &mut Emit<'_, '_>,
+    index: Option<u16>,
+    argument: u16,
+    length: u16,
+    start: u16,
+    frame: u16,
+    state: u16,
+    result: u16,
+    end: Option<u16>,
+    materialize: Option<E>,
+    root: E,
+    tail: bool,
+) -> Result<Vec<S>, ParseError> {
+    let Some(index) = index else {
+        return json_unquote_utf16(
+            e,
+            argument,
+            length,
+            start,
+            state,
+            end,
+            materialize,
+            if tail { Tail::Always } else { Tail::None },
+            DecodePublish::Inline {
+                frame,
+                result,
+                root,
+            },
+        );
+    };
+    let l = e.line;
+    let span = e.span;
+    let heap = e.lower.heap_ref(span)?.helpers;
+    let record = e.lower.slot(span)?;
+    let materialize_flag = materialize.clone().unwrap_or(E::Bool(true));
+    let mut stmts = vec![
+        S::Let {
+            index: record,
+            declared_schema: Some(json_decode_schema()),
+            expr: call(
+                index,
+                vec![
+                    var(e.carrier),
+                    var(argument),
+                    var(length),
+                    var(start),
+                    var(state),
+                    materialize_flag,
+                    E::Bool(tail),
+                ],
+            ),
+            line: l,
+        },
+        assign(state, field(var(record), "state"), l),
+    ];
+    let clean = not(lt(int(JSON_DECIMAL_ACCEPTED), var(state)));
+    if let Some(end) = end {
+        stmts.push(branch(
+            clean.clone(),
+            vec![assign(end, field(var(record), "end"), l)],
+            vec![],
+            l,
+        ));
+    }
+    let publish = vec![assign(
+        result,
+        call(
+            heap.node_publish,
+            vec![
+                var(e.carrier),
+                field(field(var(record), "value"), "slot"),
+                field(field(var(record), "value"), "generation"),
+                field(field(var(record), "value"), "base"),
+                var(frame),
+                root,
+            ],
+        ),
+        l,
+    )];
+    match materialize {
+        Some(guard) => stmts.push(branch(and(clean, guard), publish, vec![], l)),
+        None => stmts.push(branch(clean, publish, vec![], l)),
+    }
+    Ok(stmts)
+}
+
+/// Declare the shared decode helper at the index `object::append` reserved.
+/// The body runs the same two-pass scanner the inline sites used, with the
+/// same host assertions, but it never calls `node_publish`, `root_enter` or
+/// `root_leave`. It returns the pending allocation handle plus `{end,state}`;
+/// the caller publishes the String and owns the frame/root integer.
+pub(crate) fn append_json_decode(
+    lower: &mut Lowerer<'_>,
+    ir: &mut FrontendIr,
+    carrier_schema: &T,
+    span: swc_common::Span,
+    index: u16,
+    decls: &mut Vec<S>,
+) -> Result<(), ParseError> {
+    ir.struct_schemas
+        .insert(JSON_DECODE.into(), json_decode_declaration());
+    let carrier = lower.slot(span)?;
+    let argument = lower.slot(span)?;
+    let length = lower.slot(span)?;
+    let start = lower.slot(span)?;
+    let state_in = lower.slot(span)?;
+    let materialize = lower.slot(span)?;
+    let tail = lower.slot(span)?;
+    let line = lower.line(span);
+    let mut e = Emit::new(lower, span, carrier)?;
+    let state = e.temp(T::Int, var(state_in))?;
+    let end = e.integer()?;
+    let allocation = e.temp(
+        value::allocation_schema(),
+        value::allocation(int(0), int(0), int(0)),
+    )?;
+    let body = json_unquote_utf16(
+        &mut e,
+        argument,
+        length,
+        start,
+        state,
+        Some(end),
+        Some(var(materialize)),
+        Tail::Guard(var(tail)),
+        DecodePublish::Deferred { allocation },
+    )?;
+    let body = e.finish(body);
+    declare_helper(
+        ir,
+        decls,
+        JSON_DECODE,
+        index,
+        7,
+        vec![
+            "carrier".to_owned(),
+            "argument".to_owned(),
+            "length".to_owned(),
+            "start".to_owned(),
+            "state".to_owned(),
+            "materialize".to_owned(),
+            "tail".to_owned(),
+        ],
+        vec![
+            Some(carrier_schema.clone()),
+            Some(value::schema()),
+            Some(T::Int),
+            Some(T::Int),
+            Some(T::Int),
+            Some(T::Bool),
+            Some(T::Bool),
+        ],
+        Some(json_decode_schema()),
+        ValueType::Map,
+        vec![carrier, argument, length, start, state_in, materialize, tail],
+        body,
+        record(vec![
+            ("value", var(allocation)),
+            ("end", var(end)),
+            ("state", var(state)),
+        ]),
+        line,
+    );
+    Ok(())
+}
+
 /// Preflight and render with the same UTF-16 scanner. The two passes share
 /// code as well as rules; only the second pass writes to a managed node.
-/// Token mode returns the end without checking the following delimiter. The
-/// caller selects whether to render and where to publish the resulting String.
+/// Token mode returns the end without checking the following delimiter.
+/// `state` receives the error code, `end` the post-quote cursor, and either
+/// the caller's `result` slot (inline) or a pending allocation handle
+/// (deferred). `materialize` guards the render pass and `tail` controls the
+/// whole-value trailing check.
 #[allow(clippy::too_many_arguments)]
 fn json_unquote_utf16(
     e: &mut Emit<'_, '_>,
     argument: u16,
     length: u16,
     start: u16,
-    frame: u16,
-    parse_state: u16,
-    result: u16,
-    token: Option<(E, u16, E)>,
+    state: u16,
+    end: Option<u16>,
+    materialize: Option<E>,
+    tail: Tail,
+    publish: DecodePublish,
 ) -> Result<Vec<S>, ParseError> {
     let heap = e.lower.heap_ref(e.span)?.helpers;
     let l = e.line;
@@ -12992,14 +13253,14 @@ fn json_unquote_utf16(
         )
     };
     let bad_escape = vec![
-        assign(parse_state, int(JSON_INVALID_ESCAPE_SEQUENCE), l),
+        assign(state, int(JSON_INVALID_ESCAPE_SEQUENCE), l),
         stop.clone(),
     ];
     let unclosed = vec![
-        assign(parse_state, int(JSON_UNEXPECTED_END_OF_STRING), l),
+        assign(state, int(JSON_UNEXPECTED_END_OF_STRING), l),
         stop.clone(),
     ];
-    let has_error = lt(int(JSON_DECIMAL_ACCEPTED), var(parse_state));
+    let has_error = lt(int(JSON_DECIMAL_ACCEPTED), var(state));
 
     // Once x or u is recognized, each required digit must be in bounds and
     // ASCII hex. Braces require a first digit even when the next unit is '}'.
@@ -13144,21 +13405,21 @@ fn json_unquote_utf16(
 
     let cells = add(int(layout::STRING_HEADER_CELLS), var(size));
     let mut reserve = vec![assign(closed, var(cursor), l)];
-    let root = if let Some((materialize, end, root)) = token {
-        reserve.extend([
-            assign(end, var(closed), l),
-            branch(not(materialize), vec![stop.clone()], vec![], l),
-        ]);
-        root
-    } else {
-        reserve.push(S::While {
+    if let Some(end) = end {
+        reserve.push(assign(end, var(closed), l));
+    }
+    if let Some(materialize) = materialize {
+        reserve.push(branch(not(materialize), vec![stop.clone()], vec![], l));
+    }
+    let trailing = vec![
+        S::While {
             condition: in_bounds,
             body: vec![
                 assign(next, read, l),
                 branch(
                     not(or(is(next, b' '), range(next, 9, 13))),
                     vec![
-                        assign(parse_state, int(JSON_UNEXPECTED_CHARACTER), l),
+                        assign(state, int(JSON_UNEXPECTED_CHARACTER), l),
                         stop.clone(),
                     ],
                     vec![],
@@ -13167,10 +13428,14 @@ fn json_unquote_utf16(
                 step,
             ],
             line: l,
-        });
-        reserve.push(branch(has_error.clone(), vec![stop.clone()], vec![], l));
-        int(2)
-    };
+        },
+        branch(has_error.clone(), vec![stop.clone()], vec![], l),
+    ];
+    match tail {
+        Tail::None => {}
+        Tail::Always => reserve.extend(trailing),
+        Tail::Guard(guard) => reserve.push(branch(guard, trailing, vec![], l)),
+    }
     reserve.extend([
         assign(size, var(written), l),
         assert_stmt(not(lt(sub(var(length), int(2)), var(size))), l),
@@ -13196,28 +13461,50 @@ fn json_unquote_utf16(
         e.write(add(var(base), int(2)), var(size))?,
         assign(render, E::Bool(true), l),
     ]);
-    let publish = vec![
-        assert_stmt(
-            and(eq(var(written), var(size)), eq(var(cursor), var(closed))),
-            l,
-        ),
-        assign(
+    let publish = match publish {
+        DecodePublish::Inline {
+            frame,
             result,
-            call(
-                heap.node_publish,
-                vec![
-                    var(e.carrier),
+            root,
+        } => vec![
+            assert_stmt(
+                and(eq(var(written), var(size)), eq(var(cursor), var(closed))),
+                l,
+            ),
+            assign(
+                result,
+                call(
+                    heap.node_publish,
+                    vec![
+                        var(e.carrier),
+                        field(var(alloc), "slot"),
+                        field(var(alloc), "generation"),
+                        var(base),
+                        var(frame),
+                        root,
+                    ],
+                ),
+                l,
+            ),
+            stop.clone(),
+        ],
+        DecodePublish::Deferred { allocation } => vec![
+            assert_stmt(
+                and(eq(var(written), var(size)), eq(var(cursor), var(closed))),
+                l,
+            ),
+            assign(
+                allocation,
+                value::allocation(
                     field(var(alloc), "slot"),
                     field(var(alloc), "generation"),
                     var(base),
-                    var(frame),
-                    root,
-                ],
+                ),
+                l,
             ),
-            l,
-        ),
-        stop.clone(),
-    ];
+            stop.clone(),
+        ],
+    };
     Ok(vec![
         assign(input, e.base(var(argument)), l),
         assign(render, E::Bool(false), l),
