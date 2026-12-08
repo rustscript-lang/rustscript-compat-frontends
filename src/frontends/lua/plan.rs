@@ -49,6 +49,8 @@ pub(super) mod running_call_gc;
 pub(super) mod unpack;
 #[path = "plan/userdata_callable.rs"]
 pub(super) mod userdata_callable;
+#[path = "plan/weak_lookup_rooted_delete.rs"]
+pub(super) mod weak_lookup_rooted_delete;
 #[path = "plan/weak_value_entry.rs"]
 pub(super) mod weak_value_entry;
 #[path = "plan/zero_arg_collect.rs"]
@@ -1215,6 +1217,19 @@ pub enum ExprPlan {
     /// Closed terminal check for weak-value table entry cleanup with a
     /// strong-owner control. Reuses the private `read_pending_table` host op.
     WeakValueEntryCheck(Box<weak_value_entry::Plan>),
+    /// One proven `rawget` of key 1, used only as the receiver of the rooted
+    /// nil field delete. The span is the parenthesized receiver, matching the
+    /// shape ledger's `AstOther("expr")` node. The host call is nested in the
+    /// existing `set_edge`; it does not allocate a root or a cache local.
+    RootedWeakLookup {
+        span: ast::Span,
+        call_span: ast::Span,
+        owner: BindingId,
+        owner_span: ast::Span,
+        key_span: ast::Span,
+        key: f64,
+        call: HostCallId,
+    },
 }
 
 impl ExprPlan {
@@ -1242,7 +1257,8 @@ impl ExprPlan {
             | Self::Local { span, .. }
             | Self::GlobalName { span, .. }
             | Self::Call { span, .. }
-            | Self::NextIsEmpty { span, .. } => *span,
+            | Self::NextIsEmpty { span, .. }
+            | Self::RootedWeakLookup { span, .. } => *span,
             Self::WeakValueEntryCheck(plan) => plan.span,
         }
     }
@@ -1274,6 +1290,9 @@ impl ExprPlan {
             }
             Self::NextIsEmpty { .. } => NodeKind::ExprEqualsNil,
             Self::WeakValueEntryCheck(_) => NodeKind::ExprLogicalOr,
+            // The parenthesized receiver is not walked into, so the plan node
+            // must be the same single `AstOther("expr")` the AST shape records.
+            Self::RootedWeakLookup { .. } => NodeKind::AstOther("expr"),
         }
     }
 }
@@ -1504,6 +1523,9 @@ pub enum HostOrigin {
     PendingTableConsume,
     /// The compiler-private numeric-key read for the weak-value entry check.
     WeakValueEntryRead,
+    /// The compiler-private numeric-key read of a rooted weak table, nested
+    /// as the receiver of one ordinary named nil write.
+    RootedWeakLookupRead,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -4575,6 +4597,18 @@ impl<'a, 'u> Planner<'a, 'u> {
                 if *nav {
                     return Err(self.unsupported_target(*span, "optional field target"));
                 }
+                if let Some(base) = weak_lookup_rooted_delete::try_plan_receiver(self, table, name)?
+                {
+                    let field = String::from_utf8(name.bytes.clone())
+                        .map_err(|_| self.unsupported_target(*span, "non-UTF-8 field name"))?;
+                    self.add_ast(*span)?;
+                    self.add_plan_node(*span)?;
+                    return Ok(TargetPlan::Field {
+                        span: *span,
+                        table: Box::new(base),
+                        name: field,
+                    });
+                }
                 let base = self.plan_target_base(table)?;
                 let field = String::from_utf8(name.bytes.clone())
                     .map_err(|_| self.unsupported_target(*span, "non-UTF-8 field name"))?;
@@ -6676,7 +6710,8 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
         | ExprPlan::NumericLt { .. }
         | ExprPlan::StringLength { .. }
         | ExprPlan::NextIsEmpty { .. }
-        | ExprPlan::WeakValueEntryCheck(_) => None,
+        | ExprPlan::WeakValueEntryCheck(_)
+        | ExprPlan::RootedWeakLookup { .. } => None,
     }
 }
 
@@ -6694,6 +6729,7 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
         ExprPlan::NumericLt { .. } => "local initializer is a numeric comparison",
         ExprPlan::StringLength { .. } => STRING_LENGTH_POSITION,
         ExprPlan::WeakValueEntryCheck(_) => weak_value_entry::POSITION,
+        ExprPlan::RootedWeakLookup { .. } => "rooted weak lookup is not a local initializer",
         ExprPlan::GlobalName { .. } => "local initializer is a global name",
         ExprPlan::UserdataLocal { .. } => "local initializer is a userdata handle",
         ExprPlan::UserdataNumberIndex { .. } => "local initializer is an index",
@@ -6955,6 +6991,9 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
                 shape: weak_value_entry::POSITION,
             },
         )),
+        ExprPlan::RootedWeakLookup { .. } => {
+            weak_lookup_rooted_delete::certify_read(unit, draft, expr)
+        }
         ExprPlan::ReadNumber { span, .. } => Err(error(
             unit,
             Phase::Validate,
@@ -7799,7 +7838,12 @@ fn validate_block_exprs(
                 }
                 match target {
                     TargetPlan::Name { .. } => {}
-                    TargetPlan::Field { table, .. } => validate_expr(unit, draft, table)?,
+                    TargetPlan::Field { table, name, .. } => {
+                        validate_expr(unit, draft, table)?;
+                        if let ExprPlan::RootedWeakLookup { .. } = table.as_ref() {
+                            weak_lookup_rooted_delete::certify_write(unit, name, value)?;
+                        }
+                    }
                     TargetPlan::Index { table, key, .. } => {
                         // The same two class rules the planning walk applies,
                         // re-derived from the draft and reported at the same
@@ -8284,7 +8328,8 @@ fn validate_site_references(
             | ExprPlan::UserdataNumberIndex { .. }
             | ExprPlan::ReadNumber { .. }
             | ExprPlan::ReadNamedNumber { .. }
-            | ExprPlan::WeakValueEntryCheck(_) => Ok(()),
+            | ExprPlan::WeakValueEntryCheck(_)
+            | ExprPlan::RootedWeakLookup { .. } => Ok(()),
         }
     }
     fn walk(
@@ -8421,6 +8466,21 @@ fn validate_sites_and_calls(
     draft: &PlanDraft<'_>,
     callable: Option<&CallablePlan>,
 ) -> Result<(), PlanError> {
+    if let Some(call) = draft
+        .calls
+        .iter()
+        .find(|call| call.origin == HostOrigin::RootedWeakLookupRead)
+        && !weak_lookup_rooted_delete::profile_admits(profile)
+    {
+        return Err(error(
+            unit,
+            Phase::Validate,
+            call.span,
+            PlanErrorKind::UnsupportedTarget {
+                shape: "unproven rooted weak lookup",
+            },
+        ));
+    }
     for (index, call) in draft.calls.iter().enumerate() {
         if call.id != u32::try_from(index).unwrap_or(u32::MAX) {
             return Err(error(
@@ -8503,9 +8563,13 @@ fn validate_sites_and_calls(
                 call.span,
                 diagnostic_position(unit, call.span),
             )?),
-            HostOrigin::PendingTableRead | HostOrigin::WeakValueEntryRead => Some(
-                pending_table_argument::read_target(unit, call.span, Phase::Validate)?,
-            ),
+            HostOrigin::PendingTableRead
+            | HostOrigin::WeakValueEntryRead
+            | HostOrigin::RootedWeakLookupRead => Some(pending_table_argument::read_target(
+                unit,
+                call.span,
+                Phase::Validate,
+            )?),
             HostOrigin::PendingTableConsume => Some(validate_target(
                 catalog,
                 profile,
@@ -9327,6 +9391,20 @@ fn mark_block_calls(
                         *span,
                     )?;
                 }
+                if let TargetPlan::Field { table, .. } = target
+                    && let ExprPlan::RootedWeakLookup {
+                        call, call_span, ..
+                    } = table.as_ref()
+                {
+                    mark_call(
+                        unit,
+                        draft,
+                        next,
+                        *call,
+                        HostOrigin::RootedWeakLookupRead,
+                        *call_span,
+                    )?;
+                }
                 mark_call(
                     unit,
                     draft,
@@ -9691,6 +9769,7 @@ fn count_budget(
                                     | CompilerOp::ReadNamedNumber
                                     | CompilerOp::PackTable
                             ) | HostOrigin::WeakValueEntryRead
+                                | HostOrigin::RootedWeakLookupRead
                         )
                     })
                     .count(),
@@ -10121,16 +10200,24 @@ fn seal_draft(
         }
     }
     check_caps(unit, &draft)?;
-    if let Some(PlanStmt::Return {
-        value: ExprPlan::WeakValueEntryCheck(plan),
-        ..
-    }) = draft.chunk.stmts.last()
-    {
+    let rooted_read = draft
+        .calls
+        .iter()
+        .find(|call| call.origin == HostOrigin::RootedWeakLookupRead)
+        .map(|call| call.span);
+    let weak_read = match draft.chunk.stmts.last() {
+        Some(PlanStmt::Return {
+            value: ExprPlan::WeakValueEntryCheck(plan),
+            ..
+        }) => Some(plan.weak.call_span),
+        _ => None,
+    };
+    if let Some(span) = rooted_read.or(weak_read) {
         let private_catalog = super::host_owner::pending_table_catalog().map_err(|_| {
             error(
                 unit,
                 Phase::Validate,
-                plan.weak.call_span,
+                span,
                 PlanErrorKind::MissingCatalogEntry {
                     name: pending_table_argument::PENDING_READ_HOST.to_string(),
                 },

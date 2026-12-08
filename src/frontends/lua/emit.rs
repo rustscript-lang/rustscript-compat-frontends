@@ -2710,6 +2710,12 @@ impl<'a> Emitter<'a> {
             ExprPlan::Call { site, .. } | ExprPlan::NextIsEmpty { site, .. } => {
                 self.emit_site(*site)
             }
+            ExprPlan::RootedWeakLookup {
+                owner, key, call, ..
+            } => {
+                let owner = Expr::Var(self.binding_slot(*owner)?);
+                self.call_expr(self.call(*call)?, vec![owner, Expr::Float(*key)], None)
+            }
             ExprPlan::WeakValueEntryCheck(plan) => {
                 let emit_check =
                     |emitter: &mut Self, check: &super::plan::weak_value_entry::ReadCheck| {
