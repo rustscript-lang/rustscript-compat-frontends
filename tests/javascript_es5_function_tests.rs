@@ -4339,3 +4339,16 @@ r;
         "bit0=small, bit1=65535 accepted, bit2=65536 TypeError; source={source:?}"
     );
 }
+
+#[test]
+fn json_stringify_array_object_quote_units() {
+    let source = r#"
+        function row(x) { return {'\ud800':'s\n',a:x}; }
+        function wrap(x) { return [x]; }
+        var actual = JSON.stringify(wrap(row(['\ud83d\ude00','\ud800','\udc00'])));
+        var expected = '[{"\\ud800":"s\\n","a":["\ud83d\ude00","\\ud800","\\udc00"]}]';
+        actual.length === expected.length && actual === expected;
+    "#;
+    let (mut machine, _) = function_vm(source, false);
+    json_dense_bool(&mut machine);
+}

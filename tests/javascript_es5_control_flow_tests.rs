@@ -4502,3 +4502,686 @@ fn switch_case_matching_is_strict_equality() {
         m;";
     assert_number(&read(source, "m"), 4095.0);
 }
+
+const QUOTE_MEASURE: &str = "__compat_es5_json_quote_measure";
+const JSON_DECODE: &str = "__compat_es5_json_decode";
+
+#[test]
+fn json_stringify_quote_measure_layout() {
+    let ir = lowered_ir("JSON.parse('1');");
+    let dispatch = function_index(&ir, "__compat_es5_dispatch");
+    let decoder = function_index(&ir, JSON_DECODE);
+    assert_eq!(decoder, dispatch + 128);
+    let parse = function_index(&ir, "__compat_es5_json_parse");
+    let parse = &ir.function_impls[&parse];
+    let mut decode_calls = 0;
+    let mut observe = |expr: &vm::Expr| {
+        if let vm::Expr::Call(index, _, args, _, _) = expr
+            && *index == decoder
+        {
+            assert_eq!(args.len(), 7);
+            decode_calls += 1;
+        }
+    };
+    walk_stmts(&parse.body_stmts, &mut observe, &mut |_| {});
+    walk_expr(&parse.body_expr, &mut observe, &mut |_| {});
+    assert_eq!(decode_calls, 3);
+    let declaration = ir.functions.iter().find(|f| f.index == decoder).unwrap();
+    assert_eq!(declaration.arity, 7);
+    assert_eq!(ir.function_impls[&decoder].param_slots.len(), 7);
+
+    let measures: Vec<_> = ir
+        .functions
+        .iter()
+        .filter(|f| f.name == QUOTE_MEASURE)
+        .collect();
+    assert!(
+        !measures.is_empty(),
+        "missing JSON quote measure declaration"
+    );
+    assert_eq!(measures.len(), 1);
+    let measure = measures[0];
+    assert_eq!(measure.index, dispatch + 129);
+    assert_eq!(measure.arity, 2);
+    assert_eq!(measure.arg_schemas, declaration.arg_schemas[..2]);
+    assert_eq!(measure.return_schema, Some(vm::TypeSchema::Int));
+    assert_eq!(measure.return_type, vm::ValueType::Int);
+    assert!(!measure.exported);
+    let helper = &ir.function_impls[&measure.index];
+    assert_eq!(helper.param_slots.len(), 2);
+    assert!(helper.capture_copies.is_empty());
+    assert!(measure.type_params.is_empty());
+    assert_eq!(
+        measure.arg_schemas[1],
+        Some(vm::TypeSchema::Named("__CompatEs5Primitive".into(), vec![]))
+    );
+    let reads = [
+        "__compat_ref_read",
+        "__compat_es5_checked_base",
+        "__compat_es5_decode_int",
+    ]
+    .map(|name| function_index(&ir, name));
+    let helper_calls = helper_scan(&ir, measure.index).targets;
+    assert!(reads.iter().all(|index| helper_calls.contains(index)));
+    assert!(
+        helper_calls
+            .iter()
+            .all(|index| reads.contains(index) || *index >= 0xFF8C)
+    );
+    assert_quote_edges(&ir, measure.index);
+    assert_quote_measure_layout_variants();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum QuoteLane {
+    TopString,
+    ArrayString,
+    ArrayArrayString,
+    ObjectKey,
+    ObjectString,
+    ObjectArrayString,
+    ArrayObjectKey,
+    ArrayObjectString,
+    ArrayObjectArrayString,
+}
+
+fn record_field(expr: &vm::Expr, field: &str) -> Option<u16> {
+    use vm::Expr::*;
+    if let Call(target, _, args, _, _) = expr
+        && *target == vm::BuiltinFunction::Get.call_index()
+        && let [Borrow(record), String(name)] = args.as_slice()
+        && name == field
+        && let Var(slot) = **record
+    {
+        return Some(slot);
+    }
+    None
+}
+
+fn tag_subject(expr: &vm::Expr, tag: i64) -> Option<u16> {
+    use vm::Expr::*;
+    if let Eq(left, right) = expr
+        && let (Div(field, scale), Div(code, other_scale)) = (&**left, &**right)
+        && matches!((&**scale, &**other_scale), (Float(1.0), Float(1.0)))
+        && matches!(&**code, Int(value) if *value == tag)
+    {
+        return record_field(field, "tag");
+    }
+    None
+}
+
+fn kind_pair(expr: &vm::Expr, a: i64, b: i64) -> bool {
+    use vm::Expr::*;
+    matches!(expr, Or(lhs, rhs)
+        if matches!(&**lhs, Eq(_, x) if matches!(&**x, Int(n) if *n == a))
+        && matches!(&**rhs, Eq(_, x) if matches!(&**x, Int(n) if *n == b)))
+}
+
+fn is_row_key(expr: &vm::Expr) -> bool {
+    use vm::Expr::*;
+    let mut fields = Vec::new();
+    let mut expr = expr;
+    while let Call(target, _, args, _, _) = expr {
+        if *target == vm::BuiltinFunction::MapNew.call_index() && args.is_empty() {
+            return fields == ["generation", "ref_slot", "flag", "number", "tag"];
+        }
+        match args.as_slice() {
+            [record, String(field), value] if *target == vm::BuiltinFunction::Set.call_index() => {
+                if field == "tag" && !matches!(value, Int(4)) {
+                    return false;
+                }
+                if matches!(field.as_str(), "ref_slot" | "generation") && !matches!(value, Call(..))
+                {
+                    return false;
+                }
+                fields.push(field.as_str());
+                expr = record;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Default)]
+struct QuoteRoute {
+    top: Option<bool>, // Some(true) = Array; Some(false) = Object
+    top_string: bool,
+    outer_loop: bool,
+    array_object: Option<bool>,
+    rows: bool,
+    enumerable: Option<u16>,
+    property: Option<u16>,
+    keep: bool,
+    sub_array: bool,
+    inner_loop: bool,
+    string: Option<u16>,
+    array_element: Option<u16>,
+    key: Option<u16>,
+    pending: bool,
+}
+
+struct QuoteMatcher {
+    measure: u16,
+    begin: u16,
+    publish: u16,
+    array_get: u16,
+    carrier: u16,
+    argument: u16,
+    size: u16,
+    width: u16,
+}
+
+type QuotePath = Vec<(usize, usize)>; // statement ordinal, child (then=0, else=1, loop=2)
+
+impl QuoteMatcher {
+    fn visit(
+        &self,
+        stmts: &[vm::Stmt],
+        mut route: QuoteRoute,
+        path: &mut QuotePath,
+        edges: &mut Vec<(QuoteLane, QuotePath, u16)>,
+    ) -> Result<(), String> {
+        use vm::{Expr::*, Stmt};
+        for (i, stmt) in stmts.iter().enumerate() {
+            match stmt {
+                Stmt::Assign { index, expr, .. } => {
+                    if let Call(target, _, args, _, _) = expr {
+                        if *target == self.begin {
+                            route.pending = true;
+                        }
+                        if *target == self.publish {
+                            route.pending = false;
+                        }
+                        if *target == self.measure {
+                            use QuoteLane::*;
+                            let (lane, from, width) = if route.top_string {
+                                (TopString, Some(self.argument), self.size)
+                            } else {
+                                let (lane, from) = match (
+                                    route.top,
+                                    route.outer_loop,
+                                    route.array_object,
+                                    route.rows,
+                                    route.keep,
+                                    route.sub_array,
+                                    route.inner_loop,
+                                    route.string,
+                                ) {
+                                    (
+                                        Some(true),
+                                        true,
+                                        Some(false),
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        Some(slot),
+                                    ) if Some(slot) == route.array_element => {
+                                        (ArrayString, Some(slot))
+                                    }
+                                    (
+                                        Some(true),
+                                        true,
+                                        Some(false),
+                                        false,
+                                        false,
+                                        true,
+                                        true,
+                                        Some(slot),
+                                    ) if Some(slot) == route.array_element => {
+                                        (ArrayArrayString, Some(slot))
+                                    }
+                                    (Some(false), false, None, true, true, false, false, None) => {
+                                        (ObjectKey, route.key)
+                                    }
+                                    (
+                                        Some(false),
+                                        false,
+                                        None,
+                                        true,
+                                        true,
+                                        false,
+                                        false,
+                                        Some(slot),
+                                    ) if Some(slot) == route.property => (ObjectString, Some(slot)),
+                                    (
+                                        Some(false),
+                                        false,
+                                        None,
+                                        true,
+                                        true,
+                                        true,
+                                        true,
+                                        Some(slot),
+                                    ) if Some(slot) == route.array_element => {
+                                        (ObjectArrayString, Some(slot))
+                                    }
+                                    (
+                                        Some(true),
+                                        true,
+                                        Some(true),
+                                        true,
+                                        true,
+                                        false,
+                                        false,
+                                        None,
+                                    ) => (ArrayObjectKey, route.key),
+                                    (
+                                        Some(true),
+                                        true,
+                                        Some(true),
+                                        true,
+                                        true,
+                                        false,
+                                        false,
+                                        Some(slot),
+                                    ) if Some(slot) == route.property => {
+                                        (ArrayObjectString, Some(slot))
+                                    }
+                                    (
+                                        Some(true),
+                                        true,
+                                        Some(true),
+                                        true,
+                                        true,
+                                        true,
+                                        true,
+                                        Some(slot),
+                                    ) if Some(slot) == route.array_element => {
+                                        (ArrayObjectArrayString, Some(slot))
+                                    }
+                                    _ => {
+                                        return Err(format!(
+                                            "unrecognized measure ancestry at {path:?}/{i}"
+                                        ));
+                                    }
+                                };
+                                (lane, from, self.width)
+                            };
+                            if route.pending || *index != width {
+                                return Err(format!("{lane:?}: wrong width or after node_begin"));
+                            }
+                            let Some(from) = from else {
+                                return Err(format!("{lane:?}: missing source producer"));
+                            };
+                            if !matches!(args.as_slice(), [Var(c), Var(s)] if *c == self.carrier && *s == from)
+                            {
+                                return Err(format!("{lane:?}: wrong source slot"));
+                            }
+                            if matches!(lane, ObjectKey | ArrayObjectKey)
+                                && !matches!(stmts.get(i + 1), Some(Stmt::Assign { expr: Add(width, colon), .. })
+                                    if matches!(&**width, Var(v) if *v == self.width) && matches!(&**colon, Int(1)))
+                            {
+                                return Err(format!("{lane:?}: width does not precede the colon"));
+                            }
+                            let mut site = path.clone();
+                            site.push((i, 3));
+                            edges.push((lane, site, route.property.unwrap_or(from)));
+                        }
+                        if *target == self.array_get && (route.outer_loop || route.inner_loop) {
+                            route.array_element = Some(*index);
+                        }
+                    }
+                    if route.rows
+                        && let Some(desc) = record_field(expr, "value")
+                        && Some(desc) == route.enumerable
+                    {
+                        route.property = Some(*index);
+                    }
+                    if route.keep && is_row_key(expr) {
+                        route.key = Some(*index);
+                    }
+                }
+                Stmt::IfElse {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    let (mut yes, mut no) = (route, route);
+                    if let Some(slot) = tag_subject(condition, 4) {
+                        yes.string = Some(slot);
+                        yes.top_string = slot == self.argument;
+                    }
+                    if kind_pair(condition, 1, 6) {
+                        if route.top.is_none() {
+                            yes.top = Some(true);
+                        } else if route.property.or(route.array_element).is_some() {
+                            yes.sub_array = true;
+                        }
+                    }
+                    if kind_pair(condition, 3, 9) && route.top.is_none() {
+                        yes.top = Some(false);
+                    }
+                    if let And(tag, kinds) = condition
+                        && kind_pair(kinds, 3, 9)
+                        && tag_subject(tag, 5).is_some_and(|slot| Some(slot) == route.array_element)
+                    {
+                        yes.array_object = Some(true);
+                        no.array_object = Some(false);
+                    }
+                    if route.rows {
+                        if let Some(desc) = record_field(condition, "enumerable") {
+                            yes.enumerable = Some(desc);
+                        }
+                        if let IfElse {
+                            condition: test,
+                            then_expr,
+                            else_expr,
+                        } = condition
+                            && matches!((&**then_expr, &**else_expr), (Bool(false), Bool(true)))
+                            && tag_subject(test, 0).is_some_and(|slot| Some(slot) == route.property)
+                        {
+                            yes.keep = true;
+                        }
+                    }
+                    for (child, branch, route) in [(0, then_branch, yes), (1, else_branch, no)] {
+                        path.push((i, child));
+                        self.visit(branch, route, path, edges)?;
+                        path.pop();
+                    }
+                }
+                Stmt::While {
+                    condition, body, ..
+                } => {
+                    let mut inner = route;
+                    if let And(valid, remaining) = condition
+                        && matches!((&**valid, &**remaining), (Var(_), Lt(..)))
+                    {
+                        if matches!(body.first(), Some(Stmt::Assign { expr: Call(target, _, _, _, _), .. }) if *target == self.array_get)
+                            && matches!(body.get(1), Some(Stmt::Assign { index, expr: Int(0), .. }) if *index == self.width)
+                        {
+                            if route.sub_array {
+                                inner.inner_loop = true;
+                            } else {
+                                inner.outer_loop = true;
+                            }
+                        } else if matches!(body.first(), Some(Stmt::Assign { expr: Add(..), .. })) {
+                            inner.rows = true;
+                        }
+                    }
+                    path.push((i, 2));
+                    self.visit(body, inner, path, edges)?;
+                    path.pop();
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn quote_matcher(ir: &vm::FrontendIr, measure: u16, stringify: u16) -> QuoteMatcher {
+    use vm::{Expr::*, Stmt};
+    let body = &ir.function_impls[&stringify];
+    let carrier = body.param_slots[0];
+    let root_write = function_index(ir, "__compat_es5_root_write");
+    let argument = body
+        .body_stmts
+        .iter()
+        .find_map(|stmt| match stmt {
+            Stmt::Assign {
+                expr: Call(target, _, args, _, _),
+                ..
+            } if *target == root_write => match args.as_slice() {
+                [Var(c), _, Int(1), Var(a)] if *c == carrier => Some(*a),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("stringify argument root");
+    let begin = function_index(ir, "__compat_es5_node_begin");
+    let mut size = None;
+    walk_stmts(&body.body_stmts, &mut |_| {}, &mut |stmt| {
+        if let Stmt::IfElse {
+            condition,
+            then_branch,
+            ..
+        } = stmt
+            && tag_subject(condition, 4) == Some(argument)
+        {
+            for stmt in then_branch {
+                if let Stmt::Assign {
+                    expr: Call(target, _, args, _, _),
+                    ..
+                } = stmt
+                    && *target == begin
+                    && let [Var(c), Add(_, size_slot), Int(2)] = args.as_slice()
+                    && *c == carrier
+                    && let Var(slot) = **size_slot
+                {
+                    assert!(size.replace(slot).is_none());
+                }
+            }
+        }
+    });
+    let size = size.expect("top String output size");
+    let mut widths = Vec::new();
+    walk_stmts(&body.body_stmts, &mut |_| {}, &mut |stmt| {
+        if let Stmt::Assign {
+            index,
+            expr: Var(width),
+            ..
+        } = stmt
+            && *index == size
+        {
+            widths.push(*width);
+        }
+    });
+    assert_eq!(
+        widths.len(),
+        1,
+        "object size comes from one token width slot"
+    );
+    QuoteMatcher {
+        measure,
+        begin,
+        publish: function_index(ir, "__compat_es5_node_publish"),
+        array_get: function_index(ir, "__compat_es5_array_get"),
+        carrier,
+        argument,
+        size,
+        width: widths[0],
+    }
+}
+
+fn assert_quote_edges(ir: &vm::FrontendIr, measure: u16) {
+    use QuoteLane::*;
+    let stringify = function_index(ir, "__compat_es5_json_stringify");
+    let matcher = quote_matcher(ir, measure, stringify);
+    let body = &ir.function_impls[&stringify];
+    let mut edges = Vec::new();
+    matcher
+        .visit(
+            &body.body_stmts,
+            QuoteRoute::default(),
+            &mut Vec::new(),
+            &mut edges,
+        )
+        .unwrap();
+    let mut lanes: Vec<_> = edges.iter().map(|(lane, _, _)| *lane).collect();
+    lanes.sort_unstable();
+    assert_eq!(
+        lanes,
+        [
+            TopString,
+            ArrayString,
+            ArrayArrayString,
+            ObjectKey,
+            ObjectString,
+            ObjectArrayString,
+            ArrayObjectKey,
+            ArrayObjectString,
+            ArrayObjectArrayString
+        ]
+    );
+    let all = helper_scan(ir, stringify)
+        .targets
+        .into_iter()
+        .filter(|&target| target == measure)
+        .count();
+    assert_eq!(all, lanes.len());
+    let write = function_index(ir, "__compat_ref_write");
+    assert!(
+        !scan_region(&ir.stmts, None, write)
+            .targets
+            .contains(&measure)
+    );
+    for &index in ir
+        .function_impls
+        .keys()
+        .filter(|&&index| index != stringify)
+    {
+        assert!(
+            !helper_scan(ir, index).targets.contains(&measure),
+            "unexpected caller {index}"
+        );
+    }
+
+    let (_, site, element) = edges
+        .iter()
+        .find(|(lane, _, _)| *lane == ArrayObjectKey)
+        .unwrap();
+    let mut wrong = ir.clone();
+    let body = &mut wrong.function_impls.get_mut(&stringify).unwrap().body_stmts;
+    let mut cursor = body;
+    for &(i, child) in &site[..site.len() - 1] {
+        cursor = match (&mut cursor[i], child) {
+            (vm::Stmt::IfElse { then_branch, .. }, 0) => then_branch,
+            (vm::Stmt::IfElse { else_branch, .. }, 1) => else_branch,
+            (vm::Stmt::While { body, .. }, 2) => body,
+            _ => unreachable!("quote site ancestry"),
+        };
+    }
+    let vm::Stmt::Assign {
+        expr: vm::Expr::Call(_, _, args, _, _),
+        ..
+    } = &mut cursor[site.last().unwrap().0]
+    else {
+        unreachable!("quote site assignment")
+    };
+    assert!(!matches!(args[1], vm::Expr::Var(slot) if slot == *element));
+    args[1] = vm::Expr::Var(*element);
+    assert_eq!(
+        helper_scan(&wrong, stringify)
+            .targets
+            .into_iter()
+            .filter(|&target| target == measure)
+            .count(),
+        all
+    );
+    let error = matcher
+        .visit(
+            &wrong.function_impls[&stringify].body_stmts,
+            QuoteRoute::default(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+    assert_eq!(error, "ArrayObjectKey: wrong source slot");
+}
+
+fn assert_quote_measure_layout_variants() {
+    let dispatch_name = "__compat_es5_dispatch";
+    let undefined_name = "__compat_es5_undefined";
+    let base = lowered_ir("var j = JSON; j;");
+    let base_dispatch = function_index(&base, dispatch_name);
+    let base_pool = utf16_helpers(&base).len();
+    for (source, json) in [
+        ("var o={a:'abc\\u0080'}; o.a;", false),
+        ("var j=JSON; var k='parse'; j[k]('1');", true),
+        ("function f(){return JSON;} f();", true),
+        (
+            "function f(x){return String(x);} f(1); String.fromCharCode(65); (2).toString(16); new Array(1);",
+            false,
+        ),
+        (
+            "function f(x){return String(x);} f(1); String.fromCharCode(65); (2).toString(16); new Array(1); JSON;",
+            true,
+        ),
+    ] {
+        let ir = lowered_ir(source);
+        let dispatch = function_index(&ir, dispatch_name);
+        let repeat = function_index(&ir, "__compat_es5_string_repeat");
+        assert_eq!(repeat, dispatch + 65, "{source}");
+        let calls = caller_scan(&ir).targets;
+        let floor = vm::BuiltinFunction::JsonDecodeTyped.call_index();
+        for &target in calls.iter().filter(|&&i| i < floor) {
+            assert!(
+                ir.functions.iter().any(|f| f.index == target),
+                "unresolved target {target}: {source}"
+            );
+        }
+        if source.starts_with("function f(x)") {
+            for (offset, name) in [
+                (66, "__compat_es5_string_from_code"),
+                (67, "__compat_es5_string_call"),
+                (68, "__compat_es5_number_proto_to_string"),
+                (69, "__compat_es5_array_constructor"),
+            ] {
+                let index = function_index(&ir, name);
+                assert_eq!(index, dispatch + offset, "{name}");
+                assert!(ir.function_impls.contains_key(&index));
+                assert!(calls.contains(&index), "{name}");
+            }
+            assert!(ir.function_impls.contains_key(&(dispatch - 1)));
+            assert!(calls.contains(&(dispatch - 1)));
+        }
+        if json {
+            assert_eq!(function_index(&ir, JSON_DECODE), dispatch + 128);
+            assert_eq!(function_index(&ir, QUOTE_MEASURE), dispatch + 129);
+            assert_eq!(function_index(&ir, undefined_name), dispatch + 130);
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|&&target| target == dispatch + 129)
+                    .count(),
+                9
+            );
+        } else {
+            assert!(
+                ir.functions
+                    .iter()
+                    .all(|f| f.name != JSON_DECODE && f.name != QUOTE_MEASURE)
+            );
+            for index in [dispatch + 128, dispatch + 129] {
+                assert!(!ir.function_impls.contains_key(&index));
+                assert!(!calls.contains(&index));
+            }
+            assert_eq!(
+                function_index(&ir, undefined_name),
+                ir.functions.iter().map(|f| f.index).max().unwrap()
+            );
+        }
+    }
+    assert_eq!(function_index(&base, JSON_DECODE), base_dispatch + 128);
+    assert_eq!(function_index(&base, QUOTE_MEASURE), base_dispatch + 129);
+    for count in [1_u16, 63, 64, 65] {
+        let mut source = "var j=JSON;".to_owned();
+        for ordinal in 0..count {
+            let unit = 0x300 + ordinal;
+            source.push_str(&format!("var s{ordinal}=\"abc\\u{unit:04X}\";"));
+        }
+        source.push_str("j;");
+        let ir = lowered_ir(&source);
+        let dispatch = function_index(&ir, dispatch_name);
+        let helpers = utf16_helpers(&ir);
+        assert_eq!(helpers.len(), (base_pool + usize::from(count)).min(64));
+        assert_eq!(
+            helpers.iter().map(|f| f.index).collect::<Vec<_>>(),
+            (dispatch + 1..=dispatch + helpers.len() as u16).collect::<Vec<_>>()
+        );
+        assert_eq!(function_index(&ir, JSON_DECODE), dispatch + 128);
+        assert_eq!(function_index(&ir, QUOTE_MEASURE), dispatch + 129);
+        if count == 65 {
+            let last = 0x300 + 64;
+            assert!(caller_scan(&ir).payloads.contains(&last));
+            assert!(
+                helpers
+                    .iter()
+                    .all(|h| !helper_scan(&ir, h.index).payloads.contains(&last))
+            );
+        }
+    }
+}

@@ -16,7 +16,7 @@ use super::super::heap as layout;
 use super::super::lowerer::Lowerer;
 use super::heap::declare_helper;
 use std::collections::HashMap;
-use vm::{Expr, FrontendIr, ParseError, Stmt, TypeSchema, ValueType};
+use vm::{BuiltinFunction, Expr, FrontendIr, ParseError, Stmt, TypeSchema, ValueType};
 
 pub(super) const MIN_UNITS: usize = 4;
 pub(super) const POOL_LIMIT: u16 = 64;
@@ -24,6 +24,13 @@ pub(super) const POOL_LIMIT: u16 = 64;
 /// it unless the armed pool origin and every guest function already declared
 /// still leave exactly this slot free.
 pub(super) const JSON_DECODE_OFFSET: u16 = POOL_LIMIT + 64;
+pub(super) const JSON_MEASURE_OFFSET: u16 = JSON_DECODE_OFFSET + 1;
+
+/// The JSON helpers must leave room for the final boxed-undefined helper.
+pub(super) fn has_guest_successor(index: u16) -> bool {
+    let floor = BuiltinFunction::JsonDecodeTyped.call_index();
+    index < floor && index.checked_add(1).is_some_and(|next| next < floor)
+}
 const NAME_PREFIX: &str = "__compat_es5_utf16_init_";
 
 #[derive(Clone)]
@@ -45,6 +52,8 @@ pub(crate) struct Utf16InitPool {
     armed_first: Option<u16>,
     /// Reserved by `object::append`; declared here after the pool is armed.
     pub(crate) json_decode: Option<u16>,
+    /// Reserved by stringify emission; declared only after the decoder.
+    pub(crate) json_measure: Option<u16>,
 }
 
 impl Utf16InitPool {
@@ -81,6 +90,12 @@ pub(crate) fn arm(
 ) {
     debug_assert!(!pool.armed, "utf16 initializer pool armed twice");
     let remaining = reservable_utf16_indices(first);
+    #[cfg(test)]
+    let remaining = if tests::DISABLE_TEST_POOL.with(std::cell::Cell::get) {
+        0
+    } else {
+        remaining
+    };
     pool.armed = true;
     pool.armed_first = first;
     pool.remaining = remaining;
@@ -123,12 +138,10 @@ pub(crate) fn append_declarations(
     insert_at: usize,
     span: swc_common::Span,
 ) -> Result<(), ParseError> {
-    // A pure-ASCII JSON source interns no UTF-16 initializer helper, but the
-    // shared `JSON.parse` decoder is still registered. Both a non-empty pool
-    // and a registered decoder need this declaration pass; skipping it would
-    // leave the two outlined parse-frame call sites with a dangling target.
+    // JSON reservations need this pass even when no initializer was interned.
     let json_decode = lower.utf16_inits.json_decode.take();
-    if lower.utf16_inits.helpers.is_empty() && json_decode.is_none() {
+    let json_measure = lower.utf16_inits.json_measure.take();
+    if lower.utf16_inits.helpers.is_empty() && json_decode.is_none() && json_measure.is_none() {
         return Ok(());
     }
     let carrier_schema = lower
@@ -171,6 +184,24 @@ pub(crate) fn append_declarations(
     if let Some(index) = json_decode {
         pin_json_decode_index(lower, ir, span, index)?;
         super::object::append_json_decode(lower, ir, &carrier_schema, span, index, &mut decls)?;
+    }
+    if let Some(index) = json_measure {
+        validate_json_measure_pin(
+            lower.utf16_inits.armed_first,
+            lower.helper_dispatch,
+            json_decode,
+            index,
+            ir,
+        )
+        .map_err(|reason| lower.error(span, reason))?;
+        super::object::append_json_quote_measure(
+            lower,
+            ir,
+            &carrier_schema,
+            span,
+            index,
+            &mut decls,
+        )?;
     }
     let at = insert_at.min(statements.len());
     for (offset, decl) in decls.into_iter().enumerate() {
@@ -231,6 +262,48 @@ fn pin_json_decode_index(
     Ok(())
 }
 
+/// Reconcile the forward call with the completed guest declaration layout.
+fn validate_json_measure_pin(
+    armed_first: Option<u16>,
+    dispatch: Option<u16>,
+    decoder_reserved: Option<u16>,
+    index: u16,
+    ir: &FrontendIr,
+) -> Result<(), &'static str> {
+    let origin = armed_first.ok_or("json measure reserved before the utf16 pool was armed")?;
+    let predecessor = origin
+        .checked_sub(1)
+        .ok_or("utf16 pool origin has no dispatch predecessor")?;
+    if Some(predecessor) != dispatch {
+        return Err("json measure dispatch differs from the armed utf16 pool predecessor");
+    }
+    let expected = predecessor.checked_add(JSON_MEASURE_OFFSET);
+    let pool_end = origin.checked_add(POOL_LIMIT - 1);
+    if expected != Some(index) || !pool_end.is_some_and(|end| index > end) {
+        return Err("json measure index is not the reserved offset above the utf16 pool");
+    }
+    if !has_guest_successor(index) {
+        return Err("json measure and its successor must fit below the builtin floor");
+    }
+    let decoder = predecessor.checked_add(JSON_DECODE_OFFSET);
+    if decoder_reserved != decoder {
+        return Err("json measure is missing its decoder reservation");
+    }
+    if !ir.functions.iter().any(|function| {
+        Some(function.index) == decoder && function.name == super::object::JSON_DECODE
+    }) || !decoder.is_some_and(|decoder| ir.function_impls.contains_key(&decoder))
+    {
+        return Err("json measure is missing the declared decoder");
+    }
+    if ir.functions.iter().any(|function| function.index >= index)
+        || ir.function_impls.keys().any(|key| *key >= index)
+        || ir.function_sources.keys().any(|key| *key >= index)
+    {
+        return Err("json measure index is not above every function declared before it");
+    }
+    Ok(())
+}
+
 /// Length at `base+2` and each unit at `STRING_HEADER_CELLS+i`, including
 /// lone surrogates. Same numeric writes as the historical inline initializer.
 pub(crate) fn emit_initializer_writes(
@@ -266,8 +339,8 @@ pub(crate) fn emit_initializer_writes(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::reservable_utf16_indices;
+pub(super) mod tests {
+    use super::*;
 
     #[test]
     fn utf16_outline_reservation_stops_at_flat_index_end() {
@@ -277,5 +350,333 @@ mod tests {
         assert_eq!(reservable_utf16_indices(Some(u16::MAX - 2)), 3);
         assert_eq!(reservable_utf16_indices(Some(u16::MAX - 63)), 64);
         assert_eq!(reservable_utf16_indices(Some(u16::MAX - 62)), 63);
+    }
+
+    thread_local! {
+        pub(in crate::javascript::prelude) static JSON_TEST_OCCUPANCY: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+        pub(super) static DISABLE_TEST_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn json_ir() -> FrontendIr {
+        let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
+        let context = vm::SourceFrontendContext {
+            source_id: 0,
+            original_path: None,
+            phase: vm::ParsePhase::Standalone,
+            host_api_catalog: Some(&catalog),
+            imports: &[],
+        };
+        vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, "JSON.parse('1');", &context)
+            .expect("lower JSON reservation fixture")
+    }
+
+    fn json_emission_shape(ir: &FrontendIr, name: &str, target: u16) -> (usize, usize) {
+        fn walk(stmts: &[Stmt], target: u16) -> (usize, usize) {
+            let mut total = (0, 0);
+            for stmt in stmts {
+                let nested = match stmt {
+                    Stmt::While { body, .. } => {
+                        let (loops, calls) = walk(body, target);
+                        (loops + 1, calls)
+                    }
+                    Stmt::IfElse {
+                        then_branch,
+                        else_branch,
+                        ..
+                    } => {
+                        let a = walk(then_branch, target);
+                        let b = walk(else_branch, target);
+                        (a.0 + b.0, a.1 + b.1)
+                    }
+                    Stmt::Assign {
+                        expr: Expr::Call(i, _, _, _, _),
+                        ..
+                    }
+                    | Stmt::Let {
+                        expr: Expr::Call(i, _, _, _, _),
+                        ..
+                    } if *i == target => (0, 1),
+                    _ => (0, 0),
+                };
+                total.0 += nested.0;
+                total.1 += nested.1;
+            }
+            total
+        }
+        let index = ir.functions.iter().find(|f| f.name == name).unwrap().index;
+        walk(&ir.function_impls[&index].body_stmts, target)
+    }
+
+    #[test]
+    fn json_measure_reservation_keeps_guest_successor() {
+        use super::super::object::{json_decode_candidate, json_measure_candidate};
+        let slots = |d, json, ir: &FrontendIr| {
+            (
+                json_decode_candidate(json, d, ir),
+                json_measure_candidate(json, d, ir),
+            )
+        };
+        let empty = vm::compiler::ir::LocalIrBuilder::new().finish(Vec::new());
+        assert_eq!(BuiltinFunction::JsonDecodeTyped.call_index(), 0xFF8C);
+        for (d, decoder, measure, successor) in [
+            (0xFF09, Some(0xFF89), Some(0xFF8A), Some(0xFF8B)),
+            (0xFF0A, Some(0xFF8A), None, Some(0xFF8B)),
+            (0xFF0B, None, None, None),
+            (0xFF7E, None, None, None),
+            (0xFF7F, None, None, None),
+            (0xFF80, None, None, None),
+            (u16::MAX, None, None, None),
+        ] {
+            let actual = slots(Some(d), true, &empty);
+            assert_eq!(actual, (decoder, measure), "dispatch={d:#06x}");
+            assert_eq!(
+                actual.1.or(actual.0).and_then(|i| i.checked_add(1)),
+                successor
+            );
+        }
+        assert_eq!(slots(None, true, &empty), (None, None));
+        assert_eq!(slots(Some(100), false, &empty), (None, None));
+
+        let ir = json_ir();
+        let template = ir
+            .functions
+            .iter()
+            .find(|f| f.name == super::super::object::JSON_DECODE)
+            .unwrap();
+        let implementation = &ir.function_impls[&template.index];
+        for (index, result) in [(228, (None, None)), (229, (Some(228), None))] {
+            for table in 0..3 {
+                let mut ir = empty.clone();
+                match table {
+                    0 => {
+                        let mut decl = template.clone();
+                        decl.index = index;
+                        ir.functions.push(decl);
+                    }
+                    1 => {
+                        ir.function_impls.insert(index, implementation.clone());
+                    }
+                    2 => {
+                        ir.function_sources
+                            .insert(index, "test occupancy".to_owned());
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    slots(Some(100), true, &ir),
+                    result,
+                    "index={index} table={table}"
+                );
+            }
+        }
+
+        // Force the same reservation outcomes during real emission, without
+        // retaining an artificial collision in the later declaration phase.
+        let d = ir
+            .functions
+            .iter()
+            .find(|f| f.name == "__compat_es5_dispatch")
+            .unwrap()
+            .index;
+        let baseline_quote = json_emission_shape(&ir, "__compat_es5_json_stringify", d + 129);
+        let baseline_parse = json_emission_shape(&ir, "__compat_es5_json_parse", d + 128);
+        assert_eq!((baseline_quote.1, baseline_parse.1), (9, 3));
+        let absent = |ir: &FrontendIr, index: u16| {
+            assert!(ir.functions.iter().all(|f| f.index != index));
+            assert!(!ir.function_impls.contains_key(&index));
+        };
+        for (collision, decoder_survives) in [(d + 128, false), (d + 129, true)] {
+            let inline = JSON_TEST_OCCUPANCY.with(|cell| {
+                struct Reset<'a>(&'a std::cell::Cell<Option<u16>>);
+                impl Drop for Reset<'_> {
+                    fn drop(&mut self) {
+                        self.0.set(None);
+                    }
+                }
+                assert_eq!(cell.replace(Some(collision)), None);
+                let _reset = Reset(cell);
+                json_ir()
+            });
+            assert!(
+                inline
+                    .functions
+                    .iter()
+                    .all(|f| f.name != super::super::object::JSON_QUOTE_MEASURE)
+            );
+            assert_eq!(
+                json_emission_shape(&inline, "__compat_es5_json_stringify", d + 129).0,
+                baseline_quote.0 + 9
+            );
+            let parse = json_emission_shape(&inline, "__compat_es5_json_parse", d + 128);
+            if decoder_survives {
+                assert_eq!(parse, baseline_parse);
+            } else {
+                assert!(parse.0 > baseline_parse.0);
+                assert_eq!(parse.1, 0);
+                absent(&inline, d + 128);
+                absent(&inline, d + 129);
+            }
+        }
+
+        // Even fixed realm bootstrap Strings can intern helpers in the
+        // ASCII case; suppress only pooling to exercise the truly empty pool.
+        let no_pool = DISABLE_TEST_POOL.with(|cell| {
+            struct Reset<'a>(&'a std::cell::Cell<bool>);
+            impl Drop for Reset<'_> {
+                fn drop(&mut self) {
+                    self.0.set(false);
+                }
+            }
+            assert!(!cell.replace(true));
+            let _reset = Reset(cell);
+            json_ir()
+        });
+        assert!(
+            !no_pool
+                .functions
+                .iter()
+                .any(|f| f.name.starts_with(NAME_PREFIX))
+        );
+        assert_eq!(
+            json_emission_shape(&no_pool, "__compat_es5_json_stringify", d + 129).1,
+            9
+        );
+        assert_eq!(
+            json_emission_shape(&no_pool, "__compat_es5_json_parse", d + 128).1,
+            3
+        );
+        for (name, index) in [
+            (super::super::object::JSON_DECODE, d + 128),
+            (super::super::object::JSON_QUOTE_MEASURE, d + 129),
+        ] {
+            assert!(
+                no_pool
+                    .functions
+                    .iter()
+                    .any(|f| f.name == name && f.index == index)
+            );
+            assert!(no_pool.function_impls.contains_key(&index));
+        }
+    }
+
+    #[test]
+    fn json_measure_pin_rejects_inconsistent_reservation() {
+        use super::super::object::{JSON_DECODE, JSON_QUOTE_MEASURE};
+        let mut ir = json_ir();
+        let find = |name| ir.functions.iter().find(|f| f.name == name).unwrap().index;
+        let dispatch = find("__compat_es5_dispatch");
+        let decoder = find(JSON_DECODE);
+        let index = find(JSON_QUOTE_MEASURE);
+        let origin = Some(dispatch + 1);
+        let d = Some(dispatch);
+        let prior = Some(decoder);
+        ir.functions.retain(|f| f.index < index);
+        ir.function_impls.retain(|&key, _| key < index);
+        ir.function_sources.retain(|&key, _| key < index);
+        assert_eq!(
+            validate_json_measure_pin(origin, d, prior, index, &ir),
+            Ok(())
+        );
+        for (origin, dispatch, prior, index, reason) in [
+            (
+                None,
+                d,
+                prior,
+                index,
+                "json measure reserved before the utf16 pool was armed",
+            ),
+            (
+                Some(0),
+                d,
+                prior,
+                index,
+                "utf16 pool origin has no dispatch predecessor",
+            ),
+            (
+                origin,
+                Some(dispatch + 1),
+                prior,
+                index,
+                "json measure dispatch differs from the armed utf16 pool predecessor",
+            ),
+            (
+                origin,
+                d,
+                prior,
+                index - 1,
+                "json measure index is not the reserved offset above the utf16 pool",
+            ),
+            (
+                Some(0xFF0B),
+                Some(0xFF0A),
+                Some(0xFF8A),
+                0xFF8B,
+                "json measure and its successor must fit below the builtin floor",
+            ),
+            (
+                origin,
+                d,
+                None,
+                index,
+                "json measure is missing its decoder reservation",
+            ),
+            (
+                origin,
+                d,
+                Some(decoder - 1),
+                index,
+                "json measure is missing its decoder reservation",
+            ),
+        ] {
+            assert_eq!(
+                validate_json_measure_pin(origin, dispatch, prior, index, &ir),
+                Err(reason)
+            );
+        }
+        let mut missing = ir.clone();
+        missing.functions.retain(|f| f.index != decoder);
+        assert_eq!(
+            validate_json_measure_pin(origin, d, prior, index, &missing),
+            Err("json measure is missing the declared decoder")
+        );
+        let mut missing = ir.clone();
+        missing.function_impls.remove(&decoder);
+        assert_eq!(
+            validate_json_measure_pin(origin, d, prior, index, &missing),
+            Err("json measure is missing the declared decoder")
+        );
+        for colliding in [index, index + 1] {
+            for table in 0..3 {
+                let mut collision = ir.clone();
+                match table {
+                    0 => {
+                        let mut decl = ir
+                            .functions
+                            .iter()
+                            .find(|f| f.index == decoder)
+                            .unwrap()
+                            .clone();
+                        decl.index = colliding;
+                        collision.functions.push(decl);
+                    }
+                    1 => {
+                        collision
+                            .function_impls
+                            .insert(colliding, ir.function_impls[&decoder].clone());
+                    }
+                    2 => {
+                        collision
+                            .function_sources
+                            .insert(colliding, "test occupancy".to_owned());
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    validate_json_measure_pin(origin, d, prior, index, &collision),
+                    Err("json measure index is not above every function declared before it"),
+                    "table={table} index={colliding}"
+                );
+            }
+        }
     }
 }

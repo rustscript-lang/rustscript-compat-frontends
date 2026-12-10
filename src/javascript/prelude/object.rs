@@ -10126,15 +10126,67 @@ impl JsonOutput {
     }
 }
 
+pub(crate) const JSON_QUOTE_MEASURE: &str = "__compat_es5_json_quote_measure";
+
+/// Checked, read-only sizing. The caller still owns the input root and is
+/// responsible for the output preflight, reservation and publication.
+pub(crate) fn append_json_quote_measure(
+    lower: &mut Lowerer<'_>,
+    ir: &mut FrontendIr,
+    carrier_schema: &T,
+    span: swc_common::Span,
+    index: u16,
+    decls: &mut Vec<S>,
+) -> Result<(), ParseError> {
+    let carrier = lower.slot(span)?;
+    let string = lower.slot(span)?;
+    let mut e = Emit::new(lower, span, carrier)?;
+    let size = e.integer()?;
+    let quote = JsonQuote::new(&mut e)?;
+    let line = e.line;
+    let body = quote.measure(&e, string, size);
+    declare(
+        ir,
+        decls,
+        JSON_QUOTE_MEASURE,
+        index,
+        vec![carrier, string],
+        vec![carrier_schema.clone(), value::schema()],
+        T::Int,
+        e.finish(body),
+        var(size),
+        line,
+    );
+    Ok(())
+}
+
+fn json_measure_quote(
+    e: &Emit<'_, '_>,
+    quote: &JsonQuote,
+    index: Option<u16>,
+    string: u16,
+    size: u16,
+) -> Vec<S> {
+    match index {
+        Some(index) => vec![assign(
+            size,
+            call(index, vec![var(e.carrier), var(string)]),
+            e.line,
+        )],
+        None => quote.measure(e, string, size),
+    }
+}
+
 fn json_quote_utf16(
     e: &mut Emit<'_, '_>,
     quote: &JsonQuote,
+    measure: Option<u16>,
     output: &JsonOutput,
     argument: u16,
     frame: u16,
     out: u16,
 ) -> Result<Vec<S>, ParseError> {
-    let mut body = quote.measure(e, argument, output.size);
+    let mut body = json_measure_quote(e, quote, measure, argument, output.size);
     body.extend(output.begin(e)?);
     body.extend(quote.render(e, argument, output.dst)?);
     body.extend(output.finish(e, frame, out)?);
@@ -10157,6 +10209,7 @@ fn json_integer_in_i32(number: E) -> E {
 fn json_container_utf16(
     e: &mut Emit<'_, '_>,
     quote: &JsonQuote,
+    measure: Option<u16>,
     output: &JsonOutput,
     argument: u16,
     base: u16,
@@ -10346,7 +10399,7 @@ fn json_container_utf16(
         let string = if render {
             quote.render(e, element, dst)?
         } else {
-            quote.measure(e, element, width)
+            json_measure_quote(e, quote, measure, element, width)
         };
         let scalar = vec![branch(
             tag_is(var(element), value::BOOLEAN),
@@ -10476,7 +10529,7 @@ fn json_container_utf16(
             keep.extend(json_put_unit(e, dst, int(58))?);
             keep.extend(render_value.clone());
         } else {
-            keep.extend(quote.measure(e, key, width));
+            keep.extend(json_measure_quote(e, quote, measure, key, width));
             keep.push(assign(property_width, add(var(width), int(1)), l));
             keep.push(assign(width, int(0), l));
             keep.extend(measure_value.clone());
@@ -10630,8 +10683,8 @@ fn json_container_utf16(
 ///   holes, functions and deeper nesting are excluded.
 ///
 /// Both container routes require the installed JSON receiver and one actual
-/// argument. They validate the entire input without guest calls, reserve the
-/// result once, then render and publish it.
+/// argument. They validate the entire input without calling user code,
+/// reserve the result once, then render and publish it.
 ///
 /// Unsupported values and shapes keep the existing guest TypeError. Neither
 /// object route runs `toJSON`, a replacer or a space conversion.
@@ -10792,11 +10845,13 @@ fn append_json_stringify(
     // Object and Array inputs require the installed JSON receiver. Compare
     // slot and generation, then dispatch by the checked private node kind.
     if e.lower.json_used.get() {
+        let measure = json_measure_candidate(true, e.lower.helper_dispatch, ir);
+        e.lower.utf16_inits.json_measure = measure;
         let quote = JsonQuote::new(&mut e)?;
         let output = JsonOutput::new(&mut e)?;
-        let quoted = json_quote_utf16(&mut e, &quote, &output, argument, frame, out)?;
+        let quoted = json_quote_utf16(&mut e, &quote, measure, &output, argument, frame, out)?;
         let (array, object) = json_container_utf16(
-            &mut e, &quote, &output, argument, base, kind, frame, out, &fail,
+            &mut e, &quote, measure, &output, argument, base, kind, frame, out, &fail,
         )?;
         let admitted = vec![
             assign(base, e.base(var(argument)), l),
@@ -12989,20 +13044,50 @@ pub(crate) fn json_decode_declaration() -> vm::compiler::ir::StructDecl {
 /// whole pool, and is strictly above every guest function already declared.
 /// `undefined_box::factor` runs after declarations and takes `max + 1` of
 /// the complete set, or declines.
+pub(super) fn json_decode_candidate(
+    json_used: bool,
+    dispatch: Option<u16>,
+    ir: &FrontendIr,
+) -> Option<u16> {
+    if !json_used {
+        return None;
+    }
+    let index = dispatch?.checked_add(super::utf16_init::JSON_DECODE_OFFSET)?;
+    json_slot_free(ir, index).then_some(index)
+}
+
+pub(super) fn json_measure_candidate(
+    json_used: bool,
+    dispatch: Option<u16>,
+    ir: &FrontendIr,
+) -> Option<u16> {
+    let decoder = json_decode_candidate(json_used, dispatch, ir)?;
+    let index = dispatch?.checked_add(super::utf16_init::JSON_MEASURE_OFFSET)?;
+    (decoder.checked_add(1) == Some(index) && json_slot_free(ir, index)).then_some(index)
+}
+
+fn json_slot_free(ir: &FrontendIr, index: u16) -> bool {
+    super::utf16_init::has_guest_successor(index)
+        && !ir.functions.iter().any(|function| function.index == index)
+        && !ir.function_impls.contains_key(&index)
+        && !ir.function_sources.contains_key(&index)
+        && {
+            #[cfg(test)]
+            {
+                !super::utf16_init::tests::JSON_TEST_OCCUPANCY
+                    .with(|slot| slot.get() == Some(index))
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        }
+}
+
 fn json_decode_index(e: &mut Emit<'_, '_>, ir: &FrontendIr) -> Option<u16> {
-    if !e.lower.json_used.get() {
-        return None;
-    }
-    let dispatch = e.lower.helper_dispatch?;
-    let index = dispatch.checked_add(super::utf16_init::JSON_DECODE_OFFSET)?;
-    if index >= 0xFF90
-        || ir.functions.iter().any(|function| function.index == index)
-        || ir.function_impls.contains_key(&index)
-    {
-        return None;
-    }
-    e.lower.utf16_inits.json_decode = Some(index);
-    Some(index)
+    let index = json_decode_candidate(e.lower.json_used.get(), e.lower.helper_dispatch, ir);
+    e.lower.utf16_inits.json_decode = index;
+    index
 }
 
 /// Where the whole-value trailing check runs. `None` is the token scanner,
