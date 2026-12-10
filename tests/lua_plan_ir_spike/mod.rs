@@ -27,6 +27,7 @@ mod resolve;
 #[path = "../../src/frontends/lua/close_permit.rs"]
 mod close_permit;
 
+mod allocation_safepoint_source;
 mod catalogs;
 mod closure_capture_gc;
 mod mutable_number_upvalue;
@@ -36,6 +37,7 @@ mod production;
 mod running_call_gc;
 mod shared_upvalue_gc;
 mod table_field_callable;
+mod weak_lookup_rooted_delete;
 mod weak_value_entry;
 mod weak_value_recollect;
 mod weak_value_refill;

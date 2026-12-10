@@ -75,14 +75,14 @@ pub(crate) struct Proof {
     pub(crate) staged: usize,
 }
 
-struct Code<'a> {
-    p: &'a Program,
-    ip: usize,
-    end: usize,
-    locals: usize,
+pub(super) struct Code<'a> {
+    pub(super) p: &'a Program,
+    pub(super) ip: usize,
+    pub(super) end: usize,
+    pub(super) locals: usize,
 }
 impl Code<'_> {
-    fn next(&mut self, op: OpCode) -> Option<&[u8]> {
+    pub(super) fn next(&mut self, op: OpCode) -> Option<&[u8]> {
         let start = self.ip;
         let next = start + 1 + op.operand_len();
         if next > self.end || *self.p.code.get(start)? != op as u8 {
@@ -91,32 +91,32 @@ impl Code<'_> {
         self.ip = next;
         self.p.code.get(start + 1..next)
     }
-    fn slot(&mut self, op: OpCode) -> Option<usize> {
+    pub(super) fn slot(&mut self, op: OpCode) -> Option<usize> {
         let slot = usize::from(self.next(op)?[0]);
         (slot < self.locals).then_some(slot)
     }
-    fn load(&mut self, slot: usize) -> Option<()> {
+    pub(super) fn load(&mut self, slot: usize) -> Option<()> {
         (self.slot(OpCode::Ldloc)? == slot).then_some(())
     }
-    fn store(&mut self, slot: usize) -> Option<()> {
+    pub(super) fn store(&mut self, slot: usize) -> Option<()> {
         (self.slot(OpCode::Stloc)? == slot).then_some(())
     }
-    fn store_except(&mut self, live: &[usize]) -> Option<usize> {
+    pub(super) fn store_except(&mut self, live: &[usize]) -> Option<usize> {
         let slot = self.slot(OpCode::Stloc)?;
         (!live.contains(&slot)).then_some(slot)
     }
-    fn literal(&mut self, value: Value) -> Option<()> {
+    pub(super) fn literal(&mut self, value: Value) -> Option<()> {
         let i = u32::from_le_bytes(self.next(OpCode::Ldc)?.try_into().ok()?) as usize;
         (self.p.constants.get(i)? == &value).then_some(())
     }
-    fn call(&mut self, index: u16, argc: u8) -> Option<usize> {
+    pub(super) fn call(&mut self, index: u16, argc: u8) -> Option<usize> {
         let [lo, hi] = index.to_le_bytes();
         (self.next(OpCode::Call)? == [lo, hi, argc]).then_some(self.ip)
     }
-    fn builtin(&mut self, builtin: BuiltinFunction, argc: u8) -> Option<usize> {
+    pub(super) fn builtin(&mut self, builtin: BuiltinFunction, argc: u8) -> Option<usize> {
         self.call(builtin.call_index(), argc)
     }
-    fn clears(&mut self, live: &[usize], required: &[usize]) -> Option<()> {
+    pub(super) fn clears(&mut self, live: &[usize], required: &[usize]) -> Option<()> {
         let mut seen = 0u128;
         loop {
             let start = self.ip;
@@ -360,13 +360,13 @@ fn need(ok: bool, message: &'static str) -> Result<(), VmError> {
 fn key(value: &Value) -> bool {
     matches!(value, Value::String(s) if s.as_str() == "run")
 }
-fn array_slot(vm: &Vm, slot: usize, value: &Value) -> bool {
+pub(super) fn array_slot(vm: &Vm, slot: usize, value: &Value) -> bool {
     matches!((vm.locals().get(slot), value), (Some(Value::Array(a)), Value::Array(b)) if Arc::ptr_eq(a, b))
 }
 fn cleared(vm: &Vm, slot: usize) -> bool {
     matches!(vm.locals().get(slot), Some(Value::Null))
 }
-fn at(vm: &Vm, ip: usize) -> bool {
+pub(super) fn at(vm: &Vm, ip: usize) -> bool {
     matches!(vm.execution_frames().as_slice(), [root] if root.continuation == VmFrameContinuation::Halt
         && root.prototype_id.is_none() && root.local_base == 0 && root.operand_stack_base == 0
         && root.local_count == vm.program().local_count)

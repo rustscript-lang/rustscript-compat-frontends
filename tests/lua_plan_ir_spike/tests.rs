@@ -1845,9 +1845,9 @@ fn unpack_packed_checks_explicit_bounds_before_receiver_state() {
     assert_unpack_refusal(source, "table", "table.unpack requires an unshadowed table namespace");
     let source = "local t = table.pack(11); local t = 2; local a = table.unpack(t, 1, 1); return 0";
     assert_unpack_refusal(source, "t", receiver);
-    let source = "local t = table.pack(11); local a, b, c, d = table.unpack(t, 1, 1); return 0";
+    let source = "local t = table.pack(11); local a, b, c, d, e = table.unpack(t, 1, 1); return 0";
     let err = seal_refusal(source);
-    let declaration = "local a, b, c, d = table.unpack(t, 1, 1)";
+    let declaration = "local a, b, c, d, e = table.unpack(t, 1, 1)";
     let start = span_of(source, declaration);
     assert_eq!(err.phase, Phase::Plan);
     assert_eq!((err.span.start, err.span.end), (start, start + declaration.len() as u32));
@@ -1944,6 +1944,219 @@ fn unpack_packed_revalidates_all_nil_bounds_with_zero_reads() {
 }
 
 #[test]
+fn unpack_four_locals_reads_ordered_values_after_collection() {
+    let source = "\
+        local t = {99, 21, 31, 41, 51, 61}\n\
+        t[5] = 71\n\
+        collectgarbage('collect')\n\
+        local a, b, c, t = table.unpack(t, 2, 6)\n\
+        local n = a - b\n\
+        n = n - c\n\
+        n = n - c\n\
+        n = n + t\n\
+        n = n + t\n\
+        n = n + t\n\
+        return n\n";
+    assert_eq!(run_value(source), Value::Float(121.0));
+    let program = compile_source(source);
+    let read = import_index(&program, NUMBER_READ_HOST);
+    let ops = decode_vmbc(&program.code);
+    let mut keys = Vec::new();
+    for window in ops.windows(4) {
+        let [
+            (_, load, _),
+            (_, ldc, constant),
+            (_, call, args),
+            (_, store, _),
+        ] = window
+        else {
+            unreachable!();
+        };
+        if *call == vm::OpCode::Call && call_import(args) == read {
+            assert_eq!(
+                (*load, *ldc, *store),
+                (vm::OpCode::Ldloc, vm::OpCode::Ldc, vm::OpCode::Stloc)
+            );
+            assert_eq!(args[2], 2);
+            let index = u32::from_le_bytes(constant.as_slice().try_into().unwrap());
+            keys.push(program.constants[index as usize].clone());
+        }
+    }
+    assert_eq!(keys, [2.0, 3.0, 4.0, 5.0].map(Value::Float));
+}
+
+#[test]
+fn unpack_four_locals_adjusts_absent_and_padded_positions() {
+    for (setup, args, lengths, reads) in [
+        (
+            "local t = table.pack(10, nil, 30, 40, 50);",
+            "t, nil, 5",
+            [1, 0, 1, 1],
+            3,
+        ),
+        ("local t = {10, 20, 30};", "t, nil, nil", [1, 1, 1, 0], 3),
+        ("local t = {10, 20, 30};", "t, 1, 4", [1, 1, 1, 0], 3),
+        ("local t = {10, 20, 30, 40};", "t, 4, 3", [0, 0, 0, 0], 0),
+        (
+            "local t = {}; t[2147483647] = 10;",
+            "t, 2147483647, 2147483647",
+            [1, 0, 0, 0],
+            1,
+        ),
+    ] {
+        for (position, len) in ["a", "b", "c", "d"].into_iter().zip(lengths) {
+            let source = format!(
+                "{setup} local a, b, c, d = table.unpack({args}); local m = {{7}}; m[1] = {position}; return rawlen(m)"
+            );
+            assert_eq!(run_value(&source), Value::Float(f64::from(len)), "{source}");
+            let program = compile_source(&source);
+            let import = program
+                .imports
+                .iter()
+                .position(|item| item.name == NUMBER_READ_HOST);
+            let actual = decode_vmbc(&program.code)
+                .iter()
+                .filter(|(_, op, args)| {
+                    *op == vm::OpCode::Call && import == Some(call_import(args))
+                })
+                .count();
+            assert_eq!(actual, reads, "{source}");
+            assert_eq!(import.is_some(), reads != 0, "{source}");
+        }
+    }
+}
+
+#[test]
+fn unpack_four_locals_keeps_source_guards() {
+    let declaration = "local a, b, c, d = table.unpack(t)";
+    for statement in [
+        "local a, b, c, d, e = table.unpack(t)",
+        "local a, b, c, a = table.unpack(t)",
+        "local a, b, c, d = (table.unpack(t))",
+        "local a, b, c, d = table['unpack'](t)",
+        "local a, b, c, d = table.unpack(t), 1",
+        "local a, b, c, d = 1, 2, 3, 4",
+        declaration,
+    ] {
+        let statement_block = if statement == declaration {
+            format!("do {statement} end")
+        } else {
+            statement.into()
+        };
+        let source = format!("local t = {{1, 2, 3, 4}}; {statement_block}; return 0");
+        let err = seal_refusal(&source);
+        let start = span_of(&source, statement);
+        assert_eq!(err.phase, Phase::Plan, "{source}");
+        assert_eq!(
+            (err.span.start, err.span.end),
+            (start, start + statement.len() as u32),
+            "{source}"
+        );
+        assert_eq!(
+            err.kind,
+            PlanErrorKind::UnsupportedStatement {
+                shape: "local declaration width"
+            },
+            "{source}"
+        );
+    }
+    for (prefix, args, offending, shape) in [
+        (
+            "local t = {1, 2, 3, 4}; t[4] = 'bad';",
+            "t, 1, 4",
+            "table.unpack(t, 1, 4)",
+            "table.unpack fourth key must be definitely numeric or absent",
+        ),
+        (
+            "local t = {1, 2, 3, 4}; t[4] = 'bad';",
+            "t, 1, 33",
+            "table.unpack(t, 1, 33)",
+            "table.unpack range width exceeds 32",
+        ),
+        (
+            "local t = table.pack(1, 2, nil, 4);",
+            "t",
+            "t",
+            "table.unpack default end requires a proven unique sequence border",
+        ),
+        (
+            "local t = {1, 2, 3, 4}; local m = {}; setmetatable(t, m);",
+            "t",
+            "t",
+            "table.unpack receiver may have had a metatable set",
+        ),
+        (
+            "local t = {1, 2, 3, 4}; local table = {};",
+            "t",
+            "table",
+            "table.unpack requires an unshadowed table namespace",
+        ),
+        (
+            "local t = {1, 2, 3, 4}; local _ENV = {};",
+            "t",
+            "table",
+            "table.unpack requires an unshadowed table namespace",
+        ),
+    ] {
+        let source = format!("{prefix} local a, b, c, d = table.unpack({args}); return 0");
+        assert_unpack_refusal(&source, offending, shape);
+    }
+    // The guard is lexical and applies only to the four-target route.
+    for source in [
+        "local t = {1, 2, 3, 4}; do local _ENV = {} end; local a, b, c, d = table.unpack(t); return d",
+        "local t = {1, 2, 3, 4}; local a, b, c, _ENV = table.unpack(t); return _ENV",
+        "local t = {4}; local _ENV = {}; local a = table.unpack(t); return a",
+    ] {
+        assert_eq!(run_value(source), Value::Float(4.0));
+    }
+}
+
+#[test]
+fn unpack_four_locals_revalidates_the_fourth_binding_key_and_read_order() {
+    use plan::UnpackQuadMutation::{FourthBinding, FourthKey, SwapLastReads};
+    let source = "local t = {10, 20, 30, 40}; local a, b, c, dest = table.unpack(t); return dest";
+    let unit = analyzed(source);
+    let catalog = catalog();
+    let make_draft = || plan::plan(&unit, &catalog, profile()).unwrap();
+    let sealed = plan::validate_plan(&unit, &catalog, profile(), make_draft()).unwrap();
+    let budget = sealed.budget();
+    assert_eq!(
+        (budget.bindings, budget.locals, budget.instructions),
+        (5, 9, 15)
+    );
+    assert_eq!((budget.call_sites, budget.host_calls), (4, 10));
+    for (mutation, offending, expected) in [
+        (
+            FourthBinding(3),
+            "dest",
+            PlanErrorKind::LocalDeclarationMismatch { binding: 3 },
+        ),
+        (
+            FourthKey(5),
+            "table.unpack(t)",
+            PlanErrorKind::UnsupportedExpression {
+                shape: "table.unpack results disagree with the four-position proof",
+            },
+        ),
+        (
+            SwapLastReads,
+            "table.unpack(t)",
+            PlanErrorKind::CallOwnerMismatch { call: 8 },
+        ),
+    ] {
+        let forged = plan::mutate_unpack_quad_for_test(make_draft(), mutation);
+        let err = plan::validate_plan(&unit, &catalog, profile(), forged).unwrap_err();
+        let start = span_of(source, offending);
+        assert_eq!(err.phase, Phase::Validate);
+        assert_eq!(
+            (err.span.start, err.span.end),
+            (start, start + offending.len() as u32)
+        );
+        assert_eq!(err.kind, expected);
+    }
+}
+
+#[test]
 fn unpack_three_locals_reads_three_ordered_positions() {
     let source = "\
         local t = {1, 2, 30, 400, 5}\n\
@@ -2005,7 +2218,7 @@ fn unpack_three_locals_applies_ordered_nil_adjustment() {
 fn unpack_three_locals_checks_source_positions_and_bounds() {
     for statement in [
         "local a, b, c = 1, 2, 3",
-        "local a, b, c, d = table.unpack(t)",
+        "local a, b, c, d, e = table.unpack(t)",
         "local a, b, a = table.unpack(t)",
         "local a, b, c = (table.unpack(t))",
         "local a, b, c = table.unpack(t), 1",
@@ -2211,7 +2424,7 @@ fn unpack_two_locals_checks_binding_shape_and_bounds() {
     for source in [
         "local a, b = 1, 2; return 0",
         "local t = {}; local a, a = table.unpack(t); return 0",
-        "local t = {}; local a, b, c, d = table.unpack(t); return 0",
+        "local t = {}; local a, b, c, d, e = table.unpack(t); return 0",
         "local t = {}; local a, b = table.unpack(t), 1; return 0",
         "local t = {}; local a, b = (table.unpack(t)); return 0",
         "local t = {}; do local a, b = table.unpack(t) end; return 0",
@@ -2429,7 +2642,7 @@ fn unpack_local_limits_scope_receiver_and_layout() {
         "local t = {}; local n = table:unpack(t); return 0",
         "local t = {}; local n = table.unpack(t)[1]; return 0",
         "local t = {}; local n = table.unpack(t), 2; return 0",
-        "local t = {}; local n, m, p, q = table.unpack(t); return 0",
+        "local t = {}; local n, m, p, q, r = table.unpack(t); return 0",
         "local t = {}; do local n = table.unpack(t) end; return 0",
         "local t = {}; local n = 1; n = table.unpack(t); return n",
         "local t = {}; return table.unpack(t)",
@@ -2510,7 +2723,13 @@ fn pack_local_rejects_unqualified_shapes_and_revalidates_its_ledger() {
         "return table.pack(1)",
         "local t, u = table.pack(1); return 0",
         "local t = table.pack(1), 2; return 0",
-        "local t = table.pack(-1); return 0",
+        "local t = table.pack(- -1); return 0",
+        "local t = table.pack(-(1)); return 0",
+        "local t = table.pack((-1)); return 0",
+        "local t = table.pack(-0x1); return 0",
+        "local t = table.pack(-1e999); return 0",
+        "local t = table.pack(-1 ^ 2); return 0",
+        "local v = 1; local t = table.pack(-v); return 0",
         "local t = table.pack(0x1); return 0",
         "local t = table.pack(1e999); return 0",
         "local t = table.pack(1 + 2); return 0",
@@ -2525,13 +2744,24 @@ fn pack_local_rejects_unqualified_shapes_and_revalidates_its_ledger() {
     assert_eq!(refusal.phase, Phase::Plan);
     assert!(format!("{refusal:?}").contains("width exceeds 32"));
 
-    let source = "local t = table.pack(10, nil, 20); local n = t.n; return n";
+    let source = "local t = table.pack(-0, nil, 20); local n = t.n; return n";
     let unit = analyzed(source);
     let catalog = catalog();
-    let draft = plan::plan(&unit, &catalog, profile()).unwrap();
-    let forged = plan::swap_pack_arguments_for_test(draft);
+    let draft = || plan::plan(&unit, &catalog, profile()).unwrap();
+    plan::validate_plan(&unit, &catalog, profile(), draft()).unwrap();
+    let forged = plan::edit_pack_arguments_for_test(draft(), |args| args.swap(0, 1));
     let refusal = plan::validate_plan(&unit, &catalog, profile(), forged).unwrap_err();
     assert_eq!(refusal.phase, Phase::Validate);
+    assert!(matches!(refusal.kind, PlanErrorKind::ShapeMismatch { .. }));
+
+    // Keep every position and span, changing only the sign bit that numeric
+    // equality would ignore. The source reproof must refuse at the pack call.
+    let forged = plan::edit_pack_arguments_for_test(draft(), |args| args[0].1 = Some(0.0));
+    let refusal = plan::validate_plan(&unit, &catalog, profile(), forged).unwrap_err();
+    assert_eq!(refusal.phase, Phase::Validate);
+    let call = "table.pack(-0, nil, 20)";
+    assert_eq!(refusal.span.start, span_of(source, call));
+    assert_eq!(refusal.span.end, span_of(source, call) + call.len() as u32);
     assert!(matches!(refusal.kind, PlanErrorKind::ShapeMismatch { .. }));
 }
 
@@ -7805,7 +8035,11 @@ fn terminal_table_length_with_absent_metamethod_limits_effects() {
         format!("{attached} local other = {{}}; setmetatable(m, other);"),
         format!("{declarations} m.__metatable = false; setmetatable(t, m);"),
         format!("{attached} m.__mode = 'v';"),
-        format!("{attached} collectgarbage('collect');"),
+        format!("{attached} m.__len = false; collectgarbage('collect');"),
+        format!("{attached} m.__mode = 'v'; collectgarbage('collect');"),
+        format!("{attached} collectgarbage('step', 1);"),
+        format!("{attached} collectgarbage('collect'); collectgarbage('collect');"),
+        format!("{declarations} collectgarbage('collect'); setmetatable(t, m);"),
         format!("{attached} local n = 0; if n < 1 then m.__len = nil end;"),
         format!("{attached} for i = 1, 2 do t[i] = i end;"),
     ] {
@@ -7833,23 +8067,301 @@ fn terminal_table_length_with_absent_metamethod_limits_effects() {
     }
 }
 
+fn table_length_after_collect_reads_live_border(fixture: &str) -> Vm {
+    use crate::heap::{GuestClass, LuaHeap};
+
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit")
+        .join(fixture);
+    let program =
+        vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+            .unwrap_or_else(|error| panic!("strict compile failed: {error}"))
+            .program;
+    let collect = import_index(&program, catalogs::COLLECT);
+    let read = import_index(&program, catalogs::RAW_LEN);
+    let instructions = decode_vmbc(&program.code);
+    let calls = instructions
+        .iter()
+        .filter(|(_, op, args)| {
+            *op == vm::OpCode::Call && [collect, read].contains(&call_import(args))
+        })
+        .map(|(ip, _, args)| (*ip, call_import(args), args[2]))
+        .collect::<Vec<_>>();
+    let [(collect_ip, collect_call, 1), (read_ip, length_call, 1)] = calls[..] else {
+        panic!("expected a single full collection followed by a single length call: {calls:?}");
+    };
+    assert_eq!((collect_call, length_call), (collect, read));
+
+    let mut paused = pause_before_length(&program, collect_ip);
+    let [Value::Array(roots)] = paused.stack() else {
+        panic!("expected the collection root packet");
+    };
+    let carriers = roots.iter().cloned().collect::<Vec<_>>();
+    let [receiver, meta] = carriers.as_slice() else {
+        panic!("expected only the receiver and metatable roots");
+    };
+    let (table, metatable, collections) = {
+        let mut host = paused.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        let (GuestClass::Table(table), GuestClass::Table(metatable)) =
+            (heap.guest_class(receiver), heap.guest_class(meta))
+        else {
+            panic!("expected two issued table roots");
+        };
+        assert_eq!(heap.metatable(table).unwrap(), Some(metatable));
+        (table, metatable, heap.stats().collections)
+    };
+    drop(carriers);
+    let ticks = instructions
+        .iter()
+        .filter(|(ip, _, _)| (collect_ip..read_ip).contains(ip))
+        .count();
+    paused.set_fuel(ticks as u64);
+    assert_eq!(paused.run().unwrap(), VmStatus::Yielded);
+    assert_eq!(paused.last_yield_reason(), Some(VmYieldReason::Fuel));
+    assert_eq!(paused.ip(), read_ip);
+    let [receiver] = paused.stack() else {
+        panic!("expected the receiver staged at the length call");
+    };
+    let receiver = receiver.clone();
+    {
+        let mut host = paused.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        assert_eq!(heap.stats().collections, collections + 1);
+        assert!(
+            matches!(heap.guest_class(&receiver), GuestClass::Table(actual) if actual == table)
+        );
+        assert_eq!(heap.metatable(table).unwrap(), Some(metatable));
+        assert_eq!(heap.named_value(metatable, "__len").unwrap(), Value::Null);
+    }
+    drop(receiver);
+    paused
+}
+
 #[test]
-fn terminal_table_length_with_absent_metamethod_reproved_at_seal() {
-    let source = "local t = {1, 2, 3}; local m = {}; setmetatable(t, m); t[4] = nil; return #t";
-    let changed = "local t = {1, 2, 3}; local m = {}; setmetatable(t, m); t[2] = nil; return #t";
-    let unit = analyzed(source);
-    let changed_unit = analyzed(changed);
+fn terminal_table_length_after_collect_reads_live_border() {
+    let mut paused = table_length_after_collect_reads_live_border("table-length-after-collect.lua");
+    // Changing only the stored border at the real read site distinguishes
+    // reading the surviving table from forwarding a precomputed number.
+    append_length_key(&mut paused);
+    paused.set_fuel(1_000);
+    assert_eq!(paused.run().unwrap(), VmStatus::Halted);
+    assert_eq!(paused.stack(), [Value::Float(3.0)]);
+}
+
+#[test]
+fn local_table_length_after_collect_reads_once_before_arithmetic() {
+    use crate::heap::{GuestClass, LuaHeap};
+
+    let fixture = "local-length-after-collect.lua";
+    let mut vm = table_length_after_collect_reads_live_border(fixture);
+    append_length_key(&mut vm);
+    vm.set_fuel(1_000);
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.stack(), [Value::Float(43.0)]);
+
+    let mut vm = table_length_after_collect_reads_live_border(fixture);
+    let instructions = decode_vmbc(&vm.program().code);
+    let read = instructions
+        .iter()
+        .position(|(ip, _, _)| *ip == vm.ip())
+        .unwrap();
+    let [(_, vm::OpCode::Stloc, args), (after_store, _, _), ..] = &instructions[read + 1..] else {
+        panic!("the result of the length read must be stored in a local");
+    };
+    let slot = usize::from(args[0]);
+    let [receiver] = vm.stack() else {
+        panic!("length receiver not staged");
+    };
+    let receiver = receiver.clone();
+    let GuestClass::Table(table) = vm
+        .host_context()
+        .scope_state_mut::<LuaHeap>()
+        .unwrap()
+        .guest_class(&receiver)
+    else {
+        panic!("expected the issued table");
+    };
+    drop(receiver);
+    vm.set_fuel(2);
+    assert_eq!(vm.run().unwrap(), VmStatus::Yielded);
+    assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+    assert_eq!(vm.ip(), *after_store);
+    assert!(vm.stack().is_empty());
+    assert_eq!(vm.locals()[slot], Value::Float(2.0));
+    {
+        let mut host = vm.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        heap.set_number_scalar(table, 3.0, Value::Float(3.0))
+            .unwrap();
+        assert_eq!(heap.raw_sequence_len(table).unwrap(), 3.0);
+    }
+    vm.set_fuel(1_000);
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.stack(), [Value::Float(42.0)]);
+}
+
+#[test]
+fn local_table_length_survives_a_later_full_collection() {
+    use crate::heap::{GuestClass, LuaHeap};
+
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit/local-length-later-collect.lua");
+    let program =
+        vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+            .unwrap_or_else(|error| panic!("strict compile failed: {error}"))
+            .program;
+    let collect = import_index(&program, catalogs::COLLECT);
+    let length = import_index(&program, catalogs::RAW_LEN);
+    let code = decode_vmbc(&program.code);
+    let calls = code
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, op, args))| {
+            *op == vm::OpCode::Call && [collect, length].contains(&call_import(args))
+        })
+        .map(|(i, (_, _, args))| (i, call_import(args), args[2]))
+        .collect::<Vec<_>>();
+    let [
+        (first, first_op, 1),
+        (read, read_op, 1),
+        (second, second_op, 1),
+    ] = calls[..]
+    else {
+        panic!("expected full collection, one length read, and full collection: {calls:?}");
+    };
+    assert_eq!((first_op, read_op, second_op), (collect, length, collect));
+    let (_, vm::OpCode::Stloc, store) = &code[read + 1] else {
+        panic!("the length must be stored in a local");
+    };
+    let length_slot = usize::from(store[0]);
+    let mut paused = pause_before_length(&program, code[first].0);
+    let [Value::Array(roots)] = paused.stack() else {
+        panic!("expected the first collection root packet");
+    };
+    let carriers = roots.iter().cloned().collect::<Vec<_>>();
+    let [receiver, meta] = carriers.as_slice() else {
+        panic!("expected only the receiver and metatable roots");
+    };
+    let (table, metatable, initial_collections) = {
+        let mut host = paused.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        let (GuestClass::Table(table), GuestClass::Table(metatable)) =
+            (heap.guest_class(receiver), heap.guest_class(meta))
+        else {
+            panic!("expected two issued table roots");
+        };
+        assert_eq!(heap.metatable(table).unwrap(), Some(metatable));
+        (table, metatable, heap.stats().collections)
+    };
+    drop(carriers);
+
+    paused.set_fuel((read - first) as u64);
+    assert_eq!(paused.run().unwrap(), VmStatus::Yielded);
+    assert_eq!(paused.last_yield_reason(), Some(VmYieldReason::Fuel));
+    assert_eq!(paused.ip(), code[read].0);
+    let [receiver] = paused.stack() else {
+        panic!("expected the receiver at the length call");
+    };
+    let receiver = receiver.clone();
+    {
+        let mut host = paused.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        assert_eq!(heap.stats().collections, initial_collections + 1);
+        assert!(matches!(heap.guest_class(&receiver), GuestClass::Table(id) if id == table));
+        assert_eq!(heap.metatable(table).unwrap(), Some(metatable));
+        assert_eq!(heap.named_value(metatable, "__len").unwrap(), Value::Null);
+        assert_eq!(heap.raw_sequence_len(table).unwrap(), 2.0);
+    }
+    drop(receiver);
+
+    paused.set_fuel((second - read) as u64);
+    assert_eq!(paused.run().unwrap(), VmStatus::Yielded);
+    assert_eq!(paused.last_yield_reason(), Some(VmYieldReason::Fuel));
+    assert_eq!(paused.ip(), code[second].0);
+    assert_eq!(paused.locals()[length_slot], Value::Float(2.0));
+    let [Value::Array(roots)] = paused.stack() else {
+        panic!("expected the second collection root packet");
+    };
+    let carriers = roots.iter().cloned().collect::<Vec<_>>();
+    let [receiver, meta] = carriers.as_slice() else {
+        panic!("the saved scalar must not enter the collection root packet");
+    };
+    {
+        let mut host = paused.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        assert!(matches!(heap.guest_class(receiver), GuestClass::Table(id) if id == table));
+        assert!(matches!(heap.guest_class(meta), GuestClass::Table(id) if id == metatable));
+        assert_eq!(heap.raw_sequence_len(table).unwrap(), 3.0);
+        assert_eq!(heap.stats().collections, initial_collections + 1);
+    }
+    drop(carriers);
+
+    paused.set_fuel(1_000);
+    assert_eq!(paused.run().unwrap(), VmStatus::Halted);
+    assert_eq!(paused.stack(), [Value::Float(42.0)]);
+    let mut host = paused.host_context();
+    let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+    assert_eq!(heap.stats().collections, initial_collections + 2);
+}
+
+#[test]
+fn local_table_length_after_collect_reproves_the_border_at_seal() {
+    let prefix =
+        "local t = {1, 2, 3}; local m = {}; setmetatable(t, m); collectgarbage('collect');";
+    let source = format!("{prefix} t[4] = nil; local n = #t; return n");
+    let changed = format!("{prefix} t[2] = nil; local n = #t; return n");
+    let unit = analyzed(&source);
+    let changed_unit = analyzed(&changed);
     let catalog = catalog();
-    let draft = || plan::plan(&unit, &catalog, profile()).expect("valid fallback draft");
-    plan::validate_plan(&unit, &catalog, profile(), draft()).expect("original draft seals");
+    let draft = || plan::plan(&unit, &catalog, profile()).unwrap();
+    plan::validate_plan(&unit, &catalog, profile(), draft()).unwrap();
     let forged = plan::retarget_table_length_delete_draft(draft(), &changed_unit, 2.0);
     let refusal = plan::validate_plan(&changed_unit, &catalog, profile(), forged)
-        .expect_err("a matching prefix with a numeric hole must not seal");
+        .expect_err("a numeric hole at the initializer must not seal");
     assert_eq!(refusal.phase, Phase::Validate);
-    let receiver = span_of(changed, "#t") + 1;
-    assert_eq!((refusal.span.start, refusal.span.end), (receiver, receiver + 1));
-    assert_eq!(refusal.kind, PlanErrorKind::UnsupportedExpression { shape: BORDER_ABOVE_PRESENT });
-    assert_eq!(plan_error(changed).kind, refusal.kind);
+    let receiver = span_of(&changed, "#t") + 1;
+    assert_eq!(
+        (refusal.span.start, refusal.span.end),
+        (receiver, receiver + 1)
+    );
+    assert_eq!(
+        refusal.kind,
+        PlanErrorKind::UnsupportedExpression {
+            shape: BORDER_ABOVE_PRESENT
+        }
+    );
+}
+
+#[test]
+fn terminal_table_length_with_absent_metamethod_reproved_at_seal() {
+    for collection in ["", "collectgarbage('collect'); "] {
+        let prefix =
+            format!("local t = {{1, 2, 3}}; local m = {{}}; setmetatable(t, m); {collection}");
+        let source = format!("{prefix}t[4] = nil; return #t");
+        let changed = format!("{prefix}t[2] = nil; return #t");
+        let unit = analyzed(&source);
+        let changed_unit = analyzed(&changed);
+        let catalog = catalog();
+        let draft = || plan::plan(&unit, &catalog, profile()).expect("valid fallback draft");
+        plan::validate_plan(&unit, &catalog, profile(), draft()).expect("original draft seals");
+        let forged = plan::retarget_table_length_delete_draft(draft(), &changed_unit, 2.0);
+        let refusal = plan::validate_plan(&changed_unit, &catalog, profile(), forged)
+            .expect_err("a matching prefix with a numeric hole must not seal");
+        assert_eq!(refusal.phase, Phase::Validate);
+        let receiver = span_of(&changed, "#t") + 1;
+        assert_eq!(
+            (refusal.span.start, refusal.span.end),
+            (receiver, receiver + 1)
+        );
+        assert_eq!(
+            refusal.kind,
+            PlanErrorKind::UnsupportedExpression {
+                shape: BORDER_ABOVE_PRESENT
+            }
+        );
+        assert_eq!(plan_error(&changed).kind, refusal.kind);
+    }
 }
 
 #[test]

@@ -3561,13 +3561,7 @@ impl LuaHeap {
         Ok(closure)
     }
 
-    /// Test-only: reads one raw named closure record exactly.
-    ///
-    /// This is the readback the file-entry witness uses to prove the raw
-    /// `__call` field now names the generation the handoff wrote. It is not an
-    /// admission, write, or lookup-by-prototype path, and a missing record or
-    /// a non-closure value is refused before any generation is constructed.
-    #[cfg(test)]
+    /// Read a raw named closure edge and verify its live generation.
     pub(crate) fn named_closure_edge(
         &self,
         from: TableRef,
@@ -4859,6 +4853,78 @@ impl LuaHeap {
         self.slots[closure.slot() as usize].carrier = Some(SlotCarrier::Callable(callable));
         self.set_named_closure(metatable, "__gc", closure)?;
         self.set_userdata_metatable(userdata, Some(metatable))
+    }
+
+    /// Publish the exact Core closures and their single lexical capture as
+    /// Lua GC edges. The Core environment itself is not a Lua heap root.
+    pub(crate) fn install_table_iteration(
+        &mut self,
+        meta: TableRef,
+        field: &'static str,
+        hook: Arc<CallableValue>,
+        step: Arc<CallableValue>,
+    ) -> Result<(), HeapError> {
+        self.check_table_field_idle()?;
+        self.require_live(meta)?;
+        let slot = &self.slots[meta.slot() as usize];
+        if slot.metatable.is_some() || slot.edge_head.is_some() {
+            return Err(HeapError::AlreadyInstalled);
+        }
+        let grow = 3usize.saturating_sub(self.free_list.len());
+        if self.slots.len().saturating_add(grow) > self.limits.nodes as usize {
+            return Err(HeapError::NodeCapacity);
+        }
+        if grow != 0 && self.limits.max_generation == 0 {
+            return Err(HeapError::GenerationExhausted);
+        }
+        if self.occupied_edges.saturating_add(3) > self.limits.edges {
+            return Err(HeapError::EdgeCapacity);
+        }
+        let hook_id = self.alloc_closure()?;
+        let step_id = self.alloc_closure()?;
+        let cell = self.alloc_upvalue()?;
+        self.slots[hook_id.slot() as usize].carrier = Some(SlotCarrier::Callable(hook));
+        self.slots[step_id.slot() as usize].carrier = Some(SlotCarrier::Callable(step));
+        self.insert_edge_with_room(
+            hook_id.slot(),
+            EdgeKey::Field(UPVALUE_EDGE),
+            EdgeValue::Upvalue {
+                slot: cell.slot(),
+                generation: cell.generation(),
+            },
+        );
+        self.insert_edge_with_room(
+            cell.slot(),
+            EdgeKey::Field(CURRENT_EDGE),
+            EdgeValue::Closure {
+                slot: step_id.slot(),
+                generation: step_id.generation(),
+            },
+        );
+        self.set_named_closure(meta, field, hook_id)
+    }
+
+    /// Store a certified, capture-free length callback on a fresh ordinary
+    /// metatable. No parked collector phase or cursor gap may be changed.
+    pub(crate) fn install_table_length(
+        &mut self,
+        meta: TableRef,
+        callable: Arc<CallableValue>,
+    ) -> Result<ClosureRef, HeapError> {
+        self.require_live(meta)?;
+        self.deny_unbarriered()?;
+        self.ensure_sweep_open()?;
+        let slot = &self.slots[meta.slot() as usize];
+        if slot.metatable.is_some() || slot.edge_head.is_some() {
+            return Err(HeapError::AlreadyInstalled);
+        }
+        if self.occupied_edges >= self.limits.edges {
+            return Err(HeapError::EdgeCapacity);
+        }
+        let closure = self.alloc_closure()?;
+        self.slots[closure.slot() as usize].carrier = Some(SlotCarrier::Callable(callable));
+        self.set_named_closure(meta, "__len", closure)?;
+        Ok(closure)
     }
 
     /// Attaches or clears one metatable reference on a typed userdata.

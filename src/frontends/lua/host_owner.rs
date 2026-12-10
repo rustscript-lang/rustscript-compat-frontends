@@ -15,6 +15,10 @@ pub(crate) mod mutable_number_upvalue;
 pub(crate) mod shared_upvalue_gc;
 #[path = "host_owner/table_field_callable.rs"]
 pub(crate) mod table_field_callable;
+#[path = "host_owner/table_iteration.rs"]
+pub(crate) mod table_iteration;
+#[path = "host_owner/table_length.rs"]
+pub(crate) mod table_length;
 
 pub(crate) use gc_numeric_string::parse_gc_numeric_string;
 
@@ -160,6 +164,48 @@ fn build_table_field_catalog() -> Result<HostApiCatalog, VmError> {
         ));
     }
     builder.build().map_err(|error| fault(error.to_string()))
+}
+
+fn table_iteration_catalog() -> Result<&'static HostApiCatalog, VmError> {
+    static CATALOG: OnceLock<Result<HostApiCatalog, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            for (name, params, result) in table_iteration::specs() {
+                builder.function(HostFunctionSchema::with_return(
+                    name,
+                    params
+                        .into_iter()
+                        .map(|(name, ty)| HostParamSchema::value(name, ty))
+                        .collect(),
+                    result,
+                ));
+            }
+            builder.build().map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|message| fault(message.clone()))
+}
+
+fn table_length_catalog() -> Result<&'static HostApiCatalog, VmError> {
+    static CATALOG: OnceLock<Result<HostApiCatalog, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            for (name, params, result) in table_length::specs() {
+                builder.function(HostFunctionSchema::with_return(
+                    name,
+                    params
+                        .into_iter()
+                        .map(|(name, ty)| HostParamSchema::value(name, ty))
+                        .collect(),
+                    result,
+                ));
+            }
+            builder.build().map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|message| fault(message.clone()))
 }
 
 fn build_nested_table_chain_catalog() -> Result<HostApiCatalog, VmError> {
@@ -546,6 +592,30 @@ fn register_adapters(
         })?;
         registry.authorize_registered_builtin_import(name);
     }
+    let private = table_length::catalog()?;
+    for (site, name) in table_length::OPERATIONS {
+        let function = private
+            .function(name)
+            .ok_or_else(|| fault("missing table length schema"))?;
+        let schema = HostImportSchema::from_function(private, function);
+        let argc = u8::try_from(schema.arity()).map_err(|_| fault("table length host arity"))?;
+        registry.register_exact_owned(name, argc, schema, move |_| {
+            Box::new(table_length::Adapter(site))
+        })?;
+        registry.authorize_registered_builtin_import(name);
+    }
+    let private = table_iteration::catalog()?;
+    for (name, _, _) in table_iteration::specs() {
+        let function = private
+            .function(name)
+            .ok_or_else(|| fault("missing table iteration schema"))?;
+        let schema = HostImportSchema::from_function(private, function);
+        let argc = u8::try_from(schema.arity()).map_err(|_| fault("table iteration host arity"))?;
+        registry.register_exact_owned(name, argc, schema, move |_| {
+            Box::new(table_iteration::Adapter(name))
+        })?;
+        registry.authorize_registered_builtin_import(name);
+    }
     Ok(())
 }
 
@@ -615,6 +685,7 @@ struct RuntimeState {
     capture: closure_capture_gc::State,
     shared_capture: shared_upvalue_gc::State,
     table_field: table_field_callable::State,
+    table_length: Option<table_length::Ticket>,
     nested_table_chain: nested_table_field_chain::State,
     detached_inner_capture: detached_inner_capture::State,
     mutable_number_upvalue: mutable_number_upvalue::State,
@@ -956,6 +1027,7 @@ fn install_runtime(host: &mut HostContext<'_>, collection: Collection) -> Result
         capture: closure_capture_gc::State::default(),
         shared_capture: shared_upvalue_gc::State::default(),
         table_field: table_field_callable::State::default(),
+        table_length: None,
         nested_table_chain: nested_table_field_chain::State::default(),
         detached_inner_capture: detached_inner_capture::State::default(),
         mutable_number_upvalue: mutable_number_upvalue::State::default(),

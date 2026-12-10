@@ -855,3 +855,83 @@ fn rawlen_observation_function_trace_drops_later_events_after_prefix() {
         "prefix kept a later finish or retire instead of the first rawlen steps: {prefix:?}"
     );
 }
+
+#[test]
+fn terminal_large_step_returns_the_production_bool() {
+    use pd_vm_compat_frontends::{
+        LuaCollection, install_lua_runtime, register_lua_hosts, strict_lua_compile_options,
+    };
+    use vm::{JitConfig, OpCode, ValueType, Vm, VmYieldReason};
+
+    let path = fixture("strict-terminal-large-step.lua");
+    let compiled =
+        vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+            .expect("original source file must compile");
+    let program = compiled.program;
+    let mut ip = 0;
+    let mut step = None;
+    while ip < program.code.len() {
+        let op = OpCode::try_from(program.code[ip]).unwrap();
+        let next = ip + 1 + op.operand_len();
+        if op == OpCode::Call {
+            let [lo, hi, arity] = program.code[ip + 1..next] else {
+                panic!("bad call operands at {ip}");
+            };
+            if let Some(import) = program
+                .imports
+                .get(usize::from(u16::from_le_bytes([lo, hi])))
+                && import.name == "lua_internal::collectgarbage_step"
+            {
+                assert_eq!(
+                    (arity, import.arity, &import.return_type),
+                    (2, 2, &ValueType::Bool)
+                );
+                assert!(step.replace((ip, next)).is_none(), "duplicate step call");
+            }
+        }
+        ip = next;
+    }
+    let (before, after) = step.expect("missing production step call");
+    let mut vm = Vm::new_with_jit_config(
+        program.with_local_count(compiled.locals),
+        JitConfig {
+            enabled: false,
+            ..JitConfig::default()
+        },
+    );
+    let mut registry = HostFunctionRegistry::empty();
+    register_lua_hosts(&mut registry).unwrap();
+    registry.bind_vm_cached(&mut vm).unwrap();
+    install_lua_runtime(&mut vm, LuaCollection::Enabled).unwrap();
+    vm.set_fuel_check_interval(1).unwrap();
+    let mut stop_at = |target| {
+        for _ in 0..128 {
+            vm.set_fuel(1);
+            assert_eq!(
+                LuaCollection::run_vm(&mut vm, None).unwrap(),
+                VmStatus::Yielded
+            );
+            assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+            if vm.ip() == target {
+                assert_eq!(vm.call_depth(), 0);
+                return vm.stack().to_vec();
+            }
+        }
+        panic!("did not reach instruction {target}");
+    };
+    let operands = stop_at(before);
+    let [Value::Float(data), Value::Array(roots)] = operands.as_slice() else {
+        panic!("unexpected step operands: {operands:?}");
+    };
+    assert_eq!(data.to_bits(), 1024.0f64.to_bits());
+    assert!(roots.is_empty());
+    drop(operands);
+    let result = stop_at(after);
+    assert_eq!(result, [Value::Bool(true)]);
+    vm.set_fuel(1_024);
+    assert_eq!(
+        LuaCollection::run_vm(&mut vm, None).unwrap(),
+        VmStatus::Halted
+    );
+    assert_eq!(vm.stack(), result, "return must preserve the host Boolean");
+}

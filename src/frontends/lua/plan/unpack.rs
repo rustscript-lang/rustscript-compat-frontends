@@ -31,6 +31,7 @@ pub(super) enum ReceiverOrigin {
 pub(in super::super) enum Fixed<T> {
     Pair([T; 2]),
     Triple([T; 3]),
+    Quad([T; 4]),
 }
 
 impl<T> Fixed<T> {
@@ -38,6 +39,7 @@ impl<T> Fixed<T> {
         match self {
             Self::Pair(items) => items,
             Self::Triple(items) => items,
+            Self::Quad(items) => items,
         }
     }
 
@@ -45,6 +47,7 @@ impl<T> Fixed<T> {
         match self {
             Self::Pair(items) => Fixed::Pair(items.map(f)),
             Self::Triple(items) => Fixed::Triple(items.map(f)),
+            Self::Quad(items) => Fixed::Quad(items.map(f)),
         }
     }
 }
@@ -61,6 +64,7 @@ pub(super) fn destinations(names: &[ast::LocalName]) -> Option<Fixed<&ast::Local
     let fixed = match names {
         [a, b] => Fixed::Pair([a, b]),
         [a, b, c] => Fixed::Triple([a, b, c]),
+        [a, b, c, d] => Fixed::Quad([a, b, c, d]),
         _ => return None,
     };
     distinct(names).then_some(fixed)
@@ -234,6 +238,7 @@ fn read<T>(
     phase: Phase,
     expr: &ast::Expr,
     declaration: ast::Span,
+    four_locals: bool,
     check_receiver: impl FnOnce((ast::Span, BindingId), ReceiverOrigin) -> Result<T, PlanError>,
 ) -> Result<(Operands, T), PlanError> {
     let fail = |span, shape| refuse(unit, phase, span, shape);
@@ -241,6 +246,19 @@ fn read<T>(
     if !unit
         .use_at(syntax.namespace)
         .is_some_and(|site| site.binding.is_none() && site.function_id == 0)
+    {
+        return Err(fail(syntax.namespace, BUILTIN));
+    }
+    // An unresolved name does not establish the builtin in the presence of
+    // an explicit lexical environment. Keep this guard on the new route;
+    // the resolver does not model a local _ENV as a use of the namespace.
+    if four_locals
+        && unit.resolution().bindings.iter().any(|binding| {
+            binding.name == b"_ENV"
+                && binding.function_id == 0
+                && binding.visible_from <= syntax.namespace.start
+                && syntax.namespace.start < binding.visible_to
+        })
     {
         return Err(fail(syntax.namespace, BUILTIN));
     }
@@ -402,6 +420,10 @@ pub(super) fn plan_multi(
             let (operands, positions) = positions(planner, expr, statement, top, prefix, names)?;
             (operands, Fixed::Triple(positions))
         }
+        Fixed::Quad(names) => {
+            let (operands, positions) = positions(planner, expr, statement, top, prefix, names)?;
+            (operands, Fixed::Quad(positions))
+        }
     };
     Ok(PlanStmt::UnpackLocals {
         span: statement,
@@ -427,6 +449,7 @@ fn plan_results<const N: usize>(
         Phase::Plan,
         expr,
         statement,
+        N == 4,
         |receiver, origin| number_read::unpack_receiver(planner, prefix, receiver, origin),
     )?;
     let keys: [_; N] = facts.keys(planner.unit, Phase::Plan, span, &operands)?;
@@ -489,17 +512,24 @@ pub(super) fn validate(
         }
         _ => return Err(position()),
     }
-    let (actual, ()) = read(unit, Phase::Validate, expr, statement, |(span, id), _| {
-        if draft
-            .bindings
-            .get(id)
-            .is_some_and(|binding| binding.kind.is_table())
-        {
-            Ok(())
-        } else {
-            Err(refuse(unit, Phase::Validate, span, RECEIVER))
-        }
-    })?;
+    let (actual, ()) = read(
+        unit,
+        Phase::Validate,
+        expr,
+        statement,
+        matches!(destinations, Some(Fixed::Quad(_))),
+        |(span, id), _| {
+            if draft
+                .bindings
+                .get(id)
+                .is_some_and(|binding| binding.kind.is_table())
+            {
+                Ok(())
+            } else {
+                Err(refuse(unit, Phase::Validate, span, RECEIVER))
+            }
+        },
+    )?;
     if expr.span() != span || actual != *operands {
         return Err(error(
             unit,

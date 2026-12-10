@@ -222,6 +222,22 @@ mod lua_cli {
     use super::*;
 
     #[test]
+    fn strict_table_length_dispatches_after_collection_but_rawlen_does_not() {
+        let prefix = "local function length(first, second)\n    return first[1] + second[2] + 19\nend\nlocal t = {7, 11}\nlocal m = {}\nm.__len = length\nsetmetatable(t, m)\ncollectgarbage('collect')\n";
+        for (name, observation, expected) in [
+            ("length", "#t", "[Float(37.0)]"),
+            ("raw-length", "rawlen(t)", "[Float(2.0)]"),
+        ] {
+            let source = format!("{prefix}return {observation}\n");
+            let path = control_file(&format!("strict-collect-{name}.lua"), source.as_bytes());
+            let result = run_cli(|cmd| {
+                cmd.arg(&path);
+            });
+            assert_halted(&result, expected);
+        }
+    }
+
+    #[test]
     fn strict_file_runner_gc_numeric_string_data_matches_oracle() {
         // These chunks are kept byte-for-byte as given to the locked LuaJIT.
         let cases = include_str!("fixtures/luajit/gc-data-numeric-strings.lua");
@@ -501,6 +517,58 @@ mod lua_cli {
         }
     }
 
+    fn assert_custom_iteration(name: &str) {
+        for suffix in ["custom", "custom-post-collect"] {
+            let path = manifest_dir().join(format!("tests/fixtures/luajit/{name}-{suffix}.lua"));
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(&path);
+                }),
+                "[Float(13.0)]",
+            );
+            if suffix == "custom" {
+                let original = std::fs::read_to_string(path).unwrap();
+                for (label, changed, stack) in [
+                    (
+                        "initial",
+                        original.replace("return step, self, 3", "return step, self, 4"),
+                        "[Float(11.0)]",
+                    ),
+                    (
+                        "yielded",
+                        original.replace("return 4, state[1]", "return 4, 7"),
+                        "[Float(18.0)]",
+                    ),
+                    (
+                        "keys",
+                        original.replace("sum = sum + v", "sum = sum + k"),
+                        "[Float(9.0)]",
+                    ),
+                ] {
+                    assert_ne!(original, changed);
+                    let path =
+                        control_file(&format!("{name}-changed-{label}.lua"), changed.as_bytes());
+                    assert_halted(
+                        &run_cli(|command| {
+                            command.arg(path);
+                        }),
+                        stack,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_dispatches_pairs_metamethod() {
+        assert_custom_iteration("pairs");
+    }
+
+    #[test]
+    fn strict_file_runner_dispatches_ipairs_metamethod() {
+        assert_custom_iteration("ipairs");
+    }
+
     #[test]
     fn strict_file_runner_halts_with_terminal_table_length() {
         for (name, source, stack) in [
@@ -569,6 +637,47 @@ mod lua_cli {
                 "[Float(2.0)]",
             );
         }
+    }
+
+    #[test]
+    fn strict_file_runner_reads_table_length_after_collect() {
+        let path = manifest_dir().join("tests/fixtures/luajit/table-length-after-collect.lua");
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&path);
+            }),
+            "[Float(2.0)]",
+        );
+
+        let artifact = exclusive_subroot("table-length-after-collect").join("length.vmbc");
+        let emitted = run_cli(|command| {
+            command.arg("--emit-vmbc").arg(&artifact).arg(&path);
+        });
+        assert!(
+            emitted.status.success() && emitted.stderr.is_empty(),
+            "{}",
+            emitted.stderr
+        );
+        let compiled = compile_source_file_with_options(
+            &path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(artifact).unwrap(),
+            encode_program(&compiled.program).unwrap()
+        );
+    }
+
+    #[test]
+    fn strict_file_runner_uses_local_length_after_collect_in_arithmetic() {
+        let path = manifest_dir().join("tests/fixtures/luajit/local-length-after-collect.lua");
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&path);
+            }),
+            "[Float(42.0)]",
+        );
     }
 
     #[test]
@@ -1107,6 +1216,92 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_collects_mixed_weak_object_key_chains() {
+        let source = include_str!("fixtures/luajit/strict-weak-object-key/mixed-chains.lua");
+        let collect = "collectgarbage('collect')\n";
+        let (seed, tail) = source.split_once(collect).expect("collection boundary");
+        assert_eq!(tail, "return next(discarded) == nil\n");
+        let check = |case: &str, seed: &str, cycles: usize, tail: &str, stack: &str| {
+            let source = format!("{seed}{}{tail}", collect.repeat(cycles));
+            let path = control_file(&format!("mixed-weak-keys-{case}.lua"), source.as_bytes());
+            let result = run_cli(|command| {
+                command.arg(path);
+            });
+            assert_eq!(result.status.code(), Some(0), "{case}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{case}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {stack}\n"),
+                "{case}"
+            );
+        };
+
+        let kv = seed.replacen("mode.__mode = 'k'", "mode.__mode = 'kv'", 1);
+        let strong = seed.replacen("mode.__mode = 'k'", "mode.__mode = ''", 1);
+        let cut = seed.replacen("  link.key = key\n", "", 1);
+        let forward = "  owner[key] = value\n  owner[other] = payload\n";
+        let reversed = seed.replacen(
+            forward,
+            "  owner[other] = payload\n  owner[key] = value\n",
+            1,
+        );
+        // LuaJIT marks values through k entries even when the key will die in
+        // that cycle. Once that entry is gone, its payload dies next cycle.
+        // Each column is a separate process so reading an observer never roots it.
+        for (case, seed, cycles, empty) in [
+            ("no-collect", seed, 0, [false, false, false, false]),
+            ("k-first", seed, 1, [false, true, false, false]),
+            ("k-second", seed, 2, [false, true, true, false]),
+            (
+                "k-reversed",
+                reversed.as_str(),
+                2,
+                [false, true, true, false],
+            ),
+            ("kv-first", kv.as_str(), 1, [true, true, true, true]),
+            (
+                "strong-second",
+                strong.as_str(),
+                2,
+                [false, false, false, false],
+            ),
+            ("k-cut-link", cut.as_str(), 1, [true, true, false, true]),
+        ] {
+            for ((name, tail), empty) in [
+                ("chain", "return next(chain) == nil\n"),
+                ("discarded", "return next(discarded) == nil\n"),
+                ("delayed", "return next(delayed) == nil\n"),
+                (
+                    "unrooted-entries",
+                    "owner[held] = nil\nreturn next(owner) == nil\n",
+                ),
+            ]
+            .into_iter()
+            .zip(empty)
+            {
+                check(
+                    &format!("{case}-{name}"),
+                    seed,
+                    cycles,
+                    tail,
+                    &format!("[Bool({empty})]"),
+                );
+            }
+        }
+
+        // Read the independently rooted entry by its exact key, not next's order.
+        for (case, seed) in [("k-held", seed), ("kv-held", kv.as_str())] {
+            check(
+                case,
+                seed,
+                2,
+                "return rawget(owner, held)\n",
+                r#"[String("held")]"#,
+            );
+        }
+    }
+
+    #[test]
     fn strict_file_runner_halts_with_object_key_rawget_matrix() {
         let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-object-key");
         for (file, stack) in [
@@ -1366,6 +1561,12 @@ mod lua_cli {
     fn strict_fixed_module_cache_survives_collection_after_alias_scope() {
         let result = run_fixed_module_fixture("after-last-local-and-collect.lua");
         assert_halted(&result, "[Float(73.0)]");
+    }
+
+    #[test]
+    fn strict_fixed_module_cache_retains_negative_write_after_collection() {
+        let result = run_fixed_module_fixture("after-negative-write-and-collect.lua");
+        assert_halted(&result, "[Float(-73.5)]");
     }
 
     const LEXICAL_TABLE_RESULT: &str = "\

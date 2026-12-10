@@ -59,9 +59,8 @@ its literal `false` form, as a local initializer shape (`local p = newproxy(fals
 A non-string `__mode` is accepted and inert, which is Lua's behaviour, so a program
 that relies on it silently gets strong semantics.
 
-Per-shape boundaries are recorded in
-`evidence/lua52-production/strict-lua-support-matrix-907ac3e.md`; this README does not
-restate them.
+See the [Strict Lua capability matrix](docs/strict-lua-capabilities.md) for
+admitted source shapes, compatibility boundaries, and runnable fixtures.
 
 ## Supported extensions
 

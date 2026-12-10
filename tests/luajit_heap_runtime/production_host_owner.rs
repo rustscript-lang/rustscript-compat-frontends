@@ -6877,6 +6877,388 @@ fn advance_to_fuel_ip(vm: &mut Vm, target: usize) {
     run_to_fuel_ip(vm, target);
 }
 
+#[test]
+fn table_length_callback_survives_only_through_the_attached_metatable() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit/strict-table-length/after-collect.lua");
+    let compiled = vm::compile_source_file_with_options(
+        &path,
+        pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+    )
+    .unwrap();
+    let bytes = vm::encode_program(&compiled.program).unwrap();
+    let program = vm::decode_program(&bytes).unwrap();
+    vm::validate_program(&program, u16::try_from(program.imports.len()).unwrap()).unwrap();
+    let schema = |name| {
+        let i = program
+            .imports
+            .iter()
+            .position(|import| import.name == name)
+            .unwrap();
+        program.host_import_schemas()[i].as_ref().unwrap()
+    };
+    let table = HostTypeSchema::Array(Box::new(HostTypeSchema::Unknown));
+    let callback = HostTypeSchema::Callable {
+        params: vec![table.clone(), table.clone()],
+        result: Box::new(HostTypeSchema::Float),
+    };
+    let read_schema = schema("lua_internal::read_table_length");
+    assert_eq!(read_schema.params[0].schema, table);
+    assert_eq!(read_schema.return_type, callback);
+    assert_ne!(
+        read_schema.fingerprint,
+        schema("lua_internal::collect").fingerprint
+    );
+    let root_end = program.function_regions[0].end_ip as usize;
+    let mut ips = Vec::new();
+    let mut ip = 0;
+    while ip < root_end {
+        let op = OpCode::try_from(program.code[ip]).unwrap();
+        let next = ip + 1 + op.operand_len();
+        match op {
+            OpCode::Call => {
+                let idx = u16::from_le_bytes(program.code[ip + 1..ip + 3].try_into().unwrap());
+                if let Some(import) = program.imports.get(usize::from(idx)) {
+                    ips.push((import.name.as_str(), ip));
+                }
+            }
+            OpCode::CallValue => {
+                assert_eq!(&program.code[ip + 1..next], &[2]);
+                ips.push(("CallValue", ip));
+            }
+            _ => {}
+        }
+        ip = next;
+    }
+    let site = |name| {
+        let hits = ips
+            .iter()
+            .filter(|(site, _)| *site == name)
+            .collect::<Vec<_>>();
+        assert_eq!(hits.len(), 1, "unique root site {name}");
+        hits[0].1
+    };
+    let install_ip = site("lua_internal::install_table_length");
+    let collect_ip = site("lua_internal::collect");
+    let read_ip = site("lua_internal::read_table_length");
+    let dispatch_ip = site("CallValue");
+    let registry = registry();
+    let fresh = || {
+        let mut vm = Vm::new_with_jit_config(
+            program.clone(),
+            vm::JitConfig {
+                enabled: false,
+                ..vm::JitConfig::default()
+            },
+        );
+        registry.bind_vm_cached(&mut vm).unwrap();
+        vm.set_fuel_check_interval(1).unwrap();
+        vm.set_fuel(1);
+        vm
+    };
+
+    for detached in [false, true] {
+        let mut vm = fresh();
+        run_to_fuel_ip(&mut vm, install_ip);
+        let [
+            Value::Array(owner),
+            Value::Array(meta),
+            Value::Callable(callback),
+        ] = vm.stack()
+        else {
+            panic!("install arguments were not staged");
+        };
+        let callback = Arc::downgrade(callback);
+        let owner = Arc::downgrade(owner);
+        let meta = Arc::downgrade(meta);
+        advance_to_fuel_ip(&mut vm, collect_ip);
+        let [Value::Array(roots)] = vm.stack() else {
+            panic!("missing root packet")
+        };
+        let [Value::Array(root)] = roots.as_slice() else {
+            panic!("receiver is the sole root")
+        };
+        assert!(owner.ptr_eq(&Arc::downgrade(root)));
+        assert!(vm.locals().iter().all(|value| match value {
+            Value::Array(value) => !meta.ptr_eq(&Arc::downgrade(value)),
+            Value::Callable(value) => !callback.ptr_eq(&Arc::downgrade(value)),
+            _ => true,
+        }));
+        let receiver = table_of_value(&mut vm, &Value::Array(owner.upgrade().unwrap()));
+        let (metatable, closure, before) = heap::with_heap(&mut vm.host_context(), |h| {
+            let metatable = h.metatable(receiver)?.unwrap();
+            let closure = h.named_closure_edge(metatable, "__len")?;
+            assert!(callback.ptr_eq(&Arc::downgrade(&h.closure_callable(closure)?)));
+            if detached {
+                h.set_metatable(receiver, None)?;
+            }
+            Ok((metatable, closure, h.stats().collections))
+        })
+        .unwrap();
+        advance_to_fuel_ip(&mut vm, read_ip);
+        heap::with_heap(&mut vm.host_context(), |h| {
+            assert_eq!(h.stats().collections, before + 1);
+            assert!(h.alive(receiver));
+            assert_eq!(h.alive(metatable), !detached);
+            assert_eq!(h.closure_alive(closure), !detached);
+            if !detached {
+                assert_eq!(h.metatable(receiver)?, Some(metatable));
+                assert_eq!(h.named_closure_edge(metatable, "__len")?, closure);
+                h.set_number_scalar(receiver, 2.0, Value::Float(40.0))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        if detached {
+            assert!(callback.upgrade().is_none());
+            continue;
+        }
+
+        advance_to_fuel_ip(&mut vm, dispatch_ip);
+        let [
+            Value::Callable(callee),
+            Value::Array(first),
+            Value::Array(second),
+        ] = vm.stack()
+        else {
+            panic!("length dispatch did not stage two table arguments");
+        };
+        assert!(callback.ptr_eq(&Arc::downgrade(callee)));
+        assert!(owner.ptr_eq(&Arc::downgrade(first)) && Arc::ptr_eq(first, second));
+        assert_eq!(vm.call_depth(), 0);
+        advance_to_fuel_ip(&mut vm, root_end);
+        let frames = vm.execution_frames();
+        let [_, child] = frames.as_slice() else {
+            panic!("root and entered child")
+        };
+        assert_eq!(vm.call_depth(), 1);
+        for &slot in &program.callable_prototypes[0].parameter_slots {
+            let Value::Array(value) = &vm.locals()[child.local_base + usize::from(slot)] else {
+                panic!("child parameter is not a table");
+            };
+            assert!(owner.ptr_eq(&Arc::downgrade(value)));
+        }
+        vm.clear_fuel();
+        assert_eq!(Collection::run_vm(&mut vm, None).unwrap(), VmStatus::Halted);
+        assert_eq!(vm.stack(), &[Value::Float(66.0)]);
+        heap::scheduler_collect_with_roots(&mut vm.host_context(), &[]).unwrap();
+        heap::with_heap(&mut vm.host_context(), |h| {
+            assert_eq!(h.stats().collections, before + 2);
+            assert!(!h.alive(receiver) && !h.alive(metatable) && !h.closure_alive(closure));
+            Ok(())
+        })
+        .unwrap();
+        assert!(callback.upgrade().is_none());
+
+        vm.reset_for_reuse().unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            vm.poll_reset_for_reuse(&mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(vm.host_context().scope_state::<LuaHeap>().is_none());
+        assert_eq!(Collection::run_vm(&mut vm, None).unwrap(), VmStatus::Halted);
+        assert_eq!(vm.stack(), &[Value::Float(37.0)]);
+        assert_eq!(snapshot(&mut vm).0.collections, 1);
+    }
+}
+
+#[test]
+fn table_iteration_calls_original_hook_and_step_after_full_collection() {
+    for kind in ["pairs", "ipairs"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "tests/fixtures/luajit/{kind}-custom-post-collect.lua"
+        ));
+        let compiled = vm::compile_source_file_with_options(
+            &path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .unwrap();
+        let program = vm::decode_program(&vm::encode_program(&compiled.program).unwrap()).unwrap();
+        vm::validate_program(&program, u16::try_from(program.imports.len()).unwrap()).unwrap();
+        let mut sites = Vec::new();
+        let mut ip = 0;
+        let mut calls = Vec::new();
+        while ip < program.function_regions[0].end_ip as usize {
+            let op = OpCode::try_from(program.code[ip]).unwrap();
+            if op == OpCode::Call {
+                let idx = u16::from_le_bytes(program.code[ip + 1..ip + 3].try_into().unwrap());
+                if let Some(import) = program.imports.get(usize::from(idx)) {
+                    sites.push((import.name.as_str(), ip));
+                }
+            } else if op == OpCode::CallValue {
+                calls.push((ip, program.code[ip + 1]));
+            }
+            ip += 1 + op.operand_len();
+        }
+        let site = |name| {
+            let hits = sites.iter().filter(|(n, _)| *n == name).collect::<Vec<_>>();
+            assert_eq!(hits.len(), 1, "expected one {name}");
+            hits[0].1
+        };
+        let &[(hook_ip, 1), (step_ip, 2)] = calls.as_slice() else {
+            panic!("expected exactly one hook and one iterator dispatch site: {calls:?}");
+        };
+        let mut vm = Vm::new_with_jit_config(
+            program.clone(),
+            vm::JitConfig {
+                enabled: false,
+                ..vm::JitConfig::default()
+            },
+        );
+        registry().bind_vm_cached(&mut vm).unwrap();
+        vm.set_fuel_check_interval(1).unwrap();
+        vm.set_fuel(1);
+        run_to_fuel_ip(&mut vm, site("lua_internal::install_table_iteration"));
+        let [
+            Value::Array(receiver),
+            Value::Array(meta),
+            Value::String(field),
+            Value::Callable(hook),
+            Value::Callable(step),
+        ] = vm.stack()
+        else {
+            panic!("original closures were not staged");
+        };
+        let expected_field = format!("__{kind}");
+        assert_eq!(field.as_str(), expected_field);
+        let (receiver, meta, hook, step) = (
+            Arc::downgrade(receiver),
+            Arc::downgrade(meta),
+            Arc::downgrade(hook),
+            Arc::downgrade(step),
+        );
+        let receiver_id = table_of_value(&mut vm, &Value::Array(receiver.upgrade().unwrap()));
+
+        advance_to_fuel_ip(&mut vm, site("lua_internal::collect"));
+        let [Value::Array(roots)] = vm.stack() else {
+            panic!("missing sole-root packet");
+        };
+        let [Value::Array(root)] = roots.as_slice() else {
+            panic!("unexpected extra collection roots");
+        };
+        assert!(receiver.ptr_eq(&Arc::downgrade(root)));
+        assert!(vm.locals().iter().all(|v| match v {
+            Value::Array(a) => !meta.ptr_eq(&Arc::downgrade(a)),
+            Value::Callable(f) =>
+                !hook.ptr_eq(&Arc::downgrade(f)) && !step.ptr_eq(&Arc::downgrade(f)),
+            _ => true,
+        }));
+        let graph = |h: &LuaHeap| -> Result<_, HeapError> {
+            let m = h.metatable(receiver_id)?.unwrap();
+            let f = h.named_closure_edge(m, &expected_field)?;
+            let c = h.upvalue_of(f)?;
+            let Some(heap::CellValue::Closure(i)) = h.read_cell(f)? else {
+                panic!("expected the original capture edge");
+            };
+            assert!(hook.ptr_eq(&Arc::downgrade(&h.closure_callable(f)?)));
+            assert!(step.ptr_eq(&Arc::downgrade(&h.closure_callable(i)?)));
+            Ok((m, f, c, i))
+        };
+        let (before, original) = heap::with_heap(&mut vm.host_context(), |h| {
+            Ok((h.stats().collections, graph(h)?))
+        })
+        .unwrap();
+        advance_to_fuel_ip(&mut vm, hook_ip);
+        heap::with_heap(&mut vm.host_context(), |h| {
+            assert_eq!(h.stats().collections, before + 1);
+            assert_eq!(graph(h)?, original);
+            Ok(())
+        })
+        .unwrap();
+        let [Value::Callable(callee), Value::Array(arg)] = vm.stack() else {
+            panic!("hook dispatch width");
+        };
+        assert!(hook.ptr_eq(&Arc::downgrade(callee)) && receiver.ptr_eq(&Arc::downgrade(arg)));
+        assert_eq!(vm.call_depth(), 0);
+        advance_to_fuel_ip(&mut vm, program.script_functions[1].entry_ip as usize);
+        assert_eq!(vm.call_depth(), 1);
+        let child = vm.execution_frames().pop().unwrap();
+        assert_eq!(child.prototype_id, Some(1));
+        let proto = &program.callable_prototypes[1];
+        let Value::Callable(captured) =
+            &vm.locals()[child.local_base + usize::from(proto.capture_slots[0])]
+        else {
+            panic!("hook capture missing");
+        };
+        assert!(step.ptr_eq(&Arc::downgrade(captured)));
+        let Value::Array(arg) =
+            &vm.locals()[child.local_base + usize::from(proto.parameter_slots[0])]
+        else {
+            panic!("hook parameter missing");
+        };
+        assert!(receiver.ptr_eq(&Arc::downgrade(arg)));
+
+        let done_ip = site("lua_internal::iteration_done");
+        for (control, expected) in [
+            (3.0, [Value::Float(4.0), Value::Float(2.0)]),
+            (4.0, [Value::Float(5.0), Value::Float(11.0)]),
+            (5.0, [Value::Null, Value::Float(1000.0)]),
+        ] {
+            advance_to_fuel_ip(&mut vm, step_ip);
+            let [
+                Value::Callable(callee),
+                Value::Array(arg),
+                Value::Float(actual),
+            ] = vm.stack()
+            else {
+                panic!("iterator dispatch width");
+            };
+            assert!(step.ptr_eq(&Arc::downgrade(callee)) && receiver.ptr_eq(&Arc::downgrade(arg)));
+            assert_eq!(*actual, control);
+            advance_to_fuel_ip(&mut vm, program.script_functions[0].entry_ip as usize);
+            assert_eq!(vm.call_depth(), 1);
+            let child = vm.execution_frames().pop().unwrap();
+            assert_eq!(child.prototype_id, Some(0));
+            let params = &program.callable_prototypes[0].parameter_slots;
+            let Value::Array(arg) = &vm.locals()[child.local_base + usize::from(params[0])] else {
+                panic!("iterator parameter missing");
+            };
+            assert!(receiver.ptr_eq(&Arc::downgrade(arg)));
+            assert_eq!(
+                vm.locals()[child.local_base + usize::from(params[1])],
+                Value::Float(control)
+            );
+            advance_to_fuel_ip(&mut vm, done_ip);
+            let [Value::Array(pair)] = vm.stack() else {
+                panic!("missing iterator results");
+            };
+            assert_eq!(pair.as_slice(), &expected);
+        }
+        // Keep fuel stops enabled and count every subsequent instruction. A
+        // fourth iterator dispatch or another hook invocation is a failure.
+        vm.recharge_fuel(1).unwrap();
+        let mut halted = false;
+        for _ in 0..256 {
+            match Collection::run_vm(&mut vm, None).unwrap() {
+                VmStatus::Halted => {
+                    halted = true;
+                    break;
+                }
+                VmStatus::Yielded => {
+                    assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+                    assert_ne!(vm.ip(), hook_ip);
+                    assert_ne!(vm.ip(), step_ip);
+                    vm.recharge_fuel(1).unwrap();
+                }
+                other => panic!("unexpected VM status: {other:?}"),
+            }
+        }
+        assert!(halted);
+        assert_eq!(vm.stack(), &[Value::Float(13.0)]);
+        heap::scheduler_collect_with_roots(&mut vm.host_context(), &[]).unwrap();
+        heap::with_heap(&mut vm.host_context(), |h| {
+            let (m, f, c, i) = original;
+            assert_eq!(h.stats().collections, before + 2);
+            assert!(!h.alive(receiver_id) && !h.alive(m));
+            assert!(!h.closure_alive(f) && !h.closure_alive(i) && !h.upvalue_alive(c));
+            Ok(())
+        })
+        .unwrap();
+        assert!(hook.upgrade().is_none() && step.upgrade().is_none());
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct StepSnapshot {
     tail: Option<SavedTailState>,

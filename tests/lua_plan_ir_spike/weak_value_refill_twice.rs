@@ -41,6 +41,94 @@ use vm::{
 use super::*;
 use plan::{CompilerOp, ExprPlan, HostOrigin, PlanStmt, TargetPlan};
 
+#[test]
+fn weak_next_local_preserves_the_read_time_across_collection() {
+    for (name, expected, collect_before_read, collections) in [
+        ("local-after-collect", true, true, 1),
+        ("local-before-collect", false, false, 1),
+        ("local-without-collect", false, false, 0),
+        ("local-strong-after-collect", false, true, 1),
+    ] {
+        let path = lane_fixture("tests/fixtures/luajit/strict-weak-next-local", name);
+        let out = Command::new(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stdout,
+            format!("vm halted\nstack: [Bool({expected})]\n").as_bytes()
+        );
+        assert!(out.stderr.is_empty());
+
+        let program = roundtrip(&compile(&path));
+        let reads = decoded_call_ips(&program, "lua_internal::next_is_empty", 1);
+        let collects = if program
+            .host_import_schemas()
+            .iter()
+            .flatten()
+            .any(|schema| schema.name == "lua_internal::collect")
+        {
+            decoded_call_ips(&program, "lua_internal::collect", 1)
+        } else {
+            Vec::new()
+        };
+        let returns = decoded_call_ips(&program, "lua_internal::return_scalar", 1);
+        assert_eq!(reads.len(), 1);
+        assert_eq!(returns.len(), 1);
+        assert_eq!(collects.len(), collections as usize);
+        assert!(reads[0] < returns[0]);
+        if let [collect] = collects.as_slice() {
+            assert_eq!(*collect < reads[0], collect_before_read);
+            assert!(*collect < returns[0]);
+        }
+
+        let ops = decode_vmbc(&program.code);
+        let read = ops.iter().position(|(ip, _, _)| *ip == reads[0]).unwrap();
+        let ret = ops.iter().position(|(ip, _, _)| *ip == returns[0]).unwrap();
+        let (_, store, saved_slot) = &ops[read + 1];
+        let (_, load, returned_slot) = &ops[ret - 1];
+        assert_eq!((*store, *load), (OpCode::Stloc, OpCode::Ldloc));
+        assert_eq!(saved_slot, returned_slot, "{name}: return the stored Bool");
+        assert!(
+            !ops[read + 2..ret - 1]
+                .iter()
+                .any(|(_, op, args)| *op == OpCode::Stloc && args == saved_slot)
+        );
+
+        let mut vm = production_vm(program, Collection::Enabled);
+        step_to_ip(&mut vm, reads[0], name);
+        assert_eq!(
+            inspect(&mut vm, |heap| heap.stats().collections),
+            u32::from(collect_before_read)
+        );
+        assert_eq!(
+            inspect(&mut vm, |heap| heap.scan_meter().weak_values_cleared),
+            u64::from(collect_before_read)
+        );
+        step_to_ip(&mut vm, returns[0], name);
+        assert_eq!(
+            vm.stack().last(),
+            Some(&Value::Bool(expected)),
+            "{name}: saved result"
+        );
+        assert_eq!(
+            inspect(&mut vm, |heap| heap.stats().collections),
+            collections
+        );
+        assert_eq!(
+            inspect(&mut vm, |heap| heap.scan_meter().weak_values_cleared),
+            u64::from(collections)
+        );
+        run_single_steps_to_halt(&mut vm, name);
+        assert_eq!(vm.stack(), &[Value::Bool(expected)]);
+    }
+}
+
 const REFILL_TWICE_BYTES: usize = 498;
 const REFILL_TWICE_PATH: &str = "tests/fixtures/luajit/strict-weak-value-refill-twice";
 const RECOLLECT_PATH: &str = "tests/fixtures/luajit/strict-weak-value-recollect";

@@ -81,6 +81,8 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ClosureQualification(plan)) => emitter.emit_closure_qualification(plan),
         Some(CallablePlan::SharedUpvalueQualification(plan)) => emitter.emit_shared_upvalue(plan),
         Some(CallablePlan::TableFieldCallable(plan)) => emitter.emit_table_field_callable(plan),
+        Some(CallablePlan::TableLength(plan)) => emitter.emit_table_length(plan),
+        Some(CallablePlan::TableIteration(plan)) => emitter.emit_table_iteration(plan),
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
@@ -161,6 +163,342 @@ fn assignment_lookup(
 }
 
 impl<'a> Emitter<'a> {
+    fn emit_table_iteration(
+        mut self,
+        w: &super::plan::table_iteration::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        use super::plan::table_iteration::Number;
+        use vm::compiler::ir::ClosureExpr;
+
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|e| EmitError::Builder(e.message))
+        };
+        let step_state = local("$iteration_step_state")?;
+        let step_control = local("$iteration_step_control")?;
+        let capture = local("$iteration_capture")?;
+        let hook_self = local("$iteration_hook_self")?;
+        let step = local("$iteration_lexical_step")?;
+        let hook = local("$iteration_lexical_hook")?;
+        let t = local("$iteration_receiver")?;
+        let m = local("$iteration_metatable")?;
+        let setup = local("$iteration_setup")?;
+        let state = local("$iteration_state")?;
+        let control = local("$iteration_control")?;
+        let sum = local("$iteration_sum")?;
+        let pair = local("$iteration_pair")?;
+        let [
+            t_line,
+            step_line,
+            hook_line,
+            m_line,
+            store,
+            attach,
+            collect,
+            loop_line,
+            output,
+        ] = w
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?
+            .try_into()
+            .expect("iteration source locations");
+        let write_lines = w
+            .writes
+            .iter()
+            .map(|(_, _, span)| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut id = 0;
+        let mut host = |args| {
+            let call = self.call(id)?;
+            id += 1;
+            self.call_expr(call, args, None)
+        };
+        let v = Expr::Var;
+        let n = |bits| Expr::Float(f64::from_bits(bits));
+        let float = Some(TypeSchema::Float);
+        let array = || Some(TypeSchema::Array(Box::new(TypeSchema::Unknown)));
+        let iterator_ty = || {
+            Some(TypeSchema::Callable {
+                params: vec![array().unwrap(), TypeSchema::Float],
+                result: Box::new(array().unwrap()),
+            })
+        };
+        let hook_ty = || {
+            Some(TypeSchema::Callable {
+                params: vec![array().unwrap()],
+                result: Box::new(array().unwrap()),
+            })
+        };
+        let field = || Expr::String(w.kind.field().into());
+        let clear = |index, line| Stmt::Drop { index, line };
+        let set = |index, expr, line| Stmt::Assign {
+            index,
+            expr,
+            line,
+            kind: AssignmentKind::Set,
+        };
+
+        let mut cases = Vec::new();
+        for clause in &w.clauses {
+            let value = match clause.value {
+                Number::Literal(bits) => n(bits),
+                Number::Read(key) => host(vec![v(step_state), n(key)])?,
+            };
+            cases.push((clause.control, pack_array(vec![n(clause.next), value])));
+        }
+        let step_body = cases.into_iter().rev().fold(
+            pack_array(vec![Expr::Null, n(w.terminal)]),
+            |otherwise, (test, yielded)| Expr::IfElse {
+                condition: Box::new(Expr::Eq(Box::new(v(step_control)), Box::new(n(test)))),
+                then_expr: Box::new(yielded),
+                else_expr: Box::new(otherwise),
+            },
+        );
+        let mut stmts = vec![bind(t, array(), host(vec![])?, t_line)];
+        for ((key, value, _), line) in w.writes.iter().zip(write_lines) {
+            stmts.push(set(
+                t,
+                host(vec![v(t), n(*key), value.map_or(Expr::Null, n)])?,
+                line,
+            ));
+        }
+        stmts.extend([
+            bind(
+                step,
+                iterator_ty(),
+                Expr::Closure(ClosureExpr {
+                    param_slots: vec![step_state, step_control],
+                    capture_copies: vec![],
+                    body: Box::new(step_body),
+                }),
+                step_line,
+            ),
+            bind(
+                hook,
+                hook_ty(),
+                Expr::Closure(ClosureExpr {
+                    param_slots: vec![hook_self],
+                    capture_copies: vec![(step, capture)],
+                    body: Box::new(pack_array(vec![v(capture), v(hook_self), n(w.initial)])),
+                }),
+                hook_line,
+            ),
+            bind(m, array(), host(vec![])?, m_line),
+            set(m, host(vec![v(t), v(m), field(), v(hook), v(step)])?, store),
+            set(t, host(vec![v(t), v(m)])?, attach),
+        ]);
+        let end_scope = vec![
+            clear(step, collect),
+            clear(hook, collect),
+            clear(m, collect),
+        ];
+        let lookup = if w.collect {
+            // Consume the ignored numeric result without allocating a
+            // local that Core can coalesce with a callable binding.
+            stmts.push(Stmt::IfElse {
+                condition: Expr::Block {
+                    stmts: end_scope,
+                    expr: Box::new(Expr::Eq(
+                        Box::new(host(vec![pack_array(vec![v(t)])])?),
+                        Box::new(Expr::Float(0.0)),
+                    )),
+                },
+                then_branch: vec![],
+                else_branch: vec![],
+                line: collect,
+            });
+            host(vec![v(t), field()])?
+        } else {
+            Expr::Block {
+                stmts: end_scope,
+                expr: Box::new(host(vec![v(t), field()])?),
+            }
+        };
+        stmts.extend([
+            set(hook, lookup, loop_line),
+            bind(
+                setup,
+                array(),
+                Expr::LocalCall(hook, vec![], vec![v(t)], None),
+                loop_line,
+            ),
+            set(
+                step,
+                host(vec![v(setup), v(t), field(), v(hook)])?,
+                loop_line,
+            ),
+            bind(state, array(), host(vec![v(setup)])?, loop_line),
+            bind(
+                control,
+                float.clone(),
+                host(vec![v(setup), Expr::Int(2)])?,
+                loop_line,
+            ),
+            clear(hook, loop_line),
+            clear(setup, loop_line),
+            bind(sum, float, n(w.sum), loop_line),
+        ]);
+        let halt = host(vec![v(pair)])?;
+        let next = host(vec![v(pair), Expr::Int(0)])?;
+        let yielded = if w.sum_keys {
+            v(control)
+        } else {
+            host(vec![v(pair), Expr::Int(1)])?
+        };
+        let body = vec![
+            bind(
+                pair,
+                array(),
+                Expr::LocalCall(step, vec![], vec![v(state), v(control)], None),
+                loop_line,
+            ),
+            Stmt::IfElse {
+                condition: halt,
+                then_branch: vec![Stmt::Break { line: loop_line }],
+                else_branch: vec![],
+                line: loop_line,
+            },
+            set(control, next, loop_line),
+            set(
+                sum,
+                Expr::Add(Box::new(v(sum)), Box::new(yielded)),
+                loop_line,
+            ),
+        ];
+        self.instructions += body.len() as u32 + 4 + w.clauses.len() as u32;
+        stmts.extend([
+            Stmt::While {
+                condition: Expr::Bool(true),
+                body,
+                line: loop_line,
+            },
+            clear(pair, loop_line),
+            clear(step, loop_line),
+            clear(state, loop_line),
+            Stmt::Expr {
+                expr: v(sum),
+                line: output,
+            },
+        ]);
+        self.instructions += stmts.len() as u32;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    fn emit_table_length(
+        mut self,
+        witness: &super::plan::table_length::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|e| EmitError::Builder(e.message))
+        };
+        let first = local("$length_first")?;
+        let second = local("$length_second")?;
+        let f = local("$length_callback")?;
+        let t = local("$length_receiver")?;
+        let m = local("$length_metatable")?;
+        let installed = local("$length_written")?;
+        let collected = local("$length_collected")?;
+        let callee = (!witness.raw)
+            .then(|| local("$length_callee"))
+            .transpose()?;
+        let l = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let table = || TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let callable = || TypeSchema::Callable {
+            params: vec![table(), table()],
+            result: Box::new(TypeSchema::Float),
+        };
+        let v = Expr::Var;
+        let n = Expr::Float;
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let add = |left, right| Expr::Add(Box::new(left), Box::new(right));
+        let mut child = add(
+            host(0, vec![v(first), n(f64::from(witness.keys[0]))])?,
+            host(1, vec![v(second), n(f64::from(witness.keys[1]))])?,
+        );
+        if let Some(offset) = witness.offset {
+            child = add(child, n(f64::from_bits(offset)));
+        }
+        let assign = |index, expr, line| Stmt::Assign {
+            index,
+            expr,
+            line,
+            kind: AssignmentKind::Set,
+        };
+        let mut stmts = vec![
+            bind(
+                f,
+                Some(callable()),
+                Expr::Closure(vm::compiler::ir::ClosureExpr {
+                    param_slots: vec![first, second],
+                    capture_copies: vec![],
+                    body: Box::new(child),
+                }),
+                l[0],
+            ),
+            bind(t, Some(table()), host(2, vec![])?, l[1]),
+            assign(
+                t,
+                host(3, vec![v(t), n(1.0), n(f64::from_bits(witness.items[0]))])?,
+                l[1],
+            ),
+            assign(
+                t,
+                host(4, vec![v(t), n(2.0), n(f64::from_bits(witness.items[1]))])?,
+                l[1],
+            ),
+            bind(m, Some(table()), host(5, vec![])?, l[2]),
+            bind(
+                installed,
+                Some(TypeSchema::Null),
+                host(6, vec![v(t), v(m), v(f)])?,
+                l[3],
+            ),
+            assign(t, host(7, vec![v(t), v(m)])?, l[4]),
+            bind(
+                collected,
+                Some(TypeSchema::Float),
+                Expr::Block {
+                    stmts: vec![
+                        Stmt::Drop {
+                            index: f,
+                            line: l[5],
+                        },
+                        Stmt::Drop {
+                            index: m,
+                            line: l[5],
+                        },
+                    ],
+                    expr: Box::new(host(8, vec![pack_array(vec![v(t)])])?),
+                },
+                l[5],
+            ),
+        ];
+        let lookup = host(9, vec![v(t)])?;
+        let result = if let Some(callee) = callee {
+            stmts.push(bind(callee, Some(callable()), lookup, l[6]));
+            Expr::LocalCall(callee, vec![], vec![v(t), v(t)], None)
+        } else {
+            lookup
+        };
+        stmts.push(Stmt::Expr {
+            expr: result,
+            line: l[6],
+        });
+        self.instructions += stmts.len() as u32 + 2;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
     fn emit_table_field_callable(
         mut self,
         witness: &super::plan::table_field_callable::Witness,
@@ -2584,6 +2922,7 @@ impl<'a> Emitter<'a> {
                 limit,
                 step,
                 body,
+                ipairs,
             } => {
                 let line = self.line(*span)?;
                 let start = self.emit_expr(start)?;
@@ -2613,6 +2952,10 @@ impl<'a> Emitter<'a> {
                     .alloc_local_named("$lua.for.index")
                     .map_err(|error| EmitError::Builder(error.message))?;
                 let visible = self.declare_slot(*binding)?;
+                let value_visible = ipairs
+                    .as_ref()
+                    .map(|ipairs| self.declare_slot(ipairs.value_binding))
+                    .transpose()?;
                 // With finite bounded operands, !(limit < index) is index <=
                 // limit, and !(index < limit) is index >= limit.
                 let (lhs, rhs) = if matches!(step, Expr::Float(-1.0)) {
@@ -2626,6 +2969,20 @@ impl<'a> Emitter<'a> {
                     Expr::Var(hidden),
                     line,
                 )];
+                if let Some(ipairs) = ipairs {
+                    let table = Expr::Var(self.binding_slot(ipairs.table_binding)?);
+                    let read = self.call_expr(
+                        self.call(ipairs.read_call)?,
+                        vec![table, Expr::Var(hidden)],
+                        None,
+                    )?;
+                    body_stmts.push(bind(
+                        value_visible.ok_or(EmitError::UnknownBinding(ipairs.value_binding))?,
+                        Some(TypeSchema::Float),
+                        read,
+                        line,
+                    ));
+                }
                 body_stmts.extend(self.capture_block(body)?);
                 self.stmts.push(Stmt::For {
                     init: Box::new(bind(hidden, Some(TypeSchema::Float), start, line)),
@@ -2641,7 +2998,33 @@ impl<'a> Emitter<'a> {
                 });
                 self.instructions = self
                     .instructions
-                    .saturating_add(super::plan::NUMERIC_FOR_INSTRUCTIONS);
+                    .saturating_add(super::plan::NUMERIC_FOR_INSTRUCTIONS)
+                    .saturating_add(u32::from(ipairs.is_some()));
+            }
+            PlanStmt::PairsSum { traversal, .. } => {
+                // The lexical loop variables count towards the local budget.
+                // The certified body can use the read result directly and has
+                // no observable key or value storage.
+                for binding in traversal.variables() {
+                    self.declare_slot(binding)?;
+                }
+                let table = self.binding_slot(traversal.table())?;
+                let index = self.binding_slot(traversal.accumulator())?;
+                let line = self.line(traversal.body_span())?;
+                for (key, call) in traversal.reads() {
+                    let value = self.call_expr(
+                        self.call(call)?,
+                        vec![Expr::Var(table), Expr::Float(f64::from(key))],
+                        None,
+                    )?;
+                    self.stmts.push(Stmt::Assign {
+                        kind: AssignmentKind::Set,
+                        index,
+                        expr: Expr::Add(Box::new(Expr::Var(index)), Box::new(value)),
+                        line,
+                    });
+                    self.instructions = self.instructions.saturating_add(1);
+                }
             }
             PlanStmt::Skipped { .. } => {}
         }
@@ -2710,6 +3093,12 @@ impl<'a> Emitter<'a> {
             ExprPlan::Call { site, .. } | ExprPlan::NextIsEmpty { site, .. } => {
                 self.emit_site(*site)
             }
+            ExprPlan::RootedWeakLookup {
+                owner, key, call, ..
+            } => {
+                let owner = Expr::Var(self.binding_slot(*owner)?);
+                self.call_expr(self.call(*call)?, vec![owner, Expr::Float(*key)], None)
+            }
             ExprPlan::WeakValueEntryCheck(plan) => {
                 let emit_check =
                     |emitter: &mut Self, check: &super::plan::weak_value_entry::ReadCheck| {
@@ -2743,6 +3132,7 @@ impl<'a> Emitter<'a> {
         let args = match site.decision {
             super::plan::SiteDecision::Admit(
                 BuiltinOp::SetMetatable
+                | BuiltinOp::CollectGarbageIsRunning
                 | BuiltinOp::RawLen
                 | BuiltinOp::RawGetObject
                 | BuiltinOp::NextIsEmpty,

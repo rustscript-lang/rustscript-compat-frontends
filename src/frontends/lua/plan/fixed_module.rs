@@ -1,6 +1,8 @@
 //! Positive source grammar for the private fixed-module runner.
 use super::super::{ast as crate_lua_ast, parser, resolve};
-use crate_lua_ast::{Args, AssignTarget, Block, Expr, Field, Name, NumberKind, Span, Stmt, Suffix};
+use crate_lua_ast::{
+    Args, AssignTarget, Block, Expr, Field, Name, NumberKind, Span, Stmt, Suffix, UnOp,
+};
 
 pub(crate) const NAME_LIMIT: usize = 64;
 pub(crate) const SOURCE_LIMIT: usize = 16 * 1024;
@@ -203,6 +205,17 @@ fn key(expr: &Expr) -> Option<u64> {
     (f.fract() == 0.0 && (1.0..=16.0).contains(&f)).then_some(f.to_bits())
 }
 
+fn write_number(expr: &Expr) -> Option<u64> {
+    match expr {
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+            ..
+        } => Some((-f64::from_bits(number(expr)?)).to_bits()),
+        _ => number(expr),
+    }
+}
+
 struct Entry<'a> {
     source: &'a Source,
     name: &'a [u8],
@@ -288,7 +301,7 @@ impl Entry<'_> {
                     })?;
                     let key = key(index)
                         .ok_or_else(|| src.refuse(index.span(), "expected a fixed numeric key"))?;
-                    let value = number(value).ok_or_else(|| {
+                    let value = write_number(value).ok_or_else(|| {
                         src.refuse(value.span(), "expected a finite numeric literal")
                     })?;
                     self.push(
@@ -569,6 +582,100 @@ mod tests {
             let error = reseal(candidate, &main, NAME, &module).unwrap_err();
             assert_eq!((error.phase, error.message), ("Seal", expected));
         }
+    }
+
+    #[test]
+    fn strict_fixed_module_refuses_outside_signed_write_grammar() {
+        for (from, to, offending, message) in [
+            (
+                "= 73",
+                "= -1e309",
+                "-1e309",
+                "expected a finite numeric literal",
+            ),
+            (
+                "= 73",
+                "= -0x10",
+                "-0x10",
+                "expected a finite numeric literal",
+            ),
+            (
+                "= 73",
+                "= -2LL",
+                "-2LL",
+                "expected a finite numeric literal",
+            ),
+            (
+                "= 73",
+                "= -(-1)",
+                "-(-1)",
+                "expected a finite numeric literal",
+            ),
+            (
+                "= 73",
+                "= -(1)",
+                "-(1)",
+                "expected a finite numeric literal",
+            ),
+            (
+                "= 73",
+                "= -1 + 2",
+                "-1 + 2",
+                "expected a finite numeric literal",
+            ),
+            ("a[1]", "a[-1]", "-1", "expected a fixed numeric key"),
+            (
+                "return b[1]",
+                "return -1",
+                "-1",
+                "expected a scalar or numeric field return",
+            ),
+        ] {
+            let source = MAIN.replace(from, to);
+            let err = seal_bundle(&source, NAME, MODULE).unwrap_err();
+            assert_eq!(
+                (err.origin, err.phase, err.message),
+                (Origin::Main, "Plan", message)
+            );
+            assert_eq!(
+                &source[err.span.start as usize..err.span.end as usize],
+                offending
+            );
+        }
+        let source = "local t = {-1}\ncollectgarbage('collect')\nreturn t\n";
+        let err = seal_bundle(MAIN, NAME, source).unwrap_err();
+        assert_eq!(
+            (err.origin, err.phase, err.message),
+            (Origin::Module, "Plan", "expected a finite numeric literal")
+        );
+        assert_eq!(
+            &source[err.span.start as usize..err.span.end as usize],
+            "-1"
+        );
+    }
+
+    #[test]
+    fn strict_fixed_module_reseal_refuses_changed_write_sign() {
+        let text = MAIN.replace("= 73", "= -73.5");
+        let main = Source::parse(Origin::Main, &text).unwrap();
+        let module = Source::parse(Origin::Module, MODULE).unwrap();
+        let mut draft = seal_bundle(&text, NAME, MODULE).unwrap().0;
+        let (at, Action::Write { value, .. }) = &mut draft.entry[1] else {
+            panic!("expected the first write");
+        };
+        assert_eq!(*value, (-73.5_f64).to_bits());
+        *value = 73.5_f64.to_bits();
+        let write = *at;
+        let err = reseal(draft, &main, NAME, &module).unwrap_err();
+        assert_eq!(
+            (err.origin, err.phase, err.span, err.message),
+            (
+                Origin::Main,
+                "Seal",
+                write.span,
+                "entry order or binding mismatch"
+            )
+        );
     }
 
     #[test]

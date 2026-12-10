@@ -20,6 +20,59 @@ const COLLECT_BYTES: usize = 326;
 const COLLECT_PATH: &str = "tests/fixtures/luajit/strict-weak-value-entry";
 const PENDING_READ_HOST: &str = plan::pending_table_argument::PENDING_READ_HOST;
 
+#[test]
+fn signed_pack_survives_collection_while_weak_peer_is_reclaimed() {
+    let program = roundtrip(&compile(&fixture("signed-pack")));
+    let ips = decoded_call_ips(&program, "lua_internal::collect", 1);
+    let [collect_ip] = ips.as_slice() else {
+        panic!("expected exactly one collection: {ips:?}");
+    };
+    let mut vm = bind_vm(program, Collection::Enabled);
+    run_until_ip(&mut vm, *collect_ip, "before signed pack collection");
+    let (weak, pack) = {
+        let [Value::Array(roots)] = host_call_stack_tail(&vm, "lua_internal::collect", 1) else {
+            panic!("expected one root packet");
+        };
+        let [weak, _mode, pack] = roots.as_slice() else {
+            panic!("expected weak table, metatable, and packed table roots");
+        };
+        (weak.clone(), pack.clone())
+    };
+    let weak = Issued::read(&mut vm, weak);
+    let pack = Issued::read(&mut vm, pack);
+    let orphan = inspect(&mut vm, |heap| heap.number_value(weak.table, 1.0).unwrap());
+    let orphan = Issued::read(&mut vm, orphan);
+    assert_eq!(inspect(&mut vm, |heap| heap.stats().collections), 0);
+
+    vm.clear_fuel();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.stack(), &[Value::Float(0.0)]);
+    assert_eq!(inspect(&mut vm, |heap| heap.stats().collections), 1);
+    weak.assert_live(&mut vm);
+    pack.assert_live(&mut vm);
+    orphan.assert_closed(&mut vm);
+    inspect(&mut vm, |heap| {
+        assert_eq!(heap.number_value(weak.table, 1.0).unwrap(), Value::Null);
+        assert_eq!(
+            heap.named_value(pack.table, "n").unwrap(),
+            Value::Float(7.0)
+        );
+        for (key, expected) in [(2.0, -7.0f64), (4.0, -12.5), (5.0, -0.0), (6.0, 0.0)] {
+            let Value::Float(actual) = heap.number_value(pack.table, key).unwrap() else {
+                panic!("missing numeric packed position {key}");
+            };
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "packed position {key}"
+            );
+        }
+        for key in [3.0, 7.0] {
+            assert_eq!(heap.number_value(pack.table, key).unwrap(), Value::Null);
+        }
+    });
+}
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(COLLECT_PATH)

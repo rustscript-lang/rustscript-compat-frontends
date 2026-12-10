@@ -7,6 +7,7 @@ use super::{
     BindingId, BindingPlan, BlockPlan, BuiltinOp, CompilerOp, ExprClass, ExprPlan, HostCallPlan,
     HostOrigin, NumericForProof, Phase, PlanDraft, PlanError, PlanErrorKind, PlanStmt, SiteOrigin,
     TargetPlan, Unit, ast, error, for_limit_receiver, loop_literal, numeric_for_header, unpack,
+    weak_string_source_read,
 };
 
 pub(super) const POSITION: &str =
@@ -618,6 +619,12 @@ struct Proof<'a, 'u> {
     phase: Phase,
 }
 
+enum LengthPosition<'a> {
+    OrdinaryLocal(&'a [PlanStmt]),
+    OrdinaryTerminal(&'a [PlanStmt]),
+    Other,
+}
+
 pub(super) struct UnpackReceiver(Table);
 
 fn checked_unpack_table<'a>(
@@ -707,9 +714,13 @@ fn prove_unpack_keys(
                         span,
                         "table.unpack second key must be definitely numeric or absent",
                     ),
-                    _ => refuse(
+                    2 => refuse(
                         span,
                         "table.unpack third key must be definitely numeric or absent",
+                    ),
+                    _ => refuse(
+                        span,
+                        "table.unpack fourth key must be definitely numeric or absent",
                     ),
                 });
             }
@@ -767,7 +778,7 @@ impl Proof<'_, '_> {
         &self,
         expr: &ExprPlan,
         state: &State,
-        terminal_prefix: Option<&[PlanStmt]>,
+        position: LengthPosition<'_>,
     ) -> Result<(), PlanError> {
         let ExprPlan::TableLength { operand, .. } = expr else {
             return Ok(());
@@ -785,11 +796,18 @@ impl Proof<'_, '_> {
                 PlanErrorKind::ForeignBinding { binding: *binding },
             )
         })?;
-        let border = if table.metatable
-            && terminal_prefix.is_some_and(|prefix| {
-                self.absent_length_metamethod(prefix, *binding)
-                    || self.detaches_metatable(prefix, *binding)
-            }) {
+        let absent = table.metatable
+            && match position {
+                LengthPosition::OrdinaryLocal(prefix) => {
+                    self.local_length_after_collect(prefix, *binding)
+                }
+                LengthPosition::OrdinaryTerminal(prefix) => {
+                    self.absent_length_metamethod(prefix, *binding)
+                        || self.detaches_metatable(prefix, *binding)
+                }
+                LengthPosition::Other => false,
+            };
+        let border = if absent {
             table.numeric_border().map_err(Table::border_diagnostic)
         } else {
             table.unique_border()
@@ -804,14 +822,42 @@ impl Proof<'_, '_> {
         })
     }
 
+    /// The ordinary terminal proof continues to account for every site.
+    fn absent_length_metamethod(&self, prefix: &[PlanStmt], receiver: BindingId) -> bool {
+        let (site, collection) = match self.sites {
+            [site] => (site, None),
+            [site, collect] => (site, Some(collect)),
+            _ => return false,
+        };
+        self.prove_absent_length_metamethod(prefix, receiver, site, collection)
+    }
+
+    fn local_length_after_collect(&self, prefix: &[PlanStmt], receiver: BindingId) -> bool {
+        let [attach, collect, ..] = self.sites else {
+            return false;
+        };
+        // Both sites must occur in this prefix, in order. Later sites are
+        // checked by their own statements and provide no evidence for this read.
+        self.prove_absent_length_metamethod(prefix, receiver, attach, Some(collect))
+    }
+
     /// Recognize a closed straight-line prefix. The unique attachment tells
     /// us whose raw field matters. Nothing else may alias either local,
     /// change write dispatch, or call into the runtime (apart from the
-    /// existing constructor and direct store operations).
-    fn absent_length_metamethod(&self, prefix: &[PlanStmt], receiver: BindingId) -> bool {
-        let [site] = self.sites else {
+    /// existing constructor and direct store operations and one full GC).
+    fn prove_absent_length_metamethod(
+        &self,
+        prefix: &[PlanStmt],
+        receiver: BindingId,
+        site: &super::SitePlan,
+        collection: Option<&super::SitePlan>,
+    ) -> bool {
+        if collection.is_some_and(|collect| {
+            collect.origin != SiteOrigin::CallStatement
+                || collect.decision.op() != BuiltinOp::CollectGarbageCollect
+        }) {
             return false;
-        };
+        }
         let [
             ExprPlan::Local { binding: owner, .. },
             ExprPlan::Local { binding: meta, .. },
@@ -835,6 +881,7 @@ impl Proof<'_, '_> {
         let mut fresh = std::collections::HashSet::new();
         let mut attached = false;
         let mut present = false;
+        let mut collected = false;
         let literal = |expr: &ExprPlan| {
             matches!(
                 expr,
@@ -865,6 +912,23 @@ impl Proof<'_, '_> {
                     && fresh.contains(meta) =>
                 {
                     attached = true;
+                }
+                PlanStmt::Call {
+                    call: ExprPlan::Call { site: id, .. },
+                    ..
+                } if attached
+                    && !present
+                    && !collected
+                    && collection.is_some_and(|collect| {
+                        *id == collect.id
+                            && collect.roots.contains(owner)
+                            && collect.roots.contains(meta)
+                    }) =>
+                {
+                    // The single attachment has no weak mode, and fresh
+                    // tables and scalar writes introduce no finalizers or
+                    // callbacks. Full GC preserves the rooted table's keys.
+                    collected = true;
                 }
                 PlanStmt::Assign { target, value, .. } if literal(value) => {
                     // The plan carries decoded string bytes. An unmodeled
@@ -899,7 +963,7 @@ impl Proof<'_, '_> {
                 _ => return false,
             }
         }
-        attached && !present
+        attached && !present && collected == collection.is_some()
     }
 
     /// Prove only this terminal receiver's detach, without clearing the
@@ -1066,12 +1130,14 @@ impl Proof<'_, '_> {
             ExprPlan::Local { binding, .. } => table.object_at(*binding),
             _ => unreachable!("checked rawget key"),
         };
+        let weak_string_read =
+            table.metatable && weak_string_source_read::proves(self.unit, *span, *binding);
         let (at, shape) = if !table.empty_constructor {
             (
                 site.args[0].span(),
                 "rawget string read requires a local initialized with {}",
             )
-        } else if table.metatable {
+        } else if table.metatable && !weak_string_read {
             (*span, "the read table may have had a metatable set")
         } else {
             (
@@ -1172,7 +1238,7 @@ impl Proof<'_, '_> {
         statements: &[PlanStmt],
         state: &mut State,
         unpack_follows_prefix: bool,
-        ordinary_terminal: bool,
+        ordinary_root: bool,
     ) -> Result<(), PlanError> {
         for (index, stmt) in statements.iter().enumerate() {
             match stmt {
@@ -1200,7 +1266,12 @@ impl Proof<'_, '_> {
                         }
                     }
                     self.check(value, state)?;
-                    self.check_table_length(value, state, None)?;
+                    let position = if ordinary_root {
+                        LengthPosition::OrdinaryLocal(&statements[..index])
+                    } else {
+                        LengthPosition::Other
+                    };
+                    self.check_table_length(value, state, position)?;
                     let string_read = self.check_rawget(value, state)?;
                     let concat = self.concat_bound(value, state)?;
                     state.bind(*binding, value);
@@ -1226,9 +1297,12 @@ impl Proof<'_, '_> {
                         unpack::Fixed::Triple(_) => {
                             "table.unpack results disagree with the three-position proof"
                         }
+                        unpack::Fixed::Quad(_) => {
+                            "table.unpack results disagree with the four-position proof"
+                        }
                     };
                     let positions = positions.as_slice();
-                    let mut keys = [None; 3];
+                    let mut keys = [None; 4];
                     let keys = &mut keys[..positions.len()];
                     prove_unpack_keys(table, self.unit, self.phase, *expr_span, operands, keys)?;
                     if !keys
@@ -1247,9 +1321,12 @@ impl Proof<'_, '_> {
                 }
                 PlanStmt::Return { value, .. } => {
                     self.concat_bound(value, state)?;
-                    let prefix = (ordinary_terminal && index + 1 == statements.len())
-                        .then_some(&statements[..index]);
-                    self.check_table_length(value, state, prefix)?;
+                    let position = if ordinary_root && index + 1 == statements.len() {
+                        LengthPosition::OrdinaryTerminal(&statements[..index])
+                    } else {
+                        LengthPosition::Other
+                    };
+                    self.check_table_length(value, state, position)?;
                     if let ExprPlan::Call { span, site } = value {
                         let site = &self.sites[*site as usize];
                         if site.decision.op() == BuiltinOp::RawLen
@@ -1273,7 +1350,7 @@ impl Proof<'_, '_> {
                     ..
                 } => {
                     self.check(value, state)?;
-                    self.check_table_length(value, state, None)?;
+                    self.check_table_length(value, state, LengthPosition::Other)?;
                     state.bind(*binding, value);
                     if let Some((counter, n)) = &mut state.counter
                         && binding == counter
@@ -1397,6 +1474,7 @@ impl Proof<'_, '_> {
                     limit,
                     step,
                     body,
+                    ipairs,
                 } => {
                     // The checked numeric-for grammar permits only scalar
                     // local assignments and indexed table writes. Be
@@ -1420,14 +1498,36 @@ impl Proof<'_, '_> {
                     )?;
                     self.numeric_for = Some(proof);
                     state.locals[*binding] = Some(ExprClass::Number);
+                    if let Some(ipairs) = ipairs {
+                        state.locals[ipairs.value_binding] = Some(ExprClass::Number);
+                    }
                     let mut index = proof.start;
                     for _ in 0..proof.trips {
                         state.counter = Some((*binding, index));
+                        if let Some(ipairs) = ipairs {
+                            let read = ExprPlan::ReadNumber {
+                                span: ipairs.iterator_span,
+                                table: Box::new(ExprPlan::Local {
+                                    span: ipairs.receiver_span,
+                                    use_span: ipairs.receiver_span,
+                                    binding: ipairs.table_binding,
+                                }),
+                                key: Box::new(ExprPlan::Number {
+                                    span: ipairs.iterator_span,
+                                    value: index,
+                                }),
+                                call: ipairs.read_call,
+                            };
+                            self.check(&read, state)?;
+                        }
                         self.block(body, state)?;
                         index += proof.step;
                     }
                     state.counter = None;
                     state.locals[*binding] = None;
+                    if let Some(ipairs) = ipairs {
+                        state.locals[ipairs.value_binding] = None;
+                    }
                 }
                 _ => {}
             }

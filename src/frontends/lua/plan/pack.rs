@@ -7,11 +7,25 @@ use super::{
 const POSITION: &str =
     "table.pack requires one direct top-level local initializer in an ordinary chunk";
 const WIDTH: &str = "table.pack argument width exceeds 32";
+// Retain the existing diagnostic for arguments outside the sealed shape.
 const LITERAL: &str = "table.pack requires unsigned finite decimal literals or nil";
 const RECEIVER: &str = "table.pack requires an unbound table receiver";
 
 pub(super) type Spans = [ast::Span; 3];
 type Literal = (ast::Span, Option<f64>);
+
+fn literal(arg: &ast::Expr) -> Option<Option<f64>> {
+    match arg {
+        ast::Expr::Nil { .. } => Some(None),
+        _ => number_read::decimal_key(arg).map(Some),
+    }
+}
+
+pub(super) fn literal_shape(arg: &ast::Expr) -> Option<NodeKind> {
+    Some(literal(arg)?.map_or(NodeKind::ExprNil, |value| {
+        NodeKind::ExprNumber(value.to_bits())
+    }))
+}
 
 pub(super) fn syntax(expr: &ast::Expr) -> Option<(Spans, &[ast::Expr])> {
     let ast::Expr::SuffixChain { base, steps, span } = expr else {
@@ -65,14 +79,10 @@ fn read(
     let args = args
         .iter()
         .map(|arg| {
-            let value = match arg {
-                ast::Expr::Nil { .. } => None,
-                ast::Expr::Number { .. } => {
-                    Some(number_read::decimal_key(arg).ok_or_else(|| refuse(arg.span(), LITERAL))?)
-                }
-                _ => return Err(refuse(arg.span(), LITERAL)),
-            };
-            Ok((arg.span(), value))
+            let span = arg.span();
+            literal(arg)
+                .map(|value| (span, value))
+                .ok_or_else(|| refuse(span, LITERAL))
         })
         .collect::<Result<_, _>>()?;
     Ok((spans, args))
@@ -186,7 +196,11 @@ pub(super) fn validate(
         })
         .ok_or_else(refuse)?;
     let (actual_spans, actual_args) = read(unit, Phase::Validate, expr)?;
-    if expr.span() != *span || actual_spans != *spans || actual_args != *args {
+    let bits = |(span, value): &Literal| (*span, value.map(f64::to_bits));
+    if expr.span() != *span
+        || actual_spans != *spans
+        || !actual_args.iter().map(bits).eq(args.iter().map(bits))
+    {
         return Err(error(
             unit,
             Phase::Validate,

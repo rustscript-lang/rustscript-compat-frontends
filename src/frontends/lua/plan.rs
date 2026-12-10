@@ -28,10 +28,18 @@ pub(super) mod nested_table_field_chain;
 mod number_read;
 #[path = "plan/pack.rs"]
 mod pack;
+#[path = "plan/pairs_sum.rs"]
+mod pairs_sum;
 #[path = "plan/shared_upvalue_gc.rs"]
 pub(super) mod shared_upvalue_gc;
 #[path = "plan/table_field_callable.rs"]
 pub(super) mod table_field_callable;
+#[path = "plan/table_iteration.rs"]
+pub(super) mod table_iteration;
+#[path = "plan/table_length.rs"]
+pub(super) mod table_length;
+#[path = "plan/weak_string_source_read.rs"]
+mod weak_string_source_read;
 pub(super) use pack::extra_instructions as pack_extra_instructions;
 #[path = "plan/fixed_module.rs"]
 pub(super) mod fixed_module;
@@ -49,6 +57,8 @@ pub(super) mod running_call_gc;
 pub(super) mod unpack;
 #[path = "plan/userdata_callable.rs"]
 pub(super) mod userdata_callable;
+#[path = "plan/weak_lookup_rooted_delete.rs"]
+pub(super) mod weak_lookup_rooted_delete;
 #[path = "plan/weak_value_entry.rs"]
 pub(super) mod weak_value_entry;
 #[path = "plan/zero_arg_collect.rs"]
@@ -295,6 +305,8 @@ pub enum BuiltinOp {
     CollectGarbageCollect,
     CollectGarbageCount,
     CollectGarbageStep,
+    /// Direct source query with no data argument; uses the existing GC option import.
+    CollectGarbageIsRunning,
     RawLen,
     RawGetObject,
     NextIsEmpty,
@@ -308,6 +320,7 @@ impl BuiltinOp {
             Self::CollectGarbageCollect => "collectgarbage('collect')",
             Self::CollectGarbageCount => "collectgarbage('count')",
             Self::CollectGarbageStep => "collectgarbage('step')",
+            Self::CollectGarbageIsRunning => "collectgarbage('isrunning')",
             Self::RawLen => "rawlen",
             Self::RawGetObject => "rawget",
             Self::NextIsEmpty => "next",
@@ -320,6 +333,7 @@ impl BuiltinOp {
             SiteOrigin::ReturnValue => matches!(
                 self,
                 Self::CollectGarbageCount
+                    | Self::CollectGarbageIsRunning
                     | Self::RawLen
                     | Self::RawGetObject
                     | Self::UserdataRawEqualNumber
@@ -334,7 +348,9 @@ impl BuiltinOp {
             // Scheduler options share this carrier. The completion seal
             // separately proves the exact source form and its operands.
             SiteOrigin::FinalizerRunControl => self == Self::SetMetatable,
-            SiteOrigin::ReturnNilComparison | SiteOrigin::IfCondition => self == Self::NextIsEmpty,
+            SiteOrigin::ReturnNilComparison
+            | SiteOrigin::IfCondition
+            | SiteOrigin::LocalNilComparison => self == Self::NextIsEmpty,
             SiteOrigin::ProducerFloat => matches!(self, Self::RawLen | Self::CollectGarbageCollect),
             SiteOrigin::ForLimit => self == Self::RawLen,
             SiteOrigin::LocalInitializer => {
@@ -647,7 +663,7 @@ pub fn s1a_profile() -> &'static Profile {
             BuiltinRule {
                 spelling: "collectgarbage",
                 mode: Some("isrunning"),
-                op: BuiltinOp::SetMetatable,
+                op: BuiltinOp::CollectGarbageIsRunning,
                 target: gc_option_absent_spec(),
             },
             // The source `step` is the one option that needs an exact root
@@ -1017,6 +1033,7 @@ pub enum SiteOrigin {
     FinalizerRunControl,
     ReturnValue,
     ReturnNilComparison,
+    LocalNilComparison,
     /// The `next(owner) == nil` condition of the single-arm `if`. It shares
     /// the `next` decision with the return comparison but is its own origin so
     /// no return-only path can claim a branch condition.
@@ -1215,6 +1232,19 @@ pub enum ExprPlan {
     /// Closed terminal check for weak-value table entry cleanup with a
     /// strong-owner control. Reuses the private `read_pending_table` host op.
     WeakValueEntryCheck(Box<weak_value_entry::Plan>),
+    /// One proven `rawget` of key 1, used only as the receiver of the rooted
+    /// nil field delete. The span is the parenthesized receiver, matching the
+    /// shape ledger's `AstOther("expr")` node. The host call is nested in the
+    /// existing `set_edge`; it does not allocate a root or a cache local.
+    RootedWeakLookup {
+        span: ast::Span,
+        call_span: ast::Span,
+        owner: BindingId,
+        owner_span: ast::Span,
+        key_span: ast::Span,
+        key: f64,
+        call: HostCallId,
+    },
 }
 
 impl ExprPlan {
@@ -1242,7 +1272,8 @@ impl ExprPlan {
             | Self::Local { span, .. }
             | Self::GlobalName { span, .. }
             | Self::Call { span, .. }
-            | Self::NextIsEmpty { span, .. } => *span,
+            | Self::NextIsEmpty { span, .. }
+            | Self::RootedWeakLookup { span, .. } => *span,
             Self::WeakValueEntryCheck(plan) => plan.span,
         }
     }
@@ -1274,6 +1305,9 @@ impl ExprPlan {
             }
             Self::NextIsEmpty { .. } => NodeKind::ExprEqualsNil,
             Self::WeakValueEntryCheck(_) => NodeKind::ExprLogicalOr,
+            // The parenthesized receiver is not walked into, so the plan node
+            // must be the same single `AstOther("expr")` the AST shape records.
+            Self::RootedWeakLookup { .. } => NodeKind::AstOther("expr"),
         }
     }
 }
@@ -1321,6 +1355,17 @@ impl TargetPlan {
             Self::Field { table, .. } | Self::Index { table, .. } => Some(table),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IpairsPlan {
+    pub table_binding: BindingId,
+    pub value_binding: BindingId,
+    pub iterator_span: ast::Span,
+    pub callee_span: ast::Span,
+    pub receiver_span: ast::Span,
+    pub read_call: HostCallId,
+    pub limit: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1384,6 +1429,11 @@ pub enum PlanStmt {
         limit: ExprPlan,
         step: Option<ExprPlan>,
         body: BlockPlan,
+        ipairs: Option<Box<IpairsPlan>>,
+    },
+    PairsSum {
+        span: ast::Span,
+        traversal: Box<pairs_sum::PairsSum>,
     },
     Skipped {
         span: ast::Span,
@@ -1404,6 +1454,7 @@ impl PlanStmt {
             | Self::If { span, .. }
             | Self::While { span, .. }
             | Self::NumericFor { span, .. }
+            | Self::PairsSum { span, .. }
             | Self::Skipped { span, .. } => *span,
         }
     }
@@ -1417,7 +1468,11 @@ impl PlanStmt {
             Self::Do { .. } => NodeKind::StmtDo,
             Self::If { .. } => NodeKind::StmtIf,
             Self::While { .. } => NodeKind::StmtWhile,
+            Self::NumericFor {
+                ipairs: Some(_), ..
+            } => NodeKind::StmtGenericFor,
             Self::NumericFor { .. } => NodeKind::StmtNumericFor,
+            Self::PairsSum { .. } => NodeKind::StmtGenericFor,
             Self::Skipped { .. } => NodeKind::StmtEmpty,
         }
     }
@@ -1490,6 +1545,8 @@ pub enum HostOrigin {
     ClosureQualification,
     SharedUpvalueQualification,
     TableFieldCallable,
+    TableLengthCallback,
+    TableIteration,
     NestedTableFieldChain,
     DetachedInnerCapture,
     MutableNumberUpvalue,
@@ -1504,6 +1561,9 @@ pub enum HostOrigin {
     PendingTableConsume,
     /// The compiler-private numeric-key read for the weak-value entry check.
     WeakValueEntryRead,
+    /// The compiler-private numeric-key read of a rooted weak table, nested
+    /// as the receiver of one ordinary named nil write.
+    RootedWeakLookupRead,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2267,6 +2327,7 @@ const RAWEQUAL_TERMINAL_RETURN: &str = "rawequal requires a terminal return";
 enum LoopKind {
     While,
     NumericFor,
+    PairsSum,
 }
 
 impl LoopKind {
@@ -2278,6 +2339,7 @@ impl LoopKind {
                 "a numeric for already occupies the chunk's one loop"
             }
             (Self::NumericFor, Self::While) => "a while already occupies the chunk's one loop",
+            (Self::PairsSum, _) | (_, Self::PairsSum) => "generic for",
         }
     }
 }
@@ -2348,6 +2410,8 @@ pub(super) enum CallablePlan {
     ClosureQualification(Box<closure_capture_gc::Witness>),
     SharedUpvalueQualification(Box<shared_upvalue_gc::Witness>),
     TableFieldCallable(Box<table_field_callable::Witness>),
+    TableLength(Box<table_length::Witness>),
+    TableIteration(Box<table_iteration::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -2439,6 +2503,12 @@ pub(super) fn seal_source(
 ) -> Result<PlannedUnit, PlanError> {
     let profile = s1a_profile();
     let unit = analyze_with_caps(source, profile.caps)?;
+    if let Some(witness) = table_iteration::derive(&unit) {
+        return table_iteration::seal(&unit, catalog, profile, witness);
+    }
+    if let Some(witness) = table_length::derive(&unit) {
+        return table_length::seal(&unit, catalog, profile, witness);
+    }
     if let Some(witness) = table_field_callable::derive(&unit) {
         return table_field_callable::seal(&unit, catalog, profile, witness);
     }
@@ -2694,7 +2764,10 @@ pub(super) fn retarget_named_read_for_test<'u>(
 
 /// Change the pack ledger without changing its source or call.
 #[cfg(test)]
-pub(super) fn swap_pack_arguments_for_test(mut draft: TestDraft<'_>) -> TestDraft<'_> {
+pub(super) fn edit_pack_arguments_for_test(
+    mut draft: TestDraft<'_>,
+    edit: impl FnOnce(&mut [(ast::Span, Option<f64>)]),
+) -> TestDraft<'_> {
     let args = draft
         .0
         .chunk
@@ -2708,7 +2781,7 @@ pub(super) fn swap_pack_arguments_for_test(mut draft: TestDraft<'_>) -> TestDraf
             _ => None,
         })
         .expect("expected one pack");
-    args.swap(0, 1);
+    edit(args);
     draft
 }
 
@@ -2860,6 +2933,46 @@ pub(super) fn mutate_unpack_triple_for_test(
                 std::mem::swap(second, call);
             }
             PopulateMissingKey => unreachable!(),
+        }
+    }
+    TestDraft(draft)
+}
+
+#[cfg(test)]
+pub(super) enum UnpackQuadMutation {
+    FourthBinding(BindingId),
+    FourthKey(i32),
+    SwapLastReads,
+}
+
+#[cfg(test)]
+pub(super) fn mutate_unpack_quad_for_test(
+    TestDraft(mut draft): TestDraft<'_>,
+    mutation: UnpackQuadMutation,
+) -> TestDraft<'_> {
+    let [_, _, (_, third), (binding, fourth)] = draft
+        .chunk
+        .stmts
+        .iter_mut()
+        .find_map(|stmt| match stmt {
+            PlanStmt::UnpackLocals {
+                positions: unpack::Fixed::Quad(positions),
+                ..
+            } => Some(positions),
+            _ => None,
+        })
+        .expect("four-local unpack in test draft");
+    let unpack::ResultPlan::Number { key, call } = fourth else {
+        panic!("expected a numeric fourth position");
+    };
+    match mutation {
+        UnpackQuadMutation::FourthBinding(id) => *binding = id,
+        UnpackQuadMutation::FourthKey(value) => *key = value,
+        UnpackQuadMutation::SwapLastReads => {
+            let unpack::ResultPlan::Number { call: third, .. } = third else {
+                panic!("expected a numeric third position");
+            };
+            std::mem::swap(third, call);
         }
     }
     TestDraft(draft)
@@ -3043,6 +3156,7 @@ fn conditional_ignored_slot_declaration(
                 }
                 PlanStmt::Local { .. }
                 | PlanStmt::UnpackLocals { .. }
+                | PlanStmt::PairsSum { .. }
                 | PlanStmt::Return { .. }
                 | PlanStmt::Skipped { .. } => {}
             }
@@ -3275,6 +3389,20 @@ impl<'a, 'u> Planner<'a, 'u> {
                 }
                 let initializer = &values.exprs[0];
                 let value = match initializer {
+                    _ if self.ordinary_chunk
+                        && top
+                        && next_snapshot(self.unit)
+                            .is_some_and(|snapshot| snapshot.initializer == initializer.span()) =>
+                    {
+                        let (span, lhs, nil_span) = nil_comparison(initializer)
+                            .expect("snapshot proof requires a nil comparison");
+                        self.plan_next_comparison(
+                            span,
+                            lhs,
+                            nil_span,
+                            SiteOrigin::LocalNilComparison,
+                        )?
+                    }
                     ast::Expr::Table { span, fields } if !fields.is_empty() => {
                         if self.safepoint_alloc == Some(*span) {
                             self.plan_private_numeric_list(*span, fields)?
@@ -3641,9 +3769,145 @@ impl<'a, 'u> Planner<'a, 'u> {
                     limit,
                     step,
                     body,
+                    ipairs: None,
                 })
             }
-            ast::Stmt::GenericFor { span, .. } => Err(self.unsupported_stmt(*span, "generic for")),
+            ast::Stmt::GenericFor {
+                span,
+                names,
+                iters,
+                body,
+            } => {
+                if !top || self.loop_seen.is_some() {
+                    return Err(self.unsupported_stmt(*span, "generic for"));
+                }
+                if self.ordinary_chunk
+                    && let Some(source) = pairs_sum::prove(self.unit, stmt)
+                {
+                    self.loop_seen = Some(LoopKind::PairsSum);
+                    self.add_plan_node(*span)?;
+                    self.budget.add_block(self.profile.caps, *span, self.unit)?;
+                    let mut nodes = Vec::new();
+                    source.ledger(&mut nodes);
+                    for (_, span) in nodes {
+                        self.add_ast(span)?;
+                        self.add_plan_node(span)?;
+                    }
+                    self.scopes.push(Vec::new());
+                    for name in names {
+                        self.declare_binding(
+                            name,
+                            BindingKindPlan::ScalarLocal(ScalarClass::Number),
+                            resolve::BindingKind::ForIndex,
+                        )?;
+                    }
+                    self.scopes.pop();
+                    let mut calls = Vec::with_capacity(source.keys.len());
+                    for _ in &source.keys {
+                        self.budget.add_call_site(
+                            self.profile.caps,
+                            source.iterator_span,
+                            self.unit,
+                        )?;
+                        calls.push(
+                            self.compiler_call(CompilerOp::ReadNumber, source.iterator_span)?,
+                        );
+                        self.add_instruction(*span)?;
+                    }
+                    return Ok(PlanStmt::PairsSum {
+                        span: *span,
+                        traversal: Box::new(pairs_sum::PairsSum { source, calls }),
+                    });
+                }
+                let [index_name, value_name] = names.as_slice() else {
+                    return Err(self.unsupported_stmt(*span, "generic for"));
+                };
+                let Some(source) = prove_ipairs_source(self.unit, *span, names, iters, body) else {
+                    return Err(self.unsupported_stmt(*span, "generic for"));
+                };
+                if !self
+                    .bindings
+                    .get(source.table_binding)
+                    .is_some_and(|binding| binding.kind == BindingKindPlan::TableLocal)
+                {
+                    return Err(self.unsupported_stmt(*span, "generic for"));
+                }
+                self.loop_seen = Some(LoopKind::NumericFor);
+                self.add_plan_node(*span)?;
+                for name in names {
+                    self.add_ast(name.span)?;
+                    self.add_plan_node(name.span)?;
+                }
+                for iterator in &iters.exprs {
+                    let mut nodes = Vec::new();
+                    ast_expr_shape(iterator, &mut nodes);
+                    for (_, node_span) in nodes {
+                        self.add_ast(node_span)?;
+                        self.add_plan_node(node_span)?;
+                    }
+                }
+                self.budget.add_block(self.profile.caps, *span, self.unit)?;
+                self.scopes.push(Vec::new());
+                let binding = self.declare_binding(
+                    index_name,
+                    BindingKindPlan::ScalarLocal(ScalarClass::Number),
+                    resolve::BindingKind::ForIndex,
+                )?;
+                let value_binding = self.declare_binding(
+                    value_name,
+                    BindingKindPlan::ScalarLocal(ScalarClass::Number),
+                    resolve::BindingKind::ForIndex,
+                )?;
+                if binding != source.index_binding || value_binding != source.value_binding {
+                    return Err(self.unsupported_stmt(*span, "generic for"));
+                }
+                for loop_binding in [binding, value_binding] {
+                    let owner = self.unit.resolution().bindings[loop_binding].function_id;
+                    if let Some(site) = self.unit.resolution().uses.iter().find(|site| {
+                        site.binding == Some(loop_binding) && site.function_id != owner
+                    }) {
+                        return Err(self.unsupported_expr(
+                            site.span,
+                            "generic for variable cannot be captured",
+                        ));
+                    }
+                }
+                for stmt in &body.stmts {
+                    check_numeric_for_body(self.unit, stmt, Phase::Plan)?;
+                }
+                self.budget
+                    .add_call_site(self.profile.caps, source.iterator_span, self.unit)?;
+                let read_call = self.compiler_call(CompilerOp::ReadNumber, source.iterator_span)?;
+                let body = self.plan_block(body, false)?;
+                self.scopes.pop();
+                self.budget.add_local(self.profile.caps, *span, self.unit)?;
+                for _ in 0..NUMERIC_FOR_INSTRUCTIONS + 1 {
+                    self.add_instruction(*span)?;
+                }
+                Ok(PlanStmt::NumericFor {
+                    span: *span,
+                    binding,
+                    start: ExprPlan::Number {
+                        span: source.iterator_span,
+                        value: 1.0,
+                    },
+                    limit: ExprPlan::Number {
+                        span: source.iterator_span,
+                        value: f64::from(source.limit),
+                    },
+                    step: None,
+                    body,
+                    ipairs: Some(Box::new(IpairsPlan {
+                        table_binding: source.table_binding,
+                        value_binding,
+                        iterator_span: source.iterator_span,
+                        callee_span: source.callee_span,
+                        receiver_span: source.receiver_span,
+                        read_call,
+                        limit: source.limit,
+                    })),
+                })
+            }
             ast::Stmt::LocalFunction { span, .. } => {
                 Err(self.unsupported_stmt(*span, "local function"))
             }
@@ -4575,6 +4839,18 @@ impl<'a, 'u> Planner<'a, 'u> {
                 if *nav {
                     return Err(self.unsupported_target(*span, "optional field target"));
                 }
+                if let Some(base) = weak_lookup_rooted_delete::try_plan_receiver(self, table, name)?
+                {
+                    let field = String::from_utf8(name.bytes.clone())
+                        .map_err(|_| self.unsupported_target(*span, "non-UTF-8 field name"))?;
+                    self.add_ast(*span)?;
+                    self.add_plan_node(*span)?;
+                    return Ok(TargetPlan::Field {
+                        span: *span,
+                        table: Box::new(base),
+                        name: field,
+                    });
+                }
                 let base = self.plan_target_base(table)?;
                 let field = String::from_utf8(name.bytes.clone())
                     .map_err(|_| self.unsupported_target(*span, "non-UTF-8 field name"))?;
@@ -4727,7 +5003,9 @@ impl<'a, 'u> Planner<'a, 'u> {
         if (rule.op == BuiltinOp::NextIsEmpty
             || matches!(
                 origin,
-                SiteOrigin::ReturnNilComparison | SiteOrigin::IfCondition
+                SiteOrigin::ReturnNilComparison
+                    | SiteOrigin::IfCondition
+                    | SiteOrigin::LocalNilComparison
             ))
             && !rule.op.admits_origin(origin)
         {
@@ -4761,9 +5039,14 @@ impl<'a, 'u> Planner<'a, 'u> {
                 },
             ));
         }
-        // Negative unquoted numbers retain their Plan refusal, at the
-        // operand span. Quoted data follows the string conversion below.
+        let restart_data = if spelling == "collectgarbage" && origin == SiteOrigin::CallStatement {
+            restart_minus_one(&list.exprs)
+        } else {
+            None
+        };
+        // Only the restart sentinel is admitted as signed source data.
         if rule.mode.is_some()
+            && restart_data.is_none()
             && let Some(data) = list.exprs.get(1)
             && let ast::Expr::Unary {
                 span,
@@ -4781,7 +5064,12 @@ impl<'a, 'u> Planner<'a, 'u> {
             span: *callee_span,
             name: spelling.clone(),
         };
-        let args = if origin == SiteOrigin::LocalInitializer
+        let args = if let Some(span) = restart_data {
+            let mode = self.plan_value(&list.exprs[0])?;
+            self.add_ast(span)?;
+            self.add_plan_node(span)?;
+            vec![mode, ExprPlan::Number { span, value: -1.0 }]
+        } else if origin == SiteOrigin::LocalInitializer
             && let [owner, key] = list.exprs.as_slice()
             && let Some(value) = number_read::decimal_key(key)
         {
@@ -4909,7 +5197,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 }
             }
             BuiltinOp::CollectGarbageCollect | BuiltinOp::CollectGarbageCount => {}
-            BuiltinOp::CollectGarbageStep => {}
+            BuiltinOp::CollectGarbageStep | BuiltinOp::CollectGarbageIsRunning => {}
             BuiltinOp::RawGetObject => {
                 if args.len() != 2 {
                     return Err(self.err(
@@ -5042,12 +5330,22 @@ impl<'a, 'u> Planner<'a, 'u> {
         let Some((span, lhs, nil_span)) = nil_comparison(expr) else {
             return Err(self.unsupported_expr(expr.span(), if_condition_shape_refusal(expr)));
         };
+        self.plan_next_comparison(span, lhs, nil_span, SiteOrigin::IfCondition)
+    }
+
+    fn plan_next_comparison(
+        &mut self,
+        span: ast::Span,
+        lhs: &ast::Expr,
+        nil_span: ast::Span,
+        origin: SiteOrigin,
+    ) -> Result<ExprPlan, PlanError> {
         self.add_ast(span)?;
         self.add_plan_node(span)?;
         let ExprPlan::Call {
             span: call_span,
             site,
-        } = self.plan_call_expr(lhs, SiteOrigin::IfCondition)?
+        } = self.plan_call_expr(lhs, origin)?
         else {
             unreachable!("plan_call_expr only constructs calls");
         };
@@ -5140,48 +5438,20 @@ impl<'a, 'u> Planner<'a, 'u> {
             return Err(self.unsupported_expr(index, number_read::POSITION));
         }
         if let Some((span, lhs, nil_span)) = nil_comparison(expr) {
-            self.add_ast(span)?;
-            self.add_plan_node(span)?;
-            let ExprPlan::Call {
-                span: call_span,
-                site,
-            } = self.plan_call_expr(lhs, SiteOrigin::ReturnNilComparison)?
-            else {
-                unreachable!("plan_call_expr only constructs calls");
-            };
-            self.add_ast(nil_span)?;
-            self.add_plan_node(nil_span)?;
-            return Ok(ExprPlan::NextIsEmpty {
-                span,
-                call_span,
-                nil_span,
-                site,
-            });
+            return self.plan_next_comparison(span, lhs, nil_span, SiteOrigin::ReturnNilComparison);
         }
-        // Only number locals and checked string results can be observed
-        // through a bare name. Literal string locals do not gain that path.
+        // A bare name can return a number, a checked string result, or the
+        // Boolean captured by the exact top-level snapshot suffix.
         if let ast::Expr::Name { span, name } = expr {
             let returnable = self
                 .unit
                 .use_at(*span)
                 .and_then(|use_site| use_site.binding)
-                .and_then(|binding| self.bindings.get(binding))
                 .is_some_and(|binding| {
-                    matches!(
-                        binding.kind,
-                        BindingKindPlan::ScalarLocal(ScalarClass::Number)
-                            | BindingKindPlan::ProvenStringLocal
-                    )
+                    return_local_admitted(self.unit, &self.bindings, binding, *span)
                 });
             if returnable {
                 let value = self.plan_local_name(*span, name)?;
-                // The seal rereads the same predicate in `mark_block_calls`,
-                // so the planner's own admission and the draft's re-derivation
-                // cannot disagree without failing here in a debug build.
-                debug_assert!(
-                    return_value_admitted(&self.bindings, &value),
-                    "the number-local return branch built {value:?}"
-                );
                 return Ok(value);
             }
             return Err(self.unsupported_expr(*span, "non-call return value"));
@@ -5220,7 +5490,13 @@ impl<'a, 'u> Planner<'a, 'u> {
         let Some(planned) = self.sites.get(site as usize) else {
             return Err(self.unsupported_expr(expr.span(), "return site out of range"));
         };
-        if !planned.decision.op().admits_origin(SiteOrigin::ReturnValue) {
+        let op = planned.decision.op();
+        if !(op.admits_origin(SiteOrigin::ReturnValue)
+            || self.ordinary_chunk
+                && op == BuiltinOp::CollectGarbageStep
+                && terminal_large_step(self.unit, expr.span())
+            || pacing_setter_admits_origin(self.unit, planned, SiteOrigin::ReturnValue))
+        {
             return Err(self.unsupported_expr(expr.span(), "call not admitted as a return value"));
         }
         Ok(value)
@@ -5320,6 +5596,7 @@ enum NodeKind {
     StmtIf,
     StmtWhile,
     StmtNumericFor,
+    StmtGenericFor,
     ForIndex,
     ExprNil,
     ExprBool(bool),
@@ -5393,7 +5670,7 @@ fn ast_block_shape(block: &ast::Block, out: &mut Vec<(NodeKind, ast::Span)>) {
             }
             ast::Stmt::Call { span, call } => {
                 out.push((NodeKind::StmtCall, *span));
-                ast_expr_shape(call, out);
+                ast_expr_shape_at(call, out, true);
             }
             ast::Stmt::Return { span, values, .. } => {
                 out.push((NodeKind::StmtReturn, *span));
@@ -5450,6 +5727,22 @@ fn ast_block_shape(block: &ast::Block, out: &mut Vec<(NodeKind, ast::Span)>) {
                     }
                 }
                 out.push((NodeKind::ForIndex, name.span));
+                ast_block_shape(body, out);
+                out.push((NodeKind::BlockEnd, *span));
+            }
+            ast::Stmt::GenericFor {
+                span,
+                names,
+                iters,
+                body,
+            } => {
+                out.push((NodeKind::StmtGenericFor, *span));
+                for name in names {
+                    out.push((NodeKind::ForIndex, name.span));
+                }
+                for iterator in &iters.exprs {
+                    ast_expr_shape(iterator, out);
+                }
                 ast_block_shape(body, out);
                 out.push((NodeKind::BlockEnd, *span));
             }
@@ -5550,6 +5843,229 @@ fn numeric_for_header(
     Ok(NumericForProof { start, step, trips })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IpairsSourceProof {
+    table_binding: BindingId,
+    index_binding: BindingId,
+    value_binding: BindingId,
+    iterator_span: ast::Span,
+    callee_span: ast::Span,
+    receiver_span: ast::Span,
+    limit: u32,
+}
+
+fn resolved_declaration(
+    unit: &Unit<'_>,
+    name: &ast::Name,
+    kind: resolve::BindingKind,
+) -> Option<BindingId> {
+    unit.resolution().bindings.iter().position(|binding| {
+        binding.span == name.span && binding.kind == kind && binding.function_id == 0
+    })
+}
+
+/// Recognize only an unshadowed `ipairs` call over one directly bound table
+/// whose closed prefix can be reconstructed from the source before the loop.
+/// Any unknown use or mutation leaves the established generic-for refusal in
+/// place; this proof never guesses from a table's spelling or contents.
+fn prove_ipairs_source(
+    unit: &Unit<'_>,
+    loop_span: ast::Span,
+    names: &[ast::Name],
+    iters: &ast::ExprList,
+    body: &ast::Block,
+) -> Option<IpairsSourceProof> {
+    let [index_name, value_name] = names else {
+        return None;
+    };
+    let [iterator] = iters.exprs.as_slice() else {
+        return None;
+    };
+    let ast::Expr::SuffixChain {
+        span: iterator_span,
+        base,
+        steps,
+    } = iterator
+    else {
+        return None;
+    };
+    let ast::Expr::Name {
+        span: callee_span,
+        name: callee,
+    } = base.as_ref()
+    else {
+        return None;
+    };
+    if callee.bytes != b"ipairs" {
+        return None;
+    }
+    let callee_use = unit.use_at(*callee_span)?;
+    if callee_use.binding.is_some() || callee_use.function_id != 0 {
+        return None;
+    }
+    // In Lua 5.2 a free `ipairs` name reads the lexically visible
+    // `_ENV.ipairs`. Strict has no dynamic environment lookup here, so a
+    // source binding visible at the header precludes the builtin proof.
+    if unit.resolution().bindings.iter().any(|binding| {
+        binding.name == b"_ENV"
+            && binding.function_id == callee_use.function_id
+            && binding.visible_from <= callee_span.start
+            && callee_span.start < binding.visible_to
+    }) {
+        return None;
+    }
+    let [
+        ast::Suffix::Call {
+            args: ast::Args::List(args),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    let [
+        ast::Expr::Name {
+            span: receiver_span,
+            ..
+        },
+    ] = args.exprs.as_slice()
+    else {
+        return None;
+    };
+    let receiver_binding = unit.use_at(*receiver_span)?.binding?;
+    let receiver_decl = unit.resolution().bindings.get(receiver_binding)?;
+    if receiver_decl.kind != resolve::BindingKind::Local
+        || receiver_decl.function_id != 0
+        || receiver_decl.const_binding
+    {
+        return None;
+    }
+    let index_binding = resolved_declaration(unit, index_name, resolve::BindingKind::ForIndex)?;
+    let value_binding = resolved_declaration(unit, value_name, resolve::BindingKind::ForIndex)?;
+    if index_binding == value_binding {
+        return None;
+    }
+
+    let statements = &unit.chunk().body.stmts;
+    let loop_index = statements
+        .iter()
+        .position(|stmt| stmt_span(stmt) == loop_span)?;
+    let mut table_decl = None;
+    for (position, stmt) in statements[..loop_index].iter().enumerate() {
+        let ast::Stmt::Local { names, values, .. } = stmt else {
+            continue;
+        };
+        let ([name], [value]) = (names.as_slice(), values.exprs.as_slice()) else {
+            continue;
+        };
+        if resolved_declaration(unit, &name.name, resolve::BindingKind::Local)
+            == Some(receiver_binding)
+        {
+            let ast::Expr::Table { fields, .. } = value else {
+                return None;
+            };
+            if name.const_binding || fields.len() > 33 {
+                return None;
+            }
+            let mut slots = Vec::<Option<f64>>::with_capacity(fields.len());
+            for field in fields {
+                let ast::Field::Item { value, .. } = field else {
+                    return None;
+                };
+                let number = number_read::decimal_key(value)?;
+                if !number.is_finite() {
+                    return None;
+                }
+                slots.push(Some(number));
+            }
+            table_decl = Some((position, slots));
+            break;
+        }
+    }
+    let (table_decl_index, mut slots) = table_decl?;
+
+    for stmt in &statements[table_decl_index + 1..loop_index] {
+        let span = stmt_span(stmt);
+        let table_uses = unit
+            .resolution()
+            .uses
+            .iter()
+            .filter(|use_site| {
+                use_site.binding == Some(receiver_binding)
+                    && span.start <= use_site.span.start
+                    && use_site.span.end <= span.end
+            })
+            .collect::<Vec<_>>();
+        if table_uses.is_empty() {
+            continue;
+        }
+        let ast::Stmt::Assign {
+            targets, values, ..
+        } = stmt
+        else {
+            return None;
+        };
+        let ([ast::AssignTarget::Index { table, key, .. }], [value]) =
+            (targets.as_slice(), values.exprs.as_slice())
+        else {
+            return None;
+        };
+        let ast::Expr::Name {
+            span: write_receiver_span,
+            ..
+        } = table.as_ref()
+        else {
+            return None;
+        };
+        if table_uses.len() != 1 || table_uses[0].span != *write_receiver_span {
+            return None;
+        }
+        if unit.use_at(*write_receiver_span)?.binding != Some(receiver_binding) {
+            return None;
+        }
+        let key = number_read::decimal_key(key)?;
+        if !key.is_finite() || key.fract() != 0.0 || !(1.0..=33.0).contains(&key) {
+            return None;
+        }
+        let index = key as usize - 1;
+        if slots.len() <= index {
+            slots.resize(index + 1, None);
+        }
+        if matches!(value, ast::Expr::Nil { .. }) {
+            slots[index] = None;
+        } else {
+            let number = number_read::decimal_key(value)?;
+            if !number.is_finite() {
+                return None;
+            }
+            slots[index] = Some(number);
+        }
+    }
+
+    if unit.resolution().uses.iter().any(|use_site| {
+        use_site.binding == Some(receiver_binding)
+            && body.span.start <= use_site.span.start
+            && use_site.span.end <= body.span.end
+    }) {
+        return None;
+    }
+    let limit = slots.iter().take_while(|value| value.is_some()).count();
+    let limit = u32::try_from(limit).ok()?;
+    if limit > 32 {
+        return None;
+    }
+    Some(IpairsSourceProof {
+        table_binding: receiver_binding,
+        index_binding,
+        value_binding,
+        iterator_span: *iterator_span,
+        callee_span: *callee_span,
+        receiver_span: *receiver_span,
+        limit,
+    })
+}
+
 fn check_numeric_for_body(
     unit: &Unit<'_>,
     stmt: &ast::Stmt,
@@ -5611,10 +6127,38 @@ fn validate_numeric_for_structure(draft: &PlanDraft<'_>, phase: Phase) -> Result
     };
     let mut seen_loop = None;
     for stmt in &draft.chunk.stmts {
+        if let Some(span) = nested_loop(stmt, |stmt| matches!(stmt, PlanStmt::PairsSum { .. })) {
+            return Err(stmt_error(span, "generic for"));
+        }
         if let Some(span) = nested_loop(stmt, |stmt| matches!(stmt, PlanStmt::NumericFor { .. })) {
             return Err(stmt_error(span, "numeric for must be at chunk top level"));
         }
         match stmt {
+            PlanStmt::PairsSum { span, traversal } => {
+                if seen_loop.replace(LoopKind::PairsSum).is_some() {
+                    return Err(stmt_error(*span, "generic for"));
+                }
+                let source = unit
+                    .chunk()
+                    .body
+                    .stmts
+                    .iter()
+                    .find(|stmt| stmt_span(stmt) == *span)
+                    .and_then(|stmt| pairs_sum::prove(unit, stmt));
+                let kind = |binding| draft.bindings.get(binding).map(|b: &BindingPlan| b.kind);
+                let number = Some(BindingKindPlan::ScalarLocal(ScalarClass::Number));
+                if source.as_ref() != Some(&traversal.source)
+                    || traversal.source.keys.len() != traversal.calls.len()
+                    || kind(traversal.table()) != Some(BindingKindPlan::TableLocal)
+                    || kind(traversal.accumulator()) != number
+                    || traversal
+                        .variables()
+                        .into_iter()
+                        .any(|id| kind(id) != number)
+                {
+                    return Err(stmt_error(*span, "generic for"));
+                }
+            }
             PlanStmt::While { span, .. } => {
                 if let Some(previous) = seen_loop.replace(LoopKind::While) {
                     return Err(stmt_error(*span, LoopKind::While.quota_refusal(previous)));
@@ -5624,6 +6168,7 @@ fn validate_numeric_for_structure(draft: &PlanDraft<'_>, phase: Phase) -> Result
                 span,
                 binding,
                 body,
+                ipairs,
                 ..
             } => {
                 if let Some(previous) = seen_loop.replace(LoopKind::NumericFor) {
@@ -5641,13 +6186,21 @@ fn validate_numeric_for_structure(draft: &PlanDraft<'_>, phase: Phase) -> Result
                                     span,
                                 },
                             ..
-                        } if target == binding => {
+                        } if target == binding
+                            || ipairs
+                                .as_ref()
+                                .is_some_and(|ipairs| target == &ipairs.value_binding) =>
+                        {
                             return Err(error(
                                 unit,
                                 phase,
                                 *span,
                                 PlanErrorKind::UnsupportedTarget {
-                                    shape: "numeric for index is read-only",
+                                    shape: if target == binding {
+                                        "numeric for index is read-only"
+                                    } else {
+                                        "generic for value is read-only"
+                                    },
                                 },
                             ));
                         }
@@ -5671,6 +6224,105 @@ fn validate_numeric_for_structure(draft: &PlanDraft<'_>, phase: Phase) -> Result
                         }
                     }
                 }
+            }
+            _ => {}
+        }
+    }
+    validate_ipairs_for_structure(draft, phase)?;
+    Ok(())
+}
+
+fn validate_ipairs_for_structure(draft: &PlanDraft<'_>, phase: Phase) -> Result<(), PlanError> {
+    let unit = draft.unit;
+    let refusal = |span| {
+        error(
+            unit,
+            phase,
+            span,
+            PlanErrorKind::UnsupportedStatement {
+                shape: "generic for",
+            },
+        )
+    };
+    for (source_stmt, planned_stmt) in unit.chunk().body.stmts.iter().zip(&draft.chunk.stmts) {
+        match (source_stmt, planned_stmt) {
+            (
+                ast::Stmt::GenericFor {
+                    span,
+                    names,
+                    iters,
+                    body: source_body,
+                },
+                PlanStmt::NumericFor {
+                    span: planned_span,
+                    binding,
+                    start,
+                    limit,
+                    step,
+                    body,
+                    ipairs: Some(ipairs),
+                },
+            ) => {
+                let Some(source) = prove_ipairs_source(unit, *span, names, iters, source_body)
+                else {
+                    return Err(refusal(*span));
+                };
+                let matches_number = |expr: &ExprPlan, expected: f64| {
+                    matches!(expr, ExprPlan::Number { span, value }
+                        if *span == source.iterator_span && *value == expected)
+                };
+                let Some(index_plan) = draft.bindings.get(*binding) else {
+                    return Err(refusal(*span));
+                };
+                let Some(value_plan) = draft.bindings.get(ipairs.value_binding) else {
+                    return Err(refusal(*span));
+                };
+                let Some(table_plan) = draft.bindings.get(ipairs.table_binding) else {
+                    return Err(refusal(*span));
+                };
+                let Some(call) = draft.calls.get(ipairs.read_call as usize) else {
+                    return Err(refusal(*span));
+                };
+                if *planned_span != *span
+                    || *binding != source.index_binding
+                    || ipairs.table_binding != source.table_binding
+                    || ipairs.value_binding != source.value_binding
+                    || ipairs.iterator_span != source.iterator_span
+                    || ipairs.callee_span != source.callee_span
+                    || ipairs.receiver_span != source.receiver_span
+                    || ipairs.limit != source.limit
+                    || !matches_number(start, 1.0)
+                    || !matches_number(limit, f64::from(source.limit))
+                    || step.is_some()
+                    || body.span != source_body.span
+                    || index_plan.kind != BindingKindPlan::ScalarLocal(ScalarClass::Number)
+                    || value_plan.kind != BindingKindPlan::ScalarLocal(ScalarClass::Number)
+                    || table_plan.kind != BindingKindPlan::TableLocal
+                    || call.id != ipairs.read_call
+                    || call.span != source.iterator_span
+                    || call.origin != HostOrigin::Compiler(CompilerOp::ReadNumber)
+                {
+                    return Err(refusal(*span));
+                }
+            }
+            (
+                ast::Stmt::GenericFor { span, .. },
+                PlanStmt::PairsSum {
+                    span: planned_span, ..
+                },
+            ) if span == planned_span => {
+                // The pairs arm above independently rederives the source and key schedule.
+            }
+            (ast::Stmt::GenericFor { span, .. }, _) => return Err(refusal(*span)),
+            (
+                _,
+                PlanStmt::NumericFor {
+                    span,
+                    ipairs: Some(_),
+                    ..
+                },
+            ) => {
+                return Err(refusal(*span));
             }
             _ => {}
         }
@@ -5948,6 +6600,89 @@ fn nil_comparison(expr: &ast::Expr) -> Option<(ast::Span, &ast::Expr, ast::Span)
     Some((*span, base, *nil_span))
 }
 
+struct NextSnapshot {
+    initializer: ast::Span,
+    result: ast::Span,
+    binding: BindingId,
+}
+
+/// Recognize one ordinary snapshot, optionally followed by a full collection,
+/// and a direct return of that exact local. The seal also runs this against the
+/// resolved source: a Boolean class alone cannot authorize the new return.
+fn next_snapshot(unit: &Unit<'_>) -> Option<NextSnapshot> {
+    fn direct_builtin<'a>(
+        unit: &Unit<'_>,
+        expr: &'a ast::Expr,
+        spelling: &[u8],
+    ) -> Option<&'a ast::Expr> {
+        let ast::Expr::SuffixChain { base, steps, .. } = expr else {
+            return None;
+        };
+        let ast::Expr::Name { name, span } = base.as_ref() else {
+            return None;
+        };
+        let [
+            ast::Suffix::Call {
+                args: ast::Args::List(args),
+                nav: false,
+                ..
+            },
+        ] = steps.as_slice()
+        else {
+            return None;
+        };
+        let [arg] = args.exprs.as_slice() else {
+            return None;
+        };
+        let resolved = unit.use_at(*span)?;
+        let env_visible = unit.resolution().bindings.iter().any(|binding| {
+            binding.function_id == 0
+                && binding.name == b"_ENV"
+                && binding.visible_from <= span.start
+                && span.start < binding.visible_to
+        });
+        (name.bytes == spelling
+            && resolved.binding.is_none()
+            && resolved.function_id == 0
+            && !env_visible)
+            .then_some(arg)
+    }
+
+    let (ast::Stmt::Return { values, .. }, prefix) = unit.chunk().body.stmts.split_last()? else {
+        return None;
+    };
+    let [ast::Expr::Name { span: result, .. }] = values.exprs.as_slice() else {
+        return None;
+    };
+    let (mut declaration, earlier) = prefix.split_last()?;
+    if let ast::Stmt::Call { call, .. } = declaration {
+        let ast::Expr::String { bytes, .. } = direct_builtin(unit, call, b"collectgarbage")? else {
+            return None;
+        };
+        if bytes != b"collect" {
+            return None;
+        }
+        declaration = earlier.last()?;
+    }
+    let ast::Stmt::Local { names, values, .. } = declaration else {
+        return None;
+    };
+    let ([name], [expr]) = (names.as_slice(), values.exprs.as_slice()) else {
+        return None;
+    };
+    let (initializer, lhs, _) = nil_comparison(expr)?;
+    let ast::Expr::Name { .. } = direct_builtin(unit, lhs, b"next")? else {
+        return None;
+    };
+    let binding = unit.use_at(*result)?.binding?;
+    let resolved = unit.resolution().bindings.get(binding)?;
+    (!name.const_binding && resolved.span == name.name.span).then_some(NextSnapshot {
+        initializer,
+        result: *result,
+        binding,
+    })
+}
+
 /// Both arms may only store numbers in existing number locals. The normal
 /// assignment planner and seal check the target binding and operand classes.
 fn check_two_arm_statements(
@@ -6134,6 +6869,10 @@ pub(super) fn seal_branch_structure(unit: &Unit<'_>) -> Result<(), PlanError> {
 }
 
 fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
+    ast_expr_shape_at(expr, out, false);
+}
+
+fn ast_expr_shape_at(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>, call_statement: bool) {
     if let Some((spans, args)) = unpack::syntax(expr) {
         out.push((NodeKind::ExprUnpack, expr.span()));
         unpack::ledger(spans, out);
@@ -6146,7 +6885,11 @@ fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
         out.push((NodeKind::ExprPackTable, expr.span()));
         pack::ledger(spans, out);
         for arg in args {
-            ast_expr_shape(arg, out);
+            if let Some(kind) = pack::literal_shape(arg) {
+                out.push((kind, arg.span()));
+            } else {
+                ast_expr_shape(arg, out);
+            }
         }
         return;
     }
@@ -6201,6 +6944,16 @@ fn ast_expr_shape(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>) {
                 },
             ] = steps.as_slice()
             {
+                // Re-derive the signed sentinel from the source, binding its
+                // full span and numeric bits to this call statement's ledger.
+                if call_statement
+                    && matches!(base.as_ref(), ast::Expr::Name { name, .. } if name.bytes == b"collectgarbage")
+                    && let Some(data) = restart_minus_one(&list.exprs)
+                {
+                    ast_expr_shape(&list.exprs[0], out);
+                    out.push((NodeKind::ExprNumber((-1.0_f64).to_bits()), data));
+                    return;
+                }
                 for (index, arg) in list.exprs.iter().enumerate() {
                     if index == 1
                         && matches!(base.as_ref(), ast::Expr::Name { name, .. } if name.bytes == b"rawget")
@@ -6344,14 +7097,30 @@ fn plan_block_shape(
                 limit,
                 step,
                 body,
+                ipairs,
                 ..
             } => {
-                for expr in [start, limit].into_iter().chain(step) {
-                    plan_expr_shape(expr, draft, out)?;
+                if let Some(ipairs) = ipairs {
+                    out.push((NodeKind::ForIndex, draft.bindings[*binding].decl_span));
+                    out.push((
+                        NodeKind::ForIndex,
+                        draft.bindings[ipairs.value_binding].decl_span,
+                    ));
+                    out.push((NodeKind::ExprCall, ipairs.iterator_span));
+                    out.push((NodeKind::ExprName, ipairs.callee_span));
+                    out.push((NodeKind::ExprName, ipairs.receiver_span));
+                } else {
+                    for expr in [start, limit].into_iter().chain(step) {
+                        plan_expr_shape(expr, draft, out)?;
+                    }
+                    out.push((NodeKind::ForIndex, draft.bindings[*binding].decl_span));
                 }
-                out.push((NodeKind::ForIndex, draft.bindings[*binding].decl_span));
                 plan_block_shape(body, draft, out)?;
                 out.push((NodeKind::BlockEnd, stmt.span()));
+            }
+            PlanStmt::PairsSum { span, traversal } => {
+                traversal.source.ledger(out);
+                out.push((NodeKind::BlockEnd, *span));
             }
             PlanStmt::Skipped { .. } => {}
         }
@@ -6667,6 +7436,14 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
         | ExprPlan::TableLength { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Number)),
         ExprPlan::String { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::String)),
         ExprPlan::Bool { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Bool)),
+        ExprPlan::NextIsEmpty { site, .. }
+            if sites.get(*site as usize).is_some_and(|site| {
+                site.origin == SiteOrigin::LocalNilComparison
+                    && site.decision.op() == BuiltinOp::NextIsEmpty
+            }) =>
+        {
+            Some(BindingKindPlan::ScalarLocal(ScalarClass::Bool))
+        }
         ExprPlan::Nil { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Nil)),
         ExprPlan::Unpack { result, .. } => Some(result.binding_kind()),
         ExprPlan::UserdataLocal { .. }
@@ -6676,7 +7453,8 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
         | ExprPlan::NumericLt { .. }
         | ExprPlan::StringLength { .. }
         | ExprPlan::NextIsEmpty { .. }
-        | ExprPlan::WeakValueEntryCheck(_) => None,
+        | ExprPlan::WeakValueEntryCheck(_)
+        | ExprPlan::RootedWeakLookup { .. } => None,
     }
 }
 
@@ -6694,6 +7472,7 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
         ExprPlan::NumericLt { .. } => "local initializer is a numeric comparison",
         ExprPlan::StringLength { .. } => STRING_LENGTH_POSITION,
         ExprPlan::WeakValueEntryCheck(_) => weak_value_entry::POSITION,
+        ExprPlan::RootedWeakLookup { .. } => "rooted weak lookup is not a local initializer",
         ExprPlan::GlobalName { .. } => "local initializer is a global name",
         ExprPlan::UserdataLocal { .. } => "local initializer is a userdata handle",
         ExprPlan::UserdataNumberIndex { .. } => "local initializer is an index",
@@ -6717,19 +7496,18 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
     }
 }
 
-/// `ReturnScalar` transports several scalar classes. For a bare local,
-/// admission is narrower: a number or a string from a checked expression.
-/// The planner and `mark_block_calls` both use this rule.
-fn return_value_admitted(bindings: &[BindingPlan], value: &ExprPlan) -> bool {
-    match value {
-        ExprPlan::NextIsEmpty { .. } | ExprPlan::Call { .. } => true,
-        ExprPlan::Local { binding, .. } => matches!(
-            bindings.get(*binding).map(|binding| binding.kind),
-            Some(
-                BindingKindPlan::ScalarLocal(ScalarClass::Number)
-                    | BindingKindPlan::ProvenStringLocal
-            )
-        ),
+fn return_local_admitted(
+    unit: &Unit<'_>,
+    bindings: &[BindingPlan],
+    binding: BindingId,
+    span: ast::Span,
+) -> bool {
+    match bindings.get(binding).map(|binding| binding.kind) {
+        Some(
+            BindingKindPlan::ScalarLocal(ScalarClass::Number) | BindingKindPlan::ProvenStringLocal,
+        ) => true,
+        Some(BindingKindPlan::ScalarLocal(ScalarClass::Bool)) => next_snapshot(unit)
+            .is_some_and(|snapshot| snapshot.binding == binding && snapshot.result == span),
         _ => false,
     }
 }
@@ -6770,7 +7548,9 @@ fn declare_walk(
             PlanStmt::UnpackLocals { positions, .. } => {
                 for &(binding, result) in positions.as_slice() {
                     let declaration = draft.bindings.get(out.len());
-                    if matches!(positions, unpack::Fixed::Triple(_)) && binding != out.len() {
+                    if matches!(positions, unpack::Fixed::Triple(_) | unpack::Fixed::Quad(_))
+                        && binding != out.len()
+                    {
                         return Err(error(
                             draft.unit,
                             Phase::Validate,
@@ -6808,7 +7588,13 @@ fn declare_walk(
                 }
             }
             PlanStmt::While { body, .. } => declare_walk(body, draft, out)?,
-            PlanStmt::NumericFor { binding, body, .. } => {
+            PlanStmt::PairsSum { traversal, .. } => out.extend(traversal.variables()),
+            PlanStmt::NumericFor {
+                binding,
+                body,
+                ipairs,
+                ..
+            } => {
                 let is_index = draft.bindings.get(*binding).is_some_and(|binding| {
                     binding.kind == BindingKindPlan::ScalarLocal(ScalarClass::Number)
                         && draft.unit.resolution().bindings[binding.id].kind
@@ -6823,6 +7609,23 @@ fn declare_walk(
                     ));
                 }
                 out.push(*binding);
+                if let Some(ipairs) = ipairs {
+                    let value = ipairs.value_binding;
+                    let is_value = draft.bindings.get(value).is_some_and(|binding| {
+                        binding.kind == BindingKindPlan::ScalarLocal(ScalarClass::Number)
+                            && draft.unit.resolution().bindings[binding.id].kind
+                                == resolve::BindingKind::ForIndex
+                    });
+                    if !is_value {
+                        return Err(error(
+                            draft.unit,
+                            Phase::Validate,
+                            stmt.span(),
+                            PlanErrorKind::LocalDeclarationMismatch { binding: value },
+                        ));
+                    }
+                    out.push(value);
+                }
                 declare_walk(body, draft, out)?;
             }
             _ => {}
@@ -6955,6 +7758,9 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
                 shape: weak_value_entry::POSITION,
             },
         )),
+        ExprPlan::RootedWeakLookup { .. } => {
+            weak_lookup_rooted_delete::certify_read(unit, draft, expr)
+        }
         ExprPlan::ReadNumber { span, .. } => Err(error(
             unit,
             Phase::Validate,
@@ -7521,6 +8327,26 @@ fn literal_mode(args: &[ExprPlan]) -> Option<&str> {
     }
 }
 
+/// Recognize exactly a decoded `restart` option with a single negated integer
+/// token `1`. No parenthesized expression, other radix or equivalent numeric
+/// value is folded into this source exception.
+fn restart_minus_one(args: &[ast::Expr]) -> Option<ast::Span> {
+    let [
+        ast::Expr::String { bytes, .. },
+        ast::Expr::Unary {
+            span,
+            op: ast::UnOp::Neg,
+            expr,
+        },
+    ] = args
+    else {
+        return None;
+    };
+    (bytes == b"restart"
+        && matches!(expr.as_ref(), ast::Expr::Number { raw, kind: ast::NumberKind::Integer, .. } if raw == "1"))
+    .then_some(*span)
+}
+
 /// The table positions one admitted builtin call guards, in the order the host
 /// inspects them, paired with the operand each one reads.
 ///
@@ -7799,7 +8625,12 @@ fn validate_block_exprs(
                 }
                 match target {
                     TargetPlan::Name { .. } => {}
-                    TargetPlan::Field { table, .. } => validate_expr(unit, draft, table)?,
+                    TargetPlan::Field { table, name, .. } => {
+                        validate_expr(unit, draft, table)?;
+                        if let ExprPlan::RootedWeakLookup { .. } = table.as_ref() {
+                            weak_lookup_rooted_delete::certify_write(unit, name, value)?;
+                        }
+                    }
                     TargetPlan::Index { table, key, .. } => {
                         // The same two class rules the planning walk applies,
                         // re-derived from the draft and reported at the same
@@ -7977,11 +8808,18 @@ fn validate_block_exprs(
                 validate_expr(unit, draft, cond)?;
                 validate_block_exprs(unit, draft, body, ordinary_chunk)?;
             }
-            PlanStmt::NumericFor { limit, body, .. } => {
-                validate_expr(unit, draft, limit)?;
+            PlanStmt::NumericFor {
+                limit,
+                body,
+                ipairs,
+                ..
+            } => {
+                if ipairs.is_none() {
+                    validate_expr(unit, draft, limit)?;
+                }
                 validate_block_exprs(unit, draft, body, ordinary_chunk)?;
             }
-            PlanStmt::Skipped { .. } => {}
+            PlanStmt::PairsSum { .. } | PlanStmt::Skipped { .. } => {}
         }
     }
     Ok(())
@@ -8196,7 +9034,7 @@ fn scan_rawget_block(
                     scan_rawget_block(unit, draft, body, conditional, None, held, holds)?;
                 }
             }
-            PlanStmt::Call { .. } | PlanStmt::Skipped { .. } => {}
+            PlanStmt::Call { .. } | PlanStmt::PairsSum { .. } | PlanStmt::Skipped { .. } => {}
         }
     }
     Ok(())
@@ -8284,7 +9122,8 @@ fn validate_site_references(
             | ExprPlan::UserdataNumberIndex { .. }
             | ExprPlan::ReadNumber { .. }
             | ExprPlan::ReadNamedNumber { .. }
-            | ExprPlan::WeakValueEntryCheck(_) => Ok(()),
+            | ExprPlan::WeakValueEntryCheck(_)
+            | ExprPlan::RootedWeakLookup { .. } => Ok(()),
         }
     }
     fn walk(
@@ -8331,7 +9170,7 @@ fn validate_site_references(
                     visit(unit, draft, limit, counts)?;
                     walk(unit, draft, body, counts)?;
                 }
-                PlanStmt::Skipped { .. } => {}
+                PlanStmt::PairsSum { .. } | PlanStmt::Skipped { .. } => {}
             }
         }
         Ok(())
@@ -8421,6 +9260,21 @@ fn validate_sites_and_calls(
     draft: &PlanDraft<'_>,
     callable: Option<&CallablePlan>,
 ) -> Result<(), PlanError> {
+    if let Some(call) = draft
+        .calls
+        .iter()
+        .find(|call| call.origin == HostOrigin::RootedWeakLookupRead)
+        && !weak_lookup_rooted_delete::profile_admits(profile)
+    {
+        return Err(error(
+            unit,
+            Phase::Validate,
+            call.span,
+            PlanErrorKind::UnsupportedTarget {
+                shape: "unproven rooted weak lookup",
+            },
+        ));
+    }
     for (index, call) in draft.calls.iter().enumerate() {
         if call.id != u32::try_from(index).unwrap_or(u32::MAX) {
             return Err(error(
@@ -8503,9 +9357,13 @@ fn validate_sites_and_calls(
                 call.span,
                 diagnostic_position(unit, call.span),
             )?),
-            HostOrigin::PendingTableRead | HostOrigin::WeakValueEntryRead => Some(
-                pending_table_argument::read_target(unit, call.span, Phase::Validate)?,
-            ),
+            HostOrigin::PendingTableRead
+            | HostOrigin::WeakValueEntryRead
+            | HostOrigin::RootedWeakLookupRead => Some(pending_table_argument::read_target(
+                unit,
+                call.span,
+                Phase::Validate,
+            )?),
             HostOrigin::PendingTableConsume => Some(validate_target(
                 catalog,
                 profile,
@@ -8518,6 +9376,8 @@ fn validate_sites_and_calls(
             | HostOrigin::ClosureQualification
             | HostOrigin::SharedUpvalueQualification
             | HostOrigin::TableFieldCallable
+            | HostOrigin::TableLengthCallback
+            | HostOrigin::TableIteration
             | HostOrigin::NestedTableFieldChain
             | HostOrigin::DetachedInnerCapture
             | HostOrigin::MutableNumberUpvalue
@@ -8544,6 +9404,12 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TableFieldCallable(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TableIteration(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TableLength(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
@@ -8867,6 +9733,7 @@ fn validate_sites_and_calls(
                 BuiltinOp::CollectGarbageCollect
                 | BuiltinOp::CollectGarbageCount
                 | BuiltinOp::CollectGarbageStep
+                | BuiltinOp::CollectGarbageIsRunning
                 | BuiltinOp::RawLen
                 | BuiltinOp::NextIsEmpty => 1,
             }
@@ -8898,11 +9765,16 @@ fn validate_sites_and_calls(
         }
         let operands_match = if gc_option_site {
             match site.args.as_slice() {
-                [ExprPlan::String { .. }]
-                | [
-                    ExprPlan::String { .. },
-                    ExprPlan::Number { .. } | ExprPlan::Nil { .. },
-                ] => true,
+                [ExprPlan::String { .. }] | [ExprPlan::String { .. }, ExprPlan::Nil { .. }] => true,
+                [
+                    ExprPlan::String { value: mode, .. },
+                    ExprPlan::Number { value, .. },
+                ] => {
+                    *value >= 0.0
+                        || (*value == -1.0
+                            && mode == "restart"
+                            && site.origin == SiteOrigin::CallStatement)
+                }
                 [ExprPlan::String { .. }, ExprPlan::String { span, value }] => {
                     if super::host_owner::parse_gc_numeric_string(value).is_none() {
                         return Err(error(
@@ -9295,6 +10167,36 @@ fn mark_block_calls(
                     SiteOrigin::LocalInitializer,
                 )?;
             }
+            PlanStmt::Local {
+                binding,
+                value:
+                    ExprPlan::NextIsEmpty {
+                        span,
+                        call_span,
+                        site,
+                        ..
+                    },
+                ..
+            } => {
+                if !next_snapshot(unit).is_some_and(|snapshot| {
+                    snapshot.initializer == *span && snapshot.binding == *binding
+                }) {
+                    return Err(error(
+                        unit,
+                        Phase::Validate,
+                        *span,
+                        PlanErrorKind::LocalDeclarationMismatch { binding: *binding },
+                    ));
+                }
+                mark_source_call(
+                    unit,
+                    draft,
+                    next,
+                    *site,
+                    *call_span,
+                    SiteOrigin::LocalNilComparison,
+                )?;
+            }
             // A scalar initializer installs a guest value with no host call, so
             // it marks nothing and consumes no call ordinal. An addition is
             // native Core IR too: its operands are constants or slot reads and
@@ -9325,6 +10227,20 @@ fn mark_block_calls(
                         *alloc,
                         HostOrigin::Compiler(CompilerOp::NewTable),
                         *span,
+                    )?;
+                }
+                if let TargetPlan::Field { table, .. } = target
+                    && let ExprPlan::RootedWeakLookup {
+                        call, call_span, ..
+                    } = table.as_ref()
+                {
+                    mark_call(
+                        unit,
+                        draft,
+                        next,
+                        *call,
+                        HostOrigin::RootedWeakLookupRead,
+                        *call_span,
                     )?;
                 }
                 mark_call(
@@ -9405,7 +10321,7 @@ fn mark_block_calls(
                     // `ReturnScalar` also answers a string, boolean or null,
                     // and the operand's schema is `Unknown`.
                     ExprPlan::Local { binding, .. } => {
-                        if !return_value_admitted(&draft.bindings, value) {
+                        if !return_local_admitted(unit, &draft.bindings, *binding, value.span()) {
                             let class = match draft.bindings.get(*binding) {
                                 Some(local) => format!("{:?}", local.kind),
                                 None => format!("out-of-range binding {binding}"),
@@ -9489,12 +10405,39 @@ fn mark_block_calls(
                 }
             }
             PlanStmt::While { body, .. } => mark_block_calls(unit, draft, body, next)?,
-            PlanStmt::NumericFor { limit, body, .. } => {
+            PlanStmt::NumericFor {
+                limit,
+                body,
+                ipairs,
+                ..
+            } => {
+                if let Some(ipairs) = ipairs {
+                    mark_call(
+                        unit,
+                        draft,
+                        next,
+                        ipairs.read_call,
+                        HostOrigin::Compiler(CompilerOp::ReadNumber),
+                        ipairs.iterator_span,
+                    )?;
+                }
                 if let ExprPlan::Call { span, site } = limit {
                     mark_source_call(unit, draft, next, *site, *span, SiteOrigin::ForLimit)?;
                 }
                 // Visit the body once, independently of the runtime trip count.
                 mark_block_calls(unit, draft, body, next)?;
+            }
+            PlanStmt::PairsSum { traversal, .. } => {
+                for &call in &traversal.calls {
+                    mark_call(
+                        unit,
+                        draft,
+                        next,
+                        call,
+                        HostOrigin::Compiler(CompilerOp::ReadNumber),
+                        traversal.source.iterator_span,
+                    )?;
+                }
             }
             PlanStmt::Local {
                 value:
@@ -9606,6 +10549,123 @@ fn terminal_return_token<'a>(unit: &'a Unit<'_>, return_span: ast::Span) -> Opti
     })
 }
 
+/// Only the first step of a fresh, empty Strict chunk is qualified at this
+/// amount. The single statement excludes earlier GC work, roots, and any
+/// lexical `_ENV` declaration. Check the builtin binding even though the
+/// shape leaves no place for a shadowing declaration.
+fn terminal_large_step(unit: &Unit<'_>, call_span: ast::Span) -> bool {
+    let [ast::Stmt::Return { values, .. }] = unit.chunk().body.stmts.as_slice() else {
+        return false;
+    };
+    let [ast::Expr::SuffixChain { span, base, steps }] = values.exprs.as_slice() else {
+        return false;
+    };
+    let ast::Expr::Name { span: callee, name } = base.as_ref() else {
+        return false;
+    };
+    let [
+        ast::Suffix::Call {
+            args: ast::Args::List(args),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
+    else {
+        return false;
+    };
+    matches!(
+        args.exprs.as_slice(),
+        [ast::Expr::String { bytes, .. }, ast::Expr::Number { raw, kind: ast::NumberKind::Integer, .. }]
+            if bytes == b"step" && raw == "1024"
+    ) && *span == call_span
+        && name.is("collectgarbage")
+        && unit
+            .use_at(*callee)
+            .is_some_and(|use_site| use_site.binding.is_none())
+}
+
+/// Scheduler setters share an emission carrier with setmetatable and other
+/// GC options. Returning the carrier is allowed only for this exact root
+/// chunk shape, not for other uses of the operation or import.
+fn pacing_setter_admits_origin(unit: &Unit<'_>, site: &SitePlan, origin: SiteOrigin) -> bool {
+    let op = site.decision.op();
+    if origin != SiteOrigin::ReturnValue || op != BuiltinOp::SetMetatable {
+        return false;
+    }
+    let Some((ast::Stmt::Return { values, .. }, prefix)) = unit.chunk().body.stmts.split_last()
+    else {
+        return false;
+    };
+    let [call] = values.exprs.as_slice() else {
+        return false;
+    };
+    let Some((callee, mode, data)) = decimal_pacing_setter(unit, call) else {
+        return false;
+    };
+    if call.span() != site.span
+        || callee != site.callee_span
+        || literal_mode(&site.args).map(str::as_bytes) != Some(mode)
+        || !matches!(site.args.as_slice(), [_, ExprPlan::Number { value, .. }]
+            if value.to_bits() == f64::from(data).to_bits())
+    {
+        return false;
+    }
+    match prefix {
+        [] => true,
+        [ast::Stmt::Call { call, .. }] => {
+            decimal_pacing_setter(unit, call).is_some_and(|(_, prefix_mode, _)| prefix_mode == mode)
+        }
+        _ => false,
+    }
+}
+
+fn decimal_pacing_setter<'a>(
+    unit: &Unit<'_>,
+    expr: &'a ast::Expr,
+) -> Option<(ast::Span, &'a [u8], i32)> {
+    let ast::Expr::SuffixChain { base, steps, .. } = expr else {
+        return None;
+    };
+    let ast::Expr::Name { span, name } = base.as_ref() else {
+        return None;
+    };
+    if !name.is("collectgarbage")
+        || !unit
+            .use_at(*span)
+            .is_some_and(|site| site.binding.is_none())
+    {
+        return None;
+    }
+    let [
+        ast::Suffix::Call {
+            args: ast::Args::List(list),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    let [
+        ast::Expr::String { bytes, .. },
+        ast::Expr::Number {
+            raw,
+            kind: ast::NumberKind::Integer,
+            ..
+        },
+    ] = list.exprs.as_slice()
+    else {
+        return None;
+    };
+    if !matches!(bytes.as_slice(), b"setpause" | b"setstepmul")
+        || !raw.bytes().all(|byte| byte.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    Some((*span, bytes, raw.parse().ok()?))
+}
+
 fn mark_source_call(
     unit: &Unit<'_>,
     draft: &PlanDraft<'_>,
@@ -9615,7 +10675,13 @@ fn mark_source_call(
     origin: SiteOrigin,
 ) -> Result<(), PlanError> {
     let site = &draft.sites[id as usize]; // checked by validate_site_references
-    if site.origin != origin || site.span != span || !site.decision.op().admits_origin(origin) {
+    let op = site.decision.op();
+    let admitted = op.admits_origin(origin)
+        || origin == SiteOrigin::ReturnValue
+            && op == BuiltinOp::CollectGarbageStep
+            && terminal_large_step(unit, span)
+        || pacing_setter_admits_origin(unit, site, origin);
+    if site.origin != origin || site.span != span || !admitted {
         return Err(error(
             unit,
             Phase::Validate,
@@ -9691,6 +10757,7 @@ fn count_budget(
                                     | CompilerOp::ReadNamedNumber
                                     | CompilerOp::PackTable
                             ) | HostOrigin::WeakValueEntryRead
+                                | HostOrigin::RootedWeakLookupRead
                         )
                     })
                     .count(),
@@ -9765,6 +10832,7 @@ fn count_blocks(block: &BlockPlan) -> u32 {
             PlanStmt::While { body, .. } | PlanStmt::NumericFor { body, .. } => {
                 1 + count_blocks(body)
             }
+            PlanStmt::PairsSum { .. } => 1,
             PlanStmt::Return {
                 value: ExprPlan::WeakValueEntryCheck(_),
                 ..
@@ -9807,11 +10875,18 @@ fn count_instructions(block: &BlockPlan, sites: &[SitePlan]) -> u32 {
                     .sum::<u32>()
             }
             PlanStmt::While { body, .. } => 1 + count_instructions(body, sites),
-            PlanStmt::NumericFor { limit, body, .. } => {
+            PlanStmt::NumericFor {
+                limit,
+                body,
+                ipairs,
+                ..
+            } => {
                 NUMERIC_FOR_INSTRUCTIONS
                     + u32::from(matches!(limit, ExprPlan::Call { .. }))
+                    + u32::from(ipairs.is_some())
                     + count_instructions(body, sites)
             }
+            PlanStmt::PairsSum { traversal, .. } => traversal.calls.len() as u32,
             PlanStmt::Skipped { .. } => 0,
         })
         .sum()
@@ -10121,16 +11196,24 @@ fn seal_draft(
         }
     }
     check_caps(unit, &draft)?;
-    if let Some(PlanStmt::Return {
-        value: ExprPlan::WeakValueEntryCheck(plan),
-        ..
-    }) = draft.chunk.stmts.last()
-    {
+    let rooted_read = draft
+        .calls
+        .iter()
+        .find(|call| call.origin == HostOrigin::RootedWeakLookupRead)
+        .map(|call| call.span);
+    let weak_read = match draft.chunk.stmts.last() {
+        Some(PlanStmt::Return {
+            value: ExprPlan::WeakValueEntryCheck(plan),
+            ..
+        }) => Some(plan.weak.call_span),
+        _ => None,
+    };
+    if let Some(span) = rooted_read.or(weak_read) {
         let private_catalog = super::host_owner::pending_table_catalog().map_err(|_| {
             error(
                 unit,
                 Phase::Validate,
-                plan.weak.call_span,
+                span,
                 PlanErrorKind::MissingCatalogEntry {
                     name: pending_table_argument::PENDING_READ_HOST.to_string(),
                 },
