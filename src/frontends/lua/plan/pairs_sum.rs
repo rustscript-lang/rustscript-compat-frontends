@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use super::{
-    BindingId, HostCallId, NodeKind, Unit, ast, empty_iteration_metatable, number_read, resolve,
-    stmt_span,
+    BindingId, HostCallId, NodeKind, Unit, ast, empty_iteration_collection,
+    empty_iteration_metatable, number_read, resolve, stmt_span,
 };
 
 const MAX_KEY: i32 = 32;
@@ -204,7 +204,8 @@ pub(super) fn prove(unit: &Unit<'_>, stmt: &ast::Stmt) -> Option<Source> {
         .position(|stmt| stmt_span(stmt) == *span)?;
     let prefix = &statements[..index];
     let attachment = empty_iteration_metatable(unit, prefix, *span, table);
-    let keys = prefix_keys(unit, prefix, table, accumulator, attachment)?;
+    let collection = empty_iteration_collection(unit, prefix, table, attachment);
+    let keys = prefix_keys(unit, prefix, table, accumulator, attachment, collection)?;
     Some(Source {
         table,
         accumulator,
@@ -227,6 +228,7 @@ fn prefix_keys(
     table: BindingId,
     accumulator: BindingId,
     attachment: Option<(usize, BindingId)>,
+    collection: Option<usize>,
 ) -> Option<Vec<i32>> {
     let mut slots = None;
     let mut initial = None;
@@ -302,6 +304,7 @@ fn prefix_keys(
             ast::Stmt::Call { .. } if attachment.is_some_and(|(attach, _)| index == attach) => {
                 slots.as_ref()?;
             }
+            ast::Stmt::Call { .. } if collection == Some(index) => {}
             _ => return None,
         }
     }

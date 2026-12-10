@@ -5956,9 +5956,43 @@ fn fresh_empty_iteration_local(unit: &Unit<'_>, stmt: &ast::Stmt) -> Option<Bind
     resolved_declaration(unit, &name.name, resolve::BindingKind::Local)
 }
 
+/// The one extra effect that preserves the closed iteration proof: a full
+/// collection after the attachment and all writes, with both original table
+/// bindings still in scope. The ordinary collection site builds their root
+/// packet; Validate independently checks that site's complete visible roots.
+fn empty_iteration_collection(
+    unit: &Unit<'_>,
+    prefix: &[ast::Stmt],
+    receiver: BindingId,
+    attachment: Option<(usize, BindingId)>,
+) -> Option<usize> {
+    let (attach, meta) = attachment?;
+    let (index, ast::Stmt::Call { call, .. }) = prefix
+        .iter()
+        .enumerate()
+        .rfind(|(_, stmt)| !matches!(stmt, ast::Stmt::Empty { .. }))?
+    else {
+        return None;
+    };
+    if index <= attach
+        || !matches!(direct_single_builtin_argument(unit, call, b"collectgarbage"),
+            Some(ast::Expr::String { bytes, .. }) if bytes == b"collect")
+    {
+        return None;
+    }
+    let at = call.span().start;
+    [receiver, meta]
+        .into_iter()
+        .all(|id| {
+            let binding = &unit.resolution().bindings[id];
+            binding.function_id == 0 && binding.visible_from <= at && at < binding.visible_to
+        })
+        .then_some(index)
+}
+
 // In the attachment slice, unrelated prefix statements may only introduce
-// numeric locals or the proven empty metatable. In particular, indirect
-// effects like collection may not mention the receiver at all.
+// numeric locals or the proven empty metatable, apart from the separately
+// proved final collection. Indirect effects may not mention the receiver.
 fn allowed_empty_iteration_prefix(unit: &Unit<'_>, stmt: &ast::Stmt, meta: BindingId) -> bool {
     if matches!(stmt, ast::Stmt::Empty { .. })
         || fresh_empty_iteration_local(unit, stmt) == Some(meta)
@@ -6097,6 +6131,7 @@ fn prove_ipairs_source(
 
     let prefix = &statements[..loop_index];
     let attachment = empty_iteration_metatable(unit, prefix, loop_span, receiver_binding);
+    let collection = empty_iteration_collection(unit, prefix, receiver_binding, attachment);
     if let Some((_, meta)) = attachment
         && !prefix[..table_decl_index]
             .iter()
@@ -6105,7 +6140,7 @@ fn prove_ipairs_source(
         return None;
     }
     for (index, stmt) in prefix.iter().enumerate().skip(table_decl_index + 1) {
-        if attachment.is_some_and(|(attach, _)| index == attach) {
+        if attachment.is_some_and(|(attach, _)| index == attach) || collection == Some(index) {
             continue;
         }
         let span = stmt_span(stmt);
@@ -6735,48 +6770,48 @@ struct NextSnapshot {
     binding: BindingId,
 }
 
+fn direct_single_builtin_argument<'a>(
+    unit: &Unit<'_>,
+    expr: &'a ast::Expr,
+    spelling: &[u8],
+) -> Option<&'a ast::Expr> {
+    let ast::Expr::SuffixChain { base, steps, .. } = expr else {
+        return None;
+    };
+    let ast::Expr::Name { name, span } = base.as_ref() else {
+        return None;
+    };
+    let [
+        ast::Suffix::Call {
+            args: ast::Args::List(args),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    let [arg] = args.exprs.as_slice() else {
+        return None;
+    };
+    let resolved = unit.use_at(*span)?;
+    let env_visible = unit.resolution().bindings.iter().any(|binding| {
+        binding.function_id == 0
+            && binding.name == b"_ENV"
+            && binding.visible_from <= span.start
+            && span.start < binding.visible_to
+    });
+    (name.bytes == spelling
+        && resolved.binding.is_none()
+        && resolved.function_id == 0
+        && !env_visible)
+        .then_some(arg)
+}
+
 /// Recognize one ordinary snapshot, optionally followed by a full collection,
 /// and a direct return of that exact local. The seal also runs this against the
 /// resolved source: a Boolean class alone cannot authorize the new return.
 fn next_snapshot(unit: &Unit<'_>) -> Option<NextSnapshot> {
-    fn direct_builtin<'a>(
-        unit: &Unit<'_>,
-        expr: &'a ast::Expr,
-        spelling: &[u8],
-    ) -> Option<&'a ast::Expr> {
-        let ast::Expr::SuffixChain { base, steps, .. } = expr else {
-            return None;
-        };
-        let ast::Expr::Name { name, span } = base.as_ref() else {
-            return None;
-        };
-        let [
-            ast::Suffix::Call {
-                args: ast::Args::List(args),
-                nav: false,
-                ..
-            },
-        ] = steps.as_slice()
-        else {
-            return None;
-        };
-        let [arg] = args.exprs.as_slice() else {
-            return None;
-        };
-        let resolved = unit.use_at(*span)?;
-        let env_visible = unit.resolution().bindings.iter().any(|binding| {
-            binding.function_id == 0
-                && binding.name == b"_ENV"
-                && binding.visible_from <= span.start
-                && span.start < binding.visible_to
-        });
-        (name.bytes == spelling
-            && resolved.binding.is_none()
-            && resolved.function_id == 0
-            && !env_visible)
-            .then_some(arg)
-    }
-
     let (ast::Stmt::Return { values, .. }, prefix) = unit.chunk().body.stmts.split_last()? else {
         return None;
     };
@@ -6785,7 +6820,9 @@ fn next_snapshot(unit: &Unit<'_>) -> Option<NextSnapshot> {
     };
     let (mut declaration, earlier) = prefix.split_last()?;
     if let ast::Stmt::Call { call, .. } = declaration {
-        let ast::Expr::String { bytes, .. } = direct_builtin(unit, call, b"collectgarbage")? else {
+        let ast::Expr::String { bytes, .. } =
+            direct_single_builtin_argument(unit, call, b"collectgarbage")?
+        else {
             return None;
         };
         if bytes != b"collect" {
@@ -6800,7 +6837,7 @@ fn next_snapshot(unit: &Unit<'_>) -> Option<NextSnapshot> {
         return None;
     };
     let (initializer, lhs, _) = nil_comparison(expr)?;
-    let ast::Expr::Name { .. } = direct_builtin(unit, lhs, b"next")? else {
+    let ast::Expr::Name { .. } = direct_single_builtin_argument(unit, lhs, b"next")? else {
         return None;
     };
     let binding = unit.use_at(*result)?.binding?;

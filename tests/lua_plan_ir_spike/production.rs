@@ -123,6 +123,135 @@ fn check_empty_metatable_iteration(iterator: &str, cases: [(&str, f64); 2]) {
 }
 
 #[test]
+fn strict_empty_metatable_iteration_reads_after_one_full_collection() {
+    use crate::heap::{self, GuestClass, LuaHeap};
+    use vm::{HostFunctionRegistry, OpCode, Value, Vm, VmYieldReason};
+
+    for (fixture, expected) in [
+        ("pairs-empty-meta-after-collect", 32.0),
+        ("ipairs-empty-meta-after-collect", 2.0),
+        ("pairs-empty-meta-refill-after-collect", 44.0),
+        ("ipairs-empty-meta-refill-after-collect", 21.0),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("tests/fixtures/luajit/{fixture}.lua"));
+        let program =
+            vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+                .unwrap_or_else(|err| panic!("{fixture}: {err}"))
+                .program;
+        let attach = super::import_index(&program, "lua_internal::set_metatable");
+        let collect = super::import_index(&program, "lua_internal::collect");
+        let read = super::import_index(&program, "lua_internal::read_number");
+        let calls = super::decode_vmbc(&program.code)
+            .into_iter()
+            .filter_map(|(ip, opcode, operands)| {
+                (opcode == OpCode::Call).then(|| (ip, super::call_import(&operands)))
+            })
+            .filter(|(_, import)| [attach, collect, read].contains(import))
+            .collect::<Vec<_>>();
+        let [
+            (_, attach_import),
+            (collect_ip, collect_import),
+            (read_ip, read_import),
+            later @ ..,
+        ] = calls.as_slice()
+        else {
+            panic!("missing attach, collect, or read: {fixture}");
+        };
+        assert_eq!(
+            [*attach_import, *collect_import, *read_import],
+            [attach, collect, read]
+        );
+        assert!(later.iter().all(|(_, import)| *import == read));
+
+        let mut guest = Vm::new(program);
+        let mut registry = HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut guest).unwrap();
+        crate::host_owner::install(&mut guest, crate::host_owner::Collection::Enabled).unwrap();
+        guest.set_fuel_check_interval(1).unwrap();
+        let run_to = |guest: &mut Vm, target| {
+            for _ in 0..256 {
+                guest.set_fuel(1);
+                assert_eq!(guest.run().unwrap(), VmStatus::Yielded, "{fixture}");
+                assert_eq!(guest.last_yield_reason(), Some(VmYieldReason::Fuel));
+                if guest.ip() == target {
+                    return;
+                }
+            }
+            panic!("{fixture}: did not reach {target}");
+        };
+        run_to(&mut guest, *collect_ip);
+        let (owner, meta) = {
+            let [Value::Array(packet)] = guest.stack() else {
+                panic!("expected one roots packet");
+            };
+            let [owner, meta] = packet.as_slice() else {
+                panic!("expected two table roots");
+            };
+            let (owner, meta) = (owner.clone(), meta.clone());
+            let mut host = guest.host_context();
+            assert_eq!(heap::stats(&mut host).unwrap().collections, 0);
+            let heap = host.scope_state::<LuaHeap>().unwrap();
+            let (GuestClass::Table(owner), GuestClass::Table(meta)) =
+                (heap.guest_class(&owner), heap.guest_class(&meta))
+            else {
+                panic!("expected issued table roots");
+            };
+            assert_ne!(owner, meta);
+            assert_eq!(heap.metatable(owner).unwrap(), Some(meta));
+            (owner, meta)
+        };
+        run_to(&mut guest, *read_ip);
+        {
+            let [.., receiver, Value::Float(1.0)] = guest.stack() else {
+                panic!(
+                    "{fixture}: expected first read arguments, got {:?}",
+                    guest.stack()
+                );
+            };
+            let receiver = receiver.clone();
+            let mut host = guest.host_context();
+            let stats = heap::stats(&mut host).unwrap();
+            assert_eq!(stats.collections, 1);
+            assert!(!heap::saved_sweep_tail(&mut host).unwrap());
+            let heap = host.scope_state::<LuaHeap>().unwrap();
+            assert!(
+                matches!(heap.guest_class(&receiver), GuestClass::Table(found) if found == owner)
+            );
+            assert_eq!(heap.metatable(owner).unwrap(), Some(meta));
+            for name in ["__mode", "__pairs", "__ipairs", "__index"] {
+                assert_eq!(heap.named_value(meta, name).unwrap(), Value::Null);
+            }
+        }
+        guest.clear_fuel();
+        assert_eq!(guest.run().unwrap(), VmStatus::Halted);
+        assert_eq!(guest.stack(), &[Value::Float(expected)], "{fixture}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn strict_empty_metatable_iteration_after_collect_is_refused_in_fixed_bundles() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/luajit");
+    let module = fixtures.join("strict-fixed-module/module.lua");
+    for iterator in ["pairs", "ipairs"] {
+        let main = fixtures.join(format!("{iterator}-empty-meta-after-collect.lua"));
+        let result =
+            super::fixed_module::read_and_seal_bundle(&main, "pd_fixed_bundle_fixture", &module);
+        let Err(error) = result else {
+            panic!("fixed module admitted {iterator}: {main:?}");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("expected direct unshadowed literal require"),
+            "{iterator}: {error}"
+        );
+    }
+}
+
+#[test]
 fn strict_iteration_rejects_unproved_empty_metatable_attachments() {
     for iterator in ["pairs", "ipairs"] {
         let loop_source = format!("for k, v in {iterator}(t) do sum = sum + v end");
@@ -130,7 +259,13 @@ fn strict_iteration_rejects_unproved_empty_metatable_attachments() {
             "local mt = {9}; setmetatable(t, mt)",
             "local mt = {}; setmetatable(t, mt); mt.__mode = 'v'",
             "local mt = {}; setmetatable(t, mt); setmetatable(t, nil)",
-            "local mt = {}; setmetatable(t, mt); collectgarbage('collect')",
+            "local mt = {}; setmetatable(t, mt); collectgarbage('collect'); t[1] = 8",
+            "local mt = {}; collectgarbage('collect'); setmetatable(t, mt)",
+            "local mt = {}; setmetatable(t, mt); collectgarbage('collect'); collectgarbage('collect')",
+            "local mt = {}; setmetatable(t, mt); collectgarbage('step')",
+            "local mt = {}; mt.__mode = 'v'; setmetatable(t, mt); collectgarbage('collect')",
+            "local mt = {9}; setmetatable(t, mt); collectgarbage('collect')",
+            "local mt = {}; setmetatable(t, mt); setmetatable(t, nil); collectgarbage('collect')",
             "setmetatable(t, t)",
             &format!("local mt = {{}}; mt.__{iterator} = true; setmetatable(t, mt)"),
         ] {
