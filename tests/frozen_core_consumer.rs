@@ -517,6 +517,68 @@ mod lua_cli {
         }
     }
 
+    #[test]
+    fn strict_file_runner_rawlen_counts_decoded_utf8_literal_bytes() {
+        for (name, source, stack) in [
+            ("utf8", r#"return rawlen("é")"#, "[Float(2.0)]"),
+            ("ascii", r#"return rawlen("abc")"#, "[Float(3.0)]"),
+            ("long-crlf", "return rawlen([[a\r\nb]])", "[Float(3.0)]"),
+            ("empty", r#"return rawlen("")"#, "[Float(0.0)]"),
+            ("escaped", r#"return rawlen("\xC3\xA9\0")"#, "[Float(3.0)]"),
+            (
+                "expired-env",
+                r#"do local _ENV = {} end; return rawlen("é")"#,
+                "[Float(2.0)]",
+            ),
+        ] {
+            let path = control_file(&format!("rawlen-literal-{name}.lua"), source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                stack,
+            );
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_rawlen_literal_preserves_terminal_builtin_boundary() {
+        for (name, source, reason) in [
+            (
+                "shadowed",
+                r#"local rawlen = 1; return rawlen("abc")"#,
+                "ShadowedBuiltin",
+            ),
+            (
+                "lexical-env",
+                r#"local _ENV = {}; return rawlen("abc")"#,
+                "rawlen argument shape",
+            ),
+            (
+                "statement",
+                r#"rawlen("abc"); return 7"#,
+                "rawlen argument shape",
+            ),
+            (
+                "for-limit",
+                r#"local n = 0; for i = 1, rawlen("abc") do n = n + 1 end; return n"#,
+                "numeric for rawlen bound requires an exact length of a fresh table local",
+            ),
+        ] {
+            let path = control_file(&format!("rawlen-boundary-{name}.lua"), source.as_bytes());
+            let result = run_cli(|command| {
+                command.arg(path);
+            });
+            assert_eq!(result.status.code(), Some(1), "{name}");
+            assert!(result.stdout.is_empty(), "{name}: {}", result.stdout);
+            assert!(
+                result.stderr.contains("Plan refusal") && result.stderr.contains(reason),
+                "{name}: {}",
+                result.stderr
+            );
+        }
+    }
+
     fn assert_custom_iteration(name: &str) {
         for suffix in ["custom", "custom-post-collect"] {
             let path = manifest_dir().join(format!("tests/fixtures/luajit/{name}-{suffix}.lua"));

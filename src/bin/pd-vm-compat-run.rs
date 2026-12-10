@@ -73,7 +73,6 @@ struct Execution<'a> {
     aot: bool,
     aot_dump: bool,
     aot_save: Option<&'a str>,
-    aot_load: Option<&'a str>,
     jit_dump: bool,
     jit_dump_no_code: bool,
     jit_hot_loop: Option<u32>,
@@ -124,7 +123,13 @@ impl<'a> Execution<'a> {
                 "--aot" => cfg.aot = true,
                 "--aot-dump" => cfg.aot_dump = true,
                 "--aot-save" => cfg.aot_save = Some(next()?),
-                "--aot-load" => cfg.aot_load = Some(next()?),
+                "--aot-load" => {
+                    next()?;
+                    // The pinned Core cannot safely reload persisted native code.
+                    return Err(io::Error::other(
+                        "--aot-load is not supported by this version of pd-vm-compat-run; run from source with --aot or without AOT",
+                    ));
+                }
                 "--jit-dump" | "--dump-jit" => cfg.jit_dump = true,
                 "--jit-dump-no-code" => cfg.jit_dump_no_code = true,
                 "--jit-hot-loop" => cfg.jit_hot_loop = Some(number(flag, next()?)?),
@@ -152,7 +157,7 @@ impl<'a> Execution<'a> {
                 _ => {}
             }
         }
-        let aot = cfg.aot || cfg.aot_dump || cfg.aot_save.is_some() || cfg.aot_load.is_some();
+        let aot = cfg.aot || cfg.aot_dump || cfg.aot_save.is_some();
         let error = if cfg.max_call_depth == Some(0) {
             "--max-call-depth must be greater than zero"
         } else if cfg.jit_dump_no_code && !cfg.jit_dump {
@@ -161,8 +166,6 @@ impl<'a> Execution<'a> {
             "--fuel and --epoch-deadline are mutually exclusive"
         } else if cfg.fuel.is_some() && cfg.epoch_interval.is_some() {
             "--fuel cannot be combined with --epoch-check-interval"
-        } else if cfg.aot && cfg.aot_load.is_some() {
-            "--aot and --aot-load are mutually exclusive"
         } else if cfg.debug && aot {
             "debug mode cannot be combined with aot runtime flags"
         } else if cfg.epoch_interval.is_some() && cfg.epoch_deadline.is_none() && !cfg.debug {
@@ -171,7 +174,7 @@ impl<'a> Execution<'a> {
             && (cfg.debug || aot || cfg.jit_dump || cfg.jit_hot_loop.is_some())
         {
             "record mode cannot be combined with debug/aot/jit/emit/disasm/view-record flags"
-        } else if cfg.source.is_none() && cfg.aot_load.is_none() {
+        } else if cfg.source.is_none() {
             "file runner mode requires an explicit source path"
         } else {
             return Ok(Some(cfg));
@@ -184,24 +187,17 @@ impl<'a> Execution<'a> {
         if let Some(hot) = self.jit_hot_loop {
             jit.hot_loop_threshold = hot;
         }
-        let mut guest = if let Some(source) = self.source {
-            let provided = PathBuf::from(source);
-            let cwd = std::env::current_dir()?.join(&provided);
-            let path = if provided.is_absolute() || cwd.exists() {
-                cwd
-            } else {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(provided)
-            };
-            let compiled = vm::compile_source_file_with_options(&path, strict_compile_options())
-                .map_err(|err| io::Error::other(vm::render_source_path_error(&path, &err, true)))?;
-            Vm::new_with_jit_config(compiled.program.with_local_count(compiled.locals), jit)
+        let provided = PathBuf::from(self.source.expect("parsed source path"));
+        let cwd = std::env::current_dir()?.join(&provided);
+        let path = if provided.is_absolute() || cwd.exists() {
+            cwd
         } else {
-            Vm::new_from_aot_artifact_file_with_jit_config(
-                self.aot_load.expect("parsed AOT path"),
-                jit,
-            )
-            .map_err(io::Error::other)?
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(provided)
         };
+        let compiled = vm::compile_source_file_with_options(&path, strict_compile_options())
+            .map_err(|err| io::Error::other(vm::render_source_path_error(&path, &err, true)))?;
+        let mut guest =
+            Vm::new_with_jit_config(compiled.program.with_local_count(compiled.locals), jit);
         guest.set_runtime_print_sink(|rendered| print!("{rendered}"));
         guest.set_jit_native_bridge_stats_enabled(self.jit_dump);
         if let Some(limit) = self.max_call_depth {
@@ -223,14 +219,8 @@ impl<'a> Execution<'a> {
                 .map_err(|e| render(&guest, &e))?;
         }
         bind_imports(&mut guest)?;
-        if self.source.is_some() {
-            if let Some(path) = self.aot_load {
-                guest
-                    .load_aot_artifact_from_file(path)
-                    .map_err(io::Error::other)?;
-            } else if self.aot || self.aot_save.is_some() {
-                guest.compile_aot().map_err(|e| render(&guest, &e))?;
-            }
+        if self.aot || self.aot_save.is_some() {
+            guest.compile_aot().map_err(|e| render(&guest, &e))?;
         }
         if let Some(path) = self.aot_save {
             guest

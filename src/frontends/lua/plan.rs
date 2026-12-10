@@ -5230,7 +5230,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 if origin == SiteOrigin::ForLimit {
                     for_limit_receiver(&self.bindings, &args[0])
                         .map_err(|shape| self.unsupported_expr(*span, shape))?;
-                } else if !matches!(args[0], ExprPlan::Local { .. }) {
+                } else if !rawlen_operand_admitted(self.unit, *callee_span, origin, &args[0]) {
                     return Err(self.unsupported_call(*span, "rawlen argument shape"));
                 }
             }
@@ -8417,6 +8417,32 @@ fn receiver_refusal(
     }
 }
 
+fn rawlen_operand_admitted(
+    unit: &Unit<'_>,
+    callee: ast::Span,
+    origin: SiteOrigin,
+    operand: &ExprPlan,
+) -> bool {
+    match operand {
+        ExprPlan::Local { .. } => true,
+        // Only extend terminal returns. A visible lexical _ENV prevents
+        // proving that this new literal call names the builtin.
+        ExprPlan::String { .. } if origin == SiteOrigin::ReturnValue => {
+            unit.use_at(callee).is_some_and(|resolved| {
+                resolved.binding.is_none()
+                    && resolved.function_id == 0
+                    && !unit.resolution().bindings.iter().any(|binding| {
+                        binding.name == b"_ENV"
+                            && binding.function_id == resolved.function_id
+                            && binding.visible_from <= callee.start
+                            && callee.start < binding.visible_to
+                    })
+            })
+        }
+        _ => false,
+    }
+}
+
 fn for_limit_receiver(
     bindings: &[BindingPlan],
     value: &ExprPlan,
@@ -9937,7 +9963,9 @@ fn validate_sites_and_calls(
                 // The numeric-key proof will independently check the ForLimit
                 // operand's class and length at the header, after this site is sealed.
                 (BuiltinOp::RawLen, [_]) if site.origin == SiteOrigin::ForLimit => true,
-                (BuiltinOp::RawLen, [ExprPlan::Local { .. }]) => true,
+                (BuiltinOp::RawLen, [operand]) => {
+                    rawlen_operand_admitted(unit, site.callee_span, site.origin, operand)
+                }
                 (BuiltinOp::RawGetObject, [owner, key]) => {
                     is_table_local(&draft.bindings, owner)
                         && rawget_key_admitted(&draft.bindings, site.origin, key)
