@@ -17,7 +17,7 @@ another route is named. `compile_options()` selects JavaScript only.
   behavior.
 - **Accepted** refers to the PR baseline `7525d180345c4cfbb97407af73fc05c05e651a87`.
   **Development** refers to the local lineage documented through
-  `ba3914eaa15bd7a55ad9f41b366533e549696746`; see each row for scope.
+  `c0870f8679187659833d9af59ef1290b8f815465`; see each row for scope.
   `3443c7bbc7d70049b232893a9a6d9eed3f1f9c35` is the historical development
   checkpoint with 1,926 passes across six local targets. Empty strong
   metatable fallback without collection was added in `bcb2385`.
@@ -35,6 +35,14 @@ another route is named. `compile_options()` selects JavaScript only.
   The `b1b04f4` and `ba3914e` results are local; neither is a formal source
   replay, formal integration, or screened whole-workspace acceptance result.
   The accepted PR baseline is unchanged.
+- `c0870f8` adds string-literal `rawlen` in a single local initializer. Its
+  archived local verification recorded 1,941 passes out of 1,943 registered
+  tests across seven scoped targets, with zero failures and zero ignored
+  tests. The two existing exclusions were
+  `frozen_strings_fixture_matches_recorded_origin` and
+  `lua_vmbc_boundary::finalizer_bracket_preserves_frozen_strict_vmbc`.
+  No formal source replay, formal integration, or screened whole-workspace
+  acceptance was run for this revision.
 - The earlier 51-file snapshot recorded 36 positive LuaJIT comparisons at
   default and one-unit Strict fuel, 30 byte-identical full VMBC comparisons,
   and four compile-only refusals with no artifacts. Those are historical
@@ -59,7 +67,7 @@ another route is named. `compile_options()` selects JavaScript only.
 
 | Capability | Status | Admitted behavior and limit |
 | --- | --- | --- |
-| Strings and `rawlen` | Accepted · Runs; Development · Compared for the terminal UTF-8 literal example | Proven string operations such as concatenation and length in admitted positions; string length counts bytes. Since `12ccd54`, Strict admits a top-level terminal `return rawlen(<string literal>)` with unshadowed `rawlen` and no visible lexical `_ENV`. It counts the bytes of the decoded, valid UTF-8 string. `rawlen` also reads admitted table lengths without invoking `__len`. No general `string.*`, pattern, or encoding library claim. See the [file-entry regressions](../tests/frozen_core_consumer.rs). |
+| Strings and `rawlen` | Accepted · Runs; Development · Compared for terminal and single-local UTF-8 literal examples | Proven string operations such as concatenation and length in admitted positions. Since `12ccd54`, Strict admits a top-level terminal `return rawlen(<string literal>)`. Since `c0870f8`, an ordinary single-file chunk also admits a top-level local declaration with one destination and one initializer: a direct parenthesized call to `rawlen` with exactly one bare string literal argument. Both literal forms require an unshadowed `rawlen`, no visible lexical `_ENV` at the call, and valid UTF-8 after literal decoding. They return the decoded byte count as a number. The new initializer does not extend to the fixed two-file route, nested declarations, or other argument or initializer shapes. `rawlen` also reads admitted table lengths without invoking `__len`; those table forms are not part of the new initializer route. See the [local-initializer example](#string-literal-rawlen-in-a-local-initializer) and [file-entry regressions](../tests/frozen_core_consumer.rs). No general `string.*`, pattern, or encoding library claim. |
 | `#` on ordinary tables | Accepted · Runs; Development · Compared for post-collection reads | Accepted forms include terminal, local-init, and assignment reads with a proven sequence border. For the development route's ordinary post-collection local initializer, the closed, straight-line prefix must attach a fresh metatable without `__len` or a weak mode, then perform exactly one full collection before the read. Both original objects must be rooted at collection, and the sequence border must be unique at the read. An admitted suffix may mutate the table and collect again without changing the saved length. See [the local-length example below](#run-the-file-examples). |
 | Table `__len` | Development · Compared | The [certified post-collection route](../src/frontends/lua/plan/table_length.rs) uses a two-element receiver and a local two-parameter closure with a restricted numeric body. The terminal `#t` example returns `37`; the paired `rawlen(t)` control returns `2`. This route does not provide general dispatch or permit a custom `__len` in the ordinary local-length initializer above. |
 | `table.pack` | Accepted · Runs; Development · Runs, with a compared weak-table witness | One direct top-level local initializer, unshadowed `table`, and at most 32 finite decimal literals or `nil`. Positional holes are preserved and `n` records arity. Accepted number items are unsigned; in the development route each numeric item may have one unary `-`, including negative zero. The example compares the weak-table result. See the [pack proof](../src/frontends/lua/plan/pack.rs) and [regressions](../tests/lua_plan_ir_spike/tests.rs). |
@@ -161,6 +169,43 @@ those observations are specific to these inputs and flags.
 The `ipairs` refill example did not halt in a separate bounded `--fuel 1`
 attempt; it repeatedly yielded until the timeout. The focused results above
 use `--fuel 16` for the low-fuel lane.
+
+### String-literal `rawlen` in a local initializer
+
+Save this UTF-8 chunk as `rawlen-local.lua`. The decoded literal has three
+bytes: two for `é` and one for the escaped NUL. The later arithmetic reads
+the saved numeric local and adds two.
+
+```lua
+local n = rawlen("é\0")
+local offset = 2
+n = n + offset
+return n
+```
+
+With the `c0870f8` Strict runner and the pinned LuaJIT on `PATH`, run:
+
+```bash
+pd-vm-compat-run rawlen-local.lua
+pd-vm-compat-run --fuel 4 rawlen-local.lua
+luajit -E -joff -e "print(assert(loadfile('rawlen-local.lua'))())"
+```
+
+Both Strict runs exited 0 with empty stderr and halted with
+`stack: [Float(5.0)]`; `--fuel 4` printed recharge notices first. LuaJIT
+exited 0 with empty stderr and printed `5`.
+
+For a separate boundary control, save this ASCII chunk as
+`rawlen-local-non-utf8.lua`:
+
+```lua
+local n = rawlen("\255")
+return n
+```
+
+Run the first and third commands above with this filename. LuaJIT accepts
+the decoded single byte `0xFF` and prints `1`. Strict refuses the literal at
+compile time with `non-UTF-8 string literal`, before the `rawlen` call can run.
 
 ### Default full collection
 
