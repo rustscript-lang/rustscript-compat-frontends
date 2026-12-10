@@ -542,6 +542,112 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_rawlen_literal_initializes_one_number_local() {
+        for (name, source, stack) in [
+            (
+                "utf8-nul",
+                r#"local n = rawlen("é\0"); return n"#,
+                "[Float(3.0)]",
+            ),
+            ("empty", r#"local n = rawlen(""); return n"#, "[Float(0.0)]"),
+            (
+                "long-crlf",
+                "local n = rawlen([[\r\na\r\nb]]); return n",
+                "[Float(3.0)]",
+            ),
+            (
+                "expired-env-and-delayed-use",
+                r#"do local _ENV = {} end; local n = rawlen("\xC3\xA9\0"); local m = 2; n = n + m; return n"#,
+                "[Float(5.0)]",
+            ),
+            (
+                "binding-starts-after-initializer",
+                r#"local rawlen = rawlen("abcd"); return rawlen"#,
+                "[Float(4.0)]",
+            ),
+        ] {
+            let path = control_file(&format!("rawlen-local-{name}.lua"), source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                stack,
+            );
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_rawlen_literal_initializer_preserves_scope_and_shape() {
+        for (name, source, reason) in [
+            (
+                "visible-env",
+                r#"local _ENV = {}; local n = rawlen("abc"); return n"#,
+                "non-table local initializer",
+            ),
+            (
+                "shadowed",
+                r#"local rawlen = 1; local n = rawlen("abc"); return n"#,
+                "ShadowedBuiltin",
+            ),
+            (
+                "nested-block",
+                r#"do local n = rawlen("abc") end; return 7"#,
+                "non-table local initializer",
+            ),
+            (
+                "string-local",
+                r#"local s = "abc"; local n = rawlen(s); return n"#,
+                "non-table local initializer",
+            ),
+            (
+                "table-local",
+                r#"local t = {}; local n = rawlen(t); return n"#,
+                "non-table local initializer",
+            ),
+            (
+                "no-argument",
+                "local n = rawlen(); return n",
+                "non-table local initializer",
+            ),
+            (
+                "extra-argument",
+                r#"local n = rawlen("abc", nil); return n"#,
+                "non-table local initializer",
+            ),
+            (
+                "parenthesized-callee",
+                r#"local n = (rawlen)("abc"); return n"#,
+                "non-table local initializer",
+            ),
+            (
+                "parenthesized-argument",
+                r#"local n = rawlen(("abc")); return n"#,
+                "non-table local initializer",
+            ),
+            (
+                "multiple-destinations",
+                r#"local n, m = rawlen("abc"); return n"#,
+                "local declaration width",
+            ),
+        ] {
+            let path = control_file(
+                &format!("rawlen-local-boundary-{name}.lua"),
+                source.as_bytes(),
+            );
+            let result = run_cli(|command| {
+                command.arg(path);
+            });
+            assert_eq!(result.status.code(), Some(1), "{name}");
+            assert!(result.stdout.is_empty(), "{name}: {}", result.stdout);
+            assert!(
+                result.stderr.contains("Plan refusal") && result.stderr.contains(reason),
+                "{name}: {}",
+                result.stderr
+            );
+        }
+    }
+
+    #[test]
     fn strict_file_runner_rawlen_literal_preserves_terminal_builtin_boundary() {
         for (name, source, reason) in [
             (

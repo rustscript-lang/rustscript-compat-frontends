@@ -354,7 +354,10 @@ impl BuiltinOp {
             SiteOrigin::ProducerFloat => matches!(self, Self::RawLen | Self::CollectGarbageCollect),
             SiteOrigin::ForLimit => self == Self::RawLen,
             SiteOrigin::LocalInitializer => {
-                matches!(self, Self::RawGetObject | Self::CollectGarbageCount)
+                matches!(
+                    self,
+                    Self::RawGetObject | Self::CollectGarbageCount | Self::RawLen
+                )
             }
         }
     }
@@ -3419,6 +3422,14 @@ impl<'a, 'u> Planner<'a, 'u> {
                     _ if self.ordinary_chunk && unpack::syntax(initializer).is_some() => {
                         unpack::plan(self, initializer, *span, top, prefix)?
                     }
+                    _ if self.ordinary_chunk
+                        && top
+                        && rawlen_literal_syntax(initializer).is_some_and(|(callee, _, _)| {
+                            uses_implicit_root_env(self.unit, callee)
+                        }) =>
+                    {
+                        self.plan_call_expr(initializer, SiteOrigin::LocalInitializer)?
+                    }
                     _ => self.plan_local_initializer(initializer)?,
                 };
                 self.add_plan_node(*span)?;
@@ -5236,7 +5247,14 @@ impl<'a, 'u> Planner<'a, 'u> {
                 if origin == SiteOrigin::ForLimit {
                     for_limit_receiver(&self.bindings, &args[0])
                         .map_err(|shape| self.unsupported_expr(*span, shape))?;
-                } else if !rawlen_operand_admitted(self.unit, *callee_span, origin, &args[0]) {
+                } else if !rawlen_operand_admitted(
+                    self.unit,
+                    *span,
+                    *callee_span,
+                    origin,
+                    &args[0],
+                    self.ordinary_chunk,
+                ) {
                     return Err(self.unsupported_call(*span, "rawlen argument shape"));
                 }
             }
@@ -7579,7 +7597,7 @@ fn validate_bindings_in(
 /// Both the planning pass and the seal re-derivation call this, so the two
 /// cannot drift. The admitted initializers are the empty constructor,
 /// `newproxy(false)`, scalar literals, admitted arithmetic, and checked table
-/// reads, table length, string concatenation, or a checked GC count sample.
+/// reads, table length, string concatenation, literal `rawlen`, or a checked GC count sample.
 /// Other call results and binding aliases are not admitted here.
 fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindPlan> {
     match value {
@@ -7589,9 +7607,10 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
                 (SiteOrigin::LocalInitializer, BuiltinOp::RawGetObject) => {
                     Some(BindingKindPlan::ProvenStringLocal)
                 }
-                (SiteOrigin::LocalInitializer, BuiltinOp::CollectGarbageCount) => {
-                    Some(BindingKindPlan::ScalarLocal(ScalarClass::Number))
-                }
+                (
+                    SiteOrigin::LocalInitializer,
+                    BuiltinOp::CollectGarbageCount | BuiltinOp::RawLen,
+                ) => Some(BindingKindPlan::ScalarLocal(ScalarClass::Number)),
                 _ => None,
             }
         }
@@ -8460,30 +8479,73 @@ fn receiver_refusal(
     }
 }
 
+fn rawlen_literal_syntax(expr: &ast::Expr) -> Option<(ast::Span, ast::Span, &[u8])> {
+    let ast::Expr::SuffixChain { base, steps, .. } = expr else {
+        return None;
+    };
+    let ast::Expr::Name { span: callee, name } = base.as_ref() else {
+        return None;
+    };
+    let [
+        ast::Suffix::Call {
+            args: ast::Args::List(args),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    let [ast::Expr::String { span, bytes }] = args.exprs.as_slice() else {
+        return None;
+    };
+    name.is("rawlen").then_some((*callee, *span, bytes))
+}
+
 fn rawlen_operand_admitted(
     unit: &Unit<'_>,
+    call: ast::Span,
     callee: ast::Span,
     origin: SiteOrigin,
     operand: &ExprPlan,
+    ordinary_chunk: bool,
 ) -> bool {
-    match operand {
-        ExprPlan::Local { .. } => true,
-        // Only extend terminal returns. A visible lexical _ENV prevents
-        // proving that this new literal call names the builtin.
-        ExprPlan::String { .. } if origin == SiteOrigin::ReturnValue => {
-            unit.use_at(callee).is_some_and(|resolved| {
-                resolved.binding.is_none()
-                    && resolved.function_id == 0
-                    && !unit.resolution().bindings.iter().any(|binding| {
-                        binding.name == b"_ENV"
-                            && binding.function_id == resolved.function_id
-                            && binding.visible_from <= callee.start
-                            && callee.start < binding.visible_to
-                    })
+    match (origin, operand) {
+        (SiteOrigin::LocalInitializer, ExprPlan::String { span, value })
+            if ordinary_chunk && uses_implicit_root_env(unit, callee) =>
+        {
+            // Re-derive the declaration and literal from the source, not just
+            // the draft's origin and the plan's string value class.
+            unit.chunk().body.stmts.iter().any(|stmt| {
+                let ast::Stmt::Local { names, values, .. } = stmt else {
+                    return false;
+                };
+                let ([name], [initializer]) = (names.as_slice(), values.exprs.as_slice()) else {
+                    return false;
+                };
+                !name.const_binding
+                    && initializer.span() == call
+                    && rawlen_literal_syntax(initializer) == Some((callee, *span, value.as_bytes()))
             })
         }
+        (SiteOrigin::LocalInitializer, _) => false,
+        (_, ExprPlan::Local { .. }) => true,
+        (SiteOrigin::ReturnValue, ExprPlan::String { .. }) => uses_implicit_root_env(unit, callee),
         _ => false,
     }
+}
+
+fn uses_implicit_root_env(unit: &Unit<'_>, callee: ast::Span) -> bool {
+    unit.use_at(callee).is_some_and(|resolved| {
+        resolved.binding.is_none()
+            && resolved.function_id == 0
+            && !unit.resolution().bindings.iter().any(|binding| {
+                binding.name == b"_ENV"
+                    && binding.function_id == resolved.function_id
+                    && binding.visible_from <= callee.start
+                    && callee.start < binding.visible_to
+            })
+    })
 }
 
 fn for_limit_receiver(
@@ -10082,9 +10144,14 @@ fn validate_sites_and_calls(
                 // The numeric-key proof will independently check the ForLimit
                 // operand's class and length at the header, after this site is sealed.
                 (BuiltinOp::RawLen, [_]) if site.origin == SiteOrigin::ForLimit => true,
-                (BuiltinOp::RawLen, [operand]) => {
-                    rawlen_operand_admitted(unit, site.callee_span, site.origin, operand)
-                }
+                (BuiltinOp::RawLen, [operand]) => rawlen_operand_admitted(
+                    unit,
+                    site.span,
+                    site.callee_span,
+                    site.origin,
+                    operand,
+                    callable.is_none(),
+                ),
                 (BuiltinOp::RawGetObject, [owner, key]) => {
                     is_table_local(&draft.bindings, owner)
                         && rawget_key_admitted(&draft.bindings, site.origin, key)
