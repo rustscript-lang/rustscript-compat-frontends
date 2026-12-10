@@ -3,7 +3,10 @@
 
 use std::collections::BTreeMap;
 
-use super::{BindingId, HostCallId, NodeKind, Unit, ast, number_read, resolve, stmt_span};
+use super::{
+    BindingId, HostCallId, NodeKind, Unit, ast, empty_iteration_metatable, number_read, resolve,
+    stmt_span,
+};
 
 const MAX_KEY: i32 = 32;
 const MAX_ENTRIES: usize = 32;
@@ -199,7 +202,9 @@ pub(super) fn prove(unit: &Unit<'_>, stmt: &ast::Stmt) -> Option<Source> {
     let index = statements
         .iter()
         .position(|stmt| stmt_span(stmt) == *span)?;
-    let keys = prefix_keys(unit, &statements[..index], table, accumulator)?;
+    let prefix = &statements[..index];
+    let attachment = empty_iteration_metatable(unit, prefix, *span, table);
+    let keys = prefix_keys(unit, prefix, table, accumulator, attachment)?;
     Some(Source {
         table,
         accumulator,
@@ -221,10 +226,11 @@ fn prefix_keys(
     prefix: &[ast::Stmt],
     table: BindingId,
     accumulator: BindingId,
+    attachment: Option<(usize, BindingId)>,
 ) -> Option<Vec<i32>> {
     let mut slots = None;
     let mut initial = None;
-    for stmt in prefix {
+    for (index, stmt) in prefix.iter().enumerate() {
         match stmt {
             ast::Stmt::Empty { .. } => {}
             ast::Stmt::Local { names, values, .. } => {
@@ -252,6 +258,8 @@ fn prefix_keys(
                     slots = Some(entries);
                 } else if binding == accumulator {
                     initial = Some(integer(value)?);
+                } else if attachment.is_some_and(|(_, meta)| binding == meta) {
+                    // The attachment witness has already proved this is `{}`.
                 } else {
                     // Unrelated, non-escaping scalar declarations are harmless.
                     integer(value)?;
@@ -290,6 +298,9 @@ fn prefix_keys(
                 if slots.len() > MAX_ENTRIES {
                     return None;
                 }
+            }
+            ast::Stmt::Call { .. } if attachment.is_some_and(|(attach, _)| index == attach) => {
+                slots.as_ref()?;
             }
             _ => return None,
         }

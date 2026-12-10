@@ -58,6 +58,96 @@ fn strict_pairs_visits_live_entries_after_a_hole() {
 }
 
 #[test]
+fn strict_pairs_defaults_under_an_empty_strong_metatable() {
+    check_empty_metatable_iteration("pairs", [("", 32.0), ("-refill", 44.0)]);
+}
+
+#[test]
+fn strict_ipairs_defaults_under_an_empty_strong_metatable() {
+    check_empty_metatable_iteration("ipairs", [("", 2.0), ("-refill", 21.0)]);
+}
+
+fn check_empty_metatable_iteration(iterator: &str, cases: [(&str, f64); 2]) {
+    use vm::{OpCode, Value, VmYieldReason};
+
+    for (suffix, expected) in cases {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "tests/fixtures/luajit/{iterator}-empty-meta{suffix}.lua"
+        ));
+        let program =
+            vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+                .unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+                .program;
+        let attach = super::import_index(&program, "lua_internal::set_metatable");
+        let read = super::import_index(&program, "lua_internal::read_number");
+        let calls = super::decode_vmbc(&program.code)
+            .into_iter()
+            .filter_map(|(_, opcode, operands)| {
+                (opcode == OpCode::Call).then(|| super::call_import(&operands))
+            })
+            .filter(|import| *import == attach || *import == read)
+            .collect::<Vec<_>>();
+        let [first, reads @ ..] = calls.as_slice() else {
+            panic!("missing attachment and iterator reads: {path:?}");
+        };
+        assert_eq!(*first, attach, "{path:?}");
+        assert!(
+            !reads.is_empty() && reads.iter().all(|id| *id == read),
+            "{path:?}"
+        );
+        let mut ordinary = super::bind_program(program.clone(), LuaCollection::Enabled);
+        assert_eq!(ordinary.run().unwrap(), VmStatus::Halted);
+        assert_eq!(ordinary.stack(), &[Value::Float(expected)], "{path:?}");
+
+        let mut bounded = super::bind_program(program, LuaCollection::Enabled);
+        bounded.set_fuel_check_interval(1).unwrap();
+        let mut yields = 0;
+        let mut halted = false;
+        for _ in 0..256 {
+            bounded.set_fuel(16);
+            match bounded.run().unwrap() {
+                VmStatus::Halted => {
+                    halted = true;
+                    break;
+                }
+                VmStatus::Yielded => {
+                    assert_eq!(bounded.last_yield_reason(), Some(VmYieldReason::Fuel));
+                    yields += 1;
+                }
+                status => panic!("unexpected status {status:?}: {path:?}"),
+            }
+        }
+        assert!(halted && yields > 0, "{path:?}");
+        assert_eq!(bounded.stack(), &[Value::Float(expected)], "{path:?}");
+    }
+}
+
+#[test]
+fn strict_iteration_rejects_unproved_empty_metatable_attachments() {
+    for iterator in ["pairs", "ipairs"] {
+        let loop_source = format!("for k, v in {iterator}(t) do sum = sum + v end");
+        for setup in [
+            "local mt = {9}; setmetatable(t, mt)",
+            "local mt = {}; setmetatable(t, mt); mt.__mode = 'v'",
+            "local mt = {}; setmetatable(t, mt); setmetatable(t, nil)",
+            "local mt = {}; setmetatable(t, mt); collectgarbage('collect')",
+            "setmetatable(t, t)",
+            &format!("local mt = {{}}; mt.__{iterator} = true; setmetatable(t, mt)"),
+        ] {
+            let source =
+                format!("local t = {{2, 5}}; local sum = 0; {setup}; {loop_source}; return sum");
+            assert_planner_refusal(
+                &source,
+                &loop_source,
+                PlanErrorKind::UnsupportedStatement {
+                    shape: "generic for",
+                },
+            );
+        }
+    }
+}
+
+#[test]
 fn strict_pairs_uses_final_occupancy_and_preserves_the_empty_seed() {
     for (setup, expected) in [
         ("local a = {}; local total = 7", 7.0),
@@ -92,10 +182,6 @@ fn strict_pairs_keeps_generic_for_refusals_outside_the_proof() {
     for (setup, loop_source) in [
         (format!("{prefix}; local pairs = 1"), header.into()),
         (format!("{prefix}; local _ENV = 1"), header.into()),
-        (
-            format!("{prefix}; local m = {{}}; setmetatable(t, m)"),
-            header.into(),
-        ),
         (
             format!("{prefix}; local m = {{}}; m.__pairs = true; setmetatable(t, m)"),
             header.into(),
@@ -7795,12 +7881,6 @@ fn strict_ipairs_keeps_generic_iterator_refusals_for_unproved_sources() {
     let cases = [
         (
             "local total = 0\nlocal t = {4, 7, 9}\nlocal ipairs = 0\nfor i, v in ipairs(t) do\n  total = total + v\nend\nreturn total\n",
-            PlanErrorKind::UnsupportedStatement {
-                shape: "generic for",
-            },
-        ),
-        (
-            "local total = 0\nlocal t = {4, 7, 9}\nlocal mt = {}\nsetmetatable(t, mt)\nfor i, v in ipairs(t) do\n  total = total + v\nend\nreturn total\n",
             PlanErrorKind::UnsupportedStatement {
                 shape: "generic for",
             },

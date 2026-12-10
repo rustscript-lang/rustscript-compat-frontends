@@ -1359,6 +1359,8 @@ impl TargetPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IpairsPlan {
+    // Only the synthetic iterator read can use this source proof.
+    empty_metatable: bool,
     pub table_binding: BindingId,
     pub value_binding: BindingId,
     pub iterator_span: ast::Span,
@@ -3898,6 +3900,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                     step: None,
                     body,
                     ipairs: Some(Box::new(IpairsPlan {
+                        empty_metatable: source.empty_metatable,
                         table_binding: source.table_binding,
                         value_binding,
                         iterator_span: source.iterator_span,
@@ -5845,6 +5848,7 @@ fn numeric_for_header(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct IpairsSourceProof {
+    empty_metatable: bool,
     table_binding: BindingId,
     index_binding: BindingId,
     value_binding: BindingId,
@@ -5862,6 +5866,112 @@ fn resolved_declaration(
     unit.resolution().bindings.iter().position(|binding| {
         binding.span == name.span && binding.kind == kind && binding.function_id == 0
     })
+}
+
+/// Recognize the one permitted attachment to the receiver. The metatable
+/// must be a distinct, fresh `{}` local with no other use before the loop
+/// ends. Each traversal proof still accounts for the rest of its prefix and
+/// loop body, so this witness cannot excuse an alias or a second attachment.
+fn empty_iteration_metatable(
+    unit: &Unit<'_>,
+    prefix: &[ast::Stmt],
+    loop_span: ast::Span,
+    receiver: BindingId,
+) -> Option<(usize, BindingId)> {
+    let attachment = |(index, stmt): (usize, &ast::Stmt)| {
+        let ast::Stmt::Call {
+            call: ast::Expr::SuffixChain { base, steps, .. },
+            ..
+        } = stmt
+        else {
+            return None;
+        };
+        let ast::Expr::Name { span, name } = base.as_ref() else {
+            return None;
+        };
+        if name.bytes != b"setmetatable" {
+            return None;
+        }
+        let callee = unit.use_at(*span)?;
+        if callee.binding.is_some()
+            || callee.function_id != 0
+            || unit.resolution().bindings.iter().any(|binding| {
+                binding.name == b"_ENV"
+                    && binding.function_id == 0
+                    && binding.visible_from <= span.start
+                    && span.start < binding.visible_to
+            })
+        {
+            return None;
+        }
+        let [
+            ast::Suffix::Call {
+                args: ast::Args::List(args),
+                nav: false,
+                ..
+            },
+        ] = steps.as_slice()
+        else {
+            return None;
+        };
+        let [
+            ast::Expr::Name { span: owner, .. },
+            ast::Expr::Name { span: meta, .. },
+        ] = args.exprs.as_slice()
+        else {
+            return None;
+        };
+        if unit.use_at(*owner)?.binding != Some(receiver) {
+            return None;
+        }
+        let binding = unit.use_at(*meta)?.binding?;
+        if binding == receiver
+            || unit.resolution().uses.iter().any(|site| {
+                site.binding == Some(binding)
+                    && site.span.start < loop_span.end
+                    && site.span != *meta
+            })
+        {
+            return None;
+        }
+        prefix[..index]
+            .iter()
+            .any(|stmt| fresh_empty_iteration_local(unit, stmt) == Some(binding))
+            .then_some((index, binding))
+    };
+    prefix.iter().enumerate().find_map(attachment)
+}
+
+fn fresh_empty_iteration_local(unit: &Unit<'_>, stmt: &ast::Stmt) -> Option<BindingId> {
+    let ast::Stmt::Local { names, values, .. } = stmt else {
+        return None;
+    };
+    let ([name], [ast::Expr::Table { fields, .. }]) = (names.as_slice(), values.exprs.as_slice())
+    else {
+        return None;
+    };
+    if name.const_binding || !fields.is_empty() {
+        return None;
+    }
+    resolved_declaration(unit, &name.name, resolve::BindingKind::Local)
+}
+
+// In the attachment slice, unrelated prefix statements may only introduce
+// numeric locals or the proven empty metatable. In particular, indirect
+// effects like collection may not mention the receiver at all.
+fn allowed_empty_iteration_prefix(unit: &Unit<'_>, stmt: &ast::Stmt, meta: BindingId) -> bool {
+    if matches!(stmt, ast::Stmt::Empty { .. })
+        || fresh_empty_iteration_local(unit, stmt) == Some(meta)
+    {
+        return true;
+    }
+    let ast::Stmt::Local { names, values, .. } = stmt else {
+        return false;
+    };
+    let ([_], [value]) = (names.as_slice(), values.exprs.as_slice()) else {
+        return false;
+    };
+    number_read::decimal_key(value).is_some_and(f64::is_finite)
 }
 
 /// Recognize only an unshadowed `ipairs` call over one directly bound table
@@ -5985,7 +6095,19 @@ fn prove_ipairs_source(
     }
     let (table_decl_index, mut slots) = table_decl?;
 
-    for stmt in &statements[table_decl_index + 1..loop_index] {
+    let prefix = &statements[..loop_index];
+    let attachment = empty_iteration_metatable(unit, prefix, loop_span, receiver_binding);
+    if let Some((_, meta)) = attachment
+        && !prefix[..table_decl_index]
+            .iter()
+            .all(|stmt| allowed_empty_iteration_prefix(unit, stmt, meta))
+    {
+        return None;
+    }
+    for (index, stmt) in prefix.iter().enumerate().skip(table_decl_index + 1) {
+        if attachment.is_some_and(|(attach, _)| index == attach) {
+            continue;
+        }
         let span = stmt_span(stmt);
         let table_uses = unit
             .resolution()
@@ -5998,6 +6120,11 @@ fn prove_ipairs_source(
             })
             .collect::<Vec<_>>();
         if table_uses.is_empty() {
+            if let Some((_, meta)) = attachment
+                && !allowed_empty_iteration_prefix(unit, stmt, meta)
+            {
+                return None;
+            }
             continue;
         }
         let ast::Stmt::Assign {
@@ -6056,6 +6183,7 @@ fn prove_ipairs_source(
         return None;
     }
     Some(IpairsSourceProof {
+        empty_metatable: attachment.is_some(),
         table_binding: receiver_binding,
         index_binding,
         value_binding,
@@ -6291,6 +6419,7 @@ fn validate_ipairs_for_structure(draft: &PlanDraft<'_>, phase: Phase) -> Result<
                     || ipairs.callee_span != source.callee_span
                     || ipairs.receiver_span != source.receiver_span
                     || ipairs.limit != source.limit
+                    || ipairs.empty_metatable != source.empty_metatable
                     || !matches_number(start, 1.0)
                     || !matches_number(limit, f64::from(source.limit))
                     || step.is_some()

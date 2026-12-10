@@ -731,6 +731,15 @@ fn prove_unpack_keys(
 
 impl Proof<'_, '_> {
     fn check(&self, expr: &ExprPlan, state: &State) -> Result<(), PlanError> {
+        self.check_read(expr, state, false)
+    }
+
+    fn check_read(
+        &self,
+        expr: &ExprPlan,
+        state: &State,
+        proven_empty_metatable: bool,
+    ) -> Result<(), PlanError> {
         let (span, table, key) = match expr {
             ExprPlan::ReadNumber {
                 span, table, key, ..
@@ -750,7 +759,7 @@ impl Proof<'_, '_> {
             unreachable!("checked read receiver");
         };
         let table = &state.tables[*binding];
-        let shape = if table.metatable {
+        let shape = if table.metatable && !proven_empty_metatable {
             "the read table may have had a metatable set"
         } else {
             let classes = match key {
@@ -1518,7 +1527,10 @@ impl Proof<'_, '_> {
                                 }),
                                 call: ipairs.read_call,
                             };
-                            self.check(&read, state)?;
+                            // The synthetic read is raw. The source proof,
+                            // re-derived during sealing, excludes weak mode
+                            // and hooks. Still prove a number at this index.
+                            self.check_read(&read, state, ipairs.empty_metatable)?;
                         }
                         self.block(body, state)?;
                         index += proof.step;
