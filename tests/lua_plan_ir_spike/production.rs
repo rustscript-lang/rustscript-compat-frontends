@@ -1949,11 +1949,86 @@ fn strict_source_step_bootstraps_a_cold_runtime() {
 }
 
 #[test]
+fn strict_default_collect_completes_with_the_live_root_packet() {
+    let prefix = "collectgarbage('stop')\nlocal weak = {}\nlocal mode = {}\nlocal held = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\nheld.self = held\nweak[1] = held\ndo\n  local orphan = {}\n  orphan.self = orphan\n  weak[2] = orphan\nend\n";
+    for (call, length, collections) in [
+        ("collectgarbage()", 1.0, 1),
+        ("collectgarbage(nil)", 1.0, 1),
+        ("collectgarbage('collect')", 1.0, 1),
+        ("", 2.0, 0),
+    ] {
+        let source = format!("{prefix}{call}\nheld.self = held\nreturn rawlen(weak)\n");
+        let program = super::compile_source(&source);
+        if collections != 0 {
+            let collect = super::import_index(&program, "lua_internal::collect");
+            let code = super::decode_vmbc(&program.code);
+            let calls: Vec<_> = code
+                .iter()
+                .filter(|(_, op, args)| {
+                    *op == vm::OpCode::Call && super::call_import(args) == collect
+                })
+                .collect();
+            assert_eq!(calls.len(), 1, "{call}");
+            assert_eq!(
+                calls[0].2[2], 1,
+                "only the root packet crosses the host boundary"
+            );
+        }
+        let mut vm = vm::Vm::new(program);
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled).unwrap();
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted, "{call}");
+        assert_eq!(vm.stack(), &[vm::Value::Float(length)], "{call}");
+        assert_eq!(
+            crate::heap::stats(&mut vm.host_context())
+                .unwrap()
+                .collections,
+            collections,
+            "{call}"
+        );
+        assert!(
+            !crate::heap::saved_sweep_tail(&mut vm.host_context()).unwrap(),
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn strict_default_collect_preserves_the_weak_entry_witness_boundary() {
+    let witness = include_str!("../fixtures/luajit/strict-weak-value-entry/collect.lua");
+    let (prefix, suffix) = witness.split_once("collectgarbage(\"collect\")").unwrap();
+    for (call, expected) in [
+        (
+            "collectgarbage()",
+            PlanErrorKind::WrongArity {
+                expected: 1,
+                actual: 0,
+            },
+        ),
+        (
+            "collectgarbage(nil)",
+            PlanErrorKind::UnsupportedCall {
+                shape: "non-literal collectgarbage mode",
+            },
+        ),
+    ] {
+        let source = format!("{prefix}{call}{suffix}");
+        let error = super::plan_error(&source);
+        assert_eq!(error.phase, super::plan::Phase::Plan, "{call}");
+        assert_eq!(error.kind, expected, "{call}");
+        assert_eq!(error.span.start as usize, prefix.len(), "{call}");
+        assert_eq!(error.span.end as usize, prefix.len() + call.len(), "{call}");
+    }
+}
+
+#[test]
 fn strict_heap_count_preserves_mode_and_context_refusals() {
     use super::PlanErrorKind;
 
     assert!(matches!(
-        super::plan_error("collectgarbage()").kind,
+        super::plan_error("do collectgarbage() end").kind,
         PlanErrorKind::WrongArity {
             expected: 1,
             actual: 0

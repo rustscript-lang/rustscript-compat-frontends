@@ -567,7 +567,8 @@ pub fn allocation_safepoint_profile() -> &'static Profile {
 }
 
 /// The one explicit strict profile: empty-table locals, bounded field and
-/// index writes, `do` scopes, `setmetatable`, `collectgarbage("collect")`,
+/// index writes, `do` scopes, `setmetatable`, `collectgarbage("collect")`
+/// (also the zero-argument and single-`nil` top-level statements),
 /// `rawlen`, and terminal `collectgarbage("count")`, table-key `rawget`,
 /// and `next(owner) == nil`.
 pub fn s1a_profile() -> &'static Profile {
@@ -5101,7 +5102,12 @@ impl<'a, 'u> Planner<'a, 'u> {
                 .map(|arg| self.plan_value(arg))
                 .collect::<Result<Vec<_>, _>>()?
         };
-        let rule = if rule.mode.is_some() || is_gc_option_target(rule) {
+        let rule = if self.ordinary_chunk
+            && rule.op == BuiltinOp::CollectGarbageCollect
+            && default_collect_statement(self.unit, *span, *callee_span, origin, &args)
+        {
+            rule
+        } else if rule.mode.is_some() || is_gc_option_target(rule) {
             if args.is_empty() {
                 return Err(self.err(
                     *span,
@@ -8519,6 +8525,67 @@ fn literal_mode(args: &[ExprPlan]) -> Option<&str> {
     }
 }
 
+/// Default collection is a direct top-level statement in the ordinary chunk,
+/// not a general conversion from a nil value to a collector option. Compare
+/// the real argument tokens instead of inserting a synthetic mode.
+fn default_collect_statement(
+    unit: &Unit<'_>,
+    call_span: ast::Span,
+    callee_span: ast::Span,
+    origin: SiteOrigin,
+    args: &[ExprPlan],
+) -> bool {
+    if origin != SiteOrigin::CallStatement
+        || !matches!(args, [] | [ExprPlan::Nil { .. }])
+        || unit.text(callee_span) != "collectgarbage"
+        || !unit
+            .use_at(callee_span)
+            .is_some_and(|site| site.function_id == 0 && site.binding.is_none())
+        || unit.resolution().bindings.iter().any(|binding| {
+            binding.function_id == 0
+                && binding.name == b"_ENV"
+                && binding.visible_from <= callee_span.start
+                && callee_span.start < binding.visible_to
+        })
+    {
+        return false;
+    }
+    // The weak-entry terminal witness requires its own explicit collection
+    // markers. Do not consume a near miss as an ordinary collection site.
+    if let Some(ast::Stmt::Return { values, .. }) = unit.chunk().body.stmts.last()
+        && let [value] = values.exprs.as_slice()
+        && weak_value_entry::syntax(value).is_some()
+    {
+        return false;
+    }
+    unit.chunk().body.stmts.iter().any(|stmt| {
+        let ast::Stmt::Call { call, .. } = stmt else {
+            return false;
+        };
+        let ast::Expr::SuffixChain { span, base, steps } = call else {
+            return false;
+        };
+        let [
+            ast::Suffix::Call {
+                args: ast::Args::List(list),
+                nav: false,
+                ..
+            },
+        ] = steps.as_slice()
+        else {
+            return false;
+        };
+        *span == call_span
+            && matches!(base.as_ref(), ast::Expr::Name { span, name }
+                if *span == callee_span && name.is("collectgarbage"))
+            && match (list.exprs.as_slice(), args) {
+                ([], []) => true,
+                ([ast::Expr::Nil { span: token }], [ExprPlan::Nil { span }]) => token == span,
+                _ => false,
+            }
+    })
+}
+
 /// Recognize exactly a decoded `restart` option with a single negated integer
 /// token `1`. No parenthesized expression, other radix or equivalent numeric
 /// value is folded into this source exception.
@@ -9905,7 +9972,20 @@ fn validate_sites_and_calls(
         let ExprPlan::GlobalName { name, .. } = &site.callee else {
             unreachable!("checked above")
         };
-        let mode_rule = site_mode_rule(profile, name, literal_mode(&site.args), site.args.len());
+        let default_collect = callable.is_none()
+            && default_collect_statement(
+                unit,
+                site.span,
+                site.callee_span,
+                site.origin,
+                &site.args,
+            );
+        let mode = if default_collect {
+            Some("collect")
+        } else {
+            literal_mode(&site.args)
+        };
+        let mode_rule = site_mode_rule(profile, name, mode, site.args.len());
         if unit.text(site.callee_span) != name || mode_rule.map(|rule| rule.op) != Some(op) {
             return Err(error(
                 unit,
@@ -9930,7 +10010,7 @@ fn validate_sites_and_calls(
                 | BuiltinOp::NextIsEmpty => 1,
             }
         };
-        if site.args.len() != expected_args {
+        if !default_collect && site.args.len() != expected_args {
             return Err(error(
                 unit,
                 Phase::Validate,
@@ -9955,7 +10035,9 @@ fn validate_sites_and_calls(
                 PlanErrorKind::UnsupportedCall { shape },
             ));
         }
-        let operands_match = if gc_option_site {
+        let operands_match = if default_collect {
+            op == BuiltinOp::CollectGarbageCollect
+        } else if gc_option_site {
             match site.args.as_slice() {
                 [ExprPlan::String { .. }] | [ExprPlan::String { .. }, ExprPlan::Nil { .. }] => true,
                 [
