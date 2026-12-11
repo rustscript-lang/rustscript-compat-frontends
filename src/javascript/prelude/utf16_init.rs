@@ -25,6 +25,7 @@ pub(super) const POOL_LIMIT: u16 = 64;
 /// still leave exactly this slot free.
 pub(super) const JSON_DECODE_OFFSET: u16 = POOL_LIMIT + 64;
 pub(super) const JSON_DECIMAL_OFFSET: u16 = JSON_DECODE_OFFSET - 1;
+pub(super) const JSON_RENDER_OFFSET: u16 = JSON_DECIMAL_OFFSET - 1;
 pub(super) const JSON_MEASURE_OFFSET: u16 = JSON_DECODE_OFFSET + 1;
 
 /// The JSON helpers must leave room for the final boxed-undefined helper.
@@ -51,6 +52,8 @@ pub(crate) struct Utf16InitPool {
     carrier_schema: Option<TypeSchema>,
     /// First index passed to `arm`, kept after `next_index` advances.
     armed_first: Option<u16>,
+    /// Reserved by stringify emission; declared after the pool, before decimal.
+    pub(crate) json_render: Option<u16>,
     /// Reserved by parse emission; declared immediately before the decoder.
     pub(crate) json_decimal: Option<u16>,
     /// Reserved by `object::append`; declared here after the pool is armed.
@@ -142,10 +145,12 @@ pub(crate) fn append_declarations(
     span: swc_common::Span,
 ) -> Result<(), ParseError> {
     // JSON reservations need this pass even when no initializer was interned.
+    let json_render = lower.utf16_inits.json_render.take();
     let json_decimal = lower.utf16_inits.json_decimal.take();
     let json_decode = lower.utf16_inits.json_decode.take();
     let json_measure = lower.utf16_inits.json_measure.take();
     if lower.utf16_inits.helpers.is_empty()
+        && json_render.is_none()
         && json_decimal.is_none()
         && json_decode.is_none()
         && json_measure.is_none()
@@ -188,6 +193,24 @@ pub(crate) fn append_declarations(
             Expr::Var(param_base),
             line,
         );
+    }
+    if let Some(index) = json_render {
+        validate_json_render_pin(
+            lower.utf16_inits.armed_first,
+            lower.helper_dispatch,
+            json_decode,
+            index,
+            ir,
+        )
+        .map_err(|reason| lower.error(span, reason))?;
+        super::object::append_json_quote_render(
+            lower,
+            ir,
+            &carrier_schema,
+            span,
+            index,
+            &mut decls,
+        )?;
     }
     if let Some(index) = json_decimal {
         validate_json_decimal_pin(
@@ -232,6 +255,42 @@ pub(crate) fn append_declarations(
     let at = insert_at.min(statements.len());
     for (offset, decl) in decls.into_iter().enumerate() {
         statements.insert(at + offset, decl);
+    }
+    Ok(())
+}
+
+/// Reconcile the quote writer's forward calls with the completed pool.
+fn validate_json_render_pin(
+    armed_first: Option<u16>,
+    dispatch: Option<u16>,
+    decoder_reserved: Option<u16>,
+    index: u16,
+    ir: &FrontendIr,
+) -> Result<(), &'static str> {
+    let origin = armed_first.ok_or("json render reserved before the utf16 pool was armed")?;
+    let predecessor = origin
+        .checked_sub(1)
+        .ok_or("utf16 pool origin has no dispatch predecessor")?;
+    if Some(predecessor) != dispatch {
+        return Err("json render dispatch differs from the armed utf16 pool predecessor");
+    }
+    let expected = predecessor.checked_add(JSON_RENDER_OFFSET);
+    let pool_end = origin.checked_add(POOL_LIMIT - 1);
+    if expected != Some(index) || !pool_end.is_some_and(|end| index > end) {
+        return Err("json render index is not the reserved offset above the utf16 pool");
+    }
+    let decoder = predecessor
+        .checked_add(JSON_DECODE_OFFSET)
+        .filter(|next| Some(*next) == decoder_reserved && index.checked_add(2) == Some(*next))
+        .ok_or("json render is missing its decoder reservation")?;
+    if !(has_guest_successor(index) && has_guest_successor(decoder)) {
+        return Err("json render and decoder must leave a guest successor");
+    }
+    if ir.functions.iter().any(|function| function.index >= index)
+        || ir.function_impls.keys().any(|key| *key >= index)
+        || ir.function_sources.keys().any(|key| *key >= index)
+    {
+        return Err("json render index is not above every function declared before it");
     }
     Ok(())
 }
@@ -984,6 +1043,246 @@ pub(super) mod tests {
                     .insert(index, "test occupancy".to_owned());
             }
             _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn json_render_reservation_keeps_existing_json_layout() {
+        use super::super::object::{
+            JSON_DECIMAL_SCAN, JSON_DECODE, JSON_QUOTE_MEASURE, JSON_QUOTE_RENDER,
+            json_decimal_candidate, json_decode_candidate, json_measure_candidate,
+            json_render_candidate,
+        };
+        let empty = vm::compiler::ir::LocalIrBuilder::new().finish(Vec::new());
+        let ir = json_ir();
+        let find = |ir: &FrontendIr, name: &str| {
+            ir.functions
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| f.index)
+        };
+        let dispatch = "__compat_es5_dispatch";
+        let d = find(&ir, dispatch).unwrap();
+        let template = ir.functions.iter().find(|f| f.index == d).unwrap();
+        for (d, expected) in [
+            (
+                Some(0xFF09),
+                [Some(0xFF87), Some(0xFF88), Some(0xFF89), Some(0xFF8A)],
+            ),
+            (
+                Some(0xFF0A),
+                [Some(0xFF88), Some(0xFF89), Some(0xFF8A), None],
+            ),
+            (Some(0xFF0B), [None; 4]),
+            (Some(u16::MAX), [None; 4]),
+            (None, [None; 4]),
+        ] {
+            assert_eq!(
+                [
+                    json_render_candidate(true, d, &empty),
+                    json_decimal_candidate(true, d, &empty),
+                    json_decode_candidate(true, d, &empty),
+                    json_measure_candidate(true, d, &empty),
+                ],
+                expected
+            );
+            assert_eq!(json_render_candidate(false, d, &empty), None);
+        }
+        for table in 0..3 {
+            for offset in [125, 126, 127, 128, 129, 130] {
+                let mut occupied = empty.clone();
+                add_occupancy(&mut occupied, table, d + offset, template, &ir);
+                assert_eq!(
+                    json_render_candidate(true, Some(d), &occupied),
+                    (offset < 126).then_some(d + 126)
+                );
+            }
+        }
+
+        let stringify = "__compat_es5_json_stringify";
+        let render = d + 126;
+        let shape = json_emission_shape(&ir, stringify, render);
+        assert_eq!(shape.1, 9);
+        let check = |ir: &FrontendIr, present: [bool; 4], expected_undefined| {
+            for (i, name) in [
+                JSON_QUOTE_RENDER,
+                JSON_DECIMAL_SCAN,
+                JSON_DECODE,
+                JSON_QUOTE_MEASURE,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let slot = render + i as u16;
+                assert_eq!(find(ir, name), present[i].then_some(slot), "{name}");
+                assert_eq!(
+                    ir.function_impls.contains_key(&slot),
+                    present[i] || expected_undefined == Some(slot)
+                );
+            }
+            assert_eq!(find(ir, "__compat_es5_undefined"), expected_undefined);
+            assert_eq!(
+                ir.functions.iter().map(|f| f.index).max(),
+                expected_undefined
+            );
+        };
+        check(&ir, [true; 4], Some(d + 130));
+        for (offset, present, expected_undefined) in [
+            (126, [false, true, true, true], Some(d + 130)),
+            (127, [true, false, true, true], Some(d + 130)),
+            (128, [false; 4], None),
+            (129, [true, true, true, false], Some(d + 129)),
+        ] {
+            let forced = JSON_TEST_OCCUPANCY
+                .with(|cell| with_override(cell, None, Some(d + offset), json_ir));
+            let actual_undefined = if offset == 128 {
+                let slot = find(&forced, "__compat_es5_undefined").unwrap();
+                assert!(slot < render);
+                Some(slot)
+            } else {
+                expected_undefined
+            };
+            check(&forced, present, actual_undefined);
+            let calls = json_emission_shape(&forced, stringify, render);
+            assert_eq!(calls.1, if present[0] { 9 } else { 0 });
+            if offset == 126 {
+                assert_eq!(calls.0, shape.0 + 9);
+                if let Some(path) = std::env::var_os("COMPAT_JSON_RENDER_FALLBACK_BINDING_OUT") {
+                    use std::io::Write;
+                    std::fs::File::create_new(path)
+                        .and_then(|mut file| file.write_all(binding(&forced).as_bytes()))
+                        .expect("record full render fallback IR binding");
+                }
+            }
+        }
+        let no_pool = DISABLE_TEST_POOL.with(|cell| with_override(cell, false, true, json_ir));
+        assert_eq!(find(&no_pool, JSON_QUOTE_RENDER), Some(d + 126));
+        assert!(
+            !no_pool
+                .functions
+                .iter()
+                .any(|f| f.name.starts_with(NAME_PREFIX))
+        );
+
+        let lower = |source: &str| {
+            let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
+            let context = vm::SourceFrontendContext {
+                source_id: 0,
+                original_path: None,
+                phase: vm::ParsePhase::Standalone,
+                host_api_catalog: Some(&catalog),
+                imports: &[],
+            };
+            vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, source, &context).unwrap()
+        };
+        let adapters = "function f(x){return String(x);} f(1); String.fromCharCode(65); (2).toString(16); new Array(1);";
+        let off = lower(adapters);
+        assert_eq!(find(&off, JSON_QUOTE_RENDER), None);
+        let ascii = lower(&format!("{adapters} JSON;"));
+        let dispatch_id = find(&ascii, dispatch).unwrap();
+        for (offset, name) in [
+            (65, "__compat_es5_string_repeat"),
+            (66, "__compat_es5_string_from_code"),
+            (67, "__compat_es5_string_call"),
+            (68, "__compat_es5_number_proto_to_string"),
+            (69, "__compat_es5_array_constructor"),
+            (126, JSON_QUOTE_RENDER),
+        ] {
+            assert_eq!(find(&ascii, name), Some(dispatch_id + offset));
+        }
+        assert!(ascii.function_impls.contains_key(&(dispatch_id - 1)));
+        let pool = |ir: &FrontendIr| {
+            ir.functions
+                .iter()
+                .filter(|f| f.name.starts_with(NAME_PREFIX))
+                .map(|f| f.index)
+                .collect::<Vec<_>>()
+        };
+        let ascii_count = pool(&ascii).len();
+        for count in [1_u16, 63, 64, 65] {
+            let mut source = format!("{adapters} JSON;");
+            for i in 0..count {
+                source.push_str(&format!("var s{i}='abc\\u{:04x}';", 0x300 + i));
+            }
+            let found = lower(&source);
+            let d = find(&found, dispatch).unwrap();
+            let expected = (ascii_count + count as usize).min(64);
+            assert_eq!(
+                pool(&found),
+                (d + 1..=d + expected as u16).collect::<Vec<_>>()
+            );
+            assert_eq!(find(&found, JSON_QUOTE_RENDER), Some(d + 126));
+            assert_eq!(find(&found, "__compat_es5_string_repeat"), Some(d + 65));
+        }
+    }
+
+    #[test]
+    fn json_render_pin_rejects_inconsistent_reservation() {
+        let empty = vm::compiler::ir::LocalIrBuilder::new().finish(Vec::new());
+        let (origin, dispatch, decoder, index) = (Some(101), Some(100), Some(228), 226);
+        for (o, d, r, i) in [
+            (origin, dispatch, decoder, index),
+            (Some(0xFF0A), Some(0xFF09), Some(0xFF89), 0xFF87),
+            (Some(0xFF0B), Some(0xFF0A), Some(0xFF8A), 0xFF88),
+        ] {
+            assert_eq!(validate_json_render_pin(o, d, r, i, &empty), Ok(()));
+        }
+        let offset = "json render index is not the reserved offset above the utf16 pool";
+        let predecessor = "json render dispatch differs from the armed utf16 pool predecessor";
+        let reservation = "json render is missing its decoder reservation";
+        for (o, d, r, i, reason) in [
+            (
+                None,
+                dispatch,
+                decoder,
+                index,
+                "json render reserved before the utf16 pool was armed",
+            ),
+            (
+                Some(0),
+                dispatch,
+                decoder,
+                index,
+                "utf16 pool origin has no dispatch predecessor",
+            ),
+            (origin, None, decoder, index, predecessor),
+            (origin, Some(99), decoder, index, predecessor),
+            (origin, dispatch, decoder, 164, offset),
+            (origin, dispatch, decoder, 227, offset),
+            (Some(u16::MAX), Some(u16::MAX - 1), None, index, offset),
+            (Some(0xFF81), Some(0xFF80), None, 0xFFFE, reservation),
+            (origin, dispatch, None, index, reservation),
+            (origin, dispatch, Some(229), index, reservation),
+            (
+                Some(0xFF0C),
+                Some(0xFF0B),
+                Some(0xFF8B),
+                0xFF89,
+                "json render and decoder must leave a guest successor",
+            ),
+        ] {
+            assert_eq!(validate_json_render_pin(o, d, r, i, &empty), Err(reason));
+        }
+        let ir = json_ir();
+        let template = ir
+            .functions
+            .iter()
+            .find(|f| f.name == "__compat_es5_dispatch")
+            .unwrap();
+        for slot in [index - 1, index, index + 1] {
+            for table in 0..3 {
+                let mut occupied = empty.clone();
+                add_occupancy(&mut occupied, table, slot, template, &ir);
+                let expected = if slot < index {
+                    Ok(())
+                } else {
+                    Err("json render index is not above every function declared before it")
+                };
+                assert_eq!(
+                    validate_json_render_pin(origin, dispatch, decoder, index, &occupied),
+                    expected
+                );
+            }
         }
     }
 

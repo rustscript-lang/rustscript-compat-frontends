@@ -4433,3 +4433,132 @@ fn json_parse_decimal_state_precedence_recovers() {
         json_decimal_recovery_scenario(index, case);
     }
 }
+
+#[path = "javascript_es5/arity_observer.rs"]
+mod quote_render_observer;
+
+fn assert_quote_render_units(case: &str, source: &str, expected: &[u16], fuel: u64) {
+    eprintln!("render-parent case={case} start fuel={fuel}");
+    let probe = Box::leak(Box::new(quote_render_observer::Observer {
+        string: Some(("actual".into(), expected.len())),
+        ..Default::default()
+    }));
+    let mut machine = json_observer_vm(source, fuel, probe, "javascript-es5-arity-observe");
+    assert!(!machine.jit_config().enabled, "{case}");
+    let status = machine
+        .run()
+        .unwrap_or_else(|error| panic!("{case}: stringify run failed: {error:?}"));
+    assert_eq!(status, VmStatus::Halted, "{case}");
+    assert_eq!(
+        (machine.aot_exec_count(), machine.jit_native_exec_count()),
+        (0, 0),
+        "{case}"
+    );
+
+    let stack = machine.stack();
+    assert!(stack.len() > expected.len() + 1, "{case}: missing readback");
+    let (completion, observed) = stack.split_at(stack.len() - expected.len() - 1);
+    let Some(Value::Map(fields)) = completion.last() else {
+        panic!("{case}: missing boxed String completion");
+    };
+    assert_eq!(
+        fields.get(&Value::string("tag")),
+        Some(&Value::Int(4)),
+        "{case}"
+    );
+    assert_eq!(
+        observed[0],
+        Value::Float(expected.len() as f64),
+        "{case}: length"
+    );
+    for (index, (&unit, actual)) in expected.iter().zip(&observed[1..]).enumerate() {
+        assert_eq!(
+            actual,
+            &Value::Float(f64::from(unit)),
+            "{case}: UTF-16 unit {index}"
+        );
+    }
+    eprintln!(
+        "render-parent case={case} ok length={} Halted native=0/0",
+        expected.len()
+    );
+}
+
+#[test]
+fn json_stringify_quote_render_top_units() {
+    assert_quote_render_units(
+        "top_units",
+        r#"var actual = JSON.stringify('"\\\b\t\n\f\r\x00\x1f\u2028\u2029\ud83d\ude00\ud800Z\udc00');
+actual;
+"#,
+        &[
+            0x0022, 0x005c, 0x0022, 0x005c, 0x005c, 0x005c, 0x0062, 0x005c, 0x0074, 0x005c, 0x006e,
+            0x005c, 0x0066, 0x005c, 0x0072, 0x005c, 0x0075, 0x0030, 0x0030, 0x0030, 0x0030, 0x005c,
+            0x0075, 0x0030, 0x0030, 0x0031, 0x0066, 0x2028, 0x2029, 0xd83d, 0xde00, 0x005c, 0x0075,
+            0x0064, 0x0038, 0x0030, 0x0030, 0x005a, 0x005c, 0x0075, 0x0064, 0x0063, 0x0030, 0x0030,
+            0x0022,
+        ],
+        10_000_000,
+    );
+}
+
+#[test]
+fn json_stringify_quote_render_container_units() {
+    assert_quote_render_units(
+        "array_object_dynamic",
+        r#"function row(x, k, v) {
+    var obj = {omit: undefined};
+    obj[k + '\n'] = v + '"';
+    obj.a = x;
+    return obj;
+}
+function wrap(x) { return [x]; }
+var actual = JSON.stringify(wrap(row(['A', '\u00e9', '', 7], 'dyn', 'value')));
+actual;
+"#,
+        &[
+            0x005b, 0x007b, 0x0022, 0x0064, 0x0079, 0x006e, 0x005c, 0x006e, 0x0022, 0x003a, 0x0022,
+            0x0076, 0x0061, 0x006c, 0x0075, 0x0065, 0x005c, 0x0022, 0x0022, 0x002c, 0x0022, 0x0061,
+            0x0022, 0x003a, 0x005b, 0x0022, 0x0041, 0x0022, 0x002c, 0x0022, 0x00e9, 0x0022, 0x002c,
+            0x0022, 0x0022, 0x002c, 0x0037, 0x005d, 0x007d, 0x005d,
+        ],
+        10_000_000,
+    );
+    assert_quote_render_units(
+        "array_ascii_bmp",
+        r#"var x = ['a', '\u00e9', '', 7];
+var actual = JSON.stringify(x);
+actual;
+"#,
+        &[
+            0x005b, 0x0022, 0x0061, 0x0022, 0x002c, 0x0022, 0x00e9, 0x0022, 0x002c, 0x0022, 0x0022,
+            0x002c, 0x0037, 0x005d,
+        ],
+        100_000_000,
+    );
+    assert_quote_render_units(
+        "flat_object",
+        r#"function row(x) { return {s: 'flat', a: x}; }
+var actual = JSON.stringify(row(['only', '\u6c34']));
+actual;
+"#,
+        &[
+            0x007b, 0x0022, 0x0073, 0x0022, 0x003a, 0x0022, 0x0066, 0x006c, 0x0061, 0x0074, 0x0022,
+            0x002c, 0x0022, 0x0061, 0x0022, 0x003a, 0x005b, 0x0022, 0x006f, 0x006e, 0x006c, 0x0079,
+            0x0022, 0x002c, 0x0022, 0x6c34, 0x0022, 0x005d, 0x007d,
+        ],
+        100_000_000,
+    );
+    assert_quote_render_units(
+        "nested_array",
+        r#"function pair(x, y) { return [x, y]; }
+var actual = JSON.stringify(pair('outer', ['inner', '']));
+actual;
+"#,
+        &[
+            0x005b, 0x0022, 0x006f, 0x0075, 0x0074, 0x0065, 0x0072, 0x0022, 0x002c, 0x005b, 0x0022,
+            0x0069, 0x006e, 0x006e, 0x0065, 0x0072, 0x0022, 0x002c, 0x0022, 0x0022, 0x005d, 0x005d,
+        ],
+        100_000_000,
+    );
+}

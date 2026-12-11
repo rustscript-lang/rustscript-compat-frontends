@@ -10126,6 +10126,57 @@ impl JsonOutput {
     }
 }
 
+pub(crate) const JSON_QUOTE_RENDER: &str = "__compat_es5_json_quote_render";
+
+/// Write to the caller's pending String payload and return its next cursor.
+/// The caller retains the input root and owns reservation and publication.
+pub(crate) fn append_json_quote_render(
+    lower: &mut Lowerer<'_>,
+    ir: &mut FrontendIr,
+    carrier_schema: &T,
+    span: swc_common::Span,
+    index: u16,
+    decls: &mut Vec<S>,
+) -> Result<(), ParseError> {
+    let carrier = lower.slot(span)?;
+    let string = lower.slot(span)?;
+    let dst = lower.slot(span)?;
+    let mut e = Emit::new(lower, span, carrier)?;
+    let quote = JsonQuote::new(&mut e)?;
+    let line = e.line;
+    let body = quote.render(&mut e, string, dst)?;
+    declare(
+        ir,
+        decls,
+        JSON_QUOTE_RENDER,
+        index,
+        vec![carrier, string, dst],
+        vec![carrier_schema.clone(), value::schema(), T::Int],
+        T::Int,
+        e.finish(body),
+        var(dst),
+        line,
+    );
+    Ok(())
+}
+
+fn json_render_quote(
+    e: &mut Emit<'_, '_>,
+    quote: &JsonQuote,
+    index: Option<u16>,
+    string: u16,
+    dst: u16,
+) -> Result<Vec<S>, ParseError> {
+    match index {
+        Some(index) => Ok(vec![assign(
+            dst,
+            call(index, vec![var(e.carrier), var(string), var(dst)]),
+            e.line,
+        )]),
+        None => quote.render(e, string, dst),
+    }
+}
+
 pub(crate) const JSON_QUOTE_MEASURE: &str = "__compat_es5_json_quote_measure";
 
 /// Checked, read-only sizing. The caller still owns the input root and is
@@ -10181,6 +10232,7 @@ fn json_quote_utf16(
     e: &mut Emit<'_, '_>,
     quote: &JsonQuote,
     measure: Option<u16>,
+    render_index: Option<u16>,
     output: &JsonOutput,
     argument: u16,
     frame: u16,
@@ -10188,7 +10240,13 @@ fn json_quote_utf16(
 ) -> Result<Vec<S>, ParseError> {
     let mut body = json_measure_quote(e, quote, measure, argument, output.size);
     body.extend(output.begin(e)?);
-    body.extend(quote.render(e, argument, output.dst)?);
+    body.extend(json_render_quote(
+        e,
+        quote,
+        render_index,
+        argument,
+        output.dst,
+    )?);
     body.extend(output.finish(e, frame, out)?);
     Ok(body)
 }
@@ -10210,6 +10268,7 @@ fn json_container_utf16(
     e: &mut Emit<'_, '_>,
     quote: &JsonQuote,
     measure: Option<u16>,
+    render_index: Option<u16>,
     output: &JsonOutput,
     argument: u16,
     base: u16,
@@ -10397,7 +10456,7 @@ fn json_container_utf16(
             )];
         }
         let string = if render {
-            quote.render(e, element, dst)?
+            json_render_quote(e, quote, render_index, element, dst)?
         } else {
             json_measure_quote(e, quote, measure, element, width)
         };
@@ -10525,7 +10584,7 @@ fn json_container_utf16(
                 vec![],
                 l,
             ));
-            keep.extend(quote.render(e, key, dst)?);
+            keep.extend(json_render_quote(e, quote, render_index, key, dst)?);
             keep.extend(json_put_unit(e, dst, int(58))?);
             keep.extend(render_value.clone());
         } else {
@@ -10846,12 +10905,16 @@ fn append_json_stringify(
     // slot and generation, then dispatch by the checked private node kind.
     if e.lower.json_used.get() {
         let measure = json_measure_candidate(true, e.lower.helper_dispatch, ir);
+        let render = json_render_candidate(true, e.lower.helper_dispatch, ir);
         e.lower.utf16_inits.json_measure = measure;
+        e.lower.utf16_inits.json_render = render;
         let quote = JsonQuote::new(&mut e)?;
         let output = JsonOutput::new(&mut e)?;
-        let quoted = json_quote_utf16(&mut e, &quote, measure, &output, argument, frame, out)?;
+        let quoted = json_quote_utf16(
+            &mut e, &quote, measure, render, &output, argument, frame, out,
+        )?;
         let (array, object) = json_container_utf16(
-            &mut e, &quote, measure, &output, argument, base, kind, frame, out, &fail,
+            &mut e, &quote, measure, render, &output, argument, base, kind, frame, out, &fail,
         )?;
         let admitted = vec![
             assign(base, e.base(var(argument)), l),
@@ -13111,6 +13174,23 @@ pub(super) fn json_decode_candidate(
     }
     let index = dispatch?.checked_add(super::utf16_init::JSON_DECODE_OFFSET)?;
     json_slot_free(ir, index).then_some(index)
+}
+
+/// Share the quote writer only below the reserved decoder and above every
+/// guest function already present. Decimal and measure reserve independently.
+pub(super) fn json_render_candidate(
+    json_used: bool,
+    dispatch: Option<u16>,
+    ir: &FrontendIr,
+) -> Option<u16> {
+    let decoder = json_decode_candidate(json_used, dispatch, ir)?;
+    let index = dispatch?.checked_add(super::utf16_init::JSON_RENDER_OFFSET)?;
+    (index.checked_add(2) == Some(decoder)
+        && json_slot_free(ir, index)
+        && ir.functions.iter().all(|function| function.index < index)
+        && ir.function_impls.keys().all(|key| *key < index)
+        && ir.function_sources.keys().all(|key| *key < index))
+    .then_some(index)
 }
 
 /// Share the decimal gate only when the decoder layout is also available.

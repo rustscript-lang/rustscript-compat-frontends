@@ -5851,3 +5851,555 @@ fn decimal_sites(
     );
     Ok(matcher.sites)
 }
+
+#[test]
+fn json_stringify_quote_render_layout() {
+    let ir = lowered_ir("JSON.parse('1');");
+    let dispatch = function_index(&ir, "__compat_es5_dispatch");
+    let parse = function_index(&ir, "__compat_es5_json_parse");
+    let stringify = function_index(&ir, "__compat_es5_json_stringify");
+    let stringify_decl = ir.functions.iter().find(|f| f.index == stringify).unwrap();
+    assert_eq!(stringify_decl.name, "__compat_es5_json_stringify");
+    assert_eq!(stringify_decl.arity, 4);
+    assert_eq!(ir.function_impls[&stringify].param_slots.len(), 4);
+    assert!(!stringify_decl.exported && stringify_decl.type_params.is_empty());
+    assert!(ir.function_impls[&stringify].capture_copies.is_empty());
+    assert_eq!(
+        ir.functions
+            .iter()
+            .filter(|f| f.name == stringify_decl.name)
+            .count(),
+        1,
+        "unique stringify caller"
+    );
+
+    for (name, offset, caller, arity, expected) in [
+        ("__compat_es5_json_decimal_scan", 127, parse, 5, 4),
+        (JSON_DECODE, 128, parse, 7, 3),
+        (QUOTE_MEASURE, 129, stringify, 2, 9),
+    ] {
+        let mut declarations = ir.functions.iter().filter(|f| f.name == name);
+        let declaration = declarations.next().expect(name);
+        assert!(
+            declarations.next().is_none(),
+            "duplicate declaration: {name}"
+        );
+        assert_eq!(declaration.index, dispatch + offset, "{name}");
+        assert_eq!(declaration.arity, arity, "{name}");
+        assert!(
+            !declaration.exported && declaration.type_params.is_empty(),
+            "{name}"
+        );
+        let implementation = &ir.function_impls[&declaration.index];
+        assert_eq!(
+            implementation.param_slots.len(),
+            usize::from(arity),
+            "{name}"
+        );
+        assert!(implementation.capture_copies.is_empty(), "{name}");
+
+        let mut observed = 0;
+        for (region, body) in &ir.function_impls {
+            let mut visit = |expr: &vm::Expr| {
+                if let vm::Expr::Call(target, _, args, _, _) = expr
+                    && *target == declaration.index
+                {
+                    assert_eq!(*region, caller, "wrong caller: {name}");
+                    assert_eq!(args.len(), usize::from(arity), "wrong arity: {name}");
+                    observed += 1;
+                }
+            };
+            walk_stmts(&body.body_stmts, &mut visit, &mut |_| {});
+            walk_expr(&body.body_expr, &mut visit, &mut |_| {});
+        }
+        walk_stmts(
+            &ir.stmts,
+            &mut |expr| {
+                assert!(
+                    !matches!(expr, vm::Expr::Call(index, _, _, _, _) if *index == declaration.index),
+                    "unexpected root call: {name}"
+                );
+            },
+            &mut |_| {},
+        );
+        assert_eq!(observed, expected, "legacy calls to {name}");
+    }
+
+    let mut render = ir
+        .functions
+        .iter()
+        .filter(|f| f.name == "__compat_es5_json_quote_render");
+    let declaration = render
+        .next()
+        .expect("missing JSON quote render declaration");
+    assert!(
+        render.next().is_none(),
+        "duplicate JSON quote render declaration"
+    );
+    let render = declaration.index;
+    assert_eq!((render, declaration.arity), (dispatch + 126, 3));
+    assert!(!declaration.exported && declaration.type_params.is_empty());
+    let measure = &ir
+        .functions
+        .iter()
+        .find(|f| f.name == QUOTE_MEASURE)
+        .unwrap();
+    let mut expected = measure.arg_schemas.clone();
+    expected.push(Some(vm::TypeSchema::Int));
+    assert_eq!(declaration.arg_schemas, expected);
+    assert_eq!(declaration.return_schema, Some(vm::TypeSchema::Int));
+    assert_eq!(declaration.return_type, vm::ValueType::Int);
+    assert_quote_render_body(&ir, render);
+    let (matcher, edges) = quote_render_edges(&ir, stringify, render).unwrap();
+
+    let (_, site, property, base) = edges
+        .iter()
+        .find(|e| e.0 == QuoteLane::ArrayObjectKey)
+        .unwrap();
+    for (argument, slot, reason) in [
+        (1, *property, "wrong String source"),
+        (2, *base, "wrong output cursor"),
+    ] {
+        let mut wrong = ir.clone();
+        let mut block = &mut wrong.function_impls.get_mut(&stringify).unwrap().body_stmts;
+        for &(i, child) in &site[..site.len() - 1] {
+            block = match (&mut block[i], child) {
+                (vm::Stmt::IfElse { then_branch, .. }, 0) => then_branch,
+                (vm::Stmt::IfElse { else_branch, .. }, 1) => else_branch,
+                (vm::Stmt::While { body, .. }, 2) => body,
+                _ => panic!("bad render site"),
+            };
+        }
+        let vm::Stmt::Assign {
+            expr: vm::Expr::Call(_, _, args, _, _),
+            ..
+        } = &mut block[site.last().unwrap().0]
+        else {
+            panic!("not a cursor assignment");
+        };
+        args[argument] = vm::Expr::Var(slot);
+        let error = quote_render_edges(&wrong, stringify, render).err().unwrap();
+        assert!(error.contains(reason), "{error}");
+    }
+    assert_eq!(
+        matcher.argument,
+        quote_matcher(&ir, measure.index, stringify).argument
+    );
+}
+
+fn assert_quote_render_body(ir: &vm::FrontendIr, render: u16) {
+    use vm::{Expr::*, Stmt};
+    let helper = &ir.function_impls[&render];
+    let [carrier, string, dst] = helper.param_slots[..] else {
+        panic!("three slots")
+    };
+    assert!(carrier != string && carrier != dst && string != dst);
+    assert!(helper.capture_copies.is_empty());
+    assert!(matches!(helper.body_expr, Var(slot) if slot == dst));
+    let checked = function_index(ir, "__compat_es5_checked_base");
+    let read = function_index(ir, "__compat_ref_read");
+    let write = function_index(ir, "__compat_ref_write");
+    let decode = function_index(ir, "__compat_es5_decode_int");
+    let mut observed = std::collections::BTreeSet::new();
+    let mut inspect = |expr: &vm::Expr| {
+        if let Call(target, _, args, _, _) = expr {
+            observed.insert(*target);
+            match *target {
+                i if i == checked => assert!(matches!(args.as_slice(), [Var(c), s, g]
+                    if *c == carrier && record_field(s, "ref_slot") == Some(string)
+                    && record_field(g, "generation") == Some(string))),
+                i if i == read => assert!(matches!(args.as_slice(), [Var(c), _] if *c == carrier)),
+                i if i == write => assert!(
+                    matches!(args.as_slice(), [Var(c), Var(p), _] if *c == carrier && *p == dst)
+                ),
+                i if i == decode => assert!(matches!(args.as_slice(), [Call(r, ..)] if *r == read)),
+                i if i == vm::BuiltinFunction::Get.call_index() => assert!(
+                    ["ref_slot", "generation"]
+                        .iter()
+                        .any(|name| record_field(expr, name) == Some(string))
+                ),
+                i if i == vm::BuiltinFunction::Assert.call_index() => {
+                    assert!(matches!(args.as_slice(), [Eq(kind, code)]
+                    if matches!((&**kind, &**code), (Call(d, ..), Int(2)) if *d == decode)))
+                }
+                i => panic!("unexpected render call: {i}"),
+            }
+        } else {
+            assert!(!matches!(
+                expr,
+                LocalCall(..) | ModuleCall(..) | ClosureCall(..) | Closure(..)
+            ));
+        }
+    };
+    walk_stmts(&helper.body_stmts, &mut inspect, &mut |_| {});
+    walk_expr(&helper.body_expr, &mut inspect, &mut |_| {});
+    assert!(
+        [checked, read, write, decode]
+            .iter()
+            .all(|i| observed.contains(i))
+    );
+
+    fn consecutive(stmts: &[vm::Stmt], dst: u16, write: u16) -> (usize, usize) {
+        let mut counts = (0, 0);
+        for (i, stmt) in stmts.iter().enumerate() {
+            match stmt {
+                Stmt::Assign {
+                    expr: Call(target, ..),
+                    ..
+                } if *target == write => {
+                    assert!(
+                        matches!(stmts.get(i + 1), Some(Stmt::Assign { index, expr: Add(a, b), .. })
+                        if *index == dst && matches!((&**a, &**b), (Var(slot), Int(1)) if *slot == dst))
+                    );
+                    counts.0 += 1;
+                }
+                Stmt::Assign { index, .. } if *index == dst => {
+                    assert!(
+                        i > 0
+                            && matches!(&stmts[i - 1], Stmt::Assign { expr: Call(target, ..), .. } if *target == write)
+                    );
+                    counts.1 += 1;
+                }
+                Stmt::IfElse {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    for child in [then_branch, else_branch] {
+                        let (w, a) = consecutive(child, dst, write);
+                        counts.0 += w;
+                        counts.1 += a;
+                    }
+                }
+                Stmt::While { body, .. } => {
+                    let (w, a) = consecutive(body, dst, write);
+                    counts.0 += w;
+                    counts.1 += a;
+                }
+                _ => {}
+            }
+        }
+        counts
+    }
+    let (writes, increments) = consecutive(&helper.body_stmts, dst, write);
+    assert_eq!(writes, increments);
+    assert!(writes > 0);
+}
+
+#[derive(Clone, Copy)]
+struct RenderOutput {
+    dst: u16,
+    base: u16,
+}
+
+type RenderEdge = (QuoteLane, QuotePath, u16, u16);
+
+struct RenderMatcher {
+    quote: QuoteMatcher,
+    render: u16,
+    measure: u16,
+}
+
+fn quote_render_edges(
+    ir: &vm::FrontendIr,
+    stringify: u16,
+    render: u16,
+) -> Result<(QuoteMatcher, Vec<RenderEdge>), String> {
+    use QuoteLane::*;
+    let measure = function_index(ir, QUOTE_MEASURE);
+    let matcher = RenderMatcher {
+        quote: quote_matcher(ir, measure, stringify),
+        render,
+        measure,
+    };
+    let body = &ir.function_impls[&stringify];
+    let mut edges = Vec::new();
+    matcher.visit(
+        &body.body_stmts,
+        QuoteRoute::default(),
+        None,
+        &mut Vec::new(),
+        &mut edges,
+    )?;
+    let mut lanes = edges.iter().map(|edge| edge.0).collect::<Vec<_>>();
+    lanes.sort_unstable();
+    if lanes
+        != [
+            TopString,
+            ArrayString,
+            ArrayArrayString,
+            ObjectKey,
+            ObjectString,
+            ObjectArrayString,
+            ArrayObjectKey,
+            ArrayObjectString,
+            ArrayObjectArrayString,
+        ]
+    {
+        return Err(format!("incorrect render lanes: {lanes:?}"));
+    }
+    let write = function_index(ir, "__compat_ref_write");
+    if scan_region(&ir.stmts, None, write)
+        .targets
+        .contains(&render)
+    {
+        return Err("render call in module root".into());
+    }
+    for &region in ir.function_impls.keys() {
+        let count = helper_scan(ir, region)
+            .targets
+            .iter()
+            .filter(|&&target| target == render)
+            .count();
+        if count != if region == stringify { edges.len() } else { 0 } {
+            return Err(format!(
+                "unexpected render call coverage in region {region}"
+            ));
+        }
+    }
+    Ok((matcher.quote, edges))
+}
+
+impl RenderMatcher {
+    fn visit(
+        &self,
+        stmts: &[vm::Stmt],
+        mut route: QuoteRoute,
+        mut output: Option<RenderOutput>,
+        path: &mut QuotePath,
+        edges: &mut Vec<RenderEdge>,
+    ) -> Result<(), String> {
+        use vm::{Expr::*, Stmt};
+        let q = &self.quote;
+        for (i, stmt) in stmts.iter().enumerate() {
+            match stmt {
+                Stmt::Assign { index, expr, .. } => {
+                    if let Call(target, _, args, _, _) = expr {
+                        if *target == q.begin {
+                            if output.is_some()
+                                || !matches!(args.as_slice(), [Var(c), Add(h, size), Int(2)]
+                                if *c == q.carrier && matches!((&**h, &**size), (Int(3), Var(s)) if *s == q.size))
+                            {
+                                return Err("wrong pending String reservation".into());
+                            }
+                            let alloc = *index;
+                            let [
+                                Stmt::Assign {
+                                    index: base,
+                                    expr: alloc_base,
+                                    ..
+                                },
+                                Stmt::Assign { .. },
+                                Stmt::Assign {
+                                    index: dst,
+                                    expr: Add(b, h),
+                                    ..
+                                },
+                                ..,
+                            ] = &stmts[i + 1..]
+                            else {
+                                return Err("missing output cursor initialization".into());
+                            };
+                            if record_field(alloc_base, "base") != Some(alloc)
+                                || !matches!((&**b, &**h), (Var(v), Int(3)) if v == base)
+                            {
+                                return Err("wrong output cursor initialization".into());
+                            }
+                            let [
+                                ..,
+                                Stmt::Expr {
+                                    expr: Call(assert, _, end, _, _),
+                                    ..
+                                },
+                                Stmt::Assign {
+                                    expr: Call(publish, _, extent, _, _),
+                                    ..
+                                },
+                                Stmt::Assign { .. },
+                            ] = stmts
+                            else {
+                                return Err("missing output finish".into());
+                            };
+                            if *assert != vm::BuiltinFunction::Assert.call_index()
+                                || *publish != q.publish
+                                || !matches!(end.as_slice(), [Eq(actual, expected)] if
+                                   matches!((&**actual, &**expected), (Var(d), Add(start, end)) if d == dst &&
+                                       matches!((&**start, &**end), (Add(b, h), Var(s)) if *s == q.size &&
+                                           matches!((&**b, &**h), (Var(v), Int(3)) if v == base))))
+                                || !matches!(extent.as_slice(), [Var(c), slot, generation, Var(b), Var(_), Int(2)]
+                                   if *c == q.carrier && b == base && record_field(slot, "slot") == Some(alloc)
+                                   && record_field(generation, "generation") == Some(alloc))
+                            {
+                                return Err(
+                                    "finish does not publish the checked pending extent".into()
+                                );
+                            }
+                            output = Some(RenderOutput {
+                                dst: *dst,
+                                base: *base,
+                            });
+                        } else if *target == q.publish {
+                            output = None;
+                        } else if *target == self.measure && output.is_some() {
+                            return Err("measurement entered pending output".into());
+                        } else if *target == self.render {
+                            let Some(RenderOutput { dst, base }) = output else {
+                                return Err("render outside output window".into());
+                            };
+                            let (lane, source) = Self::source(route, q.argument)?;
+                            if !matches!(args.as_slice(), [Var(c), Var(s), _] if *c == q.carrier && *s == source)
+                            {
+                                return Err(format!("{lane:?}: wrong String source"));
+                            }
+                            if *index != dst || !matches!(args[2], Var(v) if v == dst) {
+                                return Err(format!("{lane:?}: wrong output cursor"));
+                            }
+                            let mut site = path.clone();
+                            site.push((i, 3));
+                            edges.push((lane, site, route.property.unwrap_or(source), base));
+                        }
+                        if *target == q.array_get && (route.outer_loop || route.inner_loop) {
+                            route.array_element = Some(*index);
+                        }
+                    }
+                    if route.rows
+                        && let Some(desc) = record_field(expr, "value")
+                        && Some(desc) == route.enumerable
+                    {
+                        route.property = Some(*index);
+                    }
+                    if route.keep && is_row_key(expr) {
+                        route.key = Some(*index);
+                    }
+                }
+                Stmt::IfElse {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    let (mut yes, mut no) = (route, route);
+                    if let Some(slot) = tag_subject(condition, 4) {
+                        yes.string = Some(slot);
+                        yes.top_string = slot == q.argument;
+                    }
+                    if kind_pair(condition, 1, 6) {
+                        if route.top.is_none() {
+                            yes.top = Some(true);
+                        } else if route.property.or(route.array_element).is_some() {
+                            yes.sub_array = true;
+                        }
+                    }
+                    if kind_pair(condition, 3, 9) && route.top.is_none() {
+                        yes.top = Some(false);
+                    }
+                    if let And(tag, kinds) = condition
+                        && kind_pair(kinds, 3, 9)
+                        && tag_subject(tag, 5).is_some_and(|slot| Some(slot) == route.array_element)
+                    {
+                        yes.array_object = Some(true);
+                        no.array_object = Some(false);
+                    }
+                    if route.rows {
+                        if let Some(desc) = record_field(condition, "enumerable") {
+                            yes.enumerable = Some(desc);
+                        }
+                        if let IfElse {
+                            condition: test,
+                            then_expr,
+                            else_expr,
+                        } = condition
+                            && matches!((&**then_expr, &**else_expr), (Bool(false), Bool(true)))
+                            && tag_subject(test, 0).is_some_and(|slot| Some(slot) == route.property)
+                        {
+                            yes.keep = true;
+                        }
+                    }
+                    for (child, branch, r) in [(0, then_branch, yes), (1, else_branch, no)] {
+                        path.push((i, child));
+                        self.visit(branch, r, output, path, edges)?;
+                        path.pop();
+                    }
+                }
+                Stmt::While {
+                    condition, body, ..
+                } => {
+                    let mut inner = route;
+                    if output.is_some() && matches!(condition, Lt(..) | And(..)) {
+                        if matches!(body.first(), Some(Stmt::Assign { expr: Call(target, ..), .. }) if *target == q.array_get)
+                        {
+                            if route.sub_array {
+                                inner.inner_loop = true;
+                            } else {
+                                inner.outer_loop = true;
+                            }
+                        } else if matches!(condition, And(..))
+                            && matches!(body.first(), Some(Stmt::Assign { expr: Add(..), .. }))
+                        {
+                            inner.rows = true;
+                        }
+                    }
+                    path.push((i, 2));
+                    self.visit(body, inner, output, path, edges)?;
+                    path.pop();
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn source(r: QuoteRoute, argument: u16) -> Result<(QuoteLane, u16), String> {
+        use QuoteLane::*;
+        let lane = match (
+            r.top_string,
+            r.top,
+            r.outer_loop,
+            r.array_object,
+            r.rows,
+            r.keep,
+            r.sub_array,
+            r.inner_loop,
+        ) {
+            (true, None, false, None, false, false, false, false) => (TopString, Some(argument)),
+            (false, Some(true), true, Some(false), false, false, false, false) => (
+                ArrayString,
+                r.array_element.filter(|v| Some(*v) == r.string),
+            ),
+            (false, Some(true), true, Some(false), false, false, true, true) => (
+                ArrayArrayString,
+                r.array_element.filter(|v| Some(*v) == r.string),
+            ),
+            (false, Some(top), outer, object, true, true, false, false)
+                if (top, outer, object) == (true, true, Some(true))
+                    || (top, outer, object) == (false, false, None) =>
+            {
+                if r.string.is_none() {
+                    (if top { ArrayObjectKey } else { ObjectKey }, r.key)
+                } else {
+                    (
+                        if top { ArrayObjectString } else { ObjectString },
+                        r.property.filter(|v| Some(*v) == r.string),
+                    )
+                }
+            }
+            (false, Some(top), outer, object, true, true, true, true)
+                if (top, outer, object) == (true, true, Some(true))
+                    || (top, outer, object) == (false, false, None) =>
+            {
+                (
+                    if top {
+                        ArrayObjectArrayString
+                    } else {
+                        ObjectArrayString
+                    },
+                    r.array_element.filter(|v| Some(*v) == r.string),
+                )
+            }
+            _ => return Err("unrecognized render ancestry".into()),
+        };
+        lane.1
+            .map(|source| (lane.0, source))
+            .ok_or_else(|| format!("{:?}: missing String producer", lane.0))
+    }
+}
