@@ -820,7 +820,9 @@ pub(super) mod tests {
         }
 
         let parse = "__compat_es5_json_parse";
-        let baseline = json_emission_shape(&ir, parse, d + 128);
+        let parse_index = declaration(parse).index;
+        let loops = |ir: &FrontendIr| scanner_loops(&ir.function_impls[&parse_index].body_stmts);
+        let baseline = loops(&ir);
         let check = |ir: &FrontendIr, decimal: bool, decoder: bool, measure: bool| {
             let find = |name| {
                 ir.functions
@@ -868,11 +870,15 @@ pub(super) mod tests {
             let inline = JSON_TEST_OCCUPANCY
                 .with(|cell| with_override(cell, None, Some(d + offset), json_ir));
             check(&inline, decimal, decoder, measure);
-            let loops = json_emission_shape(&inline, parse, d + 128).0;
-            if decimal {
-                assert_eq!(loops, baseline.0);
-            } else {
-                assert!(loops > baseline.0, "inline parse scan: collision +{offset}");
+            let count = loops(&inline);
+            match offset {
+                127 => {
+                    assert_eq!(count, baseline + 16, "four original four-loop scanners");
+                    assert_decimal_fallback_binding(&inline);
+                }
+                128 => assert!(count > baseline + 16, "decimal and decoder both inline"),
+                129 => assert_eq!(count, baseline, "only quote measure is inline"),
+                _ => unreachable!(),
             }
         }
         let no_pool = DISABLE_TEST_POOL.with(|cell| with_override(cell, false, true, json_ir));
@@ -883,6 +889,70 @@ pub(super) mod tests {
                 .all(|f| !f.name.starts_with(NAME_PREFIX))
         );
         check(&no_pool, true, true, true);
+    }
+
+    fn scanner_loops_in_expression(expr: &Expr) -> usize {
+        match expr {
+            Expr::Block { stmts, expr } => scanner_loops(stmts) + scanner_loops_in_expression(expr),
+            Expr::IfElse {
+                then_expr,
+                else_expr,
+                ..
+            } => scanner_loops_in_expression(then_expr) + scanner_loops_in_expression(else_expr),
+            _ => 0,
+        }
+    }
+
+    fn scanner_loops(stmts: &[Stmt]) -> usize {
+        stmts
+            .iter()
+            .map(|stmt| match stmt {
+                Stmt::While { body, .. } => 1 + scanner_loops(body),
+                Stmt::IfElse {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => scanner_loops(then_branch) + scanner_loops(else_branch),
+                Stmt::Assign { expr, .. } | Stmt::Let { expr, .. } => {
+                    scanner_loops_in_expression(expr)
+                }
+                _ => 0,
+            })
+            .sum()
+    }
+
+    fn assert_decimal_fallback_binding(ir: &FrontendIr) {
+        let Some(path) = std::env::var_os("COMPAT_JSON_DECIMAL_PARENT_BINDING") else {
+            return;
+        };
+        let expected = std::fs::read_to_string(path).expect("frozen parent IR binding");
+        let actual = binding(ir);
+        assert!(
+            actual == expected,
+            "decimal-only fallback changed the parent IR binding"
+        );
+    }
+
+    fn binding(ir: &vm::FrontendIr) -> String {
+        use std::collections::BTreeMap;
+        // Sort only unordered tables; retain the order of all statements,
+        // declarations, arguments, local bindings and metadata candidates.
+        format!(
+            "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n",
+            ir.locals,
+            ir.local_bindings,
+            ir.stmts,
+            ir.stmt_sources,
+            ir.functions,
+            ir.function_impls.iter().collect::<BTreeMap<_, _>>(),
+            ir.function_sources.iter().collect::<BTreeMap<_, _>>(),
+            ir.struct_schemas.iter().collect::<BTreeMap<_, _>>(),
+            ir.unknown_type_spans,
+            ir.use_declarations,
+            ir.implicit_extern_names,
+            ir.host_api_metadata,
+            ir.lexer_tokens,
+        )
     }
 
     fn add_occupancy(

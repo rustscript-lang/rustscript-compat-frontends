@@ -981,8 +981,35 @@ fn walk_expr(
             walk_expr(ok_expr, visit, visit_stmt);
             walk_expr(err_expr, visit, visit_stmt);
         }
-        vm::Expr::ResultTry { value, .. } => walk_expr(value, visit, visit_stmt),
-        vm::Expr::Null
+        vm::Expr::ResultTry { value, .. } | vm::Expr::ResultConvert { value, .. } => {
+            walk_expr(value, visit, visit_stmt);
+        }
+        vm::Expr::OptionConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                walk_expr(payload, visit, visit_stmt);
+            }
+        }
+        vm::Expr::OptionMatch {
+            value,
+            some_expr,
+            none_expr,
+            ..
+        } => {
+            walk_expr(value, visit, visit_stmt);
+            walk_expr(some_expr, visit, visit_stmt);
+            walk_expr(none_expr, visit, visit_stmt);
+        }
+        vm::Expr::ResultMethod {
+            receiver, argument, ..
+        }
+        | vm::Expr::OptionMethod {
+            receiver, argument, ..
+        } => {
+            walk_expr(receiver, visit, visit_stmt);
+            walk_expr(argument, visit, visit_stmt);
+        }
+        vm::Expr::Unit
+        | vm::Expr::Null
         | vm::Expr::Int(_)
         | vm::Expr::Float(_)
         | vm::Expr::Bool(_)
@@ -995,9 +1022,6 @@ fn walk_expr(
         | vm::Expr::MoveVar(_)
         | vm::Expr::MoveField { .. }
         | vm::Expr::MoveIndex { .. } => {}
-        // Future Core expression variants carry no control-flow edges or
-        // call-root structure in these structural observations.
-        _ => {}
     }
 }
 
@@ -5567,7 +5591,7 @@ fn decimal_sites(
                         let (lane, start_source, end_source, length) = if let Some(Some(valid)) =
                             role_valid
                         {
-                            let (_, guard, _, edge) = ancestors.last().unwrap();
+                            let (range_prefix, guard, _, edge) = ancestors.last().unwrap();
                             assert_eq!(*edge, Then);
                             assert!(
                                 matches!(guard, S::IfElse { condition: E::IfElse { condition, then_expr, else_expr }, .. }
@@ -5577,7 +5601,7 @@ fn decimal_sites(
                                     && matches!(else_expr.as_ref(), E::IfElse { condition, then_expr, else_expr }
                                         if decimal_var(condition).is_some() && matches!(**then_expr, E::Bool(false)) && matches!(**else_expr, E::Bool(true))))
                             );
-                            let (s, e, length) = Self::range_window(prefix, valid);
+                            let (s, e, length) = Self::range_window(range_prefix, valid);
                             let role_loop = ancestors
                                 .iter()
                                 .rev()
@@ -5613,11 +5637,11 @@ fn decimal_sites(
                         )) = ancestors.last()
                             && matches!(else_branch.as_slice(), [S::Assign { index: state, expr: E::Int(3), .. }] if state == index)
                         {
-                            let (_, guard, _, edge) = &ancestors[ancestors.len() - 2];
+                            let (range_prefix, guard, _, edge) = &ancestors[ancestors.len() - 2];
                             assert!(
                                 matches!((guard, edge), (S::IfElse { condition, .. }, Then) if phase_guard(condition))
                             );
-                            let (s, e, length) = Self::range_window(prefix, *valid);
+                            let (s, e, length) = Self::range_window(range_prefix, *valid);
                             let (member_prefix, side) = ancestors
                                 .iter()
                                 .rev()
@@ -5752,16 +5776,17 @@ fn decimal_sites(
                     expr: E::Var(consumed),
                     ..
                 },
-                S::IfElse {
-                    condition: E::And(_, checked),
-                    ..
-                },
+                S::IfElse { .. },
             ] = prefix
             else {
                 panic!("range writes its consumed cursor before guarded conversion");
             };
             assert_eq!(*consumed, *cursor);
-            assert_eq!(decimal_var(checked), Some(valid));
+            assert!(
+                prefix.iter().any(|stmt| matches!(stmt,
+                S::Assign { index, expr: E::Var(_), .. } if *index == valid)),
+                "numeric range defines the token validity slot"
+            );
             (*start, *end, length)
         }
 
@@ -5773,13 +5798,33 @@ fn decimal_sites(
         }
 
         fn inline_decode(&self, stmts: &[S]) -> bool {
-            let mut loops = 0;
+            let mut scanners = 0;
             walk_stmts(stmts, &mut |_| {}, &mut |stmt| {
-                if matches!(stmt, S::While { .. }) {
-                    loops += 1;
+                if let S::While {
+                    condition: E::Bool(true),
+                    body,
+                    ..
+                } = stmt
+                {
+                    let delimiter = |byte: u8| {
+                        body.iter().find_map(|s| match s {
+                            S::IfElse {
+                                condition: E::Eq(left, right),
+                                ..
+                            } if matches!(**right, E::Int(n) if n == i64::from(byte)) => {
+                                decimal_var(left)
+                            }
+                            _ => None,
+                        })
+                    };
+                    if let Some(unit) = delimiter(b'"')
+                        && delimiter(b'\\') == Some(unit)
+                    {
+                        scanners += 1;
+                    }
                 }
             });
-            loops >= 2
+            scanners == 1
         }
     }
     let mut matcher = Matcher {
