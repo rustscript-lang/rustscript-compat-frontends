@@ -5950,6 +5950,7 @@ fn json_stringify_quote_render_layout() {
     assert_eq!(declaration.return_schema, Some(vm::TypeSchema::Int));
     assert_eq!(declaration.return_type, vm::ValueType::Int);
     assert_quote_render_body(&ir, render);
+    assert_quote_render_closure(&ir);
     let (matcher, edges) = quote_render_edges(&ir, stringify, render).unwrap();
 
     let (_, site, property, base) = edges
@@ -6012,7 +6013,8 @@ fn assert_quote_render_body(ir: &vm::FrontendIr, render: u16) {
                 i if i == write => assert!(
                     matches!(args.as_slice(), [Var(c), Var(p), _] if *c == carrier && *p == dst)
                 ),
-                i if i == decode => assert!(matches!(args.as_slice(), [Call(r, ..)] if *r == read)),
+                i if i == decode => assert!(matches!(args.as_slice(), [Div(value, scale)] if
+                    matches!((&**value, &**scale), (Call(r, ..), Float(1.0)) if *r == read))),
                 i if i == vm::BuiltinFunction::Get.call_index() => assert!(
                     ["ref_slot", "generation"]
                         .iter()
@@ -6084,6 +6086,116 @@ fn assert_quote_render_body(ir: &vm::FrontendIr, render: u16) {
     let (writes, increments) = consecutive(&helper.body_stmts, dst, write);
     assert_eq!(writes, increments);
     assert!(writes > 0);
+}
+
+fn assert_quote_render_closure(ir: &vm::FrontendIr) {
+    use vm::{BuiltinFunction as B, Expr as E, Stmt as S};
+    let render = "__compat_es5_json_quote_render";
+    let base = "__compat_es5_checked_base";
+    let decode = "__compat_es5_decode_int";
+    let generation = "__compat_es5_decode_u32";
+    let read = "__compat_ref_read";
+    let write = "__compat_ref_write";
+    let symbol = |name: &str| {
+        let mut found = ir.functions.iter().filter(|f| f.name == name);
+        let index = found
+            .next()
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .index;
+        assert!(found.next().is_none(), "duplicate {name}");
+        index
+    };
+    for (name, neighbors, builtins) in [
+        (
+            render,
+            &[base, decode, read, write][..],
+            &[B::Get, B::Assert][..],
+        ),
+        (base, &[decode, generation, read][..], &[B::Assert][..]),
+        (decode, &[][..], &[B::Assert, B::CheckedIntFromNumber][..]),
+        (
+            generation,
+            &[][..],
+            &[B::Assert, B::CheckedIntFromNumber][..],
+        ),
+    ] {
+        let body = &ir.function_impls[&symbol(name)];
+        let mut actual = std::collections::BTreeSet::new();
+        let expected = neighbors
+            .iter()
+            .map(|n| symbol(n))
+            .chain(builtins.iter().map(|b| b.call_index()))
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut visit = |e: &E| match e {
+            E::Call(target, ..) => {
+                actual.insert(*target);
+            }
+            E::ModuleCall(..)
+            | E::LocalCall(..)
+            | E::ClosureCall(..)
+            | E::Closure(..)
+            | E::FunctionRef(..)
+            | E::ModuleFunctionRef(..)
+            | E::UnresolvedFunctionRef { .. } => {
+                panic!("unexpected indirect target in {name}: {e:?}")
+            }
+            _ => {}
+        };
+        walk_stmts(&body.body_stmts, &mut visit, &mut |_| {});
+        walk_expr(&body.body_expr, &mut visit, &mut |_| {});
+        assert_eq!(actual, expected, "{name}");
+    }
+    let is_var = |e: &E, slot| matches!(e, E::Var(v) if *v == slot);
+    let number_is = |e: &E, n| matches!(e, E::Int(x) if *x == n);
+    // These two local calls are to the sealed carrier dispatcher. Only the
+    // exact numeric read/write arms (1 and 2) are reachable from the writer.
+    for (name, operation) in [(read, 1), (write, 2)] {
+        let body = &ir.function_impls[&symbol(name)];
+        let carrier = body.param_slots[0];
+        let index = body.param_slots[1];
+        let payload = body.param_slots.get(2).copied();
+        assert_eq!(body.param_slots.len(), operation + 1);
+        assert!(body.capture_copies.is_empty());
+        let [
+            S::Let {
+                index: dispatcher,
+                expr: E::Call(g, _, get_args, _, _),
+                ..
+            },
+        ] = body.body_stmts.as_slice()
+        else {
+            panic!(
+                "{name} does not have the single dispatcher binding: {:?}",
+                body.body_stmts
+            )
+        };
+        assert_eq!(*g, B::Get.call_index());
+        let [E::Var(owner), E::Block { stmts, expr }] = get_args.as_slice() else {
+            panic!("wrong carrier field projection for {name}");
+        };
+        assert_eq!(*owner, carrier);
+        assert!(
+            matches!(stmts.as_slice(), [S::Let { index, expr: E::String(field), .. }]
+            if field == "dispatcher" && is_var(expr, *index))
+        );
+        let E::Call(target, _, args, _, _) = &body.body_expr else {
+            panic!("unexpected {name} return: {:?}", body.body_expr)
+        };
+        assert_eq!(*target, B::Get.call_index());
+        let [call, first] = args.as_slice() else {
+            panic!("bad dispatcher result projection")
+        };
+        assert!(number_is(first, 0));
+        let E::LocalCall(slot, _, args, _) = call else {
+            panic!("unexpected {name} dispatch: {call:?}")
+        };
+        assert_eq!(slot, dispatcher);
+        let [op, i, value] = args.as_slice() else {
+            panic!("unexpected carrier arity")
+        };
+        assert!(number_is(op, operation as i64) && is_var(i, index));
+        assert!(payload.map_or_else(|| number_is(value, 0), |p| is_var(value, p)));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -6176,11 +6288,15 @@ impl RenderMatcher {
                 Stmt::Assign { index, expr, .. } => {
                     if let Call(target, _, args, _, _) = expr {
                         if *target == q.begin {
-                            if output.is_some()
-                                || !matches!(args.as_slice(), [Var(c), Add(h, size), Int(2)]
+                            if output.is_some() {
+                                return Err("additional allocation inside pending output".into());
+                            }
+                            // Scalar/number lanes reserve other String outputs.
+                            // Only this exact size slot starts the render window.
+                            if !matches!(args.as_slice(), [Var(c), Add(h, size), Int(2)]
                                 if *c == q.carrier && matches!((&**h, &**size), (Int(3), Var(s)) if *s == q.size))
                             {
-                                return Err("wrong pending String reservation".into());
+                                continue;
                             }
                             let alloc = *index;
                             let [
