@@ -823,6 +823,7 @@ pub(super) mod tests {
         let parse_index = declaration(parse).index;
         let loops = |ir: &FrontendIr| scanner_loops(&ir.function_impls[&parse_index].body_stmts);
         let baseline = loops(&ir);
+        let shared_quote_loops = json_emission_shape(&ir, "__compat_es5_json_stringify", d + 129).0;
         let check = |ir: &FrontendIr, decimal: bool, decoder: bool, measure: bool| {
             let find = |name| {
                 ir.functions
@@ -856,10 +857,17 @@ pub(super) mod tests {
                 json_emission_shape(ir, parse, d + 128).1,
                 if decoder { 3 } else { 0 }
             );
-            assert_eq!(
-                json_emission_shape(ir, "__compat_es5_json_stringify", d + 129).1,
-                if measure { 9 } else { 0 }
-            );
+            let quote = json_emission_shape(ir, "__compat_es5_json_stringify", d + 129);
+            if measure {
+                assert_eq!(quote.1, 9);
+            } else {
+                // The existing undefined helper may reuse the quote slot.
+                // Check quote inlining independently of calls to that index.
+                assert_eq!(quote.0, shared_quote_loops + 9);
+                if undefined != d + 129 {
+                    assert_eq!(quote.1, 0);
+                }
+            }
         };
         check(&ir, true, true, true);
         for (offset, decimal, decoder, measure) in [
