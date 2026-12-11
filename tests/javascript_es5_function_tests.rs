@@ -4352,3 +4352,84 @@ fn json_stringify_array_object_quote_units() {
     let (mut machine, _) = function_vm(source, false);
     json_dense_bool(&mut machine);
 }
+
+#[test]
+fn json_parse_decimal_route_bits() {
+    let source = r#"
+var p0=JSON.parse('\t-0e+3 \r'); p0;
+var a=JSON.parse('[-0e+3,1.25e-2]'); var p1=a[0]; p1; var p2=a[1]; p2;
+var o=JSON.parse('{"n":-0.0,"b":[-2147483648,1.25e-2]}');
+var p3=o.n; p3; var p4=o.b[0]; p4; var p5=o.b[1]; p5;
+var r=JSON.parse('[1,{"n":-0e+3,"b":[1.25e-2]}]');
+var p6=r[0]; p6; var p7=r[1].n; p7; r[1].b[0];
+"#;
+    assert_json_parse_number_bits(
+        source,
+        &[
+            0x8000_0000_0000_0000,
+            0x8000_0000_0000_0000,
+            0x3f89_9999_9999_999a,
+            0x8000_0000_0000_0000,
+            0xc1e0_0000_0000_0000,
+            0x3f89_9999_9999_999a,
+            0x3ff0_0000_0000_0000,
+            0x8000_0000_0000_0000,
+            0x3f89_9999_9999_999a,
+        ],
+    );
+}
+
+const JSON_DECIMAL_RECOVERY_CASES: [(&str, &str, &str); 11] = [
+    ("1e+", "SyntaxError", "invalid number literal"),
+    ("{\"n\":[1e+]}", "SyntaxError", "invalid number literal"),
+    ("[{\"b\":[1e+]}]", "SyntaxError", "invalid number literal"),
+    ("1e002x", "SyntaxError", "unexpected character"),
+    ("[2147483648 x]", "SyntaxError", "unexpected character"),
+    ("{\"n\":2147483648 x}", "SyntaxError", "unexpected character"),
+    ("[{\"b\":[2147483648 x]}]", "SyntaxError", "unexpected character"),
+    ("1e002", "TypeError", ""),
+    ("[2147483648]", "TypeError", ""),
+    ("{\"b\":[2147483647.000000000000000001]}", "TypeError", ""),
+    ("[{\"b\":[2147483648]}]", "TypeError", ""),
+];
+
+fn json_decimal_recovery_scenario(index: usize, (input, name, message): (&str, &str, &str)) {
+    let role = r#"[1,{"n":-0e+3,"b":[1.25e-2]}]"#;
+    let mut source = format!(r#"
+var input = '{input}';
+var name = '{name}';
+var message = '{message}';
+var role = '{role}';
+"#);
+    source.push_str(r#"var phase = 0;
+while (phase < 3) {
+    var out, caught = false, matching = false;
+    try { out = JSON.parse(phase === 1 ? input : role); }
+    catch (e) {
+        caught = true;
+        matching = e.name === name && e.message === message;
+    }
+    if (phase === 1) {
+        if (!matching) throw 'wrong error: ' + input;
+    } else {
+        if (caught || out[0] !== 1) throw 'role direct number: ' + input;
+        var obj = out[1];
+        if (1 / obj.n !== -Infinity) throw 'role negative zero: ' + input;
+        var inner = obj.b;
+        if (inner[0] !== 0.0125) throw 'role array number: ' + input;
+    }
+    phase = phase + 1;
+}
+true;
+"#);
+    println!("decimal-recovery {index:02} start fuel=10000000");
+    assert_json_parse_box(&source, 2, Some(true), 10_000_000);
+    println!("decimal-recovery {index:02} Halted fuel=10000000 boxed_boolean=true");
+}
+
+#[test]
+fn json_parse_decimal_state_precedence_recovers() {
+    for (index, case) in JSON_DECIMAL_RECOVERY_CASES.into_iter().enumerate() {
+        json_decimal_recovery_scenario(index, case);
+    }
+}

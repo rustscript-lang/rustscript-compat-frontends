@@ -5185,3 +5185,624 @@ fn assert_quote_measure_layout_variants() {
         }
     }
 }
+
+#[test]
+fn json_parse_decimal_gate_layout() {
+    let ir = lowered_ir("JSON.parse('1');");
+    let dispatch = function_index(&ir, "__compat_es5_dispatch");
+    let parse = function_index(&ir, "__compat_es5_json_parse");
+    let stringify = function_index(&ir, "__compat_es5_json_stringify");
+    let decoder = function_index(&ir, JSON_DECODE);
+    let measure = function_index(&ir, QUOTE_MEASURE);
+    assert_eq!(decoder, dispatch + 128);
+    assert_eq!(measure, dispatch + 129);
+
+    for (caller, target, arity, count) in [(parse, decoder, 7, 3), (stringify, measure, 2, 9)] {
+        assert_eq!(ir.function_impls[&target].param_slots.len(), arity);
+        let body = &ir.function_impls[&caller];
+        let mut observed = 0;
+        let mut visit = |expr: &vm::Expr| {
+            if let vm::Expr::Call(index, _, args, _, _) = expr
+                && *index == target
+            {
+                assert_eq!(args.len(), arity);
+                observed += 1;
+            }
+        };
+        walk_stmts(&body.body_stmts, &mut visit, &mut |_| {});
+        walk_expr(&body.body_expr, &mut visit, &mut |_| {});
+        assert_eq!(observed, count, "legacy calls to {target}");
+    }
+
+    let mut declarations = ir
+        .functions
+        .iter()
+        .filter(|function| function.name == "__compat_es5_json_decimal_scan");
+    let decimal = declarations
+        .next()
+        .expect("missing JSON decimal scan declaration");
+    assert!(
+        declarations.next().is_none(),
+        "duplicate JSON decimal scan declaration"
+    );
+    assert_eq!(decimal.index, dispatch + 127);
+    assert_eq!(decimal.arity, 5);
+    use vm::TypeSchema::{Int, Named, Number};
+    assert_eq!(
+        decimal.arg_schemas,
+        [
+            Some(Named("__CompatRefCarrier".into(), vec![])),
+            Some(Int),
+            Some(Int),
+            Some(Int),
+            Some(Number),
+        ]
+    );
+    assert_eq!(decimal.return_schema, Some(Int));
+    assert_eq!(decimal.return_type, vm::ValueType::Int);
+    assert!(!decimal.exported && decimal.type_params.is_empty());
+    let implementation = &ir.function_impls[&decimal.index];
+    assert!(implementation.capture_copies.is_empty());
+    let [carrier, base, start, end, unit] = implementation.param_slots[..] else {
+        panic!("decimal parameter slots");
+    };
+    assert_eq!(
+        implementation
+            .param_slots
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        5
+    );
+    assert_eq!(
+        ir.functions
+            .iter()
+            .filter(|f| f.index == decimal.index)
+            .count(),
+        1
+    );
+    let read = function_index(&ir, "__compat_ref_read");
+    let mut loops = 0;
+    let mut guarded_reads = 0;
+    let mut cursor_slots = Vec::new();
+    walk_stmts(
+        &implementation.body_stmts,
+        &mut |_| {},
+        &mut |stmt| match stmt {
+            vm::Stmt::While { .. } => loops += 1,
+            vm::Stmt::Assign { index, expr, .. } => {
+                if matches!(expr, vm::Expr::Var(slot) if *slot == start) {
+                    cursor_slots.push(*index);
+                }
+                if *index == unit
+                    && let vm::Expr::IfElse {
+                        condition,
+                        then_expr,
+                        else_expr,
+                    } = expr
+                {
+                    let (source_base, cursor) = decimal_read_slots(then_expr, read, carrier)
+                        .expect("decimal unit loads from the bounded string address");
+                    assert_eq!(source_base, base);
+                    assert_eq!(decimal_less_than(condition), Some((cursor, end)));
+                    assert!(matches!(&**else_expr, vm::Expr::Float(0.0)));
+                    assert!(
+                        cursor_slots.contains(&cursor),
+                        "scan cursor initialized from start"
+                    );
+                    guarded_reads += 1;
+                }
+                assert!(
+                    ![carrier, base, start, end].contains(index),
+                    "writes to decimal input slot"
+                );
+            }
+            _ => {}
+        },
+    );
+    assert_eq!(loops, 4, "one complete decimal scanner");
+    let reads = helper_scan(&ir, decimal.index).targets;
+    assert!(guarded_reads > 0);
+    assert_eq!(reads, vec![read; guarded_reads]);
+    let reader = &ir.function_impls[&read];
+    let address = reader.param_slots[1];
+    let mut operations = 0;
+    walk_expr(
+        &reader.body_expr,
+        &mut |expr| {
+            if let vm::Expr::LocalCall(_, _, args, _) | vm::Expr::ClosureCall(_, args) = expr {
+                assert!(
+                    matches!(args.as_slice(), [vm::Expr::Float(1.0) | vm::Expr::Int(1), vm::Expr::Var(i), vm::Expr::Float(0.0) | vm::Expr::Int(0)] if *i == address)
+                );
+                operations += 1;
+            }
+        },
+        &mut |_| {},
+    );
+    assert_eq!(
+        operations, 1,
+        "reference reader dispatches only operation 1"
+    );
+
+    let sites = decimal_sites(&ir, parse, decimal.index, read).unwrap();
+    let role = sites
+        .iter()
+        .find(|site| site.lane == DecimalLane::Role)
+        .unwrap();
+    let mut mutated = ir.clone();
+    let mut branch = &mut mutated.function_impls.get_mut(&parse).unwrap().body_stmts;
+    for &(ordinal, edge) in &role.path {
+        branch = match (&mut branch[ordinal], edge) {
+            (vm::Stmt::IfElse { then_branch, .. }, DecimalEdge::Then) => then_branch,
+            (vm::Stmt::IfElse { else_branch, .. }, DecimalEdge::Else) => else_branch,
+            (vm::Stmt::While { body, .. }, DecimalEdge::Loop) => body,
+            _ => panic!("same role ancestry in cloned IR"),
+        };
+    }
+    let vm::Stmt::Assign {
+        expr: vm::Expr::IfElse { then_expr, .. },
+        ..
+    } = &mut branch[role.ordinal]
+    else {
+        panic!("same guarded role assignment in cloned IR");
+    };
+    let vm::Expr::Call(index, _, args, _, _) = then_expr.as_mut() else {
+        panic!("role call");
+    };
+    assert_eq!((*index, args.len()), (decimal.index, 5));
+    args[3] = vm::Expr::Var(role.length);
+    assert_eq!(
+        decimal_sites(&mutated, parse, decimal.index, read).unwrap_err(),
+        "Role: wrong end source"
+    );
+
+    for (source, json) in [
+        ("var j = JSON; j;", true),
+        ("var j=JSON; var k='parse'; j[k]('1');", true),
+        ("var p=JSON.parse; p('1');", true),
+        ("var o={a:'abc\\u0080'}; o.a;", false),
+        (
+            "function f(x){return String(x);} f(1); String.fromCharCode(65); (2).toString(16); new Array(1); JSON;",
+            true,
+        ),
+    ] {
+        check_decimal_variant(&lowered_ir(source), json);
+    }
+    let binding = lowered_ir("var j=JSON; j;");
+    let base_pool = utf16_helpers(&binding).len();
+    for count in [1_u16, 63, 64, 65] {
+        let mut source = "var j=JSON;".to_owned();
+        for ordinal in 0..count {
+            let unit = 0x300 + ordinal;
+            source.push_str(&format!("var s{ordinal}=\"abc\\u{unit:04X}\";"));
+        }
+        source.push_str("j;");
+        let ir = lowered_ir(&source);
+        let dispatch = function_index(&ir, "__compat_es5_dispatch");
+        let pool = utf16_helpers(&ir);
+        assert_eq!(pool.len(), (base_pool + usize::from(count)).min(64));
+        assert!(
+            pool.iter()
+                .enumerate()
+                .all(|(ordinal, f)| f.index == dispatch + 1 + ordinal as u16)
+        );
+        check_decimal_variant(&ir, true);
+    }
+}
+
+fn check_decimal_variant(ir: &vm::FrontendIr, json: bool) {
+    let dispatch = function_index(ir, "__compat_es5_dispatch");
+    assert_eq!(
+        function_index(ir, "__compat_es5_string_repeat"),
+        dispatch + 65
+    );
+    let calls = caller_scan(ir).targets;
+    for &target in calls
+        .iter()
+        .filter(|&&i| i < vm::BuiltinFunction::JsonDecodeTyped.call_index())
+    {
+        assert!(
+            ir.functions.iter().any(|f| f.index == target),
+            "dangling call to {target}"
+        );
+    }
+    for (offset, name, count) in [
+        (127, "__compat_es5_json_decimal_scan", 4),
+        (128, JSON_DECODE, 3),
+        (129, QUOTE_MEASURE, 9),
+    ] {
+        let function = ir.functions.iter().find(|f| f.name == name);
+        assert_eq!(function.map(|f| f.index), json.then_some(dispatch + offset));
+        assert_eq!(ir.function_impls.contains_key(&(dispatch + offset)), json);
+        assert_eq!(
+            calls.iter().filter(|&&i| i == dispatch + offset).count(),
+            if json { count } else { 0 }
+        );
+    }
+    if json {
+        assert_eq!(function_index(ir, "__compat_es5_undefined"), dispatch + 130);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DecimalLane {
+    Top,
+    ScalarMember,
+    MemberArray,
+    Role,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecimalEdge {
+    Then,
+    Else,
+    Loop,
+}
+
+#[derive(Debug)]
+struct DecimalSite {
+    lane: DecimalLane,
+    path: Vec<(usize, DecimalEdge)>,
+    ordinal: usize,
+    length: u16,
+}
+
+fn decimal_var(expr: &vm::Expr) -> Option<u16> {
+    match expr {
+        vm::Expr::Var(slot) => Some(*slot),
+        _ => None,
+    }
+}
+
+fn decimal_less_than(expr: &vm::Expr) -> Option<(u16, u16)> {
+    match expr {
+        vm::Expr::Lt(left, right) => Some((decimal_var(left)?, decimal_var(right)?)),
+        _ => None,
+    }
+}
+
+fn decimal_test_unit(expr: &vm::Expr, unit: u16, byte: u8) -> bool {
+    matches!(expr, vm::Expr::Eq(left, right) if decimal_var(left) == Some(unit)
+        && matches!(**right, vm::Expr::Float(n) if n == f64::from(byte)))
+}
+
+fn decimal_read_index(expr: &vm::Expr, read: u16, carrier: u16) -> Option<(u16, &vm::Expr)> {
+    use vm::Expr::*;
+    let Div(read_expr, one) = expr else {
+        return None;
+    };
+    let Call(target, _, args, _, _) = read_expr.as_ref() else {
+        return None;
+    };
+    let [Var(c), Add(base_header, offset)] = args.as_slice() else {
+        return None;
+    };
+    let Add(base, header) = base_header.as_ref() else {
+        return None;
+    };
+    (*target == read && *c == carrier && matches!(**one, Float(1.0)) && matches!(**header, Int(3)))
+        .then_some((decimal_var(base)?, offset.as_ref()))
+}
+
+fn decimal_read_slots(expr: &vm::Expr, read: u16, carrier: u16) -> Option<(u16, u16)> {
+    let (base, offset) = decimal_read_index(expr, read, carrier)?;
+    Some((base, decimal_var(offset)?))
+}
+
+fn decimal_sites(
+    ir: &vm::FrontendIr,
+    parse: u16,
+    decimal: u16,
+    read: u16,
+) -> Result<Vec<DecimalSite>, String> {
+    use vm::{Expr as E, Stmt as S};
+    let body = &ir.function_impls[&parse];
+    let carrier = body.param_slots[0];
+    let write = function_index(ir, "__compat_ref_write");
+    let count = |scan: WriteScan| {
+        scan.targets
+            .iter()
+            .filter(|&&target| target == decimal)
+            .count()
+    };
+    assert_eq!(count(scan_region(&ir.stmts, None, write)), 0);
+    for &caller in ir.function_impls.keys() {
+        assert_eq!(
+            count(helper_scan(ir, caller)),
+            if caller == parse { 4 } else { 0 },
+            "decimal caller {caller}"
+        );
+    }
+    // Paths are collected from the real If/While tree, not slot ordinals.
+    // Each ancestor retains the preceding definitions in its own branch.
+    type Ancestor<'a> = (&'a [S], &'a S, usize, DecimalEdge);
+    struct Matcher {
+        decimal: u16,
+        carrier: u16,
+        read: u16,
+        state: Option<u16>,
+        sites: Vec<DecimalSite>,
+    }
+    impl Matcher {
+        fn visit<'a>(
+            &mut self,
+            stmts: &'a [S],
+            ancestors: &mut Vec<Ancestor<'a>>,
+        ) -> Result<(), String> {
+            use DecimalEdge::*;
+            for (ordinal, stmt) in stmts.iter().enumerate() {
+                if let S::Assign { index, expr, .. } = stmt {
+                    let (call, role_valid) = match expr {
+                        E::IfElse {
+                            condition,
+                            then_expr,
+                            else_expr,
+                        } if matches!(**else_expr, E::Int(3)) => {
+                            (then_expr.as_ref(), Some(decimal_var(condition)))
+                        }
+                        _ => (expr, None),
+                    };
+                    if let E::Call(target, _, args, _, _) = call
+                        && *target == self.decimal
+                    {
+                        let [
+                            E::Var(carrier),
+                            E::Var(base),
+                            E::Var(start),
+                            E::Var(end),
+                            E::Var(unit),
+                        ] = args.as_slice()
+                        else {
+                            return Err("decimal ABI: five local operands required".into());
+                        };
+                        assert_eq!(*carrier, self.carrier);
+                        let (prefix, _, _, _) = ancestors.iter().rev().find(|(_, stmt, _, edge)| {
+                            matches!((stmt, edge), (S::IfElse { condition: E::Or(left, _), .. }, Then)
+                                if decimal_test_unit(left, *unit, b'-'))
+                        }).expect("decimal number classification ancestor");
+                        let phase_guard = |expr: &E| {
+                            matches!(expr, E::Eq(left, right)
+                            if decimal_var(left).is_some() && matches!(**right, E::Int(0)))
+                        };
+                        let (lane, start_source, end_source, length) = if let Some(Some(valid)) =
+                            role_valid
+                        {
+                            let (_, guard, _, edge) = ancestors.last().unwrap();
+                            assert_eq!(*edge, Then);
+                            assert!(
+                                matches!(guard, S::IfElse { condition: E::IfElse { condition, then_expr, else_expr }, .. }
+                                if matches!(condition.as_ref(), E::Eq(role, outer)
+                                    if decimal_var(role).is_some() && matches!(**outer, E::Int(3)))
+                                    && phase_guard(then_expr)
+                                    && matches!(else_expr.as_ref(), E::IfElse { condition, then_expr, else_expr }
+                                        if decimal_var(condition).is_some() && matches!(**then_expr, E::Bool(false)) && matches!(**else_expr, E::Bool(true))))
+                            );
+                            let (s, e, length) = Self::range_window(prefix, valid);
+                            let role_loop = ancestors
+                                .iter()
+                                .rev()
+                                .find_map(|(_, node, _, edge)| match (node, edge) {
+                                    (
+                                        S::While {
+                                            condition: E::Bool(true),
+                                            body,
+                                            ..
+                                        },
+                                        Loop,
+                                    ) if self.has_load(body, *base, s, length, *unit) => Some(body),
+                                    _ => None,
+                                })
+                                .expect("role member loop reloads its cursor");
+                            assert!(role_loop.iter().any(|stmt| matches!(stmt,
+                                S::IfElse { condition, then_branch, .. } if decimal_test_unit(condition, *unit, b'"')
+                                && self.inline_decode(then_branch))
+                                || matches!(stmt, S::IfElse { else_branch, .. } if else_branch.iter().any(|stmt|
+                                    matches!(stmt, S::IfElse { condition, then_branch, .. }
+                                        if decimal_test_unit(condition, *unit, b'"') && self.inline_decode(then_branch))))),
+                                "role String path remains inline");
+                            (DecimalLane::Role, s, e, length)
+                        } else if let Some((
+                            _,
+                            S::IfElse {
+                                condition: E::Var(valid),
+                                else_branch,
+                                ..
+                            },
+                            _,
+                            Then,
+                        )) = ancestors.last()
+                            && matches!(else_branch.as_slice(), [S::Assign { index: state, expr: E::Int(3), .. }] if state == index)
+                        {
+                            let (_, guard, _, edge) = &ancestors[ancestors.len() - 2];
+                            assert!(
+                                matches!((guard, edge), (S::IfElse { condition, .. }, Then) if phase_guard(condition))
+                            );
+                            let (s, e, length) = Self::range_window(prefix, *valid);
+                            let (member_prefix, side) = ancestors
+                                .iter()
+                                .rev()
+                                .find_map(|(before, node, _, edge)| match node {
+                                    S::IfElse { condition, .. }
+                                        if decimal_test_unit(condition, *unit, b'[')
+                                            && self.has_load(before, *base, s, length, *unit) =>
+                                    {
+                                        Some((*before, *edge))
+                                    }
+                                    _ => None,
+                                })
+                                .expect("object member value load and array split");
+                            assert!(
+                                self.inline_decode(member_prefix),
+                                "object key token remains inline"
+                            );
+                            let lane = if side == Then {
+                                assert!(ancestors.iter().any(|(_, node, _, edge)| matches!((node, edge),
+                                    (S::While { condition: E::Bool(true), body, .. }, Loop) if body.iter().any(|stmt|
+                                        matches!(stmt, S::IfElse { then_branch, .. } if self.has_load(then_branch, *base, s, length, *unit))))));
+                                DecimalLane::MemberArray
+                            } else {
+                                assert_eq!(side, Else);
+                                DecimalLane::ScalarMember
+                            };
+                            (lane, s, e, length)
+                        } else {
+                            let [
+                                ..,
+                                S::Assign {
+                                    index: trim,
+                                    expr: E::Var(length),
+                                    ..
+                                },
+                                S::While {
+                                    condition, body, ..
+                                },
+                            ] = *prefix
+                            else {
+                                panic!("top number follows trailing whitespace trim");
+                            };
+                            let (s, e) = decimal_less_than(condition).expect("top trim window");
+                            assert_eq!(e, *trim);
+                            assert!(body.iter().any(|stmt| matches!(stmt, S::Assign { expr, .. }
+                                if matches!(decimal_read_index(expr, self.read, self.carrier), Some((b, E::Sub(left, right)))
+                                    if b == *base && decimal_var(left) == Some(e) && matches!(**right, E::Int(1))))));
+                            assert!(ancestors.iter().any(|(before, _, _, _)| before.iter().any(|stmt|
+                                matches!(stmt, S::While { condition, body, .. } if decimal_less_than(condition) == Some((s, *length))
+                                    && matches!(body.first(), Some(S::Assign { index, expr, .. }) if *index == *unit
+                                        && decimal_read_slots(expr, self.read, self.carrier) == Some((*base, s)))))));
+                            assert!(
+                                matches!(stmts.get(ordinal + 1), Some(S::IfElse { condition: E::Eq(state, accepted), .. })
+                                if decimal_var(state) == Some(*index) && matches!(**accepted, E::Int(1)))
+                            );
+                            (DecimalLane::Top, s, e, *length)
+                        };
+                        if *start != start_source {
+                            return Err(format!("{lane:?}: wrong start source"));
+                        }
+                        if *end != end_source {
+                            return Err(format!("{lane:?}: wrong end source"));
+                        }
+                        assert_ne!(length, *end);
+                        assert_eq!(
+                            *self.state.get_or_insert(*index),
+                            *index,
+                            "every decimal result supplies parse state"
+                        );
+                        self.sites.push(DecimalSite {
+                            lane,
+                            path: ancestors
+                                .iter()
+                                .map(|(_, _, i, edge)| (*i, *edge))
+                                .collect(),
+                            ordinal,
+                            length,
+                        });
+                    }
+                }
+                let before = &stmts[..ordinal];
+                let mut descend = |edge, child: &'a [S]| {
+                    ancestors.push((before, stmt, ordinal, edge));
+                    let result = self.visit(child, ancestors);
+                    ancestors.pop();
+                    result
+                };
+                match stmt {
+                    S::IfElse {
+                        then_branch,
+                        else_branch,
+                        ..
+                    } => {
+                        descend(Then, then_branch)?;
+                        descend(Else, else_branch)?;
+                    }
+                    S::While { body, .. } => descend(Loop, body)?,
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+
+        fn range_window(prefix: &[S], valid: u16) -> (u16, u16, u16) {
+            let S::Assign {
+                index: cursor,
+                expr: E::Var(start),
+                ..
+            } = &prefix[0]
+            else {
+                panic!("range cursor starts at token start");
+            };
+            let S::Assign {
+                expr:
+                    E::IfElse {
+                        condition,
+                        else_expr,
+                        ..
+                    },
+                ..
+            } = &prefix[1]
+            else {
+                panic!("range has bounded first load");
+            };
+            let (guard_cursor, length) = decimal_less_than(condition).unwrap();
+            assert_eq!(guard_cursor, *cursor);
+            assert!(matches!(**else_expr, E::Int(0)));
+            let [
+                ..,
+                S::Assign {
+                    index: end,
+                    expr: E::Var(consumed),
+                    ..
+                },
+                S::IfElse {
+                    condition: E::And(_, checked),
+                    ..
+                },
+            ] = prefix
+            else {
+                panic!("range writes its consumed cursor before guarded conversion");
+            };
+            assert_eq!(*consumed, *cursor);
+            assert_eq!(decimal_var(checked), Some(valid));
+            (*start, *end, length)
+        }
+
+        fn has_load(&self, stmts: &[S], base: u16, start: u16, length: u16, unit: u16) -> bool {
+            stmts.iter().any(|stmt| matches!(stmt, S::Assign { index, expr: E::IfElse { condition, then_expr, else_expr }, .. }
+                if *index == unit && decimal_less_than(condition) == Some((start, length))
+                && decimal_read_slots(then_expr, self.read, self.carrier) == Some((base, start))
+                && matches!(**else_expr, E::Float(0.0))))
+        }
+
+        fn inline_decode(&self, stmts: &[S]) -> bool {
+            let mut loops = 0;
+            walk_stmts(stmts, &mut |_| {}, &mut |stmt| {
+                if matches!(stmt, S::While { .. }) {
+                    loops += 1;
+                }
+            });
+            loops >= 2
+        }
+    }
+    let mut matcher = Matcher {
+        decimal,
+        carrier,
+        read,
+        state: None,
+        sites: Vec::new(),
+    };
+    matcher.visit(&body.body_stmts, &mut Vec::new())?;
+    matcher.sites.sort_by_key(|site| site.lane);
+    assert_eq!(
+        matcher
+            .sites
+            .iter()
+            .map(|site| site.lane)
+            .collect::<Vec<_>>(),
+        [
+            DecimalLane::Top,
+            DecimalLane::ScalarMember,
+            DecimalLane::MemberArray,
+            DecimalLane::Role
+        ]
+    );
+    Ok(matcher.sites)
+}

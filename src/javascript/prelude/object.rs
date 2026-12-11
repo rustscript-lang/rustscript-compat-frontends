@@ -11258,6 +11258,59 @@ fn json_decimal_scan(
     })
 }
 
+/// Emit a call to the shared gate, or the original inline gate if its slot
+/// was unavailable. Window producers and state consumers stay in the caller.
+fn json_decimal_at(
+    e: &mut Emit<'_, '_>,
+    index: Option<u16>,
+    base: u16,
+    start: u16,
+    end: u16,
+    unit: u16,
+) -> Result<E, ParseError> {
+    match index {
+        Some(index) => Ok(call(
+            index,
+            vec![var(e.carrier), var(base), var(start), var(end), var(unit)],
+        )),
+        None => json_decimal_scan(e, base, start, end, unit),
+    }
+}
+
+pub(crate) fn append_json_decimal_scan(
+    lower: &mut Lowerer<'_>,
+    ir: &mut FrontendIr,
+    carrier_schema: &T,
+    span: swc_common::Span,
+    index: u16,
+    decls: &mut Vec<S>,
+) -> Result<(), ParseError> {
+    let carrier = lower.slot(span)?;
+    let base = lower.slot(span)?;
+    let start = lower.slot(span)?;
+    let end = lower.slot(span)?;
+    // The initial unit is passed by value; only this frame advances it.
+    let unit = lower.slot(span)?;
+    let mut e = Emit::new(lower, span, carrier)?;
+    let line = e.line;
+    let E::Block { stmts, expr } = json_decimal_scan(&mut e, base, start, end, unit)? else {
+        unreachable!("decimal scanner emits a block");
+    };
+    declare(
+        ir,
+        decls,
+        JSON_DECIMAL_SCAN,
+        index,
+        vec![carrier, base, start, end, unit],
+        vec![carrier_schema.clone(), T::Int, T::Int, T::Int, T::Number],
+        T::Int,
+        e.finish(stmts),
+        *expr,
+        line,
+    );
+    Ok(())
+}
+
 /// Find the decimal token boundary without allocating. Only the fill pass,
 /// after `json_decimal_scan` has admitted this span, asks for its value.
 /// Integer magnitudes are exact in the admitted range. Fractions and exponents
@@ -11445,6 +11498,9 @@ fn append_json_parse(
     let heap = lower.heap_ref(span)?.helpers;
     let intrinsic = lower.intrinsics.expect("intrinsics");
     let mut e = Emit::new(lower, span, c)?;
+    let decimal_index =
+        json_decimal_candidate(e.lower.json_used.get(), e.lower.helper_dispatch, ir);
+    e.lower.utf16_inits.json_decimal = decimal_index;
     let l = e.line;
     let sp = e.lower.ir_span(span);
     let out = e.temp(
@@ -11639,7 +11695,7 @@ fn append_json_parse(
             lt(var(unit), E::Float(58.0)),
         ),
     );
-    let scan = json_decimal_scan(&mut e, base, start, end, unit)?;
+    let scan = json_decimal_at(&mut e, decimal_index, base, start, end, unit)?;
     let numeric = vec![
         assign(parse_state, scan, l),
         branch(
@@ -11749,7 +11805,7 @@ fn append_json_parse(
         item,
         valid_number,
     )?;
-    let array_decimal = json_decimal_scan(&mut e, base, item_start, item_end, unit)?;
+    let array_decimal = json_decimal_at(&mut e, decimal_index, base, item_start, item_end, unit)?;
     array_number.push(branch(
         validate.clone(),
         vec![branch(
@@ -12353,7 +12409,7 @@ fn append_json_parse(
         token,
         valid,
     )?;
-    let decimal = json_decimal_scan(&mut e, base, cursor, next, unit)?;
+    let decimal = json_decimal_at(&mut e, decimal_index, base, cursor, next, unit)?;
     scan_number.push(branch(
         choose(
             is_role(OUTER_ITEM),
@@ -13019,6 +13075,7 @@ fn append_json_parse(
 /// pending allocation handle, not a published JsValue. The caller publishes
 /// with the frame base and root entry it already holds; `node_publish`
 /// writes that passed entry and does not look up the executing frame.
+pub(crate) const JSON_DECIMAL_SCAN: &str = "__compat_es5_json_decimal_scan";
 pub(crate) const JSON_DECODE: &str = "__compat_es5_json_decode";
 pub(crate) fn json_decode_schema() -> T {
     T::Named(JSON_DECODE.into(), Vec::new())
@@ -13054,6 +13111,18 @@ pub(super) fn json_decode_candidate(
     }
     let index = dispatch?.checked_add(super::utf16_init::JSON_DECODE_OFFSET)?;
     json_slot_free(ir, index).then_some(index)
+}
+
+/// Share the decimal gate only when the decoder layout is also available.
+/// Quote measurement reserves its own slot independently.
+pub(super) fn json_decimal_candidate(
+    json_used: bool,
+    dispatch: Option<u16>,
+    ir: &FrontendIr,
+) -> Option<u16> {
+    let decoder = json_decode_candidate(json_used, dispatch, ir)?;
+    let index = dispatch?.checked_add(super::utf16_init::JSON_DECIMAL_OFFSET)?;
+    (index.checked_add(1) == Some(decoder) && json_slot_free(ir, index)).then_some(index)
 }
 
 pub(super) fn json_measure_candidate(
