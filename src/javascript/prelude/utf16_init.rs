@@ -606,7 +606,18 @@ pub(super) mod tests {
             assert!(ir.functions.iter().all(|f| f.index != index));
             assert!(!ir.function_impls.contains_key(&index));
         };
+        // Equalize the writer's reservation before measuring the original
+        // nine sizing loops: losing the decoder also inlines the writer.
+        let inline_render =
+            JSON_TEST_OCCUPANCY.with(|cell| with_override(cell, None, Some(d + 126), json_ir));
+        let baseline_inline_render =
+            json_emission_shape(&inline_render, "__compat_es5_json_stringify", d + 129);
         for (collision, decoder_survives) in [(d + 128, false), (d + 129, true)] {
+            let baseline_quote = if decoder_survives {
+                baseline_quote
+            } else {
+                baseline_inline_render
+            };
             let inline = JSON_TEST_OCCUPANCY.with(|cell| {
                 struct Reset<'a>(&'a std::cell::Cell<Option<u16>>);
                 impl Drop for Reset<'_> {
@@ -883,6 +894,10 @@ pub(super) mod tests {
         let loops = |ir: &FrontendIr| scanner_loops(&ir.function_impls[&parse_index].body_stmts);
         let baseline = loops(&ir);
         let shared_quote_loops = json_emission_shape(&ir, "__compat_es5_json_stringify", d + 129).0;
+        let inline_render =
+            JSON_TEST_OCCUPANCY.with(|cell| with_override(cell, None, Some(d + 126), json_ir));
+        let shared_measure_inline_render_loops =
+            json_emission_shape(&inline_render, "__compat_es5_json_stringify", d + 129).0;
         let check = |ir: &FrontendIr, decimal: bool, decoder: bool, measure: bool| {
             let find = |name| {
                 ir.functions
@@ -921,7 +936,13 @@ pub(super) mod tests {
                 assert_eq!(quote.1, 9);
             } else {
                 // The existing undefined helper may reuse the quote slot.
-                // Check quote inlining independently of calls to that index.
+                // Check quote inlining independently of calls to that index,
+                // with the same writer layout on both sides of the comparison.
+                let shared_quote_loops = if decoder {
+                    shared_quote_loops
+                } else {
+                    shared_measure_inline_render_loops
+                };
                 assert_eq!(quote.0, shared_quote_loops + 9);
                 if undefined != d + 129 {
                     assert_eq!(quote.1, 0);
