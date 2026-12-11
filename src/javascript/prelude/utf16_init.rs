@@ -874,7 +874,7 @@ pub(super) mod tests {
             match offset {
                 127 => {
                     assert_eq!(count, baseline + 16, "four original four-loop scanners");
-                    assert_decimal_fallback_binding(&inline);
+                    record_decimal_fallback_binding(&inline);
                 }
                 128 => assert!(count > baseline + 16, "decimal and decoder both inline"),
                 129 => assert_eq!(count, baseline, "only quote measure is inline"),
@@ -921,16 +921,15 @@ pub(super) mod tests {
             .sum()
     }
 
-    fn assert_decimal_fallback_binding(ir: &FrontendIr) {
-        let Some(path) = std::env::var_os("COMPAT_JSON_DECIMAL_PARENT_BINDING") else {
-            return;
-        };
-        let expected = std::fs::read_to_string(path).expect("frozen parent IR binding");
-        let actual = binding(ir);
-        assert!(
-            actual == expected,
-            "decimal-only fallback changed the parent IR binding"
-        );
+    // The lease runner compares this full projection with the frozen parent.
+    // It normalizes unordered Object schemas without reordering IR operands.
+    fn record_decimal_fallback_binding(ir: &FrontendIr) {
+        if let Some(path) = std::env::var_os("COMPAT_JSON_DECIMAL_FALLBACK_BINDING_OUT") {
+            use std::io::Write;
+            std::fs::File::create_new(path)
+                .and_then(|mut file| file.write_all(binding(ir).as_bytes()))
+                .expect("record decimal fallback IR binding");
+        }
     }
 
     fn binding(ir: &vm::FrontendIr) -> String {
