@@ -843,7 +843,7 @@ pub(crate) fn append_test_support(
     Ok(matcher)
 }
 
-/// Admitted `/a/.test` behind dispatch code 274.
+/// Test and branded metadata adapters for the admitted non-global /a/ value.
 ///
 /// The function is found by the unchanged ordinary Get on the object the one
 /// admitted `/a/` literal returned, so no member name is special-cased in the
@@ -856,8 +856,9 @@ pub(crate) fn append_test_support(
 /// existing managed bridge and the real guest kernel decides the match.
 /// The code and the method value alone are copyable, so that captured
 /// function must additionally carry a private environment pair naming the
-/// owner: the checked `KIND_ENVIRONMENT` record holds exactly one Object
-/// entry whose slot and generation must equal the actual receiver's. A copied
+/// owner: entry zero of the checked three-entry environment holds the Object
+/// whose identity must equal the test receiver. Entries one and two retain
+/// the immutable metadata Strings for the getter paths. A copied
 /// method therefore keeps the managed TypeError on a plain receiver.
 /// Status 1 is true, status 0 is false, and the resource or domain statuses
 /// 2..4 raise the managed TypeError: they are never reported as a non-match.
@@ -907,7 +908,22 @@ fn append_test_adapter(
     )?;
     let kernel = e.lower.slot(span)?;
     let mut body = vec![assert_stmt(
-        obj::eq(obj::var(code), obj::int(super::intrinsics::REGEXP_TEST_CODE)),
+        obj::or(
+            obj::eq(
+                obj::var(code),
+                obj::int(super::intrinsics::REGEXP_TEST_CODE),
+            ),
+            obj::or(
+                obj::eq(
+                    obj::var(code),
+                    obj::int(super::intrinsics::REGEXP_SOURCE_GET_CODE),
+                ),
+                obj::eq(
+                    obj::var(code),
+                    obj::int(super::intrinsics::REGEXP_FLAGS_GET_CODE),
+                ),
+            ),
+        ),
         l,
     )];
     body.push(obj::assign(
@@ -922,32 +938,24 @@ fn append_test_adapter(
     // from the receiver and must not be re-read from those mutable rows.
     body.push(e.root(obj::var(frame), obj::int(3), obj::var(callee))?);
     let fail = vec![
-        obj::assign(
-            error,
-            obj::call(intrinsic.type_error, vec![obj::var(c)]),
-            l,
-        ),
+        obj::assign(error, obj::call(intrinsic.type_error, vec![obj::var(c)]), l),
         e.root(obj::var(frame), obj::int(1), obj::var(error))?,
         obj::assign(out, value::result_err(obj::var(error), sp), l),
     ];
     // The captured callee is authenticated instead of the receiver's current
     // rows. It is the function node this literal published -- kind and
     // dispatch code -- and its own checked environment pair must name a
-    // `KIND_ENVIRONMENT` record whose single Object entry names the actual
+    // `KIND_ENVIRONMENT` record whose first Object entry names the actual
     // receiver's slot and generation. An argument that adds or overwrites
     // receiver rows therefore cannot break the brand, and a copied method on
     // an ordinary receiver still fails the owner identity check.
-    let mut stored = vec![obj::assign(
-        function_base,
-        e.base(obj::var(callee)),
-        l,
-    )];
+    let mut stored = vec![obj::assign(function_base, e.base(obj::var(callee)), l)];
     let matched = argument_arm(
         &mut e, frame, args, count, string, out, units, kernel, matcher, to_units, sp, &fail,
     )?;
     // The function node's own private environment pair names the single
     // KIND_ENVIRONMENT record the literal's value helper published, and that
-    // record's one boxed entry names the owner object's slot and generation.
+    // record's first boxed entry names the owner object's slot and generation.
     // A copied method keeps this same function node, so a receiver that only
     // copies the public key row and method still fails this identity check.
     let mut record = vec![
@@ -975,24 +983,94 @@ fn append_test_adapter(
         ),
         obj::assign(env_tag, e.decoded(obj::var(env_entry)), l),
     ];
+    let metadata_entry = e.integer()?;
+    let metadata_base = e.integer()?;
+    // KIND_REGEXP is published only for the closed non-global /a/ domain.
+    // Its immutable source and flags are real managed Strings in the private
+    // environment. Metadata accessors accept any receiver in this brand;
+    // the test method retains its narrower captured-owner contract.
+    let metadata = vec![
+        obj::assign(
+            metadata_entry,
+            obj::add(obj::var(env_entry), obj::int(layout::ENV_CELLS_PER_ENTRY)),
+            l,
+        ),
+        obj::branch(
+            obj::eq(
+                obj::var(code),
+                obj::int(super::intrinsics::REGEXP_FLAGS_GET_CODE),
+            ),
+            vec![obj::assign(
+                metadata_entry,
+                obj::add(
+                    obj::var(metadata_entry),
+                    obj::int(layout::ENV_CELLS_PER_ENTRY),
+                ),
+                l,
+            )],
+            vec![],
+            l,
+        ),
+        obj::branch(
+            obj::eq(e.decoded(obj::var(metadata_entry)), obj::int(value::STRING)),
+            vec![
+                obj::assign(
+                    string,
+                    value::dynamic_value(
+                        obj::int(value::STRING),
+                        E::Float(0.0),
+                        E::Bool(false),
+                        e.decoded(obj::add(obj::var(metadata_entry), obj::int(3))),
+                        e.generation(obj::add(obj::var(metadata_entry), obj::int(4))),
+                    ),
+                    l,
+                ),
+                obj::assign(metadata_base, e.base(obj::var(string)), l),
+                obj::branch(
+                    obj::eq(
+                        e.decoded(obj::var(metadata_base)),
+                        obj::int(layout::KIND_STRING),
+                    ),
+                    vec![obj::assign(
+                        out,
+                        value::result_ok(value::completion_return(obj::var(string)), sp),
+                        l,
+                    )],
+                    fail.clone(),
+                    l,
+                ),
+            ],
+            fail.clone(),
+            l,
+        ),
+    ];
+    let test = vec![obj::branch(
+        obj::and(
+            obj::eq(
+                obj::num(obj::field(obj::var(receiver), "ref_slot")),
+                obj::num(e.read(obj::add(obj::var(env_entry), obj::int(3)))),
+            ),
+            obj::eq(
+                obj::num(obj::field(obj::var(receiver), "generation")),
+                obj::num(e.read(obj::add(obj::var(env_entry), obj::int(4)))),
+            ),
+        ),
+        matched,
+        fail.clone(),
+        l,
+    )];
     owner.push(obj::branch(
         obj::and(
-            obj::eq(obj::var(env_count), obj::int(1)),
+            obj::eq(obj::var(env_count), obj::int(3)),
             obj::eq(obj::var(env_tag), obj::int(value::OBJECT)),
         ),
         vec![obj::branch(
-            obj::and(
-                obj::eq(
-                    obj::num(obj::field(obj::var(receiver), "ref_slot")),
-                    obj::num(e.read(obj::add(obj::var(env_entry), obj::int(3)))),
-                ),
-                obj::eq(
-                    obj::num(obj::field(obj::var(receiver), "generation")),
-                    obj::num(e.read(obj::add(obj::var(env_entry), obj::int(4)))),
-                ),
+            obj::eq(
+                obj::var(code),
+                obj::int(super::intrinsics::REGEXP_TEST_CODE),
             ),
-            matched,
-            fail.clone(),
+            test,
+            metadata,
             l,
         )],
         fail.clone(),
@@ -1052,7 +1130,7 @@ fn append_test_adapter(
             ),
             obj::eq(
                 e.decoded(obj::add(obj::var(function_base), obj::int(5))),
-                obj::int(super::intrinsics::REGEXP_TEST_CODE),
+                obj::var(code),
             ),
         ),
         record,
@@ -1063,9 +1141,26 @@ fn append_test_adapter(
     // that is not an object keeps the managed TypeError instead of failing an
     // internal assertion. Its kind and code are then read inside the function
     // layout before the private environment pair is dereferenced.
+    let receiver_base = e.integer()?;
     body.push(obj::branch(
-        obj::tag_is(obj::var(callee), value::OBJECT),
-        stored,
+        obj::tag_is(obj::var(receiver), value::OBJECT),
+        vec![
+            obj::assign(receiver_base, e.base(obj::var(receiver)), l),
+            obj::branch(
+                obj::eq(
+                    e.decoded(obj::var(receiver_base)),
+                    obj::int(layout::KIND_REGEXP),
+                ),
+                vec![obj::branch(
+                    obj::tag_is(obj::var(callee), value::OBJECT),
+                    stored,
+                    fail.clone(),
+                    l,
+                )],
+                fail.clone(),
+                l,
+            ),
+        ],
         fail,
         l,
     ));
@@ -1193,20 +1288,12 @@ fn argument_arm(
     ])
 }
 
-/// One admitted `/a/` literal value.
+/// Publish the admitted non-global /a/ value with inherited metadata getters.
 ///
-/// The result is a real object node whose private kind is
-/// `KIND_REGEXP` and whose single own data row is the non-enumerable
-/// four-unit `test` key and the real function node carrying dispatch code
-/// 274. That private kind is the `String.prototype.search` brand: guest code
-/// can rewrite own rows but never cell 0 of a node header. The method also
-/// owns one private checked `KIND_ENVIRONMENT` record whose single boxed
-/// entry names this same object's slot and generation, which is the identity
-/// the `.test` adapter authenticates. The object, its method, its key and
-/// that record are ordinary guest nodes published into this helper's own
-/// root frame: nothing is rooted through a Core array, no permanent intrinsic
-/// object is installed, and no `source`/`flags`/`exec`/`lastIndex` surface is
-/// admitted.
+/// Its private prototype carries getter-only source/flags rows. The managed
+/// environment stores the owner plus real source/flags Strings; all three
+/// functions retain it through ordinary collector-visible edges. This remains
+/// the closed /a/ domain, not a general RegExp constructor or shared realm.
 fn append_test_value(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -1220,40 +1307,85 @@ fn append_test_value(
     let intrinsic = lower.intrinsics.expect("intrinsics");
     let mut e = obj::Emit::new(lower, span, c)?;
     let l = e.line;
-    // Entry 0 keeps the four-unit `test` key alive across the method
-    // reservation, entry 1 keeps the method alive across the object
-    // reservation, and entry 2 keeps the object alive while its row is
-    // written, while entry 3 holds the published private environment record.
     let object_proto = obj::call(intrinsic.root, vec![obj::var(c), obj::int(0)]);
     let function_proto = obj::call(intrinsic.root, vec![obj::var(c), obj::int(1)]);
     let method = e.boxed()?;
     let object = e.boxed()?;
+    let prototype = e.boxed()?;
+    let source_getter = e.boxed()?;
+    let flags_getter = e.boxed()?;
     let frame = e.integer()?;
     let mut body = vec![obj::assign(
         frame,
-        obj::call(heap.root_enter, vec![obj::var(c), obj::int(7)]),
+        obj::call(heap.root_enter, vec![obj::var(c), obj::int(11)]),
         l,
     )];
     let test = super::intrinsics::string(&mut e, "test", frame, 0, &mut body)?;
-    body.push(obj::assign(
-        method,
-        obj::call(
-            intrinsic.allocate,
-            vec![
-                obj::var(c),
-                obj::int(layout::KIND_FUNCTION),
-                function_proto,
-                obj::int(1),
-                obj::int(super::intrinsics::REGEXP_TEST_CODE),
-                obj::int(1),
-                obj::int(0),
-                obj::var(frame),
-                obj::int(1),
-                E::Float(0.0),
-            ],
+    let source = super::intrinsics::string(&mut e, "a", frame, 4, &mut body)?;
+    let flags = super::intrinsics::string(&mut e, "", frame, 5, &mut body)?;
+    let source_key = super::intrinsics::string(&mut e, "source", frame, 7, &mut body)?;
+    let flags_key = super::intrinsics::string(&mut e, "flags", frame, 8, &mut body)?;
+    for (slot, kind, proto, capacity, code, length, entry) in [
+        (
+            method,
+            layout::KIND_FUNCTION,
+            function_proto.clone(),
+            1,
+            super::intrinsics::REGEXP_TEST_CODE,
+            1,
+            1,
         ),
-        l,
-    ));
+        (
+            source_getter,
+            layout::KIND_FUNCTION,
+            function_proto.clone(),
+            0,
+            super::intrinsics::REGEXP_SOURCE_GET_CODE,
+            0,
+            9,
+        ),
+        (
+            flags_getter,
+            layout::KIND_FUNCTION,
+            function_proto,
+            0,
+            super::intrinsics::REGEXP_FLAGS_GET_CODE,
+            0,
+            10,
+        ),
+        (prototype, layout::KIND_OBJECT, object_proto, 2, 0, 0, 6),
+    ] {
+        body.push(obj::assign(
+            slot,
+            obj::call(
+                intrinsic.allocate,
+                vec![
+                    obj::var(c),
+                    obj::int(kind),
+                    proto,
+                    obj::int(capacity),
+                    obj::int(code),
+                    obj::int(length),
+                    obj::int(0),
+                    obj::var(frame),
+                    obj::int(entry),
+                    E::Float(0.0),
+                ],
+            ),
+            l,
+        ));
+    }
+    for (position, key, getter) in [(0, source_key, source_getter), (1, flags_key, flags_getter)] {
+        super::intrinsics::trusted_accessor(
+            &mut e,
+            obj::var(prototype),
+            position,
+            obj::var(key),
+            obj::var(getter),
+            (true, true),
+            &mut body,
+        )?;
+    }
     body.push(obj::assign(
         object,
         obj::call(
@@ -1261,7 +1393,7 @@ fn append_test_value(
             vec![
                 obj::var(c),
                 obj::int(layout::KIND_REGEXP),
-                object_proto,
+                obj::var(prototype),
                 obj::int(1),
                 obj::int(0),
                 obj::int(0),
@@ -1282,12 +1414,9 @@ fn append_test_value(
         (true, false, true),
         &mut body,
     )?;
-    // Private receiver brand, built only after the owner object carries its
-    // complete valid own row: one checked KIND_ENVIRONMENT node stores this
-    // same object's slot and generation in its single boxed entry. The owner
-    // and its method stay rooted across the environment reservation, so every
-    // collection point sees either the empty function environment pair or the
-    // complete ENV -> owner cycle, never a partially initialized object row.
+
+    // The owner and both Strings stay in caller roots while the environment
+    // is pending. No function points to it before every entry is initialized.
     let allocation = e.temp(
         value::allocation_schema(),
         value::allocation(obj::int(0), obj::int(0), obj::int(0)),
@@ -1301,7 +1430,7 @@ fn append_test_value(
             heap.node_begin,
             vec![
                 obj::var(c),
-                obj::int(layout::ENV_HEADER_CELLS + layout::ENV_CELLS_PER_ENTRY),
+                obj::int(layout::ENV_HEADER_CELLS + 3 * layout::ENV_CELLS_PER_ENTRY),
                 obj::int(layout::KIND_ENVIRONMENT),
             ],
         ),
@@ -1318,39 +1447,27 @@ fn append_test_value(
             l,
         ));
     }
-    let env_entry = e.integer()?;
-    body.push(obj::assign(
-        env_entry,
-        obj::add(
-            obj::var(env_base),
-            obj::int(layout::ENV_HEADER_CELLS),
-        ),
-        l,
-    ));
-    // Header count one, reserved scalar and generation cells zero: the same
-    // shape the existing full-value environment consumers authenticate.
-    for (offset, payload) in [
-        (2, obj::int(1)),
-        (3, obj::int(0)),
-        (4, obj::int(0)),
-    ] {
-        body.push(e.write(
-            obj::add(obj::var(env_base), obj::int(offset)),
-            payload,
-        )?);
+    for (offset, payload) in [(2, obj::int(3)), (3, obj::int(0)), (4, obj::int(0))] {
+        body.push(e.write(obj::add(obj::var(env_base), obj::int(offset)), payload)?);
     }
-    // One Object-tagged entry naming the owner's current slot and generation.
-    for (offset, payload) in [
-        (0, obj::int(value::OBJECT)),
-        (1, E::Float(0.0)),
-        (2, obj::int(0)),
-        (3, obj::field(obj::var(object), "ref_slot")),
-        (4, obj::field(obj::var(object), "generation")),
+    for (position, tag, payload) in [
+        (0, value::OBJECT, object),
+        (1, value::STRING, source),
+        (2, value::STRING, flags),
     ] {
-        body.push(e.write(
-            obj::add(obj::var(env_entry), obj::int(offset)),
-            payload,
-        )?);
+        let entry = obj::add(
+            obj::var(env_base),
+            obj::int(layout::ENV_HEADER_CELLS + position * layout::ENV_CELLS_PER_ENTRY),
+        );
+        for (offset, cell) in [
+            (0, obj::int(tag)),
+            (1, E::Float(0.0)),
+            (2, obj::int(0)),
+            (3, obj::field(obj::var(payload), "ref_slot")),
+            (4, obj::field(obj::var(payload), "generation")),
+        ] {
+            body.push(e.write(obj::add(entry.clone(), obj::int(offset)), cell)?);
+        }
     }
     body.push(e.effect(
         heap.node_publish_edge,
@@ -1364,52 +1481,30 @@ fn append_test_value(
             obj::int(layout::ROOT_INTERNAL),
         ],
     )?);
-    // Patch the method's own checked environment pair last, after the record
-    // is published and bounded by the owner cycle. A failed brand check leaves
-    // the pair empty, so the adapter reports the managed TypeError instead of
-    // trusting an uninitialized carrier.
-    let method_base = e.integer()?;
-    body.push(obj::assign(
-        method_base,
-        e.base(obj::var(method)),
-        l,
-    ));
-    body.push(obj::branch(
-        obj::and(
+    let function_base = e.integer()?;
+    for (function, code) in [
+        (method, super::intrinsics::REGEXP_TEST_CODE),
+        (source_getter, super::intrinsics::REGEXP_SOURCE_GET_CODE),
+        (flags_getter, super::intrinsics::REGEXP_FLAGS_GET_CODE),
+    ] {
+        body.push(obj::assign(function_base, e.base(obj::var(function)), l));
+        body.push(assert_stmt(
             obj::and(
                 obj::eq(
-                    e.decoded(obj::var(method_base)),
+                    e.decoded(obj::var(function_base)),
                     obj::int(layout::KIND_FUNCTION),
                 ),
                 obj::eq(
-                    e.decoded(obj::add(obj::var(method_base), obj::int(5))),
-                    obj::int(super::intrinsics::REGEXP_TEST_CODE),
+                    e.decoded(obj::add(obj::var(function_base), obj::int(5))),
+                    obj::int(code),
                 ),
             ),
-            obj::and(
-                obj::eq(
-                    e.decoded(obj::add(obj::var(method_base), obj::int(6))),
-                    obj::int(0),
-                ),
-                obj::eq(
-                    e.generation(obj::add(obj::var(method_base), obj::int(7))),
-                    obj::int(0),
-                ),
-            ),
-        ),
-        vec![
-            e.write(
-                obj::add(obj::var(method_base), obj::int(6)),
-                obj::var(env_slot),
-            )?,
-            e.write(
-                obj::add(obj::var(method_base), obj::int(7)),
-                obj::var(env_generation),
-            )?,
-        ],
-        vec![],
-        l,
-    ));
+            l,
+        ));
+        for (offset, payload) in [(6, obj::var(env_slot)), (7, obj::var(env_generation))] {
+            body.push(e.write(obj::add(obj::var(function_base), obj::int(offset)), payload)?);
+        }
+    }
     body.push(e.effect(heap.root_leave, vec![obj::var(c), obj::var(frame)])?);
     let body = e.finish(body);
     obj::declare(

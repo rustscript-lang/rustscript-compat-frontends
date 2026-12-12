@@ -821,7 +821,13 @@ pub(crate) fn append_dispatch(
     // admitted. This adds an argument only to the private adapter; the
     // public four-argument dispatch shape is unchanged.
     tail = vec![branch(
-        eq(var(code), int(super::intrinsics::REGEXP_TEST_CODE)),
+        or(
+            eq(var(code), int(super::intrinsics::REGEXP_TEST_CODE)),
+            or(
+                eq(var(code), int(super::intrinsics::REGEXP_SOURCE_GET_CODE)),
+                eq(var(code), int(super::intrinsics::REGEXP_FLAGS_GET_CODE)),
+            ),
+        ),
         vec![assign(
             out,
             call(

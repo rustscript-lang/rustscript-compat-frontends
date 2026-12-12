@@ -112,6 +112,10 @@ pub(crate) const DATE_GETTIME_CODE: i64 = JSON_PARSE_CODE + 1;
 pub(crate) const DATE_VALUE_OF_CODE: i64 = FUNCTION_PROTOTYPE_SET_CODE + 1;
 /// Private callable identity of the getter in Error.prototype's message row.
 pub(crate) const ERROR_MESSAGE_GET_CODE: i64 = DATE_VALUE_OF_CODE + 1;
+/// Branded metadata accessors for the admitted non-global `/a/` literal.
+pub(crate) const REGEXP_SOURCE_GET_CODE: i64 = ERROR_MESSAGE_GET_CODE + 1;
+pub(crate) const REGEXP_FLAGS_GET_CODE: i64 = REGEXP_SOURCE_GET_CODE + 1;
+const _: () = assert!(REGEXP_FLAGS_GET_CODE < 512);
 const _: () = assert!(ERROR_MESSAGE_GET_CODE > SOURCE_FUNCTION_CODE_LIMIT);
 /// The one admitted public `RegExp.prototype.test`-shaped adapter for the
 /// admitted `/a/` literal. Code 274 follows `Date.prototype.getTime` and, like

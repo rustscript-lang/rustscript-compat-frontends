@@ -119,6 +119,83 @@ fn differences(script: &str, points: &[(&'static str, bool, bool)]) {
 }
 
 #[test]
+fn fixed_micro_regexp_shared_literal_metadata() {
+    shared(
+        r#"
+var r = /a/;
+var p = Object.getPrototypeOf(r);
+r.source === "a" && r.flags === ""
+    && !r.hasOwnProperty("source") && !r.hasOwnProperty("flags")
+    && p.hasOwnProperty("source") && p.hasOwnProperty("flags");
+"#,
+        &[("literal-metadata-inherited-from-prototype", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_metadata_receiver_brand() {
+    shared(
+        r#"
+var p = Object.getPrototypeOf(/a/);
+var sourceBrand = false, flagsBrand = false, foreignBrand = false;
+try { p.source; } catch (sourceError) { sourceBrand = sourceError.name === "TypeError"; }
+try { p.flags; } catch (flagsError) { flagsBrand = flagsError.name === "TypeError"; }
+var foreign = Object.create(p);
+try { foreign.source; } catch (foreignError) { foreignBrand = foreignError.name === "TypeError"; }
+if (!sourceBrand) throw "source receiver brand";
+if (!flagsBrand) throw "flags receiver brand";
+if (!foreignBrand) throw "inherited receiver brand";
+true;
+"#,
+        &[("metadata-receiver-brands", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_metadata_readonly() {
+    shared(
+        r#"
+var r = /a/;
+var sourceReadonly = false, flagsReadonly = false;
+try { r.source = "changed"; } catch (sourceError) { sourceReadonly = sourceError.name === "TypeError"; }
+try { r.flags = "g"; } catch (flagsError) { flagsReadonly = flagsError.name === "TypeError"; }
+if (!sourceReadonly) throw "source write must throw TypeError";
+if (!flagsReadonly) throw "flags write must throw TypeError";
+if (r.source !== "a") throw "source changed after rejected write";
+if (r.flags !== "") throw "flags changed after rejected write";
+if (r.hasOwnProperty("source")) throw "source write created own row";
+if (r.hasOwnProperty("flags")) throw "flags write created own row";
+true;
+"#,
+        &[("metadata-readonly-in-non-strict-script", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_metadata_inherited_after_delete() {
+    shared(
+        r#"
+var r = /a/;
+var p = Object.getPrototypeOf(r);
+if (!(delete r.source)) throw "delete inherited source";
+if (!(delete r.flags)) throw "delete inherited flags";
+var other = /a/;
+Object.setPrototypeOf(other, p);
+if (r.source !== "a") throw "source lost after delete";
+if (r.flags !== "") throw "flags lost after delete";
+if (other.source !== "a") throw "source through another branded receiver";
+if (other.flags !== "") throw "flags through another branded receiver";
+if (r.hasOwnProperty("source")) throw "source unexpectedly own";
+if (r.hasOwnProperty("flags")) throw "flags unexpectedly own";
+if (Object.keys(r).length !== 0) throw "own metadata enumeration";
+if (r.test("xa") !== true) throw "existing test method changed";
+true;
+"#,
+        &[("metadata-inherited-after-delete", true)],
+    );
+}
+
+#[test]
 fn fixed_micro_regexp_shared_test_results() {
     shared(
         r#"
@@ -165,10 +242,6 @@ fn fixed_micro_regexp_difference_metadata_and_non_global_index() {
 var r = /a/;
 var g = /a/g;
 var p = Object.getPrototypeOf(r);
-var literalSource = r.source === "a";
-literalSource;
-var emptyFlags = r.flags === "";
-emptyFlags;
 var globalFlags = g.flags === "g";
 globalFlags;
 var metadataOnPrototype = p.hasOwnProperty("source") && p.hasOwnProperty("flags")
@@ -186,8 +259,6 @@ var nonGlobalUnchanged = hit === true && afterHit === 0 && miss === false && r.l
 nonGlobalUnchanged;
 "#,
         &[
-            ("literalSource", true, false),
-            ("emptyFlags", true, false),
             ("globalFlags", true, false),
             ("metadataOnPrototype", true, false),
             ("ownTest", false, true),

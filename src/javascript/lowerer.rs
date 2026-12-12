@@ -5750,8 +5750,8 @@ impl Lowerer<'_> {
     /// zero-own-row ordinary object: no `.source`/`.flags`/`.test`/`.exec`/
     /// `lastIndex` surface is admitted for it. `/a/` reuses the existing
     /// object runtime to publish a fresh object node whose private kind is
-    /// `KIND_REGEXP` and whose one own data row is the `test` method the
-    /// `append_matcher` guest kernel backs; no permanent intrinsic object and
+    /// `KIND_REGEXP`, one own `test` method and a private prototype with
+    /// branded source/flags accessors. The guest matcher is shared; no permanent intrinsic object and
     /// no second matcher is installed, and nothing is rooted through the
     /// carrier's empty Core array.
     fn lower_regexp_literal(&mut self, literal: &ast::Regex) -> Result<Lowered, ParseError> {
@@ -5772,17 +5772,22 @@ impl Lowerer<'_> {
                 .regexp_value;
             let carrier = self.active_carrier(literal.span)?;
             let line = self.line(literal.span);
-            // The helper really requests four guest nodes on every
-            // evaluation: the four-unit `test` key String, the method
-            // function, the owner object and its private environment record.
-            // Charge exactly those payloads once for this source site through
-            // the same page/header arithmetic `begin_node` uses. The runtime
-            // constructor keeps its own heap/root limit checks; this restores
-            // only the static budget those helper-internal reservations used
-            // to bypass.
-            self.charge_node_request(layout::STRING_HEADER_CELLS + 4, literal.span)?;
+            // Charge the complete private metadata prototype and its managed
+            // environment once per literal, including every key and value.
+            for text in ["test", "a", "", "source", "flags"] {
+                self.charge_node_request(
+                    layout::STRING_HEADER_CELLS + text.encode_utf16().count() as i64,
+                    literal.span,
+                )?;
+            }
+            for capacity in [1, 0, 0] {
+                self.charge_node_request(
+                    layout::FUNCTION_CELLS + capacity * layout::OBJECT_CELLS_PER_PROPERTY,
+                    literal.span,
+                )?;
+            }
             self.charge_node_request(
-                layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY,
+                layout::OBJECT_HEADER_CELLS + 2 * layout::OBJECT_CELLS_PER_PROPERTY,
                 literal.span,
             )?;
             self.charge_node_request(
@@ -5790,7 +5795,7 @@ impl Lowerer<'_> {
                 literal.span,
             )?;
             self.charge_node_request(
-                layout::ENV_HEADER_CELLS + layout::ENV_CELLS_PER_ENTRY,
+                layout::ENV_HEADER_CELLS + 3 * layout::ENV_CELLS_PER_ENTRY,
                 literal.span,
             )?;
             // The literal is a latent allocation: after an abrupt completion

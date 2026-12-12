@@ -1725,6 +1725,40 @@ fn has_own_property_primitive_lookup_survives_real_collection() {
 }
 
 #[test]
+fn regexp_metadata_survives_real_collection() {
+    let script = |iterations| {
+        format!(
+            r#"
+        var r = /a/;
+        r.test = 0;
+        var i = 0;
+        while (i < {iterations}) {{ ({{a:1}}); i++; }}
+        var metadataOk = r.source === "a" && r.flags === ""
+            && !r.hasOwnProperty("source") && !r.hasOwnProperty("flags");
+    "#
+        )
+    };
+    // Overwriting test removes its environment edge: only the inherited
+    // getters retain the private metadata record across actual collection.
+    eprintln!("REGEXP_METADATA_GC baseline-start");
+    let (baseline, baseline_gc, _, _) = heap_readback_run(&script(0), vec!["metadataOk".into()]);
+    eprintln!("REGEXP_METADATA_GC baseline-done gc={baseline_gc} pressure-start iterations=20");
+    let (pressure, pressure_gc, _, _) = heap_readback_run(&script(20), vec!["metadataOk".into()]);
+    for values in [&baseline, &pressure] {
+        let [Value::Map(fields)] = values.as_slice() else {
+            panic!("expected one boxed Boolean, got {values:?}");
+        };
+        assert_eq!(fields.get(&Value::string("tag")), Some(&Value::Int(2)));
+        assert_eq!(fields.get(&Value::string("flag")), Some(&Value::Bool(true)));
+    }
+    assert!(
+        pressure_gc > baseline_gc,
+        "baseline GC={baseline_gc}, pressure GC={pressure_gc}"
+    );
+    eprintln!("REGEXP_METADATA_GC baseline={baseline_gc} pressure={pressure_gc}");
+}
+
+#[test]
 fn regexp_test_private_owner_survives_real_collection() {
     let baseline = "var r=/a/;var hit=r.test(\"ba\");var miss=r.test(\"b\");var o={test:r.test};var caught=0;try{o.test(\"a\");}catch(e){caught=1;}";
     let pressure = "var r=/a/;var i=0;while(i<20){({a:1});i++;}var hit=r.test(\"ba\");var miss=r.test(\"b\");var o={test:r.test};var caught=0;try{o.test(\"a\");}catch(e){caught=1;}";

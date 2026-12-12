@@ -2908,6 +2908,25 @@ fn append_put(
                     ], Vec::new(), l),
                 ], Vec::new(), l),
             ], Vec::new(), l),
+            // Fixed Micro also throws for these getter-only builtin rows in
+            // non-strict code. Authenticate the callable and key, rather than
+            // changing rejection for guest-defined accessors or plain rows.
+            branch(tag_is(var(getter), value::OBJECT), vec![
+                assign(getter_base, e.base(var(getter)), l),
+                branch(eq(e.decoded(var(getter_base)), int(layout::KIND_FUNCTION)), vec![
+                    assign(key_base, e.base(var(key)), l),
+                    assign(builtin, or(var(builtin), or(
+                        and(
+                            eq(e.decoded(add(var(getter_base), int(5))), int(super::intrinsics::REGEXP_SOURCE_GET_CODE)),
+                            key_is_ascii(&e, key_base, "source"),
+                        ),
+                        and(
+                            eq(e.decoded(add(var(getter_base), int(5))), int(super::intrinsics::REGEXP_FLAGS_GET_CODE)),
+                            key_is_ascii(&e, key_base, "flags"),
+                        ),
+                    )), l),
+                ], Vec::new(), l),
+            ], Vec::new(), l),
         ], Vec::new(), l),
         branch(var(builtin), missing_setter, rejection, l),
     ];
