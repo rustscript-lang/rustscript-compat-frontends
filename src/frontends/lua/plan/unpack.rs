@@ -261,6 +261,8 @@ pub(super) fn empty_metatable_collection(
         .position(|stmt| super::stmt_span(stmt) == statement)?;
     let prefix = &statements[..index];
     let (attach_index, meta) = super::empty_iteration_metatable(unit, prefix, statement, receiver)?;
+    // This shared proof accepts only a direct full collection: the explicit
+    // mode, no arguments, or one bare nil.
     let collect_index =
         super::empty_iteration_collection(unit, prefix, receiver, Some((attach_index, meta)))?;
     let (ast::Stmt::Call { call: attach, .. }, ast::Stmt::Call { call: collect, .. }) =
@@ -268,12 +270,7 @@ pub(super) fn empty_metatable_collection(
     else {
         return None;
     };
-    let (_, [ast::Expr::String { bytes, .. }]) =
-        super::direct_builtin_call(unit, collect, b"collectgarbage")?
-    else {
-        return None;
-    };
-    (bytes == b"collect").then(|| EmptyMetatableCollection {
+    Some(EmptyMetatableCollection {
         meta,
         attach: attach.span(),
         collect: collect.span(),

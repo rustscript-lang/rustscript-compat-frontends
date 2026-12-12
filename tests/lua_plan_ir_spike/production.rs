@@ -236,12 +236,27 @@ fn strict_empty_metatable_iteration_reads_after_one_full_collection() {
 
 #[test]
 fn strict_unpack_four_numbers_from_empty_metatable_receiver_after_one_collection() {
+    check_unpack_after_one_collection("strict-unpack-empty-meta-after-collect.lua");
+}
+
+#[test]
+fn strict_unpack_four_numbers_after_one_default_collection() {
+    check_unpack_after_one_collection("strict-unpack-empty-meta-after-collect-default.lua");
+}
+
+#[test]
+fn strict_unpack_four_numbers_after_one_nil_collection() {
+    check_unpack_after_one_collection("strict-unpack-empty-meta-after-collect-nil.lua");
+}
+
+fn check_unpack_after_one_collection(fixture: &str) {
     use crate::heap::{self, GuestClass, LuaHeap};
     use std::sync::{Arc, Weak};
     use vm::{HostFunctionRegistry, OpCode, Value, Vm, VmYieldReason};
 
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/luajit/strict-unpack-empty-meta-after-collect.lua");
+        .join("tests/fixtures/luajit")
+        .join(fixture);
     let program = vm::compile_source_file_with_options(path, strict_lua_compile_options().unwrap())
         .expect("empty strong metatable receiver compiles after one full collection")
         .program;
