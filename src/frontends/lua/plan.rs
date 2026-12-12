@@ -6844,12 +6844,7 @@ fn next_snapshot(unit: &Unit<'_>) -> Option<NextSnapshot> {
     };
     let (mut declaration, earlier) = prefix.split_last()?;
     if let ast::Stmt::Call { call, .. } = declaration {
-        let ast::Expr::String { bytes, .. } =
-            direct_single_builtin_argument(unit, call, b"collectgarbage")?
-        else {
-            return None;
-        };
-        if bytes != b"collect" {
+        if !next_snapshot_collection(unit, call) {
             return None;
         }
         declaration = earlier.last()?;
@@ -6871,6 +6866,32 @@ fn next_snapshot(unit: &Unit<'_>) -> Option<NextSnapshot> {
         result: *result,
         binding,
     })
+}
+
+// Only recognize the source suffix here. Ordinary call planning and sealing
+// still check the real argument spans and select the full collector.
+fn next_snapshot_collection(unit: &Unit<'_>, call: &ast::Expr) -> bool {
+    if matches!(direct_single_builtin_argument(unit, call, b"collectgarbage"),
+        Some(ast::Expr::String { bytes, .. }) if bytes == b"collect")
+    {
+        return true;
+    }
+    let ast::Expr::SuffixChain { base, steps, .. } = call else {
+        return false;
+    };
+    let [
+        ast::Suffix::Call {
+            args: ast::Args::List(args),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
+    else {
+        return false;
+    };
+    matches!(args.exprs.as_slice(), [] | [ast::Expr::Nil { .. }])
+        && matches!(base.as_ref(), ast::Expr::Name { name, span }
+            if name.is("collectgarbage") && uses_implicit_root_env(unit, *span))
 }
 
 /// Both arms may only store numbers in existing number locals. The normal

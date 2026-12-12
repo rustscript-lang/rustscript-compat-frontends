@@ -2005,6 +2005,88 @@ fn strict_default_collect_completes_with_the_live_root_packet() {
 }
 
 #[test]
+fn strict_weak_next_snapshot_survives_default_collect() {
+    use crate::heap::{GuestClass, LuaHeap};
+    use vm::{OpCode, Value, VmYieldReason};
+
+    for file in [
+        "local-before-default-collect.lua",
+        "local-before-nil-collect.lua",
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/luajit/strict-weak-next-local")
+            .join(file);
+        let program =
+            vm::compile_source_file_with_options(path, strict_lua_compile_options().unwrap())
+                .unwrap_or_else(|error| panic!("{file}: {error}"))
+                .program;
+        let code = super::decode_vmbc(&program.code);
+        let call = |name| {
+            let import = super::import_index(&program, name);
+            let calls: Vec<_> = code
+                .iter()
+                .filter(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == import)
+                .collect();
+            let [(ip, _, args)] = calls.as_slice() else {
+                panic!("{file}: expected exactly one {name} call");
+            };
+            assert_eq!(args[2], 1, "{file}: {name}");
+            *ip
+        };
+        let read = call("lua_internal::next_is_empty");
+        let collect = call("lua_internal::collect");
+        let ret = call("lua_internal::return_scalar");
+        assert!(read < collect && collect < ret);
+
+        let mut vm = vm::Vm::new(program);
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled).unwrap();
+        vm.set_fuel_check_interval(1).unwrap();
+        let to = |vm: &mut vm::Vm, target| {
+            for _ in 0..256 {
+                vm.set_fuel(1);
+                assert_eq!(vm.run().unwrap(), VmStatus::Yielded, "{file}");
+                assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel), "{file}");
+                if vm.ip() == target {
+                    return;
+                }
+            }
+            panic!("{file}: missing call boundary {target}");
+        };
+        to(&mut vm, read);
+        let owner = vm.stack().last().unwrap().clone();
+        let table = {
+            let host = vm.host_context();
+            let heap = host.scope_state::<LuaHeap>().unwrap();
+            let GuestClass::Table(table) = heap.guest_class(&owner) else {
+                panic!("{file}: next must receive a live table");
+            };
+            assert!(!heap.next_guest_empty(table).unwrap(), "{file}");
+            assert_eq!(heap.stats().collections, 0, "{file}");
+            assert_eq!(heap.scan_meter().weak_values_cleared, 0, "{file}");
+            table
+        };
+        drop(owner);
+
+        to(&mut vm, ret);
+        assert_eq!(vm.stack(), &[Value::Bool(false)], "{file}");
+        assert!(!crate::heap::saved_sweep_tail(&mut vm.host_context()).unwrap());
+        {
+            let host = vm.host_context();
+            let heap = host.scope_state::<LuaHeap>().unwrap();
+            assert!(heap.next_guest_empty(table).unwrap(), "{file}");
+            assert_eq!(heap.stats().collections, 1, "{file}");
+            assert_eq!(heap.scan_meter().weak_values_cleared, 1, "{file}");
+        }
+        vm.set_fuel(64);
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted, "{file}");
+        assert_eq!(vm.stack(), &[Value::Bool(false)], "{file}");
+    }
+}
+
+#[test]
 fn strict_default_collect_preserves_the_weak_entry_witness_boundary() {
     let witness = include_str!("../fixtures/luajit/strict-weak-value-entry/collect.lua");
     let (prefix, suffix) = witness.split_once("collectgarbage(\"collect\")").unwrap();
