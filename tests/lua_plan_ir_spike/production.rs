@@ -281,6 +281,35 @@ fn strict_unpack_four_numbers_with_nil_end_after_one_explicit_collection() {
     );
 }
 
+#[test]
+fn strict_unpack_four_numbers_with_implicit_bounds_after_one_collection() {
+    check_default_bounds_unpack_after_one_collection(
+        "strict-unpack-empty-meta-after-collect-implicit-bounds.lua",
+    );
+}
+
+#[test]
+fn strict_unpack_four_numbers_with_one_start_and_omitted_end_after_one_collection() {
+    check_default_bounds_unpack_after_one_collection(
+        "strict-unpack-empty-meta-after-collect-one-start.lua",
+    );
+}
+
+#[test]
+fn strict_unpack_four_numbers_with_one_start_and_nil_end_after_one_collection() {
+    check_default_bounds_unpack_after_one_collection(
+        "strict-unpack-empty-meta-after-collect-one-start-nil-end.lua",
+    );
+}
+
+fn check_default_bounds_unpack_after_one_collection(fixture: &str) {
+    check_collected_unpack(
+        fixture,
+        [(1.0, 17.0), (2.0, 29.0), (3.0, 43.0), (4.0, 61.0)],
+        143.0,
+    );
+}
+
 fn check_unpack_after_one_collection(fixture: &str) {
     check_collected_unpack(
         fixture,

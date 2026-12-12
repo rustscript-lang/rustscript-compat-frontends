@@ -258,7 +258,10 @@ pub(super) fn empty_metatable_collection(
     }
     let (_, args) = syntax(expr)?;
     let bounds = match args {
-        [_, ast::Expr::Nil { .. }] | [_, ast::Expr::Nil { .. }, ast::Expr::Nil { .. }] => {
+        [_] => EmptyMetatableBounds::DefaultEnd,
+        [_, start] | [_, start, ast::Expr::Nil { .. }]
+            if matches!(start, ast::Expr::Nil { .. }) || explicit_integer(start) == Some(1) =>
+        {
             EmptyMetatableBounds::DefaultEnd
         }
         [_, start, end] => {
