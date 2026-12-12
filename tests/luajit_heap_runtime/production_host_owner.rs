@@ -1156,6 +1156,245 @@ fn next_presence_and_object_table_edges_share_one_heap() {
     );
 }
 
+/// One weak-key table collected twice in one production VM. The held key has a
+/// guest root and stores the string `held`; the other key is reachable only
+/// through the strong value stored under it. Deleting that value's `back`
+/// field between the rounds is the only difference between the two groups, and
+/// it decides whether the second collection selects the transient key.
+#[test]
+fn weak_key_value_back_reference_selects_the_key_for_a_second_collection() {
+    for cut in [false, true] {
+        let label = if cut { "cut" } else { "keep" };
+        // 0 metatable, 1 weak-key table, 2 externally held key,
+        // 3 transient key, 4 strong value that optionally points back.
+        let mut code = Code::default();
+        for local in 0..5u8 {
+            code.table(local);
+        }
+        code.load(0);
+        code.constant(Value::string("__mode"));
+        code.constant(Value::string("k"));
+        code.host(EDGE);
+        code.ignore();
+        code.load(1);
+        code.load(0);
+        code.host(METATABLE);
+        code.ignore();
+        code.load(1);
+        code.load(2);
+        code.constant(Value::string("held"));
+        code.host(EDGE);
+        code.ignore();
+        code.load(1);
+        code.load(3);
+        code.load(4);
+        code.host(EDGE);
+        code.ignore();
+        code.table_edge(4, Value::string("back"), 3);
+
+        // Round one: the weak table, its metatable and the held key are the
+        // whole guest root packet. Only the value's `back` edge keeps the
+        // transient key reachable.
+        code.roots(&[0, 1, 2]);
+        code.host(COLLECT);
+        code.ignore();
+        // The only graph difference between the groups is this delete.
+        let resume = code.call_ips.len();
+        if cut {
+            code.edge(4, Value::string("back"), Value::Null);
+            code.ignore();
+        }
+        code.roots(&[0, 1, 2]);
+        code.host(COLLECT);
+        code.ignore();
+        // Read the held entry through the production object-key rawget.
+        code.load(1);
+        code.load(2);
+        code.host(RAW_GET);
+
+        let fuel = code.call_instructions[resume];
+        let ip = code.call_ips[resume];
+        let mut vm = pause_before_call(code.program(true), fuel, ip, Collection::Enabled);
+        assert_eq!(vm.ip(), ip, "{label}: paused between the rounds");
+
+        let before = heap_stats(&mut vm);
+        assert_eq!(before.collections, 1, "{label}: first collection completed");
+        assert!(!sweep_tail_pending(&mut vm), "{label}: no sweep is pending");
+        assert_eq!(
+            before.live_edges, 4,
+            "{label}: two entries, the back edge and the mode field"
+        );
+
+        let weak = table_local(&mut vm, 1);
+        let rooted = table_local(&mut vm, 2);
+        let transient = table_local(&mut vm, 3);
+        let back = table_local(&mut vm, 4);
+        let rooted_identity = local_table_identity(&mut vm, 2).expect("the held key is issued");
+        let transient_identity =
+            local_table_identity(&mut vm, 3).expect("the transient key is issued");
+
+        let entries = next_table_entries(&mut vm, weak);
+        assert_eq!(entries.len(), 2, "{label}: round one keeps both entries");
+        let mut keys = Vec::new();
+        for (key, value) in entries {
+            keys.push(key);
+            if key == rooted {
+                assert_eq!(value, Value::string("held"), "{label}: held entry");
+            } else if key == transient {
+                assert_eq!(
+                    table_of_value(&mut vm, &value),
+                    back,
+                    "{label}: the entry value is the strong table"
+                );
+            } else {
+                panic!("{label}: unexpected weak key {key:?}");
+            }
+        }
+        assert!(
+            keys.contains(&rooted) && keys.contains(&transient),
+            "{label}: the iteration reports both real table keys"
+        );
+        assert_eq!(
+            named_table_edge(&mut vm, 4, "back"),
+            Some(transient),
+            "{label}: the value points back at its own key"
+        );
+
+        // Resume the same VM at the exact instruction after the sample.
+        vm.set_fuel(1_000);
+        assert_eq!(
+            vm.run().unwrap(),
+            VmStatus::Halted,
+            "{label}: the second collection halts the resumed VM"
+        );
+        assert_eq!(
+            vm.stack(),
+            &[Value::string("held")],
+            "{label}: the production rawget reads the held entry"
+        );
+
+        let after = heap_stats(&mut vm);
+        assert_eq!(after.collections, 2, "{label}: exactly two collections");
+        assert!(
+            !sweep_tail_pending(&mut vm),
+            "{label}: no sweep is pending after round two"
+        );
+        assert_eq!(
+            local_table_identity(&mut vm, 2),
+            Some(rooted_identity),
+            "{label}: the held key keeps its original slot"
+        );
+
+        let entries = next_table_entries(&mut vm, weak);
+        if cut {
+            assert_eq!(
+                after.live_edges, 2,
+                "{label}: only the held entry and the mode field remain"
+            );
+            assert_eq!(
+                entries.len(),
+                1,
+                "{label}: the uncoupled key's entry is gone"
+            );
+            assert_eq!(entries[0].0, rooted, "{label}: the surviving key");
+            assert_eq!(
+                entries[0].1,
+                Value::string("held"),
+                "{label}: the surviving value"
+            );
+            assert_eq!(
+                local_table_identity(&mut vm, 3),
+                None,
+                "{label}: the transient key's original handle expired"
+            );
+            assert!(
+                table_alive(&mut vm, back),
+                "{label}: the strong value outlives its key one round"
+            );
+            assert_eq!(
+                named_table_edge(&mut vm, 4, "back"),
+                None,
+                "{label}: the deleted back edge stays deleted"
+            );
+        } else {
+            assert_eq!(
+                after.live_edges, 4,
+                "{label}: both entries and the back edge remain"
+            );
+            assert_eq!(entries.len(), 2, "{label}: round two keeps both entries");
+            let mut keys = Vec::new();
+            for (key, value) in entries {
+                keys.push(key);
+                if key == rooted {
+                    assert_eq!(value, Value::string("held"), "{label}: held entry");
+                } else if key == transient {
+                    assert_eq!(
+                        table_of_value(&mut vm, &value),
+                        back,
+                        "{label}: the entry value is the strong table"
+                    );
+                } else {
+                    panic!("{label}: unexpected weak key {key:?}");
+                }
+            }
+            assert!(
+                keys.contains(&rooted) && keys.contains(&transient),
+                "{label}: round two reports both real table keys"
+            );
+            assert_eq!(
+                local_table_identity(&mut vm, 3),
+                Some(transient_identity),
+                "{label}: the transient key keeps its original slot"
+            );
+            assert_eq!(
+                named_table_edge(&mut vm, 4, "back"),
+                Some(transient),
+                "{label}: the value still points back at its own key"
+            );
+        }
+    }
+}
+
+fn local_table_identity(vm: &mut Vm, local: usize) -> Option<(u64, u32, u32)> {
+    let value = vm.locals()[local].clone();
+    table_identity(vm, &value)
+}
+
+fn named_table_edge(vm: &mut Vm, local: usize, name: &str) -> Option<TableRef> {
+    let value = vm.locals()[local].clone();
+    let host = vm.host_context();
+    let heap = host.scope_state::<LuaHeap>().unwrap();
+    let GuestClass::Table(table) = heap.guest_class(&value) else {
+        panic!("local {local} is not an issued table")
+    };
+    heap.named_edge(table, name).unwrap()
+}
+
+fn next_table_entries(vm: &mut Vm, owner: TableRef) -> Vec<(TableRef, Value)> {
+    let mut host = vm.host_context();
+    heap::with_heap(&mut host, |heap| {
+        let mut entries = Vec::new();
+        let mut cursor = Value::Null;
+        for _ in 0..8 {
+            let Some((key, value)) = heap.next_guest(owner, &cursor)? else {
+                return Ok(entries);
+            };
+            let GuestClass::Table(table) = heap.guest_class(&key) else {
+                panic!("weak-key entry key is not an issued table: {key:?}")
+            };
+            entries.push((table, value));
+            cursor = key;
+        }
+        panic!("weak-key table iteration did not reach its tail")
+    })
+    .expect("weak-key table iteration")
+}
+
+fn sweep_tail_pending(vm: &mut Vm) -> bool {
+    let mut host = vm.host_context();
+    heap::saved_sweep_tail(&mut host).expect("tail query")
+}
+
 fn stored_object_value(vm: &mut Vm, key: usize) -> Value {
     let values = [vm.locals()[0].clone(), vm.locals()[key].clone()];
     let host = vm.host_context();
