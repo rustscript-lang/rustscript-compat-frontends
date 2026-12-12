@@ -3090,6 +3090,9 @@ impl<'a> Emitter<'a> {
             ExprPlan::Nil { .. } => Ok(Expr::Null),
             ExprPlan::Local { binding, .. } => Ok(Expr::Var(self.binding_slot(*binding)?)),
             ExprPlan::GlobalName { name, .. } => Err(EmitError::GlobalCalleeEmitted(name.clone())),
+            // Preserve the source boundary in the seal; the existing ReturnScalar
+            // consumes the one Float from an ordinary host call in this frame.
+            ExprPlan::ParenthesizedCollect { call, .. } => self.emit_expr(call),
             ExprPlan::Call { site, .. } | ExprPlan::NextIsEmpty { site, .. } => {
                 self.emit_site(*site)
             }

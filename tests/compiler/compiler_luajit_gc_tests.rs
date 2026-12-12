@@ -893,7 +893,38 @@ fn terminal_collect_nil_returns_zero_and_collects() {
     assert_terminal_collect("strict-terminal-collect-nil.lua");
 }
 
+#[test]
+fn parenthesized_terminal_collect_keeps_current_frame_tables() {
+    for mode in ["explicit", "omitted", "nil"] {
+        let name = format!("strict-parenthesized-collect-{mode}.lua");
+        assert_terminal_collect_graph(&name, true);
+
+        let source = std::fs::read_to_string(fixture(&name)).unwrap();
+        let (prefix, result) = source.trim_end().rsplit_once("return (").unwrap();
+        let bare = format!("{prefix}return {}\n", result.strip_suffix(')').unwrap());
+        let path = derived_lua(&format!("parenthesized-collect-bare-{mode}"), &bare);
+        let result = vm::compile_source_file_with_options(
+            &path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        );
+        std::fs::remove_file(path).unwrap();
+        let Err(error) = result else {
+            panic!("bare tail admitted the same live graph: {bare}");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("call not admitted as a return value"),
+            "{error}"
+        );
+    }
+}
+
 fn assert_terminal_collect(fixture_name: &str) {
+    assert_terminal_collect_graph(fixture_name, false);
+}
+
+fn assert_terminal_collect_graph(fixture_name: &str, rooted: bool) {
     use crate::host_owner::{self, Collection};
     use pd_vm_compat_frontends::strict_lua_compile_options;
     use vm::{JitConfig, OpCode, ValueType, Vm, VmYieldReason};
@@ -902,7 +933,9 @@ fn assert_terminal_collect(fixture_name: &str) {
         fixture(fixture_name),
         strict_lua_compile_options().unwrap(),
     )
-    .expect("terminal full collection must compile through the source file entry")
+    .unwrap_or_else(|error| {
+        panic!("{fixture_name} must compile through the source file entry: {error}")
+    })
     .program;
     let mut ip = 0;
     let mut collect = None;
@@ -959,7 +992,38 @@ fn assert_terminal_collect(fixture_name: &str) {
     let [Value::Array(packet)] = vm.stack() else {
         panic!("expected one roots packet: {:?}", vm.stack());
     };
-    assert!(packet.as_slice().is_empty(), "tail roots: {packet:?}");
+    let carriers = packet.as_slice().to_vec();
+    let tables = heap::live_tables(&vm.host_context());
+    let [weak, mode, held, orphan] = tables.as_slice() else {
+        panic!("expected the original four issued table identities: {tables:?}");
+    };
+    if rooted {
+        let identities: Vec<_> = carriers
+            .iter()
+            .map(|value| {
+                host_owner::table_identity(&mut vm, value).expect("checked original table carrier")
+            })
+            .collect();
+        let expected =
+            [weak, mode, held].map(|table| (table.domain(), table.slot(), table.generation()));
+        assert_eq!(identities, expected, "current-frame root packet");
+        assert_eq!(
+            heap::number_edge_watch(&vm.host_context(), *weak, 1.0)
+                .unwrap()
+                .value_slot,
+            Some(held.slot())
+        );
+        assert_eq!(
+            heap::number_edge_watch(&vm.host_context(), *weak, 2.0)
+                .unwrap()
+                .value_slot,
+            Some(orphan.slot())
+        );
+    } else {
+        assert!(carriers.is_empty(), "tail roots: {carriers:?}");
+    }
+    // Only non-owning identities survive when the VM resumes.
+    drop(carriers);
     let stats = heap::stats(&mut vm.host_context()).unwrap();
     assert_eq!((stats.collections, stats.live_nodes), (0, 4));
 
@@ -969,7 +1033,23 @@ fn assert_terminal_collect(fixture_name: &str) {
         let mut host = vm.host_context();
         assert!(!heap::saved_sweep_tail(&mut host).unwrap());
         let stats = heap::stats(&mut host).unwrap();
-        assert_eq!((stats.collections, stats.live_nodes), (1, 0));
+        assert_eq!(
+            (stats.collections, stats.live_nodes),
+            (1, if rooted { 3 } else { 0 })
+        );
+        if rooted {
+            assert_eq!(heap::live_tables(&host), [*weak, *mode, *held]);
+            assert_eq!(
+                heap::number_edge_watch(&host, *weak, 1.0)
+                    .unwrap()
+                    .value_slot,
+                Some(held.slot())
+            );
+            // Weak clearing can preserve a cursor gap. The guest read must
+            // return nil even if the physical key record remains.
+            let heap = host.scope_state::<heap::LuaHeap>().unwrap();
+            assert_eq!(heap.number_value(*weak, 2.0).unwrap(), Value::Null);
+        }
     }
     vm.clear_fuel();
     assert_eq!(vm.run().unwrap(), VmStatus::Halted);

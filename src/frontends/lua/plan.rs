@@ -338,6 +338,7 @@ impl BuiltinOp {
                     | Self::RawGetObject
                     | Self::UserdataRawEqualNumber
             ),
+            SiteOrigin::ParenthesizedCollectReturn => false, // Requires a separate source proof.
             SiteOrigin::CallStatement => !matches!(
                 self,
                 Self::CollectGarbageCount
@@ -1036,6 +1037,7 @@ pub enum SiteOrigin {
     CallStatement,
     FinalizerRunControl,
     ReturnValue,
+    ParenthesizedCollectReturn,
     ReturnNilComparison,
     LocalNilComparison,
     /// The `next(owner) == nil` condition of the single-arm `if`. It shares
@@ -1225,6 +1227,10 @@ pub enum ExprPlan {
         span: ast::Span,
         site: SiteId,
     },
+    ParenthesizedCollect {
+        span: ast::Span,
+        call: Box<ExprPlan>,
+    },
     // Retain the comparison and operand spans for sealing, but emit one
     // Boolean host call instead of exposing either result of Lua's next.
     NextIsEmpty {
@@ -1276,6 +1282,7 @@ impl ExprPlan {
             | Self::Local { span, .. }
             | Self::GlobalName { span, .. }
             | Self::Call { span, .. }
+            | Self::ParenthesizedCollect { span, .. }
             | Self::NextIsEmpty { span, .. }
             | Self::RootedWeakLookup { span, .. } => *span,
             Self::WeakValueEntryCheck(plan) => plan.span,
@@ -1302,6 +1309,7 @@ impl ExprPlan {
             Self::Nil { .. } => NodeKind::ExprNil,
             Self::Local { .. } | Self::GlobalName { .. } => NodeKind::ExprName,
             Self::Call { .. } | Self::AllocUserdataLocal { .. } => NodeKind::ExprCall,
+            Self::ParenthesizedCollect { .. } => NodeKind::ExprParenthesizedCollect,
             Self::UserdataLocal { .. } => NodeKind::ExprName,
             Self::UserdataNumberIndex { .. } | Self::ReadNumber { .. } => NodeKind::ExprIndex,
             Self::ReadNamedNumber { name, .. } => {
@@ -5438,6 +5446,20 @@ impl<'a, 'u> Planner<'a, 'u> {
     }
 
     fn plan_return_value(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        if self.ordinary_chunk
+            && let Some((span, call)) = parenthesized_collect_call(expr)
+            && let Some((_, args)) = direct_builtin_call(self.unit, call, b"collectgarbage")
+            && (default_collect_arguments(args)
+                || matches!(args, [ast::Expr::String { bytes, .. }] if bytes == b"collect"))
+        {
+            self.add_ast(span)?;
+            self.add_plan_node(span)?;
+            let call = self.plan_call_expr(call, SiteOrigin::ParenthesizedCollectReturn)?;
+            return Ok(ExprPlan::ParenthesizedCollect {
+                span,
+                call: Box::new(call),
+            });
+        }
         if let ast::Expr::Unary {
             span,
             op: ast::UnOp::Len,
@@ -5525,6 +5547,7 @@ impl<'a, 'u> Planner<'a, 'u> {
                 // where this cannot change the collection's local table roots.
                 && planned.roots.is_empty()
                 && terminal_collect(self.unit, planned.span, planned.callee_span, &planned.args)
+                    == Some(TerminalCollect::Bare)
             || self.ordinary_chunk
                 && op == BuiltinOp::CollectGarbageStep
                 && terminal_large_step(self.unit, expr.span())
@@ -5638,6 +5661,7 @@ enum NodeKind {
     ExprName,
     ExprTable,
     ExprCall,
+    ExprParenthesizedCollect,
     ExprIndex,
     ExprNamedField(Vec<u8>),
     ExprEqualsNil,
@@ -5708,7 +5732,12 @@ fn ast_block_shape(block: &ast::Block, out: &mut Vec<(NodeKind, ast::Span)>) {
             ast::Stmt::Return { span, values, .. } => {
                 out.push((NodeKind::StmtReturn, *span));
                 for value in &values.exprs {
-                    ast_expr_shape(value, out);
+                    if let Some((span, call)) = parenthesized_collect_call(value) {
+                        out.push((NodeKind::ExprParenthesizedCollect, span));
+                        ast_expr_shape(call, out);
+                    } else {
+                        ast_expr_shape(value, out);
+                    }
                 }
             }
             ast::Stmt::Do { span, body } => {
@@ -7403,8 +7432,9 @@ fn plan_expr_shape(
         }
         ExprPlan::ReadNamedNumber { table, .. } => plan_expr_shape(table, draft, out)?,
         ExprPlan::StringLength { operand, .. } | ExprPlan::TableLength { operand, .. } => {
-            plan_expr_shape(operand, draft, out)?
+            plan_expr_shape(operand, draft, out)?;
         }
+        ExprPlan::ParenthesizedCollect { call, .. } => plan_expr_shape(call, draft, out)?,
         // The operator node is already pushed above; the operands follow in
         // source order, matching `ast_expr_shape`'s `base`/step order.
         ExprPlan::BinaryAdd { lhs, rhs, .. }
@@ -7672,6 +7702,7 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
         | ExprPlan::StringLength { .. }
         | ExprPlan::NextIsEmpty { .. }
         | ExprPlan::WeakValueEntryCheck(_)
+        | ExprPlan::ParenthesizedCollect { .. }
         | ExprPlan::RootedWeakLookup { .. } => None,
     }
 }
@@ -7685,7 +7716,9 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
 fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
     match value {
         ExprPlan::Local { .. } => LOCAL_INITIALIZER_ALIAS,
-        ExprPlan::Call { .. } => "local initializer is a call result",
+        ExprPlan::Call { .. } | ExprPlan::ParenthesizedCollect { .. } => {
+            "local initializer is a call result"
+        }
         ExprPlan::NextIsEmpty { .. } => "local initializer is a call comparison",
         ExprPlan::NumericLt { .. } => "local initializer is a numeric comparison",
         ExprPlan::StringLength { .. } => STRING_LENGTH_POSITION,
@@ -8039,6 +8072,7 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
             }
             Ok(())
         }
+        ExprPlan::ParenthesizedCollect { call, .. } => validate_expr(unit, draft, call),
         ExprPlan::Call { span, site }
         | ExprPlan::NextIsEmpty {
             call_span: span,
@@ -8618,27 +8652,55 @@ fn default_collect_arguments(args: &[ast::Expr]) -> bool {
     matches!(args, [] | [ast::Expr::Nil { .. }])
 }
 
-/// Re-read the resolved root return and its operands rather than granting
-/// collection a general value position. Retain the original argument shape.
+fn parenthesized_collect_call(expr: &ast::Expr) -> Option<(ast::Span, &ast::Expr)> {
+    let ast::Expr::Paren { span, inner } = expr else {
+        return None;
+    };
+    let ast::Expr::SuffixChain { base, .. } = inner.as_ref() else {
+        return None;
+    };
+    matches!(base.as_ref(), ast::Expr::Name { name, .. } if name.bytes == b"collectgarbage")
+        .then_some((*span, inner))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalCollect {
+    Bare,
+    Parenthesized(ast::Span),
+}
+
+impl TerminalCollect {
+    fn origin(self) -> SiteOrigin {
+        match self {
+            Self::Bare => SiteOrigin::ReturnValue,
+            Self::Parenthesized(_) => SiteOrigin::ParenthesizedCollectReturn,
+        }
+    }
+}
+
+/// Re-read the resolved root return and its original operands, including
+/// whether the entire call has one layer of parentheses.
 fn terminal_collect(
     unit: &Unit<'_>,
     call_span: ast::Span,
     callee_span: ast::Span,
     args: &[ExprPlan],
-) -> bool {
-    let Some(ast::Stmt::Return { values, .. }) = unit.chunk().body.stmts.last() else {
-        return false;
+) -> Option<TerminalCollect> {
+    let ast::Stmt::Return { values, .. } = unit.chunk().body.stmts.last()? else {
+        return None;
     };
     let [value] = values.exprs.as_slice() else {
-        return false;
+        return None;
     };
-    if value.span() != call_span {
-        return false;
+    let (form, call) = parenthesized_collect_call(value)
+        .map_or((TerminalCollect::Bare, value), |(span, call)| {
+            (TerminalCollect::Parenthesized(span), call)
+        });
+    if call.span() != call_span {
+        return None;
     }
-    let Some((callee, source_args)) = direct_builtin_call(unit, value, b"collectgarbage") else {
-        return false;
-    };
-    callee == callee_span
+    let (callee, source_args) = direct_builtin_call(unit, call, b"collectgarbage")?;
+    (callee == callee_span
         && match (source_args, args) {
             ([], []) => true,
             ([ast::Expr::Nil { span }], [ExprPlan::Nil { span: planned }]) => span == planned,
@@ -8652,7 +8714,8 @@ fn terminal_collect(
                 ],
             ) => span == planned && bytes == b"collect" && value == "collect",
             _ => false,
-        }
+        })
+    .then_some(form)
 }
 
 fn default_collect_site(
@@ -8664,9 +8727,10 @@ fn default_collect_site(
 ) -> bool {
     match origin {
         SiteOrigin::CallStatement => default_collect_statement(unit, call_span, callee_span, args),
-        SiteOrigin::ReturnValue => {
+        SiteOrigin::ReturnValue | SiteOrigin::ParenthesizedCollectReturn => {
             matches!(args, [] | [ExprPlan::Nil { .. }])
                 && terminal_collect(unit, call_span, callee_span, args)
+                    .is_some_and(|form| form.origin() == origin)
         }
         _ => false,
     }
@@ -9433,6 +9497,7 @@ fn validate_site_references(
         counts: &mut [u8],
     ) -> Result<(), PlanError> {
         match expr {
+            ExprPlan::ParenthesizedCollect { call, .. } => visit(unit, draft, call, counts),
             ExprPlan::Call { span, site }
             | ExprPlan::NextIsEmpty {
                 call_span: span,
@@ -9465,7 +9530,12 @@ fn validate_site_references(
                 if std::iter::once(&planned.callee)
                     .chain(&planned.args)
                     .any(|expr| {
-                        matches!(expr, ExprPlan::Call { .. } | ExprPlan::NextIsEmpty { .. })
+                        matches!(
+                            expr,
+                            ExprPlan::Call { .. }
+                                | ExprPlan::NextIsEmpty { .. }
+                                | ExprPlan::ParenthesizedCollect { .. }
+                        )
                     })
                 {
                     return Err(error(
@@ -10095,7 +10165,10 @@ fn validate_sites_and_calls(
             unreachable!("checked above")
         };
         if op == BuiltinOp::CollectGarbageCollect
-            && site.origin == SiteOrigin::ReturnValue
+            && matches!(
+                site.origin,
+                SiteOrigin::ReturnValue | SiteOrigin::ParenthesizedCollectReturn
+            )
             && callable.is_some()
         {
             return Err(error(
@@ -10679,6 +10752,42 @@ fn mark_block_calls(
                 span: return_span,
             } => {
                 match value {
+                    ExprPlan::ParenthesizedCollect { span, call } => {
+                        let ExprPlan::Call {
+                            span: call_span,
+                            site,
+                        } = **call
+                        else {
+                            return Err(error(
+                                unit,
+                                Phase::Validate,
+                                *span,
+                                PlanErrorKind::ShapeMismatch {
+                                    ast_shape: "parenthesized terminal collection".into(),
+                                    plan_shape: format!("{:?}", call.kind()),
+                                },
+                            ));
+                        };
+                        let planned = &draft.sites[site as usize]; // Checked by validate_site_references.
+                        if terminal_collect(unit, call_span, planned.callee_span, &planned.args)
+                            != Some(TerminalCollect::Parenthesized(*span))
+                        {
+                            return Err(error(
+                                unit,
+                                Phase::Validate,
+                                *span,
+                                PlanErrorKind::MissingSiteReference { site },
+                            ));
+                        }
+                        mark_source_call(
+                            unit,
+                            draft,
+                            next,
+                            site,
+                            call_span,
+                            SiteOrigin::ParenthesizedCollectReturn,
+                        )?;
+                    }
                     ExprPlan::StringLength { span, call, .. } => {
                         mark_call(unit, draft, next, *call, HostOrigin::StringLength, *span)?;
                     }
@@ -11097,10 +11206,20 @@ fn mark_source_call(
     let site = &draft.sites[id as usize]; // checked by validate_site_references
     let op = site.decision.op();
     let admitted = op.admits_origin(origin)
-        || origin == SiteOrigin::ReturnValue
-            && op == BuiltinOp::CollectGarbageCollect
-            && site.roots.is_empty() // Independently checked against visible locals in Validate.
-            && terminal_collect(unit, span, site.callee_span, &site.args)
+        || op == BuiltinOp::CollectGarbageCollect
+            && match origin {
+                // The table roots have also been checked against visibility.
+                SiteOrigin::ReturnValue => {
+                    site.roots.is_empty()
+                        && terminal_collect(unit, span, site.callee_span, &site.args)
+                            == Some(TerminalCollect::Bare)
+                }
+                SiteOrigin::ParenthesizedCollectReturn => {
+                    terminal_collect(unit, span, site.callee_span, &site.args)
+                        .is_some_and(|form| form.origin() == origin)
+                }
+                _ => false,
+            }
         || origin == SiteOrigin::ReturnValue
             && op == BuiltinOp::CollectGarbageStep
             && terminal_large_step(unit, span)
