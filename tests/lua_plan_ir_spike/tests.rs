@@ -2839,9 +2839,15 @@ fn pack_text_empty_string_counts_for_length_but_not_numeric_unpack() {
     assert_eq!(run_value(&format!("{prefix} return #t")), Value::Float(3.0));
     assert_eq!(run_value(&format!("{prefix} local n = table.unpack(t, 3, 3); return n")), Value::Float(33.0));
     assert_eq!(run_value(&format!("{prefix} return rawlen(t)")), Value::Float(3.0));
-    let unpack = format!("{prefix} local n = table.unpack(t, 2, 2); return n");
-    let error = seal_refusal(&unpack);
-    let start_bound = span_of(&unpack, "(t, 2, 2)") + "(t, ".len() as u32;
+    // Only this authorized shape changes: one destination, one explicit equal
+    // positive bound pair, and a pack-original string still at that key now
+    // yields the original bytes instead of the numeric refusal. Numeric reads,
+    // holes and genuinely mixed ranges keep the established refusals below.
+    let unpack = format!("{prefix} local text = table.unpack(t, 2, 2); return text");
+    assert_eq!(run_value(&unpack), Value::string(""));
+    let mixed = format!("{prefix} local text = table.unpack(t, 2, 3); return 0");
+    let error = seal_refusal(&mixed);
+    let start_bound = span_of(&mixed, "(t, 2, 3)") + "(t, ".len() as u32;
     assert_eq!(error.phase, Phase::Plan);
     assert_eq!((error.span.start, error.span.end), (start_bound, start_bound + 1));
     assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression {
@@ -2972,6 +2978,401 @@ fn pack_local_roots_and_private_imports_are_composed() {
     assert_eq!(schema.return_type, HostTypeSchema::Unknown);
     assert!(catalog().function(name).is_none());
     assert_eq!(run_value(source), Value::Float(23.0));
+}
+
+// One local, one explicit equal positive bound pair, and a pack-original
+// UTF-8 string still at that key. The value has to come from the original
+// table, so a full collection and an adjacent definite write change nothing.
+#[test]
+fn single_local_text_unpack_reads_the_original_packed_slot() {
+    for source in [
+        "local t = table.pack(nil, 'a\\0b', nil); local text = table.unpack(t, 2, 2); return text",
+        "local t = table.pack(nil, 'a\\0b', nil); collectgarbage('collect'); local text = table.unpack(t, 2, 2); return text",
+        "local t = table.pack(nil, 'a\\0b', 33); t[3] = 44; local text = table.unpack(t, 2, 2); return text",
+        "local t = table.pack(nil, 'a\\0b', 33); local b = 1; if b < 2 then t[3] = 44 end; local text = table.unpack(t, 2, 2); return text",
+    ] {
+        assert_eq!(run_value(source), Value::string("a\0b"), "{source}");
+    }
+}
+
+#[test]
+fn single_local_text_unpack_preserves_empty_and_utf8_bytes() {
+    for (source, want) in [
+        ("local t = table.pack(11, '', 33); local text = table.unpack(t, 2, 2); return text", ""),
+        ("local t = table.pack(nil, '猫', 33); local text = table.unpack(t, 2, 2); return text", "猫"),
+        ("local t = table.pack(nil, 'café', 33); local text = table.unpack(t, 2, 2); return text", "café"),
+    ] {
+        let value = run_value(source);
+        assert_eq!(value, Value::string(want), "{source}");
+        // An empty string is a real string result here; nil must not stand in.
+        assert_ne!(value, Value::Null, "{source}");
+    }
+}
+
+// The committed fixture repeats the same shape through the real strict file
+// entry, so the file path, not only an inline source string, is exercised.
+#[test]
+fn strict_fixture_single_local_text_unpack_returns_the_original_bytes() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit/strict-unpack-text.lua");
+    let program =
+        vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+            .unwrap_or_else(|error| panic!("strict compile failed: {error}"))
+            .program;
+    let mut runtime = bind_program(program, LuaCollection::Enabled);
+    assert_eq!(runtime.run().expect("vm run"), VmStatus::Halted);
+    assert_eq!(runtime.stack(), [Value::string("a\0b")]);
+}
+
+// The emitted read must consult the live packed table, not a literal. A heap
+// witness writes a different string under the selected key while the VM is
+// paused before the read; only the live-slot read can observe it. This proves
+// the read route and does not widen the source rule that refuses any upstream
+// overwrite of the selected key.
+#[test]
+fn single_local_text_unpack_reads_the_live_heap_slot() {
+    use crate::heap::{GuestClass, LuaHeap};
+
+    let source =
+        "local t = table.pack(nil, 'a\\0b', 33); local text = table.unpack(t, 2, 2); return text";
+    let program = compile_source(source);
+    let read = import_index(&program, "lua_internal::raw_get_object");
+    let decoded = decode_vmbc(&program.code);
+    let [(ip, _, args)] = decoded
+        .iter()
+        .filter(|(_, op, args)| *op == vm::OpCode::Call && call_import(args) == read)
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("expected one raw_get_object call");
+    };
+    assert_eq!(args[2], 2);
+    let mut paused = pause_before_length(&program, *ip);
+    {
+        let [owner, Value::Float(key)] = paused.stack() else {
+            panic!("expected the staged owner and key")
+        };
+        assert_eq!(*key, 2.0);
+        let owner = owner.clone();
+        let mut host = paused.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        let GuestClass::Table(table) = heap.guest_class(&owner) else {
+            panic!("expected the issued table")
+        };
+        assert_eq!(heap.number_value(table, 2.0).unwrap(), Value::string("a\0b"));
+        heap.set_number_scalar(table, 2.0, Value::string("witness"))
+            .unwrap();
+    }
+    paused.set_fuel(1_000);
+    assert_eq!(paused.run().unwrap(), VmStatus::Halted);
+    assert_eq!(paused.stack(), [Value::string("witness")]);
+}
+
+#[test]
+fn single_local_text_unpack_refuses_unproven_shapes_and_slots() {
+    let shape = "table.unpack first key must be definitely numeric or absent";
+    let start = |source: &str| {
+        let at = span_of(source, "table.unpack(t, ") + "table.unpack(t, ".len() as u32;
+        (at, at + 1)
+    };
+    // One definite write to another key keeps the selected slot's provenance;
+    // every source below destroys or never establishes it.
+    for source in [
+        // A constructor receiver carries no pack provenance at the slot.
+        "local t = {}; t[1] = 11; t[2] = 'x'; t[3] = 33; local text = table.unpack(t, 2, 2); return 0",
+        // The selected key was rewritten, even with the same string value.
+        "local t = table.pack(nil, 'a\\0b', 33); t[2] = 'a\\0b'; local text = table.unpack(t, 2, 2); return 0",
+        "local t = table.pack(nil, 'a\\0b', 33); t[2] = 'other'; local text = table.unpack(t, 2, 2); return 0",
+        // An unknown numeric-key write may hit the selected slot, so it clears
+        // every pack-text provenance even when the local is the neighbor.
+        "local t = table.pack(nil, 'a\\0b', 33); local k = 3; t[k] = 44; local text = table.unpack(t, 2, 2); return 0",
+        // One branch rewrites the selected key; the joined state keeps both.
+        "local t = table.pack(nil, 'a\\0b', 33); local b = 1; if b < 2 then t[2] = 'x' end; local text = table.unpack(t, 2, 2); return 0",
+        // The text route needs both explicit bounds to name the same key.
+        "local t = table.pack(nil, 'a\\0b', 33, 44); local text = table.unpack(t, 2, 3); return 0",
+        // Multiple destinations keep the numeric-or-absent rule.
+        "local t = table.pack(nil, 'a\\0b', 33); local a, b = table.unpack(t, 2, 2); return 0",
+    ] {
+        let refusal = seal_refusal(source);
+        assert_eq!(refusal.phase, Phase::Plan, "{source}: {refusal}");
+        assert_eq!(
+            refusal.kind,
+            PlanErrorKind::UnsupportedExpression { shape },
+            "{source}: {refusal}"
+        );
+        assert_eq!(
+            (refusal.span.start, refusal.span.end),
+            start(source),
+            "{source}: {refusal}"
+        );
+    }
+    // Default bounds cover the receiver or a nil literal, never the text route.
+    assert_unpack_refusal(
+        "local t = table.pack('a\\0b', 33); local text = table.unpack(t); return 0",
+        "t",
+        shape,
+    );
+    assert_unpack_refusal(
+        "local t = table.pack('a\\0b', 33); local text = table.unpack(t, nil, 2); return 0",
+        "nil",
+        shape,
+    );
+    // Writing the selected slot as a number keeps the already-approved numeric
+    // read on its own route; this change does not touch it.
+    assert_eq!(
+        run_value(
+            "local t = table.pack(nil, 'a\\0b', 33); t[2] = 7; local n = table.unpack(t, 2, 2); return n"
+        ),
+        Value::Float(7.0),
+    );
+}
+
+#[test]
+fn single_local_text_unpack_rechecks_namespace_and_environment() {
+    // A later scalar local named `table` shadows the builtin at the call.
+    assert_unpack_refusal(
+        "local t = table.pack(nil, 'a\\0b', 33); local table = 5; local text = table.unpack(t, 2, 2); return 0",
+        "table",
+        "table.unpack requires an unshadowed table namespace",
+    );
+    // A visible lexical `_ENV` means `table` may not reach the builtin.
+    assert_unpack_refusal(
+        "local t = table.pack(nil, 'a\\0b', 33); local _ENV = {}; local text = table.unpack(t, 2, 2); return 0",
+        "table",
+        "table.unpack requires an unshadowed table namespace",
+    );
+}
+
+#[test]
+fn single_local_text_unpack_admits_only_a_direct_return_of_the_result() {
+    let consumer =
+        "the packed-text unpack result only returns directly; other uses need their own proof";
+    // The binding may stay unused.
+    assert_eq!(
+        run_value(
+            "local t = table.pack(nil, 'a\\0b', 33); local text = table.unpack(t, 2, 2); return 0"
+        ),
+        Value::Float(0.0),
+    );
+    // The direct return of the NUL-bearing bytes is the one admitted consumer.
+    assert_eq!(
+        run_value(
+            "local t = table.pack(nil, 'a\\0b', 33); local text = table.unpack(t, 2, 2); return text"
+        ),
+        Value::string("a\0b"),
+    );
+    // Length and a write value have no proof this round, so they are refused
+    // at the use site instead of riding the shared string local's consumers.
+    for (source, offending) in [
+        (
+            "local t = table.pack(nil, 'a\\0b', 33); local text = table.unpack(t, 2, 2); return #text",
+            "text",
+        ),
+        (
+            "local t = table.pack(nil, 'a\\0b', 33); t[3] = 44; local text = table.unpack(t, 2, 2); t[3] = text; return 0",
+            "text",
+        ),
+    ] {
+        assert_unpack_refusal(source, offending, consumer);
+    }
+    // Concatenation is already refused at Plan by the existing result-bound
+    // rule, because the read carries no proven byte bound; the shared string
+    // local's concatenation consumer never opens for it.
+    let concat = "local t = table.pack(nil, 'a\\0b', 33); local text = table.unpack(t, 2, 2); local c = text .. 'x'; return c";
+    let refusal = seal_refusal(concat);
+    assert_eq!(refusal.phase, Phase::Plan, "{refusal}");
+    let at = span_of(concat, "text .. 'x'");
+    assert_eq!(
+        (refusal.span.start, refusal.span.end),
+        (at, at + "text .. 'x'".len() as u32),
+        "{refusal}"
+    );
+    assert_eq!(
+        refusal.kind,
+        PlanErrorKind::UnsupportedExpression {
+            shape: "string concatenation requires a proven result bound of at most 8192 bytes",
+        },
+        "{refusal}"
+    );
+}
+
+// The packed-slot read happens after one completed full collection, reads the
+// pack-issued table at that key, and leaves no saved sweep tail behind.
+#[test]
+fn single_local_text_unpack_reads_after_one_completed_collection() {
+    use crate::heap::{GuestClass, LuaHeap};
+
+    let source = "local t = table.pack(nil, 'a\\0b', nil); collectgarbage('collect'); local text = table.unpack(t, 2, 2); return text";
+    let program = compile_source(source);
+    let read = import_index(&program, "lua_internal::raw_get_object");
+    let decoded = decode_vmbc(&program.code);
+    let [(ip, _, _)] = decoded
+        .iter()
+        .filter(|(_, op, args)| *op == vm::OpCode::Call && call_import(args) == read)
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("expected one raw_get_object call");
+    };
+    // Locate the only full-collection call by its import, not by an assumed
+    // instruction ordinal, and require the read to follow it in this program.
+    let collect = import_index(&program, "lua_internal::collect");
+    let collects = decoded
+        .iter()
+        .filter(|(_, op, args)| *op == vm::OpCode::Call && call_import(args) == collect)
+        .collect::<Vec<_>>();
+    let [(collect_ip, _, _)] = collects.as_slice() else {
+        panic!("expected exactly one collect call");
+    };
+    assert!(collect_ip < ip);
+    let mut paused = pause_before_length(&program, *ip);
+    {
+        let [owner, Value::Float(key)] = paused.stack() else {
+            panic!("expected the staged owner and key")
+        };
+        assert_eq!(*key, 2.0);
+        let owner = owner.clone();
+        let mut host = paused.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        assert_eq!(heap.stats().collections, 1, "one completed collection");
+        assert!(
+            heap.saved_tail_state().is_none(),
+            "a completed collection leaves no saved sweep tail"
+        );
+        let GuestClass::Table(table) = heap.guest_class(&owner) else {
+            panic!("expected the issued pack table")
+        };
+        assert_eq!(heap.number_value(table, 2.0).unwrap(), Value::string("a\0b"));
+    }
+    paused.set_fuel(1_000);
+    assert_eq!(paused.run().unwrap(), VmStatus::Halted);
+    assert_eq!(paused.stack(), [Value::string("a\0b")]);
+}
+
+// One ordinary numeric `rawget` and one single-slot text unpack share the
+// object-key host import. Each shape keeps its own source and ownership
+// certificate, and exchanging them is refused at Validate.
+#[test]
+fn single_local_text_unpack_shares_the_object_key_import_with_ordinary_rawget() {
+    use vm::HostImportSchema;
+
+    let name = "lua_internal::raw_get_object";
+    let source = "local t = table.pack(nil, 'a\\0b', 33)\nlocal u = {}\nu[1] = 'k'\nlocal s = rawget(u, 1)\ncollectgarbage('collect')\nlocal text = table.unpack(t, 2, 2)\nreturn text\n";
+    let sealed = planned(source);
+    let calls = sealed
+        .calls()
+        .iter()
+        .filter(|call| call.target.name == name)
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2, "both shapes reach the same import");
+    let [source_call, text_call] = calls.as_slice() else {
+        panic!("expected the source and compiler owners");
+    };
+    assert!(
+        matches!(source_call.origin, plan::HostOrigin::Source(_)),
+        "{source_call:?}"
+    );
+    assert_eq!(
+        text_call.origin,
+        plan::HostOrigin::Compiler(plan::CompilerOp::ReadPackedText)
+    );
+    assert_ne!(source_call.id, text_call.id);
+    // Both signatures agree with the one host schema already in the catalog,
+    // so a name lookup cannot mask a mismatched compiler-op schema.
+    let prof = profile();
+    let spec = prof
+        .compiler_op(plan::CompilerOp::ReadPackedText)
+        .expect("the packed-text op has a profile entry");
+    let canonical = prof
+        .target_spec(name)
+        .expect("the host import is in the profile");
+    assert_eq!(spec.name, canonical.name);
+    assert_eq!(spec.params, canonical.params);
+    assert_eq!(spec.return_type, canonical.return_type);
+    let program = compile_source(source);
+    let import = import_index(&program, name);
+    assert_eq!(
+        program
+            .imports
+            .iter()
+            .filter(|import| import.name == name)
+            .count(),
+        1,
+        "one shared import"
+    );
+    let catalog = catalog();
+    let function = catalog.function(name).unwrap();
+    assert_eq!(
+        program.host_import_schemas()[import].as_ref().unwrap(),
+        &HostImportSchema::from_function(&catalog, function),
+    );
+    let decoded = decode_vmbc(&program.code);
+    let emitted = decoded
+        .iter()
+        .filter(|(_, op, args)| *op == vm::OpCode::Call && call_import(args) == import)
+        .count();
+    assert_eq!(emitted, 2, "one call per shape");
+    assert_eq!(run_value(source), Value::string("a\0b"));
+    // The benign swap of the two ownership certificates is rejected.
+    let unit = analyzed(source);
+    let draft = || plan::plan(&unit, &catalog, profile()).unwrap();
+    plan::validate_plan(&unit, &catalog, profile(), draft()).expect("the source seals");
+    let error = plan::validate_plan(
+        &unit,
+        &catalog,
+        profile(),
+        plan::swap_raw_get_object_owners_for_test(draft()),
+    )
+    .expect_err("swapped ownership must not seal");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+}
+
+#[test]
+fn single_local_text_unpack_reseals_its_key_type_and_target() {
+    let source =
+        "local t = table.pack(nil, 'a\\0b', 33); local text = table.unpack(t, 2, 2); return text";
+    let unit = analyzed(source);
+    let catalog = catalog();
+    let draft = || plan::plan(&unit, &catalog, profile()).unwrap();
+    plan::validate_plan(&unit, &catalog, profile(), draft()).expect("the source seals");
+    let span = span_of(source, "table.unpack");
+    let check = |refusal: PlanError| {
+        assert_eq!(refusal.phase, Phase::Validate, "{refusal}");
+        assert_eq!(
+            (refusal.span.start, refusal.span.end),
+            (span, span + "table.unpack(t, 2, 2)".len() as u32),
+            "{refusal}"
+        );
+        refusal.kind
+    };
+    let disagreement = PlanErrorKind::UnsupportedExpression {
+        shape: "table.unpack result disagrees with the first-key proof",
+    };
+    // Same span, wrong key: the text class keeps but names another slot.
+    let refused = plan::validate_plan(
+        &unit,
+        &catalog,
+        profile(),
+        plan::mutate_unpack_text_for_test(draft(), &catalog, plan::UnpackTextMutation::Key(3)),
+    )
+    .unwrap_err();
+    assert_eq!(check(refused), disagreement);
+    // Bypass the reference inventory to reach the result proof for a type
+    // change that drops the call reference.
+    let refused = plan::validate_number_reads(&plan::mutate_unpack_text_for_test(
+        draft(),
+        &catalog,
+        plan::UnpackTextMutation::Type,
+    ))
+    .unwrap_err();
+    assert_eq!(check(refused), disagreement);
+    // A text result wired to the numeric read is not the same certificate.
+    let refused = plan::validate_plan(
+        &unit,
+        &catalog,
+        profile(),
+        plan::mutate_unpack_text_for_test(draft(), &catalog, plan::UnpackTextMutation::Target),
+    )
+    .unwrap_err();
+    assert_eq!(refused.phase, Phase::Validate, "{refused}");
 }
 
 #[test]

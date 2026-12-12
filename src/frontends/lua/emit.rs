@@ -3243,6 +3243,17 @@ impl<'a> Emitter<'a> {
                     None,
                 )
             }
+            // The packed string is read from the original table at that key
+            // through the existing object-key import; the binding holds its
+            // bytes, so no literal is emitted in its place.
+            super::plan::unpack::ResultPlan::Text { key, call } => {
+                let table = Expr::Var(self.binding_slot(operands.receiver.1)?);
+                self.call_expr(
+                    self.call(call)?,
+                    vec![table, Expr::Float(f64::from(key))],
+                    None,
+                )
+            }
             super::plan::unpack::ResultPlan::Nil => Ok(Expr::Null),
         }
     }

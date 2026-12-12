@@ -210,6 +210,12 @@ struct Table {
     object_entries: HashMap<BindingId, Entry>,
     empty_constructor: bool,
     packed: bool,
+    // Packed numeric slots whose value is still exactly the string literal the
+    // pack wrote there. One bit per pack position (1..=PACK_MAX_WIDTH). A
+    // definite write to the key clears its bit, an unknown numeric-key write
+    // clears every bit, a branch join intersects the paths, and a rebinding
+    // starts a fresh table with no bits.
+    original_text: u32,
     // Unknown-key writes may hit any key, including one we have not seen yet.
     default: Entry,
     metatable: bool,
@@ -223,10 +229,18 @@ impl Default for Table {
             object_entries: HashMap::new(),
             empty_constructor: false,
             packed: false,
+            original_text: 0,
             default: Entry::scalar(MISSING),
             metatable: false,
         }
     }
+}
+
+/// The one bit that names a pack position, or `None` for any other key.
+fn pack_text_bit(key: u64) -> Option<u32> {
+    let key = f64::from_bits(key);
+    let width = f64::from(super::super::host_owner::PACK_MAX_WIDTH as u32);
+    (key >= 1.0 && key <= width && key.fract() == 0.0).then(|| 1u32 << (key as u32 - 1))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -272,12 +286,20 @@ impl Table {
         self.named.join(&rhs.named);
         self.empty_constructor &= rhs.empty_constructor;
         self.packed |= rhs.packed;
+        // Only a slot that is still the original string on every path keeps
+        // its provenance; one rewritten branch cancels it.
+        self.original_text &= rhs.original_text;
         self.default = self.default.join(rhs.default);
         self.metatable |= rhs.metatable;
     }
 
     fn write(&mut self, key: u64, value: Entry) {
         self.entries.insert(key, value.after_write(self.at(key)));
+        // A definite write replaces the pack's string even when it repeats the
+        // same text, so the slot is no longer a pack source.
+        if let Some(bit) = pack_text_bit(key) {
+            self.original_text &= !bit;
+        }
     }
 
     fn maybe_write(&mut self, value: Entry) {
@@ -285,6 +307,13 @@ impl Table {
         for possibilities in self.entries.values_mut() {
             *possibilities = possibilities.join(value.after_write(*possibilities));
         }
+        // The unknown numeric key may be any pack position.
+        self.original_text = 0;
+    }
+
+    /// Whether the selected key still holds exactly the string the pack wrote.
+    fn keeps_pack_text(&self, key: u64) -> bool {
+        pack_text_bit(key).is_some_and(|bit| self.original_text & bit != 0)
     }
 
     fn exact_length(&self) -> Result<u32, &'static str> {
@@ -478,10 +507,15 @@ impl State {
                 let entry = match value {
                     super::PackLiteral::Nil => continue,
                     super::PackLiteral::Number(_) => Entry::scalar(NUMBER),
-                    super::PackLiteral::Text(text) => Entry {
-                        classes: STRING,
-                        string_bytes: Some(text.len()),
-                    },
+                    super::PackLiteral::Text(text) => {
+                        // The pack published exactly these decoded UTF-8 bytes
+                        // under this one-based position.
+                        table.original_text |= 1 << offset;
+                        Entry {
+                            classes: STRING,
+                            string_bytes: Some(text.len()),
+                        }
+                    }
                 };
                 table.entries.insert(key_bits((offset + 1) as f64), entry);
             }
@@ -576,7 +610,66 @@ pub(super) fn prove(
         phase,
     };
     proof.statements(&draft.chunk.stmts, &mut state, false, ordinary_chunk)?;
+    text_slot_consumers(draft, phase)?;
     Ok(proof.numeric_for)
+}
+
+/// The narrow consumer rule for a single-slot packed-text binding.
+///
+/// The local is an existing `ProvenStringLocal`, whose generic consumers —
+/// `#s`, concatenation, a write value, an argument — would otherwise admit it.
+/// This round proves only the direct `return s` value (and no use at all), so
+/// the same source use check runs in the planner and in the seal instead of
+/// widening the shared string-local classification.
+fn text_slot_consumers(draft: &PlanDraft<'_>, phase: Phase) -> Result<(), PlanError> {
+    let text: Vec<BindingId> = draft
+        .chunk
+        .stmts
+        .iter()
+        .filter_map(|stmt| match stmt {
+            PlanStmt::Local {
+                binding,
+                value:
+                    ExprPlan::Unpack {
+                        result: unpack::ResultPlan::Text { .. },
+                        ..
+                    },
+                ..
+            } => Some(*binding),
+            _ => None,
+        })
+        .collect();
+    if text.is_empty() {
+        return Ok(());
+    }
+    // The one admitted position: the whole value of a return statement.
+    let returned: Vec<ast::Span> = draft
+        .unit
+        .chunk()
+        .body
+        .stmts
+        .iter()
+        .filter_map(|stmt| match stmt {
+            ast::Stmt::Return { values, .. } => match values.exprs.as_slice() {
+                [ast::Expr::Name { span, .. }] => Some(*span),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    for use_site in &draft.unit.resolution().uses {
+        let Some(binding) = use_site.binding else {
+            continue;
+        };
+        if text.contains(&binding) && !returned.contains(&use_site.span) {
+            return Err(unpack::text_consumer_refusal(
+                draft.unit,
+                phase,
+                use_site.span,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The declaration needs a scalar class before planning its consumers. Reuse
@@ -639,36 +732,39 @@ enum LengthPosition<'a> {
 pub(super) struct UnpackReceiver(Table, Option<u32>);
 
 impl UnpackReceiver {
-    pub(super) fn keys<const N: usize>(
+    pub(super) fn slots<const N: usize>(
         &self,
         unit: &Unit<'_>,
         phase: Phase,
         span: ast::Span,
         operands: &unpack::Operands,
-    ) -> Result<[Option<i32>; N], PlanError> {
-        unpack_keys((&self.0, self.1), unit, phase, span, operands)
+        text: bool,
+    ) -> Result<[unpack::Slot; N], PlanError> {
+        unpack_slots((&self.0, self.1), unit, phase, span, operands, text)
     }
 }
 
-fn unpack_keys<const N: usize>(
+fn unpack_slots<const N: usize>(
     receiver: (&Table, Option<u32>),
     unit: &Unit<'_>,
     phase: Phase,
     span: ast::Span,
     operands: &unpack::Operands,
-) -> Result<[Option<i32>; N], PlanError> {
-    let mut keys = [None; N];
-    prove_unpack_keys(receiver, unit, phase, span, operands, &mut keys)?;
-    Ok(keys)
+    text: bool,
+) -> Result<[unpack::Slot; N], PlanError> {
+    let mut slots = [unpack::Slot::Absent; N];
+    prove_unpack_slots(receiver, unit, phase, span, operands, text, &mut slots)?;
+    Ok(slots)
 }
 
-fn prove_unpack_keys(
+fn prove_unpack_slots(
     (table, default_end): (&Table, Option<u32>),
     unit: &Unit<'_>,
     phase: Phase,
     span: ast::Span,
     operands: &unpack::Operands,
-    keys: &mut [Option<i32>],
+    text: bool,
+    slots: &mut [unpack::Slot],
 ) -> Result<(), PlanError> {
     let refuse = |at, shape| unpack::refuse(unit, phase, at, shape);
     let end = match (operands.end(), default_end) {
@@ -685,34 +781,51 @@ fn prove_unpack_keys(
     if end - start + 1 > 32 {
         return Err(refuse(span, "table.unpack range width exceeds 32"));
     }
-    for ((position, result), key) in keys.iter_mut().enumerate().zip(start..=end) {
+    // The text route names exactly one slot: one destination and `k,k`.
+    let text_key = text.then(|| operands.text_key()).flatten();
+    for ((position, result), key) in slots.iter_mut().enumerate().zip(start..=end) {
         // Padded positions never enter the loop. A default border is bounded
         // by the admitted table writes, not by the syntax of explicit bounds.
         let key = i32::try_from(key)
             .map_err(|_| refuse(span, "table.unpack selected key exceeds i32"))?;
-        match table.at(key_bits(f64::from(key))).classes {
-            NUMBER => *result = Some(key),
-            classes if classes & PRESENT == 0 => {}
-            _ => {
-                return Err(match position {
-                    0 => refuse(
-                        operands.start_span(),
-                        "table.unpack first key must be definitely numeric or absent",
-                    ),
-                    1 => refuse(
-                        span,
-                        "table.unpack second key must be definitely numeric or absent",
-                    ),
-                    2 => refuse(
-                        span,
-                        "table.unpack third key must be definitely numeric or absent",
-                    ),
-                    _ => refuse(
-                        span,
-                        "table.unpack fourth key must be definitely numeric or absent",
-                    ),
-                });
+        let classes = table.at(key_bits(f64::from(key))).classes;
+        if classes == NUMBER {
+            *result = unpack::Slot::Number(key);
+        } else if classes == STRING
+            && text_key == Some(key)
+            && table.keeps_pack_text(key_bits(f64::from(key)))
+        {
+            // A lexical `_ENV` at the call means the `table` name may not
+            // reach the builtin, so the packed slot has no source proof.
+            if !super::uses_implicit_root_env(unit, operands.namespace_span()) {
+                return Err(unpack::text_environment_refusal(
+                    unit,
+                    phase,
+                    operands.namespace_span(),
+                ));
             }
+            *result = unpack::Slot::Text(key);
+        } else if classes & PRESENT == 0 {
+            *result = unpack::Slot::Absent;
+        } else {
+            return Err(match position {
+                0 => refuse(
+                    operands.start_span(),
+                    "table.unpack first key must be definitely numeric or absent",
+                ),
+                1 => refuse(
+                    span,
+                    "table.unpack second key must be definitely numeric or absent",
+                ),
+                2 => refuse(
+                    span,
+                    "table.unpack third key must be definitely numeric or absent",
+                ),
+                _ => refuse(
+                    span,
+                    "table.unpack fourth key must be definitely numeric or absent",
+                ),
+            });
         }
     }
     Ok(())
@@ -1340,9 +1453,15 @@ impl Proof<'_, '_> {
                     {
                         let table =
                             self.reprove_unpack_table(*statement, operands, state, &[], false)?;
-                        if unpack_keys(table, self.unit, self.phase, *span, operands)?
-                            != [result.key()]
-                        {
+                        let [actual] = unpack_slots(
+                            table,
+                            self.unit,
+                            self.phase,
+                            *span,
+                            operands,
+                            operands.text_key().is_some(),
+                        )?;
+                        if actual != result.slot() {
                             return Err(unpack::refuse(
                                 self.unit,
                                 self.phase,
@@ -1395,19 +1514,22 @@ impl Proof<'_, '_> {
                         }
                     };
                     let positions = positions.as_slice();
-                    let mut keys = [None; 4];
-                    let keys = &mut keys[..positions.len()];
-                    prove_unpack_keys(table, self.unit, self.phase, *expr_span, operands, keys)?;
-                    if !keys
+                    let mut slots = [unpack::Slot::Absent; 4];
+                    let slots = &mut slots[..positions.len()];
+                    prove_unpack_slots(
+                        table, self.unit, self.phase, *expr_span, operands, false, slots,
+                    )?;
+                    if !slots
                         .iter()
                         .copied()
-                        .eq(positions.iter().map(|(_, result)| result.key()))
+                        .eq(positions.iter().map(|(_, result)| result.slot()))
                     {
                         return Err(unpack::refuse(self.unit, self.phase, *expr_span, expected));
                     }
                     for &(binding, result) in positions {
                         state.locals[binding] = Some(match result {
                             unpack::ResultPlan::Number { .. } => ExprClass::Number,
+                            unpack::ResultPlan::Text { .. } => ExprClass::String,
                             unpack::ResultPlan::Nil => ExprClass::Nil,
                         });
                     }

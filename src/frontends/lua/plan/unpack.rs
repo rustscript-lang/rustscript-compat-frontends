@@ -12,16 +12,48 @@ const ARITY: &str = "table.unpack requires one to three arguments";
 const START: &str = "table.unpack start requires nil or a nonnegative decimal i32 integer literal";
 const END: &str = "table.unpack end requires nil or a nonnegative decimal i32 integer literal";
 
+pub(super) const TEXT_CONSUMER: &str =
+    "the packed-text unpack result only returns directly; other uses need their own proof";
+
+/// The text route needs the implicit environment at the call: a visible
+/// lexical `_ENV` means the `table` name may not reach the builtin.
+pub(super) fn text_environment_refusal(
+    unit: &Unit<'_>,
+    phase: Phase,
+    span: ast::Span,
+) -> PlanError {
+    error(
+        unit,
+        phase,
+        span,
+        PlanErrorKind::UnsupportedExpression { shape: BUILTIN },
+    )
+}
+
+pub(super) fn text_consumer_refusal(unit: &Unit<'_>, phase: Phase, span: ast::Span) -> PlanError {
+    error(
+        unit,
+        phase,
+        span,
+        PlanErrorKind::UnsupportedExpression {
+            shape: TEXT_CONSUMER,
+        },
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in super::super) struct Operands {
     syntax: Spans,
     pub(in super::super) receiver: (ast::Span, BindingId),
+    /// The source origin of the receiver, re-derived from the declaration in
+    /// both phases. Only a pack receiver can carry the text route.
+    origin: ReceiverOrigin,
     bounds: [Option<Bound>; 2],
 }
 
 type Bound = (ast::Span, Option<i32>);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReceiverOrigin {
     Constructor,
     Pack,
@@ -71,23 +103,42 @@ pub(super) fn destinations(names: &[ast::LocalName]) -> Option<Fixed<&ast::Local
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum Slot {
+    Number(i32),
+    Text(i32),
+    Absent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) enum ResultPlan {
-    Number { key: i32, call: HostCallId },
+    Number {
+        key: i32,
+        call: HostCallId,
+    },
+    /// The one selected slot of a packed table that still holds the UTF-8
+    /// string literal `table.pack` wrote there. The call reads that slot from
+    /// the original table through the existing object-key host import.
+    Text {
+        key: i32,
+        call: HostCallId,
+    },
     Nil,
 }
 
 impl ResultPlan {
     pub(super) fn binding_kind(self) -> super::BindingKindPlan {
-        super::BindingKindPlan::ScalarLocal(match self {
-            Self::Number { .. } => super::ScalarClass::Number,
-            Self::Nil => super::ScalarClass::Nil,
-        })
+        match self {
+            Self::Number { .. } => super::BindingKindPlan::ScalarLocal(super::ScalarClass::Number),
+            Self::Text { .. } => super::BindingKindPlan::ProvenStringLocal,
+            Self::Nil => super::BindingKindPlan::ScalarLocal(super::ScalarClass::Nil),
+        }
     }
 
-    pub(super) fn key(self) -> Option<i32> {
+    pub(super) fn slot(self) -> Slot {
         match self {
-            Self::Number { key, .. } => Some(key),
-            Self::Nil => None,
+            Self::Number { key, .. } => Slot::Number(key),
+            Self::Text { key, .. } => Slot::Text(key),
+            Self::Nil => Slot::Absent,
         }
     }
 }
@@ -373,6 +424,7 @@ fn read<T>(
         Operands {
             syntax,
             receiver,
+            origin,
             bounds,
         },
         witness,
@@ -394,6 +446,20 @@ impl Operands {
 
     pub(super) fn end_span(&self) -> ast::Span {
         self.bounds[1].map_or(self.receiver.0, |(span, _)| span)
+    }
+
+    /// The one shape whose single selected slot the text route proves: a pack
+    /// receiver and two explicit, non-nil, equal, positive bounds. `k,k` reads
+    /// exactly one value, so one destination cannot be padded or truncated.
+    pub(super) fn text_key(&self) -> Option<i32> {
+        let [Some((_, Some(start))), Some((_, Some(end)))] = self.bounds else {
+            return None;
+        };
+        (self.origin == ReceiverOrigin::Pack && start >= 1 && start == end).then_some(start)
+    }
+
+    pub(super) fn namespace_span(&self) -> ast::Span {
+        self.syntax.namespace
     }
 
     pub(super) fn ledger(&self, out: &mut Vec<(NodeKind, ast::Span)>) {
@@ -527,7 +593,8 @@ fn plan_results<const N: usize>(
             )
         },
     )?;
-    let keys: [_; N] = facts.keys(planner.unit, Phase::Plan, span, &operands)?;
+    let text = N == 1 && operands.text_key().is_some();
+    let slots: [Slot; N] = facts.slots(planner.unit, Phase::Plan, span, &operands, text)?;
     let mut shape = vec![(NodeKind::ExprUnpack, span)];
     operands.ledger(&mut shape);
     for (_, span) in shape {
@@ -535,13 +602,23 @@ fn plan_results<const N: usize>(
         planner.add_plan_node(span)?;
     }
     let mut results = [ResultPlan::Nil; N];
-    for (result, key) in results.iter_mut().zip(keys) {
-        if let Some(key) = key {
-            planner
-                .budget
-                .add_call_site(planner.profile.caps, span, planner.unit)?;
-            let call = planner.compiler_call(CompilerOp::ReadNumber, span)?;
-            *result = ResultPlan::Number { key, call };
+    for (result, slot) in results.iter_mut().zip(slots) {
+        match slot {
+            Slot::Absent => {}
+            Slot::Number(key) => {
+                planner
+                    .budget
+                    .add_call_site(planner.profile.caps, span, planner.unit)?;
+                let call = planner.compiler_call(CompilerOp::ReadNumber, span)?;
+                *result = ResultPlan::Number { key, call };
+            }
+            Slot::Text(key) => {
+                planner
+                    .budget
+                    .add_call_site(planner.profile.caps, span, planner.unit)?;
+                let call = planner.compiler_call(CompilerOp::ReadPackedText, span)?;
+                *result = ResultPlan::Text { key, call };
+            }
         }
     }
     Ok((operands, results))

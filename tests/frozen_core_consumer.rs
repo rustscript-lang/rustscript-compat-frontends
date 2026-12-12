@@ -941,6 +941,20 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_unpacks_a_single_packed_text_slot() {
+        let path = control_file(
+            "unpack-single-packed-text.lua",
+            b"local t = table.pack(nil, 'a\\0b', nil)\ncollectgarbage('collect')\nlocal text = table.unpack(t, 2, 2)\nreturn text\n",
+        );
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            r#"[String("a\0b")]"#,
+        );
+    }
+
+    #[test]
     fn strict_file_runner_unpacks_three_locals() {
         let source = b"\
             local t = {1, 2, 30, 400, 5}\n\

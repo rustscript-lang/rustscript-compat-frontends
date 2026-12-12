@@ -370,6 +370,9 @@ pub enum CompilerOp {
     SetEdge,
     ReadNumber,
     ReadNamedNumber,
+    /// The packed-string slot read. It reuses the existing object-key host
+    /// import at the same arity and schema; no runtime entry is added.
+    ReadPackedText,
     PackTable,
     PackTableText,
     ConcatStrings,
@@ -398,6 +401,7 @@ impl CompilerOp {
             Self::SetEdge => "set_edge",
             Self::ReadNumber => "read_number",
             Self::ReadNamedNumber => super::host_owner::READ_NAMED_NUMBER,
+            Self::ReadPackedText => "lua_internal::raw_get_object",
             Self::PackTable => super::host_owner::PACK_TABLE,
             Self::PackTableText => super::host_owner::PACK_TABLE_TEXT,
             Self::ConcatStrings => super::host_owner::CONCAT_STRINGS,
@@ -757,6 +761,14 @@ pub fn s1a_profile() -> &'static Profile {
                     super::host_owner::READ_NAMED_NUMBER,
                     &[("owner", unknown()), ("key", HostTypeSchema::String)],
                     HostTypeSchema::Float,
+                ),
+            ),
+            (
+                CompilerOp::ReadPackedText,
+                spec(
+                    "lua_internal::raw_get_object",
+                    &[("owner", unknown()), ("key", unknown())],
+                    unknown(),
                 ),
             ),
             (
@@ -2876,6 +2888,93 @@ pub(super) fn mutate_unpack_for_test(
         UnpackMutation::ChangeResult => *result = unpack::ResultPlan::Nil,
     }
     draft
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum UnpackTextMutation {
+    Key(i32),
+    Type,
+    Target,
+}
+
+#[cfg(test)]
+pub(super) fn mutate_unpack_text_for_test<'u>(
+    TestDraft(mut draft): TestDraft<'u>,
+    catalog: &HostApiCatalog,
+    mutation: UnpackTextMutation,
+) -> TestDraft<'u> {
+    let result = draft
+        .chunk
+        .stmts
+        .iter_mut()
+        .find_map(|stmt| match stmt {
+            PlanStmt::Local {
+                value: ExprPlan::Unpack { result, .. },
+                ..
+            } => Some(result),
+            _ => None,
+        })
+        .expect("unpack local in test draft");
+    let unpack::ResultPlan::Text { key, call } = result else {
+        panic!("test needs a text result");
+    };
+    match mutation {
+        UnpackTextMutation::Key(value) => *key = value,
+        UnpackTextMutation::Type => *result = unpack::ResultPlan::Nil,
+        UnpackTextMutation::Target => {
+            let id = *call as usize;
+            let call = &mut draft.calls[id];
+            let op = CompilerOp::ReadNumber;
+            let name = s1a_profile()
+                .compiler_op(op)
+                .expect("the numeric read has a profile entry")
+                .name;
+            call.origin = HostOrigin::Compiler(op);
+            call.target = validate_target(
+                catalog,
+                s1a_profile(),
+                name,
+                call.span,
+                Position {
+                    line: call.line,
+                    column: call.column,
+                },
+            )
+            .unwrap();
+        }
+    }
+    TestDraft(draft)
+}
+
+/// Exchange the ownership certificates of the two calls that share the
+/// object-key host import, leaving each record's target unchanged. Both
+/// targets already have the same arity and schema, so only the ownership
+/// check can reject this draft.
+#[cfg(test)]
+pub(super) fn swap_raw_get_object_owners_for_test<'u>(
+    TestDraft(mut draft): TestDraft<'u>,
+) -> TestDraft<'u> {
+    let mut source = None;
+    let mut compiler = None;
+    for call in &draft.calls {
+        if call.target.name != "lua_internal::raw_get_object" {
+            continue;
+        }
+        match call.origin {
+            HostOrigin::Source(_) => source = Some(call.id as usize),
+            HostOrigin::Compiler(CompilerOp::ReadPackedText) => compiler = Some(call.id as usize),
+            _ => {}
+        }
+    }
+    let (Some(source), Some(compiler)) = (source, compiler) else {
+        panic!("expected both object-key call owners");
+    };
+    let source_origin = draft.calls[source].origin;
+    let compiler_origin = draft.calls[compiler].origin;
+    draft.calls[source].origin = compiler_origin;
+    draft.calls[compiler].origin = source_origin;
+    TestDraft(draft)
 }
 
 #[cfg(test)]
@@ -8293,6 +8392,7 @@ fn expr_class(bindings: &[BindingPlan], expr: &ExprPlan) -> Option<ExprClass> {
         ExprPlan::Nil { .. } => Some(ExprClass::Nil),
         ExprPlan::Unpack { result, .. } => Some(match result {
             unpack::ResultPlan::Number { .. } => ExprClass::Number,
+            unpack::ResultPlan::Text { .. } => ExprClass::String,
             unpack::ResultPlan::Nil => ExprClass::Nil,
         }),
         ExprPlan::UserdataLocal { .. } => Some(ExprClass::Userdata),
@@ -10997,6 +11097,26 @@ fn mark_block_calls(
             PlanStmt::Local {
                 value:
                     ExprPlan::Unpack {
+                        span,
+                        result: unpack::ResultPlan::Text { call, .. },
+                        ..
+                    },
+                ..
+            } => {
+                // The packed-slot read has its own ownership certificate:
+                // the compiler op, not the ordinary `rawget` source site.
+                mark_call(
+                    unit,
+                    draft,
+                    next,
+                    *call,
+                    HostOrigin::Compiler(CompilerOp::ReadPackedText),
+                    *span,
+                )?;
+            }
+            PlanStmt::Local {
+                value:
+                    ExprPlan::Unpack {
                         result: unpack::ResultPlan::Nil,
                         ..
                     },
@@ -11336,6 +11456,7 @@ fn count_budget(
                             HostOrigin::Compiler(
                                 CompilerOp::ReadNumber
                                     | CompilerOp::ReadNamedNumber
+                                    | CompilerOp::ReadPackedText
                                     | CompilerOp::PackTable
                                     | CompilerOp::PackTableText
                             ) | HostOrigin::WeakValueEntryRead
