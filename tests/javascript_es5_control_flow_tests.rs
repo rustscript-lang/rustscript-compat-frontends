@@ -7171,7 +7171,7 @@ fn mutate_skip_space(ir: &mut vm::FrontendIr, control: usize) {
                     ..
                 } = s
                     && *t == vm::BuiltinFunction::Get.call_index()
-                    && matches!(args.as_slice(), [E::Var(_), E::String(name)] if name == "base")
+                    && matches!(args.as_slice(), [E::Borrow(value), E::String(name)] if matches!(**value, E::Var(_)) && name == "base")
                 {
                     bases.push(*index);
                 }

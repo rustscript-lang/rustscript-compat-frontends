@@ -1613,7 +1613,11 @@ pub(super) mod tests {
             Err("json skip-space index is not the reserved offset above the utf16 pool")
         );
         let ir = json_ir();
-        let template = &ir.functions[0];
+        let template = ir
+            .functions
+            .iter()
+            .find(|f| f.name == "__compat_es5_dispatch")
+            .expect("declared dispatch implementation for occupation controls");
         for table in 0..3 {
             for (occupied, expected) in [
                 (index - 1, Ok(())),

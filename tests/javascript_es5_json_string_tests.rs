@@ -715,7 +715,18 @@ fn json_capture_read(machine: &mut vm::Vm, args: &[Value]) -> vm::VmResult<vm::C
 fn json_observed_result(source: &str) -> serde_json::Value {
     use pd_vm_compat_frontends::runtime::{array, scalar_error, scalar_math};
     use vm::HostAdapterDescriptor::{Static, StaticStack, StaticStackRuntimeOwned};
-    let mut machine = machine(source);
+    let issued = vm::compile_source_with_flavor_and_options_with_capture_certification(
+        source,
+        pd_vm_compat_frontends::javascript_es5_flavor(),
+        pd_vm_compat_frontends::javascript_es5_cli_compile_options(),
+    )
+    .unwrap_or_else(|err| panic!("compile {source:?}: {err:?}"));
+    let mut machine = issued.into_vm().expect("unbound certified VM");
+    machine.set_jit_config(vm::JitConfig {
+        enabled: false,
+        ..*machine.jit_config()
+    });
+    machine.set_fuel(FUEL);
     let mut descriptors = [
         array::typescript_array_host_module(),
         array::typescript_owned_array_host_module(),
@@ -763,6 +774,8 @@ fn json_observed_result(source: &str) -> serde_json::Value {
         registry.allow_builtin(builtin).unwrap();
     }
     registry.bind_vm_cached(&mut machine).unwrap();
+    array::initialize_typescript_owned_arrays(&mut machine, array::OwnedArrayLimits::default())
+        .expect("production owned-array initialization");
     JSON_READ_HANDLE.with(|handle| assert!(handle.borrow().is_none()));
     assert_eq!(
         machine
