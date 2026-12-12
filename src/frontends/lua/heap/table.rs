@@ -5327,7 +5327,7 @@ impl LuaHeap {
         self.occupied_edges < self.limits.edges
     }
 
-    pub(crate) fn preflight_pack(&self, values: &[Option<f64>]) -> Result<(), HeapError> {
+    pub(crate) fn preflight_pack(&self, values: &[Option<&Value>]) -> Result<(), HeapError> {
         if self.sweep_tail.as_ref().is_some_and(|tail| {
             tail.phase() != sweep::TailPhase::Release || tail.origin() != TailOrigin::Ordinary
         }) {
@@ -5346,10 +5346,10 @@ impl LuaHeap {
     /// distinct, finite one-based numeric keys and ordinary `n` take the scalar
     /// write path. Direct quota covers every insert, so no gap reclamation or
     /// capacity failure is possible; scalar keys/values require no mark barrier.
-    pub(crate) fn fill_pack(&mut self, table: TableRef, values: &[Option<f64>]) {
+    pub(crate) fn fill_pack(&mut self, table: TableRef, values: &[Option<&Value>]) {
         for (index, value) in values.iter().enumerate() {
             if let Some(value) = value {
-                self.set_number_scalar(table, (index + 1) as f64, Value::Float(*value))
+                self.set_number_scalar(table, (index + 1) as f64, (*value).clone())
                     .expect("preflighted fresh pack numeric entry");
             }
         }

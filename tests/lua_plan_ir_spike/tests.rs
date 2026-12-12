@@ -2734,7 +2734,7 @@ fn pack_local_rejects_unqualified_shapes_and_revalidates_its_ledger() {
         "local t = table.pack(1e999); return 0",
         "local t = table.pack(1 + 2); return 0",
         "local t = table.pack(true); return 0",
-        "local t = table.pack('1'); return 0",
+        r"local t = table.pack('\xff'); return 0",
         "local v = 1; local t = table.pack(v); return 0",
     ] {
         assert_eq!(seal_refusal(source).phase, Phase::Plan, "{source}");
@@ -2756,13 +2756,156 @@ fn pack_local_rejects_unqualified_shapes_and_revalidates_its_ledger() {
 
     // Keep every position and span, changing only the sign bit that numeric
     // equality would ignore. The source reproof must refuse at the pack call.
-    let forged = plan::edit_pack_arguments_for_test(draft(), |args| args[0].1 = Some(0.0));
+    let forged = plan::edit_pack_arguments_for_test(draft(), |args| args[0].1 = plan::PackLiteral::Number(0.0_f64.to_bits()));
     let refusal = plan::validate_plan(&unit, &catalog, profile(), forged).unwrap_err();
     assert_eq!(refusal.phase, Phase::Validate);
     let call = "table.pack(-0, nil, 20)";
     assert_eq!(refusal.span.start, span_of(source, call));
     assert_eq!(refusal.span.end, span_of(source, call) + call.len() as u32);
     assert!(matches!(refusal.kind, PlanErrorKind::ShapeMismatch { .. }));
+}
+
+#[test]
+fn pack_text_preserves_typed_slots_across_full_collection() {
+    use crate::heap::{GuestClass, LuaHeap};
+    use vm::{HostTypeSchema, OpCode};
+
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit/strict-pack-text.lua");
+    let program = vm::compile_source_file_with_options(path, strict_lua_compile_options().unwrap())
+        .expect("UTF-8 pack file compiles")
+        .program;
+    let name = "lua_internal::pack_table_text";
+    let pack = import_index(&program, name);
+    assert!(program.imports.iter().all(|i| i.name != "lua_internal::pack_table"));
+    let schema = program.host_import_schemas()[pack].as_ref().unwrap();
+    assert_eq!(schema.return_type, HostTypeSchema::Unknown);
+    assert_eq!(
+        schema.params.iter().map(|p| (p.name.as_str(), &p.schema)).collect::<Vec<_>>(),
+        [("values", &HostTypeSchema::Unknown), ("n", &HostTypeSchema::Float)],
+    );
+    let decoded = decode_vmbc(&program.code);
+    let call_ip = |index| {
+        let [(ip, _, operands)] = decoded.iter().filter(|(_, op, operands)| {
+            *op == OpCode::Call && call_import(operands) == index
+        }).collect::<Vec<_>>()[..] else { panic!("expected one call for import {index}") };
+        (*ip, operands[2])
+    };
+    assert_eq!(call_ip(pack).1, 2);
+    let collect = import_index(&program, "lua_internal::collect");
+    let (collect_ip, _) = call_ip(collect);
+    let (read_ip, _) = call_ip(import_index(&program, NAMED_READ_HOST));
+    let mut vm = pause_before_length(&program, collect_ip);
+    let observe = |vm: &mut Vm, owner: &Value| {
+        let mut host = vm.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        let GuestClass::Table(table) = heap.guest_class(owner) else { panic!("expected live table") };
+        assert_eq!(heap.named_value(table, "n").unwrap(), Value::Float(6.0));
+        for (key, expected) in [
+            (1.0, Value::Null), (2.0, Value::string("")), (3.0, Value::Float(7.0)),
+            (4.0, Value::string("猫")), (5.0, Value::string("a\0b")), (6.0, Value::Null),
+        ] {
+            assert_eq!(heap.number_value(table, key).unwrap(), expected, "key {key}");
+        }
+        (table, heap.stats().collections)
+    };
+    let before = {
+        let [Value::Array(roots)] = vm.stack() else { panic!("expected root packet") };
+        assert_eq!(roots.len(), 1);
+        let owner = roots.iter().next().unwrap().clone();
+        observe(&mut vm, &owner)
+    };
+    for _ in 0..128 {
+        vm.set_fuel(2);
+        assert_eq!(vm.run().unwrap(), VmStatus::Yielded);
+        if vm.ip() == read_ip {
+            break;
+        }
+    }
+    assert_eq!(vm.ip(), read_ip);
+    let [owner, Value::String(key)] = vm.stack() else { panic!("expected named read operands") };
+    assert_eq!(key.as_ref(), "n");
+    let owner = owner.clone();
+    assert_eq!(observe(&mut vm, &owner), (before.0, before.1 + 1));
+    drop(owner);
+    vm.clear_fuel();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.stack(), &[Value::Float(6.0)]);
+}
+
+#[test]
+fn pack_text_empty_string_counts_for_length_but_not_numeric_unpack() {
+    let prefix = "local t = table.pack(11, '', 33); collectgarbage('collect');";
+    assert_eq!(run_value(&format!("{prefix} return #t")), Value::Float(3.0));
+    assert_eq!(run_value(&format!("{prefix} local n = table.unpack(t, 3, 3); return n")), Value::Float(33.0));
+    assert_eq!(run_value(&format!("{prefix} return rawlen(t)")), Value::Float(3.0));
+    let unpack = format!("{prefix} local n = table.unpack(t, 2, 2); return n");
+    let error = seal_refusal(&unpack);
+    let start_bound = span_of(&unpack, "(t, 2, 2)") + "(t, ".len() as u32;
+    assert_eq!(error.phase, Phase::Plan);
+    assert_eq!((error.span.start, error.span.end), (start_bound, start_bound + 1));
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression {
+        shape: "table.unpack first key must be definitely numeric or absent",
+    });
+    let indexed = format!("{prefix} local n = t[2]; return n");
+    let error = seal_refusal(&indexed);
+    assert_eq!(error.phase, Phase::Plan);
+    assert_eq!(&indexed[error.span.start as usize..error.span.end as usize], "t[2]");
+    assert_eq!(error.kind, PlanErrorKind::UnsupportedExpression { shape: "this key holds a non-number at the read" });
+    for tail in ["return #t", "return rawlen(t)"] {
+        let sparse = format!("local t = table.pack('', nil, 33); {tail}");
+        let error = seal_refusal(&sparse);
+        assert_eq!(error.phase, Phase::Plan);
+        assert!(format!("{error:?}").contains("unique sequence border"));
+    }
+}
+
+#[test]
+fn pack_text_keeps_scope_width_and_single_call_limits() {
+    assert_eq!(run_value("local _ENV = {}; local t = table.pack(7); return 0"), Value::Float(0.0));
+    assert_eq!(run_value("do local _ENV = {} end; local t = table.pack('text'); return 0"), Value::Float(0.0));
+    assert_eq!(run_value("local _ENV = table.pack('text'); local n = _ENV.n; return n"), Value::Float(1.0));
+    let width_32 = format!("local t = table.pack({}, ''); local n = t.n; return n", ["nil"; 31].join(", "));
+    assert_eq!(run_value(&width_32), Value::Float(32.0));
+    let width_33 = format!("local t = table.pack({}, ''); return 0", ["nil"; 32].join(", "));
+    let error = seal_refusal(&width_33);
+    assert_eq!(error.phase, Phase::Plan);
+    assert!(format!("{error:?}").contains("width exceeds 32"));
+    for (source, token) in [
+        ("local _ENV = {}; local t = table.pack('x'); return 0", "table"),
+        ("local table = {}; local t = table.pack('x'); return 0", "table"),
+        (r"local t = table.pack('ok', '\xFF'); return 0", r"'\xFF'"),
+        ("local t = table.pack('', true); return 0", "true"),
+        ("local v = 'x'; local t = table.pack('', v); return 0", "v"),
+        ("local t = table.pack(5); local u = table.pack('x'); return 0", "table.pack('x')"),
+        ("local t = table.pack('x'); local u = table.pack(5); return 0", "table.pack(5)"),
+    ] {
+        let error = seal_refusal(source);
+        assert_eq!(error.phase, Phase::Plan, "{source}");
+        assert_eq!(&source[error.span.start as usize..error.span.end as usize], token, "{error:?}");
+        assert!(error.span.start as usize >= source.find("table.pack(").unwrap());
+    }
+    assert_eq!(run_value(r"local t = table.pack('\xC3\xA9'); local n = t.n; return n"), Value::Float(1.0));
+}
+
+#[test]
+fn pack_text_seal_rechecks_decoded_bytes_and_call_owner() {
+    let source = r"local t = table.pack(nil, 'a\0b', -0); return 0";
+    let unit = analyzed(source);
+    let catalog = catalog();
+    let draft = || plan::plan(&unit, &catalog, profile()).unwrap();
+    plan::validate_plan(&unit, &catalog, profile(), draft()).unwrap();
+    let forged_text = plan::edit_pack_arguments_for_test(draft(), |args| {
+        args[1].1 = plan::PackLiteral::Text("a\0c".into());
+    });
+    let forged_call = plan::retarget_text_pack_for_test(draft(), &catalog);
+    let error = plan::validate_plan(&unit, &catalog, profile(), forged_text).unwrap_err();
+    assert_eq!(error.phase, Phase::Validate);
+    assert!(matches!(error.kind, PlanErrorKind::ShapeMismatch { .. }));
+    let error = plan::validate_plan(&unit, &catalog, profile(), forged_call).unwrap_err();
+    assert_eq!(error.phase, Phase::Validate);
+    assert_eq!(error.kind, PlanErrorKind::CallOwnerMismatch { call: 0 });
+    assert_eq!(&source[error.span.start as usize..error.span.end as usize], r"table.pack(nil, 'a\0b', -0)");
 }
 
 #[test]

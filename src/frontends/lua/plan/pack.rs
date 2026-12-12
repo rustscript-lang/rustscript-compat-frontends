@@ -1,7 +1,7 @@
 use super::super::host_owner::PACK_MAX_WIDTH;
 use super::{
-    ExprPlan, NodeKind, Phase, PlanDraft, PlanError, PlanErrorKind, PlanStmt, Planner, Unit, ast,
-    error, number_read,
+    CompilerOp, ExprPlan, NodeKind, Phase, PlanDraft, PlanError, PlanErrorKind, PlanStmt, Planner,
+    Unit, ast, error, number_read, uses_implicit_root_env,
 };
 
 const POSITION: &str =
@@ -12,19 +12,45 @@ const LITERAL: &str = "table.pack requires unsigned finite decimal literals or n
 const RECEIVER: &str = "table.pack requires an unbound table receiver";
 
 pub(super) type Spans = [ast::Span; 3];
-type Literal = (ast::Span, Option<f64>);
+pub(in super::super) type Argument = (ast::Span, Literal);
 
-fn literal(arg: &ast::Expr) -> Option<Option<f64>> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in super::super) enum Literal {
+    Nil,
+    Number(u64),
+    Text(String),
+}
+
+impl Literal {
+    pub(super) fn shape(&self) -> NodeKind {
+        match self {
+            Self::Nil => NodeKind::ExprNil,
+            Self::Number(bits) => NodeKind::ExprNumber(*bits),
+            Self::Text(text) => NodeKind::ExprString(text.as_bytes().to_vec()),
+        }
+    }
+}
+
+pub(super) fn operation(args: &[Argument]) -> CompilerOp {
+    if args.iter().any(|(_, arg)| matches!(arg, Literal::Text(_))) {
+        CompilerOp::PackTableText
+    } else {
+        CompilerOp::PackTable
+    }
+}
+
+fn literal(arg: &ast::Expr) -> Option<Literal> {
     match arg {
-        ast::Expr::Nil { .. } => Some(None),
-        _ => number_read::decimal_key(arg).map(Some),
+        ast::Expr::Nil { .. } => Some(Literal::Nil),
+        ast::Expr::String { bytes, .. } => {
+            Some(Literal::Text(str::from_utf8(bytes).ok()?.to_owned()))
+        }
+        _ => number_read::decimal_key(arg).map(|value| Literal::Number(value.to_bits())),
     }
 }
 
 pub(super) fn literal_shape(arg: &ast::Expr) -> Option<NodeKind> {
-    Some(literal(arg)?.map_or(NodeKind::ExprNil, |value| {
-        NodeKind::ExprNumber(value.to_bits())
-    }))
+    literal(arg).map(|value| value.shape())
 }
 
 pub(super) fn syntax(expr: &ast::Expr) -> Option<(Spans, &[ast::Expr])> {
@@ -57,7 +83,7 @@ fn read(
     unit: &Unit<'_>,
     phase: Phase,
     expr: &ast::Expr,
-) -> Result<(Spans, Vec<Literal>), PlanError> {
+) -> Result<(Spans, Vec<Argument>), PlanError> {
     let refuse = |span, shape| {
         error(
             unit,
@@ -84,7 +110,13 @@ fn read(
                 .map(|value| (span, value))
                 .ok_or_else(|| refuse(span, LITERAL))
         })
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
+    if operation(&args) == CompilerOp::PackTableText && !uses_implicit_root_env(unit, spans[0]) {
+        return Err(refuse(
+            spans[0],
+            "table.pack with text requires the implicit environment",
+        ));
+    }
     Ok((spans, args))
 }
 
@@ -122,7 +154,7 @@ pub(super) fn plan(
     for _ in 0..extra_instructions(args.len()) {
         p.add_instruction(span)?;
     }
-    let call = p.compiler_call(super::CompilerOp::PackTable, span)?;
+    let call = p.compiler_call(operation(&args), span)?;
     p.pack_seen = true;
     Ok(ExprPlan::PackTable {
         span,
@@ -196,11 +228,7 @@ pub(super) fn validate(
         })
         .ok_or_else(refuse)?;
     let (actual_spans, actual_args) = read(unit, Phase::Validate, expr)?;
-    let bits = |(span, value): &Literal| (*span, value.map(f64::to_bits));
-    if expr.span() != *span
-        || actual_spans != *spans
-        || !actual_args.iter().map(bits).eq(args.iter().map(bits))
-    {
+    if expr.span() != *span || actual_spans != *spans || actual_args != *args {
         return Err(error(
             unit,
             Phase::Validate,

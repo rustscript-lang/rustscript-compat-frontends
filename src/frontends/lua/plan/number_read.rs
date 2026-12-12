@@ -475,11 +475,15 @@ impl State {
             table.packed = true;
             table.named.write("n", NUMBER);
             for (offset, (_, value)) in args.iter().enumerate() {
-                if value.is_some() {
-                    table
-                        .entries
-                        .insert(key_bits((offset + 1) as f64), Entry::scalar(NUMBER));
-                }
+                let entry = match value {
+                    super::PackLiteral::Nil => continue,
+                    super::PackLiteral::Number(_) => Entry::scalar(NUMBER),
+                    super::PackLiteral::Text(text) => Entry {
+                        classes: STRING,
+                        string_bytes: Some(text.len()),
+                    },
+                };
+                table.entries.insert(key_bits((offset + 1) as f64), entry);
             }
         }
         self.tables[binding] = table;
@@ -534,10 +538,12 @@ pub(super) fn prove(
         .calls
         .iter()
         .any(|call| call.origin == HostOrigin::TableLength);
-    let has_pack = draft
-        .calls
-        .iter()
-        .any(|call| call.origin == HostOrigin::Compiler(CompilerOp::PackTable));
+    let has_pack = draft.calls.iter().any(|call| {
+        matches!(
+            call.origin,
+            HostOrigin::Compiler(CompilerOp::PackTable | CompilerOp::PackTableText)
+        )
+    });
     if !has_reads
         && !has_unpack
         && !has_named_reads

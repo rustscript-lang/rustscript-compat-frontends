@@ -444,6 +444,7 @@ pub(crate) fn named_number_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
 }
 
 pub(crate) const PACK_TABLE: &str = "lua_internal::pack_table";
+pub(crate) const PACK_TABLE_TEXT: &str = "lua_internal::pack_table_text";
 pub(crate) const PACK_MAX_WIDTH: usize = 32;
 
 pub(crate) fn pack_table_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
@@ -452,6 +453,19 @@ pub(crate) fn pack_table_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
         .get_or_init(|| {
             let mut builder = HostApiBuilder::new();
             builder.function(Op::PackTable.schema());
+            builder.build().map(Arc::new).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|message| fault(message.clone()))
+}
+
+pub(crate) fn pack_table_text_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
+    static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            builder.function(Op::PackTableText.schema());
             builder.build().map(Arc::new).map_err(|e| e.to_string())
         })
         .as_ref()
@@ -616,7 +630,8 @@ fn register_adapters(
         })?;
         registry.authorize_registered_builtin_import(name);
     }
-    Ok(())
+    let pack_text = pack_table_text_catalog()?;
+    register_adapter(registry, &pack_text, Op::PackTableText, make)
 }
 
 fn build_shared_capture_catalog() -> Result<HostApiCatalog, VmError> {
@@ -1154,6 +1169,7 @@ enum Op {
     ReadNumber,
     ReadNamedNumber,
     PackTable,
+    PackTableText,
     ConcatStrings,
     ReadPendingTable,
     GcOption,
@@ -1217,6 +1233,7 @@ impl Op {
             Self::ReadNumber => "lua_internal::read_number",
             Self::ReadNamedNumber => READ_NAMED_NUMBER,
             Self::PackTable => PACK_TABLE,
+            Self::PackTableText => PACK_TABLE_TEXT,
             Self::ConcatStrings => CONCAT_STRINGS,
             Self::ReadPendingTable => PENDING_TABLE_READ,
             Self::GcOption => GC_OPTION,
@@ -1254,7 +1271,9 @@ impl Op {
             Self::CollectCount => (&[], Float),
             Self::ReadNumber => (&[("owner", Unknown), ("key", Float)], Float),
             Self::ReadNamedNumber => (&[("owner", Unknown), ("key", String)], Float),
-            Self::PackTable => (&[("values", Unknown), ("n", Float)], Unknown),
+            Self::PackTable | Self::PackTableText => {
+                (&[("values", Unknown), ("n", Float)], Unknown)
+            }
             Self::ConcatStrings => (&[("left", String), ("right", String)], String),
             Self::ReadPendingTable => (&[("owner", Unknown), ("key", Float)], Unknown),
             Self::RawLen => (&[("value", Unknown)], Float),
@@ -1545,8 +1564,9 @@ impl HostOwnedFunction for Adapter {
             return Ok(CallOutcome::Return(CallReturn::one(value)));
         }
         let mut host = vm.host_context();
-        if matches!(self.op, Op::PackTable) {
-            let value = pack_table(&mut host, args.as_slice())?;
+        if matches!(self.op, Op::PackTable | Op::PackTableText) {
+            let text = matches!(self.op, Op::PackTableText);
+            let value = pack_table(&mut host, args.as_slice(), text)?;
             return Ok(CallOutcome::Return(CallReturn::one(value)));
         }
         let collection = runtime_collection(&mut host)?;
@@ -4945,7 +4965,7 @@ fn userdata_rawequal_number(
     }
 }
 
-fn pack_table(host: &mut HostContext<'_>, args: &[Value]) -> Result<Value, VmError> {
+fn pack_table(host: &mut HostContext<'_>, args: &[Value], text: bool) -> Result<Value, VmError> {
     let [Value::Array(values), Value::Float(n)] = args else {
         return Err(fault("pack_table requires an array and a float count"));
     };
@@ -4954,12 +4974,25 @@ fn pack_table(host: &mut HostContext<'_>, args: &[Value]) -> Result<Value, VmErr
         return Err(fault("pack_table argument width or count mismatch"));
     }
     let mut payload = [None; PACK_MAX_WIDTH];
+    let mut has_text = false;
     for (slot, value) in payload.iter_mut().zip(values.iter()) {
         *slot = match value {
             Value::Null => None,
-            Value::Float(value) if value.is_finite() => Some(*value),
+            Value::Float(number) if number.is_finite() => Some(value),
+            Value::String(_) if text => {
+                has_text = true;
+                Some(value)
+            }
+            _ if text => {
+                return Err(fault(
+                    "pack_table_text requires finite floats, strings or nil",
+                ));
+            }
             _ => return Err(fault("pack_table requires finite floats or nil")),
         };
+    }
+    if text && !has_text {
+        return Err(fault("pack_table_text requires at least one string"));
     }
     let payload = &payload[..width];
     let _ = runtime_collection(host)?;

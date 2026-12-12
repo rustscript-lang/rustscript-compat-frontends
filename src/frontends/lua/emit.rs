@@ -2749,7 +2749,15 @@ impl<'a> Emitter<'a> {
                             .map_err(|error| EmitError::Builder(error.message))?;
                         let values = pack_array(
                             args.iter()
-                                .map(|(_, arg)| arg.map_or(Expr::Null, Expr::Float))
+                                .map(|(_, arg)| match arg {
+                                    super::plan::PackLiteral::Nil => Expr::Null,
+                                    super::plan::PackLiteral::Number(bits) => {
+                                        Expr::Float(f64::from_bits(*bits))
+                                    }
+                                    super::plan::PackLiteral::Text(text) => {
+                                        Expr::String(text.clone())
+                                    }
+                                })
                                 .collect(),
                         );
                         let line = self.line(*span)?;

@@ -40,7 +40,7 @@ pub(super) mod table_iteration;
 pub(super) mod table_length;
 #[path = "plan/weak_string_source_read.rs"]
 mod weak_string_source_read;
-pub(super) use pack::extra_instructions as pack_extra_instructions;
+pub(super) use pack::{Literal as PackLiteral, extra_instructions as pack_extra_instructions};
 #[path = "plan/fixed_module.rs"]
 pub(super) mod fixed_module;
 #[path = "plan/lexical_table_result.rs"]
@@ -371,6 +371,7 @@ pub enum CompilerOp {
     ReadNumber,
     ReadNamedNumber,
     PackTable,
+    PackTableText,
     ConcatStrings,
     ReturnScalar,
     AllocUserdataLocal,
@@ -398,6 +399,7 @@ impl CompilerOp {
             Self::ReadNumber => "read_number",
             Self::ReadNamedNumber => super::host_owner::READ_NAMED_NUMBER,
             Self::PackTable => super::host_owner::PACK_TABLE,
+            Self::PackTableText => super::host_owner::PACK_TABLE_TEXT,
             Self::ConcatStrings => super::host_owner::CONCAT_STRINGS,
             Self::ReturnScalar => "return_scalar",
             Self::AllocUserdataLocal => "alloc_userdata_local",
@@ -761,6 +763,14 @@ pub fn s1a_profile() -> &'static Profile {
                 CompilerOp::PackTable,
                 spec(
                     super::host_owner::PACK_TABLE,
+                    &[("values", unknown()), ("n", HostTypeSchema::Float)],
+                    unknown(),
+                ),
+            ),
+            (
+                CompilerOp::PackTableText,
+                spec(
+                    super::host_owner::PACK_TABLE_TEXT,
                     &[("values", unknown()), ("n", HostTypeSchema::Float)],
                     unknown(),
                 ),
@@ -1149,7 +1159,7 @@ pub enum ExprPlan {
     PackTable {
         span: ast::Span,
         spans: [ast::Span; 3],
-        args: Vec<(ast::Span, Option<f64>)>,
+        args: Vec<pack::Argument>,
         call: HostCallId,
     },
     Unpack {
@@ -1812,6 +1822,7 @@ pub fn resolve_target(
     let private = match name {
         super::host_owner::READ_NAMED_NUMBER => Some(super::host_owner::named_number_catalog()),
         super::host_owner::PACK_TABLE => Some(super::host_owner::pack_table_catalog()),
+        super::host_owner::PACK_TABLE_TEXT => Some(super::host_owner::pack_table_text_catalog()),
         super::host_owner::CONCAT_STRINGS => Some(super::host_owner::string_catalog()),
         super::host_owner::NEW_TABLE_AT_SAFEPOINT => {
             Some(super::host_owner::allocation_safepoint_catalog())
@@ -2780,7 +2791,7 @@ pub(super) fn retarget_named_read_for_test<'u>(
 #[cfg(test)]
 pub(super) fn edit_pack_arguments_for_test(
     mut draft: TestDraft<'_>,
-    edit: impl FnOnce(&mut [(ast::Span, Option<f64>)]),
+    edit: impl FnOnce(&mut [pack::Argument]),
 ) -> TestDraft<'_> {
     let args = draft
         .0
@@ -2796,6 +2807,33 @@ pub(super) fn edit_pack_arguments_for_test(
         })
         .expect("expected one pack");
     edit(args);
+    draft
+}
+
+#[cfg(test)]
+pub(super) fn retarget_text_pack_for_test<'u>(
+    mut draft: TestDraft<'u>,
+    catalog: &HostApiCatalog,
+) -> TestDraft<'u> {
+    let call = draft
+        .0
+        .calls
+        .iter_mut()
+        .find(|call| call.origin == HostOrigin::Compiler(CompilerOp::PackTableText))
+        .expect("expected one text pack");
+    let op = CompilerOp::PackTable;
+    call.origin = HostOrigin::Compiler(op);
+    call.target = validate_target(
+        catalog,
+        s1a_profile(),
+        op.name(),
+        call.span,
+        Position {
+            line: call.line,
+            column: call.column,
+        },
+    )
+    .unwrap();
     draft
 }
 
@@ -7404,10 +7442,7 @@ fn plan_expr_shape(
         ExprPlan::PackTable { spans, args, .. } => {
             pack::ledger(*spans, out);
             for (span, value) in args {
-                out.push((
-                    value.map_or(NodeKind::ExprNil, |n| NodeKind::ExprNumber(n.to_bits())),
-                    *span,
-                ));
+                out.push((value.shape(), *span));
             }
         }
         ExprPlan::NumericList { items, .. } => {
@@ -10504,7 +10539,10 @@ fn mark_block_calls(
     for stmt in &block.stmts {
         match stmt {
             PlanStmt::Local {
-                value: ExprPlan::PackTable { span, call, .. },
+                value:
+                    ExprPlan::PackTable {
+                        span, call, args, ..
+                    },
                 ..
             } => {
                 mark_call(
@@ -10512,7 +10550,7 @@ fn mark_block_calls(
                     draft,
                     next,
                     *call,
-                    HostOrigin::Compiler(CompilerOp::PackTable),
+                    HostOrigin::Compiler(pack::operation(args)),
                     *span,
                 )?;
             }
@@ -11299,6 +11337,7 @@ fn count_budget(
                                 CompilerOp::ReadNumber
                                     | CompilerOp::ReadNamedNumber
                                     | CompilerOp::PackTable
+                                    | CompilerOp::PackTableText
                             ) | HostOrigin::WeakValueEntryRead
                                 | HostOrigin::RootedWeakLookupRead
                         )
@@ -11568,6 +11607,9 @@ fn validate_imports_with(
         let private = match import.name.as_str() {
             super::host_owner::READ_NAMED_NUMBER => Some(super::host_owner::named_number_catalog()),
             super::host_owner::PACK_TABLE => Some(super::host_owner::pack_table_catalog()),
+            super::host_owner::PACK_TABLE_TEXT => {
+                Some(super::host_owner::pack_table_text_catalog())
+            }
             super::host_owner::CONCAT_STRINGS => Some(super::host_owner::string_catalog()),
             super::host_owner::NEW_TABLE_AT_SAFEPOINT => {
                 Some(super::host_owner::allocation_safepoint_catalog())

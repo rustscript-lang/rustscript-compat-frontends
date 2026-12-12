@@ -1030,6 +1030,17 @@ mod lua_cli {
     }
 
     #[test]
+    fn strict_file_runner_packs_text_and_keeps_the_full_count() {
+        let path = manifest_dir().join("tests/fixtures/luajit/strict-pack-text.lua");
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(6.0)]",
+        );
+    }
+
+    #[test]
     fn strict_file_runner_halts_after_reading_named_number_field() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/luajit/strict-named-read/live.lua");
