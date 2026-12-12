@@ -1408,6 +1408,116 @@ mod lua_cli {
         assert_halted(&result, "[Bool(true)]");
     }
 
+    /// The k/kv fixtures differ by one inserted byte and keep the same strong
+    /// value back-reference to the weak key. The default presence matrix stays
+    /// in the test above; this entry adds the two backends that are otherwise
+    /// unobserved for the same two files: a real `--fuel 1` recovery, and
+    /// source AOT on the evidenced Linux x86_64 native platform.
+    #[test]
+    fn strict_file_runner_preserves_weak_key_back_reference_across_backends() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-weak-object-key");
+        let k_bytes = fs::read(fixtures.join("backref-k-collect.lua")).unwrap();
+        let kv_bytes = fs::read(fixtures.join("backref-kv-collect.lua")).unwrap();
+        assert_eq!(kv_bytes.len(), k_bytes.len() + 1, "kv fixture width");
+        let at = k_bytes
+            .iter()
+            .zip(&kv_bytes)
+            .position(|(plain, weak)| plain != weak)
+            .expect("kv fixture must add one byte to the k fixture");
+        assert!(at > 0, "the added byte must follow the mode byte");
+        assert_eq!(
+            (k_bytes[at - 1], kv_bytes[at]),
+            (b'k', b'v'),
+            "the only difference is the single mode byte"
+        );
+        assert_eq!(
+            &kv_bytes[at + 1..],
+            &k_bytes[at..],
+            "identical bytes after the added byte"
+        );
+
+        let refill = "vm yielded, recharged 1 fuel, resuming...";
+        for (file, empty) in [
+            ("backref-k-collect.lua", false),
+            ("backref-kv-collect.lua", true),
+        ] {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file)).args(["--fuel", "1"]);
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                halted_stack(&result.stdout),
+                Some(if empty {
+                    "[Bool(true)]"
+                } else {
+                    "[Bool(false)]"
+                }),
+                "low-fuel halt: {file}: {}",
+                result.stdout
+            );
+            assert!(
+                result.stdout.lines().filter(|line| *line == refill).count() >= 1,
+                "{file}: no fuel recovery: {}",
+                result.stdout
+            );
+            assert_eq!(
+                result
+                    .stdout
+                    .lines()
+                    .filter(|line| line.starts_with("stack: "))
+                    .count(),
+                1,
+                "{file}: {}",
+                result.stdout
+            );
+            for line in result.stdout.lines() {
+                assert!(
+                    line == refill || line == "vm halted" || line.starts_with("stack: "),
+                    "{file}: unexpected stdout line {line:?}"
+                );
+            }
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        for (file, empty) in [
+            ("backref-k-collect.lua", false),
+            ("backref-kv-collect.lua", true),
+        ] {
+            let result = run_cli(|command| {
+                command
+                    .arg(fixtures.join(file))
+                    .args(["--aot", "--aot-dump"]);
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            let halted = format!("vm halted\nstack: [Bool({empty})]\n");
+            assert!(
+                result.stdout.starts_with(&halted),
+                "{file}: {}",
+                result.stdout
+            );
+            assert!(
+                result
+                    .stdout
+                    .contains("whole-program aot: enabled\n  native codegen backend: native\n"),
+                "{file}: {}",
+                result.stdout
+            );
+            let executions = result
+                .stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("  aot executions: "))
+                .expect("AOT dump must report executions");
+            let executions: u64 = executions.parse().expect("AOT execution count");
+            assert!(
+                executions > 0,
+                "{file}: source AOT ran no native instructions: {}",
+                result.stdout
+            );
+        }
+    }
+
     #[test]
     fn strict_file_runner_collects_mixed_weak_object_key_chains() {
         let source = include_str!("fixtures/luajit/strict-weak-object-key/mixed-chains.lua");
