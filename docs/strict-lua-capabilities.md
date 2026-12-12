@@ -17,7 +17,7 @@ another route is named. `compile_options()` selects JavaScript only.
   behavior.
 - **Accepted** refers to the PR baseline `7525d180345c4cfbb97407af73fc05c05e651a87`.
   **Development** refers to the local lineage documented through
-  `c0870f8679187659833d9af59ef1290b8f815465`; see each row for scope.
+  `7e08cbddda1cc16da449dc4450bd9f9fe3b9d283`; see each row for scope.
   `3443c7bbc7d70049b232893a9a6d9eed3f1f9c35` is the historical development
   checkpoint with 1,926 passes across six local targets. Empty strong
   metatable fallback without collection was added in `bcb2385`.
@@ -43,11 +43,20 @@ another route is named. `compile_options()` selects JavaScript only.
   `lua_vmbc_boundary::finalizer_bracket_preserves_frozen_strict_vmbc`.
   No formal source replay, formal integration, or screened whole-workspace
   acceptance was run for this revision.
+- The [two default-collection extensions](#default-collection-in-two-specialized-routes)
+  were added in `de9e51a` (empty strong metatable iteration) and `7e08cbd`
+  (saved weak-table emptiness). The six examples below were replayed with one
+  Strict build bound to `7e08cbddda1cc16da449dc4450bd9f9fe3b9d283`. The archived combined
+  local verification bound to that commit registered 1,944 tests across seven
+  scoped targets: 1,942 passed, none failed, and the same two named tests were
+  excluded. It also recorded 14 byte-identical full VMBC pairs. These are local
+  results; they do not constitute formal source replay, formal integration, or
+  screened whole-workspace acceptance. The accepted PR baseline is unchanged.
 - The earlier 51-file snapshot recorded 36 positive LuaJIT comparisons at
   default and one-unit Strict fuel, 30 byte-identical full VMBC comparisons,
   and four compile-only refusals with no artifacts. Those are historical
   counts. The examples below distinguish retained comparisons from the
-  focused `b1b04f4` and `ba3914e` documentation replays.
+  focused `b1b04f4`, `c0870f8`, `ba3914e`, and `7e08cbd` documentation replays.
 - The comparison oracle is LuaJIT `96f7b297326e9fd454b7186c6858b2773f94a0dc`
   with `LUAJIT_ENABLE_LUA52COMPAT`, run with `-E -joff`.
   The [syntax differential](../tests/compiler/compiler_luajit_oracle_tests.rs)
@@ -74,7 +83,7 @@ another route is named. `compile_options()` selects JavaScript only.
 | `table.unpack` | Accepted · Runs for 1–3 locals; Development · Runs for four | Direct top-level local initializer with distinct destinations and unshadowed `table`. The receiver must be a proven same-block table local from an admitted constructor or `table.pack`, with no metatable attachment on any admitted path to the read. The four-local route also refuses a visible lexical `_ENV`. Bounds are omitted, `nil`, or nonnegative decimal `i32` literals. The default end requires a unique sequence border; the range is limited to 32, with selected positions proven numeric or absent. Results are adjusted to declaration width, including `nil` padding; `n` does not set the end. No general tail expansion or alias/global call route. See the [operand proof](../src/frontends/lua/plan/unpack.rs) and [range proof](../src/frontends/lua/plan/number_read.rs). |
 | Ordinary `pairs(t)` | Development · Compared for the numeric sum, including the empty strong metatable examples below | Direct two-variable generic `for` over a fresh private local table. Keys are integers in `0..=32`, with at most 32 entries. The only body operation is `acc = acc + value`, with an exact integer initial accumulator and exact integer increments from the live values. The initial accumulator magnitude plus the sum of those increments' magnitudes must be at most `2^53` so any traversal order gives an exact sum. The seal can read proved live slots across holes. |
 | Ordinary `ipairs(t)` | Development · Compared for traversal to the first hole, including the empty strong metatable examples below | Direct two-variable generic `for` over a directly bound local table. The proof reconstructs the numeric prefix from the constructor and allowed writes over keys `1..=33`; iteration stops at the first hole and has at most 32 trips. The body cannot reference the receiver binding. |
-| Default iteration after full collection | Development · Compared on `b1b04f4` | The empty strong metatable fallback admits one direct `collectgarbage("collect")` statement after attachment and all proven writes, immediately before the loop apart from empty statements. The builtin must be unshadowed with no visible lexical `_ENV`; the original receiver and metatable locals are still in scope and rooted at collection. This route is for ordinary single-file source and does not extend the fixed two-file seal. Neither default spelling added in `ba3914e` qualifies for this iteration route. See the [four replayed examples below](#run-the-file-examples). |
+| Default iteration after full collection | Development · Compared on `b1b04f4` (explicit); Compared on `7e08cbd` for the `de9e51a` default-collection extension | The empty strong metatable fallback admits one direct `collectgarbage("collect")` statement after attachment and all proven writes, immediately before the loop apart from empty statements. Since `de9e51a`, that fallback also admits `collectgarbage()` or `collectgarbage(nil)` in that position, with no argument or exactly one bare `nil`. The builtin must be unshadowed with no visible lexical `_ENV`; the original receiver and metatable locals are still in scope and rooted at collection. This ordinary single-file extension does not cover matching hooks, custom iterators, weak or nonempty metatables, or the fixed two-file seal. See the [explicit](#run-the-file-examples) and [default](#default-collection-in-two-specialized-routes) examples. |
 | Matching `__pairs` via `pairs(t)` | Development · Compared | The [sealed route](../src/frontends/lua/plan/table_iteration.rs) invokes the matching hook once for a direct two-variable loop over a fresh strong local table with a fresh metatable. It admits the same restricted iterator protocol described below, with or without one full collection after attachment and before the loop. |
 | Matching `__ipairs` via `ipairs(t)` | Development · Compared | The same sealed protocol applies when `ipairs(t)` matches `__ipairs`. The iterator can yield a proven slot beyond a hole; termination depends on the iterator's first result, not the receiver's numeric prefix. |
 | Iterator boundaries | Unsupported beyond the sealed routes | Calls use unshadowed builtin names with no visible lexical `_ENV`. The ordinary routes require no metatable, or one direct `setmetatable(t, mt)` with a distinct fresh empty strong table local `mt` that has no other source use through the loop. Weak or nonempty metatables are outside this fallback. Opposite-hook fallbacks, factory-produced receivers, and independent iterator states remain outside the sealed routes. There is no general `pairs` iteration order, arbitrary generic iterator, or first-class iterator triple. See the [ordinary iteration cases and controls](../tests/lua_plan_ir_spike/production.rs). |
@@ -112,8 +121,8 @@ iterator, and captured cell through the subsequent calls.
 
 | Capability | Status | Admitted behavior and limit |
 | --- | --- | --- |
-| Full collection and weak tables | Accepted · Compared for the weak-cycle witness; Development · Compared for the saved weak-empty test | The [weak-cycle fixture](../tests/fixtures/luajit/file-entry-weak-self-cycle.lua) retains a rooted self-cycle and drops an unrooted one. Selected `v`, `k`, and `kv` shapes have narrower regression coverage; a non-string `__mode` is inert. The development route also admits a bounded local `next(t) == nil` observation. These cases do not establish general weak-table or finalization parity. |
-| Default full collection | Development · Compared on `ba3914e` | In an otherwise admitted ordinary single-file chunk, direct top-level call statements `collectgarbage()` and `collectgarbage(nil)` discard the result and perform the same full collection as `collectgarbage("collect")`. The builtin must be unshadowed and no lexical `_ENV` may be visible at the call. The argument must be omitted or exactly one bare `nil` literal. This does not admit indirect calls, nested statements, or calls used as values. Fixed two-file source, specialized iteration (including matching hooks), and the specialized weak-value-entry witness retain their own explicit-collection requirements. See the [weak-value table example](#default-full-collection). |
+| Full collection and weak tables | Accepted · Compared for the weak-cycle witness; Development · Compared on `7e08cbd` for the saved weak-empty test | The [weak-cycle fixture](../tests/fixtures/luajit/file-entry-weak-self-cycle.lua) retains a rooted self-cycle and drops an unrooted one. Selected `v`, `k`, and `kv` shapes have narrower regression coverage; a non-string `__mode` is inert. Since `7e08cbd`, the bounded top-level `local empty = next(weak) == nil` shape in ordinary single-file source also admits one direct unshadowed `collectgarbage()` or `collectgarbage(nil)` statement with no visible lexical `_ENV`, followed by a direct terminal `return empty` of the same local. The saved Boolean is not recomputed after collection. This does not widen general `next` admission or establish general weak-table or finalization parity. See the [snapshot examples](#default-collection-in-two-specialized-routes). |
+| Default full collection | Development · Compared on `ba3914e` (ordinary source) and on `7e08cbd` (both sealed extensions) | In an otherwise admitted ordinary single-file chunk, direct top-level call statements `collectgarbage()` and `collectgarbage(nil)` discard the result and perform the same full collection as `collectgarbage("collect")`. This includes the specifically described empty strong metatable iteration and saved weak-empty snapshot routes described above. The builtin must be unshadowed and no lexical `_ENV` may be visible at the call. The argument must be omitted or exactly one bare `nil` literal. This does not admit indirect calls, nested statements, or calls used as values. Fixed two-file source, matching-hook iteration, and the specialized weak-value-entry witness retain their own explicit-collection requirements. See the [ordinary weak-value table example](#default-full-collection). |
 | GC scheduling | Accepted · Runs; Development · Compared for named source outcomes | Selected `collectgarbage` modes and argument/position shapes operate on the VM-local heap. `count` reports logical heap usage; `stop` leaves the host quota in force. The development comparisons cover a terminal large `step` completing and a signed `restart` followed by a table observation. A separate same-VM observation at 400 B of logical usage and `pause = 300` measured thresholds of 1,200 B for `restart` with `-1` or `'-1'`, and 400 B with the second argument omitted. None advanced collection at the call itself. This does not establish common step budgets, cycle timing, or allocator size. |
 | Allocation safepoints | Accepted · Runs for sealed allocation; Development · Compared for the source result | An eligible allocation publishes a bounded, proven root packet and can service a due GC pulse. The [safepoint tests](../tests/lua_plan_ir_spike/production.rs) check the pulse and roots separately from the scalar result. No implicit collection guarantee for arbitrary allocations. |
 | Ordinary `newproxy(false)` | Accepted · Runs | A Lua 5.1/LuaJIT extension admitted as a literal `false` local initializer. Selected collection and typed identity cases run through the [file entry](../tests/frozen_core_consumer.rs); there is no general `newproxy` or arbitrary userdata API. |
@@ -263,6 +272,40 @@ live root packet and leave no pending sweep tail.
 A separate archived local backend run observed actual source AOT execution for
 all four variants. Its JIT-enabled runs executed no native traces. Neither
 backend was part of the focused documentation replay above.
+
+### Default collection in two specialized routes
+
+Run all six examples from the root of the same `7e08cbd` source tree, with
+the `pd-vm-compat-run` built from that tree and the pinned LuaJIT
+`96f7b297326e9fd454b7186c6858b2773f94a0dc` on `PATH`. The first four
+fixtures cover empty strong metatable iteration after one default full
+collection. The last two disable automatic collection with
+`collectgarbage("stop")` so the weak table is still nonempty at the
+observation. They save `false`, request one default full collection, then
+return the saved Boolean without reading the table again. The `stop` call
+is an observation condition of these fixtures, not a syntax requirement.
+
+| Fixture (relative to the repository root) | Collection line | Strict stack | LuaJIT result |
+| --- | --- | --- | --- |
+| [tests/fixtures/luajit/pairs-empty-meta-after-collect-default.lua](../tests/fixtures/luajit/pairs-empty-meta-after-collect-default.lua) | `collectgarbage()` | `[Float(32.0)]` | `32` |
+| [tests/fixtures/luajit/ipairs-empty-meta-after-collect-default.lua](../tests/fixtures/luajit/ipairs-empty-meta-after-collect-default.lua) | `collectgarbage()` | `[Float(2.0)]` | `2` |
+| [tests/fixtures/luajit/pairs-empty-meta-refill-after-collect-nil.lua](../tests/fixtures/luajit/pairs-empty-meta-refill-after-collect-nil.lua) | `collectgarbage(nil)` | `[Float(44.0)]` | `44` |
+| [tests/fixtures/luajit/ipairs-empty-meta-refill-after-collect-nil.lua](../tests/fixtures/luajit/ipairs-empty-meta-refill-after-collect-nil.lua) | `collectgarbage(nil)` | `[Float(21.0)]` | `21` |
+| [tests/fixtures/luajit/strict-weak-next-local/local-before-default-collect.lua](../tests/fixtures/luajit/strict-weak-next-local/local-before-default-collect.lua) | `collectgarbage()` | `[Bool(false)]` | `false` |
+| [tests/fixtures/luajit/strict-weak-next-local/local-before-nil-collect.lua](../tests/fixtures/luajit/strict-weak-next-local/local-before-nil-collect.lua) | `collectgarbage(nil)` | `[Bool(false)]` | `false` |
+
+For each row, set `fixture` to the linked path and run:
+
+```bash
+pd-vm-compat-run "$fixture"
+luajit -E -joff -e 'print(assert(loadfile(arg[1], "t"))())' - "$fixture" </dev/null
+```
+
+All six Strict runs used default fuel and the same `7e08cbd` build. All
+six Strict and six pinned LuaJIT executions exited 0 with empty stderr.
+These CLI comparisons check the listed results. The archived same-VM
+regressions separately checked collection completion before iteration and
+weak-entry clearing without changing the saved Boolean.
 
 ### Retained comparisons
 
