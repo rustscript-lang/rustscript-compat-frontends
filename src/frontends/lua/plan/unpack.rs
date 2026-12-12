@@ -251,7 +251,11 @@ pub(super) fn empty_metatable_collection(
     let (_, [_, start, end]) = syntax(expr)? else {
         return None;
     };
-    let (start, end) = (explicit_integer(start)?, explicit_integer(end)?);
+    let end = explicit_integer(end)?;
+    let start = match start {
+        ast::Expr::Nil { .. } if end == 4 => 1,
+        _ => explicit_integer(start)?,
+    };
     if names.len() != 4 || end - start != 3 {
         return None;
     }

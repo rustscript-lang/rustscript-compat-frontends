@@ -249,7 +249,37 @@ fn strict_unpack_four_numbers_after_one_nil_collection() {
     check_unpack_after_one_collection("strict-unpack-empty-meta-after-collect-nil.lua");
 }
 
+#[test]
+fn strict_unpack_four_numbers_with_nil_start_after_one_explicit_collection() {
+    check_nil_start_unpack_after_one_collection(
+        "strict-unpack-empty-meta-after-collect-nil-start.lua",
+    );
+}
+
+#[test]
+fn strict_unpack_four_numbers_with_nil_start_after_one_default_collection() {
+    check_nil_start_unpack_after_one_collection(
+        "strict-unpack-empty-meta-after-collect-default-nil-start.lua",
+    );
+}
+
 fn check_unpack_after_one_collection(fixture: &str) {
+    check_collected_unpack(
+        fixture,
+        [(2.0, 21.0), (3.0, 31.0), (4.0, 41.0), (5.0, 71.0)],
+        121.0,
+    );
+}
+
+fn check_nil_start_unpack_after_one_collection(fixture: &str) {
+    check_collected_unpack(
+        fixture,
+        [(1.0, 99.0), (2.0, 21.0), (3.0, 31.0), (4.0, 41.0)],
+        139.0,
+    );
+}
+
+fn check_collected_unpack(fixture: &str, entries: [(f64, f64); 4], expected: f64) {
     use crate::heap::{self, GuestClass, LuaHeap};
     use std::sync::{Arc, Weak};
     use vm::{HostFunctionRegistry, OpCode, Value, Vm, VmYieldReason};
@@ -332,11 +362,7 @@ fn check_unpack_after_one_collection(fixture: &str) {
         assert!(heap.next_guest_empty(meta).unwrap());
         (owner, meta)
     };
-    for (&(id, ip, next, argc), (key, value)) in
-        reads
-            .iter()
-            .zip([(2.0, 21.0), (3.0, 31.0), (4.0, 41.0), (5.0, 71.0)])
-    {
+    for (&(id, ip, next, argc), (key, value)) in reads.iter().zip(entries) {
         assert_eq!((id, argc), (read, 2));
         run_to(&mut guest, ip);
         let [receiver @ Value::Array(carrier), Value::Float(actual)] = guest.stack() else {
@@ -362,7 +388,7 @@ fn check_unpack_after_one_collection(fixture: &str) {
     }
     guest.clear_fuel();
     assert_eq!(guest.run().unwrap(), VmStatus::Halted);
-    assert_eq!(guest.stack(), &[Value::Float(121.0)]);
+    assert_eq!(guest.stack(), &[Value::Float(expected)]);
     assert_eq!(
         heap::stats(&mut guest.host_context()).unwrap().collections,
         1
