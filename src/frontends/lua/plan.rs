@@ -10920,11 +10920,23 @@ fn terminal_large_step(unit: &Unit<'_>, call_span: ast::Span) -> bool {
     else {
         return false;
     };
-    matches!(
-        args.exprs.as_slice(),
-        [ast::Expr::String { bytes, .. }, ast::Expr::Number { raw, kind: ast::NumberKind::Integer, .. }]
-            if bytes == b"step" && raw == "1024"
-    ) && *span == call_span
+    let [ast::Expr::String { bytes, .. }, data] = args.exprs.as_slice() else {
+        return false;
+    };
+    // Other numeric strings may convert to the same amount, but only this
+    // decoded literal joins the qualified integer token at the terminal site.
+    let qualified_amount = match data {
+        ast::Expr::Number {
+            raw,
+            kind: ast::NumberKind::Integer,
+            ..
+        } => raw == "1024",
+        ast::Expr::String { bytes, .. } => bytes == b"1024",
+        _ => false,
+    };
+    bytes == b"step"
+        && qualified_amount
+        && *span == call_span
         && name.is("collectgarbage")
         && unit
             .use_at(*callee)

@@ -858,15 +858,59 @@ fn rawlen_observation_function_trace_drops_later_events_after_prefix() {
 
 #[test]
 fn terminal_large_step_returns_the_production_bool() {
+    assert_terminal_large_step("strict-terminal-large-step.lua", Value::Float(1024.0));
+}
+
+#[test]
+fn terminal_large_step_accepts_the_decimal_string_literal() {
+    assert_terminal_large_step(
+        "strict-terminal-large-step-string.lua",
+        Value::string("1024"),
+    );
+}
+
+#[test]
+fn terminal_large_step_string_preserves_admission_boundaries() {
+    use pd_vm_compat_frontends::strict_lua_compile_options;
+
+    for (label, source, diagnostic) in [
+        (
+            "step-hex-string",
+            "return collectgarbage('step', '0x400')",
+            "call not admitted as a return value",
+        ),
+        (
+            "step-other-string",
+            "return collectgarbage('step', '1023')",
+            "call not admitted as a return value",
+        ),
+        (
+            "step-nonempty-chunk",
+            "local t = {}\nreturn collectgarbage('step', '1024')",
+            "call not admitted as a return value",
+        ),
+    ] {
+        let path = derived_lua(label, source);
+        let result =
+            vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let Err(error) = result else {
+            panic!("terminal step admitted {source:?}");
+        };
+        assert!(error.to_string().contains(diagnostic), "{source}: {error}");
+    }
+}
+
+fn assert_terminal_large_step(fixture_name: &str, expected_data: Value) {
     use pd_vm_compat_frontends::{
         LuaCollection, install_lua_runtime, register_lua_hosts, strict_lua_compile_options,
     };
     use vm::{JitConfig, OpCode, ValueType, Vm, VmYieldReason};
 
-    let path = fixture("strict-terminal-large-step.lua");
+    let path = fixture(fixture_name);
     let compiled =
         vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
-            .expect("original source file must compile");
+            .expect("terminal step source file must compile");
     let program = compiled.program;
     let mut ip = 0;
     let mut step = None;
@@ -920,10 +964,10 @@ fn terminal_large_step_returns_the_production_bool() {
         panic!("did not reach instruction {target}");
     };
     let operands = stop_at(before);
-    let [Value::Float(data), Value::Array(roots)] = operands.as_slice() else {
+    let [data, Value::Array(roots)] = operands.as_slice() else {
         panic!("unexpected step operands: {operands:?}");
     };
-    assert_eq!(data.to_bits(), 1024.0f64.to_bits());
+    assert_eq!(*data, expected_data);
     assert!(roots.is_empty());
     drop(operands);
     let result = stop_at(after);
