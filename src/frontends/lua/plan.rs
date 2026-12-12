@@ -571,8 +571,8 @@ pub fn allocation_safepoint_profile() -> &'static Profile {
 
 /// The one explicit strict profile: empty-table locals, bounded field and
 /// index writes, `do` scopes, `setmetatable`, `collectgarbage("collect")`
-/// (also the zero-argument and single-`nil` top-level statements),
-/// `rawlen`, and terminal `collectgarbage("count")`, table-key `rawget`,
+/// (also the zero-argument and single-`nil` top-level statements and terminal
+/// returns in ordinary chunks), `rawlen`, and terminal `collectgarbage("count")`, table-key `rawget`,
 /// and `next(owner) == nil`.
 pub fn s1a_profile() -> &'static Profile {
     static PROFILE: OnceLock<Profile> = OnceLock::new();
@@ -5115,7 +5115,7 @@ impl<'a, 'u> Planner<'a, 'u> {
         };
         let rule = if self.ordinary_chunk
             && rule.op == BuiltinOp::CollectGarbageCollect
-            && default_collect_statement(self.unit, *span, *callee_span, origin, &args)
+            && default_collect_site(self.unit, *span, *callee_span, origin, &args)
         {
             rule
         } else if rule.mode.is_some() || is_gc_option_target(rule) {
@@ -5519,6 +5519,12 @@ impl<'a, 'u> Planner<'a, 'u> {
         };
         let op = planned.decision.op();
         if !(op.admits_origin(SiteOrigin::ReturnValue)
+            || self.ordinary_chunk
+                && op == BuiltinOp::CollectGarbageCollect
+                // The tail call discards the guest frame. Only admit cases
+                // where this cannot change the collection's local table roots.
+                && planned.roots.is_empty()
+                && terminal_collect(self.unit, planned.span, planned.callee_span, &planned.args)
             || self.ordinary_chunk
                 && op == BuiltinOp::CollectGarbageStep
                 && terminal_large_step(self.unit, expr.span())
@@ -8612,6 +8618,60 @@ fn default_collect_arguments(args: &[ast::Expr]) -> bool {
     matches!(args, [] | [ast::Expr::Nil { .. }])
 }
 
+/// Re-read the resolved root return and its operands rather than granting
+/// collection a general value position. Retain the original argument shape.
+fn terminal_collect(
+    unit: &Unit<'_>,
+    call_span: ast::Span,
+    callee_span: ast::Span,
+    args: &[ExprPlan],
+) -> bool {
+    let Some(ast::Stmt::Return { values, .. }) = unit.chunk().body.stmts.last() else {
+        return false;
+    };
+    let [value] = values.exprs.as_slice() else {
+        return false;
+    };
+    if value.span() != call_span {
+        return false;
+    }
+    let Some((callee, source_args)) = direct_builtin_call(unit, value, b"collectgarbage") else {
+        return false;
+    };
+    callee == callee_span
+        && match (source_args, args) {
+            ([], []) => true,
+            ([ast::Expr::Nil { span }], [ExprPlan::Nil { span: planned }]) => span == planned,
+            (
+                [ast::Expr::String { span, bytes }],
+                [
+                    ExprPlan::String {
+                        span: planned,
+                        value,
+                    },
+                ],
+            ) => span == planned && bytes == b"collect" && value == "collect",
+            _ => false,
+        }
+}
+
+fn default_collect_site(
+    unit: &Unit<'_>,
+    call_span: ast::Span,
+    callee_span: ast::Span,
+    origin: SiteOrigin,
+    args: &[ExprPlan],
+) -> bool {
+    match origin {
+        SiteOrigin::CallStatement => default_collect_statement(unit, call_span, callee_span, args),
+        SiteOrigin::ReturnValue => {
+            matches!(args, [] | [ExprPlan::Nil { .. }])
+                && terminal_collect(unit, call_span, callee_span, args)
+        }
+        _ => false,
+    }
+}
+
 /// Default collection is a direct top-level statement in the ordinary chunk,
 /// not a general conversion from a nil value to a collector option. Compare
 /// the real argument tokens instead of inserting a synthetic mode.
@@ -8619,13 +8679,9 @@ fn default_collect_statement(
     unit: &Unit<'_>,
     call_span: ast::Span,
     callee_span: ast::Span,
-    origin: SiteOrigin,
     args: &[ExprPlan],
 ) -> bool {
-    if origin != SiteOrigin::CallStatement
-        || !matches!(args, [] | [ExprPlan::Nil { .. }])
-        || unit.text(callee_span) != "collectgarbage"
-    {
+    if !matches!(args, [] | [ExprPlan::Nil { .. }]) || unit.text(callee_span) != "collectgarbage" {
         return false;
     }
     // The weak-entry terminal witness requires its own explicit collection
@@ -10038,14 +10094,19 @@ fn validate_sites_and_calls(
         let ExprPlan::GlobalName { name, .. } = &site.callee else {
             unreachable!("checked above")
         };
-        let default_collect = callable.is_none()
-            && default_collect_statement(
+        if op == BuiltinOp::CollectGarbageCollect
+            && site.origin == SiteOrigin::ReturnValue
+            && callable.is_some()
+        {
+            return Err(error(
                 unit,
+                Phase::Validate,
                 site.span,
-                site.callee_span,
-                site.origin,
-                &site.args,
-            );
+                PlanErrorKind::WrongSiteTarget { site: site.id },
+            ));
+        }
+        let default_collect = callable.is_none()
+            && default_collect_site(unit, site.span, site.callee_span, site.origin, &site.args);
         let mode = if default_collect {
             Some("collect")
         } else {
@@ -11036,6 +11097,10 @@ fn mark_source_call(
     let site = &draft.sites[id as usize]; // checked by validate_site_references
     let op = site.decision.op();
     let admitted = op.admits_origin(origin)
+        || origin == SiteOrigin::ReturnValue
+            && op == BuiltinOp::CollectGarbageCollect
+            && site.roots.is_empty() // Independently checked against visible locals in Validate.
+            && terminal_collect(unit, span, site.callee_span, &site.args)
         || origin == SiteOrigin::ReturnValue
             && op == BuiltinOp::CollectGarbageStep
             && terminal_large_step(unit, span)

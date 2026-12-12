@@ -857,6 +857,127 @@ fn rawlen_observation_function_trace_drops_later_events_after_prefix() {
 }
 
 #[test]
+fn terminal_collect_refuses_live_table_locals() {
+    use pd_vm_compat_frontends::strict_lua_compile_options;
+
+    for (label, args) in [("explicit", "'collect'"), ("omitted", ""), ("nil", "nil")] {
+        let source = format!("local held = {{}}\nreturn collectgarbage({args})\n");
+        let path = derived_lua(&format!("terminal-collect-rooted-{label}"), &source);
+        let result =
+            vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let Err(error) = result else {
+            panic!("terminal full collection admitted a live table local: {source}");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("call not admitted as a return value"),
+            "{source}: {error}"
+        );
+    }
+}
+
+#[test]
+fn terminal_collect_explicit_returns_zero_and_collects() {
+    assert_terminal_collect("strict-terminal-collect-explicit.lua");
+}
+
+#[test]
+fn terminal_collect_omitted_returns_zero_and_collects() {
+    assert_terminal_collect("strict-terminal-collect-omitted.lua");
+}
+
+#[test]
+fn terminal_collect_nil_returns_zero_and_collects() {
+    assert_terminal_collect("strict-terminal-collect-nil.lua");
+}
+
+fn assert_terminal_collect(fixture_name: &str) {
+    use crate::host_owner::{self, Collection};
+    use pd_vm_compat_frontends::strict_lua_compile_options;
+    use vm::{JitConfig, OpCode, ValueType, Vm, VmYieldReason};
+
+    let program = vm::compile_source_file_with_options(
+        fixture(fixture_name),
+        strict_lua_compile_options().unwrap(),
+    )
+    .expect("terminal full collection must compile through the source file entry")
+    .program;
+    let mut ip = 0;
+    let mut collect = None;
+    while ip < program.code.len() {
+        let op = OpCode::try_from(program.code[ip]).unwrap();
+        let next = ip + 1 + op.operand_len();
+        if op == OpCode::Call {
+            let [lo, hi, argc] = program.code[ip + 1..next] else {
+                panic!("bad call operands at {ip}");
+            };
+            if let Some(import) = program
+                .imports
+                .get(usize::from(u16::from_le_bytes([lo, hi])))
+                && import.name == "lua_internal::collect"
+            {
+                assert_eq!(
+                    (argc, import.arity, &import.return_type),
+                    (1, 1, &ValueType::Float)
+                );
+                assert!(
+                    collect.replace((ip, next)).is_none(),
+                    "duplicate collect call"
+                );
+            }
+        }
+        ip = next;
+    }
+    let (before, after) = collect.expect("missing production full collection call");
+    let mut vm = Vm::new_with_jit_config(
+        program,
+        JitConfig {
+            enabled: false,
+            ..JitConfig::default()
+        },
+    );
+    let mut registry = HostFunctionRegistry::empty();
+    host_owner::register(&mut registry).unwrap();
+    registry.bind_vm_cached(&mut vm).unwrap();
+    host_owner::install(&mut vm, Collection::Enabled).unwrap();
+    vm.set_fuel_check_interval(1).unwrap();
+    let stop_at = |vm: &mut Vm, target| {
+        for _ in 0..256 {
+            vm.set_fuel(1);
+            assert_eq!(vm.run().unwrap(), VmStatus::Yielded);
+            assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+            if vm.ip() == target {
+                assert_eq!(vm.call_depth(), 0);
+                return;
+            }
+        }
+        panic!("did not reach instruction {target}");
+    };
+    stop_at(&mut vm, before);
+    let [Value::Array(packet)] = vm.stack() else {
+        panic!("expected one roots packet: {:?}", vm.stack());
+    };
+    assert!(packet.as_slice().is_empty(), "tail roots: {packet:?}");
+    let stats = heap::stats(&mut vm.host_context()).unwrap();
+    assert_eq!((stats.collections, stats.live_nodes), (0, 4));
+
+    stop_at(&mut vm, after);
+    assert_eq!(vm.stack(), &[Value::Float(0.0)]);
+    {
+        let mut host = vm.host_context();
+        assert!(!heap::saved_sweep_tail(&mut host).unwrap());
+        let stats = heap::stats(&mut host).unwrap();
+        assert_eq!((stats.collections, stats.live_nodes), (1, 0));
+    }
+    vm.clear_fuel();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.stack(), &[Value::Float(0.0)]);
+    assert_eq!(heap::stats(&mut vm.host_context()).unwrap().collections, 1);
+}
+
+#[test]
 fn terminal_large_step_returns_the_production_bool() {
     assert_terminal_large_step("strict-terminal-large-step.lua", Value::Float(1024.0));
 }

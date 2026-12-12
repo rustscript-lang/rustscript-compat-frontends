@@ -2404,12 +2404,6 @@ fn strict_heap_count_preserves_mode_and_context_refusals() {
                 shape: "return width",
             },
         ),
-        (
-            "return collectgarbage('collect')",
-            PlanErrorKind::UnsupportedExpression {
-                shape: "call not admitted as a return value",
-            },
-        ),
     ] {
         let error = super::plan_error(source);
         assert_eq!(error.phase, super::Phase::Plan, "{source}: {error}");
@@ -2485,7 +2479,7 @@ fn strict_isrunning_terminal_return_runs_and_returns_bool() {
         assert_eq!(vm.stack(), &[vm::Value::Bool(expected)], "{source:?}");
     }
 
-    for option in ["stop", "restart", "step", "collect"] {
+    for option in ["stop", "restart", "step"] {
         let source = format!("return collectgarbage('{option}')\n");
         assert_eq!(
             super::plan_error(&source).kind,
