@@ -233,6 +233,54 @@ fn explicit_integer(arg: &ast::Expr) -> Option<i32> {
     }
 }
 
+/// Source witness for the narrow four-number exception. Both planning and
+/// sealing also check the actual plan prefix and its collection roots.
+pub(super) struct EmptyMetatableCollection {
+    pub meta: BindingId,
+    pub attach: ast::Span,
+    pub collect: ast::Span,
+    pub keys: std::ops::RangeInclusive<i32>,
+}
+
+pub(super) fn empty_metatable_collection(
+    unit: &Unit<'_>,
+    statement: ast::Span,
+    receiver: BindingId,
+) -> Option<EmptyMetatableCollection> {
+    let (names, expr) = source_initializer(unit, statement)?;
+    let (_, [_, start, end]) = syntax(expr)? else {
+        return None;
+    };
+    let (start, end) = (explicit_integer(start)?, explicit_integer(end)?);
+    if names.len() != 4 || end - start != 3 {
+        return None;
+    }
+    let statements = &unit.chunk().body.stmts;
+    let index = statements
+        .iter()
+        .position(|stmt| super::stmt_span(stmt) == statement)?;
+    let prefix = &statements[..index];
+    let (attach_index, meta) = super::empty_iteration_metatable(unit, prefix, statement, receiver)?;
+    let collect_index =
+        super::empty_iteration_collection(unit, prefix, receiver, Some((attach_index, meta)))?;
+    let (ast::Stmt::Call { call: attach, .. }, ast::Stmt::Call { call: collect, .. }) =
+        (&prefix[attach_index], &prefix[collect_index])
+    else {
+        return None;
+    };
+    let (_, [ast::Expr::String { bytes, .. }]) =
+        super::direct_builtin_call(unit, collect, b"collectgarbage")?
+    else {
+        return None;
+    };
+    (bytes == b"collect").then(|| EmptyMetatableCollection {
+        meta,
+        attach: attach.span(),
+        collect: collect.span(),
+        keys: start..=end,
+    })
+}
+
 fn read<T>(
     unit: &Unit<'_>,
     phase: Phase,
@@ -450,7 +498,15 @@ fn plan_results<const N: usize>(
         expr,
         statement,
         N == 4,
-        |receiver, origin| number_read::unpack_receiver(planner, prefix, receiver, origin),
+        |receiver, origin| {
+            number_read::unpack_receiver(
+                planner,
+                prefix,
+                receiver,
+                origin,
+                (N == 4).then_some(statement),
+            )
+        },
     )?;
     let keys: [_; N] = facts.keys(planner.unit, Phase::Plan, span, &operands)?;
     let mut shape = vec![(NodeKind::ExprUnpack, span)];

@@ -581,6 +581,7 @@ pub(super) fn unpack_receiver(
     prefix: &[PlanStmt],
     receiver: (ast::Span, BindingId),
     origin: unpack::ReceiverOrigin,
+    quad_statement: Option<ast::Span>,
 ) -> Result<UnpackReceiver, PlanError> {
     let mut state = State::new(planner.bindings.len());
     let mut proof = Proof {
@@ -602,7 +603,7 @@ pub(super) fn unpack_receiver(
         phase: Phase::Plan,
     };
     proof.statements(prefix, &mut state, true, false)?;
-    checked_unpack_table(planner.unit, Phase::Plan, receiver, origin, &state)?;
+    proof.checked_unpack_table(receiver, origin, &state, prefix, quad_statement)?;
     Ok(UnpackReceiver(state.tables.swap_remove(receiver.1)))
 }
 
@@ -626,29 +627,6 @@ enum LengthPosition<'a> {
 }
 
 pub(super) struct UnpackReceiver(Table);
-
-fn checked_unpack_table<'a>(
-    unit: &Unit<'_>,
-    phase: Phase,
-    (receiver, binding): (ast::Span, BindingId),
-    origin: unpack::ReceiverOrigin,
-    state: &'a State,
-) -> Result<&'a Table, PlanError> {
-    let refuse = |shape| unpack::refuse(unit, phase, receiver, shape);
-    let table = state
-        .tables
-        .get(binding)
-        .ok_or_else(|| refuse(unpack::RECEIVER))?;
-    if table.packed != (origin == unpack::ReceiverOrigin::Pack)
-        || state.locals[binding] != Some(ExprClass::Table)
-    {
-        return Err(refuse(unpack::RECEIVER));
-    }
-    if table.metatable {
-        return Err(refuse("table.unpack receiver may have had a metatable set"));
-    }
-    Ok(table)
-}
 
 impl UnpackReceiver {
     pub(super) fn keys<const N: usize>(
@@ -838,7 +816,7 @@ impl Proof<'_, '_> {
             [site, collect] => (site, Some(collect)),
             _ => return false,
         };
-        self.prove_absent_length_metamethod(prefix, receiver, site, collection)
+        self.prove_absent_length_metamethod(prefix, receiver, site, collection, None)
     }
 
     fn local_length_after_collect(&self, prefix: &[PlanStmt], receiver: BindingId) -> bool {
@@ -847,7 +825,7 @@ impl Proof<'_, '_> {
         };
         // Both sites must occur in this prefix, in order. Later sites are
         // checked by their own statements and provide no evidence for this read.
-        self.prove_absent_length_metamethod(prefix, receiver, attach, Some(collect))
+        self.prove_absent_length_metamethod(prefix, receiver, attach, Some(collect), None)
     }
 
     /// Recognize a closed straight-line prefix. The unique attachment tells
@@ -860,6 +838,7 @@ impl Proof<'_, '_> {
         receiver: BindingId,
         site: &super::SitePlan,
         collection: Option<&super::SitePlan>,
+        empty_meta: Option<BindingId>,
     ) -> bool {
         if collection.is_some_and(|collect| {
             collect.origin != SiteOrigin::CallStatement
@@ -876,6 +855,7 @@ impl Proof<'_, '_> {
         };
         if *owner != receiver
             || owner == meta
+            || empty_meta.is_some_and(|expected| *meta != expected)
             || site.origin != SiteOrigin::CallStatement
             || site.decision.op() != BuiltinOp::SetMetatable
             || !matches!(&site.callee, ExprPlan::GlobalName { name, .. } if name == "setmetatable")
@@ -954,7 +934,7 @@ impl Proof<'_, '_> {
                     let ExprPlan::Local { binding, .. } = table.as_ref() else {
                         return false;
                     };
-                    if !fresh.contains(binding) {
+                    if !fresh.contains(binding) || empty_meta == Some(*binding) {
                         return false;
                     }
                     if binding == meta {
@@ -1228,14 +1208,90 @@ impl Proof<'_, '_> {
         }
     }
 
+    fn checked_unpack_table<'s>(
+        &self,
+        (receiver, binding): (ast::Span, BindingId),
+        origin: unpack::ReceiverOrigin,
+        state: &'s State,
+        prefix: &[PlanStmt],
+        quad_statement: Option<ast::Span>,
+    ) -> Result<&'s Table, PlanError> {
+        let refuse = |shape| unpack::refuse(self.unit, self.phase, receiver, shape);
+        let table = state
+            .tables
+            .get(binding)
+            .ok_or_else(|| refuse(unpack::RECEIVER))?;
+        if table.packed != (origin == unpack::ReceiverOrigin::Pack)
+            || state.locals[binding] != Some(ExprClass::Table)
+        {
+            return Err(refuse(unpack::RECEIVER));
+        }
+        if table.metatable
+            && (origin != unpack::ReceiverOrigin::Constructor
+                || !quad_statement.is_some_and(|statement| {
+                    self.unpack_after_empty_metatable_collect(prefix, statement, binding, table)
+                }))
+        {
+            return Err(refuse("table.unpack receiver may have had a metatable set"));
+        }
+        Ok(table)
+    }
+
+    fn unpack_after_empty_metatable_collect(
+        &self,
+        prefix: &[PlanStmt],
+        statement: ast::Span,
+        receiver: BindingId,
+        table: &Table,
+    ) -> bool {
+        let Some(mut witness) = unpack::empty_metatable_collection(self.unit, statement, receiver)
+        else {
+            return false;
+        };
+        let (Some(attach), Some(collect)) = (
+            self.sites.iter().find(|site| site.span == witness.attach),
+            self.sites.iter().find(|site| site.span == witness.collect),
+        ) else {
+            return false;
+        };
+        let last = prefix.iter().rfind(|stmt| {
+            !matches!(
+                stmt,
+                PlanStmt::Skipped {
+                    reason: super::SkipReason::EmptyStatement,
+                    ..
+                }
+            )
+        });
+        matches!(last, Some(PlanStmt::Call { call: ExprPlan::Call { site, .. }, .. }) if *site == collect.id)
+            && self.prove_absent_length_metamethod(
+                prefix,
+                receiver,
+                attach,
+                Some(collect),
+                Some(witness.meta),
+            )
+            && witness
+                .keys
+                .all(|key| table.at(key_bits(f64::from(key))).classes == NUMBER)
+    }
+
     fn reprove_unpack_table<'s>(
         &self,
         statement: ast::Span,
         operands: &unpack::Operands,
         state: &'s State,
+        prefix: &[PlanStmt],
+        quad: bool,
     ) -> Result<&'s Table, PlanError> {
         let origin = unpack::reprove_origin(self.unit, self.phase, statement, operands)?;
-        checked_unpack_table(self.unit, self.phase, operands.receiver, origin, state)
+        self.checked_unpack_table(
+            operands.receiver,
+            origin,
+            state,
+            prefix,
+            quad.then_some(statement),
+        )
     }
 
     fn block(&mut self, block: &BlockPlan, state: &mut State) -> Result<(), PlanError> {
@@ -1262,7 +1318,8 @@ impl Proof<'_, '_> {
                         result,
                     } = value
                     {
-                        let table = self.reprove_unpack_table(*statement, operands, state)?;
+                        let table =
+                            self.reprove_unpack_table(*statement, operands, state, &[], false)?;
                         if unpack_keys(table, self.unit, self.phase, *span, operands)?
                             != [result.key()]
                         {
@@ -1298,7 +1355,14 @@ impl Proof<'_, '_> {
                     operands,
                     positions,
                 } => {
-                    let table = self.reprove_unpack_table(*span, operands, state)?;
+                    let table = self.reprove_unpack_table(
+                        *span,
+                        operands,
+                        state,
+                        &statements[..index],
+                        (ordinary_root || unpack_follows_prefix)
+                            && matches!(positions, unpack::Fixed::Quad(_)),
+                    )?;
                     let expected = match positions {
                         unpack::Fixed::Pair(_) => {
                             "table.unpack results disagree with the two-position proof"

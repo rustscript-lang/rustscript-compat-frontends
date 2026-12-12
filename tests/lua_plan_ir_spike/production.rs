@@ -235,6 +235,126 @@ fn strict_empty_metatable_iteration_reads_after_one_full_collection() {
 }
 
 #[test]
+fn strict_unpack_four_numbers_from_empty_metatable_receiver_after_one_collection() {
+    use crate::heap::{self, GuestClass, LuaHeap};
+    use std::sync::{Arc, Weak};
+    use vm::{HostFunctionRegistry, OpCode, Value, Vm, VmYieldReason};
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit/strict-unpack-empty-meta-after-collect.lua");
+    let program = vm::compile_source_file_with_options(path, strict_lua_compile_options().unwrap())
+        .expect("empty strong metatable receiver compiles after one full collection")
+        .program;
+    let attach = super::import_index(&program, "lua_internal::set_metatable");
+    let collect = super::import_index(&program, "lua_internal::collect");
+    let read = super::import_index(&program, "lua_internal::read_number");
+    let code = super::decode_vmbc(&program.code);
+    let calls = code
+        .windows(2)
+        .filter_map(|window| match window {
+            [(ip, OpCode::Call, args), (next, ..)] => {
+                let id = super::call_import(args);
+                [attach, collect, read]
+                    .contains(&id)
+                    .then_some((id, *ip, *next, args[2]))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [(a, attach_ip, _, 2), (c, collect_ip, _, 1), reads @ ..] = calls.as_slice() else {
+        panic!("expected attachment, collection and four reads: {calls:?}");
+    };
+    assert_eq!((*a, *c), (attach, collect));
+    assert_eq!(reads.len(), 4);
+
+    let mut guest = Vm::new(program);
+    let mut registry = HostFunctionRegistry::empty();
+    crate::host_owner::register(&mut registry).unwrap();
+    registry.bind_vm_cached(&mut guest).unwrap();
+    crate::host_owner::install(&mut guest, crate::host_owner::Collection::Enabled).unwrap();
+    guest.set_fuel_check_interval(1).unwrap();
+    let run_to = |guest: &mut Vm, target| {
+        for _ in 0..256 {
+            guest.set_fuel(1);
+            assert_eq!(guest.run().unwrap(), VmStatus::Yielded);
+            assert_eq!(guest.last_yield_reason(), Some(VmYieldReason::Fuel));
+            if guest.ip() == target {
+                return;
+            }
+        }
+        panic!("did not reach instruction {target}");
+    };
+    run_to(&mut guest, *attach_ip);
+    let (original_owner, original_meta) = match guest.stack() {
+        [Value::Array(owner), Value::Array(meta)] => (Arc::downgrade(owner), Arc::downgrade(meta)),
+        stack => panic!("expected original constructor operands: {stack:?}"),
+    };
+    run_to(&mut guest, *collect_ip);
+    let (owner, meta) = {
+        let [Value::Array(packet)] = guest.stack() else {
+            panic!("expected one roots packet");
+        };
+        let [
+            owner @ Value::Array(owner_arc),
+            meta @ Value::Array(meta_arc),
+        ] = packet.as_slice()
+        else {
+            panic!("expected two original table roots");
+        };
+        assert!(Weak::ptr_eq(&original_owner, &Arc::downgrade(owner_arc)));
+        assert!(Weak::ptr_eq(&original_meta, &Arc::downgrade(meta_arc)));
+        let (owner, meta) = (owner.clone(), meta.clone());
+        let mut host = guest.host_context();
+        assert_eq!(heap::stats(&mut host).unwrap().collections, 0);
+        let heap = host.scope_state::<LuaHeap>().unwrap();
+        let (GuestClass::Table(owner), GuestClass::Table(meta)) =
+            (heap.guest_class(&owner), heap.guest_class(&meta))
+        else {
+            panic!("expected issued tables");
+        };
+        assert_ne!(owner, meta);
+        assert_eq!(heap.metatable(owner).unwrap(), Some(meta));
+        assert!(heap.next_guest_empty(meta).unwrap());
+        (owner, meta)
+    };
+    for (&(id, ip, next, argc), (key, value)) in
+        reads
+            .iter()
+            .zip([(2.0, 21.0), (3.0, 31.0), (4.0, 41.0), (5.0, 71.0)])
+    {
+        assert_eq!((id, argc), (read, 2));
+        run_to(&mut guest, ip);
+        let [receiver @ Value::Array(carrier), Value::Float(actual)] = guest.stack() else {
+            panic!("expected staged receiver and key: {:?}", guest.stack());
+        };
+        assert_eq!(*actual, key);
+        assert!(Weak::ptr_eq(&original_owner, &Arc::downgrade(carrier)));
+        let receiver = receiver.clone();
+        {
+            let mut host = guest.host_context();
+            assert_eq!(heap::stats(&mut host).unwrap().collections, 1);
+            assert!(!heap::saved_sweep_tail(&mut host).unwrap());
+            let heap = host.scope_state::<LuaHeap>().unwrap();
+            assert!(
+                matches!(heap.guest_class(&receiver), GuestClass::Table(found) if found == owner)
+            );
+            assert_eq!(heap.metatable(owner).unwrap(), Some(meta));
+            assert!(heap.next_guest_empty(meta).unwrap());
+        }
+        drop(receiver);
+        run_to(&mut guest, next);
+        assert_eq!(guest.stack(), &[Value::Float(value)]);
+    }
+    guest.clear_fuel();
+    assert_eq!(guest.run().unwrap(), VmStatus::Halted);
+    assert_eq!(guest.stack(), &[Value::Float(121.0)]);
+    assert_eq!(
+        heap::stats(&mut guest.host_context()).unwrap().collections,
+        1
+    );
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn strict_empty_metatable_iteration_after_collect_is_refused_in_fixed_bundles() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/luajit");
