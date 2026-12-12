@@ -852,10 +852,11 @@ impl JsonTree<'_> {
         let row = page + 3 + 7 * (slot % 64);
         assert_eq!(self.integer(row), 2, "active directory row");
         assert_eq!(self.integer(row + 1), generation);
-        let raw = self.integer(row + 2);
-        assert!(raw >= 80);
-        assert_eq!(self.integer(raw + 1), 1, "node raw class");
-        let base = raw + 3;
+        let base = self.integer(row + 2);
+        let cells = self.integer(row + 3);
+        assert!(base >= 83 && base + cells <= self.integer(1));
+        assert_eq!(self.integer(base - 2), 1, "node raw class");
+        assert_eq!(self.integer(base - 3), cells + 3, "node extent size");
         assert_eq!(self.integer(base + 1), generation, "node generation");
         base
     }

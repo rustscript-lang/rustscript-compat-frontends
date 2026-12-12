@@ -11876,6 +11876,8 @@ fn append_json_parse(
     let skip_index =
         json_skip_space_candidate(e.lower.json_used.get(), e.lower.helper_dispatch, ir);
     e.lower.utf16_inits.json_skip_space = skip_index;
+    // Only an immediate bounded reload replaces the scanner's temporary unit.
+    // Cursor-only paths keep their original loops and local-unit lifetime.
     let skip_then_load = |e: &Emit<'_, '_>, cursor| match skip_index {
         Some(target) => assign(
             cursor,

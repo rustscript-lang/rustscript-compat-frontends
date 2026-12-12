@@ -6845,7 +6845,7 @@ fn skip_space_sites(ir: &vm::FrontendIr, shared: bool) -> Result<Vec<Vec<usize>>
     let space = |expr: &E, unit| {
         matches!(expr, E::Or(a,b) if decimal_test_unit(a,unit,32)
             && matches!(b.as_ref(), E::And(a,b)
-                if matches!(a.as_ref(), E::Not(inner) if matches!(inner.as_ref(), E::Lt(x,y) if decimal_var(x)==Some(unit) && matches!(**y,E::Float(9.0))))
+                if matches!(a.as_ref(), E::IfElse { condition, then_expr, else_expr } if matches!(**then_expr,E::Bool(false)) && matches!(**else_expr,E::Bool(true)) && matches!(condition.as_ref(), E::Lt(x,y) if decimal_var(x)==Some(unit) && matches!(**y,E::Float(9.0))))
                     && matches!(b.as_ref(), E::Lt(x,y) if decimal_var(x)==Some(unit) && matches!(**y,E::Float(14.0)))))
     };
     let increment = |expr: &E, cursor| matches!(expr,E::Add(a,b) if decimal_var(a)==Some(cursor) && matches!(**b,E::Int(1)));
@@ -6880,7 +6880,7 @@ fn skip_space_sites(ir: &vm::FrontendIr, shared: bool) -> Result<Vec<Vec<usize>>
         (*dst == cursor
             && offset == cursor
             && increment(step, cursor)
-            && matches!(condition,E::Not(x) if space(x,*unit))
+            && matches!(condition,E::IfElse { condition, then_expr, else_expr } if matches!(**then_expr,E::Bool(false)) && matches!(**else_expr,E::Bool(true)) && space(condition,*unit))
             && matches!(then_branch.as_slice(), [S::Break { .. }])
             && else_branch.is_empty())
         .then_some((base, length, cursor, *unit))
@@ -6943,9 +6943,37 @@ fn skip_space_sites(ir: &vm::FrontendIr, shared: bool) -> Result<Vec<Vec<usize>>
         if inline(scan, c) != Some((b, len, pos, *unit)) || decimal_var(&h.body_expr) != Some(pos) {
             return Err("helper bounded read and return");
         }
-        let read_body = &ir.function_impls[&read];
-        if !matches!(&read_body.body_expr, E::Call(_,_,args,_,_) if matches!(args.as_slice(),[E::LocalCall(_,_,operands,_),E::Int(0)]
-            if matches!(operands.as_slice(),[E::Int(1), E::Var(addr), E::Int(0)] if *addr==read_body.param_slots[1])))
+        let bridge = &ir.function_impls[&read];
+        let [owner, address] = bridge.param_slots[..] else {
+            return Err("read bridge parameters");
+        };
+        if !bridge.capture_copies.is_empty() {
+            return Err("read bridge capture");
+        }
+        let [
+            S::Let {
+                index: dispatcher,
+                expr: E::Call(get, _, args, _, _),
+                ..
+            },
+        ] = bridge.body_stmts.as_slice()
+        else {
+            return Err("read bridge dispatcher binding");
+        };
+        let [E::Var(c), E::Block { stmts, expr }] = args.as_slice() else {
+            return Err("read bridge carrier projection");
+        };
+        let builtin_get = vm::BuiltinFunction::Get.call_index();
+        if *get != builtin_get
+            || *c != owner
+            || !matches!(stmts.as_slice(), [S::Let { index, expr: E::String(name), .. }]
+            if name == "dispatcher" && decimal_var(expr) == Some(*index))
+        {
+            return Err("read bridge carrier projection");
+        }
+        if !matches!(&bridge.body_expr, E::Call(get,_,args,_,_) if *get == builtin_get
+            && matches!(args.as_slice(), [E::LocalCall(slot,_,operands,_), E::Int(0)] if slot == dispatcher
+                && matches!(operands.as_slice(), [E::Int(1), E::Var(addr), E::Int(0)] if *addr == address)))
         {
             return Err("read-only carrier operation 1");
         }
@@ -7100,7 +7128,59 @@ fn mutate_skip_space(ir: &mut vm::FrontendIr, control: usize) {
     let target = function_index(ir, SKIP_SPACE);
     let parse = function_index(ir, "__compat_es5_json_parse");
     let body = ir.function_impls.get_mut(&parse).unwrap();
-    fn mutate(stmts: &mut [S], target: u16, control: usize) -> bool {
+    let mut cursors = Vec::new();
+    walk_stmts(&body.body_stmts, &mut |_| {}, &mut |s| {
+        if let S::Assign {
+            index,
+            expr: E::Call(t, _, _, _, _),
+            ..
+        } = s
+            && *t == target
+        {
+            cursors.push(*index);
+        }
+    });
+    let different_cursor = *cursors
+        .iter()
+        .find(|&&p| p != cursors[0])
+        .expect("another cursor");
+    let alternative = match control {
+        2 => {
+            let slots = body
+                .body_stmts
+                .iter()
+                .filter_map(|s| match s {
+                    S::Let {
+                        index,
+                        declared_schema: Some(vm::TypeSchema::Number),
+                        expr: E::Float(0.0),
+                        ..
+                    } => Some(*index),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(slots.len() >= 2);
+            slots[1]
+        }
+        4 => {
+            let mut bases = Vec::new();
+            walk_stmts(&body.body_stmts, &mut |_| {}, &mut |s| {
+                if let S::Assign {
+                    index,
+                    expr: E::Call(t, _, args, _, _),
+                    ..
+                } = s
+                    && *t == vm::BuiltinFunction::Get.call_index()
+                    && matches!(args.as_slice(), [E::Var(_), E::String(name)] if name == "base")
+                {
+                    bases.push(*index);
+                }
+            });
+            *bases.first().expect("real allocation base local")
+        }
+        _ => different_cursor,
+    };
+    fn mutate(stmts: &mut [S], target: u16, control: usize, alternative: u16) -> bool {
         for i in 0..stmts.len() {
             let (left, right) = stmts.split_at_mut(i + 1);
             let s = &mut left[i];
@@ -7112,8 +7192,14 @@ fn mutate_skip_space(ir: &mut vm::FrontendIr, control: usize) {
                 && *t == target
             {
                 match control {
-                    0 => args[3] = args[2].clone(),
-                    1 => *index = decimal_var(&args[1]).unwrap(),
+                    0 => {
+                        assert_ne!(decimal_var(&args[3]), Some(alternative));
+                        args[3] = E::Var(alternative);
+                    }
+                    1 => {
+                        assert_ne!(*index, alternative);
+                        *index = alternative;
+                    }
                     2 | 3 => {
                         let S::Assign {
                             index,
@@ -7124,23 +7210,30 @@ fn mutate_skip_space(ir: &mut vm::FrontendIr, control: usize) {
                             panic!("unit reload")
                         };
                         if control == 2 {
-                            *index = index.checked_add(1).unwrap();
+                            assert_ne!(*index, alternative);
+                            *index = alternative;
                         } else {
                             **else_expr = E::Float(-0.0);
                         }
                     }
-                    4 => args[1] = args[2].clone(),
+                    4 => {
+                        assert_ne!(decimal_var(&args[1]), Some(alternative));
+                        args[1] = E::Var(alternative);
+                    }
                     _ => unreachable!(),
                 }
                 return true;
             }
             if match s {
-                S::While { body, .. } => mutate(body, target, control),
+                S::While { body, .. } => mutate(body, target, control, alternative),
                 S::IfElse {
                     then_branch,
                     else_branch,
                     ..
-                } => mutate(then_branch, target, control) || mutate(else_branch, target, control),
+                } => {
+                    mutate(then_branch, target, control, alternative)
+                        || mutate(else_branch, target, control, alternative)
+                }
                 _ => false,
             } {
                 return true;
@@ -7148,5 +7241,5 @@ fn mutate_skip_space(ir: &mut vm::FrontendIr, control: usize) {
         }
         false
     }
-    assert!(mutate(&mut body.body_stmts, target, control));
+    assert!(mutate(&mut body.body_stmts, target, control, alternative));
 }
