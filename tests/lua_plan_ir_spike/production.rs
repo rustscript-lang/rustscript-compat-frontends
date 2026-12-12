@@ -132,6 +132,10 @@ fn strict_empty_metatable_iteration_reads_after_one_full_collection() {
         ("ipairs-empty-meta-after-collect", 2.0),
         ("pairs-empty-meta-refill-after-collect", 44.0),
         ("ipairs-empty-meta-refill-after-collect", 21.0),
+        ("pairs-empty-meta-after-collect-default", 32.0),
+        ("ipairs-empty-meta-after-collect-default", 2.0),
+        ("pairs-empty-meta-refill-after-collect-nil", 44.0),
+        ("ipairs-empty-meta-refill-after-collect-nil", 21.0),
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("tests/fixtures/luajit/{fixture}.lua"));
@@ -262,6 +266,11 @@ fn strict_iteration_rejects_unproved_empty_metatable_attachments() {
             "local mt = {}; setmetatable(t, mt); collectgarbage('collect'); t[1] = 8",
             "local mt = {}; collectgarbage('collect'); setmetatable(t, mt)",
             "local mt = {}; setmetatable(t, mt); collectgarbage('collect'); collectgarbage('collect')",
+            "local mt = {}; collectgarbage(); setmetatable(t, mt)",
+            "local mt = {}; setmetatable(t, mt); collectgarbage(); collectgarbage(nil)",
+            "local mt = {}; setmetatable(t, mt); collectgarbage(nil); t[1] = 8",
+            "local mt = {}; mt.__mode = 'v'; setmetatable(t, mt); collectgarbage()",
+            "local mt = {9}; setmetatable(t, mt); collectgarbage(nil)",
             "local mt = {}; setmetatable(t, mt); collectgarbage('step')",
             "local mt = {}; mt.__mode = 'v'; setmetatable(t, mt); collectgarbage('collect')",
             "local mt = {9}; setmetatable(t, mt); collectgarbage('collect')",

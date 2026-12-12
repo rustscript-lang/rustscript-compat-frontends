@@ -5998,9 +5998,10 @@ fn empty_iteration_collection(
     else {
         return None;
     };
+    let (_, args) = direct_builtin_call(unit, call, b"collectgarbage")?;
     if index <= attach
-        || !matches!(direct_single_builtin_argument(unit, call, b"collectgarbage"),
-            Some(ast::Expr::String { bytes, .. }) if bytes == b"collect")
+        || !(matches!(args, [ast::Expr::String { bytes, .. }] if bytes == b"collect")
+            || default_collect_arguments(args))
     {
         return None;
     }
@@ -6799,6 +6800,18 @@ fn direct_single_builtin_argument<'a>(
     expr: &'a ast::Expr,
     spelling: &[u8],
 ) -> Option<&'a ast::Expr> {
+    let (_, args) = direct_builtin_call(unit, expr, spelling)?;
+    let [arg] = args else {
+        return None;
+    };
+    Some(arg)
+}
+
+fn direct_builtin_call<'a>(
+    unit: &Unit<'_>,
+    expr: &'a ast::Expr,
+    spelling: &[u8],
+) -> Option<(ast::Span, &'a [ast::Expr])> {
     let ast::Expr::SuffixChain { base, steps, .. } = expr else {
         return None;
     };
@@ -6815,21 +6828,8 @@ fn direct_single_builtin_argument<'a>(
     else {
         return None;
     };
-    let [arg] = args.exprs.as_slice() else {
-        return None;
-    };
-    let resolved = unit.use_at(*span)?;
-    let env_visible = unit.resolution().bindings.iter().any(|binding| {
-        binding.function_id == 0
-            && binding.name == b"_ENV"
-            && binding.visible_from <= span.start
-            && span.start < binding.visible_to
-    });
-    (name.bytes == spelling
-        && resolved.binding.is_none()
-        && resolved.function_id == 0
-        && !env_visible)
-        .then_some(arg)
+    (name.bytes == spelling && uses_implicit_root_env(unit, *span))
+        .then_some((*span, args.exprs.as_slice()))
 }
 
 /// Recognize one ordinary snapshot, optionally followed by a full collection,
@@ -8587,6 +8587,10 @@ fn literal_mode(args: &[ExprPlan]) -> Option<&str> {
     }
 }
 
+fn default_collect_arguments(args: &[ast::Expr]) -> bool {
+    matches!(args, [] | [ast::Expr::Nil { .. }])
+}
+
 /// Default collection is a direct top-level statement in the ordinary chunk,
 /// not a general conversion from a nil value to a collector option. Compare
 /// the real argument tokens instead of inserting a synthetic mode.
@@ -8600,15 +8604,6 @@ fn default_collect_statement(
     if origin != SiteOrigin::CallStatement
         || !matches!(args, [] | [ExprPlan::Nil { .. }])
         || unit.text(callee_span) != "collectgarbage"
-        || !unit
-            .use_at(callee_span)
-            .is_some_and(|site| site.function_id == 0 && site.binding.is_none())
-        || unit.resolution().bindings.iter().any(|binding| {
-            binding.function_id == 0
-                && binding.name == b"_ENV"
-                && binding.visible_from <= callee_span.start
-                && callee_span.start < binding.visible_to
-        })
     {
         return false;
     }
@@ -8624,27 +8619,15 @@ fn default_collect_statement(
         let ast::Stmt::Call { call, .. } = stmt else {
             return false;
         };
-        let ast::Expr::SuffixChain { span, base, steps } = call else {
+        if call.span() != call_span {
+            return false;
+        }
+        let Some((callee, source_args)) = direct_builtin_call(unit, call, b"collectgarbage") else {
             return false;
         };
-        let [
-            ast::Suffix::Call {
-                args: ast::Args::List(list),
-                nav: false,
-                ..
-            },
-        ] = steps.as_slice()
-        else {
-            return false;
-        };
-        *span == call_span
-            && matches!(base.as_ref(), ast::Expr::Name { span, name }
-                if *span == callee_span && name.is("collectgarbage"))
-            && match (list.exprs.as_slice(), args) {
-                ([], []) => true,
-                ([ast::Expr::Nil { span: token }], [ExprPlan::Nil { span }]) => token == span,
-                _ => false,
-            }
+        callee == callee_span
+            && default_collect_arguments(source_args)
+            && source_args.first().map(ast::Expr::span) == args.first().map(ExprPlan::span)
     })
 }
 
