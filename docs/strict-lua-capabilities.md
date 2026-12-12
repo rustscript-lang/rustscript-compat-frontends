@@ -17,7 +17,8 @@ another route is named. `compile_options()` selects JavaScript only.
   behavior.
 - **Accepted** refers to the PR baseline `7525d180345c4cfbb97407af73fc05c05e651a87`.
   **Development** refers to the local lineage documented through
-  `7e08cbddda1cc16da449dc4450bd9f9fe3b9d283`; see each row for scope.
+  `7e08cbddda1cc16da449dc4450bd9f9fe3b9d283`; the terminal string-step
+  row alone adds coverage for `35b8ba7`. See each row for scope.
   `3443c7bbc7d70049b232893a9a6d9eed3f1f9c35` is the historical development
   checkpoint with 1,926 passes across six local targets. Empty strong
   metatable fallback without collection was added in `bcb2385`.
@@ -123,7 +124,8 @@ iterator, and captured cell through the subsequent calls.
 | --- | --- | --- |
 | Full collection and weak tables | Accepted · Compared for the weak-cycle witness; Development · Compared on `7e08cbd` for the saved weak-empty test | The [weak-cycle fixture](../tests/fixtures/luajit/file-entry-weak-self-cycle.lua) retains a rooted self-cycle and drops an unrooted one. Selected `v`, `k`, and `kv` shapes have narrower regression coverage; a non-string `__mode` is inert. Since `7e08cbd`, the bounded top-level `local empty = next(weak) == nil` shape in ordinary single-file source also admits one direct unshadowed `collectgarbage()` or `collectgarbage(nil)` statement with no visible lexical `_ENV`, followed by a direct terminal `return empty` of the same local. The saved Boolean is not recomputed after collection. This does not widen general `next` admission or establish general weak-table or finalization parity. See the [snapshot examples](#default-collection-in-two-specialized-routes). |
 | Default full collection | Development · Compared on `ba3914e` (ordinary source) and on `7e08cbd` (both sealed extensions) | In an otherwise admitted ordinary single-file chunk, direct top-level call statements `collectgarbage()` and `collectgarbage(nil)` discard the result and perform the same full collection as `collectgarbage("collect")`. This includes the specifically described empty strong metatable iteration and saved weak-empty snapshot routes described above. The builtin must be unshadowed and no lexical `_ENV` may be visible at the call. The argument must be omitted or exactly one bare `nil` literal. This does not admit indirect calls, nested statements, or calls used as values. Fixed two-file source, matching-hook iteration, and the specialized weak-value-entry witness retain their own explicit-collection requirements. See the [ordinary weak-value table example](#default-full-collection). |
-| GC scheduling | Accepted · Runs; Development · Compared for named source outcomes | Selected `collectgarbage` modes and argument/position shapes operate on the VM-local heap. `count` reports logical heap usage; `stop` leaves the host quota in force. The development comparisons cover a terminal large `step` completing and a signed `restart` followed by a table observation. A separate same-VM observation at 400 B of logical usage and `pause = 300` measured thresholds of 1,200 B for `restart` with `-1` or `'-1'`, and 400 B with the second argument omitted. None advanced collection at the call itself. This does not establish common step budgets, cycle timing, or allocator size. |
+| GC scheduling | Accepted · Runs; Development · Compared for named source outcomes | Selected `collectgarbage` modes and argument/position shapes operate on the VM-local heap. `count` reports logical heap usage; `stop` leaves the host quota in force. The development comparisons cover the terminal step below and a signed `restart` followed by a table observation. A separate same-VM observation at 400 B of logical usage and `pause = 300` measured thresholds of 1,200 B for `restart` with `-1` or `'-1'`, and 400 B with the second argument omitted. None advanced collection at the call itself. This does not establish common step budgets, cycle timing, or allocator size. |
+| Terminal `collectgarbage("step", amount)` | Development · Compared; string literal since `35b8ba7` | In ordinary single-file source, the chunk must consist of one top-level `return` of a direct call to the unshadowed builtin with exactly two arguments. The first is a string literal decoding to `step`; the second is the existing bare decimal integer token `1024` or, since `35b8ba7`, a bare string literal whose decoded bytes are exactly `1024`, regardless of quote spelling. The step host receives the original amount and an empty root packet once, converts the string on the host side, and returns the cycle-completion Boolean. Both [file examples](#terminal-large-step-with-a-decimal-integer-or-string) return `true`. This does not admit arbitrary numeric strings, other amounts or call positions in this route, or extend the fixed two-file seal. |
 | Allocation safepoints | Accepted · Runs for sealed allocation; Development · Compared for the source result | An eligible allocation publishes a bounded, proven root packet and can service a due GC pulse. The [safepoint tests](../tests/lua_plan_ir_spike/production.rs) check the pulse and roots separately from the scalar result. No implicit collection guarantee for arbitrary allocations. |
 | Ordinary `newproxy(false)` | Accepted · Runs | A Lua 5.1/LuaJIT extension admitted as a literal `false` local initializer. Selected collection and typed identity cases run through the [file entry](../tests/frozen_core_consumer.rs); there is no general `newproxy` or arbitrary userdata API. |
 | Sealed file finalizer stages | Accepted · Runs for exact source shapes | Separate lifecycle seals admit specific `newproxy(true)` fixtures, including [sealed completion through the real CLI](../tests/luajit_heap_runtime/userdata_finalizer_complete.rs). This does not expose general `newproxy(true)` or `__gc` dispatch, including general finalization on VM close. |
@@ -306,6 +308,37 @@ six Strict and six pinned LuaJIT executions exited 0 with empty stderr.
 These CLI comparisons check the listed results. The archived same-VM
 regressions separately checked collection completion before iteration and
 weak-entry clearing without changing the saved Boolean.
+
+### Terminal large step with a decimal integer or string
+
+Run the two fixtures from the repository root with the `35b8ba7`-bound
+Strict CLI and pinned LuaJIT on `PATH`:
+
+```bash
+for fixture in \
+  "$PWD/tests/fixtures/luajit/strict-terminal-large-step.lua" \
+  "$PWD/tests/fixtures/luajit/strict-terminal-large-step-string.lua"; do
+  pd-vm-compat-run "$fixture"
+  pd-vm-compat-run --fuel 1 "$fixture"
+  luajit -E -joff -e 'print(assert(loadfile(arg[1], "t"))())' - "$fixture" </dev/null
+done
+```
+
+| Fixture | Sole statement | Strict stack (default and `--fuel 1`) | Pinned LuaJIT |
+| --- | --- | --- | --- |
+| [Decimal integer](../tests/fixtures/luajit/strict-terminal-large-step.lua) | `return collectgarbage('step', 1024)` | `[Bool(true)]` | `true` |
+| [Decimal string](../tests/fixtures/luajit/strict-terminal-large-step-string.lua) | `return collectgarbage('step', '1024')` | `[Bool(true)]` | `true` |
+
+All six source invocations exited 0 with empty stderr. Each `--fuel 1` run
+printed four fuel-recharge notices before Halt. The [same-VM regressions](../tests/compiler/compiler_luajit_gc_tests.rs)
+separately check one step call, its numeric or string argument, the empty
+root packet, and the Boolean at the host return and at Halt. The archived
+compile-only controls preserve refusals for other strings, including
+`'0x400'`, `'+1024'` and `' 1024 '`, and for adding a statement before the
+return. Those controls were not run for this documentation update. Agreement
+here is about the completion result of the first step in these fresh chunks,
+not about arbitrary step budgets, collector timing, or general numeric-string
+coercion.
 
 ### Retained comparisons
 
