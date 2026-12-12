@@ -603,8 +603,12 @@ pub(super) fn unpack_receiver(
         phase: Phase::Plan,
     };
     proof.statements(prefix, &mut state, true, false)?;
-    proof.checked_unpack_table(receiver, origin, &state, prefix, quad_statement)?;
-    Ok(UnpackReceiver(state.tables.swap_remove(receiver.1)))
+    let (_, default_end) =
+        proof.checked_unpack_table(receiver, origin, &state, prefix, quad_statement)?;
+    Ok(UnpackReceiver(
+        state.tables.swap_remove(receiver.1),
+        default_end,
+    ))
 }
 
 struct Proof<'a, 'u> {
@@ -626,7 +630,7 @@ enum LengthPosition<'a> {
     Other,
 }
 
-pub(super) struct UnpackReceiver(Table);
+pub(super) struct UnpackReceiver(Table, Option<u32>);
 
 impl UnpackReceiver {
     pub(super) fn keys<const N: usize>(
@@ -636,24 +640,24 @@ impl UnpackReceiver {
         span: ast::Span,
         operands: &unpack::Operands,
     ) -> Result<[Option<i32>; N], PlanError> {
-        unpack_keys(&self.0, unit, phase, span, operands)
+        unpack_keys((&self.0, self.1), unit, phase, span, operands)
     }
 }
 
 fn unpack_keys<const N: usize>(
-    table: &Table,
+    receiver: (&Table, Option<u32>),
     unit: &Unit<'_>,
     phase: Phase,
     span: ast::Span,
     operands: &unpack::Operands,
 ) -> Result<[Option<i32>; N], PlanError> {
     let mut keys = [None; N];
-    prove_unpack_keys(table, unit, phase, span, operands, &mut keys)?;
+    prove_unpack_keys(receiver, unit, phase, span, operands, &mut keys)?;
     Ok(keys)
 }
 
 fn prove_unpack_keys(
-    table: &Table,
+    (table, default_end): (&Table, Option<u32>),
     unit: &Unit<'_>,
     phase: Phase,
     span: ast::Span,
@@ -661,9 +665,10 @@ fn prove_unpack_keys(
     keys: &mut [Option<i32>],
 ) -> Result<(), PlanError> {
     let refuse = |at, shape| unpack::refuse(unit, phase, at, shape);
-    let end = match operands.end() {
-        Some(end) => i64::from(end),
-        None => i64::from(table.unique_border_conflict().map_err(|_| {
+    let end = match (operands.end(), default_end) {
+        (Some(end), _) => i64::from(end),
+        (None, Some(end)) => i64::from(end),
+        (None, None) => i64::from(table.unique_border_conflict().map_err(|_| {
             refuse(
                 operands.end_span(),
                 "table.unpack default end requires a proven unique sequence border",
@@ -1215,7 +1220,7 @@ impl Proof<'_, '_> {
         state: &'s State,
         prefix: &[PlanStmt],
         quad_statement: Option<ast::Span>,
-    ) -> Result<&'s Table, PlanError> {
+    ) -> Result<(&'s Table, Option<u32>), PlanError> {
         let refuse = |shape| unpack::refuse(self.unit, self.phase, receiver, shape);
         let table = state
             .tables
@@ -1226,15 +1231,17 @@ impl Proof<'_, '_> {
         {
             return Err(refuse(unpack::RECEIVER));
         }
-        if table.metatable
-            && (origin != unpack::ReceiverOrigin::Constructor
-                || !quad_statement.is_some_and(|statement| {
+        let default_end = if table.metatable {
+            quad_statement
+                .filter(|_| origin == unpack::ReceiverOrigin::Constructor)
+                .and_then(|statement| {
                     self.unpack_after_empty_metatable_collect(prefix, statement, binding, table)
-                }))
-        {
-            return Err(refuse("table.unpack receiver may have had a metatable set"));
-        }
-        Ok(table)
+                })
+                .ok_or_else(|| refuse("table.unpack receiver may have had a metatable set"))?
+        } else {
+            None
+        };
+        Ok((table, default_end))
     }
 
     fn unpack_after_empty_metatable_collect(
@@ -1243,17 +1250,13 @@ impl Proof<'_, '_> {
         statement: ast::Span,
         receiver: BindingId,
         table: &Table,
-    ) -> bool {
-        let Some(mut witness) = unpack::empty_metatable_collection(self.unit, statement, receiver)
-        else {
-            return false;
-        };
-        let (Some(attach), Some(collect)) = (
-            self.sites.iter().find(|site| site.span == witness.attach),
-            self.sites.iter().find(|site| site.span == witness.collect),
-        ) else {
-            return false;
-        };
+    ) -> Option<Option<u32>> {
+        let witness = unpack::empty_metatable_collection(self.unit, statement, receiver)?;
+        let attach = self.sites.iter().find(|site| site.span == witness.attach)?;
+        let collect = self
+            .sites
+            .iter()
+            .find(|site| site.span == witness.collect)?;
         let last = prefix.iter().rfind(|stmt| {
             !matches!(
                 stmt,
@@ -1263,17 +1266,28 @@ impl Proof<'_, '_> {
                 }
             )
         });
-        matches!(last, Some(PlanStmt::Call { call: ExprPlan::Call { site, .. }, .. }) if *site == collect.id)
-            && self.prove_absent_length_metamethod(
+        if !matches!(last, Some(PlanStmt::Call { call: ExprPlan::Call { site, .. }, .. }) if *site == collect.id)
+            || !self.prove_absent_length_metamethod(
                 prefix,
                 receiver,
                 attach,
                 Some(collect),
                 Some(witness.meta),
             )
-            && witness
-                .keys
-                .all(|key| table.at(key_bits(f64::from(key))).classes == NUMBER)
+        {
+            return None;
+        }
+        let (mut keys, default_end) = match witness.bounds {
+            unpack::EmptyMetatableBounds::Explicit(keys) => (keys, None),
+            unpack::EmptyMetatableBounds::DefaultEnd => {
+                // Only the sealed empty-metatable prefix permits raw sequence
+                // reasoning here. The destination count never supplies the end.
+                let end = table.numeric_border().ok().filter(|&end| end == 4)?;
+                (1..=4, Some(end))
+            }
+        };
+        keys.all(|key| table.at(key_bits(f64::from(key))).classes == NUMBER)
+            .then_some(default_end)
     }
 
     fn reprove_unpack_table<'s>(
@@ -1283,7 +1297,7 @@ impl Proof<'_, '_> {
         state: &'s State,
         prefix: &[PlanStmt],
         quad: bool,
-    ) -> Result<&'s Table, PlanError> {
+    ) -> Result<(&'s Table, Option<u32>), PlanError> {
         let origin = unpack::reprove_origin(self.unit, self.phase, statement, operands)?;
         self.checked_unpack_table(
             operands.receiver,

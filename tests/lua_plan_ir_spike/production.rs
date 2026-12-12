@@ -263,6 +263,24 @@ fn strict_unpack_four_numbers_with_nil_start_after_one_default_collection() {
     );
 }
 
+#[test]
+fn strict_unpack_four_numbers_with_omitted_end_after_one_default_collection() {
+    check_collected_unpack(
+        "strict-unpack-empty-meta-after-collect-omitted-end.lua",
+        [(1.0, 17.0), (2.0, 29.0), (3.0, 43.0), (4.0, 61.0)],
+        143.0,
+    );
+}
+
+#[test]
+fn strict_unpack_four_numbers_with_nil_end_after_one_explicit_collection() {
+    check_collected_unpack(
+        "strict-unpack-empty-meta-after-collect-nil-end.lua",
+        [(1.0, 17.0), (2.0, 29.0), (3.0, 43.0), (4.0, 61.0)],
+        143.0,
+    );
+}
+
 fn check_unpack_after_one_collection(fixture: &str) {
     check_collected_unpack(
         fixture,

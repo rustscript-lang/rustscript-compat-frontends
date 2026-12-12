@@ -239,7 +239,12 @@ pub(super) struct EmptyMetatableCollection {
     pub meta: BindingId,
     pub attach: ast::Span,
     pub collect: ast::Span,
-    pub keys: std::ops::RangeInclusive<i32>,
+    pub bounds: EmptyMetatableBounds,
+}
+
+pub(super) enum EmptyMetatableBounds {
+    Explicit(std::ops::RangeInclusive<i32>),
+    DefaultEnd,
 }
 
 pub(super) fn empty_metatable_collection(
@@ -248,17 +253,27 @@ pub(super) fn empty_metatable_collection(
     receiver: BindingId,
 ) -> Option<EmptyMetatableCollection> {
     let (names, expr) = source_initializer(unit, statement)?;
-    let (_, [_, start, end]) = syntax(expr)? else {
-        return None;
-    };
-    let end = explicit_integer(end)?;
-    let start = match start {
-        ast::Expr::Nil { .. } if end == 4 => 1,
-        _ => explicit_integer(start)?,
-    };
-    if names.len() != 4 || end - start != 3 {
+    if names.len() != 4 {
         return None;
     }
+    let (_, args) = syntax(expr)?;
+    let bounds = match args {
+        [_, ast::Expr::Nil { .. }] | [_, ast::Expr::Nil { .. }, ast::Expr::Nil { .. }] => {
+            EmptyMetatableBounds::DefaultEnd
+        }
+        [_, start, end] => {
+            let end = explicit_integer(end)?;
+            let start = match start {
+                ast::Expr::Nil { .. } if end == 4 => 1,
+                _ => explicit_integer(start)?,
+            };
+            if end - start != 3 {
+                return None;
+            }
+            EmptyMetatableBounds::Explicit(start..=end)
+        }
+        _ => return None,
+    };
     let statements = &unit.chunk().body.stmts;
     let index = statements
         .iter()
@@ -278,7 +293,7 @@ pub(super) fn empty_metatable_collection(
         meta,
         attach: attach.span(),
         collect: collect.span(),
-        keys: start..=end,
+        bounds,
     })
 }
 
