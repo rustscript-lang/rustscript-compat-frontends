@@ -628,3 +628,329 @@ fn json_parse_flat_object_257_members_with_duplicate_is_type_error() {
     let members = flat_object_members(256);
     assert_flat_object_type_error(&format!(r#"{members},"k0":257"#));
 }
+
+// Reconstructed from the retained b479/Micro source and typed-value packet.
+// The observer reads the production backing after Halt; the source is unchanged.
+const SKIP_SPACE_ROLES: &[(&str, &str, &str)] = &[
+    (
+        r##"scalar_array"##,
+        r##"var actual = JSON.parse("[ \t\"x\" \r,\n-0 \t] "); actual;"##,
+        r##"["array",[["string",[120]],["number","8000000000000000"]]]"##,
+    ),
+    (
+        r##"flat_object"##,
+        r##"var actual = JSON.parse("{ \"vals\" \t: [ \"x\" \r, -0 ], \"ok\" : true } "); actual;"##,
+        r##"["object",[[[118,97,108,115],["array",[["string",[120]],["number","8000000000000000"]]]],[[111,107],["boolean",true]]]]"##,
+    ),
+    (
+        r##"array_of_objects"##,
+        r##"var actual = JSON.parse("[ { \"vals\" \r: [ \"x\" , -0 ], \"ok\" : true }, {} ] "); actual;"##,
+        r##"["array",[["object",[[[118,97,108,115],["array",[["string",[120]],["number","8000000000000000"]]]],[[111,107],["boolean",true]]]],["object",[]]]]"##,
+    ),
+    (
+        r##"empty_array_vf"##,
+        r##"var actual = JSON.parse("[\u000b\f]"); actual;"##,
+        r##"["array",[]]"##,
+    ),
+    (
+        r##"empty_object_vf"##,
+        r##"var actual = JSON.parse("{\u000b\f}"); actual;"##,
+        r##"["object",[]]"##,
+    ),
+    (
+        r##"zero_space"##,
+        r##"var actual = JSON.parse("{\"vals\":[\"x\",-0]}"); actual;"##,
+        r##"["object",[[[118,97,108,115],["array",[["string",[120]],["number","8000000000000000"]]]]]]"##,
+    ),
+];
+const SKIP_SPACE_ERRORS: &[(&str, &str)] = &[
+    (
+        r##"eof"##,
+        r##"var caught=false; try { JSON.parse("[1, \t"); } catch(e) { if(e.name!=="SyntaxError") throw "error name"; if(e.message!=="unexpected character") throw "error message"; caught=true; } if(!caught) throw "missing error"; JSON.parse("{ \"ready\" : [ \"ok\" , 2 ] }");"##,
+    ),
+    (
+        r##"nul"##,
+        r##"var caught=false; try { JSON.parse("[1, \u0000]"); } catch(e) { if(e.name!=="SyntaxError") throw "error name"; if(e.message!=="unexpected character") throw "error message"; caught=true; } if(!caught) throw "missing error"; JSON.parse("{ \"ready\" : [ \"ok\" , 2 ] }");"##,
+    ),
+    (
+        r##"nbsp"##,
+        r##"var caught=false; try { JSON.parse("[1, \u00a0]"); } catch(e) { if(e.name!=="SyntaxError") throw "error name"; if(e.message!=="unexpected character") throw "error message"; caught=true; } if(!caught) throw "missing error"; JSON.parse("{ \"ready\" : [ \"ok\" , 2 ] }");"##,
+    ),
+    (
+        r##"colon"##,
+        r##"var caught=false; try { JSON.parse("{\"a\" \t 1}"); } catch(e) { if(e.name!=="SyntaxError") throw "error name"; if(e.message!=="unexpected character") throw "error message"; caught=true; } if(!caught) throw "missing error"; JSON.parse("{ \"ready\" : [ \"ok\" , 2 ] }");"##,
+    ),
+    (
+        r##"tail"##,
+        r##"var caught=false; try { JSON.parse("[1 \t] x"); } catch(e) { if(e.name!=="SyntaxError") throw "error name"; if(e.message!=="unexpected character") throw "error message"; caught=true; } if(!caught) throw "missing error"; JSON.parse("{ \"ready\" : [ \"ok\" , 2 ] }");"##,
+    ),
+    (
+        r##"comma"##,
+        r##"var caught=false; try { JSON.parse("[1 \r, ]"); } catch(e) { if(e.name!=="SyntaxError") throw "error name"; if(e.message!=="unexpected character") throw "error message"; caught=true; } if(!caught) throw "missing error"; JSON.parse("{ \"ready\" : [ \"ok\" , 2 ] }");"##,
+    ),
+    (
+        r##"number"##,
+        r##"var caught=false; try { JSON.parse("[1e+ \t]"); } catch(e) { if(e.name!=="SyntaxError") throw "error name"; if(e.message!=="invalid number literal") throw "error message"; caught=true; } if(!caught) throw "missing error"; JSON.parse("{ \"ready\" : [ \"ok\" , 2 ] }");"##,
+    ),
+    (
+        r##"unsupported"##,
+        r##"var caught=false; try { JSON.parse("[2147483648 \t]"); } catch(e) { if(e.name!=="TypeError") throw "error name"; if(e.message!=="") throw "error message"; caught=true; } if(!caught) throw "missing error"; JSON.parse("{ \"ready\" : [ \"ok\" , 2 ] }");"##,
+    ),
+    (
+        r##"delimiter_precedence"##,
+        r##"var caught=false; try { JSON.parse("[2147483648 \t x]"); } catch(e) { if(e.name!=="SyntaxError") throw "error name"; if(e.message!=="unexpected character") throw "error message"; caught=true; } if(!caught) throw "missing error"; JSON.parse("{ \"ready\" : [ \"ok\" , 2 ] }");"##,
+    ),
+];
+
+thread_local! {
+    static JSON_READ_HANDLE: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+}
+static JSON_ORIGINAL_READ: std::sync::OnceLock<vm::StaticHostFunction> = std::sync::OnceLock::new();
+
+fn json_capture_read(machine: &mut vm::Vm, args: &[Value]) -> vm::VmResult<vm::CallOutcome> {
+    JSON_READ_HANDLE.with(|handle| *handle.borrow_mut() = args.first().cloned());
+    JSON_ORIGINAL_READ.get().expect("production read")(machine, args)
+}
+
+fn json_observed_result(source: &str) -> serde_json::Value {
+    use pd_vm_compat_frontends::runtime::{array, scalar_error, scalar_math};
+    use vm::HostAdapterDescriptor::{Static, StaticStack, StaticStackRuntimeOwned};
+    let mut machine = machine(source);
+    let mut descriptors = [
+        array::typescript_array_host_module(),
+        array::typescript_owned_array_host_module(),
+        array::typescript_array_snapshot_host_module(),
+        scalar_math::typescript_scalar_math_host_module(),
+        scalar_error::typescript_error_host_module(),
+    ]
+    .into_iter()
+    .flat_map(|m| m.descriptors())
+    .collect::<Vec<_>>();
+    let read = descriptors
+        .iter_mut()
+        .find(|d| d.schema.name == "arrays::read")
+        .unwrap();
+    read.adapter = match read.adapter {
+        Static(f) => {
+            let _ = JSON_ORIGINAL_READ.set(f);
+            Static(json_capture_read)
+        }
+        StaticStack(f) => {
+            let _ = JSON_ORIGINAL_READ.set(f);
+            StaticStack(json_capture_read)
+        }
+        StaticStackRuntimeOwned(f) => {
+            let _ = JSON_ORIGINAL_READ.set(f);
+            StaticStackRuntimeOwned(json_capture_read)
+        }
+        _ => panic!("VM-aware production read"),
+    };
+    let mut registry = vm::HostFunctionRegistry::new();
+    let effective =
+        vm::HostModuleDescriptor::install_descriptors(&mut registry, &descriptors).unwrap();
+    assert_eq!(
+        effective.fingerprint(),
+        pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog().fingerprint()
+    );
+    for builtin in [
+        "math::floor",
+        "math::sqrt",
+        "math::round",
+        "math::powf",
+        "math::is_nan",
+        "math::is_finite",
+    ] {
+        registry.allow_builtin(builtin).unwrap();
+    }
+    registry.bind_vm_cached(&mut machine).unwrap();
+    JSON_READ_HANDLE.with(|handle| assert!(handle.borrow().is_none()));
+    assert_eq!(
+        machine
+            .run()
+            .unwrap_or_else(|err| panic!("{source:?}: {err:?}")),
+        VmStatus::Halted,
+        "{source:?}"
+    );
+    assert_eq!(
+        (machine.jit_native_exec_count(), machine.aot_exec_count()),
+        (0, 0)
+    );
+    let handle = JSON_READ_HANDLE
+        .with(|handle| handle.borrow_mut().take())
+        .expect("carrier observed during this run");
+    let snapshot = descriptors
+        .iter()
+        .find(|d| d.schema.name == "arrays::snapshot")
+        .unwrap();
+    let (Static(snapshot) | StaticStack(snapshot) | StaticStackRuntimeOwned(snapshot)) =
+        snapshot.adapter
+    else {
+        panic!("actual snapshot adapter")
+    };
+    let vm::CallOutcome::Return(vm::CallReturn::One(Value::Array(raw))) =
+        snapshot(&mut machine, &[handle]).unwrap()
+    else {
+        panic!("numeric backing")
+    };
+    let observed = JsonTree(&raw.to_vec());
+    let Value::Map(completion) = machine.stack().last().expect("boxed guest result") else {
+        panic!("boxed completion")
+    };
+    let field = |key| completion.get(&Value::string(key)).unwrap();
+    use serde_json::json;
+    match json_cell_int(field("tag")) {
+        1 => json!(["null"]),
+        2 => json!(["boolean", field("flag") == &Value::Bool(true)]),
+        3 => json!(["number", json_number_bits(field("number"))]),
+        4 => json!([
+            "string",
+            observed.units(
+                json_cell_int(field("ref_slot")),
+                json_cell_int(field("generation"))
+            )
+        ]),
+        5 => observed.object(
+            json_cell_int(field("ref_slot")),
+            json_cell_int(field("generation")),
+            0,
+        ),
+        other => panic!("unexpected completion tag {other}"),
+    }
+}
+
+fn json_cell_int(value: &Value) -> usize {
+    match value {
+        Value::Int(n) => usize::try_from(*n).unwrap(),
+        Value::Float(n) if *n >= 0.0 && *n <= f64::from(u32::MAX) && n.fract() == 0.0 => {
+            *n as usize
+        }
+        other => panic!("non-integral backing metadata {other:?}"),
+    }
+}
+
+fn json_number_bits(value: &Value) -> String {
+    let Value::Float(n) = value else {
+        panic!("non-Float JS number payload {value:?}")
+    };
+    format!("{:016x}", n.to_bits())
+}
+
+struct JsonTree<'a>(&'a [Value]);
+
+impl JsonTree<'_> {
+    fn integer(&self, i: usize) -> usize {
+        json_cell_int(&self.0[i])
+    }
+
+    // Realm header 16; directory pages hold 64 seven-cell rows at raw+3.
+    // Rows bind the live slot/generation to its node's raw extent.
+    fn node(&self, slot: usize, generation: usize) -> usize {
+        assert!(slot < 4096);
+        let page = self.integer(16 + slot / 64);
+        assert!(page >= 80);
+        assert_eq!(self.integer(page + 1), 2, "directory raw class");
+        let row = page + 3 + 7 * (slot % 64);
+        assert_eq!(self.integer(row), 2, "active directory row");
+        assert_eq!(self.integer(row + 1), generation);
+        let raw = self.integer(row + 2);
+        assert!(raw >= 80);
+        assert_eq!(self.integer(raw + 1), 1, "node raw class");
+        let base = raw + 3;
+        assert_eq!(self.integer(base + 1), generation, "node generation");
+        base
+    }
+
+    fn units(&self, slot: usize, generation: usize) -> Vec<u16> {
+        let base = self.node(slot, generation);
+        assert_eq!(self.integer(base), 2, "String kind");
+        (base + 3..base + 3 + self.integer(base + 2))
+            .map(|i| u16::try_from(self.integer(i)).unwrap())
+            .collect()
+    }
+
+    fn payload(&self, tag: usize, offset: usize, depth: usize) -> serde_json::Value {
+        use serde_json::json;
+        match tag {
+            1 => json!(["null"]),
+            2 => {
+                let flag = self.integer(offset + 1);
+                assert!(flag <= 1);
+                json!(["boolean", flag == 1])
+            }
+            3 => json!(["number", json_number_bits(&self.0[offset])]),
+            4 => json!([
+                "string",
+                self.units(self.integer(offset + 2), self.integer(offset + 3))
+            ]),
+            5 => self.object(
+                self.integer(offset + 2),
+                self.integer(offset + 3),
+                depth + 1,
+            ),
+            other => panic!("invalid JSON payload tag {other}"),
+        }
+    }
+
+    fn object(&self, slot: usize, generation: usize, depth: usize) -> serde_json::Value {
+        use serde_json::json;
+        assert!(depth < 8, "bounded JSON fixture graph");
+        let base = self.node(slot, generation);
+        match self.integer(base) {
+            6 => {
+                let length = self.integer(base + 2);
+                assert_eq!(self.integer(base + 5), length + 1, "dense Array");
+                let items = (0..length)
+                    .map(|i| {
+                        let item = base + 6 + 5 * i;
+                        self.payload(self.integer(item), item + 1, depth)
+                    })
+                    .collect::<Vec<_>>();
+                json!(["array", items])
+            }
+            3 => {
+                let header = self.integer(base + 2);
+                assert_eq!(header % 8, 1, "plain extensible Object");
+                let items = (0..header / 8)
+                    .map(|i| {
+                        let row = base + 5 + 7 * i;
+                        let meta = self.integer(row + 2);
+                        assert_eq!(meta % 16, 7, "own data property");
+                        let key = self.units(self.integer(row), self.integer(row + 1));
+                        json!([key, self.payload(meta / 16, row + 3, depth)])
+                    })
+                    .collect::<Vec<_>>();
+                json!(["object", items])
+            }
+            other => panic!("unexpected JSON Object kind {other}"),
+        }
+    }
+}
+
+#[test]
+fn json_parse_skip_space_roles() {
+    for (label, source, expected) in SKIP_SPACE_ROLES {
+        let expected: serde_json::Value = serde_json::from_str(expected).unwrap();
+        let actual = json_observed_result(source);
+        assert_eq!(actual, expected, "{label}");
+        println!("skip-space role {label}: {actual}");
+    }
+}
+
+#[test]
+fn json_parse_skip_space_errors_recover() {
+    let expected = serde_json::json!([
+        "object",
+        [[
+            [114, 101, 97, 100, 121],
+            [
+                "array",
+                [["string", [111, 107]], ["number", "4000000000000000"]]
+            ]
+        ]]
+    ]);
+    for (label, source) in SKIP_SPACE_ERRORS {
+        let actual = json_observed_result(source);
+        assert_eq!(actual, expected, "{label}");
+        println!("skip-space error/recovery {label}: {actual}");
+    }
+}

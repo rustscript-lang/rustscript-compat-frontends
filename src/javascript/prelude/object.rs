@@ -11650,15 +11650,7 @@ fn append_json_parse(
                 )
             })
     };
-    let whitespace = |unit| {
-        or(
-            eq(var(unit), E::Float(32.0)),
-            and(
-                not(lt(var(unit), E::Float(9.0))),
-                lt(var(unit), E::Float(14.0)),
-            ),
-        )
-    };
+    let whitespace = json_space_unit;
 
     // Root the Error before any String reservation. Once a row is published,
     // the rooted Error traces both Strings and entries 3 and 4 can be reused.
@@ -11880,14 +11872,17 @@ fn append_json_parse(
         vec![],
         l,
     ));
-    let skip_space = |e: &Emit<'_, '_>, cursor| S::While {
-        condition: lt(var(cursor), var(length)),
-        body: vec![
-            assign(unit, read_unit(e, var(cursor)), l),
-            branch(not(whitespace(unit)), vec![S::Break { line: l }], vec![], l),
-            assign(cursor, add(var(cursor), int(1)), l),
-        ],
-        line: l,
+    let skip_space = |e: &Emit<'_, '_>, cursor| json_skip_space_loop(e, base, length, cursor, unit);
+    let skip_index =
+        json_skip_space_candidate(e.lower.json_used.get(), e.lower.helper_dispatch, ir);
+    e.lower.utf16_inits.json_skip_space = skip_index;
+    let skip_then_load = |e: &Emit<'_, '_>, cursor| match skip_index {
+        Some(target) => assign(
+            cursor,
+            call(target, vec![var(c), var(base), var(length), var(cursor)]),
+            l,
+        ),
+        None => skip_space(e, cursor),
     };
     let load_unit = |e: &Emit<'_, '_>, cursor| {
         assign(
@@ -12082,7 +12077,7 @@ fn append_json_parse(
                 )],
                 l,
             ),
-            skip_space(&e, item_end),
+            skip_then_load(&e, item_end),
             load_unit(&e, item_end),
             branch(
                 not(or(is_unit(b','), is_unit(b']'))),
@@ -12099,7 +12094,7 @@ fn append_json_parse(
             assign(index, add(var(index), int(1)), l),
             assign(item_start, add(var(item_end), int(1)), l),
             branch(is_unit(b']'), vec![stop.clone()], vec![], l),
-            skip_space(&e, item_start),
+            skip_then_load(&e, item_start),
             load_unit(&e, item_start),
         ]);
         // One loop covers the phase header, the item scan, and the epilogue.
@@ -12111,7 +12106,7 @@ fn append_json_parse(
             assign(item_done, E::Bool(false), l),
             assign(item_start, var(array_start), l),
             assign(index, int(0), l),
-            skip_space(&e, item_start),
+            skip_then_load(&e, item_start),
             load_unit(&e, item_start),
             branch(
                 is_unit(b']'),
@@ -12379,7 +12374,7 @@ fn append_json_parse(
         branch(var(inner_has_strings), restart_inner, vec![], l),
     ];
     let inner_element = vec![
-        skip_space(&e, next),
+        skip_then_load(&e, next),
         load_unit(&e, next),
         branch(
             not(or(is_unit(b','), is_unit(b']'))),
@@ -12541,7 +12536,7 @@ fn append_json_parse(
     let object_members = S::While {
         condition: E::Bool(true),
         body: vec![
-            skip_space(&e, cursor),
+            skip_then_load(&e, cursor),
             load_unit(&e, cursor),
             branch(
                 and(is_role(KEY), not(is_unit(b'"'))),
@@ -12607,7 +12602,7 @@ fn append_json_parse(
                 is_role(KEY),
                 vec![
                     assign(key_at, var(cursor), l),
-                    skip_space(&e, next),
+                    skip_then_load(&e, next),
                     load_unit(&e, next),
                     branch(not(is_unit(b':')), bad_separator.clone(), vec![], l),
                     assign(cursor, add(var(next), int(1)), l),
@@ -12621,7 +12616,7 @@ fn append_json_parse(
             branch(
                 is_role(VALUE),
                 vec![
-                    skip_space(&e, next),
+                    skip_then_load(&e, next),
                     load_unit(&e, next),
                     branch(
                         not(or(is_unit(b','), is_unit(b'}'))),
@@ -12670,7 +12665,7 @@ fn append_json_parse(
                 add(var(item_start), choose(var(object_element), int(1), int(0))),
                 l,
             ),
-            skip_space(&e, cursor),
+            skip_then_load(&e, cursor),
             load_unit(&e, cursor),
             branch(
                 and(var(object_element), is_unit(b'}')),
@@ -12885,11 +12880,11 @@ fn append_json_parse(
                     vec![],
                     l,
                 ),
-                skip_space(&e, key_end),
+                skip_then_load(&e, key_end),
                 load_unit(&e, key_end),
                 branch(not(is_unit(b':')), bad_separator.clone(), vec![], l),
                 assign(item_start, add(var(key_end), int(1)), l),
-                skip_space(&e, item_start),
+                skip_then_load(&e, item_start),
                 load_unit(&e, item_start),
                 branch(is_unit(b'['), array_member, scalar_member, l),
                 branch(
@@ -12898,7 +12893,7 @@ fn append_json_parse(
                     vec![],
                     l,
                 ),
-                skip_space(&e, item_end),
+                skip_then_load(&e, item_end),
                 load_unit(&e, item_end),
                 branch(
                     not(or(is_unit(b','), is_unit(b'}'))),
@@ -12938,7 +12933,7 @@ fn append_json_parse(
             ),
             assign(key_start, add(var(item_end), int(1)), l),
             branch(is_unit(b'}'), vec![stop.clone()], vec![], l),
-            skip_space(&e, key_start),
+            skip_then_load(&e, key_start),
             load_unit(&e, key_start),
         ],
         line: l,
@@ -12951,7 +12946,7 @@ fn append_json_parse(
             body: vec![
                 assign(key_start, add(var(start), int(1)), l),
                 assign(member, int(0), l),
-                skip_space(&e, key_start),
+                skip_then_load(&e, key_start),
                 load_unit(&e, key_start),
                 branch(
                     is_unit(b'}'),
@@ -13174,6 +13169,87 @@ pub(super) fn json_decode_candidate(
     }
     let index = dispatch?.checked_add(super::utf16_init::JSON_DECODE_OFFSET)?;
     json_slot_free(ir, index).then_some(index)
+}
+
+pub(super) const JSON_SKIP_SPACE: &str = "__compat_es5_json_skip_space";
+
+pub(super) fn json_skip_space_candidate(
+    json_used: bool,
+    dispatch: Option<u16>,
+    ir: &FrontendIr,
+) -> Option<u16> {
+    let decoder = json_decode_candidate(json_used, dispatch, ir)?;
+    let index = dispatch?.checked_add(super::utf16_init::JSON_SKIP_SPACE_OFFSET)?;
+    (index.checked_add(3) == Some(decoder)
+        && json_slot_free(ir, index)
+        && super::utf16_init::json_skip_space_above(ir, index))
+    .then_some(index)
+}
+
+fn json_space_unit(unit: u16) -> E {
+    or(
+        eq(var(unit), E::Float(32.0)),
+        and(
+            not(lt(var(unit), E::Float(9.0))),
+            lt(var(unit), E::Float(14.0)),
+        ),
+    )
+}
+
+fn json_skip_space_loop(e: &Emit<'_, '_>, base: u16, length: u16, cursor: u16, unit: u16) -> S {
+    let line = e.line;
+    S::While {
+        condition: lt(var(cursor), var(length)),
+        body: vec![
+            assign(
+                unit,
+                e.read(add(
+                    add(var(base), int(layout::STRING_HEADER_CELLS)),
+                    var(cursor),
+                )),
+                line,
+            ),
+            branch(
+                not(json_space_unit(unit)),
+                vec![S::Break { line }],
+                vec![],
+                line,
+            ),
+            assign(cursor, add(var(cursor), int(1)), line),
+        ],
+        line,
+    }
+}
+
+pub(crate) fn append_json_skip_space(
+    lower: &mut Lowerer<'_>,
+    ir: &mut FrontendIr,
+    carrier_schema: &T,
+    span: swc_common::Span,
+    index: u16,
+    decls: &mut Vec<S>,
+) -> Result<(), ParseError> {
+    let carrier = lower.slot(span)?;
+    let base = lower.slot(span)?;
+    let length = lower.slot(span)?;
+    let cursor = lower.slot(span)?;
+    let mut e = Emit::new(lower, span, carrier)?;
+    let unit = e.temp(T::Number, E::Float(0.0))?;
+    let line = e.line;
+    let scan = json_skip_space_loop(&e, base, length, cursor, unit);
+    declare(
+        ir,
+        decls,
+        JSON_SKIP_SPACE,
+        index,
+        vec![carrier, base, length, cursor],
+        vec![carrier_schema.clone(), T::Int, T::Int, T::Int],
+        T::Int,
+        e.finish(vec![scan]),
+        var(cursor),
+        line,
+    );
+    Ok(())
 }
 
 /// Share the quote writer only below the reserved decoder and above every

@@ -6519,3 +6519,634 @@ impl RenderMatcher {
             .ok_or_else(|| format!("{:?}: missing String producer", lane.0))
     }
 }
+
+// Existing parser and stringify layout, independent of the skip-space choice.
+fn json_skip_space_parent_layout(ir: &vm::FrontendIr) {
+    use vm::{Expr as E, Stmt as S, TypeSchema as T, ValueType as V};
+    let find = |name: &str| {
+        let mut declarations = ir.functions.iter().filter(|f| f.name == name);
+        let f = declarations
+            .next()
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert!(declarations.next().is_none(), "duplicate {name}");
+        assert_eq!(
+            ir.functions.iter().filter(|g| g.index == f.index).count(),
+            1,
+            "overlapping index for {name}"
+        );
+        f
+    };
+    let dispatch = find("__compat_es5_dispatch");
+    let parse = find("__compat_es5_json_parse");
+    let stringify = find("__compat_es5_json_stringify");
+    let carrier = T::Named("__CompatRefCarrier".into(), vec![]);
+    let value = T::Named("__CompatEs5Primitive".into(), vec![]);
+    let abi = |f: &vm::FunctionDecl, args: Vec<T>| {
+        assert_eq!(usize::from(f.arity), args.len(), "{}", f.name);
+        assert_eq!(
+            f.arg_schemas,
+            args.into_iter().map(Some).collect::<Vec<_>>(),
+            "{}",
+            f.name
+        );
+        assert!(!f.exported && f.type_params.is_empty(), "{}", f.name);
+        let body = &ir.function_impls[&f.index];
+        assert!(body.capture_copies.is_empty(), "{}", f.name);
+        assert_eq!(body.param_slots.len(), usize::from(f.arity));
+        assert_eq!(
+            body.param_slots
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            body.param_slots.len()
+        );
+    };
+    let write = function_index(ir, "__compat_ref_write");
+    let root_write = function_index(ir, "__compat_es5_root_write");
+    let dispatch_body = &ir.function_impls[&dispatch.index];
+    for (adapter, code) in [(parse, 272), (stringify, 271)] {
+        abi(
+            adapter,
+            vec![
+                carrier.clone(),
+                T::Int,
+                value.clone(),
+                T::Array(Box::new(value.clone())),
+            ],
+        );
+        let [c, op, receiver, args] = ir.function_impls[&adapter.index].param_slots[..] else {
+            panic!("adapter slots: {}", adapter.name);
+        };
+        let mut code_guards = 0;
+        walk_stmts(&dispatch_body.body_stmts, &mut |_| {}, &mut |stmt| {
+            if let S::IfElse {
+                condition: E::Eq(left, right),
+                then_branch,
+                ..
+            } = stmt
+                && matches!(right.as_ref(), E::Int(n) if *n == code)
+                && let [
+                    S::Assign {
+                        expr: E::Call(target, _, actual, _, _),
+                        ..
+                    },
+                ] = then_branch.as_slice()
+                && *target == adapter.index
+            {
+                let E::Var(op) = left.as_ref() else {
+                    panic!("dispatch code source")
+                };
+                assert!(
+                    matches!(actual.as_slice(), [E::Var(c), E::Var(k), E::Var(receiver), E::Var(args)]
+                    if k == op && [c, receiver, args].into_iter().all(|s| dispatch_body.param_slots.contains(s)))
+                );
+                let [dc, function, dr, da] = dispatch_body.param_slots[..] else {
+                    panic!("dispatch parameters")
+                };
+                assert_ne!(
+                    *op, function,
+                    "dispatch code must be decoded, not the function carrier"
+                );
+                assert!(
+                    matches!(actual.as_slice(), [E::Var(c), E::Var(k), E::Var(r), E::Var(a)]
+                    if (*c, *k, *r, *a) == (dc, *op, dr, da)),
+                    "dispatch argument order for {}",
+                    adapter.name
+                );
+                code_guards += 1;
+            }
+        });
+        assert_eq!(code_guards, 1, "dispatch route for {}", adapter.name);
+        assert_eq!(
+            caller_scan(ir)
+                .targets
+                .iter()
+                .filter(|&&i| i == adapter.index)
+                .count(),
+            1
+        );
+        let body = &ir.function_impls[&adapter.index];
+        assert!(body.body_stmts.iter().any(|s| matches!(s, S::Expr { expr: E::Call(a, _, es, _, _), .. }
+            if *a == vm::BuiltinFunction::Assert.call_index() && matches!(es.as_slice(), [E::Eq(l, r)]
+                if matches!((l.as_ref(), r.as_ref()), (E::Var(k), E::Int(n)) if *k == op && *n == code)))));
+        assert!(body.body_stmts.iter().any(|s| matches!(s, S::Assign { expr: E::Call(a, _, es, _, _), .. }
+            if *a == root_write && matches!(es.as_slice(), [E::Var(owner), _, E::Int(0), E::Var(subject)] if *owner == c && *subject == receiver))));
+        let mut arg_reads = 0;
+        walk_stmts(
+            &body.body_stmts,
+            &mut |e| {
+                if matches!(e, E::Call(a, _, es, _, _) if *a == vm::BuiltinFunction::Get.call_index()
+                && matches!(es.as_slice(), [E::Borrow(v), E::Int(0)] if matches!(v.as_ref(), E::Var(s) if *s == args)))
+                {
+                    arg_reads += 1;
+                }
+            },
+            &mut |_| {},
+        );
+        assert_eq!(arg_reads, 1, "first argument source for {}", adapter.name);
+    }
+
+    let render = find("__compat_es5_json_quote_render");
+    let decimal = find("__compat_es5_json_decimal_scan");
+    let decoder = find(JSON_DECODE);
+    let measure = find(QUOTE_MEASURE);
+    for (f, offset, caller, expected, schemas, result, ty) in [
+        (
+            render,
+            126,
+            stringify,
+            9,
+            vec![carrier.clone(), value.clone(), T::Int],
+            T::Int,
+            V::Int,
+        ),
+        (
+            decimal,
+            127,
+            parse,
+            4,
+            vec![carrier.clone(), T::Int, T::Int, T::Int, T::Number],
+            T::Int,
+            V::Int,
+        ),
+        (
+            decoder,
+            128,
+            parse,
+            3,
+            vec![
+                carrier.clone(),
+                value.clone(),
+                T::Int,
+                T::Int,
+                T::Int,
+                T::Bool,
+                T::Bool,
+            ],
+            T::Named(JSON_DECODE.into(), vec![]),
+            V::Map,
+        ),
+        (
+            measure,
+            129,
+            stringify,
+            9,
+            vec![carrier, value],
+            T::Int,
+            V::Int,
+        ),
+    ] {
+        assert_eq!(f.index, dispatch.index + offset);
+        abi(f, schemas);
+        assert_eq!(f.return_schema, Some(result));
+        assert_eq!(f.return_type, ty);
+        assert!(
+            !scan_region(&ir.stmts, None, write)
+                .targets
+                .contains(&f.index)
+        );
+        for (&region, body) in &ir.function_impls {
+            let mut count = 0;
+            let mut visit = |e: &E| {
+                if let E::Call(target, _, args, _, _) = e
+                    && *target == f.index
+                {
+                    assert_eq!(region, caller.index, "wrong caller for {}", f.name);
+                    assert_eq!(args.len(), usize::from(f.arity));
+                    assert!(matches!(args[0], E::Var(slot) if slot == body.param_slots[0]));
+                    count += 1;
+                }
+            };
+            walk_stmts(&body.body_stmts, &mut visit, &mut |_| {});
+            walk_expr(&body.body_expr, &mut visit, &mut |_| {});
+            assert_eq!(
+                count,
+                if region == caller.index { expected } else { 0 },
+                "{} in {region}",
+                f.name
+            );
+        }
+    }
+    let read = function_index(ir, "__compat_ref_read");
+    let sites = decimal_sites(ir, parse.index, decimal.index, read).unwrap();
+    assert_eq!(sites.len(), 4);
+    let body = &ir.function_impls[&parse.index];
+    let c = body.param_slots[0];
+    let mut parse_argument = None;
+    for stmt in &body.body_stmts {
+        if let S::Assign {
+            expr: E::Call(target, _, args, _, _),
+            ..
+        } = stmt
+            && *target == root_write
+            && let [E::Var(carrier), _, E::Int(1), E::Var(argument)] = args.as_slice()
+        {
+            assert_eq!(*carrier, c);
+            assert!(parse_argument.replace(*argument).is_none());
+        }
+    }
+    let parse_argument = parse_argument.expect("rooted parse argument");
+    let length = sites
+        .iter()
+        .find(|s| s.lane == DecimalLane::Top)
+        .unwrap()
+        .length;
+    let field_get = function_index(ir, "__compat_es5_node_publish");
+    let mut starts = Vec::new();
+    let mut tails = Vec::new();
+    walk_stmts(&body.body_stmts, &mut |_| {}, &mut |stmt| {
+        if let S::Let {
+            expr: E::Call(target, _, actual, _, _),
+            ..
+        } = stmt
+            && *target == decoder.index
+        {
+            let [
+                E::Var(owner),
+                E::Var(input),
+                E::Var(bound),
+                E::Var(start),
+                E::Var(state),
+                materialize,
+                E::Bool(tail),
+            ] = actual.as_slice()
+            else {
+                panic!("decoder operand positions: {actual:?}");
+            };
+            assert_eq!((*owner, *input, *bound), (c, parse_argument, length));
+            assert!([owner, input, bound, start].into_iter().all(|s| s != state));
+            assert!(if *tail {
+                matches!(materialize, E::Bool(true))
+            } else {
+                matches!(materialize, E::Or(..))
+            });
+            starts.push(*start);
+            tails.push(*tail);
+        }
+    });
+    tails.sort_unstable();
+    assert_eq!(tails, [false, false, true]);
+    assert_eq!(
+        starts
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        2
+    );
+    assert!(!helper_scan(ir, decoder.index).targets.contains(&field_get));
+    assert_quote_edges(ir, measure.index);
+    assert_quote_render_body(ir, render.index);
+    assert_quote_render_closure(ir);
+    let (_, edges) = quote_render_edges(ir, stringify.index, render.index).unwrap();
+    assert_eq!(edges.len(), 9);
+}
+
+#[test]
+fn json_parse_skip_space_parent_layout_control() {
+    json_skip_space_parent_layout(&lowered_ir("JSON.parse('1');"));
+}
+
+#[test]
+fn json_parse_skip_space_layout() {
+    let ir = lowered_ir("JSON.parse('1');");
+    json_skip_space_parent_layout(&ir);
+    let sites = skip_space_sites(&ir, true).expect("shared parser layout");
+    assert_eq!(sites.len(), 16);
+    for (i, expected) in [
+        "skip cursor source and destination",
+        "skip cursor source and destination",
+        "skip reload unit destination",
+        "skip reload EOF positive zero",
+        "skip carrier, base or length source",
+        "read-only carrier operation 1",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut mutant = ir.clone();
+        mutate_skip_space(&mut mutant, i);
+        assert_eq!(skip_space_sites(&mutant, true), Err(expected));
+        println!("skip-space negative control {i}: {expected}");
+    }
+    println!("skip-space boundaries: {sites:?}");
+}
+
+const SKIP_SPACE: &str = "__compat_es5_json_skip_space";
+
+// Match the parent loop and candidate call by the same surrounding IR path.
+// No temporary or cursor ordinal is hard-coded.
+fn skip_space_sites(ir: &vm::FrontendIr, shared: bool) -> Result<Vec<Vec<usize>>, &'static str> {
+    use vm::{Expr as E, Stmt as S, TypeSchema as T};
+    let parse = function_index(ir, "__compat_es5_json_parse");
+    let dispatch = function_index(ir, "__compat_es5_dispatch");
+    let read = function_index(ir, "__compat_ref_read");
+    let body = &ir.function_impls[&parse];
+    let carrier = body.param_slots[0];
+    let space = |expr: &E, unit| {
+        matches!(expr, E::Or(a,b) if decimal_test_unit(a,unit,32)
+            && matches!(b.as_ref(), E::And(a,b)
+                if matches!(a.as_ref(), E::Not(inner) if matches!(inner.as_ref(), E::Lt(x,y) if decimal_var(x)==Some(unit) && matches!(**y,E::Float(9.0))))
+                    && matches!(b.as_ref(), E::Lt(x,y) if decimal_var(x)==Some(unit) && matches!(**y,E::Float(14.0)))))
+    };
+    let increment = |expr: &E, cursor| matches!(expr,E::Add(a,b) if decimal_var(a)==Some(cursor) && matches!(**b,E::Int(1)));
+    let inline = |s: &S, owner| {
+        let S::While {
+            condition, body, ..
+        } = s
+        else {
+            return None;
+        };
+        let (cursor, length) = decimal_less_than(condition)?;
+        let [
+            S::Assign {
+                index: unit, expr, ..
+            },
+            S::IfElse {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            },
+            S::Assign {
+                index: dst,
+                expr: step,
+                ..
+            },
+        ] = body.as_slice()
+        else {
+            return None;
+        };
+        let (base, offset) = decimal_read_slots(expr, read, owner)?;
+        (*dst == cursor
+            && offset == cursor
+            && increment(step, cursor)
+            && matches!(condition,E::Not(x) if space(x,*unit))
+            && matches!(then_branch.as_slice(), [S::Break { .. }])
+            && else_branch.is_empty())
+        .then_some((base, length, cursor, *unit))
+    };
+    let filter = ir
+        .functions
+        .iter()
+        .filter(|f| f.name == SKIP_SPACE)
+        .collect::<Vec<_>>();
+    let target = if shared {
+        let [helper] = filter.as_slice() else {
+            return Err("unique skip-space declaration");
+        };
+        assert_eq!(helper.index, dispatch + 125);
+        assert_eq!(
+            ir.functions
+                .iter()
+                .filter(|f| f.index == helper.index)
+                .count(),
+            1
+        );
+        assert_eq!(
+            (helper.arity, helper.exported, helper.type_params.len()),
+            (4, false, 0)
+        );
+        assert_eq!(
+            helper.arg_schemas,
+            [
+                Some(T::Named("__CompatRefCarrier".into(), vec![])),
+                Some(T::Int),
+                Some(T::Int),
+                Some(T::Int)
+            ]
+        );
+        assert_eq!(helper.return_schema, Some(T::Int));
+        assert_eq!(helper.return_type, vm::ValueType::Int);
+        let h = &ir.function_impls[&helper.index];
+        assert!(h.capture_copies.is_empty());
+        let [c, b, len, pos] = h.param_slots[..] else {
+            panic!("parameter slots")
+        };
+        assert_eq!(
+            h.param_slots
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            4
+        );
+        let [
+            S::Let {
+                index: unit,
+                expr: E::Float(0.0),
+                ..
+            },
+            scan,
+        ] = h.body_stmts.as_slice()
+        else {
+            return Err("helper temporary and loop");
+        };
+        if inline(scan, c) != Some((b, len, pos, *unit)) || decimal_var(&h.body_expr) != Some(pos) {
+            return Err("helper bounded read and return");
+        }
+        let read_body = &ir.function_impls[&read];
+        if !matches!(&read_body.body_expr, E::Call(_,_,args,_,_) if matches!(args.as_slice(),[E::LocalCall(_,_,operands,_),E::Int(0)]
+            if matches!(operands.as_slice(),[E::Int(1), E::Var(addr), E::Int(0)] if *addr==read_body.param_slots[1])))
+        {
+            return Err("read-only carrier operation 1");
+        }
+        Some(helper.index)
+    } else {
+        assert!(filter.is_empty());
+        None
+    };
+    let (base, length, _, unit) = body
+        .body_stmts
+        .iter()
+        .flat_map(|s| {
+            let mut found = Vec::new();
+            walk_stmts(std::slice::from_ref(s), &mut |_| {}, &mut |s| {
+                if let Some(row) = inline(s, carrier) {
+                    found.push(row)
+                }
+            });
+            found
+        })
+        .next()
+        .expect("top leading whitespace loop");
+    let mut remaining = 0;
+    let mut trailing = 0;
+    let mut paths = Vec::new();
+    fn walk_paths(
+        stmts: &[S],
+        path: &mut Vec<usize>,
+        f: &mut impl FnMut(&[S], usize, &[usize]) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        for (i, s) in stmts.iter().enumerate() {
+            path.push(i);
+            f(stmts, i, path)?;
+            let mut visit = |k, x: &[S]| {
+                path.push(k);
+                let r = walk_paths(x, path, f);
+                path.pop();
+                r
+            };
+            match s {
+                S::While { body, .. } => visit(0, body)?,
+                S::IfElse {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    visit(1, then_branch)?;
+                    visit(2, else_branch)?;
+                }
+                _ => {}
+            }
+            path.pop();
+        }
+        Ok(())
+    }
+    walk_paths(&body.body_stmts, &mut Vec::new(), &mut |stmts, i, path| {
+        let cursor = match &stmts[i] {
+            S::Assign {
+                index,
+                expr: E::Call(t, _, args, _, _),
+                ..
+            } if Some(*t) == target => {
+                let [E::Var(c), E::Var(b), E::Var(n), E::Var(p)] = args.as_slice() else {
+                    return Err("skip ABI operands");
+                };
+                if *c != carrier || *b != base || *n != length {
+                    return Err("skip carrier, base or length source");
+                }
+                if *p != *index {
+                    return Err("skip cursor source and destination");
+                }
+                *p
+            }
+            s if let Some((b, n, p, u)) = inline(s, carrier) => {
+                assert_eq!((b, n, u), (base, length, unit));
+                if !matches!(stmts.get(i+1),Some(S::Assign {index,expr:E::IfElse { .. },..}) if *index==unit)
+                {
+                    remaining += 1;
+                    return Ok(());
+                }
+                if shared {
+                    return Err("selected skip remains inline");
+                }
+                p
+            }
+            S::While { body, .. } if matches!(body.first(),Some(S::Assign { expr,.. }) if matches!(decimal_read_index(expr,read,carrier),Some((b,E::Sub(_,off))) if b==base && matches!(**off,E::Int(1)))) =>
+            {
+                trailing += 1;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        let Some(S::Assign {
+            index,
+            expr:
+                E::IfElse {
+                    condition,
+                    then_expr,
+                    else_expr,
+                },
+            ..
+        }) = stmts.get(i + 1)
+        else {
+            return Err("skip adjacent unit reload");
+        };
+        if *index != unit {
+            return Err("skip reload unit destination");
+        }
+        if decimal_less_than(condition) != Some((cursor, length))
+            || decimal_read_slots(then_expr, read, carrier) != Some((base, cursor))
+        {
+            return Err("skip reload cursor and bound");
+        }
+        if !matches!(**else_expr,E::Float(n) if n.to_bits()==0) {
+            return Err("skip reload EOF positive zero");
+        }
+        paths.push(path.to_vec());
+        Ok(())
+    })?;
+    assert_eq!((paths.len(), remaining, trailing), (16, 6, 1));
+    if let Some(t) = target {
+        let count = |s: WriteScan| s.targets.iter().filter(|&&i| i == t).count();
+        assert_eq!(
+            count(scan_region(
+                &ir.stmts,
+                None,
+                function_index(ir, "__compat_ref_write")
+            )),
+            0
+        );
+        for &i in ir.function_impls.keys() {
+            assert_eq!(count(helper_scan(ir, i)), if i == parse { 16 } else { 0 });
+        }
+    }
+    Ok(paths)
+}
+
+fn mutate_skip_space(ir: &mut vm::FrontendIr, control: usize) {
+    use vm::{Expr as E, Stmt as S};
+    if control == 5 {
+        let read = function_index(ir, "__compat_ref_read");
+        let body = ir.function_impls.get_mut(&read).unwrap();
+        let E::Call(_, _, args, _, _) = &mut body.body_expr else {
+            panic!("read projection")
+        };
+        let E::LocalCall(_, _, args, _) = &mut args[0] else {
+            panic!("read dispatcher")
+        };
+        args[0] = E::Int(2);
+        return;
+    }
+    let target = function_index(ir, SKIP_SPACE);
+    let parse = function_index(ir, "__compat_es5_json_parse");
+    let body = ir.function_impls.get_mut(&parse).unwrap();
+    fn mutate(stmts: &mut [S], target: u16, control: usize) -> bool {
+        for i in 0..stmts.len() {
+            let (left, right) = stmts.split_at_mut(i + 1);
+            let s = &mut left[i];
+            if let S::Assign {
+                index,
+                expr: E::Call(t, _, args, _, _),
+                ..
+            } = s
+                && *t == target
+            {
+                match control {
+                    0 => args[3] = args[2].clone(),
+                    1 => *index = decimal_var(&args[1]).unwrap(),
+                    2 | 3 => {
+                        let S::Assign {
+                            index,
+                            expr: E::IfElse { else_expr, .. },
+                            ..
+                        } = &mut right[0]
+                        else {
+                            panic!("unit reload")
+                        };
+                        if control == 2 {
+                            *index = index.checked_add(1).unwrap();
+                        } else {
+                            **else_expr = E::Float(-0.0);
+                        }
+                    }
+                    4 => args[1] = args[2].clone(),
+                    _ => unreachable!(),
+                }
+                return true;
+            }
+            if match s {
+                S::While { body, .. } => mutate(body, target, control),
+                S::IfElse {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => mutate(then_branch, target, control) || mutate(else_branch, target, control),
+                _ => false,
+            } {
+                return true;
+            }
+        }
+        false
+    }
+    assert!(mutate(&mut body.body_stmts, target, control));
+}

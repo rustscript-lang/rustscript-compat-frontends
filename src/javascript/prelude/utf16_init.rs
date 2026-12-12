@@ -26,6 +26,7 @@ pub(super) const POOL_LIMIT: u16 = 64;
 pub(super) const JSON_DECODE_OFFSET: u16 = POOL_LIMIT + 64;
 pub(super) const JSON_DECIMAL_OFFSET: u16 = JSON_DECODE_OFFSET - 1;
 pub(super) const JSON_RENDER_OFFSET: u16 = JSON_DECIMAL_OFFSET - 1;
+pub(super) const JSON_SKIP_SPACE_OFFSET: u16 = JSON_RENDER_OFFSET - 1;
 pub(super) const JSON_MEASURE_OFFSET: u16 = JSON_DECODE_OFFSET + 1;
 
 /// The JSON helpers must leave room for the final boxed-undefined helper.
@@ -52,6 +53,8 @@ pub(crate) struct Utf16InitPool {
     carrier_schema: Option<TypeSchema>,
     /// First index passed to `arm`, kept after `next_index` advances.
     armed_first: Option<u16>,
+    /// Reserved by parse emission; declared after the pool, before render.
+    pub(crate) json_skip_space: Option<u16>,
     /// Reserved by stringify emission; declared after the pool, before decimal.
     pub(crate) json_render: Option<u16>,
     /// Reserved by parse emission; declared immediately before the decoder.
@@ -145,11 +148,13 @@ pub(crate) fn append_declarations(
     span: swc_common::Span,
 ) -> Result<(), ParseError> {
     // JSON reservations need this pass even when no initializer was interned.
+    let json_skip_space = lower.utf16_inits.json_skip_space.take();
     let json_render = lower.utf16_inits.json_render.take();
     let json_decimal = lower.utf16_inits.json_decimal.take();
     let json_decode = lower.utf16_inits.json_decode.take();
     let json_measure = lower.utf16_inits.json_measure.take();
     if lower.utf16_inits.helpers.is_empty()
+        && json_skip_space.is_none()
         && json_render.is_none()
         && json_decimal.is_none()
         && json_decode.is_none()
@@ -193,6 +198,17 @@ pub(crate) fn append_declarations(
             Expr::Var(param_base),
             line,
         );
+    }
+    if let Some(index) = json_skip_space {
+        validate_json_skip_space_pin(
+            lower.utf16_inits.armed_first,
+            lower.helper_dispatch,
+            json_decode,
+            index,
+            ir,
+        )
+        .map_err(|reason| lower.error(span, reason))?;
+        super::object::append_json_skip_space(lower, ir, &carrier_schema, span, index, &mut decls)?;
     }
     if let Some(index) = json_render {
         validate_json_render_pin(
@@ -255,6 +271,45 @@ pub(crate) fn append_declarations(
     let at = insert_at.min(statements.len());
     for (offset, decl) in decls.into_iter().enumerate() {
         statements.insert(at + offset, decl);
+    }
+    Ok(())
+}
+
+pub(super) fn json_skip_space_above(ir: &FrontendIr, index: u16) -> bool {
+    ir.functions.iter().all(|f| f.index < index)
+        && ir.function_impls.keys().all(|&i| i < index)
+        && ir.function_sources.keys().all(|&i| i < index)
+}
+
+fn validate_json_skip_space_pin(
+    armed_first: Option<u16>,
+    dispatch: Option<u16>,
+    decoder_reserved: Option<u16>,
+    index: u16,
+    ir: &FrontendIr,
+) -> Result<(), &'static str> {
+    let origin = armed_first.ok_or("json skip-space reserved before the utf16 pool was armed")?;
+    let predecessor = origin
+        .checked_sub(1)
+        .ok_or("utf16 pool origin has no dispatch predecessor")?;
+    if Some(predecessor) != dispatch {
+        return Err("json skip-space dispatch differs from the armed utf16 pool predecessor");
+    }
+    let pool_end = origin.checked_add(POOL_LIMIT - 1);
+    if predecessor.checked_add(JSON_SKIP_SPACE_OFFSET) != Some(index)
+        || !pool_end.is_some_and(|end| index > end)
+    {
+        return Err("json skip-space index is not the reserved offset above the utf16 pool");
+    }
+    if !has_guest_successor(index) {
+        return Err("json skip-space and its successor must fit below the builtin floor");
+    }
+    match decoder_reserved {
+        Some(decoder) if index.checked_add(3) == Some(decoder) && has_guest_successor(decoder) => {}
+        _ => return Err("json skip-space is missing its decoder reservation"),
+    }
+    if !json_skip_space_above(ir, index) {
+        return Err("json skip-space index is not above every function declared before it");
     }
     Ok(())
 }
@@ -1365,6 +1420,216 @@ pub(super) mod tests {
                 };
                 assert_eq!(
                     validate_json_decimal_pin(origin, dispatch, decoder, index, &ir),
+                    expected
+                );
+            }
+        }
+    }
+    #[test]
+    fn json_skip_space_reservation_keeps_existing_json_layout() {
+        use super::super::object::{
+            JSON_DECIMAL_SCAN, JSON_DECODE, JSON_QUOTE_MEASURE, JSON_QUOTE_RENDER, JSON_SKIP_SPACE,
+            json_skip_space_candidate as candidate,
+        };
+        let empty = vm::compiler::ir::LocalIrBuilder::new().finish(Vec::new());
+        for (dispatch, expected) in [
+            (Some(0xFF09), Some(0xFF86)),
+            (Some(0xFF0A), Some(0xFF87)),
+            (Some(0xFF0B), None),
+            (Some(0xFF7F), None),
+            (Some(u16::MAX), None),
+            (None, None),
+        ] {
+            assert_eq!(candidate(true, dispatch, &empty), expected);
+            assert_eq!(candidate(false, dispatch, &empty), None);
+        }
+        let find = |ir: &FrontendIr, name: &str| {
+            ir.functions
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| f.index)
+        };
+        let ir = json_ir();
+        let d = find(&ir, "__compat_es5_dispatch").unwrap();
+        let template = ir.functions.iter().find(|f| f.index == d).unwrap();
+        for table in 0..3 {
+            for offset in [64, 124, 125, 126, 127, 128, 129, 130] {
+                let mut occupied = empty.clone();
+                add_occupancy(&mut occupied, table, d + offset, template, &ir);
+                assert_eq!(
+                    candidate(true, Some(d), &occupied),
+                    (offset < 125).then_some(d + 125)
+                );
+            }
+        }
+        let parse = "__compat_es5_json_parse";
+        let shape = json_emission_shape(&ir, parse, d + 125);
+        assert_eq!(shape.1, 16);
+        let names = [
+            JSON_SKIP_SPACE,
+            JSON_QUOTE_RENDER,
+            JSON_DECIMAL_SCAN,
+            JSON_DECODE,
+            JSON_QUOTE_MEASURE,
+        ];
+        for forced in [None, Some(125), Some(126), Some(127), Some(128), Some(129)] {
+            let got = JSON_TEST_OCCUPANCY
+                .with(|cell| with_override(cell, None, forced.map(|o| d + o), json_ir));
+            for (offset, name) in (125..=129).zip(names) {
+                let active = forced != Some(128) && forced != Some(offset);
+                assert_eq!(find(&got, name), active.then_some(d + offset));
+                if active {
+                    assert!(got.function_impls.contains_key(&(d + offset)));
+                }
+            }
+            let undef = find(&got, "__compat_es5_undefined").expect("boxed Undefined helper");
+            assert_eq!(got.functions.iter().map(|f| f.index).max(), Some(undef));
+            match forced {
+                Some(128) => assert!(undef < d + 125),
+                Some(129) => assert_eq!(undef, d + 129),
+                _ => assert_eq!(undef, d + 130),
+            }
+            let calls = json_emission_shape(&got, parse, d + 125);
+            assert_eq!(
+                calls.1,
+                if matches!(forced, Some(125 | 128)) {
+                    0
+                } else {
+                    16
+                }
+            );
+            if forced == Some(125) {
+                assert_eq!(calls.0, shape.0 + 16);
+                if let Some(path) = std::env::var_os("COMPAT_JSON_SKIP_FALLBACK_BINDING_OUT") {
+                    use std::io::Write;
+                    std::fs::File::create_new(path)
+                        .and_then(|mut f| f.write_all(binding(&got).as_bytes()))
+                        .unwrap();
+                }
+            }
+        }
+        let no_pool = DISABLE_TEST_POOL.with(|cell| with_override(cell, false, true, json_ir));
+        assert_eq!(find(&no_pool, JSON_SKIP_SPACE), Some(d + 125));
+        assert!(
+            !no_pool
+                .functions
+                .iter()
+                .any(|f| f.name.starts_with(NAME_PREFIX))
+        );
+        let lower = |source: &str| {
+            let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
+            let context = vm::SourceFrontendContext {
+                source_id: 0,
+                original_path: None,
+                phase: vm::ParsePhase::Standalone,
+                host_api_catalog: Some(&catalog),
+                imports: &[],
+            };
+            vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, source, &context).unwrap()
+        };
+        let adapters = "function f(x){return String(x);} f(1); String.fromCharCode(65); (2).toString(16); new Array(1);";
+        assert_eq!(find(&lower(adapters), JSON_SKIP_SPACE), None);
+        let src = format!("{adapters} JSON;");
+        let initial = lower(&src)
+            .functions
+            .iter()
+            .filter(|f| f.name.starts_with(NAME_PREFIX))
+            .count();
+        for count in [1_u16, 63, 64, 65] {
+            let mut source = src.clone();
+            for i in 0..count {
+                source.push_str(&format!("var s{i}='abc\\u{:04x}';", 0x300 + i));
+            }
+            let found = lower(&source);
+            let d = find(&found, "__compat_es5_dispatch").unwrap();
+            assert_eq!(find(&found, JSON_SKIP_SPACE), Some(d + 125));
+            for (offset, name) in (65..=69).zip([
+                "__compat_es5_string_repeat",
+                "__compat_es5_string_from_code",
+                "__compat_es5_string_call",
+                "__compat_es5_number_proto_to_string",
+                "__compat_es5_array_constructor",
+            ]) {
+                assert_eq!(find(&found, name), Some(d + offset));
+            }
+            assert_eq!(
+                found
+                    .functions
+                    .iter()
+                    .filter(|f| f.name.starts_with(NAME_PREFIX))
+                    .map(|f| f.index)
+                    .collect::<Vec<_>>(),
+                (1..=(initial + usize::from(count)).min(64) as u16)
+                    .map(|i| d + i)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn json_skip_space_pin_rejects_inconsistent_reservation() {
+        let empty = vm::compiler::ir::LocalIrBuilder::new().finish(Vec::new());
+        let (origin, dispatch, decoder, index) = (Some(101), Some(100), Some(228), 225);
+        let check = |o, d, r, i| validate_json_skip_space_pin(o, d, r, i, &empty);
+        assert_eq!(check(origin, dispatch, decoder, index), Ok(()));
+        assert_eq!(
+            check(None, dispatch, decoder, index),
+            Err("json skip-space reserved before the utf16 pool was armed")
+        );
+        assert_eq!(
+            check(Some(0), dispatch, decoder, index),
+            Err("utf16 pool origin has no dispatch predecessor")
+        );
+        assert_eq!(
+            check(origin, Some(99), decoder, index),
+            Err("json skip-space dispatch differs from the armed utf16 pool predecessor")
+        );
+        for bad_index in [164, 224, 226] {
+            assert_eq!(
+                check(origin, dispatch, decoder, bad_index),
+                Err("json skip-space index is not the reserved offset above the utf16 pool")
+            );
+        }
+        for bad in [None, Some(227), Some(229)] {
+            assert_eq!(
+                check(origin, dispatch, bad, index),
+                Err("json skip-space is missing its decoder reservation")
+            );
+        }
+        assert_eq!(
+            check(Some(0xFF0B), Some(0xFF0A), Some(0xFF8A), 0xFF87),
+            Ok(())
+        );
+        assert_eq!(
+            check(Some(0xFF0C), Some(0xFF0B), Some(0xFF8B), 0xFF88),
+            Err("json skip-space is missing its decoder reservation")
+        );
+        assert_eq!(
+            check(Some(0xFF0F), Some(0xFF0E), Some(0xFF8E), 0xFF8B),
+            Err("json skip-space and its successor must fit below the builtin floor")
+        );
+        assert_eq!(
+            check(Some(u16::MAX), Some(u16::MAX - 1), None, index),
+            Err("json skip-space index is not the reserved offset above the utf16 pool")
+        );
+        let ir = json_ir();
+        let template = &ir.functions[0];
+        for table in 0..3 {
+            for (occupied, expected) in [
+                (index - 1, Ok(())),
+                (
+                    index,
+                    Err("json skip-space index is not above every function declared before it"),
+                ),
+                (
+                    index + 1,
+                    Err("json skip-space index is not above every function declared before it"),
+                ),
+            ] {
+                let mut probe = empty.clone();
+                add_occupancy(&mut probe, table, occupied, template, &ir);
+                assert_eq!(
+                    validate_json_skip_space_pin(origin, dispatch, decoder, index, &probe),
                     expected
                 );
             }
