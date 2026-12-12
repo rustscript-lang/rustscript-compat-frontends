@@ -7390,8 +7390,10 @@ mod fixed_module_support {
             .join(name)
     }
     pub(super) fn bundle(main: &str) -> SealedBundle {
-        compile_bundle(read_and_seal_bundle(&path(main), NAME, &path("module.lua")).unwrap())
-            .unwrap()
+        bundle_files(main, "module.lua")
+    }
+    pub(super) fn bundle_files(main: &str, module: &str) -> SealedBundle {
+        compile_bundle(read_and_seal_bundle(&path(main), NAME, &path(module)).unwrap()).unwrap()
     }
     pub(super) fn stepper(bundle: SealedBundle) -> FixedModuleRun {
         let mut run = FixedModuleRun::prepare(bundle).unwrap();
@@ -7557,20 +7559,61 @@ fn strict_fixed_module_owner_survives_alias_scope_collection() {
 #[cfg(target_os = "linux")]
 #[test]
 fn strict_fixed_module_negative_write_keeps_original_cache_object() {
+    observe_fixed_module_collections("after-negative-write-and-collect.lua", "module.lua");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_omitted_collect_keeps_original_cache_object() {
+    observe_fixed_module_collections("after-negative-write-and-default-collect.lua", "module.lua");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_fixed_module_nil_collect_keeps_original_cache_object() {
+    observe_fixed_module_collections(
+        "after-negative-write-and-collect.lua",
+        "module-collect-nil.lua",
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn observe_fixed_module_collections(main: &str, module: &str) {
     use crate::heap::{GuestClass, LuaHeap, LuaTableResource};
     use fixed_module_support::*;
     use std::sync::Arc;
     use vm::{ResourceHandle, Value};
 
-    let bundle = bundle("after-negative-write-and-collect.lua");
+    let bundle = bundle_files(main, module);
     let [cold, hot] = bundle.request_sites();
     let [collect, child_collect] = ips(&bundle, "lua_internal::collect")[..] else {
         panic!("expected one full collection in each source file");
     };
     assert!(child_collect > bundle.program().script_functions[0].entry_ip as usize);
     let mut run = stepper(bundle);
+    to(&mut run, cold.begin, 0);
+    assert_eq!(run.probe_vm().stack(), &[Value::Bool(true)]);
     to(&mut run, child_collect, 1);
-    let before_load = crate::heap::stats(&mut run.probe_vm().host_context()).unwrap();
+    let vm = run.probe_vm();
+    let [Value::Array(packet)] = vm.stack() else {
+        panic!("expected the child collection root packet");
+    };
+    let [value @ Value::Array(carrier)] = packet.as_slice() else {
+        panic!("expected just the module table in the child collection packet");
+    };
+    let original = Arc::downgrade(carrier);
+    let value = value.clone();
+    let GuestClass::Table(original_table) = class(vm, &value) else {
+        panic!("child collection must root an issued table");
+    };
+    drop(value);
+    assert!(
+        root(vm).is_none(),
+        "cache must be empty before the first commit"
+    );
+    let before_child = crate::heap::stats(&mut vm.host_context())
+        .unwrap()
+        .collections;
     to(&mut run, cold.commit, 0);
     let vm = run.probe_vm();
     let [Value::Array(issued)] = vm.stack() else {
@@ -7578,10 +7621,14 @@ fn strict_fixed_module_negative_write_keeps_original_cache_object() {
     };
     // An observer Weak does not keep the issued carrier alive.
     let issued = Arc::downgrade(issued);
+    assert!(original.ptr_eq(&issued));
     let table = root(vm).unwrap();
+    assert_eq!(table, original_table);
     let token = {
-        let host = vm.host_context();
+        let mut host = vm.host_context();
+        assert!(!crate::heap::saved_sweep_tail(&mut host).unwrap());
         let heap = host.scope_state::<LuaHeap>().unwrap();
+        assert_eq!(heap.stats().collections, before_child + 1);
         ResourceHandle::from_raw(heap.published_token(table).unwrap()).unwrap()
     };
 
@@ -7594,14 +7641,15 @@ fn strict_fixed_module_negative_write_keeps_original_cache_object() {
     let host = vm.host_context();
     let heap = host.scope_state::<LuaHeap>().unwrap();
     let before = heap.stats();
-    assert_eq!(before.collections, before_load.collections + 1);
+    assert_eq!(before.collections, before_child + 1);
     assert_eq!(heap.number_value(table, 1.0).unwrap(), Value::Float(-73.5));
 
     to(&mut run, hot.begin, 0);
     let vm = run.probe_vm();
     assert_eq!(vm.stack(), &[Value::Bool(false)], "second request must hit");
     assert_eq!(root(vm), Some(table));
-    let host = vm.host_context();
+    let mut host = vm.host_context();
+    assert!(!crate::heap::saved_sweep_tail(&mut host).unwrap());
     let heap = host.scope_state::<LuaHeap>().unwrap();
     assert_eq!(heap.stats().collections, before.collections + 1);
     assert_eq!(heap.stats().live_roots, 1);
@@ -7629,6 +7677,10 @@ fn strict_fixed_module_negative_write_keeps_original_cache_object() {
     assert_eq!(
         (after.collections, after.live_nodes),
         (before.collections + 1, 1)
+    );
+    println!(
+        "{main} / {module}: collections {before_child} -> {} -> {}; cold load and cache hit share {table:?}",
+        before.collections, after.collections
     );
     run.close().unwrap();
 }

@@ -390,3 +390,11 @@ LuaJIT comparison explicitly registered the supplied module under that
 literal name and observed `-73.5`, two requests, one load, and the same table
 returned on both requests. The ordinary Strict entry does not expose this
 registration or general `require`.
+
+In the fixed two-file runner, the module's required collection before returning
+its table and the caller's optional collection after the first request alias
+leaves scope accept direct `collectgarbage()` and `collectgarbage(nil)` in
+addition to `collectgarbage('collect')`. The default spellings require the
+unshadowed builtin in the implicit environment. All three spellings use the
+same full collector and preserve the original cached table. No new collection
+positions or other option forms are admitted by this change.

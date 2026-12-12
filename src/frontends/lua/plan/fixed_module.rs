@@ -140,7 +140,7 @@ impl Source {
             .find(|u| u.span == *span && u.function_id == 0)?
             .binding
     }
-    fn direct_literal<'a>(&self, expr: &'a Expr, spelling: &str) -> Option<(Span, &'a [u8])> {
+    fn direct_call<'a>(&self, expr: &'a Expr, spelling: &str) -> Option<(Span, &'a [Expr])> {
         let Expr::SuffixChain { base, steps, .. } = expr else {
             return None;
         };
@@ -166,14 +166,29 @@ impl Source {
         else {
             return None;
         };
-        let [Expr::String { span, bytes }] = args.exprs.as_slice() else {
+        Some((*span, args.exprs.as_slice()))
+    }
+    fn direct_literal<'a>(&self, expr: &'a Expr, spelling: &str) -> Option<(Span, &'a [u8])> {
+        let (_, args) = self.direct_call(expr, spelling)?;
+        let [Expr::String { span, bytes }] = args else {
             return None;
         };
         Some((*span, bytes))
     }
     fn collect(&self, expr: &Expr) -> bool {
-        self.direct_literal(expr, "collectgarbage")
-            .is_some_and(|(_, bytes)| bytes == b"collect")
+        let Some((callee, args)) = self.direct_call(expr, "collectgarbage") else {
+            return false;
+        };
+        match args {
+            [Expr::String { bytes, .. }] => bytes == b"collect",
+            [] | [Expr::Nil { .. }] => !self.resolution.bindings.iter().any(|binding| {
+                binding.name == b"_ENV"
+                    && binding.function_id == 0
+                    && binding.visible_from <= callee.start
+                    && callee.start < binding.visible_to
+            }),
+            _ => false,
+        }
     }
 }
 
