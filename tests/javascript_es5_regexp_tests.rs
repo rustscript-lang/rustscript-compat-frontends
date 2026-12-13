@@ -569,6 +569,165 @@ abruptJunk;
 }
 
 #[test]
+fn fixed_micro_regexp_shared_global_lastindex_string_signed_radix() {
+    // The fixed Micro `lastIndex` setter accepts an optional sign before the
+    // `0x`/`0b`/`0o` forms (either prefix case) and trims only ASCII
+    // whitespace around the whole token. The private whole-token mode inherits
+    // that domain; `Number`/`parseInt`/`parseFloat` keep theirs.
+    shared(
+        r#"
+var r = /a/g;
+var signedHexNeg = (r.lastIndex = "-0x10", r.lastIndex === -16);
+signedHexNeg;
+var signedHexPos = (r.lastIndex = "+0x10", r.lastIndex === 16);
+signedHexPos;
+var signedBinaryNeg = (r.lastIndex = "-0b11", r.lastIndex === -3);
+signedBinaryNeg;
+var signedOctalPos = (r.lastIndex = "+0o17", r.lastIndex === 15);
+signedOctalPos;
+var signedUpperBinary = (r.lastIndex = "-0B11", r.lastIndex === -3);
+signedUpperBinary;
+var signedUpperOctal = (r.lastIndex = "-0O17", r.lastIndex === -15);
+signedUpperOctal;
+var signedTabTrim = (r.lastIndex = "\u00090B11\u000a", r.lastIndex === 3);
+signedTabTrim;
+"#,
+        &[
+            ("signedHexNeg", true),
+            ("signedHexPos", true),
+            ("signedBinaryNeg", true),
+            ("signedOctalPos", true),
+            ("signedUpperBinary", true),
+            ("signedUpperOctal", true),
+            ("signedTabTrim", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_global_lastindex_string_micro_whitespace() {
+    // The pinned reference trims only 0x09-0x0d and 0x20 on both sides of the
+    // lastIndex String token. Zs characters and U+FEFF are residual units and
+    // therefore make the whole conversion NaN, which the setter stores as 0.
+    shared(
+        r#"
+var r = /a/g;
+var plainAsciiTrim = (r.lastIndex = "\u0009 2 \u000a", r.lastIndex === 2);
+plainAsciiTrim;
+var nbspPrefix = (r.lastIndex = "\u00a02", r.lastIndex === 0);
+nbspPrefix;
+var bomPrefix = (r.lastIndex = "\ufeff2", r.lastIndex === 0);
+bomPrefix;
+var emSpacePrefix = (r.lastIndex = "\u20032", r.lastIndex === 0);
+emSpacePrefix;
+var ideographicPrefix = (r.lastIndex = "\u30002", r.lastIndex === 0);
+ideographicPrefix;
+var nbspSuffix = (r.lastIndex = "2\u00a0", r.lastIndex === 0);
+nbspSuffix;
+var nbspBoth = (r.lastIndex = "\u00a02\u00a0", r.lastIndex === 0);
+nbspBoth;
+"#,
+        &[
+            ("plainAsciiTrim", true),
+            ("nbspPrefix", true),
+            ("bomPrefix", true),
+            ("emSpacePrefix", true),
+            ("ideographicPrefix", true),
+            ("nbspSuffix", true),
+            ("nbspBoth", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_global_lastindex_string_invalid_forms() {
+    // Empty digit spans, sign-only tokens, a second sign, trailing units and
+    // the negative-zero token all stay whole-token failures. `"-0"` stores a
+    // positive zero in the fixed reference and in the private mode.
+    shared(
+        r#"
+var r = /a/g;
+var emptyBinaryPrefix = (r.lastIndex = "0b", r.lastIndex === 0);
+emptyBinaryPrefix;
+var emptyOctalPrefix = (r.lastIndex = "0o", r.lastIndex === 0);
+emptyOctalPrefix;
+var signedEmptyBinary = (r.lastIndex = "-0b", r.lastIndex === 0);
+signedEmptyBinary;
+var signedEmptyOctal = (r.lastIndex = "+0o", r.lastIndex === 0);
+signedEmptyOctal;
+var signPlusOnly = (r.lastIndex = "+", r.lastIndex === 0);
+signPlusOnly;
+var signMinusOnly = (r.lastIndex = "-", r.lastIndex === 0);
+signMinusOnly;
+var doubleSignPM = (r.lastIndex = "+-0b11", r.lastIndex === 0);
+doubleSignPM;
+var doubleSignMP = (r.lastIndex = "-+0b11", r.lastIndex === 0);
+doubleSignMP;
+var negativeZeroString = (r.lastIndex = "-0", r.lastIndex === 0 && 1 / r.lastIndex === 1 / 0);
+negativeZeroString;
+var signedBinaryTail = (r.lastIndex = "-0b11x", r.lastIndex === 0);
+signedBinaryTail;
+"#,
+        &[
+            ("emptyBinaryPrefix", true),
+            ("emptyOctalPrefix", true),
+            ("signedEmptyBinary", true),
+            ("signedEmptyOctal", true),
+            ("signPlusOnly", true),
+            ("signMinusOnly", true),
+            ("doubleSignPM", true),
+            ("doubleSignMP", true),
+            ("negativeZeroString", true),
+            ("signedBinaryTail", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_global_lastindex_string_long_radix() {
+    // Literals and values from reference-observations-03. Every row is past
+    // the i64 coefficient boundary and must round once to binary64 (ties-even)
+    // before ToInt32: no i64 overflow, no saturation, no per-digit float drift.
+    shared(
+        r#"
+var r = /a/g;
+var b65RoundCarry = (r.lastIndex = "0b11111111111111111111111111111111111111111111111111111111111111111", r.lastIndex === 0);
+b65RoundCarry;
+var b70LowBits = (r.lastIndex = "0b1000000000000000000000000000000000000011111111111111100000000000000000", r.lastIndex === -131072);
+b70LowBits;
+var b68LowBits = (r.lastIndex = "0b10000000000000000000000000000000000000001001000110100000000000000000", r.lastIndex === 152698880);
+b68LowBits;
+var octalSame65 = (r.lastIndex = "0o3777777777777777777777", r.lastIndex === 0);
+octalSame65;
+var octalSame70 = (r.lastIndex = "0o100000000000037777400000", r.lastIndex === -131072);
+octalSame70;
+var octalSame68 = (r.lastIndex = "0o20000000000001106400000", r.lastIndex === 152698880);
+octalSame68;
+var octal65Plus = (r.lastIndex = "0o4000000000000000221505", r.lastIndex === 73728);
+octal65Plus;
+var octal70Plus = (r.lastIndex = "0o200000000000037777400000", r.lastIndex === 0);
+octal70Plus;
+var octal63Plus = (r.lastIndex = "0o1000000000000000000001", r.lastIndex === 0);
+octal63Plus;
+var signedOctal65 = (r.lastIndex = "-0o4000000000000000221505", r.lastIndex === -73728);
+signedOctal65;
+"#,
+        &[
+            ("b65RoundCarry", true),
+            ("b70LowBits", true),
+            ("b68LowBits", true),
+            ("octalSame65", true),
+            ("octalSame70", true),
+            ("octalSame68", true),
+            ("octal65Plus", true),
+            ("octal70Plus", true),
+            ("octal63Plus", true),
+            ("signedOctal65", true),
+        ],
+    );
+}
+
+#[test]
 fn fixed_micro_regexp_shared_global_setter_order_and_identity() {
     shared(
         r#"
@@ -761,26 +920,16 @@ stateCarried;
 
 #[test]
 fn fixed_micro_regexp_difference_global_lastindex_string_scope() {
-    // The pinned reference also admits a sign in front of `0b`/`0o` and gives
-    // `Number("0b11")` the literal value. Both stay outside this frontend's
-    // admitted domain: the private setter mode is unsigned, and `Number`
-    // keeps its existing mode-0 String domain. These differences are pinned,
-    // not repaired by widening a global scanner.
+    // Signed radix tokens moved to the shared `lastIndex` group once the
+    // private mode 3 followed the pinned reference. The remaining pinned
+    // difference is `Number("0b11")`: mode 0 keeps its existing String domain,
+    // while the fixed reference ToNumber accepts the binary literal.
     differences(
         r#"
-var r = /a/g;
-var signedBinaryString = (r.lastIndex = "+0b11", r.lastIndex === 3);
-signedBinaryString;
-var signedOctalString = (r.lastIndex = "-0o17", r.lastIndex === -15);
-signedOctalString;
 var numberStringBinary = Number("0b11") === 3;
 numberStringBinary;
 "#,
-        &[
-            ("signedBinaryString", true, false),
-            ("signedOctalString", true, false),
-            ("numberStringBinary", true, false),
-        ],
+        &[("numberStringBinary", true, false)],
     );
 }
 

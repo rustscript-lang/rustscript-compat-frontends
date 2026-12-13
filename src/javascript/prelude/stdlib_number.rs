@@ -1,4 +1,5 @@
 //! Guest UTF16 numeric-prefix scanner. Unicode 3.0 Zs plus ES5 explicit whitespace.
+//! The private whole-token mode 3 trims only ASCII 0x09-0x0d and 0x20.
 use super::*;
 fn f(n: f64) -> E {
     E::Float(n)
@@ -20,6 +21,18 @@ fn i64_coeff_accepts(coeff: u16, digit: E, identity: u16) -> E {
         div(sub(int(i64::MAX), digit), int(10)),
         call(identity, vec![var(coeff)]),
     ))
+}
+/// Fixed Micro's whole-token String mode trims only 0x09-0x0d and 0x20. The
+/// ES5 Unicode table above stays for modes 0/1/2; this predicate is never a
+/// runtime helper and carries no allocation.
+fn ascii_space(c: E) -> E {
+    or(
+        and(
+            not(lt(c.clone(), int(9))),
+            not(lt(int(13), c.clone())),
+        ),
+        eq(c, int(32)),
+    )
 }
 fn digit(c: E) -> E {
     choose(
@@ -240,6 +253,16 @@ pub(super) fn append(
     let out = e.temp(T::Float, nan())?;
     let inf = e.boolean()?;
     let read = |p: E| e.decoded(add(add(call(identity, vec![var(base)]), int(3)), p));
+    // Mode 3 is the private global `lastIndex` whole-token mode. It follows the
+    // fixed Micro reader, which trims only ASCII 0x09-0x0d and 0x20 on both
+    // sides; modes 0/1/2 keep the ES5 Unicode table.
+    let space = |u: E| {
+        choose(
+            eq(call(identity, vec![var(mode)]), int(3)),
+            ascii_space(u.clone()),
+            ws(u),
+        )
+    };
     let mut body = vec![
         assign(coeff, int(0), l),
         assign(coeff_ok, E::Bool(true), l),
@@ -267,7 +290,7 @@ pub(super) fn append(
         S::While {
             condition: and(
                 lt(call(identity, vec![var(p)]), call(identity, vec![var(len)])),
-                ws(read(call(identity, vec![var(p)]))),
+                space(read(call(identity, vec![var(p)]))),
             ),
             body: vec![assign(p, add(call(identity, vec![var(p)]), int(1)), l)],
             line: l,
@@ -350,7 +373,8 @@ pub(super) fn append(
     );
     // Binary and octal prefixes exist only for the private whole-token mode 3
     // used by the global `lastIndex` setter. The prefix unit case folds here
-    // (`b`/`B`, then `o`/`O`), and no sign is accepted in front of them.
+    // (`b`/`B`, then `o`/`O`); the sign, if present, was already consumed, so
+    // the reader looks at the units after it exactly like the fixed reference.
     let prefix_binary = and(
         lt(
             add(call(identity, vec![var(p)]), int(1)),
@@ -408,21 +432,21 @@ pub(super) fn append(
             ),
         ],
         vec![
+            // The fixed reference parses the sign before the radix prefix, so
+            // signed `0x`/`0b`/`0o` tokens belong to the private mode 3. Mode 0
+            // keeps rejecting a sign in front of `0x` and stays decimal there.
             assign(
                 prefixed,
-                and(
-                    or(
+                or(
+                    and(
                         eq(call(identity, vec![var(mode)]), int(0)),
-                        eq(call(identity, vec![var(mode)]), int(3)),
+                        and(not(var(signed)), prefix.clone()),
                     ),
                     and(
-                        not(var(signed)),
+                        eq(call(identity, vec![var(mode)]), int(3)),
                         or(
-                            prefix,
-                            and(
-                                eq(call(identity, vec![var(mode)]), int(3)),
-                                or(prefix_binary.clone(), prefix_octal.clone()),
-                            ),
+                            prefix.clone(),
+                            or(prefix_binary.clone(), prefix_octal.clone()),
                         ),
                     ),
                 ),
@@ -983,7 +1007,7 @@ pub(super) fn append(
             S::While {
                 condition: and(
                     lt(call(identity, vec![var(p)]), call(identity, vec![var(len)])),
-                    ws(read(call(identity, vec![var(p)]))),
+                    space(read(call(identity, vec![var(p)]))),
                 ),
                 body: vec![assign(p, add(call(identity, vec![var(p)]), int(1)), l)],
                 line: l,

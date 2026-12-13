@@ -1567,8 +1567,9 @@ pub(crate) fn number_argument(parser: u16, carrier: u16, payload: Expr) -> Expr 
 
 /// Same ToNumber mapping with an explicit parser mode. Mode 0 keeps the
 /// whole existing StringNumericLiteral domain. The private global `lastIndex`
-/// setter passes mode 3, which inherits every mode-0 whole-token rule and only
-/// adds unsigned `0b`/`0o` (either case) alongside the existing `0x` form.
+/// setter passes mode 3, which follows the fixed Micro reader: optional sign,
+/// `0x`/`0b`/`0o` (either case), only ASCII 0x09-0x0d and 0x20 trimmed on both
+/// sides, and every other mode-0 whole-token rule intact.
 pub(crate) fn number_argument_with_mode(
     parser: u16,
     carrier: u16,
