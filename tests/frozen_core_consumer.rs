@@ -2835,6 +2835,37 @@ return 9.0
     fn rustscript_crates_are_pinned_to_the_frozen_full_sha() {
         assert_rustscript_pin();
     }
+
+    #[test]
+    fn strict_file_runner_halts_with_table_field_callable_matrix() {
+        // Scope: only the single-value result of a closure held in a table
+        // field. This lane does not claim table-receiver `__call` metamethods,
+        // variadic arguments, multiple returns, or new syntax.
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-table-field-callable");
+        let cases = [
+            ("named.lua", "[Float(42.0)]"),
+            ("bracket-write.lua", "[Float(42.0)]"),
+            ("bracket-call.lua", "[Float(42.0)]"),
+        ];
+        assert_eq!(cases.map(|(_, expected)| expected), ["[Float(42.0)]"; 3]);
+        for (file, expected) in cases {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_halted(&result, expected);
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {expected}\n"),
+                "{file}: {:?}",
+                result.stdout
+            );
+            let lines: Vec<&str> = result.stdout.lines().collect();
+            assert_eq!(lines.len(), 2, "{file}: {:?}", result.stdout);
+            assert_eq!(lines[1], format!("stack: {expected}"), "{file}");
+        }
+    }
 }
 
 fn assert_rustscript_pin() {
