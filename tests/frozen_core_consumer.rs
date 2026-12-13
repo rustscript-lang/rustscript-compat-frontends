@@ -2910,6 +2910,51 @@ return 9.0
             assert_eq!(lines[1], format!("stack: {expected}"), "{file}");
         }
     }
+
+    #[test]
+    fn strict_file_runner_halts_with_isrunning_matrix() {
+        // Scope: only the no-data `collectgarbage('isrunning')` terminal return,
+        // observed once with GC running and once directly after
+        // `collectgarbage('stop')`. This lane does not claim `restart` recovery
+        // values, `step` counting, automatic GC timing, or new syntax.
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-isrunning");
+        let cases = [
+            ("isrunning-default.lua", "[Bool(true)]"),
+            ("isrunning-stopped.lua", "[Bool(false)]"),
+        ];
+        // The matrix only means something while the two expectations differ and
+        // exactly one of them is the stopped-state shell.
+        assert_ne!(
+            cases[0].1, cases[1].1,
+            "the two expectations must stay distinct"
+        );
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|(_, expected)| *expected == "[Bool(false)]")
+                .count(),
+            1,
+            "exactly one fixture observes the stopped state"
+        );
+        for (file, expected) in cases {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert_halted(&result, expected);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {expected}\n"),
+                "{file}: {:?}",
+                result.stdout
+            );
+            let lines: Vec<&str> = result.stdout.lines().collect();
+            assert_eq!(lines.len(), 2, "{file}: {:?}", result.stdout);
+            assert_eq!(lines[0], "vm halted", "{file}");
+            assert_eq!(lines[1], format!("stack: {expected}"), "{file}");
+        }
+    }
 }
 
 fn assert_rustscript_pin() {
