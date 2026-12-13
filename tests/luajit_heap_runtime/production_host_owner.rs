@@ -2,9 +2,9 @@
 
 use super::heap;
 use super::heap::{
-    GuestClass, HeapError, HeapLimits, HeapStats, LuaHeap, LuaTableResource, PublishedBoundary,
-    PublishedResume, SavedMarkWatch, SavedTailPhase, SavedTailState, ScanMeter, StepOutcome,
-    TableRef,
+    GuestClass, HeapError, HeapLimits, HeapStats, LuaHeap, LuaTableResource, LuaUserdataResource,
+    PublishedBoundary, PublishedResume, SavedMarkWatch, SavedTailPhase, SavedTailState, ScanMeter,
+    StepOutcome, TableRef,
 };
 use super::host_owner::{Collection, catalog, install, register, snapshot, table_identity};
 use std::path::Path;
@@ -7789,6 +7789,129 @@ fn bound_slot_index_tracks_bind_close_reuse_and_userdata() {
         vec![reused.slot(), later.slot()],
         "the index is ascending by slot, not by binding order"
     );
+}
+
+#[test]
+fn production_step_closes_only_unreachable_typed_userdata() {
+    // One real VM and one real production step. Local 0 holds the ordinary
+    // issued table that the step's exact root packet keeps alive. While that
+    // same frame is paused immediately before the dispatch, two
+    // non-finalizable typed userdata are issued through the production
+    // boundary: the first is attached to the rooted table with the public
+    // numeric userdata edge, the second has neither an edge nor a root. The
+    // unchanged production close window must then close exactly the
+    // unreachable typed Core resource and leave the reachable one open and
+    // readable through its kept edge. This is a typed resource close, not a
+    // Lua guest finalizer callback.
+    let mut code = Code::default();
+    code.table(0);
+    let step = code.step(Value::Float(0.0), &[0]);
+    let ip = code.call_ips[step];
+    let fuel = code.call_instructions[step];
+    let mut vm = pause_before_call(code.program(true), fuel, ip, Collection::Enabled);
+    let table = table_local(&mut vm, 0);
+
+    let (kept, doomed, kept_raw, doomed_raw) = {
+        let mut host = vm.host_context();
+        let kept = heap::publish_userdata(&mut host).expect("kept typed userdata");
+        let doomed = heap::publish_userdata(&mut host).expect("doomed typed userdata");
+        assert_eq!(kept.domain(), doomed.domain(), "one heap domain");
+        assert_ne!(kept.slot(), doomed.slot(), "two independent slots");
+        heap::with_heap(&mut host, |heap| heap.set_number_userdata(table, 1.0, kept))
+            .expect("the rooted table holds the kept userdata");
+        let heap = host.scope_state::<LuaHeap>().expect("installed heap");
+        assert!(heap.userdata_alive(kept) && heap.userdata_alive(doomed));
+        assert_eq!(heap.number_userdata(table, 1.0).unwrap(), Some(kept));
+        assert_eq!(
+            heap.number_userdata(table, 2.0).unwrap(),
+            None,
+            "the doomed userdata has no edge"
+        );
+        let kept_raw = heap.published_userdata_token(kept).expect("kept token");
+        let doomed_raw = heap.published_userdata_token(doomed).expect("doomed token");
+        assert_ne!(kept_raw, doomed_raw, "two independent typed resources");
+        for (raw, expected) in [(kept_raw, kept), (doomed_raw, doomed)] {
+            let handle = ResourceHandle::from_raw(raw).expect("resource carrier");
+            let payload = host
+                .borrow_resource_with_key::<LuaUserdataResource>(
+                    handle,
+                    &LuaUserdataResource::key(),
+                )
+                .expect("open lua.userdata resource");
+            assert_eq!(
+                payload.get().userdata(),
+                expected,
+                "the Core payload names that exact heap identity"
+            );
+        }
+        (kept, doomed, kept_raw, doomed_raw)
+    };
+
+    let (before, before_meter, before_resources) = snapshot(&mut vm);
+    assert_eq!(before.collections, 0);
+    assert_eq!(before_meter.token_closes, 0);
+    assert_eq!(before.live_nodes, 3, "one table plus two userdata");
+    assert_eq!(
+        before_resources, 3,
+        "both typed userdata are open before the step"
+    );
+
+    vm.set_fuel(10_000);
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(
+        vm.stack(),
+        &[Value::Bool(true)],
+        "one real dispatch completes one collection cycle"
+    );
+
+    let (after, after_meter, after_resources) = snapshot(&mut vm);
+    assert_eq!(after.collections, before.collections + 1);
+    assert_eq!(
+        after_meter.token_closes,
+        before_meter.token_closes + 1,
+        "the unreachable userdata token is the single typed close"
+    );
+    assert_eq!(
+        after_resources + 1,
+        before_resources,
+        "the doomed typed resource left the open count"
+    );
+    assert_eq!(
+        after.live_nodes, 2,
+        "the rooted table and the kept userdata"
+    );
+    assert!(
+        saved_tail(&mut vm).is_none(),
+        "the cycle finished with no parked Release tail"
+    );
+
+    let mut host = vm.host_context();
+    assert_eq!(
+        heap::pending_finalizer_count(&mut host).expect("finalizer queue"),
+        0,
+        "no pending finalizer record survives an ordinary typed close"
+    );
+    assert!(
+        heap::typed_userdata_closed(&host, doomed_raw).unwrap(),
+        "the doomed token is a real closed Core resource"
+    );
+    assert!(
+        !heap::typed_userdata_closed(&host, kept_raw).unwrap(),
+        "the kept token is still open"
+    );
+    let heap = host.scope_state::<LuaHeap>().expect("installed heap");
+    assert!(heap.alive(table));
+    assert!(heap.userdata_alive(kept) && !heap.userdata_alive(doomed));
+    assert_eq!(
+        heap.number_userdata(table, 1.0).unwrap(),
+        Some(kept),
+        "the kept edge still names the original identity"
+    );
+    let handle = ResourceHandle::from_raw(kept_raw).expect("kept carrier");
+    let payload = host
+        .borrow_resource_with_key::<LuaUserdataResource>(handle, &LuaUserdataResource::key())
+        .expect("the kept resource stays open");
+    assert_eq!(payload.get().userdata(), kept);
 }
 
 fn assert_wide_weak_step_parity(case: &str) {
