@@ -2020,3 +2020,36 @@ fn numeric_for_break_executes_like_locked_luajit() {
         output.status, output.stdout, output.stderr
     );
 }
+
+/// The no-`break` scalar-control fixture, loaded text-only into the pinned
+/// LuaJIT through the same driver. `43.0` is the independent sum
+/// `sum((i if i < 3 else 0) + 10 for i in 1..4)`, so the differential fixes the
+/// value the strict VM must return without a second source file.
+#[test]
+fn numeric_for_scalar_control_executes_like_locked_luajit() {
+    let Some(path) = configured_oracle() else {
+        return;
+    };
+    let fixture = include_bytes!("../fixtures/luajit/numeric-for-scalar-control.lua");
+    let output = spawn_oracle(&path, &["-e", BREAK_RESULT_DRIVER], Some(fixture));
+    assert!(
+        output.status.success(),
+        "LUAJIT_ORACLE at {path:?} failed: status={:?} stderr={:?}",
+        output.status,
+        output.stderr
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "LUAJIT_ORACLE at {path:?} stderr: {:?}",
+        output.stderr
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "43.0",
+        "LuaJIT result for numeric-for-scalar-control.lua"
+    );
+    eprintln!(
+        "oracle: status={:?} stdout={:?} stderr={:?}",
+        output.status, output.stdout, output.stderr
+    );
+}

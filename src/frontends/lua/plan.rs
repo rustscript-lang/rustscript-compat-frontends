@@ -1472,7 +1472,7 @@ pub enum PlanStmt {
         traversal: Box<pairs_sum::PairsSum>,
     },
     /// A source `break` inside the numeric-for body admitted by
-    /// `scalar_break_for`. It emits the Core `Stmt::Break`, whose nearest loop
+    /// `scalar_control_for`. It emits the Core `Stmt::Break`, whose nearest loop
     /// is the source `For`; the emitter's depth gates keep it from landing on a
     /// generated loop instead.
     Break {
@@ -2412,11 +2412,13 @@ struct Planner<'a, 'u> {
     /// One sealed penultimate table-constructor span, if this draft is the
     /// allocation-safepoint seal. `None` for every ordinary draft.
     safepoint_alloc: Option<ast::Span>,
-    /// True while planning the body of the one numeric `for` whose body
-    /// contains a source `break`. `Do`/`If` do not clear it, and nested loops
-    /// are refused before they can be planned, so it names the nearest source
-    /// loop exactly.
-    scalar_break_for: bool,
+    /// True while planning the body of a scalar-control numeric `for`: a body
+    /// whose statement classes are judged by the scalar proof (it carries a
+    /// source `break`, an `if`, or a `do` — with or without a `break`). It
+    /// admits `Break` and routes `If` arms through the scalar recursion.
+    /// `Do`/`If` do not clear it, and nested loops are refused before they can
+    /// be planned, so it names the nearest source loop exactly.
+    scalar_control_for: bool,
 }
 
 /// Private mutable plan. It has no public constructor, no public field and no
@@ -3369,7 +3371,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             max_roots,
             ignored_slot_charged: false,
             safepoint_alloc: None,
-            scalar_break_for: false,
+            scalar_control_for: false,
         }
     }
 
@@ -3844,13 +3846,13 @@ impl<'a, 'u> Planner<'a, 'u> {
                     return Err(self.unsupported_stmt(*span, "nested if"));
                 }
                 if let Some(else_body) = else_body {
-                    if self.scalar_break_for {
-                        // A breaking numeric-for body replaces the generic
+                    if self.scalar_control_for {
+                        // A scalar-control numeric-for body replaces the generic
                         // two-arm statement matrix with the stricter scalar
                         // recursion. It is a second proof over the same arms,
                         // not an escape from the arm-count/condition checks.
-                        check_scalar_break_block(self.unit, &arm.body, Phase::Plan)?;
-                        check_scalar_break_block(self.unit, else_body, Phase::Plan)?;
+                        check_scalar_control_block(self.unit, &arm.body, Phase::Plan)?;
+                        check_scalar_control_block(self.unit, else_body, Phase::Plan)?;
                     } else {
                         check_two_arm_statements(self.unit, &arm.body, else_body, Phase::Plan)?;
                     }
@@ -3935,17 +3937,17 @@ impl<'a, 'u> Planner<'a, 'u> {
                         self.unsupported_expr(site.span, "numeric for index cannot be captured")
                     );
                 }
-                let breaking = body_contains_break(body);
-                if breaking {
-                    check_scalar_break_block(self.unit, body, Phase::Plan)?;
+                let scalar_control = body_needs_scalar_control(body);
+                if scalar_control {
+                    check_scalar_control_block(self.unit, body, Phase::Plan)?;
                 } else {
                     for stmt in &body.stmts {
                         check_numeric_for_body(self.unit, stmt, Phase::Plan)?;
                     }
                 }
-                let previous = std::mem::replace(&mut self.scalar_break_for, breaking);
+                let previous = std::mem::replace(&mut self.scalar_control_for, scalar_control);
                 let planned_body = self.plan_block(body, false);
-                self.scalar_break_for = previous;
+                self.scalar_control_for = previous;
                 let body = planned_body?;
                 self.scopes.pop();
                 // One extra local for the hidden counter. Count its init and
@@ -4110,7 +4112,7 @@ impl<'a, 'u> Planner<'a, 'u> {
             ast::Stmt::Label { span, .. } => Err(self.unsupported_stmt(*span, "label")),
             ast::Stmt::Goto { span, .. } => Err(self.unsupported_stmt(*span, "goto")),
             ast::Stmt::Break { span } => {
-                if !self.scalar_break_for {
+                if !self.scalar_control_for {
                     return Err(self.unsupported_stmt(*span, "break"));
                 }
                 self.add_plan_node(*span)?;
@@ -6468,38 +6470,48 @@ fn prove_ipairs_source(
     })
 }
 
-const NUMERIC_FOR_BREAK_TABLE_WRITE: &str = "table write in numeric for body with break";
-const NUMERIC_FOR_BREAK_TABLE_READ: &str = "table read in numeric for body with break";
-const NUMERIC_FOR_BREAK_NON_SCALAR: &str = "non-scalar value in numeric for body with break";
-const NUMERIC_FOR_BREAK_CONDITION: &str =
-    "if condition in numeric for body with break must be a numeric <";
-const NUMERIC_FOR_BREAK_SCALAR_BODY: &str = "numeric for body with break must be scalar";
+const NUMERIC_FOR_SCALAR_CONTROL_TABLE_WRITE: &str = "table write in scalar numeric for body";
+const NUMERIC_FOR_SCALAR_CONTROL_TABLE_READ: &str = "table read in scalar numeric for body";
+const NUMERIC_FOR_SCALAR_CONTROL_NON_SCALAR: &str = "non-scalar value in scalar numeric for body";
+const NUMERIC_FOR_SCALAR_CONTROL_CONDITION: &str =
+    "if condition in scalar numeric for body must be a numeric <";
+const NUMERIC_FOR_SCALAR_CONTROL_BODY: &str = "numeric for control-flow body must be scalar";
 const NUMERIC_FOR_BREAK_GENERIC: &str = "break in generic for body";
 const NUMERIC_FOR_BREAK_WHILE: &str = "break in while body";
 const NUMERIC_FOR_BREAK_OUTSIDE: &str = "break outside numeric for body";
 
-/// True when the block carries a source `break` belonging to this loop.
-/// It descends only through `if` and `do`: a function body has its own loop
-/// scope, and a nested loop owns its own `break` (and is refused by the
-/// independent structural checks), so neither is read as this loop's break.
-fn body_contains_break(block: &ast::Block) -> bool {
-    block.stmts.iter().any(|stmt| match stmt {
-        ast::Stmt::Break { .. } => true,
-        ast::Stmt::Do { body, .. } => body_contains_break(body),
-        ast::Stmt::If {
-            arms, else_body, ..
-        } => {
-            arms.iter().any(|arm| body_contains_break(&arm.body))
-                || else_body.as_ref().is_some_and(body_contains_break)
-        }
-        _ => false,
+/// True when the block carries a statement class the ordinary numeric-for body
+/// matrix cannot judge: a source `break`, or an `if`/`do` block. These are
+/// exactly the shapes the class-based scalar recursion owns, so this structural
+/// predicate — not the presence of a `break` — chooses between the scalar proof
+/// and the ordinary assignment proof. Only the top level is inspected: every
+/// deeper `if`/`do` sits under one of these, and a function or nested loop is
+/// refused before this point.
+fn body_needs_scalar_control(block: &ast::Block) -> bool {
+    block.stmts.iter().any(|stmt| {
+        matches!(
+            stmt,
+            ast::Stmt::Break { .. } | ast::Stmt::If { .. } | ast::Stmt::Do { .. }
+        )
+    })
+}
+
+/// The `PlanStmt` twin of [`body_needs_scalar_control`]: a top-level `Break`,
+/// `If` or `Do` is what makes a planned body a scalar-control body.
+pub(super) fn plan_block_needs_scalar_control(block: &BlockPlan) -> bool {
+    block.stmts.iter().any(|stmt| {
+        matches!(
+            stmt,
+            PlanStmt::Break { .. } | PlanStmt::If { .. } | PlanStmt::Do { .. }
+        )
     })
 }
 
 /// The AST half of the one scalar-body proof shared by the planner and the
 /// sealing walk. It judges statement/expression/target classes, never source
-/// text or a version marker.
-fn check_scalar_break_block(
+/// text or a version marker. A `break` is one admitted statement, not a
+/// precondition: the same body without a `break` is judged identically.
+fn check_scalar_control_block(
     unit: &Unit<'_>,
     block: &ast::Block,
     phase: Phase,
@@ -6515,7 +6527,7 @@ fn check_scalar_break_block(
     for stmt in &block.stmts {
         match stmt {
             ast::Stmt::Empty { .. } | ast::Stmt::Break { .. } => {}
-            ast::Stmt::Do { body, .. } => check_scalar_break_block(unit, body, phase)?,
+            ast::Stmt::Do { body, .. } => check_scalar_control_block(unit, body, phase)?,
             ast::Stmt::If {
                 span,
                 arms,
@@ -6530,13 +6542,13 @@ fn check_scalar_break_block(
                         phase,
                         arm.cond.span(),
                         PlanErrorKind::UnsupportedExpression {
-                            shape: NUMERIC_FOR_BREAK_CONDITION,
+                            shape: NUMERIC_FOR_SCALAR_CONTROL_CONDITION,
                         },
                     ));
                 }
-                check_scalar_break_block(unit, &arm.body, phase)?;
+                check_scalar_control_block(unit, &arm.body, phase)?;
                 if let Some(else_body) = else_body {
-                    check_scalar_break_block(unit, else_body, phase)?;
+                    check_scalar_control_block(unit, else_body, phase)?;
                 }
             }
             ast::Stmt::Assign {
@@ -6554,7 +6566,10 @@ fn check_scalar_break_block(
                     // planner can reach the statement: the same shape and
                     // target span the draft re-proof uses.
                     ast::AssignTarget::Index { .. } | ast::AssignTarget::Field { .. } => {
-                        return Err(stmt_error(target.span(), NUMERIC_FOR_BREAK_TABLE_WRITE));
+                        return Err(stmt_error(
+                            target.span(),
+                            NUMERIC_FOR_SCALAR_CONTROL_TABLE_WRITE,
+                        ));
                     }
                 }
             }
@@ -6581,18 +6596,19 @@ fn check_scalar_break_block(
     Ok(())
 }
 
-/// The value classes a breaking numeric-for body may store into a number local:
-/// a literal, a number local, or `+`/`-` over those. No table read, allocation,
-/// call, closure or string can appear, which is what keeps the header-bound
-/// unrolling in `number_read` inert on table state.
-pub(super) fn scalar_break_value(value: &ExprPlan, bindings: &[BindingPlan]) -> bool {
+/// The value classes a scalar-control numeric-for body may store into a number
+/// local: a literal, a number local, or `+`/`-` over those. No table read,
+/// allocation, call, closure or string can appear, which is what keeps the
+/// header-bound unrolling in `number_read` inert on table state — a property
+/// this predicate answers without consulting whether the body has a `break`.
+pub(super) fn scalar_control_value(value: &ExprPlan, bindings: &[BindingPlan]) -> bool {
     match value {
         ExprPlan::Number { .. } => true,
         ExprPlan::Local { binding, .. } => bindings.get(*binding).is_some_and(|binding| {
             binding.kind == BindingKindPlan::ScalarLocal(ScalarClass::Number)
         }),
         ExprPlan::BinaryAdd { lhs, rhs, .. } | ExprPlan::BinarySub { lhs, rhs, .. } => {
-            scalar_break_value(lhs, bindings) && scalar_break_value(rhs, bindings)
+            scalar_control_value(lhs, bindings) && scalar_control_value(rhs, bindings)
         }
         _ => false,
     }
@@ -6601,8 +6617,8 @@ pub(super) fn scalar_break_value(value: &ExprPlan, bindings: &[BindingPlan]) -> 
 /// The plan half of the same scalar proof, from `PlanStmt`/`ExprPlan` classes.
 /// It answers whether unrolling the body `proof.trips` times can change observable
 /// table state: a number-only body cannot. It does not re-check the loop index
-/// rule; `validate_scalar_break_plan_stmts` owns that refusal.
-pub(super) fn scalar_break_plan_block(block: &BlockPlan, bindings: &[BindingPlan]) -> bool {
+/// rule; `validate_scalar_control_plan_stmts` owns that refusal.
+pub(super) fn scalar_control_plan_block(block: &BlockPlan, bindings: &[BindingPlan]) -> bool {
     block.stmts.iter().all(|stmt| match stmt {
         PlanStmt::Break { .. } | PlanStmt::Skipped { .. } => true,
         PlanStmt::SetLocal {
@@ -6613,9 +6629,9 @@ pub(super) fn scalar_break_plan_block(block: &BlockPlan, bindings: &[BindingPlan
             bindings
                 .get(*binding)
                 .is_some_and(|b| b.kind == BindingKindPlan::ScalarLocal(ScalarClass::Number))
-                && scalar_break_value(value, bindings)
+                && scalar_control_value(value, bindings)
         }
-        PlanStmt::Do { block, .. } => scalar_break_plan_block(block, bindings),
+        PlanStmt::Do { block, .. } => scalar_control_plan_block(block, bindings),
         PlanStmt::If {
             cond,
             body,
@@ -6625,12 +6641,12 @@ pub(super) fn scalar_break_plan_block(block: &BlockPlan, bindings: &[BindingPlan
             let ExprPlan::NumericLt { lhs, rhs, .. } = cond else {
                 return false;
             };
-            scalar_break_value(lhs, bindings)
-                && scalar_break_value(rhs, bindings)
-                && scalar_break_plan_block(body, bindings)
+            scalar_control_value(lhs, bindings)
+                && scalar_control_value(rhs, bindings)
+                && scalar_control_plan_block(body, bindings)
                 && else_body
                     .as_ref()
-                    .is_none_or(|block| scalar_break_plan_block(block, bindings))
+                    .is_none_or(|block| scalar_control_plan_block(block, bindings))
         }
         _ => false,
     })
@@ -6675,11 +6691,12 @@ fn first_break_span(stmt: &PlanStmt) -> Option<ast::Span> {
     }
 }
 
-/// Re-derive the scalar-break body from the draft, refusing forged shapes
+/// Re-derive the scalar-control body from the draft, refusing forged shapes
 /// before `number_read` unrolls the header-bound trip count. Recursion through
 /// `do`/`if` keeps the loop-index and value-class rules in force everywhere in
-/// the body, not only at its top level.
-fn validate_scalar_break_plan_stmts(
+/// the body, not only at its top level. A `break` is judged like any other
+/// admitted statement; its absence does not change the body's class.
+fn validate_scalar_control_plan_stmts(
     unit: &Unit<'_>,
     phase: Phase,
     loop_binding: BindingId,
@@ -6727,12 +6744,12 @@ fn validate_scalar_break_plan_stmts(
                 {
                     return Err(target_error(*span, "name local is not a number scalar"));
                 }
-                if !scalar_break_value(value, bindings) {
+                if !scalar_control_value(value, bindings) {
                     let shape = match value {
                         ExprPlan::ReadNumber { .. } | ExprPlan::ReadNamedNumber { .. } => {
-                            NUMERIC_FOR_BREAK_TABLE_READ
+                            NUMERIC_FOR_SCALAR_CONTROL_TABLE_READ
                         }
-                        _ => NUMERIC_FOR_BREAK_NON_SCALAR,
+                        _ => NUMERIC_FOR_SCALAR_CONTROL_NON_SCALAR,
                     };
                     return Err(value_error(value.span(), shape));
                 }
@@ -6741,7 +6758,7 @@ fn validate_scalar_break_plan_stmts(
                 return Err(target_error(target.span(), "table target on a local write"));
             }
             PlanStmt::Do { block, .. } => {
-                validate_scalar_break_plan_stmts(
+                validate_scalar_control_plan_stmts(
                     unit,
                     phase,
                     loop_binding,
@@ -6756,14 +6773,26 @@ fn validate_scalar_break_plan_stmts(
                 ..
             } => {
                 let ExprPlan::NumericLt { lhs, rhs, .. } = cond else {
-                    return Err(value_error(cond.span(), NUMERIC_FOR_BREAK_CONDITION));
+                    return Err(value_error(
+                        cond.span(),
+                        NUMERIC_FOR_SCALAR_CONTROL_CONDITION,
+                    ));
                 };
-                if !scalar_break_value(lhs, bindings) || !scalar_break_value(rhs, bindings) {
-                    return Err(value_error(cond.span(), NUMERIC_FOR_BREAK_CONDITION));
+                if !scalar_control_value(lhs, bindings) || !scalar_control_value(rhs, bindings) {
+                    return Err(value_error(
+                        cond.span(),
+                        NUMERIC_FOR_SCALAR_CONTROL_CONDITION,
+                    ));
                 }
-                validate_scalar_break_plan_stmts(unit, phase, loop_binding, &body.stmts, bindings)?;
+                validate_scalar_control_plan_stmts(
+                    unit,
+                    phase,
+                    loop_binding,
+                    &body.stmts,
+                    bindings,
+                )?;
                 if let Some(else_body) = else_body {
-                    validate_scalar_break_plan_stmts(
+                    validate_scalar_control_plan_stmts(
                         unit,
                         phase,
                         loop_binding,
@@ -6773,7 +6802,10 @@ fn validate_scalar_break_plan_stmts(
                 }
             }
             PlanStmt::Assign { target, .. } => {
-                return Err(stmt_error(target.span(), NUMERIC_FOR_BREAK_TABLE_WRITE));
+                return Err(stmt_error(
+                    target.span(),
+                    NUMERIC_FOR_SCALAR_CONTROL_TABLE_WRITE,
+                ));
             }
             other => {
                 return Err(stmt_error(
@@ -6902,14 +6934,15 @@ fn validate_numeric_for_structure(draft: &PlanDraft<'_>, phase: Phase) -> Result
                         LoopKind::NumericFor.quota_refusal(previous),
                     ));
                 }
-                let breaking = plan_block_contains_break(body);
+                let scalar_control = plan_block_needs_scalar_control(body);
                 // The generic-for body shares `PlanStmt::NumericFor` and the
-                // same body planner, but it never owns a source `break`.
-                if breaking && ipairs.is_some() {
+                // same body planner, but it never owns a source `break` or an
+                // admitted `if`/`do`.
+                if scalar_control && ipairs.is_some() {
                     return Err(stmt_error(*span, NUMERIC_FOR_BREAK_GENERIC));
                 }
-                if breaking {
-                    validate_scalar_break_plan_stmts(
+                if scalar_control {
+                    validate_scalar_control_plan_stmts(
                         unit,
                         phase,
                         *binding,
@@ -7542,7 +7575,7 @@ fn validate_branch_structure(
         unit: &Unit<'_>,
         stmts: &[ast::Stmt],
         policy: BranchPolicy,
-        break_scope: bool,
+        scalar_scope: bool,
     ) -> Result<(), PlanError> {
         for stmt in stmts {
             match stmt {
@@ -7565,15 +7598,16 @@ fn validate_branch_structure(
                             let [arm] = arms.as_slice() else {
                                 unreachable!("arm count checked above")
                             };
-                            if break_scope {
-                                // Inside a breaking numeric-for body the two
-                                // arms are re-proved by the same scalar
-                                // recursion the planner used. This replaces
-                                // only the generic arm matrix, never the arm
-                                // count or condition checks above.
-                                check_scalar_break_block(unit, &arm.body, Phase::Validate)?;
+                            if scalar_scope {
+                                // Inside a scalar-control numeric-for body
+                                // (with or without a `break`) the two arms are
+                                // re-proved by the same scalar recursion the
+                                // planner used. This replaces only the generic
+                                // arm matrix, never the arm count or condition
+                                // checks above.
+                                check_scalar_control_block(unit, &arm.body, Phase::Validate)?;
                                 if let Some(else_body) = else_body {
-                                    check_scalar_break_block(unit, else_body, Phase::Validate)?;
+                                    check_scalar_control_block(unit, else_body, Phase::Validate)?;
                                 }
                             } else if let Some(else_body) = else_body {
                                 check_two_arm_statements(
@@ -7606,13 +7640,13 @@ fn validate_branch_structure(
                     // Descend into every arm body so a nested `if` in a `do`
                     // arm, or an arm inside a nested block, is covered too.
                     for arm in arms {
-                        walk(unit, &arm.body.stmts, policy, break_scope)?;
+                        walk(unit, &arm.body.stmts, policy, scalar_scope)?;
                     }
                     if let Some(body) = else_body {
-                        walk(unit, &body.stmts, policy, break_scope)?;
+                        walk(unit, &body.stmts, policy, scalar_scope)?;
                     }
                 }
-                ast::Stmt::Do { body, .. } => walk(unit, &body.stmts, policy, break_scope)?,
+                ast::Stmt::Do { body, .. } => walk(unit, &body.stmts, policy, scalar_scope)?,
                 ast::Stmt::While { body, .. } | ast::Stmt::Repeat { body, .. } => {
                     // A nested loop owns its own break target. It is refused by
                     // the loop-structure pass, and its source break must not
@@ -7620,8 +7654,8 @@ fn validate_branch_structure(
                     walk(unit, &body.stmts, policy, false)?
                 }
                 ast::Stmt::NumericFor { body, .. } => {
-                    let breaking = body_contains_break(body);
-                    walk(unit, &body.stmts, policy, break_scope || breaking)?;
+                    let scalar_control = body_needs_scalar_control(body);
+                    walk(unit, &body.stmts, policy, scalar_scope || scalar_control)?;
                 }
                 ast::Stmt::GenericFor { body, .. } => {
                     // Generic for never admits a source break.

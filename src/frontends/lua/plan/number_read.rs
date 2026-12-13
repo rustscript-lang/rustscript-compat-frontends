@@ -1718,21 +1718,22 @@ impl Proof<'_, '_> {
                     }
                     let mut index = proof.start;
                     // The unrolling below uses the header's upper trip bound,
-                    // not the actual break-shortened trip count. That stays
+                    // not an actual break-shortened trip count. That stays
                     // sound only while the body is the scalar subset: number
                     // stores into number locals never change table state, so a
-                    // `Break` and every not-taken iteration have no effect this
-                    // walk can observe. Widening the body to table writes would
-                    // require a break-aware exit join here instead.
-                    if super::plan_block_contains_break(body)
-                        && !super::scalar_break_plan_block(body, self.bindings)
+                    // `Break`, a not-taken `If` arm and every skipped iteration
+                    // have no effect this walk can observe. Widening the body
+                    // to table writes would require a break-aware exit join
+                    // here instead.
+                    if super::plan_block_needs_scalar_control(body)
+                        && !super::scalar_control_plan_block(body, self.bindings)
                     {
                         return Err(super::error(
                             self.unit,
                             self.phase,
                             *span,
                             super::PlanErrorKind::UnsupportedStatement {
-                                shape: super::NUMERIC_FOR_BREAK_SCALAR_BODY,
+                                shape: super::NUMERIC_FOR_SCALAR_CONTROL_BODY,
                             },
                         ));
                     }

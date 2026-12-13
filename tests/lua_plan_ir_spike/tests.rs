@@ -1104,27 +1104,27 @@ fn numeric_for_rejects_unproved_headers_and_bodies_at_their_spans() {
         (
             "local t = {1}; for i = 1, 2 do t[1] = i; if i < 2 then break end end",
             "t[1]",
-            "table write in numeric for body with break",
+            "table write in scalar numeric for body",
         ),
         (
             "local t = {1}; for i = 1, 2 do t.k = i; if i < 2 then break end end",
             "t.k",
-            "table write in numeric for body with break",
+            "table write in scalar numeric for body",
         ),
         (
             "local t = {1}; for i = 1, 2 do do t[1] = i end; if i < 2 then break end end",
             "t[1]",
-            "table write in numeric for body with break",
+            "table write in scalar numeric for body",
         ),
         (
             "local t = {1}; for i = 1, 2 do n = t[1]; if i < 2 then break end end",
             "t[1]",
-            "table read in numeric for body with break",
+            "table read in scalar numeric for body",
         ),
         (
             "local t = {1}; for i = 1, 2 do do n = t[1] end; if i < 2 then break end end",
             "t[1]",
-            "table read in numeric for body with break",
+            "table read in scalar numeric for body",
         ),
         (
             "for i = 1, 2 do if i < 2 then return n else break end end",
@@ -1139,7 +1139,7 @@ fn numeric_for_rejects_unproved_headers_and_bodies_at_their_spans() {
         (
             "for i = 1, 2 do if i == 2 then break end end",
             "i == 2",
-            "if condition in numeric for body with break must be a numeric <",
+            "if condition in scalar numeric for body must be a numeric <",
         ),
         (
             "for i = 1, 2 do if i < 2 then i = 2 else break end end",
@@ -11276,6 +11276,238 @@ fn numeric_for_break_file_entry_public_cli_default_and_fuel_one() {
         text.ends_with("vm halted\nstack: [Float(16.0)]\n"),
         "--fuel 1 final stack changed: {text:?}"
     );
+    eprintln!(
+        "--fuel 1: status={:?} stdout={:?} stderr={:?}",
+        fuelled.status, fuelled.stdout, fuelled.stderr
+    );
+}
+
+// ---------------------------------------------------------------------------
+// N. Numeric `for` with a scalar `if`/`do` body and no `break`.
+// ---------------------------------------------------------------------------
+
+/// The same 90-byte fixture `numeric-for-break.lua`'s sibling runs through the
+/// production strict VM: the body is the scalar subset but carries **no**
+/// `break`, so admission must follow the statement classes rather than the
+/// presence of an early exit. The after-`if` write runs on every trip, so
+/// `1 + 2 + 10*4 = 43.0`.
+#[test]
+fn numeric_for_scalar_control_fixture_runs_in_strict_vm() {
+    let source = include_str!("../fixtures/luajit/numeric-for-scalar-control.lua");
+    assert_eq!(run_value(source), Value::Float(43.0), "{source}");
+}
+
+/// Business rows for the same admission rule, one shape per line: `then`-only
+/// and `then`/`else` arms that are both taken and not taken, `do` alone, `do`
+/// wrapping `if`, `if` wrapping `do`, a zero-trip header, a descending step,
+/// and the after-`if` write on every trip. The last row is the control: an
+/// ordinary numeric `for` body with table writes and no control-flow statement
+/// must keep its original proof, not be re-judged by the new scalar path.
+#[test]
+fn numeric_for_scalar_control_runs_without_a_break() {
+    for (source, expected) in [
+        (
+            "local n = 0; for i = 1, 4 do if i < 3 then n = n + i end n = n + 10 end; return n",
+            43.0,
+        ),
+        (
+            "local n = 0; for i = 1, 3 do if i < 2 then n = n + 1 else n = n + 100 end end; return n",
+            201.0,
+        ),
+        (
+            "local n = 0; for i = 1, 2 do if i < 9 then n = n + i else n = n + 100 end end; return n",
+            3.0,
+        ),
+        (
+            "local n = 0; for i = 1, 3 do do n = n + i end end; return n",
+            6.0,
+        ),
+        (
+            "local n = 0; for i = 1, 4 do do if i < 3 then n = n + 1 end end n = n + 10 end; return n",
+            42.0,
+        ),
+        (
+            "local n = 0; for i = 1, 3 do if i < 3 then do n = n + 1 end end end; return n",
+            2.0,
+        ),
+        (
+            "local n = 0; for i = 3, 1 do if i < 2 then n = n + i end end; n = n + 10; return n",
+            10.0,
+        ),
+        (
+            "local n = 0; for i = 3, 1, -1 do if i < 3 then n = n + i end end; return n",
+            3.0,
+        ),
+        (
+            "local n = 0; local t = {1}; for i = 1, 2 do t[1] = i end; n = t[1]; return n",
+            2.0,
+        ),
+    ] {
+        assert_eq!(run_value(source), Value::Float(expected), "{source}");
+    }
+}
+
+/// Every row stops at compile time; nothing here is loaded or run. The shapes
+/// and spans are the same ones a `break` body reports: the no-break body joins
+/// one refusal class instead of a second one. Rows 1-3 are the mixed
+/// object-write/read bodies that stay unproven, 4 names the condition class,
+/// 5-11 the statement/value classes, and 12-13 pin the untouched `while` and
+/// generic-`for` rules.
+#[test]
+fn numeric_for_scalar_control_refuses_unproven_bodies() {
+    for (loop_source, offending, shape) in [
+        (
+            "local t = {1}; for i = 1, 2 do t[1] = i; if i < 2 then n = n + 1 end end",
+            "t[1]",
+            "table write in scalar numeric for body",
+        ),
+        (
+            "local t = {1}; for i = 1, 2 do do t[1] = i end; if i < 2 then n = n + 1 end end",
+            "t[1]",
+            "table write in scalar numeric for body",
+        ),
+        (
+            "local t = {1}; for i = 1, 2 do if i < 2 then n = t[1] end end",
+            "t[1]",
+            "table read in scalar numeric for body",
+        ),
+        (
+            "for i = 1, 2 do if i == 2 then n = n + 1 end end",
+            "i == 2",
+            "if condition in scalar numeric for body must be a numeric <",
+        ),
+        (
+            "for i = 1, 2 do if i < 2 then local x = 1 end end",
+            "local x",
+            "non-assignment statement in numeric for body",
+        ),
+        (
+            "for i = 1, 2 do if i < 2 then return n end end",
+            "return n",
+            "return in numeric for body",
+        ),
+        (
+            "for i = 1, 2 do if i < 2 then continue end end",
+            "continue",
+            "continue in numeric for body",
+        ),
+        (
+            "for i = 1, 2 do do for j = 1, 2 do end end end",
+            "for j",
+            "nested loop in numeric for body",
+        ),
+        (
+            "for i = 1, 4 do if i < 3 then if i < 2 then n = n + i end end end",
+            "if i < 2",
+            "nested if",
+        ),
+        (
+            "local m = 0; for i = 1, 2 do if i < 2 then n, m = 1, 2 end end",
+            "n, m",
+            "assignment width in numeric for body",
+        ),
+        (
+            "for i = 1, 2 do if i < 2 then n.k = 1 end end",
+            "n.k",
+            "table write in scalar numeric for body",
+        ),
+        (
+            "while n < 2 do if n < 1 then n = n + 1 end end",
+            "if n < 1",
+            "nested block in while body",
+        ),
+        (
+            "local t = {1}; for k, v in ipairs(t) do if k < 2 then n = n + v end end",
+            "if k < 2",
+            "non-assignment statement in numeric for body",
+        ),
+    ] {
+        let source = format!("local n = 0; {loop_source}; return n");
+        assert_refusal(&source, |error| {
+            assert_eq!(
+                error.span.start,
+                span_of(&source, offending),
+                "{source}: {error}"
+            );
+            match error.kind {
+                PlanErrorKind::UnsupportedStatement { shape: actual }
+                | PlanErrorKind::UnsupportedExpression { shape: actual }
+                | PlanErrorKind::UnsupportedTarget { shape: actual } => {
+                    assert_eq!(actual, shape, "{source}")
+                }
+                _ => panic!("{source}: {error}"),
+            }
+        });
+    }
+}
+
+/// The same fixture through the public file-entry CLI, with its default fuel
+/// and with `--fuel 1`. The default stream must be exactly the halt line; the
+/// fuelled stream may only add recharge lines, must end with one halt, and must
+/// report the same stack.
+#[test]
+fn numeric_for_scalar_control_file_entry_public_cli_default_and_fuel_one() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit/numeric-for-scalar-control.lua");
+    let cli = env!("CARGO_BIN_EXE_pd-vm-compat-run");
+
+    let default = Command::new(cli)
+        .arg(&fixture)
+        .output()
+        .expect("launch the production CLI");
+    assert!(
+        default.status.success(),
+        "default run failed: {:?} stderr={:?}",
+        default.status,
+        default.stderr
+    );
+    assert!(default.stderr.is_empty(), "default stderr: {:?}", default.stderr);
+    assert_eq!(default.stdout, b"vm halted\nstack: [Float(43.0)]\n");
+    eprintln!(
+        "default: status={:?} stdout={:?} stderr={:?}",
+        default.status, default.stdout, default.stderr
+    );
+
+    let fuelled = Command::new(cli)
+        .arg(&fixture)
+        .arg("--fuel")
+        .arg("1")
+        .output()
+        .expect("launch the production CLI with --fuel 1");
+    assert!(
+        fuelled.status.success(),
+        "--fuel 1 run failed: {:?} stderr={:?}",
+        fuelled.status,
+        fuelled.stderr
+    );
+    assert!(fuelled.stderr.is_empty(), "--fuel 1 stderr: {:?}", fuelled.stderr);
+    let text = String::from_utf8(fuelled.stdout.clone()).expect("utf-8 CLI stdout");
+    assert!(
+        text.contains("vm yielded, recharged 1 fuel, resuming..."),
+        "--fuel 1 produced no recharge line: {text:?}"
+    );
+    assert_eq!(
+        text.matches("vm halted").count(),
+        1,
+        "--fuel 1 must end with exactly one halt: {text:?}"
+    );
+    assert!(
+        text.ends_with("vm halted\nstack: [Float(43.0)]\n"),
+        "--fuel 1 final stack changed: {text:?}"
+    );
+    // Only recharge lines may join the halt and its stack: any other line means
+    // the fuelled run printed something the default run does not.
+    for line in text.lines() {
+        assert!(
+            matches!(
+                line,
+                "vm yielded, recharged 1 fuel, resuming..."
+                    | "vm halted"
+                    | "stack: [Float(43.0)]"
+            ),
+            "--fuel 1 printed an unexpected line: {line:?} in {text:?}"
+        );
+    }
     eprintln!(
         "--fuel 1: status={:?} stdout={:?} stderr={:?}",
         fuelled.status, fuelled.stdout, fuelled.stderr
