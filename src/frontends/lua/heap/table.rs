@@ -8,6 +8,7 @@
 //! that record with its own kind. It is not a private field id and not a
 //! second edge table.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1371,6 +1372,16 @@ pub struct LuaHeap {
     domain: u64,
     limits: HeapLimits,
     slots: Vec<Slot>,
+    /// Ascending slot indices whose `token` is currently `Some`.
+    ///
+    /// This is private lifecycle bookkeeping, not a GC root, edge, or guest
+    /// value. It exists so the production close window can enumerate real
+    /// host-token bindings instead of every capacity slot. Every `Some`/`None`
+    /// transition on a live generation goes through [`Self::store_slot_token`]
+    /// or [`Self::clear_slot_token`]; slot reuse and release also clear it at
+    /// their existing lifetime boundary. Storage is one entry per bound slot,
+    /// bounded by `limits.nodes`, and each update is `O(log bound)`.
+    bound_slots: BTreeSet<u32>,
     free_list: Vec<u32>,
     edge_slots: Vec<EdgeSlot>,
     /// Free-list head of unoccupied edge records. Reused before the backing grows.
@@ -2207,6 +2218,7 @@ impl LuaHeap {
             domain: NEXT_DOMAIN.fetch_add(1, Ordering::Relaxed),
             limits,
             slots: Vec::new(),
+            bound_slots: BTreeSet::new(),
             free_list: Vec::new(),
             edge_slots: Vec::new(),
             edge_free_head: None,
@@ -2926,7 +2938,6 @@ impl LuaHeap {
         }
         slot.kind = kind;
         slot.state = SlotState::Live { marked: false };
-        slot.token = None;
         slot.carrier = None;
         slot.metatable = None;
         slot.pending_finalizer = false;
@@ -2975,7 +2986,12 @@ impl LuaHeap {
         slot.gray_generation = 0;
         slot.gray_prev = None;
         slot.gray_next = None;
-        Ok((index, slot.generation))
+        let generation = slot.generation;
+        // The release boundary already dropped this index; clearing through
+        // the single entry point keeps a reused free slot from ever looking
+        // bound even if a future reset adds a token field write.
+        self.clear_slot_token(index);
+        Ok((index, generation))
     }
 
     fn grow_slot(&mut self, kind: HandleKind) -> Result<(u32, u32), HeapError> {
@@ -3075,7 +3091,7 @@ impl LuaHeap {
             self.slots[index].state,
             SlotState::Live { marked: false }
         ));
-        self.slots[index].token = Some(raw);
+        self.store_slot_token(reservation.index, raw);
         self.sweep_tail
             .as_mut()
             .expect("published tail accepted the reservation")
@@ -5533,15 +5549,18 @@ impl LuaHeap {
 
     /// Upper bound of the indivisible close-plus-Owners interval.
     ///
-    /// The interval walks every slot four times — pending-close enumeration,
-    /// the select, the snapshot and the Owners pass — so each slot costs four
-    /// units; each occupied edge record, including a cursor gap, costs one;
-    /// each typed close costs ten; and each root slot the interval drains
-    /// costs one. The closed-token count is bounded by the slot count, not
-    /// `slots - 1`: an explicit step or a resumed pulse has no guaranteed
-    /// spare result slot. At the small-graph ceiling of 32 slots, 32 edges,
-    /// 32 closes and 16 root slots that is `4*32 + 32 + 10*32 + 16 = 496`,
-    /// and the interval is admitted as one unit against that bound.
+    /// The reservation still charges every capacity slot four times — the
+    /// bound-only pending-close enumeration, the all-slot select, the
+    /// snapshot and the Owners pass — even though the production enumeration
+    /// now reads only slots that store a host token. The remaining three walks
+    /// are still all-slot, so the arithmetic is unchanged. Each occupied edge
+    /// record, including a cursor gap, costs one; each typed close costs ten;
+    /// and each root slot the interval drains costs one. The closed-token
+    /// count is bounded by the slot count, not `slots - 1`: an explicit step
+    /// or a resumed pulse has no guaranteed spare result slot. At the
+    /// small-graph ceiling of 32 slots, 32 edges, 32 closes and 16 root slots
+    /// that is `4*32 + 32 + 10*32 + 16 = 496`, and the interval is admitted as
+    /// one unit against that bound.
     pub(crate) fn scheduler_close_bound(&self) -> u64 {
         let slots = self.slots.len() as u64;
         let edges = u64::from(self.occupied_edges);
@@ -5555,10 +5574,15 @@ impl LuaHeap {
 
     /// Called only after the full close/Owners allowance is reserved. The
     /// snapshot and token list are owned by this synchronous invocation.
+    ///
+    /// Migration is confined to this production window: the enumeration walks
+    /// the private ascending bound-slot index, so a capacity slot with no host
+    /// token is not a candidate and is not read. The same call still closes
+    /// every returned token and publishes the sweep tail before it returns.
     pub(super) fn scheduler_take_close(&mut self) -> DoomedMark {
         let modes = self.take_drained_ordinary_mark();
         self.scheduler_freeze_cycle();
-        self.drain_pending_close(modes)
+        self.drain_pending_close_bound(modes)
     }
 
     fn scheduler_freeze_cycle(&mut self) {
@@ -5737,7 +5761,7 @@ impl LuaHeap {
             .expect("published tail accepted the undo")
             .undo_late();
         self.slots[index].carrier = None;
-        self.slots[index].token = None;
+        self.clear_slot_token(index as u32);
         self.release_slot(table.slot());
         Ok(())
     }
@@ -5826,6 +5850,31 @@ impl LuaHeap {
         Ok(retirement)
     }
 
+    /// Single entry point for a live slot's `Some(raw)` token binding.
+    ///
+    /// The private ascending bound-slot index is updated on the same
+    /// transition, so the production close window can enumerate only real
+    /// host-token bindings. A slot that already stores a token is a duplicate
+    /// binding and is refused by the callers before this point; the debug
+    /// assertion keeps that invariant visible.
+    fn store_slot_token(&mut self, index: u32, raw: u64) {
+        let slot = &mut self.slots[index as usize];
+        debug_assert!(slot.token.is_none());
+        slot.token = Some(raw);
+        self.bound_slots.insert(index);
+    }
+
+    /// Single entry point for clearing a slot's token binding.
+    ///
+    /// The bound-slot index drops the same slot, so an unbound slot cannot
+    /// remain a production close candidate. A caller that needs to keep a
+    /// reused successor or a mismatched raw handle leaves the binding alone
+    /// by not calling this.
+    fn clear_slot_token(&mut self, index: u32) {
+        self.slots[index as usize].token = None;
+        self.bound_slots.remove(&index);
+    }
+
     /// Records the typed token that owns `table`. The handle is not installed
     /// as a root.
     pub fn bind_token(&mut self, table: TableRef, raw: u64) -> Result<(), HeapError> {
@@ -5834,7 +5883,7 @@ impl LuaHeap {
             return Err(HeapError::StaleHandle);
         }
         self.ensure_sweep_open()?;
-        self.slots[table.slot() as usize].token = Some(raw);
+        self.store_slot_token(table.slot(), raw);
         Ok(())
     }
 
@@ -5874,7 +5923,7 @@ impl LuaHeap {
             }
             self.pending_userdata = None;
         }
-        self.slots[index].token = Some(raw);
+        self.store_slot_token(userdata.slot(), raw);
         Ok(())
     }
 
@@ -5922,7 +5971,7 @@ impl LuaHeap {
     pub(crate) fn unbind_userdata_token(&mut self, userdata: UserdataRef) -> Result<(), HeapError> {
         self.require_userdata(userdata)?;
         self.ensure_sweep_open()?;
-        self.slots[userdata.slot() as usize].token = None;
+        self.clear_slot_token(userdata.slot());
         Ok(())
     }
 
@@ -6887,7 +6936,7 @@ impl LuaHeap {
     pub fn unbind_token(&mut self, table: TableRef) -> Result<(), HeapError> {
         self.require_live(table)?;
         self.ensure_sweep_open()?;
-        self.slots[table.slot() as usize].token = None;
+        self.clear_slot_token(table.slot());
         Ok(())
     }
 
@@ -6911,7 +6960,7 @@ impl LuaHeap {
             return false;
         }
         self.scan.token_slot_checks += 1;
-        self.slots[token.slot as usize].token = None;
+        self.clear_slot_token(token.slot);
         true
     }
 
@@ -7222,6 +7271,18 @@ impl LuaHeap {
         session.finish()
     }
 
+    /// The production close window's enumeration. Only slots that actually
+    /// store a host token are candidates, so a tokenless capacity slot is
+    /// never read. The walk is still ascending by slot index and still checks
+    /// each visited slot's live/unmarked/token state; a visited real slot is
+    /// one `node_slot_visits` unit. It runs to completion synchronously, so
+    /// the same caller still closes every token and publishes the tail.
+    fn drain_pending_close_bound(&mut self, modes: MarkSnapshot) -> DoomedMark {
+        let mut session = PendingCloseSession::start(self, modes);
+        session.drain_bound();
+        session.finish()
+    }
+
     /// Non-moving mark from explicit roots, then one sweep of unmarked nodes.
     /// Freed slots are reused with a bumped generation. A slot whose next
     /// generation would pass `max_generation` is retired instead.
@@ -7411,6 +7472,13 @@ impl LuaHeap {
         self.slots
             .get(slot as usize)
             .is_some_and(|stored| matches!(stored.state, SlotState::Live { .. }))
+    }
+
+    /// Ascending slot indices whose token is `Some`. Test-only read of the
+    /// private bound-slot index; it does not scan the slot vector.
+    #[cfg(test)]
+    pub(crate) fn bound_slots_witness(&self) -> Vec<u32> {
+        self.bound_slots.iter().copied().collect()
     }
 
     /// Owner chains the legacy rollback edge walk opened since the heap was
@@ -7832,8 +7900,8 @@ impl LuaHeap {
         if self.slots[index as usize].metatable.take().is_some() {
             self.metatable_edges = self.metatable_edges.saturating_sub(1);
         }
+        self.clear_slot_token(index);
         let slot = &mut self.slots[index as usize];
-        slot.token = None;
         slot.carrier = None;
         slot.edge_head = None;
         slot.edge_tail = None;

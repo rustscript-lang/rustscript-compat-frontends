@@ -7670,6 +7670,127 @@ fn production_aot_step_weak_value_reclamation_more_live() {
     assert_wide_weak_step_parity("more_live");
 }
 
+#[test]
+fn production_close_enumeration_visits_only_bound_slots() {
+    // The high close window may enumerate only slots that actually store a
+    // host token. Two real production graphs with the same live/bound work
+    // but 8 vs 32 capacity must differ only by the all-slot Select and
+    // Snapshot walks (2N): the bound enumeration visits the same real slots
+    // in both, and one Release still follows. This is a business assertion on
+    // the existing measurement helper, not a new host or guest path.
+    let mut frozen_compact = None;
+    let compact = run_selected_weak_step(
+        WeakStepLane::InterpreterControl,
+        &mut frozen_compact,
+        Some("compact"),
+    );
+    let mut frozen_sparse = None;
+    let sparse = run_selected_weak_step(
+        WeakStepLane::InterpreterControl,
+        &mut frozen_sparse,
+        Some("sparse"),
+    );
+    let high = |observations: &[WeakStepObservation], case: &str| {
+        let observation = observations
+            .iter()
+            .find(|observation| observation.stage == "high")
+            .unwrap_or_else(|| panic!("{case}: missing high close window"));
+        let visits =
+            observation.after.meter.node_slot_visits - observation.before.meter.node_slot_visits;
+        let slots = u64::from(observation.before.stats.node_slots);
+        let bound = observation.before.resources as u64;
+        assert_eq!(
+            visits,
+            2 * slots + bound + 1,
+            "{case}: the close window must enumerate {bound} bound slots, \
+             walk all {slots} slots twice for Select/Snapshot, and one Release"
+        );
+        assert_eq!(
+            observation.after.meter.token_closes - observation.before.meter.token_closes,
+            1,
+            "{case}: exactly one real typed close"
+        );
+        assert_eq!(
+            observation.after.meter.token_slot_checks - observation.before.meter.token_slot_checks,
+            2,
+            "{case}: the close rechecks and clears the exact slot"
+        );
+        (slots, bound, visits)
+    };
+    let compact = high(&compact, "compact");
+    let sparse = high(&sparse, "sparse");
+    assert_eq!(compact.1, sparse.1, "same live and bound work");
+    assert_eq!(
+        sparse.2 - compact.2,
+        2 * (sparse.0 - compact.0),
+        "capacity 8 -> 32 with the same bound work adds only Select/Snapshot 2N"
+    );
+    assert!(
+        compact.2 < 3 * compact.0 + 1,
+        "compact enumeration must not visit tokenless slots"
+    );
+    assert!(
+        sparse.2 < 3 * sparse.0 + 1,
+        "sparse enumeration must not visit tokenless slots"
+    );
+}
+
+#[test]
+fn bound_slot_index_tracks_bind_close_reuse_and_userdata() {
+    // Minimal Rust state witness for the private index the production close
+    // window walks. It covers the table bind/unbind, a real typed userdata
+    // bind/unbind, the duplicate-binding refusal, the release boundary, and
+    // slot reuse. The production graphs above cover the actual typed close
+    // and its survivor read-back; this witness does not close a Core resource.
+    let limits = HeapLimits {
+        nodes: 8,
+        roots: 4,
+        edges: 8,
+        max_generation: 8,
+    };
+    let mut heap = LuaHeap::new(limits);
+    let table = heap.alloc().expect("table");
+    heap.bind_token(table, 41).expect("bind table token");
+    assert_eq!(heap.bound_slots_witness(), vec![table.slot()]);
+
+    let userdata = heap.alloc_userdata().expect("userdata");
+    heap.bind_userdata_token(userdata, 42)
+        .expect("bind userdata token");
+    let mut expected = vec![table.slot(), userdata.slot()];
+    expected.sort_unstable();
+    assert_eq!(heap.bound_slots_witness(), expected);
+    assert_eq!(
+        heap.bind_token(table, 43),
+        Err(HeapError::StaleHandle),
+        "a duplicate binding must not add a second record"
+    );
+    assert_eq!(heap.bound_slots_witness(), expected);
+
+    heap.unbind_userdata_token(userdata)
+        .expect("unbind userdata token");
+    assert_eq!(heap.bound_slots_witness(), vec![table.slot()]);
+
+    heap.unbind_token(table).expect("unbind table token");
+    assert!(heap.bound_slots_witness().is_empty());
+
+    heap.rollback(table)
+        .expect("release the unbound table slot");
+    let reused = heap.alloc().expect("reuse the released table slot");
+    assert_eq!(reused.slot(), table.slot());
+    assert_ne!(reused.generation(), table.generation());
+    let later = heap.alloc().expect("later table");
+    // Bind the higher slot first; the index must still report the lower slot
+    // first, so the order is slot order and not binding order.
+    heap.bind_token(later, 45).expect("bind later table token");
+    heap.bind_token(reused, 44)
+        .expect("bind reused table token");
+    assert_eq!(
+        heap.bound_slots_witness(),
+        vec![reused.slot(), later.slot()],
+        "the index is ascending by slot, not by binding order"
+    );
+}
+
 fn assert_wide_weak_step_parity(case: &str) {
     let mut frozen_vmbc = None;
     let interpreter = run_selected_weak_step(
@@ -7933,12 +8054,17 @@ fn run_selected_weak_step(
     // Meter regressions here include clearing before admission, re-marking on
     // tail continuation, and counting weak publication as cycle completion.
     let mut observations = Vec::new();
+    // `nodes` is the close window's real node-slot work: the bound-only
+    // pending-close enumeration, the all-slot Select and Snapshot walks
+    // (2*slots), and one Release. It is not an admission threshold; `bound`,
+    // `low`, and `high` are unchanged. A tokenless capacity slot is not a
+    // close candidate and is not visited by the enumeration.
     for (case, slots, live, edges, bound, low, high, roots_cursor, nodes, heads, sweep_edges) in [
         (
-            "compact", 8u8, 4u32, 3u32, 127u64, 120u64, 130u64, 2usize, 25u64, 8u64, 3u64,
+            "compact", 8u8, 4u32, 3u32, 127u64, 120u64, 130u64, 2usize, 21u64, 8u64, 3u64,
         ),
-        ("sparse", 32, 4, 3, 463, 460, 470, 6, 97, 32, 3),
-        ("more_live", 32, 6, 5, 465, 460, 470, 4, 97, 32, 5),
+        ("sparse", 32, 4, 3, 463, 460, 470, 6, 69, 32, 3),
+        ("more_live", 32, 6, 5, 465, 460, 470, 4, 71, 32, 5),
     ] {
         if lane != WeakStepLane::Legacy && case != selected_case.unwrap_or("compact") {
             continue;
