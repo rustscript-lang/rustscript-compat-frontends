@@ -2866,6 +2866,50 @@ return 9.0
             assert_eq!(lines[1], format!("stack: {expected}"), "{file}");
         }
     }
+
+    /// Scope: only a local receiver that a rooted weak lookup produced, plus
+    /// the `rawlen` snapshot taken after its delete. This lane does not claim
+    /// a general `rawget` receiver, arbitrary weak modes, or new syntax; the
+    /// four near-miss refusals stay covered by
+    /// `tests/lua_plan_ir_spike/weak_lookup_rooted_delete.rs` and are not
+    /// repeated here.
+    #[test]
+    fn strict_file_runner_halts_with_rooted_lookup_delete_matrix() {
+        let fixtures =
+            manifest_dir().join("tests/fixtures/luajit/strict-weak-lookup-rooted-delete");
+        let cases = [
+            ("child-direct-delete.lua", "[Float(0.0)]"),
+            ("child-keep.lua", "[Float(1.0)]"),
+            ("child-direct-delete-no-second-collect.lua", "[Float(1.0)]"),
+            ("child-lookup-delete.lua", "[Float(0.0)]"),
+        ];
+        // Two files halt at zero: the rooted lookup delete and the direct delete.
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|(_, expected)| *expected == "[Float(0.0)]")
+                .count(),
+            2,
+            "the matrix keeps two zero shells and two one shells"
+        );
+        for (file, expected) in cases {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert_halted(&result, expected);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {expected}\n"),
+                "{file}: {:?}",
+                result.stdout
+            );
+            let lines: Vec<&str> = result.stdout.lines().collect();
+            assert_eq!(lines.len(), 2, "{file}: {:?}", result.stdout);
+            assert_eq!(lines[1], format!("stack: {expected}"), "{file}");
+        }
+    }
 }
 
 fn assert_rustscript_pin() {
