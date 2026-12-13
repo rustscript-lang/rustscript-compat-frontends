@@ -1372,6 +1372,48 @@ mod lua_cli {
         }
     }
 
+    /// The public strict CLI file runner observes the six saved
+    /// `strict-weak-next-local` fixtures exactly once each, in default mode,
+    /// with no new harness and no sub-tests. Only `local-after-collect.lua`
+    /// carries the true `next(weak)` cleanup snapshot; the other five keep the
+    /// saved snapshot false. This entry claims only the saved Boolean snapshot
+    /// semantics of these files: it does not claim general `next`, arbitrary
+    /// weak-table reads, dynamic weak modes, or new syntax.
+    #[test]
+    fn strict_file_runner_halts_with_weak_next_cleanup_matrix() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-weak-next-local");
+        let cases = [
+            ("local-after-collect.lua", "[Bool(true)]"),
+            ("local-before-collect.lua", "[Bool(false)]"),
+            ("local-before-default-collect.lua", "[Bool(false)]"),
+            ("local-before-nil-collect.lua", "[Bool(false)]"),
+            ("local-without-collect.lua", "[Bool(false)]"),
+            ("local-strong-after-collect.lua", "[Bool(false)]"),
+        ];
+        // One string table: the sole true cleanup observation is the first file.
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|(_, expected)| *expected == "[Bool(true)]")
+                .count(),
+            1,
+            "local-after-collect.lua is the only true next-cleanup snapshot"
+        );
+        for (file, expected) in cases {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {expected}\n"),
+                "{file}: exactly two lines"
+            );
+            assert_eq!(halted_stack(&result.stdout), Some(expected), "{file}");
+        }
+    }
+
     #[test]
     fn strict_file_runner_halts_with_weak_object_key_presence_matrix() {
         let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-weak-object-key");
