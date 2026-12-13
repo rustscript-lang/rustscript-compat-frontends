@@ -1518,6 +1518,152 @@ mod lua_cli {
         }
     }
 
+    /// The two long-term fixture files keep the exact bytes replayed from the
+    /// LuaJIT baseline: `weak-kv.lua` differs from `weak-v.lua` by the single
+    /// `k` added to `__mode`. Both feed the public strict Lua file runner and
+    /// are observed in exactly three modes: default, `--fuel 1` recovery, and
+    /// source AOT on the evidenced Linux x86_64 native platform. The readback
+    /// value is the weak-table string only; the out-of-scope orphan self-cycle
+    /// is not observed here, so this entry makes no claim about cycle sweeping.
+    #[test]
+    fn strict_file_runner_halts_with_weak_string_file_matrix() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-weak-string");
+        let v_bytes = fs::read(fixtures.join("weak-v.lua")).unwrap();
+        let kv_bytes = fs::read(fixtures.join("weak-kv.lua")).unwrap();
+        assert_eq!(v_bytes.len(), 268, "weak-v.lua width");
+        assert_eq!(kv_bytes.len(), 269, "weak-kv.lua width");
+        assert_eq!(kv_bytes.len(), v_bytes.len() + 1, "kv fixture width");
+        let at = v_bytes
+            .iter()
+            .zip(&kv_bytes)
+            .position(|(narrow, wide)| narrow != wide)
+            .expect("weak-kv.lua must add one byte to weak-v.lua");
+        assert!(at > 0, "the added byte must follow the mode byte");
+        assert_eq!(
+            (v_bytes[at], kv_bytes[at], kv_bytes[at + 1]),
+            (b'v', b'k', b'v'),
+            "the only difference is the inserted k of __mode"
+        );
+        assert_eq!(
+            &kv_bytes[at + 2..],
+            &v_bytes[at + 1..],
+            "identical bytes after the added byte"
+        );
+
+        let stack = r#"[String("a\0b")]"#;
+        let refill = "vm yielded, recharged 1 fuel, resuming...";
+
+        for file in ["weak-v.lua", "weak-kv.lua"] {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_halted(&result, stack);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {stack}\n"),
+                "{file}: exactly one halted stack"
+            );
+        }
+
+        for file in ["weak-v.lua", "weak-kv.lua"] {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file)).args(["--fuel", "1"]);
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                halted_stack(&result.stdout),
+                Some(stack),
+                "{file}: {}",
+                result.stdout
+            );
+            assert!(
+                result.stdout.lines().filter(|line| *line == refill).count() >= 1,
+                "{file}: no fuel recovery: {}",
+                result.stdout
+            );
+            assert_eq!(
+                result
+                    .stdout
+                    .lines()
+                    .filter(|line| line.starts_with("stack: "))
+                    .count(),
+                1,
+                "{file}: {}",
+                result.stdout
+            );
+            for line in result.stdout.lines() {
+                assert!(
+                    line == refill || line == "vm halted" || line.starts_with("stack: "),
+                    "{file}: unexpected stdout line {line:?}"
+                );
+            }
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        for file in ["weak-v.lua", "weak-kv.lua"] {
+            let result = run_cli(|command| {
+                command
+                    .arg(fixtures.join(file))
+                    .args(["--aot", "--aot-dump"]);
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert!(
+                result
+                    .stdout
+                    .starts_with(&format!("vm halted\nstack: {stack}\n")),
+                "{file}: {}",
+                result.stdout
+            );
+            assert_eq!(
+                result
+                    .stdout
+                    .lines()
+                    .filter(|line| line.starts_with("stack: "))
+                    .count(),
+                1,
+                "{file}: {}",
+                result.stdout
+            );
+            let native = "  native codegen backend: native";
+            let ssa = "  lowering=ssa";
+            assert_eq!(
+                result.stdout.lines().filter(|line| *line == native).count(),
+                1,
+                "{file}: {}",
+                result.stdout
+            );
+            assert_eq!(
+                result.stdout.lines().filter(|line| *line == ssa).count(),
+                1,
+                "{file}: {}",
+                result.stdout
+            );
+            assert_eq!(
+                result
+                    .stdout
+                    .lines()
+                    .filter(|line| line.starts_with("  aot executions: "))
+                    .count(),
+                1,
+                "{file}: {}",
+                result.stdout
+            );
+            let executions = result
+                .stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("  aot executions: "))
+                .expect("AOT dump must report executions");
+            let executions: u64 = executions.parse().expect("AOT execution count");
+            assert!(
+                executions > 0,
+                "{file}: source AOT ran no native instructions: {}",
+                result.stdout
+            );
+        }
+    }
+
     #[test]
     fn strict_file_runner_collects_mixed_weak_object_key_chains() {
         let source = include_str!("fixtures/luajit/strict-weak-object-key/mixed-chains.lua");
