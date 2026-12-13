@@ -219,7 +219,7 @@ pub(super) fn append(
     let exp_negative = e.boolean()?;
     let valid = e.boolean()?;
     let scanning = e.boolean()?;
-    let hexadecimal = e.boolean()?;
+    let prefixed = e.boolean()?;
     let n = e.temp(T::Float, f(0.0))?;
     let scale = e.temp(T::Float, f(0.0))?;
     let exp = e.temp(T::Float, f(0.0))?;
@@ -333,7 +333,7 @@ pub(super) fn append(
     ));
     let mut parse = vec![
         assign(valid, E::Bool(true), l),
-        assign(hexadecimal, E::Bool(false), l),
+        assign(prefixed, E::Bool(false), l),
     ];
     let prefix = and(
         lt(
@@ -345,6 +345,35 @@ pub(super) fn append(
             or(
                 eq(read(add(call(identity, vec![var(p)]), int(1))), int(120)),
                 eq(read(add(call(identity, vec![var(p)]), int(1))), int(88)),
+            ),
+        ),
+    );
+    // Binary and octal prefixes exist only for the private whole-token mode 3
+    // used by the global `lastIndex` setter. The prefix unit case folds here
+    // (`b`/`B`, then `o`/`O`), and no sign is accepted in front of them.
+    let prefix_binary = and(
+        lt(
+            add(call(identity, vec![var(p)]), int(1)),
+            call(identity, vec![var(len)]),
+        ),
+        and(
+            eq(read(call(identity, vec![var(p)])), int(48)),
+            or(
+                eq(read(add(call(identity, vec![var(p)]), int(1))), int(98)),
+                eq(read(add(call(identity, vec![var(p)]), int(1))), int(66)),
+            ),
+        ),
+    );
+    let prefix_octal = and(
+        lt(
+            add(call(identity, vec![var(p)]), int(1)),
+            call(identity, vec![var(len)]),
+        ),
+        and(
+            eq(read(call(identity, vec![var(p)])), int(48)),
+            or(
+                eq(read(add(call(identity, vec![var(p)]), int(1))), int(111)),
+                eq(read(add(call(identity, vec![var(p)]), int(1))), int(79)),
             ),
         ),
     );
@@ -380,17 +409,37 @@ pub(super) fn append(
         ],
         vec![
             assign(
-                hexadecimal,
+                prefixed,
                 and(
-                    eq(call(identity, vec![var(mode)]), int(0)),
-                    and(not(var(signed)), prefix),
+                    or(
+                        eq(call(identity, vec![var(mode)]), int(0)),
+                        eq(call(identity, vec![var(mode)]), int(3)),
+                    ),
+                    and(
+                        not(var(signed)),
+                        or(
+                            prefix,
+                            and(
+                                eq(call(identity, vec![var(mode)]), int(3)),
+                                or(prefix_binary.clone(), prefix_octal.clone()),
+                            ),
+                        ),
+                    ),
                 ),
                 l,
             ),
             branch(
-                var(hexadecimal),
+                var(prefixed),
                 vec![
-                    assign(rad, f(16.0), l),
+                    assign(
+                        rad,
+                        choose(
+                            prefix_binary.clone(),
+                            f(2.0),
+                            choose(prefix_octal.clone(), f(8.0), f(16.0)),
+                        ),
+                        l,
+                    ),
                     assign(p, add(call(identity, vec![var(p)]), int(2)), l),
                 ],
                 vec![assign(rad, f(10.0), l)],
@@ -917,7 +966,7 @@ pub(super) fn append(
     parse.push(branch(
         or(
             eq(call(identity, vec![var(mode)]), int(1)),
-            var(hexadecimal),
+            var(prefixed),
         ),
         intscan,
         dec,
@@ -926,7 +975,10 @@ pub(super) fn append(
     body.push(branch(not(var(inf)), parse, vec![], l));
     // Number consumes the entire trimmed token; parseInt/parseFloat stop at the first invalid unit.
     body.push(branch(
-        eq(call(identity, vec![var(mode)]), int(0)),
+        or(
+            eq(call(identity, vec![var(mode)]), int(0)),
+            eq(call(identity, vec![var(mode)]), int(3)),
+        ),
         vec![
             S::While {
                 condition: and(

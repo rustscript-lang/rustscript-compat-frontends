@@ -286,10 +286,7 @@ fn fixed_micro_regexp_difference_metadata_and_non_global_index() {
     differences(
         r#"
 var r = /a/;
-var g = /a/g;
 var p = Object.getPrototypeOf(r);
-var globalFlags = g.flags === "g";
-globalFlags;
 var metadataOnPrototype = p.hasOwnProperty("source") && p.hasOwnProperty("flags")
     && p.hasOwnProperty("lastIndex") && !r.hasOwnProperty("source")
     && !r.hasOwnProperty("flags") && !r.hasOwnProperty("lastIndex");
@@ -303,7 +300,6 @@ var nonGlobalUnchanged = hit === true && afterHit === 0 && miss === false && r.l
 nonGlobalUnchanged;
 "#,
         &[
-            ("globalFlags", true, false),
             ("metadataOnPrototype", true, false),
             ("nonGlobalInitial", true, false),
             ("nonGlobalUnchanged", true, false),
@@ -329,53 +325,6 @@ sourceBrand && flagsBrand && indexBrand;
 }
 
 #[test]
-fn fixed_micro_regexp_difference_global_state_machine() {
-    // Guard the Micro trace from Compat's missing global method. The guest
-    // TypeError is checked separately and never treated as a test miss.
-    differences(
-        r#"
-var r = /a/g;
-var globalInitial = r.lastIndex === 0;
-globalInitial;
-var callable = typeof r.test === "function";
-var first = callable ? r.test("xa") : undefined;
-var end = first === true && r.lastIndex === 2;
-end;
-var second = callable ? r.test("xa") : undefined;
-var reset = second === false && r.lastIndex === 0;
-reset;
-var third = callable ? r.test("xa") : undefined;
-var retry = third === true && r.lastIndex === 2;
-retry;
-var start = callable ? (r.lastIndex = 1, r.lastIndex) : undefined;
-var anchoredHit = callable ? r.test("aa") : undefined;
-var anchored = start === 1 && anchoredHit === true && r.lastIndex === 2;
-anchored;
-"#,
-        &[
-            ("globalInitial", true, false),
-            ("end", true, false),
-            ("reset", true, false),
-            ("retry", true, false),
-            ("anchored", true, false),
-        ],
-    );
-}
-
-#[test]
-fn fixed_micro_regexp_difference_global_test_type_error() {
-    differences(
-        r#"
-var r = /a/g;
-var rejected = false;
-try { r.test("xa"); } catch (badTest) { rejected = badTest.name === "TypeError"; }
-typeof r.test === "undefined" && rejected;
-"#,
-        &[("global-test-absent-and-call-throws", false, true)],
-    );
-}
-
-#[test]
 fn fixed_micro_regexp_difference_mixed_flags_source_refusal() {
     let script = r#"var r = /a/mig; r.flags === "gim";"#;
     check_micro(script, &[("mixed-flags-canonical-order", true)]);
@@ -392,4 +341,516 @@ fn fixed_micro_regexp_difference_mixed_flags_source_refusal() {
         "mixed flags: expected Compat profile refusal, got {error:?}"
     );
     eprintln!("Compat mixed-flags: source refusal: {error}");
+}
+
+#[test]
+fn fixed_micro_regexp_shared_global_state_machine() {
+    shared(
+        r#"
+var r = /a/g;
+var globalInitial = r.lastIndex === 0 && typeof r.lastIndex === "number";
+globalInitial;
+var callable = typeof r.test === "function";
+var first = callable ? r.test("xa") : undefined;
+var end = first === true && r.lastIndex === 2;
+end;
+var second = callable ? r.test("xa") : undefined;
+var reset = second === false && r.lastIndex === 0;
+reset;
+var third = callable ? r.test("xa") : undefined;
+var retry = third === true && r.lastIndex === 2;
+retry;
+var anchor = (r.lastIndex = 1, r.lastIndex);
+var anchoredHit = callable ? r.test("aa") : undefined;
+var anchored = anchor === 1 && anchoredHit === true && r.lastIndex === 2;
+anchored;
+"#,
+        &[
+            ("globalInitial", true),
+            ("end", true),
+            ("reset", true),
+            ("retry", true),
+            ("anchored", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_global_metadata_accessor() {
+    shared(
+        r#"
+var r = /a/g;
+var p = Object.getPrototypeOf(r);
+function attemptSource(target) { try { target.source = "b"; } catch (caught) { return caught.name === "TypeError"; } return false; }
+function attemptFlags(target) { try { target.flags = "i"; } catch (caught) { return caught.name === "TypeError"; } return false; }
+function attemptRead(target) { try { return target.lastIndex; } catch (caught) { return caught.name === "TypeError"; } return false; }
+function attemptSourceRead(target) { try { return target.source; } catch (caught) { return caught.name === "TypeError"; } return false; }
+function attemptFlagsRead(target) { try { return target.flags; } catch (caught) { return caught.name === "TypeError"; } return false; }
+function attemptTest(target) { try { target.test("a"); } catch (caught) { return caught.name === "TypeError"; } return false; }
+var metadata = r.source === "a" && r.flags === "g"
+    && typeof r.lastIndex === "number" && r.lastIndex === 0;
+metadata;
+var own = !r.hasOwnProperty("lastIndex") && !r.hasOwnProperty("source")
+    && !r.hasOwnProperty("flags") && !r.hasOwnProperty("test");
+own;
+var keys = Object.keys(r).length === 0;
+keys;
+var protoRows = p.hasOwnProperty("lastIndex") && p.hasOwnProperty("source")
+    && p.hasOwnProperty("flags") && p.hasOwnProperty("test");
+protoRows;
+var written = (r.lastIndex = 2, r.lastIndex === 2 && !r.hasOwnProperty("lastIndex"));
+written;
+var deleted = (delete r.lastIndex) === true && r.lastIndex === 2
+    && !r.hasOwnProperty("lastIndex");
+deleted;
+var metadataStable = attemptSource(r) === true && attemptFlags(r) === true
+    && r.source === "a" && r.flags === "g";
+metadataStable;
+var pIndex = attemptRead(p) === true;
+var pSource = attemptSourceRead(p) === true;
+var pFlags = attemptFlagsRead(p) === true;
+var pTest = attemptTest(p) === true;
+var protoBrand = pIndex && pSource && pFlags && pTest;
+protoBrand;
+var fake = Object.create(p);
+var fakeStaysPlain = attemptRead(fake) === true && !fake.hasOwnProperty("lastIndex");
+fakeStaysPlain;
+"#,
+        &[
+            ("metadata", true),
+            ("own", true),
+            ("keys", true),
+            ("protoRows", true),
+            ("written", true),
+            ("deleted", true),
+            ("metadataStable", true),
+            ("protoBrand", true),
+            ("fakeStaysPlain", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_global_lastindex_conversions() {
+    shared(
+        r#"
+var r = /a/g;
+var c029 = (r.lastIndex = 2.9, r.lastIndex === 2 && 1 / r.lastIndex === 0.5);
+c029;
+var cNeg = (r.lastIndex = -2.9, r.lastIndex === -2 && 1 / r.lastIndex === -0.5);
+cNeg;
+var cNegZero = (r.lastIndex = -0, r.lastIndex === 0 && 1 / r.lastIndex === 1 / 0);
+cNegZero;
+var cNaN = (r.lastIndex = 0 / 0, r.lastIndex === 0);
+cNaN;
+var cPosInf = (r.lastIndex = 1 / 0, r.lastIndex === 0);
+cPosInf;
+var cNegInf = (r.lastIndex = -1 / 0, r.lastIndex === 0);
+cNegInf;
+var cString = (r.lastIndex = "2", r.lastIndex === 2);
+cString;
+var cBadString = (r.lastIndex = "x", r.lastIndex === 0);
+cBadString;
+var cTrue = (r.lastIndex = true, r.lastIndex === 1);
+cTrue;
+var cNull = (r.lastIndex = null, r.lastIndex === 0);
+cNull;
+var cUndefined = (r.lastIndex = undefined, r.lastIndex === 0);
+cUndefined;
+var cObject = (r.lastIndex = {}, r.lastIndex === 0);
+cObject;
+var cValueOf = (r.lastIndex = {valueOf: function() { return 7; }}, r.lastIndex === 7);
+cValueOf;
+var cWrapHigh = (r.lastIndex = 2147483648, r.lastIndex === -2147483648 && 1 / r.lastIndex < 0);
+cWrapHigh;
+var cWrapAll = (r.lastIndex = 4294967295, r.lastIndex === -1);
+cWrapAll;
+var cWrapZero = (r.lastIndex = 4294967296, r.lastIndex === 0);
+cWrapZero;
+var cWrapNeg = (r.lastIndex = -2147483649, r.lastIndex === 2147483647);
+cWrapNeg;
+"#,
+        &[
+            ("c029", true),
+            ("cNeg", true),
+            ("cNegZero", true),
+            ("cNaN", true),
+            ("cPosInf", true),
+            ("cNegInf", true),
+            ("cString", true),
+            ("cBadString", true),
+            ("cTrue", true),
+            ("cNull", true),
+            ("cUndefined", true),
+            ("cObject", true),
+            ("cValueOf", true),
+            ("cWrapHigh", true),
+            ("cWrapAll", true),
+            ("cWrapZero", true),
+            ("cWrapNeg", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_global_lastindex_string_forms() {
+    // The private global-lastIndex setter scans String primitives with the
+    // binary/octal literal forms the pinned reference accepts there, while
+    // keeping the whole-token rules of the decimal scanner: an empty prefix,
+    // an invalid digit, or anything after the token is NaN and therefore 0.
+    // `valueOf`/`toString` returning these Strings take the same path.
+    shared(
+        r#"
+var r = /a/g;
+var lowerBinary = (r.lastIndex = "0b11", r.lastIndex === 3);
+lowerBinary;
+var lowerOctal = (r.lastIndex = "0o17", r.lastIndex === 15);
+lowerOctal;
+var upperBinary = (r.lastIndex = "0B11", r.lastIndex === 3);
+upperBinary;
+var upperOctal = (r.lastIndex = "0O17", r.lastIndex === 15);
+upperOctal;
+var trimmedUpper = (r.lastIndex = "  0B11  ", r.lastIndex === 3);
+trimmedUpper;
+var binaryMiss = (r.lastIndex = "0B11", r.test("xa") === false);
+binaryMiss;
+var binaryReset = r.lastIndex === 0;
+binaryReset;
+var emptyPrefix = (r.lastIndex = "0b", r.lastIndex === 0);
+emptyPrefix;
+var binaryDigit = (r.lastIndex = "0b2", r.lastIndex === 0);
+binaryDigit;
+var octalDigit = (r.lastIndex = "0o19", r.lastIndex === 0);
+octalDigit;
+var trailingJunk = (r.lastIndex = "0b11x", r.lastIndex === 0);
+trailingJunk;
+var spacedJunk = (r.lastIndex = "0b11 junk", r.lastIndex === 0);
+spacedJunk;
+var hexToken = (r.lastIndex = " 0x1f ", r.lastIndex === 31);
+hexToken;
+var exponent = (r.lastIndex = "1e2", r.lastIndex === 100);
+exponent;
+var fraction = (r.lastIndex = ".5", r.lastIndex === 0);
+fraction;
+var trailingDot = (r.lastIndex = "5.", r.lastIndex === 5);
+trailingDot;
+var wrap = (r.lastIndex = "2147483648", r.lastIndex === -2147483648);
+wrap;
+var valueOfBinary = (r.lastIndex = {valueOf: function() { return "0B11"; }}, r.lastIndex === 3);
+valueOfBinary;
+var toStringOctal = (r.lastIndex = {valueOf: function() { return {}; }, toString: function() { return "0O17"; }}, r.lastIndex === 15);
+toStringOctal;
+var abruptJunk = (r.lastIndex = {valueOf: function() { return "0o17x"; }}, r.lastIndex === 0);
+abruptJunk;
+"#,
+        &[
+            ("lowerBinary", true),
+            ("lowerOctal", true),
+            ("upperBinary", true),
+            ("upperOctal", true),
+            ("trimmedUpper", true),
+            ("binaryMiss", true),
+            ("binaryReset", true),
+            ("emptyPrefix", true),
+            ("binaryDigit", true),
+            ("octalDigit", true),
+            ("trailingJunk", true),
+            ("spacedJunk", true),
+            ("hexToken", true),
+            ("exponent", true),
+            ("fraction", true),
+            ("trailingDot", true),
+            ("wrap", true),
+            ("valueOfBinary", true),
+            ("toStringOctal", true),
+            ("abruptJunk", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_global_setter_order_and_identity() {
+    shared(
+        r#"
+var r = /a/g;
+var box = {calls: 0, valueOf: function() { "use strict"; this.calls = this.calls + 1; return 3; }};
+var seed = (r.lastIndex = box, 0);
+var once = box.calls === 1 && r.lastIndex === 3;
+once;
+var w = {
+    valueOfCalls: 0,
+    toStringCalls: 0,
+    valueOf: function() { "use strict"; this.valueOfCalls = this.valueOfCalls + 1; return {}; },
+    toString: function() { "use strict"; this.toStringCalls = this.toStringCalls + 1; return "8"; }
+};
+var seed2 = (r.lastIndex = w, 0);
+var fallback = w.valueOfCalls === 1 && w.toStringCalls === 1 && r.lastIndex === 8;
+fallback;
+function sameSet(target, value, marker) {
+    try { target.lastIndex = value; } catch (caught) { return caught === marker; }
+    return false;
+}
+var reset = (r.lastIndex = 3, 0);
+var marker1 = {tag: 1};
+var bad1 = {payload: marker1, valueOf: function() { "use strict"; throw this.payload; }};
+var same1 = sameSet(r, bad1, marker1);
+var abrupt1 = same1 === true && r.lastIndex === 3 && !r.hasOwnProperty("lastIndex");
+abrupt1;
+var marker2 = {tag: 2};
+var bad2 = {
+    payload: marker2,
+    valueOf: function() { "use strict"; return {}; },
+    toString: function() { "use strict"; throw this.payload; }
+};
+var same2 = sameSet(r, bad2, marker2);
+var abrupt2 = same2 === true && r.lastIndex === 3;
+abrupt2;
+"#,
+        &[
+            ("once", true),
+            ("fallback", true),
+            ("abrupt1", true),
+            ("abrupt2", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_global_setter_fake_receiver() {
+    shared(
+        r#"
+var r = /a/g;
+var p = Object.getPrototypeOf(r);
+function attemptSet(target, value) { try { target.lastIndex = value; } catch (caught) { return caught.name === "TypeError"; } return false; }
+function sameSet(target, value, marker) { try { target.lastIndex = value; } catch (caught) { return caught === marker; } return false; }
+var seed = (r.lastIndex = 3, 0);
+var fake = Object.create(p);
+var obj = {calls: 0, valueOf: function() { "use strict"; this.calls = this.calls + 1; return 5; }};
+var fakeErr = attemptSet(fake, obj);
+var fakeObject = obj.calls === 1 && fakeErr === true && r.lastIndex === 3 && !fake.hasOwnProperty("lastIndex");
+fakeObject;
+var fakePrim = attemptSet(fake, 5);
+var fakePrimitive = fakePrim === true && r.lastIndex === 3 && !fake.hasOwnProperty("lastIndex");
+fakePrimitive;
+var obj2 = {calls: 0, valueOf: function() { "use strict"; this.calls = this.calls + 1; return 4; }};
+var protoErr = attemptSet(p, obj2);
+var protoConverted = obj2.calls === 1 && protoErr === true && r.lastIndex === 3;
+protoConverted;
+var marker = {tag: 3};
+var bad = {payload: marker, valueOf: function() { "use strict"; throw this.payload; }};
+var fakeAbrupt = sameSet(fake, bad, marker) === true && r.lastIndex === 3;
+fakeAbrupt;
+"#,
+        &[
+            ("fakeObject", true),
+            ("fakePrimitive", true),
+            ("protoConverted", true),
+            ("fakeAbrupt", true),
+        ],
+    );
+}
+
+#[test]
+fn compat_regexp_global_test_adapter_marker_mismatch_is_guest_error() {
+    // A non-global accessor borrowed onto a real `/a/g` receiver has three
+    // environment entries and the global receiver marker: neither adapter arm
+    // may be entered, and the guest must see the managed TypeError rather than
+    // a fatal entry-3 decode. The pinned reference does not express this
+    // descriptor path, so this witnesses the Compat adapter contract only.
+    check_compat(
+        r#"
+var r = /a/g;
+var nongProto = Object.getPrototypeOf(/a/);
+var borrowed = Object.getOwnPropertyDescriptor(nongProto, "source").get;
+var before = r.lastIndex;
+r.borrowedGetter = borrowed;
+var rejected = false;
+try { r.borrowedGetter(); } catch (caught) { rejected = caught.name === "TypeError"; }
+var stable = rejected === true && r.lastIndex === before && !r.hasOwnProperty("lastIndex");
+stable;
+"#,
+        &[("mismatched-nong-accessor-on-global-receiver", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_global_test_once_and_abrupt() {
+    shared(
+        r#"
+var r = /a/g;
+function makeArg(box) { box.calls = box.calls + 1; return "xa"; }
+var box = {calls: 0};
+var hit = r.test(makeArg(box));
+var evaluated = box.calls === 1 && hit === true && r.lastIndex === 2;
+evaluated;
+function sameCall(target, holder, marker) {
+    try { target.test(holder.fn()); } catch (caught) { return caught === marker; }
+    return false;
+}
+var reset = (r.lastIndex = 0, 0);
+var marker = {tag: 4};
+var holder = {payload: marker, fn: function() { "use strict"; throw this.payload; }};
+var abrupt = sameCall(r, holder, marker) === true && r.lastIndex === 0;
+abrupt;
+"#,
+        &[("evaluated", true), ("abrupt", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_global_utf16_positions() {
+    shared(
+        r#"
+var r = /a/g;
+var astral = (r.test("\uD83D\uDE00a") === true && r.lastIndex === 3);
+astral;
+var astralAgain = (r.test("\uD83D\uDE00a") === false && r.lastIndex === 0);
+astralAgain;
+var r2 = /a/g;
+var firstAtOne = (r2.test("a\uD83D\uDE00a") === true && r2.lastIndex === 1);
+firstAtOne;
+var secondAtFour = (r2.test("a\uD83D\uDE00a") === true && r2.lastIndex === 4);
+secondAtFour;
+var loneHigh = (r.lastIndex = 0, r.test("\uD83Da") === true && r.lastIndex === 2);
+loneHigh;
+var loneLow = (r.lastIndex = 0, r.test("\uDE00a") === true && r.lastIndex === 2);
+loneLow;
+var beyond = (r.lastIndex = 5, r.test("xa") === false && r.lastIndex === 0);
+beyond;
+var atLength = (r.lastIndex = 2, r.test("xa") === false && r.lastIndex === 0);
+atLength;
+var emptiness = (r.lastIndex = 0, r.test("") === false && r.lastIndex === 0);
+emptiness;
+var emptyAtOne = (r.lastIndex = 1, r.test("") === false && r.lastIndex === 0);
+emptyAtOne;
+"#,
+        &[
+            ("astral", true),
+            ("astralAgain", true),
+            ("firstAtOne", true),
+            ("secondAtFour", true),
+            ("loneHigh", true),
+            ("loneLow", true),
+            ("beyond", true),
+            ("atLength", true),
+            ("emptiness", true),
+            ("emptyAtOne", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_global_literal_only_inside_function() {
+    // The global literal appears only in a function body: the realm reservation
+    // must still see it and append the two private helpers, so this witnesses
+    // the admission gate rather than a hidden top-level literal.
+    shared(
+        r#"
+function build() { return /a/g; }
+var r = build();
+var shape = typeof r.test === "function" && r.source === "a" && r.flags === "g"
+    && r.lastIndex === 0;
+shape;
+var hit = r.test("xa");
+var stateCarried = hit === true && r.lastIndex === 2;
+stateCarried;
+"#,
+        &[("shape", true), ("stateCarried", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_difference_global_lastindex_string_scope() {
+    // The pinned reference also admits a sign in front of `0b`/`0o` and gives
+    // `Number("0b11")` the literal value. Both stay outside this frontend's
+    // admitted domain: the private setter mode is unsigned, and `Number`
+    // keeps its existing mode-0 String domain. These differences are pinned,
+    // not repaired by widening a global scanner.
+    differences(
+        r#"
+var r = /a/g;
+var signedBinaryString = (r.lastIndex = "+0b11", r.lastIndex === 3);
+signedBinaryString;
+var signedOctalString = (r.lastIndex = "-0o17", r.lastIndex === -15);
+signedOctalString;
+var numberStringBinary = Number("0b11") === 3;
+numberStringBinary;
+"#,
+        &[
+            ("signedBinaryString", true, false),
+            ("signedOctalString", true, false),
+            ("numberStringBinary", true, false),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_global_nested_literal_and_extreme_start() {
+    // The global literal is nested two function bodies deep and the admitted
+    // start extremes stay inside the guest Int32 domain: the largest positive
+    // start is past a two-unit subject, and the smallest negative start clamps
+    // to zero before the kernel scan.
+    shared(
+        r#"
+function outer() { return function() { return /a/g; }; }
+var r = outer()();
+var nestedShape = r.source === "a" && r.flags === "g" && r.lastIndex === 0;
+nestedShape;
+var bigStartMiss = (r.lastIndex = 2147483647, r.test("xa") === false);
+bigStartMiss;
+var bigStartReset = r.lastIndex === 0;
+bigStartReset;
+var negStartHit = (r.lastIndex = -2147483648, r.test("xa") === true);
+negStartHit;
+var negStartEnd = r.lastIndex === 2;
+negStartEnd;
+"#,
+        &[
+            ("nestedShape", true),
+            ("bigStartMiss", true),
+            ("bigStartReset", true),
+            ("negStartHit", true),
+            ("negStartEnd", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_difference_global_search_match_domain() {
+    // The admitted `/a/g` value is a real RegExp, but global `search`/`match`
+    // stay outside this slice; the frontend keeps the managed TypeError while
+    // the reference answers the first match. The fixed Micro side is the
+    // oracle for that difference.
+    differences(
+        r#"
+var r = /a/g;
+function domain(regexObject) {
+    try {
+        var found = "xa".search(regexObject);
+        var matched = "xa".match(regexObject);
+        return found === 1 && matched !== null && matched.length === 1 && regexObject.lastIndex === 0;
+    } catch (caughtSearch) {
+        return false;
+    }
+}
+var works = domain(r);
+works;
+"#,
+        &[("global-search-match-domain", true, false)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_global_test_present() {
+    shared(
+        r#"
+var r = /a/g;
+var present = typeof r.test === "function" && typeof r.lastIndex === "number";
+present;
+var hit = r.test("xa");
+var carried = hit === true && r.lastIndex === 2;
+carried;
+"#,
+        &[("present", true), ("carried", true)],
+    );
 }

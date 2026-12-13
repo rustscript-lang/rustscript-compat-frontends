@@ -392,17 +392,21 @@ pub(crate) fn row_header_width(kind: E, brand: E) -> E {
         eq(kind.clone(), int(layout::KIND_FUNCTION)),
         int(layout::FUNCTION_CELLS),
         choose(
-            eq(kind, int(layout::KIND_OBJECT)),
+            eq(kind.clone(), int(layout::KIND_REGEXP)),
+            int(layout::REGEXP_HEADER_CELLS),
             choose(
-                eq(brand.clone(), int(layout::OBJECT_ERROR_INSTANCE_BRAND)),
-                int(layout::ERROR_HEADER_CELLS),
+                eq(kind, int(layout::KIND_OBJECT)),
                 choose(
-                    eq(brand, int(layout::OBJECT_DATE_BRAND)),
-                    int(layout::DATE_HEADER_CELLS),
-                    int(layout::OBJECT_HEADER_CELLS),
+                    eq(brand.clone(), int(layout::OBJECT_ERROR_INSTANCE_BRAND)),
+                    int(layout::ERROR_HEADER_CELLS),
+                    choose(
+                        eq(brand, int(layout::OBJECT_DATE_BRAND)),
+                        int(layout::DATE_HEADER_CELLS),
+                        int(layout::OBJECT_HEADER_CELLS),
+                    ),
                 ),
+                int(layout::OBJECT_HEADER_CELLS),
             ),
-            int(layout::OBJECT_HEADER_CELLS),
         ),
     )
 }
@@ -1122,6 +1126,15 @@ pub(crate) struct ObjectHelpers {
     /// dispatch already resolved. It never re-reads the receiver's own rows,
     /// because argument evaluation may have changed them.
     pub regexp_test: u16,
+    /// The admitted `/a/g` literal value helper. The literal has a real
+    /// `KIND_REGEXP` brand with zero own rows, a private four-row prototype
+    /// (`lastIndex` accessor pair, `source`, `flags`, `test`) and a private
+    /// four-entry environment owning the instance, both metadata Strings and
+    /// the global marker. Zero when no source admitted a global literal.
+    pub regexp_global_value: u16,
+    /// The inherited `lastIndex` setter adapter (code 364). Zero when the
+    /// source admitted no global literal, so dispatch keeps no dead arm.
+    pub regexp_lastindex_set: u16,
     /// The actual index `regexp_lowering::append_matcher` returned for the
     /// realm's one `/a/` kernel. `append_test_support` hands the recorded
     /// value back, so `String.prototype.search` calls that exact function
@@ -1141,7 +1154,7 @@ pub(crate) struct ObjectHelpers {
     pub numeric_default_value: u16,
 }
 impl ObjectHelpers {
-    fn number_parser(self) -> u16 {
+    pub(crate) fn number_parser(self) -> u16 {
         // StringNumericLiteral scanner and its decimal rounder precede DefaultValue.
         self.numeric_default_value - 2
     }
@@ -1216,6 +1229,10 @@ impl ObjectHelpers {
             // contiguous `COUNT` the dispatch index is reserved from.
             regexp_value: start + 27,
             regexp_test: start + 28,
+            // Assigned by `append` only when a global literal was admitted;
+            // both stay zero on every other realm and keep dispatch closed.
+            regexp_global_value: 0,
+            regexp_lastindex_set: 0,
             // Provisional contiguous-window slot; `append` overwrites it with
             // the index `append_matcher` actually returned before the String
             // adapter that reads it is appended.
@@ -6819,7 +6836,21 @@ fn append_string_char_code_at(
         let brand = vec![
             assign(search_base, e.base(var(search_raw)), l),
             branch(
-                eq(e.decoded(var(search_base)), int(layout::KIND_REGEXP)),
+                and(
+                    eq(e.decoded(var(search_base)), int(layout::KIND_REGEXP)),
+                    // The admitted `/a/g` value is a real brand with its own
+                    // state machine, but this search slice stays non-global:
+                    // the private global marker must be zero, so a `g` literal
+                    // keeps the managed TypeError instead of running the
+                    // first-match kernel with stale global state.
+                    eq(
+                        e.read(add(
+                            var(search_base),
+                            int(layout::REGEXP_GLOBAL_OFFSET),
+                        )),
+                        E::Float(0.0),
+                    ),
+                ),
                 vec![assign(search_found, E::Bool(true), l)],
                 vec![],
                 l,
@@ -6945,7 +6976,20 @@ fn append_string_char_code_at(
         let brand = vec![
             assign(match_base, e.base(var(match_raw)), l),
             branch(
-                eq(e.decoded(var(match_base)), int(layout::KIND_REGEXP)),
+                and(
+                    eq(e.decoded(var(match_base)), int(layout::KIND_REGEXP)),
+                    // `match` remains the admitted non-global `/a/` slice. A
+                    // global literal is a real RegExp now, so its marker must
+                    // keep it out of this single-match path rather than
+                    // silently returning the first element of a global match.
+                    eq(
+                        e.read(add(
+                            var(match_base),
+                            int(layout::REGEXP_GLOBAL_OFFSET),
+                        )),
+                        E::Float(0.0),
+                    ),
+                ),
                 vec![assign(match_found, E::Bool(true), l)],
                 vec![],
                 l,
@@ -15708,6 +15752,27 @@ pub(crate) fn append(
     )?;
     append_array_method(lower, ir, carrier_schema, span, stmts, h.array_method, parser, h.numeric_default_value, dispatch, h.key_string)?;
     append_date_value_of(lower, ir, carrier_schema, span, stmts, h.date_value_of)?;
+    // The admitted `/a/g` value and its inherited `lastIndex` setter sit
+    // outside the fixed helper window, exactly like `function_prototype` and
+    // the construction helper. The caller's dispatch reservation adds their
+    // two indices only for a source that admitted a global literal.
+    if lower.needs_regexp_global.get() {
+        h.regexp_global_value = super::regexp::append_global_value(
+            lower,
+            ir,
+            carrier_schema,
+            span,
+            stmts,
+        )?;
+        h.regexp_lastindex_set = super::regexp::append_lastindex_set_adapter(
+            lower,
+            ir,
+            carrier_schema,
+            span,
+            stmts,
+            h,
+        )?;
+    }
     Ok(h)
 }
 

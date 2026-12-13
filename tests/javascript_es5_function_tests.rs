@@ -3818,6 +3818,23 @@ fn regexp_literal_static_requests_enforce_cell_budget() {
 }
 
 #[test]
+fn regexp_global_literal_static_requests_enforce_cell_budget() {
+    // The admitted `/a/g` helper allocates fourteen nodes per literal
+    // (six Strings, five functions, the four-row prototype, the seven-cell
+    // instance and the four-entry environment). The same 65536-cell precheck
+    // must refuse 1024 of them at compile time; no limit is raised and no VM
+    // runs.
+    let source = "/a/g;".repeat(1024);
+    match pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(&source) {
+        Ok(_) => panic!("global RegExp allocation requests must exceed the static cell budget"),
+        Err(error) => assert!(
+            error.to_string().contains("realm initialization exceeds the 65536 cell budget"),
+            "expected the precise static cell-budget refusal, got {error:?}"
+        ),
+    }
+}
+
+#[test]
 fn has_own_property_inventory_returns_true() {
     let source = "({a:1}).hasOwnProperty(\"a\");";
     let mut machine = pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(source)

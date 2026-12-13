@@ -9793,3 +9793,154 @@ fn number_constant_descriptor_survives_real_gc() {
     assert_eq!(fields.get(&Value::string("flag")), Some(&Value::Bool(true)));
     eprintln!("NUMBER_CONSTANT_GC baseline={baseline_gc} pressure={pressure_gc}");
 }
+
+#[test]
+fn regexp_global_state_survives_real_collection() {
+    let body = |pressure_region: &str| {
+        format!(
+            "var r=/a/g;var hit=r.test(\"xa\");var state=r.lastIndex;{pressure_region}var stateOk=hit===true&&state===2&&r.lastIndex===2;var again=r.test(\"xa\");var resetOk=again===false&&r.lastIndex===0;"
+        )
+    };
+    // The retained instance crosses a real collection between its first match
+    // and every later read/call, so the private seven-cell header state and the
+    // inherited method must both survive.
+    let baseline = body("");
+    let pressure = body("var i=0;while(i<20){({a:1});i++;}");
+    let reads = vec!["stateOk".to_owned(), "resetOk".to_owned()];
+    let (baseline_values, baseline_gc, _, _) = heap_readback_run(&baseline, reads.clone());
+    let (pressure_values, pressure_gc, _, _) = heap_readback_run(&pressure, reads);
+    for values in [&baseline_values, &pressure_values] {
+        assert_eq!(values.len(), 2);
+        for value in values {
+            assert_eq!(heap_box_tag(value), 2);
+            let Value::Map(fields) = value else { unreachable!() };
+            assert_eq!(
+                fields.get(&Value::string("flag")),
+                Some(&Value::Bool(true))
+            );
+        }
+    }
+    assert!(
+        pressure_gc > baseline_gc,
+        "pressure must add a real collection before the second global test: baseline={baseline_gc} pressure={pressure_gc}"
+    );
+    eprintln!(
+        "REGEXP_GLOBAL_STATE_COLLECTION baseline_gc={baseline_gc} pressure_gc={pressure_gc} carried=true reset=false"
+    );
+}
+
+#[test]
+fn regexp_global_setter_conversion_survives_real_collection() {
+    let body = |allocations: usize| {
+        format!(
+            r#"var r=/a/g;var box={{calls:0,valueOf:function(){{"use strict";var i=0;while(i<{allocations}){{({{a:1}});i++;}}this.calls=this.calls+1;return 5;}}}};var seed=(r.lastIndex=box,r.lastIndex);var ok=seed===5&&box.calls===1&&r.lastIndex===5;"#
+        )
+    };
+    // The conversion callback runs a real collection between the caller's
+    // rooted receiver/argument and the private state write.
+    let (baseline, baseline_gc, _, _) =
+        heap_readback_run(&body(0), vec!["ok".to_owned()]);
+    let (pressure, pressure_gc, _, _) =
+        heap_readback_run(&body(20), vec!["ok".to_owned()]);
+    for values in [&baseline, &pressure] {
+        let [value] = values.as_slice() else {
+            panic!("expected one boxed Boolean, got {values:?}");
+        };
+        assert_eq!(heap_box_tag(value), 2);
+        let Value::Map(fields) = value else { unreachable!() };
+        assert_eq!(
+            fields.get(&Value::string("flag")),
+            Some(&Value::Bool(true))
+        );
+    }
+    assert!(
+        pressure_gc > baseline_gc,
+        "valueOf allocations must add a real collection before the state write: baseline={baseline_gc} pressure={pressure_gc}"
+    );
+    eprintln!(
+        "REGEXP_GLOBAL_SETTER_COLLECTION baseline_gc={baseline_gc} pressure_gc={pressure_gc} value=5"
+    );
+}
+
+#[test]
+fn regexp_global_setter_plain_call_conversion_survives_real_collection() {
+    let body = |allocations: usize| {
+        format!(
+            r#"var r=/a/g;var proto=Object.getPrototypeOf(r);var setter=Object.getOwnPropertyDescriptor(proto,"lastIndex").set;r.set=setter;var box={{calls:0,valueOf:function(){{"use strict";var i=0;while(i<{allocations}){{({{a:1}});i++;}}this.calls=this.calls+1;return 6;}}}};var seed=r.set(box);var ok=r.lastIndex===6&&box.calls===1&&r.hasOwnProperty("set");"#
+        )
+    };
+    // The descriptor-extracted setter enters through the ordinary method call
+    // path, so the caller's own rooting (not the Put accessor frame) keeps the
+    // receiver and value object alive across a real collection inside valueOf.
+    let (baseline, baseline_gc, _, _) =
+        heap_readback_run(&body(0), vec!["ok".to_owned()]);
+    let (pressure, pressure_gc, _, _) =
+        heap_readback_run(&body(20), vec!["ok".to_owned()]);
+    for values in [&baseline, &pressure] {
+        let [value] = values.as_slice() else {
+            panic!("expected one boxed Boolean, got {values:?}");
+        };
+        assert_eq!(heap_box_tag(value), 2);
+        let Value::Map(fields) = value else { unreachable!() };
+        assert_eq!(
+            fields.get(&Value::string("flag")),
+            Some(&Value::Bool(true))
+        );
+    }
+    assert!(
+        pressure_gc > baseline_gc,
+        "valueOf allocations must add a real collection on the ordinary call path: baseline={baseline_gc} pressure={pressure_gc}"
+    );
+    eprintln!(
+        "REGEXP_GLOBAL_SETTER_PLAIN_CALL_COLLECTION baseline_gc={baseline_gc} pressure_gc={pressure_gc} value=6"
+    );
+}
+
+#[test]
+fn regexp_global_setter_throwing_conversion_survives_real_collection() {
+    let body = |allocations: usize| {
+        format!(
+            r#"var r=/a/g;var prior=(r.lastIndex=3,0);var marker={{tag:1}};var same=false;var obj={{payload:marker,valueOf:function(){{"use strict";var i=0;while(i<{allocations}){{({{a:1}});i++;}}throw this.payload;}}}};try{{var seed=(r.lastIndex=obj,0);}}catch(conversionError){{same=conversionError===marker;}}var ok=same===true&&r.lastIndex===3&&!r.hasOwnProperty("lastIndex");"#
+        )
+    };
+    let (baseline, baseline_gc, _, _) =
+        heap_readback_run(&body(0), vec!["ok".to_owned()]);
+    let (pressure, pressure_gc, _, _) =
+        heap_readback_run(&body(20), vec!["ok".to_owned()]);
+    for values in [&baseline, &pressure] {
+        let [value] = values.as_slice() else {
+            panic!("expected one boxed Boolean, got {values:?}");
+        };
+        assert_eq!(heap_box_tag(value), 2);
+        let Value::Map(fields) = value else { unreachable!() };
+        assert_eq!(
+            fields.get(&Value::string("flag")),
+            Some(&Value::Bool(true))
+        );
+    }
+    assert!(
+        pressure_gc > baseline_gc,
+        "allocating throwing valueOf must add a real collection and keep the original error: baseline={baseline_gc} pressure={pressure_gc}"
+    );
+    eprintln!(
+        "REGEXP_GLOBAL_SETTER_ABRUPT_COLLECTION baseline_gc={baseline_gc} pressure_gc={pressure_gc} same=true"
+    );
+}
+
+#[test]
+fn regexp_global_value_after_top_level_throw_is_guarded() {
+    let baseline = "var keep=/a/g;function fail(){throw 7;}fail();0;";
+    let skipped = "var keep=/a/g;function fail(){throw 7;}fail();/a/g;";
+    // Test-only compile-without-run of the unchanged production IR: the whole
+    // private global value helper must sit in the pending-normal arm after the
+    // callee throw, exactly like the non-global literal helper.
+    let target = "__compat_es5_regexp_global_value";
+    let baseline_counts = heap_throw_tail_counts_for(baseline, target);
+    assert_eq!(baseline_counts, (0, 0));
+    let (total, unguarded) = heap_throw_tail_counts_for(skipped, target);
+    assert_eq!(total, 1, "find the real trailing global RegExp value call");
+    assert_eq!(
+        unguarded, 0,
+        "global RegExp allocation after callee throw must be guarded"
+    );
+}

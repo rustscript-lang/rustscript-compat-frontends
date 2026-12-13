@@ -115,7 +115,14 @@ pub(crate) const ERROR_MESSAGE_GET_CODE: i64 = DATE_VALUE_OF_CODE + 1;
 /// Branded metadata accessors for the admitted non-global `/a/` literal.
 pub(crate) const REGEXP_SOURCE_GET_CODE: i64 = ERROR_MESSAGE_GET_CODE + 1;
 pub(crate) const REGEXP_FLAGS_GET_CODE: i64 = REGEXP_SOURCE_GET_CODE + 1;
-const _: () = assert!(REGEXP_FLAGS_GET_CODE < 512);
+/// Inherited `lastIndex` accessors on the admitted `/a/g` literal's private
+/// prototype. Code 363 is the getter (private int32 cell read, no conversion)
+/// and 364 the setter (ToInt32 before the receiver brand, then the state
+/// write). Both are reachable only through the function nodes the admitted
+/// global literal publishes; `/a/` keeps no such accessor.
+pub(crate) const REGEXP_LASTINDEX_GET_CODE: i64 = REGEXP_FLAGS_GET_CODE + 1;
+pub(crate) const REGEXP_LASTINDEX_SET_CODE: i64 = REGEXP_LASTINDEX_GET_CODE + 1;
+const _: () = assert!(REGEXP_LASTINDEX_SET_CODE < 512);
 const _: () = assert!(ERROR_MESSAGE_GET_CODE > SOURCE_FUNCTION_CODE_LIMIT);
 /// The one admitted public `RegExp.prototype.test`-shaped adapter for the
 /// admitted `/a/` literal. Code 274 follows `Date.prototype.getTime` and, like
@@ -2023,6 +2030,12 @@ pub(crate) fn append(
         let result = e.boxed()?;
         let instance = eq(var(*brand), int(layout::OBJECT_ERROR_INSTANCE_BRAND));
         let date = eq(var(*brand), int(layout::OBJECT_DATE_BRAND));
+        // The ninth cell of a KIND_REGEXP header stores the global marker
+        // (zero or one). The packed private brand stays zero, so this flag
+        // travels through the same `brand` argument as the Date/Error
+        // brands but never joins their packed bits.
+        let regexp = eq(var(*kind), int(layout::KIND_REGEXP));
+        let regexp_global = and(regexp.clone(), eq(var(*brand), int(1)));
         let mut body = vec![
             assert_stmt(
                 or(
@@ -2038,7 +2051,7 @@ pub(crate) fn append(
                         eq(var(*brand), int(0)),
                         eq(var(*brand), int(layout::OBJECT_LEGACY_ERROR_FLAG)),
                     ),
-                    or(instance.clone(), date.clone()),
+                    or(or(instance.clone(), date.clone()), regexp_global),
                 ),
                 line,
             ),
@@ -2046,6 +2059,15 @@ pub(crate) fn append(
                 or(
                     not(or(instance.clone(), date.clone())),
                     eq(var(*kind), int(layout::KIND_OBJECT)),
+                ),
+                line,
+            ),
+            // Only the admitted RegExp node carries the private global marker; it
+            // never borrows the Date/Error brands, and no other kind may pass 1.
+            assert_stmt(
+                or(
+                    not(regexp.clone()),
+                    or(eq(var(*brand), int(0)), eq(var(*brand), int(1))),
                 ),
                 line,
             ),
@@ -2067,7 +2089,17 @@ pub(crate) fn append(
             assign(base, field(var(alloc), "base"), line),
         ];
         for (offset, payload) in [
-            (2, pack_brand(int(0), E::Bool(true), var(*brand))),
+            (
+                2,
+                // The global marker is a private scalar, not the packed brand:
+                // a RegExp node always packs brand zero so `ext` keeps its
+                // meaning and Date/Error brand combinations stay closed.
+                choose(
+                    eq(var(*kind), int(layout::KIND_REGEXP)),
+                    pack_brand(int(0), E::Bool(true), int(0)),
+                    pack_brand(int(0), E::Bool(true), var(*brand)),
+                ),
+            ),
             (3, field(var(*proto), "ref_slot")),
             (4, field(var(*proto), "generation")),
         ] {
@@ -2092,6 +2124,18 @@ pub(crate) fn append(
         body.push(branch(
             date,
             vec![e.write(add(var(base), int(layout::DATE_VALUE_OFFSET)), var(*date_value))?],
+            Vec::new(),
+            line,
+        ));
+        // Both admitted RegExp variants carry the int32 `lastIndex` state and
+        // the private global marker as plain scalar cells after the Object
+        // header. Neither is a GC edge, and the initial state is zero.
+        body.push(branch(
+            eq(var(*kind), int(layout::KIND_REGEXP)),
+            vec![
+                e.write(add(var(base), int(layout::REGEXP_LASTINDEX_OFFSET)), E::Float(0.0))?,
+                e.write(add(var(base), int(layout::REGEXP_GLOBAL_OFFSET)), var(*brand))?,
+            ],
             Vec::new(),
             line,
         ));

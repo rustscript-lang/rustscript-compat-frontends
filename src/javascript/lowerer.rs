@@ -355,6 +355,11 @@ pub(super) struct Lowerer<'a> {
     pub(super) object_identity_sites: std::cell::RefCell<HashMap<usize, scope::BindingId>>,
     /// Set by the complete binding-aware admission walk, not identifier spelling.
     pub(super) needs_ordinary_realm: std::cell::Cell<bool>,
+    /// Set by the same admission walk when the source uses the admitted
+    /// non-empty `/a/g` flag set. The realm then appends exactly two private
+    /// functions outside the fixed object helper window, and the dispatch
+    /// reservation charges their two indices.
+    pub(super) needs_regexp_global: std::cell::Cell<bool>,
     /// Set only while lowering a function that can publish a pending throw.
     /// Call sites consume callee `Err` into these slots; the single epilogue
     /// turns that completion into `Result::Err`.
@@ -5803,7 +5808,9 @@ impl Lowerer<'_> {
                 layout::OBJECT_HEADER_CELLS + 3 * layout::OBJECT_CELLS_PER_PROPERTY,
                 literal.span,
             )?;
-            self.charge_node_request(layout::OBJECT_HEADER_CELLS, literal.span)?;
+            // The instance header grew by the two private RegExp scalars, so
+            // its charge must match the real seven-cell allocation exactly.
+            self.charge_node_request(layout::REGEXP_HEADER_CELLS, literal.span)?;
             self.charge_node_request(
                 layout::ENV_HEADER_CELLS + 3 * layout::ENV_CELLS_PER_ENTRY,
                 literal.span,
@@ -5866,71 +5873,80 @@ impl Lowerer<'_> {
                 "unsupported JavaScript ES5 P0 primitive expression",
             ));
         }
+        // The admitted `/a/g` literal is a real private KIND_REGEXP value whose
+        // inherited prototype and private environment are built by one guest
+        // value helper, exactly like the non-global literal. Charge every node
+        // that helper really allocates: six Strings, five zero/one-row
+        // functions, the four-row private prototype, the seven-cell instance
+        // and the four-entry environment (14 nodes / 166 cells per literal).
+        let helper = self
+            .objects
+            .ok_or_else(|| {
+                self.error(
+                    literal.span,
+                    "the admitted regexp global literal requires the object runtime",
+                )
+            })?
+            .regexp_global_value;
+        debug_assert_ne!(helper, 0, "global literal helper must be appended");
         let carrier = self.active_carrier(literal.span)?;
         let line = self.line(literal.span);
-        let guarded = self.pending_normal;
-        let mut alloc_stmts: Vec<Stmt> = Vec::new();
-        let newborn = self.begin_node(
-            carrier,
-            layout::OBJECT_HEADER_CELLS,
-            layout::KIND_OBJECT,
-            literal.span,
-            line,
-            &mut alloc_stmts,
-        )?;
-        // Header remainder: zero own properties plus the null prototype pair.
-        // Kind/generation are stamped by reservation.
-        for (offset, marker) in [(2i64, layout::OBJECT_EXTENSIBLE_FLAG), (3i64, 0), (4i64, 0)] {
-            self.emit_cell_write(
-                carrier,
-                Expr::Add(
-                    Box::new(Expr::Var(newborn.base)),
-                    Box::new(Expr::Int(offset)),
-                ),
-                Self::as_number(Expr::Int(marker)),
+        for text in ["test", "a", "g", "source", "flags", "lastIndex"] {
+            self.charge_node_request(
+                layout::STRING_HEADER_CELLS + text.encode_utf16().count() as i64,
                 literal.span,
-                line,
-                &mut alloc_stmts,
             )?;
         }
-        if let Some(intrinsics) = self.intrinsics {
-            let prototype =
-                Self::guest_call(intrinsics.root, vec![Expr::Var(carrier), Expr::Int(0)]);
-            for (offset, name) in [(3, "ref_slot"), (4, "generation")] {
-                self.emit_cell_write(
-                    carrier,
-                    Expr::Add(
-                        Box::new(Expr::Var(newborn.base)),
-                        Box::new(Expr::Int(offset)),
-                    ),
-                    Self::as_number(value::field_of(prototype.clone(), name)),
-                    literal.span,
-                    line,
-                    &mut alloc_stmts,
-                )?;
-            }
+        for capacity in [1, 0, 0, 0, 0] {
+            self.charge_node_request(
+                layout::FUNCTION_CELLS + capacity * layout::OBJECT_CELLS_PER_PROPERTY,
+                literal.span,
+            )?;
         }
-        // Declare the escaping destination outside the conditional region so
-        // an abrupt completion leaves a real typed Undefined placeholder
-        // instead of committing this object.
+        self.charge_node_request(
+            layout::OBJECT_HEADER_CELLS + 4 * layout::OBJECT_CELLS_PER_PROPERTY,
+            literal.span,
+        )?;
+        self.charge_node_request(layout::REGEXP_HEADER_CELLS, literal.span)?;
+        self.charge_node_request(
+            layout::ENV_HEADER_CELLS + 4 * layout::ENV_CELLS_PER_ENTRY,
+            literal.span,
+        )?;
+        // The literal is a latent allocation: after an abrupt completion the
+        // whole helper call, its bind and both root writes are suppressed, so
+        // the escaping destination keeps a real typed Undefined placeholder
+        // instead of committing an object. The destination root entry is
+        // written once outside the conditional region.
         let dest = self.slot(literal.span)?;
-        let mut outer: Vec<Stmt> = Vec::new();
-        outer.push(Stmt::Let {
+        let mut outer: Vec<Stmt> = vec![Stmt::Let {
             index: dest,
             declared_schema: Some(value::schema()),
             expr: value::undefined(),
             line,
+        }];
+        self.write_root_clear(dest, literal.span, &mut outer)?;
+        let mut taken: Vec<Stmt> = Vec::new();
+        let (slot, mut bind) = self.bind_temp(
+            Self::guest_call(helper, vec![Expr::Var(carrier)]),
+            literal.span,
+        )?;
+        taken.append(&mut bind);
+        taken.push(Stmt::Assign {
+            kind: vm::AssignmentKind::Set,
+            index: dest,
+            expr: Expr::Var(slot),
+            line,
         });
-        self.publish_into(dest, carrier, &newborn, literal.span, line, &mut alloc_stmts)?;
-        if let Some(normal) = guarded {
+        self.refresh_root(dest, literal.span, &mut taken)?;
+        if let Some(normal) = self.pending_normal {
             outer.push(Stmt::IfElse {
                 condition: Expr::Var(normal),
-                then_branch: alloc_stmts,
+                then_branch: taken,
                 else_branch: Vec::new(),
                 line,
             });
         } else {
-            outer.extend(alloc_stmts);
+            outer.extend(taken);
         }
         Ok(Lowered {
             expr: Expr::Block {
@@ -7456,6 +7472,7 @@ helper_construct: None,
         catch_overlay: std::cell::Cell::new(None),
         object_identity_sites: Default::default(),
         needs_ordinary_realm: std::cell::Cell::new(false),
+        needs_regexp_global: std::cell::Cell::new(false),
         pending_normal: None,
         pending_completion: None,
         pending_payload: None,
@@ -7984,6 +8001,7 @@ helper_construct: None,
         catch_overlay: std::cell::Cell::new(None),
         object_identity_sites: Default::default(),
         needs_ordinary_realm: std::cell::Cell::new(false),
+        needs_regexp_global: std::cell::Cell::new(false),
         pending_normal: None,
         pending_completion: None,
         pending_payload: None,
@@ -8407,6 +8425,7 @@ helper_construct: None,
             })
             .and_then(|i| i.checked_add(u16::from(lower.array_buffer_used.get()) + u16::from(lower.typed_array_used())))
             .and_then(|i| i.checked_add(function_count as u16))
+            .and_then(|i| i.checked_add(2 * u16::from(lower.needs_regexp_global.get())))
             .ok_or_else(|| lower.error(probe_span, "object runtime index space exhausted"))?;
         lower.helper_dispatch = Some(reserved_dispatch);
         let objects = super::prelude::object::append(

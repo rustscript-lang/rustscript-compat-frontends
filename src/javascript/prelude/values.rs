@@ -825,7 +825,13 @@ pub(crate) fn append_dispatch(
             eq(var(code), int(super::intrinsics::REGEXP_TEST_CODE)),
             or(
                 eq(var(code), int(super::intrinsics::REGEXP_SOURCE_GET_CODE)),
-                eq(var(code), int(super::intrinsics::REGEXP_FLAGS_GET_CODE)),
+                or(
+                    eq(var(code), int(super::intrinsics::REGEXP_FLAGS_GET_CODE)),
+                    eq(
+                        var(code),
+                        int(super::intrinsics::REGEXP_LASTINDEX_GET_CODE),
+                    ),
+                ),
             ),
         ),
         vec![assign(
@@ -845,6 +851,35 @@ pub(crate) fn append_dispatch(
         tail,
         line,
     )];
+    // The admitted `/a/g` inherited `lastIndex` setter (code 364). Only the
+    // function node the global literal publishes carries that private code, so
+    // dispatch reaches the adapter through the ordinary captured callee. The
+    // adapter never re-reads the receiver's mutable rows and converts its one
+    // actual before the receiver brand, exactly like the fixed reference.
+    if objects.regexp_lastindex_set != 0 {
+        tail = vec![branch(
+            eq(
+                var(code),
+                int(super::intrinsics::REGEXP_LASTINDEX_SET_CODE),
+            ),
+            vec![assign(
+                out,
+                call(
+                    objects.regexp_lastindex_set,
+                    vec![
+                        var(carrier),
+                        var(code),
+                        var(receiver),
+                        var(args),
+                        var(function),
+                    ],
+                ),
+                line,
+            )],
+            tail,
+            line,
+        )];
+    }
     // Admitted `String.prototype.charCodeAt`: the function found by ordinary
     // Get on the private String prototype's admitted data row. It receives
     // the real receiver and the real argument container; the adapter performs
@@ -1526,7 +1561,20 @@ pub(crate) fn append_dispatch(
 /// other tag (Object, Undefined) is NaN. `Number(undefined)` and
 /// `Number({})` are NaN upstream too; only an object with a `valueOf`/`toString`
 /// primitive would differ, and that conversion is outside this domain.
-fn number_argument(parser: u16, carrier: u16, payload: Expr) -> Expr {
+pub(crate) fn number_argument(parser: u16, carrier: u16, payload: Expr) -> Expr {
+    number_argument_with_mode(parser, carrier, payload, 0)
+}
+
+/// Same ToNumber mapping with an explicit parser mode. Mode 0 keeps the
+/// whole existing StringNumericLiteral domain. The private global `lastIndex`
+/// setter passes mode 3, which inherits every mode-0 whole-token rule and only
+/// adds unsigned `0b`/`0o` (either case) alongside the existing `0x` form.
+pub(crate) fn number_argument_with_mode(
+    parser: u16,
+    carrier: u16,
+    payload: Expr,
+    mode: i64,
+) -> Expr {
     use super::object::{call, choose, field, int, tag_is, var};
     choose(
         tag_is(payload.clone(), value::NUMBER),
@@ -1545,7 +1593,7 @@ fn number_argument(parser: u16, carrier: u16, payload: Expr) -> Expr {
                     tag_is(payload.clone(), value::STRING),
                     call(
                         parser,
-                        vec![var(carrier), payload, int(0), Expr::Float(0.0)],
+                        vec![var(carrier), payload, int(mode), Expr::Float(0.0)],
                     ),
                     Expr::Float(f64::NAN),
                 ),

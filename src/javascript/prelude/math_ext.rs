@@ -71,6 +71,20 @@ fn split16(e: &mut Emit<'_, '_>, line: u32, u: u16) -> Result<(u16, u16, Vec<S>)
     ))
 }
 
+/// ES5 ToInt32 for the admitted `/a/g` `lastIndex` setter: the same ToUint32
+/// truncation/repair chain followed by the existing signed repair. It is not a
+/// new numeric kernel and it allocates nothing, so callers keep their roots.
+pub(crate) fn to_int32(
+    e: &mut Emit<'_, '_>,
+    line: u32,
+    x: u16,
+) -> Result<(u16, Vec<S>), ParseError> {
+    let (u, mut stmts) = to_uint32(e, line, x)?;
+    let signed = e.temp(T::Float, f(0.0))?;
+    stmts.push(assign(signed, signed32(var(u)), line));
+    Ok((signed, stmts))
+}
+
 /// Low 32 bits of the product via 16-bit partials. No full 32×32 Int multiply.
 pub(super) fn imul(
     e: &mut Emit<'_, '_>,
