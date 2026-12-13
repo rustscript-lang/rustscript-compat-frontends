@@ -196,6 +196,52 @@ true;
 }
 
 #[test]
+fn fixed_micro_regexp_shared_test_inherited_from_prototype() {
+    // One Script, same bytes on both sides. Only the target member is checked:
+    // `test` is an actual own row of the private prototype and never an own row
+    // of the instance, its function keeps one length, ordinary deletion of the
+    // non-own key leaves the inherited method reachable, an own shadow created
+    // by ordinary assignment can be deleted again to restore it, and neither
+    // the prototype itself nor a plain object inheriting it may reach the
+    // owner-branded call. The complete prototype key list, shared realm
+    // identity and exec/constructor members stay out of this witness.
+    shared(
+        r#"
+var r = /a/;
+var p = Object.getPrototypeOf(r);
+if (r.hasOwnProperty("test")) throw "instance owns test";
+if (!p.hasOwnProperty("test")) throw "no inherited own test";
+if (typeof r.test !== "function") throw "test is not a function";
+if (r.test.length !== 1) throw "test length";
+var f = r.test;
+if (Object.keys(r).length !== 0) throw "instance keys";
+var protoKeys = Object.keys(p);
+var enumerable = false;
+for (var i = 0; i < protoKeys.length; i++) { if (protoKeys[i] === "test") enumerable = true; }
+if (!enumerable) throw "prototype test row is not enumerable";
+if (!(delete r.test)) throw "delete non-own test";
+if (r.test !== f) throw "method lost after delete";
+if (r.test("xa") !== true) throw "inherited method call";
+r.test = 7;
+if (r.test !== 7) throw "own shadow";
+if (!r.hasOwnProperty("test")) throw "shadow not own";
+if (!(delete r.test)) throw "delete shadow";
+if (r.test !== f) throw "shadow delete did not restore inherited method";
+if (r.test("xa") !== true) throw "brand behavior after shadow delete";
+var fake = Object.create(p);
+var prototypeRejected = false;
+var fakeRejected = false;
+try { p.test("a"); } catch (prototypeError) { prototypeRejected = prototypeError.name === "TypeError"; }
+try { fake.test("a"); } catch (fakeError) { fakeRejected = fakeError.name === "TypeError"; }
+if (!prototypeRejected) throw "prototype receiver not rejected";
+if (!fakeRejected) throw "fake receiver not rejected";
+true;
+"#,
+        &[("test-inherited-from-prototype", true)],
+    );
+}
+
+#[test]
 fn fixed_micro_regexp_shared_test_results() {
     shared(
         r#"
@@ -248,8 +294,6 @@ var metadataOnPrototype = p.hasOwnProperty("source") && p.hasOwnProperty("flags"
     && p.hasOwnProperty("lastIndex") && !r.hasOwnProperty("source")
     && !r.hasOwnProperty("flags") && !r.hasOwnProperty("lastIndex");
 metadataOnPrototype;
-var ownTest = r.hasOwnProperty("test");
-ownTest;
 var nonGlobalInitial = r.lastIndex === 0;
 nonGlobalInitial;
 var hit = r.test("xa");
@@ -261,7 +305,6 @@ nonGlobalUnchanged;
         &[
             ("globalFlags", true, false),
             ("metadataOnPrototype", true, false),
-            ("ownTest", false, true),
             ("nonGlobalInitial", true, false),
             ("nonGlobalUnchanged", true, false),
         ],

@@ -789,14 +789,18 @@ pub(crate) fn append(ir: &mut FrontendIr, p: &Pattern) -> Result<u16, ParseError
 /// The public `/a/.test` slice: one completed-IR matcher, one private value
 /// helper for the admitted literal, and one dispatch adapter.
 ///
-/// The literal value is a Kind-RegExp object carrying exactly one own
-/// non-enumerable `test` data row, so the unchanged ordinary Get finds the
-/// real function node and the unchanged guest call machinery dispatches it.
-/// No intrinsic object is installed: every admitted literal allocates its own
-/// method and key in the caller's root frame, like the admitted `new Date(0)`.
-/// The returned index is the kernel `append_matcher` actually appended, and
-/// the caller records it so the gated `String.prototype.search` row calls
-/// that exact function instead of recomputing it from `test_index`.
+/// The literal value is a Kind-RegExp object with no own row. Its private
+/// prototype carries the real `test` data row next to the branded source/flags
+/// accessors, so the unchanged ordinary Get finds the real function node
+/// through the prototype chain and the unchanged guest call machinery dispatches
+/// it, exactly like the inherited `Date.prototype.valueOf` row. The method
+/// function keeps its own non-enumerable `length` row so `r.test.length` is the
+/// admitted arity. No intrinsic object is installed: every admitted literal
+/// allocates its own method, prototype and key in the caller's root frame, like
+/// the admitted `new Date(0)`. The returned index is the kernel
+/// `append_matcher` actually appended, and the caller records it so the gated
+/// `String.prototype.search` row calls that exact function instead of
+/// recomputing it from `test_index`.
 pub(crate) fn append_test_support(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -1288,9 +1292,10 @@ fn argument_arm(
     ])
 }
 
-/// Publish the admitted non-global /a/ value with inherited metadata getters.
+/// Publish the admitted non-global /a/ value with inherited members.
 ///
-/// Its private prototype carries getter-only source/flags rows. The managed
+/// Its private prototype carries getter-only source/flags rows plus the one
+/// `test` data row, so the instance itself owns nothing. The managed
 /// environment stores the owner plus real source/flags Strings; all three
 /// functions retain it through ordinary collector-visible edges. This remains
 /// the closed /a/ domain, not a general RegExp constructor or shared realm.
@@ -1314,6 +1319,7 @@ fn append_test_value(
     let prototype = e.boxed()?;
     let source_getter = e.boxed()?;
     let flags_getter = e.boxed()?;
+    let length_key = e.boxed()?;
     let frame = e.integer()?;
     let mut body = vec![obj::assign(
         frame,
@@ -1325,6 +1331,14 @@ fn append_test_value(
     let flags = super::intrinsics::string(&mut e, "", frame, 5, &mut body)?;
     let source_key = super::intrinsics::string(&mut e, "source", frame, 7, &mut body)?;
     let flags_key = super::intrinsics::string(&mut e, "flags", frame, 8, &mut body)?;
+    // The admitted method's own `length` key reuses the existing bootstrap
+    // String node behind Function.prototype's first row, so this literal
+    // publishes that row without allocating or charging another String.
+    body.push(obj::assign(
+        length_key,
+        obj::call(intrinsic.length_key, vec![obj::var(c)]),
+        l,
+    ));
     for (slot, kind, proto, capacity, code, length, entry) in [
         (
             method,
@@ -1353,7 +1367,7 @@ fn append_test_value(
             0,
             10,
         ),
-        (prototype, layout::KIND_OBJECT, object_proto, 2, 0, 0, 6),
+        (prototype, layout::KIND_OBJECT, object_proto, 3, 0, 0, 6),
     ] {
         body.push(obj::assign(
             slot,
@@ -1394,7 +1408,7 @@ fn append_test_value(
                 obj::var(c),
                 obj::int(layout::KIND_REGEXP),
                 obj::var(prototype),
-                obj::int(1),
+                obj::int(0),
                 obj::int(0),
                 obj::int(0),
                 obj::int(0),
@@ -1405,13 +1419,25 @@ fn append_test_value(
         ),
         l,
     ));
+    // The admitted method owns only its standard own `length` data row;
+    // the one `test` row lives on the private prototype and is published after
+    // the two branded accessor rows so the prototype ends with three rows.
     super::intrinsics::trusted_data(
         &mut e,
-        obj::var(object),
+        obj::var(method),
         0,
+        obj::var(length_key),
+        value::number(E::Float(1.0)),
+        (false, false, false),
+        &mut body,
+    )?;
+    super::intrinsics::trusted_data(
+        &mut e,
+        obj::var(prototype),
+        2,
         obj::var(test),
         obj::var(method),
-        (true, false, true),
+        (true, true, true),
         &mut body,
     )?;
 

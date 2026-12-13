@@ -1782,6 +1782,46 @@ fn regexp_test_private_owner_survives_real_collection() {
 }
 
 #[test]
+fn regexp_inherited_test_method_survives_real_collection() {
+    let body = |pressure_region: &str| {
+        format!(
+            "var r=/a/;var p=Object.getPrototypeOf(r);var f=r.test;var before=r.test(\"ba\");{pressure_region}var protoSame=Object.getPrototypeOf(r)===p;var inherited=!r.hasOwnProperty(\"test\")&&p.hasOwnProperty(\"test\");var same=r.test===f;var hit=r.test(\"xa\");var miss=r.test(\"xx\");"
+        )
+    };
+    // The saved instance r is the only live handle on the private prototype
+    // and therefore on the inherited method; every read and both calls happen
+    // after the pressure region, so the collector must keep the actual
+    // inherited function, its owner environment and the shared kernel alive.
+    let baseline = body("");
+    let pressure = body("var i=0;while(i<20){({a:1});i++;}");
+    let reads = vec![
+        "before".to_owned(),
+        "protoSame".to_owned(),
+        "inherited".to_owned(),
+        "same".to_owned(),
+        "hit".to_owned(),
+        "miss".to_owned(),
+    ];
+    let (baseline_values, baseline_gc, _, _) = heap_readback_run(&baseline, reads.clone());
+    let (pressure_values, pressure_gc, _, _) = heap_readback_run(&pressure, reads);
+    for values in [&baseline_values, &pressure_values] {
+        assert_eq!(values.len(), 6);
+        for (index, expected) in [(0, true), (1, true), (2, true), (3, true), (4, true), (5, false)] {
+            assert_eq!(heap_box_tag(&values[index]), 2);
+            let Value::Map(fields) = &values[index] else { unreachable!() };
+            assert_eq!(fields.get(&Value::string("flag")), Some(&Value::Bool(expected)));
+        }
+    }
+    assert!(
+        pressure_gc > baseline_gc,
+        "pressure must add a real collection before the inherited method is called: baseline={baseline_gc} pressure={pressure_gc}"
+    );
+    eprintln!(
+        "REGEXP_INHERITED_TEST_COLLECTION baseline_gc={baseline_gc} pressure_gc={pressure_gc} proto_same=true inherited_own=false hit=true miss=false"
+    );
+}
+
+#[test]
 fn date_value_of_inherited_method_survives_real_collection() {
     let baseline = "var d=new Date(0);var time=d.valueOf();";
     let pressure = "var d=new Date(0);var i=0;while(i<20){({a:1});i++;}var time=d.valueOf();";

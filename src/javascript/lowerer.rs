@@ -5757,8 +5757,9 @@ impl Lowerer<'_> {
     /// zero-own-row ordinary object: no `.source`/`.flags`/`.test`/`.exec`/
     /// `lastIndex` surface is admitted for it. `/a/` reuses the existing
     /// object runtime to publish a fresh object node whose private kind is
-    /// `KIND_REGEXP`, one own `test` method and a private prototype with
-    /// branded source/flags accessors. The guest matcher is shared; no permanent intrinsic object and
+    /// `KIND_REGEXP` and whose private prototype carries the branded
+    /// source/flags accessors plus the real inherited `test` method; the
+    /// instance keeps no own row. The guest matcher is shared; no permanent intrinsic object and
     /// no second matcher is installed, and nothing is rooted through the
     /// carrier's empty Core array.
     fn lower_regexp_literal(&mut self, literal: &ast::Regex) -> Result<Lowered, ParseError> {
@@ -5781,6 +5782,11 @@ impl Lowerer<'_> {
             let line = self.line(literal.span);
             // Charge the complete private metadata prototype and its managed
             // environment once per literal, including every key and value.
+            // The instance keeps no own row while the private prototype takes
+            // the inherited `test` row as its third row, so the row charge
+            // moves between those two nodes and the literal total is unchanged.
+            // The method's own `length` row reuses its already charged
+            // one-row function capacity and the bootstrap `length` key String.
             for text in ["test", "a", "", "source", "flags"] {
                 self.charge_node_request(
                     layout::STRING_HEADER_CELLS + text.encode_utf16().count() as i64,
@@ -5794,13 +5800,10 @@ impl Lowerer<'_> {
                 )?;
             }
             self.charge_node_request(
-                layout::OBJECT_HEADER_CELLS + 2 * layout::OBJECT_CELLS_PER_PROPERTY,
+                layout::OBJECT_HEADER_CELLS + 3 * layout::OBJECT_CELLS_PER_PROPERTY,
                 literal.span,
             )?;
-            self.charge_node_request(
-                layout::OBJECT_HEADER_CELLS + layout::OBJECT_CELLS_PER_PROPERTY,
-                literal.span,
-            )?;
+            self.charge_node_request(layout::OBJECT_HEADER_CELLS, literal.span)?;
             self.charge_node_request(
                 layout::ENV_HEADER_CELLS + 3 * layout::ENV_CELLS_PER_ENTRY,
                 literal.span,
