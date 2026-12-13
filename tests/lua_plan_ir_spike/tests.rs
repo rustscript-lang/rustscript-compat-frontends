@@ -3,6 +3,7 @@
 // `lua_plan_ir_spike::<test_name>`.
 
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use pd_vm_compat_frontends::{
@@ -1075,13 +1076,81 @@ fn numeric_for_rejects_unproved_headers_and_bodies_at_their_spans() {
         ("for i = 1, 2, 1.0 do end", "1.0", "numeric for step must be the literal 1 or -1"),
         ("for i = 0, 32 do end", "for i", "numeric for exceeds 32 trips"),
         ("for i = 1, 2 do i = 9 end", "i = 9", "numeric for index is read-only"),
-        ("for i = 1, 2 do break end", "break", "break in numeric for body"),
         ("for i = 1, 2 do continue end", "continue", "continue in numeric for body"),
         ("for i = 1, 2 do return n end", "return n end", "return in numeric for body"),
         ("for i = 1, 2 do local x = 1 end", "local x", "non-assignment statement in numeric for body"),
         ("for i = 1, 2 do for j = 1, 2 do end end", "for j", "nested loop in numeric for body"),
         ("do for i = 1, 2 do end end", "for i", "numeric for must be at chunk top level"),
         ("for i = 1, 2 do end; for j = 1, 2 do end", "for j", "second numeric for in chunk"),
+    ] {
+        let source = format!("local n = 0; {loop_source}; return n");
+        assert_refusal(&source, |error| {
+            assert_eq!(error.span.start, span_of(&source, offending), "{source}: {error}");
+            match error.kind {
+                PlanErrorKind::UnsupportedStatement { shape: actual }
+                | PlanErrorKind::UnsupportedExpression { shape: actual }
+                | PlanErrorKind::UnsupportedTarget { shape: actual } => assert_eq!(actual, shape, "{source}"),
+                _ => panic!("{source}: {error}"),
+            }
+        });
+    }
+
+    // A breaking numeric-for body is a stricter subset. The failing statement
+    // is named by the first layer that judges it: the AST target/condition gate
+    // for table writes, returns, local declarations and non-numeric conditions,
+    // and the plan class re-proof (which recurses through `do`/`if`) for reads,
+    // forged values and the loop-index write rule.
+    for (loop_source, offending, shape) in [
+        (
+            "local t = {1}; for i = 1, 2 do t[1] = i; if i < 2 then break end end",
+            "t[1]",
+            "table write in numeric for body with break",
+        ),
+        (
+            "local t = {1}; for i = 1, 2 do t.k = i; if i < 2 then break end end",
+            "t.k",
+            "table write in numeric for body with break",
+        ),
+        (
+            "local t = {1}; for i = 1, 2 do do t[1] = i end; if i < 2 then break end end",
+            "t[1]",
+            "table write in numeric for body with break",
+        ),
+        (
+            "local t = {1}; for i = 1, 2 do n = t[1]; if i < 2 then break end end",
+            "t[1]",
+            "table read in numeric for body with break",
+        ),
+        (
+            "local t = {1}; for i = 1, 2 do do n = t[1] end; if i < 2 then break end end",
+            "t[1]",
+            "table read in numeric for body with break",
+        ),
+        (
+            "for i = 1, 2 do if i < 2 then return n else break end end",
+            "return n",
+            "return in numeric for body",
+        ),
+        (
+            "for i = 1, 2 do local x = 1; break end",
+            "local x",
+            "non-assignment statement in numeric for body",
+        ),
+        (
+            "for i = 1, 2 do if i == 2 then break end end",
+            "i == 2",
+            "if condition in numeric for body with break must be a numeric <",
+        ),
+        (
+            "for i = 1, 2 do if i < 2 then i = 2 else break end end",
+            "i = 2",
+            "numeric for index is read-only",
+        ),
+        (
+            "for i = 1, 2 do do i = 9 end; break end",
+            "i = 9",
+            "numeric for index is read-only",
+        ),
     ] {
         let source = format!("local n = 0; {loop_source}; return n");
         assert_refusal(&source, |error| {
@@ -11021,4 +11090,194 @@ fn strict_fixed_module_compiles_snapshot_without_reopening_sources() {
     std::fs::write(&main, "not the original main").unwrap();
     std::fs::remove_file(&module).unwrap();
     assert_eq!(compile_bundle(snapshot).unwrap().program().script_functions.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// M. Numeric `for` with an early `break`.
+// ---------------------------------------------------------------------------
+
+/// `break` on the `i == 4` trip must stop the accumulator at `1 + 2 + 3 = 6`,
+/// and the trailing `n = n + 10` must then run, so the returned value is
+/// `16.0`: the assertion observes both the pre-break accumulation and the
+/// statement after the loop on the one production `run_value` path. The program
+/// is admitted only through the strict production plugin: if the planner still
+/// refuses the `if`/`else` arm (or the `break`) inside a numeric `for` body,
+/// nothing is emitted, no VM is bound, and this assertion is the observation of
+/// that refusal.
+#[test]
+fn numeric_for_break_fixture_runs_in_strict_vm() {
+    let source = include_str!("../fixtures/luajit/numeric-for-break.lua");
+    assert_eq!(run_value(source), Value::Float(16.0), "{source}");
+}
+
+/// The same 106-byte fixture through the inline-source lane, so the file entry
+/// and this test share one source text.
+const NUMERIC_FOR_BREAK_SOURCE: &str =
+    include_str!("../fixtures/luajit/numeric-for-break.lua");
+
+/// Scalar bodies with `break`, in the contract's order. Row 1 keeps a statement
+/// after the exit: `do break end; n = n + 100` must skip the rest of that trip,
+/// so a loop that only updates the visible index without honouring the Core
+/// `Break` cannot pass. Rows 3-8 exercise write-then-break, an unreachable
+/// `else` arm, a zero-trip header whose `break` never runs, a descending step,
+/// and the two `do`/`if` nestings.
+#[test]
+fn numeric_for_break_scalar_body_runs_exact_trips() {
+    for (source, expected) in [
+        (
+            "local n = 0; for i = 1, 3 do do break end; n = n + 100 end; return n",
+            0.0,
+        ),
+        (NUMERIC_FOR_BREAK_SOURCE, 16.0),
+        (
+            "local n = 0; for i = 1, 3 do n = n + i; break end; return n",
+            1.0,
+        ),
+        (
+            "local n = 0; for i = 1, 3 do if i < 9 then n = n + i else break end end; return n",
+            6.0,
+        ),
+        (
+            "local n = 0; for i = 3, 1 do n = n + 1; break end; n = n + 10; return n",
+            10.0,
+        ),
+        (
+            "local n = 0; for i = 3, 1, -1 do n = n + i; if i < 3 then break end end; return n",
+            5.0,
+        ),
+        (
+            "local n = 0; for i = 1, 10 do do if i < 4 then n = n + i else break end end end; return n",
+            6.0,
+        ),
+        (
+            "local n = 0; for i = 1, 10 do if i < 4 then n = n + i else do break end end end; return n",
+            6.0,
+        ),
+    ] {
+        assert_eq!(run_value(source), Value::Float(expected), "{source}");
+    }
+}
+
+/// The `break` must leave through the `For` exit, after `post`, not back to the
+/// head: the forward branch targets the instruction after the back edge, and
+/// the hidden-counter `Add` sits between the branch and that target. This reads
+/// only the candidate's compiled code; no rejected or historical bytecode is
+/// decoded or run.
+#[test]
+fn numeric_for_break_emits_forward_exit_past_the_post() {
+    let source =
+        "local n = 0\nfor i = 3, 1, -1 do\n  n = n + i\n  if i < 3 then break end\nend\nreturn n\n";
+    let program = compile_source(source);
+    let code = decode_vmbc(&program.code);
+    let mut back_edge: Option<(usize, usize)> = None;
+    let mut forward: Vec<(usize, usize)> = Vec::new();
+    for (ip, op, operands) in &code {
+        if *op != vm::OpCode::Br {
+            continue;
+        }
+        let target = jump_target(operands);
+        if target < *ip {
+            assert!(
+                back_edge.replace((*ip, target)).is_none(),
+                "expected exactly one backward Br (the For back edge):\n{}",
+                vm::disassemble_program(&program)
+            );
+        } else {
+            forward.push((*ip, target));
+        }
+    }
+    let (back_ip, back_target) = back_edge.expect("the For back edge");
+    let back_pos = code
+        .iter()
+        .position(|entry| entry.0 == back_ip)
+        .expect("back edge in the decode");
+    let end_ip = code[back_pos + 1].0;
+    assert_eq!(
+        jump_target(&code[back_pos].2),
+        back_target,
+        "the back edge's own target"
+    );
+    let exits: Vec<usize> = forward
+        .iter()
+        .copied()
+        .filter(|(ip, target)| *ip < back_ip && *target == end_ip)
+        .map(|(ip, _)| ip)
+        .collect();
+    let [break_ip] = exits.as_slice() else {
+        panic!(
+            "expected exactly one forward Br to the instruction after the back edge ({end_ip}):\n{}",
+            vm::disassemble_program(&program)
+        );
+    };
+    // `post` is the hidden-counter increment: the last Add before the back edge.
+    let post_ip = code[..back_pos]
+        .iter()
+        .rev()
+        .find_map(|(ip, op, _)| (*op == vm::OpCode::Add).then_some(*ip))
+        .expect("the For post add before the back edge");
+    assert!(
+        *break_ip < post_ip && post_ip < end_ip,
+        "break at {break_ip} must jump over the post at {post_ip} to {end_ip}"
+    );
+    assert_eq!(run_value(source), Value::Float(5.0));
+}
+
+/// The same fixture through the public file-entry CLI, with its default fuel
+/// and with `--fuel 1`. The default stream must be exactly the halt line; the
+/// fuelled stream may interleave recharge lines but must end with one halt and
+/// the same stack.
+#[test]
+fn numeric_for_break_file_entry_public_cli_default_and_fuel_one() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit/numeric-for-break.lua");
+    let cli = env!("CARGO_BIN_EXE_pd-vm-compat-run");
+
+    let default = Command::new(cli)
+        .arg(&fixture)
+        .output()
+        .expect("launch the production CLI");
+    assert!(
+        default.status.success(),
+        "default run failed: {:?} stderr={:?}",
+        default.status,
+        default.stderr
+    );
+    assert!(default.stderr.is_empty(), "default stderr: {:?}", default.stderr);
+    assert_eq!(default.stdout, b"vm halted\nstack: [Float(16.0)]\n");
+    eprintln!(
+        "default: status={:?} stdout={:?} stderr={:?}",
+        default.status, default.stdout, default.stderr
+    );
+
+    let fuelled = Command::new(cli)
+        .arg(&fixture)
+        .arg("--fuel")
+        .arg("1")
+        .output()
+        .expect("launch the production CLI with --fuel 1");
+    assert!(
+        fuelled.status.success(),
+        "--fuel 1 run failed: {:?} stderr={:?}",
+        fuelled.status,
+        fuelled.stderr
+    );
+    assert!(fuelled.stderr.is_empty(), "--fuel 1 stderr: {:?}", fuelled.stderr);
+    let text = String::from_utf8(fuelled.stdout.clone()).expect("utf-8 CLI stdout");
+    assert!(
+        text.contains("vm yielded, recharged 1 fuel, resuming..."),
+        "--fuel 1 produced no recharge line: {text:?}"
+    );
+    assert_eq!(
+        text.matches("vm halted").count(),
+        1,
+        "--fuel 1 must end with exactly one halt: {text:?}"
+    );
+    assert!(
+        text.ends_with("vm halted\nstack: [Float(16.0)]\n"),
+        "--fuel 1 final stack changed: {text:?}"
+    );
+    eprintln!(
+        "--fuel 1: status={:?} stdout={:?} stderr={:?}",
+        fuelled.status, fuelled.stdout, fuelled.stderr
+    );
 }

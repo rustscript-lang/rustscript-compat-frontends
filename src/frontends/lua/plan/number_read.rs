@@ -1717,6 +1717,25 @@ impl Proof<'_, '_> {
                         state.locals[ipairs.value_binding] = Some(ExprClass::Number);
                     }
                     let mut index = proof.start;
+                    // The unrolling below uses the header's upper trip bound,
+                    // not the actual break-shortened trip count. That stays
+                    // sound only while the body is the scalar subset: number
+                    // stores into number locals never change table state, so a
+                    // `Break` and every not-taken iteration have no effect this
+                    // walk can observe. Widening the body to table writes would
+                    // require a break-aware exit join here instead.
+                    if super::plan_block_contains_break(body)
+                        && !super::scalar_break_plan_block(body, self.bindings)
+                    {
+                        return Err(super::error(
+                            self.unit,
+                            self.phase,
+                            *span,
+                            super::PlanErrorKind::UnsupportedStatement {
+                                shape: super::NUMERIC_FOR_BREAK_SCALAR_BODY,
+                            },
+                        ));
+                    }
                     for _ in 0..proof.trips {
                         state.counter = Some((*binding, index));
                         if let Some(ipairs) = ipairs {
@@ -1747,6 +1766,10 @@ impl Proof<'_, '_> {
                         state.locals[ipairs.value_binding] = None;
                     }
                 }
+                // The scalar-body invariant in the numeric-for arm above is
+                // what keeps this arm inert: number-only stores leave `tables`
+                // and `string_bytes` untouched, and `Break` changes neither.
+                PlanStmt::Break { .. } => {}
                 _ => {}
             }
         }

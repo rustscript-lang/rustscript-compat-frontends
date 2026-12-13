@@ -150,6 +150,13 @@ struct Emitter<'a> {
     stmts: Vec<Stmt>,
     instructions: u32,
     producer_temps: u32,
+    /// Depth of the source numeric `for` body being emitted. Only the source
+    /// loop (never a generated Core loop) raises it.
+    source_for_depth: u32,
+    /// Depth of every Core `For`/`While` body being emitted, source or
+    /// generated. A `break` may only land on the innermost loop when both
+    /// depths are exactly one, i.e. the nearest Core loop is this source loop.
+    core_loop_depth: u32,
 }
 
 fn assignment_lookup(
@@ -1215,6 +1222,8 @@ impl<'a> Emitter<'a> {
             stmts: Vec::new(),
             instructions: 0,
             producer_temps: 0,
+            source_for_depth: 0,
+            core_loop_depth: 0,
         })
     }
 
@@ -2915,7 +2924,10 @@ impl<'a> Emitter<'a> {
             }
             PlanStmt::While { span, cond, body } => {
                 let condition = self.emit_expr(cond)?;
-                let body = self.capture_block(body)?;
+                self.core_loop_depth += 1;
+                let body = self.capture_block(body);
+                self.core_loop_depth -= 1;
+                let body = body?;
                 self.stmts.push(Stmt::While {
                     condition,
                     body,
@@ -2991,7 +3003,16 @@ impl<'a> Emitter<'a> {
                         line,
                     ));
                 }
-                body_stmts.extend(self.capture_block(body)?);
+                if ipairs.is_none() {
+                    self.source_for_depth += 1;
+                }
+                self.core_loop_depth += 1;
+                let captured = self.capture_block(body);
+                self.core_loop_depth -= 1;
+                if ipairs.is_none() {
+                    self.source_for_depth -= 1;
+                }
+                body_stmts.extend(captured?);
                 self.stmts.push(Stmt::For {
                     init: Box::new(bind(hidden, Some(TypeSchema::Float), start, line)),
                     condition: Expr::Not(Box::new(Expr::Lt(Box::new(lhs), Box::new(rhs)))),
@@ -3008,6 +3029,20 @@ impl<'a> Emitter<'a> {
                     .instructions
                     .saturating_add(super::plan::NUMERIC_FOR_INSTRUCTIONS)
                     .saturating_add(u32::from(ipairs.is_some()));
+            }
+            PlanStmt::Break { span } => {
+                // Both depths must be exactly one: the nearest Core loop is the
+                // source `For` this break belongs to, not a generated loop and
+                // not a nested source loop. The planner refuses the latter, and
+                // this is the emitter's independent gate for a forged draft.
+                if self.source_for_depth != 1 || self.core_loop_depth != 1 {
+                    return Err(EmitError::TargetShapeMismatch(
+                        "break outside numeric for body",
+                    ));
+                }
+                let line = self.line(*span)?;
+                self.stmts.push(Stmt::Break { line });
+                self.instructions = self.instructions.saturating_add(1);
             }
             PlanStmt::PairsSum { traversal, .. } => {
                 // The lexical loop variables count towards the local budget.
