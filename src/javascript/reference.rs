@@ -1530,7 +1530,29 @@ impl SourceScan<'_> {
                 // literal or computed key), function value, alias or
                 // parenthesized form.
                 if !deferred {
-                    self.may_guest_throw = true;
+                    // The one exception is the shell of a bare, unshadowed
+                    // `Date(<proven Number>)` call: it publishes through the
+                    // same private helper as `new Date(<number>)` and never
+                    // answers the Script with a guest Err. The actual itself is
+                    // still walked, so `Date((fail(x), 1.9))` keeps the channel.
+                    let date_number_call = match self.lower {
+                        Some(lower) => match self.scope {
+                            Some(scope) => date_number_call_shape(lower, call, Some(scope)),
+                            // This Script-level walk carries no explicit scope
+                            // in the lowering scan. Resolve against the graph's
+                            // Script scope, which is the one validation and
+                            // emission use; a deferred body or an uncollected
+                            // activation keeps the conservative answer.
+                            None if lower.active_scope == lower.graph.script => {
+                                date_number_call_shape(lower, call, Some(lower.graph.script))
+                            }
+                            None => false,
+                        },
+                        None => false,
+                    };
+                    if !date_number_call {
+                        self.may_guest_throw = true;
+                    }
                     if let (Some(lower), Some(scope)) = (self.lower, self.scope) {
                         self.possible_range_error_one |= direct_range_error_one(lower, call, Some(scope));
                         self.possible_syntax_error_one |= direct_syntax_error_one(lower, call, Some(scope));
@@ -6291,6 +6313,20 @@ fn validate_expr(
         }
         ast::Expr::Call(call) => {
             admit_call_callee(lower, call)?;
+            // `Date(<proven Number>)` is the same construction under the call
+            // spelling: one actual, evaluated once, never converted, and the
+            // result is an ordinary realm object.
+            if date_number_call_shape(lower, call, None) {
+                let actual = validate_expr(lower, &call.args[0].expr, facts)?;
+                if actual.kind != Kind::Number {
+                    return Err(lower.error(
+                        call.span,
+                        "unsupported JavaScript ES5 P0 primitive expression",
+                    ));
+                }
+                lower.needs_ordinary_realm.set(true);
+                return Ok(ProfileFact::scalar(Kind::Object));
+            }
             if direct_syntax_error_one(lower, call, None) {
                 let actual = validate_expr(lower, &call.args[0].expr, facts)?;
                 if !matches!(actual.kind, Kind::String | Kind::Dynamic) {
@@ -6968,6 +7004,31 @@ fn resolve_at(lower: &Lowerer<'_>, name: &str, scope: Option<ScopeId>) -> NameHi
         Some(scope) => resolve_from(lower, name, scope),
         None => resolve(lower, name),
     }
+}
+
+/// The bare `Date(<one non-spread actual>)` call shape.
+///
+/// The lexical answer is the same one `construct_route` uses: only
+/// `NameHit::Missing` means a parameter, local, catch binding or shared global
+/// does not shadow the intrinsic. This deliberately adds no `NameHit` variant,
+/// so a bare `Date` never becomes a readable function value here.
+pub(super) fn date_number_call_shape(
+    lower: &Lowerer<'_>,
+    call: &ast::CallExpr,
+    scope: Option<ScopeId>,
+) -> bool {
+    if call.type_args.is_some() {
+        return false;
+    }
+    let ast::Callee::Expr(callee) = &call.callee else {
+        return false;
+    };
+    let ast::Expr::Ident(ident) = unwrap_parens(callee) else {
+        return false;
+    };
+    ident.sym == *"Date"
+        && matches!(resolve_at(lower, "Date", scope), NameHit::Missing)
+        && matches!(call.args.as_slice(), [argument] if argument.spread.is_none())
 }
 
 fn range_error_one(

@@ -5077,6 +5077,13 @@ impl Lowerer<'_> {
         construct: Option<(u16, i64)>,
     ) -> Result<Lowered, ParseError> {
         reference::admit_call_callee(self, call)?;
+        // A bare, unshadowed `Date(<one proven Number actual>)` publishes the
+        // same branded instance as `new Date(<number>)` through the one shared
+        // Date emitter. It builds no argument vector and never enters
+        // `helper_dispatch`, so the call shell itself has no guest throw path.
+        if construct.is_none() && reference::date_number_call_shape(self, call, None) {
+            return self.lower_date_number(&call.args[0].expr, call.span);
+        }
         let ast::Callee::Expr(callee) = &call.callee else {
             unreachable!()
         };
@@ -6341,7 +6348,19 @@ impl Lowerer<'_> {
     /// The profile proved the single actual is a primitive Number. Keep
     /// the historical own rows only for the original literal-zero site.
     fn lower_new_date(&mut self, construct: &ast::NewExpr) -> Result<Lowered, ParseError> {
-        let span = construct.span;
+        let argument = &construct.args.as_ref().expect("validated Date actuals")[0];
+        self.lower_date_number(&argument.expr, construct.span)
+    }
+
+    /// The one Date publication path. Both `new Date(<number>)` and the bare
+    /// `Date(<number>)` call run this body unchanged: the actual is evaluated
+    /// once, its boxed Number is read without a guest conversion, and the
+    /// private helper publishes the same branded instance.
+    fn lower_date_number(
+        &mut self,
+        argument: &ast::Expr,
+        span: swc_common::Span,
+    ) -> Result<Lowered, ParseError> {
         let helper = self
             .objects
             .ok_or_else(|| {
@@ -6349,8 +6368,7 @@ impl Lowerer<'_> {
             })?
             .date_number;
         let carrier = self.active_carrier(span)?;
-        let argument = &construct.args.as_ref().expect("validated Date actuals")[0];
-        let legacy_epoch = matches!(Self::unwrap_parens(&argument.expr),
+        let legacy_epoch = matches!(Self::unwrap_parens(argument),
             ast::Expr::Lit(ast::Lit::Num(number)) if number.value == 0.0);
         let make = |number| Self::guest_call(helper,
             vec![Expr::Var(carrier), number, Expr::Bool(legacy_epoch)]);
@@ -6358,7 +6376,7 @@ impl Lowerer<'_> {
             let (slot, stmts) = self.bind_temp(make(Expr::Float(0.0)), span)?;
             (slot, stmts, Vec::new())
         } else {
-            let actual = self.expr(&argument.expr)?;
+            let actual = self.expr(argument)?;
             let (arg, saved) = self.bind_temp_bare(actual.expr, argument.span())?;
             // Payload requests in publication order: key, method, prototype,
             // Date. charge_node_request accounts for raw headers and pages.

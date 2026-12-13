@@ -3228,6 +3228,59 @@ fn date_value_of_epoch_returns_positive_zero() {
 }
 
 #[test]
+fn date_number_plain_call_receiver_and_shadow() {
+    assert_eq!(date_number_completion(r#"
+        var a = Date(1.9), b = Date(-2.5);
+        var proto = Object.getPrototypeOf(a), method = proto.valueOf;
+        if (method.length !== 0) throw "wrong length";
+        if (typeof method.call(a) !== "number") throw "wrong result type";
+        if (method.call(a, 7, 8) !== 1.9) throw "wrong first receiver";
+        if (method.call(b) !== -2.5) throw "wrong second receiver";
+        if (typeof a.getTime !== "undefined") throw "legacy method on numeric Date";
+        if (a.hasOwnProperty("\u0000")) throw "named time slot";
+        var error = new Error("boom");
+        if (error.message !== "boom") throw "message before call";
+        var caught = false;
+        try { method.call(error); } catch (err) { caught = err.name === "TypeError"; }
+        if (!caught) throw "Error receiver accepted";
+        if (error.message !== "boom") throw "message after call";
+        caught = false;
+        try { method.call({}); } catch (err) { caught = err.name === "TypeError"; }
+        if (!caught) throw "ordinary receiver accepted";
+        caught = false;
+        try { method.call(Object.create(proto)); } catch (err) { caught = err.name === "TypeError"; }
+        if (!caught) throw "inherited Date brand";
+        a.valueOf = function () { return 7; };
+        if (a.valueOf() !== 7) throw "own property did not shadow method";
+        method.call(a);
+    "#).to_bits(), 1.9_f64.to_bits());
+    eprintln!("DATE_PLAIN_CALL_RECEIVER bits=3ffe666666666666");
+}
+
+#[test]
+fn date_number_plain_call_actual_once_and_abrupt() {
+    assert_eq!(
+        date_number_completion(
+            r#"
+        var count = 0, value = 3.5;
+        var d = Date((count += 1, value + count));
+        if (count !== 1) throw "actual evaluated more than once";
+        if (d.valueOf() !== 4.5) throw "actual value not used";
+        var original = {}, seen = false, result = d;
+        function fail(value) { throw value; }
+        try { result = Date((fail(original), 3.5)); } catch (err) { seen = err === original; }
+        if (!seen) throw "lost original abrupt value";
+        if (result !== d) throw "committed abrupt result";
+        result.valueOf();
+    "#
+        )
+        .to_bits(),
+        4.5_f64.to_bits()
+    );
+    eprintln!("DATE_PLAIN_CALL_ABRUPT bits=4012000000000000");
+}
+
+#[test]
 fn date_value_of_is_inherited_and_checks_the_actual_receiver() {
     assert_date_value_of_zero(
         r#"

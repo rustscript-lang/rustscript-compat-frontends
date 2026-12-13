@@ -6245,6 +6245,10 @@ mod budget_tests {
             // entries (6 cells), separate from node and directory fees.
             assert_eq!(measure("new Date(0)"), base + 6);
             assert_eq!(measure("new Date(1.9)"), base + 6 + delta);
+            // The bare call uses the same Date publication path, so it charges
+            // the same root entries and the same node/directory fees.
+            assert_eq!(measure("Date(0)"), base + 6);
+            assert_eq!(measure("Date(1.9)"), base + 6 + delta);
             let tagged = |count| {
                 let entries = std::iter::repeat_n("o", count).collect::<Vec<_>>().join(",");
                 format!("{prefix}var o={{}};new Date(1.9);[{entries}];")

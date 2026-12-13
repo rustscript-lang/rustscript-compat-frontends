@@ -1869,6 +1869,160 @@ fn date_number_slot_survives_growth_and_collection() {
 }
 
 #[test]
+fn date_number_plain_call_exact_binary64() {
+    // The bare call publishes the same branded instance, so the numeric payload
+    // is the original binary64 of the single proven actual for every point.
+    let cases = [
+        ("1000", 1000.0),
+        ("0", 0.0),
+        ("-1", -1.0),
+        ("1.9", 1.9),
+        ("-1.9", -1.9),
+        ("0.9", 0.9),
+        ("-0.9", -0.9),
+        ("-0", -0.0),
+        ("8639999999999999", 8639999999999999.0),
+        ("8640000000000000", 8640000000000000.0),
+        ("8640000000000001", 8640000000000001.0),
+        ("-8639999999999999", -8639999999999999.0),
+        ("-8640000000000000", -8640000000000000.0),
+        ("-8640000000000001", -8640000000000001.0),
+        ("NaN", f64::NAN),
+        ("Infinity", f64::INFINITY),
+        ("-Infinity", f64::NEG_INFINITY),
+        ("5e-324", f64::from_bits(1)),
+    ];
+    let mut source = String::new();
+    let mut reads = Vec::new();
+    for (i, (actual, _)) in cases.iter().enumerate() {
+        let binding = format!("n{i}");
+        source.push_str(&format!("var {binding} = Date({actual}).valueOf();\n"));
+        reads.push(binding);
+    }
+    let (values, _, _, _) = heap_readback_run(&source, reads);
+    assert_eq!(values.len(), cases.len());
+    for (value, (actual, expected)) in values.iter().zip(cases) {
+        assert_eq!(heap_box_tag(value), 3, "Date({actual})");
+        let Value::Map(fields) = value else {
+            unreachable!()
+        };
+        let Some(Value::Float(number)) = fields.get(&Value::string("number")) else {
+            panic!("Date({actual}) did not return a boxed Float: {value:?}");
+        };
+        if expected.is_nan() {
+            assert!(number.is_nan(), "Date({actual}): {number}");
+        } else {
+            assert_eq!(number.to_bits(), expected.to_bits(), "Date({actual})");
+        }
+    }
+    eprintln!("DATE_PLAIN_CALL_BINARY64 points={}", cases.len());
+}
+
+#[test]
+fn date_number_plain_call_slot_survives_growth_and_collection() {
+    let script = |iterations| format!(r#"
+        var d = Date(-0), method = d.valueOf;
+        d.first = 7; d.second = 8;
+        delete d.first;
+        d.second = 9;
+        var error = new Error("boom"), view = new Uint8Array(1);
+        view.named = 11;
+        var i = 0; while (i < {iterations}) {{ ({{a:1}}); i++; }}
+        if (d.second !== 9) throw "relocated Date row lost";
+        if (error.message !== "boom") throw "Error String edge lost";
+        if (view.named !== 11) throw "view row lost";
+        Object.setPrototypeOf(d, {{}});
+        Object.preventExtensions(d);
+        var time = method.call(d);
+    "#);
+    let (base, base_gc, _, _) = heap_readback_run(&script(0), vec!["time".into()]);
+    let (pressure, pressure_gc, _, _) = heap_readback_run(&script(30), vec!["time".into()]);
+    assert!(
+        pressure_gc > base_gc,
+        "baseline GC={base_gc}, pressure GC={pressure_gc}"
+    );
+    for values in [base, pressure] {
+        assert_eq!(heap_box_number(&values[0]).to_bits(), (-0.0_f64).to_bits());
+    }
+    eprintln!("DATE_PLAIN_CALL_GC base={base_gc} pressure={pressure_gc}");
+}
+
+/// Compile and run a Date plain-call source through the CLI pipeline, returning
+/// the halting completion box. Used to inspect an object completion's managed
+/// identity without adding any guest member reads.
+fn date_plain_completion(source: &str) -> Value {
+    let mut machine =
+        pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(source)
+            .unwrap_or_else(|error| panic!("Date source {source:?} refused: {error:?}"));
+    machine.set_jit_config(vm::JitConfig {
+        enabled: false,
+        ..*machine.jit_config()
+    });
+    machine.set_fuel(10_000_000);
+    assert_eq!(
+        machine.run().expect("run the Date plain-call script"),
+        VmStatus::Halted
+    );
+    machine.stack().last().cloned().expect("Date completion")
+}
+
+#[test]
+fn date_number_plain_call_bare_function_return() {
+    // `return Date(1);` with no member read anywhere: the bare call must still
+    // publish the branded instance, so the completion is a real heap object
+    // (tag 5) with a live managed reference/generation -- not a scalar, and not
+    // a value reachable only because some member read marked a feature site.
+    let source = "function make(){ return Date(1); } make();";
+    assert!(!source.contains("valueOf"), "{source}");
+    assert!(!source.contains("getTime"), "{source}");
+    let completion = date_plain_completion(source);
+    let Value::Map(fields) = &completion else {
+        panic!("bare Date return must complete with a box, got {completion:?}");
+    };
+    assert_eq!(
+        fields.get(&Value::string("tag")),
+        Some(&Value::Int(5)),
+        "bare Date return must be an object (tag 5), got {completion:?}"
+    );
+    let Some(Value::Int(ref_slot)) = fields.get(&Value::string("ref_slot")) else {
+        panic!("object completion must carry an integer ref_slot, got {completion:?}");
+    };
+    let Some(Value::Int(generation)) = fields.get(&Value::string("generation")) else {
+        panic!("object completion must carry an integer generation, got {completion:?}");
+    };
+    assert!(
+        *ref_slot != 0,
+        "object completion ref_slot must be live, got {completion:?}"
+    );
+    assert!(
+        *generation != 0,
+        "object completion generation must be live, got {completion:?}"
+    );
+    eprintln!("DATE_PLAIN_CALL_BARE_OBJECT tag=5 ref_slot={ref_slot} generation={generation}");
+}
+
+#[test]
+fn date_number_plain_call_legacy_zero_gettime() {
+    // `Date(0).getTime()` is the Compat legacy-zero extension, not a Micro
+    // common-domain spelling: the guest first proves the method is a function
+    // and its result a number, then the host checks tag 3 / Float / positive
+    // zero. Positive zero is distinct from `Date(-0)` (a Unary, not the
+    // literal-zero legacy path).
+    let source = "var d = Date(0); if (typeof d.getTime !== \"function\") throw \"getTime not a function\"; var t = d.getTime(); if (typeof t !== \"number\") throw \"getTime not a number\"; t;";
+    let completion = date_plain_completion(source);
+    let number = heap_box_number(&completion);
+    assert_eq!(
+        number.to_bits(),
+        0.0_f64.to_bits(),
+        "Date(0).getTime() must be positive zero"
+    );
+    eprintln!(
+        "DATE_PLAIN_CALL_LEGACY_ZERO_GETTIME bits={:016x}",
+        number.to_bits()
+    );
+}
+
+#[test]
 fn new_error_after_callee_throw_does_not_allocate() {
     let baseline = "var keep=new Error(\"boom\");var caught=0;function fail(){throw 7;}try{fail();0;}catch(e){caught=e;}keep.message;";
     let skipped = "var keep=new Error(\"boom\");var caught=0;function fail(){throw 7;}try{fail();new Error(\"boom\");}catch(e){caught=e;}keep.message;";

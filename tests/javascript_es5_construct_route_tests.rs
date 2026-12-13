@@ -165,13 +165,15 @@ fn assert_catch_mask(construct: &str, expected: f64) {
 
 // --------------------------------------------------------------- probe --
 
-const CATALOG_FREE_SOURCES: [&str; 12] = [
+const CATALOG_FREE_SOURCES: [&str; 14] = [
     "new Array();",
     "new Array(1,2);",
     "new ArrayBuffer(8);",
     "new Object();",
     "new Error(\"boom\");",
     "new Date(0);",
+    "Date(0);",
+    "Date(1.9);",
     "var n=1;new Array(n);",
     "new Array(-1);",
     "new ArrayBuffer(-1);",
@@ -321,16 +323,122 @@ fn date_number_proven_actual_needs_no_throw_error() {
 }
 
 #[test]
+fn date_number_plain_call_needs_no_throw_error() {
+    // The plain call is the same proven Number publication, so its shell has no
+    // guest throw path either: it compiles and runs against a catalog that does
+    // not carry `typescript::throw_error`.
+    with_big_stack(|| {
+        let catalog = base_catalog();
+        assert!(
+            catalog
+                .functions_named("typescript::throw_error")
+                .is_empty()
+        );
+        let compilation = vm::compile_source_with_flavor_and_options_with_capture_certification(
+            "Date(1.9);",
+            javascript_es5_flavor(),
+            base_options(),
+        )
+        .expect("a proved Number plain call needs no guest throw adapter");
+        let mut machine = compilation.into_vm().unwrap();
+        pd_vm_compat_frontends::runtime::array::initialize_typescript_owned_arrays(
+            &mut machine,
+            pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
+        )
+        .unwrap();
+        let mut registry = vm::HostFunctionRegistry::new();
+        use pd_vm_compat_frontends::runtime::array::*;
+        typescript_array_host_module()
+            .install_from_catalog(&mut registry, &catalog)
+            .unwrap();
+        typescript_owned_array_host_module()
+            .install_from_catalog(&mut registry, &catalog)
+            .unwrap();
+        typescript_array_snapshot_host_module()
+            .install_from_catalog(&mut registry, &catalog)
+            .unwrap();
+        registry.bind_vm_cached(&mut machine).unwrap();
+        machine.set_jit_config(vm::JitConfig {
+            enabled: false,
+            ..*machine.jit_config()
+        });
+        machine.set_fuel(PROBE_FUEL);
+        assert_eq!(machine.run().unwrap(), vm::VmStatus::Halted);
+        assert_eq!(
+            (machine.aot_exec_count(), machine.jit_native_exec_count()),
+            (0, 0)
+        );
+    });
+    for source in ["Date(0);", "Date(1.9);", "Date(-0);", "Date(NaN);"] {
+        parse_without_throw_error(source)
+            .unwrap_or_else(|error| panic!("{source} must stay catalog-free: {error}"));
+    }
+    // A member call on the result is still a real Get+Call and keeps its own
+    // channel requirement, exactly as the construction spelling does.
+    assert!(
+        parse_without_throw_error("Date(1.9).valueOf();")
+            .unwrap_err()
+            .contains("typescript::throw_error")
+    );
+    // An argument-internal Call keeps the channel requirement on its own, with
+    // no enclosing try to install it: a catalog without `typescript::throw_error`
+    // must refuse the source for that missing adapter, not for an unknown local
+    // or a profile decision. The Number tail keeps the plain-call shell.
+    let nested_call = "function fail(x) { throw x; } Date((fail(1), 1.9));";
+    let nested_error = parse_without_throw_error(nested_call).unwrap_err();
+    assert!(
+        nested_error.contains("typescript::throw_error"),
+        "nested actual Call must be refused for the missing adapter: {nested_error}"
+    );
+    assert!(
+        !nested_error.contains("unknown local 'Date'"),
+        "refusal must not be an unresolved Date: {nested_error}"
+    );
+    // A member read on the result is a real Get site too; do not infer its
+    // channel from the shell shape alone.
+    let member_read = "Date(1.9).valueOf;";
+    let member_error = parse_without_throw_error(member_read).unwrap_err();
+    assert!(
+        member_error.contains("typescript::throw_error"),
+        "member read on the result must keep the adapter requirement: {member_error}"
+    );
+}
+
+#[test]
 fn date_number_admission_respects_lexical_resolution() {
     for source in [
         "new Date();", "new Date(1, 2);", "new Date('5');", "new Date({});",
-        "function f(x) { return new Date(x); }", "Date(1);",
+        "function f(x) { return new Date(x); }",
+        // The plain call keeps the same Number proof: a matching shape with a
+        // fact that is not a Number falls out of this route as well. Unsupported
+        // arities and conversions stay refused for both spellings.
+        "Date();",
+        "Date(1, 2);",
+        "Date('5');",
+        "Date({});",
+        "function f(x) { return Date(x); }",
         "var NaN='x'; new Date(NaN);",
+        "var NaN='x'; Date(NaN);",
         "function f() { var Infinity='x'; return new Date(Infinity); }",
+        "function f() { var Infinity='x'; return Date(Infinity); }",
         "try { throw 0; } catch (Date) { new Date(1); }",
         "try { throw 'x'; } catch (NaN) { new Date(NaN); }",
+        "try { throw 'x'; } catch (NaN) { Date(NaN); }",
     ] {
         assert!(parse_with_catalog(source, &pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog()).is_err(), "{source}");
+    }
+    // A `Date` catch parameter is an ordinary bound value, so `Date(1)` there is
+    // the general dynamic call route rather than this construction. It is
+    // admitted; only the `new` spelling above is refused, because a construction
+    // has no value to call.
+    for source in ["try { throw 0; } catch (Date) { Date(1); }"] {
+        parse_with_catalog(
+            source,
+            &pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog(),
+        )
+        .unwrap_or_else(|error| {
+            panic!("a catch-bound Date value keeps the general call route: {source} {error}")
+        });
     }
     for source in [
         "function F(){ 'use strict'; this.x=7; } var Date=F; new Date(1).x;",
@@ -340,6 +448,84 @@ fn date_number_admission_respects_lexical_resolution() {
     ] {
         assert_eq!(run_number(source), 7.0, "{source}");
     }
+    // `Date(<proven Number>)` publishes the same branded instance as the
+    // construction spelling, so its numeric payload is readable in place.
+    // (`Date(1);` on its own completes with the instance, not a Number: that
+    // path is the certified catalog-free compile in the plain-call test above.)
+    assert_eq!(run_number("Date(1.9).valueOf();"), 1.9);
+    assert_eq!(run_number("var n = 1; Date(n).valueOf();"), 1.0);
+    assert_eq!(
+        run_number("function f(){ return Date(1).valueOf(); } f();"),
+        1.0
+    );
+    // A hoisted local `Date` function is a source function, not the intrinsic:
+    // the call keeps the ordinary route and its body runs.
+    assert_eq!(run_number("function Date(){ return 7; } Date();"), 7.0);
+    assert_eq!(run_number("function Date(){ return 7; } Date(1);"), 7.0);
+}
+
+/// Halt completion must be a boxed NUMBER (tag 3) with a Float payload. An
+/// Object completion box also carries a `number` field (default 0), so the tag
+/// check is required to keep the plain-call result type apart from an object.
+fn strict_number_completion(source: &str) -> f64 {
+    let source = source.to_owned();
+    with_big_stack(move || {
+        let mut machine =
+            pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(&source)
+                .unwrap_or_else(|error| panic!("source={source:?} refused: {error:?}"));
+        machine.set_jit_config(vm::JitConfig {
+            enabled: false,
+            ..*machine.jit_config()
+        });
+        machine.set_fuel(PROBE_FUEL);
+        assert_eq!(
+            machine.run().expect("run the shadowed-binding script"),
+            vm::VmStatus::Halted
+        );
+        let Some(vm::Value::Map(fields)) = machine.stack().last() else {
+            panic!(
+                "source={source:?} non-box completion: {:?}",
+                machine.stack()
+            );
+        };
+        assert_eq!(
+            fields.get(&vm::Value::string("tag")),
+            Some(&vm::Value::Int(3)),
+            "source={source:?} completion must be a NUMBER, not {:?}",
+            machine.stack().last()
+        );
+        let Some(vm::Value::Float(number)) = fields.get(&vm::Value::string("number")) else {
+            panic!("source={source:?} NUMBER without a Float payload: {fields:?}");
+        };
+        *number
+    })
+}
+
+#[test]
+fn date_number_plain_call_shadowed_bindings_run() {
+    // A parameter named `Date` shadows the intrinsic with a source function, so
+    // `Date(1)` is an ordinary call returning the function's Number (7), not a
+    // builtin Date object. The strict tag check keeps an Object completion box's
+    // default `number` field from being mistaken for a Number.
+    let parameter = "function f(Date){ return Date(1); } f(function(){ return 7; });";
+    let parameter_value = strict_number_completion(parameter);
+    assert_eq!(
+        parameter_value.to_bits(),
+        7.0_f64.to_bits(),
+        "parameter Date must be the bound source function"
+    );
+
+    // A catch parameter binds the thrown value (here the non-function 0), so
+    // `Date(1)` is the general call route and really throws a guest TypeError;
+    // parse admission alone does not prove the runtime refusal. Any other thrown
+    // value, or none, leaves the probe returning 0.
+    let catch_source = "function probe(){ try { throw 0; } catch (Date) { try { Date(1); } catch (e) { if (e && e.name === \"TypeError\") return 7; } } return 0; } probe();";
+    let catch_value = strict_number_completion(catch_source);
+    assert_eq!(
+        catch_value.to_bits(),
+        7.0_f64.to_bits(),
+        "catch-bound non-function Date(1) must throw a guest TypeError"
+    );
 }
 
 // ------------------------------------------------------- proven values --
