@@ -3818,6 +3818,34 @@ fn regexp_literal_static_requests_enforce_cell_budget() {
 }
 
 #[test]
+fn regexp_non_global_literal_static_requests_enforce_cell_budget() {
+    // Compile-only boundary measured through this exact entry point. The
+    // admitted `/a/` helper allocates fourteen nodes per literal (six Strings,
+    // five functions, the four-row prototype, the seven-cell instance and the
+    // three-entry environment = 160 cells) and the realm adds its one shared
+    // setter index; the static precheck also charges three raw header cells per
+    // node and the directory pages. N = 198 bare repetitions is the largest
+    // count this realm accepts; N + 1 must be refused by the same precise
+    // 65536-cell text. No limit is raised and no VM runs.
+    const N: usize = 198;
+    let accepted = "/a/;".repeat(N);
+    assert_eq!(accepted.matches("/a/").count(), N);
+    match pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(&accepted) {
+        Ok(_) => {}
+        Err(error) => panic!("{N} non-global literals must fit the cell budget: {error:?}"),
+    }
+    match pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(&"/a/;".repeat(N + 1)) {
+        Ok(_) => panic!("non-global RegExp allocation requests must exceed the static cell budget"),
+        Err(error) => assert!(
+            error
+                .to_string()
+                .contains("realm initialization exceeds the 65536 cell budget"),
+            "expected the precise static cell-budget refusal at N + 1, got {error:?}"
+        ),
+    }
+}
+
+#[test]
 fn regexp_global_literal_static_requests_enforce_cell_budget() {
     // The admitted `/a/g` helper allocates fourteen nodes per literal
     // (six Strings, five functions, the four-row prototype, the seven-cell

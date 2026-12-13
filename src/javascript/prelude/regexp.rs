@@ -1166,6 +1166,7 @@ fn append_test_adapter(
             l,
         ),
     ];
+    let nong_getter = getter.clone();
     let global_arm = vec![obj::branch(
         obj::eq(
             obj::var(code),
@@ -1229,6 +1230,27 @@ fn append_test_adapter(
         fail.clone(),
         l,
     )];
+    // The three-entry non-global environment reaches this arm only after the
+    // receiver's private brand and its zero marker matched. Code 363 is the
+    // public `lastIndex` getter: it returns the receiver's private scalar and
+    // never converts. A three-entry environment never reaches entry 3.
+    let nong_arm = vec![obj::branch(
+        obj::eq(
+            obj::var(code),
+            obj::int(super::intrinsics::REGEXP_TEST_CODE),
+        ),
+        test,
+        vec![obj::branch(
+            obj::eq(
+                obj::var(code),
+                obj::int(super::intrinsics::REGEXP_LASTINDEX_GET_CODE),
+            ),
+            nong_getter,
+            metadata.clone(),
+            l,
+        )],
+        l,
+    )];
     owner.push(obj::branch(
         obj::and(
             obj::eq(obj::var(env_count), obj::int(3)),
@@ -1237,15 +1259,7 @@ fn append_test_adapter(
                 obj::eq(obj::var(global), obj::int(0)),
             ),
         ),
-        vec![obj::branch(
-            obj::eq(
-                obj::var(code),
-                obj::int(super::intrinsics::REGEXP_TEST_CODE),
-            ),
-            test,
-            metadata,
-            l,
-        )],
+        nong_arm,
         global_owner,
         l,
     ));
@@ -1500,9 +1514,13 @@ fn argument_arm(
 
 /// Publish the admitted non-global /a/ value with inherited members.
 ///
-/// Its private prototype carries getter-only source/flags rows plus the one
-/// `test` data row, so the instance itself owns nothing. The managed
-/// environment stores the owner plus real source/flags Strings; all three
+/// Its private prototype carries the public `lastIndex` accessor pair, the
+/// getter-only source/flags rows and the one `test` data row, so the instance
+/// itself owns nothing. The shared setter adapter (code 364) converts the
+/// actual and writes the instance's private int32 state; the shared test
+/// adapter answers code 363 with that same private cell. `test` never reads or
+/// writes it, so a non-global search always starts at zero. The managed
+/// environment stores the owner plus real source/flags Strings; all five
 /// functions retain it through ordinary collector-visible edges. This remains
 /// the closed /a/ domain, not a general RegExp constructor or shared realm.
 fn append_test_value(
@@ -1525,11 +1543,13 @@ fn append_test_value(
     let prototype = e.boxed()?;
     let source_getter = e.boxed()?;
     let flags_getter = e.boxed()?;
+    let index_getter = e.boxed()?;
+    let index_setter = e.boxed()?;
     let length_key = e.boxed()?;
     let frame = e.integer()?;
     let mut body = vec![obj::assign(
         frame,
-        obj::call(heap.root_enter, vec![obj::var(c), obj::int(11)]),
+        obj::call(heap.root_enter, vec![obj::var(c), obj::int(14)]),
         l,
     )];
     let test = super::intrinsics::string(&mut e, "test", frame, 0, &mut body)?;
@@ -1537,6 +1557,10 @@ fn append_test_value(
     let flags = super::intrinsics::string(&mut e, "", frame, 5, &mut body)?;
     let source_key = super::intrinsics::string(&mut e, "source", frame, 7, &mut body)?;
     let flags_key = super::intrinsics::string(&mut e, "flags", frame, 8, &mut body)?;
+    // `lastIndex` is not a bootstrap key, so this literal publishes and pays
+    // for its own managed String. The two accessor functions take the entries
+    // after it; the frame grew from 11 to 14 for exactly those three nodes.
+    let index_key = super::intrinsics::string(&mut e, "lastIndex", frame, 11, &mut body)?;
     // The admitted method's own `length` key reuses the existing bootstrap
     // String node behind Function.prototype's first row, so this literal
     // publishes that row without allocating or charging another String.
@@ -1567,13 +1591,31 @@ fn append_test_value(
         (
             flags_getter,
             layout::KIND_FUNCTION,
-            function_proto,
+            function_proto.clone(),
             0,
             super::intrinsics::REGEXP_FLAGS_GET_CODE,
             0,
             10,
         ),
-        (prototype, layout::KIND_OBJECT, object_proto, 3, 0, 0, 6),
+        (
+            index_getter,
+            layout::KIND_FUNCTION,
+            function_proto.clone(),
+            0,
+            super::intrinsics::REGEXP_LASTINDEX_GET_CODE,
+            0,
+            12,
+        ),
+        (
+            index_setter,
+            layout::KIND_FUNCTION,
+            function_proto,
+            0,
+            super::intrinsics::REGEXP_LASTINDEX_SET_CODE,
+            0,
+            13,
+        ),
+        (prototype, layout::KIND_OBJECT, object_proto, 4, 0, 0, 6),
     ] {
         body.push(obj::assign(
             slot,
@@ -1595,7 +1637,20 @@ fn append_test_value(
             l,
         ));
     }
-    for (position, key, getter) in [(0, source_key, source_getter), (1, flags_key, flags_getter)] {
+    // Reference row order: the `lastIndex` accessor pair first, then the two
+    // branded metadata getters, then the inherited `test` data row at position
+    // three.
+    super::intrinsics::trusted_accessor_pair(
+        &mut e,
+        obj::var(prototype),
+        0,
+        obj::var(index_key),
+        obj::var(index_getter),
+        obj::var(index_setter),
+        (true, true),
+        &mut body,
+    )?;
+    for (position, key, getter) in [(1, source_key, source_getter), (2, flags_key, flags_getter)] {
         super::intrinsics::trusted_accessor(
             &mut e,
             obj::var(prototype),
@@ -1627,7 +1682,7 @@ fn append_test_value(
     ));
     // The admitted method owns only its standard own `length` data row;
     // the one `test` row lives on the private prototype and is published after
-    // the two branded accessor rows so the prototype ends with three rows.
+    // the accessor rows so the prototype ends with four rows.
     super::intrinsics::trusted_data(
         &mut e,
         obj::var(method),
@@ -1640,7 +1695,7 @@ fn append_test_value(
     super::intrinsics::trusted_data(
         &mut e,
         obj::var(prototype),
-        2,
+        3,
         obj::var(test),
         obj::var(method),
         (true, true, true),
@@ -1714,10 +1769,15 @@ fn append_test_value(
         ],
     )?);
     let function_base = e.integer()?;
+    // All five published functions need the private environment pair: the
+    // method keeps its captured owner identity, and both metadata getters and
+    // both `lastIndex` accessors authenticate the callable and its shape.
     for (function, code) in [
         (method, super::intrinsics::REGEXP_TEST_CODE),
         (source_getter, super::intrinsics::REGEXP_SOURCE_GET_CODE),
         (flags_getter, super::intrinsics::REGEXP_FLAGS_GET_CODE),
+        (index_getter, super::intrinsics::REGEXP_LASTINDEX_GET_CODE),
+        (index_setter, super::intrinsics::REGEXP_LASTINDEX_SET_CODE),
     ] {
         body.push(obj::assign(function_base, e.base(obj::var(function)), l));
         body.push(assert_stmt(
@@ -2074,17 +2134,19 @@ pub(crate) fn append_global_value(
 
 /// Inherited `lastIndex` setter adapter (dispatch code 364).
 ///
-/// The captured callee is authenticated first (function kind, code 364 and the
-/// four-entry environment whose third entry is the Number marker 1); no
-/// receiver brand is consulted yet. Exactly one actual is read once from the
+/// One adapter serves both admitted shapes. The captured callee is
+/// authenticated first (function kind, code 364 and the private environment:
+/// three entries name the non-global `/a/` owner pair, four entries additionally
+/// carry the Number marker 1, which is read only inside that four-entry arm);
+/// no receiver brand is consulted yet. Exactly one actual is read once from the
 /// caller's Core argument container. An Object goes through the existing
 /// numeric-hint DefaultValue (`valueOf`, then `toString`), a primitive through
 /// the existing bounded ToNumber, then ToInt32. Only a successful conversion
-/// reaches the re-derived receiver brand and the private state write, so a
-/// throwing `valueOf` propagates the original value and leaves the state
-/// untouched. `args` is a Core Array and never a root entry; Put's accessor
-/// call or the ordinary call/apply path already root receiver, callee and the
-/// actual.
+/// reaches the re-derived receiver brand, the marker/shape match and the private
+/// state write, so a throwing `valueOf` propagates the original value and leaves
+/// the state untouched. `args` is a Core Array and never a root entry; Put's
+/// accessor call or the ordinary call/apply path already root receiver, callee
+/// and the actual.
 pub(crate) fn append_lastindex_set_adapter(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -2142,7 +2204,11 @@ pub(crate) fn append_lastindex_set_adapter(
     let (int32, mut tail) = super::math::math_ext::to_int32(&mut e, l, number)?;
     // Brand and write live only on the conversion-success path. The base is
     // re-derived from the rooted receiver handle here, after any collection
-    // the conversion callbacks may have caused.
+    // the conversion callbacks may have caused. The private marker must match
+    // the shape of the environment that authenticated the callable: a
+    // three-entry environment belongs to a non-global `/a/` instance (marker
+    // zero), a four-entry one to a `/a/g` instance (marker one). A borrowed
+    // accessor across that boundary keeps the managed TypeError.
     tail.push(obj::branch(
         obj::tag_is(obj::var(receiver), value::OBJECT),
         vec![
@@ -2153,12 +2219,27 @@ pub(crate) fn append_lastindex_set_adapter(
                     obj::int(layout::KIND_REGEXP),
                 ),
                 vec![obj::branch(
-                    obj::eq(
-                        e.read(obj::add(
-                            obj::var(receiver_base),
-                            obj::int(layout::REGEXP_GLOBAL_OFFSET),
-                        )),
-                        E::Float(1.0),
+                    obj::or(
+                        obj::and(
+                            obj::eq(obj::var(env_count), obj::int(3)),
+                            obj::eq(
+                                e.read(obj::add(
+                                    obj::var(receiver_base),
+                                    obj::int(layout::REGEXP_GLOBAL_OFFSET),
+                                )),
+                                E::Float(0.0),
+                            ),
+                        ),
+                        obj::and(
+                            obj::eq(obj::var(env_count), obj::int(4)),
+                            obj::eq(
+                                e.read(obj::add(
+                                    obj::var(receiver_base),
+                                    obj::int(layout::REGEXP_GLOBAL_OFFSET),
+                                )),
+                                E::Float(1.0),
+                            ),
+                        ),
                     ),
                     vec![
                         e.write(
@@ -2307,23 +2388,32 @@ pub(crate) fn append_lastindex_set_adapter(
                                     ),
                                     obj::branch(
                                         obj::and(
-                                            obj::eq(obj::var(env_count), obj::int(4)),
-                                            obj::and(
-                                                obj::eq(
-                                                    obj::var(env_tag),
-                                                    obj::int(value::OBJECT),
-                                                ),
+                                            obj::eq(
+                                                obj::var(env_tag),
+                                                obj::int(value::OBJECT),
+                                            ),
+                                            // Both admitted shapes pass here. The
+                                            // three-entry arm is short-circuited
+                                            // first, so a `/a/` environment never
+                                            // evaluates or reads its missing entry
+                                            // 3; only the four-entry arm checks the
+                                            // Number marker 1.
+                                            obj::or(
+                                                obj::eq(obj::var(env_count), obj::int(3)),
                                                 obj::and(
-                                                    obj::eq(
-                                                        e.decoded(obj::var(marker_entry)),
-                                                        obj::int(value::NUMBER),
-                                                    ),
-                                                    obj::eq(
-                                                        e.read(obj::add(
-                                                            obj::var(marker_entry),
-                                                            obj::int(1),
-                                                        )),
-                                                        E::Float(1.0),
+                                                    obj::eq(obj::var(env_count), obj::int(4)),
+                                                    obj::and(
+                                                        obj::eq(
+                                                            e.decoded(obj::var(marker_entry)),
+                                                            obj::int(value::NUMBER),
+                                                        ),
+                                                        obj::eq(
+                                                            e.read(obj::add(
+                                                                obj::var(marker_entry),
+                                                                obj::int(1),
+                                                            )),
+                                                            E::Float(1.0),
+                                                        ),
                                                     ),
                                                 ),
                                             ),

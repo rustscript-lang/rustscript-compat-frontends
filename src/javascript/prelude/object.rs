@@ -1132,8 +1132,10 @@ pub(crate) struct ObjectHelpers {
     /// four-entry environment owning the instance, both metadata Strings and
     /// the global marker. Zero when no source admitted a global literal.
     pub regexp_global_value: u16,
-    /// The inherited `lastIndex` setter adapter (code 364). Zero when the
-    /// source admitted no global literal, so dispatch keeps no dead arm.
+    /// The inherited `lastIndex` setter adapter (code 364). Nonzero whenever a
+    /// source admitted any `/a/` or `/a/g` literal, because both publish the
+    /// accessor pair on their private prototype and share this one adapter;
+    /// zero on every other realm, so dispatch keeps no dead arm.
     pub regexp_lastindex_set: u16,
     /// The actual index `regexp_lowering::append_matcher` returned for the
     /// realm's one `/a/` kernel. `append_test_support` hands the recorded
@@ -1229,8 +1231,10 @@ impl ObjectHelpers {
             // contiguous `COUNT` the dispatch index is reserved from.
             regexp_value: start + 27,
             regexp_test: start + 28,
-            // Assigned by `append` only when a global literal was admitted;
-            // both stay zero on every other realm and keep dispatch closed.
+            // Assigned by `append` outside this fixed window: the global value
+            // only when a global literal was admitted, the shared setter for
+            // every admitted `/a/` and `/a/g`. Both stay zero otherwise and
+            // keep dispatch closed.
             regexp_global_value: 0,
             regexp_lastindex_set: 0,
             // Provisional contiguous-window slot; `append` overwrites it with
@@ -15752,10 +15756,13 @@ pub(crate) fn append(
     )?;
     append_array_method(lower, ir, carrier_schema, span, stmts, h.array_method, parser, h.numeric_default_value, dispatch, h.key_string)?;
     append_date_value_of(lower, ir, carrier_schema, span, stmts, h.date_value_of)?;
-    // The admitted `/a/g` value and its inherited `lastIndex` setter sit
-    // outside the fixed helper window, exactly like `function_prototype` and
-    // the construction helper. The caller's dispatch reservation adds their
-    // two indices only for a source that admitted a global literal.
+    // The inherited `lastIndex` setter sits outside the fixed helper window,
+    // exactly like `function_prototype` and the construction helper: every
+    // admitted `/a/` or `/a/g` literal publishes the accessor pair and shares
+    // this one adapter. The global value helper is additionally required only
+    // for the non-empty flag. The caller's dispatch reservation adds
+    // `lastindex + global` indices, and the global one is appended first so the
+    // reserved order matches the preserved formula.
     if lower.needs_regexp_global.get() {
         h.regexp_global_value = super::regexp::append_global_value(
             lower,
@@ -15764,6 +15771,8 @@ pub(crate) fn append(
             span,
             stmts,
         )?;
+    }
+    if lower.needs_regexp_lastindex.get() {
         h.regexp_lastindex_set = super::regexp::append_lastindex_set_adapter(
             lower,
             ir,

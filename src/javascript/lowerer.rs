@@ -360,6 +360,12 @@ pub(super) struct Lowerer<'a> {
     /// functions outside the fixed object helper window, and the dispatch
     /// reservation charges their two indices.
     pub(super) needs_regexp_global: std::cell::Cell<bool>,
+    /// Set by the same admission walk when any admitted `/a/` or `/a/g`
+    /// literal publishes the public `lastIndex` accessor pair. Every admitted
+    /// state literal needs the shared setter adapter outside the fixed object
+    /// helper window; `/a/` alone needs only that one, while `/a/g` also needs
+    /// its value helper (registered by `needs_regexp_global`).
+    pub(super) needs_regexp_lastindex: std::cell::Cell<bool>,
     /// Set only while lowering a function that can publish a pending throw.
     /// Call sites consume callee `Err` into these slots; the single epilogue
     /// turns that completion into `Result::Err`.
@@ -5758,15 +5764,14 @@ impl Lowerer<'_> {
     ///
     /// The profile layer proved the exact pattern and flags before this site
     /// is reached, so any other pattern, any other flag set, or any other
-    /// regexp form keeps the existing refusal. `/a/g` keeps its earlier
-    /// zero-own-row ordinary object: no `.source`/`.flags`/`.test`/`.exec`/
-    /// `lastIndex` surface is admitted for it. `/a/` reuses the existing
-    /// object runtime to publish a fresh object node whose private kind is
-    /// `KIND_REGEXP` and whose private prototype carries the branded
-    /// source/flags accessors plus the real inherited `test` method; the
-    /// instance keeps no own row. The guest matcher is shared; no permanent intrinsic object and
-    /// no second matcher is installed, and nothing is rooted through the
-    /// carrier's empty Core array.
+    /// regexp form keeps the existing refusal. Both admitted literals publish
+    /// one guest value: a zero-own-row private `KIND_REGEXP` node whose private
+    /// prototype carries the `lastIndex` accessor pair, the branded source/flags
+    /// getters and the real inherited `test` method; `/a/g` additionally carries
+    /// the global marker cell and its own value helper. `/a/` reuses the object
+    /// runtime's shared value helper. The guest matcher is shared; no permanent
+    /// intrinsic object and no second matcher is installed, and nothing is
+    /// rooted through the carrier's empty Core array.
     fn lower_regexp_literal(&mut self, literal: &ast::Regex) -> Result<Lowered, ParseError> {
         if literal.exp.as_str() == "a" && literal.flags.as_str().is_empty() {
             // The value, its key, its method and the whole matcher already
@@ -5788,24 +5793,27 @@ impl Lowerer<'_> {
             // Charge the complete private metadata prototype and its managed
             // environment once per literal, including every key and value.
             // The instance keeps no own row while the private prototype takes
-            // the inherited `test` row as its third row, so the row charge
+            // the inherited `test` row as its fourth row, so the row charge
             // moves between those two nodes and the literal total is unchanged.
             // The method's own `length` row reuses its already charged
-            // one-row function capacity and the bootstrap `length` key String.
-            for text in ["test", "a", "", "source", "flags"] {
+            // one-row function capacity and the bootstrap `length` key String;
+            // both `lastIndex` accessor functions publish no `length` row.
+            // The extra `lastIndex` String and the two accessor functions are
+            // the only new nodes: fourteen nodes and 160 cells per literal.
+            for text in ["test", "a", "", "source", "flags", "lastIndex"] {
                 self.charge_node_request(
                     layout::STRING_HEADER_CELLS + text.encode_utf16().count() as i64,
                     literal.span,
                 )?;
             }
-            for capacity in [1, 0, 0] {
+            for capacity in [1, 0, 0, 0, 0] {
                 self.charge_node_request(
                     layout::FUNCTION_CELLS + capacity * layout::OBJECT_CELLS_PER_PROPERTY,
                     literal.span,
                 )?;
             }
             self.charge_node_request(
-                layout::OBJECT_HEADER_CELLS + 3 * layout::OBJECT_CELLS_PER_PROPERTY,
+                layout::OBJECT_HEADER_CELLS + 4 * layout::OBJECT_CELLS_PER_PROPERTY,
                 literal.span,
             )?;
             // The instance header grew by the two private RegExp scalars, so
@@ -7473,6 +7481,7 @@ helper_construct: None,
         object_identity_sites: Default::default(),
         needs_ordinary_realm: std::cell::Cell::new(false),
         needs_regexp_global: std::cell::Cell::new(false),
+        needs_regexp_lastindex: std::cell::Cell::new(false),
         pending_normal: None,
         pending_completion: None,
         pending_payload: None,
@@ -8002,6 +8011,7 @@ helper_construct: None,
         object_identity_sites: Default::default(),
         needs_ordinary_realm: std::cell::Cell::new(false),
         needs_regexp_global: std::cell::Cell::new(false),
+        needs_regexp_lastindex: std::cell::Cell::new(false),
         pending_normal: None,
         pending_completion: None,
         pending_payload: None,
@@ -8425,7 +8435,8 @@ helper_construct: None,
             })
             .and_then(|i| i.checked_add(u16::from(lower.array_buffer_used.get()) + u16::from(lower.typed_array_used())))
             .and_then(|i| i.checked_add(function_count as u16))
-            .and_then(|i| i.checked_add(2 * u16::from(lower.needs_regexp_global.get())))
+            .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_lastindex.get())))
+            .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_global.get())))
             .ok_or_else(|| lower.error(probe_span, "object runtime index space exhausted"))?;
         lower.helper_dispatch = Some(reserved_dispatch);
         let objects = super::prelude::object::append(

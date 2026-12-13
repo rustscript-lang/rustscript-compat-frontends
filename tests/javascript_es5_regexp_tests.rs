@@ -282,8 +282,13 @@ branded && typeof plain.m === "function" && r.test("a") === true;
 }
 
 #[test]
-fn fixed_micro_regexp_difference_metadata_and_non_global_index() {
-    differences(
+fn fixed_micro_regexp_shared_non_global_index() {
+    // This witness started as a difference: the pinned reference published the
+    // prototype `lastIndex` row and kept a non-global instance's state while the
+    // frontend had no such surface. Both sides now agree, so the three points
+    // are shared: the pair is an own prototype row, the instance owns nothing,
+    // and `test` neither reads nor writes the state.
+    shared(
         r#"
 var r = /a/;
 var p = Object.getPrototypeOf(r);
@@ -300,27 +305,34 @@ var nonGlobalUnchanged = hit === true && afterHit === 0 && miss === false && r.l
 nonGlobalUnchanged;
 "#,
         &[
-            ("metadataOnPrototype", true, false),
-            ("nonGlobalInitial", true, false),
-            ("nonGlobalUnchanged", true, false),
+            ("metadataOnPrototype", true),
+            ("nonGlobalInitial", true),
+            ("nonGlobalUnchanged", true),
         ],
     );
 }
 
 #[test]
-fn fixed_micro_regexp_difference_prototype_receiver_brand() {
-    differences(
+fn fixed_micro_regexp_shared_non_global_prototype_receiver_brand() {
+    // Started as a difference over `p.lastIndex`; the getter now brands its
+    // receiver exactly like the metadata accessors. Reading the prototype
+    // itself or a plain `Object.create(proto)` receiver keeps the managed
+    // TypeError on both sides.
+    shared(
         r#"
 var p = Object.getPrototypeOf(/a/);
 var sourceBrand = false;
 var flagsBrand = false;
 var indexBrand = false;
+var foreignBrand = false;
 try { p.source; } catch (badSource) { sourceBrand = badSource.name === "TypeError"; }
 try { p.flags; } catch (badFlags) { flagsBrand = badFlags.name === "TypeError"; }
 try { p.lastIndex; } catch (badIndex) { indexBrand = badIndex.name === "TypeError"; }
-sourceBrand && flagsBrand && indexBrand;
+var foreign = Object.create(p);
+try { foreign.lastIndex; } catch (badForeign) { foreignBrand = badForeign.name === "TypeError"; }
+sourceBrand && flagsBrand && indexBrand && foreignBrand;
 "#,
-        &[("prototype-accessors-reject-unbranded-receiver", true, false)],
+        &[("prototype-lastindex-rejects-unbranded-receiver", true)],
     );
 }
 
@@ -986,6 +998,429 @@ var works = domain(r);
 works;
 "#,
         &[("global-search-match-domain", true, false)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_non_global_lastindex_state() {
+    // The admitted `/a/` value publishes the public `lastIndex` accessor pair on
+    // its private prototype. The private state starts at zero, accepts writes,
+    // and is never read or written by `test`: the non-global search always
+    // starts at zero, so a written value survives a success and a failure.
+    // Deleting the inherited key succeeds and keeps the state.
+    shared(
+        r#"
+var r = /a/;
+var initial = r.lastIndex === 0 && typeof r.lastIndex === "number";
+initial;
+var written = (r.lastIndex = 7, r.lastIndex === 7 && !r.hasOwnProperty("lastIndex"));
+written;
+var hitKeeps = r.test("xa") === true && r.lastIndex === 7;
+hitKeeps;
+var missKeeps = r.test("xx") === false && r.lastIndex === 7;
+missKeeps;
+var anchored = (r.lastIndex = 1, r.test("aa") === true && r.lastIndex === 1);
+anchored;
+var deleted = (delete r.lastIndex) === true && r.lastIndex === 1
+    && !r.hasOwnProperty("lastIndex") && Object.keys(r).length === 0;
+deleted;
+"#,
+        &[
+            ("initial", true),
+            ("written", true),
+            ("hitKeeps", true),
+            ("missKeeps", true),
+            ("anchored", true),
+            ("deleted", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_non_global_lastindex_conversions() {
+    // Same conversion domain as the global setter: numeric-hint DefaultValue for
+    // Objects, the bounded ToNumber for primitives, then ToInt32. The state is
+    // a private int32 cell, so wrapping, `-0`, NaN and the infinities all land
+    // on the documented values.
+    shared(
+        r#"
+var r = /a/;
+var c029 = (r.lastIndex = 2.9, r.lastIndex === 2 && 1 / r.lastIndex === 0.5);
+c029;
+var cNeg = (r.lastIndex = -2.9, r.lastIndex === -2 && 1 / r.lastIndex === -0.5);
+cNeg;
+var cNegZero = (r.lastIndex = -0, r.lastIndex === 0 && 1 / r.lastIndex === 1 / 0);
+cNegZero;
+var cNaN = (r.lastIndex = 0 / 0, r.lastIndex === 0);
+cNaN;
+var cPosInf = (r.lastIndex = 1 / 0, r.lastIndex === 0);
+cPosInf;
+var cNegInf = (r.lastIndex = -1 / 0, r.lastIndex === 0);
+cNegInf;
+var cString = (r.lastIndex = "2", r.lastIndex === 2);
+cString;
+var cBadString = (r.lastIndex = "x", r.lastIndex === 0);
+cBadString;
+var cTrue = (r.lastIndex = true, r.lastIndex === 1);
+cTrue;
+var cNull = (r.lastIndex = null, r.lastIndex === 0);
+cNull;
+var cUndefined = (r.lastIndex = undefined, r.lastIndex === 0);
+cUndefined;
+var cObject = (r.lastIndex = {}, r.lastIndex === 0);
+cObject;
+var cValueOf = (r.lastIndex = {valueOf: function() { return 7; }}, r.lastIndex === 7);
+cValueOf;
+var cWrapHigh = (r.lastIndex = 2147483648, r.lastIndex === -2147483648 && 1 / r.lastIndex < 0);
+cWrapHigh;
+var cWrapAll = (r.lastIndex = 4294967295, r.lastIndex === -1);
+cWrapAll;
+var cWrapZero = (r.lastIndex = 4294967296, r.lastIndex === 0);
+cWrapZero;
+var cWrapNeg = (r.lastIndex = -2147483649, r.lastIndex === 2147483647);
+cWrapNeg;
+"#,
+        &[
+            ("c029", true),
+            ("cNeg", true),
+            ("cNegZero", true),
+            ("cNaN", true),
+            ("cPosInf", true),
+            ("cNegInf", true),
+            ("cString", true),
+            ("cBadString", true),
+            ("cTrue", true),
+            ("cNull", true),
+            ("cUndefined", true),
+            ("cObject", true),
+            ("cValueOf", true),
+            ("cWrapHigh", true),
+            ("cWrapAll", true),
+            ("cWrapZero", true),
+            ("cWrapNeg", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_non_global_setter_order_and_identity() {
+    // Exactly one conversion (`valueOf`, then `toString` once), and a throwing
+    // conversion propagates its original value with the state untouched. The
+    // accessor never creates an own row on the instance.
+    shared(
+        r#"
+var r = /a/;
+var box = {calls: 0, valueOf: function() { "use strict"; this.calls = this.calls + 1; return 3; }};
+var seed = (r.lastIndex = box, 0);
+var once = box.calls === 1 && r.lastIndex === 3;
+once;
+var w = {
+    valueOfCalls: 0,
+    toStringCalls: 0,
+    valueOf: function() { "use strict"; this.valueOfCalls = this.valueOfCalls + 1; return {}; },
+    toString: function() { "use strict"; this.toStringCalls = this.toStringCalls + 1; return "8"; }
+};
+var seed2 = (r.lastIndex = w, 0);
+var fallback = w.valueOfCalls === 1 && w.toStringCalls === 1 && r.lastIndex === 8;
+fallback;
+function sameSet(target, value, marker) {
+    try { target.lastIndex = value; } catch (caught) { return caught === marker; }
+    return false;
+}
+var reset = (r.lastIndex = 3, 0);
+var marker1 = {tag: 1};
+var bad1 = {payload: marker1, valueOf: function() { "use strict"; throw this.payload; }};
+var same1 = sameSet(r, bad1, marker1);
+var abrupt1 = same1 === true && r.lastIndex === 3 && !r.hasOwnProperty("lastIndex");
+abrupt1;
+var marker2 = {tag: 2};
+var bad2 = {
+    payload: marker2,
+    valueOf: function() { "use strict"; return {}; },
+    toString: function() { "use strict"; throw this.payload; }
+};
+var same2 = sameSet(r, bad2, marker2);
+var abrupt2 = same2 === true && r.lastIndex === 3;
+abrupt2;
+"#,
+        &[
+            ("once", true),
+            ("fallback", true),
+            ("abrupt1", true),
+            ("abrupt2", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_non_global_setter_fake_receiver() {
+    // A plain `Object.create(proto)` receiver and the prototype itself reach the
+    // inherited setter only after its conversion, and both keep the managed
+    // TypeError without creating an own row or changing the real instance.
+    shared(
+        r#"
+var r = /a/;
+var p = Object.getPrototypeOf(r);
+function attemptSet(target, value) { try { target.lastIndex = value; } catch (caught) { return caught.name === "TypeError"; } return false; }
+function sameSet(target, value, marker) { try { target.lastIndex = value; } catch (caught) { return caught === marker; } return false; }
+var seed = (r.lastIndex = 3, 0);
+var fake = Object.create(p);
+var obj = {calls: 0, valueOf: function() { "use strict"; this.calls = this.calls + 1; return 5; }};
+var fakeErr = attemptSet(fake, obj);
+var fakeObject = obj.calls === 1 && fakeErr === true && r.lastIndex === 3 && !fake.hasOwnProperty("lastIndex");
+fakeObject;
+var fakePrim = attemptSet(fake, 5);
+var fakePrimitive = fakePrim === true && r.lastIndex === 3 && !fake.hasOwnProperty("lastIndex");
+fakePrimitive;
+var obj2 = {calls: 0, valueOf: function() { "use strict"; this.calls = this.calls + 1; return 4; }};
+var protoErr = attemptSet(p, obj2);
+var protoConverted = obj2.calls === 1 && protoErr === true && r.lastIndex === 3;
+protoConverted;
+var marker = {tag: 3};
+var bad = {payload: marker, valueOf: function() { "use strict"; throw this.payload; }};
+var fakeAbrupt = sameSet(fake, bad, marker) === true && r.lastIndex === 3;
+fakeAbrupt;
+"#,
+        &[
+            ("fakeObject", true),
+            ("fakePrimitive", true),
+            ("protoConverted", true),
+            ("fakeAbrupt", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_non_global_lastindex_metadata() {
+    // Prototype row order is `lastIndex`, `source`, `flags`, then `test`; the
+    // instance owns nothing and `delete` of the inherited key keeps the state.
+    // The complete prototype key list, shared realm identity and prototype
+    // rebinding stay out of this witness.
+    shared(
+        r#"
+var r = /a/;
+var p = Object.getPrototypeOf(r);
+var indexOnPrototype = p.hasOwnProperty("lastIndex") && !r.hasOwnProperty("lastIndex")
+    && !r.hasOwnProperty("source") && !r.hasOwnProperty("flags") && !r.hasOwnProperty("test");
+indexOnPrototype;
+var emptyKeys = Object.keys(r).length === 0;
+emptyKeys;
+var protoKeys = Object.keys(p);
+var rowOrder = protoKeys.length >= 3 && protoKeys[0] === "lastIndex"
+    && protoKeys[1] === "source" && protoKeys[2] === "flags";
+rowOrder;
+var seeded = (r.lastIndex = 4, 0);
+var deleted = (delete r.lastIndex) === true && r.lastIndex === 4 && !r.hasOwnProperty("lastIndex");
+deleted;
+var metadata = r.source === "a" && r.flags === "" && deleted === true;
+metadata;
+"#,
+        &[
+            ("indexOnPrototype", true),
+            ("emptyKeys", true),
+            ("rowOrder", true),
+            ("deleted", true),
+            ("metadata", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_non_global_test_row_is_enumerable() {
+    // `test` stays an own, enumerable data row of the private prototype after
+    // the `lastIndex` pair moves in front of it. Membership is scanned instead
+    // of asserting the complete prototype table or its length, because the
+    // pinned reference keeps members this frontend does not model. The loop
+    // makes the Script an iteration-enhanced completion, so this witness keeps
+    // one observable point.
+    shared(
+        r#"
+var r = /a/;
+var p = Object.getPrototypeOf(r);
+var keys = Object.keys(p);
+var enumerable = false;
+for (var i = 0; i < keys.length; i++) { if (keys[i] === "test") enumerable = true; }
+enumerable === true && r.test("xa") === true && p.hasOwnProperty("test") && !r.hasOwnProperty("test");
+"#,
+        &[("test-row-enumerable", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_non_global_index_isolated_by_prototype() {
+    // A second branded instance rebound to the first instance's private
+    // prototype reads and writes its own private `lastIndex` cell; the first
+    // instance keeps its own state. The rebinding is a `var` statement, so only
+    // the final expression is an observable completion.
+    shared(
+        r#"
+var r = /a/;
+var p = Object.getPrototypeOf(r);
+var seeded = (r.lastIndex = 4, 0);
+var other = /a/;
+var rebound = (Object.setPrototypeOf(other, p), other);
+var otherSeeded = (other.lastIndex = 5, other.lastIndex === 5);
+otherSeeded === true && r.lastIndex === 4 && other.source === "a" && r.source === "a";
+"#,
+        &[("second-instance-own-cell", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_non_global_literal_only_inside_function() {
+    // The non-global literal appears only inside function bodies: the coarse
+    // feature marker must still force the body walk so the realm reserves the
+    // shared setter before it is closed. One- and two-level anonymous returns
+    // are both covered; no top-level literal hides the gate.
+    shared(
+        r#"
+function build() { return /a/; }
+var r = build();
+var shape = r.source === "a" && r.flags === "" && r.lastIndex === 0
+    && typeof r.test === "function";
+shape;
+var state = (r.lastIndex = 6, r.lastIndex === 6);
+state;
+var hitKeeps = r.test("xa") === true && r.lastIndex === 6;
+hitKeeps;
+var deleted = (delete r.lastIndex) === true && r.lastIndex === 6;
+deleted;
+var oneLevel = (function() { return /a/; })();
+var oneLevelOk = oneLevel.lastIndex === 0 && oneLevel.test("xa") === true && oneLevel.lastIndex === 0;
+oneLevelOk;
+function outer() { return function() { return /a/; }; }
+var twoLevels = outer()();
+var twoLevelsOk = twoLevels.source === "a" && twoLevels.lastIndex === 0
+    && (twoLevels.lastIndex = 2, twoLevels.lastIndex === 2);
+twoLevelsOk;
+"#,
+        &[
+            ("shape", true),
+            ("state", true),
+            ("hitKeeps", true),
+            ("deleted", true),
+            ("oneLevelOk", true),
+            ("twoLevelsOk", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_non_global_and_global_mixed() {
+    // One realm that admits both shapes keeps the two private helpers apart:
+    // each instance carries its own marker, and neither accessor reads the
+    // other instance's state.
+    shared(
+        r#"
+var n = /a/;
+var g = /a/g;
+var nongShape = n.lastIndex === 0 && n.source === "a" && n.flags === "";
+nongShape;
+var globalShape = g.lastIndex === 0 && g.flags === "g";
+globalShape;
+var nongState = (n.lastIndex = 3, n.lastIndex === 3);
+nongState;
+var globalState = (g.lastIndex = 0, g.test("xa") === true && g.lastIndex === 2);
+globalState;
+var isolated = n.lastIndex === 3 && !n.hasOwnProperty("lastIndex") && !g.hasOwnProperty("lastIndex");
+isolated;
+"#,
+        &[
+            ("nongShape", true),
+            ("globalShape", true),
+            ("nongState", true),
+            ("globalState", true),
+            ("isolated", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_non_global_lastindex_argument_once_and_abrupt() {
+    // The assigned expression is evaluated once, an abrupt right-hand side
+    // never reaches the setter, and reading the state invokes no conversion
+    // callback.
+    shared(
+        r#"
+var r = /a/;
+var box = {calls: 0};
+function makeValue(holder) { holder.calls = holder.calls + 1; return 9; }
+var seeded = r.lastIndex = makeValue(box);
+var once = box.calls === 1 && r.lastIndex === 9;
+once;
+var marker = {tag: 9};
+var holder = {payload: marker, fail: function() { "use strict"; throw this.payload; }};
+function abruptSet(target, source, expected) {
+    try { target.lastIndex = source.fail(); } catch (caught) { return caught === expected; }
+    return false;
+}
+var abrupt = abruptSet(r, holder, marker) === true && r.lastIndex === 9;
+abrupt;
+var probe = {calls: 0, valueOf: function() { "use strict"; this.calls = this.calls + 1; return 1; }};
+var readOnly = (probe.calls = 0, r.lastIndex === 9 && probe.calls === 0 && typeof r.lastIndex === "number");
+readOnly;
+"#,
+        &[("once", true), ("abrupt", true), ("readOnly", true)],
+    );
+}
+
+#[test]
+fn compat_regexp_non_global_lastindex_marker_mismatch_is_guest_error() {
+    // Borrowing the non-global setter onto a real `/a/g` receiver and the global
+    // setter onto a real `/a/` receiver keeps the managed TypeError: the private
+    // marker selects the shape and is never a substitute for the brand. The
+    // conversion still runs first, so its callback is observable, and neither
+    // instance changes state. The pinned reference has no descriptor surface for
+    // this path, so this witnesses the Compat adapter contract only. Every
+    // throwing probe lives in a nested function, so the Script keeps one
+    // observable completion.
+    check_compat(
+        r#"
+var nong = /a/;
+var global = /a/g;
+var nongProto = Object.getPrototypeOf(nong);
+var globalProto = Object.getPrototypeOf(global);
+var nongSetter = Object.getOwnPropertyDescriptor(nongProto, "lastIndex").set;
+var globalSetter = Object.getOwnPropertyDescriptor(globalProto, "lastIndex").set;
+var seedNong = (nong.lastIndex = 6, nong);
+var seedGlobal = (global.lastIndex = 3, global);
+var borrowedNong = (global.borrowed = nongSetter, global);
+var borrowedGlobal = (nong.borrowed = globalSetter, nong);
+function attempt(target, value) {
+    try { target.borrowed(value); } catch (caught) { return caught.name === "TypeError"; }
+    return false;
+}
+var box = {calls: 0, valueOf: function() { "use strict"; this.calls = this.calls + 1; return 1; }};
+var box2 = {calls: 0, valueOf: function() { "use strict"; this.calls = this.calls + 1; return 2; }};
+var rejectedNong = attempt(global, box);
+var rejectedGlobal = attempt(nong, box2);
+var bothDirections = rejectedNong === true && rejectedGlobal === true
+    && box.calls === 1 && box2.calls === 1
+    && global.lastIndex === 3 && nong.lastIndex === 6
+    && !global.hasOwnProperty("lastIndex") && !nong.hasOwnProperty("lastIndex");
+bothDirections;
+"#,
+        &[("both-directions-marker-mismatch", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_non_global_search_match_ignore_state() {
+    // `String.prototype.search`/`match` keep their non-global marker-zero
+    // domain: the admitted `/a/` value is accepted even with a written
+    // `lastIndex`, the first match is still found from zero, and neither the
+    // search nor the match reads or rewrites the private state.
+    shared(
+        r#"
+var r = /a/;
+var seeded = (r.lastIndex = 7, 0);
+var found = "xa".search(r);
+var direct = "xa".match(r);
+var ignoreState = found === 1 && direct !== null && direct.length === 1
+    && direct[0] === "a" && r.lastIndex === 7;
+ignoreState;
+"#,
+        &[("ignoreState", true)],
     );
 }
 

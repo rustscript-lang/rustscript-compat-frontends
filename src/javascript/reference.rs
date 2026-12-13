@@ -1152,6 +1152,14 @@ struct SourceScan<'a> {
     /// is a global RegExp literal must still be feature-validated; that walk
     /// is what records the extra private helper pair the realm reserves.
     possible_regexp_global: bool,
+    /// Any admitted `/a/` or `/a/g` literal anywhere in this activation. The
+    /// profile walk does not descend into function bodies, so a body whose only
+    /// admitted feature is a non-global RegExp literal must still be
+    /// feature-validated: that walk records the shared `lastIndex` setter the
+    /// realm reserves and the object runtime the literal needs. The coarse
+    /// marker is syntactic; `validate_regexp_literal` still refuses every
+    /// unsupported pattern or flag set.
+    possible_regexp_lastindex: bool,
     activation_local: bool,
     /// Admission of `arguments` observations for one source activation.
     arguments_allowed: bool,
@@ -1453,10 +1461,18 @@ impl SourceScan<'_> {
             ),
             ast::Expr::Ident(ident) => self.identifier(ident),
             ast::Expr::Lit(ast::Lit::Regex(literal)) => {
-                // Coarse: the feature validation decides admission. Any regex
-                // literal marked `g` forces the body to be walked, so the
-                // extra two-helper reservation is set before the realm is
-                // appended even when the literal lives only inside a function.
+                // Coarse: the feature validation decides admission. Any
+                // admitted `/a/` or `/a/g` literal forces the body to be
+                // walked, so the `lastIndex` setter reservation and the object
+                // runtime are registered before the realm is appended even
+                // when the literal lives only inside a function. The `/a/g`
+                // marker keeps its own bit because only that flag also needs
+                // the value helper.
+                if literal.exp.as_str() == "a"
+                    && (literal.flags.as_str().is_empty() || literal.flags.as_str() == "g")
+                {
+                    self.possible_regexp_lastindex = true;
+                }
                 if literal.flags.as_str() == "g" {
                     self.possible_regexp_global = true;
                 }
@@ -4606,6 +4622,7 @@ pub(super) fn body_has_possible_feature_site(
         || scan.possible_range_error_one
         || scan.possible_syntax_error_one
         || scan.possible_regexp_global
+        || scan.possible_regexp_lastindex
 }
 
 pub(super) fn validate_function_feature_body(
@@ -6611,13 +6628,13 @@ fn validate_update(
 /// The admitted regexp literals, `/a/g` and `/a/`.
 ///
 /// Any other pattern, any other flag set, and the `RegExp` constructor keep
-/// the existing refusal. `/a/g` is a real private `KIND_REGEXP` value with
-/// zero own rows, an inherited `lastIndex` accessor pair and the inherited
-/// `test`, `source` and `flags` rows; the extra private helper pair it needs is
-/// charged only when this walk admits the non-empty flag. `/a/` is the admitted
-/// public `test` slice with the same brand, one private environment and no
-/// lastIndex surface. Both admitted values are ordinary realm objects, so the
-/// object runtime is required exactly as for a plain object literal.
+/// the existing refusal. Both admitted literals are real private
+/// `KIND_REGEXP` values with zero own rows, an inherited `lastIndex` accessor
+/// pair and the inherited `test`, `source` and `flags` rows; `/a/g` additionally
+/// carries the global marker and the extra value helper. The shared setter
+/// adapter is charged for every admitted state literal, the global value helper
+/// only for the non-empty flag. Both admitted values are ordinary realm objects,
+/// so the object runtime is required exactly as for a plain object literal.
 fn validate_regexp_literal(
     lower: &Lowerer<'_>,
     literal: &ast::Regex,
@@ -6633,6 +6650,9 @@ fn validate_regexp_literal(
     // The admitted value is an ordinary realm object, so the object runtime
     // is required exactly as for a plain object literal.
     lower.needs_ordinary_realm.set(true);
+    // Every admitted literal publishes the public `lastIndex` pair, so the
+    // shared setter adapter sits outside the fixed helper window.
+    lower.needs_regexp_lastindex.set(true);
     if literal.flags.as_str() == "g" {
         lower.needs_regexp_global.set(true);
     }

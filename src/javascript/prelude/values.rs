@@ -851,8 +851,8 @@ pub(crate) fn append_dispatch(
         tail,
         line,
     )];
-    // The admitted `/a/g` inherited `lastIndex` setter (code 364). Only the
-    // function node the global literal publishes carries that private code, so
+    // The inherited `lastIndex` setter (code 364). Only the function node an
+    // admitted `/a/` or `/a/g` literal publishes carries that private code, so
     // dispatch reaches the adapter through the ordinary captured callee. The
     // adapter never re-reads the receiver's mutable rows and converts its one
     // actual before the receiver brand, exactly like the fixed reference.
