@@ -1414,6 +1414,41 @@ mod lua_cli {
         }
     }
 
+    /// Saved scalar snapshots only: `collect.lua` clears its v-mode orphan while
+    /// keeping the strong edge, and `signed-pack.lua` keeps the packed table intact.
+    /// This does not claim general `rawget`, arbitrary weak modes, dynamic `_ENV`,
+    /// or new syntax; the three design-time refusal fixtures stay covered by
+    /// `tests/lua_plan_ir_spike/weak_value_entry.rs`.
+    #[test]
+    fn strict_file_runner_halts_with_weak_value_entry_matrix() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-weak-value-entry");
+        let cases = [
+            ("collect.lua", "[Float(1.0)]"),
+            ("signed-pack.lua", "[Float(0.0)]"),
+        ];
+        // Exactly one lane observes the cleared v-mode orphan with the retained strong edge.
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|(_, expected)| *expected == "[Float(1.0)]")
+                .count(),
+            1,
+            "collect.lua is the only cleared-orphan snapshot"
+        );
+        for (file, expected) in cases {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_halted(&result, expected);
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {expected}\n"),
+                "{file}: exactly two lines"
+            );
+        }
+    }
+
     #[test]
     fn strict_file_runner_halts_with_weak_object_key_presence_matrix() {
         let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-weak-object-key");
