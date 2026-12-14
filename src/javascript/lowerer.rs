@@ -2408,8 +2408,9 @@ impl Lowerer<'_> {
             return self.lower_array_length_read(member, name, shape);
         }
         // Any other property name is an ordinary Reference through the real
-        // prototype chain: the array has no named own rows, so the inherited
-        // prototype methods (and an explicitly replaced prototype) decide.
+        // prototype chain: named rows exist only after a define/exec publish,
+        // so inherited prototype methods decide here and the runtime helper
+        // resolves published rows.
         let ast::MemberProp::Computed(property) = &member.prop else {
             return self.lower_object_member_read(member);
         };
@@ -4480,6 +4481,7 @@ impl Lowerer<'_> {
         let checked_base = heap.helpers.checked_base;
         let helper_read = heap.helper_read;
         let array_put = heap.helpers.array_put;
+        let set_length = heap.helpers.array_set_length;
         let decode_length = heap.helpers.decode_u32;
         let decode = self
             .helper_decode
@@ -4642,21 +4644,111 @@ impl Lowerer<'_> {
                 line,
             });
         } else {
-            let ack = self.slot(span)?;
+            // Computed and tagged-literal stores share the runtime three-way
+            // guard: `< length` writes, `== length` grows the logical
+            // length first and then puts (put expands and re-reads the moved
+            // base), and every canonical index past the length is the managed
+            // `invalid array subscript` TypeError.
+            //
+            // This route can therefore change the length at runtime, which is
+            // the third length-changing path after a `length` store and a
+            // mutation method call. Drop every cached array shape exactly like
+            // those two: another binding may alias this same Array, so no
+            // per-binding shape is trusted afterwards. A known-shape in-bounds
+            // literal stays on the packed inline path above and cannot grow.
+            if !(repr.is_some() && literal.is_some()) {
+                self.array_lengths.clear();
+                self.array_length_ids.clear();
+            }
+            let len_tmp = self.slot(span)?;
             out.push(Stmt::Let {
-                index: ack,
-                declared_schema: None,
+                index: len_tmp,
+                declared_schema: Some(TypeSchema::Int),
                 expr: Self::guest_call(
-                    array_put,
-                    vec![
-                        Expr::Var(carrier),
-                        Expr::Var(base_tmp),
-                        index,
-                        Expr::Var(value_slot),
-                        value::field(receiver, "ref_slot"),
-                        value::field(receiver, "generation"),
-                    ],
+                    decode_length,
+                    vec![Self::guest_call(
+                        helper_read,
+                        vec![
+                            Expr::Var(carrier),
+                            Self::as_number(Expr::Add(
+                                Box::new(Expr::Var(base_tmp)),
+                                Box::new(Expr::Int(2)),
+                            )),
+                        ],
+                    )],
                 ),
+                line,
+            });
+            let ack = self.slot(span)?;
+            let grow = self.slot(span)?;
+            let mut reject = Vec::new();
+            let error =
+                self.emit_arguments_type_error("invalid array subscript", span, &mut reject)?;
+            let thrown = super::prelude::object::result(
+                value::value_result_schema(),
+                false,
+                Expr::Var(error),
+                self.ir_span(span),
+            );
+            let _ = self.consume_value_result(thrown, span, &mut reject)?;
+            let index_grow = index.clone();
+            out.push(Stmt::IfElse {
+                condition: Expr::Lt(Box::new(index.clone()), Box::new(Expr::Var(len_tmp))),
+                then_branch: vec![Stmt::Let {
+                    index: ack,
+                    declared_schema: None,
+                    expr: Self::guest_call(
+                        array_put,
+                        vec![
+                            Expr::Var(carrier),
+                            Expr::Var(base_tmp),
+                            index.clone(),
+                            Expr::Var(value_slot),
+                            value::field(receiver, "ref_slot"),
+                            value::field(receiver, "generation"),
+                        ],
+                    ),
+                    line,
+                }],
+                else_branch: vec![Stmt::IfElse {
+                    condition: Expr::Eq(
+                        Box::new(index_grow.clone()),
+                        Box::new(Expr::Var(len_tmp)),
+                    ),
+                    then_branch: vec![
+                        Stmt::Let {
+                            index: grow,
+                            declared_schema: None,
+                            expr: Self::guest_call(
+                                set_length,
+                                vec![
+                                    Expr::Var(carrier),
+                                    Expr::Var(base_tmp),
+                                    Expr::Add(Box::new(index_grow), Box::new(Expr::Int(1))),
+                                ],
+                            ),
+                            line,
+                        },
+                        Stmt::Let {
+                            index: ack,
+                            declared_schema: None,
+                            expr: Self::guest_call(
+                                array_put,
+                                vec![
+                                    Expr::Var(carrier),
+                                    Expr::Var(base_tmp),
+                                    index.clone(),
+                                    Expr::Var(value_slot),
+                                    value::field(receiver, "ref_slot"),
+                                    value::field(receiver, "generation"),
+                                ],
+                            ),
+                            line,
+                        },
+                    ],
+                    else_branch: reject,
+                    line,
+                }],
                 line,
             });
         }
@@ -5148,6 +5240,26 @@ impl Lowerer<'_> {
         let carrier = self.active_carrier(span)?;
         let mut owned = Vec::new();
         let mut stmts = Vec::new();
+        // A member callee's Get is emitted before every actual: the ordinary
+        // branch runs the RefGet guest call and the sealed primitive branch
+        // runs its own. That Get can run an accessor getter, and the selected
+        // callable itself runs with the receiver as `this`; either can grow or
+        // shrink the receiver Array through the runtime numeric or `length`
+        // puts, and an alias binding can hold the same Array. The callee name
+        // does not prove the builtin identity: a same-named guest row or
+        // getter on the receiver or its prototype wins over the method table,
+        // and a real builtin can still hand the receiver to guest callbacks
+        // or convert arguments through guest code. The caller's folded shapes
+        // are therefore stale at the callee boundary, before any actual is
+        // lowered, so retire them once here for every Member callee
+        // (`t.m(...)` and `t['m'](...)` both converge on this match exit).
+        // Compile-time only: no guest call is added and no evaluation is
+        // reordered; the Array-actual and mutating-name retirements below are
+        // kept unchanged.
+        let member_callee = match Self::unwrap_parens(callee) {
+            ast::Expr::Member(member) => Some(member),
+            _ => None,
+        };
         let (func, receiver) = match Self::unwrap_parens(callee) {
             ast::Expr::Ident(ident) => {
                 let callee = reference::lower_get(self, ident)?;
@@ -5240,6 +5352,10 @@ impl Lowerer<'_> {
                 (func, receiver)
             }
         };
+        if member_callee.is_some() {
+            self.array_lengths.clear();
+            self.array_length_ids.clear();
+        }
         // The Core container does not trace guest payloads. Save/root each
         // actual independently, including extras, across subsequent effects.
         let mut actuals = Vec::new();
@@ -5264,6 +5380,14 @@ impl Lowerer<'_> {
                 } else {
                     self.expr(&arg.expr)?
                 };
+                // An Array actual escapes into this call: the callee can reach
+                // the same object through the runtime numeric or `length` put
+                // arms, so any cached array shape is potentially stale
+                // afterwards. Drop the caches like a mutation method call.
+                if actual.kind == Kind::Array {
+                    self.array_lengths.clear();
+                    self.array_length_ids.clear();
+                }
                 owned.extend(actual.owned_roots);
                 let (slot, saved) = self.bind_temp(actual.expr, arg.span())?;
                 owned.push(slot);
@@ -10290,7 +10414,7 @@ mod bootstrap_page_budget_tests {
 
     #[test]
     fn uri_json_case_shift_array_admits() {
-        case_shift_array_admits("encodeURI;JSON;", "JSON", 7628, 38157);
+        case_shift_array_admits("encodeURI;JSON;", "JSON", 7627, 38152);
     }
 
     #[test]
@@ -10305,17 +10429,19 @@ mod bootstrap_page_budget_tests {
 
     #[test]
     fn uri_only_case_shift_array_admits() {
-        case_shift_array_admits("encodeURI;", "encodeURI", 7640, 76412);
+        case_shift_array_admits("encodeURI;", "encodeURI", 7639, 76402);
     }
 
     #[test]
     fn default_case_shift_array_admits() {
-        case_shift_array_admits("var o={};", "o", 7704, 15419);
+        case_shift_array_admits("var o={};", "o", 7703, 15417);
     }
 
     // The cell totals quoted in the comments above are measurements, not
     // derivations, so pin each admit-side edge: every family's last admitted N
-    // must land on exactly the documented total.
+    // must land on exactly the documented total. Re-measured under the
+    // eight-cell Array header (edge probe in resume-01): the private empty
+    // packed Array prototype is charged two more cells.
     #[test]
     fn measured_edge_totals_match_documented_cell_counts() {
         let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
@@ -10333,19 +10459,19 @@ mod bootstrap_page_budget_tests {
             let _ = lower_witness(&script, &source, 0, base, &context).unwrap();
             super::realm_budget_witness().0
         };
-        assert_eq!(array_total("var o={};", "o", 7704), 65535, "default manifest edge");
-        assert_eq!(array_total("JSON;", "JSON", 7637), 65530, "JSON manifest edge");
-        assert_eq!(array_total("encodeURI;JSON;", "JSON", 7628), 65533, "one-URI-plus-JSON edge");
+        assert_eq!(array_total("var o={};", "o", 7703), 65531, "default manifest edge");
+        assert_eq!(array_total("JSON;", "JSON", 7637), 65534, "JSON manifest edge");
+        assert_eq!(array_total("encodeURI;JSON;", "JSON", 7627), 65529, "one-URI-plus-JSON edge");
         assert_eq!(
             array_total(
                 "Math;encodeURI;decodeURI;encodeURIComponent;decodeURIComponent;JSON;",
                 "JSON",
                 7419
             ),
-            65532,
+            65536,
             "Math-plus-four-URI-plus-JSON edge"
         );
-        assert_eq!(array_total("encodeURI;", "encodeURI", 7640), 65535, "one-URI edge");
+        assert_eq!(array_total("encodeURI;", "encodeURI", 7639), 65531, "one-URI edge");
         let padding = "a".repeat(15252);
         let source = format!(
             "encodeURI;decodeURI;encodeURIComponent;decodeURIComponent;\"{padding}\";\"{padding}\";\"{padding}\";\"{padding}\";"
@@ -10354,8 +10480,8 @@ mod bootstrap_page_budget_tests {
         let _ = lower_witness(&script, &source, 0, base, &context).unwrap();
         assert_eq!(
             super::realm_budget_witness().0,
-            65534,
-            "four-URI family edge lands on two remaining cells"
+            65536,
+            "four-URI family edge lands exactly on the 65536 budget"
         );
     }
 }

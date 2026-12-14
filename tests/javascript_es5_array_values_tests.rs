@@ -518,3 +518,420 @@ fn dense_tagged_for_of_item_root_across_source_delete() {
     );
     assert_true(&result, "current item survives source deletion and GC");
 }
+
+/// Permanent RED for dense-array named own rows. Micro (pinned 6d4d7eb6)
+/// stores an ordinary define on a dense Array without disturbing elements,
+/// length, keys order or JSON; this frontend must grow the same capability.
+/// The guest source is deliberately exec-independent: it only uses the
+/// public Object/Array surface the certified interpreter already emits.
+#[test]
+fn dense_array_named_own_row_define_probe() {
+    let result = execute(
+        "var a=[7,8];var d=Object.defineProperty(a,'x',{value:9,writable:true,enumerable:true,configurable:true});a.x===9&&a[0]===7&&a.length===2&&a.hasOwnProperty('x')&&('x' in a)&&Object.keys(a).join('|')==='0|1|x'&&JSON.stringify(a)==='[7,8]'&&Object.getOwnPropertyDescriptor(a,'x').value===9&&Object.getOwnPropertyDescriptor(a,'x').writable===true&&d===a;",
+    );
+    assert_true(&result, "dense array named own row define");
+}
+
+/// Ordinary define on a dense Array publishes a named own row: the private
+/// row container leaves elements, `length`, key order and JSON untouched.
+/// Micro (pinned 6d4d7eb6) stores the same ordinary define. `dense_array_
+/// named_own_row_define_probe` above is the baseline RED witness; the earlier
+/// combined script that ran into P4 admission is kept in the recovery logs
+/// (run-t3c/recovery-01), not silently deleted.
+#[test]
+fn dense_array_named_rows_define_descriptors_and_getter() {
+    let result = execute(
+        r#"var n=0;var a=[7,8];var d=Object.defineProperty(a,'x',{value:1,writable:true,enumerable:true,configurable:true});if(!(d===a&&a.x===1&&a.length===2&&a[0]===7&&a[1]===8&&Array.isArray(a)))n=1;var g=Object.getOwnPropertyDescriptor(a,'x');if(n===0&&!(g.value===1&&g.writable===true&&g.enumerable===true&&g.configurable===true))n=2;var e0=Object.getOwnPropertyDescriptor(a,'0');if(n===0&&!(e0.value===7&&e0.writable===true&&e0.enumerable===true&&e0.configurable===true))n=3;var dl=Object.getOwnPropertyDescriptor(a,'length');if(n===0&&!(dl.value===2&&dl.writable===true&&dl.enumerable===false&&dl.configurable===false))n=4;Object.defineProperty(a,'acc',{get:function(){return 5;},enumerable:true,configurable:true});if(n===0&&a.acc!==5)n=5;n;"#,
+    );
+    assert_number(&result, 0.0, "named row define, element/length descriptors, getter row");
+}
+
+/// Put policy on published rows: a non-writable row ignores a plain store, an
+/// own non-enumerable row still joins `Object.keys` filtering, and a row on
+/// Array.prototype is readable while a row defined directly on the array
+/// shadows it. Inherited non-writable data rows also refuse the store.
+#[test]
+fn dense_array_named_rows_put_policy_and_prototype_rows() {
+    let result = execute(
+        r#"var n=0;var b=[1];Object.defineProperty(b,'x',{value:1,writable:false,enumerable:true,configurable:true});function w(o,v){o.x=v;}w(b,2);if(b.x!==1)n=6;var q=[];Object.defineProperty(q,'x',{value:1,enumerable:false,writable:true,configurable:true});w(q,2);if(n===0&&!(q.x===2&&Object.keys(q).join('')===''))n=8;Object.defineProperty(Array.prototype,'px',{value:11,enumerable:true,configurable:true,writable:true});if(n===0&&[].px!==11)n=9;var s=[];Object.defineProperty(s,'px',{value:22});if(n===0&&s.px!==22)n=10;if(n===0&&!Array.prototype.hasOwnProperty('px'))n=11;var proto2={};Object.defineProperty(proto2,'z',{value:5,writable:false,enumerable:true,configurable:true});var c2=[1];Object.setPrototypeOf(c2,proto2);function w2(o,v){o.z=v;}w2(c2,9);if(n===0&&c2.z!==5)n=19;n;"#,
+    );
+    assert_number(&result, 0.0, "row writability, enumerability, prototype rows, shadowing");
+}
+
+/// A store to a name inherited from an accessor setter must call that setter
+/// with the Array as receiver and must not create an own `s` row. The setter
+/// observes the receiver through `this` (the admitted closed shape used by
+/// `p7_define_properties_callback_collect_retained_roots_interpreter`), not
+/// through a captured outer binding.
+#[test]
+fn dense_array_named_rows_inherited_setter_receives_array_receiver() {
+    let result = execute(
+        r#"var ok=0;var proto={};Object.defineProperty(proto,'s',{set:function(v){'use strict';this.hit=v;},configurable:true});var c=[3];Object.setPrototypeOf(c,proto);function p(o,v){o.s=v;}p(c,42);if(c.hit===42&&!c.hasOwnProperty('s')&&c.length===1)ok=1;ok;"#,
+    );
+    assert_number(
+        &result,
+        1.0,
+        "inherited accessor setter runs with the Array receiver and creates no own 's' row",
+    );
+}
+
+/// `< length` writes, `== length` grows the logical length first and then
+/// puts, a canonical index past the length is the managed TypeError, and a
+/// shrink drops the element while `push` still writes a computed index.
+/// Length and elements are read through dynamic-receiver getters so the
+/// runtime cells are witnessed independently of any compile-time shape; the
+/// direct-read witnesses on the same mutation routes are
+/// `dense_array_computed_append_direct_reads` and the two alias tests below.
+#[test]
+fn dense_array_named_rows_append_and_length_shrink() {
+    let result = execute(
+        r#"var n=0;function lr(o){return o.length;}function lg(o,i){return o[i];}var qq={};qq.k=1;var t=[7,8];var i=t.length;t[i]=9;if(!(lr(t)===3&&lg(t,2)===9))n=12;var u=[7,8];var j=3;try{u[j]=9;}catch(err){if(err.name!=='TypeError')n=13;}if(n===0&&lr(u)!==2)n=14;var v=[7,8];v.length=1;if(n===0&&!(lg(v,1)===undefined&&lr(v)===1))n=15;var pp=[1];pp.push(2);if(n===0&&lr(pp)!==2)n=18;n;"#,
+    );
+    assert_number(&result, 0.0, "computed append, past-length TypeError, shrink, push");
+}
+
+/// A computed write may grow the logical length (`index == length`). The
+/// compile-time shape cached for the binding is stale afterwards, so direct
+/// member reads of the same binding must observe the runtime cells: `length`
+/// is 3 and the new element is 9, without a dynamic-receiver getter.
+#[test]
+fn dense_array_computed_append_direct_reads() {
+    // `var qq={};qq.k=1;` is the already-admitted ordinary member store that
+    // materializes the ordinary runtime helper this computed store needs
+    // ("ordinary runtime missing" otherwise); no admission is widened.
+    let result =
+        execute(r#"var n=0;var qq={};qq.k=1;var t=[7,8];var i=2;t[i]=9;if(!(t.length===3&&t[2]===9))n=1;n;"#);
+    assert_number(
+        &result,
+        0.0,
+        "computed append visible to direct length and element reads",
+    );
+}
+
+/// The same growth through an admitted alias: a closed function performs the
+/// numeric `h.put` store, and the caller's known binding must read the grown
+/// cells directly after the call.
+#[test]
+fn dense_array_alias_numeric_put_direct_caller_reads() {
+    let result = execute(
+        r#"var n=0;var qq={};qq.k=1;function w(o,i){o[i]=9;}var t=[7,8];w(t,2);if(!(t.length===3&&t[2]===9))n=1;n;"#,
+    );
+    assert_number(
+        &result,
+        0.0,
+        "alias numeric put visible to direct caller length and element reads",
+    );
+}
+
+/// A method installed on `Array.prototype` is called with the Array as its
+/// `this` receiver; the numeric put inside it grows the same heap array, so
+/// the caller's folded shape is stale even though the only actual is a
+/// Number (the Array-actual retirement never fires) and `w` is not one of the
+/// named mutating methods. Direct `length` and element reads must observe the
+/// runtime cells after the call.
+#[test]
+fn dense_array_custom_receiver_method_put_direct_reads() {
+    let result = execute(
+        r#"var n=0;var qq={};qq.k=1;Array.prototype.w=function(i){'use strict';this[i]=9;};var t=[7,8];t.w(2);if(!(t.length===3&&t[2]===9))n=1;n;"#,
+    );
+    assert_number(
+        &result,
+        0.0,
+        "custom Array receiver method numeric put visible to direct caller reads",
+    );
+}
+
+/// A getter on the callee member runs during the member `Get`, before any
+/// actual is evaluated: it grows the receiver array, so a later actual
+/// expression `t.length` must also read the new runtime cell, and the
+/// post-call direct reads must agree. This pins the invalidation boundary to
+/// the callee member read, not the end of the actual loop.
+#[test]
+fn dense_array_receiver_getter_before_actuals_direct_reads() {
+    let result = execute(
+        r#"var n=0;Object.defineProperty(Array.prototype,'w',{get:function(){'use strict';this[2]=9;return function(v){return v;};},configurable:true});var t=[7,8];var r=t.w(t.length);if(!(r===3&&t.length===3&&t[2]===9))n=1;n;"#,
+    );
+    assert_number(
+        &result,
+        0.0,
+        "callee-member getter effect precedes the actual and is visible to direct reads",
+    );
+}
+
+/// The getter witness Main specified: an accessor on `Array.prototype`
+/// returns the first-class `Array.prototype.push` builtin, so the callable
+/// itself is a value dispatched by the outer member call. The getter runs
+/// first and grows the receiver to `[7,8,9]`; the actual `t.length` must read
+/// 3 (not the folded 2) and `push` then stores 3 at index 3. Clearing only
+/// after the actual loop would push 2 and leave `t[3]===2`, so this case
+/// separates the two invalidation boundaries. The `t` literal is created
+/// after the setup so no earlier retirement can mask the boundary.
+#[test]
+fn dense_array_receiver_getter_returns_method_direct_reads() {
+    let result = execute(
+        r#"var n=0;Object.defineProperty(Array.prototype,'m',{get:function(){'use strict';this[2]=9;return Array.prototype.push;},configurable:true});var t=[7,8];t.m(t.length);if(!(t[3]===3&&t.length===4&&t[2]===9))n=1;n;"#,
+    );
+    assert_number(
+        &result,
+        0.0,
+        "getter-returned method sees the grown receiver and the actual reads the new length",
+    );
+}
+
+/// The computed `t['m'](...)` spelling reaches the call through the sealed
+/// primitive member site instead of the ordinary member site; both settle on
+/// the same callee boundary before the actuals. This case returns a source
+/// function (not the builtin) so the receiver path is covered independently
+/// of the first-class builtin dispatch, while the getter still grows the
+/// receiver before the actual is evaluated.
+#[test]
+fn dense_array_receiver_computed_getter_returns_method_direct_reads() {
+    let result = execute(
+        r#"var n=0;Object.defineProperty(Array.prototype,'m',{get:function(){'use strict';this[2]=9;return function(v){'use strict';this[3]=v;};},configurable:true});var t=[7,8];t['m'](t.length);if(!(t[3]===3&&t.length===4&&t[2]===9))n=1;n;"#,
+    );
+    assert_number(
+        &result,
+        0.0,
+        "computed receiver call clears at the same callee boundary before the actual",
+    );
+}
+
+/// An admitted alias `length` store through the ordinary dynamic put must
+/// retire the caller's folded length as well: direct reads see the new
+/// length, the hole reads undefined and the retained element is unchanged.
+#[test]
+fn dense_array_alias_length_put_direct_caller_reads() {
+    let result = execute(
+        r#"var n=0;var qq={};qq.k=1;function lc(o,v){o.length=v;}var t=[7,8];lc(t,5);if(!(t.length===5&&t[4]===undefined&&t[0]===7))n=1;n;"#,
+    );
+    assert_number(
+        &result,
+        0.0,
+        "alias length put visible to direct caller reads",
+    );
+}
+
+/// A fresh packed array keeps the historical compile-time refusal for a
+/// literal index at or past the folded length. The runtime three-way guard on
+/// computed indexes is not an admission widening.
+#[test]
+fn dense_array_literal_past_length_write_stays_refused() {
+    let catalog = pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog();
+    let context = vm::SourceFrontendContext {
+        source_id: 0,
+        original_path: None,
+        phase: vm::compiler::ParsePhase::Standalone,
+        host_api_catalog: Some(&catalog),
+        imports: &[],
+    };
+    let error = vm::SourcePlugin::parse_source(
+        &JAVASCRIPT_ES5_PLUGIN,
+        "var t=[7,8];t[2]=9;t[0];",
+        &context,
+    )
+    .expect_err("fresh literal past-length array write must stay refused");
+    assert!(
+        format!("{error:?}").contains("reject length-changing writes"),
+        "{error:?}"
+    );
+}
+
+/// Dynamic-receiver `length` stores (`o.length=v`, `o['length']=v`) use the
+/// same conversion chain as the known-binding length store: tag projection,
+/// truncation, 2^32 wrap, signed range bound, CheckedInt and a fresh base
+/// re-read; the read goes through a dynamic getter for the same shape reason
+/// as the append test. A String value is refused here because the published
+/// number parser is not available in this source (`STRING` stays outside
+/// `tag_ok`, the same gated rule the known-binding arm uses), so `'3'` is a
+/// managed TypeError rather than 3. That parser gate is recorded in the
+/// delivery report as observed behavior, not as Micro alignment.
+#[test]
+fn dense_array_named_rows_dynamic_length_conversion_chain() {
+    let result = execute(
+        r#"var n=0;function lc(o,v){o.length=v;}function ls(o,v){o['length']=v;}function lr(o){return o.length;}var qq={};qq.k=1;var z=[7,8];lc(z,5);if(lr(z)!==5)n=17;var zz=[1];var conv=0;try{lc(zz,'3');conv=1;}catch(err){if(err.name==='TypeError')conv=2;}if(n===0&&conv!==2)n=18;var s=[9];ls(s,4);if(n===0&&lr(s)!==4)n=19;var r=[1];lc(r,4294967296);if(n===0&&lr(r)!==0)n=20;var w=[1];var thrown=0;try{lc(w,-1);}catch(err){if(err.name==='TypeError')thrown=1;}if(n===0&&!(thrown===1&&lr(w)===1))n=21;var f=[1,2,3];lc(f,2.9);if(n===0&&lr(f)!==2)n=22;n;"#,
+    );
+    assert_number(&result, 0.0, "dynamic length conversion chain");
+}
+
+/// Named-row retention is a real GC edge: `pre_collect` runs one real full
+/// collection at the script tail, after which the live-node counter includes
+/// the array, its private row container, the row key String and the row value
+/// object that nothing else roots. The control arm roots only the same array.
+/// No churn/fuel pressure is used: the earlier force_gc shape exhausted 10M
+/// fuel with several collections (run-t4c, resume probe) and is not a pass.
+#[test]
+fn dense_array_named_rows_gc_keeps_row_edge_live() {
+    let retained = observe(
+        r#"var a=[1];Object.defineProperty(a,'x',{value:{v:7},enumerable:true,configurable:true,writable:true});a.hasOwnProperty('x');"#,
+        arity_observer::Observer {
+            pre_collect: true,
+            extra_selectors: vec![5, 0],
+            ..arity_observer::Observer::default()
+        },
+    );
+    let count = retained.len();
+    let completion = &retained[count - 3];
+    assert_true(completion, "named row own key before the tail collection");
+    let collections = stack_number(&retained[count - 2]);
+    let retained_live = stack_number(&retained[count - 1]);
+    assert!(collections >= 1.0, "a real collection must have run");
+
+    let control = observe(
+        "var a=[1];a.hasOwnProperty('x');",
+        arity_observer::Observer {
+            pre_collect: true,
+            extra_selectors: vec![5, 0],
+            ..arity_observer::Observer::default()
+        },
+    );
+    let count = control.len();
+    let control_live = stack_number(&control[count - 1]);
+    eprintln!(
+        "ARRAY_VALUES GC named-row retained collections={collections} retained_live={retained_live} control_live={control_live}"
+    );
+    // The traced row contributes exactly four nodes: the null-prototype
+    // container, the row key String, the row value object and that object's
+    // own key String. Measured 129 vs 125 on the acceptance build.
+    assert!(
+        retained_live >= control_live + 4.0,
+        "traced row edge must keep its nodes live (retained={retained_live} control={control_live})"
+    );
+}
+
+/// The row container, key and value are reclaimed with the Array, and a
+/// self-referential row on a dense Array is collectable: both arms compare
+/// against a same-shape control after one real tail collection. The define
+/// call is wrapped in a function so a released activation cannot leave the
+/// discarded call value rooted at the script tail (the direct expression
+/// statement kept the whole row set live: 129 vs 0 in the first run).
+#[test]
+fn dense_array_named_rows_gc_reclaimed_with_array_and_cycle() {
+    let dropped = observe(
+        r#"function def(o){Object.defineProperty(o,'x',{value:{v:7},enumerable:true,configurable:true,writable:true});return 0;}var a=[1];def(a);a=null;0;"#,
+        arity_observer::Observer {
+            pre_collect: true,
+            extra_selectors: vec![5, 0],
+            ..arity_observer::Observer::default()
+        },
+    );
+    let count = dropped.len();
+    let collections = stack_number(&dropped[count - 2]);
+    let dropped_live = stack_number(&dropped[count - 1]);
+    assert!(collections >= 1.0, "a real collection must have run");
+
+    let control = observe(
+        "function def(o){return 0;}var a=[1];def(a);a=null;0;",
+        arity_observer::Observer {
+            pre_collect: true,
+            extra_selectors: vec![5, 0],
+            ..arity_observer::Observer::default()
+        },
+    );
+    let count = control.len();
+    let control_live = stack_number(&control[count - 1]);
+
+    let cycle = observe(
+        r#"var cyc=[];function self(o){o.self=o;}self(cyc);cyc=null;0;"#,
+        arity_observer::Observer {
+            pre_collect: true,
+            extra_selectors: vec![5, 0],
+            ..arity_observer::Observer::default()
+        },
+    );
+    let count = cycle.len();
+    let cycle_live = stack_number(&cycle[count - 1]);
+
+    let acyclic = observe(
+        r#"var cyc=[];function self(o){o.self=1;}self(cyc);cyc=null;0;"#,
+        arity_observer::Observer {
+            pre_collect: true,
+            extra_selectors: vec![5, 0],
+            ..arity_observer::Observer::default()
+        },
+    );
+    let count = acyclic.len();
+    let acyclic_live = stack_number(&acyclic[count - 1]);
+    eprintln!(
+        "ARRAY_VALUES GC named-row dropped collections={collections} dropped_live={dropped_live} control_live={control_live} cycle_live={cycle_live} acyclic_live={acyclic_live}"
+    );
+    assert_eq!(
+        dropped_live, control_live,
+        "the array's row container/key/value must be reclaimed with it"
+    );
+    assert_eq!(
+        cycle_live, acyclic_live,
+        "an unreachable named-row self cycle must be collected, not retained"
+    );
+}
+
+/// NC-A: a guest method installed on `Array.prototype.reverse` before the
+/// `t` literal publishes its packed shape runs with `t` as `this` and grows
+/// the same array through a numeric put. The callee name `reverse` cannot
+/// prove the builtin identity: the row wins over the method table, so the
+/// folded shape must be stale at the callee boundary and the post-call direct
+/// reads must observe the runtime cells (length 3, `t[2]` 9).
+#[test]
+fn dense_array_reverse_builtin_name_guest_override_direct_reads() {
+    let result = execute(
+        r#"var n=0;var qq={};qq.k=1;Array.prototype.reverse=function(){'use strict';this[2]=9;return this;};var t=[7,8];var r=t.reverse();if(!(r===t&&t.length===3&&t[2]===9))n=1;n;"#,
+    );
+    assert_number(
+        &result,
+        0.0,
+        "guest reverse override grows the receiver and direct reads see it",
+    );
+}
+
+/// NC-B: an accessor on `Array.prototype.indexOf` runs during the callee
+/// member Get, before the actual `t.length` is evaluated. The getter grows
+/// the receiver, so the actual must read the new runtime length (3) and the
+/// returned callable echoes it; post-call direct reads must agree. The `t`
+/// literal is created after the setup so no earlier retirement masks the
+/// getter-before-actual boundary.
+#[test]
+fn dense_array_indexof_builtin_name_getter_before_actuals() {
+    let result = execute(
+        r#"var n=0;var qq={};qq.k=1;Object.defineProperty(Array.prototype,'indexOf',{get:function(){'use strict';this[2]=9;return function(v){return v;};},configurable:true});var t=[7,8];var r=t.indexOf(t.length);if(!(r===3&&t.length===3&&t[2]===9))n=1;n;"#,
+    );
+    assert_number(
+        &result,
+        0.0,
+        "indexOf getter grows the receiver before the actual and direct reads see it",
+    );
+}
+
+/// NC-C: the computed-string spelling `t['reverse']()` reaches the same
+/// callee boundary through the sealed primitive member site. The guest
+/// override under the builtin name must still be observed: length 3 and
+/// `t[2]` 9 through direct reads.
+#[test]
+fn dense_array_reverse_computed_builtin_name_override_direct_reads() {
+    let result = execute(
+        r#"var n=0;var qq={};qq.k=1;Array.prototype.reverse=function(){'use strict';this[2]=9;return this;};var t=[7,8];var r=t['reverse']();if(!(r===t&&t.length===3&&t[2]===9))n=1;n;"#,
+    );
+    assert_number(
+        &result,
+        0.0,
+        "computed reverse spelling observes the guest override growth",
+    );
+}
+
+/// NC-D: the real `forEach` builtin hands the original Array to the guest
+/// callback as its third argument. The callback grows that same array
+/// through `a.push(9)` (the admitted dynamic-receiver form; the direct
+/// `a[2]=9` shape was rejected at runtime, recorded as RED-NC-D). `forEach`
+/// snapshots the initial length 2, so two callbacks append twice: the
+/// caller's folded shape is stale even though the outer actual is a
+/// Function (the Array-actual retirement never fires). Direct post-call
+/// reads must observe length 4 with elements 9 at indices 2 and 3.
+#[test]
+fn dense_array_foreach_builtin_callback_array_arg_growth() {
+    let result = execute(
+        r#"var n=0;var qq={};qq.k=1;var t=[7,8];t.forEach(function(v,i,a){'use strict';a.push(9);});if(!(t.length===4&&t[2]===9&&t[3]===9))n=1;n;"#,
+    );
+    assert_number(
+        &result,
+        0.0,
+        "forEach callback grows the receiver array and direct reads see it",
+    );
+}

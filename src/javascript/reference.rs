@@ -3604,6 +3604,34 @@ impl ProfileFact {
 
 type ProfileFacts = std::collections::HashMap<BindingId, ProfileFact>;
 
+/// A non-literal array element store can grow the live length (`index ==
+/// length`), the route this slice added. Every stored validation shape is
+/// retired, mirroring the mutation-method and `length`-store invalidation: an
+/// alias can be the same Array, so no per-binding shape survives.
+fn retire_array_shapes(facts: &mut ProfileFacts) {
+    for fact in facts.values_mut() {
+        if fact.kind == Kind::Array {
+            fact.array_length = None;
+        }
+    }
+}
+
+/// A literal index admitted against a known shape stays below that length, so
+/// only non-literal or shape-less stores can grow the array.
+fn array_store_can_grow(
+    member: &ast::MemberExpr,
+    shape: Option<super::lowerer::ArrayShape>,
+) -> bool {
+    shape.is_none()
+        || match &member.prop {
+            ast::MemberProp::Computed(property) => {
+                Lowerer::member_index_literal(&property.expr).is_none()
+            }
+            _ => true,
+        }
+}
+
+
 /// Intrinsic root capacity is frozen from `math_used` / `numeric_globals`
 /// before function bodies are lowered. The profile walk skips those bodies,
 /// so a Math or numeric builtin that appears only inside a function was
@@ -5132,6 +5160,13 @@ fn validate_stmt(
                         rhs.kind,
                         repr,
                     )?;
+                    // `index == length` grows the runtime length, so the
+                    // stored shapes are stale for this write's own binding and
+                    // for any alias; later reads and literal-store admission
+                    // must use the runtime cells.
+                    if array_store_can_grow(member, base.array_length) {
+                        retire_array_shapes(facts);
+                    }
                 } else {
                     admit_object_value(lower, assign.right.span(), rhs.kind)?;
                 }
@@ -6212,6 +6247,13 @@ fn validate_expr(
                         }
                     }
                     admit_member_write(lower, member, base.kind, base.array_length)?;
+                    let length_name = matches!(&member.prop, ast::MemberProp::Ident(prop) if prop.sym.as_str() == "length");
+                    if base.kind == Kind::Array
+                        && !length_name
+                        && array_store_can_grow(member, base.array_length)
+                    {
+                        retire_array_shapes(facts);
+                    }
                     return validate_expr(lower, &assign.right, facts);
                 }
                 ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(binding)) => {
@@ -6402,6 +6444,7 @@ fn validate_expr(
                     unwrap_parens(callee),
                     ast::Expr::Member(member) if is_array_is_array_member(lower, member)
                 );
+            let mut receiver_shape_stale = false;
             match unwrap_parens(callee) {
                 ast::Expr::Ident(ident) => {
                     let fact = ident_fact(lower, ident, facts)?;
@@ -6409,6 +6452,7 @@ fn validate_expr(
                 }
                 ast::Expr::Member(member) => {
                     let base = validate_member_base(lower, member, facts)?;
+                    receiver_shape_stale = base.kind == Kind::Array;
                     if !named_primitive_read(lower, member, base.kind)? {
                         admit_object_receiver(lower, member.span, base.kind)?;
                     }
@@ -6441,6 +6485,15 @@ fn validate_expr(
                     admit_callable_kind(lower, other.span(), fact.kind)?;
                 }
             }
+            // A method call on a known Array receiver can reach guest code that
+            // grows or shrinks the same heap array: a custom prototype method
+            // runs with the Array as `this`, and a getter on the callee member
+            // runs during the read above, already before the actuals. The
+            // stored shapes are stale at this boundary, so mirror the
+            // emission-side retirement before the actuals are validated.
+            if receiver_shape_stale {
+                retire_array_shapes(facts);
+            }
             for arg in &call.args {
                 if arguments_actual {
                     continue;
@@ -6448,7 +6501,13 @@ fn validate_expr(
                 if lower.validation_abrupt() {
                     capability_expr(lower, &arg.expr, facts)?;
                 } else {
-                    validate_expr(lower, &arg.expr, facts)?;
+                    let actual = validate_expr(lower, &arg.expr, facts)?;
+                    // The Array actual escapes into the callee: a runtime
+                    // numeric or `length` put can change the same object, so
+                    // the caller's stored shapes are stale afterwards.
+                    if actual.kind == Kind::Array {
+                        retire_array_shapes(facts);
+                    }
                 }
             }
             // A call result is Dynamic, not a false Number. Emission still
@@ -7903,8 +7962,9 @@ pub(super) fn admit_member_read(
         if is_length {
             return Ok(Kind::Number);
         }
-        // Named properties on a dense Array are ordinary prototype-chain
-        // References: the Array itself has no named own rows.
+        // Named properties on a dense Array go through the ordinary
+        // prototype-chain Reference; named rows exist only after a
+        // define/exec publish.
         let ast::MemberProp::Computed(property) = &member.prop else {
             return Ok(Kind::Dynamic);
         };

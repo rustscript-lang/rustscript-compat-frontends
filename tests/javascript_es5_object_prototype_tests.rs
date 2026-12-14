@@ -522,7 +522,9 @@ impl vm::SourcePlugin for ProtoObserver {
                 ));
                 push_expr(&mut ir, vm::Expr::String("PROTO_ARRAY".into()));
                 let read = proto_helper(&ir, "__compat_ref_read");
-                for offset in [2, 3, 4, 5, 6] {
+                // Read-cell semantics under the eight-cell header: public
+                // length, the null prototype pair, and the two packed elements.
+                for offset in [2, 3, 4, 8, 9] {
                     push_expr(
                         &mut ir,
                         proto_call(

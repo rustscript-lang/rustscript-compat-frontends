@@ -193,6 +193,17 @@ fn case_code(source: &str) -> i64 {
 }
 
 #[test]
+fn has_own_property_array_named_rows() {
+    let code = case_code(
+        "var n=0;var a=[7,8];Object.defineProperty(a,'x',{value:9,writable:true,enumerable:true,configurable:true});if(!a.hasOwnProperty('x'))n=1;if(n===0&&!('x' in a))n=2;if(n===0&&(delete a.x)===false)n=3;if(n===0&&('x' in a))n=4;if(n===0&&a.hasOwnProperty('x'))n=5;if(n===0&&!a.hasOwnProperty('length'))n=6;if(n===0&&a.hasOwnProperty('push'))n=7;if(n===0&&a.hasOwnProperty('01'))n=8;n;",
+    );
+    assert_eq!(
+        code, 0,
+        "array named row own/in/delete, virtual length own, method table kept"
+    );
+}
+
+#[test]
 fn has_own_property_object_own_inherited_and_nonenumerable() {
     let code = case_code(
         "var n=0;var p={x:1};var o=Object.create(p);o.y=2;if(!o.hasOwnProperty('y'))n=1;if(o.hasOwnProperty('x'))n=2;if(!p.hasOwnProperty('x'))n=3;var q={a:1};Object.defineProperty(q,'h',{value:2,enumerable:false,writable:true,configurable:true});if(n===0&&!q.hasOwnProperty('h'))n=4;n;",

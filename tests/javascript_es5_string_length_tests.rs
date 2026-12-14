@@ -6021,7 +6021,7 @@ fn array_reverse_n07_string_element_inc() { guest_flag("var a=['2','9'];var r=a.
 
 /// `layout::ARRAY_HEADER_CELLS` is `pub(super)`; the packed literal path bakes
 /// `header + index` into the cell address (`lower_packed_array_literal_read`).
-const PACKED_ARRAY_HEADER_CELLS: i64 = 6;
+const PACKED_ARRAY_HEADER_CELLS: i64 = 8;
 
 fn packed_direct_cell_offset(args: &[vm::Expr]) -> Option<i64> {
     let [vm::Expr::Var(_), vm::Expr::Div(addr, scale)] = args else {
@@ -6199,14 +6199,14 @@ fn walk_stmt(statement: &vm::Stmt, visit: &mut dyn FnMut(&vm::Expr)) {
     }
 }
 
-/// Guest `array_reverse_literal_index_after_direct`.
-///
-/// The script has no source function, so the two literal reads live in the
-/// top-level script entry `ir.stmts` (the activation frame in `lower_with_realm`),
-/// not in a helper. `__compat_es5_array_get` and the reverse mutator stay in
-/// `function_impls` and are not walked: a helper-internal direct read would
-/// not distinguish these guest sites.
-fn assert_user_entry_packed_literal_reads(source: &str) {
+/// IR observer for a no-function guest: the literal reads live in the
+/// top-level script entry `ir.stmts` (the activation frame in
+/// `lower_with_realm`), not in a helper. `__compat_es5_array_get` and any
+/// mutator stay in `function_impls` and are not walked: a helper-internal
+/// direct read would not distinguish these guest sites. Returns the packed
+/// element-cell offsets (header offset and beyond) and the
+/// `__compat_es5_array_get` call count for that entry.
+fn user_entry_literal_reads(source: &str) -> (Vec<i64>, usize) {
     let ir = parse(source).unwrap_or_else(|error| panic!("lower {source}: {error:?}"));
     let array_get = helper(&ir, "__compat_es5_array_get");
     let cell_read = helper(&ir, "__compat_ref_read");
@@ -6250,27 +6250,59 @@ fn assert_user_entry_packed_literal_reads(source: &str) {
         .filter(|offset| *offset >= PACKED_ARRAY_HEADER_CELLS)
         .collect();
     eprintln!(
-        "REVERSE_IR_ENTRY guest=array_reverse_literal_index_after_direct entry=ir.stmts packed_element_offsets={element:?} array_get_calls={array_get_calls} helper={array_get} cell_read={cell_read} helper_body_walked=false"
+        "REVERSE_IR_ENTRY source={source} entry=ir.stmts packed_element_offsets={element:?} array_get_calls={array_get_calls} helper={array_get} cell_read={cell_read} helper_body_walked=false"
     );
+    (element, array_get_calls)
+}
+
+/// `a.reverse()` followed by literal element reads. The callee name cannot
+/// prove the builtin identity: the callee is a runtime Get, so a guest row or
+/// getter installed under `reverse` (or a builtin that reaches guest code)
+/// may change the same heap array before the post-call reads. Correctness
+/// therefore requires those reads to take the shape-invalidated runtime
+/// path. The selector, source and guest semantics (order, length, identity)
+/// are preserved; the old post-call packed-direct promise is replaced by the
+/// runtime-reread oracle (exactly the two `__compat_es5_array_get` calls and
+/// no baked packed cell read). The eight-cell packed header offset coverage
+/// now lives in the independent no-call control below.
+#[test]
+fn array_reverse_literal_index_after_direct() {
+    const SOURCE: &str = "var a=[1,2];var r=a.reverse();r===a&&a[0]===2&&a[1]===1;";
+    guest_flag(SOURCE);
+    let (element, array_get_calls) = user_entry_literal_reads(SOURCE);
+    assert!(
+        element.is_empty(),
+        "post-Member-call element reads must not use the baked packed cell path; got offsets={element:?}"
+    );
+    assert_eq!(
+        array_get_calls, 2,
+        "both post-call element reads must take the runtime reread branch"
+    );
+}
+
+/// Independent physical-layout control: a packed literal read with no
+/// Member call keeps the exact historical inline path, so the two element
+/// reads still bake the eight-cell header offsets `[8, 9]` and never call
+/// `__compat_es5_array_get`. This preserves the packed-header coverage that
+/// the reverse source can no longer assert after the callee-boundary
+/// invalidation.
+#[test]
+fn array_literal_packed_header_cells_no_member_call() {
+    const SOURCE: &str = "var a=[1,2];a[0]===1&&a[1]===2;";
+    guest_flag(SOURCE);
+    let (element, array_get_calls) = user_entry_literal_reads(SOURCE);
     assert_eq!(
         element,
         vec![
             PACKED_ARRAY_HEADER_CELLS,
             PACKED_ARRAY_HEADER_CELLS + 1
         ],
-        "user entry a[0]/a[1] must be packed direct cell reads (header+index), not a folded or helper path; script cell offsets={offsets:?}"
+        "no-call packed literal a[0]/a[1] must be direct cell reads (header+index); got offsets={element:?}"
     );
     assert_eq!(
         array_get_calls, 0,
-        "user entry must not call __compat_es5_array_get; that is the shape-invalidated path"
+        "packed literal control must not take the shape-invalidated runtime path"
     );
-}
-
-#[test]
-fn array_reverse_literal_index_after_direct() {
-    const SOURCE: &str = "var a=[1,2];var r=a.reverse();r===a&&a[0]===2&&a[1]===1;";
-    assert_user_entry_packed_literal_reads(SOURCE);
-    guest_flag(SOURCE);
 }
 
 fn number_namespace_float(source: &str) -> f64 {

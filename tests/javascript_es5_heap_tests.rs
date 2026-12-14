@@ -5965,7 +5965,7 @@ impl vm::SourcePlugin for HeapPendingPlugin {
                 ctx.node_begin,
                 vec![
                     vm::Expr::Var(ctx.carrier),
-                    vm::Expr::Int(6),
+                    vm::Expr::Int(8),
                     vm::Expr::Int(1),
                 ],
             ),
@@ -6058,8 +6058,8 @@ fn heap_assert_pending_failure_reset(collect_pending: bool) {
     );
     assert_eq!(
         counters[5],
-        counters[1] + 3 + 6,
-        "full raw node extent remains charged"
+        counters[1] + 3 + 8,
+        "full raw node extent remains charged (eight-cell Array header)"
     );
     assert!(
         counters[7] >= counters[3],

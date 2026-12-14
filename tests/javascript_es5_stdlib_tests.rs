@@ -4538,10 +4538,16 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
             && helper.capture_copies.is_empty()
     );
     same(&helper.body_expr, &E::Int(0));
-    assert!(
-        ir.functions.iter().filter(|f| f.arity == 9).count() > 1,
-        "arity cannot identify this helper"
-    );
+    // The helper is identified by name. Its nine parameters are now unique in
+    // this realm: the object allocator, the previous nine-parameter partner,
+    // gained its trailing Number cell (`T::Number` in its declaration), so the
+    // name lookup stays the only identification and the two indices differ.
+    let allocate = id(&ir, "__compat_es5_object_allocate");
+    let allocate_decl = ir.functions.iter().find(|f| f.index == allocate).unwrap();
+    assert_eq!(allocate_decl.arity, 10);
+    assert_eq!(allocate_decl.arg_schemas.last(), Some(&Some(T::Number)));
+    assert_ne!(allocate, suffix);
+    assert_eq!(ir.functions.iter().filter(|f| f.arity == 9).count(), 1);
     let bd = ir
         .functions
         .iter()
@@ -4557,8 +4563,8 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
     let identity = id(&ir, "__compat_es5_int_identity");
     let hn = nodes(helper);
     assert_eq!(count(&hn, write_id), 6);
-    assert_eq!(count(&bn, write_id), 359);
-    assert_eq!(count(&bn, suffix), 177);
+    assert_eq!(count(&bn, write_id), 365);
+    assert_eq!(count(&bn, suffix), 176);
     let ascii = id(&ir, "__compat_es5_bootstrap_ascii_init");
     let mut ascii_calls = 0;
     let mut ascii_units = 0;
@@ -4612,18 +4618,43 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
         ascii_calls += 1;
         ascii_units += bytes.len();
     }
-    assert_eq!((ascii_calls, ascii_units), (93, 600));
+    assert_eq!((ascii_calls, ascii_units), (92, 600));
     let expanded_writes =
-        count(&bn, write_id) + 177 * count(&hn, write_id) + ascii_calls + ascii_units;
+        count(&bn, write_id) + 176 * count(&hn, write_id) + ascii_calls + ascii_units;
     assert_eq!(
-        expanded_writes, 2114,
+        expanded_writes, 2113,
         "expanded manifest, not timed runtime counter"
     );
     assert_eq!(count(&hn, read_id), 1);
     assert_eq!(count(&hn, decoder), 1);
     assert_eq!(count(&hn, identity), 1);
     assert_eq!(hn.iter().filter(|e| matches!(e, E::Mod(..))).count(), 1);
-    assert_eq!(bn.iter().filter(|e| matches!(e, E::Mod(..))).count(), 0);
+    // The suffix helper packs its own flags remainder. The bootstrap body
+    // contains exactly one Mod: the Error.prototype `message` accessor row's
+    // packed-count remainder (trusted_accessor), which is an accessor row, not
+    // a data-row header computation. No suffix-row argument may recompute a
+    // header width.
+    assert_eq!(bn.iter().filter(|e| matches!(e, E::Mod(..))).count(), 1);
+    for s in &bootstrap.body_stmts {
+        let S::Assign {
+            expr: E::Call(i, _, a, _, _),
+            ..
+        } = s
+        else {
+            continue;
+        };
+        if *i != suffix {
+            continue;
+        }
+        for arg in a {
+            let mut tree = Vec::new();
+            exprs(arg, &mut tree);
+            assert!(
+                !tree.iter().any(|e| matches!(e, E::Mod(..))),
+                "suffix row argument recomputes a header width"
+            );
+        }
+    }
     // Every implementation and root expression is traversed; never follow FuncDecl into a body twice.
     for (owner, body) in &ir.function_impls {
         for e in nodes(body) {
@@ -4842,9 +4873,10 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
         };
         let attributes = match rows {
             3 => (true, true, true),
-            2 | 4..=7 | 79..=82 => (true, false, true),
-            n if (11..=78).contains(&n) && n % 2 == 1 => (true, false, true),
-            n if (84..=168).contains(&n) && n % 2 == 0 => (true, false, true),
+            2 | 4 | 5 => (true, false, true),
+            n if (10..=78).contains(&n) && n % 2 == 0 => (true, false, true),
+            79..=81 => (true, false, true),
+            n if (83..=167).contains(&n) && n % 2 == 1 => (true, false, true),
             _ => (false, false, false),
         };
         let choose = |b: bool, n: i64| E::IfElse {
@@ -4900,8 +4932,8 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
         }
         rows += 1;
     }
-    assert_eq!(rows, 177);
-    assert_eq!(literal_bindings, 56);
+    assert_eq!(rows, 176);
+    assert_eq!(literal_bindings, 57);
     let hc = hn.iter().filter(|e| matches!(e, E::Call(..))).count();
     eprintln!(
         "P8_SUFFIX_ACTUAL bootstrap_expr={} bootstrap_calls={} helper_expr={} helper_calls={hc} pair_expr={} pair_calls={} expanded_writes={}",
@@ -4918,7 +4950,7 @@ fn p8_bootstrap_scalar_row_suffix_dispatch_static_ir() {
             bn.len() + hn.len() + inline_exprs - outlined_exprs,
             bc + hc + inline_calls - ascii_calls,
         ),
-        (32257, 5957),
+        (32350, 5958),
         "expanded inline AST inventory; helper ABI and ordered effects are checked separately"
     );
     let descriptor = parse("Object.getOwnPropertyDescriptor(Math,'PI');");
@@ -5679,15 +5711,20 @@ fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
         }
         let a = args(dispatch, suffix, 9);
         let ordinal = validated.len();
-        // 177-row manifest: primitive/Object/Function rows first, then the
-        // Math/JSON/global blocks; only the packed `constructor` row is
-        // enumerable. Rows are emitted in pairs, so the parity flips once at
-        // the Math block boundary (ordinal 83).
+        // 176-row manifest: primitive/Object/Function rows first, then the
+        // Math/JSON/global blocks. The two historical `message` data rows were
+        // replaced by the Error.prototype accessor (not a suffix row) plus the
+        // getter's own `length` row, so the Math boundary parity moved with
+        // that block (ordinal 79..81 and 83..167; see ROOT-CAUSE.md).
+        // Only the packed `constructor` row is enumerable among the
+        // non-contiguous rows; every listed row here is a published
+        // enumerable+configurable property row.
         let attributes = match ordinal {
             3 => (true, true, true),
-            2 | 4..=7 | 79..=82 => (true, false, true),
-            n if (11..=78).contains(&n) && n % 2 == 1 => (true, false, true),
-            n if (84..=168).contains(&n) && n % 2 == 0 => (true, false, true),
+            2 | 4 | 5 => (true, false, true),
+            n if (10..=78).contains(&n) && n % 2 == 0 => (true, false, true),
+            79..=81 => (true, false, true),
+            n if (83..=167).contains(&n) && n % 2 == 1 => (true, false, true),
             _ => (false, false, false),
         };
         let (row, base, count_bits) = match (&a[1], &a[2], &a[3]) {
@@ -5763,7 +5800,7 @@ fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
         }
         validated.push((at, attributes));
     }
-    assert_eq!(validated.len(), 177);
+    assert_eq!(validated.len(), 176);
     let mut total_calls = 0;
     for (owner, body) in &actual.function_impls {
         for e in nodes(body) {
@@ -5774,7 +5811,7 @@ fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
             assert!(!matches!(e, E::FunctionRef(i, _) if *i == suffix));
         }
     }
-    assert_eq!(total_calls, 177);
+    assert_eq!(total_calls, 176);
     let mut root = vec![];
     stmts(&actual.stmts, &mut root);
     assert_eq!(count(&root, suffix), 0);
@@ -5819,7 +5856,7 @@ fn p8_inverse_bootstrap_attributes(actual: &vm::FrontendIr) -> vm::FrontendIr {
             restored += 1;
         }
     }
-    assert_eq!(restored, 531);
+    assert_eq!(restored, 528);
     eprintln!(
         "BOOTSTRAP_ATTRIBUTES_INVERSE suffix_calls={total_calls} restored_leaves={restored} before_comparison_and_trace=true"
     );
@@ -5857,7 +5894,7 @@ fn p8_bootstrap_literal_attribute_flags_static_ir() {
         .iter()
         .filter(|e| matches!(e, E::Call(i, _, _, _, _) if *i == suffix))
         .collect();
-    assert_eq!(calls.len(), 177);
+    assert_eq!(calls.len(), 176);
     let choices = calls.iter().map(|e| {
         let mut packed = vec![];
         exprs(&args(e, suffix, 9)[4], &mut packed);
@@ -5910,11 +5947,11 @@ fn p8_bootstrap_literal_attribute_flags_static_ir() {
             lets.len(),
             slots.len()
         ),
-        (2524, 25520, 5348, 983, 984)
+        (2525, 25625, 5349, 981, 982)
     );
     assert_eq!(
         ns.iter().filter(|e| matches!(e, E::IfElse { .. })).count(),
-        354
+        353
     );
     use std::fmt::Write as _;
     let historical = p8_inverse_bootstrap_attributes(&ir);
@@ -5927,7 +5964,7 @@ fn p8_bootstrap_literal_attribute_flags_static_ir() {
     assert_p8_frozen_snapshot("attribute-implementations.debug", &snapshot);
     assert_eq!(
         nodes(&ir.function_impls[&bootstrap]).len(),
-        25520,
+        25625,
         "actual view remains unchanged"
     );
 }

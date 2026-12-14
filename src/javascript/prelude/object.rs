@@ -280,6 +280,97 @@ fn view_rows_base(e: &Emit<'_, '_>, base: u16) -> S {
     )
 }
 
+/// Boxed value of the optional dense-Array named-row container. Cell 6/7 are
+/// the private `(slot, generation)` pair; the kind check lives in
+/// `has_array_rows`, so this edge is only decoded under that guard.
+fn array_rows_edge(e: &Emit<'_, '_>, base: u16) -> E {
+    value::dynamic_value(
+        int(value::OBJECT),
+        E::Float(0.0),
+        E::Bool(false),
+        e.decoded(add(var(base), int(layout::ARRAY_ROWS))),
+        e.generation(add(var(base), int(layout::ARRAY_ROWS + 1))),
+    )
+}
+
+/// The row pair is live only on a real dense Array and only when the
+/// generation is nonzero. The kind half is fail-closed: an ordinary Object
+/// reuses cell 6 as the second row's key slot, so a nonzero scalar there must
+/// never be treated as an array row edge.
+fn has_array_rows(e: &Emit<'_, '_>, base: u16) -> E {
+    and(
+        or(
+            eq(e.decoded(var(base)), int(layout::KIND_ARRAY)),
+            eq(e.decoded(var(base)), int(layout::KIND_TAGGED_ARRAY)),
+        ),
+        not(eq(
+            e.generation(add(var(base), int(layout::ARRAY_ROWS + 1))),
+            int(0),
+        )),
+    )
+}
+
+/// Lazily create (or reuse) the named-row container of a dense Array and
+/// rebind `object` to that container. Only `append_define` may call this, and
+/// only inside its `root_enter(8)` frame: the original Array is rooted at
+/// entry 0, and `allocate` publishes the new container at entry 6.
+fn prepare_array_rows(
+    e: &mut Emit<'_, '_>,
+    object: u16,
+    frame: u16,
+) -> Result<Vec<S>, ParseError> {
+    let l = e.line;
+    let base = e.integer()?;
+    let rows = e.boxed()?;
+    let allocate = e.lower.intrinsics.expect("intrinsics").allocate;
+    let attach = vec![
+        assign(
+            rows,
+            call(
+                allocate,
+                vec![
+                    var(e.carrier),
+                    int(layout::KIND_OBJECT),
+                    value::null(),
+                    int(0),
+                    int(0),
+                    int(0),
+                    int(0),
+                    var(frame),
+                    int(6),
+                    E::Float(0.0),
+                ],
+            ),
+            l,
+        ),
+        // Allocation can collect; the original Array is already in entry 0.
+        assign(base, e.base(var(object)), l),
+        e.write(
+            add(var(base), int(layout::ARRAY_ROWS)),
+            field(var(rows), "ref_slot"),
+        )?,
+        e.write(
+            add(var(base), int(layout::ARRAY_ROWS + 1)),
+            field(var(rows), "generation"),
+        )?,
+    ];
+    Ok(vec![
+        assign(base, e.base(var(object)), l),
+        branch(
+            or(
+                eq(e.decoded(var(base)), int(layout::KIND_ARRAY)),
+                eq(e.decoded(var(base)), int(layout::KIND_TAGGED_ARRAY)),
+            ),
+            vec![
+                branch(not(has_array_rows(e, base)), attach, Vec::new(), l),
+                assign(object, array_rows_edge(e, base), l),
+            ],
+            Vec::new(),
+            l,
+        ),
+    ])
+}
+
 fn prepare_view_rows(e: &mut Emit<'_, '_>, object: u16, frame: u16) -> Result<Vec<S>, ParseError> {
     let l = e.line;
     let base = e.integer()?;
@@ -1262,6 +1353,7 @@ fn append_own(
     let carrier = lower.slot(span)?;
     let object = lower.slot(span)?;
     let key = lower.slot(span)?;
+    let heap = lower.heap_ref(span)?.helpers;
     let mut e = Emit::new(lower, span, carrier)?;
     let l = e.line;
     let base = e.integer()?;
@@ -1295,9 +1387,13 @@ fn append_own(
         assert_stmt(eq(e.decoded(var(key_base)), int(layout::KIND_STRING)), l),
         assign(key_length, e.read(add(var(key_base), int(2))), l),
     ];
+    let rows_base = e.integer()?;
+    let can_scan = e.boolean()?;
+    let index = e.integer()?;
+    let length_num = e.temp(T::Number, E::Float(0.0))?;
+    let element = e.boxed()?;
     if e.lower.typed_array_used() {
         use super::typed_array as view;
-        let index = e.integer()?;
         let mut own_index = Vec::new();
         let element = view::read_element(&mut e, base, index, &mut own_index)?;
         own_index.extend([
@@ -1310,10 +1406,99 @@ fn append_own(
             view_rows_base(&e, base),
         ], Vec::new(), l));
     }
-    let header = property_header(&mut e, base, &mut body)?;
+    // Non-array receivers scan their own rows directly; a view may already
+    // have rebound `base` to its row container above.
+    body.extend([
+        assign(rows_base, var(base), l),
+        assign(can_scan, E::Bool(true), l),
+    ]);
+    // Dense Array own surface: a canonical in-range index reads its real
+    // element, `length` reads the live header length. Every other key only
+    // consults the private named-row container; an Array header is never
+    // decoded here, because the header decoder rejects Array kinds.
+    let array_own = vec![
+        assign(can_scan, E::Bool(false), l),
+        assign(index, call(h.index_key, vec![var(carrier), var(key)]), l),
+        assign(
+            length_num,
+            call(heap.array_length, vec![var(carrier), var(base)]),
+            l,
+        ),
+        branch(
+            and(
+                not(lt(var(index), int(0))),
+                lt(num(var(index)), var(length_num)),
+            ),
+            vec![
+                assign(
+                    element,
+                    call(
+                        heap.array_get,
+                        vec![var(carrier), var(base), var(index)],
+                    ),
+                    l,
+                ),
+                assign(
+                    out,
+                    data_descriptor(
+                        var(element),
+                        E::Bool(true),
+                        E::Bool(true),
+                        E::Bool(true),
+                    ),
+                    l,
+                ),
+                assign(found, E::Bool(true), l),
+                assign(cursor, int(0), l),
+            ],
+            vec![branch(
+                key_is_length(&e, key_base),
+                vec![
+                    assign(
+                        out,
+                        data_descriptor(
+                            value::number(num(var(length_num))),
+                            E::Bool(true),
+                            E::Bool(false),
+                            E::Bool(false),
+                        ),
+                        l,
+                    ),
+                    assign(found, E::Bool(true), l),
+                    assign(cursor, int(0), l),
+                ],
+                vec![branch(
+                    has_array_rows(&e, base),
+                    vec![
+                        assign(rows_base, e.base(array_rows_edge(&e, base)), l),
+                        assign(can_scan, E::Bool(true), l),
+                    ],
+                    Vec::new(),
+                    l,
+                )],
+                l,
+            )],
+            l,
+        ),
+    ];
+    body.push(branch(
+        or(
+            eq(e.decoded(var(base)), int(layout::KIND_ARRAY)),
+            eq(e.decoded(var(base)), int(layout::KIND_TAGGED_ARRAY)),
+        ),
+        array_own,
+        Vec::new(),
+        l,
+    ));
+    // `property_header` is called exactly once. Its statements live in
+    // `scan_body`, which runs only when `can_scan` is true; without named
+    // rows the header count keeps its declared zero and the output capacity
+    // stays exactly `length`.
+    let mut scan_body = Vec::new();
+    let header = property_header(&mut e, rows_base, &mut scan_body)?;
     let mut scan = vec![assign(
         row,
-        add(add(var(base), var(header.header)), mul(int(7), var(cursor))),
+        add(add(var(rows_base), var(header.header)), mul(int(7), var(cursor))),
         l,
     )];
     // decode_row already validated this row's key node and returned its
@@ -1347,11 +1532,12 @@ fn append_own(
         vec![assign(cursor, add(var(cursor), int(1)), l)],
         l,
     ));
-    body.push(S::While {
+    scan_body.push(S::While {
         condition: and(not(var(found)), lt(var(cursor), var(header.count))),
         body: scan,
         line: l,
     });
+    body.push(branch(var(can_scan), scan_body, Vec::new(), l));
     let body = e.finish(body);
     declare(
         ir,
@@ -1391,6 +1577,10 @@ fn append_has(
         own(E::Bool(false), empty_descriptor(), int(0)),
     )?;
     let mut body = vec![assign(current, var(object), l)];
+    let key_base = e.integer()?;
+    let index = e.integer()?;
+    let array_proto = e.boxed()?;
+    let method_table = e.boxed()?;
     let lookup = vec![
         assign(
             d,
@@ -1400,35 +1590,122 @@ fn append_has(
         assign(found, field(var(d), "found"), l),
     ];
     let load_base = assign(base, e.base(var(current)), l);
-    let mut step = if e.lower.typed_array_used() {
+    // `in` on a dense Array sees only its named rows, never element indices
+    // and never the virtual length storage. The length key is an explicit
+    // own answer, the method names come from Array.prototype's method table
+    // when that exact prototype is reached, and canonical numeric names
+    // skip this layer so the walk continues through the real prototype pair.
+    let array_step = vec![
+        assign(key_base, e.base(var(key)), l),
+        assert_stmt(eq(e.decoded(var(key_base)), int(layout::KIND_STRING)), l),
+        assign(index, call(h.index_key, vec![var(carrier), var(key)]), l),
+        branch(
+            not(lt(var(index), int(0))),
+            Vec::new(),
+            vec![branch(
+                key_is_length(&e, key_base),
+                vec![assign(found, E::Bool(true), l)],
+                vec![
+                    branch(
+                        has_array_rows(&e, base),
+                        vec![
+                            assign(
+                                d,
+                                call(
+                                    h.own,
+                                    vec![var(carrier), array_rows_edge(&e, base), var(key)],
+                                ),
+                                l,
+                            ),
+                            assign(found, field(var(d), "found"), l),
+                        ],
+                        Vec::new(),
+                        l,
+                    ),
+                    branch(
+                        and(
+                            eq(
+                                field(var(current), "ref_slot"),
+                                field(var(array_proto), "ref_slot"),
+                            ),
+                            eq(
+                                field(var(current), "generation"),
+                                field(var(array_proto), "generation"),
+                            ),
+                        ),
+                        vec![
+                            assign(
+                                method_table,
+                                call(
+                                    e.lower.intrinsics.expect("intrinsics").root,
+                                    vec![
+                                        var(carrier),
+                                        int(super::intrinsics::array_method_table_root(e.lower)),
+                                    ],
+                                ),
+                                l,
+                            ),
+                            assign(
+                                d,
+                                call(
+                                    h.own,
+                                    vec![var(carrier), var(method_table), var(key)],
+                                ),
+                                l,
+                            ),
+                            assign(found, or(var(found), field(var(d), "found")), l),
+                        ],
+                        Vec::new(),
+                        l,
+                    ),
+                ],
+                l,
+            )],
+            l,
+        ),
+    ];
+    body.push(assign(
+        array_proto,
+        call(
+            e.lower.intrinsics.expect("intrinsics").array_proto,
+            vec![var(carrier)],
+        ),
+        l,
+    ));
+    let mut step = vec![load_base];
+    let mut rest = Vec::new();
+    if e.lower.typed_array_used() {
         // `in` ignores virtual indices of views, but sees their own named
         // rows and follows their actual prototype chain.
-        let index = e.integer()?;
         let view = eq(e.decoded(var(base)), int(layout::KIND_VIEW));
-        vec![
-            load_base,
-            branch(
-                view.clone(),
-                vec![assign(
-                    index,
-                    call(h.index_key, vec![var(carrier), var(key)]),
-                    l,
-                )],
-                Vec::new(),
+        rest.push(branch(
+            view.clone(),
+            vec![assign(
+                index,
+                call(h.index_key, vec![var(carrier), var(key)]),
                 l,
-            ),
-            branch(
-                and(view, super::typed_array::in_range(&e, base, index)),
-                Vec::new(),
-                lookup,
-                l,
-            ),
-        ]
+            )],
+            Vec::new(),
+            l,
+        ));
+        rest.push(branch(
+            and(view, super::typed_array::in_range(&e, base, index)),
+            Vec::new(),
+            lookup,
+            l,
+        ));
     } else {
-        let mut step = lookup;
-        step.push(load_base);
-        step
-    };
+        rest = lookup;
+    }
+    step.push(branch(
+        or(
+            eq(e.decoded(var(base)), int(layout::KIND_ARRAY)),
+            eq(e.decoded(var(base)), int(layout::KIND_TAGGED_ARRAY)),
+        ),
+        array_step,
+        rest,
+        l,
+    ));
     step.extend([
         assign(slot, e.decoded(add(var(base), int(3))), l),
         assign(generation, e.generation(add(var(base), int(4))), l),
@@ -1822,11 +2099,48 @@ fn append_define(
     {
         body.push(e.root(var(frame), int(i as i64), payload)?);
     }
+    let key_base = e.integer()?;
+    let index = e.integer()?;
+    let is_length = e.boolean()?;
+    let is_array = e.boolean()?;
+    let policy = e.boolean()?;
     if e.lower.typed_array_used() {
         // Only reference Put admits view targets. The explicit descriptor
         // operations retain their class check before calling this helper.
         body.extend(prepare_view_rows(&mut e, object, frame)?);
     }
+    // The array policy is computed while the original Array is still rooted
+    // at entry 0 and before the row container rebinds `object`.
+    body.extend([
+        assign(base, e.base(var(object)), l),
+        assign(
+            is_array,
+            or(
+                eq(e.decoded(var(base)), int(layout::KIND_ARRAY)),
+                eq(e.decoded(var(base)), int(layout::KIND_TAGGED_ARRAY)),
+            ),
+            l,
+        ),
+        assign(key_base, e.base(var(key)), l),
+        assert_stmt(eq(e.decoded(var(key_base)), int(layout::KIND_STRING)), l),
+        assign(index, call(h.index_key, vec![var(carrier), var(key)]), l),
+        assign(is_length, key_is_length(&e, key_base), l),
+        // Canonical numeric element names and `length` are virtual own data
+        // on a dense Array, so a define on them is rejected instead of
+        // creating a row. index_key("length") is -1, so neither test hides
+        // the other.
+        assign(
+            policy,
+            and(
+                var(is_array),
+                or(not(lt(var(index), int(0))), var(is_length)),
+            ),
+            l,
+        ),
+    ]);
+    // Emitted unconditionally: this prepare is not gated on typed arrays.
+    // Non-array targets take the empty branch inside the helper.
+    body.extend(prepare_array_rows(&mut e, object, frame)?);
     body.extend([
         assign(
             previous,
@@ -1927,6 +2241,10 @@ fn append_define(
         assign(access, incoming_access, l),
     ];
     body.push(branch(field(var(previous), "found"), existing, fresh, l));
+    // The whole-field assignments above cannot overwrite this later merge;
+    // a canonical element or `length` target therefore always rejects, even
+    // when the existing element descriptor is configurable.
+    body.push(assign(reject, or(var(reject), var(policy)), l));
     for (has, destination, name) in [
         (hv, payload, "value"),
         (hw, writable, "writable"),
@@ -2330,13 +2648,36 @@ fn append_get(
         assign(array_proto, call(e.lower.intrinsics.expect("intrinsics").array_proto, vec![var(carrier)]), l),
         branch(and(eq(field(var(current), "ref_slot"), field(var(array_proto), "ref_slot")), eq(field(var(current), "generation"), field(var(array_proto), "generation"))), method_lookup, miss.clone(), l),
     ];
+    // Named rows are consulted before the Array.prototype method table and
+    // before any inherited prototype layer, so `r.index` cannot be shadowed
+    // by a prototype method and a row on Array.prototype is still readable.
+    // The probe is guarded: without a live pair the container edge is 0/0 and
+    // must never reach checked_base.
+    let row_probe = vec![branch(
+        has_array_rows(&e, base),
+        vec![
+            assign(
+                d,
+                call(
+                    h.own,
+                    vec![var(carrier), array_rows_edge(&e, base), var(key)],
+                ),
+                l,
+            ),
+            assign(found, field(var(d), "found"), l),
+            assign(desc, field(var(d), "descriptor"), l),
+            branch(var(found), got.clone(), method_or_miss.clone(), l),
+        ],
+        method_or_miss,
+        l,
+    )];
     array_own.push(branch(
         in_range,
         element_read,
         vec![branch(
             key_is_length(&e, key_base),
             length_read,
-            method_or_miss,
+            row_probe,
             l,
         )],
         l,
@@ -2641,15 +2982,61 @@ fn append_delete(
         vec![branch(
             field(field(var(d), "descriptor"), "configurable"),
             remove,
-            rejected,
+            rejected.clone(),
             l,
         )],
         Vec::new(),
         l,
     ));
+    let ordinary_for_rows = ordinary.clone();
+    let key_base = e.integer()?;
+    let index = e.integer()?;
+    // A dense Array delete never reaches the Array header. Canonical numeric
+    // names are a true no-op (Micro deletes no element), `length` keeps the
+    // product's non-configurable virtual own descriptor, and a named key
+    // either deletes a real row from the private container or succeeds
+    // trivially when no row exists.
+    let array_arm = vec![
+        assign(base, e.base(var(object)), l),
+        assign(key_base, e.base(var(key)), l),
+        assert_stmt(eq(e.decoded(var(key_base)), int(layout::KIND_STRING)), l),
+        assign(index, call(h.index_key, vec![var(carrier), var(key)]), l),
+        branch(
+            not(lt(var(index), int(0))),
+            Vec::new(),
+            vec![branch(
+                key_is_length(&e, key_base),
+                rejected,
+                vec![branch(
+                    has_array_rows(&e, base),
+                    {
+                        let mut rows = vec![assign(
+                            object,
+                            array_rows_edge(&e, base),
+                            l,
+                        )];
+                        rows.extend(ordinary_for_rows);
+                        rows
+                    },
+                    Vec::new(),
+                    l,
+                )],
+                l,
+            )],
+            l,
+        ),
+    ];
     body.push(branch(
         tag_is(var(object), value::OBJECT),
-        ordinary,
+        vec![branch(
+            or(
+                eq(e.decoded(e.base(var(object))), int(layout::KIND_ARRAY)),
+                eq(e.decoded(e.base(var(object))), int(layout::KIND_TAGGED_ARRAY)),
+            ),
+            array_arm,
+            ordinary,
+            l,
+        )],
         vec![assign(
             out,
             result(
@@ -2691,6 +3078,7 @@ fn append_put(
     let reference = lower.slot(span)?;
     let rhs = lower.slot(span)?;
     let error = lower.intrinsics.expect("intrinsics").type_error;
+    let heap = lower.heap_ref(span)?.helpers;
     let mut e = Emit::new(lower, span, carrier)?;
     let l = e.line;
     let source_span = e.lower.ir_span(span);
@@ -2727,6 +3115,16 @@ fn append_put(
     let ok = e.boolean()?;
     let err = e.boxed()?;
     let value_ok = e.boxed()?;
+    let handled = e.boolean()?;
+    let kind_tmp = e.integer()?;
+    let index = e.integer()?;
+    let len = e.integer()?;
+    let len_number = e.temp(T::Number, E::Float(0.0))?;
+    let trunc = e.temp(T::Number, E::Float(0.0))?;
+    let uint32 = e.temp(T::Number, E::Float(0.0))?;
+    let len_float = e.temp(T::Number, E::Float(0.0))?;
+    let len_int = e.integer()?;
+    let ack = e.temp(T::Null, E::Null)?;
     let mut body = vec![
         assign(object, field(var(reference), "base"), l),
         assign(current, var(object), l),
@@ -2741,6 +3139,7 @@ fn append_put(
             ),
             l,
         ),
+        assign(handled, E::Bool(false), l),
     ];
     let mut ordinary = vec![
         assign(
@@ -2750,8 +3149,26 @@ fn append_put(
         ),
         assign(is_own, field(var(d), "found"), l),
         assign(base, e.base(var(object)), l),
+        assign(kind_tmp, e.decoded(var(base)), l),
     ];
-    let header = property_header(&mut e, base, &mut ordinary)?;
+    // An Array must never decode its header here: cell 2 is the public length
+    // and cell 6/7 are the row pair, not a packed row count. The synthetic
+    // decode keeps the two header consumers (`extensible` and the view-kind
+    // comparison in the missing-setter rejection) correct for arrays.
+    let mut decode = Vec::new();
+    let header = property_header(&mut e, base, &mut decode)?;
+    ordinary.push(branch(
+        or(
+            eq(var(kind_tmp), int(layout::KIND_ARRAY)),
+            eq(var(kind_tmp), int(layout::KIND_TAGGED_ARRAY)),
+        ),
+        vec![
+            assign(header.extensible, E::Bool(true), l),
+            assign(header.kind, var(kind_tmp), l),
+        ],
+        decode,
+        l,
+    ));
 
     let walk = vec![
         assign(
@@ -2959,9 +3376,234 @@ fn append_put(
             failure.clone(), ordinary, l,
         )]
     } else { ordinary };
-    let ordinary = if e.lower.typed_array_used() {
+    let numeric = h.numeric_default_value;
+    let tag_of = |code: i64| tag_is(var(value_ok), code);
+    let string_number = match e.lower.published_number_parser() {
+        Some(parser) => call(
+            parser,
+            vec![var(carrier), var(value_ok), int(0), E::Float(0.0)],
+        ),
+        None => E::Float(0.0),
+    };
+    // Number-hint DefaultValue produced a primitive JsValue; project it with
+    // the same tag split the known-binding length store uses, never by
+    // reading the `.number` field of a non-Number tag.
+    let number_projection = choose(
+        tag_of(value::NUMBER),
+        num(field(var(value_ok), "number")),
+        choose(
+            tag_of(value::NULL),
+            E::Float(0.0),
+            choose(
+                tag_of(value::BOOLEAN),
+                choose(field(var(value_ok), "flag"), E::Float(1.0), E::Float(0.0)),
+                choose(tag_of(value::STRING), string_number, E::Float(f64::NAN)),
+            ),
+        ),
+    );
+    let finite = and(
+        eq(var(trunc), var(trunc)),
+        and(
+            not(eq(var(trunc), E::Float(f64::INFINITY))),
+            not(eq(var(trunc), E::Float(f64::NEG_INFINITY))),
+        ),
+    );
+    let modulus = E::Float(4_294_967_296.0);
+    let wrapped = sub(
+        var(trunc),
+        mul(
+            call(
+                B::MathFloor.call_index(),
+                vec![E::Div(Box::new(var(trunc)), Box::new(modulus.clone()))],
+            ),
+            modulus,
+        ),
+    );
+    let tag_ok = or(
+        or(tag_of(value::NUMBER), tag_of(value::NULL)),
+        or(
+            or(tag_of(value::BOOLEAN), tag_of(value::UNDEFINED)),
+            if e.lower.published_number_parser().is_some() {
+                tag_of(value::STRING)
+            } else {
+                E::Bool(false)
+            },
+        ),
+    );
+    let length_range = and(
+        not(lt(var(len_float), E::Float(0.0))),
+        not(lt(
+            E::Float(1_073_741_823.0),
+            var(len_float),
+        )),
+    );
+    let mut length_reject = vec![assign(err, call(error, vec![var(carrier)]), l)];
+    length_reject.push(assign(
+        out,
+        result(schema.clone(), false, var(err), source_span),
+        l,
+    ));
+    let length_accept = vec![
+        assign(
+            len_int,
+            call(
+                B::CheckedIntFromNumber.call_index(),
+                vec![var(len_float)],
+            ),
+            l,
+        ),
+        // valueOf/toString may run guest code and expand the receiver, so
+        // the physical base is re-resolved from the slot/generation pair.
+        assign(base, e.base(var(object)), l),
+        assign(
+            ack,
+            call(
+                heap.array_set_length,
+                vec![var(carrier), var(base), var(len_int)],
+            ),
+            l,
+        ),
+    ];
+    let length_body = vec![
+        assign(len_number, number_projection, l),
+        assign(
+            trunc,
+            call(B::MathTrunc.call_index(), vec![num(var(len_number))]),
+            l,
+        ),
+        assign(uint32, choose(finite, wrapped, E::Float(0.0)), l),
+        assign(
+            len_float,
+            choose(
+                lt(var(uint32), E::Float(2_147_483_648.0)),
+                var(uint32),
+                sub(var(uint32), E::Float(4_294_967_296.0)),
+            ),
+            l,
+        ),
+        branch(
+            and(tag_ok, length_range),
+            length_accept,
+            length_reject,
+            l,
+        ),
+    ];
+    let length_arm = vec![
+        assign(handled, E::Bool(true), l),
+        assign(
+            called,
+            call(numeric, vec![var(carrier), var(rhs), E::Bool(false)]),
+            l,
+        ),
+        matched(
+            &mut e,
+            called,
+            values.clone(),
+            value_ok,
+            err,
+            length_body,
+            vec![assign(
+                out,
+                result(schema.clone(), false, var(err), source_span),
+                l,
+            )],
+        )?,
+    ];
+    let mut invalid_subscript =
+        super::typed_array::error(&mut e, "invalid array subscript", false, err)?;
+    invalid_subscript.push(assign(
+        out,
+        result(schema.clone(), false, var(err), source_span),
+        l,
+    ));
+    // Dense Array handled arm. It sits inside the Object tag guard, is
+    // mutually exclusive with the view arm by kind, and runs before the
+    // `not(handled)` ordinary gate. Numeric and length arms set `handled`
+    // first, so a conversion error keeps its own Err instead of falling
+    // through and overwriting the result.
+    let array_arm = vec![
+        assign(base, e.base(var(object)), l),
+        assign(index, call(h.index_key, vec![var(carrier), var(key)]), l),
+        branch(
+            not(lt(var(index), int(0))),
+            vec![
+                assign(handled, E::Bool(true), l),
+                assign(
+                    len,
+                    call(
+                        e.decode_u32,
+                        vec![call(heap.array_length, vec![var(carrier), var(base)])],
+                    ),
+                    l,
+                ),
+                branch(
+                    lt(var(index), var(len)),
+                    vec![assign(
+                        ack,
+                        call(
+                            heap.array_put,
+                            vec![
+                                var(carrier),
+                                var(base),
+                                var(index),
+                                var(rhs),
+                                field(var(object), "ref_slot"),
+                                field(var(object), "generation"),
+                            ],
+                        ),
+                        l,
+                    )],
+                    vec![branch(
+                        eq(var(index), var(len)),
+                        vec![
+                            // Grow the logical length first: expand asserts
+                            // index < length, and put performs the expand and
+                            // re-reads the moved base itself.
+                            assign(
+                                ack,
+                                call(
+                                    heap.array_set_length,
+                                    vec![var(carrier), var(base), add(var(index), int(1))],
+                                ),
+                                l,
+                            ),
+                            assign(
+                                ack,
+                                call(
+                                    heap.array_put,
+                                    vec![
+                                        var(carrier),
+                                        var(base),
+                                        var(index),
+                                        var(rhs),
+                                        field(var(object), "ref_slot"),
+                                        field(var(object), "generation"),
+                                    ],
+                                ),
+                                l,
+                            ),
+                        ],
+                        invalid_subscript,
+                        l,
+                    )],
+                    l,
+                ),
+            ],
+            vec![
+                assign(key_base, e.base(var(key)), l),
+                branch(
+                    key_is_length(&e, key_base),
+                    length_arm,
+                    Vec::new(),
+                    l,
+                ),
+            ],
+            l,
+        ),
+    ];
+    let mut guarded = Vec::new();
+    if e.lower.typed_array_used() {
         use super::typed_array as view;
-        let index = e.integer()?;
         let n = e.temp(T::Number, E::Float(0.0))?;
         let failure = |e: &mut Emit<'_, '_>, message| -> Result<Vec<S>, ParseError> {
             let mut body = view::error(e, message, false, err)?;
@@ -2975,24 +3617,36 @@ fn append_put(
         let converted = vec![assign(n, view::number(&e, h.number_parser(), value_ok), l),
             assign(base, e.base(var(object)), l),
             branch(view::in_range(&e, base, index), write, invalid.clone(), l)];
-        let numeric = h.numeric_default_value;
         let put = vec![
             assign(called, call(numeric, vec![var(carrier), var(rhs), E::Bool(false)]), l),
-            matched(&mut e, called, values, value_ok, err, converted,
+            matched(&mut e, called, values.clone(), value_ok, err, converted,
                 vec![assign(out, result(schema.clone(), false, var(err), source_span), l)])?,
         ];
-        let handled = e.boolean()?;
         let mut indexed = view_index(&mut e, ir, h, key, index)?;
         indexed.extend([
             assign(handled, not(eq(var(index), int(VIEW_ORDINARY_KEY))), l),
             branch(var(handled), vec![branch(eq(var(index), int(VIEW_NUMERIC_KEY)), invalid, put, l)], Vec::new(), l),
         ]);
-        vec![branch(eq(e.decoded(e.base(var(object))), int(layout::KIND_VIEW)), indexed, Vec::new(), l),
-            branch(not(var(handled)), ordinary, Vec::new(), l)]
-    } else { ordinary };
+        guarded.push(branch(
+            eq(e.decoded(e.base(var(object))), int(layout::KIND_VIEW)),
+            indexed,
+            Vec::new(),
+            l,
+        ));
+    }
+    guarded.push(branch(
+        or(
+            eq(e.decoded(e.base(var(object))), int(layout::KIND_ARRAY)),
+            eq(e.decoded(e.base(var(object))), int(layout::KIND_TAGGED_ARRAY)),
+        ),
+        array_arm,
+        Vec::new(),
+        l,
+    ));
+    guarded.push(branch(not(var(handled)), ordinary, Vec::new(), l));
     body.push(branch(
         tag_is(var(object), value::OBJECT),
-        ordinary,
+        guarded,
         vec![assign(out, result(schema.clone(), false, call(error, vec![var(carrier)]), source_span), l)],
         l,
     ));
@@ -4077,14 +4731,31 @@ fn append_keys(
         eq(var(kind), int(layout::KIND_ARRAY)),
         eq(var(kind), int(layout::KIND_TAGGED_ARRAY)),
     );
-    let dense_prepare = vec![assign(
-        count,
-        call(
-            e.decode_u32,
-            vec![call(heap.array_length, vec![var(carrier), var(base)])],
+    let rows_base = e.integer()?;
+    let can_scan = e.boolean()?;
+    let dense_prepare = vec![
+        assign(
+            count,
+            call(
+                e.decode_u32,
+                vec![call(heap.array_length, vec![var(carrier), var(base)])],
+            ),
+            l,
         ),
-        l,
-    )];
+        assign(rows_base, var(base), l),
+        assign(can_scan, E::Bool(false), l),
+        // A dense Array without named rows keeps exactly the old capacity;
+        // with rows the private container supplies the surviving rows.
+        branch(
+            has_array_rows(&e, base),
+            vec![
+                assign(rows_base, e.base(array_rows_edge(&e, base)), l),
+                assign(can_scan, E::Bool(true), l),
+            ],
+            Vec::new(),
+            l,
+        ),
+    ];
     let mut ordinary_prepare = Vec::new();
     if e.lower.typed_array_used() {
         ordinary_prepare.push(branch(
@@ -4103,8 +4774,17 @@ fn append_keys(
             l,
         ));
     }
-    let header = property_header(&mut e, base, &mut ordinary_prepare)?;
+    ordinary_prepare.extend([
+        assign(rows_base, var(base), l),
+        assign(can_scan, E::Bool(true), l),
+    ]);
+    // The single header decode lives in the conditionally executed scan body.
+    // Without named rows its count keeps the declared zero, so capacity is
+    // exactly the dense length and the ordinary row loop never runs.
+    let mut scan_body = Vec::new();
+    let header = property_header(&mut e, rows_base, &mut scan_body)?;
     body.push(branch(dense, dense_prepare, ordinary_prepare, l));
+    body.push(branch(var(can_scan), scan_body, Vec::new(), l));
     body.push(assign(capacity, add(var(count), var(header.count)), l));
     body.push(assign(
         cells,
@@ -4204,7 +4884,10 @@ fn append_keys(
     ];
     let mut ordinary_fill = vec![assign(
         row,
-        add(add(var(base), var(header.header)), mul(int(7), var(cursor))),
+        add(
+            add(var(rows_base), var(header.header)),
+            mul(int(7), var(cursor)),
+        ),
         l,
     )];
     let (desc, _) = decode_row(&mut e, row, &mut ordinary_fill)?;
@@ -6971,11 +7654,11 @@ fn append_string_char_code_at(
     // roots complete.
     //
     // Upstream also gives that Array the enumerable own data rows `index` and
-    // `input`. This realm's dense tagged Array has no named-row directory at
-    // all (the seven-cell rows live on KIND_OBJECT/FUNCTION/REGEXP only, and
-    // `reference.rs` pins "the Array itself has no named own rows"), so the
-    // admitted result is the real Array half only. That is a documented domain
-    // limitation, not a silent approximation.
+    // `input`. This slice does not publish named rows for the match result
+    // (the private row container exists only after a guest define), and
+    // `reference.rs` pins that known-binding named reads keep the ordinary
+    // member-read route. The admitted result is the real Array half only. That
+    // is a documented domain limitation, not a silent approximation.
     let match_steps = {
         let brand = vec![
             assign(match_base, e.base(var(match_raw)), l),
@@ -7047,7 +7730,7 @@ fn append_string_char_code_at(
                 ),
                 l,
             ),
-            // One dense element: the six-cell Array header plus one five-cell
+            // One dense element: the eight-cell Array header plus one five-cell
             // tagged entry. `present` is `length + 1`, the existing encoding.
             assign(
                 match_cells,
@@ -7929,6 +8612,25 @@ fn append_proto_call(
                 ),
                 key_is_length(&e, key_base),
             ),
+            l,
+        ),
+        // Named rows are own only when the private container exists; the
+        // Array.prototype method-table probe below stays unconditional so
+        // `Array.prototype.hasOwnProperty('push')` keeps answering true.
+        branch(
+            has_array_rows(&e, base),
+            vec![
+                assign(
+                    probe,
+                    call(
+                        h.own,
+                        vec![var(c), array_rows_edge(&e, base), var(converted)],
+                    ),
+                    l,
+                ),
+                assign(answer, or(var(answer), field(var(probe), "found")), l),
+            ],
+            Vec::new(),
             l,
         ),
         assign(array_proto, call(intrinsic.array_proto, vec![var(c)]), l),
@@ -14669,7 +15371,7 @@ fn append_array_method(
         l,
     )];
     accepted.push(assign(count, call(B::Len.call_index(), vec![E::Borrow(Box::new(var(args)))]), l));
-    let mut push = vec![assign(limit, int(65527), l)];
+    let mut push = vec![assign(limit, int(65525), l)];
     push.push(branch(eq(var(kind), int(layout::KIND_TAGGED_ARRAY)), vec![assign(limit, int(13105), l)], Vec::new(), l));
     push.push(assign(cursor, int(0), l));
     push.push(S::While {
@@ -14680,7 +15382,8 @@ fn append_array_method(
             assign(cursor, add(var(cursor), int(1)), l),
         ], line: l,
     });
-    // The packed numeric limit is 65527, but appending at the present tail
+    // The packed numeric limit is 65525 (13105 tagged five-cell entries under
+    // the eight-cell Array header), but appending at the present tail
     // can enter tagged expansion, whose storage limit is 13105. This preflight
     // does not guarantee that allocation succeeds: tagged growth can fail as
     // HostError, not a guest TypeError.
@@ -14750,7 +15453,7 @@ fn append_array_method(
     let mut unshift_nonempty = vec![
         assign(present, sub(e.decoded(add(var(base), int(layout::ARRAY_PRESENT_OFFSET))), int(1)), l),
         branch(lt(var(len), var(present)), vec![assign(present, var(len), l)], Vec::new(), l),
-        assign(limit, int(65527), l),
+        assign(limit, int(65525), l),
         branch(eq(var(kind), int(layout::KIND_TAGGED_ARRAY)), vec![assign(limit, int(13105), l)], Vec::new(), l),
         assign(cursor, int(0), l),
     ];

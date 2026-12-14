@@ -4033,6 +4033,45 @@ pub(crate) fn append_node_begin(
             line,
         });
     }
+    let mut array_then = vec![
+        assert_stmt(
+            Expr::Not(Box::new(Expr::Lt(
+                Box::new(Expr::Var(param_count)),
+                Box::new(Expr::Int(layout::ARRAY_HEADER_CELLS)),
+            ))),
+            line,
+        ),
+        Stmt::Assign {
+            kind: vm::AssignmentKind::Set,
+            index: sink,
+            expr: write_call(
+                helper_write,
+                param_carrier,
+                Expr::Add(
+                    Box::new(Expr::Var(data)),
+                    Box::new(Expr::Int(layout::ARRAY_PRESENT_OFFSET)),
+                ),
+                Expr::Float(1.0),
+            ),
+            line,
+        },
+    ];
+    // A reused extent keeps its old data cells: sweep only marks STATE_FREE.
+    // Clear the optional named-row pair explicitly in this allocation-free
+    // group, so a collection can never trace a stale slot/generation pair.
+    for offset in [layout::ARRAY_ROWS, layout::ARRAY_ROWS + 1] {
+        array_then.push(Stmt::Assign {
+            kind: vm::AssignmentKind::Set,
+            index: sink,
+            expr: write_call(
+                helper_write,
+                param_carrier,
+                Expr::Add(Box::new(Expr::Var(data)), Box::new(Expr::Int(offset))),
+                Expr::Float(0.0),
+            ),
+            line,
+        });
+    }
     body.push(Stmt::IfElse {
         condition: Expr::Or(
             Box::new(Expr::Eq(
@@ -4044,29 +4083,7 @@ pub(crate) fn append_node_begin(
                 Box::new(Expr::Int(layout::KIND_TAGGED_ARRAY)),
             )),
         ),
-        then_branch: vec![
-            assert_stmt(
-                Expr::Not(Box::new(Expr::Lt(
-                    Box::new(Expr::Var(param_count)),
-                    Box::new(Expr::Int(layout::ARRAY_HEADER_CELLS)),
-                ))),
-                line,
-            ),
-            Stmt::Assign {
-                kind: vm::AssignmentKind::Set,
-                index: sink,
-                expr: write_call(
-                    helper_write,
-                    param_carrier,
-                    Expr::Add(
-                        Box::new(Expr::Var(data)),
-                        Box::new(Expr::Int(layout::ARRAY_PRESENT_OFFSET)),
-                    ),
-                    Expr::Float(1.0),
-                ),
-                line,
-            },
-        ],
+        then_branch: array_then,
         else_branch: Vec::new(),
         line,
     });
@@ -6079,6 +6096,22 @@ pub(crate) fn append_heap_collect(
         layout::ARRAY_PROTO_OFFSET,
         3,
     );
+    emit_trace_pair(
+        helper_read,
+        decode,
+        decode_u32,
+        mark,
+        next,
+        param_carrier,
+        sink,
+        ps,
+        pg,
+        line,
+        &mut array_arm,
+        base,
+        layout::ARRAY_ROWS,
+        3,
+    );
     let mut tagged_array_arm = Vec::new();
     emit_trace_pair(
         helper_read,
@@ -6094,6 +6127,22 @@ pub(crate) fn append_heap_collect(
         &mut tagged_array_arm,
         base,
         layout::ARRAY_PROTO_OFFSET,
+        3,
+    );
+    emit_trace_pair(
+        helper_read,
+        decode,
+        decode_u32,
+        mark,
+        next,
+        param_carrier,
+        sink,
+        ps,
+        pg,
+        line,
+        &mut tagged_array_arm,
+        base,
+        layout::ARRAY_ROWS,
         3,
     );
     tagged_array_arm.extend(tagged_array_elements(

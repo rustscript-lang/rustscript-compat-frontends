@@ -1291,7 +1291,7 @@ pub(crate) fn selected_root_capacity(lower: &Lowerer<'_>) -> i64 {
 }
 
 /// Ordinary five-row method table rooted after every public realm root. The
-/// packed Array prototype retains its six-cell header and real prototype link.
+/// packed Array prototype retains its eight-cell header and real prototype link.
 pub(crate) fn array_method_table_root(lower: &Lowerer<'_>) -> i64 {
     type_error_constructor_root(lower) + 1
 }
@@ -1672,7 +1672,7 @@ fn bootstrap_request_cells_gated(
         + (4 + 3 * 8)
         + layout::DIR_PAGE_CELLS as u64
         // The private empty packed Array prototype: raw header plus the
-        // six-cell Array header, no payload.
+        // eight-cell Array header, no payload.
         + (layout::RAW_HEADER_CELLS + layout::ARRAY_HEADER_CELLS) as u64
 }
 
@@ -5692,9 +5692,9 @@ mod budget_tests {
             + layout::DIR_PAGE_CELLS;
         assert_eq!(
             (object_cells, function_cells, string_cells, node_cells),
-            (399, 1245, 820, 2473)
+            (399, 1245, 820, 2475)
         );
-        assert_eq!(node_cells + frame_and_page_cells, 2989);
+        assert_eq!(node_cells + frame_and_page_cells, 2991);
         assert_eq!(
             bootstrap_request_cells_for(0, 11, false, false, false, false, false, false),
             (node_cells + frame_and_page_cells) as u64
@@ -5709,7 +5709,7 @@ mod budget_tests {
         // Whole default-manifest request, the number `record_intrinsic_budget`
         // reports when a default-manifest source is lowered: the realm prefix
         // and fixed frame 84, the two object-bundle DefaultValue key Strings
-        // 27, the bootstrap extents above 2989, the helper frame table 316,
+        // 27, the bootstrap extents above 2991, the helper frame table 316,
         // the stage frame 7 and the second directory page 451. Locking the
         // total keeps a quiet re-budget of any table visible here instead of
         // only in the boundary witnesses.
@@ -5721,7 +5721,7 @@ mod budget_tests {
                 + super::super::object::ObjectHelpers::helper_frame_request_cells()
                 + (layout::FRAME_FIXED_CELLS + layout::FRAME_CELLS_PER_ENTRY) as u64
                 + layout::DIR_PAGE_CELLS as u64,
-            3874
+            3876
         );
     }
     /// A `.constructor` read is the one site that selects the three primitive
@@ -5730,7 +5730,7 @@ mod budget_tests {
     /// cells; the extra 81 cells / 3 nodes are the minimal two-row carriers,
     /// and at this node count their three nodes open one more directory page.
     /// The carrier also exposes the String prototype's 7-cell `length` row.
-    /// The ordinary non-selecting control keeps the exact 3874 manifest.
+    /// The ordinary non-selecting control keeps the exact 3876 manifest.
     #[test]
     fn primitive_constructor_read_budget_and_gating() {
         let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
@@ -5765,7 +5765,7 @@ mod budget_tests {
             21
         );
         let none = measure("var o={};");
-        assert_eq!(none, (3874, 126));
+        assert_eq!(none, (3876, 126));
         // `.prototype` keeps the plain accessor charge: no carrier is selected.
         let prototype_read = measure("function f(){};f.prototype;");
         assert_eq!(prototype_read.0 - none.0, 47);
@@ -5847,7 +5847,7 @@ mod budget_tests {
         let selected_cells = bootstrap_request_cells_for(0, 12, false, false, false, true, false, false);
         let nodes = bootstrap_node_count(false, false, false, true, false)
             - bootstrap_node_count(false, false, false, false, false);
-        assert_eq!((base_cells, selected_cells), (2989, 2989 + 7 + 3 + 10 + 7 + 3));
+        assert_eq!((base_cells, selected_cells), (2991, 2991 + 7 + 3 + 10 + 7 + 3));
         assert_eq!(selected_cells - base_cells, 7 + 3 + 10 + 7 + 3);
         assert_eq!(nodes, 1);
         eprintln!(
@@ -6056,16 +6056,16 @@ mod budget_tests {
         eprintln!(
             "NUMBER_PROTO_MATRIX none={none:?} number={number:?} string={text:?} row={row:?} all={all:?} number_row={number_row:?} string_row={string_row:?}"
         );
-        assert_eq!(none, (3874, 126));
-        assert_eq!(number, (4702, 141));
-        assert_eq!(text, (4453, 131));
+        assert_eq!(none, (3876, 126));
+        assert_eq!(number, (4704, 141));
+        assert_eq!(text, (4455, 131));
         // Naming `toString` also buys the Function-prototype name accessor and
         // the `toString` row: 60 feature cells, three feature nodes and the
         // 3-cell private empty-String root entry.
-        assert_eq!(row, (4476, 133));
-        assert_eq!(number_row, (4853, 148));
-        assert_eq!(string_row, (4604, 138));
-        assert_eq!(all, (4981, 153));
+        assert_eq!(row, (4478, 133));
+        assert_eq!(number_row, (4855, 148));
+        assert_eq!(string_row, (4606, 138));
+        assert_eq!(all, (4983, 153));
         let range_charge = RANGE_ERROR_EXTRA_CELLS + layout::FRAME_CELLS_PER_ENTRY as u64;
         let function_api = bootstrap_function_api_request_cells(true, true);
         let name_empty_root = layout::FRAME_CELLS_PER_ENTRY as u64;
@@ -6080,7 +6080,7 @@ mod budget_tests {
         // through the `Number`/`String` carriers before this feature existed:
         // naming `toString` adds only the 60-cell Function-prototype share,
         // its three nodes and the 3-cell private empty-String root entry.
-        assert_eq!(all.0 - 4918, 60 + name_empty_root);
+        assert_eq!(all.0 - 4920, 60 + name_empty_root);
         assert_eq!(all.1 - 150, 3);
         eprintln!(
             "NUMBER_TO_STRING_EMIT capacity={base_capacity}->{selected_capacity} row_entry={} kind={} rows={}->{} code300={base_code300}->{selected_code300}",
@@ -6094,9 +6094,9 @@ mod budget_tests {
         let selected_cells = bootstrap_request_cells_for(0, 12, true, false, false, false, false, false);
         let root_cells = layout::FRAME_CELLS_PER_ENTRY as u64;
         let fixed_overhead = 2 * layout::FRAME_FIXED_CELLS as u64 + 19 * root_cells + layout::DIR_PAGE_CELLS as u64;
-        assert_eq!((base_cells, selected_cells, root_cells), (2989, 3261, 3));
-        assert_eq!((base_cells - fixed_overhead, selected_cells - fixed_overhead - root_cells), (2473, 2742));
-        eprintln!("NUMBER_MANIFEST nodes=124->135 node_cells=2473->2742 root_cells_delta={root_cells} bootstrap={base_cells}->{selected_cells}");
+        assert_eq!((base_cells, selected_cells, root_cells), (2991, 3263, 3));
+        assert_eq!((base_cells - fixed_overhead, selected_cells - fixed_overhead - root_cells), (2475, 2744));
+        eprintln!("NUMBER_MANIFEST nodes=124->135 node_cells=2475->2744 root_cells_delta={root_cells} bootstrap={base_cells}->{selected_cells}");
         let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
         let context = vm::SourceFrontendContext {
             source_id: 0,
@@ -6192,7 +6192,7 @@ mod budget_tests {
         // Carrier 4 rows = 41, two one-row methods = 40, keys 18+19, one root = 3.
         // This partial manifest excludes the public prototype's length row;
         // bootstrap_request_cells_with_function_api separately charges it.
-        assert_eq!((base_cells, selected_cells - base_cells, nodes, root_cells), (2989, 121, 5, 3));
+        assert_eq!((base_cells, selected_cells - base_cells, nodes, root_cells), (2991, 121, 5, 3));
         eprintln!(
             "STRING_NS_BUDGET roots=1 property_rows=3 function_nodes=3 key_nodes=2 cells_delta={} nodes_delta={nodes} carrier_code=312 fromCharCode=310 fromCodePoint=311 root_cells={root_cells}",
             selected_cells - base_cells
@@ -6201,7 +6201,7 @@ mod budget_tests {
 
     #[test]
     fn array_callbacks_budget() {
-        let baseline = 2952;
+        let baseline = 2954;
         let rows = 7;
         let functions = 3 + 10 + 7;
         let keys = 6 + 4;
@@ -6274,8 +6274,8 @@ mod budget_tests {
             &crate::JAVASCRIPT_ES5_PLUGIN, source, &context,
         );
         for (prefix, manifest, delta, n) in [
-            ("Object;", (3874, 126), 501, 7640),
-            ("RangeError;", (4386, 129), 50, 7632),
+            ("Object;", (3876, 126), 501, 7639),
+            ("RangeError;", (4388, 129), 50, 7632),
         ] {
             let measure = |expr| {
                 lower(&format!("{prefix}{expr};")).unwrap();
@@ -6318,10 +6318,10 @@ mod budget_tests {
             let view = measure("ArrayBuffer; Uint8Array;");
             let limits = boundary("ArrayBuffer; Uint8Array");
             eprintln!("TYPED_ARRAY176_BUDGET base={base:?} view={view:?} accepts={limits:?}");
-            assert_eq!(base, (4474, 133, 13));
+            assert_eq!(base, (4476, 133, 13));
             // Shared prototype adds four functions and four key strings:
             // 155 cells including the rows and raw headers, no permanent roots.
-            assert_eq!(view, (4905, 153, 14));
+            assert_eq!(view, (4907, 153, 14));
             assert_eq!(limits, (7574, 7575));
         });
     }
@@ -6334,8 +6334,8 @@ mod budget_tests {
             let limits = boundary(all);
             eprintln!("TYPED_ARRAY_INTEGER_BUDGET all={mixed:?} accepts={limits:?}");
             // Six additional pairs at 56 cells each, plus six permanent root rows.
-            assert_eq!(mixed, (5259, 165, 20));
-            assert_eq!(limits, (7528, 7529));
+            assert_eq!(mixed, (5261, 165, 20));
+            assert_eq!(limits, (7527, 7528));
         });
     }
 
@@ -6358,13 +6358,13 @@ mod budget_tests {
             // Each optional prototype saves one 7-cell row. Without the views,
             // one selection offsets the default +7 and two save 7 net. With
             // views, RangeError already offsets the +7, so both savings stack.
-            assert_eq!(plain_eval, (4385, 129, 12));
-            assert_eq!(plain_reference, (4390, 129, 12));
-            assert_eq!(plain_both, (4450, 132, 13));
-            assert_eq!(base, (5377, 169, 22));
-            assert_eq!(eval, (5437, 172, 23));
-            assert_eq!(reference, (5442, 172, 23));
-            assert_eq!(both, (5502, 175, 24));
+            assert_eq!(plain_eval, (4387, 129, 12));
+            assert_eq!(plain_reference, (4392, 129, 12));
+            assert_eq!(plain_both, (4452, 132, 13));
+            assert_eq!(base, (5379, 169, 22));
+            assert_eq!(eval, (5439, 172, 23));
+            assert_eq!(reference, (5444, 172, 23));
+            assert_eq!(both, (5504, 175, 24));
             assert_eq!(shadowed, base);
             assert_eq!(dead, dead_control);
         });
@@ -6381,7 +6381,7 @@ mod budget_tests {
             let dead_control = m("function f() { return 1; }");
             let shadowed = m("var SyntaxError = 1; SyntaxError;");
             eprintln!("SYNTAX_ERROR_ONE_BUDGET call={call:?} new={construct:?} dead={dead:?} dead_control={dead_control:?} shadowed={shadowed:?}");
-            assert_eq!(call, (5439, 172, 23));
+            assert_eq!(call, (5441, 172, 23));
             assert_eq!(construct, call);
             assert_eq!(dead, dead_control);
             assert_eq!(shadowed, m(""));
@@ -6414,13 +6414,13 @@ mod budget_tests {
             eprintln!("URI_WITHOUT_VIEWS uri={plain_uri:?} decode={plain_decode:?} mixed={plain_mixed:?}");
             // Without RangeError the shared URI prototype saves the default
             // +7 once, even when both the public constructor and adapter use it.
-            assert_eq!(plain_uri, (4387, 129, 13));
-            assert_eq!(plain_decode, (4397, 129, 13));
-            assert_eq!(plain_mixed, (4427, 130, 14));
-            assert_eq!(base, (5377, 169, 22));
-            assert_eq!(uri, (5439, 172, 24));
-            assert_eq!(decode, (5449, 172, 24));
-            assert_eq!(mixed, (5479, 173, 25));
+            assert_eq!(plain_uri, (4389, 129, 13));
+            assert_eq!(plain_decode, (4399, 129, 13));
+            assert_eq!(plain_mixed, (4429, 130, 14));
+            assert_eq!(base, (5379, 169, 22));
+            assert_eq!(uri, (5441, 172, 24));
+            assert_eq!(decode, (5451, 172, 24));
+            assert_eq!(mixed, (5481, 173, 25));
             assert_eq!(delta(syntax, base), (27 + 15 + 6 + 11 + 3, 3, 1));
             assert_eq!(delta(internal, base), (27 + 15 + 6 + 13 + 3, 3, 1));
             assert_eq!(delta(uri, base), (27 + 15 + 6 + 8 + 2 * 3, 3, 2));
@@ -6440,7 +6440,7 @@ mod budget_tests {
             let source = format!("{views}\n// EvalError\nvar s = \"EvalError\";");
             let text = measure(&source);
             eprintln!("OPTIONAL_ERROR_TEXT_BUDGET cells={} nodes={} roots={}", text.0, text.1, text.2);
-            assert_eq!(text, (5377, 169, 22));
+            assert_eq!(text, (5379, 169, 22));
         });
     }
 
@@ -6452,7 +6452,7 @@ mod budget_tests {
             let limits = boundary(all);
             eprintln!("TYPED_ARRAY_FLOAT_BUDGET all={mixed:?} accepts={limits:?}");
             // Two additional pairs (56 cells each) and two permanent root rows.
-            assert_eq!(mixed, (5377, 169, 22));
+            assert_eq!(mixed, (5379, 169, 22));
             assert_eq!(limits, (7512, 7513));
         });
     }
@@ -6469,8 +6469,8 @@ mod budget_tests {
             let (base_limit, buffer_limit) = (boundary("Object"), boundary("ArrayBuffer"));
             eprintln!("ARRAY_BUFFER176_ACCEPTS base={base_limit:?} buffer={buffer_limit:?}");
             eprintln!("ARRAY_BUFFER176_BUDGET base={base:?} range={range:?} buffer={buffer:?} both={both:?} array={array:?} arrays={arrays:?}");
-            assert_eq!(base, (3874, 126, 11));
-            assert_eq!(buffer, (4474, 133, 13));
+            assert_eq!(base, (3876, 126, 11));
+            assert_eq!(buffer, (4476, 133, 13));
             assert_eq!(both, buffer);
             let pages = |nodes| (nodes - 1) / layout::PAGE_ROWS as u64;
             for (old, new) in [(range, buffer), (range, both), (array, arrays)] {
@@ -6492,7 +6492,7 @@ mod budget_tests {
         let root_cells = layout::FRAME_CELLS_PER_ENTRY as u64;
         // Carrier header 13 + three 7-cell rows; method header 13 + one
         // 7-cell length row; key 6 + 7 UTF-16 units; one 3-cell root entry.
-        assert_eq!((base, selected - base, nodes, root_cells), (2989, 70, 3, 3));
+        assert_eq!((base, selected - base, nodes, root_cells), (2991, 70, 3, 3));
         let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
         let context = vm::SourceFrontendContext {
             source_id: 0,
@@ -6598,7 +6598,7 @@ mod budget_tests {
         assert_eq!(object, (7703, 7704));
         // The historical 7259/7260 used a bare `Array` expression. This
         // probe includes the source-side cost of a static method call.
-        assert_eq!(namespace, (7634, 7635));
+        assert_eq!(namespace, (7633, 7634));
         assert!(constructor.0 < namespace.0);
     }
 
@@ -6697,10 +6697,10 @@ mod budget_tests {
         let (cells, nodes) = intrinsic_budget();
         let (base_capacity, mut base_roots) = allocations(&base);
         let (capacity, roots) = allocations(&selected);
-        assert_eq!((base_cells, base_nodes, base_capacity), (3874, 126, 11));
+        assert_eq!((base_cells, base_nodes, base_capacity), (3876, 126, 11));
         // The saved prototype row cancels the default +7 without moving
         // this selection across a different directory page boundary.
-        assert_eq!((cells, nodes, capacity), (4386, 129, 12));
+        assert_eq!((cells, nodes, capacity), (4388, 129, 12));
         assert_eq!(capacity, base_capacity + 1);
         base_roots.push((base_capacity, 4, 2, RANGE_ERROR_CODE));
         base_roots.sort();
@@ -6784,7 +6784,7 @@ mod budget_tests {
         let both_dir_delta = directory(both_nodes) - directory(globals_nodes);
         let namespace = bootstrap_request_cells_for(0, 12, true, false, false, false, false, false) - bootstrap_request_cells_for(0, 11, false, false, false, false, false, false);
         assert_eq!(namespace - property_cells, 221, "non-parse Number namespace is unchanged");
-        assert_eq!(bootstrap_request_cells_for(0, 11, false, false, false, false, false, false), 2989, "no-Number control includes Array prototype methods");
+        assert_eq!(bootstrap_request_cells_for(0, 11, false, false, false, false, false, false), 2991, "no-Number control includes Array prototype methods");
         eprintln!(
             "NUMBER_PARSE_BUDGET property={property_cells} new_functions={fn_cells}/{fn_nodes} path_delta={path_delta} increment={increment} object_cells={object_cells} object_nodes={object_nodes} probe_number_minus_object={} nodes={} globals_plus_number={} expected_number_only={} expected_with_globals={} number_dir_delta={number_dir_delta} both_dir_delta={both_dir_delta}",
             number_cells - object_cells,
@@ -7044,14 +7044,14 @@ mod function_name_budget_tests {
             imports: &[],
         };
         for (source, prior_cells, nodes, roots, method_rows, length_rows) in [
-            ("var o={};", 3874, 126, 11, 18, 0),
-            (r#"var o={}; "ab".length;"#, 3874, 126, 11, 18, 0),
-            (r#"var o={}; "ab".charAt(1);"#, 3874, 126, 11, 18, 0),
-            ("String;", 4446, 131, 12, 18, 1),
-            ("String.prototype;", 4500, 133, 12, 19, 1),
+            ("var o={};", 3876, 126, 11, 18, 0),
+            (r#"var o={}; "ab".length;"#, 3876, 126, 11, 18, 0),
+            (r#"var o={}; "ab".charAt(1);"#, 3876, 126, 11, 18, 0),
+            ("String;", 4448, 131, 12, 18, 1),
+            ("String.prototype;", 4502, 133, 12, 19, 1),
             (
                 "function read(){var c=('ab').constructor;var k='prototype';return c[k];}read();",
-                4474,
+                4476,
                 131,
                 11,
                 19,
@@ -7145,19 +7145,20 @@ mod function_name_budget_tests {
             let source = format!("var o={{}};[{entries}];");
             vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, &source, &context)
         };
-        lower("o", 7704).expect("unchanged default tagged Array edge");
-        assert_eq!(realm_budget_witness(), (65535, false));
+        lower("o", 7703).expect("shrunken default tagged Array edge");
+        assert_eq!(realm_budget_witness(), (65531, false));
         // Both identifiers take the tagged/rooted path. The direct String
-        // carrier costs 572 bootstrap cells before this change; its row adds 7.
-        // 65535 + 572 + 7 - (7704 - 7631) * 8 = 65530.
+        // carrier costs 572 bootstrap cells; its row adds 7. Re-measured
+        // under the eight-cell Array header:
+        // 65531 + 572 + 7 - (7703 - 7631) * 8 = 65534.
         lower("String", 7631).expect("last admitted String-selected tagged Array");
-        assert_eq!(realm_budget_witness(), (65530, false));
+        assert_eq!(realm_budget_witness(), (65534, false));
         let error = lower("String", 7632).expect_err("one more tagged element exceeds budget");
         assert!(
             format!("{error:?}").contains("65536 cell budget"),
             "{error:?}"
         );
-        assert_eq!(realm_budget_witness(), (65538, true));
+        assert_eq!(realm_budget_witness(), (65539, true));
     }
 
     /// `.prototype` is one static member-name gate: one 7-cell get/set
@@ -7394,7 +7395,7 @@ mod function_name_budget_tests {
         let name = measure("var o={};var v=o.name;");
         let tostring = measure("var o={};var v=o.toString;");
         let both = measure("var o={};var v=o.name;var w=o.toString;");
-        assert_eq!((none.0, none.1), (3874, 126));
+        assert_eq!((none.0, none.1), (3876, 126));
         // One Function.prototype row (7), one 20-cell one-row getter node, and
         // the private empty-String permanent root entry (3 cells) that
         // anonymous names read instead of the public `message` row.

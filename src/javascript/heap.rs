@@ -87,7 +87,7 @@ pub(super) const KIND_OBJECT: i64 = 3;
 pub(super) const KIND_FUNCTION: i64 = 4;
 pub(super) const KIND_ENVIRONMENT: i64 = 5;
 /// Dense array whose elements are five-cell JsValue entries. Same logical
-/// Array and six-cell header as `KIND_ARRAY`; only the payload stride
+/// Array and eight-cell header as `KIND_ARRAY`; only the payload stride
 /// differs. Not a new public type, profile or realm version.
 pub(super) const KIND_TAGGED_ARRAY: i64 = 6;
 pub(super) const KIND_BYTES: i64 = 7;
@@ -122,9 +122,16 @@ pub(super) const BYTES_MAX_LENGTH: i64 = 32_768;
 /// Array cell 1 is the node generation publish checks. It is not present.
 /// Cell 2 is the public length. Cells 3 and 4 are the prototype pair.
 /// Cell 5 is physical present + 1, because the decoder rejects a raw 0.
-pub(super) const ARRAY_HEADER_CELLS: i64 = 6;
+/// Cells 6 and 7 are an optional named-row pair `(slot, generation)` that
+/// points at a lazily created null-prototype ordinary Object container; 0/0
+/// means "no named rows". The pair is never a count and never an edge until
+/// the generation is nonzero. Payload starts at cell 8.
+pub(super) const ARRAY_HEADER_CELLS: i64 = 8;
 pub(super) const ARRAY_PROTO_OFFSET: i64 = 3;
 pub(super) const ARRAY_PRESENT_OFFSET: i64 = 5;
+/// Optional named-row pair of a dense Array. The second cell is always
+/// written as `ARRAY_ROWS + 1`, the same shape as the view row pair.
+pub(super) const ARRAY_ROWS: i64 = 6;
 pub(super) const STRING_HEADER_CELLS: i64 = 3;
 pub(super) const OBJECT_HEADER_CELLS: i64 = 5;
 /// Branded Dates extend the Object header with a scalar, not a GC edge.
@@ -208,7 +215,8 @@ pub(super) const ARRAY_PUT_HELPER: &str = "__compat_es5_array_put";
 pub(super) const ARRAY_LENGTH_HELPER: &str = "__compat_es5_array_length";
 pub(super) const ARRAY_SET_LENGTH_HELPER: &str = "__compat_es5_array_set_length";
 /// Cell 2 is the plain public length. Cell 1 is the node generation, not
-/// present. Cell 5 is physical present + 1. See `ARRAY_PRESENT_OFFSET`.
+/// present. Cell 5 is physical present + 1. Cells 6 and 7 are the optional
+/// named-row pair. See `ARRAY_PRESENT_OFFSET` and `ARRAY_ROWS`.
 pub(super) const REF_GET_HELPER: &str = "__compat_es5_ref_get";
 pub(super) const DISPATCH_HELPER: &str = "__compat_es5_dispatch";
 

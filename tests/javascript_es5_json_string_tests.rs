@@ -455,7 +455,7 @@ fn json_parse_dense_scalar_array_survives_real_collection() {
 
 #[test]
 fn json_parse_dense_scalar_array_physical_quota_is_fatal() {
-    // The tagged extent alone is raw header + 6 + 5*n cells. The legal
+    // The tagged extent alone is raw header + 8 + 5*n cells. The legal
     // control leaves room for the rooted input and the rest of the realm.
     let source = |n| {
         format!(
@@ -915,7 +915,7 @@ impl JsonTree<'_> {
                 assert_eq!(self.integer(base + 5), length + 1, "dense Array");
                 let items = (0..length)
                     .map(|i| {
-                        let item = base + 6 + 5 * i;
+                        let item = base + 8 + 5 * i;
                         self.payload(self.integer(item), item + 1, depth)
                     })
                     .collect::<Vec<_>>();

@@ -455,3 +455,16 @@ fn object_keys_output_root_is_the_only_retainer() {
         "refusal must come from the checked gate, got {status:?}"
     );
 }
+
+/// Dense Array named rows join the key list after the numeric segment and
+/// obey the realm's own enumerable flag; JSON and dense indices are unchanged.
+#[test]
+fn object_keys_array_named_rows_order_and_enumerability() {
+    let code = case_code(
+        "var n=0;var a=[];Object.defineProperty(a,'x',{value:1,enumerable:true,writable:true,configurable:true});Object.defineProperty(a,'y',{value:2,enumerable:false,writable:true,configurable:true});if(Object.keys(a).join('|')!=='x')n=1;var b=[7,8];Object.defineProperty(b,'x',{value:9,enumerable:true,writable:true,configurable:true});if(n===0&&Object.keys(b).join('|')!=='0|1|x')n=2;if(n===0&&JSON.stringify(b)!=='[7,8]')n=3;(delete b.x);if(n===0&&Object.keys(b).join('|')!=='0|1')n=4;if(n===0&&Object.keys(new Array(3)).join('|')!=='0|1|2')n=5;n;",
+    );
+    assert_eq!(
+        code, 0,
+        "numeric segment then named rows, enumerable filter, JSON untouched"
+    );
+}
