@@ -153,6 +153,7 @@ impl Source {
                 .uses
                 .iter()
                 .any(|u| u.span == *span && u.binding.is_none() && u.function_id == 0)
+            || !super::has_no_visible_env(&self.resolution, *span, 0)
         {
             return None;
         }
@@ -176,17 +177,12 @@ impl Source {
         Some((*span, bytes))
     }
     fn collect(&self, expr: &Expr) -> bool {
-        let Some((callee, args)) = self.direct_call(expr, "collectgarbage") else {
+        let Some((_, args)) = self.direct_call(expr, "collectgarbage") else {
             return false;
         };
         match args {
             [Expr::String { bytes, .. }] => bytes == b"collect",
-            [] | [Expr::Nil { .. }] => !self.resolution.bindings.iter().any(|binding| {
-                binding.name == b"_ENV"
-                    && binding.function_id == 0
-                    && binding.visible_from <= callee.start
-                    && callee.start < binding.visible_to
-            }),
+            [] | [Expr::Nil { .. }] => true,
             _ => false,
         }
     }

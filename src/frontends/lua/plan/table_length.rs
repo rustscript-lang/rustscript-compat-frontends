@@ -16,10 +16,9 @@ pub(in super::super) struct Witness {
 }
 
 fn binding(unit: &Unit<'_>, name: &Name, kind: resolve::BindingKind) -> Option<BindingId> {
-    unit.resolution()
-        .bindings
-        .iter()
-        .position(|b| b.span == name.span && b.kind == kind && !b.const_binding)
+    unit.resolution().bindings.iter().position(|b| {
+        b.span == name.span && b.kind == kind && !b.const_binding && b.name != b"_ENV"
+    })
 }
 
 fn var(unit: &Unit<'_>, e: &Expr, role: BindingId) -> bool {
@@ -55,9 +54,11 @@ fn ret(s: &Stmt) -> Option<&Expr> {
 fn global<'a>(unit: &Unit<'_>, e: &'a Expr, spelling: &str, root: u32) -> Option<&'a [Expr]> {
     let (_, base, name, args) = direct_call_parts(e)?;
     (name.is(spelling)
-        && unit
-            .use_at(base)
-            .is_some_and(|u| u.binding.is_none() && u.function_id == root))
+        && unit.use_at(base).is_some_and(|u| {
+            u.binding.is_none()
+                && u.function_id == root
+                && super::has_no_visible_env(unit.resolution(), base, root)
+        }))
     .then_some(args)
 }
 

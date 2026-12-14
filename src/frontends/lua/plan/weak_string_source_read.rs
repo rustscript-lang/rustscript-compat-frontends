@@ -156,7 +156,10 @@ fn string_local(unit: &Unit<'_>, stmt: &Stmt) -> Option<(Span, BindingId)> {
 
 fn local_binding(unit: &Unit<'_>, span: Span) -> Option<BindingId> {
     unit.resolution().bindings.iter().position(|binding| {
-        binding.span == span && binding.kind == BindingKind::Local && binding.function_id == 0
+        binding.span == span
+            && binding.kind == BindingKind::Local
+            && binding.function_id == 0
+            && binding.name != b"_ENV"
     })
 }
 
@@ -175,9 +178,7 @@ fn unshadowed_global(unit: &Unit<'_>, expr: &Expr, expected: &[u8]) -> Option<Sp
     if name.bytes != expected {
         return None;
     }
-    unit.use_at(*span)
-        .is_some_and(|usage| usage.binding.is_none() && usage.function_id == 0)
-        .then_some(*span)
+    super::uses_implicit_root_env(unit, *span).then_some(*span)
 }
 
 fn mode_write(unit: &Unit<'_>, stmt: &Stmt, mode: BindingId) -> bool {

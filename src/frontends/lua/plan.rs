@@ -9179,12 +9179,30 @@ fn uses_implicit_root_env(unit: &Unit<'_>, callee: ast::Span) -> bool {
     unit.use_at(callee).is_some_and(|resolved| {
         resolved.binding.is_none()
             && resolved.function_id == 0
-            && !unit.resolution().bindings.iter().any(|binding| {
-                binding.name == b"_ENV"
-                    && binding.function_id == resolved.function_id
-                    && binding.visible_from <= callee.start
-                    && callee.start < binding.visible_to
-            })
+            && has_no_visible_env(unit.resolution(), callee, resolved.function_id)
+    })
+}
+
+/// Whether no `_ENV` declaration of `function_id` covers the callee byte.
+///
+/// A free name reads the lexically visible Lua 5.2 environment, so the builtin
+/// proof holds only while no source `_ENV` binding of the same function is in
+/// view. The interval is the resolver's half-open visibility: `visible_from`
+/// is included and `visible_to` is not. This certifies only the builtin-name
+/// proofs that call it: the specialised seals and the generic `rawget` string
+/// read. Other builtin admissions do not consult this predicate. The
+/// fixed-module grammar passes its own `Resolution` because it never builds a
+/// `Unit`.
+pub(super) fn has_no_visible_env(
+    resolution: &resolve::Resolution,
+    callee: ast::Span,
+    function_id: u32,
+) -> bool {
+    !resolution.bindings.iter().any(|binding| {
+        binding.name == b"_ENV"
+            && binding.function_id == function_id
+            && binding.visible_from <= callee.start
+            && callee.start < binding.visible_to
     })
 }
 

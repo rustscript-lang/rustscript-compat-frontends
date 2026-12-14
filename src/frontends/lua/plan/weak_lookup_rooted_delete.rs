@@ -534,6 +534,7 @@ fn local_table(unit: &Unit<'_>, stmt: &Stmt) -> Option<BindingId> {
             && binding.kind == BindingKind::Local
             && binding.function_id == 0
             && !binding.const_binding
+            && binding.name != b"_ENV"
     })
 }
 
@@ -552,9 +553,7 @@ fn unshadowed(unit: &Unit<'_>, expr: &Expr, spelling: &[u8]) -> Option<Span> {
     if name.bytes != spelling {
         return None;
     }
-    unit.use_at(*span)
-        .is_some_and(|use_site| use_site.binding.is_none() && use_site.function_id == 0)
-        .then_some(*span)
+    super::uses_implicit_root_env(unit, *span).then_some(*span)
 }
 
 fn key_one(expr: &Expr) -> Option<Span> {

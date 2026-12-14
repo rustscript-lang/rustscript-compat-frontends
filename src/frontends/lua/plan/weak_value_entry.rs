@@ -572,10 +572,7 @@ fn unshadowed_global(unit: &Unit<'_>, expr: &Expr, expected_name: &[u8]) -> Opti
 }
 
 fn unshadowed_global_span(unit: &Unit<'_>, span: Span) -> bool {
-    let Some(use_site) = unit.use_at(span) else {
-        return false;
-    };
-    use_site.binding.is_none() && use_site.function_id == 0
+    super::uses_implicit_root_env(unit, span)
 }
 
 /// Match one `collectgarbage("collect")` statement: an unshadowed global call

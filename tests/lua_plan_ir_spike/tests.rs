@@ -11513,3 +11513,420 @@ fn numeric_for_scalar_control_file_entry_public_cli_default_and_fuel_one() {
         fuelled.status, fuelled.stdout, fuelled.stderr
     );
 }
+
+// ---------------------------------------------------------------------------
+// Lua 5.2 lexical `_ENV` seams in the bounded source seals.
+//
+// A free builtin name reads the environment that is lexically visible at the
+// callee. The witnesses below may rename every local and parameter, so the
+// environment is a name, not a syntax token: when a declaration of `_ENV`
+// covers the call the builtin proof is gone and the source must keep the
+// ordinary shape/plan refusal. Every source in this section is only planned:
+// no guest executes and no artifact is emitted.
+// ---------------------------------------------------------------------------
+
+const TABLE_LENGTH_WITNESS: &str =
+    include_str!("../fixtures/luajit/strict-table-length/after-collect.lua");
+const LOCAL_LENGTH_WITNESS: &str =
+    include_str!("../fixtures/luajit/local-length-after-collect.lua");
+const WEAK_STRING_WITNESS: &str =
+    include_str!("../fixtures/luajit/strict-weak-string/weak-v.lua");
+const ROOTED_DELETE_WITNESS: &str =
+    include_str!("../fixtures/luajit/strict-weak-lookup-rooted-delete/child-lookup-delete.lua");
+const FIXED_MODULE_ENTRY: &str =
+    include_str!("../fixtures/luajit/strict-fixed-module/after-negative-write-and-collect.lua");
+const FIXED_MODULE_TEXT: &str =
+    include_str!("../fixtures/luajit/strict-fixed-module/module.lua");
+const FIXED_MODULE_NIL_TEXT: &str =
+    include_str!("../fixtures/luajit/strict-fixed-module/module-collect-nil.lua");
+
+const FIXED_MODULE_NAME: &[u8] = b"pd_fixed_bundle_fixture";
+
+/// The refusal stays the ordinary shape/plan error at the plan phase; no new
+/// diagnostic and no dedicated migration branch is introduced for `_ENV`.
+fn assert_environment_refused(source: &str) {
+    let error = plan_error(source);
+    assert_eq!(error.phase, Phase::Plan, "{error}\n{source}");
+    assert!(
+        matches!(
+            error.kind,
+            PlanErrorKind::UnsupportedExpression { .. }
+                | PlanErrorKind::UnsupportedStatement { .. }
+                | PlanErrorKind::UnsupportedTarget { .. }
+                | PlanErrorKind::UnsupportedCall { .. }
+                | PlanErrorKind::ShadowedBuiltin { .. }
+        ),
+        "{error}\n{source}"
+    );
+    assert!(
+        plan::seal_source(source, &catalog()).is_err(),
+        "the sealed entry admitted a visible `_ENV`:\n{source}"
+    );
+}
+
+#[test]
+fn table_length_witness_rejects_every_environment_role() {
+    assert!(
+        plan::seal_source(TABLE_LENGTH_WITNESS, &catalog()).is_ok(),
+        "approved positive no longer seals"
+    );
+    let variants = [
+        TABLE_LENGTH_WITNESS
+            .replace("local m = {}", "local _ENV = {}")
+            .replace("m.__len = length", "_ENV.__len = length")
+            .replace("setmetatable(t, m)", "setmetatable(t, _ENV)"),
+        TABLE_LENGTH_WITNESS
+            .replace("local t = {7, 11}", "local _ENV = {7, 11}")
+            .replace("setmetatable(t, m)", "setmetatable(_ENV, m)")
+            .replace("return #t", "return #_ENV"),
+        TABLE_LENGTH_WITNESS
+            .replace("length(first, second)", "length(_ENV, second)")
+            .replace("return first[1]", "return _ENV[1]"),
+        TABLE_LENGTH_WITNESS
+            .replace("length(first, second)", "length(first, _ENV)")
+            .replace("second[2]", "_ENV[2]"),
+        TABLE_LENGTH_WITNESS
+            .replace("local function length(", "local function _ENV(")
+            .replace("m.__len = length", "m.__len = _ENV"),
+    ];
+    for source in variants {
+        assert_environment_refused(&source);
+    }
+}
+
+#[test]
+fn local_length_after_collect_rejects_the_visible_environment_at_both_calls() {
+    assert!(
+        plan::seal_source(LOCAL_LENGTH_WITNESS, &catalog()).is_ok(),
+        "approved positive no longer seals"
+    );
+    let attach_covered = LOCAL_LENGTH_WITNESS
+        .replace("local m = {}", "local _ENV = {}")
+        .replace("setmetatable(t, m)", "setmetatable(t, _ENV)");
+    let collect_covered = LOCAL_LENGTH_WITNESS.replace(
+        "collectgarbage('collect')",
+        "local _ENV = {}\ncollectgarbage('collect')",
+    );
+    for source in [attach_covered, collect_covered] {
+        assert_environment_refused(&source);
+    }
+}
+
+#[test]
+fn local_length_after_collect_rederives_the_environment_at_seal() {
+    // The two units differ only in the declared name: both spell four bytes,
+    // so every planned span and node kind still reconciles and only the seal's
+    // own environment proof can refuse the forged draft.
+    let clean = "local t = {7, 11}\nlocal mtmt = {}\nsetmetatable(t, mtmt)\ncollectgarbage('collect')\nlocal n = #t\nlocal result = n + 40\nreturn result";
+    let changed = clean.replace("mtmt", "_ENV");
+    let clean_unit = analyzed(clean);
+    let changed_unit = analyzed(&changed);
+    let catalog = catalog();
+    let draft = plan::plan(&clean_unit, &catalog, profile()).expect("clean draft");
+    plan::validate_plan(&clean_unit, &catalog, profile(), draft).expect("clean draft seals");
+    let draft = plan::plan(&clean_unit, &catalog, profile()).expect("clean draft again");
+    let forged = plan::retarget_terminal_decimal_draft(draft, &changed_unit);
+    let error = plan::validate_number_reads(&forged)
+        .expect_err("the seal re-derives the visible environment");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert!(
+        matches!(error.kind, PlanErrorKind::UnsupportedExpression { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn weak_string_source_read_rejects_every_visible_environment_role() {
+    assert!(
+        plan::seal_source(WEAK_STRING_WITNESS, &catalog()).is_ok(),
+        "approved positive no longer seals"
+    );
+    let variants = [
+        WEAK_STRING_WITNESS
+            .replace("local mode = {}", "local _ENV = {}")
+            .replace("mode.__mode", "_ENV.__mode")
+            .replace("setmetatable(watch, mode)", "setmetatable(watch, _ENV)"),
+        WEAK_STRING_WITNESS
+            .replace("local watch = {}", "local _ENV = {}")
+            .replace("watch[1] = value", "_ENV[1] = value")
+            .replace("setmetatable(watch, mode)", "setmetatable(_ENV, mode)")
+            .replace("rawget(watch, 1)", "rawget(_ENV, 1)"),
+        WEAK_STRING_WITNESS
+            .replace("local seen = rawget", "local _ENV = rawget")
+            .replace("return seen", "return _ENV"),
+    ];
+    for source in variants {
+        assert_environment_refused(&source);
+    }
+}
+
+#[test]
+fn weak_string_source_read_rederives_the_environment_at_seal() {
+    let changed = WEAK_STRING_WITNESS
+        .replace("local mode = {}", "local _ENV = {}")
+        .replace("mode.__mode", "_ENV.__mode")
+        .replace("setmetatable(watch, mode)", "setmetatable(watch, _ENV)");
+    let clean_unit = analyzed(WEAK_STRING_WITNESS);
+    let changed_unit = analyzed(&changed);
+    let catalog = catalog();
+    let draft = plan::plan(&clean_unit, &catalog, profile()).expect("clean draft");
+    plan::validate_plan(&clean_unit, &catalog, profile(), draft).expect("clean draft seals");
+    let draft = plan::plan(&clean_unit, &catalog, profile()).expect("clean draft again");
+    let forged = plan::retarget_terminal_decimal_draft(draft, &changed_unit);
+    let error = plan::validate_number_reads(&forged)
+        .expect_err("the seal re-derives the visible environment");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedCall {
+            shape: "the read table may have had a metatable set"
+        },
+        "{error}"
+    );
+}
+
+#[test]
+fn rooted_lookup_delete_rejects_every_visible_environment_role() {
+    assert!(
+        plan::seal_source(ROOTED_DELETE_WITNESS, &catalog()).is_ok(),
+        "approved positive no longer seals"
+    );
+    let variants = [
+        ROOTED_DELETE_WITNESS
+            .replace("local mt = {}", "local _ENV = {}")
+            .replace("mt.__mode", "_ENV.__mode")
+            .replace("setmetatable(watch, mt)", "setmetatable(watch, _ENV)")
+            .replace("setmetatable(child_watch, mt)", "setmetatable(child_watch, _ENV)"),
+        ROOTED_DELETE_WITNESS
+            .replace("local watch = {}", "local _ENV = {}")
+            .replace("setmetatable(watch, mt)", "setmetatable(_ENV, mt)")
+            .replace("watch[1] = target", "_ENV[1] = target")
+            .replace("rawget(watch, 1)", "rawget(_ENV, 1)"),
+        ROOTED_DELETE_WITNESS
+            .replace("local target = {}", "local _ENV = {}")
+            .replace("watch[1] = target", "watch[1] = _ENV")
+            .replace("target.back = child", "_ENV.back = child")
+            .replace("target.back = nil", "_ENV.back = nil"),
+    ];
+    for source in variants {
+        assert_environment_refused(&source);
+    }
+}
+
+#[test]
+fn fixed_module_entry_rejects_a_visible_environment_before_the_second_request() {
+    plan::fixed_module::validate_entry(FIXED_MODULE_ENTRY, FIXED_MODULE_NAME)
+        .expect("approved positive no longer validates");
+    let shadowed = "local _ENV = require('pd_fixed_bundle_fixture')\n_ENV[1] = -7.0\nlocal b = require('pd_fixed_bundle_fixture')\nreturn b[1]";
+    let refusal = plan::fixed_module::validate_entry(shadowed, FIXED_MODULE_NAME)
+        .expect_err("the second request reads the visible environment");
+    assert_eq!(refusal.phase, "Plan", "{refusal:?}");
+    assert_eq!(
+        refusal.message, "expected direct unshadowed literal require",
+        "{refusal:?}"
+    );
+    assert_eq!(
+        plan::fixed_module::seal_bundle(shadowed, FIXED_MODULE_NAME, FIXED_MODULE_TEXT)
+            .err()
+            .map(|refusal| refusal.message),
+        Some("expected direct unshadowed literal require")
+    );
+}
+
+#[test]
+fn fixed_module_child_rejects_a_visible_environment_for_every_collect_spelling() {
+    let default_collect = "local t = {41}\ncollectgarbage()\nreturn t";
+    for module in [FIXED_MODULE_TEXT, FIXED_MODULE_NIL_TEXT, default_collect] {
+        plan::fixed_module::seal_bundle(FIXED_MODULE_ENTRY, FIXED_MODULE_NAME, module)
+            .unwrap_or_else(|refusal| panic!("approved positive no longer seals: {refusal:?}"));
+        let shadowed = module
+            .replace("local t = {41}", "local _ENV = {41}")
+            .replace("return t", "return _ENV");
+        let refusal = plan::fixed_module::seal_bundle(
+            FIXED_MODULE_ENTRY,
+            FIXED_MODULE_NAME,
+            &shadowed,
+        )
+        .expect_err("the module collection reads the visible environment");
+        assert_eq!(refusal.phase, "Plan", "{refusal:?}\n{shadowed}");
+        assert_eq!(
+            refusal.message, "expected direct unshadowed full collection",
+            "{refusal:?}\n{shadowed}"
+        );
+    }
+}
+
+#[test]
+fn fixed_module_entry_ignores_an_environment_outside_its_lexical_role() {
+    // A block request named `_ENV` expires with its block, before the second
+    // request and the collection.
+    let block_scoped = "do\n  local _ENV = require('pd_fixed_bundle_fixture')\n  _ENV[1] = 5\nend\ncollectgarbage('collect')\nlocal b = require('pd_fixed_bundle_fixture')\nreturn b[1]";
+    plan::fixed_module::validate_entry(block_scoped, FIXED_MODULE_NAME)
+        .expect("a block-scoped `_ENV` is out of view at the later calls");
+    // The second request is itself named `_ENV`; its own initializer and every
+    // earlier call precede the binding's visibility.
+    let own_initializer = "do\n  local a = require('pd_fixed_bundle_fixture')\n  a[1] = 5\nend\ncollectgarbage('collect')\nlocal _ENV = require('pd_fixed_bundle_fixture')\nreturn _ENV[1]";
+    plan::fixed_module::validate_entry(own_initializer, FIXED_MODULE_NAME)
+        .expect("an initializer is read before its binding becomes visible");
+}
+
+/// The shared environment predicate is the one proof every source plan and
+/// every seal re-derivation calls, including the fixed-module grammar that
+/// never builds a `Unit`. Exercise it directly on resolver metadata: the
+/// interval is half open, only the declaring function counts, and only the
+/// exact `_ENV` spelling blocks the builtin.
+#[test]
+fn implicit_environment_guard_uses_the_declaring_function_and_half_open_range() {
+    use resolve::{Binding, BindingKind};
+
+    fn binding(name: &[u8], function_id: u32, visible_from: u32, visible_to: u32) -> Binding {
+        Binding {
+            name: name.to_vec(),
+            span: ast::Span {
+                start: visible_from,
+                end: visible_from,
+            },
+            kind: BindingKind::Local,
+            scope_id: 0,
+            function_id,
+            visible_from,
+            visible_to,
+            const_binding: false,
+        }
+    }
+    fn resolution(bindings: Vec<Binding>) -> resolve::Resolution {
+        resolve::Resolution {
+            bindings,
+            labels: Vec::new(),
+            gotos: Vec::new(),
+            imports: Vec::new(),
+            uses: Vec::new(),
+            errors: Vec::new(),
+            limits: Vec::new(),
+        }
+    }
+    fn callee(start: u32) -> ast::Span {
+        ast::Span {
+            start,
+            end: start + 1,
+        }
+    }
+
+    // `visible_from` is included and `visible_to` is excluded.
+    let root = resolution(vec![binding(b"_ENV", 0, 10, 20)]);
+    assert!(plan::has_no_visible_env(&root, callee(9), 0));
+    assert!(!plan::has_no_visible_env(&root, callee(10), 0));
+    assert!(!plan::has_no_visible_env(&root, callee(19), 0));
+    assert!(plan::has_no_visible_env(&root, callee(20), 0));
+
+    // A declaration in another function is not this callee's environment; this
+    // is why the root-only proof must never be applied to a child callee.
+    let child = resolution(vec![binding(b"_ENV", 1, 10, 20)]);
+    assert!(plan::has_no_visible_env(&child, callee(15), 0));
+    assert!(!plan::has_no_visible_env(&child, callee(15), 1));
+
+    // Only the exact environment spelling blocks the builtin proof.
+    let other = resolution(vec![binding(b"env", 0, 10, 20)]);
+    assert!(plan::has_no_visible_env(&other, callee(15), 0));
+
+    let empty = resolution(Vec::new());
+    assert!(plan::has_no_visible_env(&empty, callee(0), 0));
+}
+
+/// The terminal length proof may detach a metatable with `setmetatable(t, nil)`.
+/// The detaching call is the same free builtin match, so a visible `_ENV`
+/// covering the attachment must also refuse the proof instead of assuming the
+/// detach happened.
+#[test]
+fn terminal_length_after_detach_rejects_a_visible_environment() {
+    let clean = "local t = {1, 2, 3}\nlocal mt = {}\nsetmetatable(t, mt)\nsetmetatable(t, nil)\nreturn #t";
+    assert!(
+        plan::seal_source(clean, &catalog()).is_ok(),
+        "approved detach positive no longer seals"
+    );
+    let shadowed = clean
+        .replace("local mt = {}", "local _ENV = {}")
+        .replace("setmetatable(t, mt)", "setmetatable(t, _ENV)");
+    assert_environment_refused(&shadowed);
+}
+
+// ---------------------------------------------------------------------------
+// The generic `rawget(a, b)` string read shares the same builtin proof.
+//
+// `number_read::check_rawget` admits a local initializer whose origin and
+// decision are `LocalInitializer` and `RawGetObject`, and its table facts say
+// nothing about which function the free `rawget` name reads. A visible lexical
+// `_ENV` at the callee removes that proof, so the ordinary plan refusal must
+// stay for this route too, in the planner and in the seal re-derivation.
+// ---------------------------------------------------------------------------
+
+const RAWGET_ENV_WITNESS: &str =
+    "local ownr = {}\nlocal kk = {}\nownr[kk] = 'left'\nlocal text = rawget(ownr, kk)\nreturn text";
+
+const RAWGET_ENV_SHAPE: &str = "a rawget string read requires the implicit root environment at the call";
+
+#[test]
+fn rawget_string_local_rejects_visible_environment() {
+    let plan = planned(RAWGET_ENV_WITNESS);
+    // The positive takes the RawGetObject string-read route; it is not a
+    // `rawlen` or another table read that happens to plan.
+    assert!(
+        plan.project_imports()
+            .expect("the positive projects its imports")
+            .iter()
+            .any(|import| import.name == "lua_internal::raw_get_object"),
+        "the positive must prove a rawget string read"
+    );
+    assert!(
+        plan::seal_source(RAWGET_ENV_WITNESS, &catalog()).is_ok(),
+        "approved rawget positive no longer seals"
+    );
+    // `ownr` and `_ENV` both spell four bytes, so this variant moves no span.
+    let shadowed = RAWGET_ENV_WITNESS.replace("ownr", "_ENV");
+    let error = seal_refusal(&shadowed);
+    assert_eq!(error.phase, Phase::Plan, "{error}\n{shadowed}");
+    let start = span_of(&shadowed, "rawget(");
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (start, start + "rawget".len() as u32),
+        "{error}\n{shadowed}"
+    );
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedCall {
+            shape: RAWGET_ENV_SHAPE
+        },
+        "{error}\n{shadowed}"
+    );
+}
+
+#[test]
+fn rawget_string_local_rederives_visible_environment_at_seal() {
+    // The two units differ only in the declared name: both spell four bytes,
+    // so every planned span and node kind still reconciles and only the seal's
+    // own environment proof can refuse the forged draft.
+    let changed = RAWGET_ENV_WITNESS.replace("ownr", "_ENV");
+    let clean_unit = analyzed(RAWGET_ENV_WITNESS);
+    let changed_unit = analyzed(&changed);
+    let catalog = catalog();
+    let draft = plan::plan(&clean_unit, &catalog, profile()).expect("clean draft");
+    plan::validate_plan(&clean_unit, &catalog, profile(), draft).expect("clean draft seals");
+    let draft = plan::plan(&clean_unit, &catalog, profile()).expect("clean draft again");
+    let forged = plan::retarget_terminal_decimal_draft(draft, &changed_unit);
+    let error = plan::validate_number_reads(&forged)
+        .expect_err("the seal re-derives the visible environment");
+    assert_eq!(error.phase, Phase::Validate, "{error}");
+    let start = span_of(&changed, "rawget(");
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (start, start + "rawget".len() as u32),
+        "{error}\n{changed}"
+    );
+    assert_eq!(
+        error.kind,
+        PlanErrorKind::UnsupportedCall {
+            shape: RAWGET_ENV_SHAPE
+        },
+        "{error}"
+    );
+}

@@ -21,6 +21,10 @@ pub(super) const NAMED_RECEIVER: &str = "a named number read requires a fresh ta
 pub(super) const NAMED_KEY: &str =
     "a named number read requires a UTF-8 field not starting with __";
 
+/// The generic `rawget` string read needs the implicit environment at the call.
+const RAWGET_ENVIRONMENT: &str =
+    "a rawget string read requires the implicit root environment at the call";
+
 pub(super) fn field(expr: &ast::Expr) -> Option<(&ast::Expr, &ast::Name)> {
     let ast::Expr::SuffixChain { base, steps, .. } = expr else {
         return None;
@@ -967,6 +971,7 @@ impl Proof<'_, '_> {
         if collection.is_some_and(|collect| {
             collect.origin != SiteOrigin::CallStatement
                 || collect.decision.op() != BuiltinOp::CollectGarbageCollect
+                || !super::uses_implicit_root_env(self.unit, collect.callee_span)
         }) {
             return false;
         }
@@ -983,10 +988,7 @@ impl Proof<'_, '_> {
             || site.origin != SiteOrigin::CallStatement
             || site.decision.op() != BuiltinOp::SetMetatable
             || !matches!(&site.callee, ExprPlan::GlobalName { name, .. } if name == "setmetatable")
-            || !self
-                .unit
-                .use_at(site.callee_span)
-                .is_some_and(|name| name.binding.is_none() && name.function_id == 0)
+            || !super::uses_implicit_root_env(self.unit, site.callee_span)
         {
             return false;
         }
@@ -1146,7 +1148,7 @@ impl Proof<'_, '_> {
                         || call.target.params.len() != 2
                         || !matches!(&site.callee, ExprPlan::GlobalName { name, span }
                             if name == "setmetatable" && *span == site.callee_span)
-                        || !self.resolves_to(site.callee_span, None)
+                        || !super::uses_implicit_root_env(self.unit, site.callee_span)
                     {
                         return false;
                     }
@@ -1256,7 +1258,24 @@ impl Proof<'_, '_> {
             (
                 *span,
                 match possibilities.classes {
-                    STRING => return Ok(Some(possibilities)),
+                    STRING => {
+                        // The free `rawget` name reads the environment lexically
+                        // visible at the callee, so a source `_ENV` covering it
+                        // removes the builtin proof. Other table facts keep their
+                        // own refusals above; only this admission is guarded, in
+                        // the planner and in the seal re-derivation.
+                        if !super::uses_implicit_root_env(self.unit, site.callee_span) {
+                            return Err(error(
+                                self.unit,
+                                self.phase,
+                                site.callee_span,
+                                PlanErrorKind::UnsupportedCall {
+                                    shape: RAWGET_ENVIRONMENT,
+                                },
+                            ));
+                        }
+                        return Ok(Some(possibilities));
+                    }
                     absent if absent & PRESENT == 0 => "this key is missing at the read",
                     NUMBER => "this key holds a number at the read",
                     OTHER => "this key holds a non-string, non-number at the read",
