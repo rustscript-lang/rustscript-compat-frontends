@@ -5922,22 +5922,24 @@ impl Lowerer<'_> {
             // The method's own `length` row reuses its already charged
             // one-row function capacity and the bootstrap `length` key String;
             // both `lastIndex` accessor functions publish no `length` row.
-            // The extra `lastIndex` String and the two accessor functions are
-            // the only new nodes: fourteen nodes and 160 cells per literal.
-            for text in ["test", "a", "", "source", "flags", "lastIndex"] {
+            // The extra `lastIndex` String, the `exec` String/method row and the
+            // two accessor functions are the only new nodes: sixteen nodes and
+            // 191 payload cells per literal, with the fifth prototype row
+            // moving the row charge inside the same prototype node.
+            for text in ["test", "a", "", "source", "flags", "lastIndex", "exec"] {
                 self.charge_node_request(
                     layout::STRING_HEADER_CELLS + text.encode_utf16().count() as i64,
                     literal.span,
                 )?;
             }
-            for capacity in [1, 0, 0, 0, 0] {
+            for capacity in [1, 0, 0, 0, 0, 1] {
                 self.charge_node_request(
                     layout::FUNCTION_CELLS + capacity * layout::OBJECT_CELLS_PER_PROPERTY,
                     literal.span,
                 )?;
             }
             self.charge_node_request(
-                layout::OBJECT_HEADER_CELLS + 4 * layout::OBJECT_CELLS_PER_PROPERTY,
+                layout::OBJECT_HEADER_CELLS + 5 * layout::OBJECT_CELLS_PER_PROPERTY,
                 literal.span,
             )?;
             // The instance header grew by the two private RegExp scalars, so
@@ -6008,9 +6010,9 @@ impl Lowerer<'_> {
         // The admitted `/a/g` literal is a real private KIND_REGEXP value whose
         // inherited prototype and private environment are built by one guest
         // value helper, exactly like the non-global literal. Charge every node
-        // that helper really allocates: six Strings, five zero/one-row
-        // functions, the four-row private prototype, the seven-cell instance
-        // and the four-entry environment (14 nodes / 166 cells per literal).
+        // that helper really allocates: seven Strings, six zero/one-row
+        // functions, the five-row private prototype, the seven-cell instance
+        // and the four-entry environment (16 nodes / 197 cells per literal).
         let helper = self
             .objects
             .ok_or_else(|| {
@@ -6023,20 +6025,20 @@ impl Lowerer<'_> {
         debug_assert_ne!(helper, 0, "global literal helper must be appended");
         let carrier = self.active_carrier(literal.span)?;
         let line = self.line(literal.span);
-        for text in ["test", "a", "g", "source", "flags", "lastIndex"] {
+        for text in ["test", "a", "g", "source", "flags", "lastIndex", "exec"] {
             self.charge_node_request(
                 layout::STRING_HEADER_CELLS + text.encode_utf16().count() as i64,
                 literal.span,
             )?;
         }
-        for capacity in [1, 0, 0, 0, 0] {
+        for capacity in [1, 0, 0, 0, 0, 1] {
             self.charge_node_request(
                 layout::FUNCTION_CELLS + capacity * layout::OBJECT_CELLS_PER_PROPERTY,
                 literal.span,
             )?;
         }
         self.charge_node_request(
-            layout::OBJECT_HEADER_CELLS + 4 * layout::OBJECT_CELLS_PER_PROPERTY,
+            layout::OBJECT_HEADER_CELLS + 5 * layout::OBJECT_CELLS_PER_PROPERTY,
             literal.span,
         )?;
         self.charge_node_request(layout::REGEXP_HEADER_CELLS, literal.span)?;
@@ -10483,5 +10485,120 @@ mod bootstrap_page_budget_tests {
             65536,
             "four-URI family edge lands exactly on the 65536 budget"
         );
+    }
+
+    // Whole-source witness for the admitted `/a/` and `/a/g` exec literals.
+    // Raw measurements only: the per-literal payload formula is not used to
+    // synthesize any total, admission/refusal comes from the real lowerer, and
+    // the same-template N/N+1 pair is lowered twice for the boundary claim.
+    #[test]
+    fn exec_literal_whole_source_budget_witness() {
+        let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
+        let context = SourceFrontendContext {
+            source_id: 0,
+            original_path: None,
+            phase: vm::ParsePhase::Standalone,
+            host_api_catalog: Some(&catalog),
+            imports: &[],
+        };
+        let witness = |source: &str| -> (u64, bool) {
+            let (script, base) = super::super::parser::parse_script(source, 0)
+                .expect("exec budget witness source must parse");
+            let _ = lower_witness(&script, source, 0, base, &context);
+            super::realm_budget_witness()
+        };
+        let sources = [
+            ("nong", "var r=/a/;r.exec(\"a\");".to_owned()),
+            ("global", "var r=/a/g;r.exec(\"a\");".to_owned()),
+            (
+                "both",
+                "var r=/a/;r.exec(\"a\");var g=/a/g;g.exec(\"a\");".to_owned(),
+            ),
+            (
+                "max-prefix-plus-exec",
+                format!(
+                    "var o={{}};var a=[{}];var r=/a/;r.exec(\"a\");",
+                    std::iter::repeat_n("o", 7400).collect::<Vec<_>>().join(",")
+                ),
+            ),
+        ];
+        for (name, source) in &sources {
+            let (cells, refused) = witness(source);
+            eprintln!(
+                "EXEC_BUDGET name={name} bytes={} cells={cells} refused={refused}",
+                source.len()
+            );
+            assert!(!refused, "exec budget witness source must be admitted: {name}");
+            assert!(cells > 0 && cells <= 65536, "{name}: witness cells {cells}");
+        }
+        // Same-template adjacent admission edge: Array elements are tagged
+        // entries, so the whole-source total steps by a measured constant.
+        // Binary-search the largest admitted element count using real
+        // lowerings; both sides of the adjacency are measured, never derived.
+        let template = |n: usize| {
+            format!(
+                "var o={{}};var a=[{}];var r=/a/;r.exec(\"a\");",
+                std::iter::repeat_n("o", n).collect::<Vec<_>>().join(",")
+            )
+        };
+        let (step_cells, step_refused) = witness(&template(7000));
+        let (next_cells, next_refused) = witness(&template(7001));
+        assert!(!step_refused && !next_refused, "element-step probes must be admitted");
+        let step = next_cells - step_cells;
+        eprintln!("EXEC_BUDGET_STEP n0=7000 cells={step_cells} n1=7001 cells={next_cells} step={step}");
+        assert!(step > 0, "element step must be positive");
+        let mut low = 7000usize;
+        let mut high = 8000usize;
+        while low + 1 < high {
+            let mid = (low + high) / 2;
+            let (_cells, refused) = witness(&template(mid));
+            if refused {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        let admit_n = low;
+        let (admit_cells, admit_refused) = witness(&template(admit_n));
+        eprintln!("EXEC_BUDGET_EDGE n={admit_n} cells={admit_cells} refused={admit_refused}");
+        assert!(!admit_refused, "N must be admitted: n={admit_n} cells={admit_cells}");
+        assert!(admit_cells <= 65536, "admitted N must fit the ceiling: {admit_cells}");
+        assert!(
+            admit_cells + step as u64 > 65536,
+            "N must be maximal: cells={admit_cells} step={step}"
+        );
+        let (refuse_cells, refuse_refused) = witness(&template(admit_n + 1));
+        eprintln!(
+            "EXEC_BUDGET_EDGE n={} cells={refuse_cells} refused={refuse_refused}",
+            admit_n + 1
+        );
+        assert!(refuse_refused, "N+1 must be refused by the real lowerer");
+        assert!(
+            refuse_cells > 65536,
+            "refusal attempted total must exceed the ceiling: {refuse_cells}"
+        );
+        // Real directory page: 64-node page term is charged by the actual
+        // lowering. The scan only widens a source by object literals; a
+        // >=451-cell single step can only be a page reservation.
+        let mut previous: Option<u64> = None;
+        let mut page_step = None;
+        for k in 0..64 {
+            let mut source = String::from("var r=/a/;r.exec(\"a\");");
+            for i in 0..k {
+                source.push_str(&format!("var p{i}={{}};"));
+            }
+            let (cells, refused) = witness(&source);
+            assert!(!refused, "page scan source must be admitted: k={k}");
+            if let Some(before) = previous {
+                let step = i128::from(cells) - i128::from(before);
+                if step >= 451 {
+                    page_step = Some((k, step, cells));
+                }
+            }
+            previous = Some(cells);
+        }
+        let (k, step, cells) = page_step.expect("a real 64-node directory page must be charged");
+        eprintln!("EXEC_BUDGET_PAGE k={k} step={step} cells={cells}");
+        assert!(step >= 451, "page step {step}");
     }
 }

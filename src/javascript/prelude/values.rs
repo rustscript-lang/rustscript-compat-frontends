@@ -811,25 +811,29 @@ pub(crate) fn append_dispatch(
         tail,
         line,
     )];
-    // Admitted `/a/.test`: the function found by ordinary Get on the object
-    // the one admitted `/a/` literal published. The adapter receives that
-    // object as receiver, the real argument container, and the already
-    // captured boxed function. Argument evaluation may overwrite or extend
-    // the receiver's own rows, so the adapter authenticates the callee it was
-    // actually given instead of re-reading those mutable rows. Only the
-    // one-String-argument shape with that method's own private brand is
-    // admitted. This adds an argument only to the private adapter; the
-    // public four-argument dispatch shape is unchanged.
+    // Admitted `/a/.test` and `/a/.exec` plus the branded metadata and
+    // `lastIndex` accessors: the function found by ordinary Get on the object
+    // the one admitted literal published. The adapter receives that object as
+    // receiver, the real argument container, and the already captured boxed
+    // function. Argument evaluation may overwrite or extend the receiver's
+    // own rows, so the adapter authenticates the callee it was actually given
+    // instead of re-reading those mutable rows. Only the one-String-argument
+    // shape with that method's own private brand is admitted. This adds an
+    // argument only to the private adapter; the public four-argument dispatch
+    // shape is unchanged.
     tail = vec![branch(
         or(
             eq(var(code), int(super::intrinsics::REGEXP_TEST_CODE)),
             or(
-                eq(var(code), int(super::intrinsics::REGEXP_SOURCE_GET_CODE)),
+                eq(var(code), int(super::intrinsics::REGEXP_EXEC_CODE)),
                 or(
-                    eq(var(code), int(super::intrinsics::REGEXP_FLAGS_GET_CODE)),
-                    eq(
-                        var(code),
-                        int(super::intrinsics::REGEXP_LASTINDEX_GET_CODE),
+                    eq(var(code), int(super::intrinsics::REGEXP_SOURCE_GET_CODE)),
+                    or(
+                        eq(var(code), int(super::intrinsics::REGEXP_FLAGS_GET_CODE)),
+                        eq(
+                            var(code),
+                            int(super::intrinsics::REGEXP_LASTINDEX_GET_CODE),
+                        ),
                     ),
                 ),
             ),

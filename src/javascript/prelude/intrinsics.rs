@@ -122,7 +122,14 @@ pub(crate) const REGEXP_FLAGS_GET_CODE: i64 = REGEXP_SOURCE_GET_CODE + 1;
 /// global literal publishes; `/a/` keeps no such accessor.
 pub(crate) const REGEXP_LASTINDEX_GET_CODE: i64 = REGEXP_FLAGS_GET_CODE + 1;
 pub(crate) const REGEXP_LASTINDEX_SET_CODE: i64 = REGEXP_LASTINDEX_GET_CODE + 1;
+/// Inherited `RegExp.prototype.exec` on the admitted `/a/` and `/a/g` values.
+/// Code 365 follows the existing setter and stays below the private-code
+/// ceiling; it is reachable only through the function node the literal
+/// publishes, so a copied or foreign callee keeps the managed TypeError.
+pub(crate) const REGEXP_EXEC_CODE: i64 = REGEXP_LASTINDEX_SET_CODE + 1;
 const _: () = assert!(REGEXP_LASTINDEX_SET_CODE < 512);
+const _: () = assert!(REGEXP_EXEC_CODE < 512);
+const _: () = assert!(REGEXP_EXEC_CODE > SOURCE_FUNCTION_CODE_LIMIT);
 const _: () = assert!(ERROR_MESSAGE_GET_CODE > SOURCE_FUNCTION_CODE_LIMIT);
 /// The one admitted public `RegExp.prototype.test`-shaped adapter for the
 /// admitted `/a/` literal. Code 274 follows `Date.prototype.getTime` and, like

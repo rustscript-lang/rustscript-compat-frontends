@@ -786,21 +786,21 @@ pub(crate) fn append(ir: &mut FrontendIr, p: &Pattern) -> Result<u16, ParseError
     Ok(matcher)
 }
 
-/// The public `/a/.test` slice: one completed-IR matcher, one private value
-/// helper for the admitted literal, and one dispatch adapter.
+/// The public `/a/.test` and `/a/.exec` slice: one completed-IR matcher, one
+/// private value helper per admitted literal, and one dispatch adapter.
 ///
 /// The literal value is a Kind-RegExp object with no own row. Its private
-/// prototype carries the real `test` data row next to the branded source/flags
-/// accessors, so the unchanged ordinary Get finds the real function node
-/// through the prototype chain and the unchanged guest call machinery dispatches
-/// it, exactly like the inherited `Date.prototype.valueOf` row. The method
-/// function keeps its own non-enumerable `length` row so `r.test.length` is the
-/// admitted arity. No intrinsic object is installed: every admitted literal
-/// allocates its own method, prototype and key in the caller's root frame, like
-/// the admitted `new Date(0)`. The returned index is the kernel
-/// `append_matcher` actually appended, and the caller records it so the gated
-/// `String.prototype.search` row calls that exact function instead of
-/// recomputing it from `test_index`.
+/// prototype carries the real `test` and `exec` data rows next to the branded
+/// source/flags accessors, so the unchanged ordinary Get finds the real
+/// function node through the prototype chain and the unchanged guest call
+/// machinery dispatches it, exactly like the inherited `Date.prototype.valueOf`
+/// row. Each method function keeps its own non-enumerable `length` row so
+/// `r.test.length`/`r.exec.length` are the admitted arity. No intrinsic object
+/// is installed: every admitted literal allocates its own methods, prototype
+/// and keys in the caller's root frame, like the admitted `new Date(0)`. The
+/// returned index is the kernel `append_matcher` actually appended, and the
+/// caller records it so the gated `String.prototype.search` row calls that
+/// exact function instead of recomputing it from `test_index`.
 pub(crate) fn append_test_support(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -809,6 +809,7 @@ pub(crate) fn append_test_support(
     stmts: &mut Vec<S>,
     value_index: u16,
     test_index: u16,
+    h: obj::ObjectHelpers,
 ) -> Result<u16, ParseError> {
     let to_units = lower.utf16_units_helper().ok_or_else(|| {
         lower.error(
@@ -842,12 +843,14 @@ pub(crate) fn append_test_support(
         test_index,
         matcher,
         to_units,
+        h,
     )?;
     append_test_value(lower, ir, carrier_schema, span, stmts, value_index)?;
     Ok(matcher)
 }
 
-/// Test and branded metadata adapters for the admitted non-global /a/ value.
+/// Test, exec and branded metadata adapters for the admitted non-global /a/
+/// value.
 ///
 /// The function is found by the unchanged ordinary Get on the object the one
 /// admitted `/a/` literal returned, so no member name is special-cased in the
@@ -855,19 +858,21 @@ pub(crate) fn append_test_support(
 /// captured, because evaluating the argument may add or overwrite the
 /// receiver's own rows; it never re-reads a row to rediscover the method.
 /// Only the admitted shape succeeds: exactly one actual argument whose value
-/// is a String, and a callee that is the function node carrying code 274 on
-/// the function prototype chain. The String's UTF-16 units come from the
-/// existing managed bridge and the real guest kernel decides the match.
+/// is a String, and a callee that is the function node carrying one of the
+/// admitted codes on the function prototype chain. The String's UTF-16 units
+/// come from the existing managed bridge and the real guest kernel decides the
+/// match: `test` publishes the Boolean completion, `exec` publishes the real
+/// Array result through the same adapter.
 /// The code and the method value alone are copyable, so that captured
 /// function must additionally carry a private environment pair naming the
 /// owner: entry zero of the checked three-entry environment holds the Object
-/// whose identity must equal the test receiver. Entries one and two retain
+/// whose identity must equal the receiver. Entries one and two retain
 /// the immutable metadata Strings for the getter paths. A copied
 /// method therefore keeps the managed TypeError on a plain receiver.
-/// Status 1 is true, status 0 is false, and the resource or domain statuses
-/// 2..4 raise the managed TypeError: they are never reported as a non-match.
-/// Everything else -- a borrowed function, an ordinary object receiver, any
-/// other arity, or a foreign callee -- keeps that same TypeError.
+/// Status 1 is the match, status 0 the non-match, and the resource or domain
+/// statuses 2..4 raise the managed TypeError: they are never reported as a
+/// non-match. Everything else -- a borrowed function, an ordinary object
+/// receiver, any other arity, or a foreign callee -- keeps that same TypeError.
 fn append_test_adapter(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -877,6 +882,7 @@ fn append_test_adapter(
     index: u16,
     matcher: u16,
     to_units: u16,
+    objects: obj::ObjectHelpers,
 ) -> Result<(), ParseError> {
     let c = lower.slot(span)?;
     let code = lower.slot(span)?;
@@ -920,16 +926,22 @@ fn append_test_adapter(
             obj::or(
                 obj::eq(
                     obj::var(code),
-                    obj::int(super::intrinsics::REGEXP_SOURCE_GET_CODE),
+                    obj::int(super::intrinsics::REGEXP_EXEC_CODE),
                 ),
                 obj::or(
                     obj::eq(
                         obj::var(code),
-                        obj::int(super::intrinsics::REGEXP_FLAGS_GET_CODE),
+                        obj::int(super::intrinsics::REGEXP_SOURCE_GET_CODE),
                     ),
-                    obj::eq(
-                        obj::var(code),
-                        obj::int(super::intrinsics::REGEXP_LASTINDEX_GET_CODE),
+                    obj::or(
+                        obj::eq(
+                            obj::var(code),
+                            obj::int(super::intrinsics::REGEXP_FLAGS_GET_CODE),
+                        ),
+                        obj::eq(
+                            obj::var(code),
+                            obj::int(super::intrinsics::REGEXP_LASTINDEX_GET_CODE),
+                        ),
                     ),
                 ),
             ),
@@ -962,6 +974,16 @@ fn append_test_adapter(
     let receiver_base = e.integer()?;
     let global = e.integer()?;
     let mut stored = vec![obj::assign(function_base, e.base(obj::var(callee)), l)];
+    let test_match = vec![obj::assign(
+        out,
+        value::result_ok(value::completion_return(value::boolean(E::Bool(true))), sp),
+        l,
+    )];
+    let test_miss = vec![obj::assign(
+        out,
+        value::result_ok(value::completion_return(value::boolean(E::Bool(false))), sp),
+        l,
+    )];
     let matched = argument_arm(
         &mut e,
         frame,
@@ -977,6 +999,8 @@ fn append_test_adapter(
         &fail,
         obj::int(0),
         None,
+        test_match.clone(),
+        test_miss.clone(),
     )?;
     // The global arm reads the receiver's private int32 state before the
     // bridge allocates, clamps it to zero from below, and lets the kernel's
@@ -1023,6 +1047,58 @@ fn append_test_adapter(
         &fail,
         obj::var(global_start),
         Some((receiver, layout::REGEXP_LASTINDEX_OFFSET)),
+        test_match,
+        test_miss,
+    )?);
+    // Exec shares the same adapter, matcher, one-actual evaluation, owner/env
+    // authentication and fail vector. Its outcome statements publish the real
+    // Array (or `null`); the global variant derives its own start from the
+    // shared private cell but performs the state write inside the builders,
+    // after the complete result exists.
+    let exec_nong_match = append_exec_success(
+        &mut e, frame, c, receiver, string, units, kernel, objects, false, out, sp,
+    )?;
+    let exec_nong_miss = append_exec_miss(&mut e, receiver, false, out, sp)?;
+    let exec_nong = argument_arm(
+        &mut e,
+        frame,
+        args,
+        count,
+        string,
+        out,
+        units,
+        kernel,
+        matcher,
+        to_units,
+        sp,
+        &fail,
+        obj::int(0),
+        None,
+        exec_nong_match,
+        exec_nong_miss,
+    )?;
+    let exec_global_match = append_exec_success(
+        &mut e, frame, c, receiver, string, units, kernel, objects, true, out, sp,
+    )?;
+    let exec_global_miss = append_exec_miss(&mut e, receiver, true, out, sp)?;
+    let mut exec_global = matched_global[..3].to_vec();
+    exec_global.extend(argument_arm(
+        &mut e,
+        frame,
+        args,
+        count,
+        string,
+        out,
+        units,
+        kernel,
+        matcher,
+        to_units,
+        sp,
+        &fail,
+        obj::var(global_start),
+        None,
+        exec_global_match,
+        exec_global_miss,
     )?);
     // The function node's own private environment pair names the single
     // KIND_ENVIRONMENT record the literal's value helper published, and that
@@ -1174,24 +1250,32 @@ fn append_test_adapter(
         ),
         global_test,
         vec![obj::branch(
-            obj::or(
-                obj::eq(
-                    obj::var(code),
-                    obj::int(super::intrinsics::REGEXP_SOURCE_GET_CODE),
-                ),
-                obj::eq(
-                    obj::var(code),
-                    obj::int(super::intrinsics::REGEXP_FLAGS_GET_CODE),
-                ),
+            obj::eq(
+                obj::var(code),
+                obj::int(super::intrinsics::REGEXP_EXEC_CODE),
             ),
-            metadata.clone(),
+            exec_global,
             vec![obj::branch(
-                obj::eq(
-                    obj::var(code),
-                    obj::int(super::intrinsics::REGEXP_LASTINDEX_GET_CODE),
+                obj::or(
+                    obj::eq(
+                        obj::var(code),
+                        obj::int(super::intrinsics::REGEXP_SOURCE_GET_CODE),
+                    ),
+                    obj::eq(
+                        obj::var(code),
+                        obj::int(super::intrinsics::REGEXP_FLAGS_GET_CODE),
+                    ),
                 ),
-                getter,
-                fail.clone(),
+                metadata.clone(),
+                vec![obj::branch(
+                    obj::eq(
+                        obj::var(code),
+                        obj::int(super::intrinsics::REGEXP_LASTINDEX_GET_CODE),
+                    ),
+                    getter,
+                    fail.clone(),
+                    l,
+                )],
                 l,
             )],
             l,
@@ -1243,10 +1327,18 @@ fn append_test_adapter(
         vec![obj::branch(
             obj::eq(
                 obj::var(code),
-                obj::int(super::intrinsics::REGEXP_LASTINDEX_GET_CODE),
+                obj::int(super::intrinsics::REGEXP_EXEC_CODE),
             ),
-            nong_getter,
-            metadata.clone(),
+            exec_nong,
+            vec![obj::branch(
+                obj::eq(
+                    obj::var(code),
+                    obj::int(super::intrinsics::REGEXP_LASTINDEX_GET_CODE),
+                ),
+                nong_getter,
+                metadata.clone(),
+                l,
+            )],
             l,
         )],
         l,
@@ -1399,15 +1491,17 @@ fn argument_arm(
     args: u16,
     count: u16,
     string: u16,
-    out: u16,
+    _out: u16,
     units: u16,
     kernel: u16,
     matcher: u16,
     to_units: u16,
-    sp: vm::Span,
+    _sp: vm::Span,
     fail: &[S],
     start: E,
     writeback: Option<(u16, i64)>,
+    mut on_match: Vec<S>,
+    mut on_miss: Vec<S>,
 ) -> Result<Vec<S>, ParseError> {
     let l = e.line;
     let c = e.carrier;
@@ -1442,35 +1536,31 @@ fn argument_arm(
     });
     // Status 1 is the match and status 0 the non-match. Both are the kernel's
     // own typed result; the quota and bad-input statuses 2..4 keep the managed
-    // TypeError and are never collapsed into `false`.
-    let mut on_match = Vec::new();
-    let mut on_miss = Vec::new();
+    // TypeError and are never collapsed into `false`. The caller supplies the
+    // outcome statements: `test` keeps its Boolean completion, while `exec`
+    // publishes the real Array (or `null`) here.
     if let Some((receiver, offset)) = writeback {
         // The UTF-16 bridge and the kernel may have moved the heap, so the
         // physical base is re-derived from the rooted receiver handle at the
         // moment of the state write; it is never cached across the match.
         let base = e.integer()?;
-        on_match.push(obj::assign(base, e.base(obj::var(receiver)), l));
-        on_match.push(e.write(
-            obj::add(obj::var(base), obj::int(offset)),
-            obj::num(obj::field(obj::var(kernel), "end")),
-        )?);
-        on_miss.push(obj::assign(base, e.base(obj::var(receiver)), l));
-        on_miss.push(e.write(
-            obj::add(obj::var(base), obj::int(offset)),
-            E::Float(0.0),
-        )?);
+        on_match.insert(0, obj::assign(base, e.base(obj::var(receiver)), l));
+        on_match.insert(
+            1,
+            e.write(
+                obj::add(obj::var(base), obj::int(offset)),
+                obj::num(obj::field(obj::var(kernel), "end")),
+            )?,
+        );
+        on_miss.insert(0, obj::assign(base, e.base(obj::var(receiver)), l));
+        on_miss.insert(
+            1,
+            e.write(
+                obj::add(obj::var(base), obj::int(offset)),
+                E::Float(0.0),
+            )?,
+        );
     }
-    on_match.push(obj::assign(
-        out,
-        value::result_ok(value::completion_return(value::boolean(E::Bool(true))), sp),
-        l,
-    ));
-    on_miss.push(obj::assign(
-        out,
-        value::result_ok(value::completion_return(value::boolean(E::Bool(false))), sp),
-        l,
-    ));
     evaluate.push(obj::branch(
         obj::eq(
             obj::num(obj::field(obj::var(kernel), "status")),
@@ -1512,17 +1602,323 @@ fn argument_arm(
     ])
 }
 
+/// Build the successful `exec` result: one real tagged Array rooted at adapter
+/// entry 4, the matched UTF-16 substring published through the existing
+/// managed bridge into entry 5, then the two own data rows in `index`, `input`
+/// order. Every cross-allocation base is re-derived from its rooted box: the
+/// element String may collect and move, so the Array base used by `array_put`
+/// is taken from the answer box only after the publisher returns. The global
+/// state write happens last, after both defines succeeded.
+#[allow(clippy::too_many_arguments)]
+fn append_exec_success(
+    e: &mut obj::Emit<'_, '_>,
+    frame: u16,
+    c: u16,
+    receiver: u16,
+    string: u16,
+    units: u16,
+    kernel: u16,
+    objects: obj::ObjectHelpers,
+    global_write: bool,
+    out: u16,
+    sp: vm::Span,
+) -> Result<Vec<S>, ParseError> {
+    let l = e.line;
+    let heap = e.lower.heap_ref(e.span)?.helpers;
+    let array_proto = e.lower.intrinsics.expect("intrinsics").array_proto;
+    let decode = e.lower.helper_decode.ok_or_else(|| {
+        e.lower
+            .error(e.span, "RegExp exec requires the installed exact decoder")
+    })?;
+    let publish = e.lower.utf16_publish_helper().ok_or_else(|| {
+        e.lower
+            .error(e.span, "RegExp exec requires the installed UTF-16 bridge")
+    })?;
+    let answer = e.boxed()?;
+    let alloc = e.temp(
+        value::allocation_schema(),
+        value::allocation(obj::int(0), obj::int(0), obj::int(0)),
+    )?;
+    let base = e.integer()?;
+    let proto = e.boxed()?;
+    let from = e.temp(T::Number, E::Float(0.0))?;
+    let to = e.temp(T::Number, E::Float(0.0))?;
+    let begin = e.integer()?;
+    let end = e.integer()?;
+    let cursor = e.integer()?;
+    let chars = e.lower.slot(e.span)?;
+    let element = e.boxed()?;
+    let sink = e.temp(T::Null, E::Null)?;
+    let desc = e.temp(obj::descriptor_schema(), obj::empty_descriptor())?;
+    let bools = obj::result_schema(T::Bool);
+    let defres = e.temp(
+        bools.clone(),
+        obj::result(bools.clone(), true, E::Bool(true), sp),
+    )?;
+    let okb = e.boolean()?;
+    let errb = e.boxed()?;
+    let rb = e.integer()?;
+    let mut body = vec![
+        // The pending Array node is filled inside the allocation-free group:
+        // `array_proto` is a permanent rooted prototype read and the header
+        // writes allocate or collect nothing. Exactly 13 payload cells hold
+        // one tagged entry (`present` encoded as `1 + 1`).
+        obj::assign(
+            alloc,
+            obj::call(
+                heap.node_begin,
+                vec![
+                    obj::var(c),
+                    obj::int(
+                        layout::ARRAY_HEADER_CELLS + layout::ARRAY_TAGGED_CELLS_PER_ENTRY,
+                    ),
+                    obj::int(layout::KIND_TAGGED_ARRAY),
+                ],
+            ),
+            l,
+        ),
+        obj::assign(base, obj::field(obj::var(alloc), "base"), l),
+        obj::assign(proto, obj::call(array_proto, vec![obj::var(c)]), l),
+    ];
+    for (cell, payload) in [
+        (2, obj::int(1)),
+        (3, obj::num(obj::field(obj::var(proto), "ref_slot"))),
+        (4, obj::num(obj::field(obj::var(proto), "generation"))),
+        (layout::ARRAY_PRESENT_OFFSET, obj::int(2)),
+    ] {
+        body.push(e.write(obj::add(obj::var(base), obj::int(cell)), payload)?);
+    }
+    body.push(obj::assign(cursor, obj::int(0), l));
+    body.push(S::While {
+        condition: obj::lt(
+            obj::var(cursor),
+            obj::int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY),
+        ),
+        body: vec![
+            e.write(
+                obj::add(
+                    obj::var(base),
+                    obj::add(obj::int(layout::ARRAY_HEADER_CELLS), obj::var(cursor)),
+                ),
+                obj::int(0),
+            )?,
+            obj::assign(cursor, obj::add(obj::var(cursor), obj::int(1)), l),
+        ],
+        line: l,
+    });
+    body.extend([
+        obj::assign(
+            answer,
+            obj::call(
+                heap.node_publish,
+                vec![
+                    obj::var(c),
+                    obj::field(obj::var(alloc), "slot"),
+                    obj::field(obj::var(alloc), "generation"),
+                    obj::var(base),
+                    obj::var(frame),
+                    obj::int(4),
+                ],
+            ),
+            l,
+        ),
+        // The UTF-16 interval comes from the matcher's own kernel record. The
+        // raw end/start cells are exact decodes, never public Numbers.
+        obj::assign(
+            from,
+            obj::num(obj::field(obj::var(kernel), "start")),
+            l,
+        ),
+        obj::assign(to, obj::num(obj::field(obj::var(kernel), "end")), l),
+        obj::assign(begin, obj::call(decode, vec![obj::var(from)]), l),
+        obj::assign(end, obj::call(decode, vec![obj::var(to)]), l),
+        S::Let {
+            index: chars,
+            declared_schema: Some(T::Array(Box::new(T::Int))),
+            expr: obj::call(B::ArrayNew.call_index(), vec![]),
+            line: l,
+        },
+        obj::assign(cursor, obj::var(begin), l),
+        S::While {
+            condition: obj::lt(obj::var(cursor), obj::var(end)),
+            body: vec![
+                obj::assign(
+                    chars,
+                    obj::call(
+                        B::ArrayPush.call_index(),
+                        vec![
+                            E::MoveVar(chars),
+                            obj::call(
+                                B::Get.call_index(),
+                                vec![
+                                    E::Borrow(Box::new(obj::var(units))),
+                                    obj::var(cursor),
+                                ],
+                            ),
+                        ],
+                    ),
+                    l,
+                ),
+                obj::assign(cursor, obj::add(obj::var(cursor), obj::int(1)), l),
+            ],
+            line: l,
+        },
+        // The publisher roots the String at entry 5 and may collect/move. The
+        // element box is the only live handle on the substring.
+        obj::assign(
+            element,
+            obj::call(
+                publish,
+                vec![
+                    obj::var(c),
+                    E::MoveVar(chars),
+                    obj::var(frame),
+                    obj::int(5),
+                ],
+            ),
+            l,
+        ),
+        // Fresh Array base from the rooted answer AFTER the element
+        // publisher. No allocating call sits between this and `array_put`.
+        obj::assign(base, e.base(obj::var(answer)), l),
+        obj::assign(
+            sink,
+            obj::call(
+                heap.array_put,
+                vec![
+                    obj::var(c),
+                    obj::var(base),
+                    obj::int(0),
+                    obj::var(element),
+                    obj::field(obj::var(answer), "ref_slot"),
+                    obj::field(obj::var(answer), "generation"),
+                ],
+            ),
+            l,
+        ),
+    ]);
+    // `index` is defined before `input`; the key String may collect, but the
+    // result Array is rooted at entry 4 and the element is in its payload.
+    let index_key = super::intrinsics::string(e, "index", frame, 5, &mut body)?;
+    body.push(obj::assign(
+        desc,
+        obj::data_descriptor(
+            value::number(obj::num(obj::field(obj::var(kernel), "start"))),
+            E::Bool(true),
+            E::Bool(true),
+            E::Bool(true),
+        ),
+        l,
+    ));
+    body.push(obj::assign(
+        defres,
+        obj::call(
+            objects.define,
+            vec![
+                obj::var(c),
+                obj::var(answer),
+                obj::var(index_key),
+                obj::var(desc),
+                E::Bool(true),
+            ],
+        ),
+        l,
+    ));
+    let mut input_body = Vec::new();
+    let input_key = super::intrinsics::string(e, "input", frame, 5, &mut input_body)?;
+    input_body.push(obj::assign(
+        desc,
+        obj::data_descriptor(
+            obj::var(string),
+            E::Bool(true),
+            E::Bool(true),
+            E::Bool(true),
+        ),
+        l,
+    ));
+    input_body.push(obj::assign(
+        defres,
+        obj::call(
+            objects.define,
+            vec![
+                obj::var(c),
+                obj::var(answer),
+                obj::var(input_key),
+                obj::var(desc),
+                E::Bool(true),
+            ],
+        ),
+        l,
+    ));
+    let mut success = Vec::new();
+    if global_write {
+        // Both defines succeeded; re-derive the receiver base after all of
+        // their allocation points before writing the UTF-16 end.
+        success.push(obj::assign(rb, e.base(obj::var(receiver)), l));
+        success.push(e.write(
+            obj::add(obj::var(rb), obj::int(layout::REGEXP_LASTINDEX_OFFSET)),
+            obj::num(obj::field(obj::var(kernel), "end")),
+        )?);
+    }
+    success.push(obj::assign(
+        out,
+        value::result_ok(value::completion_return(obj::var(answer)), sp),
+        l,
+    ));
+    let fail_out = vec![obj::assign(out, value::result_err(obj::var(errb), sp), l)];
+    input_body.push(obj::matched(
+        e,
+        defres,
+        bools.clone(),
+        okb,
+        errb,
+        success,
+        fail_out.clone(),
+    )?);
+    body.push(obj::matched(e, defres, bools, okb, errb, input_body, fail_out)?);
+    Ok(body)
+}
+
+/// Build the ordinary-miss completion: `null`, with the global private cell
+/// reset to zero only on the global variant. The receiver base is re-derived
+/// from its root at the write, and no other allocation happens on this path.
+fn append_exec_miss(
+    e: &mut obj::Emit<'_, '_>,
+    receiver: u16,
+    global_write: bool,
+    out: u16,
+    sp: vm::Span,
+) -> Result<Vec<S>, ParseError> {
+    let l = e.line;
+    let mut body = Vec::new();
+    if global_write {
+        let rb = e.integer()?;
+        body.push(obj::assign(rb, e.base(obj::var(receiver)), l));
+        body.push(e.write(
+            obj::add(obj::var(rb), obj::int(layout::REGEXP_LASTINDEX_OFFSET)),
+            E::Float(0.0),
+        )?);
+    }
+    body.push(obj::assign(
+        out,
+        value::result_ok(value::completion_return(value::null()), sp),
+        l,
+    ));
+    Ok(body)
+}
+
 /// Publish the admitted non-global /a/ value with inherited members.
 ///
 /// Its private prototype carries the public `lastIndex` accessor pair, the
-/// getter-only source/flags rows and the one `test` data row, so the instance
-/// itself owns nothing. The shared setter adapter (code 364) converts the
-/// actual and writes the instance's private int32 state; the shared test
-/// adapter answers code 363 with that same private cell. `test` never reads or
-/// writes it, so a non-global search always starts at zero. The managed
-/// environment stores the owner plus real source/flags Strings; all five
-/// functions retain it through ordinary collector-visible edges. This remains
-/// the closed /a/ domain, not a general RegExp constructor or shared realm.
+/// getter-only source/flags rows and the two `test` and `exec` data rows, so
+/// the instance itself owns nothing. The shared setter adapter (code 364)
+/// converts the actual and writes the instance's private int32 state; the
+/// shared adapter answers code 363 with that same private cell and codes 274/
+/// 365 with the shared matcher. `test`/`exec` never read or write it, so a
+/// non-global search always starts at zero. The managed environment stores the
+/// owner plus real source/flags Strings; all six functions retain it through
+/// ordinary collector-visible edges. This remains the closed /a/ domain, not
+/// a general RegExp constructor or shared realm.
 fn append_test_value(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -1539,6 +1935,7 @@ fn append_test_value(
     let object_proto = obj::call(intrinsic.root, vec![obj::var(c), obj::int(0)]);
     let function_proto = obj::call(intrinsic.root, vec![obj::var(c), obj::int(1)]);
     let method = e.boxed()?;
+    let exec_method = e.boxed()?;
     let object = e.boxed()?;
     let prototype = e.boxed()?;
     let source_getter = e.boxed()?;
@@ -1615,7 +2012,7 @@ fn append_test_value(
             0,
             13,
         ),
-        (prototype, layout::KIND_OBJECT, object_proto, 4, 0, 0, 6),
+        (prototype, layout::KIND_OBJECT, object_proto, 5, 0, 0, 6),
     ] {
         body.push(obj::assign(
             slot,
@@ -1681,8 +2078,9 @@ fn append_test_value(
         l,
     ));
     // The admitted method owns only its standard own `length` data row;
-    // the one `test` row lives on the private prototype and is published after
-    // the accessor rows so the prototype ends with four rows.
+    // the `test` and `exec` rows live on the private prototype and are
+    // published after the accessor rows so the prototype ends with
+    // five rows.
     super::intrinsics::trusted_data(
         &mut e,
         obj::var(method),
@@ -1698,6 +2096,48 @@ fn append_test_value(
         3,
         obj::var(test),
         obj::var(method),
+        (true, true, true),
+        &mut body,
+    )?;
+    // The `test` key/method are now reachable through prototype row 3, so
+    // entries 0 and 1 can be reused for the `exec` key and method. The Rust
+    // `method` box stays a distinct local and is still linked to the same
+    // environment by the final loop; only the root entries move on.
+    let exec_key = super::intrinsics::string(&mut e, "exec", frame, 0, &mut body)?;
+    body.push(obj::assign(
+        exec_method,
+        obj::call(
+            intrinsic.allocate,
+            vec![
+                obj::var(c),
+                obj::int(layout::KIND_FUNCTION),
+                obj::call(intrinsic.root, vec![obj::var(c), obj::int(1)]),
+                obj::int(1),
+                obj::int(super::intrinsics::REGEXP_EXEC_CODE),
+                obj::int(1),
+                obj::int(0),
+                obj::var(frame),
+                obj::int(1),
+                E::Float(0.0),
+            ],
+        ),
+        l,
+    ));
+    super::intrinsics::trusted_data(
+        &mut e,
+        obj::var(exec_method),
+        0,
+        obj::var(length_key),
+        value::number(E::Float(1.0)),
+        (false, false, false),
+        &mut body,
+    )?;
+    super::intrinsics::trusted_data(
+        &mut e,
+        obj::var(prototype),
+        4,
+        obj::var(exec_key),
+        obj::var(exec_method),
         (true, true, true),
         &mut body,
     )?;
@@ -1774,6 +2214,7 @@ fn append_test_value(
     // both `lastIndex` accessors authenticate the callable and its shape.
     for (function, code) in [
         (method, super::intrinsics::REGEXP_TEST_CODE),
+        (exec_method, super::intrinsics::REGEXP_EXEC_CODE),
         (source_getter, super::intrinsics::REGEXP_SOURCE_GET_CODE),
         (flags_getter, super::intrinsics::REGEXP_FLAGS_GET_CODE),
         (index_getter, super::intrinsics::REGEXP_LASTINDEX_GET_CODE),
@@ -1818,12 +2259,12 @@ fn append_test_value(
 ///
 /// The value is a real private `KIND_REGEXP` node with zero own rows, so
 /// `Object.keys(r)` stays empty and `delete r.lastIndex` is a no-op on an
-/// inherited accessor. Its private prototype owns four rows in reference
+/// inherited accessor. Its private prototype owns five rows in reference
 /// order: the `lastIndex` accessor pair, the branded `source` and `flags`
-/// getters, and the real `test` method. The private environment names the
-/// instance, both immutable metadata Strings and a Number marker entry that
-/// every `/a/g` test/getter compares against the receiver before acting.
-/// This is still the closed `/a/` RegExp domain: no `exec`, no `constructor`,
+/// getters, and the real `test` and `exec` methods. The private environment
+/// names the instance, both immutable metadata Strings and a Number marker
+/// entry that every `/a/g` method/getter compares against the receiver before
+/// acting. This is still the closed `/a/` RegExp domain: no `constructor`,
 /// no global `match`/`replace`, and no shared realm prototype identity.
 pub(crate) fn append_global_value(
     lower: &mut Lowerer<'_>,
@@ -1841,6 +2282,7 @@ pub(crate) fn append_global_value(
     let object_proto = obj::call(intrinsic.root, vec![obj::var(c), obj::int(0)]);
     let function_proto = obj::call(intrinsic.root, vec![obj::var(c), obj::int(1)]);
     let method = e.boxed()?;
+    let exec_method = e.boxed()?;
     let object = e.boxed()?;
     let prototype = e.boxed()?;
     let source_getter = e.boxed()?;
@@ -1917,7 +2359,7 @@ pub(crate) fn append_global_value(
             prototype,
             layout::KIND_OBJECT,
             object_proto,
-            4,
+            5,
             0,
             0,
             8,
@@ -1986,6 +2428,48 @@ pub(crate) fn append_global_value(
         3,
         obj::var(test),
         obj::var(method),
+        (true, true, true),
+        &mut body,
+    )?;
+    // The `test` key/method are now reachable through prototype row 3, so
+    // entries 0 and 1 can be reused for the `exec` key and method. The Rust
+    // `method` box stays a distinct local and is still linked to the same
+    // environment by the final loop; only the root entries move on.
+    let exec_key = super::intrinsics::string(&mut e, "exec", frame, 0, &mut body)?;
+    body.push(obj::assign(
+        exec_method,
+        obj::call(
+            intrinsic.allocate,
+            vec![
+                obj::var(c),
+                obj::int(layout::KIND_FUNCTION),
+                obj::call(intrinsic.root, vec![obj::var(c), obj::int(1)]),
+                obj::int(1),
+                obj::int(super::intrinsics::REGEXP_EXEC_CODE),
+                obj::int(1),
+                obj::int(0),
+                obj::var(frame),
+                obj::int(1),
+                E::Float(0.0),
+            ],
+        ),
+        l,
+    ));
+    super::intrinsics::trusted_data(
+        &mut e,
+        obj::var(exec_method),
+        0,
+        obj::var(length_key),
+        value::number(E::Float(1.0)),
+        (false, false, false),
+        &mut body,
+    )?;
+    super::intrinsics::trusted_data(
+        &mut e,
+        obj::var(prototype),
+        4,
+        obj::var(exec_key),
+        obj::var(exec_method),
         (true, true, true),
         &mut body,
     )?;
@@ -2089,6 +2573,7 @@ pub(crate) fn append_global_value(
     let function_base = e.integer()?;
     for (function, code) in [
         (method, super::intrinsics::REGEXP_TEST_CODE),
+        (exec_method, super::intrinsics::REGEXP_EXEC_CODE),
         (source_getter, super::intrinsics::REGEXP_SOURCE_GET_CODE),
         (flags_getter, super::intrinsics::REGEXP_FLAGS_GET_CODE),
         (index_getter, super::intrinsics::REGEXP_LASTINDEX_GET_CODE),

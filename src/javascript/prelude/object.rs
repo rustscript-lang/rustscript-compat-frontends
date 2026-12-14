@@ -1209,19 +1209,21 @@ pub(crate) struct ObjectHelpers {
     /// Receiver-checked inherited `valueOf` on the same epoch construction.
     pub date_value_of: u16,
     /// The one admitted `/a/` literal value. It receives only the carrier and
-    /// returns a fresh ordinary object whose single own data row is the
-    /// `test` method function the literal publishes.
+    /// returns a fresh ordinary object whose own data rows are the `test` and
+    /// `exec` method functions the literal publishes.
     pub regexp_value: u16,
-    /// Admitted `/a/.test` adapter (code 274). It receives that literal object
-    /// as receiver, the real argument container, and the boxed function the
-    /// dispatch already resolved. It never re-reads the receiver's own rows,
-    /// because argument evaluation may have changed them.
+    /// Admitted `/a/.test` and `/a/.exec` adapter (codes 274 and 365). It
+    /// receives that literal object as receiver, the real argument container,
+    /// and the boxed function the dispatch already resolved. It never re-reads
+    /// the receiver's own rows, because argument evaluation may have changed
+    /// them.
     pub regexp_test: u16,
     /// The admitted `/a/g` literal value helper. The literal has a real
-    /// `KIND_REGEXP` brand with zero own rows, a private four-row prototype
-    /// (`lastIndex` accessor pair, `source`, `flags`, `test`) and a private
-    /// four-entry environment owning the instance, both metadata Strings and
-    /// the global marker. Zero when no source admitted a global literal.
+    /// `KIND_REGEXP` brand with zero own rows, a private five-row prototype
+    /// (`lastIndex` accessor pair, `source`, `flags`, `test`, `exec`) and a
+    /// private four-entry environment owning the instance, both metadata
+    /// Strings and the global marker. Zero when no source admitted a global
+    /// literal.
     pub regexp_global_value: u16,
     /// The inherited `lastIndex` setter adapter (code 364). Nonzero whenever a
     /// source admitted any `/a/` or `/a/g` literal, because both publish the
@@ -16407,6 +16409,7 @@ pub(crate) fn append(
         stmts,
         h.regexp_value,
         h.regexp_test,
+        h,
     )?;
     // Real `String.prototype.charCodeAt` needs the canonical managed
     // StringNumericLiteral parser and the numeric DefaultValue converter. Both

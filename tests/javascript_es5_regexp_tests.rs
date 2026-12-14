@@ -1438,3 +1438,348 @@ carried;
         &[("present", true), ("carried", true)],
     );
 }
+
+// ---- Complete limited `/a/` and `/a/g` exec. The two shape scripts are the
+// ---- exact bytes of the admitted c169 RED anchors (`baseline-01/sources/
+// ---- guest-c-exec-*`); they are reused verbatim for the GREEN proof.
+
+#[test]
+fn fixed_micro_regexp_exec_shared_nong_shape() {
+    shared(
+        r#"var r=/a/;var e=r.exec("ba");e!==null&&e.length===1&&e[0]==="a"&&e.index===1&&e.input==="ba"&&Array.isArray(e)&&typeof e==="object";"#,
+        &[("nong-exec-shape", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_exec_shared_global_shape() {
+    shared(
+        r#"var r=/a/g;var e=r.exec("xa");e!==null&&e[0]==="a"&&e.index===1&&e.input==="xa"&&r.lastIndex===2;"#,
+        &[("global-exec-shape", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_exec_shared_result_consumers() {
+    // Own row order, hasOwnProperty and the element-only JSON view. The
+    // virtual own `length` descriptor is a documented frontend difference and
+    // stays out of this shared row.
+    shared(
+        r#"
+var r = /a/;
+var e = r.exec("ba");
+var k = Object.keys(e);
+var keysOk = k.length === 3 && k[0] === "0" && k[1] === "index" && k[2] === "input";
+keysOk;
+var ownOk = e.hasOwnProperty("0") && e.hasOwnProperty("index") && e.hasOwnProperty("input");
+ownOk;
+JSON.stringify(e) === "[\"a\"]";
+"# .trim_start(),
+        &[
+            ("keysOk", true),
+            ("ownOk", true),
+            ("exec-json-elements", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_exec_shared_miss_empty() {
+    shared(
+        r#"var r=/a/;r.exec("")===null&&r.exec("zzz")===null;"#,
+        &[("nong-exec-empty-miss", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_exec_shared_nong_lastindex() {
+    // Non-global exec never reads or writes the private cell, and the match
+    // starts at zero. The second script is the E07 discriminating observation:
+    // with lastIndex 1 and input "aa" a mistaken anchor read would report
+    // index 1, so expecting 0 proves the cell is ignored.
+    shared(
+        r#"
+var r = /a/;
+var seeded = (r.lastIndex = 7, 0);
+var keepHit = r.exec("aa") !== null && r.lastIndex === 7;
+keepHit;
+var keepMiss = r.exec("zz") === null && r.lastIndex === 7 && !r.hasOwnProperty("lastIndex");
+keepMiss;
+"# .trim_start(),
+        &[("keepHit", true), ("keepMiss", true)],
+    );
+    shared(
+        r#"var r=/a/;r.lastIndex=1;var e=r.exec("aa");e!==null&&e.index===0&&r.lastIndex===1;"#,
+        &[("nong-exec-ignores-state", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_exec_shared_global_state() {
+    shared(
+        r#"
+var r = /a/g;
+var e = r.exec("xa");
+var advance = e !== null && e.index === 1 && e.input === "xa" && e[0] === "a" && r.lastIndex === 2;
+advance;
+r.exec("xa") === null && r.lastIndex === 0;
+"# .trim_start(),
+        &[("advance", true), ("global-exec-reset", true)],
+    );
+    shared(
+        r#"
+var g = /a/g;
+g.lastIndex = 1;
+var ahead = g.exec("aa");
+var anchor = ahead !== null && ahead.index === 1 && g.lastIndex === 2;
+anchor;
+g.exec("aa") === null && g.lastIndex === 0;
+"# .trim_start(),
+        &[("anchor", true), ("global-exec-exhausted", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_exec_shared_mixed_test_exec() {
+    // One shared private cell: test advances, exec from that position misses
+    // and resets, and the following test starts at zero again.
+    shared(
+        r#"
+var g = /a/g;
+var t = g.test("xa");
+var e = g.exec("xa");
+var after = g.lastIndex;
+var t2 = g.test("xa");
+t === true && after === 0 && e === null && t2 === true && g.lastIndex === 2;
+"# .trim_start(),
+        &[("mixed-test-exec-state", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_exec_shared_utf16_astral() {
+    shared(
+        r#"
+var s = "\uD83D\uDE00a";
+var r = /a/;
+var e = r.exec(s);
+e !== null && e.index === 2 && e[0] === "a" && e.input === s && e.input.length === 3;
+"# .trim_start(),
+        &[("exec-utf16-astral-index", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_exec_shared_method_metadata() {
+    shared(
+        r#"
+var r = /a/;
+var p = Object.getPrototypeOf(r);
+var lengths = r.exec.length === 1 && r.test.length === 1;
+lengths;
+!r.hasOwnProperty("exec") && p.hasOwnProperty("exec") && p.hasOwnProperty("test") && typeof p.exec === "function";
+"# .trim_start(),
+        &[("lengths", true), ("exec-inherited-row", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_exec_shared_argument_once() {
+    shared(
+        r#"
+var r = /a/;
+var n = 0;
+var e = r.exec((n = n + 1, "ba"));
+n === 1 && e !== null && e[0] === "a" && e.index === 1;
+"# .trim_start(),
+        &[("exec-argument-evaluated-once", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_exec_shared_argument_shadows_receiver() {
+    // The captured callee is resolved before the argument runs; the argument
+    // overwrites the receiver's own `exec` row and the captured function must
+    // still be called and publish the real result.
+    shared(
+        r#"
+var r = /a/;
+var e = r.exec((r.exec = 7, "ba"));
+e !== null && e[0] === "a" && e.index === 1;
+"# .trim_start(),
+        &[("exec-argument-shadows-receiver", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_exec_shared_borrow_rejections() {
+    // Bare, plain-object and private-prototype receivers keep the managed
+    // TypeError (shared name check only; message text is a Compat-only row).
+    shared(
+        r#"
+var r = /a/;
+var f = r.exec;
+var p = Object.getPrototypeOf(r);
+var bare = false;
+try { f("a"); } catch (bareError) { bare = bareError.name === "TypeError"; }
+var o = {exec: f};
+var plain = false;
+try { o.exec("a"); } catch (plainError) { plain = plainError.name === "TypeError"; }
+var proto = false;
+try { p.exec("a"); } catch (protoError) { proto = protoError.name === "TypeError"; }
+bare && plain && proto;
+"# .trim_start(),
+        &[("exec-borrow-rejections", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_exec_difference_own_length() {
+    // Compatibility target only: the frontend's existing virtual own `length`
+    // descriptor is true, the reference Array result owns no length row.
+    differences(
+        r#"var r=/a/;var e=r.exec("a");e.hasOwnProperty("length");"#,
+        &[("exec-own-length", false, true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_exec_difference_argument_domain() {
+    // Exactly one String is admitted here; the reference performs ToString and
+    // ignores extra actuals. Every point is a distinct Boolean pair.
+    differences(
+        r#"
+var r = /a/;
+function probe(re, kind) {
+  try {
+    if (kind === 0) { re.exec(); }
+    else if (kind === 1) { re.exec(undefined); }
+    else if (kind === 2) { re.exec(null); }
+    else if (kind === 3) { re.exec(7); }
+    else if (kind === 4) { re.exec(true); }
+    else if (kind === 5) { re.exec({toString: function () { return "a"; }}); }
+    else { re.exec("a", "b"); }
+  } catch (error) { return error.name === "TypeError"; }
+  return false;
+}
+var missing = probe(r, 0);
+missing;
+var undef = probe(r, 1);
+undef;
+var nul = probe(r, 2);
+nul;
+var numArg = probe(r, 3);
+numArg;
+var boolArg = probe(r, 4);
+boolArg;
+var objArg = probe(r, 5);
+objArg;
+var twoArgs = probe(r, 6);
+twoArgs;
+missing && undef && nul && numArg && boolArg && objArg && twoArgs;
+"# .trim_start(),
+        &[
+            ("missing", false, true),
+            ("undef", false, true),
+            ("nul", false, true),
+            ("numArg", false, true),
+            ("boolArg", false, true),
+            ("objArg", false, true),
+            ("twoArgs", false, true),
+            ("exec-argument-domain-combined", false, true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_exec_difference_cross_instance_borrow() {
+    // The exact new Micro oracle source: the reference accepts a borrowed exec
+    // across `/a/` and `/a/g`; the owner environment contract keeps TypeError.
+    differences(
+        r#"var r=/a/;var g=/a/g;var f=r.exec;var caught=false;try{f.call(g,"a");}catch(e){caught=e.name==="TypeError";}caught;"#,
+        &[("exec-cross-instance-borrow", false, true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_exec_difference_error_state() {
+    // Exact new Micro oracle source: a number actual throws in both engines,
+    // but the reference leaves the global state at the pre-call value while
+    // this frontend also preserves it; reference result false, Compat true.
+    differences(
+        r#"var g=/a/g;g.lastIndex=1;var caught=false;try{g.exec(7);}catch(e){caught=e.name==="TypeError";}caught&&g.lastIndex===1;"#,
+        &[("exec-global-error-state", false, true)],
+    );
+}
+
+#[test]
+fn compat_regexp_exec_borrow_error_text() {
+    // Compat-only: no frozen Micro observation exists for the exact message
+    // text of a bare borrowed exec. The frontend's shared empty-message
+    // TypeError is recorded with the name and the message asserted separately.
+    check_compat(
+        r#"
+var r = /a/;
+var f = r.exec;
+var name = "";
+var message = "";
+try { f("a"); } catch (e) { name = e.name; message = e.message; }
+name === "TypeError" && message === "";
+"# .trim_start(),
+        &[("exec-borrow-error-text", true)],
+    );
+}
+
+#[test]
+fn compat_regexp_exec_result_descriptors() {
+    // Compat-only ordinary consume of the private Array: `getOwnPropertyDescriptor`
+    // does not exist in the pinned reference build.
+    check_compat(
+        r#"
+var r = /a/;
+var e = r.exec("ba");
+var d = Object.getOwnPropertyDescriptor(e, "index");
+var indexDesc = d.value === 1 && d.writable === true && d.enumerable === true && d.configurable === true;
+var di = Object.getOwnPropertyDescriptor(e, "input");
+var inputDesc = di.value === "ba" && di.writable === true && di.enumerable === true && di.configurable === true;
+var d0 = Object.getOwnPropertyDescriptor(e, "0");
+var elementDesc = d0.value === "a" && d0.writable === true && d0.enumerable === true && d0.configurable === true;
+indexDesc;
+inputDesc;
+elementDesc;
+"# .trim_start(),
+        &[
+            ("exec-index-descriptor", true),
+            ("exec-input-descriptor", true),
+            ("exec-element-descriptor", true),
+        ],
+    );
+}
+
+#[test]
+fn compat_regexp_exec_result_delete_and_key_consumers() {
+    // Compat-only delete/read consumers of the named rows and the existing
+    // numeric-delete no-op. The row order and JSON/element behavior remain the
+    // frontend's documented ordinary Array behavior.
+    check_compat(
+        r#"
+var r = /a/;
+var e = r.exec("ba");
+var keys0 = Object.keys(e);
+keys0.length === 3 && keys0[0] === "0" && keys0[1] === "index" && keys0[2] === "input";
+var first = (delete e.index) === true && e.index === undefined;
+var keys1 = Object.keys(e);
+var afterIndex = keys1.length === 2 && keys1[0] === "0" && keys1[1] === "input" && JSON.stringify(e) === "[\"a\"]";
+first && afterIndex;
+var second = (delete e.input) === true && e.input === undefined;
+var keys2 = Object.keys(e);
+var numeric = (delete e[0]) === true && e[0] === "a";
+second && keys2.length === 1 && keys2[0] === "0" && numeric;
+"# .trim_start(),
+        &[
+            ("exec-key-order-before-delete", true),
+            ("exec-delete-index", true),
+            ("exec-delete-input-and-numeric-noop", true),
+        ],
+    );
+}

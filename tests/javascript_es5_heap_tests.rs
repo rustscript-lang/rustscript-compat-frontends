@@ -10103,3 +10103,112 @@ fn regexp_global_value_after_top_level_throw_is_guarded() {
         "global RegExp allocation after callee throw must be guarded"
     );
 }
+
+/// Extract one integer field from a boxed guest JsValue readback.
+fn heap_box_int(value: &Value, field: &str) -> i64 {
+    let Value::Map(fields) = value else {
+        panic!("expected a boxed JsValue, got {value:?}");
+    };
+    match fields.get(&Value::string(field)) {
+        Some(Value::Int(number)) => *number,
+        Some(Value::Float(number)) => *number as i64,
+        other => panic!("boxed field {field} must be numeric, got {other:?}"),
+    }
+}
+
+#[test]
+fn regexp_exec_result_survives_real_collection() {
+    // H01/H06: a global hit and its whole result cross a real collection, then
+    // the element, both own rows, keys and the shared private state are read
+    // back. The retained instance is the only handle on the private prototype,
+    // method, environment, matcher and the fresh Array result.
+    let body = |pressure_region: &str| {
+        format!(
+            r#"var r=/a/g;var e=r.exec("xa");var state=r.lastIndex;{pressure_region}var ok=e[0]==="a"&&e.index===1&&e.input==="xa"&&e.length===1&&Object.keys(e).length===3&&state===2&&r.lastIndex===2;"#
+        )
+    };
+    let baseline = body("");
+    let pressure = body("var i=0;while(i<20){({a:1});i++;}");
+    let reads = vec!["ok".to_owned()];
+    let (baseline_values, baseline_gc, _, _) = heap_readback_run(&baseline, reads.clone());
+    let (pressure_values, pressure_gc, _, _) = heap_readback_run(&pressure, reads);
+    for values in [&baseline_values, &pressure_values] {
+        let [value] = values.as_slice() else {
+            panic!("expected one boxed Boolean, got {values:?}");
+        };
+        assert_eq!(heap_box_tag(value), 2);
+        let Value::Map(fields) = value else { unreachable!() };
+        assert_eq!(
+            fields.get(&Value::string("flag")),
+            Some(&Value::Bool(true))
+        );
+    }
+    assert!(
+        pressure_gc > baseline_gc,
+        "pressure must add a real collection before the exec result is read: baseline={baseline_gc} pressure={pressure_gc}"
+    );
+    eprintln!(
+        "REGEXP_EXEC_RESULT_COLLECTION baseline_gc={baseline_gc} pressure_gc={pressure_gc} element=true rows=true keys=3 state=2"
+    );
+}
+
+#[test]
+fn regexp_exec_rows_survive_real_collection() {
+    // H02: the named-row container of the fresh Array is read after a real
+    // collection, then its configurable `index` row is removed through the
+    // ordinary delete path and the key list shrinks.
+    let body = |pressure_region: &str| {
+        format!(
+            r#"var r=/a/;var e=r.exec("ba");{pressure_region}var ok=e.index===1&&e.input==="ba"&&e[0]==="a"&&Object.keys(e).length===3;var deleted=(delete e.index)===true&&Object.keys(e).length===2;"#
+        )
+    };
+    let baseline = body("");
+    let pressure = body("var i=0;while(i<20){({a:1});i++;}");
+    let reads = vec!["ok".to_owned(), "deleted".to_owned()];
+    let (baseline_values, baseline_gc, _, _) = heap_readback_run(&baseline, reads.clone());
+    let (pressure_values, pressure_gc, _, _) = heap_readback_run(&pressure, reads);
+    for values in [&baseline_values, &pressure_values] {
+        assert_eq!(values.len(), 2);
+        for value in values {
+            assert_eq!(heap_box_tag(value), 2);
+            let Value::Map(fields) = value else { unreachable!() };
+            assert_eq!(
+                fields.get(&Value::string("flag")),
+                Some(&Value::Bool(true))
+            );
+        }
+    }
+    assert!(
+        pressure_gc > baseline_gc,
+        "pressure must add a real collection before the exec rows are read: baseline={baseline_gc} pressure={pressure_gc}"
+    );
+    eprintln!(
+        "REGEXP_EXEC_ROWS_COLLECTION baseline_gc={baseline_gc} pressure_gc={pressure_gc} rows=true delete_after_collection=true"
+    );
+}
+
+#[test]
+fn regexp_exec_input_handle_reuse() {
+    // H03: the `input` row stores the already-rooted argument String box instead
+    // of copying it. Public string equality is only corroboration; the private
+    // proof is the equal managed slot/generation pair of the source binding and
+    // the value read back from `e.input`.
+    let source = r#"var s="xa";var r=/a/;var e=r.exec(s);var inp=e.input;inp==="xa"&&s==="xa";"#;
+    let (values, _, _, _) = heap_readback_run(source, vec!["s".to_owned(), "inp".to_owned()]);
+    assert_eq!(values.len(), 2);
+    assert_eq!(heap_box_tag(&values[0]), 4, "s must be a managed String");
+    assert_eq!(heap_box_tag(&values[1]), 4, "input must be a managed String");
+    let source_slot = heap_box_int(&values[0], "ref_slot");
+    let source_generation = heap_box_int(&values[0], "generation");
+    let input_slot = heap_box_int(&values[1], "ref_slot");
+    let input_generation = heap_box_int(&values[1], "generation");
+    assert!(source_slot > 0 && source_generation > 0, "source handle live");
+    assert_eq!(
+        (source_slot, source_generation),
+        (input_slot, input_generation),
+        "exec input must reuse the argument String handle, got s={source_slot}/{source_generation} input={input_slot}/{input_generation}"
+    );
+    eprintln!(
+        "REGEXP_EXEC_INPUT_HANDLE ref_slot={source_slot} generation={source_generation} equal=true value_equal=true"
+    );
+}
