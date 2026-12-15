@@ -5542,6 +5542,7 @@ fn append_string_char_code_at(
     let search_raw = e.boxed()?;
     let search_base = e.integer()?;
     let search_found = e.boolean()?;
+    let search_global = e.boolean()?;
     let search_units = e.lower.slot(span)?;
     let search_kernel = e.lower.slot(span)?;
     // `String.prototype.match` locals. It shares the `search` argument brand,
@@ -7519,10 +7520,10 @@ fn append_string_char_code_at(
                 match_result(conversion, split_limit_converted, fail.clone()),
             ], l),
     ];
-    // `String.prototype.search` in the one admitted `/a/` RegExp domain. The
-    // only admitted argument is the object the admitted `/a/` literal
-    // publishes, and its brand is the private node kind written by that
-    // literal's allocator: guest code can add, overwrite or delete own rows
+    // `String.prototype.search` in the admitted `/a/` and `/a/g` RegExp
+    // domain. The only admitted arguments are the objects those literals
+    // publish, and their brand is the private node kind written by those
+    // literals' allocators: guest code can add, overwrite or delete own rows
     // but no admitted operation rewrites cell 0 of a node header, so
     // `delete r.test` or `r.test = 5` cannot drop the identity and a copy of
     // the public `test` row on an ordinary object cannot forge it. Any other
@@ -7532,31 +7533,69 @@ fn append_string_char_code_at(
     // UTF-16 bridge allocates. The kind check runs before any row or header
     // decode, so OBJECT-tagged Arrays, typed-array views and ArrayBuffer
     // backings reach that guest TypeError instead of an internal assertion.
-    // Only the private guest kernel decides the first match offset, and
-    // statuses 2..4 stay TypeErrors.
+    // Only after the kind check passes is the private global marker read:
+    // exactly `0` (non-global) or `1` (global) admits, and the marker is
+    // captured into the scalar `search_global` for the kernel outcome below.
+    // Search always starts at UTF-16 index zero and never reads the private
+    // lastIndex cell for its start; a global hit leaves that cell exactly as
+    // receiver conversion left it, a global miss writes zero there after the
+    // kernel (see the status arm), and a non-global result never writes it.
+    // Only the private guest kernel decides the first match offset, public
+    // `test`/`exec` rows are never invoked, and statuses 2..4 stay
+    // TypeErrors.
     let search_steps = {
         let brand = vec![
             assign(search_base, e.base(var(search_raw)), l),
             branch(
-                and(
-                    eq(e.decoded(var(search_base)), int(layout::KIND_REGEXP)),
-                    // The admitted `/a/g` value is a real brand with its own
-                    // state machine, but this search slice stays non-global:
-                    // the private global marker must be zero, so a `g` literal
-                    // keeps the managed TypeError instead of running the
-                    // first-match kernel with stale global state.
-                    eq(
-                        e.read(add(
-                            var(search_base),
-                            int(layout::REGEXP_GLOBAL_OFFSET),
-                        )),
-                        E::Float(0.0),
+                eq(e.decoded(var(search_base)), int(layout::KIND_REGEXP)),
+                vec![branch(
+                    // The marker is read only inside the seven-cell RegExp
+                    // header the kind check just authenticated. Exactly the
+                    // allocator-written `0` or `1` admits; any other marker
+                    // value keeps the managed TypeError. Marker `1` is
+                    // captured as the scalar global flag; nothing is read
+                    // from public rows and the lastIndex cell is not read.
+                    or(
+                        eq(
+                            e.read(add(var(search_base), int(layout::REGEXP_GLOBAL_OFFSET))),
+                            E::Float(0.0),
+                        ),
+                        eq(
+                            e.read(add(var(search_base), int(layout::REGEXP_GLOBAL_OFFSET))),
+                            E::Float(1.0),
+                        ),
                     ),
-                ),
-                vec![assign(search_found, E::Bool(true), l)],
+                    vec![
+                        assign(search_found, E::Bool(true), l),
+                        assign(
+                            search_global,
+                            eq(
+                                e.read(add(var(search_base), int(layout::REGEXP_GLOBAL_OFFSET))),
+                                E::Float(1.0),
+                            ),
+                            l,
+                        ),
+                    ],
+                    vec![],
+                    l,
+                )],
                 vec![],
                 l,
             ),
+        ];
+        // The global-miss state write, built once and executed only inside
+        // the accepted-status arm below: the physical base is re-derived
+        // from the rooted entry-1 argument handle at the write moment (the
+        // bridge and kernel may have moved the heap since the brand read),
+        // and no allocation stands between that derivation and the scalar
+        // cell write. A hit, a non-global miss and every error status skip
+        // it, so the lastIndex cell keeps exactly the post-conversion state.
+        let reset_on_global_miss = vec![
+            assign(search_base, e.base(var(search_raw)), l),
+            e.write(
+                add(var(search_base), int(layout::REGEXP_LASTINDEX_OFFSET)),
+                E::Float(0.0),
+            )?,
         ];
         vec![
             assign(
@@ -7573,6 +7612,7 @@ fn append_string_char_code_at(
             ),
             root_entry(1, var(search_raw)),
             assign(search_found, E::Bool(false), l),
+            assign(search_global, E::Bool(false), l),
             branch(
                 and(
                     eq(array_len(args), int(1)),
@@ -7617,6 +7657,22 @@ fn append_string_char_code_at(
                             ),
                         ),
                         vec![
+                            // Status 0 with the captured global marker is
+                            // the one state-writing outcome: a global miss
+                            // resets the private cell to zero here, after
+                            // the kernel. Status 1 (hit), a non-global
+                            // miss, and the error statuses below never
+                            // reach this write, and the common numeric
+                            // completion that follows is shared unchanged.
+                            branch(
+                                and(
+                                    eq(num(field(var(search_kernel), "status")), num(int(0))),
+                                    var(search_global),
+                                ),
+                                reset_on_global_miss,
+                                vec![],
+                                l,
+                            ),
                             assign(
                                 answer,
                                 value::number(num(field(var(search_kernel), "start"))),

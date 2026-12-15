@@ -2086,6 +2086,40 @@ struct HeapReadbackPlugin {
     match_collect_site: bool,
 }
 
+/// Test-local wrapper used only by the search post-kernel collection case:
+/// it runs the unchanged readback plugin and then applies the single
+/// search-callsite injection to the resulting IR. Production helpers and
+/// the shared readback plugin stay untouched, and no other module's
+/// `HeapReadbackPlugin` literal changes.
+struct HeapSearchCollectPlugin {
+    reads: Vec<String>,
+}
+
+impl vm::SourcePlugin for HeapSearchCollectPlugin {
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: vm::FrontendId::new("javascript-es5-heap-readback"),
+            extensions: &["js"],
+            typing_policy: vm::FrontendTypingPolicy::Strict,
+            supports_ownership_checking: true,
+        }
+    }
+
+    fn parse_source(
+        &self,
+        source: &str,
+        context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<vm::FrontendIr, vm::ParseError> {
+        let inner = HeapReadbackPlugin {
+            reads: self.reads.clone(),
+            match_collect_site: false,
+        };
+        let mut ir = vm::SourcePlugin::parse_source(&inner, source, context)?;
+        heap_inject_search_collect_site(&mut ir)?;
+        Ok(ir)
+    }
+}
+
 fn heap_binding_index(ir: &vm::FrontendIr, name: &str) -> Result<u16, vm::ParseError> {
     ir.local_bindings
         .iter()
@@ -2325,6 +2359,690 @@ fn heap_match_collect_expr(
     }
 }
 
+/// Force one real collection at the exact `String.prototype.search` kernel
+/// callsite: capture the brand-time RegExp base, sample selector 5, collect
+/// once, sample selector 5 again, and assert the same-VM count rose by one.
+/// Then re-derive the base from the rooted argument handle with the cloned
+/// brand `checked_base` arguments. The site sits immediately after the unique
+/// matcher `Let` in the string adapter (the fixture source spells `search`
+/// but never `match`, so no second matcher call exists there), which is after
+/// the brand/base observation and before the status arm that performs the
+/// global-miss write. The site is verified structurally (exactly one brand
+/// candidate: a `checked_base` assignment immediately followed by the kind-9
+/// branch whose then-arm reads the global marker at offset 6; and exactly one
+/// matcher call) and refused otherwise. The production code under test is
+/// untouched; every inserted statement is test-IR only.
+
+/// Test-only host import. Not a production helper and not a heap-header field.
+/// The adapter passes the sampled `Int` locals; this function copies those
+/// `Value::Int` payloads into the test-owned thread local and returns `Int(0)`.
+const SEARCH_SITE_TRANSPORT_NAME: &str = "test_search_site_samples";
+
+#[derive(Clone, Copy, Debug)]
+struct SearchSiteSamples {
+    before: i64,
+    after: i64,
+    old_base: i64,
+}
+
+thread_local! {
+    static SEARCH_SITE_SAMPLES: std::cell::RefCell<Option<SearchSiteSamples>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn search_site_samples_now() -> Option<SearchSiteSamples> {
+    SEARCH_SITE_SAMPLES.with(|slot| *slot.borrow())
+}
+
+fn search_site_transport(args: &[Value]) -> vm::VmResult<vm::CallOutcome> {
+    fn as_int(value: &Value) -> vm::VmResult<i64> {
+        match value {
+            Value::Int(n) => Ok(*n),
+            other => Err(vm::VmError::HostError(format!(
+                "search site sample must be Int, got {other:?}"
+            ))),
+        }
+    }
+    if args.len() != 3 {
+        return Err(vm::VmError::HostError(format!(
+            "search site transport arity, got {}",
+            args.len()
+        )));
+    }
+    let recorded = SearchSiteSamples {
+        before: as_int(&args[0])?,
+        after: as_int(&args[1])?,
+        old_base: as_int(&args[2])?,
+    };
+    let replaced = SEARCH_SITE_SAMPLES.with(|slot| slot.borrow_mut().replace(recorded));
+    if replaced.is_some() {
+        return Err(vm::VmError::HostError(
+            "search site transport ran more than once in this VM".to_owned(),
+        ));
+    }
+    Ok(vm::CallOutcome::Return(vm::CallReturn::one(Value::Int(0))))
+}
+
+fn install_search_site_bridge(registry: &mut vm::HostFunctionRegistry) {
+    registry.register_static_args(SEARCH_SITE_TRANSPORT_NAME, 3, search_site_transport);
+    registry.authorize_registered_builtin_import(SEARCH_SITE_TRANSPORT_NAME);
+}
+
+fn heap_search_site_transport_index(ir: &mut vm::FrontendIr) -> Result<u16, vm::ParseError> {
+    let observe = heap_helper_index(ir, HEAP_OBSERVE_NAME)?;
+    let mut declaration = ir
+        .functions
+        .iter()
+        .find(|function| function.index == observe)
+        .expect("observe declaration")
+        .clone();
+    declaration.name = SEARCH_SITE_TRANSPORT_NAME.to_owned();
+    declaration.index = ir
+        .functions
+        .iter()
+        .map(|function| function.index)
+        .max()
+        .expect("helper index")
+        .checked_add(1)
+        .ok_or_else(|| heap_rejection("search site transport index exhausted".to_owned()))?;
+    declaration.arity = 3;
+    declaration.args = vec![
+        "before".to_owned(),
+        "after".to_owned(),
+        "old_base".to_owned(),
+    ];
+    declaration.arg_schemas = vec![Some(vm::TypeSchema::Int); 3];
+    declaration.return_schema = Some(vm::TypeSchema::Int);
+    declaration.return_type = vm::ValueType::Int;
+    declaration.exported = false;
+    declaration.type_params.clear();
+    declaration.symbol = None;
+    let index = declaration.index;
+    if ir.function_impls.contains_key(&index) {
+        return Err(heap_rejection(
+            "search site transport must stay a test-only host import".to_owned(),
+        ));
+    }
+    ir.functions.push(declaration);
+    Ok(index)
+}
+
+fn heap_inject_search_collect_site(ir: &mut vm::FrontendIr) -> Result<(), vm::ParseError> {
+    let adapter = heap_helper_index(ir, "__compat_es5_string_char_code_at")?;
+    let collect = heap_helper_index(ir, HEAP_COLLECT_NAME)?;
+    let checked_base = heap_helper_index(ir, HEAP_CHECKED_BASE_NAME)?;
+    let read = heap_helper_index(ir, HEAP_READ_NAME)?;
+    let kernels: Vec<u16> = ir
+        .functions
+        .iter()
+        .filter(|f| f.name.starts_with("__es5_regexp_") && f.name.ends_with("_kernel"))
+        .map(|f| f.index)
+        .collect();
+    let [matcher] = kernels.as_slice() else {
+        return Err(heap_rejection(format!(
+            "search collect site requires exactly one regexp kernel function, found {}",
+            kernels.len()
+        )));
+    };
+    let matcher = *matcher;
+    let carrier = ir.function_impls[&adapter].param_slots[0];
+    let mut brands: Vec<(u16, vm::Expr, vm::Expr)> = Vec::new();
+    let mut matcher_lets = 0usize;
+    {
+        let impl_ref = ir.function_impls.get(&adapter).expect("string adapter");
+        heap_search_scan_stmts(
+            &impl_ref.body_stmts,
+            checked_base,
+            read,
+            carrier,
+            matcher,
+            &mut brands,
+            &mut matcher_lets,
+        );
+    }
+    if brands.len() != 1 || matcher_lets != 1 {
+        return Err(heap_rejection(format!(
+            "search collect site requires exactly one brand and one matcher call, found brands={} matcher_lets={matcher_lets}",
+            brands.len()
+        )));
+    }
+    let (base_slot, slot_expr, generation_expr) = brands.into_iter().next().expect("one brand");
+    let observe = heap_helper_index(ir, HEAP_OBSERVE_NAME)?;
+    let transport = heap_search_site_transport_index(ir)?;
+    let mut fresh = || -> Result<u16, vm::ParseError> {
+        let slot = u16::try_from(ir.locals)
+            .map_err(|_| heap_rejection("search collect site slot space exhausted".to_owned()))?;
+        ir.locals += 1;
+        Ok(slot)
+    };
+    let old_sink = fresh()?;
+    let before_slot = fresh()?;
+    let collect_sink = fresh()?;
+    let after_slot = fresh()?;
+    let transport_sink = fresh()?;
+    let new_sink = fresh()?;
+    let collect_call = || heap_guest_call(collect, vec![vm::Expr::Var(carrier)]);
+    let sample_collections = || {
+        heap_guest_call(
+            observe,
+            vec![vm::Expr::Var(carrier), vm::Expr::Int(5), vm::Expr::Int(0)],
+        )
+    };
+    let inserted_stmts = vec![
+        vm::Stmt::Let {
+            index: old_sink,
+            declared_schema: Some(vm::TypeSchema::Int),
+            expr: vm::Expr::Var(base_slot),
+            line: 1,
+        },
+        vm::Stmt::Let {
+            index: before_slot,
+            declared_schema: Some(vm::TypeSchema::Int),
+            expr: sample_collections(),
+            line: 1,
+        },
+        vm::Stmt::Let {
+            index: collect_sink,
+            declared_schema: Some(vm::TypeSchema::Int),
+            expr: collect_call(),
+            line: 1,
+        },
+        vm::Stmt::Let {
+            index: after_slot,
+            declared_schema: Some(vm::TypeSchema::Int),
+            expr: sample_collections(),
+            line: 1,
+        },
+        vm::Stmt::Let {
+            index: transport_sink,
+            declared_schema: Some(vm::TypeSchema::Int),
+            expr: heap_guest_call(
+                transport,
+                vec![
+                    vm::Expr::Var(before_slot),
+                    vm::Expr::Var(after_slot),
+                    vm::Expr::Var(old_sink),
+                ],
+            ),
+            line: 1,
+        },
+        vm::Stmt::IfElse {
+            condition: vm::Expr::Not(Box::new(vm::Expr::Eq(
+                Box::new(vm::Expr::Var(after_slot)),
+                Box::new(vm::Expr::Add(
+                    Box::new(vm::Expr::Var(before_slot)),
+                    Box::new(vm::Expr::Int(1)),
+                )),
+            ))),
+            then_branch: vec![vm::Stmt::Expr {
+                expr: vm::Expr::Call(
+                    vm::BuiltinFunction::Assert.call_index(),
+                    Vec::new(),
+                    vec![vm::Expr::Bool(false)],
+                    None,
+                    None,
+                ),
+                line: 1,
+            }],
+            else_branch: Vec::new(),
+            line: 1,
+        },
+        vm::Stmt::Let {
+            index: new_sink,
+            declared_schema: Some(vm::TypeSchema::Int),
+            expr: heap_guest_call(
+                checked_base,
+                vec![vm::Expr::Var(carrier), slot_expr, generation_expr],
+            ),
+            line: 1,
+        },
+    ];
+    let mut inserted = false;
+    {
+        let adapter_impl = ir.function_impls.get_mut(&adapter).expect("string adapter");
+        heap_search_insert_stmts(
+            &mut adapter_impl.body_stmts,
+            matcher,
+            &inserted_stmts,
+            &mut inserted,
+        );
+    }
+    if !inserted {
+        return Err(heap_rejection(
+            "search collect site insertion point vanished".to_owned(),
+        ));
+    }
+    eprintln!(
+        "SEARCH_POSTKERNEL_COLLECT_SITE fn=__compat_es5_string_char_code_at matcher={matcher} \
+         brands=1 matcher_lets=1 insert=after_unique_matcher_let_before_status_arm \
+         capture_brand_base=true selector=5 same_vm_sample=true collect_once=true \
+         assert_after_eq_before_plus_1=true checked_base=true"
+    );
+    Ok(())
+}
+
+fn heap_search_scan_stmts(
+    stmts: &[vm::Stmt],
+    checked_base: u16,
+    read: u16,
+    carrier: u16,
+    matcher: u16,
+    brands: &mut Vec<(u16, vm::Expr, vm::Expr)>,
+    matcher_lets: &mut usize,
+) {
+    for (at, stmt) in stmts.iter().enumerate() {
+        match stmt {
+            vm::Stmt::Assign {
+                index: base_slot,
+                expr: vm::Expr::Call(target, _, args, _, _),
+                ..
+            } if *target == checked_base
+                && args.len() == 3
+                && matches!(&args[0], vm::Expr::Var(slot) if *slot == carrier) =>
+            {
+                if let Some(vm::Stmt::IfElse {
+                    condition,
+                    then_branch,
+                    ..
+                }) = stmts.get(at + 1)
+                    && heap_expr_has_read_of(condition, read, carrier, *base_slot, None)
+                    && heap_expr_has_int(condition, 9)
+                    && heap_stmts_have_marker_read(then_branch, read, carrier, *base_slot)
+                {
+                    brands.push((*base_slot, args[1].clone(), args[2].clone()));
+                }
+            }
+            vm::Stmt::Let {
+                expr: vm::Expr::Call(target, _, args, _, _),
+                ..
+            } if *target == matcher && args.len() == 4 => {
+                *matcher_lets += 1;
+            }
+            _ => {}
+        }
+        match stmt {
+            vm::Stmt::Let { expr, .. }
+            | vm::Stmt::Assign { expr, .. }
+            | vm::Stmt::Expr { expr, .. } => heap_search_scan_expr(
+                expr,
+                checked_base,
+                read,
+                carrier,
+                matcher,
+                brands,
+                matcher_lets,
+            ),
+            vm::Stmt::IfElse {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                heap_search_scan_expr(
+                    condition,
+                    checked_base,
+                    read,
+                    carrier,
+                    matcher,
+                    brands,
+                    matcher_lets,
+                );
+                heap_search_scan_stmts(
+                    then_branch,
+                    checked_base,
+                    read,
+                    carrier,
+                    matcher,
+                    brands,
+                    matcher_lets,
+                );
+                heap_search_scan_stmts(
+                    else_branch,
+                    checked_base,
+                    read,
+                    carrier,
+                    matcher,
+                    brands,
+                    matcher_lets,
+                );
+            }
+            vm::Stmt::While {
+                condition, body, ..
+            } => {
+                heap_search_scan_expr(
+                    condition,
+                    checked_base,
+                    read,
+                    carrier,
+                    matcher,
+                    brands,
+                    matcher_lets,
+                );
+                heap_search_scan_stmts(
+                    body,
+                    checked_base,
+                    read,
+                    carrier,
+                    matcher,
+                    brands,
+                    matcher_lets,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn heap_search_scan_expr(
+    expr: &vm::Expr,
+    checked_base: u16,
+    read: u16,
+    carrier: u16,
+    matcher: u16,
+    brands: &mut Vec<(u16, vm::Expr, vm::Expr)>,
+    matcher_lets: &mut usize,
+) {
+    match expr {
+        vm::Expr::Block { stmts, expr } => {
+            heap_search_scan_stmts(
+                stmts,
+                checked_base,
+                read,
+                carrier,
+                matcher,
+                brands,
+                matcher_lets,
+            );
+            heap_search_scan_expr(
+                expr,
+                checked_base,
+                read,
+                carrier,
+                matcher,
+                brands,
+                matcher_lets,
+            );
+        }
+        vm::Expr::ResultMatch {
+            ok_expr, err_expr, ..
+        } => {
+            heap_search_scan_expr(
+                ok_expr,
+                checked_base,
+                read,
+                carrier,
+                matcher,
+                brands,
+                matcher_lets,
+            );
+            heap_search_scan_expr(
+                err_expr,
+                checked_base,
+                read,
+                carrier,
+                matcher,
+                brands,
+                matcher_lets,
+            );
+        }
+        vm::Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            heap_search_scan_expr(
+                condition,
+                checked_base,
+                read,
+                carrier,
+                matcher,
+                brands,
+                matcher_lets,
+            );
+            heap_search_scan_expr(
+                then_expr,
+                checked_base,
+                read,
+                carrier,
+                matcher,
+                brands,
+                matcher_lets,
+            );
+            heap_search_scan_expr(
+                else_expr,
+                checked_base,
+                read,
+                carrier,
+                matcher,
+                brands,
+                matcher_lets,
+            );
+        }
+        vm::Expr::Call(_, _, args, _, _) => {
+            for arg in args {
+                heap_search_scan_expr(
+                    arg,
+                    checked_base,
+                    read,
+                    carrier,
+                    matcher,
+                    brands,
+                    matcher_lets,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn heap_expr_has_int(expr: &vm::Expr, value: i64) -> bool {
+    match expr {
+        vm::Expr::Int(found) => *found == value,
+        vm::Expr::Add(l, r) | vm::Expr::Eq(l, r) | vm::Expr::Div(l, r) | vm::Expr::Lt(l, r) => {
+            heap_expr_has_int(l, value) || heap_expr_has_int(r, value)
+        }
+        vm::Expr::Not(inner) => heap_expr_has_int(inner, value),
+        vm::Expr::And(l, r) | vm::Expr::Or(l, r) => {
+            heap_expr_has_int(l, value) || heap_expr_has_int(r, value)
+        }
+        vm::Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            heap_expr_has_int(condition, value)
+                || heap_expr_has_int(then_expr, value)
+                || heap_expr_has_int(else_expr, value)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` contains `read(carrier, Var(slot))` (offset `None`) or
+/// `read(carrier, Var(slot) + Int(offset))`.
+fn heap_expr_has_read_of(
+    expr: &vm::Expr,
+    read: u16,
+    carrier: u16,
+    slot: u16,
+    offset: Option<i64>,
+) -> bool {
+    match expr {
+        vm::Expr::Call(target, _, args, _, _) if *target == read && args.len() == 2 => {
+            let carrier_ok = matches!(&args[0], vm::Expr::Var(c) if *c == carrier);
+            let addr_ok = match offset {
+                None => matches!(&args[1], vm::Expr::Var(s) if *s == slot),
+                Some(off) => matches!(
+                    &args[1],
+                    vm::Expr::Add(base, delta)
+                        if matches!(base.as_ref(), vm::Expr::Var(s) if *s == slot)
+                            && matches!(delta.as_ref(), vm::Expr::Int(n) if *n == off)
+                ),
+            };
+            carrier_ok && addr_ok
+        }
+        vm::Expr::Add(l, r) | vm::Expr::Eq(l, r) | vm::Expr::Div(l, r) | vm::Expr::Lt(l, r) => {
+            heap_expr_has_read_of(l, read, carrier, slot, offset)
+                || heap_expr_has_read_of(r, read, carrier, slot, offset)
+        }
+        vm::Expr::Not(inner) => heap_expr_has_read_of(inner, read, carrier, slot, offset),
+        vm::Expr::And(l, r) | vm::Expr::Or(l, r) => {
+            heap_expr_has_read_of(l, read, carrier, slot, offset)
+                || heap_expr_has_read_of(r, read, carrier, slot, offset)
+        }
+        vm::Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            heap_expr_has_read_of(condition, read, carrier, slot, offset)
+                || heap_expr_has_read_of(then_expr, read, carrier, slot, offset)
+                || heap_expr_has_read_of(else_expr, read, carrier, slot, offset)
+        }
+        vm::Expr::Call(_, _, args, _, _) => args
+            .iter()
+            .any(|arg| heap_expr_has_read_of(arg, read, carrier, slot, offset)),
+        _ => false,
+    }
+}
+
+fn heap_stmts_have_marker_read(
+    stmts: &[vm::Stmt],
+    read: u16,
+    carrier: u16,
+    base_slot: u16,
+) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        vm::Stmt::Let { expr, .. }
+        | vm::Stmt::Assign { expr, .. }
+        | vm::Stmt::Expr { expr, .. } => {
+            heap_expr_has_read_of(expr, read, carrier, base_slot, Some(6))
+                || heap_expr_stmts_have_marker_read(expr, read, carrier, base_slot)
+        }
+        vm::Stmt::IfElse {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            heap_expr_has_read_of(condition, read, carrier, base_slot, Some(6))
+                || heap_stmts_have_marker_read(then_branch, read, carrier, base_slot)
+                || heap_stmts_have_marker_read(else_branch, read, carrier, base_slot)
+        }
+        _ => false,
+    })
+}
+
+fn heap_expr_stmts_have_marker_read(
+    expr: &vm::Expr,
+    read: u16,
+    carrier: u16,
+    base_slot: u16,
+) -> bool {
+    match expr {
+        vm::Expr::Block { stmts, expr } => {
+            heap_stmts_have_marker_read(stmts, read, carrier, base_slot)
+                || heap_expr_has_read_of(expr, read, carrier, base_slot, Some(6))
+                || heap_expr_stmts_have_marker_read(expr, read, carrier, base_slot)
+        }
+        vm::Expr::IfElse {
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            heap_expr_has_read_of(then_expr, read, carrier, base_slot, Some(6))
+                || heap_expr_has_read_of(else_expr, read, carrier, base_slot, Some(6))
+                || heap_expr_stmts_have_marker_read(then_expr, read, carrier, base_slot)
+                || heap_expr_stmts_have_marker_read(else_expr, read, carrier, base_slot)
+        }
+        _ => false,
+    }
+}
+
+fn heap_search_insert_stmts(
+    stmts: &mut Vec<vm::Stmt>,
+    matcher: u16,
+    inserted_stmts: &[vm::Stmt],
+    inserted: &mut bool,
+) {
+    for at in 0..stmts.len() {
+        if *inserted {
+            return;
+        }
+        let is_matcher_let = matches!(
+            &stmts[at],
+            vm::Stmt::Let { expr: vm::Expr::Call(target, _, args, _, _), .. }
+                if *target == matcher && args.len() == 4
+        );
+        if is_matcher_let {
+            for (shift, stmt) in inserted_stmts.iter().enumerate() {
+                stmts.insert(at + 1 + shift, stmt.clone());
+            }
+            *inserted = true;
+            return;
+        }
+        match &mut stmts[at] {
+            vm::Stmt::Let { expr, .. }
+            | vm::Stmt::Assign { expr, .. }
+            | vm::Stmt::Expr { expr, .. } => {
+                heap_search_insert_expr(expr, matcher, inserted_stmts, inserted)
+            }
+            vm::Stmt::IfElse {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                heap_search_insert_expr(condition, matcher, inserted_stmts, inserted);
+                heap_search_insert_stmts(then_branch, matcher, inserted_stmts, inserted);
+                heap_search_insert_stmts(else_branch, matcher, inserted_stmts, inserted);
+            }
+            vm::Stmt::While {
+                condition, body, ..
+            } => {
+                heap_search_insert_expr(condition, matcher, inserted_stmts, inserted);
+                heap_search_insert_stmts(body, matcher, inserted_stmts, inserted);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn heap_search_insert_expr(
+    expr: &mut vm::Expr,
+    matcher: u16,
+    inserted_stmts: &[vm::Stmt],
+    inserted: &mut bool,
+) {
+    match expr {
+        vm::Expr::Block { stmts, expr } => {
+            heap_search_insert_stmts(stmts, matcher, inserted_stmts, inserted);
+            heap_search_insert_expr(expr, matcher, inserted_stmts, inserted);
+        }
+        vm::Expr::ResultMatch {
+            ok_expr, err_expr, ..
+        } => {
+            heap_search_insert_expr(ok_expr, matcher, inserted_stmts, inserted);
+            heap_search_insert_expr(err_expr, matcher, inserted_stmts, inserted);
+        }
+        vm::Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            heap_search_insert_expr(condition, matcher, inserted_stmts, inserted);
+            heap_search_insert_expr(then_expr, matcher, inserted_stmts, inserted);
+            heap_search_insert_expr(else_expr, matcher, inserted_stmts, inserted);
+        }
+        vm::Expr::Call(_, _, args, _, _) => {
+            for arg in args.iter_mut() {
+                heap_search_insert_expr(arg, matcher, inserted_stmts, inserted);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn heap_readback_run(source: &str, reads: Vec<String>) -> (Vec<Value>, i64, i64, i64) {
     let plugin: &'static HeapReadbackPlugin = Box::leak(Box::new(HeapReadbackPlugin {
         reads,
@@ -2341,11 +3059,36 @@ fn heap_match_collect_run(source: &str, reads: Vec<String>) -> (Vec<Value>, i64,
     heap_readback_run_plugin(source, plugin)
 }
 
+fn heap_search_collect_run(
+    source: &str,
+    reads: Vec<String>,
+) -> (Vec<Value>, i64, i64, i64, SearchSiteSamples) {
+    SEARCH_SITE_SAMPLES.with(|slot| slot.borrow_mut().take());
+    let plugin: &'static HeapSearchCollectPlugin = Box::leak(Box::new(HeapSearchCollectPlugin {
+        reads: reads.clone(),
+    }));
+    let (values, collections, live, heap_end) =
+        heap_readback_run_dyn(source, reads, plugin, Some(install_search_site_bridge));
+    let samples = SEARCH_SITE_SAMPLES
+        .with(|slot| slot.borrow_mut().take())
+        .expect("same-VM search site must transport the actual selector-5 samples");
+    (values, collections, live, heap_end, samples)
+}
+
 fn heap_readback_run_plugin(
     source: &str,
     plugin: &'static HeapReadbackPlugin,
 ) -> (Vec<Value>, i64, i64, i64) {
     let reads = plugin.reads.clone();
+    heap_readback_run_dyn(source, reads, plugin, None)
+}
+
+fn heap_readback_run_dyn(
+    source: &str,
+    reads: Vec<String>,
+    plugin: &'static dyn vm::SourcePlugin,
+    site_bridge: Option<fn(&mut vm::HostFunctionRegistry)>,
+) -> (Vec<Value>, i64, i64, i64) {
     let catalog = heap_catalog();
     let options = vm::CompileSourceFileOptions::new()
         .with_source_plugin(plugin)
@@ -2371,6 +3114,9 @@ fn heap_readback_run_plugin(
     .expect("explicit owned-array initialization should succeed");
     let mut registry = vm::HostFunctionRegistry::restricted();
     install_heap_production(&mut registry, &catalog, machine.program());
+    if let Some(install) = site_bridge {
+        install(&mut registry);
+    }
     registry
         .bind_vm_cached(&mut machine)
         .expect("production adapters should bind to this VM");
@@ -2384,18 +3130,23 @@ fn heap_readback_run_plugin(
             // the Halted assertion below.
             let tail: Vec<&Value> = machine.stack().iter().rev().take(8).collect();
             eprintln!(
-                "SAFEPOINT NONHALT status={status:?} fuel_after={fuel_after:?} ip={} stack_len={} frames={:?} stack_tail={tail:?}",
+                "SAFEPOINT NONHALT status={status:?} fuel_after={fuel_after:?} ip={} stack_len={} frames={:?} stack_tail={tail:?} search_site={:?}",
                 machine.ip(),
                 machine.stack().len(),
                 machine.execution_frames(),
+                search_site_samples_now(),
             );
-            panic!("safepoint program should halt: {status:?}");
+            panic!(
+                "safepoint program should halt: {status:?} search_site={:?}",
+                search_site_samples_now()
+            );
         }
         Err(error) => panic!(
-            "SAFEPOINT RUN-FAIL ip={} error={error:?} stack={:?} frames={:?}",
+            "SAFEPOINT RUN-FAIL ip={} error={error:?} stack={:?} frames={:?} search_site={:?}",
             machine.ip(),
             machine.stack(),
-            machine.execution_frames()
+            machine.execution_frames(),
+            search_site_samples_now()
         ),
     }
     assert!(!machine.jit_config().enabled);
@@ -10484,5 +11235,46 @@ fn string_match_construction_collect_between_defines() {
         "STRING_MATCH_CONSTRUCTION_COLLECTION baseline_gc={baseline_gc} injected_gc={injected_gc} \
          baseline_live={baseline_live} injected_live={injected_live} \
          baseline_heap_end={baseline_end} injected_heap_end={injected_end} shape=true"
+    );
+}
+
+#[test]
+fn string_search_global_miss_postkernel_collection() {
+    // Same VM, same matcher-after site: sample selector 5, collect once,
+    // sample selector 5 again, and require after == before + 1. The rooted
+    // RegExp argument must survive; the guest still observes the zeroed miss
+    // state, a following global `test` advancing from zero, and an `exec`
+    // miss clearing again. Cross-VM totals are labelled and are not this
+    // oracle. checked_base of the same slot/generation still runs.
+    let source = r#"var r=/a/g;var seeded=(r.lastIndex=5,0);var res="xb".search(r);var afterMiss=res===-1&&r.lastIndex===0;var again=r.test("xa");var afterTest=again===true&&r.lastIndex===2;var ex=r.exec("xa");var ok=afterMiss&&afterTest&&ex===null&&r.lastIndex===0;"#;
+    let reads = vec!["ok".to_owned()];
+    let (baseline_values, baseline_gc, baseline_live, baseline_end) =
+        heap_readback_run(source, reads.clone());
+    let (injected_values, injected_gc, injected_live, injected_end, samples) =
+        heap_search_collect_run(source, reads);
+    for values in [&baseline_values, &injected_values] {
+        assert_eq!(values.len(), 1);
+        assert_eq!(heap_box_tag(&values[0]), 2);
+        let Value::Map(fields) = &values[0] else {
+            unreachable!()
+        };
+        assert_eq!(fields.get(&Value::string("flag")), Some(&Value::Bool(true)));
+    }
+    assert_eq!(
+        samples.after,
+        samples.before + 1,
+        "same-VM selector 5 at the search site must rise by the one collector call"
+    );
+    let cross_vm_total_delta = injected_gc - baseline_gc;
+    eprintln!(
+        "STRING_SEARCH_POSTKERNEL_COLLECTION site=after_unique_matcher_let_before_status_arm \
+         fn=__compat_es5_string_char_code_at selector=5 same_vm=true \
+         before={} after={} assert_after_eq_before_plus_1=true old_base={} \
+         checked_base=true cross_vm_total_delta={cross_vm_total_delta} \
+         cross_vm_not_oracle=true baseline_gc={baseline_gc} injected_gc={injected_gc} \
+         baseline_live={baseline_live} injected_live={injected_live} \
+         baseline_heap_end={baseline_end} injected_heap_end={injected_end} \
+         state_zero=true subsequent_test_exec=true",
+        samples.before, samples.after, samples.old_base
     );
 }

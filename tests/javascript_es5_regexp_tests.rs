@@ -977,27 +977,48 @@ negStartEnd;
 }
 
 #[test]
-fn fixed_micro_regexp_difference_global_search_match_domain() {
-    // The admitted `/a/g` value is a real RegExp, but global `search`/`match`
-    // stay outside this slice; the frontend keeps the managed TypeError while
-    // the reference answers the first match. The fixed Micro side is the
-    // oracle for that difference.
+fn fixed_micro_regexp_shared_global_search_state() {
+    // Global `search` is shared behavior: it starts at UTF-16 index zero
+    // whatever the preset `lastIndex`, a hit preserves the state exactly,
+    // and a miss resets the private cell to zero. The state is read back
+    // immediately after each call.
+    shared(
+        r#"
+var r = /a/g;
+var preset = (r.lastIndex = 2, 0);
+var found = "xa".search(r);
+var hitKeeps = found === 1 && r.lastIndex === 2;
+hitKeeps;
+var missed = "xb".search(r);
+var missResets = missed === -1 && r.lastIndex === 0;
+missResets;
+"#,
+        &[("hitKeeps", true), ("missResets", true)],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_difference_global_match_domain() {
+    // The admitted `/a/g` value is a real RegExp, but global `match` stays
+    // outside this slice; the frontend keeps the managed TypeError while
+    // the reference answers the global match array. The fixed Micro side is
+    // the oracle for that difference. Global `search` is witnessed
+    // separately above as shared behavior.
     differences(
         r#"
 var r = /a/g;
 function domain(regexObject) {
     try {
-        var found = "xa".search(regexObject);
         var matched = "xa".match(regexObject);
-        return found === 1 && matched !== null && matched.length === 1 && regexObject.lastIndex === 0;
-    } catch (caughtSearch) {
+        return matched !== null && matched.length === 1 && regexObject.lastIndex === 0;
+    } catch (caughtMatch) {
         return false;
     }
 }
 var works = domain(r);
 works;
 "#,
-        &[("global-search-match-domain", true, false)],
+        &[("global-match-domain", true, false)],
     );
 }
 

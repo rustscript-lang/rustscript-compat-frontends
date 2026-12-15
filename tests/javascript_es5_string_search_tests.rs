@@ -1,17 +1,21 @@
-//! `String.prototype.search` in the one admitted `/a/` RegExp domain.
+//! `String.prototype.search` in the admitted `/a/` and `/a/g` RegExp domain.
 //!
-//! The frontend admits only the `/a/` literal value, whose private brand is
-//! the node kind its allocator writes, so this module pins that limited
-//! domain: the first match offset for `/a/`, `-1` when there is no match, and
-//! the managed TypeError for every argument that is not the admitted RegExp
-//! value (including a String, a Number, a missing argument, an ordinary
-//! object, an Array, a TypedArray view, an ArrayBuffer, the `/a/g` literal
-//! and a null receiver). The brand survives every public own-row mutation:
-//! deleting or overwriting `test`, and adding further rows, all still match,
-//! while a copy of the `test` row on an ordinary object does not. The
-//! upstream MicroQuickJS differential is recorded in the task receipts;
-//! `/a/g` is an explicit, documented divergence because this frontend's
-//! `/a/g` value carries no RegExp brand.
+//! The frontend admits the `/a/` and `/a/g` literal values, whose private
+//! brand is the node kind their allocators write, so this module pins that
+//! domain: the first match offset from UTF-16 index zero for both forms,
+//! `-1` when there is no match, and the managed TypeError for every argument
+//! that is not an admitted RegExp value (including a String, a Number, a
+//! missing argument, an ordinary object, an Array, a TypedArray view, an
+//! ArrayBuffer and a null receiver). Search never reads the private
+//! lastIndex cell for its start: a global hit preserves the state left by
+//! receiver conversion, a global miss resets it to zero after the kernel,
+//! and a non-global result never writes it. The brand survives every public
+//! own-row mutation: deleting or overwriting `test`/`exec`, and adding
+//! further rows, all still match, while a copy of the `test` row on an
+//! ordinary object does not. The upstream MicroQuickJS differential for the
+//! global forms is witnessed by the `shared` cases in
+//! `javascript_es5_regexp_tests` and by the indirect-eval Micro observations
+//! recorded for this module's sources.
 use vm::{Value, VmStatus};
 
 fn compile(source: &str) -> vm::Vm {
@@ -73,13 +77,234 @@ fn micro_string_search_offsets_are_utf16_units() {
     assert_boolean(source, true);
 }
 
-/// Every argument that is not the admitted `/a/` RegExp value raises the
-/// managed TypeError: a String, a Number, a missing argument, `undefined`, an
-/// ordinary object, and the `/a/g` literal (which this frontend's literal
-/// lowering publishes without any RegExp brand). The borrowed function called
-/// with a null receiver also raises: `Function.prototype.call`'s existing
-/// one-argument gate forwards no argument, and the adapter's own nullish
-/// receiver check is the same TypeError MicroQuickJS raises there.
+/// A global `/a/g` hit starts at UTF-16 index zero whatever `lastIndex`
+/// holds, returns that first offset, and preserves the private state exactly
+/// as it stands after receiver conversion.
+#[test]
+fn micro_string_search_global_hit_preserves_lastindex() {
+    let source = concat!(
+        "var r=/a/g;",
+        "r.lastIndex=2;",
+        "var a=\"aXaXa\".search(r);",
+        "var afterA=r.lastIndex;",
+        "var q=/a/g;",
+        "q.lastIndex=999;",
+        "var b=\"ba\".search(q);",
+        "var afterB=q.lastIndex;",
+        "a===0&&afterA===2&&b===1&&afterB===999;"
+    );
+    assert_boolean(source, true);
+}
+
+/// A global `/a/g` miss returns `-1`, starts from zero, and writes zero into
+/// the private lastIndex cell after the kernel, whatever nonzero state the
+/// receiver conversion left behind.
+#[test]
+fn micro_string_search_global_miss_resets_lastindex() {
+    let source = concat!(
+        "var r=/a/g;",
+        "r.lastIndex=5;",
+        "var a=\"xb\".search(r);",
+        "var afterA=r.lastIndex;",
+        "var q=/a/g;",
+        "q.lastIndex=999;",
+        "var b=\"\".search(q);",
+        "var afterB=q.lastIndex;",
+        "a===-1&&afterA===0&&b===-1&&afterB===0;"
+    );
+    assert_boolean(source, true);
+}
+
+/// Global state machine around `search`, split into short fixtures: a
+/// fresh instance starts at zero, and a preset positive state reads
+/// 2→0→0 across hit→miss→hit.
+#[test]
+fn micro_string_search_global_default_and_sequence() {
+    let source = concat!(
+        "var fresh=/a/g;",
+        "var freshHit=\"ba\".search(fresh);",
+        "var freshAfterHit=fresh.lastIndex;",
+        "var freshMiss=\"xb\".search(fresh);",
+        "var freshAfterMiss=fresh.lastIndex;",
+        "var r=/a/g;",
+        "r.lastIndex=2;",
+        "var hit1=\"aXa\".search(r);",
+        "var afterHit1=r.lastIndex;",
+        "var miss=\"xb\".search(r);",
+        "var afterMiss=r.lastIndex;",
+        "var hit2=\"ba\".search(r);",
+        "var afterHit2=r.lastIndex;",
+        "freshHit===1&&freshAfterHit===0&&freshMiss===-1&&freshAfterMiss===0",
+        "&&hit1===0&&afterHit1===2&&miss===-1&&afterMiss===0&&hit2===1&&afterHit2===0;"
+    );
+    assert_boolean(source, true);
+}
+
+/// A preset negative state survives a global hit untouched and is reset by
+/// a global miss, exactly like a positive preset.
+#[test]
+fn micro_string_search_global_negative_state() {
+    let source = concat!(
+        "var neg=/a/g;",
+        "neg.lastIndex=-5;",
+        "var negHit=\"ba\".search(neg);",
+        "var afterNegHit=neg.lastIndex;",
+        "var negMiss=\"xb\".search(neg);",
+        "var afterNegMiss=neg.lastIndex;",
+        "negHit===1&&afterNegHit===-5&&negMiss===-1&&afterNegMiss===0;"
+    );
+    assert_boolean(source, true);
+}
+
+/// Two global instances keep independent private cells: resetting one by a
+/// miss leaves the other's preset untouched.
+#[test]
+fn micro_string_search_global_two_instances_independent() {
+    let source = concat!(
+        "var one=/a/g;",
+        "one.lastIndex=2;",
+        "var two=/a/g;",
+        "two.lastIndex=5;",
+        "var oneMiss=\"xb\".search(one);",
+        "var afterOneMiss=one.lastIndex;",
+        "var twoState=two.lastIndex;",
+        "oneMiss===-1&&afterOneMiss===0&&twoState===5;"
+    );
+    assert_boolean(source, true);
+}
+
+/// Global offsets are UTF-16 units, exactly like the non-global kernel: an
+/// astral character occupies two units and each lone surrogate one, for a
+/// hit that preserves a preset state and for a miss that resets it.
+#[test]
+fn micro_string_search_global_utf16_offsets() {
+    let source = concat!(
+        "var a=/a/g;",
+        "a.lastIndex=3;",
+        "var atAstral=\"😀a\".search(a);",
+        "var afterAstral=a.lastIndex;",
+        "var b=/a/g;",
+        "b.lastIndex=2;",
+        "var atHigh=\"\\uD800a\".search(b);",
+        "var afterHigh=b.lastIndex;",
+        "var c=/a/g;",
+        "c.lastIndex=2;",
+        "var atLow=\"\\uDC00a\".search(c);",
+        "var afterLow=c.lastIndex;",
+        "var d=/a/g;",
+        "d.lastIndex=4;",
+        "var missAstral=\"😀b\".search(d);",
+        "var afterMissAstral=d.lastIndex;",
+        "atAstral===2&&afterAstral===3&&atHigh===1&&afterHigh===2",
+        "&&atLow===1&&afterLow===2&&missAstral===-1&&afterMissAstral===0;"
+    );
+    assert_boolean(source, true);
+}
+
+/// Public `exec`/`test` own rows are never invoked by `search`: replacing
+/// both with throwing functions whose `this`-counter would rise on any call
+/// still yields the real kernel offsets and state effects, and the counter
+/// read back on the instance stays at zero on hit and on miss.
+#[test]
+fn micro_string_search_global_ignores_public_test_exec_overrides() {
+    let source = concat!(
+        "var r=/a/g;",
+        "r.lastIndex=2;",
+        "r.calls=0;",
+        "r.exec=function(s){\"use strict\";this.calls=this.calls+1;throw 9;};",
+        "r.test=function(s){\"use strict\";this.calls=this.calls+1;throw 9;};",
+        "var hit=\"baXa\".search(r);",
+        "var afterHit=r.lastIndex;",
+        "var miss=\"xb\".search(r);",
+        "var afterMiss=r.lastIndex;",
+        "var calls=r.calls;",
+        "hit===1&&afterHit===2&&miss===-1&&afterMiss===0&&calls===0;"
+    );
+    assert_boolean(source, true);
+}
+
+/// `search` shares the one private cell with global `test`/`exec`:
+/// `test` advances it and a following search hit preserves the advanced
+/// value, an `exec` miss clears it and a following search starts from zero,
+/// and a search hit leaves a preset the following `test` resumes from.
+#[test]
+fn micro_string_search_global_mixed_test_exec_interleaving() {
+    let source = concat!(
+        "var r=/a/g;",
+        "r.lastIndex=2;",
+        "var t=r.test(\"aXaXa\");",
+        "var afterT=r.lastIndex;",
+        "var hit=\"aXaXa\".search(r);",
+        "var afterHit=r.lastIndex;",
+        "var m=r.exec(\"bbb\");",
+        "var afterM=r.lastIndex;",
+        "var afterReset=\"ba\".search(r);",
+        "var afterResetState=r.lastIndex;",
+        "var t2=r.test(\"aXa\");",
+        "var afterT2=r.lastIndex;",
+        "var q=/a/g;",
+        "q.lastIndex=2;",
+        "var qHit=\"aXaXa\".search(q);",
+        "var afterQHit=q.lastIndex;",
+        "var qTest=q.test(\"aXaXa\");",
+        "var afterQTest=q.lastIndex;",
+        "t===true&&afterT===3&&hit===0&&afterHit===3&&m===null&&afterM===0",
+        "&&afterReset===1&&afterResetState===0&&t2===true&&afterT2===1",
+        "&&qHit===0&&afterQHit===2&&qTest===true&&afterQTest===3;"
+    );
+    assert_boolean(source, true);
+}
+
+/// Receiver conversion runs exactly once, in method-call form, before any
+/// state effect: a conversion that rewrites `lastIndex` is preserved on a
+/// hit and cleared on a miss, and a conversion that throws propagates the
+/// original thrown value with the preset state untouched.
+#[test]
+fn micro_string_search_global_receiver_conversion() {
+    let source = concat!(
+        "var r=/a/g;",
+        "r.lastIndex=2;",
+        "var counter={n:0,toString:function(){\"use strict\";this.n=this.n+1;return \"baa\";}};",
+        "counter.search=String.prototype.search;",
+        "var counted=counter.search(r);",
+        "var afterCounted=r.lastIndex;",
+        "var counterCalls=counter.n;",
+        "var mutHit=/a/g;",
+        "mutHit.lastIndex=2;",
+        "var hitter={toString:function(){\"use strict\";this.target.lastIndex=7;return \"baa\";}};",
+        "hitter.target=mutHit;",
+        "hitter.search=String.prototype.search;",
+        "var hit=\"\";",
+        "hit=hitter.search(mutHit);",
+        "var afterHit=mutHit.lastIndex;",
+        "var mutMiss=/a/g;",
+        "mutMiss.lastIndex=2;",
+        "var misser={toString:function(){\"use strict\";this.target.lastIndex=7;return \"bbb\";}};",
+        "misser.target=mutMiss;",
+        "misser.search=String.prototype.search;",
+        "var miss=misser.search(mutMiss);",
+        "var afterMiss=mutMiss.lastIndex;",
+        "var abrupt=/a/g;",
+        "abrupt.lastIndex=3;",
+        "var marker={tag:1};",
+        "var same=false;",
+        "var thrower={toString:function(){\"use strict\";throw this.payload;}};",
+        "thrower.payload=marker;",
+        "thrower.search=String.prototype.search;",
+        "try{thrower.search(abrupt);}catch(conversionError){same=conversionError===marker;}",
+        "counted===1&&afterCounted===2&&counterCalls===1",
+        "&&hit===1&&afterHit===7&&miss===-1&&afterMiss===0",
+        "&&same===true&&abrupt.lastIndex===3;"
+    );
+    assert_boolean(source, true);
+}
+
+/// Every argument that is not an admitted RegExp value raises the managed
+/// TypeError: a String, a Number, a missing argument, `undefined`, and an
+/// ordinary object. The borrowed function called with a null receiver also
+/// raises: `Function.prototype.call`'s existing one-argument gate forwards
+/// no argument, and the adapter's own nullish receiver check is the same
+/// TypeError MicroQuickJS raises there.
 #[test]
 fn micro_string_search_non_regexp_arguments_raise_type_errors() {
     let source = concat!(
@@ -89,11 +314,10 @@ fn micro_string_search_non_regexp_arguments_raise_type_errors() {
         "try{\"abc\".search();}catch(x){if(x.name===\"TypeError\")t=t+1;}",
         "try{\"abc\".search(undefined);}catch(x){if(x.name===\"TypeError\")t=t+1;}",
         "try{\"abc\".search({});}catch(x){if(x.name===\"TypeError\")t=t+1;}",
-        "try{\"abc\".search(/a/g);}catch(x){if(x.name===\"TypeError\")t=t+1;}",
         "var f=\"abc\".search;",
         "try{f.call(null);}catch(x){if(x.name===\"TypeError\")t=t+1;}",
         "try{f.call(null,\"a\");}catch(x){if(x.name===\"TypeError\")t=t+1;}",
-        "t===8;"
+        "t===7;"
     );
     assert_boolean(source, true);
 }
