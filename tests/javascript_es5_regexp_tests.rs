@@ -999,12 +999,9 @@ missResets;
 
 #[test]
 fn fixed_micro_regexp_difference_global_match_domain() {
-    // The admitted `/a/g` value is a real RegExp, but global `match` stays
-    // outside this slice; the frontend keeps the managed TypeError while
-    // the reference answers the global match array. The fixed Micro side is
-    // the oracle for that difference. Global `search` is witnessed
-    // separately above as shared behavior.
-    differences(
+    // Global match is shared with the pinned Micro reference: the admitted
+    // `/a/g` value answers the one-element array and clears lastIndex.
+    shared(
         r#"
 var r = /a/g;
 function domain(regexObject) {
@@ -1018,7 +1015,7 @@ function domain(regexObject) {
 var works = domain(r);
 works;
 "#,
-        &[("global-match-domain", true, false)],
+        &[("global-match-domain", true)],
     );
 }
 

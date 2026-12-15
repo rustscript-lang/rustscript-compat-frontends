@@ -6,8 +6,9 @@
 //! when the subject does not contain the admitted character, and the managed
 //! TypeError for every first argument that is not the admitted RegExp value
 //! (including a String, a Number, a missing argument, `undefined`, `null`, an
-//! ordinary object, an Array, a TypedArray view, an ArrayBuffer and the `/a/g`
-//! literal). Upstream MicroQuickJS ignores extra arguments, and so does this
+//! ordinary object, an Array, a TypedArray view and an ArrayBuffer). The
+//! admitted `/a/g` literal is the global match domain, not a rejection.
+//! Upstream MicroQuickJS ignores extra arguments, and so does this
 //! adapter. The brand survives every public own-row mutation: deleting or
 //! overwriting `test`, and adding further rows, all still match, while a copy
 //! of the `test` row on an ordinary object does not.
@@ -29,6 +30,35 @@ fn compile(source: &str) -> vm::Vm {
     });
     machine.set_fuel(10_000_000);
     machine
+}
+
+fn assert_guest_code(source: &str, expected: f64, legend: &str) {
+    let mut machine = compile(source);
+    let status = machine.run().unwrap_or_else(|error| {
+        panic!("guest run failed before a code completion: {error:?} source={source}");
+    });
+    assert_eq!(
+        status,
+        VmStatus::Halted,
+        "source={source} stack={:?}",
+        machine.stack()
+    );
+    let value = machine.stack().last().expect("completion").clone();
+    let Value::Map(fields) = &value else {
+        panic!("expected boxed completion source={source} value={value:?}");
+    };
+    let got = match fields.get(&Value::string("number")) {
+        Some(Value::Float(number)) => *number,
+        other => panic!("expected numeric guest code, got {other:?} value={value:?} source={source}"),
+    };
+    assert!(
+        !matches!(fields.get(&Value::string("tag")), Some(Value::Int(2))),
+        "guest code completed as a boolean, not a number: {value:?} source={source}"
+    );
+    assert_eq!(
+        got, expected,
+        "guest code {got} want {expected} ({legend}) source={source}"
+    );
 }
 
 fn assert_boolean(source: &str, expected: bool) {
@@ -212,12 +242,11 @@ fn micro_string_match_receiver_tostring_once_input_is_converted() {
     assert_boolean(source, true);
 }
 
-/// Every first argument that is not the admitted `/a/` RegExp value raises the
+/// Every first argument that is not an admitted RegExp value raises the
 /// managed TypeError: a String, a Number, a missing argument, `undefined`,
-/// `null`, an ordinary object and the `/a/g` literal (which this frontend's
-/// literal lowering publishes without any RegExp brand). The borrowed function
-/// called with a null receiver also raises, and an out-of-range call under
-/// `call` keeps the same TypeError.
+/// `null` and an ordinary object. `/a/g` is no longer in this rejected set.
+/// The borrowed function called with a null receiver also raises, and an
+/// out-of-range call under `call` keeps the same TypeError.
 #[test]
 fn micro_string_match_non_regexp_arguments_raise_type_errors() {
     let source = concat!(
@@ -228,11 +257,10 @@ fn micro_string_match_non_regexp_arguments_raise_type_errors() {
         "try{\"abc\".match(undefined);}catch(x){if(x.name===\"TypeError\")t=t+1;}",
         "try{\"abc\".match(null);}catch(x){if(x.name===\"TypeError\")t=t+1;}",
         "try{\"abc\".match({});}catch(x){if(x.name===\"TypeError\")t=t+1;}",
-        "try{\"abc\".match(/a/g);}catch(x){if(x.name===\"TypeError\")t=t+1;}",
         "var f=\"abc\".match;",
         "try{f.call(null);}catch(x){if(x.name===\"TypeError\")t=t+1;}",
         "try{f.call(null,\"a\");}catch(x){if(x.name===\"TypeError\")t=t+1;}",
-        "t===9;"
+        "t===8;"
     );
     assert_boolean(source, true);
 }
@@ -346,4 +374,178 @@ fn micro_string_match_other_patterns_stay_outside_the_domain() {
             "expected the existing literal refusal, got {error:?}"
         ),
     }
+}
+
+/// Stage 1 exact. Guest code `1` is the three-element hit with `lastIndex`
+/// back at 0. `2` means the call returned a wrong shape or end state. `3`
+/// means the call is still the managed TypeError. `4` is any other throw.
+#[test]
+fn micro_string_match_global_shape_and_endstate() {
+    let source = concat!(
+        "var r=/a/g;r.lastIndex=2;var code=0;",
+        "try{var m=\"aXaXa\".match(r);var s=r.lastIndex;",
+        "code=m.length===3&&m[0]===\"a\"&&m[1]===\"a\"&&m[2]===\"a\"",
+        "&&m.hasOwnProperty(\"index\")===false&&m.hasOwnProperty(\"input\")===false",
+        "&&s===0?1:2;}",
+        "catch(x){code=x.name===\"TypeError\"?3:4;}",
+        "code;",
+    );
+    assert_guest_code(
+        source,
+        1.0,
+        "1=three elements, no own index/input, lastIndex 0; 2=wrong shape; 3=TypeError; 4=other throw",
+    );
+}
+
+/// Stage 2 exact. Receiver conversion writes `lastIndex` 2 after the prefix
+/// clear, and the search starts at that converted index. `1` is length 2 and
+/// a final `lastIndex` of 0. `2` is a completed call with the wrong length or
+/// end state. `3` is a throw.
+#[test]
+fn micro_string_match_global_stage2_converted_start() {
+    let source = concat!(
+        "var o={toString:function(){\"use strict\";this.r.lastIndex=2;return \"aXaXa\";}};",
+        "var r=/a/g;r.lastIndex=9;var code=0;o.r=r;o.m=\"\".match;",
+        "try{var m=o.m(r);code=m.length===2&&r.lastIndex===0?1:2;}",
+        "catch(x){code=3;}",
+        "code;",
+    );
+    assert_guest_code(
+        source,
+        1.0,
+        "1=converted start 2 yields length 2 then lastIndex 0; 2=wrong length or end state; 3=throw",
+    );
+}
+
+/// Stage 2 exact. A throwing conversion leaves the prefix clear in place:
+/// `lastIndex` was 5 and becomes 0, and the guest cause is TypeError.
+#[test]
+fn micro_string_match_global_stage2_reset_before_throw() {
+    let source = concat!(
+        "var r=/a/g;r.lastIndex=5;var code=0;",
+        "var o={toString:function(){throw new TypeError(\"x\");}};",
+        "o.m=\"\".match;",
+        "try{o.m(r);code=2;}",
+        "catch(x){code=x.name===\"TypeError\"&&r.lastIndex===0?1:3;}",
+        "code;",
+    );
+    assert_guest_code(
+        source,
+        1.0,
+        "1=TypeError and lastIndex 0; 2=call returned; 3=wrong cause or lastIndex left nonzero",
+    );
+}
+
+/// Negative cell written by conversion clamps to zero, so the search starts
+/// at the first character and still clears lastIndex after the hit.
+#[test]
+fn micro_string_match_global_fast_negative() {
+    let source = concat!(
+        "var o={toString:function(){\"use strict\";this.r.lastIndex=-3;return \"aXaXa\";}};",
+        "var r=/a/g;r.lastIndex=9;o.r=r;o.m=\"\".match;var m=o.m(r);",
+        "m.length===3&&m[0]===\"a\"&&r.lastIndex===0;",
+    );
+    assert_boolean(source, true);
+}
+
+/// A 2.7 cell written by conversion is ToInteger 2. The search starts there.
+#[test]
+fn micro_string_match_global_fast_fraction() {
+    let source = concat!(
+        "var o={toString:function(){\"use strict\";this.r.lastIndex=2.7;return \"aXaXa\";}};",
+        "var r=/a/g;r.lastIndex=9;o.r=r;o.m=\"\".match;var m=o.m(r);",
+        "m.length===2&&r.lastIndex===0;",
+    );
+    assert_boolean(source, true);
+}
+
+/// A converted start past the end is a null miss, and lastIndex is still 0.
+#[test]
+fn micro_string_match_global_fast_overlength() {
+    let source = concat!(
+        "var o={toString:function(){\"use strict\";this.r.lastIndex=9;return \"aXa\";}};",
+        "var r=/a/g;r.lastIndex=1;o.r=r;o.m=\"\".match;var m=o.m(r);",
+        "m===null&&r.lastIndex===0;",
+    );
+    assert_boolean(source, true);
+}
+
+/// A global miss on a string that does not contain the character is null,
+/// and the seeded lastIndex is cleared.
+#[test]
+fn micro_string_match_global_fast_miss() {
+    let source = concat!(
+        "var r=/a/g;r.lastIndex=4;var m=\"xb\".match(r);",
+        "m===null&&r.lastIndex===0;",
+    );
+    assert_boolean(source, true);
+}
+
+/// UTF-16 start 3 in a + astral + a is the final a. The astral pair is two
+/// units, so the search does not stop on a surrogate.
+#[test]
+fn micro_string_match_global_fast_astral() {
+    let source = concat!(
+        "var o={toString:function(){\"use strict\";this.r.lastIndex=3;return \"a\\uD800\\uDC00a\";}};",
+        "var r=/a/g;r.lastIndex=9;o.r=r;o.m=\"\".match;var m=o.m(r);",
+        "m.length===1&&m[0]===\"a\"&&r.lastIndex===0;",
+    );
+    assert_boolean(source, true);
+}
+
+/// Conversion writes 4 and then throws the same object. No second reset.
+#[test]
+fn micro_string_match_global_fast_identity() {
+    let source = concat!(
+        "var o={toString:function(){\"use strict\";this.r.lastIndex=4;throw this.err;},err:new TypeError(\"keep\")};",
+        "var r=/a/g;r.lastIndex=5;var kept=false;o.r=r;o.m=\"\".match;",
+        "try{o.m(r);}catch(x){kept=x===o.err&&r.lastIndex===4;}",
+        "kept;",
+    );
+    assert_boolean(source, true);
+}
+
+/// Receiver conversion runs once. A second ToString would bump the counter.
+#[test]
+fn micro_string_match_global_fast_once() {
+    let source = concat!(
+        "var o={n:0,toString:function(){\"use strict\";this.n=this.n+1;return \"aXa\";}};",
+        "o.m=\"\".match;var m=o.m(/a/g);",
+        "o.n===1&&m.length===2;",
+    );
+    assert_boolean(source, true);
+}
+
+/// Public exec and test overrides are ignored. The private matcher still
+/// fills the array and clears lastIndex.
+#[test]
+fn micro_string_match_global_fast_override() {
+    let source = concat!(
+        "var r=/a/g;r.exec=function(){return null;};r.test=function(){return false;};",
+        "var m=\"aXa\".match(r);",
+        "m.length===2&&m[0]===\"a\"&&m[1]===\"a\"&&r.lastIndex===0;",
+    );
+    assert_boolean(source, true);
+}
+
+/// A hit clears lastIndex, so the next global match starts at zero again.
+#[test]
+fn micro_string_match_global_fast_repeated() {
+    let source = concat!(
+        "var r=/a/g;var m1=\"aXa\".match(r);var m2=\"Xa\".match(r);",
+        "m1.length===2&&m2.length===1&&r.lastIndex===0;",
+    );
+    assert_boolean(source, true);
+}
+
+/// Search and match do not share the match prefix clear. Search leaves the
+/// seeded lastIndex alone; the following match clears it and finds both.
+#[test]
+fn micro_string_match_global_fast_search_isolation() {
+    let source = concat!(
+        "var r=/a/g;r.lastIndex=5;var searched=\"xa\".search(r);var after=r.lastIndex;",
+        "var m=\"aXa\".match(r);",
+        "searched===1&&after===5&&m.length===2&&r.lastIndex===0;",
+    );
+    assert_boolean(source, true);
 }

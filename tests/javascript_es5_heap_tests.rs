@@ -11278,3 +11278,594 @@ fn string_search_global_miss_postkernel_collection() {
         samples.before, samples.after, samples.old_base
     );
 }
+
+/// Test-only host import for the global-match second-publish site. Copies
+/// typed Int samples. It does not write a heap header and is not a selector.
+const MATCH_GLOBAL_SITE_TRANSPORT_NAME: &str = "test_match_global_site_samples";
+
+#[derive(Clone, Copy, Debug)]
+struct MatchGlobalSiteSamples {
+    before: i64,
+    after: i64,
+    arrival: i64,
+}
+
+thread_local! {
+    static MATCH_GLOBAL_SITE_SAMPLES: std::cell::RefCell<Option<MatchGlobalSiteSamples>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn match_global_site_transport(args: &[Value]) -> vm::VmResult<vm::CallOutcome> {
+    fn as_int(value: &Value) -> vm::VmResult<i64> {
+        match value {
+            Value::Int(n) => Ok(*n),
+            other => Err(vm::VmError::HostError(format!(
+                "match global site sample must be Int, got {other:?}"
+            ))),
+        }
+    }
+    if args.len() != 3 {
+        return Err(vm::VmError::HostError(format!(
+            "match global site transport arity, got {}",
+            args.len()
+        )));
+    }
+    let recorded = MatchGlobalSiteSamples {
+        before: as_int(&args[0])?,
+        after: as_int(&args[1])?,
+        arrival: as_int(&args[2])?,
+    };
+    let replaced = MATCH_GLOBAL_SITE_SAMPLES.with(|slot| slot.borrow_mut().replace(recorded));
+    if replaced.is_some() {
+        return Err(vm::VmError::HostError(
+            "match global site transport ran more than once in this VM".to_owned(),
+        ));
+    }
+    Ok(vm::CallOutcome::Return(vm::CallReturn::one(Value::Int(0))))
+}
+
+fn install_match_global_site_bridge(registry: &mut vm::HostFunctionRegistry) {
+    registry.register_static_args(MATCH_GLOBAL_SITE_TRANSPORT_NAME, 3, match_global_site_transport);
+    registry.authorize_registered_builtin_import(MATCH_GLOBAL_SITE_TRANSPORT_NAME);
+}
+
+fn heap_match_global_site_transport_index(ir: &mut vm::FrontendIr) -> Result<u16, vm::ParseError> {
+    let observe = heap_helper_index(ir, HEAP_OBSERVE_NAME)?;
+    let mut declaration = ir
+        .functions
+        .iter()
+        .find(|function| function.index == observe)
+        .expect("observe declaration")
+        .clone();
+    declaration.name = MATCH_GLOBAL_SITE_TRANSPORT_NAME.to_owned();
+    declaration.index = ir
+        .functions
+        .iter()
+        .map(|function| function.index)
+        .max()
+        .expect("helper index")
+        .checked_add(1)
+        .ok_or_else(|| heap_rejection("match global site transport index exhausted".to_owned()))?;
+    declaration.arity = 3;
+    declaration.args = vec!["before".to_owned(), "after".to_owned(), "arrival".to_owned()];
+    declaration.arg_schemas = vec![Some(vm::TypeSchema::Int); 3];
+    declaration.return_schema = Some(vm::TypeSchema::Int);
+    declaration.return_type = vm::ValueType::Int;
+    declaration.exported = false;
+    declaration.type_params.clear();
+    declaration.symbol = None;
+    let index = declaration.index;
+    if ir.function_impls.contains_key(&index) {
+        return Err(heap_rejection(
+            "match global site transport must stay a test-only host import".to_owned(),
+        ));
+    }
+    ir.functions.push(declaration);
+    Ok(index)
+}
+
+fn stmt_call<'a>(stmt: &'a vm::Stmt) -> Option<(u16, &'a [vm::Expr])> {
+    let expr = match stmt {
+        vm::Stmt::Assign { expr, .. } | vm::Stmt::Let { expr, .. } | vm::Stmt::Expr { expr, .. } => {
+            expr
+        }
+        _ => return None,
+    };
+    match expr {
+        vm::Expr::Call(target, _, args, _, _) => Some((*target, args.as_slice())),
+        _ => None,
+    }
+}
+
+fn is_entry4_publish(stmt: &vm::Stmt, publish: u16) -> bool {
+    let Some((target, args)) = stmt_call(stmt) else {
+        return false;
+    };
+    target == publish && matches!(args.last(), Some(vm::Expr::Int(4)))
+}
+
+fn is_helper_call(stmt: &vm::Stmt, helper: u16) -> bool {
+    matches!(stmt_call(stmt), Some((target, _)) if target == helper)
+}
+
+fn count_match_global_fill_sites(stmts: &[vm::Stmt], publish: u16, checked_base: u16, array_put: u16) -> usize {
+    let mut count = 0usize;
+    for window in stmts.windows(3) {
+        if is_entry4_publish(&window[0], publish)
+            && is_helper_call(&window[1], checked_base)
+            && is_helper_call(&window[2], array_put)
+        {
+            count += 1;
+        }
+    }
+    for stmt in stmts {
+        count += count_match_global_fill_sites_stmt(stmt, publish, checked_base, array_put);
+    }
+    count
+}
+
+fn count_match_global_fill_sites_stmt(
+    stmt: &vm::Stmt,
+    publish: u16,
+    checked_base: u16,
+    array_put: u16,
+) -> usize {
+    match stmt {
+        vm::Stmt::IfElse {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            count_match_global_fill_sites_expr(condition, publish, checked_base, array_put)
+                + count_match_global_fill_sites(then_branch, publish, checked_base, array_put)
+                + count_match_global_fill_sites(else_branch, publish, checked_base, array_put)
+        }
+        vm::Stmt::While { condition, body, .. } => {
+            count_match_global_fill_sites_expr(condition, publish, checked_base, array_put)
+                + count_match_global_fill_sites(body, publish, checked_base, array_put)
+        }
+        vm::Stmt::Let { expr, .. } | vm::Stmt::Assign { expr, .. } | vm::Stmt::Expr { expr, .. } => {
+            count_match_global_fill_sites_expr(expr, publish, checked_base, array_put)
+        }
+        _ => 0,
+    }
+}
+
+fn count_match_global_fill_sites_expr(
+    expr: &vm::Expr,
+    publish: u16,
+    checked_base: u16,
+    array_put: u16,
+) -> usize {
+    match expr {
+        vm::Expr::Block { stmts, expr } => {
+            count_match_global_fill_sites(stmts, publish, checked_base, array_put)
+                + count_match_global_fill_sites_expr(expr, publish, checked_base, array_put)
+        }
+        vm::Expr::ResultMatch {
+            ok_expr, err_expr, ..
+        } => {
+            count_match_global_fill_sites_expr(ok_expr, publish, checked_base, array_put)
+                + count_match_global_fill_sites_expr(err_expr, publish, checked_base, array_put)
+        }
+        vm::Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            count_match_global_fill_sites_expr(condition, publish, checked_base, array_put)
+                + count_match_global_fill_sites_expr(then_expr, publish, checked_base, array_put)
+                + count_match_global_fill_sites_expr(else_expr, publish, checked_base, array_put)
+        }
+        vm::Expr::Call(_, _, args, _, _) => args
+            .iter()
+            .map(|arg| count_match_global_fill_sites_expr(arg, publish, checked_base, array_put))
+            .sum(),
+        _ => 0,
+    }
+}
+
+enum MatchGlobalPlace {
+    Absent,
+    InThisList,
+    Placed,
+}
+
+fn insert_match_global_collect(
+    stmts: &mut Vec<vm::Stmt>,
+    publish: u16,
+    checked_base: u16,
+    array_put: u16,
+    counter: u16,
+    payload: &[vm::Stmt],
+) -> Result<MatchGlobalPlace, vm::ParseError> {
+    if let Some(at) = stmts.windows(3).position(|window| {
+        is_entry4_publish(&window[0], publish)
+            && is_helper_call(&window[1], checked_base)
+            && is_helper_call(&window[2], array_put)
+    }) {
+        for (offset, stmt) in payload.iter().cloned().enumerate() {
+            stmts.insert(at + 1 + offset, stmt);
+        }
+        return Ok(MatchGlobalPlace::InThisList);
+    }
+    let mut index = 0usize;
+    while index < stmts.len() {
+        let place = match &mut stmts[index] {
+            vm::Stmt::While { body, .. } => {
+                insert_match_global_collect(body, publish, checked_base, array_put, counter, payload)?
+            }
+            vm::Stmt::IfElse {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let then_place = insert_match_global_collect(
+                    then_branch,
+                    publish,
+                    checked_base,
+                    array_put,
+                    counter,
+                    payload,
+                )?;
+                if !matches!(then_place, MatchGlobalPlace::Absent) {
+                    then_place
+                } else {
+                    insert_match_global_collect(
+                        else_branch,
+                        publish,
+                        checked_base,
+                        array_put,
+                        counter,
+                        payload,
+                    )?
+                }
+            }
+            vm::Stmt::Let { expr, .. }
+            | vm::Stmt::Assign { expr, .. }
+            | vm::Stmt::Expr { expr, .. } => insert_match_global_collect_expr(
+                expr,
+                publish,
+                checked_base,
+                array_put,
+                counter,
+                payload,
+            )?,
+            _ => MatchGlobalPlace::Absent,
+        };
+        match place {
+            MatchGlobalPlace::Absent => index += 1,
+            MatchGlobalPlace::Placed => return Ok(MatchGlobalPlace::Placed),
+            MatchGlobalPlace::InThisList => {
+                let is_while = matches!(stmts[index], vm::Stmt::While { .. });
+                if !is_while {
+                    return Err(heap_rejection(
+                        "global fill publish site is not directly inside its loop".to_owned(),
+                    ));
+                }
+                stmts.insert(
+                    index,
+                    vm::Stmt::Let {
+                        index: counter,
+                        declared_schema: Some(vm::TypeSchema::Int),
+                        expr: vm::Expr::Int(0),
+                        line: 1,
+                    },
+                );
+                return Ok(MatchGlobalPlace::Placed);
+            }
+        }
+    }
+    Ok(MatchGlobalPlace::Absent)
+}
+
+fn insert_match_global_collect_expr(
+    expr: &mut vm::Expr,
+    publish: u16,
+    checked_base: u16,
+    array_put: u16,
+    counter: u16,
+    payload: &[vm::Stmt],
+) -> Result<MatchGlobalPlace, vm::ParseError> {
+    match expr {
+        vm::Expr::Block { stmts, expr } => {
+            let in_stmts = insert_match_global_collect(
+                stmts,
+                publish,
+                checked_base,
+                array_put,
+                counter,
+                payload,
+            )?;
+            if !matches!(in_stmts, MatchGlobalPlace::Absent) {
+                return Ok(in_stmts);
+            }
+            insert_match_global_collect_expr(expr, publish, checked_base, array_put, counter, payload)
+        }
+        vm::Expr::ResultMatch {
+            ok_expr, err_expr, ..
+        } => {
+            let ok_place = insert_match_global_collect_expr(
+                ok_expr,
+                publish,
+                checked_base,
+                array_put,
+                counter,
+                payload,
+            )?;
+            if !matches!(ok_place, MatchGlobalPlace::Absent) {
+                return Ok(ok_place);
+            }
+            insert_match_global_collect_expr(
+                err_expr,
+                publish,
+                checked_base,
+                array_put,
+                counter,
+                payload,
+            )
+        }
+        vm::Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            let condition_place = insert_match_global_collect_expr(
+                condition,
+                publish,
+                checked_base,
+                array_put,
+                counter,
+                payload,
+            )?;
+            if !matches!(condition_place, MatchGlobalPlace::Absent) {
+                return Ok(condition_place);
+            }
+            let then_place = insert_match_global_collect_expr(
+                then_expr,
+                publish,
+                checked_base,
+                array_put,
+                counter,
+                payload,
+            )?;
+            if !matches!(then_place, MatchGlobalPlace::Absent) {
+                return Ok(then_place);
+            }
+            insert_match_global_collect_expr(
+                else_expr,
+                publish,
+                checked_base,
+                array_put,
+                counter,
+                payload,
+            )
+        }
+        _ => Ok(MatchGlobalPlace::Absent),
+    }
+}
+
+fn heap_inject_match_global_collect_site(ir: &mut vm::FrontendIr) -> Result<(), vm::ParseError> {
+    let adapter = heap_helper_index(ir, "__compat_es5_string_char_code_at")?;
+    let publish = heap_helper_index(ir, "__compat_es5_units_to_managed")?;
+    let checked_base = heap_helper_index(ir, HEAP_CHECKED_BASE_NAME)?;
+    let array_put = heap_helper_index(ir, "__compat_es5_array_put")?;
+    let collect = heap_helper_index(ir, HEAP_COLLECT_NAME)?;
+    let observe = heap_helper_index(ir, HEAP_OBSERVE_NAME)?;
+    let carrier = ir.function_impls[&adapter].param_slots[0];
+    let sites = {
+        let body = &ir.function_impls[&adapter].body_stmts;
+        count_match_global_fill_sites(body, publish, checked_base, array_put)
+    };
+    if sites != 1 {
+        return Err(heap_rejection(format!(
+            "global fill requires exactly one entry-4 publish before checked_base and array_put, found {sites}"
+        )));
+    }
+    let transport = heap_match_global_site_transport_index(ir)?;
+    let counter = u16::try_from(ir.locals)
+        .map_err(|_| heap_rejection("match global collect site slot space exhausted".to_owned()))?;
+    ir.locals += 1;
+    let mut fresh = || -> Result<u16, vm::ParseError> {
+        let slot = u16::try_from(ir.locals).map_err(|_| {
+            heap_rejection("match global collect site slot space exhausted".to_owned())
+        })?;
+        ir.locals += 1;
+        Ok(slot)
+    };
+    let before_slot = fresh()?;
+    let collect_sink = fresh()?;
+    let after_slot = fresh()?;
+    let transport_sink = fresh()?;
+    let sample = || {
+        heap_guest_call(
+            observe,
+            vec![vm::Expr::Var(carrier), vm::Expr::Int(5), vm::Expr::Int(0)],
+        )
+    };
+    let payload = vec![
+        vm::Stmt::Assign {
+            kind: vm::AssignmentKind::Set,
+            index: counter,
+            expr: vm::Expr::Add(Box::new(vm::Expr::Var(counter)), Box::new(vm::Expr::Int(1))),
+            line: 1,
+        },
+        vm::Stmt::IfElse {
+            condition: vm::Expr::Eq(
+                Box::new(vm::Expr::Var(counter)),
+                Box::new(vm::Expr::Int(2)),
+            ),
+            then_branch: vec![
+                vm::Stmt::Let {
+                    index: before_slot,
+                    declared_schema: Some(vm::TypeSchema::Int),
+                    expr: sample(),
+                    line: 1,
+                },
+                vm::Stmt::Let {
+                    index: collect_sink,
+                    declared_schema: Some(vm::TypeSchema::Int),
+                    expr: heap_guest_call(collect, vec![vm::Expr::Var(carrier)]),
+                    line: 1,
+                },
+                vm::Stmt::Let {
+                    index: after_slot,
+                    declared_schema: Some(vm::TypeSchema::Int),
+                    expr: sample(),
+                    line: 1,
+                },
+                vm::Stmt::Let {
+                    index: transport_sink,
+                    declared_schema: Some(vm::TypeSchema::Int),
+                    expr: heap_guest_call(
+                        transport,
+                        vec![
+                            vm::Expr::Var(before_slot),
+                            vm::Expr::Var(after_slot),
+                            vm::Expr::Var(counter),
+                        ],
+                    ),
+                    line: 1,
+                },
+                vm::Stmt::IfElse {
+                    condition: vm::Expr::Not(Box::new(vm::Expr::Eq(
+                        Box::new(vm::Expr::Var(after_slot)),
+                        Box::new(vm::Expr::Add(
+                            Box::new(vm::Expr::Var(before_slot)),
+                            Box::new(vm::Expr::Int(1)),
+                        )),
+                    ))),
+                    then_branch: vec![vm::Stmt::Expr {
+                        expr: vm::Expr::Call(
+                            vm::BuiltinFunction::Assert.call_index(),
+                            Vec::new(),
+                            vec![vm::Expr::Bool(false)],
+                            None,
+                            None,
+                        ),
+                        line: 1,
+                    }],
+                    else_branch: Vec::new(),
+                    line: 1,
+                },
+            ],
+            else_branch: Vec::new(),
+            line: 1,
+        },
+    ];
+    let placed = {
+        let body = &mut ir.function_impls.get_mut(&adapter).expect("string adapter").body_stmts;
+        insert_match_global_collect(
+            body,
+            publish,
+            checked_base,
+            array_put,
+            counter,
+            &payload,
+        )?
+    };
+    if !matches!(placed, MatchGlobalPlace::Placed) {
+        return Err(heap_rejection(
+            "global fill collect site insertion point vanished".to_owned(),
+        ));
+    }
+    eprintln!(
+        "MATCH_GLOBAL_SECOND_PUBLISH_SITE fn=__compat_es5_string_char_code_at \
+         sites=1 insert=after_second_entry4_publish_before_array_base \
+         selector=5 same_vm_sample=true collect_once=true \
+         assert_after_eq_before_plus_1=true arrival=2"
+    );
+    Ok(())
+}
+
+struct HeapMatchGlobalCollectPlugin {
+    reads: Vec<String>,
+}
+
+impl vm::SourcePlugin for HeapMatchGlobalCollectPlugin {
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: vm::FrontendId::new("javascript-es5-heap-readback"),
+            extensions: &["js"],
+            typing_policy: vm::FrontendTypingPolicy::Strict,
+            supports_ownership_checking: true,
+        }
+    }
+
+    fn parse_source(
+        &self,
+        source: &str,
+        context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<vm::FrontendIr, vm::ParseError> {
+        let inner = HeapReadbackPlugin {
+            reads: self.reads.clone(),
+            match_collect_site: false,
+        };
+        let mut ir = vm::SourcePlugin::parse_source(&inner, source, context)?;
+        heap_inject_match_global_collect_site(&mut ir)?;
+        Ok(ir)
+    }
+}
+
+fn heap_match_global_collect_run(
+    source: &str,
+    reads: Vec<String>,
+) -> (Vec<Value>, i64, i64, i64, MatchGlobalSiteSamples) {
+    MATCH_GLOBAL_SITE_SAMPLES.with(|slot| slot.borrow_mut().take());
+    let plugin: &'static HeapMatchGlobalCollectPlugin =
+        Box::leak(Box::new(HeapMatchGlobalCollectPlugin {
+            reads: reads.clone(),
+        }));
+    let (values, collections, live, heap_end) = heap_readback_run_dyn(
+        source,
+        reads,
+        plugin,
+        Some(install_match_global_site_bridge),
+    );
+    let samples = MATCH_GLOBAL_SITE_SAMPLES
+        .with(|slot| slot.borrow_mut().take())
+        .expect("same-VM global fill site must transport the actual selector-5 samples");
+    (values, collections, live, heap_end, samples)
+}
+
+#[test]
+fn string_match_global_second_publish_collection() {
+    // One real collection after the second element String is published into
+    // root entry 4 and before that iteration re-derives the answer base.
+    // The first element stays reachable through the result Array in entry 7,
+    // the second String through entry 4, and the RegExp through entry 1.
+    let source = r#"var r=/a/g;r.lastIndex=2;var m="aXa".match(r);var ok=m!==null&&m.length===2&&m[0]==="a"&&m[1]==="a"&&m.hasOwnProperty("index")===false&&m.hasOwnProperty("input")===false&&r.lastIndex===0;"#;
+    let reads = vec!["ok".to_owned()];
+    let (baseline_values, baseline_gc, baseline_live, baseline_end) =
+        heap_readback_run(source, reads.clone());
+    let (injected_values, injected_gc, injected_live, injected_end, samples) =
+        heap_match_global_collect_run(source, reads);
+    for values in [&baseline_values, &injected_values] {
+        assert_eq!(values.len(), 1);
+        assert_eq!(heap_box_tag(&values[0]), 2);
+        let Value::Map(fields) = &values[0] else {
+            unreachable!()
+        };
+        assert_eq!(fields.get(&Value::string("flag")), Some(&Value::Bool(true)));
+    }
+    assert_eq!(samples.arrival, 2, "collector must run on the second publish");
+    assert_eq!(
+        samples.after,
+        samples.before + 1,
+        "same-VM selector 5 at the second entry-4 publish must rise by one"
+    );
+    eprintln!(
+        "STRING_MATCH_GLOBAL_SECOND_PUBLISH site=after_second_entry4_publish_before_array_base \
+         selector=5 same_vm=true before={} after={} arrival={} \
+         assert_after_eq_before_plus_1=true length=2 no_own_index_input=true \
+         final_lastindex=0 cross_vm_total_delta={} cross_vm_not_oracle=true \
+         baseline_gc={baseline_gc} injected_gc={injected_gc} \
+         baseline_live={baseline_live} injected_live={injected_live} \
+         baseline_heap_end={baseline_end} injected_heap_end={injected_end}",
+        samples.before,
+        samples.after,
+        samples.arrival,
+        injected_gc - baseline_gc
+    );
+}

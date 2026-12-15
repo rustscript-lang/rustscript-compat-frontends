@@ -5553,6 +5553,12 @@ fn append_string_char_code_at(
     let match_raw = e.boxed()?;
     let match_base = e.integer()?;
     let match_found = e.boolean()?;
+    let match_global = e.boolean()?;
+    let match_count = e.integer()?;
+    let match_live = e.integer()?;
+    let match_scan = e.integer()?;
+    let match_starts = e.lower.slot(span)?;
+    let match_ends = e.lower.slot(span)?;
     let match_from = e.temp(T::Number, E::Float(0.0))?;
     let match_to = e.temp(T::Number, E::Float(0.0))?;
     let match_begin = e.integer()?;
@@ -7710,8 +7716,8 @@ fn append_string_char_code_at(
     // 7)` is `["a"]`), so this gate asks only whether the first argument is the
     // branded literal the admitted `/a/` allocator publishes. Every other first
     // argument (a String, a Number, `undefined`, `null`, an ordinary object, an
-    // Array, a TypedArray view, an ArrayBuffer, and the `/a/g` literal, which
-    // this frontend publishes without a RegExp brand) is the managed TypeError,
+    // an Array, a TypedArray view, an ArrayBuffer, and a RegExp whose private
+    // marker is neither `0` nor `1`) is the managed TypeError,
     // exactly like MicroQuickJS's `not a regular expression`. The brand is read
     // from cell 0 of the node header before any prototype/own-row decode, so
     // OBJECT-tagged Arrays, typed-array views and ArrayBuffer backings reach
@@ -7740,19 +7746,40 @@ fn append_string_char_code_at(
             branch(
                 and(
                     eq(e.decoded(var(match_base)), int(layout::KIND_REGEXP)),
-                    // `match` remains the admitted non-global `/a/` slice. A
-                    // global literal is a real RegExp now, so its marker must
-                    // keep it out of this single-match path rather than
-                    // silently returning the first element of a global match.
-                    eq(
-                        e.read(add(
-                            var(match_base),
-                            int(layout::REGEXP_GLOBAL_OFFSET),
-                        )),
-                        E::Float(0.0),
+                    // Marker 0 stays on the single-match arm. Marker 1 is the
+                    // admitted `/a/g` and takes the global count/fill arm.
+                    // Any other marker value keeps the managed TypeError.
+                    or(
+                        eq(
+                            e.read(add(
+                                var(match_base),
+                                int(layout::REGEXP_GLOBAL_OFFSET),
+                            )),
+                            E::Float(0.0),
+                        ),
+                        eq(
+                            e.read(add(
+                                var(match_base),
+                                int(layout::REGEXP_GLOBAL_OFFSET),
+                            )),
+                            E::Float(1.0),
+                        ),
                     ),
                 ),
-                vec![assign(match_found, E::Bool(true), l)],
+                vec![
+                    assign(match_found, E::Bool(true), l),
+                    assign(
+                        match_global,
+                        eq(
+                            e.read(add(
+                                var(match_base),
+                                int(layout::REGEXP_GLOBAL_OFFSET),
+                            )),
+                            E::Float(1.0),
+                        ),
+                        l,
+                    ),
+                ],
                 vec![],
                 l,
             ),
@@ -7975,6 +8002,329 @@ fn append_string_char_code_at(
             input_body,
             fail_out,
         )?);
+        // Global `/a/g`: count every non-overlapping hit from UTF-16 index 0,
+        // record the start/end pair, then allocate one exact-capacity Array.
+        // No own `index`/`input`. A hit and a miss both write lastIndex 0
+        // after the kernel, with the regex base re-derived at the write.
+        // Statuses 2..4 stay the managed TypeError and do not reset here.
+        // The element String publish into root entry 4 is the only such site;
+        // the result Array stays in entry 7 and the regex in entry 1.
+        let kernel_at = |start: E| {
+            call(
+                h.regexp_matcher,
+                vec![
+                    var(match_units),
+                    start,
+                    int(super::super::regexp_lowering::TRANSITION_LIMIT),
+                    int(super::super::regexp_lowering::SCRATCH_LIMIT),
+                ],
+            )
+        };
+        let mut reset_lastindex = vec![assign(match_base, e.base(var(match_raw)), l)];
+        reset_lastindex.push(e.write(
+            add(var(match_base), int(layout::REGEXP_LASTINDEX_OFFSET)),
+            E::Float(0.0),
+        )?);
+        let mut error_stop = search_fail.clone();
+        error_stop.push(assign(match_live, int(2), l));
+        let record_hit = vec![
+            assign(match_from, num(field(var(match_kernel), "start")), l),
+            assign(match_to, num(field(var(match_kernel), "end")), l),
+            assign(match_begin, call(decode, vec![var(match_from)]), l),
+            assign(match_end, call(decode, vec![var(match_to)]), l),
+            assign(
+                match_starts,
+                call(
+                    B::ArrayPush.call_index(),
+                    vec![E::MoveVar(match_starts), var(match_begin)],
+                ),
+                l,
+            ),
+            assign(
+                match_ends,
+                call(
+                    B::ArrayPush.call_index(),
+                    vec![E::MoveVar(match_ends), var(match_end)],
+                ),
+                l,
+            ),
+            assign(match_count, add(var(match_count), int(1)), l),
+            assert_stmt(not(lt(int(65_536), var(match_count))), l),
+            assert_stmt(lt(var(match_scan), var(match_end)), l),
+            assign(match_scan, var(match_end), l),
+            branch(
+                lt(var(match_scan), array_len(match_units)),
+                vec![assign(match_kernel, kernel_at(var(match_scan)), l)],
+                vec![assign(match_live, int(1), l)],
+                l,
+            ),
+        ];
+        let count_step = branch(
+            eq(num(field(var(match_kernel), "status")), num(int(1))),
+            record_hit,
+            vec![branch(
+                eq(num(field(var(match_kernel), "status")), num(int(0))),
+                vec![assign(match_live, int(1), l)],
+                error_stop,
+                l,
+            )],
+            l,
+        );
+        let mut global_fill = vec![
+            assert_stmt(not(lt(int(65_536), var(match_count))), l),
+            assert_stmt(
+                not(lt(
+                    int(327_688),
+                    add(
+                        int(layout::ARRAY_HEADER_CELLS),
+                        mul(
+                            int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY),
+                            var(match_count),
+                        ),
+                    ),
+                )),
+                l,
+            ),
+            assign(
+                match_cells,
+                add(
+                    int(layout::ARRAY_HEADER_CELLS),
+                    mul(
+                        int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY),
+                        var(match_count),
+                    ),
+                ),
+                l,
+            ),
+            assign(
+                match_alloc,
+                call(
+                    heap.node_begin,
+                    vec![var(c), var(match_cells), int(layout::KIND_TAGGED_ARRAY)],
+                ),
+                l,
+            ),
+            assign(match_base, field(var(match_alloc), "base"), l),
+            assign(
+                match_proto,
+                call(
+                    e.lower.intrinsics.expect("intrinsics").array_proto,
+                    vec![var(c)],
+                ),
+                l,
+            ),
+        ];
+        for (offset, payload) in [
+            (2i64, var(match_count)),
+            (3, num(value::field(match_proto, "ref_slot"))),
+            (4, num(value::field(match_proto, "generation"))),
+            (layout::ARRAY_PRESENT_OFFSET, add(var(match_count), int(1))),
+        ] {
+            global_fill.push(e.write(add(var(match_base), int(offset)), payload)?);
+        }
+        global_fill.push(assign(match_cursor, int(0), l));
+        global_fill.push(S::While {
+            condition: lt(
+                var(match_cursor),
+                mul(int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY), var(match_count)),
+            ),
+            body: vec![
+                e.write(
+                    add(
+                        var(match_base),
+                        add(int(layout::ARRAY_HEADER_CELLS), var(match_cursor)),
+                    ),
+                    int(0),
+                )?,
+                assign(match_cursor, add(var(match_cursor), int(1)), l),
+            ],
+            line: l,
+        });
+        global_fill.extend([
+            assign(
+                answer,
+                call(
+                    heap.node_publish,
+                    vec![
+                        var(c),
+                        field(var(match_alloc), "slot"),
+                        field(var(match_alloc), "generation"),
+                        var(match_base),
+                        var(frame),
+                        int(7),
+                    ],
+                ),
+                l,
+            ),
+            S::Let {
+                index: match_chars,
+                declared_schema: Some(array.clone()),
+                expr: call(B::ArrayNew.call_index(), Vec::new()),
+                line: l,
+            },
+            assign(match_cursor, int(0), l),
+        ]);
+        global_fill.push(S::While {
+            condition: lt(var(match_cursor), var(match_count)),
+            body: vec![
+                assign(
+                    match_begin,
+                    call(
+                        B::Get.call_index(),
+                        vec![E::Borrow(Box::new(var(match_starts))), var(match_cursor)],
+                    ),
+                    l,
+                ),
+                assign(
+                    match_end,
+                    call(
+                        B::Get.call_index(),
+                        vec![E::Borrow(Box::new(var(match_ends))), var(match_cursor)],
+                    ),
+                    l,
+                ),
+                assign(match_chars, call(B::ArrayNew.call_index(), Vec::new()), l),
+                assign(match_scan, var(match_begin), l),
+                S::While {
+                    condition: lt(var(match_scan), var(match_end)),
+                    body: vec![
+                        assign(
+                            match_chars,
+                            call(
+                                B::ArrayPush.call_index(),
+                                vec![
+                                    E::MoveVar(match_chars),
+                                    call(
+                                        B::Get.call_index(),
+                                        vec![
+                                            E::Borrow(Box::new(var(match_units))),
+                                            var(match_scan),
+                                        ],
+                                    ),
+                                ],
+                            ),
+                            l,
+                        ),
+                        assign(match_scan, add(var(match_scan), int(1)), l),
+                    ],
+                    line: l,
+                },
+                // Unique static publish into root entry 4. The next statements
+                // re-derive the answer base and store the element. A test-only
+                // collector counts the second dynamic arrival of this site.
+                assign(
+                    match_element,
+                    call(
+                        publish,
+                        vec![var(c), E::MoveVar(match_chars), var(frame), int(4)],
+                    ),
+                    l,
+                ),
+                assign(match_base, e.base(var(answer)), l),
+                assign(
+                    match_put,
+                    call(
+                        heap.array_put,
+                        vec![
+                            var(c),
+                            var(match_base),
+                            var(match_cursor),
+                            var(match_element),
+                            field(var(answer), "ref_slot"),
+                            field(var(answer), "generation"),
+                        ],
+                    ),
+                    l,
+                ),
+                assign(match_cursor, add(var(match_cursor), int(1)), l),
+            ],
+            line: l,
+        });
+        global_fill.extend(reset_lastindex.clone());
+        global_fill.push(assign(
+            out,
+            value::result_ok(value::completion_return(var(answer)), sp),
+            l,
+        ));
+        let mut global_miss = reset_lastindex;
+        global_miss.extend([
+            assign(answer, value::null(), l),
+            assign(
+                out,
+                value::result_ok(value::completion_return(var(answer)), sp),
+                l,
+            ),
+        ]);
+        let global_arm = vec![
+            S::Let {
+                index: match_units,
+                declared_schema: Some(array.clone()),
+                expr: call(to_units, vec![var(c), var(text)]),
+                line: l,
+            },
+            S::Let {
+                index: match_starts,
+                declared_schema: Some(array.clone()),
+                expr: call(B::ArrayNew.call_index(), Vec::new()),
+                line: l,
+            },
+            S::Let {
+                index: match_ends,
+                declared_schema: Some(array.clone()),
+                expr: call(B::ArrayNew.call_index(), Vec::new()),
+                line: l,
+            },
+            assign(match_count, int(0), l),
+            // Post-conversion private cell. Negative values clamp to 0, then
+            // ToInteger, then the checked int is the first search index.
+            assign(match_base, e.base(var(match_raw)), l),
+            assign(
+                match_from,
+                e.read(add(var(match_base), int(layout::REGEXP_LASTINDEX_OFFSET))),
+                l,
+            ),
+            assign(
+                match_from,
+                choose(
+                    lt(var(match_from), E::Float(0.0)),
+                    E::Float(0.0),
+                    var(match_from),
+                ),
+                l,
+            ),
+            assign(match_from, truncated(var(match_from)), l),
+            assign(match_scan, call(decode, vec![num(var(match_from))]), l),
+            assign(match_live, int(0), l),
+            branch(
+                lt(var(match_scan), array_len(match_units)),
+                vec![
+                    S::Let {
+                        index: match_kernel,
+                        declared_schema: None,
+                        expr: kernel_at(var(match_scan)),
+                        line: l,
+                    },
+                    S::While {
+                        condition: eq(var(match_live), int(0)),
+                        body: vec![count_step],
+                        line: l,
+                    },
+                ],
+                vec![assign(match_live, int(1), l)],
+                l,
+            ),
+            branch(
+                eq(var(match_live), int(1)),
+                vec![branch(
+                    lt(int(0), var(match_count)),
+                    global_fill,
+                    global_miss,
+                    l,
+                )],
+                vec![],
+                l,
+            ),
+        ];
         vec![
             assign(
                 match_raw,
@@ -7990,6 +8340,7 @@ fn append_string_char_code_at(
             ),
             root_entry(1, var(match_raw)),
             assign(match_found, E::Bool(false), l),
+            assign(match_global, E::Bool(false), l),
             branch(
                 and(
                     not(lt(array_len(args), int(1))),
@@ -8001,7 +8352,10 @@ fn append_string_char_code_at(
             ),
             branch(
                 var(match_found),
-                vec![
+                vec![branch(
+                    var(match_global),
+                    global_arm,
+                    vec![
                     S::Let {
                         index: match_units,
                         declared_schema: Some(array.clone()),
@@ -8044,6 +8398,8 @@ fn append_string_char_code_at(
                         l,
                     ),
                 ],
+                l,
+            )],
                 search_fail.clone(),
                 l,
             ),
@@ -8126,6 +8482,61 @@ fn append_string_char_code_at(
         fail.clone(),
     )?;
     let string_phase = vec![
+        // After the nullish receiver guard and before the one receiver
+        // conversion: a match argument that is a marker-1 RegExp is cleared
+        // to lastIndex 0. Other inputs do not write, so their conversion and
+        // error order stay unchanged. A later throw does not write again.
+        branch(
+            and(
+                eq(var(code), int(super::intrinsics::STRING_MATCH_CODE)),
+                not(lt(array_len(args), int(1))),
+            ),
+            vec![
+                assign(
+                    match_raw,
+                    call(
+                        B::Get.call_index(),
+                        vec![E::Borrow(Box::new(var(args))), int(0)],
+                    ),
+                    l,
+                ),
+                root_entry(1, var(match_raw)),
+                branch(
+                    tag_is(var(match_raw), value::OBJECT),
+                    vec![
+                        assign(match_base, e.base(var(match_raw)), l),
+                        branch(
+                            and(
+                                eq(e.decoded(var(match_base)), int(layout::KIND_REGEXP)),
+                                eq(
+                                    e.read(add(
+                                        var(match_base),
+                                        int(layout::REGEXP_GLOBAL_OFFSET),
+                                    )),
+                                    E::Float(1.0),
+                                ),
+                            ),
+                            vec![
+                                assign(match_base, e.base(var(match_raw)), l),
+                                e.write(
+                                    add(
+                                        var(match_base),
+                                        int(layout::REGEXP_LASTINDEX_OFFSET),
+                                    ),
+                                    E::Float(0.0),
+                                )?,
+                            ],
+                            vec![],
+                            l,
+                        ),
+                    ],
+                    vec![],
+                    l,
+                ),
+            ],
+            vec![],
+            l,
+        ),
         assign(
             key_result,
             call(h.key_string, vec![var(c), var(receiver), var(frame)]),
