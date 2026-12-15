@@ -88,6 +88,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         }
         Some(CallablePlan::DetachedInnerCapture(plan)) => emitter.emit_detached_inner_capture(plan),
         Some(CallablePlan::MutableNumberUpvalue(plan)) => emitter.emit_mutable_number_upvalue(plan),
+        Some(CallablePlan::DynamicCall(plan)) => emitter.emit_dynamic_call(plan),
         Some(CallablePlan::FloatProducer(plan)) => emitter.emit_producer(plan),
         Some(CallablePlan::UserdataBool(plan, finish)) => {
             emitter.emit_userdata_callable(plan, UserdataExit::Bool(*finish))
@@ -800,6 +801,131 @@ impl<'a> Emitter<'a> {
         ];
         self.instructions += stmts.len() as u32 + 2;
         self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    fn emit_dynamic_call(
+        mut self,
+        witness: &super::plan::dynamic_call::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        use super::plan::dynamic_call::Terminal;
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))
+        };
+        // Root slots first, then the two child frames' slots, so the
+        // allocated count matches the sealed budget exactly.
+        let observed = local("$observed")?;
+        let callee = local("$callee")?;
+        let first = local("$first_argument")?;
+        let side_effect = local("$side_effect")?;
+        let extra = local("$extra_argument")?;
+        let kept = local("$kept")?;
+        let value = local("$value")?;
+        let capture = local("$capture")?;
+        let child_discard = local("$child_discard")?;
+        let l = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let table = TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let float = TypeSchema::Float;
+        let callee_schema = TypeSchema::Callable {
+            params: vec![float.clone()],
+            result: Box::new(float.clone()),
+        };
+        let side_schema = TypeSchema::Callable {
+            params: vec![],
+            result: Box::new(float.clone()),
+        };
+        let v = Expr::Var;
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let callee_body = Expr::Block {
+            stmts: vec![],
+            expr: Box::new(v(value)),
+        };
+        // The captured table write and the callee's literal return.
+        let side_body = Expr::Block {
+            stmts: vec![bind(
+                child_discard,
+                None,
+                host(
+                    1,
+                    vec![
+                        v(capture),
+                        Expr::Float(f64::from_bits(witness.values[1])),
+                        Expr::Float(f64::from_bits(witness.values[2])),
+                    ],
+                )?,
+                l[3],
+            )],
+            expr: Box::new(Expr::Float(f64::from_bits(witness.values[3]))),
+        };
+        // The extra argument is evaluated before the exact one-argument
+        // call, so its side effect runs while the callee reads only `value`.
+        // The pinned Core frame entry requires argc == the prototype's
+        // parameter count, so the unused argument is never passed.
+        let mut root = vec![
+            bind(observed, Some(table), host(0, vec![])?, l[0]),
+            bind(
+                callee,
+                Some(callee_schema),
+                Expr::Closure(vm::compiler::ir::ClosureExpr {
+                    param_slots: vec![value],
+                    capture_copies: vec![],
+                    body: Box::new(callee_body),
+                }),
+                l[1],
+            ),
+            bind(
+                side_effect,
+                Some(side_schema),
+                Expr::Closure(vm::compiler::ir::ClosureExpr {
+                    param_slots: vec![],
+                    capture_copies: vec![(observed, capture)],
+                    body: Box::new(side_body),
+                }),
+                l[2],
+            ),
+            bind(
+                first,
+                Some(float.clone()),
+                Expr::Float(f64::from_bits(witness.values[0])),
+                l[4],
+            ),
+            bind(
+                extra,
+                Some(float.clone()),
+                Expr::LocalCall(side_effect, vec![], vec![], None),
+                l[4],
+            ),
+            bind(
+                kept,
+                Some(float.clone()),
+                Expr::LocalCall(callee, vec![], vec![v(first)], None),
+                l[5],
+            ),
+        ];
+        let terminal = match witness.terminal {
+            Terminal::Kept => v(kept),
+            Terminal::KeptPlusObserved => {
+                let read = host(
+                    2,
+                    vec![v(observed), Expr::Float(f64::from_bits(witness.values[1]))],
+                )?;
+                Expr::Add(Box::new(v(kept)), Box::new(read))
+            }
+        };
+        root.push(Stmt::Expr {
+            expr: terminal,
+            line: l[6],
+        });
+        // One static plan entry per emitted statement, including the
+        // side-effect body's captured write.
+        self.instructions += root.len() as u32 + 1;
+        self.stmts.extend(root);
         self.finish()
     }
 

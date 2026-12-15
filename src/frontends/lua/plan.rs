@@ -20,6 +20,8 @@ use super::{ast, lexer, resolve};
 pub(super) mod allocation_safepoint;
 #[path = "plan/closure_capture_gc.rs"]
 pub(super) mod closure_capture_gc;
+#[path = "plan/dynamic_call.rs"]
+pub(super) mod dynamic_call;
 #[path = "plan/mutable_number_upvalue.rs"]
 pub(super) mod mutable_number_upvalue;
 #[path = "plan/nested_table_field_chain.rs"]
@@ -2489,6 +2491,7 @@ pub(super) enum CallablePlan {
     ParallelAssignmentGc(Box<parallel_assignment_gc::ParallelAssignmentGc>),
     AllocationSafepoint(allocation_safepoint::AllocationSafepoint),
     PendingTableArgument(pending_table_argument::PendingTableArgument),
+    DynamicCall(Box<dynamic_call::Witness>),
 }
 
 #[derive(Debug)]
@@ -2671,6 +2674,9 @@ pub(super) fn seal_source(
     }
     if let Some(witness) = mutable_number_upvalue::derive(&unit) {
         return mutable_number_upvalue::seal(&unit, catalog, profile, witness);
+    }
+    if dynamic_call::has_shape(&unit, profile) {
+        return dynamic_call::seal(&unit, catalog, profile);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -10506,6 +10512,9 @@ fn validate_sites_and_calls(
         }
         Some(CallablePlan::PendingTableArgument(plan)) => {
             plan.validate_calls(unit, draft, &mut referenced, profile)?;
+        }
+        Some(CallablePlan::DynamicCall(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::UserdataFinalizer(plan, _, install)) => {
             plan.validate_calls(unit, draft, &mut referenced)?;

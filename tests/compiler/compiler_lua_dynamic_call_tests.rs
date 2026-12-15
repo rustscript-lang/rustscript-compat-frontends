@@ -1,39 +1,39 @@
 //! The Lua dynamic call boundary at the production strict file entry.
 //!
-//! Three real `.lua` fixtures state the boundary rules this slice observes:
+//! Four real `.lua` fixtures state the boundary rules this slice observes:
 //!
-//! - `extra-argument-side-effect.lua`: the callee reads one parameter and the
-//!   call supplies a second argument whose table write must still run;
+//! - `extra-argument-kept-value.lua`: the callee reads one parameter and the
+//!   call supplies a second argument whose expression is evaluated first; the
+//!   callee reads only `value`, so the chunk returns 1;
+//! - `extra-argument-side-effect.lua`: the same call, but the chunk reads the
+//!   table entry the extra argument wrote, so a returned 78 = 1 + 77 proves
+//!   both that the side effect ran and that the callee ignored its extra
+//!   argument's value;
 //! - `missing-argument-nil.lua`: the callee reads two parameters and the call
-//!   supplies one, so the missing parameter must read as nil;
+//!   supplies one, so the missing parameter must read as nil — still refused,
+//!   because the seal admits only the one-parameter callee;
 //! - `parenthesized-call-one-value.lua`: parentheses must force a two-result
-//!   call to one value, leaving the second destination nil.
+//!   call to one value — still refused, for the same reason.
 //!
-//! Observation at candidate `d259b55`: the sealed S1a profile refuses each
-//! source at Plan phase before any IR or VM exists. The earliest unsupported
-//! node is the plain `local function` declaration, reported as
-//! `UnsupportedStatement { shape: "local function" }` over the whole
-//! declaration. The file entry keeps that full span in the message and maps
-//! `ParseError::span` to the declaration's first line.
+//! The admitted grammar is documented in `plan/dynamic_call.rs`: one narrow
+//! `local function`/call/terminal shape. Shapes outside that grammar keep the
+//! original strict refusal at plan phase, reported over the whole declaration
+//! as `UnsupportedStatement { shape: "local function" }`. The file entry keeps
+//! that full span in the message and maps `ParseError::span` to the
+//! declaration's first line.
 //!
-//! These tests pin the refusal, not the Lua rules: there is no product program
-//! to run for (a), (b) or (c) until the sealed profile admits a plain local
-//! function with a dynamic call site. The control test runs an admitted scalar
-//! chunk through the same options and the same product VM, so a refusal is not
-//! a harness failure.
+//! The control test runs an admitted scalar chunk through the same options and
+//! the same product VM, so a refusal is not a harness failure.
 
 use std::path::{Path, PathBuf};
 
 use pd_vm_compat_frontends::{
-    install_lua_runtime, register_lua_hosts, strict_lua_compile_options, LuaCollection,
+    LuaCollection, install_lua_runtime, register_lua_hosts, strict_lua_compile_options,
 };
 use vm::{
     CompileSourceFileOptions, HostFunctionRegistry, ParseError, SourceError, SourcePathError, Span,
     Value, Vm, VmStatus,
 };
-
-/// Whole `local function` statement refused first in each boundary fixture.
-const EXTRA_CALLEE: &str = concat!("local function callee(value)\n", "  return value\n", "end",);
 
 const MISSING_PROBE: &str = concat!(
     "local function probe(first, second)\n",
@@ -58,6 +58,21 @@ fn strict_options() -> CompileSourceFileOptions {
 
 fn compile(name: &str) -> Result<vm::CompiledProgram, SourcePathError> {
     vm::compile_source_file_with_options(fixture(name), strict_options())
+}
+
+/// Compile one fixture through the strict file entry and run it on the product
+/// VM with the canonical host registration. Returns the halted stack.
+fn run_fixture(name: &str) -> Vec<Value> {
+    let compiled = compile(name).expect("strict fixture compiles");
+    let mut vm = Vm::new(compiled.program.with_local_count(compiled.locals));
+    let mut registry = HostFunctionRegistry::empty();
+    register_lua_hosts(&mut registry).expect("canonical host registration");
+    registry
+        .bind_vm_cached(&mut vm)
+        .expect("exact schema binding");
+    install_lua_runtime(&mut vm, LuaCollection::Enabled).expect("canonical per-VM state");
+    assert_eq!(vm.run().expect("fixture run"), VmStatus::Halted);
+    vm.stack().to_vec()
 }
 
 fn parse_refusal(error: &SourcePathError) -> &ParseError {
@@ -111,21 +126,30 @@ fn assert_plan_refusal(name: &str, declaration: &str) {
 
 #[test]
 fn strict_admitted_control_halts_on_the_product_vm() {
-    let compiled = compile("admitted-control.lua").expect("admitted control compiles");
-    let mut vm = Vm::new(compiled.program.with_local_count(compiled.locals));
-    let mut registry = HostFunctionRegistry::empty();
-    register_lua_hosts(&mut registry).expect("canonical host registration");
-    registry
-        .bind_vm_cached(&mut vm)
-        .expect("exact schema binding");
-    install_lua_runtime(&mut vm, LuaCollection::Enabled).expect("canonical per-VM state");
-    assert_eq!(vm.run().expect("control run"), VmStatus::Halted);
-    assert_eq!(vm.stack(), &[Value::Float(7.0)]);
+    assert_eq!(run_fixture("admitted-control.lua"), vec![Value::Float(7.0)]);
 }
 
+/// The exact target shape: the callee reads only `value`, so the returned
+/// scalar is the first argument even though a second argument expression was
+/// evaluated.
 #[test]
-fn strict_extra_side_effect_argument_is_refused_at_plan() {
-    assert_plan_refusal("extra-argument-side-effect.lua", EXTRA_CALLEE);
+fn strict_extra_argument_kept_value_returns_one() {
+    let stack = run_fixture("extra-argument-kept-value.lua");
+    assert_eq!(stack, vec![Value::Float(1.0)]);
+    eprintln!("DYNAMIC_CALL fixture=extra-argument-kept-value.lua status=Halted result=1");
+}
+
+/// The side effect must land before the one-argument call, and its 9 must not
+/// be passed to the callee. The chunk reads the written entry back through the
+/// captured table, so 1 + 77 = 78 proves both rules at once.
+#[test]
+fn strict_extra_argument_side_effect_writes_the_captured_table() {
+    let stack = run_fixture("extra-argument-side-effect.lua");
+    assert_eq!(stack, vec![Value::Float(78.0)]);
+    eprintln!(
+        "DYNAMIC_CALL fixture=extra-argument-side-effect.lua status=Halted \
+         kept=1 observed=77 sum=78"
+    );
 }
 
 #[test]
