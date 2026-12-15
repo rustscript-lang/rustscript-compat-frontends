@@ -13789,3 +13789,153 @@ fn stage_one_call_ips(vm: &Vm, import: u16, arity: u8) -> Vec<usize> {
     }
     calls
 }
+
+#[test]
+fn strict_source_new_table_refuses_when_the_scope_resource_table_is_full() {
+    // A real `.lua` file through Core, run against a scope registry that is
+    // already full, so the refusal is the product push_resource limit rather
+    // than a hand-built Code program or an injected fault.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit/strict-new-table/resource-limit.lua");
+    let compiled = vm::compile_source_file_with_options(
+        &path,
+        pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+    )
+    .unwrap();
+    let program = compiled.program.with_local_count(compiled.locals);
+    let mut vm = Vm::new_with_jit_config(
+        program,
+        vm::JitConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    let mut registry = HostFunctionRegistry::empty();
+    register(&mut registry).unwrap();
+    registry.bind_vm_cached(&mut vm).unwrap();
+    install(&mut vm, Collection::Enabled).unwrap();
+    let before = heap_stats(&mut vm);
+    let filled = {
+        let mut host = vm.host_context();
+        fill_resource_table(&mut host, vm::resource::handle::DEFAULT_MAX_RESOURCES);
+        host.resource_count()
+    };
+    assert_eq!(filled, vm::resource::handle::DEFAULT_MAX_RESOURCES);
+    let error = vm
+        .run()
+        .expect_err("a full scope resource table must refuse the source NewTable");
+    assert!(
+        matches!(&error, VmError::HostError(message) if message.contains("resource_limit_exceeded")),
+        "the refusal must be the real push_resource limit, got {error:?}"
+    );
+    assert!(
+        vm.stack()
+            .iter()
+            .all(|value| !matches!(value, Value::Array(_))),
+        "the refused source NewTable leaves no carrier on the guest stack"
+    );
+    let after = heap_stats(&mut vm);
+    assert_eq!(
+        after.live_nodes, before.live_nodes,
+        "the refused reservation leaves no live node"
+    );
+    assert_eq!(
+        after.live_roots, before.live_roots,
+        "the refused reservation adds no root"
+    );
+    assert_eq!(
+        after.live_edges, before.live_edges,
+        "the refused reservation adds no edge"
+    );
+}
+
+#[test]
+fn strict_source_table_pack_refuses_when_the_edge_capacity_is_full() {
+    // Real `.lua` pack pressure: the guest fills the numeric slots through
+    // `table.pack`, and the tight edge quota refuses at the third edge instead
+    // of the test pre-filling the heap.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit/strict-pack-text.lua");
+    let compiled = vm::compile_source_file_with_options(
+        &path,
+        pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+    )
+    .unwrap();
+    let program = compiled.program.with_local_count(compiled.locals);
+    let mut vm = Vm::new_with_jit_config(
+        program,
+        vm::JitConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    let mut registry = HostFunctionRegistry::empty();
+    register(&mut registry).unwrap();
+    registry.bind_vm_cached(&mut vm).unwrap();
+    install(&mut vm, Collection::Enabled).unwrap();
+    {
+        let mut host = vm.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+        let mut limits = heap.limits_for_test();
+        limits.edges = 2;
+        heap.constrain_capture_limits(limits);
+    }
+    vm.set_fuel(1_000);
+    let before = heap_stats(&mut vm);
+    let error = vm
+        .run()
+        .expect_err("a full edge quota must refuse the guest pack");
+    assert!(
+        matches!(&error, VmError::HostError(message) if message.contains("lua heap edge capacity")),
+        "the refusal must be the real edge capacity limit, got {error:?}"
+    );
+    let after = heap_stats(&mut vm);
+    assert_eq!(
+        after.live_edges, before.live_edges,
+        "the refused pack leaves no extra edge"
+    );
+    assert_eq!(
+        after.live_nodes, before.live_nodes,
+        "the refused pack leaves no extra node"
+    );
+}
+
+#[test]
+fn strict_source_restart_after_stop_scales_the_scheduler_threshold() {
+    // A real `.lua` scheduling path: the guest stops the collector, allocates
+    // while stopped, sets pause 300, restarts with -1, and reads the table.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit/strict-restart-minus-one.lua");
+    let compiled = vm::compile_source_file_with_options(
+        &path,
+        pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+    )
+    .unwrap();
+    let program = compiled.program.with_local_count(compiled.locals);
+    let mut vm = Vm::new_with_jit_config(
+        program,
+        vm::JitConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    let mut registry = HostFunctionRegistry::empty();
+    register(&mut registry).unwrap();
+    registry.bind_vm_cached(&mut vm).unwrap();
+    install(&mut vm, Collection::Enabled).unwrap();
+    vm.set_fuel(1_000);
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.stack(), &[Value::Float(1.0)], "rawlen(t) is one");
+    let scheduler = scheduler_record(&mut vm);
+    assert_eq!(scheduler.pause, 300, "the guest set pause to 300");
+    assert_ne!(
+        scheduler.threshold,
+        heap::LJ_MAX_MEM,
+        "restart -1 leaves the collector running"
+    );
+    assert_eq!(
+        scheduler.threshold,
+        (scheduler.logical_total / 100) * 300,
+        "the restart -1 threshold scales the recorded total by pause"
+    );
+}
