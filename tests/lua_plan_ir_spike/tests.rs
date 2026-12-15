@@ -11078,6 +11078,24 @@ fn strict_fixed_module_compiles_real_sources_and_certifies_both_arms() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn strict_fixed_module_sources_encode_the_shipped_artifact() {
+    use fixed_module::{compile_bundle, read_and_seal_bundle};
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/luajit/strict-fixed-module");
+    let input = read_and_seal_bundle(&base.join("after-last-local-and-collect.lua"), "pd_fixed_bundle_fixture", &base.join("module.lua")).unwrap();
+    let bundle = compile_bundle(input).unwrap();
+    // The shipped artifact is the Core encoding of the very same bundle, so the
+    // current compilation must reproduce its bytes without any stored program.
+    let encoded = vm::vmbc::encode_program(bundle.program()).unwrap();
+    let shipped = include_bytes!("../fixtures/luajit/strict-fixed-module/after-last-local-and-collect.vmbc");
+    assert_eq!(encoded.len(), shipped.len(), "shipped fixed-module artifact length");
+    let drift = encoded.iter().zip(shipped.iter()).position(|(current, frozen)| current != frozen);
+    assert_eq!(drift, None, "first byte where the current compilation leaves the shipped artifact");
+    assert_eq!(encoded.as_slice(), shipped.as_slice(), "current compilation must encode the shipped fixed-module artifact");
+    println!("fixed module artifact reproduced: {} bytes", encoded.len());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn strict_fixed_module_compiles_snapshot_without_reopening_sources() {
     use fixed_module::{compile_bundle, read_and_seal_bundle};
     let root = std::env::temp_dir().join(format!("sealed-module-snapshot-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));

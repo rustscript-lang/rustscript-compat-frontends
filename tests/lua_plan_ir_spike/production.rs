@@ -5668,6 +5668,180 @@ fn strict_source_finalizer_bracket_reaches_the_callback() {
     }
 }
 
+/// A real `.lua` callback executes the admitted literal run-control statement
+/// (`collectgarbage('stop')`) through the ordinary host surface immediately
+/// before it returns the sealed completion envelope. Completion restores the
+/// dispatch-time threshold, so the running outer scheduler is observable again.
+#[test]
+fn strict_source_finalizer_callback_run_control_stops_the_scheduler() {
+    use vm::{HostTypeSchema, ValueType};
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit/strict-userdata/finalizer-run-control.lua");
+    let compiled =
+        vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap()).unwrap();
+    let program = compiled.program.with_local_count(compiled.locals);
+    // The callback body adds exactly one host surface: the absent-option call
+    // the planner admits for a finalizer run-control statement.
+    assert_eq!(program.imports.len(), 11);
+    let control = program
+        .imports
+        .iter()
+        .position(|import| import.name == "lua_internal::collectgarbage_option_absent")
+        .expect("the callback run-control import");
+    assert_eq!(usize::from(program.imports[control].arity), 1);
+    assert_eq!(program.imports[control].return_type, ValueType::Unknown);
+    let schema = program.host_import_schemas()[control].as_ref().unwrap();
+    assert_eq!(
+        schema
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), &p.schema))
+            .collect::<Vec<_>>(),
+        [("option", &HostTypeSchema::String)]
+    );
+    assert_eq!(schema.return_type, HostTypeSchema::Unknown);
+
+    let entry = program.script_functions[0].entry_ip as usize;
+    let callable_slot = usize::from(program.root_callable_bindings[0].local_slot);
+    let param_slot = usize::from(program.callable_prototypes[0].parameter_slots[0]);
+    let mut guest = vm::Vm::new_with_jit_config(
+        program.clone(),
+        vm::JitConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    let mut registry = vm::HostFunctionRegistry::empty();
+    crate::host_owner::register(&mut registry).unwrap();
+    registry.bind_vm_cached(&mut guest).unwrap();
+    guest.set_fuel_check_interval(1).unwrap();
+    guest.set_fuel(1);
+    let state = |guest: &mut vm::Vm| {
+        crate::heap::with_heap(&mut guest.host_context(), |heap| {
+            Ok((heap.scheduler_state(), heap.scheduler_finalizer_open()))
+        })
+        .unwrap()
+    };
+    let mut handed_off = None;
+    let mut published = false;
+    let mut staged = false;
+    for _ in 0..256 {
+        assert_eq!(
+            crate::host_owner::Collection::run_vm(&mut guest, None).unwrap(),
+            VmStatus::Yielded
+        );
+        assert_eq!(guest.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
+        if let Some((action, _)) = crate::host_owner::finalizer_handoff(&guest.host_context()) {
+            let vm::Value::Callable(issued) = &guest.locals()[callable_slot] else {
+                panic!("root callable")
+            };
+            let issued = std::sync::Arc::clone(issued);
+            handed_off = Some((
+                action.userdata,
+                guest.locals().len(),
+                issued,
+                state(&mut guest).0,
+            ));
+        } else if let Some((_, _, issued, _)) = &handed_off {
+            staged |= matches!(guest.stack(), [vm::Value::Callable(callable), vm::Value::Float(id)]
+                if *id == 0.0 && std::sync::Arc::ptr_eq(issued, callable));
+        } else if guest
+            .host_context()
+            .scope_state::<crate::heap::LuaHeap>()
+            .is_some()
+        {
+            published |=
+                crate::heap::pending_finalizer_published_count(&mut guest.host_context()).unwrap()
+                    == 1;
+        }
+        if guest.ip() == entry && guest.call_depth() == 1 {
+            break;
+        }
+        guest.recharge_fuel(1).unwrap();
+    }
+    assert_eq!((guest.ip(), guest.call_depth()), (entry, 1));
+    let (userdata, root_width, _, outer) = handed_off.expect("the callback must follow a real handoff");
+    assert!(published && staged);
+    assert_eq!(
+        guest.locals()[root_width + param_slot],
+        vm::Value::Float(0.0)
+    );
+    assert_eq!(
+        crate::host_owner::userdata_local_tokens(&guest.host_context())[&0],
+        userdata
+    );
+    assert!(crate::host_owner::finalizer_handoff(&guest.host_context()).is_none());
+    let inside = crate::heap::SchedulerState {
+        threshold: crate::heap::LJ_MAX_MEM,
+        ..outer
+    };
+    assert_eq!(
+        state(&mut guest),
+        (inside, true),
+        "strict source callback threshold"
+    );
+    assert!(
+        !outer.stopped(),
+        "the dispatch-time outer scheduler was running"
+    );
+
+    let mut control_entered = false;
+    let mut control_returned = false;
+    let mut completed_before_halt = false;
+    let mut halted = false;
+    for _ in 0..256 {
+        guest.recharge_fuel(1).unwrap();
+        match crate::host_owner::Collection::run_vm(&mut guest, None).unwrap() {
+            VmStatus::Halted => {
+                halted = true;
+                break;
+            }
+            VmStatus::Yielded => {
+                assert_eq!(guest.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
+                if matches!(guest.stack(), [vm::Value::String(text)] if text.as_str() == "stop") {
+                    control_entered = true;
+                } else if control_entered
+                    && matches!(guest.stack(), [vm::Value::Float(value)] if *value == 0.0)
+                {
+                    control_returned = true;
+                }
+                if crate::host_owner::finalizer_completion_state(&guest.host_context())
+                    == Some("Completed")
+                {
+                    completed_before_halt = true;
+                    assert_eq!(state(&mut guest), (outer, false));
+                } else {
+                    assert_eq!(state(&mut guest), (inside, true));
+                }
+            }
+            status => panic!("unexpected {status:?}"),
+        }
+    }
+    assert!(control_entered && control_returned, "the literal option must run");
+    assert!(halted);
+    assert!(guest.stack().is_empty());
+    assert!(completed_before_halt);
+    let completed = state(&mut guest);
+    assert_eq!(
+        completed,
+        (outer, false),
+        "completion restores the dispatch-time threshold and closes the bracket"
+    );
+    assert!(
+        !completed.0.stopped(),
+        "the restored outer scheduler is running"
+    );
+    assert!(!completed.1, "the finalizer bracket must close");
+    println!(
+        "run-control stop: outer stopped={} threshold={} -> completed stopped={} threshold={}",
+        outer.stopped(),
+        outer.threshold,
+        completed.0.stopped(),
+        completed.0.threshold
+    );
+}
+
 /// The strict source form of the scheduler options reaches the same engine as
 /// the owner helper: a real `.lua` file spells `collectgarbage('stop')`,
 /// `('restart')`, `('setpause', n)`, `('setstepmul', n)`, `('isrunning')`,
