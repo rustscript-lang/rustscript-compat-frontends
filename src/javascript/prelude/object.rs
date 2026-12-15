@@ -5568,6 +5568,19 @@ fn append_string_char_code_at(
         value::allocation(int(0), int(0), int(0)),
     )?;
     let match_put = e.temp(T::Null, E::Null)?;
+    // The two own data rows published on a successful match result after
+    // `array_put` makes the substring reachable from the rooted Array: one
+    // descriptor temporary, one `Result<bool>` temporary for each
+    // `ObjectHelpers.define` outcome, and the matched bindings. Same shapes
+    // as the accepted `RegExp.exec` success tail; no new helper index.
+    let match_desc = e.temp(descriptor_schema(), empty_descriptor())?;
+    let match_bools = result_schema(T::Bool);
+    let match_defres = e.temp(
+        match_bools.clone(),
+        result(match_bools.clone(), true, E::Bool(true), sp),
+    )?;
+    let match_okb = e.boolean()?;
+    let match_errb = e.boxed()?;
     let fail = vec![
         e.root(var(frame), int(5), var(err))?,
         assign(out, value::result_err(var(err), sp), l),
@@ -7655,12 +7668,16 @@ fn append_string_char_code_at(
     // entry 7 before `array_put` stores it, so every allocation point leaves the
     // roots complete.
     //
-    // Upstream also gives that Array the enumerable own data rows `index` and
-    // `input`. This slice does not publish named rows for the match result
-    // (the private row container exists only after a guest define), and
-    // `reference.rs` pins that known-binding named reads keep the ordinary
-    // member-read route. The admitted result is the real Array half only. That
-    // is a documented domain limitation, not a silent approximation.
+    // Upstream also gives that Array the enumerable own data rows `index`
+    // and `input`. After `array_put` stores the substring in the Array
+    // payload, root entry 1 (no longer needed for the element) is reused in
+    // sequence for each key String while the Array stays rooted at entry 7
+    // and the normalized receiver text at entry 2: `index` first, with the
+    // offset snapshotted into `match_from` before any allocation, then
+    // `input` with the `text` handle itself. Each define goes through the
+    // ordinary `matched` Result handling with failures rooted at entry 5,
+    // and the successful completion is published only after both defines.
+    // The bare `match_base` snapshot is never used after those allocations.
     let match_steps = {
         let brand = vec![
             assign(match_base, e.base(var(match_raw)), l),
@@ -7822,12 +7839,86 @@ fn append_string_char_code_at(
                 ),
                 l,
             ),
-            assign(
-                out,
-                value::result_ok(value::completion_return(var(answer)), sp),
-                l,
-            ),
         ]);
+        // Publish the own `index` row. The substring is reachable from the
+        // Array payload now, so root entry 1 may be reused for the key; the
+        // Array handle stays rooted at entry 7 and every later step uses the
+        // boxed handles, never the pre-allocation `match_base`.
+        let index_key = super::intrinsics::string(&mut e, "index", frame, 1, &mut built)?;
+        built.push(assign(
+            match_desc,
+            data_descriptor(
+                value::number(num(var(match_from))),
+                E::Bool(true),
+                E::Bool(true),
+                E::Bool(true),
+            ),
+            l,
+        ));
+        built.push(assign(
+            match_defres,
+            call(
+                h.define,
+                vec![
+                    var(c),
+                    var(answer),
+                    var(index_key),
+                    var(match_desc),
+                    E::Bool(true),
+                ],
+            ),
+            l,
+        ));
+        // Publish the own `input` row with the normalized receiver text
+        // itself (root entry 2), never the original receiver at entry 0.
+        let mut input_body = Vec::new();
+        let input_key = super::intrinsics::string(&mut e, "input", frame, 1, &mut input_body)?;
+        input_body.push(assign(
+            match_desc,
+            data_descriptor(var(text), E::Bool(true), E::Bool(true), E::Bool(true)),
+            l,
+        ));
+        input_body.push(assign(
+            match_defres,
+            call(
+                h.define,
+                vec![
+                    var(c),
+                    var(answer),
+                    var(input_key),
+                    var(match_desc),
+                    E::Bool(true),
+                ],
+            ),
+            l,
+        ));
+        let success = vec![assign(
+            out,
+            value::result_ok(value::completion_return(var(answer)), sp),
+            l,
+        )];
+        let fail_out = vec![
+            e.root(var(frame), int(5), var(match_errb))?,
+            assign(out, value::result_err(var(match_errb), sp), l),
+        ];
+        input_body.push(matched(
+            &mut e,
+            match_defres,
+            match_bools.clone(),
+            match_okb,
+            match_errb,
+            success,
+            fail_out.clone(),
+        )?);
+        built.push(matched(
+            &mut e,
+            match_defres,
+            match_bools,
+            match_okb,
+            match_errb,
+            input_body,
+            fail_out,
+        )?);
         vec![
             assign(
                 match_raw,

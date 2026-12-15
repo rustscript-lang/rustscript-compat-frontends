@@ -2083,6 +2083,7 @@ const HEAP_SAFEPOINT_OBSERVES: [i64; 3] = [5, 0, 3];
 
 struct HeapReadbackPlugin {
     reads: Vec<String>,
+    match_collect_site: bool,
 }
 
 fn heap_binding_index(ir: &vm::FrontendIr, name: &str) -> Result<u16, vm::ParseError> {
@@ -2167,14 +2168,184 @@ impl vm::SourcePlugin for HeapReadbackPlugin {
                 line: 1,
             });
         }
+        if self.match_collect_site {
+            heap_inject_match_collect_site(&mut ir)?;
+        }
         Ok(ir)
+    }
+}
+
+/// Force one real collection at the exact `String.prototype.match` success
+/// construction site between the two own-row defines: the first define has
+/// completed and its `Result` was matched, and the outer match's ok block
+/// begins with the second key's 8-cell `node_begin`. The result Array stays
+/// rooted at adapter entry 7 and the normalized text at entry 2 across this
+/// point; the injection never sits in a publication/leave handoff. The site
+/// is verified structurally (exactly one nested-matched ok block led by the
+/// second key allocation) and refused otherwise.
+fn heap_inject_match_collect_site(ir: &mut vm::FrontendIr) -> Result<(), vm::ParseError> {
+    let adapter = heap_helper_index(ir, "__compat_es5_string_char_code_at")?;
+    let collect = heap_helper_index(ir, "__compat_es5_heap_collect")?;
+    let node_begin = heap_helper_index(ir, "__compat_es5_node_begin")?;
+    let carrier = ir.function_impls[&adapter].param_slots[0];
+    let sink = u16::try_from(ir.locals)
+        .map_err(|_| heap_rejection("match collect site slot space exhausted".to_owned()))?;
+    ir.locals += 1;
+    let mut found = 0usize;
+    let adapter_impl = ir.function_impls.get_mut(&adapter).expect("string adapter");
+    heap_match_collect_stmts(
+        &mut adapter_impl.body_stmts,
+        collect,
+        node_begin,
+        carrier,
+        sink,
+        &mut found,
+    );
+    if found != 1 {
+        return Err(heap_rejection(format!(
+            "match collect site requires exactly one between-defines site, found {found}"
+        )));
+    }
+    eprintln!(
+        "MATCH_SHAPE_COLLECT_SITE fn=__compat_es5_string_char_code_at found={found} \
+         insert=outer_ok_block_0_before_second_key_node_begin8 root7_array=true root2_text=true"
+    );
+    Ok(())
+}
+
+fn heap_match_collect_stmts(
+    stmts: &mut [vm::Stmt],
+    collect: u16,
+    node_begin: u16,
+    carrier: u16,
+    sink: u16,
+    found: &mut usize,
+) {
+    for stmt in stmts {
+        match stmt {
+            vm::Stmt::Let { expr, .. }
+            | vm::Stmt::Assign { expr, .. }
+            | vm::Stmt::Expr { expr, .. } => {
+                heap_match_collect_expr(expr, collect, node_begin, carrier, sink, found)
+            }
+            vm::Stmt::IfElse {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                heap_match_collect_expr(condition, collect, node_begin, carrier, sink, found);
+                heap_match_collect_stmts(then_branch, collect, node_begin, carrier, sink, found);
+                heap_match_collect_stmts(else_branch, collect, node_begin, carrier, sink, found);
+            }
+            vm::Stmt::While {
+                condition, body, ..
+            } => {
+                heap_match_collect_expr(condition, collect, node_begin, carrier, sink, found);
+                heap_match_collect_stmts(body, collect, node_begin, carrier, sink, found);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn heap_match_collect_expr(
+    expr: &mut vm::Expr,
+    collect: u16,
+    node_begin: u16,
+    carrier: u16,
+    sink: u16,
+    found: &mut usize,
+) {
+    match expr {
+        vm::Expr::ResultMatch {
+            ok_expr, err_expr, ..
+        } => {
+            if let vm::Expr::Block { stmts, .. } = ok_expr.as_mut() {
+                let nested_tail = matches!(
+                    stmts.last(),
+                    Some(
+                        vm::Stmt::Assign {
+                            expr: vm::Expr::ResultMatch { .. },
+                            ..
+                        } | vm::Stmt::Let {
+                            expr: vm::Expr::ResultMatch { .. },
+                            ..
+                        }
+                    )
+                );
+                let second_key_first = matches!(
+                    stmts.first(),
+                    Some(
+                        vm::Stmt::Assign {
+                            expr: vm::Expr::Call(target, _, args, _, _),
+                            ..
+                        } | vm::Stmt::Let {
+                            expr: vm::Expr::Call(target, _, args, _, _),
+                            ..
+                        }
+                    ) if *target == node_begin
+                        && matches!(args.get(1), Some(vm::Expr::Int(8)))
+                );
+                if nested_tail && second_key_first {
+                    *found += 1;
+                    stmts.insert(
+                        0,
+                        vm::Stmt::Let {
+                            index: sink,
+                            declared_schema: Some(vm::TypeSchema::Int),
+                            expr: heap_guest_call(collect, vec![vm::Expr::Var(carrier)]),
+                            line: 1,
+                        },
+                    );
+                }
+            }
+            heap_match_collect_expr(ok_expr, collect, node_begin, carrier, sink, found);
+            heap_match_collect_expr(err_expr, collect, node_begin, carrier, sink, found);
+        }
+        vm::Expr::Block { stmts, expr } => {
+            heap_match_collect_stmts(stmts, collect, node_begin, carrier, sink, found);
+            heap_match_collect_expr(expr, collect, node_begin, carrier, sink, found);
+        }
+        vm::Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            heap_match_collect_expr(condition, collect, node_begin, carrier, sink, found);
+            heap_match_collect_expr(then_expr, collect, node_begin, carrier, sink, found);
+            heap_match_collect_expr(else_expr, collect, node_begin, carrier, sink, found);
+        }
+        vm::Expr::Call(_, _, args, _, _) => {
+            for arg in args.iter_mut() {
+                heap_match_collect_expr(arg, collect, node_begin, carrier, sink, found);
+            }
+        }
+        _ => {}
     }
 }
 
 fn heap_readback_run(source: &str, reads: Vec<String>) -> (Vec<Value>, i64, i64, i64) {
     let plugin: &'static HeapReadbackPlugin = Box::leak(Box::new(HeapReadbackPlugin {
-        reads: reads.clone(),
+        reads,
+        match_collect_site: false,
     }));
+    heap_readback_run_plugin(source, plugin)
+}
+
+fn heap_match_collect_run(source: &str, reads: Vec<String>) -> (Vec<Value>, i64, i64, i64) {
+    let plugin: &'static HeapReadbackPlugin = Box::leak(Box::new(HeapReadbackPlugin {
+        reads,
+        match_collect_site: true,
+    }));
+    heap_readback_run_plugin(source, plugin)
+}
+
+fn heap_readback_run_plugin(
+    source: &str,
+    plugin: &'static HeapReadbackPlugin,
+) -> (Vec<Value>, i64, i64, i64) {
+    let reads = plugin.reads.clone();
     let catalog = heap_catalog();
     let options = vm::CompileSourceFileOptions::new()
         .with_source_plugin(plugin)
@@ -2344,7 +2515,10 @@ fn safepoint_object_program(keys: usize, reads: usize) -> (String, Vec<String>) 
 }
 
 fn safepoint_diag_run(source: &str, reads: Vec<String>, fuel: u64) -> (String, Option<u64>, usize) {
-    let plugin: &'static HeapReadbackPlugin = Box::leak(Box::new(HeapReadbackPlugin { reads }));
+    let plugin: &'static HeapReadbackPlugin = Box::leak(Box::new(HeapReadbackPlugin {
+        reads,
+        match_collect_site: false,
+    }));
     let catalog = heap_catalog();
     let options = vm::CompileSourceFileOptions::new()
         .with_source_plugin(plugin)
@@ -10210,5 +10384,105 @@ fn regexp_exec_input_handle_reuse() {
     );
     eprintln!(
         "REGEXP_EXEC_INPUT_HANDLE ref_slot={source_slot} generation={source_generation} equal=true value_equal=true"
+    );
+}
+
+#[test]
+fn string_match_rows_survive_real_collection() {
+    // The match result Array, its element and both own rows cross a real
+    // collection after the call returns; the configurable `index` row is then
+    // removed through the ordinary delete path.
+    let body = |pressure_region: &str| {
+        format!(
+            r#"var m="ba".match(/a/);{pressure_region}var ok=m.index===1&&m.input==="ba"&&m[0]==="a"&&Object.keys(m).length===3;var deleted=(delete m.index)===true&&Object.keys(m).length===2;"#
+        )
+    };
+    let baseline = body("");
+    let pressure = body("var i=0;while(i<20){({a:1});i++;}");
+    let reads = vec!["ok".to_owned(), "deleted".to_owned()];
+    let (baseline_values, baseline_gc, _, _) = heap_readback_run(&baseline, reads.clone());
+    let (pressure_values, pressure_gc, _, _) = heap_readback_run(&pressure, reads);
+    for values in [&baseline_values, &pressure_values] {
+        assert_eq!(values.len(), 2);
+        for value in values {
+            assert_eq!(heap_box_tag(value), 2);
+            let Value::Map(fields) = value else {
+                unreachable!()
+            };
+            assert_eq!(fields.get(&Value::string("flag")), Some(&Value::Bool(true)));
+        }
+    }
+    assert!(
+        pressure_gc > baseline_gc,
+        "pressure must add a real collection before the match rows are read: baseline={baseline_gc} pressure={pressure_gc}"
+    );
+    eprintln!(
+        "STRING_MATCH_ROWS_COLLECTION baseline_gc={baseline_gc} pressure_gc={pressure_gc} rows=true delete_after_collection=true"
+    );
+}
+
+#[test]
+fn string_match_input_handle_reuse() {
+    // The stored `input` is the normalized receiver text handle itself
+    // (adapter root entry 2), not a copy: the private proof is the equal
+    // managed slot/generation pair of the source String binding and the
+    // value read back from `m.input`, beyond public string equality.
+    let source = r#"var s="xa";var m=s.match(/a/);var inp=m.input;inp==="xa"&&s==="xa";"#;
+    let (values, gc, _, heap_end) =
+        heap_readback_run(source, vec!["s".to_owned(), "inp".to_owned()]);
+    assert_eq!(values.len(), 2);
+    assert_eq!(heap_box_tag(&values[0]), 4, "s must be a managed String");
+    assert_eq!(
+        heap_box_tag(&values[1]),
+        4,
+        "input must be a managed String"
+    );
+    let source_slot = heap_box_int(&values[0], "ref_slot");
+    let source_generation = heap_box_int(&values[0], "generation");
+    let input_slot = heap_box_int(&values[1], "ref_slot");
+    let input_generation = heap_box_int(&values[1], "generation");
+    assert!(
+        source_slot > 0 && source_generation > 0,
+        "source handle live"
+    );
+    assert_eq!(
+        (source_slot, source_generation),
+        (input_slot, input_generation),
+        "match input must reuse the normalized receiver String handle, got s={source_slot}/{source_generation} input={input_slot}/{input_generation}"
+    );
+    eprintln!(
+        "STRING_MATCH_INPUT_HANDLE ref_slot={source_slot} generation={source_generation} equal=true value_equal=true collections={gc} heap_end={heap_end}"
+    );
+}
+
+#[test]
+fn string_match_construction_collect_between_defines() {
+    // A real collection forced at the compiled between-defines site (first
+    // define matched, before the second key allocation) must leave the
+    // rooted result Array (entry 7), the normalized text (entry 2) and the
+    // first row alive: the finished shape reads back exactly, and the
+    // collections counter rises by the injected collection.
+    let source = r#"var m="ba".match(/a/);var ok=m.index===1&&m.input==="ba"&&m[0]==="a"&&Object.keys(m).length===3;"#;
+    let reads = vec!["ok".to_owned()];
+    let (baseline_values, baseline_gc, baseline_live, baseline_end) =
+        heap_readback_run(source, reads.clone());
+    let (injected_values, injected_gc, injected_live, injected_end) =
+        heap_match_collect_run(source, reads);
+    for values in [&baseline_values, &injected_values] {
+        assert_eq!(values.len(), 1);
+        assert_eq!(heap_box_tag(&values[0]), 2);
+        let Value::Map(fields) = &values[0] else {
+            unreachable!()
+        };
+        assert_eq!(fields.get(&Value::string("flag")), Some(&Value::Bool(true)));
+    }
+    assert!(
+        injected_gc > baseline_gc,
+        "injected between-defines collection must be counted: baseline_gc={baseline_gc} injected_gc={injected_gc}"
+    );
+    eprintln!(
+        "STRING_MATCH_CONSTRUCTION_COLLECTION baseline_gc={baseline_gc} injected_gc={injected_gc} \
+         baseline_live={baseline_live} injected_live={injected_live} \
+         baseline_heap_end={baseline_end} injected_heap_end={injected_end} shape=true"
     );
 }

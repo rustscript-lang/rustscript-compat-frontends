@@ -13,13 +13,11 @@
 //! of the `test` row on an ordinary object does not.
 //!
 //! The upstream MicroQuickJS `6d4d7eb6` differential is recorded in the task
-//! receipts (`tmp/es51-abuf176/match-probe*.log`). One documented divergence:
-//! upstream's result Array also carries the enumerable own data rows `index`
-//! and `input`, while this realm's dense tagged Array has no named-row
-//! directory at all (`reference.rs`: "the Array itself has no named own
-//! rows"), so the match result is the real Array only. `micro_string_match_
-//! result_has_no_named_rows` pins that documented shape instead of silently
-//! drifting.
+//! receipts (`tmp/es51-abuf176/match-probe*.log`). The result Array carries
+//! the enumerable own data rows `index` and `input` after element `0`, both
+//! writable and configurable; `micro_string_match_result_publishes_index_and_
+//! input` pins that shape. Array `JSON.stringify` remains the documented
+//! TypeError difference and is not expanded by the named rows.
 use vm::{Value, VmStatus};
 
 fn compile(source: &str) -> vm::Vm {
@@ -118,18 +116,98 @@ fn micro_string_match_result_is_fresh_per_call() {
     assert_boolean(source, true);
 }
 
-/// Documented divergence pinned: this realm's dense Array has no named-row
-/// directory, so the admitted match result carries the element rows only.
-/// Upstream also publishes enumerable own `index`/`input` rows; here
-/// `Object.keys` lists exactly the index and both names read `undefined`.
+/// The admitted match result is the real Array plus the enumerable own data
+/// rows `index` and `input`, in that insertion order after element `0`.
 #[test]
-fn micro_string_match_result_has_no_named_rows() {
+fn micro_string_match_result_publishes_index_and_input() {
     let source = concat!(
-        "var m=\"aXa\".match(/a/);",
-        "Object.keys(m).join(\",\")===\"0\"",
-        "&&m.hasOwnProperty(\"0\")",
-        "&&!m.hasOwnProperty(\"index\")&&!m.hasOwnProperty(\"input\")",
-        "&&m.index===undefined&&m.input===undefined;"
+        "var m=\"ba\".match(/a/);",
+        "m!==null&&m.length===1&&m[0]===\"a\"&&m.index===1&&typeof m.index===\"number\"",
+        "&&m.input===\"ba\"&&typeof m.input===\"string\"",
+        "&&Object.keys(m).join(\",\")===\"0,index,input\"",
+        "&&m.hasOwnProperty(\"0\")&&m.hasOwnProperty(\"index\")&&m.hasOwnProperty(\"input\");"
+    );
+    assert_boolean(source, true);
+}
+
+/// UTF-16 positions: prefix hit reports 0, mid-string hit reports its unit
+/// offset, an astral pair counts as two units, and a miss stays `null`.
+#[test]
+fn micro_string_match_index_positions_utf16() {
+    let source = concat!(
+        "var a=\"abc\".match(/a/);var b=\"ba\".match(/a/);var c=\"😀a\".match(/a/);",
+        "a.index===0&&a.input===\"abc\"&&b.index===1&&c.index===2",
+        "&&c.input.length===3&&c.input===\"😀a\"&&\"zzz\".match(/a/)===null;"
+    );
+    assert_boolean(source, true);
+}
+
+/// Lone surrogates count as ordinary units: a lone high surrogate before the
+/// hit reports index 1 and a lone low surrogate after it reports index 0.
+#[test]
+fn micro_string_match_index_lone_surrogates() {
+    let source = concat!(
+        "var a=\"\\uD800a\".match(/a/);var b=\"a\\uDC00\".match(/a/);",
+        "a.index===1&&a.input.length===2&&b.index===0&&b.input.length===2;"
+    );
+    assert_boolean(source, true);
+}
+
+/// Both named rows are ordinary writable, configurable data rows: assignment
+/// sticks, deletion removes them, and the key list falls back to `0` only.
+#[test]
+fn micro_string_match_index_input_writable_and_configurable() {
+    let source = concat!(
+        "var m=\"ba\".match(/a/);m.index=9;m.input=\"x\";",
+        "var w=m.index===9&&m.input===\"x\";",
+        "var d=(delete m.index)===true&&(delete m.input)===true;",
+        "w&&d&&m.index===undefined&&m.input===undefined&&Object.keys(m).join(\",\")===\"0\";"
+    );
+    assert_boolean(source, true);
+}
+
+/// Two calls return distinct result objects whose named rows mutate
+/// independently.
+#[test]
+fn micro_string_match_results_are_distinct_objects() {
+    let source = concat!(
+        "var r=/a/;var a=\"ba\".match(r);var b=\"ba\".match(r);a.index=9;a.input=\"x\";",
+        "a!==b&&b.index===1&&b.input===\"ba\"&&a[0]===b[0];"
+    );
+    assert_boolean(source, true);
+}
+
+/// `String.match` never dispatches through the guest-visible `exec`/`test`
+/// rows: replacing both with throwing functions changes nothing.
+#[test]
+fn micro_string_match_ignores_exec_and_test_overrides() {
+    let source = concat!(
+        "var r=/a/;r.exec=function(x){throw \"bad\";};r.test=function(x){throw \"bad\";};",
+        "var m=\"ba\".match(r);",
+        "m!==null&&m[0]===\"a\"&&m.index===1&&m.input===\"ba\";"
+    );
+    assert_boolean(source, true);
+}
+
+/// Non-global state is neither read nor written: a seeded `lastIndex` cell
+/// stays put and every match still starts at zero.
+#[test]
+fn micro_string_match_nong_lastindex_ignored_and_unchanged() {
+    let source = concat!(
+        "var r=/a/;r.lastIndex=1;var m=\"aa\".match(r);var n=\"ba\".match(r);",
+        "m.index===0&&n.index===1&&r.lastIndex===1;"
+    );
+    assert_boolean(source, true);
+}
+
+/// An object receiver inside the existing conversion domain is converted
+/// exactly once, and `input` is that converted string.
+#[test]
+fn micro_string_match_receiver_tostring_once_input_is_converted() {
+    let source = concat!(
+        "var o={calls:0,toString:function(){\"use strict\";this.calls=this.calls+1;return \"ba\";}};",
+        "o.m=\"abc\".match;var m=o.m(/a/);",
+        "o.calls===1&&m!==null&&m.input===\"ba\"&&m.index===1;"
     );
     assert_boolean(source, true);
 }

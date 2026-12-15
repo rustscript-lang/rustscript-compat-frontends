@@ -21,7 +21,11 @@ impl vm::SourcePlugin for ForcedPlugin {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let mut ir = HeapReadbackPlugin { reads }.parse_source(source, context)?;
+        let mut ir = HeapReadbackPlugin {
+            reads,
+            match_collect_site: false,
+        }
+        .parse_source(source, context)?;
         // Test-only scheduling instrumentation: set the existing allocation
         // quantum at entry, then execute the entire unmodified production
         // node_begin body. Thus EVERY allocation is an actual GC safepoint,

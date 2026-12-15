@@ -7964,7 +7964,7 @@ pub(super) fn admit_member_read(
         }
         // Named properties on a dense Array go through the ordinary
         // prototype-chain Reference; named rows exist only after a
-        // define/exec publish.
+        // define/exec/match publish.
         let ast::MemberProp::Computed(property) = &member.prop else {
             return Ok(Kind::Dynamic);
         };

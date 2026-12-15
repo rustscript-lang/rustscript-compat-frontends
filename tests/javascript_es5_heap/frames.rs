@@ -629,7 +629,10 @@ fn primitive_return_omits_unused_activation_root_frame() {
 
 fn empty_root_runtime_case(case: &str, source: &str) -> (Value, [i64; 3]) {
     let reads = vec!["result".to_owned()];
-    let plugin: &'static HeapReadbackPlugin = Box::leak(Box::new(HeapReadbackPlugin { reads }));
+    let plugin: &'static HeapReadbackPlugin = Box::leak(Box::new(HeapReadbackPlugin {
+        reads,
+        match_collect_site: false,
+    }));
     let catalog = heap_catalog();
     eprintln!("EMPTY_ROOT_RUNTIME_CASE {case} phase=source source={source}");
     eprintln!(
