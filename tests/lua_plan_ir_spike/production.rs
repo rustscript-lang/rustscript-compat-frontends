@@ -8645,3 +8645,847 @@ fn strict_ipairs_keeps_generic_iterator_refusals_for_unproved_sources() {
         assert_eq!(error.kind, expected, "{source}\n{error}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Guest-source evidence for the remaining host-injection review arms.
+// ---------------------------------------------------------------------------
+
+/// A completed cycle before the weak orphan exists must be produced by the
+/// guest, not by completing a cycle through the host. The source sets pause,
+/// collects its four caller tables through the ordinary source collect, and
+/// only then allocates the weak-only orphan and the selected safepoint table.
+#[test]
+fn strict_source_collect_arms_the_below_threshold_safepoint() {
+    use super::plan::{self, BuiltinOp, CallablePlan, HostOrigin};
+    use vm::{OpCode, Value, VmStatus};
+
+    const SOURCE: &str = "\
+local root = {}
+local child = {}
+root.child = child
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+collectgarbage('setpause', 200)
+collectgarbage('collect')
+do
+  local orphan = {}
+  weak[1] = orphan
+end
+local t = {7.0}
+return 9.0
+";
+
+    let sealed =
+        plan::seal_source(SOURCE, &super::catalog()).expect("guest collect before the allocation seals");
+    let Some(CallablePlan::AllocationSafepoint(safepoint)) = sealed.callable() else {
+        panic!("the guest-height source must select the allocation safepoint");
+    };
+    let roots = safepoint
+        .roots
+        .iter()
+        .map(|binding| sealed.bindings()[*binding].name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(roots, ["root", "child", "weak", "mode"]);
+    assert_eq!(
+        sealed.calls()[safepoint.alloc as usize].origin,
+        HostOrigin::SafepointNewTable,
+    );
+    let collect_sites = sealed
+        .sites()
+        .iter()
+        .filter(|site| site.decision.op() == BuiltinOp::CollectGarbageCollect)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        collect_sites.len(),
+        1,
+        "the only collection before the selected allocation is the guest statement"
+    );
+    let collect_roots = collect_sites[0]
+        .roots
+        .iter()
+        .map(|binding| sealed.bindings()[*binding].name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        collect_roots,
+        ["root", "child", "weak", "mode"],
+        "the guest collect stages the four live caller tables"
+    );
+
+    let program = super::compile_source(SOURCE);
+    let code = super::decode_vmbc(&program.code);
+    let call_ip = |name: &str| {
+        let index = super::import_index(&program, name);
+        code.iter()
+            .find(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == index)
+            .map(|(ip, _, _)| *ip)
+            .unwrap_or_else(|| panic!("no {name} call is projected"))
+    };
+    let collect_ip = call_ip("lua_internal::collect");
+    let alloc_ip = call_ip("lua_internal::new_table_at_safepoint");
+    let edge_ip = {
+        let index = super::import_index(&program, "lua_internal::set_edge");
+        code.iter()
+            .filter(|(ip, op, args)| {
+                *ip > alloc_ip && *op == OpCode::Call && super::call_import(args) == index
+            })
+            .map(|(ip, _, _)| *ip)
+            .next()
+            .expect("the immediate numeric write follows the constructor")
+    };
+    assert!(
+        collect_ip < alloc_ip && alloc_ip < edge_ip,
+        "the guest collect completes before the selected constructor"
+    );
+
+    let mut vm = {
+        let mut vm = vm::Vm::new(program);
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled).unwrap();
+        vm
+    };
+    vm.set_fuel_check_interval(1).unwrap();
+
+    fn step_until(vm: &mut vm::Vm, done: impl Fn(&vm::Vm) -> bool, label: &str) {
+        for _ in 0..200_000 {
+            if done(vm) {
+                return;
+            }
+            vm.set_fuel(1);
+            assert_eq!(
+                vm.run().expect("guest source step"),
+                VmStatus::Yielded,
+                "{label}"
+            );
+        }
+        panic!("{label}: pause point not reached");
+    }
+    let scheduler = |vm: &mut vm::Vm| {
+        let mut host = vm.host_context();
+        crate::heap::with_heap(&mut host, |heap| Ok(heap.scheduler_state()))
+            .expect("scheduler record")
+    };
+
+    step_until(
+        &mut vm,
+        |vm| vm.call_depth() == 0 && vm.ip() > collect_ip,
+        "after the guest collect",
+    );
+    let collected = scheduler(&mut vm);
+    let collections_after_collect = {
+        let mut host = vm.host_context();
+        crate::heap::stats(&mut host).expect("stats after the guest collect").collections
+    };
+    assert_eq!(
+        collections_after_collect, 1,
+        "the guest collect itself completed exactly one cycle"
+    );
+    assert_eq!(collected.pause, 200, "the guest statement set pause 200");
+    assert_eq!(
+        collected.threshold,
+        (collected.estimate / 100).saturating_mul(u64::from(collected.pause)),
+        "completion installs the upstream (estimate/100)*pause threshold"
+    );
+    assert!(
+        collected.threshold > collected.logical_total,
+        "the guest cycle leaves the scheduler strictly below threshold: threshold {} total {}",
+        collected.threshold,
+        collected.logical_total
+    );
+    {
+        let mut host = vm.host_context();
+        assert!(
+            !crate::heap::saved_sweep_tail(&mut host).expect("tail after the guest collect"),
+            "a completed guest collect publishes no saved tail"
+        );
+        assert_eq!(
+            crate::heap::saved_mark_query(&host),
+            None,
+            "a completed guest collect leaves no saved mark"
+        );
+    }
+
+    step_until(
+        &mut vm,
+        |vm| vm.call_depth() == 0 && vm.ip() == alloc_ip,
+        "immediately before the selected allocation",
+    );
+    let armed = scheduler(&mut vm);
+    assert_eq!(
+        (armed.pause, armed.threshold, armed.debt, armed.estimate),
+        (
+            collected.pause,
+            collected.threshold,
+            collected.debt,
+            collected.estimate
+        ),
+        "the below-threshold orphan allocation advances no scheduler phase"
+    );
+    assert!(
+        armed.threshold > armed.logical_total,
+        "the selected allocation starts strictly below threshold: threshold {} total {}",
+        armed.threshold,
+        armed.logical_total
+    );
+    {
+        let [Value::Array(packet)] = vm.stack() else {
+            panic!("the selected allocation stages one packed root set: {:?}", vm.stack());
+        };
+        assert_eq!(packet.len(), 4, "the guest packet advertises the four caller tables");
+    }
+    let (weak, orphan) = {
+        use crate::heap::{GuestClass, LuaHeap};
+
+        let host = vm.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        let tables = crate::heap::live_tables(&host)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let weak = tables
+            .iter()
+            .copied()
+            .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some())
+            .expect("the weak owner holds the orphan entry");
+        let orphan = heap.number_value(weak, 1.0).expect("weak[1] reads");
+        assert!(
+            matches!(heap.guest_class(&orphan), GuestClass::Table(_)),
+            "the weak-only orphan is a live issued table before the selected allocation"
+        );
+        (weak, orphan)
+    };
+    {
+        use crate::heap::GuestClass;
+
+        let host = vm.host_context();
+        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        let issued = match heap.guest_class(&orphan) {
+            GuestClass::Table(table) => table,
+            other => panic!("the orphan must be an issued table: {other:?}"),
+        };
+        assert_eq!(
+            heap.number_value(weak, 1.0).expect("weak[1] reads"),
+            orphan,
+            "the guest write kept the orphan under weak[1]"
+        );
+        assert!(heap.slot_is_live(issued.slot()));
+    }
+
+    step_until(
+        &mut vm,
+        |vm| vm.call_depth() == 0 && vm.ip() == edge_ip,
+        "immediately before the immediate numeric write",
+    );
+    let at_edge = scheduler(&mut vm);
+    assert_eq!(
+        (at_edge.pause, at_edge.threshold, at_edge.debt, at_edge.estimate),
+        (
+            armed.pause,
+            armed.threshold,
+            armed.debt,
+            armed.estimate
+        ),
+        "the below-threshold allocation advances no scheduler phase"
+    );
+    let result = {
+        let alloc_pos = code
+            .iter()
+            .position(|(ip, _, _)| *ip == alloc_ip)
+            .expect("the constructor instruction");
+        let (_, store_op, store_args) = code.get(alloc_pos + 1).expect("the result store");
+        assert_eq!(*store_op, OpCode::Stloc, "the issued result lands in a local");
+        let value = vm.locals()[usize::from(store_args[0])].clone();
+        let host = vm.host_context();
+        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        let crate::heap::GuestClass::Table(table) = heap.guest_class(&value) else {
+            panic!("the result local must name the issued table: {value:?}");
+        };
+        table
+    };
+    {
+        use crate::heap::GuestClass;
+
+        let host = vm.host_context();
+        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        assert_eq!(
+            heap.number_value(weak, 1.0).expect("weak[1] reads"),
+            orphan,
+            "the not-due allocation publishes no weak clearing"
+        );
+        assert!(matches!(heap.guest_class(&orphan), GuestClass::Table(_)));
+        assert_eq!(
+            heap.number_value(result, 1.0).expect("the pending entry reads"),
+            Value::Null,
+            "the immediate write has not executed yet"
+        );
+    }
+    {
+        let mut host = vm.host_context();
+        assert!(
+            !crate::heap::saved_sweep_tail(&mut host).expect("tail after the allocation"),
+            "a not-due allocation starts no pulse and no tail"
+        );
+        assert_eq!(
+            crate::heap::saved_mark_query(&host),
+            None,
+            "no mark is opened by a not-due allocation"
+        );
+    }
+    vm.set_fuel(1);
+    assert_eq!(
+        vm.run().expect("the immediate numeric write"),
+        VmStatus::Yielded,
+        "one instruction step executes only the write"
+    );
+    {
+        let host = vm.host_context();
+        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        assert_eq!(
+            heap.number_value(result, 1.0).expect("the written entry reads"),
+            Value::Float(7.0),
+            "the actual SetEdge(1.0, 7.0) executed"
+        );
+    }
+    vm.clear_fuel();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.stack(), &[Value::Float(9.0)]);
+    {
+        let mut host = vm.host_context();
+        let stats = crate::heap::stats(&mut host).expect("final stats");
+        assert_eq!(
+            stats.collections, 1,
+            "the below-threshold allocation starts no second cycle"
+        );
+        let host = vm.host_context();
+        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        assert!(
+            matches!(heap.guest_class(&orphan), crate::heap::GuestClass::Table(_)),
+            "the weak-only orphan survives the not-due allocation"
+        );
+    }
+}
+
+/// The guest allocation pulse itself must park the Release tail: `restart(0)`
+/// makes the next selected allocation due, the weak-only orphan is written by
+/// source, and the published tail stops before Release drains it.
+#[test]
+fn strict_source_allocation_pulse_parks_a_release_tail() {
+    use super::plan::{self, CallablePlan};
+    use vm::{OpCode, Value, VmStatus};
+
+    const SOURCE: &str = "\
+local root = {}
+local child = {}
+root.child = child
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+collectgarbage('restart', 0)
+do
+  local orphan = {}
+  weak[1] = orphan
+end
+local t = {7.0}
+return 9.0
+";
+
+    let sealed =
+        plan::seal_source(SOURCE, &super::catalog()).expect("guest restart before the allocation seals");
+    let Some(CallablePlan::AllocationSafepoint(safepoint)) = sealed.callable() else {
+        panic!("the guest-height source must select the allocation safepoint");
+    };
+    let roots = safepoint
+        .roots
+        .iter()
+        .map(|binding| sealed.bindings()[*binding].name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(roots, ["root", "child", "weak", "mode"]);
+
+    let program = super::compile_source(SOURCE);
+    let code = super::decode_vmbc(&program.code);
+    let alloc_ip = {
+        let index = super::import_index(&program, "lua_internal::new_table_at_safepoint");
+        code.iter()
+            .find(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == index)
+            .map(|(ip, _, _)| *ip)
+            .expect("one selected allocation")
+    };
+    let mut vm = {
+        let mut vm = vm::Vm::new(program);
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled).unwrap();
+        vm
+    };
+    vm.set_fuel_check_interval(1).unwrap();
+    fn step_until(vm: &mut vm::Vm, done: impl Fn(&vm::Vm) -> bool, label: &str) {
+        for _ in 0..200_000 {
+            if done(vm) {
+                return;
+            }
+            vm.set_fuel(1);
+            assert_eq!(
+                vm.run().expect("guest source step"),
+                VmStatus::Yielded,
+                "{label}"
+            );
+        }
+        panic!("{label}: pause point not reached");
+    }
+    step_until(
+        &mut vm,
+        |vm| vm.call_depth() == 0 && vm.ip() == alloc_ip,
+        "immediately before the due selected allocation",
+    );
+    let due = {
+        let mut host = vm.host_context();
+        crate::heap::with_heap(&mut host, |heap| Ok(heap.scheduler_state())).expect("scheduler")
+    };
+    assert_eq!(due.pause, 200);
+    assert_eq!(due.estimate, 0);
+    assert_eq!(
+        due.threshold, due.logical_total,
+        "the guest restart(0) arms the threshold at the current total"
+    );
+    {
+        let [Value::Array(packet)] = vm.stack() else {
+            panic!("the due allocation stages one packed root set: {:?}", vm.stack());
+        };
+        assert_eq!(packet.len(), 4);
+    }
+    let weak = {
+        use crate::heap::{GuestClass, LuaHeap};
+
+        let host = vm.host_context();
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        let weak = crate::heap::live_tables(&host)
+            .into_iter()
+            .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some())
+            .expect("the weak owner holds the orphan entry");
+        assert!(
+            matches!(
+                heap.guest_class(&heap.number_value(weak, 1.0).expect("weak[1] reads")),
+                GuestClass::Table(_)
+            ),
+            "the source allocated the weak-only orphan before the due allocation"
+        );
+        weak
+    };
+    vm.set_fuel(1);
+    assert_eq!(
+        vm.run().expect("the due selected allocation"),
+        VmStatus::Yielded,
+        "one instruction step executes the allocation and its pulse"
+    );
+    assert!(vm.ip() > alloc_ip, "the allocation executed");
+    vm.set_fuel(1);
+    assert_eq!(
+        vm.run().expect("store the issued allocation result"),
+        VmStatus::Yielded
+    );
+    let result = {
+        let alloc_pos = code
+            .iter()
+            .position(|(ip, _, _)| *ip == alloc_ip)
+            .expect("the constructor instruction");
+        let (_, store_op, store_args) = code.get(alloc_pos + 1).expect("the result store");
+        assert_eq!(*store_op, OpCode::Stloc);
+        vm.locals()[usize::from(store_args[0])].clone()
+    };
+    let (stats, tail, marked_result) = {
+        let mut host = vm.host_context();
+        let stats = crate::heap::stats(&mut host).expect("stats after the pulse");
+        let tail = crate::heap::saved_tail_state(&mut host)
+            .expect("tail after the pulse")
+            .expect("the guest allocation pulse parks the Release tail");
+        assert_eq!(tail.phase, crate::heap::SavedTailPhase::Release);
+        assert_eq!((tail.cursor, tail.dead_len), (0, 1), "one judged-dead orphan; {tail:?}");
+        assert_eq!(crate::heap::saved_mark_query(&host), None);
+        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        let crate::heap::GuestClass::Table(table) = heap.guest_class(&result) else {
+            panic!("the result local must name the issued table: {result:?}");
+        };
+        (stats, tail, crate::heap::table_marked(&host, table))
+    };
+    assert_eq!(stats.collections, 0, "publication alone reports no completion");
+    assert!(marked_result, "the pulse marks the issued result before publication");
+    {
+        let host = vm.host_context();
+        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        assert_eq!(
+            heap.number_value(weak, 1.0).expect("weak[1] reads"),
+            Value::Null,
+            "publication clears the weak-only orphan"
+        );
+    }
+    vm.clear_fuel();
+    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+    assert_eq!(vm.stack(), &[Value::Float(9.0)]);
+    assert_eq!(
+        tail.cursor, 0,
+        "the parked Release tail is still at its first dead slot"
+    );
+}
+
+/// A weak entry cleared by a real guest collect must then read nil through the
+/// private staged read. The source performs the clearing collection itself;
+/// the host never removes the edge.
+#[test]
+fn strict_source_collect_clears_the_pending_table_argument() {
+    use super::plan::{self, CallablePlan};
+    use vm::{OpCode, Value, VmStatus};
+
+    const SOURCE: &str = "\
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local target = {}
+  local child = {}
+  local orphan = {}
+  target.child = child
+  weak[1] = target
+  weak[2] = child
+  weak[3] = orphan
+  weak['1'] = 7
+  weak.note = 7
+end
+collectgarbage('collect')
+local function sweep()
+  collectgarbage('collect')
+  return nil
+end
+setmetatable(rawget(weak, 1), (sweep()))
+collectgarbage('collect')
+return 41
+";
+
+    let sealed = plan::seal_source(SOURCE, &super::catalog())
+        .expect("the guest collect before the pending read seals");
+    let Some(CallablePlan::PendingTableArgument(pending)) = sealed.callable() else {
+        panic!("the guest-height source must select the pending table argument");
+    };
+    assert_eq!(
+        pending.roots.len(),
+        2,
+        "the staged read keeps weak and mode only"
+    );
+
+    let program = super::compile_source(SOURCE);
+    let code = super::decode_vmbc(&program.code);
+    let read_ip = {
+        let index = super::import_index(
+            &program,
+            super::plan::pending_table_argument::PENDING_READ_HOST,
+        );
+        code.iter()
+            .find(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == index)
+            .map(|(ip, _, _)| *ip)
+            .expect("one private staged read")
+    };
+    let callvalue_ip = code
+        .iter()
+        .find(|(_, op, _)| *op == OpCode::CallValue)
+        .map(|(ip, _, _)| *ip)
+        .expect("one lexical child call");
+    let consumer_ip = {
+        let index = super::import_index(&program, "lua_internal::set_metatable");
+        code.iter()
+            .filter(|(ip, op, args)| {
+                *ip > callvalue_ip && *op == OpCode::Call && super::call_import(args) == index
+            })
+            .map(|(ip, _, _)| *ip)
+            .next()
+            .expect("one real consumer after the child")
+    };
+    assert!(read_ip < callvalue_ip && callvalue_ip < consumer_ip);
+
+    let mut vm = {
+        let mut vm = vm::Vm::new(program);
+        let mut registry = vm::HostFunctionRegistry::empty();
+        crate::host_owner::register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled).unwrap();
+        vm
+    };
+    vm.set_fuel_check_interval(1).unwrap();
+    fn step_until(vm: &mut vm::Vm, done: impl Fn(&vm::Vm) -> bool, label: &str) {
+        for _ in 0..200_000 {
+            if done(vm) {
+                return;
+            }
+            vm.set_fuel(1);
+            assert_eq!(
+                vm.run().expect("guest source step"),
+                VmStatus::Yielded,
+                "{label}"
+            );
+        }
+        panic!("{label}: pause point not reached");
+    }
+    step_until(
+        &mut vm,
+        |vm| vm.call_depth() == 0 && vm.ip() > read_ip,
+        "after the private staged read",
+    );
+    assert_eq!(
+        vm.stack().last(),
+        Some(&Value::Null),
+        "the staged read returns the guest-cleared nil"
+    );
+    let (collections, weak) = {
+        use crate::heap::LuaHeap;
+
+        let mut host = vm.host_context();
+        let stats = crate::heap::stats(&mut host).expect("stats after the staged read");
+        let heap = host.scope_state::<LuaHeap>().expect("owner heap");
+        let weak = crate::heap::live_tables(&host)
+            .into_iter()
+            .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some())
+            .expect("the weak owner keeps its cleared entry record");
+        assert_eq!(
+            heap.number_value(weak, 1.0).expect("weak[1] reads"),
+            Value::Null,
+            "the guest collect cleared weak[1]"
+        );
+        assert_eq!(
+            heap.number_value(weak, 2.0).expect("weak[2] reads"),
+            Value::Null,
+            "the guest collect cleared weak[2]"
+        );
+        assert_eq!(
+            heap.number_value(weak, 3.0).expect("weak[3] reads"),
+            Value::Null,
+            "the guest collect cleared weak[3]"
+        );
+        (stats.collections, weak)
+    };
+    assert_eq!(
+        collections, 1,
+        "the prefix guest collect ran before the staged read"
+    );
+
+    step_until(
+        &mut vm,
+        |vm| vm.call_depth() == 0 && vm.ip() == callvalue_ip,
+        "the child packet after the nil read",
+    );
+    {
+        let stack = vm.stack();
+        let packet = stack.last().expect("child packet operand");
+        let width = match packet {
+            Value::Array(values) => values.len(),
+            other => panic!("child packet is not a packed array: {other:?}"),
+        };
+        assert_eq!(width, 2, "the nil staged read appends no root");
+    }
+    step_until(
+        &mut vm,
+        |vm| vm.call_depth() == 0 && vm.ip() == consumer_ip,
+        "the nil branch consumer pause",
+    );
+    {
+        let mut host = vm.host_context();
+        let stats = crate::heap::stats(&mut host).expect("stats at the consumer");
+        assert_eq!(stats.collections, 2, "the child collection ran once");
+        assert_eq!(stats.peak_roots, 2, "weak and mode only");
+        assert_eq!(stats.live_roots, 0, "the child frame is back at baseline");
+        assert_eq!(stats.last_marked, 2, "weak and mode were marked");
+        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        assert_eq!(
+            heap.number_value(weak, 1.0).expect("weak[1] reads"),
+            Value::Null,
+            "the guest-cleared entry stays nil through the child collection"
+        );
+    }
+    vm.clear_fuel();
+    let error = vm
+        .run()
+        .expect_err("the nil owner must reach the original consumer error");
+    assert!(
+        matches!(error, vm::VmError::HostError(ref message)
+            if message.contains("metatable owner is not a live Lua table")),
+        "{error}"
+    );
+}
+
+/// The fixed-module entry grammar admits only request locals and numeric
+/// writes. A watcher graph needs another local table, so the seal refuses it at
+/// the exact initializer span.
+#[test]
+fn strict_fixed_module_entry_refuses_a_watcher_graph() {
+    use super::plan;
+
+    const NAME: &[u8] = b"pd_fixed_bundle_fixture";
+    const MODULE: &str = "local t = {41}\ncollectgarbage('collect')\nreturn t\n";
+    const WATCH_LOCAL: &str = "\
+local a = require('pd_fixed_bundle_fixture')
+a[1] = 73
+local watch = {}
+local b = require('pd_fixed_bundle_fixture')
+return b[1]
+";
+    const WATCH_COLLECT: &str = "\
+local a = require('pd_fixed_bundle_fixture')
+a[1] = 73
+collectgarbage('collect')
+local b = require('pd_fixed_bundle_fixture')
+return b[1]
+";
+    for (source, offending, line, message) in [
+        (
+            WATCH_LOCAL,
+            "{}",
+            3,
+            "expected direct unshadowed literal require",
+        ),
+        (
+            WATCH_COLLECT,
+            "collectgarbage('collect')",
+            3,
+            "outside the fixed-module entry grammar",
+        ),
+    ] {
+        let error = plan::fixed_module::seal_bundle(source, NAME, MODULE).unwrap_err();
+        assert_eq!(error.origin, plan::fixed_module::Origin::Main);
+        assert_eq!(error.phase, "Plan");
+        assert_eq!(error.message, message, "{source}");
+        let start = error.span.start as usize;
+        let end = error.span.end as usize;
+        assert_eq!(&source[start..end], offending, "{source}");
+        assert_eq!(
+            source[..start].matches('\n').count() + 1,
+            line,
+            "{source}"
+        );
+    }
+}
+
+/// The fixed-module runner's failure rollback has no guest-visible trigger:
+/// the admitted grammar has no error-producing statement, writes are validated
+/// numeric literals, keys are in 1..=16, the module shape is fixed, and a
+/// returned field is proven initialized at Plan.
+#[test]
+fn strict_fixed_module_guest_grammar_cannot_raise_the_runner_failure() {
+    use super::plan;
+
+    const NAME: &[u8] = b"pd_fixed_bundle_fixture";
+    const MODULE: &str = "local t = {41}\ncollectgarbage('collect')\nreturn t\n";
+    const MAIN_VALID: &str = "\
+local a = require('pd_fixed_bundle_fixture')
+a[1] = 73
+local b = require('pd_fixed_bundle_fixture')
+return b[1]
+";
+    const ERROR_CALL: &str = "\
+local a = require('pd_fixed_bundle_fixture')
+a[1] = 73
+error('boom')
+local b = require('pd_fixed_bundle_fixture')
+return b[1]
+";
+    const STRING_WRITE: &str = "\
+local a = require('pd_fixed_bundle_fixture')
+a[1] = 'boom'
+local b = require('pd_fixed_bundle_fixture')
+return b[1]
+";
+    const KEY_SEVENTEEN: &str = "\
+local a = require('pd_fixed_bundle_fixture')
+a[17] = 1
+local b = require('pd_fixed_bundle_fixture')
+return b[1]
+";
+    const RETURN_MISSING_FIELD: &str = "\
+local a = require('pd_fixed_bundle_fixture')
+a[1] = 73
+local b = require('pd_fixed_bundle_fixture')
+return b[2]
+";
+    const MODULE_ERROR: &str = "\
+local t = {41}
+error('boom')
+collectgarbage('collect')
+return t
+";
+    const MODULE_STEP: &str = "\
+local t = {41}
+collectgarbage('step')
+return t
+";
+    for (source, module, offending, line, origin, phase, message) in [
+        (
+            ERROR_CALL,
+            MODULE,
+            "error('boom')",
+            3,
+            plan::fixed_module::Origin::Main,
+            "Plan",
+            "outside the fixed-module entry grammar",
+        ),
+        (
+            STRING_WRITE,
+            MODULE,
+            "'boom'",
+            2,
+            plan::fixed_module::Origin::Main,
+            "Plan",
+            "expected a finite numeric literal",
+        ),
+        (
+            KEY_SEVENTEEN,
+            MODULE,
+            "17",
+            2,
+            plan::fixed_module::Origin::Main,
+            "Plan",
+            "expected a fixed numeric key",
+        ),
+        (
+            RETURN_MISSING_FIELD,
+            MODULE,
+            "b[2]",
+            4,
+            plan::fixed_module::Origin::Main,
+            "Plan",
+            "numeric return field is not initialized",
+        ),
+        (
+            MAIN_VALID,
+            MODULE_ERROR,
+            "local t = {41}\nerror('boom')\ncollectgarbage('collect')\nreturn t",
+            1,
+            plan::fixed_module::Origin::Module,
+            "Plan",
+            "expected table initializer, full collection and return",
+        ),
+        (
+            MAIN_VALID,
+            MODULE_STEP,
+            "collectgarbage('step')",
+            2,
+            plan::fixed_module::Origin::Module,
+            "Plan",
+            "expected direct unshadowed full collection",
+        ),
+    ] {
+        let error = plan::fixed_module::seal_bundle(source, NAME, module).unwrap_err();
+        assert_eq!(error.origin, origin, "{source}\n{error:?}");
+        assert_eq!(error.phase, phase, "{source}\n{error:?}");
+        assert_eq!(error.message, message, "{source}\n{error:?}");
+        let text = if origin == plan::fixed_module::Origin::Main {
+            source
+        } else {
+            module
+        };
+        let start = error.span.start as usize;
+        let end = error.span.end as usize;
+        assert_eq!(&text[start..end], offending, "{text}\n{error:?}");
+        assert_eq!(text[..start].matches('\n').count() + 1, line);
+    }
+}
