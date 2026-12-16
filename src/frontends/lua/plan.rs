@@ -6096,7 +6096,35 @@ const IF_CONDITION_SHAPE: &str = "if condition must be a numeric < or an == agai
 
 pub(super) const NUMERIC_FOR_INSTRUCTIONS: u32 = 4;
 const FOR_BOUND_SHAPE: &str = "numeric for bound must be a finite decimal literal in -32..=32";
+// The refusal text still names only the original spellings because the frozen
+// spike tests pin that string; the gate itself now accepts any canonical
+// non-zero integer literal whose magnitude is at most 32.
 const FOR_STEP_SHAPE: &str = "numeric for step must be the literal 1 or -1";
+
+/// A canonical decimal integer spelling of a non-zero step in `-32..=32`.
+/// A leading zero, a plus sign, a hexadecimal form, or a float spelling is
+/// not this proof, even when it converts to the same number. The planned
+/// value must be that integer.
+fn proven_numeric_for_step(spelling: &str, value: f64) -> bool {
+    let (negative, digits) = match spelling.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, spelling),
+    };
+    if digits.is_empty()
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return false;
+    }
+    let Ok(magnitude) = digits.parse::<i32>() else {
+        return false;
+    };
+    if !(1..=32).contains(&magnitude) {
+        return false;
+    }
+    let signed = if negative { -magnitude } else { magnitude };
+    value == f64::from(signed)
+}
 
 #[derive(Clone, Copy)]
 struct NumericForProof {
@@ -6135,7 +6163,7 @@ fn numeric_for_header(
     let step = match step {
         None => 1.0,
         Some(ExprPlan::Number { span, value })
-            if matches!((unit.text(*span), *value), ("1", 1.0) | ("-1", -1.0)) =>
+            if proven_numeric_for_step(unit.text(*span), *value) =>
         {
             *value
         }

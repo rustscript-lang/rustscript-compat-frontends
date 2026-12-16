@@ -3603,9 +3603,15 @@ impl<'a> Emitter<'a> {
                     .as_ref()
                     .map(|ipairs| self.declare_slot(ipairs.value_binding))
                     .transpose()?;
-                // With finite bounded operands, !(limit < index) is index <=
-                // limit, and !(index < limit) is index >= limit.
-                let (lhs, rhs) = if matches!(step, Expr::Float(-1.0)) {
+                // The trip counter treats a positive step as index <= limit and
+                // a negative proven step as index >= limit. Finite bounds make
+                // !(limit < index) and !(index < limit) those tests. Step 1
+                // and -1 keep the same operands.
+                let downward = match &step {
+                    Expr::Float(value) => *value < 0.0,
+                    _ => false,
+                };
+                let (lhs, rhs) = if downward {
                     (Expr::Var(hidden), limit)
                 } else {
                     (limit, Expr::Var(hidden))
