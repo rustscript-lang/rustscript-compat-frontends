@@ -1732,6 +1732,17 @@ fn regexp_test_apply_cross_instance_borrow() {
 }
 
 #[test]
+fn regexp_exec_apply_cross_instance_borrow() {
+    // `exec.apply` expands the one-element argument array, returns the real
+    // match Array on the first call, then null after the borrowed global
+    // lastIndex advances; an ordinary receiver stays a guest TypeError.
+    shared(
+        r#"var a=/a/;var b=/a/g;var t=a.exec;var r1=t.apply(b,["a"]);var ok1=r1!==null&&r1[0]==="a";var r2=t.apply(b,["a"]);var ok2=r2===null;var obj=false;try{t.apply({},["a"]);}catch(e3){obj=e3.name==="TypeError";}ok1&&ok2&&obj;"#,
+        &[("exec-apply-cross-instance-borrow", true)],
+    );
+}
+
+#[test]
 fn fixed_micro_regexp_exec_difference_cross_instance_borrow() {
     // The reference accepts a borrowed exec across `/a/` and `/a/g`; the
     // receiver-branded adapter now accepts it too and returns no TypeError.
