@@ -5277,6 +5277,41 @@ fn micro_string_replace_all_missing_replacement_to_string() {
 }
 
 #[test]
+fn micro_string_replace_all_rejects_non_global_regexp() {
+    vm_boxed(
+        r#"var ok=false;try{"aaaa".replaceAll(/a/, "b");}catch(e){if(e.name==="TypeError"){ok=true;}}ok;"#,
+        2,
+        0.0,
+        true,
+    );
+}
+
+#[test]
+fn micro_string_replace_all_regexp_global() {
+    char_at_units(r#""aaaa".replaceAll(/a/g, "b");"#, &[98, 98, 98, 98]);
+}
+
+#[test]
+fn micro_string_replace_all_regexp_global_clears_last_index() {
+    vm_boxed(
+        r#"var g=/a/g;g.lastIndex=3;var s="aaa".replaceAll(g,"b");(s==="bbb"&&g.lastIndex===0);"#,
+        2,
+        0.0,
+        true,
+    );
+}
+
+#[test]
+fn micro_string_replace_all_regexp_object_replacement_rejected() {
+    vm_boxed(
+        r#"var ok=false;try{"aaa".replaceAll(/a/g, {});}catch(e){if(e.name==="TypeError"){ok=true;}}ok;"#,
+        2,
+        0.0,
+        true,
+    );
+}
+
+#[test]
 fn micro_string_replace_all_no_arguments() {
     char_at_units(r#""undefined!".replaceAll();"#, &[117, 110, 100, 101, 102, 105, 110, 101, 100, 33]);
 }

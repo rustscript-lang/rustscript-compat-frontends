@@ -7126,12 +7126,14 @@ fn append_string_char_code_at(
     let replace_end = e.lower.slot(span)?;
     let replace_first = e.lower.slot(span)?;
     let replace_done = e.lower.slot(span)?;
-    // RegExp searchValue arm for `replace` (code 292 only). `replace_rx_on`
-    // is 0 for every non-RegExp value and for replaceAll, 1 for the admitted
-    // `/a/`, 2 for the admitted `/a/g`. `replace_rx_fail` records a kernel
-    // status 2..4 so the arm can end through `search_fail` instead of a
-    // partial publish. `replace_rx_kernel` binds one kernel record per
-    // attempt (the same slot shape split uses).
+    // RegExp searchValue arm for the string replace family. `replace_rx_on`
+    // is 0 for every string/other value, every non-branded object, and
+    // `replaceAll` with `/a/`; it is 1 for `replace` with `/a/`, and 2 for
+    // an admitted `/a/g` in either `replace` or `replaceAll`.
+    // `replace_rx_fail` records a kernel status 2..4 so the arm can end
+    // through `search_fail` instead of a partial publish.
+    // `replace_rx_kernel` binds one kernel record per attempt (the same slot
+    // shape split uses).
     let replace_rx_on = e.integer()?;
     let replace_rx_fail = e.integer()?;
     let replace_rx_kernel = e.lower.slot(span)?;
@@ -7436,18 +7438,20 @@ fn append_string_char_code_at(
         root_entry(1, var(raw)),
         assign(replace_rx_on, int(0), l),
         assign(replace_rx_fail, int(0), l),
-        // Brand gate for `replace` (code 292 only), before any ToString of
-        // the searchValue. The admitted value must be OBJECT-tagged, carry
-        // the private `KIND_REGEXP` (9) header, and have the allocator-written
-        // marker cell exactly 0 (`/a/`) or 1 (`/a/g`). The check reads only
-        // the node header (cell 0 and cell 6), never an own row, the
-        // prototype or `lastIndex`, so Arrays and ordinary objects keep
-        // their existing ToString path and cannot reach the kernel arm. The
-        // `code` conjunct keeps `replaceAll` (351) byte-identical: its probe
-        // reads nothing and the shipped Object rejection below still runs.
+        // Brand gate for the string replace family before any ToString of the
+        // searchValue. `replace` (292) accepts `/a/` and `/a/g`;
+        // `replaceAll` (351) accepts only `/a/g`. The admitted value must be
+        // OBJECT-tagged, carry the private `KIND_REGEXP` (9) header, and have
+        // the allocator-written marker cell exactly 0 (`/a/`) or 1 (`/a/g`).
+        // The check reads only the node header (cell 0 and cell 6), never an
+        // own row, the prototype or `lastIndex`, so Arrays and ordinary
+        // objects keep their existing ToString/rejection path.
         branch(
             and(
-                eq(var(code), int(super::intrinsics::STRING_REPLACE_CODE)),
+                or(
+                    eq(var(code), int(super::intrinsics::STRING_REPLACE_CODE)),
+                    eq(var(code), int(super::intrinsics::STRING_REPLACE_ALL_CODE)),
+                ),
                 tag_is(var(raw), value::OBJECT),
             ),
             vec![
@@ -7468,12 +7472,23 @@ fn append_string_char_code_at(
                         vec![assign(
                             replace_rx_on,
                             choose(
-                                eq(
-                                    e.read(add(var(match_base), int(layout::REGEXP_GLOBAL_OFFSET))),
-                                    E::Float(1.0),
+                                eq(var(code), int(super::intrinsics::STRING_REPLACE_CODE)),
+                                choose(
+                                    eq(
+                                        e.read(add(var(match_base), int(layout::REGEXP_GLOBAL_OFFSET))),
+                                        E::Float(1.0),
+                                    ),
+                                    int(2),
+                                    int(1),
                                 ),
-                                int(2),
-                                int(1),
+                                choose(
+                                    eq(
+                                        e.read(add(var(match_base), int(layout::REGEXP_GLOBAL_OFFSET))),
+                                        E::Float(1.0),
+                                    ),
+                                    int(2),
+                                    int(0),
+                                ),
                             ),
                             l,
                         )],
@@ -7487,14 +7502,24 @@ fn append_string_char_code_at(
             vec![],
             l,
         ),
-        // `replaceAll` still rejects every Object searchValue; on that code
-        // the probe above read nothing and `replace_rx_on` stays 0.
+        // `replaceAll` still rejects `/a/` and all non-branded Object
+        // searchValues; on a branded `/a/g` the probe above set
+        // `replace_rx_on=2`, so the handle is handed to the existing loop
+        // without ToString.
         branch(
             and(
                 eq(var(code), int(super::intrinsics::STRING_REPLACE_ALL_CODE)),
                 tag_is(var(raw), value::OBJECT),
             ),
-            nullish.clone(),
+            vec![branch(
+                eq(var(replace_rx_on), int(0)),
+                nullish.clone(),
+                vec![assign(primitive, var(raw), l)]
+                    .into_iter()
+                    .chain(replace_search_ok.clone())
+                    .collect(),
+                l,
+            )],
             vec![branch(
                 eq(var(replace_rx_on), int(0)),
                 vec![
