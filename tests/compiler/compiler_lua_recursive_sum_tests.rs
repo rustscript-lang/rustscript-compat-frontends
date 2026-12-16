@@ -282,3 +282,63 @@ return total(3)
 ",
     );
 }
+
+#[test]
+fn strict_recursive_sum_refuses_a_strictly_less_base_case() {
+    assert_local_function_refused(
+        "\
+local function total(n)
+  if n < 1 then
+    return 0
+  end
+  return n + total(n - 1)
+end
+return total(3)
+",
+    );
+}
+
+#[test]
+fn strict_recursive_sum_refuses_a_nonzero_base_value() {
+    assert_local_function_refused(
+        "\
+local function total(n)
+  if n <= 0 then
+    return 1
+  end
+  return n + total(n - 1)
+end
+return total(3)
+",
+    );
+}
+
+#[test]
+fn strict_recursive_sum_refuses_another_terminal_argument() {
+    assert_local_function_refused(
+        "\
+local function total(n)
+  if n <= 0 then
+    return 0
+  end
+  return n + total(n - 1)
+end
+return total(4)
+",
+    );
+}
+
+#[test]
+fn strict_recursive_sum_refuses_a_float_terminal_argument() {
+    assert_local_function_refused(
+        "\
+local function total(n)
+  if n <= 0 then
+    return 0
+  end
+  return n + total(n - 1)
+end
+return total(3.0)
+",
+    );
+}

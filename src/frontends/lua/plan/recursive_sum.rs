@@ -282,16 +282,18 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
         step,
         argument,
         roles: [function, param],
-        // One emitted chunk block, the two resolver bindings, no host call and
-        // no host call site. `ast_nodes` and `plan_nodes` are the walked nodes
-        // of the admitted chunk; the ordinary plan stays empty. The emitter
-        // independently re-checks `instructions` and `locals` against the two
-        // statements it pushes and the three slots it allocates.
+        // Two blocks: the root chunk and the closure's own frame. Two call
+        // sites: the recursive call in the body and the terminal call. The two
+        // resolver bindings, no host call and no host call site. `ast_nodes`
+        // and `plan_nodes` are the walked nodes of the admitted chunk; the
+        // ordinary plan stays empty. The emitter independently re-checks
+        // `instructions` and `locals` against the two statements it pushes and
+        // the three slots it allocates.
         budget: Budget {
             source_bytes: unit.source_len(),
-            blocks: 1,
+            blocks: 2,
             bindings: BINDINGS as u32,
-            call_sites: 0,
+            call_sites: 2,
             host_calls: 0,
             ast_nodes,
             plan_nodes: ast_nodes,
