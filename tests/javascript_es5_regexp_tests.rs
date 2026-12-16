@@ -1710,12 +1710,23 @@ missing && undef && nul && numArg && boolArg && objArg && twoArgs;
 }
 
 #[test]
+fn regexp_test_cross_instance_borrow_matches_receiver_state() {
+    // The test method is receiver-branded: a method copied from `/a/` uses
+    // the borrowed `/a/g` receiver's own global state, then still rejects an
+    // ordinary object.
+    shared(
+        r#"var a=/a/;var b=/a/g;var t=a.test;var r1=false;var r2=false;var obj=false;try{r1=t.call(b,"a")===true;}catch(e1){}try{r2=t.call(b,"a")===false;}catch(e2){}try{t.call({},"a");}catch(e3){obj=e3.name==="TypeError";}r1&&r2&&obj;"#,
+        &[("test-cross-instance-borrow", true)],
+    );
+}
+
+#[test]
 fn fixed_micro_regexp_exec_difference_cross_instance_borrow() {
-    // The exact new Micro oracle source: the reference accepts a borrowed exec
-    // across `/a/` and `/a/g`; the owner environment contract keeps TypeError.
-    differences(
+    // The reference accepts a borrowed exec across `/a/` and `/a/g`; the
+    // receiver-branded adapter now accepts it too and returns no TypeError.
+    shared(
         r#"var r=/a/;var g=/a/g;var f=r.exec;var caught=false;try{f.call(g,"a");}catch(e){caught=e.name==="TypeError";}caught;"#,
-        &[("exec-cross-instance-borrow", false, true)],
+        &[("exec-cross-instance-borrow", false)],
     );
 }
 

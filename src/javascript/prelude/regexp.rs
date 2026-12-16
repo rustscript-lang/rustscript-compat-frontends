@@ -864,11 +864,12 @@ pub(crate) fn append_test_support(
 /// match: `test` publishes the Boolean completion, `exec` publishes the real
 /// Array result through the same adapter.
 /// The code and the method value alone are copyable, so that captured
-/// function must additionally carry a private environment pair naming the
-/// owner: entry zero of the checked three-entry environment holds the Object
-/// whose identity must equal the receiver. Entries one and two retain
-/// the immutable metadata Strings for the getter paths. A copied
-/// method therefore keeps the managed TypeError on a plain receiver.
+/// function must carry a private environment pair naming the original
+/// owner. Public `test`/`exec` authenticate the callee and accept any receiver
+/// with the private `KIND_REGEXP` brand; the receiver's own marker selects the
+/// global or non-global arm. The metadata and `lastIndex` getter paths keep
+/// the stricter owner comparison. A copied method on a plain receiver still
+/// fails the brand and keeps the managed TypeError.
 /// Status 1 is the match, status 0 the non-match, and the resource or domain
 /// statuses 2..4 raise the managed TypeError: they are never reported as a
 /// non-match. Everything else -- a borrowed function, an ordinary object
@@ -972,7 +973,7 @@ fn append_test_adapter(
     // receiver rows therefore cannot break the brand, and a copied method on
     // an ordinary receiver still fails the owner identity check.
     let receiver_base = e.integer()?;
-    let global = e.integer()?;
+    let is_global = e.boolean()?;
     let mut stored = vec![obj::assign(function_base, e.base(obj::var(callee)), l)];
     let test_match = vec![obj::assign(
         out,
@@ -1192,39 +1193,17 @@ fn append_test_adapter(
             l,
         ),
     ];
+    // `test` is receiver-branded. A method copied from `/a/` may be called
+    // with another admitted regexp as `this`; the receiver's own marker
+    // selects the global or non-global arm. Ordinary objects fail the
+    // KIND_REGEXP check before this point.
     let test = vec![obj::branch(
-        obj::and(
-            obj::eq(
-                obj::num(obj::field(obj::var(receiver), "ref_slot")),
-                obj::num(e.read(obj::add(obj::var(env_entry), obj::int(3)))),
-            ),
-            obj::eq(
-                obj::num(obj::field(obj::var(receiver), "generation")),
-                obj::num(e.read(obj::add(obj::var(env_entry), obj::int(4)))),
-            ),
-        ),
-        matched,
-        fail.clone(),
+        obj::var(is_global),
+        matched_global.clone(),
+        matched.clone(),
         l,
     )];
-    // A copied global method keeps the captured owner identity: the same
-    // rejection on any other receiver that already guarded the non-global
-    // method. The global marker only selects which private arm runs.
-    let global_test = vec![obj::branch(
-        obj::and(
-            obj::eq(
-                obj::num(obj::field(obj::var(receiver), "ref_slot")),
-                obj::num(e.read(obj::add(obj::var(env_entry), obj::int(3)))),
-            ),
-            obj::eq(
-                obj::num(obj::field(obj::var(receiver), "generation")),
-                obj::num(e.read(obj::add(obj::var(env_entry), obj::int(4)))),
-            ),
-        ),
-        matched_global,
-        fail.clone(),
-        l,
-    )];
+    let global_test = test.clone();
     // Code 363 returns the receiver's own private scalar; the environment only
     // authenticates the callable and its global marker, exactly like the
     // reference getter, which never converts and never returns metadata.
@@ -1282,42 +1261,9 @@ fn append_test_adapter(
         )],
         l,
     )];
-    // Entry 3 is decoded only inside the matching four-entry arm, after the
-    // environment tag and the receiver's private global marker have matched.
-    // A three-entry environment therefore never reaches that address.
-    let marker_entry = obj::add(
-        obj::var(env_entry),
-        obj::int(3 * layout::ENV_CELLS_PER_ENTRY),
-    );
-    let global_owner = vec![obj::branch(
-        obj::and(
-            obj::eq(obj::var(env_count), obj::int(4)),
-            obj::and(
-                obj::and(
-                    obj::eq(obj::var(env_tag), obj::int(value::OBJECT)),
-                    // The receiver's own private marker must equal the
-                    // environment's Number 1, so a `/a/g` accessor borrowed by
-                    // a non-global `/a/` instance keeps the managed TypeError
-                    // instead of reporting that instance's zero state.
-                    obj::eq(obj::var(global), obj::int(1)),
-                ),
-                obj::and(
-                    obj::eq(e.decoded(marker_entry.clone()), obj::int(value::NUMBER)),
-                    obj::eq(
-                        e.read(obj::add(marker_entry, obj::int(1))),
-                        E::Float(1.0),
-                    ),
-                ),
-            ),
-        ),
-        global_arm,
-        fail.clone(),
-        l,
-    )];
-    // The three-entry non-global environment reaches this arm only after the
-    // receiver's private brand and its zero marker matched. Code 363 is the
-    // public `lastIndex` getter: it returns the receiver's private scalar and
-    // never converts. A three-entry environment never reaches entry 3.
+    // The public test method is receiver-branded. The receiver's own
+    // `KIND_REGEXP` header and global marker choose the non-global or global
+    // arm; the captured callee's environment is still authenticated below.
     let nong_arm = vec![obj::branch(
         obj::eq(
             obj::var(code),
@@ -1343,16 +1289,67 @@ fn append_test_adapter(
         )],
         l,
     )];
+    // Public `test`/`exec` accept another branded receiver; the other
+    // regexp-protocol arms keep the exact owner-environment shape that the
+    // locked getter/setter contracts require.
+    let marker_entry = obj::add(
+        obj::var(env_entry),
+        obj::int(3 * layout::ENV_CELLS_PER_ENTRY),
+    );
     owner.push(obj::branch(
-        obj::and(
-            obj::eq(obj::var(env_count), obj::int(3)),
-            obj::and(
-                obj::eq(obj::var(env_tag), obj::int(value::OBJECT)),
-                obj::eq(obj::var(global), obj::int(0)),
+        obj::or(
+            obj::eq(
+                obj::var(code),
+                obj::int(super::intrinsics::REGEXP_TEST_CODE),
+            ),
+            obj::eq(
+                obj::var(code),
+                obj::int(super::intrinsics::REGEXP_EXEC_CODE),
             ),
         ),
-        nong_arm,
-        global_owner,
+        vec![obj::branch(
+            obj::var(is_global),
+            global_arm.clone(),
+            nong_arm.clone(),
+            l,
+        )],
+        vec![
+            obj::branch(
+                obj::and(
+                    obj::eq(obj::var(env_count), obj::int(3)),
+                    obj::and(
+                        obj::eq(obj::var(env_tag), obj::int(value::OBJECT)),
+                        obj::not(obj::var(is_global)),
+                    ),
+                ),
+                nong_arm,
+                vec![obj::branch(
+                    obj::and(
+                        obj::eq(obj::var(env_count), obj::int(4)),
+                        obj::and(
+                            obj::eq(obj::var(env_tag), obj::int(value::OBJECT)),
+                            obj::and(
+                                obj::var(is_global),
+                                obj::and(
+                                    obj::eq(
+                                        e.decoded(marker_entry.clone()),
+                                        obj::int(value::NUMBER),
+                                    ),
+                                    obj::eq(
+                                        e.read(obj::add(marker_entry, obj::int(1))),
+                                        E::Float(1.0),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                    global_arm,
+                    fail.clone(),
+                    l,
+                )],
+                l,
+            ),
+        ],
         l,
     ));
     // The environment pair is only dereferenced once it is a live nonzero edge,
@@ -1434,11 +1431,14 @@ fn append_test_adapter(
                     // private KIND_REGEXP brand, so the extra header cell is
                     // always inside the published seven-cell header.
                     obj::assign(
-                        global,
-                        e.decoded(obj::add(
-                            obj::var(receiver_base),
-                            obj::int(layout::REGEXP_GLOBAL_OFFSET),
-                        )),
+                        is_global,
+                        obj::eq(
+                            e.read(obj::add(
+                                obj::var(receiver_base),
+                                obj::int(layout::REGEXP_GLOBAL_OFFSET),
+                            )),
+                            E::Float(1.0),
+                        ),
                         l,
                     ),
                     obj::branch(

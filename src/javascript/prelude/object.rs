@@ -9804,6 +9804,7 @@ fn append_function_call(
     let kind = e.integer()?;
     let target = e.integer()?;
     let source = e.boolean()?;
+    let forwards_regexp = e.boolean()?;
     let forward_own_key = e.boolean()?;
     let cursor = e.integer()?;
     let typed_method = e.boolean()?;
@@ -9837,13 +9838,17 @@ fn append_function_call(
     // A closed source function receives its whole argument vector: every
     // argument after thisArg is appended in order. A bound product forwards
     // it in exactly the same way; its own stored arguments are prepended by
-    // the bind adapter one dispatch level down. The gate below keys on the
-    // target's code cell, so this whole-vector path stays limited to source
-    // functions and bound products.
+    // the bind adapter one dispatch level down. Public RegExp test/exec also
+    // receive their single pattern actual through this path. The gate below
+    // keys on the target's code cell, so this whole-vector path stays limited
+    // to source functions, bound products, and those two RegExp adapters.
     prefix.push(branch(
         or(
             var(source),
-            eq(var(target), int(super::intrinsics::FUNCTION_BIND_CODE)),
+            or(
+                eq(var(target), int(super::intrinsics::FUNCTION_BIND_CODE)),
+                var(forwards_regexp),
+            ),
         ),
         vec![
             assign(cursor, int(1), l),
@@ -9910,6 +9915,14 @@ fn append_function_call(
             lt(
                 var(target),
                 int(super::intrinsics::SOURCE_FUNCTION_CODE_LIMIT),
+            ),
+            l,
+        ),
+        assign(
+            forwards_regexp,
+            or(
+                eq(var(target), int(super::intrinsics::REGEXP_TEST_CODE)),
+                eq(var(target), int(super::intrinsics::REGEXP_EXEC_CODE)),
             ),
             l,
         ),
@@ -10019,7 +10032,10 @@ fn append_function_call(
             or(
                 or(
                     var(source),
-                    eq(var(target), int(super::intrinsics::FUNCTION_BIND_CODE)),
+                    or(
+                        eq(var(target), int(super::intrinsics::FUNCTION_BIND_CODE)),
+                        var(forwards_regexp),
+                    ),
                 ),
                 or(
                     var(typed_method),
@@ -10033,7 +10049,10 @@ fn append_function_call(
             or(
                 or(
                     var(source),
-                    eq(var(target), int(super::intrinsics::FUNCTION_BIND_CODE)),
+                    or(
+                        eq(var(target), int(super::intrinsics::FUNCTION_BIND_CODE)),
+                        var(forwards_regexp),
+                    ),
                 ),
                 or(accepts_args, drops_actuals),
             ),
