@@ -1663,7 +1663,8 @@ fn fixed_micro_regexp_exec_difference_own_length() {
 
 #[test]
 fn fixed_micro_regexp_exec_difference_argument_domain() {
-    // Non-String actuals are refused here; the reference performs ToString.
+    // null/number/boolean/object are refused here; the reference performs
+    // ToString. Missing and explicit undefined are shared, not a difference.
     // Extra actuals are shared acceptance, not a difference. Every point is a
     // distinct Boolean pair.
     differences(
@@ -1671,9 +1672,7 @@ fn fixed_micro_regexp_exec_difference_argument_domain() {
 var r = /a/;
 function probe(re, kind) {
   try {
-    if (kind === 0) { re.exec(); }
-    else if (kind === 1) { re.exec(undefined); }
-    else if (kind === 2) { re.exec(null); }
+    if (kind === 2) { re.exec(null); }
     else if (kind === 3) { re.exec(7); }
     else if (kind === 4) { re.exec(true); }
     else if (kind === 5) { re.exec({toString: function () { return "a"; }}); }
@@ -1681,10 +1680,6 @@ function probe(re, kind) {
   } catch (error) { return error.name === "TypeError"; }
   return false;
 }
-var missing = probe(r, 0);
-missing;
-var undef = probe(r, 1);
-undef;
 var nul = probe(r, 2);
 nul;
 var numArg = probe(r, 3);
@@ -1693,17 +1688,26 @@ var boolArg = probe(r, 4);
 boolArg;
 var objArg = probe(r, 5);
 objArg;
-missing && undef && nul && numArg && boolArg && objArg;
+nul && numArg && boolArg && objArg;
 "# .trim_start(),
         &[
-            ("missing", false, true),
-            ("undef", false, true),
             ("nul", false, true),
             ("numArg", false, true),
             ("boolArg", false, true),
             ("objArg", false, true),
             ("exec-argument-domain-combined", false, true),
         ],
+    );
+}
+
+#[test]
+fn regexp_test_exec_missing_or_undefined_actual() {
+    // Fixed Micro ToString(undefined) is the string "undefined". Against /a/
+    // a missing or explicit undefined first actual is a normal non-match:
+    // test/exec do not throw, and exec returns null.
+    shared(
+        r#"var r=/a/;var tm=false;var em=false;var tu=false;var eu=false;try{tm=r.test()===false;}catch(e1){}try{em=r.exec()===null;}catch(e2){}try{tu=r.test(undefined)===false;}catch(e3){}try{eu=r.exec(undefined)===null;}catch(e4){}tm&&em&&tu&&eu;"#,
+        &[("test-exec-missing-or-undefined", true)],
     );
 }
 

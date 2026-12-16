@@ -857,8 +857,9 @@ pub(crate) fn append_test_support(
 /// lowerer. The adapter is handed the actual callee the dispatch already
 /// captured, because evaluating the argument may add or overwrite the
 /// receiver's own rows; it never re-reads a row to rediscover the method.
-/// Only the admitted shape succeeds: one or more actual arguments whose first
-/// value is a String (later actuals are ignored, not coerced), and a callee
+/// Only the admitted shape succeeds: a first actual that is a String, or a
+/// missing or explicit `undefined` actual replaced by the literal String
+/// `"undefined"` (later actuals are ignored, not coerced), and a callee
 /// that is the function node carrying one of the
 /// admitted codes on the function prototype chain. The String's UTF-16 units
 /// come from the existing managed bridge and the real guest kernel decides the
@@ -874,7 +875,8 @@ pub(crate) fn append_test_support(
 /// Status 1 is the match, status 0 the non-match, and the resource or domain
 /// statuses 2..4 raise the managed TypeError: they are never reported as a
 /// non-match. Everything else -- a borrowed function, an ordinary object
-/// receiver, a missing actual, or a foreign callee -- keeps that same TypeError.
+/// receiver, or a foreign callee -- keeps that same TypeError. A missing or
+/// explicit `undefined` first actual is the literal String `"undefined"`.
 fn append_test_adapter(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -961,6 +963,12 @@ fn append_test_adapter(
     // evaluating the argument, so this function is no longer discoverable
     // from the receiver and must not be re-read from those mutable rows.
     body.push(e.root(obj::var(frame), obj::int(3), obj::var(callee))?);
+    // Fixed Micro ToString(undefined) is this one literal. Entry 4 holds it
+    // for the adapter; argument_arm copies it into the string local when the
+    // first actual is missing or explicit undefined. Execution of a real
+    // String actual leaves entry 4 unused; exec success may later reuse it
+    // for its Array.
+    let undefined_literal = super::intrinsics::string(&mut e, "undefined", frame, 4, &mut body)?;
     let fail = vec![
         obj::assign(error, obj::call(intrinsic.type_error, vec![obj::var(c)]), l),
         e.root(obj::var(frame), obj::int(1), obj::var(error))?,
@@ -992,6 +1000,7 @@ fn append_test_adapter(
         args,
         count,
         string,
+        undefined_literal,
         out,
         units,
         kernel,
@@ -1040,6 +1049,7 @@ fn append_test_adapter(
         args,
         count,
         string,
+        undefined_literal,
         out,
         units,
         kernel,
@@ -1067,6 +1077,7 @@ fn append_test_adapter(
         args,
         count,
         string,
+        undefined_literal,
         out,
         units,
         kernel,
@@ -1090,6 +1101,7 @@ fn append_test_adapter(
         args,
         count,
         string,
+        undefined_literal,
         out,
         units,
         kernel,
@@ -1479,11 +1491,11 @@ fn append_test_adapter(
     Ok(())
 }
 
-/// At least one actual, then the real kernel. Only args[0] is read; extra
-/// actuals are ignored and String-only coercion is unchanged. The argument
-/// container is read through the existing Array Get, the String is rooted
-/// before the bridge allocates, and only the kernel's own status decides
-/// true/false. The global
+/// A missing or explicit `undefined` first actual is the literal String
+/// `"undefined"`. Only args[0] is read when present; extra actuals are ignored
+/// and other tags stay uncoerced. The argument container is read through the
+/// existing Array Get, the String is rooted before the bridge allocates, and
+/// only the kernel's own status decides true/false. The global
 /// arm supplies the start position read from the receiver's private int32 cell
 /// and asks for the same cell to be written back on success (UTF-16 end) or
 /// failure (zero); the non-global arm keeps a literal zero start and no write.
@@ -1494,6 +1506,7 @@ fn argument_arm(
     args: u16,
     count: u16,
     string: u16,
+    undefined_literal: u16,
     _out: u16,
     units: u16,
     kernel: u16,
@@ -1508,13 +1521,21 @@ fn argument_arm(
 ) -> Result<Vec<S>, ParseError> {
     let l = e.line;
     let c = e.carrier;
-    let mut single = Vec::new();
-    single.push(obj::assign(
+    let assign_literal = obj::assign(string, obj::var(undefined_literal), l);
+    let mut present = vec![obj::assign(
         string,
         obj::call(
             B::Get.call_index(),
             vec![E::Borrow(Box::new(obj::var(args))), obj::int(0)],
         ),
+        l,
+    )];
+    // Explicit undefined becomes the literal; every other present tag keeps
+    // the raw read for the existing String check.
+    present.push(obj::branch(
+        obj::tag_is(obj::var(string), value::UNDEFINED),
+        vec![assign_literal.clone()],
+        Vec::new(),
         l,
     ));
     let mut evaluate = vec![e.root(obj::var(frame), obj::int(2), obj::var(string))?];
@@ -1581,12 +1602,15 @@ fn argument_arm(
         )],
         l,
     ));
-    single.push(obj::branch(
+    let string_check = obj::branch(
         obj::tag_is(obj::var(string), value::STRING),
         evaluate,
         fail.to_vec(),
         l,
-    ));
+    );
+    present.push(string_check.clone());
+    // A missing actual is the same literal, then the same String check.
+    let missing = vec![assign_literal, string_check];
     Ok(vec![
         obj::assign(
             count,
@@ -1598,8 +1622,13 @@ fn argument_arm(
         ),
         obj::branch(
             obj::lt(obj::int(0), obj::var(count)),
-            single,
-            fail.to_vec(),
+            present,
+            vec![obj::branch(
+                obj::eq(obj::int(0), obj::var(count)),
+                missing,
+                fail.to_vec(),
+                l,
+            )],
             l,
         ),
     ])
