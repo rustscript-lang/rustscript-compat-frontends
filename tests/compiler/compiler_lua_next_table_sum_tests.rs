@@ -5,10 +5,16 @@
 //! `return total`. Lua 5.2 evaluates `for k, v in next, t` as one `next(t,
 //! nil)` step per live entry, so a private table with exactly one literal
 //! entry yields exactly one iteration with the literal key and the stored
-//! value. The fixtures pin three parameter points of that same shape: key 1
-//! with value 7 and a zero seed halts at `[Float(7.0)]`, key 0 with value 5
-//! halts at `[Float(5.0)]`, and key 3 with value 7 against a seed of 10 halts
-//! at `[Float(17.0)]`.
+//! value. The fixtures pin five parameter points of that same shape:
+//! `strict-next-table-sum.lua` is key 1 with value 7 and a zero seed and
+//! halts at `[Float(7.0)]`; `strict-next-table-sum-key-zero.lua` is key 0
+//! with value 5 and a zero seed and halts at `[Float(5.0)]`;
+//! `strict-next-table-sum-key-three-initial-ten.lua` is key 3 with value 7
+//! and a seed of 10 and halts at `[Float(17.0)]`;
+//! `strict-next-table-sum-key-thirty-two.lua` is key 32 with value 4 and a
+//! zero seed and halts at `[Float(4.0)]`;
+//! `strict-next-table-sum-key-sixteen-initial-seven.lua` is key 16 with
+//! value 3 and a seed of 7 and halts at `[Float(10.0)]`.
 //!
 //! The control test steps the product VM at fuel 1 to the numeric-read
 //! boundary, so the emitted program is observed passing the literal key and
@@ -330,4 +336,33 @@ fn strict_next_table_sum_halts_with_seventeen_from_initial_ten() {
     let mut guest = bind(compiled);
     assert_eq!(guest.run().expect("fixture run"), VmStatus::Halted);
     assert_eq!(guest.stack(), &[Value::Float(17.0)]);
+}
+
+/// Key 32 is the inclusive upper bound of the admitted numeric schedule: the
+/// one traversal step reads the stored 4 and the zero seed leaves the sum at 4.
+#[test]
+fn strict_next_table_sum_halts_with_four_at_key_thirty_two() {
+    assert_admitted_shape("strict-next-table-sum-key-thirty-two.lua", "32", "4", "0");
+    let compiled = compile_named_fixture("strict-next-table-sum-key-thirty-two.lua");
+    assert_four_operation_projection(&compiled);
+    let mut guest = bind(compiled);
+    assert_eq!(guest.run().expect("fixture run"), VmStatus::Halted);
+    assert_eq!(guest.stack(), &[Value::Float(4.0)]);
+}
+
+/// Key 16 with a non-zero seed: the stored 3 is added to 7 and the chunk halts
+/// with 10.
+#[test]
+fn strict_next_table_sum_halts_with_ten_from_initial_seven() {
+    assert_admitted_shape(
+        "strict-next-table-sum-key-sixteen-initial-seven.lua",
+        "16",
+        "3",
+        "7",
+    );
+    let compiled = compile_named_fixture("strict-next-table-sum-key-sixteen-initial-seven.lua");
+    assert_four_operation_projection(&compiled);
+    let mut guest = bind(compiled);
+    assert_eq!(guest.run().expect("fixture run"), VmStatus::Halted);
+    assert_eq!(guest.stack(), &[Value::Float(10.0)]);
 }
