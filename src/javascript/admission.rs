@@ -956,12 +956,6 @@ impl<'source> Checker<'source> {
                     return Err(self
                         .unsupported(binary.span, "the nullish-coalescing operator is post-ES5"));
                 }
-                if binary.op == ast::BinaryOp::Exp {
-                    return Err(self.unsupported(
-                        binary.span,
-                        "the exponentiation operator is post-ES5",
-                    ));
-                }
                 self.admit_expr(&binary.left)?;
                 self.admit_expr(&binary.right)
             }
