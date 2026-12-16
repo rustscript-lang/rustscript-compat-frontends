@@ -83,6 +83,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TableFieldCallable(plan)) => emitter.emit_table_field_callable(plan),
         Some(CallablePlan::TableLength(plan)) => emitter.emit_table_length(plan),
         Some(CallablePlan::TableIteration(plan)) => emitter.emit_table_iteration(plan),
+        Some(CallablePlan::NextTableSum(plan)) => emitter.emit_next_table_sum(plan),
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
@@ -513,6 +514,71 @@ impl<'a> Emitter<'a> {
         });
         self.instructions += stmts.len() as u32 + 2;
         self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// The sealed `next`-table sum. The fresh private table carries exactly one
+    /// live literal entry, so a `next` traversal has exactly one step: the
+    /// stored value at that key. The emitted program therefore reads that one
+    /// slot through the ordinary numeric read and adds it to the accumulator;
+    /// the loop variables, the iterator triple and the previous-key state are
+    /// dead after the proof and get no slot and no host step.
+    fn emit_next_table_sum(
+        mut self,
+        witness: &super::plan::next_table_sum::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))
+        };
+        let table = local("$next.sum.table")?;
+        let total = local("$next.sum.total")?;
+        let l = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let table_type = || TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let v = Expr::Var;
+        let n = Expr::Float;
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let assign = |index, expr, line| Stmt::Assign {
+            index,
+            expr,
+            line,
+            kind: AssignmentKind::Set,
+        };
+        let key = f64::from_bits(witness.key);
+        let stmts = vec![
+            bind(table, Some(table_type()), host(0, Vec::new())?, l[0]),
+            assign(
+                table,
+                host(1, vec![v(table), n(key), n(f64::from_bits(witness.value))])?,
+                l[1],
+            ),
+            bind(
+                total,
+                Some(TypeSchema::Float),
+                n(f64::from_bits(witness.initial)),
+                l[2],
+            ),
+            assign(
+                total,
+                Expr::Add(
+                    Box::new(v(total)),
+                    Box::new(host(2, vec![v(table), n(key)])?),
+                ),
+                l[3],
+            ),
+        ];
+        let result = host(3, vec![v(total)])?;
+        self.instructions = self.instructions.saturating_add(stmts.len() as u32 + 1);
+        self.stmts.extend(stmts);
+        self.stmts.push(Stmt::Expr {
+            expr: result,
+            line: l[4],
+        });
         self.finish()
     }
 

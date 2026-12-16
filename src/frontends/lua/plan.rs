@@ -26,6 +26,8 @@ pub(super) mod dynamic_call;
 pub(super) mod mutable_number_upvalue;
 #[path = "plan/nested_table_field_chain.rs"]
 pub(super) mod nested_table_field_chain;
+#[path = "plan/next_table_sum.rs"]
+pub(super) mod next_table_sum;
 #[path = "plan/number_read.rs"]
 mod number_read;
 #[path = "plan/pack.rs"]
@@ -2467,6 +2469,7 @@ pub(super) enum CallablePlan {
     TableFieldCallable(Box<table_field_callable::Witness>),
     TableLength(Box<table_length::Witness>),
     TableIteration(Box<table_iteration::Witness>),
+    NextTableSum(Box<next_table_sum::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -2676,6 +2679,16 @@ pub(super) fn seal_source(
     // shape.
     if dynamic_call::has_tail_collect_shape(&unit, profile) {
         return dynamic_call::seal_tail_collect(&unit, catalog, profile);
+    }
+    // The `next`-driven generic-for sum is a five-statement chunk with no
+    // `local function`, field or index step, so every structural gate above
+    // and the `__pairs` iteration seal refuse it. It is dispatched before the
+    // producer prefix gate, which admits only later calls to a two-parameter
+    // local function and would otherwise refuse a generic-for statement it
+    // cannot plan. This check is exact, so every source the producer gate owns
+    // still reaches it unchanged.
+    if let Some(witness) = next_table_sum::derive(&unit) {
+        return next_table_sum::seal(&unit, catalog, profile, witness);
     }
     if producer::has_producer_shape(&unit) {
         return producer::seal(&unit, catalog, profile);
@@ -10518,6 +10531,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TableLength(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::NextTableSum(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
