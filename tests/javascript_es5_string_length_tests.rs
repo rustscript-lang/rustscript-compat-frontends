@@ -5320,6 +5320,11 @@ fn micro_string_replace_all_regexp_global_tokens() {
 }
 
 #[test]
+fn micro_string_replace_all_regexp_global_empty_receiver() {
+    char_at_units(r#""".replaceAll(/a/g, "b");"#, &[]);
+}
+
+#[test]
 fn micro_string_replace_all_no_arguments() {
     char_at_units(r#""undefined!".replaceAll();"#, &[117, 110, 100, 101, 102, 105, 110, 101, 100, 33]);
 }
