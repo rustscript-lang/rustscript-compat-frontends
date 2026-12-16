@@ -5371,6 +5371,61 @@ fn micro_string_replace_not_found_value_still_converts() {
 }
 
 #[test]
+fn micro_string_replace_regexp_basic() {
+    // rx-rep-first, rx-li-nonglobal-preset4, rx-rep-global, rx-li-global-preset4.
+    // `/a/` replaces only the first hit and keeps its preset lastIndex;
+    // `/a/g` replaces every hit and clears its preset lastIndex.
+    guest_flag(
+        r#"var r=/a/;r.lastIndex=4;var a="banana".replace(r,"X");var l=r.lastIndex;var g=/a/g;g.lastIndex=4;var b="banana".replace(g,"X");var lg=g.lastIndex;(a==="bXnana"&&l===4&&b==="bXnXnX"&&lg===0);"#,
+    );
+}
+
+#[test]
+fn micro_string_replace_regexp_tokens() {
+    // rx-tok-combined: `$&`, `$``, `$'` and `$$` expand per hit; every
+    // digit token stays literal because `/a/` has no capture groups.
+    guest_flag(
+        r#"var r=/a/g;var s="banana".replace(r,"$&|$`|$'|$$|$1");var l=r.lastIndex;(s==="ba|b|nana|$|$1na|ban|na|$|$1na|banan||$|$1"&&l===0);"#,
+    );
+}
+
+#[test]
+fn micro_string_replace_regexp_brand_and_astral() {
+    // rx-brand-tostring-throws (own toString is never called), rx-brand-
+    // object-tostring-a (a plain object stays on the string path), and
+    // rx-astral-subject-global (UTF-16 offsets hit the first and the last
+    // `a` without splitting surrogate pairs).
+    guest_flag(
+        r#"var r=/a/g;var rt=function(){throw "RTOSTR";};r.toString=rt;var m="banana".replace(r,"X");var o={toString:function(){return "a";}};var n="banana".replace(o,"X");var p="\uD83D\uDE00a\uD83D\uDE00a".replace(r,"X");(m==="bXnXnX"&&r.lastIndex===0&&n==="bXnana"&&p==="\uD83D\uDE00X\uD83D\uDE00X");"#,
+    );
+}
+
+#[test]
+fn micro_string_replace_regexp_preset_error() {
+    // rx-throw-repl-global-preset and rx-recv-order-recv-throws-preset: the
+    // lastIndex write sits after the replacement ToString, so a throwing
+    // replacement or a failing receiver keeps the preset; rx-li-global-
+    // preset4 is the same preset cleared by a completed global call. An
+    // object receiver is outside this frontend's receiver domain (it raises
+    // the managed TypeError, like the shipped nullish guard), so the
+    // receiver-failure clause uses the nullish TypeError.
+    guest_flag(
+        r#"var r=/a/g;r.lastIndex=4;var rep={toString:function(){throw "REPL";}};var m="none";try{"banana".replace(r,rep);}catch(e){m=e;}var ok1=(m==="REPL"&&r.lastIndex===4);var q=/a/g;q.lastIndex=4;var f="".replace;var m2="none";try{f.call(null,q,rep);}catch(e){m2=e.name;}var ok2=(m2==="TypeError"&&q.lastIndex===4);var g=/a/g;g.lastIndex=9;var out="banana".replace(g,"X");(ok1&&ok2&&out==="bXnXnX"&&g.lastIndex===0);"#,
+    );
+}
+
+#[test]
+fn micro_string_replace_regexp_public_rows() {
+    // rx-brand-public-exec-override, rx-brand-public-test-override,
+    // rx-brand-delete-exec, rx-brand-public-rows-uncalled: own exec/test
+    // rows are never consulted (a call would throw) and `delete r.exec`
+    // changes nothing.
+    guest_flag(
+        r#"var r=/a/g;r.exec=function(){throw "EXEC";};r.test=function(){throw "TEST";};var s="banana".replace(r,"X");var li=r.lastIndex;delete r.exec;var s2="banana".replace(r,"X");(s==="bXnXnX"&&li===0&&s2==="bXnXnX"&&r.lastIndex===0);"#,
+    );
+}
+
+#[test]
 fn micro_string_split_nullish_receiver_type_error() {
     char_at_units(r#"var f="".split;var n=0;try{f.call(null,",");}catch(e){if(e.name==="TypeError")n=n+1;}try{f.call(undefined,",");}catch(e){if(e.name==="TypeError")n=n+1;}n===2?"Y":"N";"#, &[89]);
 }
@@ -9112,4 +9167,9 @@ fn micro_string_split_regexp_non_branded_separators() {
 #[test]
 fn micro_string_split_regexp_astral() {
     guest_flag(r#"var r=/a/;var s="\u{1F600}a";var a=s.split(r);(a.length===2&&a[0]==="\u{1F600}"&&a[1]===""&&r.lastIndex===3);"#);
+}
+
+#[test]
+fn micro_string_replace_regexp_global_miss_and_empty_receiver() {
+    guest_flag(r#"var g=/a/g;g.lastIndex=7;var a="xyz".replace(g,"X");var lg=g.lastIndex;var e=/a/;var b="".replace(e,"X");var g2=/a/g;g2.lastIndex=7;var c="".replace(g2,"X");var lg2=g2.lastIndex;var e2=/a/;e2.lastIndex=7;var d="".replace(e2,"X");var le2=e2.lastIndex;(a==="xyz"&&lg===0&&b===""&&c===""&&lg2===0&&d===""&&le2===7);"#);
 }

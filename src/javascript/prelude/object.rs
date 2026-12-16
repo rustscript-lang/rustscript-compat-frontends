@@ -7126,6 +7126,15 @@ fn append_string_char_code_at(
     let replace_end = e.lower.slot(span)?;
     let replace_first = e.lower.slot(span)?;
     let replace_done = e.lower.slot(span)?;
+    // RegExp searchValue arm for `replace` (code 292 only). `replace_rx_on`
+    // is 0 for every non-RegExp value and for replaceAll, 1 for the admitted
+    // `/a/`, 2 for the admitted `/a/g`. `replace_rx_fail` records a kernel
+    // status 2..4 so the arm can end through `search_fail` instead of a
+    // partial publish. `replace_rx_kernel` binds one kernel record per
+    // attempt (the same slot shape split uses).
+    let replace_rx_on = e.integer()?;
+    let replace_rx_fail = e.integer()?;
+    let replace_rx_kernel = e.lower.slot(span)?;
     let append_units = |from: E, to: E, source: u16| -> Vec<S> {
         vec![
             assign(replace_copy, from, l),
@@ -7173,13 +7182,85 @@ fn append_string_char_code_at(
         assign(case_out, call(B::ArrayPush.call_index(), vec![E::MoveVar(case_out), var(replace_token)]), l),
         assign(replace_cursor, add(var(replace_cursor), int(1)), l),
     ];
+    // The branded searchValue's find step. It reports the same contract the
+    // string scan reports (`replace_pos` < 0 on a miss, a UTF-16 index on a
+    // hit), so the shared prefix/token/advance block below stays unchanged.
+    // The private kernel receives the receiver units and the current
+    // `replace_end` start; the start/end snapshot reuses the dead
+    // `match_from` / `match_to` Number temporaries and the `match_end` Int
+    // temporary (this arm and the `match` arm never execute in the same
+    // call). A miss at or beyond the end skips the kernel: it could only
+    // repeat its full subject validation. A status 2..4 records the failure
+    // flag and ends the loop; the publish below is gated on the flag, so no
+    // partial Array can be delivered.
+    let replace_rx_find = vec![
+        assign(replace_pos, int(-1), l),
+        branch(
+            lt(var(replace_end), var(replace_length)),
+            vec![
+                S::Let {
+                    index: replace_rx_kernel,
+                    declared_schema: None,
+                    expr: call(
+                        h.regexp_matcher,
+                        vec![
+                            var(src_units),
+                            var(replace_end),
+                            int(super::super::regexp_lowering::TRANSITION_LIMIT),
+                            int(super::super::regexp_lowering::SCRATCH_LIMIT),
+                        ],
+                    ),
+                    line: l,
+                },
+                branch(
+                    or(
+                        eq(num(field(var(replace_rx_kernel), "status")), num(int(0))),
+                        eq(num(field(var(replace_rx_kernel), "status")), num(int(1))),
+                    ),
+                    vec![branch(
+                        eq(num(field(var(replace_rx_kernel), "status")), num(int(1))),
+                        vec![
+                            assign(match_from, num(field(var(replace_rx_kernel), "start")), l),
+                            assign(match_to, num(field(var(replace_rx_kernel), "end")), l),
+                            assign(replace_pos, call(decode, vec![var(match_from)]), l),
+                            assign(match_end, call(decode, vec![var(match_to)]), l),
+                            // `/a/` is one UTF-16 unit: the arm asserts the
+                            // kernel's own end instead of trusting a step and
+                            // never needs the zero-width advance branch.
+                            assert_stmt(eq(var(match_end), add(var(replace_pos), int(1))), l),
+                        ],
+                        vec![],
+                        l,
+                    )],
+                    vec![assign(replace_rx_fail, int(1), l), assign(replace_done, int(1), l)],
+                    l,
+                ),
+            ],
+            vec![],
+            l,
+        ),
+    ];
     let mut replacement_result = vec![
         S::Let { index: replace_units, declared_schema: Some(array.clone()), expr: call(to_units, vec![var(c), var(replace_value)]), line: l },
         S::Let { index: replace_repl_len, declared_schema: Some(T::Int), expr: array_len(replace_units), line: l },
         S::Let { index: src_units, declared_schema: Some(array.clone()), expr: call(to_units, vec![var(c), var(text)]), line: l },
         S::Let { index: replace_length, declared_schema: Some(T::Int), expr: array_len(src_units), line: l },
-        S::Let { index: replace_needle, declared_schema: Some(array.clone()), expr: call(to_units, vec![var(c), var(replace_search)]), line: l },
-        S::Let { index: replace_needle_len, declared_schema: Some(T::Int), expr: array_len(replace_needle), line: l },
+        branch(
+            not(eq(var(replace_rx_on), int(0))),
+            vec![
+                // The branded value is matched by the private kernel: the
+                // needle is a non-owning alias of the receiver units and the
+                // one-unit `/a/` match pins needle_len to 1, which keeps the
+                // shared prefix/token/advance block below unchanged.
+                S::Let { index: replace_needle, declared_schema: Some(array.clone()), expr: var(src_units), line: l },
+                S::Let { index: replace_needle_len, declared_schema: Some(T::Int), expr: int(1), line: l },
+            ],
+            vec![
+                S::Let { index: replace_needle, declared_schema: Some(array.clone()), expr: call(to_units, vec![var(c), var(replace_search)]), line: l },
+                S::Let { index: replace_needle_len, declared_schema: Some(T::Int), expr: array_len(replace_needle), line: l },
+            ],
+            l,
+        ),
         S::Let { index: replace_pos, declared_schema: Some(T::Int), expr: int(-1), line: l },
         S::Let { index: replace_end, declared_schema: Some(T::Int), expr: int(0), line: l },
         S::Let { index: replace_first, declared_schema: Some(T::Int), expr: int(1), line: l },
@@ -7200,7 +7281,7 @@ fn append_string_char_code_at(
                 // advancing `replace_end` until the search fails. The
                 // replacement tokens are re-expanded on every hit so `$&`,
                 // `$`` and `$'` see the current match position.
-                let mut match_step = vec![branch(
+                let string_find = branch(
                     eq(var(replace_needle_len), int(0)),
                     // Empty needle: the first match is at 0; later matches
                     // are one UTF-16 unit past the previous insertion, which
@@ -7240,6 +7321,12 @@ fn append_string_char_code_at(
                         },
                     ],
                     l,
+                );
+                let mut match_step = vec![branch(
+                    eq(var(replace_rx_on), int(0)),
+                    vec![string_find],
+                    replace_rx_find.clone(),
+                    l,
                 )];
                 let mut matched = token_range(var(replace_end), var(replace_pos));
                 matched.push(assign(replace_cursor, int(0), l));
@@ -7267,7 +7354,10 @@ fn append_string_char_code_at(
                 matched.push(assign(replace_end, add(var(replace_pos), var(replace_needle_len)), l));
                 matched.push(assign(replace_first, int(0), l));
                 matched.push(branch(
-                    not(eq(var(code), int(super::intrinsics::STRING_REPLACE_ALL_CODE))),
+                    not(or(
+                        eq(var(code), int(super::intrinsics::STRING_REPLACE_ALL_CODE)),
+                        eq(var(replace_rx_on), int(2)),
+                    )),
                     vec![assign(replace_done, int(1), l)],
                     vec![],
                     l,
@@ -7283,15 +7373,41 @@ fn append_string_char_code_at(
             line: l,
         },
     ];
-    replacement_result.extend(token_range(var(replace_end), var(replace_length)));
-    replacement_result.extend([
-        assert_stmt(not(lt(int(65_536), array_len(case_out))), l),
-        assign(answer, call(publish, vec![var(c), E::MoveVar(case_out), var(frame), int(7)]), l),
-        assign(out, value::result_ok(value::completion_return(var(answer)), sp), l),
-    ]);
+    let replace_tail = token_range(var(replace_end), var(replace_length));
+    replacement_result.extend([branch(
+        eq(var(replace_rx_fail), int(0)),
+        replace_tail
+            .into_iter()
+            .chain([
+                assert_stmt(not(lt(int(65_536), array_len(case_out))), l),
+                assign(answer, call(publish, vec![var(c), E::MoveVar(case_out), var(frame), int(7)]), l),
+                assign(out, value::result_ok(value::completion_return(var(answer)), sp), l),
+            ])
+            .collect(),
+        search_fail.clone(),
+        l,
+    )]);
     let replace_replacement_ok = vec![
         S::Let { index: replace_value, declared_schema: Some(value::schema()), expr: var(primitive), line: l },
         root_entry(1, var(replace_value)),
+        // MicroQuickJS clears a global regexp's lastIndex at entry, after the
+        // replacement ToString and before the first attempt. That one write is
+        // the whole reachable lastIndex contract: a throwing replacement keeps
+        // the preset, every completed or refused call observes 0, and `/a/`
+        // never writes. The base is re-derived from the entry-6 handle at the
+        // write moment; nothing allocates between it and the cell write.
+        branch(
+            eq(var(replace_rx_on), int(2)),
+            vec![
+                assign(match_base, e.base(var(replace_search)), l),
+                e.write(
+                    add(var(match_base), int(layout::REGEXP_LASTINDEX_OFFSET)),
+                    E::Float(0.0),
+                )?,
+            ],
+            vec![],
+            l,
+        ),
     ].into_iter().chain(replacement_result).collect::<Vec<_>>();
     let replace_search_ok = vec![
         S::Let { index: replace_search, declared_schema: Some(value::schema()), expr: var(primitive), line: l },
@@ -7318,20 +7434,81 @@ fn append_string_char_code_at(
     let replace_steps = vec![
         assign(raw, choose(lt(array_len(args), int(1)), value::undefined(), call(B::Get.call_index(), vec![E::Borrow(Box::new(var(args))), int(0)])), l),
         root_entry(1, var(raw)),
-        // A RegExp pattern is the only admitted regexp value in this frontend
-        // (`/a/` or `/a/g`), and replace's object ToString path is not part of
-        // the replaceAll domain. Reject every Object pattern instead of
-        // silently matching the literal `/a/` source text.
+        assign(replace_rx_on, int(0), l),
+        assign(replace_rx_fail, int(0), l),
+        // Brand gate for `replace` (code 292 only), before any ToString of
+        // the searchValue. The admitted value must be OBJECT-tagged, carry
+        // the private `KIND_REGEXP` (9) header, and have the allocator-written
+        // marker cell exactly 0 (`/a/`) or 1 (`/a/g`). The check reads only
+        // the node header (cell 0 and cell 6), never an own row, the
+        // prototype or `lastIndex`, so Arrays and ordinary objects keep
+        // their existing ToString path and cannot reach the kernel arm. The
+        // `code` conjunct keeps `replaceAll` (351) byte-identical: its probe
+        // reads nothing and the shipped Object rejection below still runs.
+        branch(
+            and(
+                eq(var(code), int(super::intrinsics::STRING_REPLACE_CODE)),
+                tag_is(var(raw), value::OBJECT),
+            ),
+            vec![
+                assign(match_base, e.base(var(raw)), l),
+                branch(
+                    eq(e.decoded(var(match_base)), int(layout::KIND_REGEXP)),
+                    vec![branch(
+                        or(
+                            eq(
+                                e.read(add(var(match_base), int(layout::REGEXP_GLOBAL_OFFSET))),
+                                E::Float(0.0),
+                            ),
+                            eq(
+                                e.read(add(var(match_base), int(layout::REGEXP_GLOBAL_OFFSET))),
+                                E::Float(1.0),
+                            ),
+                        ),
+                        vec![assign(
+                            replace_rx_on,
+                            choose(
+                                eq(
+                                    e.read(add(var(match_base), int(layout::REGEXP_GLOBAL_OFFSET))),
+                                    E::Float(1.0),
+                                ),
+                                int(2),
+                                int(1),
+                            ),
+                            l,
+                        )],
+                        vec![],
+                        l,
+                    )],
+                    vec![],
+                    l,
+                ),
+            ],
+            vec![],
+            l,
+        ),
+        // `replaceAll` still rejects every Object searchValue; on that code
+        // the probe above read nothing and `replace_rx_on` stays 0.
         branch(
             and(
                 eq(var(code), int(super::intrinsics::STRING_REPLACE_ALL_CODE)),
                 tag_is(var(raw), value::OBJECT),
             ),
             nullish.clone(),
-            vec![
-                assign(conversion, call(h.key_string, vec![var(c), var(raw), var(frame)]), l),
-                match_result(conversion, replace_search_ok, fail.clone()),
-            ],
+            vec![branch(
+                eq(var(replace_rx_on), int(0)),
+                vec![
+                    assign(conversion, call(h.key_string, vec![var(c), var(raw), var(frame)]), l),
+                    match_result(conversion, replace_search_ok.clone(), fail.clone()),
+                ],
+                // The branded handle itself is handed to the existing
+                // pipeline without any ToString: no own row is consulted.
+                vec![assign(primitive, var(raw), l)]
+                    .into_iter()
+                    .chain(replace_search_ok.clone())
+                    .collect(),
+                l,
+            )],
             l,
         ),
     ];
