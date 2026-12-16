@@ -5,8 +5,10 @@
 //! `return total`. Lua 5.2 evaluates `for k, v in next, t` as one `next(t,
 //! nil)` step per live entry, so a private table with exactly one literal
 //! entry yields exactly one iteration with the literal key and the stored
-//! value. The fixture pins that result: `k = 1`, `v = 7`, and the halted stack
-//! holds `[Float(7.0)]`.
+//! value. The fixtures pin three parameter points of that same shape: key 1
+//! with value 7 and a zero seed halts at `[Float(7.0)]`, key 0 with value 5
+//! halts at `[Float(5.0)]`, and key 3 with value 7 against a seed of 10 halts
+//! at `[Float(17.0)]`.
 //!
 //! The control test steps the product VM at fuel 1 to the numeric-read
 //! boundary, so the emitted program is observed passing the literal key and
