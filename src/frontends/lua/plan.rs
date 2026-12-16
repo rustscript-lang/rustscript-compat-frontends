@@ -2492,6 +2492,7 @@ pub(super) enum CallablePlan {
     AllocationSafepoint(allocation_safepoint::AllocationSafepoint),
     PendingTableArgument(pending_table_argument::PendingTableArgument),
     DynamicCall(Box<dynamic_call::Witness>),
+    DynamicCallMissingArgument(Box<dynamic_call::MissingArgument>),
 }
 
 #[derive(Debug)]
@@ -2649,6 +2650,14 @@ pub(super) fn seal_source(
     }
     if let Some(witness) = shared_upvalue_gc::derive(&unit) {
         return shared_upvalue_gc::seal(&unit, catalog, profile, witness);
+    }
+    // The missing-argument dynamic call must be selected before the producer
+    // prefix gate: `producer::has_producer_shape` admits any later call to a
+    // two-parameter local function, including the one-argument call this seal
+    // owns, and the producer seal would refuse it. This check is exact, so
+    // every source the producer gate owns still reaches it unchanged.
+    if dynamic_call::has_missing_shape(&unit, profile) {
+        return dynamic_call::seal_missing(&unit, catalog, profile);
     }
     if producer::has_producer_shape(&unit) {
         return producer::seal(&unit, catalog, profile);
@@ -10538,6 +10547,9 @@ fn validate_sites_and_calls(
             plan.validate_calls(unit, draft, &mut referenced, profile)?;
         }
         Some(CallablePlan::DynamicCall(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::DynamicCallMissingArgument(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::UserdataFinalizer(plan, _, install)) => {

@@ -89,6 +89,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::DetachedInnerCapture(plan)) => emitter.emit_detached_inner_capture(plan),
         Some(CallablePlan::MutableNumberUpvalue(plan)) => emitter.emit_mutable_number_upvalue(plan),
         Some(CallablePlan::DynamicCall(plan)) => emitter.emit_dynamic_call(plan),
+        Some(CallablePlan::DynamicCallMissingArgument(plan)) => {
+            emitter.emit_dynamic_call_missing_argument(plan)
+        }
         Some(CallablePlan::FloatProducer(plan)) => emitter.emit_producer(plan),
         Some(CallablePlan::UserdataBool(plan, finish)) => {
             emitter.emit_userdata_callable(plan, UserdataExit::Bool(*finish))
@@ -925,6 +928,87 @@ impl<'a> Emitter<'a> {
         // One static plan entry per emitted statement, including the
         // side-effect body's captured write.
         self.instructions += root.len() as u32 + 1;
+        self.stmts.extend(root);
+        self.finish()
+    }
+
+    /// The missing-argument variant: a two-parameter callee invoked with one
+    /// argument. The pinned Core frame entry requires argc == the prototype's
+    /// parameter count, so the seal supplies the missing parameter as the IR
+    /// nil value, which is exactly the binding Lua performs; the callee then
+    /// returns that parameter unchanged.
+    fn emit_dynamic_call_missing_argument(
+        mut self,
+        witness: &super::plan::dynamic_call::MissingArgument,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))
+        };
+        // Root slots first, then the callee frame's slots, so the allocated
+        // count matches the sealed budget exactly.
+        let observed = local("$observed")?;
+        let callee = local("$callee")?;
+        let first = local("$first_argument")?;
+        let kept = local("$kept")?;
+        let value = local("$value")?;
+        let second = local("$second")?;
+        let [table_line, callee_line, call_line, kept_line, return_line] = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?
+            .try_into()
+            .expect("five sealed spans");
+        let table = TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let null = TypeSchema::Null;
+        // The callee takes both parameters; the missing one is declared nil
+        // and receives the nil argument below.
+        let callee_schema = TypeSchema::Callable {
+            params: vec![TypeSchema::Float, null.clone()],
+            result: Box::new(null.clone()),
+        };
+        let v = Expr::Var;
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let callee_body = Expr::Block {
+            stmts: vec![],
+            expr: Box::new(v(second)),
+        };
+        let mut root = vec![
+            bind(observed, Some(table), host(0, vec![])?, table_line),
+            bind(
+                callee,
+                Some(callee_schema),
+                Expr::Closure(vm::compiler::ir::ClosureExpr {
+                    param_slots: vec![value, second],
+                    capture_copies: vec![],
+                    body: Box::new(callee_body),
+                }),
+                callee_line,
+            ),
+            bind(
+                first,
+                Some(TypeSchema::Float),
+                Expr::Float(f64::from_bits(witness.argument)),
+                call_line,
+            ),
+            bind(
+                kept,
+                Some(null),
+                // Two operands for two parameters: the source passes one, and
+                // the unpassed parameter binds to nil, exactly as Lua does.
+                Expr::LocalCall(callee, vec![], vec![v(first), Expr::Null], None),
+                kept_line,
+            ),
+        ];
+        root.push(Stmt::Expr {
+            expr: v(kept),
+            line: return_line,
+        });
+        // One static plan entry per emitted statement; the callee body is a
+        // single variable read, not a statement.
+        self.instructions += root.len() as u32;
         self.stmts.extend(root);
         self.finish()
     }

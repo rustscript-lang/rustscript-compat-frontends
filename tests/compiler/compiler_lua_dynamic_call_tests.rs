@@ -1,6 +1,6 @@
 //! The Lua dynamic call boundary at the production strict file entry.
 //!
-//! Four real `.lua` fixtures state the boundary rules this slice observes:
+//! Five real `.lua` fixtures state the boundary rules this slice observes:
 //!
 //! - `extra-argument-kept-value.lua`: the callee reads one parameter and the
 //!   call supplies a second argument whose expression is evaluated first; the
@@ -9,18 +9,22 @@
 //!   table entry the extra argument wrote, so a returned 78 = 1 + 77 proves
 //!   both that the side effect ran and that the callee ignored its extra
 //!   argument's value;
-//! - `missing-argument-nil.lua`: the callee reads two parameters and the call
-//!   supplies one, so the missing parameter must read as nil — still refused,
-//!   because the seal admits only the one-parameter callee;
+//! - `missing-argument-executes.lua`: the callee reads two parameters and the
+//!   call supplies one, so the missing parameter must read as nil; the callee
+//!   returns its second parameter, so the chunk result is nil and the halted
+//!   stack holds `Null`;
+//! - `missing-argument-nil.lua`: a two-parameter probe whose body branches on
+//!   nil — still refused, because its body is not the sealed `return second`
+//!   shape;
 //! - `parenthesized-call-one-value.lua`: parentheses must force a two-result
 //!   call to one value — still refused, for the same reason.
 //!
-//! The admitted grammar is documented in `plan/dynamic_call.rs`: one narrow
-//! `local function`/call/terminal shape. Shapes outside that grammar keep the
-//! original strict refusal at plan phase, reported over the whole declaration
-//! as `UnsupportedStatement { shape: "local function" }`. The file entry keeps
-//! that full span in the message and maps `ParseError::span` to the
-//! declaration's first line.
+//! The admitted grammars are documented in `plan/dynamic_call.rs`: two narrow
+//! `local function`/call/terminal shapes. Shapes outside those grammars keep
+//! the original strict refusal at plan phase, reported over the whole
+//! declaration as `UnsupportedStatement { shape: "local function" }`. The file
+//! entry keeps that full span in the message and maps `ParseError::span` to
+//! the declaration's first line.
 //!
 //! The control test runs an admitted scalar chunk through the same options and
 //! the same product VM, so a refusal is not a harness failure.
@@ -150,6 +154,13 @@ fn strict_extra_argument_side_effect_writes_the_captured_table() {
         "DYNAMIC_CALL fixture=extra-argument-side-effect.lua status=Halted \
          kept=1 observed=77 sum=78"
     );
+}
+
+#[test]
+fn strict_missing_argument_binds_nil_and_returns_null() {
+    let stack = run_fixture("missing-argument-executes.lua");
+    assert_eq!(stack, vec![Value::Null]);
+    eprintln!("DYNAMIC_CALL fixture=missing-argument-executes.lua status=Halted result=nil");
 }
 
 #[test]

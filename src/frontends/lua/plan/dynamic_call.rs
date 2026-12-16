@@ -1,7 +1,6 @@
-//! One admitted dynamic call: a single-parameter function invoked with one
-//! extra argument whose expression must still be evaluated.
+//! Two admitted dynamic calls through the same strict entry.
 //!
-//! The exact admitted grammar, in this order and with no other top-level
+//! The extra-argument shape, in this order and with no other top-level
 //! statement, is:
 //!
 //! ```lua
@@ -34,6 +33,27 @@
 //! prototype's parameter count. That lowering is exact for this grammar
 //! because the extra argument's value has no callee-visible effect: the
 //! callee body reads only its parameter.
+//!
+//! The missing-argument shape, in this order and with no other top-level
+//! statement, is:
+//!
+//! ```lua
+//! local observed = {}
+//! local function callee(value, second)
+//!   return second
+//! end
+//! local kept = callee(<literal>)
+//! return kept
+//! ```
+//!
+//! The callee has exactly two parameters, its body is exactly `return second`,
+//! and the call supplies exactly one literal argument. Lua binds the missing
+//! parameter to nil, so the callee returns nil and the chunk result is nil.
+//! The same pinned Core frame entry requires argc == the prototype's parameter
+//! count, so the seal passes the missing parameter as the IR nil value: that
+//! is exactly the binding Lua would perform, and the callee returns it
+//! unchanged. `observed` stays in the grammar only so both shapes pin the same
+//! leading table statement; it has no uses in this shape.
 
 use super::*;
 use ast::{Args, AssignTarget, BinOp, BinStep, Expr, Stmt, Suffix};
@@ -58,6 +78,20 @@ pub(in super::super) struct Witness {
     /// `[first argument, write key, written value, callee result]` as bits.
     pub(in super::super) values: [u64; 4],
     pub(in super::super) terminal: Terminal,
+    roles: [BindingId; 5],
+    budget: Budget,
+}
+
+/// The missing-argument variant of the same witness: a two-parameter callee
+/// invoked with one literal argument, so the callee's second parameter binds
+/// to nil exactly as Lua does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in super::super) struct MissingArgument {
+    /// In source order: table initializer, callee declaration, call
+    /// expression, kept local initializer, chunk return.
+    pub(in super::super) lines: [ast::Span; 5],
+    /// The single argument literal, as bits.
+    pub(in super::super) argument: u64,
     roles: [BindingId; 5],
     budget: Budget,
 }
@@ -376,8 +410,160 @@ fn derive(unit: &Unit<'_>, profile: &Profile) -> Option<Witness> {
     })
 }
 
+/// The missing-argument grammar. The callee has exactly two parameters and
+/// its body is exactly `return second`; the call supplies exactly one finite
+/// decimal literal; the chunk returns the kept local alone.
+fn derive_missing(unit: &Unit<'_>, profile: &Profile) -> Option<MissingArgument> {
+    let [observed_stmt, callee_stmt, kept_stmt, ret_stmt] = unit.chunk().body.stmts.as_slice()
+    else {
+        return None;
+    };
+
+    // `local observed = {}`.
+    let (observed, observed_name, table) = local_table(unit, observed_stmt)?;
+    let Expr::Table { fields, .. } = table else {
+        return None;
+    };
+    if !fields.is_empty() {
+        return None;
+    }
+
+    // `local function callee(value, second) return second end`.
+    let (callee, callee_name, callee_body) = local_function(unit, callee_stmt)?;
+    let [value_name, second_name] = callee_body.params.as_slice() else {
+        return None;
+    };
+    if callee_body.vararg || callee_body.self_param {
+        return None;
+    }
+    let [
+        Stmt::Return {
+            values: callee_values,
+            ..
+        },
+    ] = callee_body.body.stmts.as_slice()
+    else {
+        return None;
+    };
+    let [
+        Expr::Name {
+            span: second_use_span,
+            ..
+        },
+    ] = callee_values.exprs.as_slice()
+    else {
+        return None;
+    };
+    let value = declaration(unit, value_name, BindingKind::Param)?;
+    let second = declaration(unit, second_name, BindingKind::Param)?;
+    let callee_child = unit.use_at(*second_use_span)?.function_id;
+
+    // `local kept = callee(<literal>)`: exactly one literal argument.
+    let (kept, kept_name, keep_value) = local_table(unit, kept_stmt)?;
+    let (callee_use, arguments) = direct_call(keep_value)?;
+    let [argument] = arguments else {
+        return None;
+    };
+    let argument = number_read::decimal_key(argument)?;
+
+    // `return kept`.
+    let Stmt::Return {
+        values: ret_values, ..
+    } = ret_stmt
+    else {
+        return None;
+    };
+    let [Expr::Name { span: kept_use, .. }] = ret_values.exprs.as_slice() else {
+        return None;
+    };
+
+    // Every declared name is a plain non-builtin spelling.
+    for name in [
+        observed_name,
+        callee_name,
+        kept_name,
+        value_name,
+        second_name,
+    ] {
+        let spelling = std::str::from_utf8(&name.bytes).ok()?;
+        if profile.is_builtin_spelling(spelling) {
+            return None;
+        }
+    }
+
+    // Binding inventory and resolver evidence. Nothing beyond these five
+    // declarations can select this seal; `observed` and `value` must have no
+    // uses, which the total use count enforces.
+    let roles = [observed, callee, value, second, kept];
+    if unit.resolution().bindings.len() != roles.len()
+        || roles
+            .iter()
+            .enumerate()
+            .any(|(index, binding)| roles[..index].contains(binding))
+    {
+        return None;
+    }
+    let root = unit.resolution().bindings[observed].function_id;
+    if root != 0
+        || callee_child == root
+        || unit.resolution().bindings[value].function_id != callee_child
+        || unit.resolution().bindings[second].function_id != callee_child
+        || [callee, kept]
+            .into_iter()
+            .any(|binding| unit.resolution().bindings[binding].function_id != root)
+        || !used_in(unit, *second_use_span, second, callee_child)
+        || !used_in(unit, callee_use.span, callee, root)
+        || !used_in(unit, *kept_use, kept, root)
+    {
+        return None;
+    }
+    // Exactly the callee read in the call, the second parameter read in the
+    // body, and the kept local read in the terminal.
+    if unit.resolution().uses.len() != 3 {
+        return None;
+    }
+
+    let mut ast_shape = Vec::new();
+    ast_block_shape(&unit.chunk().body, &mut ast_shape);
+    let ast_nodes = u32::try_from(counted_nodes(&ast_shape)).unwrap_or(u32::MAX);
+    Some(MissingArgument {
+        lines: [
+            table.span(),
+            stmt_span(callee_stmt),
+            keep_value.span(),
+            stmt_span(kept_stmt),
+            stmt_span(ret_stmt),
+        ],
+        argument: argument.to_bits(),
+        roles,
+        budget: Budget {
+            source_bytes: unit.source_len(),
+            // The root block plus the callee frame.
+            blocks: 2,
+            bindings: 5,
+            // One Lua call site: the callee call.
+            call_sites: 1,
+            // One host call: the leading empty table.
+            host_calls: 1,
+            ast_nodes,
+            plan_nodes: ast_nodes,
+            // One static plan entry per emitted IR statement: the empty table,
+            // the callee closure, the argument literal, the kept call and the
+            // terminal return.
+            instructions: 5,
+            // Six locals: the five declarations plus the parameter the caller
+            // never passes, which receives the nil argument.
+            locals: 6,
+        },
+    })
+}
+
 pub(super) fn has_shape(unit: &Unit<'_>, profile: &Profile) -> bool {
     derive(unit, profile).is_some()
+}
+
+pub(super) fn has_missing_shape(unit: &Unit<'_>, profile: &Profile) -> bool {
+    derive_missing(unit, profile).is_some()
 }
 
 fn refusal(unit: &Unit<'_>, phase: Phase) -> PlanError {
@@ -392,20 +578,25 @@ fn refusal(unit: &Unit<'_>, phase: Phase) -> PlanError {
     )
 }
 
-fn calls(
+fn refusal_missing(unit: &Unit<'_>, phase: Phase) -> PlanError {
+    error(
+        unit,
+        phase,
+        unit.chunk().body.span,
+        PlanErrorKind::ShapeMismatch {
+            ast_shape: "one two-parameter callee called with one literal argument".into(),
+            plan_shape: "different statement, binding or exact call".into(),
+        },
+    )
+}
+
+fn planned_calls(
     unit: &Unit<'_>,
-    witness: &Witness,
+    planned: Vec<(CompilerOp, ast::Span)>,
     catalog: &HostApiCatalog,
     profile: &Profile,
     phase: Phase,
 ) -> Result<Vec<HostCallPlan>, PlanError> {
-    let mut planned = vec![
-        (CompilerOp::NewTable, witness.lines[0]),
-        (CompilerOp::SetEdge, witness.lines[3]),
-    ];
-    if witness.terminal == Terminal::KeptPlusObserved {
-        planned.push((CompilerOp::ReadNumber, witness.lines[7]));
-    }
     planned
         .into_iter()
         .enumerate()
@@ -432,6 +623,39 @@ fn calls(
             })
         })
         .collect()
+}
+
+fn calls(
+    unit: &Unit<'_>,
+    witness: &Witness,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+    phase: Phase,
+) -> Result<Vec<HostCallPlan>, PlanError> {
+    let mut planned = vec![
+        (CompilerOp::NewTable, witness.lines[0]),
+        (CompilerOp::SetEdge, witness.lines[3]),
+    ];
+    if witness.terminal == Terminal::KeptPlusObserved {
+        planned.push((CompilerOp::ReadNumber, witness.lines[7]));
+    }
+    planned_calls(unit, planned, catalog, profile, phase)
+}
+
+fn calls_missing(
+    unit: &Unit<'_>,
+    witness: &MissingArgument,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+    phase: Phase,
+) -> Result<Vec<HostCallPlan>, PlanError> {
+    planned_calls(
+        unit,
+        vec![(CompilerOp::NewTable, witness.lines[0])],
+        catalog,
+        profile,
+        phase,
+    )
 }
 
 impl Witness {
@@ -472,6 +696,45 @@ impl Witness {
     }
 }
 
+impl MissingArgument {
+    pub(super) fn validate(
+        &self,
+        unit: &Unit<'_>,
+        catalog: &HostApiCatalog,
+        profile: &Profile,
+        draft: &PlanDraft<'_>,
+        next: &mut usize,
+    ) -> Result<(), PlanError> {
+        let expected =
+            derive_missing(unit, profile).ok_or_else(|| refusal_missing(unit, Phase::Validate))?;
+        let expected_calls = calls_missing(unit, &expected, catalog, profile, Phase::Validate)?;
+        if *self != expected
+            || draft.calls != expected_calls
+            || draft.budget != expected.budget
+            || !draft.chunk.stmts.is_empty()
+            || !draft.bindings.is_empty()
+            || !draft.sites.is_empty()
+        {
+            return Err(refusal_missing(unit, Phase::Validate));
+        }
+        for call in expected_calls {
+            let op = match call.origin {
+                HostOrigin::Compiler(op) => op,
+                _ => return Err(refusal_missing(unit, Phase::Validate)),
+            };
+            mark_call(
+                unit,
+                draft,
+                next,
+                call.id,
+                HostOrigin::Compiler(op),
+                call.span,
+            )?;
+        }
+        validate_imports_with(unit, catalog, profile, draft, &[])
+    }
+}
+
 pub(super) fn seal(
     unit: &Unit<'_>,
     catalog: &HostApiCatalog,
@@ -487,6 +750,41 @@ pub(super) fn seal(
         stmts: vec![],
     });
     let callable = CallablePlan::DynamicCall(Box::new(witness));
+    check_caps(unit, &draft)?;
+    validate_sites_and_calls(unit, catalog, profile, &draft, Some(&callable))?;
+    Ok(PlannedUnit {
+        #[cfg(test)]
+        profile_id: draft.profile_id,
+        #[cfg(test)]
+        caps: draft.caps,
+        #[cfg(test)]
+        bindings: draft.bindings,
+        chunk: draft.chunk,
+        sites: draft.sites,
+        calls: draft.calls,
+        positions: draft.positions,
+        budget: draft.budget,
+        callable: Some(callable),
+        _seal: Seal,
+    })
+}
+
+pub(super) fn seal_missing(
+    unit: &Unit<'_>,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+) -> Result<PlannedUnit, PlanError> {
+    let witness =
+        derive_missing(unit, profile).ok_or_else(|| refusal_missing(unit, Phase::Plan))?;
+    let planned_calls = calls_missing(unit, &witness, catalog, profile, Phase::Plan)?;
+    let mut planner = Planner::new(unit, catalog, profile, 0);
+    planner.budget = witness.budget;
+    planner.calls = planned_calls;
+    let draft = planner.into_draft(BlockPlan {
+        span: unit.chunk().body.span,
+        stmts: vec![],
+    });
+    let callable = CallablePlan::DynamicCallMissingArgument(Box::new(witness));
     check_caps(unit, &draft)?;
     validate_sites_and_calls(unit, catalog, profile, &draft, Some(&callable))?;
     Ok(PlannedUnit {
