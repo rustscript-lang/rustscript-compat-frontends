@@ -1663,8 +1663,9 @@ fn fixed_micro_regexp_exec_difference_own_length() {
 
 #[test]
 fn fixed_micro_regexp_exec_difference_argument_domain() {
-    // Exactly one String is admitted here; the reference performs ToString and
-    // ignores extra actuals. Every point is a distinct Boolean pair.
+    // Non-String actuals are refused here; the reference performs ToString.
+    // Extra actuals are shared acceptance, not a difference. Every point is a
+    // distinct Boolean pair.
     differences(
         r#"
 var r = /a/;
@@ -1692,9 +1693,7 @@ var boolArg = probe(r, 4);
 boolArg;
 var objArg = probe(r, 5);
 objArg;
-var twoArgs = probe(r, 6);
-twoArgs;
-missing && undef && nul && numArg && boolArg && objArg && twoArgs;
+missing && undef && nul && numArg && boolArg && objArg;
 "# .trim_start(),
         &[
             ("missing", false, true),
@@ -1703,9 +1702,20 @@ missing && undef && nul && numArg && boolArg && objArg && twoArgs;
             ("numArg", false, true),
             ("boolArg", false, true),
             ("objArg", false, true),
-            ("twoArgs", false, true),
             ("exec-argument-domain-combined", false, true),
         ],
+    );
+}
+
+#[test]
+fn regexp_test_exec_ignore_extra_actuals() {
+    // Pinned Micro ignores a second actual on a real receiver. The requested
+    // bare `t("a","b")` / `f("a","b")` form throws
+    // TypeError("not a regular expression") before arity is observed, so the
+    // witness is the method call that reaches the argument gate.
+    shared(
+        r#"var r=/a/;var tOk=false;var eOk=false;var m=null;try{tOk=r.test("a","b")===true;}catch(e1){}try{m=r.exec("a","b");eOk=m!==null&&m[0]==="a";}catch(e2){}tOk&&eOk;"#,
+        &[("test-exec-ignore-extra-actuals", true)],
     );
 }
 

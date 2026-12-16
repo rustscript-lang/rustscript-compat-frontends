@@ -857,8 +857,9 @@ pub(crate) fn append_test_support(
 /// lowerer. The adapter is handed the actual callee the dispatch already
 /// captured, because evaluating the argument may add or overwrite the
 /// receiver's own rows; it never re-reads a row to rediscover the method.
-/// Only the admitted shape succeeds: exactly one actual argument whose value
-/// is a String, and a callee that is the function node carrying one of the
+/// Only the admitted shape succeeds: one or more actual arguments whose first
+/// value is a String (later actuals are ignored, not coerced), and a callee
+/// that is the function node carrying one of the
 /// admitted codes on the function prototype chain. The String's UTF-16 units
 /// come from the existing managed bridge and the real guest kernel decides the
 /// match: `test` publishes the Boolean completion, `exec` publishes the real
@@ -873,7 +874,7 @@ pub(crate) fn append_test_support(
 /// Status 1 is the match, status 0 the non-match, and the resource or domain
 /// statuses 2..4 raise the managed TypeError: they are never reported as a
 /// non-match. Everything else -- a borrowed function, an ordinary object
-/// receiver, any other arity, or a foreign callee -- keeps that same TypeError.
+/// receiver, a missing actual, or a foreign callee -- keeps that same TypeError.
 fn append_test_adapter(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -1051,7 +1052,7 @@ fn append_test_adapter(
         test_match,
         test_miss,
     )?);
-    // Exec shares the same adapter, matcher, one-actual evaluation, owner/env
+    // Exec shares the same adapter, matcher, first-actual evaluation, owner/env
     // authentication and fail vector. Its outcome statements publish the real
     // Array (or `null`); the global variant derives its own start from the
     // shared private cell but performs the state write inside the builders,
@@ -1478,9 +1479,11 @@ fn append_test_adapter(
     Ok(())
 }
 
-/// One actual String argument, then the real kernel. The argument container is
-/// read through the existing Array Get, the String is rooted before the bridge
-/// allocates, and only the kernel's own status decides true/false. The global
+/// At least one actual, then the real kernel. Only args[0] is read; extra
+/// actuals are ignored and String-only coercion is unchanged. The argument
+/// container is read through the existing Array Get, the String is rooted
+/// before the bridge allocates, and only the kernel's own status decides
+/// true/false. The global
 /// arm supplies the start position read from the receiver's private int32 cell
 /// and asks for the same cell to be written back on success (UTF-16 end) or
 /// failure (zero); the non-global arm keeps a literal zero start and no write.
@@ -1594,7 +1597,7 @@ fn argument_arm(
             l,
         ),
         obj::branch(
-            obj::eq(obj::var(count), obj::int(1)),
+            obj::lt(obj::int(0), obj::var(count)),
             single,
             fail.to_vec(),
             l,
