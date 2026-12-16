@@ -54,6 +54,32 @@
 //! is exactly the binding Lua would perform, and the callee returns it
 //! unchanged. `observed` stays in the grammar only so both shapes pin the same
 //! leading table statement; it has no uses in this shape.
+//!
+//! The parenthesized-call shape, in this order and with no other top-level
+//! statement, is:
+//!
+//! ```lua
+//! local observed = {}
+//! local function pair()
+//!   return <literal>, <literal>
+//! end
+//! local first, second = (pair())
+//! return first
+//! ```
+//!
+//! The callee has no parameters and its body is exactly a two-value `return`
+//! of finite decimal literals. Parentheses around a call force a multi-value
+//! expression to exactly one value, so `first` binds the first result and
+//! `second` binds nil. The frontend's representation of a Lua multi-value
+//! result is a packed array with a matching `callable_return_arity` (see
+//! `support::build_lua_return_expr` and `expr::build_lua_unpack_get_expr`),
+//! so the emitter builds the callee body as a two-element
+//! `ArrayNew`/`ArrayPush` chain and the parenthesized call site reads only
+//! index 0. `second` is bound to the IR nil directly, which is exactly the
+//! one-value adjustment plus nil filling Lua performs. The second result stays
+//! present at index 1 of the packed array, so the seal never fakes a
+//! single-value callee. `observed` is unused, as in the missing-argument
+//! shape.
 
 use super::*;
 use ast::{Args, AssignTarget, BinOp, BinStep, Expr, Stmt, Suffix};
@@ -93,6 +119,21 @@ pub(in super::super) struct MissingArgument {
     /// The single argument literal, as bits.
     pub(in super::super) argument: u64,
     roles: [BindingId; 5],
+    budget: Budget,
+}
+
+/// The parenthesized-call variant: a zero-parameter callee returns two
+/// literals, and parentheses around the call truncate the result to one value
+/// so the second destination binds nil. Both literals are pinned, because the
+/// callee must still produce both results.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in super::super) struct ParenthesizedSingleValue {
+    /// In source order: table initializer, callee declaration, parenthesized
+    /// call expression, the two-name local initializer, chunk return.
+    pub(in super::super) lines: [ast::Span; 5],
+    /// `[first result, second result]` as bits.
+    pub(in super::super) values: [u64; 2],
+    roles: [BindingId; 4],
     budget: Budget,
 }
 
@@ -558,8 +599,167 @@ fn derive_missing(unit: &Unit<'_>, profile: &Profile) -> Option<MissingArgument>
     })
 }
 
+/// One `local <first>, <second> = <value>` statement: exactly two
+/// non-const bindings and one initializer.
+fn two_local<'a>(
+    unit: &Unit<'_>,
+    stmt: &'a Stmt,
+) -> Option<(BindingId, &'a ast::Name, BindingId, &'a ast::Name, &'a Expr)> {
+    let Stmt::Local { names, values, .. } = stmt else {
+        return None;
+    };
+    let ([first, second], [value]) = (names.as_slice(), values.exprs.as_slice()) else {
+        return None;
+    };
+    if first.const_binding || second.const_binding {
+        return None;
+    }
+    let first_id = declaration(unit, &first.name, BindingKind::Local)?;
+    let second_id = declaration(unit, &second.name, BindingKind::Local)?;
+    Some((first_id, &first.name, second_id, &second.name, value))
+}
+
+/// The parenthesized-call grammar. The callee has no parameters and returns
+/// exactly two finite decimal literals; the call is wrapped in one `Paren` and
+/// supplies no arguments; the local statement declares exactly two bindings,
+/// and the chunk returns the first one alone.
+fn derive_parenthesized(unit: &Unit<'_>, profile: &Profile) -> Option<ParenthesizedSingleValue> {
+    let [observed_stmt, callee_stmt, kept_stmt, ret_stmt] = unit.chunk().body.stmts.as_slice()
+    else {
+        return None;
+    };
+
+    // `local observed = {}`.
+    let (observed, observed_name, table) = local_table(unit, observed_stmt)?;
+    let Expr::Table { fields, .. } = table else {
+        return None;
+    };
+    if !fields.is_empty() {
+        return None;
+    }
+
+    // `local function pair() return <literal>, <literal> end`.
+    let (callee, callee_name, callee_body) = local_function(unit, callee_stmt)?;
+    if !callee_body.params.is_empty() || callee_body.vararg || callee_body.self_param {
+        return None;
+    }
+    let [
+        Stmt::Return {
+            values: callee_values,
+            ..
+        },
+    ] = callee_body.body.stmts.as_slice()
+    else {
+        return None;
+    };
+    let [first_result, second_result] = callee_values.exprs.as_slice() else {
+        return None;
+    };
+    let first_value = number_read::decimal_key(first_result)?;
+    let second_value = number_read::decimal_key(second_result)?;
+
+    // `local first, second = (pair())`: one parenthesized zero-argument call.
+    let (first, first_name, second, second_name, keep_value) = two_local(unit, kept_stmt)?;
+    let Expr::Paren { inner, .. } = keep_value else {
+        return None;
+    };
+    let (callee_use, arguments) = direct_call(inner)?;
+    if !arguments.is_empty() {
+        return None;
+    }
+
+    // `return first`.
+    let Stmt::Return {
+        values: ret_values, ..
+    } = ret_stmt
+    else {
+        return None;
+    };
+    let [
+        Expr::Name {
+            span: first_use, ..
+        },
+    ] = ret_values.exprs.as_slice()
+    else {
+        return None;
+    };
+
+    // Every declared name is a plain non-builtin spelling.
+    for name in [observed_name, callee_name, first_name, second_name] {
+        let spelling = std::str::from_utf8(&name.bytes).ok()?;
+        if profile.is_builtin_spelling(spelling) {
+            return None;
+        }
+    }
+
+    // Binding inventory and resolver evidence. Nothing beyond these four
+    // declarations can select this seal; `observed` and `second` must have no
+    // uses, which the total use count enforces.
+    let roles = [observed, callee, first, second];
+    if unit.resolution().bindings.len() != roles.len()
+        || roles
+            .iter()
+            .enumerate()
+            .any(|(index, binding)| roles[..index].contains(binding))
+    {
+        return None;
+    }
+    let root = unit.resolution().bindings[observed].function_id;
+    if root != 0
+        || [callee, first, second]
+            .into_iter()
+            .any(|binding| unit.resolution().bindings[binding].function_id != root)
+        || !used_in(unit, callee_use.span, callee, root)
+        || !used_in(unit, *first_use, first, root)
+    {
+        return None;
+    }
+    // Exactly the callee read in the call and the first binding read in the
+    // terminal.
+    if unit.resolution().uses.len() != 2 {
+        return None;
+    }
+
+    let mut ast_shape = Vec::new();
+    ast_block_shape(&unit.chunk().body, &mut ast_shape);
+    let ast_nodes = u32::try_from(counted_nodes(&ast_shape)).unwrap_or(u32::MAX);
+    Some(ParenthesizedSingleValue {
+        lines: [
+            table.span(),
+            stmt_span(callee_stmt),
+            keep_value.span(),
+            stmt_span(kept_stmt),
+            stmt_span(ret_stmt),
+        ],
+        values: [first_value.to_bits(), second_value.to_bits()],
+        roles,
+        budget: Budget {
+            source_bytes: unit.source_len(),
+            // The root block plus the callee frame.
+            blocks: 2,
+            bindings: 4,
+            // One Lua call site: the parenthesized callee call.
+            call_sites: 1,
+            // One host call: the leading empty table.
+            host_calls: 1,
+            ast_nodes,
+            plan_nodes: ast_nodes,
+            // One static plan entry per emitted IR statement: the empty table,
+            // the callee closure, the packed call result, the first-value read,
+            // the nil second binding and the terminal return.
+            instructions: 6,
+            // Five locals: the four declarations plus the packed call result.
+            locals: 5,
+        },
+    })
+}
+
 pub(super) fn has_shape(unit: &Unit<'_>, profile: &Profile) -> bool {
     derive(unit, profile).is_some()
+}
+
+pub(super) fn has_parenthesized_shape(unit: &Unit<'_>, profile: &Profile) -> bool {
+    derive_parenthesized(unit, profile).is_some()
 }
 
 pub(super) fn has_missing_shape(unit: &Unit<'_>, profile: &Profile) -> bool {
@@ -585,6 +785,18 @@ fn refusal_missing(unit: &Unit<'_>, phase: Phase) -> PlanError {
         unit.chunk().body.span,
         PlanErrorKind::ShapeMismatch {
             ast_shape: "one two-parameter callee called with one literal argument".into(),
+            plan_shape: "different statement, binding or exact call".into(),
+        },
+    )
+}
+
+fn refusal_parenthesized(unit: &Unit<'_>, phase: Phase) -> PlanError {
+    error(
+        unit,
+        phase,
+        unit.chunk().body.span,
+        PlanErrorKind::ShapeMismatch {
+            ast_shape: "one parenthesized zero-argument call of a two-result callee".into(),
             plan_shape: "different statement, binding or exact call".into(),
         },
     )
@@ -645,6 +857,22 @@ fn calls(
 fn calls_missing(
     unit: &Unit<'_>,
     witness: &MissingArgument,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+    phase: Phase,
+) -> Result<Vec<HostCallPlan>, PlanError> {
+    planned_calls(
+        unit,
+        vec![(CompilerOp::NewTable, witness.lines[0])],
+        catalog,
+        profile,
+        phase,
+    )
+}
+
+fn calls_parenthesized(
+    unit: &Unit<'_>,
+    witness: &ParenthesizedSingleValue,
     catalog: &HostApiCatalog,
     profile: &Profile,
     phase: Phase,
@@ -735,6 +963,46 @@ impl MissingArgument {
     }
 }
 
+impl ParenthesizedSingleValue {
+    pub(super) fn validate(
+        &self,
+        unit: &Unit<'_>,
+        catalog: &HostApiCatalog,
+        profile: &Profile,
+        draft: &PlanDraft<'_>,
+        next: &mut usize,
+    ) -> Result<(), PlanError> {
+        let expected = derive_parenthesized(unit, profile)
+            .ok_or_else(|| refusal_parenthesized(unit, Phase::Validate))?;
+        let expected_calls =
+            calls_parenthesized(unit, &expected, catalog, profile, Phase::Validate)?;
+        if *self != expected
+            || draft.calls != expected_calls
+            || draft.budget != expected.budget
+            || !draft.chunk.stmts.is_empty()
+            || !draft.bindings.is_empty()
+            || !draft.sites.is_empty()
+        {
+            return Err(refusal_parenthesized(unit, Phase::Validate));
+        }
+        for call in expected_calls {
+            let op = match call.origin {
+                HostOrigin::Compiler(op) => op,
+                _ => return Err(refusal_parenthesized(unit, Phase::Validate)),
+            };
+            mark_call(
+                unit,
+                draft,
+                next,
+                call.id,
+                HostOrigin::Compiler(op),
+                call.span,
+            )?;
+        }
+        validate_imports_with(unit, catalog, profile, draft, &[])
+    }
+}
+
 pub(super) fn seal(
     unit: &Unit<'_>,
     catalog: &HostApiCatalog,
@@ -785,6 +1053,41 @@ pub(super) fn seal_missing(
         stmts: vec![],
     });
     let callable = CallablePlan::DynamicCallMissingArgument(Box::new(witness));
+    check_caps(unit, &draft)?;
+    validate_sites_and_calls(unit, catalog, profile, &draft, Some(&callable))?;
+    Ok(PlannedUnit {
+        #[cfg(test)]
+        profile_id: draft.profile_id,
+        #[cfg(test)]
+        caps: draft.caps,
+        #[cfg(test)]
+        bindings: draft.bindings,
+        chunk: draft.chunk,
+        sites: draft.sites,
+        calls: draft.calls,
+        positions: draft.positions,
+        budget: draft.budget,
+        callable: Some(callable),
+        _seal: Seal,
+    })
+}
+
+pub(super) fn seal_parenthesized(
+    unit: &Unit<'_>,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+) -> Result<PlannedUnit, PlanError> {
+    let witness = derive_parenthesized(unit, profile)
+        .ok_or_else(|| refusal_parenthesized(unit, Phase::Plan))?;
+    let planned_calls = calls_parenthesized(unit, &witness, catalog, profile, Phase::Plan)?;
+    let mut planner = Planner::new(unit, catalog, profile, 0);
+    planner.budget = witness.budget;
+    planner.calls = planned_calls;
+    let draft = planner.into_draft(BlockPlan {
+        span: unit.chunk().body.span,
+        stmts: vec![],
+    });
+    let callable = CallablePlan::DynamicCallParenthesized(Box::new(witness));
     check_caps(unit, &draft)?;
     validate_sites_and_calls(unit, catalog, profile, &draft, Some(&callable))?;
     Ok(PlannedUnit {

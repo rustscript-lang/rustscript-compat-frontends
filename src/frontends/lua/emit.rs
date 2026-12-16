@@ -92,6 +92,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::DynamicCallMissingArgument(plan)) => {
             emitter.emit_dynamic_call_missing_argument(plan)
         }
+        Some(CallablePlan::DynamicCallParenthesized(plan)) => {
+            emitter.emit_dynamic_call_parenthesized(plan)
+        }
         Some(CallablePlan::FloatProducer(plan)) => emitter.emit_producer(plan),
         Some(CallablePlan::UserdataBool(plan, finish)) => {
             emitter.emit_userdata_callable(plan, UserdataExit::Bool(*finish))
@@ -1008,6 +1011,91 @@ impl<'a> Emitter<'a> {
         });
         // One static plan entry per emitted statement; the callee body is a
         // single variable read, not a statement.
+        self.instructions += root.len() as u32;
+        self.stmts.extend(root);
+        self.finish()
+    }
+
+    /// The parenthesized-call variant: a zero-parameter callee whose body
+    /// returns two literals, called inside one `Paren` and bound to two
+    /// destinations. The packed array is the frontend's representation of a
+    /// Lua multi-value result, so both results exist at runtime; parentheses
+    /// truncate the call to one value, so the call site reads only index 0 and
+    /// binds the second destination to nil directly, exactly as Lua does.
+    fn emit_dynamic_call_parenthesized(
+        mut self,
+        witness: &super::plan::dynamic_call::ParenthesizedSingleValue,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))
+        };
+        // Root slots first, then the callee frame's slots: the callee has no
+        // parameters, so the allocated count matches the sealed budget exactly.
+        let observed = local("$observed")?;
+        let callee = local("$callee")?;
+        let packed = local("$pair_result")?;
+        let first = local("$first")?;
+        let second = local("$second")?;
+        let [table_line, callee_line, call_line, kept_line, return_line] = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?
+            .try_into()
+            .expect("five sealed spans");
+        let table = TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let array = TypeSchema::Array(Box::new(TypeSchema::Float));
+        // The callee produces both results: a packed two-element array with a
+        // matching callable result schema.
+        let callee_schema = TypeSchema::Callable {
+            params: vec![],
+            result: Box::new(array.clone()),
+        };
+        let v = Expr::Var;
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let callee_body = Expr::Block {
+            stmts: vec![],
+            expr: Box::new(pack_array(vec![
+                Expr::Float(f64::from_bits(witness.values[0])),
+                Expr::Float(f64::from_bits(witness.values[1])),
+            ])),
+        };
+        let mut root = vec![
+            bind(observed, Some(table), host(0, vec![])?, table_line),
+            bind(
+                callee,
+                Some(callee_schema),
+                Expr::Closure(vm::compiler::ir::ClosureExpr {
+                    param_slots: vec![],
+                    capture_copies: vec![],
+                    body: Box::new(callee_body),
+                }),
+                callee_line,
+            ),
+            bind(
+                packed,
+                Some(array),
+                Expr::LocalCall(callee, vec![], vec![], None),
+                call_line,
+            ),
+            // The parenthesized call yields exactly one value: only index 0
+            // is read, and the second destination keeps the nil Lua binds.
+            bind(
+                first,
+                Some(TypeSchema::Float),
+                builtin(BuiltinFunction::Get, vec![v(packed), Expr::Int(0)]),
+                call_line,
+            ),
+            bind(second, Some(TypeSchema::Null), Expr::Null, kept_line),
+        ];
+        root.push(Stmt::Expr {
+            expr: v(first),
+            line: return_line,
+        });
+        // One static plan entry per emitted statement; the callee body is a
+        // packed array construction, not a statement.
         self.instructions += root.len() as u32;
         self.stmts.extend(root);
         self.finish()

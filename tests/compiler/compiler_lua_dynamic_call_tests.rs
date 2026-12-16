@@ -1,6 +1,6 @@
 //! The Lua dynamic call boundary at the production strict file entry.
 //!
-//! Five real `.lua` fixtures state the boundary rules this slice observes:
+//! The real `.lua` fixtures state the boundary rules this slice observes:
 //!
 //! - `extra-argument-kept-value.lua`: the callee reads one parameter and the
 //!   call supplies a second argument whose expression is evaluated first; the
@@ -13,13 +13,17 @@
 //!   call supplies one, so the missing parameter must read as nil; the callee
 //!   returns its second parameter, so the chunk result is nil and the halted
 //!   stack holds `Null`;
+//! - `parenthesized-call-single-result.lua`: a zero-parameter callee returns
+//!   two literals and its parenthesized call binds one value plus nil, so the
+//!   chunk returns 11 even though the callee produced 11 and 22;
 //! - `missing-argument-nil.lua`: a two-parameter probe whose body branches on
 //!   nil — still refused, because its body is not the sealed `return second`
 //!   shape;
 //! - `parenthesized-call-one-value.lua`: parentheses must force a two-result
-//!   call to one value — still refused, for the same reason.
+//!   call to one value — still refused, because its multi-statement body
+//!   (`if second == nil then ...`) is outside the sealed grammar.
 //!
-//! The admitted grammars are documented in `plan/dynamic_call.rs`: two narrow
+//! The admitted grammars are documented in `plan/dynamic_call.rs`: three narrow
 //! `local function`/call/terminal shapes. Shapes outside those grammars keep
 //! the original strict refusal at plan phase, reported over the whole
 //! declaration as `UnsupportedStatement { shape: "local function" }`. The file
@@ -166,6 +170,19 @@ fn strict_missing_argument_binds_nil_and_returns_null() {
 #[test]
 fn strict_missing_argument_is_refused_at_plan() {
     assert_plan_refusal("missing-argument-nil.lua", MISSING_PROBE);
+}
+
+/// `local first, second = (pair())` where `pair` returns `11, 22`: the
+/// parentheses force the call to exactly one value, so the chunk returns 11
+/// and the second binding holds nil.
+#[test]
+fn strict_parenthesized_call_binds_one_value_and_nil() {
+    let stack = run_fixture("parenthesized-call-single-result.lua");
+    assert_eq!(stack, vec![Value::Float(11.0)]);
+    eprintln!(
+        "DYNAMIC_CALL fixture=parenthesized-call-single-result.lua status=Halted \
+         first=11 second=nil"
+    );
 }
 
 #[test]

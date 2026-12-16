@@ -2493,6 +2493,7 @@ pub(super) enum CallablePlan {
     PendingTableArgument(pending_table_argument::PendingTableArgument),
     DynamicCall(Box<dynamic_call::Witness>),
     DynamicCallMissingArgument(Box<dynamic_call::MissingArgument>),
+    DynamicCallParenthesized(Box<dynamic_call::ParenthesizedSingleValue>),
 }
 
 #[derive(Debug)]
@@ -2658,6 +2659,14 @@ pub(super) fn seal_source(
     // every source the producer gate owns still reaches it unchanged.
     if dynamic_call::has_missing_shape(&unit, profile) {
         return dynamic_call::seal_missing(&unit, catalog, profile);
+    }
+    // The parenthesized-call shape is disjoint from the leading structural
+    // gates (it has no `Do` block, no field/index step and a zero-parameter
+    // callee). It is checked here so the exact seal is reached before the
+    // generic producer/collect gates, which would refuse a local function
+    // statement they do not own.
+    if dynamic_call::has_parenthesized_shape(&unit, profile) {
+        return dynamic_call::seal_parenthesized(&unit, catalog, profile);
     }
     if producer::has_producer_shape(&unit) {
         return producer::seal(&unit, catalog, profile);
@@ -10550,6 +10559,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::DynamicCallMissingArgument(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::DynamicCallParenthesized(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::UserdataFinalizer(plan, _, install)) => {
