@@ -264,9 +264,12 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
         return None;
     }
     let ast_nodes = count_stmt(function_stmt) + count_stmt(return_stmt);
-    // The walker is the source of the node counters. The constant records the
-    // count of this exact tree so a walker change cannot silently move the
-    // budget.
+    // The seal descends into the body of the local function, so `count_stmt`
+    // here and the shared block-shape walker do not agree: the shared walker
+    // charges a local function as one statement node without descending. The
+    // constant records this seal's own count of the exact admitted tree, and it
+    // is cap-only, so a change in either walker shows up as a refusal rather
+    // than a silently moved budget.
     if ast_nodes != WALKED_NODES {
         return None;
     }
