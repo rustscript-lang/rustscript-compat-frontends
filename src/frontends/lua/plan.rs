@@ -6513,6 +6513,30 @@ pub(super) fn plan_block_needs_scalar_control(block: &BlockPlan) -> bool {
     })
 }
 
+/// The arm-position wrapper of [`check_scalar_control_block`]: a declaration
+/// directly in an `if`/`else` arm keeps the arm wording, so the branch-structure
+/// walk reports the same refusal the generic arm matrix would instead of the
+/// numeric-for body wording.
+fn check_scalar_control_arm(
+    unit: &Unit<'_>,
+    block: &ast::Block,
+    phase: Phase,
+) -> Result<(), PlanError> {
+    for stmt in &block.stmts {
+        if let ast::Stmt::Local { span, .. } = stmt {
+            return Err(error(
+                unit,
+                phase,
+                *span,
+                PlanErrorKind::UnsupportedStatement {
+                    shape: "local declaration in if/else arm",
+                },
+            ));
+        }
+    }
+    check_scalar_control_block(unit, block, phase)
+}
+
 /// The AST half of the one scalar-body proof shared by the planner and the
 /// sealing walk. It judges statement/expression/target classes, never source
 /// text or a version marker. A `break` is one admitted statement, not a
@@ -7611,9 +7635,9 @@ fn validate_branch_structure(
                                 // planner used. This replaces only the generic
                                 // arm matrix, never the arm count or condition
                                 // checks above.
-                                check_scalar_control_block(unit, &arm.body, Phase::Validate)?;
+                                check_scalar_control_arm(unit, &arm.body, Phase::Validate)?;
                                 if let Some(else_body) = else_body {
-                                    check_scalar_control_block(unit, else_body, Phase::Validate)?;
+                                    check_scalar_control_arm(unit, else_body, Phase::Validate)?;
                                 }
                             } else if let Some(else_body) = else_body {
                                 check_two_arm_statements(
