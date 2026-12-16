@@ -17,6 +17,10 @@
 //! `2048`, and `2147483647`, plus the string `"2048"`. Plan-phase refusals
 //! cover `0`, a negative literal, a name, an arithmetic amount, a shadowed
 //! `collectgarbage`, and an amount above `2147483647`, each at its source span.
+//! A float, a leading-zero integer, a plus-signed string, and a space-padded
+//! string fail the terminal spelling proof and are refused on the call. A
+//! hexadecimal literal is refused earlier, as a non-decimal number, on the
+//! argument token.
 
 #[allow(dead_code)]
 #[path = "../../src/frontends/lua/ast.rs"]
@@ -1127,6 +1131,76 @@ fn terminal_large_step_admits_the_decimal_string_2048() {
 }
 
 #[test]
+fn terminal_large_step_refuses_a_float_literal() {
+    // `1024.0` is a decimal float, so the non-decimal gate does not see it.
+    // Only an integer token reaches `proven_terminal_step_amount`, and the
+    // return-admission gate then refuses the call rather than the float token.
+    assert_unproven_step_spelling(
+        "float",
+        "return collectgarbage('step', 1024.0)",
+        "1024.0",
+        StepSpan::Call,
+        "call not admitted as a return value",
+    );
+}
+
+#[test]
+fn terminal_large_step_refuses_a_hexadecimal_literal() {
+    // `0x400` is not a decimal number. `plan_value` refuses it before
+    // `proven_terminal_step_amount` can reject the spelling, so the diagnostic
+    // span is the argument token and the shape is the earlier gate's.
+    assert_unproven_step_spelling(
+        "hex",
+        "return collectgarbage('step', 0x400)",
+        "0x400",
+        StepSpan::Amount,
+        "non-decimal number literal",
+    );
+}
+
+#[test]
+fn terminal_large_step_refuses_a_leading_zero_integer() {
+    // `01024` stays an integer token. No earlier number gate names the leading
+    // zero; the spelling proof rejects it and the return-admission gate
+    // refuses the call.
+    assert_unproven_step_spelling(
+        "leading-zero",
+        "return collectgarbage('step', 01024)",
+        "01024",
+        StepSpan::Call,
+        "call not admitted as a return value",
+    );
+}
+
+#[test]
+fn terminal_large_step_refuses_a_plus_signed_decimal_string() {
+    // The GC numeric-string parser strips a leading plus, so this string is a
+    // legal step datum. The terminal proof does not treat `+1024` as
+    // canonical, and the return-admission gate refuses the call.
+    assert_unproven_step_spelling(
+        "plus-string",
+        "return collectgarbage('step', '+1024')",
+        "'+1024'",
+        StepSpan::Call,
+        "call not admitted as a return value",
+    );
+}
+
+#[test]
+fn terminal_large_step_refuses_a_whitespace_padded_decimal_string() {
+    // The GC numeric-string parser trims surrounding spaces, so this string is
+    // a legal step datum. The terminal proof does not, and the return-admission
+    // gate refuses the call.
+    assert_unproven_step_spelling(
+        "spaced-string",
+        "return collectgarbage('step', ' 1024 ')",
+        "' 1024 '",
+        StepSpan::Call,
+        "call not admitted as a return value",
+    );
+}
+
+#[test]
 fn terminal_large_step_refuses_unproven_amounts_at_plan_spans() {
     use pd_vm_compat_frontends::strict_lua_compile_options;
 
@@ -1213,6 +1287,63 @@ fn terminal_step_span(source: &str, which: StepSpan) -> (usize, usize) {
             (start, start + "collectgarbage".len())
         }
     }
+}
+
+/// Plan-phase refusal of one terminal step spelling.
+///
+/// `spelling` is the argument text in `source`, including quotes when the
+/// argument is a string literal. Its span is derived from those bytes. When an
+/// earlier gate refuses the argument, that span is the diagnostic span;
+/// otherwise the return-admission gate reports the call, which must cover it.
+fn assert_unproven_step_spelling(
+    label: &str,
+    source: &str,
+    spelling: &str,
+    refused: StepSpan,
+    diagnostic: &str,
+) {
+    use pd_vm_compat_frontends::strict_lua_compile_options;
+
+    let argument = terminal_step_span(source, StepSpan::Amount);
+    assert_eq!(
+        &source[argument.0..argument.1],
+        spelling,
+        "argument span must come from the source bytes"
+    );
+    let (start, end) = match refused {
+        StepSpan::Amount => {
+            let span = terminal_step_span(source, refused);
+            assert_eq!(span, argument);
+            span
+        }
+        StepSpan::Call => {
+            let (start, end) = terminal_step_span(source, refused);
+            assert!(
+                start < argument.0 && argument.1 < end,
+                "call span {start}..{end} must cover the argument {argument:?}"
+            );
+            (start, end)
+        }
+        StepSpan::Callee => panic!("a spelling refusal is not a callee span"),
+    };
+    let path = derived_lua(&format!("terminal-step-refuse-{label}"), source);
+    let result = vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap());
+    std::fs::remove_file(&path).unwrap();
+    let Err(error) = result else {
+        panic!("terminal step admitted {source:?}");
+    };
+    let message = error.to_string();
+    // These fixtures are one physical line, so the reported column is the
+    // byte offset plus one.
+    let column = start + 1;
+    let expected = format!(
+        "Plan refusal at bytes {start}..{end} (line 1, column {column}): \
+         UnsupportedExpression {{ shape: \"{diagnostic}\" }}"
+    );
+    assert!(
+        message.starts_with(&expected),
+        "{source}\n{message}\nexpected {expected}"
+    );
 }
 
 fn assert_terminal_large_step(fixture_name: &str, expected_data: Value) {
