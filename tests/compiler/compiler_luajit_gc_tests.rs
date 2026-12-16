@@ -12,6 +12,11 @@
 //! step trace. A name stored first and then returned is the existing value
 //! path, not this slice. A lexically bound `rawlen` is not the builtin and
 //! is not executed as a general callable.
+//!
+//! Terminal `return collectgarbage('step', n)` execution covers amounts `1`,
+//! `2048`, and `2147483647`, plus the string `"2048"`. Plan-phase refusals
+//! cover `0`, a negative literal, a name, an arithmetic amount, a shadowed
+//! `collectgarbage`, and an amount above `2147483647`, each at its source span.
 
 #[allow(dead_code)]
 #[path = "../../src/frontends/lua/ast.rs"]
@@ -1081,8 +1086,8 @@ fn terminal_large_step_string_preserves_admission_boundaries() {
             "call not admitted as a return value",
         ),
         (
-            "step-other-string",
-            "return collectgarbage('step', '1023')",
+            "step-leading-zero-string",
+            "return collectgarbage('step', '01024')",
             "call not admitted as a return value",
         ),
         (
@@ -1102,17 +1107,140 @@ fn terminal_large_step_string_preserves_admission_boundaries() {
     }
 }
 
+#[test]
+fn terminal_large_step_admits_proven_decimal_amounts() {
+    for amount in ["1", "2048", "2147483647"] {
+        let source = format!("return collectgarbage('step', {amount})");
+        let path = derived_lua(&format!("terminal-step-{amount}"), &source);
+        let expected = Value::Float(amount.parse().unwrap());
+        assert_terminal_large_step_at(&path, expected);
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+#[test]
+fn terminal_large_step_admits_the_decimal_string_2048() {
+    let source = "return collectgarbage('step', '2048')";
+    let path = derived_lua("terminal-step-string-2048", source);
+    assert_terminal_large_step_at(&path, Value::string("2048"));
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn terminal_large_step_refuses_unproven_amounts_at_plan_spans() {
+    use pd_vm_compat_frontends::strict_lua_compile_options;
+
+    let cases = [
+        (
+            "zero",
+            "return collectgarbage('step', 0)",
+            StepSpan::Call,
+            "call not admitted as a return value",
+        ),
+        (
+            "negative",
+            "return collectgarbage('step', -1)",
+            StepSpan::Amount,
+            "negative collectgarbage argument",
+        ),
+        (
+            "name",
+            "return collectgarbage('step', n)",
+            StepSpan::Amount,
+            "global name value",
+        ),
+        (
+            "arithmetic",
+            "return collectgarbage('step', 1 + 1)",
+            StepSpan::Amount,
+            "value expression",
+        ),
+        (
+            "shadowed",
+            "local collectgarbage = {}\nreturn collectgarbage('step', 1024)",
+            StepSpan::Callee,
+            "ShadowedBuiltin",
+        ),
+        (
+            "above-max",
+            "return collectgarbage('step', 2147483648)",
+            StepSpan::Call,
+            "call not admitted as a return value",
+        ),
+    ];
+    for (label, source, which, diagnostic) in cases {
+        let (start, end) = terminal_step_span(source, which);
+        let path = derived_lua(&format!("terminal-step-refuse-{label}"), source);
+        let result =
+            vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let Err(error) = result else {
+            panic!("terminal step admitted {source:?}");
+        };
+        let message = error.to_string();
+        let span = format!("Plan refusal at bytes {start}..{end} ");
+        assert!(
+            message.contains(&span),
+            "{source}\n{message}\nexpected {span}"
+        );
+        assert!(message.contains(diagnostic), "{source}\n{message}");
+    }
+}
+
+enum StepSpan {
+    Call,
+    Amount,
+    Callee,
+}
+
+/// The refused node's span, taken from the fixture bytes rather than a
+/// hardcoded offset.
+fn terminal_step_span(source: &str, which: StepSpan) -> (usize, usize) {
+    match which {
+        StepSpan::Call => {
+            let start = source.rfind("collectgarbage").expect("call");
+            let end = source[start..].find(')').expect("call end") + start + 1;
+            (start, end)
+        }
+        StepSpan::Amount => {
+            let marker = "collectgarbage('step', ";
+            let start = source.rfind(marker).expect("amount") + marker.len();
+            let end = source[start..].find(')').expect("amount end") + start;
+            (start, end)
+        }
+        StepSpan::Callee => {
+            let start = source.rfind("collectgarbage").expect("callee");
+            (start, start + "collectgarbage".len())
+        }
+    }
+}
+
 fn assert_terminal_large_step(fixture_name: &str, expected_data: Value) {
+    assert_terminal_large_step_at(&fixture(fixture_name), expected_data);
+}
+
+fn assert_terminal_large_step_at(path: &Path, expected_data: Value) {
     use pd_vm_compat_frontends::{
         LuaCollection, install_lua_runtime, register_lua_hosts, strict_lua_compile_options,
     };
     use vm::{JitConfig, OpCode, ValueType, Vm, VmYieldReason};
 
-    let path = fixture(fixture_name);
     let compiled =
-        vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+        vm::compile_source_file_with_options(path, strict_lua_compile_options().unwrap())
             .expect("terminal step source file must compile");
     let program = compiled.program;
+    // The 1024 integer and its decimal string keep the artifact captured
+    // before this amount range was widened.
+    if expected_data == Value::Float(1024.0) || expected_data == Value::string("1024") {
+        assert_eq!(
+            program.code.as_slice(),
+            &[2, 0, 0, 0, 0, 17, 165, 255, 0, 17, 0, 0, 2, 17, 1, 0, 1, 1]
+        );
+        assert_eq!(
+            program.constants.as_slice(),
+            std::slice::from_ref(&expected_data)
+        );
+    }
     let mut ip = 0;
     let mut step = None;
     while ip < program.code.len() {

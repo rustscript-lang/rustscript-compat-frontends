@@ -8,6 +8,11 @@
 //! accessor, so parent tests and the sibling emitter cannot alter a validated
 //! payload or forge the seal. There is no IR produced before the whole plan
 //! succeeds.
+//!
+//! The terminal return `collectgarbage('step', n)` admits a proven decimal
+//! amount in `1..=2147483647`, including `1`, `2048`, `2147483647`, and the
+//! string `"2048"`. It still refuses `0`, a negative literal, a non-literal
+//! amount, a shadowed `collectgarbage`, and an amount above `2147483647`.
 
 use std::sync::OnceLock;
 
@@ -11775,8 +11780,9 @@ fn terminal_return_token<'a>(unit: &'a Unit<'_>, return_span: ast::Span) -> Opti
     })
 }
 
-/// Only the first step of a fresh, empty Strict chunk is qualified at this
-/// amount. The single statement excludes earlier GC work, roots, and any
+/// Only the first step of a fresh, empty Strict chunk is qualified, and only
+/// for a proven decimal amount in `1..=2147483647` or that amount's decimal
+/// string. The single statement excludes earlier GC work, roots, and any
 /// lexical `_ENV` declaration. Check the builtin binding even though the
 /// shape leaves no place for a shadowing declaration.
 fn terminal_large_step(unit: &Unit<'_>, call_span: ast::Span) -> bool {
@@ -11802,15 +11808,17 @@ fn terminal_large_step(unit: &Unit<'_>, call_span: ast::Span) -> bool {
     let [ast::Expr::String { bytes, .. }, data] = args.exprs.as_slice() else {
         return false;
     };
-    // Other numeric strings may convert to the same amount, but only this
-    // decoded literal joins the qualified integer token at the terminal site.
+    // Other numeric strings may convert to the same amount. Only the canonical
+    // decimal spelling joins the integer token at this terminal site.
     let qualified_amount = match data {
         ast::Expr::Number {
             raw,
             kind: ast::NumberKind::Integer,
             ..
-        } => raw == "1024",
-        ast::Expr::String { bytes, .. } => bytes == b"1024",
+        } => proven_terminal_step_amount(raw),
+        ast::Expr::String { bytes, .. } => {
+            std::str::from_utf8(bytes).is_ok_and(proven_terminal_step_amount)
+        }
         _ => false,
     };
     bytes == b"step"
@@ -11820,6 +11828,21 @@ fn terminal_large_step(unit: &Unit<'_>, call_span: ast::Span) -> bool {
         && unit
             .use_at(*callee)
             .is_some_and(|use_site| use_site.binding.is_none())
+}
+
+/// Canonical decimal digits of an integer in `1..=2147483647`. Leading zeros,
+/// signs, and other numeric spellings are not this proof.
+fn proven_terminal_step_amount(raw: &str) -> bool {
+    if raw.is_empty()
+        || !raw.bytes().all(|byte| byte.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return false;
+    }
+    let Ok(amount) = raw.parse::<i64>() else {
+        return false;
+    };
+    (1..=i64::from(i32::MAX)).contains(&amount)
 }
 
 /// Scheduler setters share an emission carrier with setmetatable and other
