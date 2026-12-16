@@ -84,6 +84,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TableLength(plan)) => emitter.emit_table_length(plan),
         Some(CallablePlan::TableIteration(plan)) => emitter.emit_table_iteration(plan),
         Some(CallablePlan::NextTableSum(plan)) => emitter.emit_next_table_sum(plan),
+        Some(CallablePlan::RecursiveSum(plan)) => emitter.emit_recursive_sum(plan),
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
@@ -578,6 +579,74 @@ impl<'a> Emitter<'a> {
         self.stmts.push(Stmt::Expr {
             expr: result,
             line: l[4],
+        });
+        self.finish()
+    }
+
+    /// Emit the sealed recursive sum.
+    ///
+    /// Slot 0 is the function binding. The closure captures that slot into
+    /// slot 2, so codegen records slot 2 as the prototype self slot: the
+    /// capture source is the `Let` index. Slot 1 is the single parameter. The
+    /// recursive call and the terminal call each pass one argument. The
+    /// instruction count is the number of statements pushed here, not a copy
+    /// of the planned budget.
+    fn emit_recursive_sum(
+        mut self,
+        witness: &super::plan::recursive_sum::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))
+        };
+        let function = local("$recursive.function")?;
+        let param = local("$recursive.param")?;
+        let self_slot = local("$recursive.self")?;
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let number = |bits| Expr::Float(f64::from_bits(bits));
+        let value = Expr::Var;
+        let callable = TypeSchema::Callable {
+            params: vec![TypeSchema::Float],
+            result: Box::new(TypeSchema::Float),
+        };
+        let recursive = Expr::LocalCall(
+            self_slot,
+            vec![],
+            vec![Expr::Sub(
+                Box::new(value(param)),
+                Box::new(number(witness.step)),
+            )],
+            None,
+        );
+        let base = number(witness.base);
+        let body = Expr::IfElse {
+            condition: Box::new(Expr::Or(
+                Box::new(Expr::Lt(Box::new(value(param)), Box::new(base.clone()))),
+                Box::new(Expr::Eq(Box::new(value(param)), Box::new(base.clone()))),
+            )),
+            then_expr: Box::new(base),
+            else_expr: Box::new(Expr::Add(Box::new(value(param)), Box::new(recursive))),
+        };
+        // The capture source is the binding this `Let` assigns. Codegen turns
+        // that identity into the prototype self slot; the body calls that slot
+        // with the one decremented argument.
+        let closure = Expr::Closure(vm::compiler::ir::ClosureExpr {
+            param_slots: vec![param],
+            capture_copies: vec![(function, self_slot)],
+            body: Box::new(body),
+        });
+        let stmts = vec![bind(function, Some(callable), closure, lines[0])];
+        let terminal = Expr::LocalCall(function, vec![], vec![number(witness.argument)], None);
+        self.instructions = self.instructions.saturating_add(stmts.len() as u32 + 1);
+        self.stmts.extend(stmts);
+        self.stmts.push(Stmt::Expr {
+            expr: terminal,
+            line: lines[4],
         });
         self.finish()
     }

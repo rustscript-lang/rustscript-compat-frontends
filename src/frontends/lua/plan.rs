@@ -39,6 +39,8 @@ mod number_read;
 mod pack;
 #[path = "plan/pairs_sum.rs"]
 mod pairs_sum;
+#[path = "plan/recursive_sum.rs"]
+pub(super) mod recursive_sum;
 #[path = "plan/shared_upvalue_gc.rs"]
 pub(super) mod shared_upvalue_gc;
 #[path = "plan/table_field_callable.rs"]
@@ -2475,6 +2477,7 @@ pub(super) enum CallablePlan {
     TableLength(Box<table_length::Witness>),
     TableIteration(Box<table_iteration::Witness>),
     NextTableSum(Box<next_table_sum::Witness>),
+    RecursiveSum(Box<recursive_sum::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -2694,6 +2697,16 @@ pub(super) fn seal_source(
     // still reaches it unchanged.
     if let Some(witness) = next_table_sum::derive(&unit) {
         return next_table_sum::seal(&unit, catalog, profile, witness);
+    }
+    // A one-parameter local function that calls its own binding is refused by
+    // the ordinary planner at `Stmt::LocalFunction`, and `plan_call_expr`
+    // refuses the lexically bound callee. The producer prefix gate admits only
+    // a later call to a two-parameter local function, so it does not own this
+    // chunk and would leave it to that refusal. Dispatch the exact recursive
+    // sum before that gate. The check is exact, so every source the producer
+    // gate owns still reaches it unchanged.
+    if let Some(witness) = recursive_sum::derive(&unit) {
+        return recursive_sum::seal(&unit, catalog, profile, witness);
     }
     if producer::has_producer_shape(&unit) {
         return producer::seal(&unit, catalog, profile);
@@ -10539,6 +10552,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NextTableSum(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::RecursiveSum(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {

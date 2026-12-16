@@ -51,6 +51,9 @@ mod compiler_lua_dynamic_call_tests;
 #[path = "compiler/compiler_lua_next_table_sum_tests.rs"]
 mod compiler_lua_next_table_sum_tests;
 
+#[path = "compiler/compiler_lua_recursive_sum_tests.rs"]
+mod compiler_lua_recursive_sum_tests;
+
 #[path = "compiler/lua_import_analysis_spike.rs"]
 mod lua_import_analysis_spike;
 
