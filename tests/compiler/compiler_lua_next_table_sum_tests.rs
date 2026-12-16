@@ -249,3 +249,83 @@ fn strict_next_table_sum_keeps_the_single_entry_boundary() {
         assert_refused(source);
     }
 }
+
+/// A fixture path under the shared strict LuaJIT fixture directory.
+fn named_fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit")
+        .join(name)
+}
+
+/// Compile one parameterised fixture through the same strict file entry.
+fn compile_named_fixture(name: &str) -> vm::CompiledProgram {
+    vm::compile_source_file_with_options(named_fixture(name), strict_options())
+        .unwrap_or_else(|error| panic!("strict compile failed for {name}: {error}"))
+}
+
+/// The admitted five-statement shape: an empty private table, one literal
+/// numeric write, the literal accumulator seed, the `next` traversal and the
+/// terminal return. The bytes must match exactly, so a fixture cannot drift
+/// into a shape the witness would refuse.
+fn assert_admitted_shape(name: &str, key: &str, value: &str, initial: &str) {
+    let source = std::fs::read_to_string(named_fixture(name))
+        .unwrap_or_else(|error| panic!("read {name}: {error}"));
+    assert_eq!(
+        source,
+        format!(
+            "local t = {{}}\nt[{key}] = {value}\nlocal total = {initial}\n\
+             for k, v in next, t do\n    total = total + v\nend\nreturn total\n"
+        ),
+        "{name} left the admitted five-statement shape"
+    );
+}
+
+/// The parameterised witness still projects exactly the four compiler
+/// operations in first-use order and two emitted locals.
+fn assert_four_operation_projection(compiled: &vm::CompiledProgram) {
+    let names = compiled
+        .program
+        .imports
+        .iter()
+        .map(|import| import.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            "lua_internal::new_table",
+            "lua_internal::set_edge",
+            "lua_internal::read_number",
+            "lua_internal::return_scalar",
+        ]
+    );
+    assert_eq!(compiled.locals, 2, "the loop variables take no slot");
+}
+
+/// Key 0 is inside the admitted numeric schedule: the one traversal step
+/// reads the stored 5 and the zero seed leaves the sum at 5.
+#[test]
+fn strict_next_table_sum_halts_with_five_at_key_zero() {
+    assert_admitted_shape("strict-next-table-sum-key-zero.lua", "0", "5", "0");
+    let compiled = compile_named_fixture("strict-next-table-sum-key-zero.lua");
+    assert_four_operation_projection(&compiled);
+    let mut guest = bind(compiled);
+    assert_eq!(guest.run().expect("fixture run"), VmStatus::Halted);
+    assert_eq!(guest.stack(), &[Value::Float(5.0)]);
+}
+
+/// A non-zero seed proves the accumulator initialiser participates: key 3
+/// stores 7, the seed is 10, and the chunk halts with 17.
+#[test]
+fn strict_next_table_sum_halts_with_seventeen_from_initial_ten() {
+    assert_admitted_shape(
+        "strict-next-table-sum-key-three-initial-ten.lua",
+        "3",
+        "7",
+        "10",
+    );
+    let compiled = compile_named_fixture("strict-next-table-sum-key-three-initial-ten.lua");
+    assert_four_operation_projection(&compiled);
+    let mut guest = bind(compiled);
+    assert_eq!(guest.run().expect("fixture run"), VmStatus::Halted);
+    assert_eq!(guest.stack(), &[Value::Float(17.0)]);
+}
