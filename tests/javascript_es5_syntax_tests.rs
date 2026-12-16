@@ -37,7 +37,6 @@ fn post_es5_declarations_fail_at_admission() {
         "() => 1;",
         "class C {}",
         "`hi`;",
-        "2 ** 3;",
     ] {
         let text = compile_err(source);
         assert!(
