@@ -1720,6 +1720,16 @@ fn regexp_test_exec_ignore_extra_actuals() {
 }
 
 #[test]
+fn regexp_call_apply_extra_actuals() {
+    // The call/apply forwarding paths keep the first actual and ignore the
+    // rest, matching the direct method-call witness above.
+    shared(
+        r#"var r=/a/;var t=r.test;var f=r.exec;var c1=t.call(r,"a","b")===true;var c2=f.call(r,"a","b");var c2ok=c2!==null&&c2[0]==="a";var a1=t.apply(r,["a","b"])===true;var a2=f.apply(r,["a","b"]);var a2ok=a2!==null&&a2[0]==="a";c1&&c2ok&&a1&&a2ok;"#,
+        &[("call-apply-extra-actuals", true)],
+    );
+}
+
+#[test]
 fn regexp_test_cross_instance_borrow_matches_receiver_state() {
     // The test method is receiver-branded: a method copied from `/a/` uses
     // the borrowed `/a/g` receiver's own global state, then still rejects an
