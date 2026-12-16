@@ -10123,16 +10123,22 @@ const MAX_APPLY_ARGUMENTS: i64 = 65_535;
 
 /// Admitted `Function.prototype.apply` behind dispatch code 269.
 ///
-/// Two shapes succeed. A closed source-function target takes any dense array
-/// object as the second argument: `thisArg` is `args[0]` (any value, including
-/// null/undefined), the array's `length` elements are appended in order to the
-/// container the target's dispatch receives, and arguments past the array are
-/// ignored like the pinned engine does. Missing argument or a non-array second
-/// argument keeps the throw, matching upstream `TypeError: not an array`.
+/// Three shapes succeed for ordinary targets. A closed source-function target
+/// takes any dense array object as the second argument: `thisArg` is
+/// `args[0]` (any value, including null/undefined), the array's `length`
+/// elements are appended in order to the container the target's dispatch
+/// receives, and arguments past the array are ignored like the pinned engine
+/// does. A bound product uses that same expansion. Public RegExp `test` and
+/// `exec` (exact codes only) use it too: the borrowed receiver is `thisArg`,
+/// the dense array's elements are appended in order under the same 65535
+/// ceiling, and an ordinary or non-branded receiver stays the adapter's guest
+/// TypeError. Missing argument or a non-array second argument keeps the throw,
+/// matching upstream `TypeError: not an array`.
 /// The intrinsic path keeps the pre-existing shape: exactly two arguments, a
-/// null thisArg, a callable function receiver, and an empty array object,
-/// invoked with an empty argument container. Neither the boxed argument array
-/// nor the fresh empty Core array is rooted as a Core array.
+/// null thisArg, a callable function receiver that is not one of those
+/// forwarding targets, and an empty array object, invoked with an empty
+/// argument container. Neither the boxed argument array nor the fresh empty
+/// Core array is rooted as a Core array.
 fn append_function_apply(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -10160,6 +10166,7 @@ fn append_function_apply(
     let kind = e.integer()?;
     let target = e.integer()?;
     let source = e.boolean()?;
+    let forwards_regexp = e.boolean()?;
     let dense = e.boolean()?;
     let cursor = e.integer()?;
     let count = e.integer()?;
@@ -10265,11 +10272,13 @@ fn append_function_apply(
             l,
         ),
     ];
-    // A closed source-function target takes the dense array's elements in
-    // order, one per element, and ignores arguments past the array. The bound
-    // owns the whole expansion: an overlong vector returns the TypeError
-    // without running a single iteration or invoking the target. The limit is
-    // inclusive, so 65535 expands and 65536 refuses.
+    // A closed source-function target, a bound product, and the exact RegExp
+    // test/exec codes take the dense array's elements in order, one per
+    // element, and ignore arguments past the array. The bound owns the whole
+    // expansion: an overlong vector returns the TypeError without running a
+    // single iteration or invoking the target. The limit is inclusive, so
+    // 65535 expands and 65536 refuses. The RegExp adapters brand the borrowed
+    // receiver themselves; this arm does not special-case an ordinary object.
     let mut expand = vec![
         assign(cursor, int(0), l),
         S::While {
@@ -10305,13 +10314,17 @@ fn append_function_apply(
     // a null thisArg, and an empty dense array. Every ingredient is required:
     // `arg_length` defaults to zero for a non-array, so an `{length:0}` object
     // or a zero-length typed array would otherwise slip through and invoke the
-    // target with no arguments. Source targets belong to the forward arm
-    // above, and Function.prototype (256) is never callable.
+    // target with no arguments. Source targets, bound products, and the exact
+    // RegExp test/exec codes belong to the forward arm above, and
+    // Function.prototype (256) is never callable.
     array_args.push(branch(
         and(
             or(
                 var(source),
-                eq(var(target), int(super::intrinsics::FUNCTION_BIND_CODE)),
+                or(
+                    eq(var(target), int(super::intrinsics::FUNCTION_BIND_CODE)),
+                    var(forwards_regexp),
+                ),
             ),
             and(lt(int(1), var(count)), var(dense)),
         ),
@@ -10319,11 +10332,14 @@ fn append_function_apply(
         vec![branch(
             and(
                 and(
-                    not(var(source)),
-                    not(eq(
-                        var(target),
-                        int(super::intrinsics::FUNCTION_BIND_CODE),
-                    )),
+                    and(
+                        not(var(source)),
+                        not(eq(
+                            var(target),
+                            int(super::intrinsics::FUNCTION_BIND_CODE),
+                        )),
+                    ),
+                    not(var(forwards_regexp)),
                 ),
                 and(
                     not(eq(
@@ -10362,6 +10378,14 @@ fn append_function_apply(
             lt(
                 var(target),
                 int(super::intrinsics::SOURCE_FUNCTION_CODE_LIMIT),
+            ),
+            l,
+        ),
+        assign(
+            forwards_regexp,
+            or(
+                eq(var(target), int(super::intrinsics::REGEXP_TEST_CODE)),
+                eq(var(target), int(super::intrinsics::REGEXP_EXEC_CODE)),
             ),
             l,
         ),

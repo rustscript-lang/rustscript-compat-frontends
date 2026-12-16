@@ -1721,6 +1721,17 @@ fn regexp_test_cross_instance_borrow_matches_receiver_state() {
 }
 
 #[test]
+fn regexp_test_apply_cross_instance_borrow() {
+    // `Function.prototype.apply` uses the same borrowed-receiver contract as
+    // `.call`: the dense array is expanded in order, the global receiver's
+    // lastIndex advances, and an ordinary object stays a guest TypeError.
+    shared(
+        r#"var a=/a/;var b=/a/g;var t=a.test;var r1=false;var r2=false;var obj=false;try{r1=t.apply(b,["a"])===true;}catch(e1){}try{r2=t.apply(b,["a"])===false;}catch(e2){}try{t.apply({},["a"]);}catch(e3){obj=e3.name==="TypeError";}r1&&r2&&obj;"#,
+        &[("test-apply-cross-instance-borrow", true)],
+    );
+}
+
+#[test]
 fn fixed_micro_regexp_exec_difference_cross_instance_borrow() {
     // The reference accepts a borrowed exec across `/a/` and `/a/g`; the
     // receiver-branded adapter now accepts it too and returns no TypeError.
