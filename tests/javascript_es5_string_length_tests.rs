@@ -5445,6 +5445,65 @@ fn micro_string_split_replace_trim_coexist_gc() {
 }
 
 #[test]
+fn micro_string_split_regexp_positions_basic() {
+    // Oracle rows: rx-split-ordinary (banana, four pieces).
+    guest_flag(r#"var a="banana".split(/a/);(a.length===4&&a[0]==="b"&&a[1]==="n"&&a[2]==="n"&&a[3]==="");"#);
+}
+
+#[test]
+fn micro_string_split_regexp_positions_edges_aabaa() {
+    // Oracle row: rx-split-leading-trailing-consecutive (aabaa, five pieces).
+    guest_flag(r#"var b="aabaa".split(/a/);(b.length===5&&b[0]===""&&b[1]===""&&b[2]==="b"&&b[3]===""&&b[4]==="");"#);
+}
+
+#[test]
+fn micro_string_split_regexp_positions_edges_short_empties() {
+    // Oracle row: rx-split-empty-string-as-limit (a, aa; all-empty pieces).
+    guest_flag(r#"var c="a".split(/a/);var d="aa".split(/a/);(c.length===2&&c[0]===""&&c[1]===""&&d.length===3&&d[0]===""&&d[1]===""&&d[2]==="");"#);
+}
+
+#[test]
+fn micro_string_split_regexp_positions_edges_short_boundary() {
+    // Oracle rows: rx-split-interior-only, rx-split-starts-with-hit (ba, ab).
+    guest_flag(r#"var e="ba".split(/a/);var f="ab".split(/a/);(e.length===2&&e[0]==="b"&&e[1]===""&&f.length===2&&f[0]===""&&f[1]==="b");"#);
+}
+
+#[test]
+fn micro_string_split_regexp_positions_edges_short_interior() {
+    // Oracle row: rx-split-interior-only (xabax).
+    guest_flag(r#"var g="xabax".split(/a/);(g.length===3&&g[0]==="x"&&g[1]==="b"&&g[2]==="x");"#);
+}
+
+#[test]
+fn micro_string_split_regexp_lastindex_state() {
+    guest_flag(r#"var r=/a/;r.lastIndex=9;var a="a".split(r,0);var li=r.lastIndex;var g=/a/g;g.lastIndex=9;var b="b".split(g,0);var lg=g.lastIndex;(a.length===0&&li===9&&b.length===0&&lg===9);"#);
+}
+
+#[test]
+fn micro_string_split_regexp_limits() {
+    // Oracle rows: rx-split-limit-0-1-2 (limit 0 keeps the empty result;
+    // limit 1 truncates after the first match). lastIndex follows the
+    // last accepted match end (2 and 4).
+    guest_flag(r#"var r=/a/;var a="banana".split(r,0);var b="banana".split(r,1);var bl=r.lastIndex;var c="banana".split(r,2);var cl=r.lastIndex;(a.length===0&&b.length===1&&b[0]==="b"&&bl===2&&c.length===2&&c[0]==="b"&&c[1]==="n"&&cl===4);"#);
+}
+
+#[test]
+fn micro_string_split_regexp_no_match_and_empty() {
+    // Oracle rows: rx-split-no-match, rx-split-single-char-no-match,
+    // rx-split-empty-string, and the empty pieces from
+    // rx-split-leading-trailing-consecutive (MicroQuickJS 6d4d7eb6).
+    guest_flag(r#"var r=/a/;var a="xyz".split(r);var b="Z".split(r);var c="".split(r);(a.length===1&&a[0]==="xyz"&&b.length===1&&b[0]==="Z"&&c.length===1&&c[0]===""&&r.lastIndex===0);"#);
+}
+
+#[test]
+fn micro_string_split_regexp_result_shape() {
+    // Oracle rows: rx-result-shape, rx-result-shape-global. A real tagged
+    // Array with own numeric string elements only: no own `index`/`input`
+    // rows (split pushes substrings, unlike the exec/match match array).
+    guest_flag(r#"var r=/a/;var a="a".split(r);var ok=Array.isArray(a)&&a.length===2&&a[0]===""&&a[1]===""&&typeof a[0]==="string"&&!("index" in a)&&!("input" in a)&&r.lastIndex===1;ok;"#);
+}
+
+#[test]
 fn micro_type_error_typeof_function() {
     guest_flag(r#"typeof TypeError==="function";"#);
 }
@@ -9018,4 +9077,39 @@ var ok = e.message === "boom" && !e.hasOwnProperty("message") && Object.keys(e).
 ok = ok && p.name === "Error" && p.hasOwnProperty("name") && e.name === "Error";
 ok && caught && typeof d.get === "function" && d.set === undefined && !d.enumerable && d.configurable;"#,
     );
+}
+
+#[test]
+fn micro_string_split_regexp_preset_overwrite() {
+    guest_flag(r#"var r=/a/;r.lastIndex=9;var a="banana".split(r);var li=r.lastIndex;(a.length===4&&a[0]==="b"&&a[1]==="n"&&a[2]==="n"&&a[3]===""&&li===6);"#);
+}
+
+#[test]
+fn micro_string_split_regexp_global_hit_and_preset() {
+    guest_flag(r#"var r=/a/g;r.lastIndex=9;var a="banana".split(r,1);var li=r.lastIndex;(a.length===1&&a[0]==="b"&&li===2);"#);
+}
+
+#[test]
+fn micro_string_split_regexp_preset_miss_clears() {
+    guest_flag(r#"var r=/a/;r.lastIndex=9;var a="xabax".split(r);var li=r.lastIndex;(a.length===3&&a[0]==="x"&&a[1]==="b"&&a[2]==="x"&&li===0);"#);
+}
+
+#[test]
+fn micro_string_split_regexp_brand_beats_tostring() {
+    guest_flag(r#"var r=/a/;r.toString=function(){throw 7;};var a="a".split(r);(a.length===2&&a[0]===""&&a[1]===""&&r.lastIndex===1);"#);
+}
+
+#[test]
+fn micro_string_split_regexp_public_rows_ignored_and_limit_error_keeps_preset() {
+    guest_flag(r#"var r=/a/;r.exec=function(){return ["zzz"];};r.test=function(){return false;};var a="a".split(r);var ok=a.length===2&&a[0]===""&&a[1]===""&&r.lastIndex===1;var q=/a/;q.lastIndex=9;var caught="none";try{"banana".split(q,{valueOf:function(){throw new TypeError("boom");}});}catch(e){caught=e.name;}ok&&caught==="TypeError"&&q.lastIndex===9;"#);
+}
+
+#[test]
+fn micro_string_split_regexp_non_branded_separators() {
+    guest_flag(r#"var o={toString:function(){return "b";}};var a="banana".split(o);var b="banana".split(["a"]);(a.length===2&&a[0]===""&&a[1]==="anana"&&b.length===4&&b[0]==="b"&&b[1]==="n"&&b[2]==="n"&&b[3]==="");"#);
+}
+
+#[test]
+fn micro_string_split_regexp_astral() {
+    guest_flag(r#"var r=/a/;var s="\u{1F600}a";var a=s.split(r);(a.length===2&&a[0]==="\u{1F600}"&&a[1]===""&&r.lastIndex===3);"#);
 }

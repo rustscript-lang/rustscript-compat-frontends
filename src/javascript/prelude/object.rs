@@ -7359,13 +7359,25 @@ fn append_string_char_code_at(
     let split_piece = e.boxed()?;
     let split_put = e.temp(T::Null, E::Null)?;
     let split_alloc = e.temp(value::allocation_schema(), value::allocation(int(0), int(0), int(0)))?;
+    // RegExp separator arm (`/a/` and `/a/g`, admitted by the private brand
+    // below). `split_rx_on` is the admission flag, `split_step` is the
+    // consumed match length shared with the string arm, `split_rx_kernel`
+    // binds the private kernel result once per call, `split_rx_last` is the
+    // oracle-derived lastIndex value written after the fill, and
+    // `split_rx_fail` records a kernel status 2..4 that must become the
+    // managed TypeError instead of a successful completion.
+    let split_rx_on = e.integer()?;
+    let split_step = e.integer()?;
+    let split_rx_kernel = e.lower.slot(span)?;
+    let split_rx_last = e.integer()?;
+    let split_rx_fail = e.integer()?;
     let split_find = vec![
         assign(split_scan, var(split_start), l),
         assign(split_found, int(0), l),
         S::While {
             condition: and(
                 eq(var(split_found), int(0)),
-                not(lt(var(split_length), add(var(split_scan), var(split_needle_len)))),
+                not(lt(var(split_length), add(var(split_scan), var(split_step)))),
             ),
             body: vec![
                 assign(split_compare, int(0), l),
@@ -7389,15 +7401,106 @@ fn append_string_char_code_at(
         },
         assign(split_end, choose(eq(var(split_found), int(1)), var(split_scan), var(split_length)), l),
     ];
+    // The RegExp separator's find step. It reports the identical contract as
+    // `split_find` (scan/found/end plus the consumed `split_step`), so the
+    // count and fill loops below stay unchanged. The private kernel receives
+    // the receiver units and the current scan start; the start/end snapshot
+    // reuses the dead `match_from` / `match_to` Number temporaries and the
+    // `match_end` Int temporary (this arm and the `match` arm never execute
+    // in the same call). A `scan >= length` start skips the kernel: a miss at
+    // or beyond the end is the same `found = 0` / `end = length` result and
+    // the kernel would only repeat its full subject validation.
+    let split_rx_find = vec![
+        assign(split_scan, var(split_start), l),
+        assign(split_found, int(0), l),
+        branch(
+            lt(var(split_scan), var(split_length)),
+            vec![
+                S::Let {
+                    index: split_rx_kernel,
+                    declared_schema: None,
+                    expr: call(
+                        h.regexp_matcher,
+                        vec![
+                            var(src_units),
+                            var(split_scan),
+                            int(super::super::regexp_lowering::TRANSITION_LIMIT),
+                            int(super::super::regexp_lowering::SCRATCH_LIMIT),
+                        ],
+                    ),
+                    line: l,
+                },
+                branch(
+                    or(
+                        eq(
+                            num(field(var(split_rx_kernel), "status")),
+                            num(int(0)),
+                        ),
+                        eq(
+                            num(field(var(split_rx_kernel), "status")),
+                            num(int(1)),
+                        ),
+                    ),
+                    vec![branch(
+                        eq(
+                            num(field(var(split_rx_kernel), "status")),
+                            num(int(1)),
+                        ),
+                        vec![
+                            assign(match_from, num(field(var(split_rx_kernel), "start")), l),
+                            assign(match_to, num(field(var(split_rx_kernel), "end")), l),
+                            assign(split_scan, call(decode, vec![var(match_from)]), l),
+                            assign(match_end, call(decode, vec![var(match_to)]), l),
+                            assign(split_step, sub(var(match_end), var(split_scan)), l),
+                            assert_stmt(lt(int(0), var(split_step)), l),
+                            assign(split_found, int(1), l),
+                        ],
+                        vec![],
+                        l,
+                    )],
+                    vec![assign(split_rx_fail, int(1), l), assign(split_active, int(0), l)],
+                    l,
+                ),
+            ],
+            vec![],
+            l,
+        ),
+        assign(split_end, choose(eq(var(split_found), int(1)), var(split_scan), var(split_length)), l),
+    ];
+    let split_find_any = vec![branch(
+        eq(var(split_rx_on), int(1)),
+        split_rx_find,
+        split_find,
+        l,
+    )];
     let split_separator_ready = vec![
         S::Let { index: split_separator, declared_schema: Some(value::schema()), expr: var(primitive), line: l },
         root_entry(6, var(split_separator)),
         S::Let { index: src_units, declared_schema: Some(array.clone()), expr: call(to_units, vec![var(c), var(text)]), line: l },
         S::Let { index: split_length, declared_schema: Some(T::Int), expr: array_len(src_units), line: l },
-        branch(tag_is(var(split_separator), value::UNDEFINED),
-            vec![S::Let { index: split_needle, declared_schema: Some(array.clone()), expr: call(B::ArrayNew.call_index(), Vec::new()), line: l }],
-            vec![S::Let { index: split_needle, declared_schema: Some(array.clone()), expr: call(to_units, vec![var(c), var(split_separator)]), line: l }], l),
-        S::Let { index: split_needle_len, declared_schema: Some(T::Int), expr: array_len(split_needle), line: l },
+        assign(split_rx_fail, int(0), l),
+        branch(
+            eq(var(split_rx_on), int(1)),
+            vec![
+                // The admitted RegExp separator is matched by the private
+                // kernel, never by a unit scan: `split_needle` is a
+                // non-owning alias of the receiver units that `split_find`
+                // cannot reach on this arm, and `split_needle_len = 1` keeps
+                // the string-only empty-separator arms inert. `split_step`
+                // is reset here and replaced by `end - start` per hit.
+                S::Let { index: split_needle, declared_schema: Some(array.clone()), expr: var(src_units), line: l },
+                S::Let { index: split_needle_len, declared_schema: Some(T::Int), expr: int(1), line: l },
+                assign(split_step, int(1), l),
+            ],
+            vec![
+                branch(tag_is(var(split_separator), value::UNDEFINED),
+                    vec![S::Let { index: split_needle, declared_schema: Some(array.clone()), expr: call(B::ArrayNew.call_index(), Vec::new()), line: l }],
+                    vec![S::Let { index: split_needle, declared_schema: Some(array.clone()), expr: call(to_units, vec![var(c), var(split_separator)]), line: l }], l),
+                S::Let { index: split_needle_len, declared_schema: Some(T::Int), expr: array_len(split_needle), line: l },
+                assign(split_step, var(split_needle_len), l),
+            ],
+            l,
+        ),
     ];
     let split_is_undefined = tag_is(var(split_separator), value::UNDEFINED);
     let mut split_count_search = vec![
@@ -7407,11 +7510,11 @@ fn append_string_char_code_at(
         S::While {
             condition: and(lt(num(var(split_count)), var(split_limit)), eq(var(split_active), int(1))),
             body: {
-                let mut scan = split_find.clone();
+                let mut scan = split_find_any.clone();
                 scan.extend([
                     assign(split_count, add(var(split_count), int(1)), l),
                     branch(eq(var(split_found), int(1)),
-                        vec![assign(split_start, add(var(split_scan), var(split_needle_len)), l)],
+                        vec![assign(split_start, add(var(split_scan), var(split_step)), l)],
                         vec![assign(split_active, int(0), l)], l),
                 ]);
                 scan
@@ -7429,6 +7532,18 @@ fn append_string_char_code_at(
                 vec![assign(split_count, choose(lt(num(var(split_length)), var(split_limit)), var(split_length), call(decode, vec![var(split_limit)])), l)],
                 std::mem::take(&mut split_count_search), l)], l)], l));
     split_count_steps.extend([
+        // Oracle-derived lastIndex value from the count pass: a limit
+        // truncation leaves `active == 1` and the last accepted match end;
+        // otherwise the scan stopped at `q >= s`, which is the receiver
+        // length when the last match ended there, and zero after a failed
+        // scan that ran beyond the last match. Written only on the branded
+        // arm and only after the fill; `limit == 0` has no match attempt
+        // and keeps the preset.
+        assign(split_rx_last, choose(
+            eq(var(split_active), int(1)),
+            var(split_start),
+            choose(eq(var(split_start), var(split_length)), var(split_length), int(0)),
+        ), l),
         // The UTF-16 bridge bounds the receiver; this also bounds all result
         // elements. A capacity refusal remains an internal fatal assertion.
         assert_stmt(not(lt(int(65_536), var(split_count))), l),
@@ -7467,7 +7582,7 @@ fn append_string_char_code_at(
         vec![assign(split_end, var(split_length), l), assign(split_found, int(0), l)],
         vec![branch(eq(var(split_needle_len), int(0)),
             vec![assign(split_end, add(var(split_start), int(1)), l), assign(split_found, int(1), l)],
-            split_find, l)], l)];
+            split_find_any.clone(), l)], l)];
     split_fill.extend([
         assign(split_copy, var(split_start), l),
         S::Let { index: case_out, declared_schema: Some(array.clone()), expr: call(B::ArrayNew.call_index(), Vec::new()), line: l },
@@ -7486,23 +7601,107 @@ fn append_string_char_code_at(
             var(c), var(split_base), var(split_kept), var(split_piece),
             field(var(answer), "ref_slot"), field(var(answer), "generation"),
         ]), l),
-        assign(split_start, choose(eq(var(split_needle_len), int(0)), var(split_end), add(var(split_end), var(split_needle_len))), l),
+        assign(split_start, choose(eq(var(split_needle_len), int(0)), var(split_end), add(var(split_end), var(split_step))), l),
         assign(split_kept, add(var(split_kept), int(1)), l),
     ]);
     split_count_steps.extend([
         S::While { condition: lt(var(split_kept), var(split_count)), body: split_fill, line: l },
-        assign(out, value::result_ok(value::completion_return(var(answer)), sp), l),
-    ]);
-    let split_separator_steps = vec![
-        assign(raw, choose(lt(array_len(args), int(1)), value::undefined(), call(B::Get.call_index(), vec![E::Borrow(Box::new(var(args))), int(0)])), l),
-        root_entry(1, var(raw)),
-        branch(tag_is(var(raw), value::UNDEFINED),
-            vec![assign(primitive, value::undefined(), l)].into_iter().chain(split_count_steps.clone()).collect(),
+        // F1: the count-stage failure flag is not enough. A kernel status
+        // 2..4 in the fill stage must terminate through the module's own
+        // managed TypeError (`search_fail`, entry 5) before the lastIndex
+        // write and before `out = result_ok`, so a failed fill can never
+        // deliver a partial Array or overwrite the separator's state cell.
+        branch(
+            eq(var(split_rx_fail), int(0)),
             vec![
-                assign(conversion, call(h.key_string, vec![var(c), var(raw), var(frame)]), l),
-                match_result(conversion, split_count_steps, fail.clone()),
-            ], l),
-    ];
+                // The branded separator's lastIndex is written once after
+                // every allocation. The base is re-derived from the entry-6
+                // root at the write moment (the bridge and kernel may have
+                // moved the heap); no allocation stands between that
+                // derivation and the scalar cell write. `limit == 0` had no
+                // match attempt and keeps its preset, as MicroQuickJS does.
+                branch(
+                    and(
+                        eq(var(split_rx_on), int(1)),
+                        not(eq(var(split_limit), E::Float(0.0))),
+                    ),
+                    vec![
+                        assign(split_base, e.base(var(split_separator)), l),
+                        e.write(
+                            add(var(split_base), int(layout::REGEXP_LASTINDEX_OFFSET)),
+                            var(split_rx_last),
+                        )?,
+                    ],
+                    vec![],
+                    l,
+                ),
+                assign(out, value::result_ok(value::completion_return(var(answer)), sp), l),
+            ],
+            search_fail.clone(),
+            l,
+        ),
+    ]);
+    let split_separator_steps = {
+        // Brand gate before any separator ToString. The admitted separator
+        // must be OBJECT-tagged, carry the private `KIND_REGEXP` (9) header,
+        // and have the allocator-written marker cell exactly 0 or 1. The
+        // check reads only the node header (cell 0 and cell 6), never an own
+        // row or the prototype, so Arrays, typed-array views, ArrayBuffers
+        // and ordinary objects keep their existing ToString path and cannot
+        // reach the kernel arm. The RegExp handle stays rooted in entry 6
+        // through the whole pipeline; `lastIndex` is never read here.
+        let brand = vec![
+            assign(split_rx_on, int(0), l),
+            branch(
+                tag_is(var(raw), value::OBJECT),
+                vec![
+                    assign(split_base, e.base(var(raw)), l),
+                    branch(
+                        eq(e.decoded(var(split_base)), int(layout::KIND_REGEXP)),
+                        vec![branch(
+                            or(
+                                eq(
+                                    e.read(add(var(split_base), int(layout::REGEXP_GLOBAL_OFFSET))),
+                                    E::Float(0.0),
+                                ),
+                                eq(
+                                    e.read(add(var(split_base), int(layout::REGEXP_GLOBAL_OFFSET))),
+                                    E::Float(1.0),
+                                ),
+                            ),
+                            vec![assign(split_rx_on, int(1), l)],
+                            vec![],
+                            l,
+                        )],
+                        vec![],
+                        l,
+                    ),
+                ],
+                vec![],
+                l,
+            ),
+        ];
+        let mut steps = vec![
+            assign(raw, choose(lt(array_len(args), int(1)), value::undefined(), call(B::Get.call_index(), vec![E::Borrow(Box::new(var(args))), int(0)])), l),
+            root_entry(1, var(raw)),
+        ];
+        steps.extend(brand);
+        steps.push(branch(
+            eq(var(split_rx_on), int(1)),
+            // The admitted RegExp separator is passed to the existing
+            // count/fill pipeline without any ToString: `primitive` is
+            // the branded handle itself and no own row is consulted.
+            vec![assign(primitive, var(raw), l)].into_iter().chain(split_count_steps.clone()).collect(),
+            vec![branch(tag_is(var(raw), value::UNDEFINED),
+                vec![assign(primitive, value::undefined(), l)].into_iter().chain(split_count_steps.clone()).collect(),
+                vec![
+                    assign(conversion, call(h.key_string, vec![var(c), var(raw), var(frame)]), l),
+                    match_result(conversion, split_count_steps, fail.clone()),
+                ], l)],
+            l,
+        ));
+        steps
+    };
     let split_limit_ok = vec![
         root_entry(1, var(primitive)),
         assign(split_limit, position_value.clone(), l),
