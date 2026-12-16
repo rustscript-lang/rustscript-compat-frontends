@@ -16,6 +16,9 @@
 //! - `parenthesized-call-single-result.lua`: a zero-parameter callee returns
 //!   two literals and its parenthesized call binds one value plus nil, so the
 //!   chunk returns 11 even though the callee produced 11 and 22;
+//! - `tail-collect-two-values.lua`: a zero-parameter `tail` returns `pair()`
+//!   in tail position, which forwards both of `pair`'s values, so a two-name
+//!   assignment binds 11 and 22 and the chunk returns 11 + 22 = 33;
 //! - `missing-argument-nil.lua`: a two-parameter probe whose body branches on
 //!   nil — still refused, because its body is not the sealed `return second`
 //!   shape;
@@ -23,7 +26,7 @@
 //!   call to one value — still refused, because its multi-statement body
 //!   (`if second == nil then ...`) is outside the sealed grammar.
 //!
-//! The admitted grammars are documented in `plan/dynamic_call.rs`: three narrow
+//! The admitted grammars are documented in `plan/dynamic_call.rs`: four narrow
 //! `local function`/call/terminal shapes. Shapes outside those grammars keep
 //! the original strict refusal at plan phase, reported over the whole
 //! declaration as `UnsupportedStatement { shape: "local function" }`. The file
@@ -188,4 +191,16 @@ fn strict_parenthesized_call_binds_one_value_and_nil() {
 #[test]
 fn strict_parenthesized_call_is_refused_at_plan() {
     assert_plan_refusal("parenthesized-call-one-value.lua", PARENTHESIZED_PAIR);
+}
+
+/// `local function tail() return pair() end` forwards every result of `pair()`
+/// because the call sits in tail position, so `local first, second = tail()`
+/// binds 11 and 22 and the chunk returns 11 + 22 = 33.
+#[test]
+fn strict_tail_call_forwards_both_results() {
+    let stack = run_fixture("tail-collect-two-values.lua");
+    assert_eq!(stack, vec![Value::Float(33.0)]);
+    eprintln!(
+        "DYNAMIC_CALL fixture=tail-collect-two-values.lua status=Halted first=11 second=22 sum=33"
+    );
 }

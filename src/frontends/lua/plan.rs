@@ -2494,6 +2494,7 @@ pub(super) enum CallablePlan {
     DynamicCall(Box<dynamic_call::Witness>),
     DynamicCallMissingArgument(Box<dynamic_call::MissingArgument>),
     DynamicCallParenthesized(Box<dynamic_call::ParenthesizedSingleValue>),
+    DynamicCallTailCollect(Box<dynamic_call::TailCollect>),
 }
 
 #[derive(Debug)]
@@ -2667,6 +2668,14 @@ pub(super) fn seal_source(
     // statement they do not own.
     if dynamic_call::has_parenthesized_shape(&unit, profile) {
         return dynamic_call::seal_parenthesized(&unit, catalog, profile);
+    }
+    // The tail-forwarding shape is disjoint from the same leading gates: two
+    // zero-parameter local functions, one captured local call in a tail
+    // position and a two-name local assignment. It is checked here, before the
+    // generic producer/collect gates, for the same reason as the parenthesized
+    // shape.
+    if dynamic_call::has_tail_collect_shape(&unit, profile) {
+        return dynamic_call::seal_tail_collect(&unit, catalog, profile);
     }
     if producer::has_producer_shape(&unit) {
         return producer::seal(&unit, catalog, profile);
@@ -10562,6 +10571,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::DynamicCallParenthesized(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::DynamicCallTailCollect(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::UserdataFinalizer(plan, _, install)) => {

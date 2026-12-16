@@ -95,6 +95,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::DynamicCallParenthesized(plan)) => {
             emitter.emit_dynamic_call_parenthesized(plan)
         }
+        Some(CallablePlan::DynamicCallTailCollect(plan)) => {
+            emitter.emit_dynamic_call_tail_collect(plan)
+        }
         Some(CallablePlan::FloatProducer(plan)) => emitter.emit_producer(plan),
         Some(CallablePlan::UserdataBool(plan, finish)) => {
             emitter.emit_userdata_callable(plan, UserdataExit::Bool(*finish))
@@ -1096,6 +1099,122 @@ impl<'a> Emitter<'a> {
         });
         // One static plan entry per emitted statement; the callee body is a
         // packed array construction, not a statement.
+        self.instructions += root.len() as u32;
+        self.stmts.extend(root);
+        self.finish()
+    }
+
+    /// The tail-forwarding variant: `tail` returns `pair()` in tail position,
+    /// which forwards every result of `pair`. The packed array is the
+    /// frontend's representation of a Lua multi-value result, so `pair`'s body
+    /// builds the same two-element array the parenthesized shape uses; `tail`'s
+    /// body calls the captured `pair` slot and returns that array unchanged, so
+    /// the two values cross the second frame without being re-packed, and the
+    /// call site reads index 0 for `first` and index 1 for `second`.
+    fn emit_dynamic_call_tail_collect(
+        mut self,
+        witness: &super::plan::dynamic_call::TailCollect,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))
+        };
+        // Root slots first, then the tail frame's capture slot, so the
+        // allocated count matches the sealed budget exactly.
+        let observed = local("$observed")?;
+        let pair = local("$pair")?;
+        let tail = local("$tail")?;
+        let packed = local("$pair_result")?;
+        let first = local("$first")?;
+        let second = local("$second")?;
+        let pair_capture = local("$pair_capture")?;
+        let [
+            table_line,
+            pair_line,
+            tail_line,
+            call_line,
+            kept_line,
+            return_line,
+        ] = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?
+            .try_into()
+            .expect("six sealed spans");
+        let table = TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let array = TypeSchema::Array(Box::new(TypeSchema::Float));
+        // Both callees produce the packed two-element array: `pair` builds it,
+        // and `tail` forwards it unchanged from its own frame.
+        let callable = TypeSchema::Callable {
+            params: vec![],
+            result: Box::new(array.clone()),
+        };
+        let v = Expr::Var;
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let pair_body = Expr::Block {
+            stmts: vec![],
+            expr: Box::new(pack_array(vec![
+                Expr::Float(f64::from_bits(witness.values[0])),
+                Expr::Float(f64::from_bits(witness.values[1])),
+            ])),
+        };
+        let tail_body = Expr::Block {
+            stmts: vec![],
+            expr: Box::new(Expr::LocalCall(pair_capture, vec![], vec![], None)),
+        };
+        let mut root = vec![
+            bind(observed, Some(table), host(0, vec![])?, table_line),
+            bind(
+                pair,
+                Some(callable.clone()),
+                Expr::Closure(vm::compiler::ir::ClosureExpr {
+                    param_slots: vec![],
+                    capture_copies: vec![],
+                    body: Box::new(pair_body),
+                }),
+                pair_line,
+            ),
+            bind(
+                tail,
+                Some(callable),
+                Expr::Closure(vm::compiler::ir::ClosureExpr {
+                    param_slots: vec![],
+                    // `tail` reads `pair` from its own frame, exactly the
+                    // lexical upvalue the source declares.
+                    capture_copies: vec![(pair, pair_capture)],
+                    body: Box::new(tail_body),
+                }),
+                tail_line,
+            ),
+            bind(
+                packed,
+                Some(array),
+                Expr::LocalCall(tail, vec![], vec![], None),
+                call_line,
+            ),
+            // The unparenthesized call expands to every result, so both
+            // indices of the packed array bind destinations.
+            bind(
+                first,
+                Some(TypeSchema::Float),
+                builtin(BuiltinFunction::Get, vec![v(packed), Expr::Int(0)]),
+                call_line,
+            ),
+            bind(
+                second,
+                Some(TypeSchema::Float),
+                builtin(BuiltinFunction::Get, vec![v(packed), Expr::Int(1)]),
+                kept_line,
+            ),
+        ];
+        root.push(Stmt::Expr {
+            expr: Expr::Add(Box::new(v(first)), Box::new(v(second))),
+            line: return_line,
+        });
+        // One static plan entry per emitted statement; both callee bodies are
+        // expressions, not statements.
         self.instructions += root.len() as u32;
         self.stmts.extend(root);
         self.finish()

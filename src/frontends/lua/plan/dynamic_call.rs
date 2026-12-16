@@ -1,4 +1,4 @@
-//! Two admitted dynamic calls through the same strict entry.
+//! The admitted dynamic call shapes through the same strict entry.
 //!
 //! The extra-argument shape, in this order and with no other top-level
 //! statement, is:
@@ -80,6 +80,34 @@
 //! present at index 1 of the packed array, so the seal never fakes a
 //! single-value callee. `observed` is unused, as in the missing-argument
 //! shape.
+//!
+//! The tail-forwarding shape, in this order and with no other top-level
+//! statement, is:
+//!
+//! ```lua
+//! local observed = {}
+//! local function pair()
+//!   return <literal>, <literal>
+//! end
+//! local function tail()
+//!   return pair()
+//! end
+//! local first, second = tail()
+//! return first + second
+//! ```
+//!
+//! `pair` has no parameters and its body is exactly a two-value `return` of
+//! finite decimal literals. `tail` has no parameters and its body is exactly a
+//! tail-position zero-argument call of `pair`. Lua forwards every result of a
+//! call in tail position, so `tail()` yields both of `pair`'s values and the
+//! two-name assignment binds both of them. The frontend's representation of a
+//! multi-value result is the same packed array the parenthesized shape uses:
+//! `pair` builds the two-element `ArrayNew`/`ArrayPush` chain and `tail`'s
+//! body is one local call of the captured `pair` slot, so the array crosses
+//! the second frame unchanged and the call site reads index 0 for `first` and
+//! index 1 for `second`. No unpacking instruction is invented, and the
+//! terminal adds the two destinations, so 11 + 22 = 33 proves both values
+//! arrived. `observed` is unused, as in the other shapes.
 
 use super::*;
 use ast::{Args, AssignTarget, BinOp, BinStep, Expr, Stmt, Suffix};
@@ -134,6 +162,22 @@ pub(in super::super) struct ParenthesizedSingleValue {
     /// `[first result, second result]` as bits.
     pub(in super::super) values: [u64; 2],
     roles: [BindingId; 4],
+    budget: Budget,
+}
+
+/// The tail-forwarding variant: a zero-parameter `pair` returns two literals,
+/// a zero-parameter `tail` returns `pair()` in tail position, which forwards
+/// both values through the second frame, and the two-name assignment at the
+/// call site binds both destinations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in super::super) struct TailCollect {
+    /// In source order: table initializer, `pair` declaration, `tail`
+    /// declaration, the `tail()` call expression, the two-name local
+    /// initializer, chunk return.
+    pub(in super::super) lines: [ast::Span; 6],
+    /// `[first result, second result]` as bits.
+    pub(in super::super) values: [u64; 2],
+    roles: [BindingId; 5],
     budget: Budget,
 }
 
@@ -754,12 +798,199 @@ fn derive_parenthesized(unit: &Unit<'_>, profile: &Profile) -> Option<Parenthesi
     })
 }
 
+/// The tail-forwarding grammar. `pair` has no parameters and returns exactly
+/// two finite decimal literals; `tail` has no parameters and its body is
+/// exactly a zero-argument tail-position call of `pair`; the local statement
+/// declares exactly two bindings initialized by a zero-argument call of
+/// `tail`; the chunk returns the sum of the two bindings.
+fn derive_tail_collect(unit: &Unit<'_>, profile: &Profile) -> Option<TailCollect> {
+    let [observed_stmt, pair_stmt, tail_stmt, kept_stmt, ret_stmt] =
+        unit.chunk().body.stmts.as_slice()
+    else {
+        return None;
+    };
+
+    // `local observed = {}`.
+    let (observed, observed_name, table) = local_table(unit, observed_stmt)?;
+    let Expr::Table { fields, .. } = table else {
+        return None;
+    };
+    if !fields.is_empty() {
+        return None;
+    }
+
+    // `local function pair() return <literal>, <literal> end`.
+    let (pair, pair_name, pair_body) = local_function(unit, pair_stmt)?;
+    if !pair_body.params.is_empty() || pair_body.vararg || pair_body.self_param {
+        return None;
+    }
+    let [
+        Stmt::Return {
+            values: pair_values,
+            ..
+        },
+    ] = pair_body.body.stmts.as_slice()
+    else {
+        return None;
+    };
+    let [pair_first, pair_second] = pair_values.exprs.as_slice() else {
+        return None;
+    };
+    let first_value = number_read::decimal_key(pair_first)?;
+    let second_value = number_read::decimal_key(pair_second)?;
+
+    // `local function tail() return pair() end`: exactly a zero-argument
+    // tail-position call of the sibling function.
+    let (tail, tail_name, tail_body) = local_function(unit, tail_stmt)?;
+    if !tail_body.params.is_empty() || tail_body.vararg || tail_body.self_param {
+        return None;
+    }
+    let [
+        Stmt::Return {
+            values: tail_values,
+            ..
+        },
+    ] = tail_body.body.stmts.as_slice()
+    else {
+        return None;
+    };
+    let [tail_value] = tail_values.exprs.as_slice() else {
+        return None;
+    };
+    let (pair_use, pair_arguments) = direct_call(tail_value)?;
+    if !pair_arguments.is_empty() {
+        return None;
+    }
+
+    // `local first, second = tail()`: one plain zero-argument call.
+    let (first, first_name, second, second_name, keep_value) = two_local(unit, kept_stmt)?;
+    let (tail_use, arguments) = direct_call(keep_value)?;
+    if !arguments.is_empty() {
+        return None;
+    }
+
+    // `return first + second`: both destinations feed the terminal.
+    let Stmt::Return {
+        values: ret_values, ..
+    } = ret_stmt
+    else {
+        return None;
+    };
+    let [ret_value] = ret_values.exprs.as_slice() else {
+        return None;
+    };
+    let Expr::BinaryChain { base, steps, .. } = ret_value else {
+        return None;
+    };
+    let [
+        BinStep {
+            op: BinOp::Add,
+            expr: second_read,
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    let Expr::Name {
+        span: first_use, ..
+    } = base.as_ref()
+    else {
+        return None;
+    };
+    let Expr::Name {
+        span: second_use, ..
+    } = second_read
+    else {
+        return None;
+    };
+
+    // Every declared name is a plain non-builtin spelling.
+    for name in [observed_name, pair_name, tail_name, first_name, second_name] {
+        let spelling = std::str::from_utf8(&name.bytes).ok()?;
+        if profile.is_builtin_spelling(spelling) {
+            return None;
+        }
+    }
+
+    // Binding inventory and resolver evidence. Nothing beyond these five
+    // declarations can select this seal; `observed` must have no uses, which
+    // the total use count enforces.
+    let roles = [observed, pair, tail, first, second];
+    if unit.resolution().bindings.len() != roles.len()
+        || roles
+            .iter()
+            .enumerate()
+            .any(|(index, binding)| roles[..index].contains(binding))
+    {
+        return None;
+    }
+    let root = unit.resolution().bindings[observed].function_id;
+    let tail_child = unit.use_at(pair_use.span)?.function_id;
+    if root != 0
+        || tail_child == root
+        || [pair, tail, first, second]
+            .into_iter()
+            .any(|binding| unit.resolution().bindings[binding].function_id != root)
+        || !used_in(unit, pair_use.span, pair, tail_child)
+        || !used_in(unit, tail_use.span, tail, root)
+        || !used_in(unit, *first_use, first, root)
+        || !used_in(unit, *second_use, second, root)
+    {
+        return None;
+    }
+    // Exactly the `pair` read inside `tail`, the `tail` read in the local
+    // initializer, and the two destination reads in the terminal.
+    if unit.resolution().uses.len() != 4 {
+        return None;
+    }
+
+    let mut ast_shape = Vec::new();
+    ast_block_shape(&unit.chunk().body, &mut ast_shape);
+    let ast_nodes = u32::try_from(counted_nodes(&ast_shape)).unwrap_or(u32::MAX);
+    Some(TailCollect {
+        lines: [
+            table.span(),
+            stmt_span(pair_stmt),
+            stmt_span(tail_stmt),
+            keep_value.span(),
+            stmt_span(kept_stmt),
+            stmt_span(ret_stmt),
+        ],
+        values: [first_value.to_bits(), second_value.to_bits()],
+        roles,
+        budget: Budget {
+            source_bytes: unit.source_len(),
+            // The root block plus the `pair` and `tail` frames.
+            blocks: 3,
+            bindings: 5,
+            // Two Lua call sites: the captured `pair` call in `tail` and the
+            // `tail` call at the assignment.
+            call_sites: 2,
+            // One host call: the leading empty table.
+            host_calls: 1,
+            ast_nodes,
+            plan_nodes: ast_nodes,
+            // One static plan entry per emitted IR statement: the empty table,
+            // the two closures, the packed call result, the two destination
+            // reads and the terminal sum.
+            instructions: 7,
+            // Six root locals: the five declarations plus the packed call
+            // result, and one capture slot in the `tail` frame.
+            locals: 7,
+        },
+    })
+}
+
 pub(super) fn has_shape(unit: &Unit<'_>, profile: &Profile) -> bool {
     derive(unit, profile).is_some()
 }
 
 pub(super) fn has_parenthesized_shape(unit: &Unit<'_>, profile: &Profile) -> bool {
     derive_parenthesized(unit, profile).is_some()
+}
+
+pub(super) fn has_tail_collect_shape(unit: &Unit<'_>, profile: &Profile) -> bool {
+    derive_tail_collect(unit, profile).is_some()
 }
 
 pub(super) fn has_missing_shape(unit: &Unit<'_>, profile: &Profile) -> bool {
@@ -797,6 +1028,19 @@ fn refusal_parenthesized(unit: &Unit<'_>, phase: Phase) -> PlanError {
         unit.chunk().body.span,
         PlanErrorKind::ShapeMismatch {
             ast_shape: "one parenthesized zero-argument call of a two-result callee".into(),
+            plan_shape: "different statement, binding or exact call".into(),
+        },
+    )
+}
+
+fn refusal_tail_collect(unit: &Unit<'_>, phase: Phase) -> PlanError {
+    error(
+        unit,
+        phase,
+        unit.chunk().body.span,
+        PlanErrorKind::ShapeMismatch {
+            ast_shape: "one tail call forwarding a two-result callee to a two-name assignment"
+                .into(),
             plan_shape: "different statement, binding or exact call".into(),
         },
     )
@@ -873,6 +1117,22 @@ fn calls_missing(
 fn calls_parenthesized(
     unit: &Unit<'_>,
     witness: &ParenthesizedSingleValue,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+    phase: Phase,
+) -> Result<Vec<HostCallPlan>, PlanError> {
+    planned_calls(
+        unit,
+        vec![(CompilerOp::NewTable, witness.lines[0])],
+        catalog,
+        profile,
+        phase,
+    )
+}
+
+fn calls_tail_collect(
+    unit: &Unit<'_>,
+    witness: &TailCollect,
     catalog: &HostApiCatalog,
     profile: &Profile,
     phase: Phase,
@@ -1003,6 +1263,46 @@ impl ParenthesizedSingleValue {
     }
 }
 
+impl TailCollect {
+    pub(super) fn validate(
+        &self,
+        unit: &Unit<'_>,
+        catalog: &HostApiCatalog,
+        profile: &Profile,
+        draft: &PlanDraft<'_>,
+        next: &mut usize,
+    ) -> Result<(), PlanError> {
+        let expected = derive_tail_collect(unit, profile)
+            .ok_or_else(|| refusal_tail_collect(unit, Phase::Validate))?;
+        let expected_calls =
+            calls_tail_collect(unit, &expected, catalog, profile, Phase::Validate)?;
+        if *self != expected
+            || draft.calls != expected_calls
+            || draft.budget != expected.budget
+            || !draft.chunk.stmts.is_empty()
+            || !draft.bindings.is_empty()
+            || !draft.sites.is_empty()
+        {
+            return Err(refusal_tail_collect(unit, Phase::Validate));
+        }
+        for call in expected_calls {
+            let op = match call.origin {
+                HostOrigin::Compiler(op) => op,
+                _ => return Err(refusal_tail_collect(unit, Phase::Validate)),
+            };
+            mark_call(
+                unit,
+                draft,
+                next,
+                call.id,
+                HostOrigin::Compiler(op),
+                call.span,
+            )?;
+        }
+        validate_imports_with(unit, catalog, profile, draft, &[])
+    }
+}
+
 pub(super) fn seal(
     unit: &Unit<'_>,
     catalog: &HostApiCatalog,
@@ -1088,6 +1388,41 @@ pub(super) fn seal_parenthesized(
         stmts: vec![],
     });
     let callable = CallablePlan::DynamicCallParenthesized(Box::new(witness));
+    check_caps(unit, &draft)?;
+    validate_sites_and_calls(unit, catalog, profile, &draft, Some(&callable))?;
+    Ok(PlannedUnit {
+        #[cfg(test)]
+        profile_id: draft.profile_id,
+        #[cfg(test)]
+        caps: draft.caps,
+        #[cfg(test)]
+        bindings: draft.bindings,
+        chunk: draft.chunk,
+        sites: draft.sites,
+        calls: draft.calls,
+        positions: draft.positions,
+        budget: draft.budget,
+        callable: Some(callable),
+        _seal: Seal,
+    })
+}
+
+pub(super) fn seal_tail_collect(
+    unit: &Unit<'_>,
+    catalog: &HostApiCatalog,
+    profile: &Profile,
+) -> Result<PlannedUnit, PlanError> {
+    let witness = derive_tail_collect(unit, profile)
+        .ok_or_else(|| refusal_tail_collect(unit, Phase::Plan))?;
+    let planned_calls = calls_tail_collect(unit, &witness, catalog, profile, Phase::Plan)?;
+    let mut planner = Planner::new(unit, catalog, profile, 0);
+    planner.budget = witness.budget;
+    planner.calls = planned_calls;
+    let draft = planner.into_draft(BlockPlan {
+        span: unit.chunk().body.span,
+        stmts: vec![],
+    });
+    let callable = CallablePlan::DynamicCallTailCollect(Box::new(witness));
     check_caps(unit, &draft)?;
     validate_sites_and_calls(unit, catalog, profile, &draft, Some(&callable))?;
     Ok(PlannedUnit {
