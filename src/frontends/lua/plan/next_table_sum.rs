@@ -28,12 +28,13 @@
 //! identities and refuses any deviation — a different statement list, a
 //! shadowed or `_ENV`-visible `next`, a second iterator expression, a table
 //! constructor with fields, more than one write, a non-literal key or value,
+//! a seed that is not a number literal or one unary minus of a number literal,
 //! a non-exact integer, the wrong loop variables, a body that mentions the key
 //! or rebinds the accumulator, a non-terminal return. [`Witness::validate`]
 //! re-runs [`derive`] against the original bytes, compares every pinned field
 //! and the static budget, and requires an empty ordinary plan.
 use super::*;
-use ast::{AssignTarget, BinOp, BinStep, Expr, Name, Span, Stmt};
+use ast::{AssignTarget, BinOp, BinStep, Expr, Name, Span, Stmt, UnOp};
 
 /// The largest numeric key this seal admits, shared with the other bounded
 /// numeric-table routes.
@@ -56,7 +57,7 @@ pub(in super::super) struct Witness {
     pub(in super::super) key: u64,
     /// The literal stored value as binary64 bits.
     pub(in super::super) value: u64,
-    /// The literal accumulator seed as binary64 bits.
+    /// The literal accumulator seed as binary64 bits, including a negated seed.
     pub(in super::super) initial: u64,
     /// `[table, accumulator, key variable, value variable]`.
     roles: [BindingId; BINDINGS],
@@ -99,9 +100,9 @@ fn local<'a>(unit: &Unit<'_>, stmt: &'a Stmt) -> Option<(&'a Name, &'a Expr, Bin
     ))
 }
 
-/// A plain decimal numeral that is an exact integer in `-(2^53)..=2^53`,
-/// returned as binary64 bits. Unicode-minus literals are `Expr::Unary`, so
-/// they are refused here; the seal owns only one literal spelling.
+/// A plain decimal numeral that is an exact integer in `0..=2^53`, returned
+/// as binary64 bits. A leading minus is a separate unary node, so this
+/// function accepts only `Expr::Number`; [`signed_literal`] owns that spelling.
 fn literal(expr: &Expr) -> Option<u64> {
     let Expr::Number { raw, .. } = expr else {
         return None;
@@ -109,6 +110,22 @@ fn literal(expr: &Expr) -> Option<u64> {
     let value = raw.parse::<f64>().ok()?;
     (value.is_finite() && value.fract() == 0.0 && value.abs() <= EXACT_INTEGER as f64)
         .then(|| value.to_bits())
+}
+
+/// The accumulator seed. A number literal keeps its bits. One unary minus
+/// applied to a number literal records the negated bits. A minus over a name,
+/// a power, or another minus is not this spelling and is refused. The exact
+/// integer bound stays on [`literal`], and the `|INITIAL| + |VALUE| <= 2^53`
+/// bracket is unchanged.
+fn signed_literal(expr: &Expr) -> Option<u64> {
+    match expr {
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+            ..
+        } => Some((-f64::from_bits(literal(expr)?)).to_bits()),
+        other => literal(other),
+    }
 }
 
 /// Prove the exact chunk and pin every role from the real resolver identities,
@@ -160,7 +177,7 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     }
     let value = literal(stored)?;
     let (accumulator_name, accumulator_init, accumulator) = local(unit, accumulator_stmt)?;
-    let initial = literal(accumulator_init)?;
+    let initial = signed_literal(accumulator_init)?;
     if table_name.bytes == accumulator_name.bytes || table == accumulator {
         return None;
     }
@@ -282,9 +299,10 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
         // The static plan size of this exact chunk: one emitted block, the four
         // resolver bindings, one call site and one host call per emitted
         // operation, five statements plus eleven expression nodes on both node
-        // counters, two emitted locals and five instructions. The emitter
-        // independently re-checks `locals` and `instructions`; `check_caps`
-        // re-checks the rest against the profile.
+        // counters, two emitted locals and five instructions. A signed seed is
+        // folded into `initial` and is not an extra node, so the budget does
+        // not move. The emitter independently re-checks `locals` and
+        // `instructions`; `check_caps` re-checks the rest against the profile.
         budget: Budget {
             source_bytes: unit.source_len(),
             blocks: 1,

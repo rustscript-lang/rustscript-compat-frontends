@@ -1,11 +1,12 @@
 //! The `next`-driven generic-for sum at the production strict file entry.
 //!
 //! The sealed shape is `local t = {}` / one literal numeric write /
-//! `local total = 0` / `for k, v in next, t do total = total + v end` /
-//! `return total`. Lua 5.2 evaluates `for k, v in next, t` as one `next(t,
+//! `local total = INITIAL` / `for k, v in next, t do total = total + v end` /
+//! `return total`. `INITIAL` is a decimal literal or one unary minus of a
+//! decimal literal. Lua 5.2 evaluates `for k, v in next, t` as one `next(t,
 //! nil)` step per live entry, so a private table with exactly one literal
 //! entry yields exactly one iteration with the literal key and the stored
-//! value. The fixtures pin five parameter points of that same shape:
+//! value. The fixtures pin eight parameter points of that same shape:
 //! `strict-next-table-sum.lua` is key 1 with value 7 and a zero seed and
 //! halts at `[Float(7.0)]`; `strict-next-table-sum-key-zero.lua` is key 0
 //! with value 5 and a zero seed and halts at `[Float(5.0)]`;
@@ -14,13 +15,21 @@
 //! `strict-next-table-sum-key-thirty-two.lua` is key 32 with value 4 and a
 //! zero seed and halts at `[Float(4.0)]`;
 //! `strict-next-table-sum-key-sixteen-initial-seven.lua` is key 16 with
-//! value 3 and a seed of 7 and halts at `[Float(10.0)]`.
+//! value 3 and a seed of 7 and halts at `[Float(10.0)]`;
+//! `strict-next-table-sum-key-zero-initial-minus-ten.lua` is key 0 with
+//! value 5 and a seed of -10 and halts at `[Float(-5.0)]`;
+//! `strict-next-table-sum-key-three-initial-minus-ten.lua` is key 3 with
+//! value 7 and a seed of -10 and halts at `[Float(-3.0)]`;
+//! `strict-next-table-sum-key-one-initial-minus-five.lua` is key 1 with
+//! value 5 and a seed of -5 and halts at `[Float(0.0)]`.
 //!
 //! The control test steps the product VM at fuel 1 to the numeric-read
 //! boundary, so the emitted program is observed passing the literal key and
-//! receiving the stored value rather than returning a folded constant. Every
-//! near-miss source keeps the original strict refusal at plan phase over the
-//! whole generic-for statement.
+//! receiving the stored value rather than returning a folded constant. A
+//! near-miss that still reaches the loop keeps the original strict refusal at
+//! plan phase over the whole generic-for statement. A seed that is a unary
+//! minus over a variable, `-(2^53)`, or a double negation is refused at plan
+//! phase on the initializer itself.
 
 use std::path::{Path, PathBuf};
 
@@ -223,6 +232,72 @@ fn assert_refused(source: &str) {
     );
 }
 
+/// A signed seed that is not one unary minus of a number literal stays a plan
+/// refusal. The plan message cites the initializer; the entry then reports the
+/// whole line. Both spans are taken from the source bytes.
+fn assert_signed_seed_refused(source: &str, initial: &str) {
+    let marker = format!("local total = {initial}");
+    let line_start = source.find(&marker).expect("initializer");
+    let start = line_start + "local total = ".len();
+    let end = start + initial.len();
+    let line_end = source[line_start..]
+        .find('\n')
+        .map(|offset| line_start + offset)
+        .unwrap_or(source.len());
+    let error = refusal(source);
+    let span_text = format!("Plan refusal at bytes {start}..{end} ");
+    assert!(
+        error.message.starts_with(&span_text),
+        "{source}\n{}",
+        error.message
+    );
+    assert!(
+        error
+            .message
+            .contains(r#"UnsupportedExpression { shape: "non-table local initializer" }"#),
+        "{source}\n{}",
+        error.message
+    );
+    let span = error.span.expect("plan span");
+    assert_eq!(span.lo, line_start, "{source}\n{}", error.message);
+    assert_eq!(span.hi, line_end, "{source}\n{}", error.message);
+    assert_eq!(
+        source.get(start..end),
+        Some(initial),
+        "{source}\n{}",
+        error.message
+    );
+    assert_eq!(
+        error.line,
+        source[..start].matches('\n').count() + 1,
+        "{source}"
+    );
+}
+
+#[test]
+fn strict_next_table_sum_refuses_a_unary_minus_over_a_variable() {
+    assert_signed_seed_refused(
+        "local t = {}\nt[1] = 5\nlocal total = -t\nfor k, v in next, t do\n  total = total + v\nend\nreturn total\n",
+        "-t",
+    );
+}
+
+#[test]
+fn strict_next_table_sum_refuses_a_unary_minus_of_two_to_the_fifty_three() {
+    assert_signed_seed_refused(
+        "local t = {}\nt[1] = 5\nlocal total = -(2^53)\nfor k, v in next, t do\n  total = total + v\nend\nreturn total\n",
+        "-(2^53)",
+    );
+}
+
+#[test]
+fn strict_next_table_sum_refuses_a_double_negation() {
+    assert_signed_seed_refused(
+        "local t = {}\nt[1] = 5\nlocal total = -(-10)\nfor k, v in next, t do\n  total = total + v\nend\nreturn total\n",
+        "-(-10)",
+    );
+}
+
 #[test]
 fn strict_next_table_sum_keeps_the_single_entry_boundary() {
     let cases = [
@@ -365,4 +440,54 @@ fn strict_next_table_sum_halts_with_ten_from_initial_seven() {
     let mut guest = bind(compiled);
     assert_eq!(guest.run().expect("fixture run"), VmStatus::Halted);
     assert_eq!(guest.stack(), &[Value::Float(10.0)]);
+}
+
+/// Key 0 with a negative seed: the stored 5 is added to -10 and the chunk
+/// halts with -5.
+#[test]
+fn strict_next_table_sum_halts_with_minus_five_from_initial_minus_ten() {
+    assert_admitted_shape(
+        "strict-next-table-sum-key-zero-initial-minus-ten.lua",
+        "0",
+        "5",
+        "-10",
+    );
+    let compiled = compile_named_fixture("strict-next-table-sum-key-zero-initial-minus-ten.lua");
+    assert_four_operation_projection(&compiled);
+    let mut guest = bind(compiled);
+    assert_eq!(guest.run().expect("fixture run"), VmStatus::Halted);
+    assert_eq!(guest.stack(), &[Value::Float(-5.0)]);
+}
+
+/// Key 3 with a negative seed: the stored 7 is added to -10 and the chunk
+/// halts with -3.
+#[test]
+fn strict_next_table_sum_halts_with_minus_three_from_initial_minus_ten() {
+    assert_admitted_shape(
+        "strict-next-table-sum-key-three-initial-minus-ten.lua",
+        "3",
+        "7",
+        "-10",
+    );
+    let compiled = compile_named_fixture("strict-next-table-sum-key-three-initial-minus-ten.lua");
+    assert_four_operation_projection(&compiled);
+    let mut guest = bind(compiled);
+    assert_eq!(guest.run().expect("fixture run"), VmStatus::Halted);
+    assert_eq!(guest.stack(), &[Value::Float(-3.0)]);
+}
+
+/// Key 1 with a seed that cancels the stored value: 5 added to -5 halts at 0.
+#[test]
+fn strict_next_table_sum_halts_with_zero_from_initial_minus_five() {
+    assert_admitted_shape(
+        "strict-next-table-sum-key-one-initial-minus-five.lua",
+        "1",
+        "5",
+        "-5",
+    );
+    let compiled = compile_named_fixture("strict-next-table-sum-key-one-initial-minus-five.lua");
+    assert_four_operation_projection(&compiled);
+    let mut guest = bind(compiled);
+    assert_eq!(guest.run().expect("fixture run"), VmStatus::Halted);
+    assert_eq!(guest.stack(), &[Value::Float(0.0)]);
 }
