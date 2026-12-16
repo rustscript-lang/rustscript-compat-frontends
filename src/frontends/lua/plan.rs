@@ -39,6 +39,8 @@ mod number_read;
 mod pack;
 #[path = "plan/pairs_sum.rs"]
 mod pairs_sum;
+#[path = "plan/recursive_accumulator.rs"]
+pub(super) mod recursive_accumulator;
 #[path = "plan/recursive_sum.rs"]
 pub(super) mod recursive_sum;
 #[path = "plan/shared_upvalue_gc.rs"]
@@ -2478,6 +2480,7 @@ pub(super) enum CallablePlan {
     TableIteration(Box<table_iteration::Witness>),
     NextTableSum(Box<next_table_sum::Witness>),
     RecursiveSum(Box<recursive_sum::Witness>),
+    RecursiveAccumulator(Box<recursive_accumulator::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -2707,6 +2710,18 @@ pub(super) fn seal_source(
     // gate owns still reaches it unchanged.
     if let Some(witness) = recursive_sum::derive(&unit) {
         return recursive_sum::seal(&unit, catalog, profile, witness);
+    }
+    // A two-parameter local function that returns its own binding is also
+    // refused by the ordinary planner at `Stmt::LocalFunction`. The
+    // one-parameter sum above cannot own it: that seal requires exactly one
+    // parameter. The producer prefix gate admits only a later local assignment
+    // or while-body call of a two-parameter function, not this terminal
+    // two-literal return. Dispatch the exact accumulator here, before that
+    // gate. The check requires two parameters and the pinned tail, so it
+    // cannot capture the one-parameter sum or any source the producer gate
+    // owns.
+    if let Some(witness) = recursive_accumulator::derive(&unit) {
+        return recursive_accumulator::seal(&unit, catalog, profile, witness);
     }
     if producer::has_producer_shape(&unit) {
         return producer::seal(&unit, catalog, profile);
@@ -10555,6 +10570,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::RecursiveSum(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::RecursiveAccumulator(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {

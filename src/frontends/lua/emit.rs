@@ -85,6 +85,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TableIteration(plan)) => emitter.emit_table_iteration(plan),
         Some(CallablePlan::NextTableSum(plan)) => emitter.emit_next_table_sum(plan),
         Some(CallablePlan::RecursiveSum(plan)) => emitter.emit_recursive_sum(plan),
+        Some(CallablePlan::RecursiveAccumulator(plan)) => emitter.emit_recursive_accumulator(plan),
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
@@ -642,6 +643,80 @@ impl<'a> Emitter<'a> {
         });
         let stmts = vec![bind(function, Some(callable), closure, lines[0])];
         let terminal = Expr::LocalCall(function, vec![], vec![number(witness.argument)], None);
+        self.instructions = self.instructions.saturating_add(stmts.len() as u32 + 1);
+        self.stmts.extend(stmts);
+        self.stmts.push(Stmt::Expr {
+            expr: terminal,
+            line: lines[4],
+        });
+        self.finish()
+    }
+
+    /// Emit the sealed recursive accumulator.
+    ///
+    /// Slot 0 is the function binding. The closure captures that slot into
+    /// slot 3, so codegen records slot 3 as the prototype self slot: the
+    /// capture source is the `Let` index. Slots 1 and 2 are the two
+    /// parameters. The recursive call and the terminal call each pass two
+    /// arguments. The instruction count is the number of statements pushed
+    /// here, not a copy of the planned budget.
+    fn emit_recursive_accumulator(
+        mut self,
+        witness: &super::plan::recursive_accumulator::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))
+        };
+        let function = local("$accumulator.function")?;
+        let first = local("$accumulator.first")?;
+        let second = local("$accumulator.second")?;
+        let self_slot = local("$accumulator.self")?;
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let number = |bits| Expr::Float(f64::from_bits(bits));
+        let value = Expr::Var;
+        let callable = TypeSchema::Callable {
+            params: vec![TypeSchema::Float, TypeSchema::Float],
+            result: Box::new(TypeSchema::Float),
+        };
+        let recursive = Expr::LocalCall(
+            self_slot,
+            vec![],
+            vec![
+                Expr::Sub(Box::new(value(first)), Box::new(number(witness.step))),
+                Expr::Add(Box::new(value(second)), Box::new(value(first))),
+            ],
+            None,
+        );
+        let base = number(witness.base);
+        let body = Expr::IfElse {
+            condition: Box::new(Expr::Or(
+                Box::new(Expr::Lt(Box::new(value(first)), Box::new(base.clone()))),
+                Box::new(Expr::Eq(Box::new(value(first)), Box::new(base))),
+            )),
+            then_expr: Box::new(value(second)),
+            else_expr: Box::new(recursive),
+        };
+        // The capture source is the binding this `Let` assigns. Codegen turns
+        // that identity into the prototype self slot; the body calls that slot
+        // with the decremented counter and the updated accumulator.
+        let closure = Expr::Closure(vm::compiler::ir::ClosureExpr {
+            param_slots: vec![first, second],
+            capture_copies: vec![(function, self_slot)],
+            body: Box::new(body),
+        });
+        let stmts = vec![bind(function, Some(callable), closure, lines[0])];
+        let terminal = Expr::LocalCall(
+            function,
+            vec![],
+            vec![number(witness.argument), number(witness.seed)],
+            None,
+        );
         self.instructions = self.instructions.saturating_add(stmts.len() as u32 + 1);
         self.stmts.extend(stmts);
         self.stmts.push(Stmt::Expr {
