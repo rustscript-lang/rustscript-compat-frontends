@@ -1732,6 +1732,17 @@ fn regexp_test_apply_cross_instance_borrow() {
 }
 
 #[test]
+fn regexp_global_method_borrows_nonglobal_receiver() {
+    // The reverse direction: a method captured from `/a/g` uses the borrowed
+    // `/a/` receiver's non-global state, so repeated test/exec calls stay true
+    // and the original `/a/g` lastIndex remains zero.
+    shared(
+        r#"var g=/a/g;var n=/a/;var t=g.test;var f=g.exec;var r1=t.call(n,"a")===true;var r2=t.call(n,"a")===true;var li=g.lastIndex===0;var m1=f.call(n,"a");var ok1=m1!==null&&m1[0]==="a";var m2=f.call(n,"a");var ok2=m2!==null&&m2[0]==="a";r1&&r2&&li&&ok1&&ok2;"#,
+        &[("global-method-nonglobal-receiver", true)],
+    );
+}
+
+#[test]
 fn regexp_exec_apply_cross_instance_borrow() {
     // `exec.apply` expands the one-element argument array, returns the real
     // match Array on the first call, then null after the borrowed global
