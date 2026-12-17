@@ -860,8 +860,10 @@ pub(crate) fn append_test_support(
 /// Only the admitted shape succeeds: a first actual that is a String, a
 /// missing or explicit `undefined` actual replaced by `"undefined"`, a
 /// `null` replaced by `"null"`, a Boolean replaced by `"true"`/`"false"`,
-/// or a Number replaced by the accepted managed decimal String
-/// (later actuals are ignored, not coerced), and a callee
+/// a Number replaced by the accepted managed decimal String, or an Object
+/// converted by String-hint ToString (`toString`, then `valueOf`) before the
+/// global `lastIndex` read and the bridge. Later actuals are ignored, not
+/// coerced. A callee
 /// that is the function node carrying one of the
 /// admitted codes on the function prototype chain. The String's UTF-16 units
 /// come from the existing managed bridge and the real guest kernel decides the
@@ -1010,44 +1012,30 @@ fn append_test_adapter(
         matcher,
         to_units,
         number_string,
+        callee,
+        objects.key_string,
         sp,
         &fail,
         obj::int(0),
         None,
+        None,
         test_match.clone(),
         test_miss.clone(),
     )?;
-    // The global arm reads the receiver's private int32 state before the
-    // bridge allocates, clamps it to zero from below, and lets the kernel's
-    // own UTF-16 end write the cell back on success or zero on failure.
-    // `CheckedIntFromNumber` is the existing Core exact-int conversion; the
-    // stored value is always an exact int32 here.
+    // Slots stay here so the global start local is not renumbered. The read
+    // itself is inside `argument_arm`, after args[0] ToString and only on the
+    // non-failed path. `receiver_base` is still the getter's integer local;
+    // the search re-derives into it only after conversion.
     let global_value = e.temp(T::Float, E::Float(0.0))?;
     let global_start = e.integer()?;
-    let mut matched_global = vec![
-        obj::assign(receiver_base, e.base(obj::var(receiver)), l),
-        obj::assign(
-            global_value,
-            e.read(obj::add(
-                obj::var(receiver_base),
-                obj::int(layout::REGEXP_LASTINDEX_OFFSET),
-            )),
-            l,
-        ),
-        obj::assign(
-            global_start,
-            obj::call(
-                B::CheckedIntFromNumber.call_index(),
-                vec![obj::choose(
-                    obj::lt(obj::var(global_value), E::Float(0.0)),
-                    E::Float(0.0),
-                    obj::var(global_value),
-                )],
-            ),
-            l,
-        ),
-    ];
-    matched_global.extend(argument_arm(
+    let global_read = Some((
+        receiver,
+        layout::REGEXP_LASTINDEX_OFFSET,
+        receiver_base,
+        global_value,
+        global_start,
+    ));
+    let matched_global = argument_arm(
         &mut e,
         frame,
         args,
@@ -1060,18 +1048,21 @@ fn append_test_adapter(
         matcher,
         to_units,
         number_string,
+        callee,
+        objects.key_string,
         sp,
         &fail,
-        obj::var(global_start),
+        obj::int(0),
+        global_read,
         Some((receiver, layout::REGEXP_LASTINDEX_OFFSET)),
         test_match,
         test_miss,
-    )?);
+    )?;
     // Exec shares the same adapter, matcher, first-actual evaluation, owner/env
     // authentication and fail vector. Its outcome statements publish the real
-    // Array (or `null`); the global variant derives its own start from the
-    // shared private cell but performs the state write inside the builders,
-    // after the complete result exists.
+    // Array (or `null`). The global variant asks `argument_arm` to read
+    // `lastIndex` after ToString; the state write stays in the builders, after
+    // the complete result exists.
     let exec_nong_match = append_exec_success(
         &mut e, frame, c, receiver, string, units, kernel, objects, false, out, sp,
     )?;
@@ -1089,9 +1080,12 @@ fn append_test_adapter(
         matcher,
         to_units,
         number_string,
+        callee,
+        objects.key_string,
         sp,
         &fail,
         obj::int(0),
+        None,
         None,
         exec_nong_match,
         exec_nong_miss,
@@ -1100,8 +1094,7 @@ fn append_test_adapter(
         &mut e, frame, c, receiver, string, units, kernel, objects, true, out, sp,
     )?;
     let exec_global_miss = append_exec_miss(&mut e, receiver, true, out, sp)?;
-    let mut exec_global = matched_global[..3].to_vec();
-    exec_global.extend(argument_arm(
+    let exec_global = argument_arm(
         &mut e,
         frame,
         args,
@@ -1114,13 +1107,16 @@ fn append_test_adapter(
         matcher,
         to_units,
         number_string,
+        callee,
+        objects.key_string,
         sp,
         &fail,
-        obj::var(global_start),
+        obj::int(0),
+        global_read,
         None,
         exec_global_match,
         exec_global_miss,
-    )?);
+    )?;
     // The function node's own private environment pair names the single
     // KIND_ENVIRONMENT record the literal's value helper published, and that
     // record's first boxed entry names the owner object's slot and generation.
@@ -1501,14 +1497,18 @@ fn append_test_adapter(
 /// A missing or explicit `undefined` first actual is the literal String
 /// `"undefined"`. A present `null` is the literal `"null"`, and a present
 /// boolean is `"true"` or `"false"`. A present Number is the accepted managed
-/// decimal String. Only args[0] is read when present; extra actuals are
-/// ignored and object tags stay uncoerced. The argument
+/// decimal String. An Object is String-hint ToString of args[0] only: the
+/// existing `key_string` helper runs before the UTF-16 bridge, and its exact
+/// thrown payload is the adapter result. Extra actuals are ignored. The argument
 /// container is read through the existing Array Get, the String is rooted
 /// before the bridge allocates, and only the kernel's own status decides
-/// true/false. The global arm supplies the start position read from the
-/// receiver's private int32 cell and asks for the same cell to be written
-/// back on success (UTF-16 end) or failure (zero); the non-global arm keeps a
-/// literal zero start and no write.
+/// true/false. A global arm passes `Some((receiver, lastIndexOffset, base,
+/// value, start))` and `int(0)`: after object/String conversion, and only when
+/// that conversion did not fail, the arm re-derives `base` from the rooted
+/// receiver, clamps a negative cell to zero, and stores the exact int in
+/// `start` for the kernel. A non-global arm passes `None` and `int(0)`. The
+/// same cell is written back on success (UTF-16 end) or failure (zero) only
+/// when `writeback` is set; `exec` writes from its own builders instead.
 #[allow(clippy::too_many_arguments)] // Mirrors the typed adapter's live locals.
 fn argument_arm(
     e: &mut obj::Emit<'_, '_>,
@@ -1517,15 +1517,18 @@ fn argument_arm(
     count: u16,
     string: u16,
     undefined_literal: u16,
-    _out: u16,
+    out: u16,
     units: u16,
     kernel: u16,
     matcher: u16,
     to_units: u16,
     number_string: u16,
-    _sp: vm::Span,
+    callee: u16,
+    key_string: u16,
+    sp: vm::Span,
     fail: &[S],
     start: E,
+    global: Option<(u16, i64, u16, u16, u16)>,
     writeback: Option<(u16, i64)>,
     mut on_match: Vec<S>,
     mut on_miss: Vec<S>,
@@ -1542,8 +1545,9 @@ fn argument_arm(
         l,
     )];
     // Explicit undefined, null, and boolean become fixed literals. A Number is
-    // the managed decimal String. An object keeps the raw read and fails the
-    // existing String check.
+    // the managed decimal String. An Object is String-hint ToString of this
+    // first actual only, before the bridge; a key_string error sets `out` and
+    // the failure flag skips the kernel instead of the generic TypeError.
     present.push(obj::branch(
         obj::tag_is(obj::var(string), value::UNDEFINED),
         vec![assign_literal.clone()],
@@ -1599,7 +1603,86 @@ fn argument_arm(
         Vec::new(),
         l,
     ));
+    // `key_string` publishes into entries 3, 4 and 5. The actual stays at
+    // entry 1 and the callee moves to entry 2 for that call, then the callee
+    // is restored. A thrown payload is written to `out` and `failed` skips
+    // the bridge, kernel, outcome writes and the generic TypeError vector.
+    let failed = e.boolean()?;
+    let converted = e.boxed()?;
+    let conv_err = e.boxed()?;
+    let schema = obj::result_schema(value::schema());
+    let conversion = e.temp(
+        schema.clone(),
+        obj::result(schema.clone(), true, value::undefined(), sp),
+    )?;
+    let object_ok = vec![
+        e.root(obj::var(frame), obj::int(3), obj::var(callee))?,
+        obj::assign(string, obj::var(converted), l),
+        e.root(obj::var(frame), obj::int(2), obj::var(string))?,
+    ];
+    let object_err = vec![
+        e.root(obj::var(frame), obj::int(1), obj::var(conv_err))?,
+        obj::assign(out, value::result_err(obj::var(conv_err), sp), l),
+        e.root(obj::var(frame), obj::int(3), obj::var(callee))?,
+        obj::assign(failed, E::Bool(true), l),
+    ];
+    let mut object_arm = vec![
+        e.root(obj::var(frame), obj::int(1), obj::var(string))?,
+        e.root(obj::var(frame), obj::int(2), obj::var(callee))?,
+        obj::assign(
+            conversion,
+            obj::call(
+                key_string,
+                vec![obj::var(c), obj::var(string), obj::var(frame)],
+            ),
+            l,
+        ),
+    ];
+    object_arm.push(obj::matched(
+        e,
+        conversion,
+        schema,
+        converted,
+        conv_err,
+        object_ok,
+        object_err,
+    )?);
+    present.push(obj::branch(
+        obj::tag_is(obj::var(string), value::OBJECT),
+        object_arm,
+        Vec::new(),
+        l,
+    ));
     let mut evaluate = vec![e.root(obj::var(frame), obj::int(2), obj::var(string))?];
+    // Pinned Micro reads global lastIndex after ToString, not before. This
+    // vector is reached only when conversion did not fail and the value is a
+    // String, so a throwing toString never observes or resets the cell. The
+    // receiver remains rooted at frame entry 0; key_string may have moved the
+    // heap, so the base is derived here. `CheckedIntFromNumber` is the
+    // existing Core exact-int conversion; the stored cell is always an int32.
+    let kernel_start = if let Some((receiver, offset, base, value, start_slot)) = global {
+        evaluate.push(obj::assign(base, e.base(obj::var(receiver)), l));
+        evaluate.push(obj::assign(
+            value,
+            e.read(obj::add(obj::var(base), obj::int(offset))),
+            l,
+        ));
+        evaluate.push(obj::assign(
+            start_slot,
+            obj::call(
+                B::CheckedIntFromNumber.call_index(),
+                vec![obj::choose(
+                    obj::lt(obj::var(value), E::Float(0.0)),
+                    E::Float(0.0),
+                    obj::var(value),
+                )],
+            ),
+            l,
+        ));
+        obj::var(start_slot)
+    } else {
+        start
+    };
     evaluate.push(obj::assign(
         units,
         obj::call(to_units, vec![obj::var(c), obj::var(string)]),
@@ -1612,7 +1695,7 @@ fn argument_arm(
             matcher,
             vec![
                 obj::var(units),
-                start,
+                kernel_start,
                 obj::int(TRANSITION_LIMIT),
                 obj::int(SCRATCH_LIMIT),
             ],
@@ -1669,9 +1752,16 @@ fn argument_arm(
         fail.to_vec(),
         l,
     );
-    present.push(string_check.clone());
+    let proceed = obj::branch(
+        obj::not(obj::var(failed)),
+        vec![string_check.clone()],
+        Vec::new(),
+        l,
+    );
+    present.push(proceed.clone());
     // A missing actual is the same literal, then the same String check.
-    let missing = vec![assign_literal, string_check];
+    // `failed` is still false: this path never calls key_string.
+    let missing = vec![assign_literal, proceed];
     Ok(vec![
         obj::assign(
             count,

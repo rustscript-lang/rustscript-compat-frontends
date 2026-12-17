@@ -1663,12 +1663,10 @@ fn fixed_micro_regexp_exec_difference_own_length() {
 
 #[test]
 fn fixed_micro_regexp_exec_difference_argument_domain() {
-    // object is refused here; the reference performs ToString. Number is a
-    // shared decimal string, not a difference. null and boolean are shared
-    // literals, not a difference. Missing and explicit undefined are shared,
-    // not a difference. Extra actuals are shared acceptance, not a difference.
-    // Every point is a distinct Boolean pair.
-    differences(
+    // Object ToString is shared now: an object whose toString returns "a"
+    // does not throw TypeError on either side. Number, null, boolean, missing
+    // and extra actuals were already shared.
+    shared(
         r#"
 var r = /a/;
 function probe(re, kind) {
@@ -1685,8 +1683,8 @@ objArg;
 objArg;
 "# .trim_start(),
         &[
-            ("objArg", false, true),
-            ("exec-argument-domain-combined", false, true),
+            ("objArg", false),
+            ("exec-argument-domain-combined", false),
         ],
     );
 }
@@ -1815,12 +1813,11 @@ fn fixed_micro_regexp_exec_difference_cross_instance_borrow() {
 
 #[test]
 fn fixed_micro_regexp_exec_difference_error_state() {
-    // A non-String object still throws here and must leave global lastIndex at
-    // the pre-call value. Fixed Micro ToStrings the object; this miss resets
-    // lastIndex, so the combined predicate is false there and true here.
-    differences(
-        r#"var g=/a/g;g.lastIndex=1;var caught=false;try{g.exec({});}catch(e){caught=e.name==="TypeError";}caught&&g.lastIndex===1;"#,
-        &[("exec-global-error-state", false, true)],
+    // A plain object is ToString("[object Object]"), a miss. The global arm
+    // resets lastIndex to zero and does not throw.
+    shared(
+        r#"var g=/a/g;g.lastIndex=1;var caught=false;var m=null;try{m=g.exec({});}catch(e){caught=true;}!caught&&m===null&&g.lastIndex===0;"#,
+        &[("exec-global-error-state", true)],
     );
 }
 
@@ -1893,5 +1890,56 @@ second && keys2.length === 1 && keys2[0] === "0" && numeric;
             ("exec-delete-index", true),
             ("exec-delete-input-and-numeric-noop", true),
         ],
+    );
+}
+
+#[test]
+fn regexp_test_exec_plain_object_actual_false() {
+    // Fixed Micro ToString({}) is "[object Object]". Against /a/ that is a
+    // normal non-match: test is false and exec is null.
+    shared(
+        r#"var r=/a/;var t=false;var e=false;try{t=r.test({})===false;}catch(e1){}try{e=r.exec({})===null;}catch(e2){}t&&e;"#,
+        &[("plain-object-false", true)],
+    );
+}
+
+#[test]
+fn regexp_test_exec_object_to_string_actual_true() {
+    // Only args[0] is converted. A later actual that would throw is ignored.
+    shared(
+        r#"var r=/a/;var o={toString:function(){return "a";}};var ignored={toString:function(){throw 9;}};var t=false;var e=false;var m=null;try{t=r.test(o,ignored)===true;}catch(e1){}try{m=r.exec(o,ignored);e=m!==null&&m[0]==="a";}catch(e2){}t&&e;"#,
+        &[("object-to-string-true", true)],
+    );
+}
+
+#[test]
+fn regexp_test_exec_object_to_string_throw_propagates() {
+    // The thrown 9 is the adapter result. The kernel does not run, so a
+    // preset global lastIndex is left unchanged.
+    shared(
+        r#"var r=/a/;var g=/a/g;g.lastIndex=1;var t=0;var e=0;try{r.test({toString:function(){throw 9;}});}catch(x){t=x;}try{g.exec({toString:function(){throw 9;}});}catch(y){e=y;}t===9&&e===9&&g.lastIndex===1;"#,
+        &[("object-to-string-throw-9", true)],
+    );
+}
+
+#[test]
+fn regexp_test_exec_object_value_of_fallback_true() {
+    // A null toString is not callable. valueOf then supplies the string.
+    shared(
+        r#"var r=/a/;var o={toString:null,valueOf:function(){return "a";}};var t=false;var e=false;var m=null;try{t=r.test(o)===true;}catch(e1){}try{m=r.exec(o);e=m!==null&&m[0]==="a";}catch(e2){}t&&e;"#,
+        &[("object-value-of-fallback-true", true)],
+    );
+}
+
+#[test]
+fn regexp_global_object_to_string_mutates_last_index() {
+    // Pinned Micro converts args[0] before reading lastIndex. A toString that
+    // stores 0 is the search start, so exec matches at 0 and lastIndex becomes
+    // 1. The reverse store of 2 starts past "a", misses, and resets to 0.
+    // `test` uses the same post-conversion read. The closed subset rejects a
+    // free capture of `g`, so the callback reaches the regexp through `this.re`.
+    shared(
+        r#"var g=/a/g;g.lastIndex=2;var o={re:g,toString:function(){"use strict";this.re.lastIndex=0;return "a";}};var m=g.exec(o);var execForward=m!==null&&m.index===0&&g.lastIndex===1;var h=/a/g;h.lastIndex=0;var p={re:h,toString:function(){"use strict";this.re.lastIndex=2;return "a";}};var n=h.exec(p);var execReverse=n===null&&h.lastIndex===0;var gt=/a/g;gt.lastIndex=2;var ot={re:gt,toString:function(){"use strict";this.re.lastIndex=0;return "a";}};var testForward=gt.test(ot)===true&&gt.lastIndex===1;var ht=/a/g;ht.lastIndex=0;var pt={re:ht,toString:function(){"use strict";this.re.lastIndex=2;return "a";}};var testReverse=ht.test(pt)===false&&ht.lastIndex===0;execForward&&execReverse&&testForward&&testReverse;"#,
+        &[("global-tostring-mutates-lastindex", true)],
     );
 }
