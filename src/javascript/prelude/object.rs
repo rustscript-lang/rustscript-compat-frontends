@@ -10132,7 +10132,10 @@ const MAX_APPLY_ARGUMENTS: i64 = 65_535;
 /// `exec` (exact codes only) use it too: the borrowed receiver is `thisArg`,
 /// the dense array's elements are appended in order under the same 65535
 /// ceiling, and an ordinary or non-branded receiver stays the adapter's guest
-/// TypeError. Missing argument or a non-array second argument keeps the throw,
+/// TypeError. Borrowed `hasOwnProperty` (exact code only) uses that same
+/// expansion: a dense second argument, including an empty array, is forwarded
+/// in order. A non-empty array passes the key; an empty array passes no key.
+/// Missing argument or a non-array second argument keeps the throw,
 /// matching upstream `TypeError: not an array`.
 /// The intrinsic path keeps the pre-existing shape: exactly two arguments, a
 /// null thisArg, a callable function receiver that is not one of those
@@ -10167,6 +10170,7 @@ fn append_function_apply(
     let target = e.integer()?;
     let source = e.boolean()?;
     let forwards_regexp = e.boolean()?;
+    let forwards_own_key = e.boolean()?;
     let dense = e.boolean()?;
     let cursor = e.integer()?;
     let count = e.integer()?;
@@ -10272,13 +10276,15 @@ fn append_function_apply(
             l,
         ),
     ];
-    // A closed source-function target, a bound product, and the exact RegExp
-    // test/exec codes take the dense array's elements in order, one per
-    // element, and ignore arguments past the array. The bound owns the whole
+    // A closed source-function target, a bound product, the exact RegExp
+    // test/exec codes, and exact hasOwnProperty take the dense array's
+    // elements in order, one per element, and ignore arguments past the array.
+    // An empty array therefore passes no key. The bound owns the whole
     // expansion: an overlong vector returns the TypeError without running a
     // single iteration or invoking the target. The limit is inclusive, so
     // 65535 expands and 65536 refuses. The RegExp adapters brand the borrowed
-    // receiver themselves; this arm does not special-case an ordinary object.
+    // receiver themselves, and hasOwnProperty checks its receiver after key
+    // conversion; this arm does not special-case an ordinary object.
     let mut expand = vec![
         assign(cursor, int(0), l),
         S::While {
@@ -10314,17 +10320,20 @@ fn append_function_apply(
     // a null thisArg, and an empty dense array. Every ingredient is required:
     // `arg_length` defaults to zero for a non-array, so an `{length:0}` object
     // or a zero-length typed array would otherwise slip through and invoke the
-    // target with no arguments. Source targets, bound products, and the exact
-    // RegExp test/exec codes belong to the forward arm above, and
-    // Function.prototype (256) is never callable.
+    // target with no arguments. Source targets, bound products, the exact
+    // RegExp test/exec codes, and exact hasOwnProperty belong to the forward
+    // arm above, and Function.prototype (256) is never callable.
     array_args.push(branch(
         and(
             or(
-                var(source),
                 or(
-                    eq(var(target), int(super::intrinsics::FUNCTION_BIND_CODE)),
-                    var(forwards_regexp),
+                    var(source),
+                    or(
+                        eq(var(target), int(super::intrinsics::FUNCTION_BIND_CODE)),
+                        var(forwards_regexp),
+                    ),
                 ),
+                var(forwards_own_key),
             ),
             and(lt(int(1), var(count)), var(dense)),
         ),
@@ -10339,7 +10348,7 @@ fn append_function_apply(
                             int(super::intrinsics::FUNCTION_BIND_CODE),
                         )),
                     ),
-                    not(var(forwards_regexp)),
+                    and(not(var(forwards_regexp)), not(var(forwards_own_key))),
                 ),
                 and(
                     not(eq(
@@ -10387,6 +10396,14 @@ fn append_function_apply(
                 eq(var(target), int(super::intrinsics::REGEXP_TEST_CODE)),
                 eq(var(target), int(super::intrinsics::REGEXP_EXEC_CODE)),
             ),
+            l,
+        ),
+        // Exact code, not a range: only borrowed hasOwnProperty forwards its
+        // dense apply vector. Other prototype methods stay on the null/empty
+        // intrinsic path.
+        assign(
+            forwards_own_key,
+            eq(var(target), int(super::intrinsics::HAS_OWN_PROPERTY_CODE)),
             l,
         ),
         branch(

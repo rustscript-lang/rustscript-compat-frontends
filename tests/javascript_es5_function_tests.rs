@@ -4438,6 +4438,27 @@ r;
     );
 }
 
+/// Borrowed `Object.prototype.hasOwnProperty` forwards a dense `apply` vector
+/// through the same expansion as a source function: a present key answers
+/// true, an empty array passes no key and answers false, and a missing
+/// argument array stays the guest TypeError.
+#[test]
+fn es5_call_apply_has_own_property_apply_forwards_dense_key() {
+    let source = r#"
+var o={x:1};
+var f=Object.prototype.hasOwnProperty;
+var present=f.apply(o,["x"])===true;
+var absent=f.apply(o,[])===false;
+var hit=0;
+try{f.apply(o);}catch(e){if(e.name==="TypeError"){hit=hit+1;}}
+present&&absent&&hit===1;
+"#;
+    assert!(
+        guarded_bool(source),
+        "hasOwnProperty.apply must forward a dense key, pass none for [], and throw without an array"
+    );
+}
+
 #[test]
 fn json_stringify_array_object_quote_units() {
     let source = r#"
