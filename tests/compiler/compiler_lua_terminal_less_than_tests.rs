@@ -244,6 +244,33 @@ end
     eprintln!("TERMINAL_LESS_THAN initial=2,1 status=Halted result=0");
 }
 
+/// The predicate may put the later binding on the left. With `a` 1 and `b` 2,
+/// `b < a` is false; with `a` 2 and `b` 1 it is true.
+#[test]
+fn strict_terminal_less_than_reads_the_operands_in_source_order() {
+    let false_source = "\
+local a = 1
+local b = 2
+if b < a then
+  return 1
+else
+  return 0
+end
+";
+    assert_eq!(halt(false_source), vec![Value::Float(0.0)]);
+    let true_source = "\
+local a = 2
+local b = 1
+if b < a then
+  return 1
+else
+  return 0
+end
+";
+    assert_eq!(halt(true_source), vec![Value::Float(1.0)]);
+    eprintln!("TERMINAL_LESS_THAN reversed_operands status=Halted results=0,1");
+}
+
 fn refusal(source: &str) -> vm::ParseError {
     let error = match vm::compile_source_with_flavor_and_options(
         source,
