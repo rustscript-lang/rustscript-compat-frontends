@@ -93,6 +93,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TerminalNotEqual(plan)) => emitter.emit_terminal_not_equal(plan),
         Some(CallablePlan::TerminalLocalArms(plan)) => emitter.emit_terminal_local_arms(plan),
         Some(CallablePlan::TerminalLocalLiteral(plan)) => emitter.emit_terminal_local_literal(plan),
+        Some(CallablePlan::TerminalLeLiteral(plan)) => emitter.emit_terminal_le_literal(plan),
         Some(CallablePlan::TerminalMixedArms(plan)) => emitter.emit_terminal_mixed_arms(plan),
         Some(CallablePlan::TerminalTwoNameEquality(plan)) => {
             emitter.emit_terminal_two_name_equality(plan)
@@ -1331,6 +1332,65 @@ impl<'a> Emitter<'a> {
             witness,
             self.plan.budget(),
         )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed terminal less-or-equal of one local and one literal.
+    ///
+    /// One slot holds the local. The if is one less-or-equal of that slot and
+    /// the pinned literal, in the source operand order, and one branch. Each
+    /// arm returns its pinned literal. Existing IR has no less-or-equal node,
+    /// so the comparison is `Not(Gt(left, right))` with the operands left in
+    /// source order. That is the same node form the at-most-zero seal uses;
+    /// this function does not call that emitter, and that emitter still
+    /// compares the local against zero. The comparison reads the slot; it
+    /// does not fold the initialiser. The instruction count is the number of
+    /// statements built here, and the local count is the slot allocated here.
+    /// Both are checked against the pinned budget before `finish` checks them
+    /// again.
+    fn emit_terminal_le_literal(
+        mut self,
+        witness: &super::plan::terminal_le_literal::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let slot = self
+            .builder
+            .alloc_local_named("$le.local")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        allocated = allocated.saturating_add(1);
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let initialiser = Expr::Float(f64::from_bits(witness.initialiser));
+        let local = Expr::Var(slot);
+        let compared = Expr::Float(f64::from_bits(witness.compared));
+        let (left, right) = if witness.literal_on_left {
+            (compared, local)
+        } else {
+            (local, compared)
+        };
+        let branch = Stmt::IfElse {
+            condition: Expr::Not(Box::new(Expr::Gt(Box::new(left), Box::new(right)))),
+            then_branch: vec![Stmt::Expr {
+                expr: Expr::Float(f64::from_bits(witness.then_value)),
+                line: lines[2],
+            }],
+            else_branch: vec![Stmt::Expr {
+                expr: Expr::Float(f64::from_bits(witness.else_value)),
+                line: lines[3],
+            }],
+            line: lines[1],
+        };
+        let stmts = vec![
+            bind(slot, Some(TypeSchema::Float), initialiser, lines[0]),
+            branch,
+        ];
+        let instructions =
+            terminal_le_literal_instructions(&stmts, allocated, slot, witness, self.plan.budget())?;
         self.instructions = instructions;
         self.stmts.extend(stmts);
         self.finish()
@@ -6300,6 +6360,134 @@ fn terminal_local_literal_instructions(
     if else_value.to_bits() != witness.else_value {
         return Err(EmitError::TargetShapeMismatch(
             "terminal local-literal else arm does not match the pinned literal",
+        ));
+    }
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// Count the statements, less-or-equal, branch and two literal returns
+/// actually built for the terminal less-or-equal literal branch, then require
+/// that count to equal the pinned budget.
+///
+/// The less-or-equal is `Not(Gt(left, right))` in source order. A bare `Gt`,
+/// a `Lt`, or a `Not` of anything else is not this comparison. The at-most-zero
+/// checker is not called: that seal's encoding stays in its own function.
+fn terminal_le_literal_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    slot: LocalSlot,
+    witness: &super::plan::terminal_le_literal::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let mut statements = 0u32;
+    for stmt in stmts {
+        statements = statements.saturating_add(1);
+        if let Stmt::IfElse {
+            then_branch,
+            else_branch,
+            ..
+        } = stmt
+        {
+            statements = statements.saturating_add(then_branch.len() as u32);
+            statements = statements.saturating_add(else_branch.len() as u32);
+        }
+    }
+    let [stored, branch] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal less-or-equal literal branch must emit one local store and one branch",
+        ));
+    };
+    let Stmt::Let {
+        index: stored_slot,
+        expr: Expr::Float(stored_value),
+        ..
+    } = stored
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal less-or-equal literal branch must store the initialiser",
+        ));
+    };
+    if *stored_slot != slot || stored_value.to_bits() != witness.initialiser {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal less-or-equal literal branch stored a value other than the pinned initialiser",
+        ));
+    }
+    let Stmt::IfElse {
+        condition: Expr::Not(negated),
+        then_branch,
+        else_branch,
+        ..
+    } = branch
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal less-or-equal literal branch must compare with one less-or-equal",
+        ));
+    };
+    let Expr::Gt(left, right) = negated.as_ref() else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal less-or-equal literal branch must encode <= as not-greater-than",
+        ));
+    };
+    let (literal, name) = if witness.literal_on_left {
+        (left.as_ref(), right.as_ref())
+    } else {
+        (right.as_ref(), left.as_ref())
+    };
+    let Expr::Float(compared) = literal else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal less-or-equal literal branch compared a non-literal",
+        ));
+    };
+    if compared.to_bits() != witness.compared || !matches!(name, Expr::Var(index) if *index == slot)
+    {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal less-or-equal literal branch compared a value other than the pinned literal and slot",
+        ));
+    }
+    let [
+        Stmt::Expr {
+            expr: Expr::Float(then_value),
+            ..
+        },
+    ] = then_branch.as_slice()
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal less-or-equal literal then arm must return the pinned literal",
+        ));
+    };
+    if then_value.to_bits() != witness.then_value {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal less-or-equal literal then arm does not match the pinned literal",
+        ));
+    }
+    let [
+        Stmt::Expr {
+            expr: Expr::Float(else_value),
+            ..
+        },
+    ] = else_branch.as_slice()
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal less-or-equal literal else arm must return the pinned literal",
+        ));
+    };
+    if else_value.to_bits() != witness.else_value {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal less-or-equal literal else arm does not match the pinned literal",
         ));
     }
     if statements != budget.instructions {

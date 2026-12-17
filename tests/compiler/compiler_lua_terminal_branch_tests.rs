@@ -9,6 +9,9 @@
 //! admit those chunks, and it does not change the ordinary if-arm refusal.
 //! `n < 0` with a literal then arm and a named else arm belongs to the later
 //! mixed-arms seal; the refusal that pinned that shape moved there as a halt.
+//! `n <= 0` with a canonical integer in each arm belongs to the later
+//! less-or-equal literal seal; the refusal that pinned that shape moved
+//! there as a halt.
 
 use std::path::{Path, PathBuf};
 
@@ -300,20 +303,6 @@ else
 end
 ";
     let (start, end) = at(source, "return 1");
-    assert_plan_refusal(source, start, end, "return in if/else arm");
-}
-
-#[test]
-fn strict_terminal_branch_refuses_an_else_value_that_is_not_the_local() {
-    let source = "\
-local n = 3
-if n <= 0 then
-  return 0
-else
-  return 3
-end
-";
-    let (start, end) = at(source, "return 0");
     assert_plan_refusal(source, start, end, "return in if/else arm");
 }
 
