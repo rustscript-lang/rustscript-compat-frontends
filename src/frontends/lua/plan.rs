@@ -89,6 +89,8 @@ pub(super) mod terminal_two_name_le;
 pub(super) mod terminal_two_name_le_literal;
 #[path = "plan/terminal_two_name_lt_mixed.rs"]
 pub(super) mod terminal_two_name_lt_mixed;
+#[path = "plan/terminal_two_name_ne_mixed.rs"]
+pub(super) mod terminal_two_name_ne_mixed;
 #[path = "plan/two_name_local.rs"]
 pub(super) mod two_name_local;
 #[path = "plan/two_param_sum.rs"]
@@ -2570,6 +2572,7 @@ pub(super) enum CallablePlan {
     TerminalNotEqualLiteral(Box<terminal_not_equal_literal::Witness>),
     TerminalTwoNameLeLiteral(Box<terminal_two_name_le_literal::Witness>),
     TerminalTwoNameLtMixed(Box<terminal_two_name_lt_mixed::Witness>),
+    TerminalTwoNameNeMixed(Box<terminal_two_name_ne_mixed::Witness>),
     TwoNameLocal(Box<two_name_local::Witness>),
     LocalSwap(Box<local_swap::Witness>),
     ReturnLocalAdd(Box<return_local_add::Witness>),
@@ -3319,6 +3322,53 @@ pub(super) fn seal_source(
     // reaches that seal unchanged.
     if let Some(witness) = terminal_two_name_lt_mixed::derive(&unit) {
         return terminal_two_name_lt_mixed::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal not-equal of two numeric chunk locals, one arm returning one
+    // of those bindings and the other a canonical integer, is refused by the
+    // ordinary planner at the then `return`. The at-most-zero seal requires
+    // `<=` against `0` and an else local, and already ran. The equality seal
+    // requires `==` and a literal then, and already ran. The less-than seal
+    // requires `<` between two locals and literal arms, and already ran. The
+    // not-equal seal requires `~=` between two locals and literal arms, and
+    // already ran. The local-arms seal requires `<` and a return of one of
+    // those bindings in each arm, and already ran. The local-literal seal
+    // requires `<` between one local and a canonical integer and a literal in
+    // each arm, and already ran. The mixed-arms seal requires `<` between one
+    // local and a canonical integer and exactly one named arm, and already
+    // ran. The product seal requires no `if`, and already ran. The two-name
+    // equality seal requires `==` and a canonical integer in each arm, and
+    // already ran. The two-name inequality seal requires `~=` and a return of
+    // one of those bindings in each arm, and already ran. The less-or-equal
+    // literal seal requires `<=` against one canonical integer and a canonical
+    // integer in each arm, and already ran. The equality name-then seal
+    // requires `==` and a named then, and already ran. The two-name
+    // less-or-equal seal requires `<=` between two locals and a return of one
+    // of those bindings in each arm, and already ran. The not-equal literal
+    // seal requires `~=` against one canonical integer and a canonical integer
+    // in each arm, and already ran. The two-name less-or-equal literal seal
+    // requires `<=` between two locals and a canonical integer in each arm,
+    // and already ran. The two-name less-than mixed-arms seal requires `<`
+    // between two locals and exactly one named arm, and already ran. This
+    // check requires three statements, `~=` between those two locals, and
+    // exactly one arm returning one of those bindings with the other returning
+    // a canonical integer, so it cannot own any of those chunks. None of them
+    // can own this one: the at-most-zero seal requires an else return of the
+    // local against `0`, equality, eq-name-then and two-name equality require
+    // `==`, less-than and the two-name less-or-equal literal seal require
+    // literal arms, local-arms and two-name less-or-equal and two-name
+    // inequality require a name in each arm, local-literal and mixed-arms
+    // require one local, not-equal and not-equal literal require literal arms,
+    // the less-or-equal seals require `<=`, the two-name less-than mixed-arms
+    // seal requires `<`, and the product seal requires no `if`. An empty then
+    // arm with no else and a trailing return is not this shape, so this check
+    // declines `local n = 2` / `if n == 3 then end` / `return n` and the
+    // ordinary planner keeps `if condition compares against a non-nil value`.
+    // Dispatch it here, after those fifteen terminal seals and before the
+    // ordinary planner. A near-miss falls through and keeps the original
+    // refusal, including `return in if/else arm`. This check is exact, so
+    // every source an earlier seal owns still reaches that seal unchanged.
+    if let Some(witness) = terminal_two_name_ne_mixed::derive(&unit) {
+        return terminal_two_name_ne_mixed::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -12359,6 +12409,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalTwoNameLtMixed(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalTwoNameNeMixed(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TwoNameLocal(plan)) => {

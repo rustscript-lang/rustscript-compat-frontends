@@ -24,7 +24,10 @@
 //! if/else arm` instead, because the arm gate runs earlier. A two-local `<`
 //! with named arms belongs to the local-arms seal, the literal-arm form to the
 //! less-than seal, and the form mixing one named arm with one literal arm to
-//! the two-name less-than mixed-arms seal.
+//! the two-name less-than mixed-arms seal. The two-local `~=` mixing one named
+//! arm with one canonical integer belongs to the two-name not-equal mixed-arms
+//! seal. The refusal pin moved to
+//! `strict_terminal_two_name_ne_mixed_halts_with_one`.
 
 use std::path::{Path, PathBuf};
 
@@ -420,19 +423,9 @@ end
     assert_arm_refusal(source, "return 1", "return in if/else arm");
 }
 
-#[test]
-fn strict_terminal_not_equal_refuses_a_non_literal_arm_value() {
-    let source = "\
-local a = 1
-local b = 2
-if a ~= b then
-  return a
-else
-  return 0
-end
-";
-    assert_arm_refusal(source, "return a", "return in if/else arm");
-}
+// `if a ~= b then return a else return 0 end` is admitted by the two-name
+// not-equal mixed-arms seal. The refusal pin moved to
+// `strict_terminal_two_name_ne_mixed_halts_with_one`.
 
 #[test]
 fn strict_terminal_not_equal_refuses_a_two_statement_arm() {

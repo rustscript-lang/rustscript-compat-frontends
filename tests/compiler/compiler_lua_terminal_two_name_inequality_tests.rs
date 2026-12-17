@@ -8,12 +8,14 @@
 //! then arm returning `b` halts at `[Float(2.0)]`, and the loads keep source
 //! order. Crossed arms return the other binding.
 //!
-//! Eight near-misses keep the original strict plan refusal. This module does
+//! Seven near-misses keep the original strict plan refusal. This module does
 //! not admit those chunks, and it does not change the ordinary if-arm
 //! refusal. The arm check runs before the condition is planned, so an
-//! equality, a literal on either
-//! side of `~=`, a literal arm and a float initialiser all still report
-//! `return in if/else arm`. A two-statement arm reports `local declaration
+//! equality, a literal on either side of `~=` and a float initialiser all
+//! still report `return in if/else arm`. The two-local `~=` mixing one named
+//! arm with one canonical integer belongs to the two-name not-equal mixed-arms
+//! seal; the refusal pin moved to
+//! `strict_terminal_two_name_ne_mixed_else_returns_the_second_binding`. A two-statement arm reports `local declaration
 //! in if/else arm`. An `elseif` reports `if with elseif`. A const local
 //! reports `const local` at the name. A statement after the if still reports
 //! `return in if/else arm`, because the arm gate runs first. The exact
@@ -22,9 +24,9 @@
 //! mixed-arms seal. The exact
 //! two-local `~=` with canonical integer arms belongs to the not-equal seal.
 //! The exact two-local `==` with canonical integer arms belongs to the
-//! two-name equality seal. Those are not among the eight refusals.
+//! two-name equality seal. Those are not among the seven refusals.
 //!
-//! One projection test, four runtime cases, eight plan-phase refusals and
+//! One projection test, four runtime cases, seven plan-phase refusals and
 //! three structural pins that the not-equal, local-arms and two-name
 //! equality fixtures stay with those seals.
 
@@ -497,22 +499,9 @@ end
     assert_plan_refusal(both, start, end, "return in if/else arm");
 }
 
-/// One arm is a literal. Canonical integer arms on both sides belong to the
-/// not-equal seal, so this near-miss keeps a named else arm.
-#[test]
-fn strict_terminal_two_name_inequality_refuses_a_literal_arm_value() {
-    let source = "\
-local a = 1
-local b = 2
-if a ~= b then
-  return 1
-else
-  return b
-end
-";
-    let (start, end) = at(source, "return 1");
-    assert_plan_refusal(source, start, end, "return in if/else arm");
-}
+// `if a ~= b then return 1 else return b end` is admitted by the two-name
+// not-equal mixed-arms seal. The refusal pin moved to
+// `strict_terminal_two_name_ne_mixed_else_returns_the_second_binding`.
 
 #[test]
 fn strict_terminal_two_name_inequality_refuses_a_two_statement_arm() {
