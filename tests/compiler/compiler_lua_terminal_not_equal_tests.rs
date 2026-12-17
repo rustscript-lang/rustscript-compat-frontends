@@ -11,10 +11,12 @@
 //!
 //! A near-miss keeps the original strict plan refusal. This module does not
 //! admit those chunks, and it does not change the ordinary if-arm refusal.
-//! The arm check runs before the condition is planned, so an equality, two
-//! literals, a comparison against a literal, a non-literal arm value, a float
-//! initialiser, a statement after the if and a return outside the if all still
-//! report `return in if/else arm`. A one-armed `t ~= nil` whose body is a
+//! The arm check runs before the condition is planned, so two literals, a
+//! comparison against a literal, a non-literal arm value, a float initialiser,
+//! a statement after the if and a return outside the if all still report
+//! `return in if/else arm`. A two-name `==` with canonical integer arms is not
+//! a near-miss of this seal. That chunk belongs to the two-name equality seal
+//! and is pinned there as a halt at 0. A one-armed `t ~= nil` whose body is a
 //! local declaration still reports `if condition does not support the ~=
 //! operator`. The same comparison with two return arms reports `return in
 //! if/else arm` instead, because the arm gate runs earlier. A two-local `<`
@@ -380,20 +382,6 @@ fn at(source: &str, needle: &str) -> (usize, usize) {
 fn assert_arm_refusal(source: &str, needle: &str, shape: &str) {
     let (start, end) = at(source, needle);
     assert_plan_refusal(source, start, end, "UnsupportedStatement", shape);
-}
-
-#[test]
-fn strict_terminal_not_equal_refuses_an_equality_predicate() {
-    let source = "\
-local a = 1
-local b = 2
-if a == b then
-  return 1
-else
-  return 0
-end
-";
-    assert_arm_refusal(source, "return 1", "return in if/else arm");
 }
 
 /// A two-local `<` with literal arms belongs to the less-than seal and is

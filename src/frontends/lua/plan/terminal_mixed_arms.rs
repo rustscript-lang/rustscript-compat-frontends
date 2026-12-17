@@ -9,8 +9,9 @@
 //! the `if`.
 //!
 //! Every name is pinned by resolver identity, not by spelling. The at-most-zero
-//! seal requires `<=` against `0`. The equality seal requires `==` and a
-//! literal in each arm. The two-local less-than, not-equal and local-arm seals
+//! seal requires `<=` against `0`. The equality seal requires `==` with a
+//! literal then arm and an else arm that is a literal or the same local. The
+//! two-local less-than, not-equal and local-arm seals
 //! require three statements and two locals. The local-literal seal requires a
 //! literal in each arm. None owns this chunk, and this module does not own
 //! theirs. Nine near-misses stay with the ordinary planner: an equality
