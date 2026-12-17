@@ -91,6 +91,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TwoNameLocal(plan)) => emitter.emit_two_name_local(plan),
         Some(CallablePlan::LocalSwap(plan)) => emitter.emit_local_swap(plan),
         Some(CallablePlan::ReturnLocalAdd(plan)) => emitter.emit_return_local_add(plan),
+        Some(CallablePlan::ReturnLocalSub(plan)) => emitter.emit_return_local_sub(plan),
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
@@ -1050,6 +1051,98 @@ impl<'a> Emitter<'a> {
         });
         let instructions =
             return_local_add_instructions(&stmts, allocated, witness, self.plan.budget())?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed return of one local minus another.
+    ///
+    /// One slot holds each declared literal. A further slot, the return slot,
+    /// holds the subtraction of the two local slots. The subtraction reads
+    /// those slots in source order; it does not fold the difference into
+    /// either initialiser. The chunk result loads the return slot. The
+    /// instruction count is the number of statements built here, and the local
+    /// count is the slots allocated here. Both are checked against the pinned
+    /// budget before `finish` checks them again.
+    fn emit_return_local_sub(
+        mut self,
+        witness: &super::plan::return_local_sub::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        if witness.initialisers.len() != 2
+            || witness.left == witness.right
+            || witness.left >= witness.initialisers.len()
+            || witness.right >= witness.initialisers.len()
+        {
+            return Err(EmitError::TargetShapeMismatch(
+                "return local sub must subtract two distinct declared slots",
+            ));
+        }
+        let mut allocated = 0u32;
+        let mut slot = |name: &str| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let mut declared = Vec::with_capacity(witness.initialisers.len());
+        for index in 0..witness.initialisers.len() {
+            let name = if index == witness.left {
+                "$sub.left"
+            } else {
+                "$sub.right"
+            };
+            declared.push(slot(name)?);
+        }
+        let result = slot("$sub.return")?;
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let float = Some(TypeSchema::Float);
+        let mut stmts = Vec::with_capacity(witness.initialisers.len() + 2);
+        for (index, bits) in witness.initialisers.iter().enumerate() {
+            let line = lines
+                .get(index)
+                .copied()
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "return local sub is missing a declaration line",
+                ))?;
+            stmts.push(bind(
+                declared[index],
+                float.clone(),
+                Expr::Float(f64::from_bits(*bits)),
+                line,
+            ));
+        }
+        let left = Expr::Var(
+            *declared
+                .get(witness.left)
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "return local sub has no left slot",
+                ))?,
+        );
+        let right = Expr::Var(*declared.get(witness.right).ok_or(
+            EmitError::TargetShapeMismatch("return local sub has no right slot"),
+        )?);
+        let return_line = lines.last().copied().ok_or(EmitError::TargetShapeMismatch(
+            "return local sub is missing the return line",
+        ))?;
+        stmts.push(bind(
+            result,
+            float,
+            Expr::Sub(Box::new(left), Box::new(right)),
+            return_line,
+        ));
+        stmts.push(Stmt::Expr {
+            expr: Expr::Var(result),
+            line: return_line,
+        });
+        let instructions =
+            return_local_sub_instructions(&stmts, allocated, witness, self.plan.budget())?;
         self.instructions = instructions;
         self.stmts.extend(stmts);
         self.finish()
@@ -4912,6 +5005,133 @@ fn return_local_add_instructions(
     if returned_index != sum_slot {
         return Err(EmitError::TargetShapeMismatch(
             "return local add return must be the sum slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// Count the declaration lets, the subtraction into the return slot and the
+/// scalar return actually built, then require those figures to match the
+/// pinned budget. The subtraction must read the two declared slots in source
+/// order; a folded difference is not this shape. `finish` repeats the
+/// instruction and local checks.
+fn return_local_sub_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::return_local_sub::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let declared = witness.initialisers.len();
+    if declared != 2 || stmts.len() != declared.saturating_add(2) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local sub must be one let per declaration, one difference let and one scalar return",
+        ));
+    }
+    if witness.left == witness.right || witness.left >= declared || witness.right >= declared {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local sub must subtract two distinct declared slots",
+        ));
+    }
+    let (lets, returned) = stmts.split_at(stmts.len() - 1);
+    let (decl_lets, diff_lets) = lets.split_at(declared);
+    let mut slots = Vec::with_capacity(declared);
+    for (stmt, bits) in decl_lets.iter().zip(&witness.initialisers) {
+        let Stmt::Let {
+            index,
+            declared_schema: Some(TypeSchema::Float),
+            expr: Expr::Float(value),
+            ..
+        } = stmt
+        else {
+            return Err(EmitError::TargetShapeMismatch(
+                "return local sub initialiser must be a float let",
+            ));
+        };
+        if value.to_bits() != *bits {
+            return Err(EmitError::TargetShapeMismatch(
+                "return local sub initialiser does not match the pinned literal",
+            ));
+        }
+        slots.push(*index);
+    }
+    if slots[0] == slots[1] {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local sub declarations must use distinct slots",
+        ));
+    }
+    let [difference] = diff_lets else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local sub must store the difference in one return slot",
+        ));
+    };
+    let Stmt::Let {
+        index: diff_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Sub(left, right),
+        ..
+    } = difference
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local sub must subtract the two declared slots",
+        ));
+    };
+    let left_slot = slots
+        .get(witness.left)
+        .ok_or(EmitError::TargetShapeMismatch(
+            "return local sub has no left slot",
+        ))?;
+    let right_slot = slots
+        .get(witness.right)
+        .ok_or(EmitError::TargetShapeMismatch(
+            "return local sub has no right slot",
+        ))?;
+    if !matches!(left.as_ref(), Expr::Var(slot) if slot == left_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local sub must read the left local slot, not a folded difference",
+        ));
+    }
+    if !matches!(right.as_ref(), Expr::Var(slot) if slot == right_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local sub must read the right local slot, not a folded difference",
+        ));
+    }
+    if slots.contains(diff_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local sub must store the difference in the return slot",
+        ));
+    }
+    let [returned] = returned else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local sub must return the difference slot",
+        ));
+    };
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local sub must return the difference slot",
+        ));
+    };
+    if returned_index != diff_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local sub return must be the difference slot",
         ));
     }
     let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);

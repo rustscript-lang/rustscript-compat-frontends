@@ -47,6 +47,8 @@ pub(super) mod recursive_accumulator;
 pub(super) mod recursive_sum;
 #[path = "plan/return_local_add.rs"]
 pub(super) mod return_local_add;
+#[path = "plan/return_local_sub.rs"]
+pub(super) mod return_local_sub;
 #[path = "plan/shared_upvalue_gc.rs"]
 pub(super) mod shared_upvalue_gc;
 #[path = "plan/table_field_callable.rs"]
@@ -2518,6 +2520,7 @@ pub(super) enum CallablePlan {
     TwoNameLocal(Box<two_name_local::Witness>),
     LocalSwap(Box<local_swap::Witness>),
     ReturnLocalAdd(Box<return_local_add::Witness>),
+    ReturnLocalSub(Box<return_local_sub::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -2829,6 +2832,21 @@ pub(super) fn seal_source(
     // seal owns still reaches that seal unchanged.
     if let Some(witness) = return_local_add::derive(&unit) {
         return return_local_add::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `return left - right` of two numeric chunk locals is refused
+    // by the ordinary planner as "non-call return value" over the whole
+    // subtraction. The exact chunk is that return plus exactly two one-name
+    // numeric local declarations. It has no function, call, table, if, do or
+    // assignment, so every seal above declines it. The return-add seal
+    // requires `+` against a literal, the two-name local requires a two-name
+    // declaration, and the swap requires an assignment, so this check cannot
+    // capture those chunks. It also cannot own the equality chunk: that seal
+    // requires `==` and an if, and this check requires one subtraction of two
+    // names and no other statement. A near-miss falls through and keeps the
+    // original refusal. This check is exact, so every source an earlier seal
+    // owns still reaches that seal unchanged.
+    if let Some(witness) = return_local_sub::derive(&unit) {
+        return return_local_sub::seal(&unit, catalog, profile, witness);
     }
     // A terminal equality branch is refused by the ordinary planner at the
     // then `return`. The at-most-zero seal requires `<=` against `0` and
@@ -11615,6 +11633,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnLocalAdd(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnLocalSub(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
