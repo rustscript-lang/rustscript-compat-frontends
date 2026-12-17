@@ -1663,32 +1663,28 @@ fn fixed_micro_regexp_exec_difference_own_length() {
 
 #[test]
 fn fixed_micro_regexp_exec_difference_argument_domain() {
-    // number/object are refused here; the reference performs ToString.
-    // null and boolean are shared literals, not a difference. Missing and
-    // explicit undefined are shared, not a difference. Extra actuals are
-    // shared acceptance, not a difference. Every point is a distinct Boolean
-    // pair.
+    // object is refused here; the reference performs ToString. Number is a
+    // shared decimal string, not a difference. null and boolean are shared
+    // literals, not a difference. Missing and explicit undefined are shared,
+    // not a difference. Extra actuals are shared acceptance, not a difference.
+    // Every point is a distinct Boolean pair.
     differences(
         r#"
 var r = /a/;
 function probe(re, kind) {
   try {
     if (kind === 2) { re.exec(null); }
-    else if (kind === 3) { re.exec(7); }
     else if (kind === 4) { re.exec(true); }
     else if (kind === 5) { re.exec({toString: function () { return "a"; }}); }
     else { re.exec("a", "b"); }
   } catch (error) { return error.name === "TypeError"; }
   return false;
 }
-var numArg = probe(r, 3);
-numArg;
 var objArg = probe(r, 5);
 objArg;
-numArg && objArg;
+objArg;
 "# .trim_start(),
         &[
-            ("numArg", false, true),
             ("objArg", false, true),
             ("exec-argument-domain-combined", false, true),
         ],
@@ -1703,6 +1699,18 @@ fn regexp_test_exec_missing_or_undefined_actual() {
     shared(
         r#"var r=/a/;var tm=false;var em=false;var tu=false;var eu=false;try{tm=r.test()===false;}catch(e1){}try{em=r.exec()===null;}catch(e2){}try{tu=r.test(undefined)===false;}catch(e3){}try{eu=r.exec(undefined)===null;}catch(e4){}tm&&em&&tu&&eu;"#,
         &[("test-exec-missing-or-undefined", true)],
+    );
+}
+
+#[test]
+fn regexp_test_exec_number_actual() {
+    // Fixed Micro ToString maps a Number to its decimal string. Against /a/,
+    // "7", "0", "1.25" and "Infinity" miss, so test is false and exec is null.
+    // "NaN" contains "a", so that call must not throw and exec returns the
+    // match at index 1; a null result there would be the wrong literal.
+    shared(
+        r#"var r=/a/;var t7=false;var e7=false;var t0=false;var e0=false;var tf=false;var ef=false;var tn=false;var en=false;var ti=false;var ei=false;var m=null;try{t7=r.test(7)===false;}catch(a){}try{e7=r.exec(7)===null;}catch(b){}try{t0=r.test(0)===false;}catch(c){}try{e0=r.exec(0)===null;}catch(d){}try{tf=r.test(1.25)===false;}catch(e){}try{ef=r.exec(1.25)===null;}catch(f){}try{tn=r.test(NaN)===true;}catch(g){}try{m=r.exec(NaN);en=m!==null&&m[0]==="a"&&m.index===1;}catch(h){}try{ti=r.test(Infinity)===false;}catch(i){}try{ei=r.exec(Infinity)===null;}catch(j){}t7&&e7&&t0&&e0&&tf&&ef&&tn&&en&&ti&&ei;"#,
+        &[("test-exec-number-actual", true)],
     );
 }
 
@@ -1797,11 +1805,11 @@ fn fixed_micro_regexp_exec_difference_cross_instance_borrow() {
 
 #[test]
 fn fixed_micro_regexp_exec_difference_error_state() {
-    // Exact new Micro oracle source: a number actual throws in both engines,
-    // but the reference leaves the global state at the pre-call value while
-    // this frontend also preserves it; reference result false, Compat true.
+    // A non-String object still throws here and must leave global lastIndex at
+    // the pre-call value. Fixed Micro ToStrings the object; this miss resets
+    // lastIndex, so the combined predicate is false there and true here.
     differences(
-        r#"var g=/a/g;g.lastIndex=1;var caught=false;try{g.exec(7);}catch(e){caught=e.name==="TypeError";}caught&&g.lastIndex===1;"#,
+        r#"var g=/a/g;g.lastIndex=1;var caught=false;try{g.exec({});}catch(e){caught=e.name==="TypeError";}caught&&g.lastIndex===1;"#,
         &[("exec-global-error-state", false, true)],
     );
 }

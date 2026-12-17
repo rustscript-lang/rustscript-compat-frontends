@@ -859,7 +859,8 @@ pub(crate) fn append_test_support(
 /// receiver's own rows; it never re-reads a row to rediscover the method.
 /// Only the admitted shape succeeds: a first actual that is a String, a
 /// missing or explicit `undefined` actual replaced by `"undefined"`, a
-/// `null` replaced by `"null"`, or a Boolean replaced by `"true"`/`"false"`
+/// `null` replaced by `"null"`, a Boolean replaced by `"true"`/`"false"`,
+/// or a Number replaced by the accepted managed decimal String
 /// (later actuals are ignored, not coerced), and a callee
 /// that is the function node carrying one of the
 /// admitted codes on the function prototype chain. The String's UTF-16 units
@@ -899,6 +900,7 @@ fn append_test_adapter(
     let callee = lower.slot(span)?;
     let heap = lower.heap_ref(span)?.helpers;
     let intrinsic = lower.intrinsics.expect("intrinsics");
+    let number_string = lower.number_string_managed();
     let mut e = obj::Emit::new(lower, span, c)?;
     let l = e.line;
     let sp = e.lower.ir_span(span);
@@ -1007,6 +1009,7 @@ fn append_test_adapter(
         kernel,
         matcher,
         to_units,
+        number_string,
         sp,
         &fail,
         obj::int(0),
@@ -1056,6 +1059,7 @@ fn append_test_adapter(
         kernel,
         matcher,
         to_units,
+        number_string,
         sp,
         &fail,
         obj::var(global_start),
@@ -1084,6 +1088,7 @@ fn append_test_adapter(
         kernel,
         matcher,
         to_units,
+        number_string,
         sp,
         &fail,
         obj::int(0),
@@ -1108,6 +1113,7 @@ fn append_test_adapter(
         kernel,
         matcher,
         to_units,
+        number_string,
         sp,
         &fail,
         obj::var(global_start),
@@ -1494,8 +1500,9 @@ fn append_test_adapter(
 
 /// A missing or explicit `undefined` first actual is the literal String
 /// `"undefined"`. A present `null` is the literal `"null"`, and a present
-/// boolean is `"true"` or `"false"`. Only args[0] is read when present; extra
-/// actuals are ignored and number/object tags stay uncoerced. The argument
+/// boolean is `"true"` or `"false"`. A present Number is the accepted managed
+/// decimal String. Only args[0] is read when present; extra actuals are
+/// ignored and object tags stay uncoerced. The argument
 /// container is read through the existing Array Get, the String is rooted
 /// before the bridge allocates, and only the kernel's own status decides
 /// true/false. The global arm supplies the start position read from the
@@ -1515,6 +1522,7 @@ fn argument_arm(
     kernel: u16,
     matcher: u16,
     to_units: u16,
+    number_string: u16,
     _sp: vm::Span,
     fail: &[S],
     start: E,
@@ -1533,8 +1541,9 @@ fn argument_arm(
         ),
         l,
     )];
-    // Explicit undefined, null, and boolean become fixed literals. Number and
-    // object keep the raw read and fail the existing String check.
+    // Explicit undefined, null, and boolean become fixed literals. A Number is
+    // the managed decimal String. An object keeps the raw read and fails the
+    // existing String check.
     present.push(obj::branch(
         obj::tag_is(obj::var(string), value::UNDEFINED),
         vec![assign_literal.clone()],
@@ -1567,6 +1576,26 @@ fn argument_arm(
     present.push(obj::branch(
         obj::tag_is(obj::var(string), value::BOOLEAN),
         boolean_arm,
+        Vec::new(),
+        l,
+    ));
+    // The producer returns a boxed String directly and publishes it at entry 4.
+    // The String check below then roots that result at entry 2 before UTF-16.
+    present.push(obj::branch(
+        obj::tag_is(obj::var(string), value::NUMBER),
+        vec![obj::assign(
+            string,
+            obj::call(
+                number_string,
+                vec![
+                    obj::var(c),
+                    obj::num(obj::field(obj::var(string), "number")),
+                    obj::var(frame),
+                    obj::int(4),
+                ],
+            ),
+            l,
+        )],
         Vec::new(),
         l,
     ));
