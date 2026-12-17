@@ -10,9 +10,11 @@
 //!
 //! A near-miss keeps the original strict plan refusal. This module does not
 //! admit those chunks, and it does not change the ordinary if-arm refusal.
-//! The arm check runs before the condition is planned, so a not-equal, two
-//! literals, two names, a float initialiser and a statement after the if all
-//! still report `return in if/else arm`. One arm returning the local and the
+//! The arm check runs before the condition is planned, so two literals, two
+//! names, a float initialiser and a statement after the if all still report
+//! `return in if/else arm`. Canonical `name ~= integer` with literal arms
+//! belongs to the not-equal literal seal; the refusal that pinned that shape
+//! moved there as a halt. One arm returning the local and the
 //! other a canonical integer belongs to the later mixed-arms seal; the refusal
 //! that pinned that shape moved there as a halt. Canonical
 //! `name == integer` with literal arms belongs to the earlier equality seal,
@@ -438,19 +440,9 @@ end
     assert_plan_refusal(source, start, end, "return in if/else arm");
 }
 
-#[test]
-fn strict_terminal_local_literal_refuses_a_not_equal_predicate() {
-    let source = "\
-local x = 1
-if x ~= 5 then
-  return 1
-else
-  return 0
-end
-";
-    let (start, end) = at(source, "return 1");
-    assert_plan_refusal(source, start, end, "return in if/else arm");
-}
+/// Moved to `strict_terminal_not_equal_literal_moved_local_literal_not_equal_halts_with_one`.
+/// Canonical `name ~= integer` with literal arms is that seal's chunk, so this
+/// module no longer pins it as `return in if/else arm`.
 
 #[test]
 fn strict_terminal_local_literal_refuses_two_literals() {

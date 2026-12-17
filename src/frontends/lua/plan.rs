@@ -77,6 +77,8 @@ pub(super) mod terminal_local_literal;
 pub(super) mod terminal_mixed_arms;
 #[path = "plan/terminal_not_equal.rs"]
 pub(super) mod terminal_not_equal;
+#[path = "plan/terminal_not_equal_literal.rs"]
+pub(super) mod terminal_not_equal_literal;
 #[path = "plan/terminal_two_name_equality.rs"]
 pub(super) mod terminal_two_name_equality;
 #[path = "plan/terminal_two_name_inequality.rs"]
@@ -2561,6 +2563,7 @@ pub(super) enum CallablePlan {
     TerminalTwoNameInequality(Box<terminal_two_name_inequality::Witness>),
     TerminalEqNameThen(Box<terminal_eq_name_then::Witness>),
     TerminalTwoNameLe(Box<terminal_two_name_le::Witness>),
+    TerminalNotEqualLiteral(Box<terminal_not_equal_literal::Witness>),
     TwoNameLocal(Box<two_name_local::Witness>),
     LocalSwap(Box<local_swap::Witness>),
     ReturnLocalAdd(Box<return_local_add::Witness>),
@@ -3186,6 +3189,45 @@ pub(super) fn seal_source(
     // seal unchanged.
     if let Some(witness) = terminal_two_name_le::derive(&unit) {
         return terminal_two_name_le::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal not-equal of one numeric chunk local against a canonical
+    // decimal integer, with a canonical integer in each arm, is refused by
+    // the ordinary planner at the then `return`. The at-most-zero seal
+    // requires `<=` against `0` and an else local, and already ran. The
+    // equality seal requires `==` and a literal then, and already ran. The
+    // less-than seal requires `<` between two locals and literal arms, and
+    // already ran. The not-equal seal requires `~=` between two locals and
+    // literal arms, and already ran. The local-arms seal requires `<` and a
+    // return of one of those bindings in each arm, and already ran. The
+    // local-literal seal requires `<` between one local and a canonical
+    // decimal integer and a literal in each arm, and already ran. The
+    // mixed-arms seal requires `<` and exactly one arm returning that
+    // binding, and already ran. The product seal requires no `if`, and
+    // already ran. The two-name equality seal requires `==` between two
+    // locals, and already ran. The two-name inequality seal requires `~=`
+    // and a return of one of those bindings in each arm, and already ran.
+    // The less-or-equal literal seal requires `<=` and a canonical integer
+    // in each arm, and already ran. The equality name-then seal requires
+    // `==` and a named then, and already ran. The two-name less-or-equal
+    // seal requires `<=` between two locals and a return of one of those
+    // bindings in each arm, and already ran. This check requires two
+    // statements, `~=` between that one local and a canonical decimal
+    // integer, and a canonical integer in each arm, so it cannot own any of
+    // those chunks. None of them can own this one: the at-most-zero seal
+    // requires an else return of the local against `0`, equality,
+    // eq-name-then and two-name equality require `==`, less-than, local-arms,
+    // local-literal and mixed-arms require `<`, the less-or-equal seals
+    // require `<=`, not-equal and two-name inequality require two locals, and
+    // the product seal requires no `if`. An empty then arm with no else and a
+    // trailing return is three statements and uses `==`, so this check
+    // declines `local n = 2` / `if n == 3 then end` / `return n` and the
+    // ordinary planner keeps `if condition compares against a non-nil value`.
+    // Dispatch it here, after those twelve terminal seals and before the
+    // ordinary planner. A near-miss falls through and keeps the original
+    // refusal, including `return in if/else arm`. This check is exact, so
+    // every source an earlier seal owns still reaches that seal unchanged.
+    if let Some(witness) = terminal_not_equal_literal::derive(&unit) {
+        return terminal_not_equal_literal::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -12217,6 +12259,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalTwoNameLe(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalNotEqualLiteral(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TwoNameLocal(plan)) => {
