@@ -63,6 +63,8 @@ pub(super) mod terminal_branch;
 pub(super) mod terminal_equality;
 #[path = "plan/terminal_less_than.rs"]
 pub(super) mod terminal_less_than;
+#[path = "plan/terminal_not_equal.rs"]
+pub(super) mod terminal_not_equal;
 #[path = "plan/two_name_local.rs"]
 pub(super) mod two_name_local;
 #[path = "plan/weak_string_source_read.rs"]
@@ -2520,6 +2522,7 @@ pub(super) enum CallablePlan {
     TerminalBranch(Box<terminal_branch::Witness>),
     TerminalEquality(Box<terminal_equality::Witness>),
     TerminalLessThan(Box<terminal_less_than::Witness>),
+    TerminalNotEqual(Box<terminal_not_equal::Witness>),
     TwoNameLocal(Box<two_name_local::Witness>),
     LocalSwap(Box<local_swap::Witness>),
     ReturnLocalAdd(Box<return_local_add::Witness>),
@@ -2878,6 +2881,24 @@ pub(super) fn seal_source(
     // earlier seal owns still reaches that seal unchanged.
     if let Some(witness) = terminal_less_than::derive(&unit) {
         return terminal_less_than::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal not-equal of two numeric chunk locals is refused by the
+    // ordinary planner at the then `return`. The at-most-zero seal requires
+    // `<=` against `0` and one local, and already ran, so it keeps that chunk
+    // and its pins. The equality seal requires `==` between one local and a
+    // canonical decimal integer, and already ran, so it keeps that chunk and
+    // its pins. The less-than seal requires `<` between two locals, and
+    // already ran, so it keeps that chunk and its pins. This check requires
+    // three statements and `~=` between those two locals, so it cannot own
+    // any of those chunks. None of the earlier checks can own this one: the
+    // first two require two statements and a literal operand, and less-than
+    // requires `<`. Dispatch it here, after those seals and before the
+    // ordinary planner. A near-miss falls through and keeps the original
+    // refusal, including `return in if/else arm` and `if condition does not
+    // support the ~= operator`. This check is exact, so every source an
+    // earlier seal owns still reaches that seal unchanged.
+    if let Some(witness) = terminal_not_equal::derive(&unit) {
+        return terminal_not_equal::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -11737,6 +11758,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalLessThan(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalNotEqual(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TwoNameLocal(plan)) => {
