@@ -66,6 +66,9 @@ mod compiler_lua_two_name_local_tests;
 #[path = "compiler/compiler_lua_local_swap_tests.rs"]
 mod compiler_lua_local_swap_tests;
 
+#[path = "compiler/compiler_lua_return_local_add_tests.rs"]
+mod compiler_lua_return_local_add_tests;
+
 #[path = "compiler/compiler_lua_numeric_for_step_tests.rs"]
 mod compiler_lua_numeric_for_step_tests;
 

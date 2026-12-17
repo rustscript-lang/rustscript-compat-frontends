@@ -45,6 +45,8 @@ mod pairs_sum;
 pub(super) mod recursive_accumulator;
 #[path = "plan/recursive_sum.rs"]
 pub(super) mod recursive_sum;
+#[path = "plan/return_local_add.rs"]
+pub(super) mod return_local_add;
 #[path = "plan/shared_upvalue_gc.rs"]
 pub(super) mod shared_upvalue_gc;
 #[path = "plan/table_field_callable.rs"]
@@ -2512,6 +2514,7 @@ pub(super) enum CallablePlan {
     TerminalBranch(Box<terminal_branch::Witness>),
     TwoNameLocal(Box<two_name_local::Witness>),
     LocalSwap(Box<local_swap::Witness>),
+    ReturnLocalAdd(Box<return_local_add::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -2811,6 +2814,18 @@ pub(super) fn seal_source(
     // owns still reaches that seal unchanged.
     if let Some(witness) = local_swap::derive(&unit) {
         return local_swap::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `return name + literal` is refused by the ordinary planner
+    // as "non-call return value" over the whole add. The exact chunk is that
+    // return plus the returned local's declaration and at most one other
+    // numeric local. It has no function, call, table, if, do or assignment,
+    // so every seal above declines it. The two-name local requires a
+    // two-name declaration and the swap requires an assignment, so this
+    // check cannot capture those chunks. A near-miss falls through and keeps
+    // the original refusal. This check is exact, so every source an earlier
+    // seal owns still reaches that seal unchanged.
+    if let Some(witness) = return_local_add::derive(&unit) {
+        return return_local_add::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -11578,6 +11593,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::LocalSwap(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnLocalAdd(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {

@@ -89,6 +89,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TerminalBranch(plan)) => emitter.emit_terminal_branch(plan),
         Some(CallablePlan::TwoNameLocal(plan)) => emitter.emit_two_name_local(plan),
         Some(CallablePlan::LocalSwap(plan)) => emitter.emit_local_swap(plan),
+        Some(CallablePlan::ReturnLocalAdd(plan)) => emitter.emit_return_local_add(plan),
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
@@ -904,6 +905,88 @@ impl<'a> Emitter<'a> {
         ];
         let instructions =
             local_swap_instructions(&stmts, allocated, witness, &self.plan.budget())?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed return of a local plus a literal.
+    ///
+    /// One slot holds each declared literal. A further slot, the return slot,
+    /// holds the add of the returned local and the literal. The add reads that
+    /// slot; it does not fold the literal into the initialiser. The chunk
+    /// result loads the return slot. The instruction count is the number of
+    /// statements built here, and the local count is the slots allocated here.
+    /// Both are checked against the pinned budget before `finish` checks them
+    /// again.
+    fn emit_return_local_add(
+        mut self,
+        witness: &super::plan::return_local_add::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let mut slot = |name: &str| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let mut declared = Vec::with_capacity(witness.initialisers.len());
+        for index in 0..witness.initialisers.len() {
+            let name = if index == witness.returned {
+                "$add.returned"
+            } else {
+                "$add.other"
+            };
+            declared.push(slot(name)?);
+        }
+        let result = slot("$add.return")?;
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let float = Some(TypeSchema::Float);
+        let mut stmts = Vec::with_capacity(witness.initialisers.len() + 2);
+        for (index, bits) in witness.initialisers.iter().enumerate() {
+            let line = lines
+                .get(index)
+                .copied()
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "return local add is missing a declaration line",
+                ))?;
+            stmts.push(bind(
+                declared[index],
+                float.clone(),
+                Expr::Float(f64::from_bits(*bits)),
+                line,
+            ));
+        }
+        let local = Expr::Var(*declared.get(witness.returned).ok_or(
+            EmitError::TargetShapeMismatch("return local add has no returned slot"),
+        )?);
+        let literal = Expr::Float(f64::from_bits(witness.addend));
+        let (left, right) = if witness.literal_on_left {
+            (literal, local)
+        } else {
+            (local, literal)
+        };
+        let return_line = lines.last().copied().ok_or(EmitError::TargetShapeMismatch(
+            "return local add is missing the return line",
+        ))?;
+        stmts.push(bind(
+            result,
+            float,
+            Expr::Add(Box::new(left), Box::new(right)),
+            return_line,
+        ));
+        stmts.push(Stmt::Expr {
+            expr: Expr::Var(result),
+            line: return_line,
+        });
+        let instructions =
+            return_local_add_instructions(&stmts, allocated, witness, self.plan.budget())?;
         self.instructions = instructions;
         self.stmts.extend(stmts);
         self.finish()
@@ -4483,6 +4566,124 @@ fn local_swap_instructions(
     if *returned_slot != left_slot {
         return Err(EmitError::TargetShapeMismatch(
             "local swap return must be the first declared slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// Count the declaration lets, the add into the return slot and the scalar
+/// return actually built, then require those figures to match the pinned
+/// budget. The add must read the returned slot and the literal; a folded
+/// sum is not this shape. `finish` repeats the instruction and local checks.
+fn return_local_add_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::return_local_add::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let declared = witness.initialisers.len();
+    if stmts.len() != declared.saturating_add(2) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local add must be one let per declaration, one sum let and one scalar return",
+        ));
+    }
+    let (lets, returned) = stmts.split_at(stmts.len() - 1);
+    let (decl_lets, sum_lets) = lets.split_at(declared);
+    let mut slots = Vec::with_capacity(declared);
+    for (stmt, bits) in decl_lets.iter().zip(&witness.initialisers) {
+        let Stmt::Let {
+            index,
+            declared_schema: Some(TypeSchema::Float),
+            expr: Expr::Float(value),
+            ..
+        } = stmt
+        else {
+            return Err(EmitError::TargetShapeMismatch(
+                "return local add initialiser must be a float let",
+            ));
+        };
+        if value.to_bits() != *bits {
+            return Err(EmitError::TargetShapeMismatch(
+                "return local add initialiser does not match the pinned literal",
+            ));
+        }
+        slots.push(*index);
+    }
+    if slots.iter().collect::<std::collections::HashSet<_>>().len() != slots.len() {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local add declarations must use distinct slots",
+        ));
+    }
+    let [sum] = sum_lets else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local add must store the sum in one return slot",
+        ));
+    };
+    let Stmt::Let {
+        index: sum_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Add(left, right),
+        ..
+    } = sum
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local add must add the returned slot and the literal",
+        ));
+    };
+    let returned_slot = slots
+        .get(witness.returned)
+        .ok_or(EmitError::TargetShapeMismatch(
+            "return local add has no returned slot",
+        ))?;
+    let literal_side = if witness.literal_on_left { left } else { right };
+    let local_side = if witness.literal_on_left { right } else { left };
+    if !matches!(literal_side.as_ref(), Expr::Float(value) if value.to_bits() == witness.addend) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local add must add the pinned literal, not a folded sum",
+        ));
+    }
+    if !matches!(local_side.as_ref(), Expr::Var(slot) if slot == returned_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local add must read the returned local slot",
+        ));
+    }
+    if slots.contains(sum_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local add must store the sum in the return slot",
+        ));
+    }
+    let [returned] = returned else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local add must return the sum slot",
+        ));
+    };
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local add must return the sum slot",
+        ));
+    };
+    if returned_index != sum_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local add return must be the sum slot",
         ));
     }
     let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
