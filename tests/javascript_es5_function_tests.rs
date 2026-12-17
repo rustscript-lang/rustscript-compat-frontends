@@ -4490,16 +4490,41 @@ f.apply(1,[])===false&&f.apply(true,[])===false&&f.apply("ab",[])===false&&f.app
 fn es5_call_apply_has_own_property_call_primitive_receivers() {
     let source = r#"
 var f=Object.prototype.hasOwnProperty;
+var key={toString:function(){throw 7;}};
 var n=f.call(1,"0")===false;
 var b=f.call(true,"0")===false;
 var s=f.call("ab","0")===false;
+var a=f.apply("ab",["0"])===false;
+var ae=f.apply("ab",[])===false;
+var kn=f.call(1,key)===false;
+var kb=f.call(true,key)===false;
+var an=f.apply(1,[key])===false;
 var hit=false;
 try{f.call(null,"0");}catch(e){hit=e.name==="TypeError";}
-n&&b&&s&&hit;
+var missing=false;
+try{f.apply("ab");}catch(e){missing=e.name==="TypeError";}
+var plain=false;
+try{f.apply("ab",{});}catch(e){plain=e.name==="TypeError";}
+n&&b&&s&&a&&ae&&kn&&kb&&an&&hit&&missing&&plain;
 "#;
     assert!(
         guarded_bool(source),
-        "hasOwnProperty.call must admit primitive receivers and reject nullish"
+        "hasOwnProperty call/apply must handle primitive receivers and apply limits"
+    );
+}
+
+#[test]
+fn es5_call_apply_has_own_property_apply_argument_limit() {
+    let source = r#"
+var f=Object.prototype.hasOwnProperty;
+var a=f.apply("ab",new Array(65535))===false;
+var over=false;
+try{f.apply("ab",new Array(65536));}catch(e){over=e.name==="TypeError";}
+a&&over;
+"#;
+    assert!(
+        guarded_bool(source),
+        "hasOwnProperty.apply must keep the 65535 ceiling for primitive String"
     );
 }
 

@@ -10077,7 +10077,13 @@ fn append_function_call(
     function.push(branch(
         and(
             eq(var(target), int(super::intrinsics::HAS_OWN_PROPERTY_CODE)),
-            tag_is(var(this_arg), value::STRING),
+            or(
+                tag_is(var(this_arg), value::STRING),
+                or(
+                    tag_is(var(this_arg), value::NUMBER),
+                    tag_is(var(this_arg), value::BOOLEAN),
+                ),
+            ),
         ),
         string_own_false,
         vec![branch(can_invoke, invoke, fail.clone(), l)],
@@ -10404,6 +10410,14 @@ fn append_function_apply(
     // The code cell is read only after the kind gate: ordinary objects do not
     // carry a function header, and the 256 boundary keeps Function.prototype
     // out of the source-id classification used by the forward arm.
+    // The pinned reference answers false for a primitive String receiver,
+    // including an explicit index key; the String object path keeps its
+    // virtual own index. The second argument still has to be a dense array.
+    let string_own_false = vec![assign(
+        out,
+        value::result_ok(value::completion_return(value::boolean(E::Bool(false))), sp),
+        l,
+    )];
     let function = vec![
         assign(target, e.decoded(add(var(base), int(5))), l),
         assign(
@@ -10439,9 +10453,53 @@ fn append_function_apply(
             l,
         ),
         branch(
-            tag_is(var(arg_array), value::OBJECT),
-            array_args,
-            fail.clone(),
+            and(
+                and(
+                    eq(var(target), int(super::intrinsics::HAS_OWN_PROPERTY_CODE)),
+                    or(
+                        tag_is(var(this_arg), value::STRING),
+                        or(
+                            tag_is(var(this_arg), value::NUMBER),
+                            tag_is(var(this_arg), value::BOOLEAN),
+                        ),
+                    ),
+                ),
+                and(
+                    lt(int(1), var(count)),
+                    and(
+                        tag_is(var(arg_array), value::OBJECT),
+                        and(
+                            or(
+                                eq(
+                                    e.decoded(e.base(var(arg_array))),
+                                    int(layout::KIND_ARRAY),
+                                ),
+                                eq(
+                                    e.decoded(e.base(var(arg_array))),
+                                    int(layout::KIND_TAGGED_ARRAY),
+                                ),
+                            ),
+                            not(lt(
+                                int(MAX_APPLY_ARGUMENTS),
+                                call(
+                                    e.decode_u32,
+                                    vec![call(
+                                        heap.array_length,
+                                        vec![var(c), e.base(var(arg_array))],
+                                    )],
+                                ),
+                            )),
+                        ),
+                    ),
+                ),
+            ),
+            string_own_false,
+            vec![branch(
+                tag_is(var(arg_array), value::OBJECT),
+                array_args,
+                fail.clone(),
+                l,
+            )],
             l,
         ),
     ];
