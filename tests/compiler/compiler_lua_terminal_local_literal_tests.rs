@@ -440,9 +440,9 @@ end
     assert_plan_refusal(source, start, end, "return in if/else arm");
 }
 
-/// Moved to `strict_terminal_not_equal_literal_moved_local_literal_not_equal_halts_with_one`.
-/// Canonical `name ~= integer` with literal arms is that seal's chunk, so this
-/// module no longer pins it as `return in if/else arm`.
+// Moved to `strict_terminal_not_equal_literal_moved_local_literal_not_equal_halts_with_one`.
+// Canonical `name ~= integer` with literal arms is that seal's chunk, so this
+// module no longer pins it as `return in if/else arm`.
 
 #[test]
 fn strict_terminal_local_literal_refuses_two_literals() {

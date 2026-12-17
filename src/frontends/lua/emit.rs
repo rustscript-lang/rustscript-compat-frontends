@@ -106,6 +106,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TerminalNotEqualLiteral(plan)) => {
             emitter.emit_terminal_not_equal_literal(plan)
         }
+        Some(CallablePlan::TerminalTwoNameLeLiteral(plan)) => {
+            emitter.emit_terminal_two_name_le_literal(plan)
+        }
         Some(CallablePlan::TwoNameLocal(plan)) => emitter.emit_two_name_local(plan),
         Some(CallablePlan::LocalSwap(plan)) => emitter.emit_local_swap(plan),
         Some(CallablePlan::ReturnLocalAdd(plan)) => emitter.emit_return_local_add(plan),
@@ -1456,6 +1459,81 @@ impl<'a> Emitter<'a> {
             &stmts,
             allocated,
             slot,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed terminal less-or-equal whose arms return literals.
+    ///
+    /// Two slots hold the locals, in declaration order. The if is one
+    /// less-or-equal of those slots, in the source operand order, and one
+    /// branch. Each arm is a scalar return of the pinned literal. Existing IR
+    /// has no less-or-equal node, so the comparison is `Not(Gt(left, right))`
+    /// with the operands left in source order. That is the same node form the
+    /// two-name less-or-equal seal uses; this function does not call that
+    /// emitter, and that emitter still returns the named slots. The comparison
+    /// reads the slots; it does not fold the initialisers. The instruction
+    /// count is the number of statements built here, and the local count is
+    /// the slots allocated here. Both are checked against the pinned budget
+    /// before `finish` checks them again.
+    fn emit_terminal_two_name_le_literal(
+        mut self,
+        witness: &super::plan::terminal_two_name_le_literal::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let mut slot = |name| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let first = slot("$leqlit.first")?;
+        let second = slot("$leqlit.second")?;
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let float = Some(TypeSchema::Float);
+        let literal = |bits| Expr::Float(f64::from_bits(bits));
+        let (left, right) = if witness.first_on_left {
+            (Expr::Var(first), Expr::Var(second))
+        } else {
+            (Expr::Var(second), Expr::Var(first))
+        };
+        let branch = Stmt::IfElse {
+            condition: Expr::Not(Box::new(Expr::Gt(Box::new(left), Box::new(right)))),
+            then_branch: vec![Stmt::Expr {
+                expr: literal(witness.then_value),
+                line: lines[3],
+            }],
+            else_branch: vec![Stmt::Expr {
+                expr: literal(witness.else_value),
+                line: lines[4],
+            }],
+            line: lines[2],
+        };
+        let stmts = vec![
+            bind(
+                first,
+                float.clone(),
+                literal(witness.initialisers[0]),
+                lines[0],
+            ),
+            bind(second, float, literal(witness.initialisers[1]), lines[1]),
+            branch,
+        ];
+        let instructions = terminal_two_name_le_literal_instructions(
+            &stmts,
+            allocated,
+            first,
+            second,
             witness,
             self.plan.budget(),
         )?;
@@ -6981,6 +7059,174 @@ fn terminal_not_equal_literal_instructions(
     if else_value.to_bits() != witness.else_value {
         return Err(EmitError::TargetShapeMismatch(
             "terminal not-equal literal else arm does not match the pinned literal",
+        ));
+    }
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// Count the statements, negated greater-than, branch and scalar returns
+/// actually built for the terminal two-name less-or-equal with literal arms,
+/// then require those figures to match the pinned budget. `finish` repeats
+/// the instruction and local checks.
+fn terminal_two_name_le_literal_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    first: LocalSlot,
+    second: LocalSlot,
+    witness: &super::plan::terminal_two_name_le_literal::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let mut statements = 0u32;
+    let mut comparisons = 0u32;
+    let mut branches = 0u32;
+    let mut returns = 0u32;
+    fn walk_expr(expr: &Expr, comparisons: &mut u32) {
+        if let Expr::Not(inner) = expr
+            && let Expr::Gt(left, right) = inner.as_ref()
+        {
+            *comparisons = comparisons.saturating_add(1);
+            walk_expr(left, comparisons);
+            walk_expr(right, comparisons);
+        }
+    }
+    fn walk_stmt(
+        stmt: &Stmt,
+        statements: &mut u32,
+        comparisons: &mut u32,
+        branches: &mut u32,
+        returns: &mut u32,
+    ) {
+        *statements = statements.saturating_add(1);
+        match stmt {
+            Stmt::IfElse {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                *branches = branches.saturating_add(1);
+                walk_expr(condition, comparisons);
+                for child in then_branch.iter().chain(else_branch.iter()) {
+                    walk_stmt(child, statements, comparisons, branches, returns);
+                }
+            }
+            Stmt::Expr {
+                expr: Expr::Float(_),
+                ..
+            } => *returns = returns.saturating_add(1),
+            Stmt::Let { expr, .. } => walk_expr(expr, comparisons),
+            _ => {}
+        }
+    }
+    for stmt in stmts {
+        walk_stmt(
+            stmt,
+            &mut statements,
+            &mut comparisons,
+            &mut branches,
+            &mut returns,
+        );
+    }
+    if comparisons != 1 || branches != 1 || returns != 2 {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two-name less-or-equal literal must emit one comparison, one branch and two scalar returns",
+        ));
+    }
+    let [first_store, second_store, branch] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two-name less-or-equal literal must emit two local stores and one branch",
+        ));
+    };
+    let stored = |stmt: &Stmt| match stmt {
+        Stmt::Let {
+            index,
+            expr: Expr::Float(value),
+            ..
+        } => Some((*index, value.to_bits())),
+        _ => None,
+    };
+    let Some((first_slot, first_bits)) = stored(first_store) else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two-name less-or-equal literal must store the first initialiser",
+        ));
+    };
+    let Some((second_slot, second_bits)) = stored(second_store) else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two-name less-or-equal literal must store the second initialiser",
+        ));
+    };
+    if first_slot != first
+        || second_slot != second
+        || first_bits != witness.initialisers[0]
+        || second_bits != witness.initialisers[1]
+    {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two-name less-or-equal literal stores must be the pinned initialiser slots",
+        ));
+    }
+    let Stmt::IfElse {
+        condition,
+        then_branch,
+        else_branch,
+        ..
+    } = branch
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two-name less-or-equal literal must branch on the comparison",
+        ));
+    };
+    let Expr::Not(compared) = condition else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two-name less-or-equal literal comparison must negate a greater-than",
+        ));
+    };
+    let Expr::Gt(left, right) = compared.as_ref() else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two-name less-or-equal literal must encode <= as not-greater-than",
+        ));
+    };
+    let is_slot = |expr: &Expr, slot: LocalSlot| matches!(expr, Expr::Var(index) if *index == slot);
+    let (left_slot, right_slot) = if witness.first_on_left {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    if !is_slot(left, left_slot) || !is_slot(right, right_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two-name less-or-equal literal must compare the two slots in source order",
+        ));
+    }
+    let arm_bits = |arm: &[Stmt]| match arm {
+        [
+            Stmt::Expr {
+                expr: Expr::Float(value),
+                ..
+            },
+        ] => Some(value.to_bits()),
+        _ => None,
+    };
+    if arm_bits(then_branch) != Some(witness.then_value) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two-name less-or-equal literal then arm does not match the pinned literal",
+        ));
+    }
+    if arm_bits(else_branch) != Some(witness.else_value) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two-name less-or-equal literal else arm does not match the pinned literal",
         ));
     }
     if statements != budget.instructions {

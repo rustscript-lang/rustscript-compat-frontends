@@ -99,6 +99,9 @@ mod compiler_lua_terminal_two_name_le_tests;
 #[path = "compiler/compiler_lua_terminal_not_equal_literal_tests.rs"]
 mod compiler_lua_terminal_not_equal_literal_tests;
 
+#[path = "compiler/compiler_lua_terminal_two_name_le_literal_tests.rs"]
+mod compiler_lua_terminal_two_name_le_literal_tests;
+
 #[path = "compiler/compiler_lua_two_name_local_tests.rs"]
 mod compiler_lua_two_name_local_tests;
 

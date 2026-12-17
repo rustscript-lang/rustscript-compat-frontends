@@ -8,10 +8,13 @@
 //!
 //! A near-miss keeps the original strict plan refusal. This module does not
 //! admit those chunks, and it does not change the ordinary if-arm refusal.
-//! The arm check runs before the condition is planned, so a less-or-equal,
-//! two literals, a comparison against a literal, a non-literal arm value, a
-//! float initialiser, a statement after the if and a return outside the if
-//! all still report `return in if/else arm`. A two-name `==` with canonical
+//! The arm check runs before the condition is planned, so two literals, a
+//! comparison against a literal, a non-literal arm value, a float initialiser,
+//! a statement after the if and a return outside the if all still report
+//! `return in if/else arm`. A two-name `<=` with canonical integer arms is not
+//! a near-miss of this seal. That chunk belongs to the two-name less-or-equal
+//! literal seal and is pinned there as a halt at 1, and the refusal that used
+//! to keep it here moved into that module. A two-name `==` with canonical
 //! integer arms is not a near-miss of this seal. That chunk belongs to the
 //! two-name equality seal and is pinned there as a halt at 0.
 
@@ -333,21 +336,6 @@ fn at(source: &str, needle: &str) -> (usize, usize) {
         .find(needle)
         .unwrap_or_else(|| panic!("missing {needle} in {source}"));
     (start, start + needle.len())
-}
-
-#[test]
-fn strict_terminal_less_than_refuses_a_less_or_equal_predicate() {
-    let source = "\
-local a = 1
-local b = 2
-if a <= b then
-  return 1
-else
-  return 0
-end
-";
-    let (start, end) = at(source, "return 1");
-    assert_plan_refusal(source, start, end, "return in if/else arm");
 }
 
 #[test]
