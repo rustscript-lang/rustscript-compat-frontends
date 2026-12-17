@@ -87,6 +87,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::RecursiveSum(plan)) => emitter.emit_recursive_sum(plan),
         Some(CallablePlan::RecursiveAccumulator(plan)) => emitter.emit_recursive_accumulator(plan),
         Some(CallablePlan::TerminalBranch(plan)) => emitter.emit_terminal_branch(plan),
+        Some(CallablePlan::TwoNameLocal(plan)) => emitter.emit_two_name_local(plan),
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
@@ -774,6 +775,63 @@ impl<'a> Emitter<'a> {
             branch,
         ];
         let instructions = terminal_branch_instructions(&stmts, allocated, self.plan.budget())?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed two-name numeric local.
+    ///
+    /// Two slots hold the literal initialisers. A third slot holds their sum.
+    /// The add reads those two slots; it does not fold the literals. The
+    /// chunk result is that sum slot. The instruction count is the number of
+    /// statements built here, and the local count is the slots allocated
+    /// here. Both are checked against the pinned budget before `finish`
+    /// checks them again.
+    fn emit_two_name_local(
+        mut self,
+        witness: &super::plan::two_name_local::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let mut slot = |name| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let first = slot("$two.left")?;
+        let second = slot("$two.right")?;
+        let total = slot("$two.total")?;
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let float = Some(TypeSchema::Float);
+        let literal = |bits| Expr::Float(f64::from_bits(bits));
+        let stmts = vec![
+            bind(first, float.clone(), literal(witness.literals[0]), lines[0]),
+            bind(
+                second,
+                float.clone(),
+                literal(witness.literals[1]),
+                lines[0],
+            ),
+            bind(
+                total,
+                float,
+                Expr::Add(Box::new(Expr::Var(first)), Box::new(Expr::Var(second))),
+                lines[1],
+            ),
+            Stmt::Expr {
+                expr: Expr::Var(total),
+                line: lines[2],
+            },
+        ];
+        let instructions =
+            two_name_local_instructions(&stmts, allocated, witness, self.plan.budget())?;
         self.instructions = instructions;
         self.stmts.extend(stmts);
         self.finish()
@@ -4134,7 +4192,94 @@ fn terminal_branch_instructions(
     Ok(statements)
 }
 
-// Binding IDs were capped at sealing, far below Float's exact integer limit.
+/// Count the lets, the add and the scalar return actually built for the
+/// two-name local, then require those figures to match the pinned budget.
+/// `finish` repeats the instruction and local checks.
+fn two_name_local_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::two_name_local::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let [left, right, sum, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "two-name local must emit two literal lets, one sum let and one scalar return",
+        ));
+    };
+    let Stmt::Let {
+        index: left_slot,
+        expr: Expr::Float(left_value),
+        ..
+    } = left
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "two-name local must store the first literal",
+        ));
+    };
+    let Stmt::Let {
+        index: right_slot,
+        expr: Expr::Float(right_value),
+        ..
+    } = right
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "two-name local must store the second literal",
+        ));
+    };
+    if left_value.to_bits() != witness.literals[0] || right_value.to_bits() != witness.literals[1] {
+        return Err(EmitError::TargetShapeMismatch(
+            "two-name local literals must be the pinned initialisers",
+        ));
+    }
+    let Stmt::Let {
+        index: sum_slot,
+        expr: Expr::Add(add_left, add_right),
+        ..
+    } = sum
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "two-name local must add the two slots",
+        ));
+    };
+    if !matches!(add_left.as_ref(), Expr::Var(slot) if slot == left_slot)
+        || !matches!(add_right.as_ref(), Expr::Var(slot) if slot == right_slot)
+    {
+        return Err(EmitError::TargetShapeMismatch(
+            "two-name local add must read the two literal slots",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_slot),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "two-name local must return the sum slot",
+        ));
+    };
+    if returned_slot != sum_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "two-name local return must be the sum slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
 fn bind(index: LocalSlot, declared_schema: Option<TypeSchema>, expr: Expr, line: u32) -> Stmt {
     Stmt::Let {
         index,

@@ -53,6 +53,8 @@ pub(super) mod table_iteration;
 pub(super) mod table_length;
 #[path = "plan/terminal_branch.rs"]
 pub(super) mod terminal_branch;
+#[path = "plan/two_name_local.rs"]
+pub(super) mod two_name_local;
 #[path = "plan/weak_string_source_read.rs"]
 mod weak_string_source_read;
 pub(super) use pack::{Literal as PackLiteral, extra_instructions as pack_extra_instructions};
@@ -2484,6 +2486,7 @@ pub(super) enum CallablePlan {
     RecursiveSum(Box<recursive_sum::Witness>),
     RecursiveAccumulator(Box<recursive_accumulator::Witness>),
     TerminalBranch(Box<terminal_branch::Witness>),
+    TwoNameLocal(Box<two_name_local::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -2763,6 +2766,16 @@ pub(super) fn seal_source(
     }
     if dynamic_call::has_shape(&unit, profile) {
         return dynamic_call::seal(&unit, catalog, profile);
+    }
+    // A two-name numeric local is refused by the ordinary planner as
+    // "local declaration width" before any later statement is planned. The
+    // exact three-statement sum has no function, call, table, if or do, so
+    // every seal above declines it. Dispatch it here, after those seals and
+    // before the ordinary planner. A near-miss falls through and keeps the
+    // width refusal. This check is exact, so every source an earlier seal
+    // owns still reaches that seal unchanged.
+    if let Some(witness) = two_name_local::derive(&unit) {
+        return two_name_local::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -11032,6 +11045,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalBranch(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TwoNameLocal(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
