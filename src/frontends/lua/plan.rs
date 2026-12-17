@@ -67,6 +67,8 @@ pub(super) mod terminal_less_than;
 pub(super) mod terminal_not_equal;
 #[path = "plan/two_name_local.rs"]
 pub(super) mod two_name_local;
+#[path = "plan/two_param_sum.rs"]
+pub(super) mod two_param_sum;
 #[path = "plan/weak_string_source_read.rs"]
 mod weak_string_source_read;
 pub(super) use pack::{Literal as PackLiteral, extra_instructions as pack_extra_instructions};
@@ -2528,6 +2530,7 @@ pub(super) enum CallablePlan {
     NextTableSum(Box<next_table_sum::Witness>),
     RecursiveSum(Box<recursive_sum::Witness>),
     RecursiveAccumulator(Box<recursive_accumulator::Witness>),
+    TwoParamSum(Box<two_param_sum::Witness>),
     TerminalBranch(Box<terminal_branch::Witness>),
     TerminalEquality(Box<terminal_equality::Witness>),
     TerminalLessThan(Box<terminal_less_than::Witness>),
@@ -2778,9 +2781,23 @@ pub(super) fn seal_source(
     if let Some(witness) = recursive_accumulator::derive(&unit) {
         return recursive_accumulator::seal(&unit, catalog, profile, witness);
     }
+    // A two-parameter local function whose body is exactly `return first +
+    // second` and whose chunk ends with a two-literal call of that binding is
+    // refused by the ordinary planner at `Stmt::LocalFunction`. The
+    // one-parameter sum requires one parameter. The accumulator requires an
+    // `if` and a recursive tail. The producer prefix gate admits only a later
+    // local assignment or while-body call, not this terminal two-literal
+    // return. Dispatch the exact sum here, before that gate. The check
+    // requires two parameters, one add of those parameters, and a terminal
+    // two-literal call, so it cannot capture either recursive seal or any
+    // source the producer gate owns.
+    if let Some(witness) = two_param_sum::derive(&unit) {
+        return two_param_sum::seal(&unit, catalog, profile, witness);
+    }
     // A chunk whose two arms each return a scalar is refused by the ordinary
-    // planner at the then `return`. Neither recursive seal can own it: both
-    // require a local function, and this check requires a local plus an if.
+    // planner at the then `return`. Neither recursive seal can own it, and the
+    // two-parameter sum cannot either: all three require a local function, and
+    // this check requires a local plus an if.
     // Those seals run first and keep their pins. Dispatch the exact terminal
     // branch here, before the ordinary statement planner. The check is exact,
     // so every source those seals or the producer gate own still reaches them
@@ -11900,6 +11917,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::RecursiveAccumulator(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TwoParamSum(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalBranch(plan)) => {

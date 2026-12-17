@@ -86,6 +86,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::NextTableSum(plan)) => emitter.emit_next_table_sum(plan),
         Some(CallablePlan::RecursiveSum(plan)) => emitter.emit_recursive_sum(plan),
         Some(CallablePlan::RecursiveAccumulator(plan)) => emitter.emit_recursive_accumulator(plan),
+        Some(CallablePlan::TwoParamSum(plan)) => emitter.emit_two_param_sum(plan),
         Some(CallablePlan::TerminalBranch(plan)) => emitter.emit_terminal_branch(plan),
         Some(CallablePlan::TerminalEquality(plan)) => emitter.emit_terminal_equality(plan),
         Some(CallablePlan::TerminalLessThan(plan)) => emitter.emit_terminal_less_than(plan),
@@ -730,6 +731,64 @@ impl<'a> Emitter<'a> {
         self.stmts.push(Stmt::Expr {
             expr: terminal,
             line: lines[4],
+        });
+        self.finish()
+    }
+
+    /// Emit the sealed two-parameter sum.
+    ///
+    /// Slot 0 is the function binding. Slots 1 and 2 are the parameters. The
+    /// closure captures nothing: the body does not call itself, so there is
+    /// no self slot. The body is the dynamic-call closure shape, an empty
+    /// statement list and one expression, and that expression is the existing
+    /// numeric add of the two parameter slots. The terminal call is the same
+    /// `LocalCall` those seals already emit, passing the two literal
+    /// arguments. The instruction count is the number of statements pushed
+    /// here, not a copy of the planned budget.
+    fn emit_two_param_sum(
+        mut self,
+        witness: &super::plan::two_param_sum::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))
+        };
+        let function = local("$sum.function")?;
+        let first = local("$sum.first")?;
+        let second = local("$sum.second")?;
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let number = |bits| Expr::Float(f64::from_bits(bits));
+        let value = Expr::Var;
+        let callable = TypeSchema::Callable {
+            params: vec![TypeSchema::Float, TypeSchema::Float],
+            result: Box::new(TypeSchema::Float),
+        };
+        let body = Expr::Block {
+            stmts: vec![],
+            expr: Box::new(Expr::Add(Box::new(value(first)), Box::new(value(second)))),
+        };
+        let closure = Expr::Closure(vm::compiler::ir::ClosureExpr {
+            param_slots: vec![first, second],
+            capture_copies: vec![],
+            body: Box::new(body),
+        });
+        let stmts = vec![bind(function, Some(callable), closure, lines[0])];
+        let terminal = Expr::LocalCall(
+            function,
+            vec![],
+            vec![number(witness.arguments[0]), number(witness.arguments[1])],
+            None,
+        );
+        self.instructions = self.instructions.saturating_add(stmts.len() as u32 + 1);
+        self.stmts.extend(stmts);
+        self.stmts.push(Stmt::Expr {
+            expr: terminal,
+            line: lines[2],
         });
         self.finish()
     }
