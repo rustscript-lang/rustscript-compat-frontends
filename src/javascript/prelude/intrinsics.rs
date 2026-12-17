@@ -2808,8 +2808,10 @@ pub(crate) fn append(
             )?;
         }
         // `Function.prototype.toString`: an ordinary data row after the
-        // gated accessor, sharing the already retained `toString` key. Only a
-        // source that can spell `.toString` pays the row and its function.
+        // gated accessor, sharing the already retained `toString` key. A
+        // `.toString` use or RegExp literal can demand the row; RegExp
+        // `test`/`exec` accept a runtime Function actual, so their ordinary
+        // String-hint lookup must be able to reach it.
         if function_to_string {
             let to_string = e.boxed()?;
             body.push(assign(

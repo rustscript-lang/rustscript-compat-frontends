@@ -6712,6 +6712,11 @@ fn validate_regexp_literal(
     // Every admitted literal publishes the public `lastIndex` pair, so the
     // shared setter adapter sits outside the fixed helper window.
     lower.needs_regexp_lastindex.set(true);
+    // `test` and `exec` accept a runtime Object actual. Their String-hint
+    // conversion uses ordinary `key_string` lookup, so include the real
+    // Function.prototype.toString method even when the source never spells
+    // `.toString`; this lets inherited overrides remain observable.
+    lower.function_to_string_used.set(true);
     if literal.flags.as_str() == "g" {
         lower.needs_regexp_global.set(true);
     }

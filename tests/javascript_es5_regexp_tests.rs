@@ -1943,3 +1943,47 @@ fn regexp_global_object_to_string_mutates_last_index() {
         &[("global-tostring-mutates-lastindex", true)],
     );
 }
+
+#[test]
+fn fixed_micro_regexp_shared_function_argument_string_hint() {
+    // Micro's Function.prototype.toString text contains "a"; own toString
+    // methods and failures still follow ordinary String-hint conversion.
+    shared(
+        r#"
+var r = /a/;
+var plainFn = function(){};
+var plainExec = r.exec(plainFn);
+var plain = r.test(plainFn) === true && plainExec !== null && plainExec[0] === "a";
+var body = r.test(function(){return 1;}) === true;
+var key = "toString";
+var custom = function(){};
+custom[key] = function(){return "a";};
+var ownExec = r.exec(custom);
+var own = r.test(custom) === true && ownExec !== null && ownExec[0] === "a";
+var broken = function(){};
+broken[key] = null;
+var testThrew = false;
+var execThrew = false;
+try { r.test(broken); } catch (e1) { testThrew = e1.name === "TypeError"; }
+try { r.exec(broken); } catch (e2) { execThrew = e2.name === "TypeError"; }
+plain && body && own && testThrew && execThrew;
+"#,
+        &[("function-argument-string-hint", true)],
+    );
+}
+
+#[test]
+fn regexp_function_argument_honors_custom_prototype_to_string() {
+    shared(
+        r#"var r=/a/;var g=function(){return 7;};var p={toString:function(){return "b";}};var changed=Object.setPrototypeOf(g,p);changed===g&&r.test(g)===false;"#,
+        &[("custom-function-prototype-toString", true)],
+    );
+}
+
+#[test]
+fn regexp_function_argument_honors_written_function_prototype_to_string() {
+    shared(
+        r#"var r=/a/;var fp=Object.getPrototypeOf(function(){});fp.toString=function(){return "b";};r.test(function(){})===false;"#,
+        &[("written-function-prototype-toString", true)],
+    );
+}
