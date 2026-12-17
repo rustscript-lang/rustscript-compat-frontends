@@ -5379,6 +5379,11 @@ fn micro_string_replace_function_primitive_return() {
 }
 
 #[test]
+fn micro_string_replace_function_object_result() {
+    guest_flag(r#""abc".replace("b", function(){return {toString:function(){return "X";}};})==="aXc";"#);
+}
+
+#[test]
 fn micro_string_replace_function_admitted_regexp() {
     guest_flag(r#""aba".replace(/a/, function(){return "X";})==="Xba";"#);
 }

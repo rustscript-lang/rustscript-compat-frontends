@@ -7374,7 +7374,9 @@ fn append_string_char_code_at(
                 ),
                 l,
             ),
-            root_entry(4, var(primitive)),
+            // key_string uses entries 3, 4 and 5 as scratch; keep the
+            // function result rooted at entry 7 across that conversion.
+            root_entry(7, var(primitive)),
             assign(
                 conversion,
                 call(h.key_string, vec![var(c), var(primitive), var(frame)]),
