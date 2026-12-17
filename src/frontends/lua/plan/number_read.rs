@@ -101,25 +101,24 @@ fn key_bits(key: f64) -> u64 {
     if key == 0.0 { 0 } else { key.to_bits() }
 }
 
-/// The proven while increment, or 1 when the body has no counter store.
+/// The proven while increment, or `None` when the body has no counter store.
 ///
-/// `prove_bounded_while` already refused every other step. Step 1 is the
-/// previous simulation.
-fn while_counter_step(body: &BlockPlan, counter: BindingId) -> f64 {
-    body.stmts
-        .iter()
-        .find_map(|stmt| match stmt {
-            PlanStmt::SetLocal {
-                target: TargetPlan::Name { binding, .. },
-                value: ExprPlan::BinaryAdd { rhs, .. },
-                ..
-            } if *binding == counter => match rhs.as_ref() {
-                ExprPlan::Number { value, .. } => Some(*value),
-                _ => None,
-            },
+/// `prove_bounded_while` refuses every other step, and a loop that plans any
+/// trips at all must have a counter store, so the caller expects `Some`. A
+/// `None` here means the proof and the simulation disagree, which is a
+/// programming error rather than a source shape.
+fn while_counter_step(body: &BlockPlan, counter: BindingId) -> Option<f64> {
+    body.stmts.iter().find_map(|stmt| match stmt {
+        PlanStmt::SetLocal {
+            target: TargetPlan::Name { binding, .. },
+            value: ExprPlan::BinaryAdd { rhs, .. },
+            ..
+        } if *binding == counter => match rhs.as_ref() {
+            ExprPlan::Number { value, .. } => Some(*value),
             _ => None,
-        })
-        .unwrap_or(1.0)
+        },
+        _ => None,
+    })
 }
 
 fn numeric_looking_key(key: &str) -> bool {
@@ -1717,7 +1716,8 @@ impl Proof<'_, '_> {
                         unreachable!("checked loop counter")
                     };
                     let limit = loop_literal(self.unit, rhs).expect("checked loop limit");
-                    let step = while_counter_step(body, *binding);
+                    let step = while_counter_step(body, *binding)
+                        .expect("a planned loop with trips has a proven increment");
                     // Step 1 starts at `limit - trips`. A larger step can
                     // overshoot, so the declared initialiser is the real start.
                     let start = statements[..index]
