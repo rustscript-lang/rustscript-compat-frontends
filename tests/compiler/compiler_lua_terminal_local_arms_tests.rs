@@ -9,10 +9,11 @@
 //!
 //! A near-miss keeps the original strict plan refusal. This module does not
 //! admit those chunks, and it does not change the ordinary if-arm refusal.
-//! The arm check runs before the condition is planned, so an equality, a
-//! not-equal, an arm that returns a literal, an undeclared name, a float
-//! initialiser and a statement after the if all still report `return in
-//! if/else arm`. Canonical integer arms stay with the less-than seal, so the
+//! The arm check runs before the condition is planned, so an equality, an arm
+//! that returns a literal, an undeclared name, a float initialiser and a
+//! statement after the if all still report `return in if/else arm`. A
+//! named-arm inequality belongs to the two-name inequality seal. Canonical
+//! integer arms stay with the less-than seal, so the
 //! two-literal-arm refusal here uses float literals that seal declines.
 
 use std::path::{Path, PathBuf};
