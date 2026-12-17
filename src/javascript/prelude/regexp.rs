@@ -857,9 +857,10 @@ pub(crate) fn append_test_support(
 /// lowerer. The adapter is handed the actual callee the dispatch already
 /// captured, because evaluating the argument may add or overwrite the
 /// receiver's own rows; it never re-reads a row to rediscover the method.
-/// Only the admitted shape succeeds: a first actual that is a String, or a
-/// missing or explicit `undefined` actual replaced by the literal String
-/// `"undefined"` (later actuals are ignored, not coerced), and a callee
+/// Only the admitted shape succeeds: a first actual that is a String, a
+/// missing or explicit `undefined` actual replaced by `"undefined"`, a
+/// `null` replaced by `"null"`, or a Boolean replaced by `"true"`/`"false"`
+/// (later actuals are ignored, not coerced), and a callee
 /// that is the function node carrying one of the
 /// admitted codes on the function prototype chain. The String's UTF-16 units
 /// come from the existing managed bridge and the real guest kernel decides the
@@ -1492,13 +1493,15 @@ fn append_test_adapter(
 }
 
 /// A missing or explicit `undefined` first actual is the literal String
-/// `"undefined"`. Only args[0] is read when present; extra actuals are ignored
-/// and other tags stay uncoerced. The argument container is read through the
-/// existing Array Get, the String is rooted before the bridge allocates, and
-/// only the kernel's own status decides true/false. The global
-/// arm supplies the start position read from the receiver's private int32 cell
-/// and asks for the same cell to be written back on success (UTF-16 end) or
-/// failure (zero); the non-global arm keeps a literal zero start and no write.
+/// `"undefined"`. A present `null` is the literal `"null"`, and a present
+/// boolean is `"true"` or `"false"`. Only args[0] is read when present; extra
+/// actuals are ignored and number/object tags stay uncoerced. The argument
+/// container is read through the existing Array Get, the String is rooted
+/// before the bridge allocates, and only the kernel's own status decides
+/// true/false. The global arm supplies the start position read from the
+/// receiver's private int32 cell and asks for the same cell to be written
+/// back on success (UTF-16 end) or failure (zero); the non-global arm keeps a
+/// literal zero start and no write.
 #[allow(clippy::too_many_arguments)] // Mirrors the typed adapter's live locals.
 fn argument_arm(
     e: &mut obj::Emit<'_, '_>,
@@ -1530,11 +1533,40 @@ fn argument_arm(
         ),
         l,
     )];
-    // Explicit undefined becomes the literal; every other present tag keeps
-    // the raw read for the existing String check.
+    // Explicit undefined, null, and boolean become fixed literals. Number and
+    // object keep the raw read and fail the existing String check.
     present.push(obj::branch(
         obj::tag_is(obj::var(string), value::UNDEFINED),
         vec![assign_literal.clone()],
+        Vec::new(),
+        l,
+    ));
+    // These arms do not need the undefined literal rooted at entry 4. Publish
+    // replaces that entry only after the tag is known, then the String check
+    // below roots the chosen literal at entry 2 before the bridge allocates.
+    let mut null_arm = Vec::new();
+    let null_literal = super::intrinsics::string(e, "null", frame, 4, &mut null_arm)?;
+    null_arm.push(obj::assign(string, obj::var(null_literal), l));
+    present.push(obj::branch(
+        obj::tag_is(obj::var(string), value::NULL),
+        null_arm,
+        Vec::new(),
+        l,
+    ));
+    let mut boolean_arm = Vec::new();
+    let true_literal = super::intrinsics::string(e, "true", frame, 4, &mut boolean_arm)?;
+    let false_literal = super::intrinsics::string(e, "false", frame, 5, &mut boolean_arm)?;
+    // Boolean payload is the record flag (`value::boolean` stores `E::Bool`
+    // there). Branch on that flag; a fresh boolean record is not this actual.
+    boolean_arm.push(obj::branch(
+        obj::field(obj::var(string), "flag"),
+        vec![obj::assign(string, obj::var(true_literal), l)],
+        vec![obj::assign(string, obj::var(false_literal), l)],
+        l,
+    ));
+    present.push(obj::branch(
+        obj::tag_is(obj::var(string), value::BOOLEAN),
+        boolean_arm,
         Vec::new(),
         l,
     ));

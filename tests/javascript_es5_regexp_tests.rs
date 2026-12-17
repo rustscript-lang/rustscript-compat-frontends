@@ -1663,10 +1663,11 @@ fn fixed_micro_regexp_exec_difference_own_length() {
 
 #[test]
 fn fixed_micro_regexp_exec_difference_argument_domain() {
-    // null/number/boolean/object are refused here; the reference performs
-    // ToString. Missing and explicit undefined are shared, not a difference.
-    // Extra actuals are shared acceptance, not a difference. Every point is a
-    // distinct Boolean pair.
+    // number/object are refused here; the reference performs ToString.
+    // null and boolean are shared literals, not a difference. Missing and
+    // explicit undefined are shared, not a difference. Extra actuals are
+    // shared acceptance, not a difference. Every point is a distinct Boolean
+    // pair.
     differences(
         r#"
 var r = /a/;
@@ -1680,20 +1681,14 @@ function probe(re, kind) {
   } catch (error) { return error.name === "TypeError"; }
   return false;
 }
-var nul = probe(r, 2);
-nul;
 var numArg = probe(r, 3);
 numArg;
-var boolArg = probe(r, 4);
-boolArg;
 var objArg = probe(r, 5);
 objArg;
-nul && numArg && boolArg && objArg;
+numArg && objArg;
 "# .trim_start(),
         &[
-            ("nul", false, true),
             ("numArg", false, true),
-            ("boolArg", false, true),
             ("objArg", false, true),
             ("exec-argument-domain-combined", false, true),
         ],
@@ -1708,6 +1703,19 @@ fn regexp_test_exec_missing_or_undefined_actual() {
     shared(
         r#"var r=/a/;var tm=false;var em=false;var tu=false;var eu=false;try{tm=r.test()===false;}catch(e1){}try{em=r.exec()===null;}catch(e2){}try{tu=r.test(undefined)===false;}catch(e3){}try{eu=r.exec(undefined)===null;}catch(e4){}tm&&em&&tu&&eu;"#,
         &[("test-exec-missing-or-undefined", true)],
+    );
+}
+
+#[test]
+fn regexp_test_exec_null_boolean_actual() {
+    // Fixed Micro maps null to "null" and booleans to "true"/"false". The only
+    // admitted literal is /a/. null and true miss, so test is false and exec
+    // is null. "false" contains "a", so that call must not throw and exec
+    // returns the match at index 1; a null result there would be the wrong
+    // literal. /z/ is not an admitted pattern.
+    shared(
+        r#"var r=/a/;var tn=false;var en=false;var tt=false;var et=false;var tf=false;var ef=false;var m=null;try{tn=r.test(null)===false;}catch(e1){}try{en=r.exec(null)===null;}catch(e2){}try{tt=r.test(true)===false;}catch(e3){}try{et=r.exec(true)===null;}catch(e4){}try{tf=r.test(false)===true;}catch(e5){}try{m=r.exec(false);ef=m!==null&&m[0]==="a"&&m.index===1;}catch(e6){}tn&&en&&tt&&et&&tf&&ef;"#,
+        &[("test-exec-null-boolean", true)],
     );
 }
 

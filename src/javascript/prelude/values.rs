@@ -817,8 +817,9 @@ pub(crate) fn append_dispatch(
     // receiver, the real argument container, and the already captured boxed
     // function. Argument evaluation may overwrite or extend the receiver's
     // own rows, so the adapter authenticates the callee it was actually given
-    // instead of re-reading those mutable rows. Only the one-String-argument
-    // shape with that method's own private brand is admitted. This adds an
+    // instead of re-reading those mutable rows. The adapter admits a String
+    // first actual and the fixed literals for missing/undefined, null, and
+    // Boolean with that method's own private brand. This adds an
     // argument only to the private adapter; the public four-argument dispatch
     // shape is unchanged.
     tail = vec![branch(
