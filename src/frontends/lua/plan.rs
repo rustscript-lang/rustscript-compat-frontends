@@ -57,6 +57,8 @@ pub(super) mod table_iteration;
 pub(super) mod table_length;
 #[path = "plan/terminal_branch.rs"]
 pub(super) mod terminal_branch;
+#[path = "plan/terminal_equality.rs"]
+pub(super) mod terminal_equality;
 #[path = "plan/two_name_local.rs"]
 pub(super) mod two_name_local;
 #[path = "plan/weak_string_source_read.rs"]
@@ -2512,6 +2514,7 @@ pub(super) enum CallablePlan {
     RecursiveSum(Box<recursive_sum::Witness>),
     RecursiveAccumulator(Box<recursive_accumulator::Witness>),
     TerminalBranch(Box<terminal_branch::Witness>),
+    TerminalEquality(Box<terminal_equality::Witness>),
     TwoNameLocal(Box<two_name_local::Witness>),
     LocalSwap(Box<local_swap::Witness>),
     ReturnLocalAdd(Box<return_local_add::Witness>),
@@ -2826,6 +2829,19 @@ pub(super) fn seal_source(
     // seal owns still reaches that seal unchanged.
     if let Some(witness) = return_local_add::derive(&unit) {
         return return_local_add::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal equality branch is refused by the ordinary planner at the
+    // then `return`. The at-most-zero seal requires `<=` against `0` and
+    // already ran, so it keeps that chunk and its pins. This check requires
+    // `==` between the local and a canonical decimal integer, so it cannot
+    // own the at-most-zero chunk. Every seal above declines a chunk with no
+    // function, call, table or assignment. Dispatch it here, after those
+    // seals and before the ordinary planner. A near-miss falls through and
+    // keeps the original refusal, including `return in if/else arm`. This
+    // check is exact, so every source an earlier seal owns still reaches
+    // that seal unchanged.
+    if let Some(witness) = terminal_equality::derive(&unit) {
+        return terminal_equality::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -11587,6 +11603,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalBranch(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalEquality(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TwoNameLocal(plan)) => {

@@ -60,6 +60,9 @@ mod compiler_lua_recursive_accumulator_tests;
 #[path = "compiler/compiler_lua_terminal_branch_tests.rs"]
 mod compiler_lua_terminal_branch_tests;
 
+#[path = "compiler/compiler_lua_terminal_equality_tests.rs"]
+mod compiler_lua_terminal_equality_tests;
+
 #[path = "compiler/compiler_lua_two_name_local_tests.rs"]
 mod compiler_lua_two_name_local_tests;
 
