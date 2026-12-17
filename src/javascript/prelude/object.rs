@@ -5478,6 +5478,7 @@ fn append_string_char_code_at(
     index: u16,
     parser: u16,
     number_value: u16,
+    dispatch: u16,
     h: ObjectHelpers,
 ) -> Result<(), ParseError> {
     let to_units = lower.utf16_units_helper().ok_or_else(|| {
@@ -7137,6 +7138,24 @@ fn append_string_char_code_at(
     let replace_rx_on = e.integer()?;
     let replace_rx_fail = e.integer()?;
     let replace_rx_kernel = e.lower.slot(span)?;
+    // `replace` calls a function replacement once per match. `replaceAll`
+    // keeps rejecting every Object, including functions. The flag is 1 only
+    // for a `KIND_FUNCTION` replacement of code 292; the throw flag stops
+    // later matches and suppresses the success publish so the guest exception
+    // already stored in `out` is the completion.
+    let replace_fn_on = e.integer()?;
+    let replace_fn_threw = e.integer()?;
+    let replace_fn_units = e.temp(array.clone(), call(B::ArrayNew.call_index(), Vec::new()))?;
+    let replace_fn_match = e.boxed()?;
+    let replace_fn_args = e.temp(
+        T::Array(Box::new(value::schema())),
+        call(B::ArrayNew.call_index(), Vec::new()),
+    )?;
+    let replace_fn_called = e.temp(
+        value::logical_result_schema(),
+        value::result_ok(value::completion_normal(), sp),
+    )?;
+    let replace_fn_completion = e.temp(value::completion_schema(), value::completion_normal())?;
     let append_units = |from: E, to: E, source: u16| -> Vec<S> {
         vec![
             assign(replace_copy, from, l),
@@ -7242,9 +7261,145 @@ fn append_string_char_code_at(
             l,
         ),
     ];
+    let fn_throw = {
+        let mut thrown = fail.clone();
+        thrown.push(assign(replace_fn_threw, int(1), l));
+        thrown.push(assign(replace_done, int(1), l));
+        thrown
+    };
+    // Literal insertion: a function result is not a `$` pattern. Arguments
+    // are the matched substring, its UTF-16 index, and the original string.
+    // A throw uses the existing error channel and stops later matches.
+    let mut fn_append = vec![
+        root_entry(4, var(primitive)),
+        assign(replace_units, call(to_units, vec![var(c), var(primitive)]), l),
+        assign(replace_repl_len, array_len(replace_units), l),
+    ];
+    fn_append.extend(append_units(int(0), var(replace_repl_len), replace_units));
+    let mut fn_call = vec![
+        assign(replace_fn_units, call(B::ArrayNew.call_index(), Vec::new()), l),
+        assign(replace_copy, int(0), l),
+        S::While {
+            condition: lt(var(replace_copy), var(replace_needle_len)),
+            body: vec![
+                assign(
+                    replace_item,
+                    call(
+                        B::Get.call_index(),
+                        vec![
+                            E::Borrow(Box::new(var(src_units))),
+                            add(var(replace_pos), var(replace_copy)),
+                        ],
+                    ),
+                    l,
+                ),
+                assign(
+                    replace_fn_units,
+                    call(
+                        B::ArrayPush.call_index(),
+                        vec![E::MoveVar(replace_fn_units), var(replace_item)],
+                    ),
+                    l,
+                ),
+                assign(replace_copy, add(var(replace_copy), int(1)), l),
+            ],
+            line: l,
+        },
+        assign(
+            replace_fn_match,
+            call(
+                publish,
+                vec![var(c), E::MoveVar(replace_fn_units), var(frame), int(3)],
+            ),
+            l,
+        ),
+        assign(replace_fn_args, call(B::ArrayNew.call_index(), Vec::new()), l),
+        assign(
+            replace_fn_args,
+            call(
+                B::ArrayPush.call_index(),
+                vec![E::MoveVar(replace_fn_args), var(replace_fn_match)],
+            ),
+            l,
+        ),
+        assign(
+            replace_fn_args,
+            call(
+                B::ArrayPush.call_index(),
+                vec![
+                    E::MoveVar(replace_fn_args),
+                    value::number(num(var(replace_pos))),
+                ],
+            ),
+            l,
+        ),
+        assign(
+            replace_fn_args,
+            call(
+                B::ArrayPush.call_index(),
+                vec![E::MoveVar(replace_fn_args), var(text)],
+            ),
+            l,
+        ),
+        assign(
+            replace_fn_called,
+            call(
+                dispatch,
+                vec![
+                    var(c),
+                    var(replace_value),
+                    value::undefined(),
+                    E::MoveVar(replace_fn_args),
+                ],
+            ),
+            l,
+        ),
+    ];
+    fn_call.push(matched(
+        &mut e,
+        replace_fn_called,
+        value::logical_result_schema(),
+        replace_fn_completion,
+        err,
+        vec![
+            assign(
+                primitive,
+                choose(
+                    eq(
+                        field(var(replace_fn_completion), "kind"),
+                        int(value::COMPLETION_RETURN),
+                    ),
+                    field(var(replace_fn_completion), "value"),
+                    value::undefined(),
+                ),
+                l,
+            ),
+            root_entry(4, var(primitive)),
+            assign(
+                conversion,
+                call(h.key_string, vec![var(c), var(primitive), var(frame)]),
+                l,
+            ),
+            match_result(conversion, fn_append, fn_throw.clone()),
+        ],
+        fn_throw,
+    )?);
     let mut replacement_result = vec![
-        S::Let { index: replace_units, declared_schema: Some(array.clone()), expr: call(to_units, vec![var(c), var(replace_value)]), line: l },
-        S::Let { index: replace_repl_len, declared_schema: Some(T::Int), expr: array_len(replace_units), line: l },
+        branch(
+            eq(var(replace_fn_on), int(1)),
+            vec![
+                // A function is not a replacement pattern. Units are filled
+                // per match from ToString of the call result, never from the
+                // function value itself.
+                S::Let { index: replace_units, declared_schema: Some(array.clone()), expr: call(B::ArrayNew.call_index(), Vec::new()), line: l },
+                S::Let { index: replace_repl_len, declared_schema: Some(T::Int), expr: int(0), line: l },
+            ],
+            vec![
+                S::Let { index: replace_units, declared_schema: Some(array.clone()), expr: call(to_units, vec![var(c), var(replace_value)]), line: l },
+                S::Let { index: replace_repl_len, declared_schema: Some(T::Int), expr: array_len(replace_units), line: l },
+            ],
+            l,
+        ),
         S::Let { index: src_units, declared_schema: Some(array.clone()), expr: call(to_units, vec![var(c), var(text)]), line: l },
         S::Let { index: replace_length, declared_schema: Some(T::Int), expr: array_len(src_units), line: l },
         branch(
@@ -7331,36 +7486,50 @@ fn append_string_char_code_at(
                     l,
                 )];
                 let mut matched = token_range(var(replace_end), var(replace_pos));
-                matched.push(assign(replace_cursor, int(0), l));
-                matched.push(S::While {
-                    condition: lt(var(replace_cursor), var(replace_repl_len)),
-                    body: vec![
-                        assign(replace_token, call(B::Get.call_index(), vec![E::Borrow(Box::new(var(replace_units))), var(replace_cursor)]), l),
-                        branch(
-                            and(eq(var(replace_token), int(36)), lt(add(var(replace_cursor), int(1)), var(replace_repl_len))),
-                            vec![
-                                assign(replace_next, call(B::Get.call_index(), vec![E::Borrow(Box::new(var(replace_units))), add(var(replace_cursor), int(1))]), l),
+                matched.push(branch(
+                    eq(var(replace_fn_on), int(1)),
+                    fn_call.clone(),
+                    vec![
+                        assign(replace_cursor, int(0), l),
+                        S::While {
+                            condition: lt(var(replace_cursor), var(replace_repl_len)),
+                            body: vec![
+                                assign(replace_token, call(B::Get.call_index(), vec![E::Borrow(Box::new(var(replace_units))), var(replace_cursor)]), l),
                                 branch(
-                                    or(or(eq(var(replace_next), int(36)), eq(var(replace_next), int(38))), or(eq(var(replace_next), int(96)), eq(var(replace_next), int(39)))),
-                                    expanded_token,
+                                    and(eq(var(replace_token), int(36)), lt(add(var(replace_cursor), int(1)), var(replace_repl_len))),
+                                    vec![
+                                        assign(replace_next, call(B::Get.call_index(), vec![E::Borrow(Box::new(var(replace_units))), add(var(replace_cursor), int(1))]), l),
+                                        branch(
+                                            or(or(eq(var(replace_next), int(36)), eq(var(replace_next), int(38))), or(eq(var(replace_next), int(96)), eq(var(replace_next), int(39)))),
+                                            expanded_token.clone(),
+                                            literal_token.clone(),
+                                            l,
+                                        ),
+                                    ],
                                     literal_token.clone(),
                                     l,
                                 ),
                             ],
-                            literal_token,
+                            line: l,
+                        },
+                    ],
+                    l,
+                ));
+                matched.push(branch(
+                    eq(var(replace_fn_threw), int(0)),
+                    vec![
+                        assign(replace_end, add(var(replace_pos), var(replace_needle_len)), l),
+                        assign(replace_first, int(0), l),
+                        branch(
+                            not(or(
+                                eq(var(code), int(super::intrinsics::STRING_REPLACE_ALL_CODE)),
+                                eq(var(replace_rx_on), int(2)),
+                            )),
+                            vec![assign(replace_done, int(1), l)],
+                            vec![],
                             l,
                         ),
                     ],
-                    line: l,
-                });
-                matched.push(assign(replace_end, add(var(replace_pos), var(replace_needle_len)), l));
-                matched.push(assign(replace_first, int(0), l));
-                matched.push(branch(
-                    not(or(
-                        eq(var(code), int(super::intrinsics::STRING_REPLACE_ALL_CODE)),
-                        eq(var(replace_rx_on), int(2)),
-                    )),
-                    vec![assign(replace_done, int(1), l)],
                     vec![],
                     l,
                 ));
@@ -7377,16 +7546,23 @@ fn append_string_char_code_at(
     ];
     let replace_tail = token_range(var(replace_end), var(replace_length));
     replacement_result.extend([branch(
-        eq(var(replace_rx_fail), int(0)),
-        replace_tail
-            .into_iter()
-            .chain([
-                assert_stmt(not(lt(int(65_536), array_len(case_out))), l),
-                assign(answer, call(publish, vec![var(c), E::MoveVar(case_out), var(frame), int(7)]), l),
-                assign(out, value::result_ok(value::completion_return(var(answer)), sp), l),
-            ])
-            .collect(),
-        search_fail.clone(),
+        eq(var(replace_fn_threw), int(1)),
+        // The guest exception is already in `out`. Do not publish a partial
+        // string and do not replace it with the kernel TypeError.
+        vec![],
+        vec![branch(
+            eq(var(replace_rx_fail), int(0)),
+            replace_tail
+                .into_iter()
+                .chain([
+                    assert_stmt(not(lt(int(65_536), array_len(case_out))), l),
+                    assign(answer, call(publish, vec![var(c), E::MoveVar(case_out), var(frame), int(7)]), l),
+                    assign(out, value::result_ok(value::completion_return(var(answer)), sp), l),
+                ])
+                .collect(),
+            search_fail.clone(),
+            l,
+        )],
         l,
     )]);
     let replace_replacement_ok = vec![
@@ -7418,18 +7594,41 @@ fn append_string_char_code_at(
         root_entry(1, var(raw)),
         // `replaceAll` admits primitive replacements only. An Object here is
         // a function (upstream calls it) or a RegExp/other object (upstream
-        // ToStrings it); both are outside this limited domain and are
-        // rejected instead of entering the object conversion path.
+        // ToStrings it); both stay outside this limited domain.
+        // `replace` calls a function replacement. Every other value, including
+        // a non-function object, keeps the existing ToString path.
         branch(
             and(
                 eq(var(code), int(super::intrinsics::STRING_REPLACE_ALL_CODE)),
                 tag_is(var(raw), value::OBJECT),
             ),
             nullish.clone(),
-            vec![
-                assign(conversion, call(h.key_string, vec![var(c), var(raw), var(frame)]), l),
-                match_result(conversion, replace_replacement_ok, fail.clone()),
-            ],
+            vec![branch(
+                and(
+                    eq(var(code), int(super::intrinsics::STRING_REPLACE_CODE)),
+                    tag_is(var(raw), value::OBJECT),
+                ),
+                vec![
+                    assign(match_base, e.base(var(raw)), l),
+                    branch(
+                        eq(e.decoded(var(match_base)), int(layout::KIND_FUNCTION)),
+                        vec![assign(replace_fn_on, int(1), l), assign(primitive, var(raw), l)]
+                            .into_iter()
+                            .chain(replace_replacement_ok.clone())
+                            .collect(),
+                        vec![
+                            assign(conversion, call(h.key_string, vec![var(c), var(raw), var(frame)]), l),
+                            match_result(conversion, replace_replacement_ok.clone(), fail.clone()),
+                        ],
+                        l,
+                    ),
+                ],
+                vec![
+                    assign(conversion, call(h.key_string, vec![var(c), var(raw), var(frame)]), l),
+                    match_result(conversion, replace_replacement_ok, fail.clone()),
+                ],
+                l,
+            )],
             l,
         ),
     ];
@@ -7438,6 +7637,8 @@ fn append_string_char_code_at(
         root_entry(1, var(raw)),
         assign(replace_rx_on, int(0), l),
         assign(replace_rx_fail, int(0), l),
+        assign(replace_fn_on, int(0), l),
+        assign(replace_fn_threw, int(0), l),
         // Brand gate for the string replace family before any ToString of the
         // searchValue. `replace` (292) accepts `/a/` and `/a/g`;
         // `replaceAll` (351) accepts only `/a/g`. The admitted value must be
@@ -17567,6 +17768,7 @@ pub(crate) fn append(
         char_code_at,
         parser,
         numeric,
+        dispatch,
         h,
     )?;
     append_array_method(lower, ir, carrier_schema, span, stmts, h.array_method, parser, h.numeric_default_value, dispatch, h.key_string)?;

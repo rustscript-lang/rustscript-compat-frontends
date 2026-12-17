@@ -5359,6 +5359,50 @@ fn micro_string_replace_all_rejects_function_replacement() {
 }
 
 #[test]
+fn micro_string_replace_function_string() {
+    guest_flag(r#""abc".replace("b", function(){return "X";})==="aXc";"#);
+}
+
+#[test]
+fn micro_string_replace_function_arguments() {
+    guest_flag(r#""abc".replace("b", function(m,pos,s){return m+":"+pos+":"+s;})==="ab:1:abcc";"#);
+}
+
+#[test]
+fn micro_string_replace_function_variable() {
+    guest_flag(r#"var f=function(){return "X";};"abc".replace("b", f)==="aXc";"#);
+}
+
+#[test]
+fn micro_string_replace_function_primitive_return() {
+    guest_flag(r#""abc".replace("b", function(){return 7;})==="a7c";"#);
+}
+
+#[test]
+fn micro_string_replace_function_admitted_regexp() {
+    guest_flag(r#""aba".replace(/a/, function(){return "X";})==="Xba";"#);
+}
+
+#[test]
+fn micro_string_replace_function_admitted_regexp_global() {
+    // No outer capture: the closed subset rejects a free `n`. Two hits are
+    // visible in the concatenated result (`a` at 0, then `a` at 2).
+    guest_flag(r#""aba".replace(/a/g, function(m,pos){return m+pos;})==="a0ba2";"#);
+}
+
+#[test]
+fn micro_string_replace_function_throw_string() {
+    guest_flag(r#"var m="none";try{"ab".replace("b", function(){throw "STOP";});}catch(e){m=e;}m==="STOP";"#);
+}
+
+#[test]
+fn micro_string_replace_function_throw_stops_later_matches() {
+    // A later hit would throw "LATER". Seeing "STOP" means the first throw
+    // left through the existing error channel and the scan did not continue.
+    guest_flag(r#"var m="none";try{"aa".replace(/a/g, function(x,pos){if(pos===0){throw "STOP";}throw "LATER";});}catch(e){m=e;}m==="STOP";"#);
+}
+
+#[test]
 fn micro_string_replace_all_public_length() {
     char_at_units(r#"(typeof "".replaceAll==="function"&&"".replaceAll.length===2)?"Y":"N";"#, &[89]);
 }
