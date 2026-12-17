@@ -3685,6 +3685,22 @@ impl<'a, 'u> Planner<'a, 'u> {
                     {
                         self.plan_call_expr(initializer, SiteOrigin::LocalInitializer)?
                     }
+                    // A non-decimal initialiser is not a value. Plan the token
+                    // only when a numeric-for bound names this local, so the
+                    // bound proof can refuse the spelling at the bound. The
+                    // proof rejects every non-canonical initialiser, and a
+                    // local that is not a bound keeps `plan_value`'s refusal.
+                    ast::Expr::Number { span, kind, .. }
+                        if !matches!(kind, ast::NumberKind::Integer | ast::NumberKind::Float)
+                            && numeric_for_bound_decl(self.unit, &name.name) =>
+                    {
+                        self.add_ast(*span)?;
+                        self.add_plan_node(*span)?;
+                        ExprPlan::Number {
+                            span: *span,
+                            value: 0.0,
+                        }
+                    }
                     _ => self.plan_local_initializer(initializer)?,
                 };
                 self.add_plan_node(*span)?;
@@ -4244,6 +4260,15 @@ impl<'a, 'u> Planner<'a, 'u> {
     fn plan_for_literal(&mut self, expr: &ast::Expr, step: bool) -> Result<ExprPlan, PlanError> {
         self.reject_concat_position(expr)?;
         let span = expr.span();
+        // A numeric local is planned as a name. The bound proof accepts it
+        // only when the initialiser is a proven constant; emission later
+        // lowers that name to the constant. A step name stays a step refusal.
+        if !step
+            && let ast::Expr::Name { name, .. } = expr
+            && self.numeric_local_bound(span)
+        {
+            return self.plan_local_name(span, name);
+        }
         let value = number_read::decimal_key(expr).ok_or_else(|| {
             self.unsupported_expr(
                 span,
@@ -4257,6 +4282,21 @@ impl<'a, 'u> Planner<'a, 'u> {
         self.add_ast(span)?;
         self.add_plan_node(span)?;
         Ok(ExprPlan::Number { span, value })
+    }
+
+    fn numeric_local_bound(&self, span: ast::Span) -> bool {
+        let Some(use_site) = self.unit.use_at(span) else {
+            return false;
+        };
+        let Some(binding) = use_site.binding else {
+            return false;
+        };
+        use_site.function_id == 0
+            && binding < self.bindings.len()
+            && matches!(
+                self.bindings[binding].kind,
+                BindingKindPlan::ScalarLocal(ScalarClass::Number)
+            )
     }
 
     /// Only local initializers and number-local rebindings use this path;
@@ -6139,6 +6179,379 @@ fn proven_numeric_for_step(spelling: &str, value: f64) -> bool {
     value == f64::from(signed)
 }
 
+/// A chunk-local numeric bound whose single initialiser is a canonical
+/// decimal integer in `-32..=32`, and whose every use is a numeric-for bound
+/// in this chunk. A reassignment, a second binding of the same name, another
+/// read, a float or hexadecimal spelling, and a value outside that range are
+/// not this proof. Another read stays out so lowering the bound cannot leave
+/// a slot load observing the same binding.
+fn proven_constant_local_bound(
+    unit: &Unit<'_>,
+    span: ast::Span,
+    binding: BindingId,
+) -> Option<f64> {
+    let resolved = unit.resolution().bindings.get(binding)?;
+    if resolved.kind != resolve::BindingKind::Local
+        || resolved.function_id != 0
+        || resolved.const_binding
+        || span.start < resolved.visible_from
+        || span.start >= resolved.visible_to
+    {
+        return None;
+    }
+    if unit
+        .resolution()
+        .bindings
+        .iter()
+        .any(|other| other.name == resolved.name && other.span != resolved.span)
+    {
+        return None;
+    }
+    if binding_is_assigned(unit, binding) || !only_numeric_for_bound_uses(unit, binding) {
+        return None;
+    }
+    let initializer = chunk_local_initializer(unit, resolved)?;
+    canonical_integer_initializer(unit, initializer).map(f64::from)
+}
+
+fn chunk_local_initializer<'a>(
+    unit: &'a Unit<'_>,
+    resolved: &resolve::Binding,
+) -> Option<&'a ast::Expr> {
+    for stmt in &unit.chunk().body.stmts {
+        let ast::Stmt::Local { names, values, .. } = stmt else {
+            continue;
+        };
+        let [name] = names.as_slice() else {
+            continue;
+        };
+        if name.const_binding || name.name.span != resolved.span || name.name.bytes != resolved.name
+        {
+            continue;
+        }
+        let [initializer] = values.exprs.as_slice() else {
+            return None;
+        };
+        return Some(initializer);
+    }
+    None
+}
+
+fn canonical_integer_initializer(unit: &Unit<'_>, expr: &ast::Expr) -> Option<i32> {
+    let spelling = unit.text(expr.span());
+    let integer = canonical_bound_integer(spelling)?;
+    let (negative, token) = match expr {
+        ast::Expr::Number {
+            kind: ast::NumberKind::Integer,
+            raw,
+            ..
+        } => (false, raw.as_str()),
+        ast::Expr::Unary {
+            op: ast::UnOp::Neg,
+            expr,
+            ..
+        } => match expr.as_ref() {
+            ast::Expr::Number {
+                kind: ast::NumberKind::Integer,
+                raw,
+                ..
+            } => (true, raw.as_str()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let digits = spelling.strip_prefix('-').unwrap_or(spelling);
+    if negative != spelling.starts_with('-') || digits != token {
+        return None;
+    }
+    Some(integer)
+}
+
+/// Canonical decimal integer spelling in `-32..=32`, excluding `-0` and a
+/// leading zero. The same digit rule as [`proven_numeric_for_step`], with the
+/// bound range instead of the step range.
+fn canonical_bound_integer(spelling: &str) -> Option<i32> {
+    let (negative, digits) = match spelling.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, spelling),
+    };
+    if digits.is_empty()
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return None;
+    }
+    let magnitude = digits.parse::<i32>().ok()?;
+    if negative && magnitude == 0 {
+        return None;
+    }
+    let signed = if negative { -magnitude } else { magnitude };
+    (-32..=32).contains(&signed).then_some(signed)
+}
+
+fn numeric_for_bound_decl(unit: &Unit<'_>, name: &ast::Name) -> bool {
+    let Some(binding) = unit.resolution().bindings.iter().position(|binding| {
+        binding.span == name.span
+            && binding.name == name.bytes
+            && binding.kind == resolve::BindingKind::Local
+    }) else {
+        return false;
+    };
+    unit.chunk().body.stmts.iter().any(|stmt| {
+        let ast::Stmt::NumericFor { start, limit, .. } = stmt else {
+            return false;
+        };
+        expr_names_binding(unit, start, binding) || expr_names_binding(unit, limit, binding)
+    })
+}
+
+fn expr_names_binding(unit: &Unit<'_>, expr: &ast::Expr, binding: BindingId) -> bool {
+    let ast::Expr::Name { span, .. } = expr else {
+        return false;
+    };
+    unit.use_at(*span).and_then(|site| site.binding) == Some(binding)
+}
+
+/// True when every resolved use of `binding` is a start or limit of a
+/// chunk-level numeric for. A return or a body read is a different observation
+/// and is not lowered with the bound.
+fn only_numeric_for_bound_uses(unit: &Unit<'_>, binding: BindingId) -> bool {
+    let mut bound_spans = Vec::new();
+    for stmt in &unit.chunk().body.stmts {
+        let ast::Stmt::NumericFor { start, limit, .. } = stmt else {
+            continue;
+        };
+        for expr in [start, limit] {
+            if expr_names_binding(unit, expr, binding)
+                && let ast::Expr::Name { span, .. } = expr
+            {
+                bound_spans.push(*span);
+            }
+        }
+    }
+    !bound_spans.is_empty()
+        && unit
+            .resolution()
+            .uses
+            .iter()
+            .all(|site| site.binding != Some(binding) || bound_spans.contains(&site.span))
+}
+
+fn binding_is_assigned(unit: &Unit<'_>, binding: BindingId) -> bool {
+    unit.chunk()
+        .body
+        .stmts
+        .iter()
+        .any(|stmt| stmt_assigns_binding(unit, stmt, binding))
+}
+
+fn stmt_assigns_binding(unit: &Unit<'_>, stmt: &ast::Stmt, binding: BindingId) -> bool {
+    match stmt {
+        ast::Stmt::Empty { .. }
+        | ast::Stmt::Label { .. }
+        | ast::Stmt::Goto { .. }
+        | ast::Stmt::Break { .. }
+        | ast::Stmt::Continue { .. } => false,
+        ast::Stmt::Do { body, .. } => block_assigns_binding(unit, body, binding),
+        ast::Stmt::While { cond, body, .. } => {
+            expr_assigns_binding(unit, cond, binding) || block_assigns_binding(unit, body, binding)
+        }
+        ast::Stmt::Repeat { body, until, .. } => {
+            block_assigns_binding(unit, body, binding) || expr_assigns_binding(unit, until, binding)
+        }
+        ast::Stmt::If {
+            arms, else_body, ..
+        } => {
+            arms.iter().any(|arm| {
+                expr_assigns_binding(unit, &arm.cond, binding)
+                    || block_assigns_binding(unit, &arm.body, binding)
+            }) || else_body
+                .as_ref()
+                .is_some_and(|body| block_assigns_binding(unit, body, binding))
+        }
+        ast::Stmt::NumericFor {
+            start,
+            limit,
+            step,
+            body,
+            ..
+        } => {
+            expr_assigns_binding(unit, start, binding)
+                || expr_assigns_binding(unit, limit, binding)
+                || step
+                    .as_ref()
+                    .is_some_and(|step| expr_assigns_binding(unit, step, binding))
+                || block_assigns_binding(unit, body, binding)
+        }
+        ast::Stmt::GenericFor { iters, body, .. } => {
+            iters
+                .exprs
+                .iter()
+                .any(|expr| expr_assigns_binding(unit, expr, binding))
+                || block_assigns_binding(unit, body, binding)
+        }
+        ast::Stmt::Local { values, .. } => values
+            .exprs
+            .iter()
+            .any(|expr| expr_assigns_binding(unit, expr, binding)),
+        ast::Stmt::LocalFunction { func, .. } => block_assigns_binding(unit, &func.body, binding),
+        ast::Stmt::Function { name, body, .. } => {
+            let assigned = !name.external
+                && name.method.is_none()
+                && name.segments.len() == 1
+                && name_assigns_binding(unit, &name.segments[0], binding);
+            assigned || block_assigns_binding(unit, &body.body, binding)
+        }
+        ast::Stmt::Assign {
+            targets, values, ..
+        } => {
+            targets
+                .iter()
+                .any(|target| target_assigns_binding(unit, target, binding))
+                || values
+                    .exprs
+                    .iter()
+                    .any(|expr| expr_assigns_binding(unit, expr, binding))
+        }
+        ast::Stmt::CompoundAssign { target, value, .. } => {
+            target_assigns_binding(unit, target, binding)
+                || expr_assigns_binding(unit, value, binding)
+        }
+        ast::Stmt::Call { call, .. } => expr_assigns_binding(unit, call, binding),
+        ast::Stmt::Return { values, .. } => values
+            .exprs
+            .iter()
+            .any(|expr| expr_assigns_binding(unit, expr, binding)),
+    }
+}
+
+fn block_assigns_binding(unit: &Unit<'_>, block: &ast::Block, binding: BindingId) -> bool {
+    block
+        .stmts
+        .iter()
+        .any(|stmt| stmt_assigns_binding(unit, stmt, binding))
+}
+
+fn name_assigns_binding(unit: &Unit<'_>, name: &ast::Name, binding: BindingId) -> bool {
+    unit.use_at(name.span).and_then(|site| site.binding) == Some(binding)
+}
+
+fn target_assigns_binding(unit: &Unit<'_>, target: &ast::AssignTarget, binding: BindingId) -> bool {
+    match target {
+        ast::AssignTarget::Name(name) => name_assigns_binding(unit, name, binding),
+        ast::AssignTarget::Field { table, .. } => expr_assigns_binding(unit, table, binding),
+        ast::AssignTarget::Index { table, key, .. } => {
+            expr_assigns_binding(unit, table, binding) || expr_assigns_binding(unit, key, binding)
+        }
+    }
+}
+
+fn expr_assigns_binding(unit: &Unit<'_>, expr: &ast::Expr, binding: BindingId) -> bool {
+    match expr {
+        ast::Expr::Nil { .. }
+        | ast::Expr::Bool { .. }
+        | ast::Expr::Number { .. }
+        | ast::Expr::String { .. }
+        | ast::Expr::Vararg { .. }
+        | ast::Expr::Name { .. } => false,
+        ast::Expr::Paren { inner, .. } | ast::Expr::Unary { expr: inner, .. } => {
+            expr_assigns_binding(unit, inner, binding)
+        }
+        ast::Expr::Binary { left, right, .. } => {
+            expr_assigns_binding(unit, left, binding) || expr_assigns_binding(unit, right, binding)
+        }
+        ast::Expr::BinaryChain { base, steps, .. } => {
+            expr_assigns_binding(unit, base, binding)
+                || steps
+                    .iter()
+                    .any(|step| expr_assigns_binding(unit, &step.expr, binding))
+        }
+        ast::Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            expr_assigns_binding(unit, cond, binding)
+                || expr_assigns_binding(unit, then_expr, binding)
+                || expr_assigns_binding(unit, else_expr, binding)
+        }
+        ast::Expr::SuffixChain { base, steps, .. } => {
+            expr_assigns_binding(unit, base, binding)
+                || steps
+                    .iter()
+                    .any(|step| suffix_assigns_binding(unit, step, binding))
+        }
+        ast::Expr::Function { body, .. } => block_assigns_binding(unit, &body.body, binding),
+        ast::Expr::ShortFunction { body, .. } => match body.as_ref() {
+            ast::ShortBody::Expr(expr) => expr_assigns_binding(unit, expr, binding),
+            ast::ShortBody::Block(block) => block_assigns_binding(unit, block, binding),
+        },
+        ast::Expr::Table { fields, .. } => fields
+            .iter()
+            .any(|field| field_assigns_binding(unit, field, binding)),
+    }
+}
+
+fn suffix_assigns_binding(unit: &Unit<'_>, step: &ast::Suffix, binding: BindingId) -> bool {
+    match step {
+        ast::Suffix::Field { .. } => false,
+        ast::Suffix::Index { key, .. } => expr_assigns_binding(unit, key, binding),
+        ast::Suffix::Call { args, .. } | ast::Suffix::Method { args, .. } => {
+            args_assign_binding(unit, args, binding)
+        }
+    }
+}
+
+fn args_assign_binding(unit: &Unit<'_>, args: &ast::Args, binding: BindingId) -> bool {
+    match args {
+        ast::Args::List(list) => list
+            .exprs
+            .iter()
+            .any(|expr| expr_assigns_binding(unit, expr, binding)),
+        ast::Args::String { .. } => false,
+        ast::Args::Table { fields, .. } => fields
+            .iter()
+            .any(|field| field_assigns_binding(unit, field, binding)),
+    }
+}
+
+fn field_assigns_binding(unit: &Unit<'_>, field: &ast::Field, binding: BindingId) -> bool {
+    match field {
+        ast::Field::Index { key, value, .. } => {
+            expr_assigns_binding(unit, key, binding) || expr_assigns_binding(unit, value, binding)
+        }
+        ast::Field::Name { value, .. } | ast::Field::Item { value, .. } => {
+            expr_assigns_binding(unit, value, binding)
+        }
+    }
+}
+
+/// A proven local bound is lowered to the resolved constant after the shape
+/// ledger has matched the source name. The emitter's existing number path
+/// then loads that constant, so the comparisons agree with the trip count
+/// computed from the same value. Literal bounds are not rewritten.
+fn lower_proven_numeric_for_bounds(unit: &Unit<'_>, chunk: &mut BlockPlan) {
+    for stmt in &mut chunk.stmts {
+        let PlanStmt::NumericFor { start, limit, .. } = stmt else {
+            continue;
+        };
+        lower_proven_local_bound(unit, start);
+        lower_proven_local_bound(unit, limit);
+    }
+}
+
+fn lower_proven_local_bound(unit: &Unit<'_>, expr: &mut ExprPlan) {
+    let (span, binding) = match expr {
+        ExprPlan::Local { span, binding, .. } => (*span, *binding),
+        _ => return,
+    };
+    let Some(value) = proven_constant_local_bound(unit, span, binding) else {
+        return;
+    };
+    *expr = ExprPlan::Number { span, value };
+}
+
 #[derive(Clone, Copy)]
 struct NumericForProof {
     start: f64,
@@ -6165,6 +6578,8 @@ fn numeric_for_header(
     };
     let bound = |expr: &ExprPlan| match expr {
         ExprPlan::Number { value, .. } if (-32.0..=32.0).contains(value) => Ok(*value),
+        ExprPlan::Local { span, binding, .. } => proven_constant_local_bound(unit, *span, *binding)
+            .ok_or_else(|| expr_error(*span, FOR_BOUND_SHAPE)),
         _ => Err(expr_error(expr.span(), FOR_BOUND_SHAPE)),
     };
     let start = bound(start)?;
@@ -12587,6 +13002,13 @@ fn seal_draft(
     } else {
         validate_imports(unit, catalog, profile, &draft)?;
     }
+
+    // A proven local bound is lowered to the resolved constant after the
+    // shape ledger has matched the source name. The emitter's existing number
+    // path then loads that constant, so the comparisons agree with the trip
+    // count computed from the same value. Literal bounds are not rewritten.
+    let mut draft = draft;
+    lower_proven_numeric_for_bounds(unit, &mut draft.chunk);
 
     Ok(PlannedUnit {
         #[cfg(test)]
