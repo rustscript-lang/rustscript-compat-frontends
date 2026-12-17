@@ -1143,6 +1143,12 @@ fn trailing_list_separator(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProductOp {
+    Mul,
+    Div,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprPlan {
     AllocUserdataLocal {
@@ -1219,6 +1225,15 @@ pub enum ExprPlan {
         span: ast::Span,
         lhs: Box<ExprPlan>,
         rhs: Box<ExprPlan>,
+    },
+    /// One left-associative `*` or `/` chain of two or three factors, at the
+    /// full chain span. A longer chain has no prefix span, so the operator
+    /// node is the whole chain and the factors follow it. The emitter reads
+    /// each local slot and does not fold a literal factor into the product.
+    Product {
+        span: ast::Span,
+        op: ProductOp,
+        factors: Vec<ExprPlan>,
     },
     /// One `..` over two proven strings, at the full binary expression span.
     ConcatStrings {
@@ -1314,6 +1329,7 @@ impl ExprPlan {
             | Self::Number { span, .. }
             | Self::BinaryAdd { span, .. }
             | Self::BinarySub { span, .. }
+            | Self::Product { span, .. }
             | Self::ConcatStrings { span, .. }
             | Self::StringLength { span, .. }
             | Self::TableLength { span, .. }
@@ -1339,6 +1355,12 @@ impl ExprPlan {
             Self::Number { value, .. } => NodeKind::ExprNumber(value.to_bits()),
             Self::BinaryAdd { .. } => NodeKind::ExprBinaryAdd,
             Self::BinarySub { .. } => NodeKind::ExprBinarySub,
+            Self::Product {
+                op: ProductOp::Mul, ..
+            } => NodeKind::ExprBinaryMul,
+            Self::Product {
+                op: ProductOp::Div, ..
+            } => NodeKind::ExprBinaryDiv,
             Self::ConcatStrings { .. } => NodeKind::ExprConcatStrings,
             Self::StringLength { .. } => NodeKind::ExprStringLength,
             // `#t` and `#s` are the same `Unary Len` AST node, so both plan
@@ -3671,7 +3693,11 @@ impl<'a, 'u> Planner<'a, 'u> {
                     return Err(self.unsupported_stmt(*span, "local declaration width"));
                 }
                 let name = &names[0];
-                if name.const_binding {
+                // A const local is still refused at its declaration, except when
+                // every use is a factor of a same-operator product initializer.
+                // That product then refuses the operand at the use span.
+                // Addition, subtraction, and every other use keep this refusal.
+                if name.const_binding && !const_local_only_product_operand(self.unit, &name.name) {
                     return Err(self.unsupported_stmt(name.name.span, "const local"));
                 }
                 let initializer = &values.exprs[0];
@@ -4623,6 +4649,147 @@ impl<'a, 'u> Planner<'a, 'u> {
         }))
     }
 
+    /// Admit a same-operator `*` or `/` chain of two or three factors, or
+    /// refuse a product-shaped chain at the offending span.
+    ///
+    /// `None` leaves the chain to [`Self::plan_number_value`], which still owns
+    /// addition, subtraction, modulo, exponentiation, and an all-literal
+    /// product. An all-literal product is not folded here.
+    fn plan_product(&mut self, expr: &ast::Expr) -> Result<Option<ExprPlan>, PlanError> {
+        let Some((base, steps)) = product_operator_steps(expr) else {
+            return Ok(None);
+        };
+        let span = expr.span();
+        if steps.windows(2).any(|pair| pair[0].op != pair[1].op) {
+            return Err(
+                self.unsupported_expr(span, "product chain mixes multiplication and division")
+            );
+        }
+        if steps.len() > 2 {
+            return Err(self.unsupported_expr(span, "product chain has more than three factors"));
+        }
+        let mut factors = Vec::with_capacity(1 + steps.len());
+        factors.push(base);
+        factors.extend(steps.iter().map(|step| &step.expr));
+        let owns = factors.iter().any(|factor| {
+            matches!(
+                factor,
+                ast::Expr::Name { .. }
+                    | ast::Expr::String { .. }
+                    | ast::Expr::Bool { .. }
+                    | ast::Expr::Table { .. }
+                    | ast::Expr::Nil { .. }
+            )
+        });
+        if !owns {
+            return Ok(None);
+        }
+        let op = match steps[0].op {
+            ast::BinOp::Mul => ProductOp::Mul,
+            ast::BinOp::Div => ProductOp::Div,
+            _ => return Ok(None),
+        };
+        let mut planned = Vec::with_capacity(factors.len());
+        for factor in factors {
+            planned.push(self.plan_product_factor(factor)?);
+        }
+        if !planned
+            .iter()
+            .any(|factor| matches!(factor, ExprPlan::Local { .. }))
+        {
+            return Err(self.unsupported_expr(span, "product chain has no numeric chunk local"));
+        }
+        self.add_ast(span)?;
+        self.add_plan_node(span)?;
+        Ok(Some(ExprPlan::Product {
+            span,
+            op,
+            factors: planned,
+        }))
+    }
+
+    fn plan_product_factor(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
+        match expr {
+            ast::Expr::Number { span, .. } => {
+                if canonical_product_integer(self.unit.text(*span)).is_none() {
+                    return Err(self.unsupported_expr(
+                        *span,
+                        "product operand is not a canonical decimal integer literal",
+                    ));
+                }
+                self.plan_value(expr)
+            }
+            ast::Expr::Name { span, name } => {
+                self.prove_product_local(*span)?;
+                self.plan_local_name(*span, name)
+            }
+            ast::Expr::String { span, .. } => {
+                Err(self.unsupported_expr(*span, "product operand is a string"))
+            }
+            ast::Expr::Bool { span, .. } => {
+                Err(self.unsupported_expr(*span, "product operand is a boolean"))
+            }
+            ast::Expr::Table { span, .. } => {
+                Err(self.unsupported_expr(*span, "product operand is a table"))
+            }
+            ast::Expr::Nil { span } => Err(self.unsupported_expr(*span, "product operand is nil")),
+            other => Err(self.unsupported_expr(
+                other.span(),
+                "product operand is not a numeric chunk local or a canonical decimal integer literal",
+            )),
+        }
+    }
+
+    /// A product factor may be a non-const numeric chunk local. Every other
+    /// name is refused at that name's span, before [`Self::plan_local_name`]
+    /// would give it a less specific message.
+    fn prove_product_local(&self, span: ast::Span) -> Result<(), PlanError> {
+        let Some(use_site) = self.unit.use_at(span) else {
+            return Err(self.err(
+                span,
+                PlanErrorKind::ForeignBinding {
+                    binding: usize::MAX,
+                },
+            ));
+        };
+        let Some(binding) = use_site.binding else {
+            return Err(self.unsupported_expr(span, "product operand is a global name"));
+        };
+        if use_site.function_id != 0 {
+            return Err(self.unsupported_expr(span, "product operand is a captured local"));
+        }
+        let Some(resolved) = self.unit.resolution().bindings.get(binding) else {
+            return Err(self.err(span, PlanErrorKind::ForeignBinding { binding }));
+        };
+        if resolved.const_binding {
+            return Err(self.unsupported_expr(span, "product operand is a const local"));
+        }
+        if resolved.kind != resolve::BindingKind::Local || resolved.function_id != 0 {
+            let shape = match resolved.kind {
+                resolve::BindingKind::ForIndex => "product operand is a for index",
+                resolve::BindingKind::Param | resolve::BindingKind::SelfParam => {
+                    "product operand is a parameter"
+                }
+                resolve::BindingKind::Function => "product operand is a function",
+                resolve::BindingKind::Local => "product operand is not a chunk local",
+            };
+            return Err(self.unsupported_expr(span, shape));
+        }
+        let Some(planned) = self.bindings.get(binding) else {
+            return Err(self.err(span, PlanErrorKind::ForeignBinding { binding }));
+        };
+        let shape = match planned.kind {
+            BindingKindPlan::ScalarLocal(ScalarClass::Number) => return Ok(()),
+            BindingKindPlan::ScalarLocal(ScalarClass::String)
+            | BindingKindPlan::ProvenStringLocal => "product operand is a string local",
+            BindingKindPlan::ScalarLocal(ScalarClass::Bool) => "product operand is a boolean local",
+            BindingKindPlan::ScalarLocal(ScalarClass::Nil) => "product operand is a nil local",
+            BindingKindPlan::TableLocal => "product operand is a table local",
+            BindingKindPlan::UserdataLocal => "product operand is a userdata local",
+        };
+        Err(self.unsupported_expr(span, shape))
+    }
+
     fn plan_local_initializer(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
         if let ast::Expr::Unary {
             span,
@@ -4662,6 +4829,14 @@ impl<'a, 'u> Planner<'a, 'u> {
                 | ast::Expr::Nil { .. }
         ) {
             return self.plan_value(expr);
+        }
+        // A same-operator `*` or `/` of two or three factors is a fresh number
+        // when at least one factor is a non-const numeric chunk local and the
+        // rest are such locals or canonical decimal integers. The emitter
+        // reads those slots; it does not fold the chain. Addition, subtraction,
+        // and every other chain keep the refusal below.
+        if let Some(product) = self.plan_product(expr)? {
+            return Ok(product);
         }
         // A single `+` or `-` installs a fresh number. Route other chains here
         // too so the refusal names the chain shape rather than the slot.
@@ -6019,9 +6194,12 @@ enum NodeKind {
     ExprNotEqualsNil,
     ExprLogicalAnd,
     ExprLogicalOr,
-    // Distinct kinds keep the shape ledger from conflating `+` and `-`.
+    // Distinct kinds keep the shape ledger from conflating `+` and `-`, and
+    // from conflating `*` and `/`.
     ExprBinaryAdd,
     ExprBinarySub,
+    ExprBinaryMul,
+    ExprBinaryDiv,
     ExprConcatStrings,
     ExprStringLength,
     ExprNumericLt,
@@ -6325,6 +6503,147 @@ fn negated_canonical_integer(expr: &ast::Expr) -> Option<f64> {
     }
     let rendered = (magnitude as i64).to_string();
     (rendered == *raw).then_some(-magnitude)
+}
+
+/// A `*`/`/` chain, including a mixed chain and a chain longer than three
+/// factors. Modulo and every other operator stay with `plan_number_value`.
+fn product_operator_steps(expr: &ast::Expr) -> Option<(&ast::Expr, &[ast::BinStep])> {
+    let ast::Expr::BinaryChain { base, steps, .. } = expr else {
+        return None;
+    };
+    if steps.is_empty()
+        || steps
+            .iter()
+            .any(|step| !matches!(step.op, ast::BinOp::Mul | ast::BinOp::Div))
+    {
+        return None;
+    }
+    Some((base, steps))
+}
+
+/// Two or three factors of one operator, either all `*` or all `/`.
+fn same_operator_product(expr: &ast::Expr) -> Option<(ast::BinOp, Vec<&ast::Expr>)> {
+    let (base, steps) = product_operator_steps(expr)?;
+    let op = steps[0].op;
+    if steps.len() > 2 || steps.iter().any(|step| step.op != op) {
+        return None;
+    }
+    let mut factors = Vec::with_capacity(1 + steps.len());
+    factors.push(base);
+    factors.extend(steps.iter().map(|step| &step.expr));
+    Some((op, factors))
+}
+
+/// Digits only, no leading zero except `0`, exact in binary64, and the
+/// canonical spelling of that value. `2^53` is included when the spelling
+/// matches; a float, a hex token, and a leading zero are not.
+fn canonical_product_integer(spelling: &str) -> Option<f64> {
+    const EXACT_INTEGER: u64 = 1 << 53;
+    let bytes = spelling.as_bytes();
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if bytes != b"0" && bytes[0] == b'0' {
+        return None;
+    }
+    let value = spelling.parse::<f64>().ok()?;
+    if !value.is_finite() || value.fract() != 0.0 || value.abs() > EXACT_INTEGER as f64 {
+        return None;
+    }
+    let rendered = (value as i64).to_string();
+    (rendered == spelling).then_some(value)
+}
+
+/// True when every use of this const local is a direct factor of a
+/// same-operator product initializer. The declaration is then planned as a
+/// number local so the product proof can refuse the operand at its use span.
+/// A use in addition, subtraction, a return, or anywhere else keeps the
+/// declaration refusal.
+fn const_local_only_product_operand(unit: &Unit<'_>, name: &ast::Name) -> bool {
+    let Some(binding) = unit
+        .resolution()
+        .bindings
+        .iter()
+        .position(|binding| binding.span == name.span && binding.const_binding)
+    else {
+        return false;
+    };
+    let uses: Vec<_> = unit
+        .resolution()
+        .uses
+        .iter()
+        .filter(|site| site.binding == Some(binding))
+        .collect();
+    !uses.is_empty()
+        && uses.iter().all(|site| {
+            site.function_id == 0 && product_initializer_factor(&unit.chunk().body, site.span)
+        })
+}
+
+fn product_initializer_factor(block: &ast::Block, use_span: ast::Span) -> bool {
+    block.stmts.iter().any(|stmt| match stmt {
+        ast::Stmt::Local { values, .. } => {
+            let [expr] = values.exprs.as_slice() else {
+                return false;
+            };
+            same_operator_product(expr)
+                .is_some_and(|(_, factors)| factors.iter().any(|factor| factor.span() == use_span))
+        }
+        ast::Stmt::Do { body, .. }
+        | ast::Stmt::While { body, .. }
+        | ast::Stmt::Repeat { body, .. }
+        | ast::Stmt::NumericFor { body, .. }
+        | ast::Stmt::GenericFor { body, .. } => product_initializer_factor(body, use_span),
+        ast::Stmt::If {
+            arms, else_body, ..
+        } => {
+            arms.iter()
+                .any(|arm| product_initializer_factor(&arm.body, use_span))
+                || else_body
+                    .as_ref()
+                    .is_some_and(|body| product_initializer_factor(body, use_span))
+        }
+        _ => false,
+    })
+}
+
+fn local_initializer_at(block: &ast::Block, span: ast::Span) -> Option<&ast::Expr> {
+    for stmt in &block.stmts {
+        match stmt {
+            ast::Stmt::Local { values, .. } => {
+                if let [expr] = values.exprs.as_slice()
+                    && expr.span() == span
+                {
+                    return Some(expr);
+                }
+            }
+            ast::Stmt::Do { body, .. }
+            | ast::Stmt::While { body, .. }
+            | ast::Stmt::Repeat { body, .. }
+            | ast::Stmt::NumericFor { body, .. }
+            | ast::Stmt::GenericFor { body, .. } => {
+                if let Some(found) = local_initializer_at(body, span) {
+                    return Some(found);
+                }
+            }
+            ast::Stmt::If {
+                arms, else_body, ..
+            } => {
+                for arm in arms {
+                    if let Some(found) = local_initializer_at(&arm.body, span) {
+                        return Some(found);
+                    }
+                }
+                if let Some(body) = else_body
+                    && let Some(found) = local_initializer_at(body, span)
+                {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn canonical_integer_initializer(unit: &Unit<'_>, expr: &ast::Expr) -> Option<i32> {
@@ -8505,6 +8824,22 @@ fn ast_expr_shape_at(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>, cal
             ast_expr_shape(base, out);
             ast_expr_shape(expr, out);
         }
+        // A same-operator `*` or `/` of two or three factors gets one operator
+        // node at the full chain span, then the factors in source order.
+        ast::Expr::BinaryChain { span, .. } if same_operator_product(expr).is_some() => {
+            let Some((op, factors)) = same_operator_product(expr) else {
+                unreachable!("guard")
+            };
+            let kind = match op {
+                ast::BinOp::Mul => NodeKind::ExprBinaryMul,
+                ast::BinOp::Div => NodeKind::ExprBinaryDiv,
+                _ => unreachable!("same-operator product is * or /"),
+            };
+            out.push((kind, *span));
+            for factor in factors {
+                ast_expr_shape(factor, out);
+            }
+        }
         other => {
             if let Some((span, lhs, rhs)) = less_than_comparison(other) {
                 out.push((NodeKind::ExprNumericLt, span));
@@ -8670,6 +9005,11 @@ fn plan_expr_shape(
         | ExprPlan::NumericLt { lhs, rhs, .. } => {
             plan_expr_shape(lhs, draft, out)?;
             plan_expr_shape(rhs, draft, out)?;
+        }
+        ExprPlan::Product { factors, .. } => {
+            for factor in factors {
+                plan_expr_shape(factor, draft, out)?;
+            }
         }
         ExprPlan::WeakValueEntryCheck(plan) => plan.ledger(out),
         _ => {}
@@ -8906,6 +9246,7 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
         ExprPlan::Number { .. }
         | ExprPlan::BinaryAdd { .. }
         | ExprPlan::BinarySub { .. }
+        | ExprPlan::Product { .. }
         | ExprPlan::ReadNumber { .. }
         | ExprPlan::ReadNamedNumber { .. }
         | ExprPlan::TableLength { .. } => Some(BindingKindPlan::ScalarLocal(ScalarClass::Number)),
@@ -8968,6 +9309,7 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
         | ExprPlan::TableLength { .. }
         | ExprPlan::BinaryAdd { .. }
         | ExprPlan::BinarySub { .. }
+        | ExprPlan::Product { .. }
         | ExprPlan::ConcatStrings { .. }
         | ExprPlan::Bool { .. }
         | ExprPlan::Nil { .. } => "local initializer is not a fresh value",
@@ -9367,6 +9709,9 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
             validate_expr(unit, draft, lhs)?;
             validate_expr(unit, draft, rhs)
         }
+        ExprPlan::Product {
+            span, op, factors, ..
+        } => validate_product(unit, draft, *span, *op, factors),
         ExprPlan::Unpack { span, .. } => Err(unpack::refuse(
             unit,
             Phase::Validate,
@@ -9477,6 +9822,7 @@ fn expr_class(bindings: &[BindingPlan], expr: &ExprPlan) -> Option<ExprClass> {
         ExprPlan::Number { .. }
         | ExprPlan::BinaryAdd { .. }
         | ExprPlan::BinarySub { .. }
+        | ExprPlan::Product { .. }
         | ExprPlan::ReadNumber { .. }
         | ExprPlan::ReadNamedNumber { .. }
         | ExprPlan::TableLength { .. } => Some(ExprClass::Number),
@@ -10103,6 +10449,104 @@ fn validate_concat_or_expr(
 }
 
 // The remaining expression contexts reject the read node directly.
+fn validate_product(
+    unit: &Unit<'_>,
+    draft: &PlanDraft<'_>,
+    span: ast::Span,
+    op: ProductOp,
+    factors: &[ExprPlan],
+) -> Result<(), PlanError> {
+    let refuse = |span: ast::Span, shape: &'static str| {
+        error(
+            unit,
+            Phase::Validate,
+            span,
+            PlanErrorKind::UnsupportedExpression { shape },
+        )
+    };
+    if !(2..=3).contains(&factors.len()) {
+        return Err(refuse(span, "product chain has more than three factors"));
+    }
+    let Some(ast_expr) = local_initializer_at(&unit.chunk().body, span) else {
+        return Err(refuse(span, "product chain is not a local initializer"));
+    };
+    let Some((ast_op, ast_factors)) = same_operator_product(ast_expr) else {
+        return Err(refuse(
+            span,
+            "product chain operator is not multiplication or division",
+        ));
+    };
+    let expected = match op {
+        ProductOp::Mul => ast::BinOp::Mul,
+        ProductOp::Div => ast::BinOp::Div,
+    };
+    if ast_op != expected || ast_factors.len() != factors.len() {
+        return Err(refuse(
+            span,
+            "product chain operator is not multiplication or division",
+        ));
+    }
+    let mut saw_local = false;
+    for (planned, ast_factor) in factors.iter().zip(ast_factors) {
+        if planned.span() != ast_factor.span() {
+            return Err(refuse(
+                planned.span(),
+                "product operand span does not match the source",
+            ));
+        }
+        match planned {
+            ExprPlan::Number { value, span } => {
+                let Some(canonical) = canonical_product_integer(unit.text(*span)) else {
+                    return Err(refuse(
+                        *span,
+                        "product operand is not a canonical decimal integer literal",
+                    ));
+                };
+                if canonical.to_bits() != value.to_bits() {
+                    return Err(refuse(
+                        *span,
+                        "product operand is not a canonical decimal integer literal",
+                    ));
+                }
+            }
+            ExprPlan::Local { binding, span, .. } => {
+                saw_local = true;
+                let numeric = draft.bindings.get(*binding).is_some_and(|local| {
+                    matches!(
+                        local.kind,
+                        BindingKindPlan::ScalarLocal(ScalarClass::Number)
+                    )
+                });
+                if !numeric {
+                    return Err(refuse(
+                        *span,
+                        "product operand is not a numeric chunk local",
+                    ));
+                }
+                if unit
+                    .resolution()
+                    .bindings
+                    .get(*binding)
+                    .is_none_or(|binding| binding.const_binding || binding.function_id != 0)
+                {
+                    return Err(refuse(*span, "product operand is a const local"));
+                }
+            }
+            other => {
+                return Err(refuse(
+                    other.span(),
+                    "product operand is not a numeric chunk local or a canonical decimal integer literal",
+                ));
+            }
+        }
+        validate_expr(unit, draft, planned)?;
+    }
+    if !saw_local {
+        return Err(refuse(span, "product chain has no numeric chunk local"));
+    }
+    Ok(())
+}
+
 fn validate_local_value(
     unit: &Unit<'_>,
     draft: &PlanDraft<'_>,
@@ -10806,6 +11250,12 @@ fn validate_site_references(
             | ExprPlan::NumericLt { lhs, rhs, .. } => {
                 visit(unit, draft, lhs, counts)?;
                 visit(unit, draft, rhs, counts)
+            }
+            ExprPlan::Product { factors, .. } => {
+                for factor in factors {
+                    visit(unit, draft, factor, counts)?;
+                }
+                Ok(())
             }
             ExprPlan::Table { .. }
             | ExprPlan::NumericList { .. }
@@ -11973,7 +12423,8 @@ fn mark_block_calls(
                     | ExprPlan::Bool { .. }
                     | ExprPlan::Nil { .. }
                     | ExprPlan::BinaryAdd { .. }
-                    | ExprPlan::BinarySub { .. },
+                    | ExprPlan::BinarySub { .. }
+                    | ExprPlan::Product { .. },
                 ..
             } => {}
             PlanStmt::Assign {

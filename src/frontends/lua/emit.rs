@@ -27,7 +27,7 @@ use vm::{
 
 use super::plan::{
     BindingId, BlockPlan, BuiltinOp, CallablePlan, ExprPlan, HostCallId, HostCallPlan,
-    PlanErrorKind, PlanStmt, PlannedImport, PlannedUnit, SiteId, SitePlan, TargetPlan,
+    PlanErrorKind, PlanStmt, PlannedImport, PlannedUnit, ProductOp, SiteId, SitePlan, TargetPlan,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3932,6 +3932,33 @@ impl<'a> Emitter<'a> {
                 Box::new(self.emit_expr(lhs)?),
                 Box::new(self.emit_expr(rhs)?),
             )),
+            // Native Core IR, same as addition: read each factor and do not
+            // fold a literal into the product. A three-factor chain is the
+            // left-associative nesting the parser already built.
+            ExprPlan::Product { op, factors, .. } => {
+                let mut factors = factors.iter();
+                let Some(first) = factors.next() else {
+                    return Err(EmitError::TargetShapeMismatch(
+                        "a product needs two or three factors",
+                    ));
+                };
+                let mut expr = self.emit_expr(first)?;
+                let mut count = 1usize;
+                for factor in factors {
+                    let rhs = self.emit_expr(factor)?;
+                    expr = match op {
+                        ProductOp::Mul => Expr::Mul(Box::new(expr), Box::new(rhs)),
+                        ProductOp::Div => Expr::Div(Box::new(expr), Box::new(rhs)),
+                    };
+                    count += 1;
+                }
+                if !(2..=3).contains(&count) {
+                    return Err(EmitError::TargetShapeMismatch(
+                        "a product needs two or three factors",
+                    ));
+                }
+                Ok(expr)
+            }
             ExprPlan::ConcatStrings { lhs, rhs, call, .. } => {
                 let args = vec![self.emit_expr(lhs)?, self.emit_expr(rhs)?];
                 self.call_expr(self.call(*call)?, args, None)
