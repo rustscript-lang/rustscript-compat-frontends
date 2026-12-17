@@ -219,3 +219,15 @@ fn negated_decimal_above_the_exact_integer_limit_is_refused() {
         "-9007199254740994",
     );
 }
+
+/// `2^53 + 1` rounds to `2^53` in binary64, so the range comparison admits the
+/// magnitude and only the canonical re-render of the planned value refuses it.
+/// This case pins that second guard rather than the range.
+#[test]
+fn negated_decimal_that_rounds_onto_the_limit_is_refused() {
+    assert_initializer_refused(
+        "rounds-onto-limit",
+        "local n = -9007199254740993\nreturn n\n",
+        "-9007199254740993",
+    );
+}
