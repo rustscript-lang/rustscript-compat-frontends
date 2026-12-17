@@ -78,6 +78,9 @@ mod compiler_lua_terminal_local_arms_tests;
 #[path = "compiler/compiler_lua_terminal_local_literal_tests.rs"]
 mod compiler_lua_terminal_local_literal_tests;
 
+#[path = "compiler/compiler_lua_terminal_mixed_arms_tests.rs"]
+mod compiler_lua_terminal_mixed_arms_tests;
+
 #[path = "compiler/compiler_lua_two_name_local_tests.rs"]
 mod compiler_lua_two_name_local_tests;
 

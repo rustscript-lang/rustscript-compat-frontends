@@ -69,6 +69,8 @@ pub(super) mod terminal_less_than;
 pub(super) mod terminal_local_arms;
 #[path = "plan/terminal_local_literal.rs"]
 pub(super) mod terminal_local_literal;
+#[path = "plan/terminal_mixed_arms.rs"]
+pub(super) mod terminal_mixed_arms;
 #[path = "plan/terminal_not_equal.rs"]
 pub(super) mod terminal_not_equal;
 #[path = "plan/two_name_local.rs"]
@@ -2543,6 +2545,7 @@ pub(super) enum CallablePlan {
     TerminalNotEqual(Box<terminal_not_equal::Witness>),
     TerminalLocalArms(Box<terminal_local_arms::Witness>),
     TerminalLocalLiteral(Box<terminal_local_literal::Witness>),
+    TerminalMixedArms(Box<terminal_mixed_arms::Witness>),
     TwoNameLocal(Box<two_name_local::Witness>),
     LocalSwap(Box<local_swap::Witness>),
     ReturnLocalAdd(Box<return_local_add::Witness>),
@@ -2976,6 +2979,32 @@ pub(super) fn seal_source(
     // still reaches that seal unchanged.
     if let Some(witness) = terminal_local_literal::derive(&unit) {
         return terminal_local_literal::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal less-than of one numeric chunk local against a canonical
+    // decimal integer, with one arm returning that local and the other a
+    // canonical integer, is refused by the ordinary planner at the then
+    // `return`. The at-most-zero seal requires `<=` against `0` and an else
+    // local, and already ran. The equality seal requires `==` and a literal
+    // in each arm, and already ran. The less-than seal requires `<` between
+    // two locals and literal arms, and already ran. The not-equal seal
+    // requires `~=` between two locals, and already ran. The local-arms seal
+    // requires `<` between two locals and a return of one of those bindings
+    // in each arm, and already ran. The local-literal seal requires `<`
+    // between one local and a canonical decimal integer and a literal return
+    // in each arm, and already ran. This check requires two statements, `<`
+    // between that one local and a canonical decimal integer, and exactly one
+    // arm returning that binding with the other returning a canonical
+    // integer, so it cannot own any of those chunks. None of the earlier
+    // checks can own this one: the first requires `<=` against `0`, equality
+    // requires `==` and literal arms, less-than, not-equal and local-arms
+    // require three statements and two locals, and local-literal requires a
+    // literal in each arm. The product seal requires no `if`. Dispatch it
+    // here, after those seals and before the ordinary planner. A near-miss
+    // falls through and keeps the original refusal, including `return in
+    // if/else arm`. This check is exact, so every source an earlier seal owns
+    // still reaches that seal unchanged.
+    if let Some(witness) = terminal_mixed_arms::derive(&unit) {
+        return terminal_mixed_arms::seal(&unit, catalog, profile, witness);
     }
     // A terminal `return left * right` or `return left / right` of two numeric
     // chunk locals is refused by the ordinary planner as "non-call return
@@ -12005,6 +12034,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalLocalLiteral(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalMixedArms(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TwoNameLocal(plan)) => {
