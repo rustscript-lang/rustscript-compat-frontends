@@ -373,20 +373,9 @@ end
     assert_plan_refusal(source, start, end, "return in if/else arm");
 }
 
-#[test]
-fn strict_terminal_local_arms_refuses_a_not_equal_predicate() {
-    let source = "\
-local a = 1
-local b = 2
-if a ~= b then
-  return a
-else
-  return b
-end
-";
-    let (start, end) = at(source, "return a");
-    assert_plan_refusal(source, start, end, "return in if/else arm");
-}
+// `if a ~= b then return a else return b end` is admitted by the two-name
+// inequality seal. The refusal pin moved to
+// `strict_terminal_two_name_inequality_halts_with_one` as a runtime halt.
 
 /// Both arms are literals. Canonical integer arms are the less-than seal's
 /// chunk, so this near-miss uses float literals that seal declines. The arm
