@@ -15,11 +15,14 @@
 //! equal pair `0`, literal-then `0`, literal-then equal `2`, the moved
 //! `return 1` / `return b` halt at `1` plus its equal-pair halt at `2`, and
 //! the moved `return 1` / `return a` halt at `1` plus its equal-pair halt at
-//! `2`); ten plan-phase refusals; one frozen empty-arm pin. The ten refusals
+//! `2`); nine plan-phase refusals; one frozen empty-arm pin. The nine refusals
 //! are a less-than the two-name less-than mixed-arms seal declines, a
-//! less-or-equal predicate, an equality predicate, two literals, two float
+//! less-or-equal predicate, two literals, two float
 //! literal arms, a two-statement arm, an `elseif`, a const local, a float
-//! initialiser and a statement after the if. Canonical integer arms belong to
+//! initialiser and a statement after the if. The two-local `==` mixing one
+//! named arm with one canonical integer belongs to the two-name equality
+//! mixed-arms seal; the refusal pin moved to
+//! `strict_terminal_two_name_eq_mixed_unequal_values_halt_with_zero`. Canonical integer arms belong to
 //! the not-equal seal, so the two-literal-arm refusal uses float literals that
 //! seal declines. The exact two-local `<` with one named arm and one canonical
 //! integer belongs to the two-name less-than mixed-arms seal, so the less-than
@@ -28,13 +31,13 @@
 //! A near-miss keeps the original strict plan refusal. This module does not
 //! admit those chunks, and it does not change the ordinary if-arm refusal.
 //! The arm check runs before the condition is planned, so a less-than, a
-//! less-or-equal, an equality, two literals, two float literal arms, a float
+//! less-or-equal, two literals, two float literal arms, a float
 //! initialiser and a statement after the if all still report `return in
 //! if/else arm`. A two-statement arm reports `local declaration in if/else
 //! arm`. An `elseif` reports `if with elseif`. A const local reports `const
 //! local` at the name. The exact two-local `~=` with literal arms belongs to
 //! the not-equal seal. The exact two-local `~=` with named arms belongs to the
-//! two-name inequality seal. Those two are not among the ten refusals. The
+//! two-name inequality seal. Those two are not among the nine refusals. The
 //! empty-then chunk `local n = 2` / `if n == 3 then end` / `return n` is a
 //! separate plan-phase pin: this seal declines it, and the ordinary planner
 //! keeps `if condition compares against a non-nil value` on the condition
@@ -620,22 +623,9 @@ end
     assert_statement_refusal(source, start, end, "return in if/else arm");
 }
 
-/// Two-local `==` with literal arms belongs to the two-name equality seal.
-/// An equality with one named arm falls through to the arm refusal.
-#[test]
-fn strict_terminal_two_name_ne_mixed_refuses_an_equality_predicate() {
-    let source = "\
-local a = 1
-local b = 2
-if a == b then
-  return a
-else
-  return 0
-end
-";
-    let (start, end) = at(source, "return a");
-    assert_statement_refusal(source, start, end, "return in if/else arm");
-}
+// `if a == b then return a else return 0 end` is admitted by the two-name
+// equality mixed-arms seal. The refusal pin moved to
+// `strict_terminal_two_name_eq_mixed_unequal_values_halt_with_zero`.
 
 /// A literal on both sides of `~=`. The arm gate runs before the condition is
 /// planned, so this does not reach a comparison diagnostic.
