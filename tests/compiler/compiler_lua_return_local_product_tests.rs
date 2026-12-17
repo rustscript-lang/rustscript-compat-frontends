@@ -285,6 +285,14 @@ fn distinct_local_subtraction_stays_with_the_return_sub_seal() {
     );
 }
 
+/// A product of one binding with itself fails the distinct-operand rule, so the
+/// ordinary planner still refuses the whole product.
+#[test]
+fn same_local_product_keeps_the_non_call_refusal() {
+    let source = "local a = 5\nlocal b = 2\nreturn a * a\n";
+    refuse_expr(source, "a * a", "non-call return value");
+}
+
 #[test]
 fn mixed_chain_keeps_the_non_call_refusal() {
     let source = "local a = 5\nlocal b = 2\nreturn a * b / a\n";
