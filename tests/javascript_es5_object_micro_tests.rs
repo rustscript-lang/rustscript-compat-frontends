@@ -647,6 +647,17 @@ result === view && Object.getPrototypeOf(view) === p && view.inherited === 9 && 
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn borrowed_object_to_string_primitive_labels() {
+    compare(
+        r#"var t=Object.prototype.toString;
+t.call(undefined)==="[object Undefined]"&&t.call(null)==="[object Null]"&&t.call(true)==="[object Boolean]"&&t.call(7)==="[object Number]"&&t.call("ab")==="[object String]";
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn borrowed_object_to_string_uint8array_and_object_labels() {
     compare(
         r#"var toString = Object.prototype.toString;
