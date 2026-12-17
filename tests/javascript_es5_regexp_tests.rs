@@ -1943,3 +1943,35 @@ fn regexp_global_object_to_string_mutates_last_index() {
         &[("global-tostring-mutates-lastindex", true)],
     );
 }
+
+#[test]
+fn fixed_micro_regexp_shared_function_argument_string_hint() {
+    // Pinned Micro String(function(){}) is "function () {\n    [native code]\n}",
+    // which contains "a", so /a/ test and exec match. A body does not change
+    // that text. The key is not a member spelling: spelling `.toString` would
+    // install Function.prototype.toString and hide this conversion. An own
+    // toString is still honored, and an own null toString is a TypeError on
+    // both test and exec.
+    shared(
+        r#"
+var r = /a/;
+var plainFn = function(){};
+var plainExec = r.exec(plainFn);
+var plain = r.test(plainFn) === true && plainExec !== null && plainExec[0] === "a";
+var body = r.test(function(){return 1;}) === true;
+var key = "toString";
+var custom = function(){};
+custom[key] = function(){return "a";};
+var ownExec = r.exec(custom);
+var own = r.test(custom) === true && ownExec !== null && ownExec[0] === "a";
+var broken = function(){};
+broken[key] = null;
+var testThrew = false;
+var execThrew = false;
+try { r.test(broken); } catch (e1) { testThrew = e1.name === "TypeError"; }
+try { r.exec(broken); } catch (e2) { execThrew = e2.name === "TypeError"; }
+plain && body && own && testThrew && execThrew;
+"#,
+        &[("function-argument-string-hint", true)],
+    );
+}

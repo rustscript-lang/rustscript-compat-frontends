@@ -1014,6 +1014,7 @@ fn append_test_adapter(
         number_string,
         callee,
         objects.key_string,
+        objects.own,
         sp,
         &fail,
         obj::int(0),
@@ -1050,6 +1051,7 @@ fn append_test_adapter(
         number_string,
         callee,
         objects.key_string,
+        objects.own,
         sp,
         &fail,
         obj::int(0),
@@ -1082,6 +1084,7 @@ fn append_test_adapter(
         number_string,
         callee,
         objects.key_string,
+        objects.own,
         sp,
         &fail,
         obj::int(0),
@@ -1109,6 +1112,7 @@ fn append_test_adapter(
         number_string,
         callee,
         objects.key_string,
+        objects.own,
         sp,
         &fail,
         obj::int(0),
@@ -1499,7 +1503,11 @@ fn append_test_adapter(
 /// boolean is `"true"` or `"false"`. A present Number is the accepted managed
 /// decimal String. An Object is String-hint ToString of args[0] only: the
 /// existing `key_string` helper runs before the UTF-16 bridge, and its exact
-/// thrown payload is the adapter result. Extra actuals are ignored. The argument
+/// thrown payload is the adapter result. A function with no own `toString`
+/// uses the pinned text `function () {\n    [native code]\n}` when
+/// `Function.prototype.toString` is not installed, because the inherited
+/// `[object Function]` text does not contain `a`. An own `toString`,
+/// including null, still uses `key_string`. Extra actuals are ignored. The argument
 /// container is read through the existing Array Get, the String is rooted
 /// before the bridge allocates, and only the kernel's own status decides
 /// true/false. A global arm passes `Some((receiver, lastIndexOffset, base,
@@ -1525,6 +1533,7 @@ fn argument_arm(
     number_string: u16,
     callee: u16,
     key_string: u16,
+    own: u16,
     sp: vm::Span,
     fail: &[S],
     start: E,
@@ -1607,6 +1616,9 @@ fn argument_arm(
     // entry 1 and the callee moves to entry 2 for that call, then the callee
     // is restored. A thrown payload is written to `out` and `failed` skips
     // the bridge, kernel, outcome writes and the generic TypeError vector.
+    // A function with no own `toString` does not take that helper when the
+    // prototype method is gated off: the lookup would call
+    // `Object.prototype.toString` and match `/a/` against `[object Function]`.
     let failed = e.boolean()?;
     let converted = e.boxed()?;
     let conv_err = e.boxed()?;
@@ -1626,8 +1638,7 @@ fn argument_arm(
         e.root(obj::var(frame), obj::int(3), obj::var(callee))?,
         obj::assign(failed, E::Bool(true), l),
     ];
-    let mut object_arm = vec![
-        e.root(obj::var(frame), obj::int(1), obj::var(string))?,
+    let mut convert = vec![
         e.root(obj::var(frame), obj::int(2), obj::var(callee))?,
         obj::assign(
             conversion,
@@ -1638,7 +1649,7 @@ fn argument_arm(
             l,
         ),
     ];
-    object_arm.push(obj::matched(
+    convert.push(obj::matched(
         e,
         conversion,
         schema,
@@ -1647,6 +1658,57 @@ fn argument_arm(
         object_ok,
         object_err,
     )?);
+    // Actual stays rooted at entry 1 across the kind read and either
+    // conversion. The own-key probe uses entry 5; the native text reuses
+    // entry 4, which the undefined literal no longer needs on this path.
+    let mut object_arm = vec![e.root(obj::var(frame), obj::int(1), obj::var(string))?];
+    let function_path = if e.lower.function_to_string_used.get() {
+        convert.clone()
+    } else {
+        let function_base = e.integer()?;
+        let mut native_arm = Vec::new();
+        let native = super::intrinsics::string(
+            e,
+            "function () {\n    [native code]\n}",
+            frame,
+            4,
+            &mut native_arm,
+        )?;
+        native_arm.push(obj::assign(string, obj::var(native), l));
+        native_arm.push(e.root(obj::var(frame), obj::int(2), obj::var(string))?);
+        let mut probe_arm = Vec::new();
+        let to_string_key = super::intrinsics::string(e, "toString", frame, 5, &mut probe_arm)?;
+        let own_probe = e.temp(
+            obj::own_schema(),
+            obj::own(E::Bool(false), obj::empty_descriptor(), obj::int(0)),
+        )?;
+        probe_arm.push(obj::assign(
+            own_probe,
+            obj::call(
+                own,
+                vec![obj::var(c), obj::var(string), obj::var(to_string_key)],
+            ),
+            l,
+        ));
+        probe_arm.push(obj::branch(
+            obj::field(obj::var(own_probe), "found"),
+            convert.clone(),
+            native_arm,
+            l,
+        ));
+        let mut function_arm = vec![obj::assign(function_base, e.base(obj::var(string)), l)];
+        function_arm.push(obj::branch(
+            obj::eq(
+                e.decoded(obj::var(function_base)),
+                obj::int(layout::KIND_FUNCTION),
+            ),
+            probe_arm,
+            convert.clone(),
+            l,
+        ));
+        function_arm
+    };
+    object_arm.extend(function_path);
     present.push(obj::branch(
         obj::tag_is(obj::var(string), value::OBJECT),
         object_arm,
