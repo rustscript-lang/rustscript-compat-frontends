@@ -4460,6 +4460,21 @@ present&&absent&&hit===1;
 }
 
 #[test]
+fn es5_call_apply_has_own_property_apply_nullish_receiver_rejects_before_key() {
+    let source = r#"
+var f=Object.prototype.hasOwnProperty;
+var key={toString:function(){throw 7;}};
+var hit=false;
+try{f.apply(null,[key]);}catch(e){hit=e.name==="TypeError";}
+hit;
+"#;
+    assert!(
+        guarded_bool(source),
+        "hasOwnProperty.apply(null, [key]) must reject before converting the key"
+    );
+}
+
+#[test]
 fn json_stringify_array_object_quote_units() {
     let source = r#"
         function row(x) { return {'\ud800':'s\n',a:x}; }

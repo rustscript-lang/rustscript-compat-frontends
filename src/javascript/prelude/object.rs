@@ -10403,7 +10403,10 @@ fn append_function_apply(
         // intrinsic path.
         assign(
             forwards_own_key,
-            eq(var(target), int(super::intrinsics::HAS_OWN_PROPERTY_CODE)),
+            and(
+                eq(var(target), int(super::intrinsics::HAS_OWN_PROPERTY_CODE)),
+                tag_is(var(this_arg), value::OBJECT),
+            ),
             l,
         ),
         branch(
