@@ -8,10 +8,13 @@
 //!
 //! A near-miss keeps the original strict plan refusal. This module does not
 //! admit those chunks, and it does not change the ordinary if-arm refusal.
-//! The arm check runs before the condition is planned, so a less-than, a
-//! not-equal, a comparison with another name, a non-literal then value, a
-//! float initialiser, a statement after the if and a return outside the if
-//! all still report `return in if/else arm`.
+//! The arm check runs before the condition is planned, so a not-equal, a
+//! comparison with another name, a non-literal then value, a float
+//! initialiser, a statement after the if and a return outside the if all
+//! still report `return in if/else arm`. Canonical `name < integer` with
+//! literal arms belongs to the later local-literal seal. This module's
+//! less-than pin uses a non-canonical compared literal, which that seal
+//! declines, and still reports `return in if/else arm`.
 
 use std::path::{Path, PathBuf};
 
@@ -362,11 +365,14 @@ fn at(source: &str, needle: &str) -> (usize, usize) {
     (start, start + needle.len())
 }
 
+/// Canonical `name < integer` with literal arms belongs to the later
+/// local-literal seal. A less-than that seal declines, here a non-canonical
+/// compared literal, falls through to the arm refusal.
 #[test]
 fn strict_terminal_equality_refuses_a_less_than_condition() {
     let source = "\
 local x = 1
-if x < 1 then
+if x < 1.0 then
   return 7
 else
   return 8
