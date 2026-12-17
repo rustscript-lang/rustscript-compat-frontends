@@ -4671,6 +4671,19 @@ impl<'a, 'u> Planner<'a, 'u> {
         ) {
             return self.plan_number_value(expr);
         }
+        // One unary minus of a canonical decimal integer in `1..=2^53` is
+        // that integer's negation. Charge one AST node and one plan node at
+        // the unary span, the same counters as `plan_value`'s number arm.
+        // `-0`, a second minus, a float, a hexadecimal token, a name, a
+        // parenthesised expression and an arithmetic expression are not this
+        // spelling. They keep the table-literal refusal at the unary span;
+        // frozen tests pin that shape string.
+        if let Some(value) = negated_canonical_integer(expr) {
+            let span = expr.span();
+            self.add_ast(span)?;
+            self.add_plan_node(span)?;
+            return Ok(ExprPlan::Number { span, value });
+        }
         let ast::Expr::SuffixChain { span, base, steps } = expr else {
             return self.plan_table_literal(expr);
         };
@@ -6046,7 +6059,13 @@ fn ast_block_shape(block: &ast::Block, out: &mut Vec<(NodeKind, ast::Span)>) {
             ast::Stmt::Local { span, values, .. } => {
                 out.push((NodeKind::StmtLocal, *span));
                 for value in &values.exprs {
-                    ast_expr_shape(value, out);
+                    // A negated canonical integer is planned as one number at
+                    // the unary span, matching `plan_value`'s number arm.
+                    if let Some(number) = negated_canonical_integer(value) {
+                        out.push((NodeKind::ExprNumber(number.to_bits()), value.span()));
+                    } else {
+                        ast_expr_shape(value, out);
+                    }
                 }
             }
             ast::Stmt::Assign {
@@ -6261,6 +6280,51 @@ fn chunk_local_initializer<'a>(
         return Some(initializer);
     }
     None
+}
+
+/// One unary minus of a canonical decimal integer in `1..=2^53`, as the
+/// signed binary64 value.
+///
+/// The operand is `NumberKind::Integer`, digits only, with no leading zero,
+/// and its canonical spelling is that source text. Zero is a canonical
+/// integer, but `-0` is not this spelling. A second minus, a float, a
+/// hexadecimal token, a name, parentheses and arithmetic fail the match and
+/// keep the caller's existing refusal.
+fn negated_canonical_integer(expr: &ast::Expr) -> Option<f64> {
+    const EXACT_INTEGER: u64 = 1 << 53;
+    let ast::Expr::Unary {
+        op: ast::UnOp::Neg,
+        expr,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let ast::Expr::Number {
+        raw,
+        kind: ast::NumberKind::Integer,
+        ..
+    } = expr.as_ref()
+    else {
+        return None;
+    };
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if bytes != b"0" && bytes[0] == b'0' {
+        return None;
+    }
+    let magnitude = raw.parse::<f64>().ok()?;
+    if !magnitude.is_finite()
+        || magnitude.fract() != 0.0
+        || magnitude == 0.0
+        || magnitude > EXACT_INTEGER as f64
+    {
+        return None;
+    }
+    let rendered = (magnitude as i64).to_string();
+    (rendered == *raw).then_some(-magnitude)
 }
 
 fn canonical_integer_initializer(unit: &Unit<'_>, expr: &ast::Expr) -> Option<i32> {

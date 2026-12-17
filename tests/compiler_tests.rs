@@ -72,6 +72,9 @@ mod compiler_lua_numeric_for_step_tests;
 #[path = "compiler/compiler_lua_numeric_for_bound_tests.rs"]
 mod compiler_lua_numeric_for_bound_tests;
 
+#[path = "compiler/compiler_lua_negated_integer_local_tests.rs"]
+mod compiler_lua_negated_integer_local_tests;
+
 #[path = "compiler/lua_import_analysis_spike.rs"]
 mod lua_import_analysis_spike;
 
