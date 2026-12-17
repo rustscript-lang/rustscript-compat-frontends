@@ -1715,6 +1715,16 @@ fn regexp_test_exec_number_actual() {
 }
 
 #[test]
+fn regexp_global_number_argument_state() {
+    // Number conversion also runs in the global arms: a miss resets lastIndex
+    // to zero, while "NaN" matches at the stored start and advances it.
+    shared(
+        r#"var g=/a/g;var r1=false;var r2=false;var r3=false;var m=null;try{g.lastIndex=1;r1=g.test(7)===false&&g.lastIndex===0;}catch(e1){}try{g.lastIndex=1;m=g.exec(7);r2=m===null&&g.lastIndex===0;}catch(e2){}try{g.lastIndex=1;r3=g.test(NaN)===true&&g.lastIndex===2;}catch(e3){}r1&&r2&&r3;"#,
+        &[("global-number-argument-state", true)],
+    );
+}
+
+#[test]
 fn regexp_test_exec_null_boolean_actual() {
     // Fixed Micro maps null to "null" and booleans to "true"/"false". The only
     // admitted literal is /a/. null and true miss, so test is false and exec
