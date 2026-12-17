@@ -27,6 +27,8 @@ pub(super) mod allocation_safepoint;
 pub(super) mod closure_capture_gc;
 #[path = "plan/dynamic_call.rs"]
 pub(super) mod dynamic_call;
+#[path = "plan/local_swap.rs"]
+pub(super) mod local_swap;
 #[path = "plan/mutable_number_upvalue.rs"]
 pub(super) mod mutable_number_upvalue;
 #[path = "plan/nested_table_field_chain.rs"]
@@ -2487,6 +2489,7 @@ pub(super) enum CallablePlan {
     RecursiveAccumulator(Box<recursive_accumulator::Witness>),
     TerminalBranch(Box<terminal_branch::Witness>),
     TwoNameLocal(Box<two_name_local::Witness>),
+    LocalSwap(Box<local_swap::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -2776,6 +2779,16 @@ pub(super) fn seal_source(
     // owns still reaches that seal unchanged.
     if let Some(witness) = two_name_local::derive(&unit) {
         return two_name_local::seal(&unit, catalog, profile, witness);
+    }
+    // A two-local numeric swap is refused by the ordinary planner as
+    // "assignment width" before the values are planned. The exact
+    // four-statement exchange has no function, call, table, if or do, so
+    // every seal above declines it. Dispatch it here, after those seals and
+    // before the ordinary planner. A near-miss falls through and keeps that
+    // width refusal. This check is exact, so every source an earlier seal
+    // owns still reaches that seal unchanged.
+    if let Some(witness) = local_swap::derive(&unit) {
+        return local_swap::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -11048,6 +11061,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TwoNameLocal(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::LocalSwap(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {

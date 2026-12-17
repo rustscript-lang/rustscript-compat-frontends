@@ -88,6 +88,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::RecursiveAccumulator(plan)) => emitter.emit_recursive_accumulator(plan),
         Some(CallablePlan::TerminalBranch(plan)) => emitter.emit_terminal_branch(plan),
         Some(CallablePlan::TwoNameLocal(plan)) => emitter.emit_two_name_local(plan),
+        Some(CallablePlan::LocalSwap(plan)) => emitter.emit_local_swap(plan),
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
@@ -832,6 +833,77 @@ impl<'a> Emitter<'a> {
         ];
         let instructions =
             two_name_local_instructions(&stmts, allocated, witness, self.plan.budget())?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the exchange as four slots and no host call.
+    ///
+    /// `$swap.held.first` and `$swap.held.second` are the temporaries. Each is
+    /// a `Let` of `Var` of one declared slot, and both of those lets are
+    /// placed before either `Assign` that writes a declared slot. The first
+    /// write-back therefore cannot collapse the value the second write-back
+    /// still has to read. Both copies are ordinary local slots; no extra
+    /// stack temporary is allocated. The compiler may store Null into a
+    /// declared slot after that copy, once the slot's live range has ended.
+    /// That clear is not the exchange: the write-backs load the held slots.
+    fn emit_local_swap(
+        mut self,
+        witness: &super::plan::local_swap::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let mut slot = |name| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let first = slot("$swap.first")?;
+        let second = slot("$swap.second")?;
+        let held_first = slot("$swap.held.first")?;
+        let held_second = slot("$swap.held.second")?;
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let float = Some(TypeSchema::Float);
+        let literal = |bits| Expr::Float(f64::from_bits(bits));
+        let stmts = [
+            bind(first, float.clone(), literal(witness.literals[0]), lines[0]),
+            bind(
+                second,
+                float.clone(),
+                literal(witness.literals[1]),
+                lines[1],
+            ),
+            // Both declared slots are copied into the held slots before either
+            // write-back. Those two lets are what keeps the exchange from
+            // collapsing into `a = b; b = a`.
+            bind(held_first, float.clone(), Expr::Var(first), lines[2]),
+            bind(held_second, float, Expr::Var(second), lines[2]),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: first,
+                expr: Expr::Var(held_second),
+                line: lines[2],
+            },
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: second,
+                expr: Expr::Var(held_first),
+                line: lines[2],
+            },
+            Stmt::Expr {
+                expr: Expr::Var(first),
+                line: lines[3],
+            },
+        ];
+        let instructions =
+            local_swap_instructions(&stmts, allocated, witness, &self.plan.budget())?;
         self.instructions = instructions;
         self.stmts.extend(stmts);
         self.finish()
@@ -4260,6 +4332,130 @@ fn two_name_local_instructions(
     if returned_slot != sum_slot {
         return Err(EmitError::TargetShapeMismatch(
             "two-name local return must be the sum slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// Count the two literal lets, the two reads into held slots, the two
+/// write-backs and the scalar return, then require those figures to match
+/// the pinned budget. The statement order is the read-before-store pin:
+/// both held lets precede both assigns. `finish` repeats the instruction
+/// and local checks.
+fn local_swap_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::local_swap::Witness,
+    budget: &super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let [
+        left,
+        right,
+        held_left,
+        held_right,
+        store_left,
+        store_right,
+        returned,
+    ] = stmts
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "local swap must be two lets, two reads, two stores and a return",
+        ));
+    };
+    let literal_let = |stmt: &Stmt, bits: u64| -> Result<LocalSlot, EmitError> {
+        let Stmt::Let {
+            index,
+            declared_schema: Some(TypeSchema::Float),
+            expr: Expr::Float(value),
+            ..
+        } = stmt
+        else {
+            return Err(EmitError::TargetShapeMismatch(
+                "local swap initialiser must be a float let",
+            ));
+        };
+        if value.to_bits() != bits {
+            return Err(EmitError::TargetShapeMismatch(
+                "local swap initialiser does not match the pinned literal",
+            ));
+        }
+        Ok(*index)
+    };
+    let copy_let = |stmt: &Stmt| -> Result<(LocalSlot, LocalSlot), EmitError> {
+        let Stmt::Let {
+            index,
+            declared_schema: Some(TypeSchema::Float),
+            expr: Expr::Var(source),
+            ..
+        } = stmt
+        else {
+            return Err(EmitError::TargetShapeMismatch(
+                "local swap read must be a float let of a declared slot",
+            ));
+        };
+        Ok((*index, *source))
+    };
+    let left_slot = literal_let(left, witness.literals[0])?;
+    let right_slot = literal_let(right, witness.literals[1])?;
+    let (held_left_slot, held_left_source) = copy_let(held_left)?;
+    let (held_right_slot, held_right_source) = copy_let(held_right)?;
+    if held_left_source != left_slot || held_right_source != right_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "local swap must read both declared slots before either store",
+        ));
+    }
+    let store = |stmt: &Stmt| -> Result<(LocalSlot, LocalSlot), EmitError> {
+        let Stmt::Assign {
+            kind: AssignmentKind::Set,
+            index,
+            expr: Expr::Var(source),
+            ..
+        } = stmt
+        else {
+            return Err(EmitError::TargetShapeMismatch(
+                "local swap write-back must assign a held slot",
+            ));
+        };
+        Ok((*index, *source))
+    };
+    let (stored_left, stored_from_right) = store(store_left)?;
+    let (stored_right, stored_from_left) = store(store_right)?;
+    if stored_left != left_slot
+        || stored_right != right_slot
+        || stored_from_right != held_right_slot
+        || stored_from_left != held_left_slot
+    {
+        return Err(EmitError::TargetShapeMismatch(
+            "local swap write-back must exchange the held slots",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_slot),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "local swap must return the first declared slot",
+        ));
+    };
+    if *returned_slot != left_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "local swap return must be the first declared slot",
         ));
     }
     let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
