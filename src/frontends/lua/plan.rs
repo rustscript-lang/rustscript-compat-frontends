@@ -47,6 +47,8 @@ pub(super) mod recursive_accumulator;
 pub(super) mod recursive_sum;
 #[path = "plan/return_local_add.rs"]
 pub(super) mod return_local_add;
+#[path = "plan/return_local_product.rs"]
+pub(super) mod return_local_product;
 #[path = "plan/return_local_sub.rs"]
 pub(super) mod return_local_sub;
 #[path = "plan/shared_upvalue_gc.rs"]
@@ -2539,6 +2541,7 @@ pub(super) enum CallablePlan {
     LocalSwap(Box<local_swap::Witness>),
     ReturnLocalAdd(Box<return_local_add::Witness>),
     ReturnLocalSub(Box<return_local_sub::Witness>),
+    ReturnLocalProduct(Box<return_local_product::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -2925,6 +2928,22 @@ pub(super) fn seal_source(
     // earlier seal owns still reaches that seal unchanged.
     if let Some(witness) = terminal_not_equal::derive(&unit) {
         return terminal_not_equal::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `return left * right` or `return left / right` of two numeric
+    // chunk locals is refused by the ordinary planner as "non-call return
+    // value" over the whole product. The exact chunk is that return plus
+    // exactly two one-name numeric local declarations. It has no function,
+    // call, table, if, do or assignment, so every seal above declines it.
+    // The return-add seal requires `+` against a literal. The return-sub
+    // seal requires `-` of two names. The equality, less-than and not-equal
+    // seals require an `if` and their own operator. This check requires one
+    // `*` or `/` of those two names, so it cannot own any of those chunks,
+    // and none of them can own this one. Dispatch it here, after those seals
+    // and before the ordinary planner. A near-miss falls through and keeps
+    // the original refusal. This check is exact, so every source an earlier
+    // seal owns still reaches that seal unchanged.
+    if let Some(witness) = return_local_product::derive(&unit) {
+        return return_local_product::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -11944,6 +11963,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnLocalSub(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnLocalProduct(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {

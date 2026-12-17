@@ -95,6 +95,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::LocalSwap(plan)) => emitter.emit_local_swap(plan),
         Some(CallablePlan::ReturnLocalAdd(plan)) => emitter.emit_return_local_add(plan),
         Some(CallablePlan::ReturnLocalSub(plan)) => emitter.emit_return_local_sub(plan),
+        Some(CallablePlan::ReturnLocalProduct(plan)) => emitter.emit_return_local_product(plan),
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
@@ -1347,6 +1348,98 @@ impl<'a> Emitter<'a> {
         });
         let instructions =
             return_local_sub_instructions(&stmts, allocated, witness, self.plan.budget())?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed return of one local times or divided by another.
+    ///
+    /// One slot holds each declared literal. A further slot, the return slot,
+    /// holds the product of the two local slots. The product reads those slots
+    /// in source order; it does not fold the result into either initialiser.
+    /// The chunk result loads the return slot. The instruction count is the
+    /// number of statements built here, and the local count is the slots
+    /// allocated here. Both are checked against the pinned budget before
+    /// `finish` checks them again.
+    fn emit_return_local_product(
+        mut self,
+        witness: &super::plan::return_local_product::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        if witness.initialisers.len() != 2
+            || witness.left == witness.right
+            || witness.left >= witness.initialisers.len()
+            || witness.right >= witness.initialisers.len()
+        {
+            return Err(EmitError::TargetShapeMismatch(
+                "return local product must combine two distinct declared slots",
+            ));
+        }
+        let mut allocated = 0u32;
+        let mut slot = |name: &str| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let mut declared = Vec::with_capacity(witness.initialisers.len());
+        for index in 0..witness.initialisers.len() {
+            let name = if index == witness.left {
+                "$product.left"
+            } else {
+                "$product.right"
+            };
+            declared.push(slot(name)?);
+        }
+        let result = slot("$product.return")?;
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let float = Some(TypeSchema::Float);
+        let mut stmts = Vec::with_capacity(witness.initialisers.len() + 2);
+        for (index, bits) in witness.initialisers.iter().enumerate() {
+            let line = lines
+                .get(index)
+                .copied()
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "return local product is missing a declaration line",
+                ))?;
+            stmts.push(bind(
+                declared[index],
+                float.clone(),
+                Expr::Float(f64::from_bits(*bits)),
+                line,
+            ));
+        }
+        let left = Expr::Var(
+            *declared
+                .get(witness.left)
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "return local product has no left slot",
+                ))?,
+        );
+        let right = Expr::Var(*declared.get(witness.right).ok_or(
+            EmitError::TargetShapeMismatch("return local product has no right slot"),
+        )?);
+        let return_line = lines.last().copied().ok_or(EmitError::TargetShapeMismatch(
+            "return local product is missing the return line",
+        ))?;
+        stmts.push(bind(
+            result,
+            float,
+            product_expr(witness.operator, left, right),
+            return_line,
+        ));
+        stmts.push(Stmt::Expr {
+            expr: Expr::Var(result),
+            line: return_line,
+        });
+        let instructions =
+            return_local_product_instructions(&stmts, allocated, witness, self.plan.budget())?;
         self.instructions = instructions;
         self.stmts.extend(stmts);
         self.finish()
@@ -5685,6 +5778,150 @@ fn return_local_sub_instructions(
         });
     }
     Ok(statements)
+}
+
+/// Count the declaration lets, the product into the return slot and the
+/// scalar return actually built, then require those figures to match the
+/// pinned budget. The product must read the two declared slots in source
+/// order and apply the pinned operator; a folded product is not this shape.
+/// `finish` repeats the instruction and local checks.
+fn return_local_product_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::return_local_product::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let declared = witness.initialisers.len();
+    if declared != 2 || stmts.len() != declared.saturating_add(2) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local product must be one let per declaration, one product let and one scalar return",
+        ));
+    }
+    if witness.left == witness.right || witness.left >= declared || witness.right >= declared {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local product must combine two distinct declared slots",
+        ));
+    }
+    let (lets, returned) = stmts.split_at(stmts.len() - 1);
+    let (decl_lets, product_lets) = lets.split_at(declared);
+    let mut slots = Vec::with_capacity(declared);
+    for (stmt, bits) in decl_lets.iter().zip(&witness.initialisers) {
+        let Stmt::Let {
+            index,
+            declared_schema: Some(TypeSchema::Float),
+            expr: Expr::Float(value),
+            ..
+        } = stmt
+        else {
+            return Err(EmitError::TargetShapeMismatch(
+                "return local product initialiser must be a float let",
+            ));
+        };
+        if value.to_bits() != *bits {
+            return Err(EmitError::TargetShapeMismatch(
+                "return local product initialiser does not match the pinned literal",
+            ));
+        }
+        slots.push(*index);
+    }
+    if slots[0] == slots[1] {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local product declarations must use distinct slots",
+        ));
+    }
+    let [product] = product_lets else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local product must store the product in one return slot",
+        ));
+    };
+    let Stmt::Let {
+        index: product_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr,
+        ..
+    } = product
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local product must combine the two declared slots",
+        ));
+    };
+    let (left, right) = match (witness.operator, expr) {
+        (ProductOp::Mul, Expr::Mul(left, right)) | (ProductOp::Div, Expr::Div(left, right)) => {
+            (left, right)
+        }
+        _ => {
+            return Err(EmitError::TargetShapeMismatch(
+                "return local product must apply the pinned operator to the two declared slots",
+            ));
+        }
+    };
+    let left_slot = slots
+        .get(witness.left)
+        .ok_or(EmitError::TargetShapeMismatch(
+            "return local product has no left slot",
+        ))?;
+    let right_slot = slots
+        .get(witness.right)
+        .ok_or(EmitError::TargetShapeMismatch(
+            "return local product has no right slot",
+        ))?;
+    if !matches!(left.as_ref(), Expr::Var(slot) if slot == left_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local product must read the left local slot, not a folded product",
+        ));
+    }
+    if !matches!(right.as_ref(), Expr::Var(slot) if slot == right_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local product must read the right local slot, not a folded product",
+        ));
+    }
+    if slots.contains(product_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local product must store the product in the return slot",
+        ));
+    }
+    let [returned] = returned else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local product must return the product slot",
+        ));
+    };
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local product must return the product slot",
+        ));
+    };
+    if returned_index != product_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local product return must be the product slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+fn product_expr(op: ProductOp, left: Expr, right: Expr) -> Expr {
+    match op {
+        ProductOp::Mul => Expr::Mul(Box::new(left), Box::new(right)),
+        ProductOp::Div => Expr::Div(Box::new(left), Box::new(right)),
+    }
 }
 
 fn bind(index: LocalSlot, declared_schema: Option<TypeSchema>, expr: Expr, line: u32) -> Stmt {
