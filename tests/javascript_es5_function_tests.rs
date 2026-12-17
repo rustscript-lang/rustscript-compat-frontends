@@ -4492,13 +4492,14 @@ fn es5_call_apply_has_own_property_call_primitive_receivers() {
 var f=Object.prototype.hasOwnProperty;
 var n=f.call(1,"0")===false;
 var b=f.call(true,"0")===false;
+var s=f.call("ab","0")===false;
 var hit=false;
 try{f.call(null,"0");}catch(e){hit=e.name==="TypeError";}
-n&&b&&hit;
+n&&b&&s&&hit;
 "#;
     assert!(
         guarded_bool(source),
-        "hasOwnProperty.call must admit Number/Boolean receivers and reject nullish"
+        "hasOwnProperty.call must admit primitive receivers and reject nullish"
     );
 }
 

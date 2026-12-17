@@ -10066,7 +10066,23 @@ fn append_function_call(
             ),
         )
     };
-    function.push(branch(can_invoke, invoke, fail.clone(), l));
+    // A primitive String receiver is the pinned false case: the reference
+    // answers false without consulting a virtual own index. Dispatch must not
+    // turn the boxed String into a String object here.
+    let string_own_false = vec![assign(
+        out,
+        value::result_ok(value::completion_return(value::boolean(E::Bool(false))), sp),
+        l,
+    )];
+    function.push(branch(
+        and(
+            eq(var(target), int(super::intrinsics::HAS_OWN_PROPERTY_CODE)),
+            tag_is(var(this_arg), value::STRING),
+        ),
+        string_own_false,
+        vec![branch(can_invoke, invoke, fail.clone(), l)],
+        l,
+    ));
     callable.push(branch(
         eq(var(kind), int(layout::KIND_FUNCTION)),
         function,
