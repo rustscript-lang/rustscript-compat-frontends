@@ -101,12 +101,14 @@ fn key_bits(key: f64) -> u64 {
     if key == 0.0 { 0 } else { key.to_bits() }
 }
 
-/// The proven while increment, or `None` when the body has no counter store.
+/// The proven while step, or `None` when the body has no counter store.
 ///
-/// `prove_bounded_while` refuses every other step, and a loop that plans any
-/// trips at all must have a counter store, so the caller expects `Some`. A
-/// `None` here means the proof and the simulation disagree, which is a
-/// programming error rather than a source shape.
+/// An ascending store is a positive add. A descending store is a positive
+/// subtract, recorded here as a negative step so the simulation follows the
+/// same `n += step` update. `prove_bounded_while` refuses every other step,
+/// and a loop that plans any trips at all must have a counter store, so the
+/// caller expects `Some`. A `None` here means the proof and the simulation
+/// disagree, which is a programming error rather than a source shape.
 fn while_counter_step(body: &BlockPlan, counter: BindingId) -> Option<f64> {
     body.stmts.iter().find_map(|stmt| match stmt {
         PlanStmt::SetLocal {
@@ -115,6 +117,14 @@ fn while_counter_step(body: &BlockPlan, counter: BindingId) -> Option<f64> {
             ..
         } if *binding == counter => match rhs.as_ref() {
             ExprPlan::Number { value, .. } => Some(*value),
+            _ => None,
+        },
+        PlanStmt::SetLocal {
+            target: TargetPlan::Name { binding, .. },
+            value: ExprPlan::BinarySub { rhs, .. },
+            ..
+        } if *binding == counter => match rhs.as_ref() {
+            ExprPlan::Number { value, .. } => Some(-*value),
             _ => None,
         },
         _ => None,
@@ -1611,7 +1621,8 @@ impl Proof<'_, '_> {
                         && binding == counter
                     {
                         // prove_bounded_while checked the unique counter store
-                        // is an increment by this proven step. Step 1 adds one.
+                        // is this proven step. Ascending adds it; descending
+                        // stored it negative, so the same add walks down.
                         *n += *step;
                     }
                 }
@@ -1709,7 +1720,10 @@ impl Proof<'_, '_> {
                     let Some(trips @ 1..) = self.trips else {
                         continue;
                     };
-                    let ExprPlan::NumericLt { lhs, rhs, .. } = cond else {
+                    let descending = matches!(cond, ExprPlan::NumericGt { .. });
+                    let (ExprPlan::NumericLt { lhs, rhs, .. }
+                    | ExprPlan::NumericGt { lhs, rhs, .. }) = cond
+                    else {
                         unreachable!("checked loop condition")
                     };
                     let ExprPlan::Local { binding, .. } = lhs.as_ref() else {
@@ -1718,19 +1732,24 @@ impl Proof<'_, '_> {
                     let limit = loop_literal(self.unit, rhs).expect("checked loop limit");
                     let step = while_counter_step(body, *binding)
                         .expect("a planned loop with trips has a proven increment");
-                    // Step 1 starts at `limit - trips`. A larger step can
-                    // overshoot, so the declared initialiser is the real start.
-                    let start = statements[..index]
-                        .iter()
-                        .find_map(|stmt| match stmt {
-                            PlanStmt::Local {
-                                binding: id,
-                                value: ExprPlan::Number { value, .. },
-                                ..
-                            } if id == binding => Some(*value),
-                            _ => None,
-                        })
-                        .unwrap_or(f64::from(limit - trips));
+                    // Step 1 of an ascending loop starts at `limit - trips`. A
+                    // larger step can overshoot, so the declared initialiser is
+                    // the real start. Descending has no `limit - trips` start:
+                    // that formula walks the wrong way and would admit a key
+                    // the counter never writes.
+                    let declared = statements[..index].iter().find_map(|stmt| match stmt {
+                        PlanStmt::Local {
+                            binding: id,
+                            value: ExprPlan::Number { value, .. },
+                            ..
+                        } if id == binding => Some(*value),
+                        _ => None,
+                    });
+                    let start = if descending {
+                        declared.expect("checked descending loop start")
+                    } else {
+                        declared.unwrap_or(f64::from(limit - trips))
+                    };
                     state.counter = Some((*binding, start, step));
                     for _ in 0..trips {
                         self.block(body, state)?;

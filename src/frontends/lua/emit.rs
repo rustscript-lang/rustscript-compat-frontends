@@ -4356,6 +4356,10 @@ impl<'a> Emitter<'a> {
                 Box::new(self.emit_expr(lhs)?),
                 Box::new(self.emit_expr(rhs)?),
             )),
+            ExprPlan::NumericGt { lhs, rhs, .. } => Ok(Expr::Gt(
+                Box::new(self.emit_expr(lhs)?),
+                Box::new(self.emit_expr(rhs)?),
+            )),
             ExprPlan::Bool { value, .. } => Ok(Expr::Bool(*value)),
             ExprPlan::Nil { .. } => Ok(Expr::Null),
             ExprPlan::Local { binding, .. } => Ok(Expr::Var(self.binding_slot(*binding)?)),

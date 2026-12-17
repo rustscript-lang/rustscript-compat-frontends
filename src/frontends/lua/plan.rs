@@ -1273,6 +1273,13 @@ pub enum ExprPlan {
         lhs: Box<ExprPlan>,
         rhs: Box<ExprPlan>,
     },
+    /// One `>` over two numbers, used only as a descending while condition.
+    /// Emission reuses Core `Gt`; this is not an if condition.
+    NumericGt {
+        span: ast::Span,
+        lhs: Box<ExprPlan>,
+        rhs: Box<ExprPlan>,
+    },
     Bool {
         span: ast::Span,
         value: bool,
@@ -1344,6 +1351,7 @@ impl ExprPlan {
             | Self::StringLength { span, .. }
             | Self::TableLength { span, .. }
             | Self::NumericLt { span, .. }
+            | Self::NumericGt { span, .. }
             | Self::Bool { span, .. }
             | Self::Nil { span }
             | Self::Local { span, .. }
@@ -1378,6 +1386,7 @@ impl ExprPlan {
             // separates them and it is not part of this shape ledger.
             Self::TableLength { .. } => NodeKind::ExprStringLength,
             Self::NumericLt { .. } => NodeKind::ExprNumericLt,
+            Self::NumericGt { .. } => NodeKind::ExprNumericGt,
             Self::Bool { value, .. } => NodeKind::ExprBool(*value),
             Self::Nil { .. } => NodeKind::ExprNil,
             Self::Local { .. } | Self::GlobalName { .. } => NodeKind::ExprName,
@@ -4030,7 +4039,11 @@ impl<'a, 'u> Planner<'a, 'u> {
                     return Err(self.unsupported_expr(index, number_read::POSITION));
                 }
                 self.reject_concat_position(cond)?;
-                let Some((cond_span, lhs, rhs)) = less_than_comparison(cond) else {
+                // `<` stays the original arm. `>` is the descending form. Every
+                // other condition, including `<=` and `>=`, keeps this refusal
+                // and the condition span.
+                let descending = greater_than_comparison(cond);
+                let Some((cond_span, lhs, rhs)) = less_than_comparison(cond).or(descending) else {
                     return Err(self.unsupported_expr(cond.span(), WHILE_CONDITION_SHAPE));
                 };
                 if !matches!(lhs, ast::Expr::Name { .. })
@@ -4046,7 +4059,11 @@ impl<'a, 'u> Planner<'a, 'u> {
                     return Err(self.unsupported_expr(rhs.span(), WHILE_LIMIT_SHAPE));
                 }
                 self.add_plan_node(*span)?;
-                let cond = self.plan_numeric_lt(cond_span, lhs, rhs)?;
+                let cond = if descending.is_some() {
+                    self.plan_numeric_gt(cond_span, lhs, rhs)?
+                } else {
+                    self.plan_numeric_lt(cond_span, lhs, rhs)?
+                };
                 if body.stmts.is_empty() {
                     return Err(self.unsupported_stmt(*span, WHILE_BODY_SHAPE));
                 }
@@ -4071,7 +4088,11 @@ impl<'a, 'u> Planner<'a, 'u> {
                             self.unsupported_target(target.span(), "field target in while body")
                         );
                     }
-                    if let Some(span) = step_walks_away_from_bound(self.unit, lhs, stmt) {
+                    if let Some(span) = if descending.is_some() {
+                        decrement_walks_away_from_bound(self.unit, lhs, stmt)
+                    } else {
+                        step_walks_away_from_bound(self.unit, lhs, stmt)
+                    } {
                         return Err(self.unsupported_expr(span, WHILE_STEP_SHAPE));
                     }
                 }
@@ -5970,6 +5991,21 @@ impl<'a, 'u> Planner<'a, 'u> {
         })
     }
 
+    fn plan_numeric_gt(
+        &mut self,
+        span: ast::Span,
+        lhs: &ast::Expr,
+        rhs: &ast::Expr,
+    ) -> Result<ExprPlan, PlanError> {
+        self.add_ast(span)?;
+        self.add_plan_node(span)?;
+        Ok(ExprPlan::NumericGt {
+            span,
+            lhs: Box::new(self.plan_number_operand(lhs)?),
+            rhs: Box::new(self.plan_number_operand(rhs)?),
+        })
+    }
+
     fn plan_if_condition(&mut self, expr: &ast::Expr) -> Result<ExprPlan, PlanError> {
         self.reject_concat_position(expr)?;
         if let Some(index) = number_read::index_in_value(expr) {
@@ -6294,6 +6330,7 @@ enum NodeKind {
     ExprConcatStrings,
     ExprStringLength,
     ExprNumericLt,
+    ExprNumericGt,
     TargetName,
     TargetField(Vec<u8>),
     TargetIndex,
@@ -8174,9 +8211,9 @@ const WHILE_START_SHAPE: &str = "while start must be a decimal integer literal i
 const WHILE_LIMIT_SHAPE: &str = "while limit must be a decimal integer literal in 0..=32";
 const WHILE_BODY_SHAPE: &str = "while body must contain exactly one counter assignment";
 // The refusal text still names only the original `+ 1` spelling because the
-// frozen spike tests pin that string. The gate accepts any canonical
-// non-zero integer step in `1..=32` whose sign moves the counter toward the
-// bound. The only admitted comparison is `<`, so only a positive step does.
+// frozen spike tests pin that string. The gate accepts a canonical non-zero
+// integer step in `1..=32` whose sign moves the counter toward the bound:
+// addition under `<`, subtraction under `>`.
 const WHILE_STEP_SHAPE: &str = "while increment must be counter + 1";
 
 fn while_body_refusal(stmt: &ast::Stmt) -> &'static str {
@@ -8241,6 +8278,23 @@ fn bounded_while_trips(start: u32, limit: u32, step: u32) -> u32 {
     trips
 }
 
+/// Trips of `index > limit` subtracting `step` once per iteration.
+///
+/// The last step may pass the bound. Both bounds are in `0..=32` and `step`
+/// is at least 1, so the count is at most 32 even when the counter goes
+/// negative. A signed counter is required: `u32` subtraction would wrap.
+fn descending_while_trips(start: u32, limit: u32, step: u32) -> u32 {
+    let mut index = i32::try_from(start).expect("loop bound fits i32");
+    let limit = i32::try_from(limit).expect("loop bound fits i32");
+    let step = i32::try_from(step).expect("loop step fits i32");
+    let mut trips = 0u32;
+    while index > limit {
+        trips += 1;
+        index -= step;
+    }
+    trips
+}
+
 /// `counter = counter + <proven negative step>` walks away from `counter < bound`.
 ///
 /// The span is the step expression. Other unary operands keep the operand
@@ -8276,6 +8330,57 @@ fn step_walks_away_from_bound(
     let [
         ast::BinStep {
             op: ast::BinOp::Add,
+            expr: step,
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    let ast::Expr::Name { name: lhs, .. } = base.as_ref() else {
+        return None;
+    };
+    if lhs.bytes != counter_name.bytes {
+        return None;
+    }
+    let signed = negated_canonical_integer(step)?;
+    proven_numeric_for_step(unit.text(step.span()), signed).then_some(step.span())
+}
+
+/// `counter = counter - <proven negative step>` walks away from `counter > bound`.
+///
+/// The span is the step expression. Other unary operands keep the operand
+/// refusal from ordinary number planning.
+fn decrement_walks_away_from_bound(
+    unit: &Unit<'_>,
+    counter: &ast::Expr,
+    stmt: &ast::Stmt,
+) -> Option<ast::Span> {
+    let ast::Expr::Name {
+        name: counter_name, ..
+    } = counter
+    else {
+        return None;
+    };
+    let ast::Stmt::Assign {
+        targets, values, ..
+    } = stmt
+    else {
+        return None;
+    };
+    let ([ast::AssignTarget::Name(target)], [value]) =
+        (targets.as_slice(), values.exprs.as_slice())
+    else {
+        return None;
+    };
+    if target.bytes != counter_name.bytes {
+        return None;
+    }
+    let ast::Expr::BinaryChain { base, steps, .. } = value else {
+        return None;
+    };
+    let [
+        ast::BinStep {
+            op: ast::BinOp::Sub,
             expr: step,
         },
     ] = steps.as_slice()
@@ -8330,8 +8435,10 @@ fn prove_bounded_while(
     let Some((index, span, cond, body)) = loop_parts else {
         return Ok(None);
     };
-    let ExprPlan::NumericLt { lhs, rhs, .. } = cond else {
-        return Err(expr_error(cond.span(), WHILE_CONDITION_SHAPE));
+    let (lhs, rhs, descending) = match cond {
+        ExprPlan::NumericLt { lhs, rhs, .. } => (lhs, rhs, false),
+        ExprPlan::NumericGt { lhs, rhs, .. } => (lhs, rhs, true),
+        _ => return Err(expr_error(cond.span(), WHILE_CONDITION_SHAPE)),
     };
     let ExprPlan::Local {
         binding: counter, ..
@@ -8382,16 +8489,24 @@ fn prove_bounded_while(
             "while assignment must target the counter",
         ));
     }
-    let ExprPlan::BinaryAdd { lhs, rhs, .. } = value else {
-        return Err(expr_error(value.span(), WHILE_STEP_SHAPE));
+    let (step_lhs, step_rhs) = if descending {
+        let ExprPlan::BinarySub { lhs, rhs, .. } = value else {
+            return Err(expr_error(value.span(), WHILE_STEP_SHAPE));
+        };
+        (lhs, rhs)
+    } else {
+        let ExprPlan::BinaryAdd { lhs, rhs, .. } = value else {
+            return Err(expr_error(value.span(), WHILE_STEP_SHAPE));
+        };
+        (lhs, rhs)
     };
-    if !matches!(lhs.as_ref(), ExprPlan::Local { binding, .. } if binding == counter) {
-        return Err(expr_error(lhs.span(), WHILE_STEP_SHAPE));
+    if !matches!(step_lhs.as_ref(), ExprPlan::Local { binding, .. } if binding == counter) {
+        return Err(expr_error(step_lhs.span(), WHILE_STEP_SHAPE));
     }
     // Source text and the planned bits must name the same canonical step.
     // A forged zero keeps the `+ 1` token span and fails this match.
-    let Some(step) = proven_while_increment(unit, rhs) else {
-        return Err(expr_error(rhs.span(), WHILE_STEP_SHAPE));
+    let Some(step) = proven_while_increment(unit, step_rhs) else {
+        return Err(expr_error(step_rhs.span(), WHILE_STEP_SHAPE));
     };
     if let Some(write) = other_counter_write(chunk, *counter, &mut Some(update_span)) {
         return Err(stmt_error(write, "while counter permits no other write"));
@@ -8400,7 +8515,14 @@ fn prove_bounded_while(
     // Bounds stay in 0..=32 and the step is at least 1, so every tested value
     // is an exact binary64 integer and the trip count cannot pass 32.
     // The position of the update does not affect the next test at the head.
-    Ok(Some(bounded_while_trips(start, limit, step)))
+    // Descending uses the same magnitude and subtracts it, so an odd start
+    // can finish below the bound. That is the real loop, not a clamped one.
+    let trips = if descending {
+        descending_while_trips(start, limit, step)
+    } else {
+        bounded_while_trips(start, limit, step)
+    };
+    Ok(Some(trips))
 }
 
 fn if_blocks<'a>(
@@ -8502,6 +8624,22 @@ fn less_than_comparison(expr: &ast::Expr) -> Option<(ast::Span, &ast::Expr, &ast
     let [
         ast::BinStep {
             op: ast::BinOp::Lt,
+            expr: rhs,
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    Some((*span, base, rhs))
+}
+
+fn greater_than_comparison(expr: &ast::Expr) -> Option<(ast::Span, &ast::Expr, &ast::Expr)> {
+    let ast::Expr::BinaryChain { span, base, steps } = expr else {
+        return None;
+    };
+    let [
+        ast::BinStep {
+            op: ast::BinOp::Gt,
             expr: rhs,
         },
     ] = steps.as_slice()
@@ -9025,6 +9163,10 @@ fn ast_expr_shape_at(expr: &ast::Expr, out: &mut Vec<(NodeKind, ast::Span)>, cal
                 out.push((NodeKind::ExprNumericLt, span));
                 ast_expr_shape(lhs, out);
                 ast_expr_shape(rhs, out);
+            } else if let Some((span, lhs, rhs)) = greater_than_comparison(other) {
+                out.push((NodeKind::ExprNumericGt, span));
+                ast_expr_shape(lhs, out);
+                ast_expr_shape(rhs, out);
             } else if let Some((span, lhs, nil_span)) = nil_comparison(other) {
                 out.push((NodeKind::ExprEqualsNil, span));
                 ast_expr_shape(lhs, out);
@@ -9182,7 +9324,8 @@ fn plan_expr_shape(
         ExprPlan::BinaryAdd { lhs, rhs, .. }
         | ExprPlan::BinarySub { lhs, rhs, .. }
         | ExprPlan::ConcatStrings { lhs, rhs, .. }
-        | ExprPlan::NumericLt { lhs, rhs, .. } => {
+        | ExprPlan::NumericLt { lhs, rhs, .. }
+        | ExprPlan::NumericGt { lhs, rhs, .. } => {
             plan_expr_shape(lhs, draft, out)?;
             plan_expr_shape(rhs, draft, out)?;
         }
@@ -9447,6 +9590,7 @@ fn binding_kind_for(value: &ExprPlan, sites: &[SitePlan]) -> Option<BindingKindP
         | ExprPlan::Local { .. }
         | ExprPlan::GlobalName { .. }
         | ExprPlan::NumericLt { .. }
+        | ExprPlan::NumericGt { .. }
         | ExprPlan::StringLength { .. }
         | ExprPlan::NextIsEmpty { .. }
         | ExprPlan::WeakValueEntryCheck(_)
@@ -9468,7 +9612,9 @@ fn non_fresh_initializer(value: &ExprPlan) -> &'static str {
             "local initializer is a call result"
         }
         ExprPlan::NextIsEmpty { .. } => "local initializer is a call comparison",
-        ExprPlan::NumericLt { .. } => "local initializer is a numeric comparison",
+        ExprPlan::NumericLt { .. } | ExprPlan::NumericGt { .. } => {
+            "local initializer is a numeric comparison"
+        }
         ExprPlan::StringLength { .. } => STRING_LENGTH_POSITION,
         ExprPlan::WeakValueEntryCheck(_) => weak_value_entry::POSITION,
         ExprPlan::RootedWeakLookup { .. } => "rooted weak lookup is not a local initializer",
@@ -9856,7 +10002,8 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
         }
         ExprPlan::BinaryAdd { lhs, rhs, .. }
         | ExprPlan::BinarySub { lhs, rhs, .. }
-        | ExprPlan::NumericLt { lhs, rhs, .. } => {
+        | ExprPlan::NumericLt { lhs, rhs, .. }
+        | ExprPlan::NumericGt { lhs, rhs, .. } => {
             // Re-derive the numeric class rather than accepting all guest
             // values. Leave an out-of-range binding to the recursive check
             // below so it keeps its index diagnostic.
@@ -9877,7 +10024,10 @@ fn validate_expr(unit: &Unit<'_>, draft: &PlanDraft<'_>, expr: &ExprPlan) -> Res
                         Phase::Validate,
                         operand.span(),
                         PlanErrorKind::UnsupportedExpression {
-                            shape: if matches!(expr, ExprPlan::NumericLt { .. }) {
+                            shape: if matches!(
+                                expr,
+                                ExprPlan::NumericLt { .. } | ExprPlan::NumericGt { .. }
+                            ) {
                                 "comparison operand is not a number literal or a number local"
                             } else {
                                 "arithmetic operand is not a number literal or a number local"
@@ -11427,7 +11577,8 @@ fn validate_site_references(
             ExprPlan::BinaryAdd { lhs, rhs, .. }
             | ExprPlan::BinarySub { lhs, rhs, .. }
             | ExprPlan::ConcatStrings { lhs, rhs, .. }
-            | ExprPlan::NumericLt { lhs, rhs, .. } => {
+            | ExprPlan::NumericLt { lhs, rhs, .. }
+            | ExprPlan::NumericGt { lhs, rhs, .. } => {
                 visit(unit, draft, lhs, counts)?;
                 visit(unit, draft, rhs, counts)
             }
