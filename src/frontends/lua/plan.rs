@@ -61,6 +61,8 @@ pub(super) mod table_length;
 pub(super) mod terminal_branch;
 #[path = "plan/terminal_equality.rs"]
 pub(super) mod terminal_equality;
+#[path = "plan/terminal_less_than.rs"]
+pub(super) mod terminal_less_than;
 #[path = "plan/two_name_local.rs"]
 pub(super) mod two_name_local;
 #[path = "plan/weak_string_source_read.rs"]
@@ -2517,6 +2519,7 @@ pub(super) enum CallablePlan {
     RecursiveAccumulator(Box<recursive_accumulator::Witness>),
     TerminalBranch(Box<terminal_branch::Witness>),
     TerminalEquality(Box<terminal_equality::Witness>),
+    TerminalLessThan(Box<terminal_less_than::Witness>),
     TwoNameLocal(Box<two_name_local::Witness>),
     LocalSwap(Box<local_swap::Witness>),
     ReturnLocalAdd(Box<return_local_add::Witness>),
@@ -2860,6 +2863,21 @@ pub(super) fn seal_source(
     // that seal unchanged.
     if let Some(witness) = terminal_equality::derive(&unit) {
         return terminal_equality::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal less-than of two numeric chunk locals is refused by the
+    // ordinary planner at the then `return`. The at-most-zero seal requires
+    // `<=` against `0` and one local, and already ran, so it keeps that chunk
+    // and its pins. The equality seal requires `==` between one local and a
+    // canonical decimal integer, and already ran, so it keeps that chunk and
+    // its pins. This check requires three statements and `<` between those
+    // two locals, so it cannot own either chunk. Neither earlier check can
+    // own this one: both require two statements and a literal operand.
+    // Dispatch it here, after those seals and before the ordinary planner.
+    // A near-miss falls through and keeps the original refusal, including
+    // `return in if/else arm`. This check is exact, so every source an
+    // earlier seal owns still reaches that seal unchanged.
+    if let Some(witness) = terminal_less_than::derive(&unit) {
+        return terminal_less_than::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -11624,6 +11642,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalEquality(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalLessThan(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TwoNameLocal(plan)) => {
