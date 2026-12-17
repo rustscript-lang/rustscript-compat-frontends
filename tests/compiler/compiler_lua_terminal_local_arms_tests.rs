@@ -9,9 +9,11 @@
 //!
 //! A near-miss keeps the original strict plan refusal. This module does not
 //! admit those chunks, and it does not change the ordinary if-arm refusal.
-//! The arm check runs before the condition is planned, so an equality, an arm
-//! that returns a literal, an undeclared name, a float initialiser and a
-//! statement after the if all still report `return in if/else arm`. A
+//! The arm check runs before the condition is planned, so an equality, an
+//! undeclared name, a float initialiser and a
+//! statement after the if all still report `return in if/else arm`. An arm
+//! returning a literal, or one arm returning a binding and the other a
+//! canonical integer, belongs to the two-name less-than mixed-arms seal. A
 //! named-arm inequality belongs to the two-name inequality seal. Canonical
 //! integer arms stay with the less-than seal, so the
 //! two-literal-arm refusal here uses float literals that seal declines.
@@ -396,20 +398,9 @@ end
     assert_plan_refusal(source, start, end, "return in if/else arm");
 }
 
-#[test]
-fn strict_terminal_local_arms_refuses_an_arm_returning_a_literal() {
-    let source = "\
-local a = 1
-local b = 2
-if a < b then
-  return 1
-else
-  return b
-end
-";
-    let (start, end) = at(source, "return 1");
-    assert_plan_refusal(source, start, end, "return in if/else arm");
-}
+// `if a < b then return 1 else return b end` is admitted by the two-name
+// less-than mixed-arms seal. The refusal pin moved to
+// `strict_terminal_two_name_lt_mixed_else_returns_the_second_binding`.
 
 #[test]
 fn strict_terminal_local_arms_refuses_an_arm_returning_an_undeclared_name() {

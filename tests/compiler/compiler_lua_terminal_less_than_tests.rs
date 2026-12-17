@@ -9,9 +9,11 @@
 //! A near-miss keeps the original strict plan refusal. This module does not
 //! admit those chunks, and it does not change the ordinary if-arm refusal.
 //! The arm check runs before the condition is planned, so two literals, a
-//! comparison against a literal, a non-literal arm value, a float initialiser,
+//! comparison against a literal, a float initialiser,
 //! a statement after the if and a return outside the if all still report
-//! `return in if/else arm`. A two-name `<=` with canonical integer arms is not
+//! `return in if/else arm`. An arm returning one of the two bindings is not a
+//! near-miss: the two-name less-than mixed-arms seal below owns that chunk and
+//! pins it as a halt at 1. A two-name `<=` with canonical integer arms is not
 //! a near-miss of this seal. That chunk belongs to the two-name less-or-equal
 //! literal seal and is pinned there as a halt at 1, and the refusal that used
 //! to keep it here moved into that module. A two-name `==` with canonical
@@ -368,20 +370,9 @@ end
     assert_plan_refusal(source, start, end, "return in if/else arm");
 }
 
-#[test]
-fn strict_terminal_less_than_refuses_a_non_literal_arm_value() {
-    let source = "\
-local a = 1
-local b = 2
-if a < b then
-  return a
-else
-  return 0
-end
-";
-    let (start, end) = at(source, "return a");
-    assert_plan_refusal(source, start, end, "return in if/else arm");
-}
+// `if a < b then return a else return 0 end` is admitted by the two-name
+// less-than mixed-arms seal. The refusal pin moved to
+// `strict_terminal_two_name_lt_mixed_halts_with_one` as a runtime halt.
 
 #[test]
 fn strict_terminal_less_than_refuses_a_two_statement_arm() {

@@ -7,19 +7,19 @@
 //! halt at `[Float(0.0)]`. `if b == a` with equal values still halts at 1, and
 //! the loads keep source order.
 //!
-//! Ten near-misses keep the original strict plan refusal. This module does not
+//! Nine near-misses keep the original strict plan refusal. This module does not
 //! admit those chunks, and it does not change the ordinary if-arm refusal.
 //! The arm check runs before the condition is planned, so a literal operand,
 //! two tables, a non-canonical literal arm, a float initialiser and a
 //! statement after the if all still report `return in if/else arm`. A
 //! two-statement arm reports `local declaration in if/else arm`. An `elseif`
 //! reports `if with elseif`. A const local reports `const local` at the name.
-//! A two-local `<` or `~=` with canonical integer arms is not a refusal: those
-//! seals already own those chunks. The less-than and not-equal refusals here
-//! are the same predicates with a non-literal else arm, which those seals
-//! decline, so the arm check still reports `return in if/else arm`.
+//! A two-local `~=` with canonical integer arms belongs to the not-equal seal.
+//! A two-local `<` whose arms are literal belongs to the less-than seal, whose
+//! arms are named to the local-arms seal, and whose arms mix one named arm
+//! with one literal arm to the two-name less-than mixed-arms seal.
 //!
-//! One projection test, three runtime cases, ten plan-phase refusals and three
+//! One projection test, three runtime cases, nine plan-phase refusals and three
 //! structural pins that the equality, less-than and not-equal fixtures stay
 //! with those seals.
 
@@ -392,23 +392,9 @@ fn at(source: &str, needle: &str) -> (usize, usize) {
     (start, start + needle.len())
 }
 
-/// A two-local `<` with literal arms belongs to the less-than seal and is
-/// pinned by `leaves_the_less_than_seal_its_chunk`. A less-than that seal
-/// declines, here a non-literal else arm, falls through to the arm refusal.
-#[test]
-fn strict_terminal_two_name_equality_refuses_a_less_than_predicate() {
-    let source = "\
-local a = 1
-local b = 2
-if a < b then
-  return 1
-else
-  return a
-end
-";
-    let (start, end) = at(source, "return 1");
-    assert_plan_refusal(source, start, end, "return in if/else arm");
-}
+// `if a < b then return 1 else return a end` is admitted by the two-name
+// less-than mixed-arms seal. The refusal pin moved to
+// `strict_terminal_two_name_lt_mixed_named_else_of_first_halts_with_one`.
 
 /// A two-local `~=` with literal arms belongs to the not-equal seal and is
 /// pinned by `leaves_the_not_equal_seal_its_chunk`. A not-equal that seal

@@ -12,15 +12,19 @@
 //! A near-miss keeps the original strict plan refusal. This module does not
 //! admit those chunks, and it does not change the ordinary if-arm refusal.
 //! The arm check runs before the condition is planned, so two literals, a
-//! comparison against a literal, a non-literal arm value, a float initialiser,
+//! comparison against a literal, a float initialiser,
 //! a statement after the if and a return outside the if all still report
-//! `return in if/else arm`. A two-name `==` with canonical integer arms is not
+//! `return in if/else arm`. An arm returning one of the two bindings belongs
+//! to the two-name less-than mixed-arms seal and is pinned there as a halt at
+//! 1, and a two-name `==` with canonical integer arms is not
 //! a near-miss of this seal. That chunk belongs to the two-name equality seal
 //! and is pinned there as a halt at 0. A one-armed `t ~= nil` whose body is a
 //! local declaration still reports `if condition does not support the ~=
 //! operator`. The same comparison with two return arms reports `return in
 //! if/else arm` instead, because the arm gate runs earlier. A two-local `<`
-//! is not a refusal: the less-than seal already owns that chunk.
+//! with named arms belongs to the local-arms seal, the literal-arm form to the
+//! less-than seal, and the form mixing one named arm with one literal arm to
+//! the two-name less-than mixed-arms seal.
 
 use std::path::{Path, PathBuf};
 
@@ -384,22 +388,9 @@ fn assert_arm_refusal(source: &str, needle: &str, shape: &str) {
     assert_plan_refusal(source, start, end, "UnsupportedStatement", shape);
 }
 
-/// A two-local `<` with literal arms belongs to the less-than seal and is
-/// pinned by `leaves_the_less_than_seal_its_chunk`. A less-than that seal
-/// declines, here a non-literal else arm, falls through to the arm refusal.
-#[test]
-fn strict_terminal_not_equal_refuses_a_less_than_predicate() {
-    let source = "\
-local a = 1
-local b = 2
-if a < b then
-  return 1
-else
-  return a
-end
-";
-    assert_arm_refusal(source, "return 1", "return in if/else arm");
-}
+// `if a < b then return 1 else return a end` is admitted by the two-name
+// less-than mixed-arms seal. The refusal pin moved to
+// `strict_terminal_two_name_lt_mixed_named_else_of_first_halts_with_one`.
 
 #[test]
 fn strict_terminal_not_equal_refuses_two_literals() {

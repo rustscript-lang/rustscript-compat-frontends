@@ -12,16 +12,16 @@
 //! Counts, kept apart: two bytecode projections (source order, and the
 //! reversed operand order); three runtime halts (fixture `1`, equal pair `1`,
 //! reversed operands `0`, the last asserted inside the reversed projection);
-//! ten plan-phase refusals; one frozen empty-arm pin. The ten refusals are a
-//! less-than the less-than seal declines, an equality the two-name equality
+//! nine plan-phase refusals; one frozen empty-arm pin. The nine refusals are an
+//! equality the two-name equality
 //! seal declines, a not-equal the not-equal seal declines, two literals, a
 //! literal arm, a two-statement arm, an `elseif`, a const local, a float
 //! initialiser and a statement after the if.
 //!
 //! A near-miss keeps the original strict plan refusal. This module does not
 //! admit those chunks, and it does not change the ordinary if-arm refusal.
-//! The arm check runs before the condition is planned, so a less-than the
-//! less-than seal declines, an equality the two-name equality seal declines,
+//! The arm check runs before the condition is planned, so an equality the
+//! two-name equality seal declines,
 //! a not-equal the not-equal seal declines, two literals, a literal arm and a
 //! float initialiser all still report `return in if/else arm`. A
 //! two-statement arm reports `local declaration in if/else arm`. An `elseif`
@@ -395,23 +395,9 @@ fn at(source: &str, needle: &str) -> (usize, usize) {
     (start, start + needle.len())
 }
 
-/// The exact two-local `<` with literal arms belongs to the less-than seal.
-/// A less-than that seal declines, here a named then arm, falls through to
-/// the arm refusal.
-#[test]
-fn strict_terminal_two_name_le_literal_refuses_a_less_than_predicate() {
-    let source = "\
-local a = 1
-local b = 2
-if a < b then
-  return a
-else
-  return 0
-end
-";
-    let (start, end) = at(source, "return a");
-    assert_statement_refusal(source, start, end, "return in if/else arm");
-}
+// `if a < b then return a else return 0 end` is admitted by the two-name
+// less-than mixed-arms seal. The refusal pin moved to
+// `strict_terminal_two_name_lt_mixed_halts_with_one` as a runtime halt.
 
 /// Two-local `==` with literal arms belongs to the two-name equality seal.
 /// An equality that seal declines, here a named then arm, falls through to
