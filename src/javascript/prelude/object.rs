@@ -7594,43 +7594,41 @@ fn append_string_char_code_at(
         root_entry(6, var(replace_search)),
         assign(raw, choose(lt(array_len(args), int(2)), value::undefined(), call(B::Get.call_index(), vec![E::Borrow(Box::new(var(args))), int(1)])), l),
         root_entry(1, var(raw)),
-        // `replaceAll` admits primitive replacements only. An Object here is
-        // a function (upstream calls it) or a RegExp/other object (upstream
-        // ToStrings it); both stay outside this limited domain.
-        // `replace` calls a function replacement. Every other value, including
-        // a non-function object, keeps the existing ToString path.
+        // Both replace and replaceAll admit a function replacement. Any other
+        // Object is still rejected for replaceAll; `replace` keeps its
+        // existing ToString path for RegExp/other objects.
         branch(
             and(
-                eq(var(code), int(super::intrinsics::STRING_REPLACE_ALL_CODE)),
+                or(
+                    eq(var(code), int(super::intrinsics::STRING_REPLACE_CODE)),
+                    eq(var(code), int(super::intrinsics::STRING_REPLACE_ALL_CODE)),
+                ),
                 tag_is(var(raw), value::OBJECT),
             ),
-            nullish.clone(),
-            vec![branch(
-                and(
-                    eq(var(code), int(super::intrinsics::STRING_REPLACE_CODE)),
-                    tag_is(var(raw), value::OBJECT),
-                ),
-                vec![
-                    assign(match_base, e.base(var(raw)), l),
-                    branch(
-                        eq(e.decoded(var(match_base)), int(layout::KIND_FUNCTION)),
-                        vec![assign(replace_fn_on, int(1), l), assign(primitive, var(raw), l)]
-                            .into_iter()
-                            .chain(replace_replacement_ok.clone())
-                            .collect(),
+            vec![
+                assign(match_base, e.base(var(raw)), l),
+                branch(
+                    eq(e.decoded(var(match_base)), int(layout::KIND_FUNCTION)),
+                    vec![assign(replace_fn_on, int(1), l), assign(primitive, var(raw), l)]
+                        .into_iter()
+                        .chain(replace_replacement_ok.clone())
+                        .collect(),
+                    vec![branch(
+                        eq(var(code), int(super::intrinsics::STRING_REPLACE_ALL_CODE)),
+                        nullish.clone(),
                         vec![
                             assign(conversion, call(h.key_string, vec![var(c), var(raw), var(frame)]), l),
                             match_result(conversion, replace_replacement_ok.clone(), fail.clone()),
                         ],
                         l,
-                    ),
-                ],
-                vec![
-                    assign(conversion, call(h.key_string, vec![var(c), var(raw), var(frame)]), l),
-                    match_result(conversion, replace_replacement_ok, fail.clone()),
-                ],
-                l,
-            )],
+                    )],
+                    l,
+                ),
+            ],
+            vec![
+                assign(conversion, call(h.key_string, vec![var(c), var(raw), var(frame)]), l),
+                match_result(conversion, replace_replacement_ok, fail.clone()),
+            ],
             l,
         ),
     ];

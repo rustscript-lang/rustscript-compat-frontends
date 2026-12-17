@@ -5347,14 +5347,9 @@ fn micro_string_replace_all_rejects_object_pattern() {
 }
 
 #[test]
-fn micro_string_replace_all_rejects_function_replacement() {
-    // Node calls a function replacement; this bounded adapter throws the
-    // managed TypeError, so assert the exact name without the Node oracle.
-    vm_boxed(
-        r#"var ok=false;try{"ab".replaceAll("a", function(){return "X";});}catch(e){if(e.name==="TypeError"){ok=true;}}ok;"#,
-        2,
-        0.0,
-        true,
+fn micro_string_replace_all_function_replacement() {
+    guest_flag(
+        r#""ab".replaceAll("a", function(){return "X";})==="Xb" && "aba".replaceAll(/a/g, function(m,pos){return m+pos;})==="a0ba2";"#,
     );
 }
 
