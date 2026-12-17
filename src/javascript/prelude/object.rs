@@ -9930,7 +9930,15 @@ fn append_function_call(
             forward_own_key,
             and(
                 eq(var(target), int(super::intrinsics::HAS_OWN_PROPERTY_CODE)),
-                and(lt(int(1), var(count)), tag_is(var(this_arg), value::OBJECT)),
+                and(
+                    lt(int(1), var(count)),
+                    not(
+                        or(
+                            tag_is(var(this_arg), value::NULL),
+                            tag_is(var(this_arg), value::UNDEFINED),
+                        ),
+                    ),
+                ),
             ),
             l,
         ),

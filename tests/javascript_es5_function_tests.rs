@@ -4487,6 +4487,22 @@ f.apply(1,[])===false&&f.apply(true,[])===false&&f.apply("ab",[])===false&&f.app
 }
 
 #[test]
+fn es5_call_apply_has_own_property_call_primitive_receivers() {
+    let source = r#"
+var f=Object.prototype.hasOwnProperty;
+var n=f.call(1,"0")===false;
+var b=f.call(true,"0")===false;
+var hit=false;
+try{f.call(null,"0");}catch(e){hit=e.name==="TypeError";}
+n&&b&&hit;
+"#;
+    assert!(
+        guarded_bool(source),
+        "hasOwnProperty.call must admit Number/Boolean receivers and reject nullish"
+    );
+}
+
+#[test]
 fn json_stringify_array_object_quote_units() {
     let source = r#"
         function row(x) { return {'\ud800':'s\n',a:x}; }
