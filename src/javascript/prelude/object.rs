@@ -7138,11 +7138,11 @@ fn append_string_char_code_at(
     let replace_rx_on = e.integer()?;
     let replace_rx_fail = e.integer()?;
     let replace_rx_kernel = e.lower.slot(span)?;
-    // `replace` calls a function replacement once per match. `replaceAll`
-    // keeps rejecting every Object, including functions. The flag is 1 only
-    // for a `KIND_FUNCTION` replacement of code 292; the throw flag stops
-    // later matches and suppresses the success publish so the guest exception
-    // already stored in `out` is the completion.
+    // `replace` and `replaceAll` call a function replacement once per match;
+    // any other Object replacement stays rejected for `replaceAll`. The flag
+    // is 1 only for a `KIND_FUNCTION` replacement of code 292 or 351; the
+    // throw flag stops later matches and suppresses the success publish so the
+    // guest exception already stored in `out` is the completion.
     let replace_fn_on = e.integer()?;
     let replace_fn_threw = e.integer()?;
     let replace_fn_units = e.temp(array.clone(), call(B::ArrayNew.call_index(), Vec::new()))?;
