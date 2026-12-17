@@ -4529,6 +4529,19 @@ a&&over;
 }
 
 #[test]
+fn es5_call_apply_has_own_property_primitive_string_edges() {
+    let source = r#"
+var f=Object.prototype.hasOwnProperty;
+var key={toString:function(){throw 7;}};
+f.call("ab")===false&&f.apply("ab",[key])===false&&f.apply("ab",["0"])===false;
+"#;
+    assert!(
+        guarded_bool(source),
+        "hasOwnProperty primitive String call/apply edges"
+    );
+}
+
+#[test]
 fn json_stringify_array_object_quote_units() {
     let source = r#"
         function row(x) { return {'\ud800':'s\n',a:x}; }
