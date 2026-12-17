@@ -101,6 +101,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TerminalTwoNameInequality(plan)) => {
             emitter.emit_terminal_two_name_inequality(plan)
         }
+        Some(CallablePlan::TerminalEqNameThen(plan)) => emitter.emit_terminal_eq_name_then(plan),
         Some(CallablePlan::TwoNameLocal(plan)) => emitter.emit_two_name_local(plan),
         Some(CallablePlan::LocalSwap(plan)) => emitter.emit_local_swap(plan),
         Some(CallablePlan::ReturnLocalAdd(plan)) => emitter.emit_return_local_add(plan),
@@ -1391,6 +1392,66 @@ impl<'a> Emitter<'a> {
         ];
         let instructions =
             terminal_le_literal_instructions(&stmts, allocated, slot, witness, self.plan.budget())?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed terminal equality whose then arm returns the local.
+    ///
+    /// One slot holds the local. The if is one equality of that slot and the
+    /// pinned literal, in the source operand order, and one branch. The then
+    /// arm returns that slot. The else arm returns the pinned integer. The
+    /// comparison and the named return read the slot; neither folds the
+    /// initialiser. The instruction count is the number of statements built
+    /// here, and the local count is the slot allocated here. Both are checked
+    /// against the pinned budget before `finish` checks them again.
+    fn emit_terminal_eq_name_then(
+        mut self,
+        witness: &super::plan::terminal_eq_name_then::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let slot = self
+            .builder
+            .alloc_local_named("$eqthen.local")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        allocated = allocated.saturating_add(1);
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let initialiser = Expr::Float(f64::from_bits(witness.initialiser));
+        let local = Expr::Var(slot);
+        let compared = Expr::Float(f64::from_bits(witness.compared));
+        let (left, right) = if witness.literal_on_left {
+            (compared, local.clone())
+        } else {
+            (local.clone(), compared)
+        };
+        let branch = Stmt::IfElse {
+            condition: Expr::Eq(Box::new(left), Box::new(right)),
+            then_branch: vec![Stmt::Expr {
+                expr: local,
+                line: lines[2],
+            }],
+            else_branch: vec![Stmt::Expr {
+                expr: Expr::Float(f64::from_bits(witness.else_value)),
+                line: lines[3],
+            }],
+            line: lines[1],
+        };
+        let stmts = vec![
+            bind(slot, Some(TypeSchema::Float), initialiser, lines[0]),
+            branch,
+        ];
+        let instructions = terminal_eq_name_then_instructions(
+            &stmts,
+            allocated,
+            slot,
+            witness,
+            self.plan.budget(),
+        )?;
         self.instructions = instructions;
         self.stmts.extend(stmts);
         self.finish()
@@ -6488,6 +6549,181 @@ fn terminal_le_literal_instructions(
     if else_value.to_bits() != witness.else_value {
         return Err(EmitError::TargetShapeMismatch(
             "terminal less-or-equal literal else arm does not match the pinned literal",
+        ));
+    }
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// Count the statements, equality, branch, named-slot return and literal
+/// return actually built for the terminal equality name-then branch, then
+/// require those figures to match the pinned budget. `finish` repeats the
+/// instruction and local checks.
+fn terminal_eq_name_then_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    slot: LocalSlot,
+    witness: &super::plan::terminal_eq_name_then::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let mut statements = 0u32;
+    let mut comparisons = 0u32;
+    let mut branches = 0u32;
+    let mut named_returns = 0u32;
+    let mut literal_returns = 0u32;
+    fn walk_expr(expr: &Expr, comparisons: &mut u32) {
+        if let Expr::Eq(left, right) = expr {
+            *comparisons = comparisons.saturating_add(1);
+            walk_expr(left, comparisons);
+            walk_expr(right, comparisons);
+        }
+    }
+    fn walk_stmt(
+        stmt: &Stmt,
+        statements: &mut u32,
+        comparisons: &mut u32,
+        branches: &mut u32,
+        named_returns: &mut u32,
+        literal_returns: &mut u32,
+    ) {
+        *statements = statements.saturating_add(1);
+        match stmt {
+            Stmt::IfElse {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                *branches = branches.saturating_add(1);
+                walk_expr(condition, comparisons);
+                for child in then_branch.iter().chain(else_branch.iter()) {
+                    walk_stmt(
+                        child,
+                        statements,
+                        comparisons,
+                        branches,
+                        named_returns,
+                        literal_returns,
+                    );
+                }
+            }
+            Stmt::Expr {
+                expr: Expr::Var(_), ..
+            } => *named_returns = named_returns.saturating_add(1),
+            Stmt::Expr {
+                expr: Expr::Float(_),
+                ..
+            } => *literal_returns = literal_returns.saturating_add(1),
+            Stmt::Let { expr, .. } => walk_expr(expr, comparisons),
+            _ => {}
+        }
+    }
+    for stmt in stmts {
+        walk_stmt(
+            stmt,
+            &mut statements,
+            &mut comparisons,
+            &mut branches,
+            &mut named_returns,
+            &mut literal_returns,
+        );
+    }
+    if comparisons != 1 || branches != 1 || named_returns != 1 || literal_returns != 1 {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal equality name-then branch must emit one equality, one branch, one named-slot return and one literal return",
+        ));
+    }
+    let [stored, branch] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal equality name-then branch must emit one local store and one branch",
+        ));
+    };
+    let Stmt::Let {
+        index: stored_slot,
+        expr: Expr::Float(stored_value),
+        ..
+    } = stored
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal equality name-then branch must store the initialiser",
+        ));
+    };
+    if *stored_slot != slot || stored_value.to_bits() != witness.initialiser {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal equality name-then store must be the pinned initialiser slot",
+        ));
+    }
+    let Stmt::IfElse {
+        condition,
+        then_branch,
+        else_branch,
+        ..
+    } = branch
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal equality name-then branch must branch on the comparison",
+        ));
+    };
+    let Expr::Eq(left, right) = condition else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal equality name-then comparison must be equality",
+        ));
+    };
+    let float_is =
+        |expr: &Expr, bits: u64| matches!(expr, Expr::Float(value) if value.to_bits() == bits);
+    let is_slot = |expr: &Expr| matches!(expr, Expr::Var(index) if *index == slot);
+    let (literal, name) = if witness.literal_on_left {
+        (left.as_ref(), right.as_ref())
+    } else {
+        (right.as_ref(), left.as_ref())
+    };
+    if !float_is(literal, witness.compared) || !is_slot(name) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal equality name-then branch must compare the slot with the pinned literal in source order",
+        ));
+    }
+    let [
+        Stmt::Expr {
+            expr: then_expr, ..
+        },
+    ] = then_branch.as_slice()
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal equality name-then then arm must return the named slot",
+        ));
+    };
+    if !is_slot(then_expr) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal equality name-then then arm does not return the pinned slot",
+        ));
+    }
+    let [
+        Stmt::Expr {
+            expr: Expr::Float(else_value),
+            ..
+        },
+    ] = else_branch.as_slice()
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal equality name-then else arm must return the pinned literal",
+        ));
+    };
+    if else_value.to_bits() != witness.else_value {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal equality name-then else arm does not match the pinned literal",
         ));
     }
     if statements != budget.instructions {

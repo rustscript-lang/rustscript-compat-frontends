@@ -15,14 +15,16 @@
 //! That shape is this seal too, so it moved here as a halt at 3. `if 5 < x` is
 //! the other admitted operand order.
 //!
-//! Nine near-misses keep the original strict plan refusal. This module does
-//! not admit those chunks, and it does not change the ordinary if-arm
-//! refusal. The arm check runs before the condition is planned, so an
-//! equality, a not-equal, three statements, a float initialiser, a statement
-//! after the if and both arms naming the local still report `return in
-//! if/else arm`. A two-statement arm reports `local declaration in if/else
-//! arm`. An `elseif` reports `if with elseif`. A const local reports `const
-//! local`.
+//! `local x = 3` / `if x == 5 then return x else return 0 end` used to be
+//! this module's equality-predicate refusal. That shape is the eq-name-then
+//! seal, so the pin moved there as a halt at 0. Eight near-misses keep the
+//! original strict plan refusal. This module does not admit those chunks,
+//! and it does not change the ordinary if-arm refusal. The arm check runs
+//! before the condition is planned, so a not-equal, three statements, a float
+//! initialiser, a statement after the if and both arms naming the local still
+//! report `return in if/else arm`. A two-statement arm reports `local
+//! declaration in if/else arm`. An `elseif` reports `if with elseif`. A const
+//! local reports `const local`.
 //!
 use std::path::{Path, PathBuf};
 
@@ -513,22 +515,6 @@ fn at(source: &str, needle: &str) -> (usize, usize) {
         .find(needle)
         .unwrap_or_else(|| panic!("missing {needle} in {source}"));
     (start, start + needle.len())
-}
-
-/// Canonical `name == integer` with a named arm is not the equality seal.
-/// This seal requires `<`, so the arm refusal is preserved.
-#[test]
-fn strict_terminal_mixed_arms_refuses_an_equality_predicate() {
-    let source = "\
-local x = 3
-if x == 5 then
-  return x
-else
-  return 0
-end
-";
-    let (start, end) = at(source, "return x");
-    assert_plan_refusal(source, start, end, "return in if/else arm");
 }
 
 #[test]

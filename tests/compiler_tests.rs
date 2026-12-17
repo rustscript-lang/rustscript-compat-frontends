@@ -90,6 +90,9 @@ mod compiler_lua_terminal_two_name_equality_tests;
 #[path = "compiler/compiler_lua_terminal_two_name_inequality_tests.rs"]
 mod compiler_lua_terminal_two_name_inequality_tests;
 
+#[path = "compiler/compiler_lua_terminal_eq_name_then_tests.rs"]
+mod compiler_lua_terminal_eq_name_then_tests;
+
 #[path = "compiler/compiler_lua_two_name_local_tests.rs"]
 mod compiler_lua_two_name_local_tests;
 
