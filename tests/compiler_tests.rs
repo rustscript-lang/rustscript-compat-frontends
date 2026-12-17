@@ -81,6 +81,9 @@ mod compiler_lua_return_local_sub_tests;
 #[path = "compiler/compiler_lua_numeric_for_step_tests.rs"]
 mod compiler_lua_numeric_for_step_tests;
 
+#[path = "compiler/compiler_lua_while_step_tests.rs"]
+mod compiler_lua_while_step_tests;
+
 #[path = "compiler/compiler_lua_numeric_for_bound_tests.rs"]
 mod compiler_lua_numeric_for_bound_tests;
 

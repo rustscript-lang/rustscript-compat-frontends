@@ -101,6 +101,27 @@ fn key_bits(key: f64) -> u64 {
     if key == 0.0 { 0 } else { key.to_bits() }
 }
 
+/// The proven while increment, or 1 when the body has no counter store.
+///
+/// `prove_bounded_while` already refused every other step. Step 1 is the
+/// previous simulation.
+fn while_counter_step(body: &BlockPlan, counter: BindingId) -> f64 {
+    body.stmts
+        .iter()
+        .find_map(|stmt| match stmt {
+            PlanStmt::SetLocal {
+                target: TargetPlan::Name { binding, .. },
+                value: ExprPlan::BinaryAdd { rhs, .. },
+                ..
+            } if *binding == counter => match rhs.as_ref() {
+                ExprPlan::Number { value, .. } => Some(*value),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or(1.0)
+}
+
 fn numeric_looking_key(key: &str) -> bool {
     let key = key.trim();
     let unsigned = key.strip_prefix(['+', '-']).unwrap_or(key);
@@ -476,8 +497,9 @@ struct State {
     locals: Vec<Option<ExprClass>>,
     string_bytes: Vec<Option<usize>>,
     // A certified loop gives this index an exact value at each statement.
-    // Other dynamic keys remain unknown.
-    counter: Option<(BindingId, f64)>,
+    // The third field is the amount a while-counter store adds. Numeric for
+    // sets the index explicitly and keeps 1 so a store still adds one.
+    counter: Option<(BindingId, f64, f64)>,
 }
 
 impl State {
@@ -1586,12 +1608,12 @@ impl Proof<'_, '_> {
                     self.check(value, state)?;
                     self.check_table_length(value, state, LengthPosition::Other)?;
                     state.bind(*binding, value);
-                    if let Some((counter, n)) = &mut state.counter
+                    if let Some((counter, n, step)) = &mut state.counter
                         && binding == counter
                     {
                         // prove_bounded_while checked the unique counter store
-                        // is an increment by exactly one.
-                        *n += 1.0;
+                        // is an increment by this proven step. Step 1 adds one.
+                        *n += *step;
                     }
                 }
                 PlanStmt::Assign {
@@ -1631,8 +1653,8 @@ impl Proof<'_, '_> {
                         ExprPlan::Number { value, .. } => Some(*value),
                         ExprPlan::Local { binding, .. } => state
                             .counter
-                            .filter(|(counter, _)| counter == binding)
-                            .map(|(_, n)| n),
+                            .filter(|(counter, _, _)| counter == binding)
+                            .map(|(_, n, _)| n),
                         _ => None,
                     };
                     if let Some(key) = concrete_key {
@@ -1695,7 +1717,21 @@ impl Proof<'_, '_> {
                         unreachable!("checked loop counter")
                     };
                     let limit = loop_literal(self.unit, rhs).expect("checked loop limit");
-                    state.counter = Some((*binding, f64::from(limit - trips)));
+                    let step = while_counter_step(body, *binding);
+                    // Step 1 starts at `limit - trips`. A larger step can
+                    // overshoot, so the declared initialiser is the real start.
+                    let start = statements[..index]
+                        .iter()
+                        .find_map(|stmt| match stmt {
+                            PlanStmt::Local {
+                                binding: id,
+                                value: ExprPlan::Number { value, .. },
+                                ..
+                            } if id == binding => Some(*value),
+                            _ => None,
+                        })
+                        .unwrap_or(f64::from(limit - trips));
+                    state.counter = Some((*binding, start, step));
                     for _ in 0..trips {
                         self.block(body, state)?;
                     }
@@ -1757,7 +1793,7 @@ impl Proof<'_, '_> {
                         ));
                     }
                     for _ in 0..proof.trips {
-                        state.counter = Some((*binding, index));
+                        state.counter = Some((*binding, index, 1.0));
                         if let Some(ipairs) = ipairs {
                             let read = ExprPlan::ReadNumber {
                                 span: ipairs.iterator_span,

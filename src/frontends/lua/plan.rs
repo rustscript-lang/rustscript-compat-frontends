@@ -4050,6 +4050,9 @@ impl<'a, 'u> Planner<'a, 'u> {
                             self.unsupported_target(target.span(), "field target in while body")
                         );
                     }
+                    if let Some(span) = step_walks_away_from_bound(self.unit, lhs, stmt) {
+                        return Err(self.unsupported_expr(span, WHILE_STEP_SHAPE));
+                    }
                 }
                 self.budget.add_block(self.profile.caps, *span, self.unit)?;
                 let body = self.plan_block(body, false)?;
@@ -8149,6 +8152,10 @@ const WHILE_COUNTER_SHAPE: &str = "while counter must be an earlier local in the
 const WHILE_START_SHAPE: &str = "while start must be a decimal integer literal in 0..=32";
 const WHILE_LIMIT_SHAPE: &str = "while limit must be a decimal integer literal in 0..=32";
 const WHILE_BODY_SHAPE: &str = "while body must contain exactly one counter assignment";
+// The refusal text still names only the original `+ 1` spelling because the
+// frozen spike tests pin that string. The gate accepts any canonical
+// non-zero integer step in `1..=32` whose sign moves the counter toward the
+// bound. The only admitted comparison is `<`, so only a positive step does.
 const WHILE_STEP_SHAPE: &str = "while increment must be counter + 1";
 
 fn while_body_refusal(stmt: &ast::Stmt) -> &'static str {
@@ -8180,6 +8187,88 @@ fn loop_literal(unit: &Unit<'_>, expr: &ExprPlan) -> Option<u32> {
         return None;
     };
     decimal_loop_integer(unit, *span).filter(|integer| f64::from(*integer) == *value)
+}
+
+/// A canonical positive step in `1..=32` whose planned bits match that spelling.
+///
+/// Reuses the numeric-for step proof without widening it. Zero, a leading
+/// zero, a float, a hexadecimal form, and a negative spelling fail the match.
+/// A forged payload at the `+ 1` token fails because the bits disagree.
+fn proven_while_increment(unit: &Unit<'_>, expr: &ExprPlan) -> Option<u32> {
+    let ExprPlan::Number { span, value } = expr else {
+        return None;
+    };
+    let spelling = unit.text(*span);
+    if spelling.starts_with('-') || !proven_numeric_for_step(spelling, *value) {
+        return None;
+    }
+    spelling.parse().ok()
+}
+
+/// Trips of `index < limit` adding `step` once per iteration.
+///
+/// `step` is at least 1 and both bounds are in `0..=32`, so the count is at
+/// most `limit - start` and cannot pass the existing 32-trip cap. Step 1 is
+/// exactly `limit.saturating_sub(start)`.
+fn bounded_while_trips(start: u32, limit: u32, step: u32) -> u32 {
+    let mut index = start;
+    let mut trips = 0;
+    while index < limit {
+        trips += 1;
+        index += step;
+    }
+    trips
+}
+
+/// `counter = counter + <proven negative step>` walks away from `counter < bound`.
+///
+/// The span is the step expression. Other unary operands keep the operand
+/// refusal from ordinary number planning.
+fn step_walks_away_from_bound(
+    unit: &Unit<'_>,
+    counter: &ast::Expr,
+    stmt: &ast::Stmt,
+) -> Option<ast::Span> {
+    let ast::Expr::Name {
+        name: counter_name, ..
+    } = counter
+    else {
+        return None;
+    };
+    let ast::Stmt::Assign {
+        targets, values, ..
+    } = stmt
+    else {
+        return None;
+    };
+    let ([ast::AssignTarget::Name(target)], [value]) =
+        (targets.as_slice(), values.exprs.as_slice())
+    else {
+        return None;
+    };
+    if target.bytes != counter_name.bytes {
+        return None;
+    }
+    let ast::Expr::BinaryChain { base, steps, .. } = value else {
+        return None;
+    };
+    let [
+        ast::BinStep {
+            op: ast::BinOp::Add,
+            expr: step,
+        },
+    ] = steps.as_slice()
+    else {
+        return None;
+    };
+    let ast::Expr::Name { name: lhs, .. } = base.as_ref() else {
+        return None;
+    };
+    if lhs.bytes != counter_name.bytes {
+        return None;
+    }
+    let signed = negated_canonical_integer(step)?;
+    proven_numeric_for_step(unit.text(step.span()), signed).then_some(step.span())
 }
 
 /// Re-run the termination proof on the draft during sealing. The other seal
@@ -8278,16 +8367,19 @@ fn prove_bounded_while(
     if !matches!(lhs.as_ref(), ExprPlan::Local { binding, .. } if binding == counter) {
         return Err(expr_error(lhs.span(), WHILE_STEP_SHAPE));
     }
-    if loop_literal(unit, rhs) != Some(1) {
+    // Source text and the planned bits must name the same canonical step.
+    // A forged zero keeps the `+ 1` token span and fails this match.
+    let Some(step) = proven_while_increment(unit, rhs) else {
         return Err(expr_error(rhs.span(), WHILE_STEP_SHAPE));
-    }
+    };
     if let Some(write) = other_counter_write(chunk, *counter, &mut Some(update_span)) {
         return Err(stmt_error(write, "while counter permits no other write"));
     }
-    // The straight-line body advances the counter exactly once per iteration.
-    // Every value stays in 0..=32, where f64 addition and comparison are exact.
+    // The straight-line body advances the counter by `step` once per iteration.
+    // Bounds stay in 0..=32 and the step is at least 1, so every tested value
+    // is an exact binary64 integer and the trip count cannot pass 32.
     // The position of the update does not affect the next test at the head.
-    Ok(Some(limit.saturating_sub(start)))
+    Ok(Some(bounded_while_trips(start, limit, step)))
 }
 
 fn if_blocks<'a>(
