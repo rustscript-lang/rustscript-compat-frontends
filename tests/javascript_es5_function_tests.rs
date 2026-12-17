@@ -4475,6 +4475,18 @@ hit;
 }
 
 #[test]
+fn es5_call_apply_has_own_property_apply_primitive_receivers() {
+    let source = r#"
+var f=Object.prototype.hasOwnProperty;
+f.apply(1,[])===false&&f.apply(true,[])===false&&f.apply("ab",[])===false&&f.apply(1,["0"])===false;
+"#;
+    assert!(
+        guarded_bool(source),
+        "hasOwnProperty.apply must admit primitive receivers and return false"
+    );
+}
+
+#[test]
 fn json_stringify_array_object_quote_units() {
     let source = r#"
         function row(x) { return {'\ud800':'s\n',a:x}; }

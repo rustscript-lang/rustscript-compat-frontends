@@ -10405,7 +10405,12 @@ fn append_function_apply(
             forwards_own_key,
             and(
                 eq(var(target), int(super::intrinsics::HAS_OWN_PROPERTY_CODE)),
-                tag_is(var(this_arg), value::OBJECT),
+                not(
+                    or(
+                        tag_is(var(this_arg), value::NULL),
+                        tag_is(var(this_arg), value::UNDEFINED),
+                    ),
+                ),
             ),
             l,
         ),
