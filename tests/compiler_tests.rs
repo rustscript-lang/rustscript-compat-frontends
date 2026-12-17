@@ -57,6 +57,9 @@ mod compiler_lua_recursive_sum_tests;
 #[path = "compiler/compiler_lua_recursive_accumulator_tests.rs"]
 mod compiler_lua_recursive_accumulator_tests;
 
+#[path = "compiler/compiler_lua_terminal_branch_tests.rs"]
+mod compiler_lua_terminal_branch_tests;
+
 #[path = "compiler/compiler_lua_numeric_for_step_tests.rs"]
 mod compiler_lua_numeric_for_step_tests;
 

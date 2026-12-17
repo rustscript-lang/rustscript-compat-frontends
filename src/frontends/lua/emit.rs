@@ -86,6 +86,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::NextTableSum(plan)) => emitter.emit_next_table_sum(plan),
         Some(CallablePlan::RecursiveSum(plan)) => emitter.emit_recursive_sum(plan),
         Some(CallablePlan::RecursiveAccumulator(plan)) => emitter.emit_recursive_accumulator(plan),
+        Some(CallablePlan::TerminalBranch(plan)) => emitter.emit_terminal_branch(plan),
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
@@ -723,6 +724,58 @@ impl<'a> Emitter<'a> {
             expr: terminal,
             line: lines[4],
         });
+        self.finish()
+    }
+
+    /// Emit the sealed terminal branch.
+    ///
+    /// One slot holds the local. The if is one comparison (`n > 0` negated,
+    /// so `<=` is a single `cgt`) and one branch. Each arm is a scalar
+    /// return: the literal 0, or the local. The instruction count is the
+    /// number of statements built here, and the local count is the slot
+    /// allocated here. Both are checked against the pinned budget before
+    /// `finish` checks them again.
+    fn emit_terminal_branch(
+        mut self,
+        witness: &super::plan::terminal_branch::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let slot = self
+            .builder
+            .alloc_local_named("$terminal.local")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        allocated = allocated.saturating_add(1);
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let initialiser = Expr::Float(f64::from_bits(witness.initialiser));
+        let local = Expr::Var(slot);
+        let zero = Expr::Float(0.0);
+        let comparison = Expr::Not(Box::new(Expr::Gt(
+            Box::new(local.clone()),
+            Box::new(zero.clone()),
+        )));
+        let branch = Stmt::IfElse {
+            condition: comparison,
+            then_branch: vec![Stmt::Expr {
+                expr: zero,
+                line: lines[2],
+            }],
+            else_branch: vec![Stmt::Expr {
+                expr: local,
+                line: lines[3],
+            }],
+            line: lines[1],
+        };
+        let stmts = vec![
+            bind(slot, Some(TypeSchema::Float), initialiser, lines[0]),
+            branch,
+        ];
+        let instructions = terminal_branch_instructions(&stmts, allocated, self.plan.budget())?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
         self.finish()
     }
 
@@ -3996,6 +4049,89 @@ impl<'a> Emitter<'a> {
     fn call(&self, id: HostCallId) -> Result<&'a HostCallPlan, EmitError> {
         self.plan.call(id).ok_or(EmitError::UnknownCall(id))
     }
+}
+
+/// Count the statements, comparison, branch and scalar returns actually built
+/// for the terminal branch, then require those figures to match the pinned
+/// budget. `finish` repeats the instruction and local checks.
+fn terminal_branch_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let mut statements = 0u32;
+    let mut comparisons = 0u32;
+    let mut branches = 0u32;
+    let mut returns = 0u32;
+    fn walk_expr(expr: &Expr, comparisons: &mut u32) {
+        match expr {
+            Expr::Gt(left, right) => {
+                *comparisons = comparisons.saturating_add(1);
+                walk_expr(left, comparisons);
+                walk_expr(right, comparisons);
+            }
+            Expr::Not(inner) => walk_expr(inner, comparisons),
+            _ => {}
+        }
+    }
+    fn walk_stmt(
+        stmt: &Stmt,
+        statements: &mut u32,
+        comparisons: &mut u32,
+        branches: &mut u32,
+        returns: &mut u32,
+    ) {
+        *statements = statements.saturating_add(1);
+        match stmt {
+            Stmt::IfElse {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                *branches = branches.saturating_add(1);
+                walk_expr(condition, comparisons);
+                for child in then_branch.iter().chain(else_branch.iter()) {
+                    walk_stmt(child, statements, comparisons, branches, returns);
+                }
+            }
+            Stmt::Expr {
+                expr: Expr::Float(_) | Expr::Var(_),
+                ..
+            } => *returns = returns.saturating_add(1),
+            Stmt::Let { expr, .. } => walk_expr(expr, comparisons),
+            _ => {}
+        }
+    }
+    for stmt in stmts {
+        walk_stmt(
+            stmt,
+            &mut statements,
+            &mut comparisons,
+            &mut branches,
+            &mut returns,
+        );
+    }
+    if comparisons != 1 || branches != 1 || returns != 2 {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal branch must emit one comparison, one branch and two scalar returns",
+        ));
+    }
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
 }
 
 // Binding IDs were capped at sealing, far below Float's exact integer limit.

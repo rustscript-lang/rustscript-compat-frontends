@@ -51,6 +51,8 @@ pub(super) mod table_field_callable;
 pub(super) mod table_iteration;
 #[path = "plan/table_length.rs"]
 pub(super) mod table_length;
+#[path = "plan/terminal_branch.rs"]
+pub(super) mod terminal_branch;
 #[path = "plan/weak_string_source_read.rs"]
 mod weak_string_source_read;
 pub(super) use pack::{Literal as PackLiteral, extra_instructions as pack_extra_instructions};
@@ -2481,6 +2483,7 @@ pub(super) enum CallablePlan {
     NextTableSum(Box<next_table_sum::Witness>),
     RecursiveSum(Box<recursive_sum::Witness>),
     RecursiveAccumulator(Box<recursive_accumulator::Witness>),
+    TerminalBranch(Box<terminal_branch::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -2722,6 +2725,16 @@ pub(super) fn seal_source(
     // owns.
     if let Some(witness) = recursive_accumulator::derive(&unit) {
         return recursive_accumulator::seal(&unit, catalog, profile, witness);
+    }
+    // A chunk whose two arms each return a scalar is refused by the ordinary
+    // planner at the then `return`. Neither recursive seal can own it: both
+    // require a local function, and this check requires a local plus an if.
+    // Those seals run first and keep their pins. Dispatch the exact terminal
+    // branch here, before the ordinary statement planner. The check is exact,
+    // so every source those seals or the producer gate own still reaches them
+    // unchanged.
+    if let Some(witness) = terminal_branch::derive(&unit) {
+        return terminal_branch::seal(&unit, catalog, profile, witness);
     }
     if producer::has_producer_shape(&unit) {
         return producer::seal(&unit, catalog, profile);
@@ -10601,6 +10614,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::RecursiveAccumulator(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalBranch(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
