@@ -12,7 +12,8 @@
 //! of the comparison is pinned on the witness. The at-most-zero seal requires
 //! `<=` against `0` and an else return of the local. The equality seal
 //! requires `==`. The local-literal seal requires `<`. The mixed-arm seal
-//! requires `<` with one named arm and one literal arm. The two-local
+//! requires `<` with one named arm and one literal arm. The equality named-arm
+//! seal requires `==` with the local returned from the then arm. The two-local
 //! less-than, not-equal, local-arm, two-name equality and two-name inequality
 //! seals require three statements and two locals. None owns this chunk, and
 //! this module does not own theirs. The ordinary planner still refuses every
