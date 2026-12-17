@@ -647,6 +647,20 @@ result === view && Object.getPrototypeOf(view) === p && view.inherited === 9 && 
 
 #[test]
 #[ignore = "requires the pinned external mqjs (MQJS)"]
+fn borrowed_object_to_string_function_array_regexp_labels() {
+    compare(
+        r#"var t=Object.prototype.toString;
+var fn=function(){};
+var arr=[1];
+var re=/a/;
+t.call(fn)==="[object Function]"&&t.call(arr)==="[object Array]"&&t.call(re)==="[object Object]";
+"#,
+        (true, true),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned external mqjs (MQJS)"]
 fn borrowed_object_to_string_primitive_labels() {
     compare(
         r#"var t=Object.prototype.toString;
