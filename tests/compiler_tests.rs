@@ -262,3 +262,6 @@ mod compiler_lua_exec_values_tests;
 
 #[path = "compiler/compiler_lua_exec_calls_tests.rs"]
 mod compiler_lua_exec_calls_tests;
+
+#[path = "compiler/compiler_lua52_stdlib_tests.rs"]
+mod compiler_lua52_stdlib_tests;
