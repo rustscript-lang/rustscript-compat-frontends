@@ -47,6 +47,8 @@ pub(super) mod recursive_accumulator;
 pub(super) mod recursive_sum;
 #[path = "plan/return_local_add.rs"]
 pub(super) mod return_local_add;
+#[path = "plan/return_local_div_literal.rs"]
+pub(super) mod return_local_div_literal;
 #[path = "plan/return_local_minus_literal.rs"]
 pub(super) mod return_local_minus_literal;
 #[path = "plan/return_local_product.rs"]
@@ -2605,6 +2607,7 @@ pub(super) enum CallablePlan {
     ReturnLocalMinusLiteral(Box<return_local_minus_literal::Witness>),
     TerminalLocalMulAssign(Box<terminal_local_mul_assign::Witness>),
     ReturnLocalTimesLiteral(Box<return_local_times_literal::Witness>),
+    ReturnLocalDivLiteral(Box<return_local_div_literal::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -3682,7 +3685,7 @@ pub(super) fn seal_source(
     // declines it. The return-add seal requires `+`. The return-sub seal
     // requires `-` of two names and two declarations. The return-product seal
     // requires `*` or `/` of two names. The two-local-sum seal requires `+`
-    // of two names. Every terminal seal requires an `if`. This check requires
+    // of two names. Every terminal comparison seal requires an `if`. This check requires
     // one `-` of that one name and one canonical integer, and no other
     // statement, so it cannot own any of those chunks, and none of them can
     // own this one. A statement after an `if` is not this shape, so the
@@ -3702,9 +3705,7 @@ pub(super) fn seal_source(
     // declines it. The return-add seal requires `+` in a return and no
     // assignment. The return-sub and local-minus-literal seals require `-`.
     // The return-product seal requires `*` or `/` of two names in a return.
-    // The two-local-sum seal requires `+` of two names. Every seal above this
-    // check requires either an `if` or a return of an operator, not this
-    // assignment.
+    // The two-local-sum seal requires `+` of two names.
     // The swap requires four statements. This check requires one assignment of
     // one `*` of one name and one integer, then a return of that name, so it
     // cannot own any of those chunks, and none of them can own this one. A
@@ -3725,17 +3726,41 @@ pub(super) fn seal_source(
     // requires `-` of two names. The return-product seal requires `*` or `/`
     // of two names. The two-local-sum seal requires `+` of two names. The
     // local-minus-literal seal requires `-`. The mul-assign seal requires an
-    // assignment of `*` and a return of the name. Every terminal seal requires
-    // an `if`. This check requires one `*` of that one name and one canonical
+    // assignment of `*` and a return of the name. Every terminal comparison
+    // seal requires an `if`. This check requires one `*` of that one name and one canonical
     // integer, and no other statement, so it cannot own any of those chunks,
     // and none of them can own this one. A statement after an `if` is not this
     // shape, so the empty-then trailing-return pins stay with the ordinary
-    // planner. Dispatch it here, after those twenty-four terminal and return
-    // seals and before the ordinary planner. A near-miss falls through and
+    // planner. Dispatch it here, after the seals above and before the ordinary
+    // planner. A near-miss falls through and
     // keeps the original refusal. This check is exact, so every source an
     // earlier seal owns still reaches that seal unchanged.
     if let Some(witness) = return_local_times_literal::derive(&unit) {
         return return_local_times_literal::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `return name / literal` or `return literal / name` is refused
+    // by the ordinary planner as "non-call return value" over the whole
+    // quotient. The exact chunk is that return plus exactly one one-name
+    // numeric local declared from a canonical decimal integer. It has no
+    // function, call, table, if, do or assignment, so every seal above
+    // declines it. The return-add seal requires `+`. The return-sub seal
+    // requires `-` of two names. The return-product seal requires `*` or `/`
+    // of two names. The two-local-sum seal requires `+` of two names. The
+    // local-minus-literal seal requires `-`. The mul-assign seal requires an
+    // assignment of `*` and a return of the name. The local-times-literal seal
+    // requires `*`. Every terminal comparison seal requires an `if`. This check requires
+    // one `/` of that one name and one canonical integer, and no other
+    // statement, so it cannot own any of those chunks, and none of them can
+    // own this one. Division is not commutative: the witness records which
+    // source side the literal is on, and the emitter loads that order. A
+    // statement after an `if` is not this shape, so the empty-then
+    // trailing-return pins stay with the ordinary planner. Dispatch it here,
+    // after the seals above and before the ordinary planner. A near-miss falls
+    // through and keeps the original
+    // refusal. This check is exact, so every source an earlier seal owns
+    // still reaches that seal unchanged.
+    if let Some(witness) = return_local_div_literal::derive(&unit) {
+        return return_local_div_literal::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -12821,6 +12846,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnLocalTimesLiteral(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnLocalDivLiteral(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {

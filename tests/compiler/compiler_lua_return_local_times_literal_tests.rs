@@ -6,25 +6,28 @@
 //! and the literal in source order and multiplies into a fresh return slot; it
 //! does not fold the product.
 //!
-//! Four runtime halts of this seal, plus the two-local product that stays with
+//! Five runtime halts of this seal, plus the two-local product that stays with
 //! the return-product seal. The two source orders also pin the bytecode
 //! projection. The identity cases pin the projection too, so a fold to the
 //! initialiser cannot hide behind the unchanged value.
 //!
-//! Ten plan-phase refusals. Three listed shapes belong to a sibling seal, so
-//! those refusals are four-statement near misses. Each of those categories is
-//! also split: the unadapted source is a sibling halt, and the refusal keeps
-//! the offending expression as the pinned span.
+//! Ten plan-phase refusals. Four listed shapes belong to a sibling seal, so
+//! those refusals are near misses that sibling declines. Each of those
+//! categories is also split: the unadapted source is a sibling halt, and the
+//! refusal keeps the offending expression as the pinned span.
 //! - `return a * b` of two locals stays with the return-product seal, which
 //!   requires exactly two declarations. The refusal adds a third local.
 //! - `return x + 1` stays with the return-add seal, which admits at most one
 //!   other local. The refusal adds two further locals.
 //! - `return x - 1` stays with the local-minus-literal seal, which requires
 //!   exactly two statements. The refusal adds two further locals.
+//! - `return x / 2` now belongs to the local-div-literal seal, which requires
+//!   exactly two statements. The refusal adds a second local, which that seal
+//!   and this one both decline.
 //!
-//! The other seven are not adapted: `return x / 2`, `return 2 * 3`, a float
-//! literal operand, `return 2 * x * 3`, a const local, a float initialiser and
-//! a non-numeric local. Spans are derived from the fixture bytes.
+//! The other six are not adapted: `return 2 * 3`, a float literal operand,
+//! `return 2 * x * 3`, a const local, a float initialiser and a non-numeric
+//! local. Spans are derived from the fixture bytes.
 //!
 //! The frozen empty-then chunks are declined here and stay with the ordinary
 //! planner.
@@ -347,11 +350,18 @@ fn local_minus_literal_stays_with_the_minus_literal_seal() {
     assert_source_stack("minus-kept", "local x = 5\nreturn x - 1\n", "[Float(4.0)]");
 }
 
-/// `return x / 2` is a separate card. This seal requires `*`.
+/// `return x / 2` in a two-statement chunk belongs to the local-div-literal
+/// seal. A second local makes three statements, which that seal and this one
+/// both decline.
 #[test]
-fn local_literal_divide_keeps_the_non_call_refusal() {
-    let source = "local x = 5\nreturn x / 2\n";
+fn local_literal_divide_after_a_second_local_keeps_the_non_call_refusal() {
+    let source = "local x = 5\nlocal y = 1\nreturn x / 2\n";
     refuse_expr(source, "x / 2", "non-call return value");
+}
+
+#[test]
+fn local_literal_divide_stays_with_the_div_literal_seal() {
+    assert_source_stack("div-kept", "local x = 5\nreturn x / 2\n", "[Float(2.5)]");
 }
 
 #[test]

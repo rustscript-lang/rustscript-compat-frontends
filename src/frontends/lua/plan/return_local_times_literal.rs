@@ -10,7 +10,9 @@
 //! Every name is pinned by resolver identity, not by spelling. A product or
 //! quotient of two distinct numeric locals belongs to the return-product seal
 //! and halts; this module requires a literal operand and exactly one local, so
-//! it does not own that chunk. A sum of a local and a literal with at most one
+//! it does not own that chunk. A quotient of one local and a canonical integer
+//! belongs to the local-div-literal seal and halts; this module requires `*`.
+//! A sum of a local and a literal with at most one
 //! other local belongs to the return-add seal. A difference of a local and a
 //! literal in a two-statement chunk belongs to the local-minus-literal seal. A
 //! sum of two locals belongs to the two-local-sum seal. An assignment of a

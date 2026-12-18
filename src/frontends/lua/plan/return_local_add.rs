@@ -11,8 +11,10 @@
 //! distinct numeric locals belongs to the two-local-sum seal and halts; this
 //! module requires a literal operand, so it does not own that chunk. The
 //! ordinary planner still refuses every other return expression this module
-//! declines. A bare name return, a call return, a product, and a negated
-//! initialiser used as a bare return stay on their existing paths.
+//! declines, except a quotient of one local and a canonical integer, which
+//! belongs to the local-div-literal seal and halts. A bare name return, a
+//! call return, a product, and a negated initialiser used as a bare return
+//! stay on their existing paths.
 //!
 //! [`derive`] admits only the shape above. [`Witness::validate`] re-runs
 //! [`derive`] and compares the pins and the static budget. The emitter
