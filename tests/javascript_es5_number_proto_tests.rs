@@ -211,6 +211,7 @@ if((3).toFixed(2)==="3.00")n=n+1;
 if(Number.prototype.toFixed.call(3,2)==="3.00")n=n+1;
 if(Number.prototype.toFixed.apply(3,[2])==="3.00")n=n+1;
 if(new ArrayBuffer(8).byteLength===8&&(1).toFixed(2)==="1.00")n=n+1;
+if(new ArrayBuffer(8).byteLength===8&&(255).toString(16)==="ff")n=n+1;
 if(Number.prototype.toFixed===Number.prototype.toFixed)n=n+1;
 if(Number.prototype.toFixed.length===1)n=n+1;
 if(Number.prototype.toFixed.name==="toFixed")n=n+1;
@@ -219,7 +220,7 @@ var errors=0;
 try{Number.prototype.toFixed.call({},2);}catch(err1){if(err1.name==="TypeError")errors=errors+1;}
 try{Number.prototype.toFixed.call("3",2);}catch(err2){if(err2.name==="TypeError")errors=errors+1;}
 try{Number.prototype.toFixed.call({},-1);}catch(err3){if(err3.name==="TypeError")errors=errors+1;}
-n===9&&errors===3?0:1;"#;
+n===10&&errors===3?0:1;"#;
     assert_eq!(
         code(source),
         0,

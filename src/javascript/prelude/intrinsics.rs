@@ -445,16 +445,16 @@ pub(crate) const BOOLEAN_FUNCTION_CELLS: u64 = 3 + 10 + 2 * 7;
 /// `parseInt`/`parseFloat` are writable properties on this carrier, sharing codes
 /// 530/531 with the bare globals. Calling `Number` itself still rejects.
 pub(crate) const NUMBER_NAMESPACE_CODE: i64 = ARRAY_UNSHIFT_CODE + 1;
-/// `Number.prototype.toString` (ES5.1 15.7.4.2). Code 300 fills the first slot
-/// of the reserved 300..=303 Number-format window and never overlaps a static
-/// (257..267), Math (512..546), numeric-global (530..533) or URI (536..540)
-/// code. Public length 0, private arity 0, one property row on the private
-/// Number prototype, which is only reachable through a primitive Number
-/// receiver.
+/// `Number.prototype.toString` (ES5.1 15.7.4.2). Code 303 fills the last slot
+/// of the reserved 300..=303 Number-format/ArrayBuffer window; ArrayBuffer
+/// owns 300/301 and `toFixed` owns 302. Public length 0, private arity 0, one
+/// property row on the private Number prototype, which is only reachable
+/// through a primitive Number receiver.
 pub(crate) const NUMBER_TO_STRING_NAME: &str = "toString";
-pub(crate) const NUMBER_TO_STRING_CODE: i64 = NUMBER_NAMESPACE_CODE + 1;
-/// `Number.prototype.toFixed` uses the next reserved Number-format code. Its
-/// function has observable `length === 1` and a lazily gated own `name` row.
+pub(crate) const NUMBER_TO_STRING_CODE: i64 = NUMBER_NAMESPACE_CODE + 4;
+/// `Number.prototype.toFixed` uses code 302 in the reserved Number-format
+/// window. Its function has observable `length === 1` and a lazily gated own
+/// `name` row.
 pub(crate) const NUMBER_TO_FIXED_NAME: &str = "toFixed";
 pub(crate) const NUMBER_TO_FIXED_CODE: i64 = NUMBER_NAMESPACE_CODE + 3;
 const NUMBER_CONSTANTS: [(&str, f64); 8] = [
