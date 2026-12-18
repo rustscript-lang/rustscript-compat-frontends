@@ -277,6 +277,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         }
         Some(CallablePlan::ExecCalls(plan)) => emitter.emit_exec_calls(plan),
         Some(CallablePlan::ProtectedCall(plan)) => emitter.emit_protected_call(plan),
+        Some(CallablePlan::ShortCircuit(plan)) => emitter.emit_short_circuit(plan),
         None => emitter.finish(),
     }
 }
@@ -5603,6 +5604,122 @@ impl<'a> Emitter<'a> {
         ];
         self.instructions += stmts.len() as u32 + 2;
         self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    fn emit_short_circuit(
+        mut self,
+        witness: &super::plan::short_circuit::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        use super::plan::short_circuit::Gate;
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))
+        };
+        // Root slots first, then the child frame, so the allocated count
+        // matches the sealed budget exactly.
+        let observed = local("$observed")?;
+        let bump = local("$bump")?;
+        let gate = local("$gate")?;
+        let init_discard = local("$init_discard")?;
+        let call_discard = local("$call_discard")?;
+        let capture = local("$capture")?;
+        let child_discard = local("$child_discard")?;
+        let l = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let table = TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let bump_schema = TypeSchema::Callable {
+            params: vec![],
+            result: Box::new(TypeSchema::Null),
+        };
+        let gate_schema = match witness.gate {
+            Gate::FalseAnd | Gate::TrueOr => TypeSchema::Bool,
+            Gate::ZeroAnd => TypeSchema::Float,
+            Gate::NilOr => TypeSchema::Null,
+        };
+        let left = match witness.gate {
+            Gate::FalseAnd => Expr::Bool(false),
+            Gate::TrueOr => Expr::Bool(true),
+            Gate::ZeroAnd => Expr::Float(0.0),
+            Gate::NilOr => Expr::Null,
+        };
+        let v = Expr::Var;
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let read = host(2, vec![v(capture), Expr::Float(1.0)])?;
+        let written = Expr::Add(Box::new(read), Box::new(Expr::Float(1.0)));
+        let write = host(3, vec![v(capture), Expr::Float(1.0), written])?;
+        let body = Expr::Block {
+            stmts: vec![bind(child_discard, None, write, l[3])],
+            expr: Box::new(Expr::Null),
+        };
+        // The left literal is loaded once. Both comparisons read that slot,
+        // so the test is not a bare bool and codegen cannot fold the branch.
+        // The call lives in exactly one branch.
+        let loaded = v(gate);
+        let truthy = Expr::Not(Box::new(Expr::Or(
+            Box::new(Expr::Eq(
+                Box::new(loaded.clone()),
+                Box::new(Expr::Null),
+            )),
+            Box::new(Expr::Eq(
+                Box::new(loaded),
+                Box::new(Expr::Bool(false)),
+            )),
+        )));
+        let run = Stmt::Assign {
+            kind: AssignmentKind::Set,
+            index: call_discard,
+            expr: Expr::LocalCall(bump, vec![], vec![], None),
+            line: l[5],
+        };
+        let (then_branch, else_branch) = if witness.gate.runs_when_truthy() {
+            (vec![run], vec![])
+        } else {
+            (vec![], vec![run])
+        };
+        let root = vec![
+            bind(observed, Some(table), host(0, vec![])?, l[0]),
+            bind(
+                init_discard,
+                None,
+                host(1, vec![v(observed), Expr::Float(1.0), Expr::Float(0.0)])?,
+                l[1],
+            ),
+            bind(
+                bump,
+                Some(bump_schema),
+                Expr::Closure(vm::compiler::ir::ClosureExpr {
+                    param_slots: vec![],
+                    capture_copies: vec![(observed, capture)],
+                    body: Box::new(body),
+                }),
+                l[2],
+            ),
+            bind(gate, Some(gate_schema), left, l[5]),
+            bind(
+                call_discard,
+                Some(TypeSchema::Null),
+                Expr::Null,
+                l[5],
+            ),
+            Stmt::IfElse {
+                condition: truthy,
+                then_branch,
+                else_branch,
+                line: l[5],
+            },
+            Stmt::Expr {
+                expr: host(4, vec![v(observed), Expr::Float(1.0)])?,
+                line: l[6],
+            },
+        ];
+        // Root statements, the closure's increment, and the one taken call.
+        self.instructions += root.len() as u32 + 2;
+        self.stmts.extend(root);
         self.finish()
     }
 

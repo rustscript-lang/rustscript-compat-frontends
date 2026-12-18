@@ -31,6 +31,8 @@ pub(super) mod dynamic_call;
 pub(super) mod exec_calls;
 #[path = "plan/protected_call.rs"]
 pub(super) mod protected_call;
+#[path = "plan/short_circuit.rs"]
+pub(super) mod short_circuit;
 #[path = "plan/local_swap.rs"]
 pub(super) mod local_swap;
 #[path = "plan/mutable_number_upvalue.rs"]
@@ -2763,6 +2765,7 @@ pub(super) enum CallablePlan {
     ReturnParallelIndexSwap(Box<return_parallel_index_swap::Witness>),
     ExecCalls(Box<exec_calls::Witness>),
     ProtectedCall(Box<protected_call::Witness>),
+    ShortCircuit(Box<short_circuit::Witness>),
 }
 
 #[derive(Debug)]
@@ -3022,6 +3025,13 @@ pub(super) fn seal_source(
     }
     if lexical_table_result::has_shape(&unit, profile) {
         return lexical_table_result::seal(&unit, catalog);
+    }
+    // `return observed[1]` makes the collect seal's `has_shape` true, and that
+    // seal then refuses this chunk. The short-circuit witness is exact (five
+    // statements, one increment, one literal gate), so the collect seal still
+    // owns its own tails. Dispatch before that refusal.
+    if let Some(witness) = short_circuit::derive(&unit, profile) {
+        return short_circuit::seal(&unit, catalog, profile, witness);
     }
     if zero_arg_collect::has_shape(&unit) {
         return zero_arg_collect::seal(&unit, catalog, profile);
@@ -14016,6 +14026,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ProtectedCall(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ShortCircuit(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::UserdataFinalizer(plan, _, install)) => {
