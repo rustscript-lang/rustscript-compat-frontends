@@ -61,9 +61,9 @@
 //!
 //! A closure captures an outer local as a shared upvalue. Leaving the block
 //! that declared it detaches the open cell: the end of a loop body, `break`,
-//! `continue`, a block `end`, or the function `return`. The cell keeps the
-//! value written before the leave. The next use of that slot does not update
-//! the closed cell.
+//! `continue`, an outward `goto`, a block `end`, a cross-block `goto`, or the
+//! function `return`. The cell keeps the value written before the leave. The
+//! next use of that slot does not update the closed cell.
 //!
 use super::ast::{
     self, Args, BinOp, Block, Chunk, Expr, FuncBody, Name, NumberKind, Span, Stmt, UnOp,
@@ -114,14 +114,13 @@ pub(super) fn lower_source_with(
         ));
     }
     let links = imports::top_level_links(&chunk);
-    let function_ids = function_span_ids(&chunk);
     let mut lower = Lower::new(
         source,
         &resolution,
         holds,
         label_loop_owners(&chunk, &resolution),
+        label_scope_depths(&chunk, &resolution),
         links,
-        function_ids,
     );
     let stmts = if needs_dispatch(&chunk) {
         lower.lower_dispatch(&chunk)?
@@ -148,11 +147,11 @@ struct Lower<'a> {
     for_indexes: Vec<LocalSlot>,
     holds: Option<&'a HostCallResolver<'a>>,
     label_loops: Vec<Option<Span>>,
+    label_scope_depth: Vec<Option<usize>>,
     pending_labels: Vec<usize>,
     link_by_binding: Vec<Option<String>>,
     externs: Vec<String>,
     function_id: u32,
-    function_ids: HashMap<(u32, u32), u32>,
     captured: Vec<bool>,
     callable: Vec<bool>,
     scopes: Vec<Scope>,
@@ -195,17 +194,26 @@ enum Item {
     Goto {
         label: usize,
         line: u32,
+        closes: Vec<CoreStmt>,
     },
     Return {
         expr: CoreExpr,
         line: u32,
+        closes: Vec<CoreStmt>,
     },
 }
 
 enum Exit {
     Fallthrough,
-    Goto { label: usize, line: u32 },
-    Return { expr: CoreExpr, line: u32 },
+    Goto {
+        label: usize,
+        line: u32,
+    },
+    Return {
+        expr: CoreExpr,
+        line: u32,
+        closes: Vec<CoreStmt>,
+    },
     Stop,
 }
 
@@ -215,8 +223,8 @@ impl<'a> Lower<'a> {
         resolution: &'a Resolution,
         holds: Option<&'a HostCallResolver<'a>>,
         label_loops: Vec<Option<Span>>,
+        label_scope_depth: Vec<Option<usize>>,
         links: Vec<ClassifiedLink>,
-        function_ids: HashMap<(u32, u32), u32>,
     ) -> Self {
         let slots = vec![None; resolution.bindings.len()];
         let label_state = vec![None; resolution.labels.len()];
@@ -249,11 +257,11 @@ impl<'a> Lower<'a> {
             for_indexes: Vec::new(),
             holds,
             label_loops,
+            label_scope_depth,
             pending_labels: Vec::new(),
             link_by_binding,
             externs: Vec::new(),
             function_id: 0,
-            function_ids,
             captured: vec![false; resolution.bindings.len()],
             callable: vec![false; resolution.bindings.len()],
             scopes: Vec::new(),
@@ -285,6 +293,7 @@ impl<'a> Lower<'a> {
 
     fn lower_dispatch(&mut self, chunk: &Chunk) -> Result<Vec<CoreStmt>, ParseError> {
         self.dispatching = true;
+        self.push_scope(false);
         // A loop return assigns these slots while its body is lowered. Allocate
         // them before walking so that assign can name the same slots the root
         // `let` declares below. The `let` still dominates every arm.
@@ -305,6 +314,7 @@ impl<'a> Lower<'a> {
             dispatch_body.push(self.resolve_pending_labels(state)?);
         }
         dispatch_body.push(chain);
+        let closes = self.pop_closes(1)?;
         // Core requires a `let` on every path before an assign. The arms do
         // not dominate each other, so user slots are declared here. The
         // source initializer still runs at the declaration, as an assign.
@@ -331,6 +341,7 @@ impl<'a> Lower<'a> {
             root.push(let_expr(result, CoreExpr::Null, 1));
         }
         root.push(dispatch_loop(state, dispatch_body, 1));
+        root.extend(closes);
         if let Some(result) = self.result {
             root.push(CoreStmt::Expr {
                 expr: CoreExpr::Var(result),
@@ -353,26 +364,33 @@ impl<'a> Lower<'a> {
         for stmt in stmts {
             match stmt {
                 Stmt::Empty { .. } => {}
-                Stmt::Do { body, .. } => self.walk_list(&body.stmts, blocks, iteration)?,
+                Stmt::Do { body, .. } => {
+                    self.push_scope(false);
+                    self.walk_list(&body.stmts, blocks, iteration)?;
+                    let closes = self.pop_closes(self.line(body.span))?;
+                    blocks.current.extend(closes.into_iter().map(Item::Core));
+                }
                 Stmt::Label { name, .. } => {
                     let index = self.label_index(name)?;
                     blocks.split_label(index);
                 }
                 Stmt::Goto { span, .. } => {
                     let label = self.goto_target(*span)?;
+                    let line = self.line(*span);
                     if self.label_loops[label] == iteration.map(|iteration| iteration.owner) {
-                        blocks.flush(Exit::Goto {
-                            label,
-                            line: self.line(*span),
-                        });
+                        let closes = self.closes_leaving_label(label, line)?;
+                        blocks.current.extend(closes.into_iter().map(Item::Core));
+                        blocks.flush(Exit::Goto { label, line });
                     } else {
                         self.append_items(stmt, &mut blocks.current, iteration)?;
                     }
                 }
                 Stmt::Return { values, span } if iteration.is_none() => {
+                    let line = self.line(*span);
                     blocks.flush(Exit::Return {
                         expr: self.one_value(values, *span)?,
-                        line: self.line(*span),
+                        line,
+                        closes: self.closes_from(0, line)?,
                     });
                 }
                 other => self.append_items(other, &mut blocks.current, iteration)?,
@@ -419,18 +437,16 @@ impl<'a> Lower<'a> {
                 } else {
                     EXIT_STATE
                 };
-                vec![
-                    set_slot(iteration.state, CoreExpr::Int(target), line),
-                    CoreStmt::Break { line },
-                ]
+                let mut stmts = self.closes_through_loop(line)?;
+                stmts.push(set_slot(iteration.state, CoreExpr::Int(target), line));
+                stmts.push(CoreStmt::Break { line });
+                stmts
             }
             (Stmt::Goto { span, .. }, Some(iteration)) => {
                 let label = self.goto_target(*span)?;
+                let line = self.line(*span);
                 if self.label_loops[label] == Some(iteration.owner) {
-                    items.push(Item::Goto {
-                        label,
-                        line: self.line(*span),
-                    });
+                    items.push(self.goto_item(label, line)?);
                     return Ok(());
                 }
                 self.loop_goto(label, *span)?
@@ -477,14 +493,11 @@ impl<'a> Lower<'a> {
                 func,
                 *span,
             )?)),
-            Stmt::Goto { span, .. } => Ok(Item::Goto {
-                label: self.goto_target(*span)?,
-                line: self.line(*span),
-            }),
-            Stmt::Return { values, span } => Ok(Item::Return {
-                expr: self.one_value(values, *span)?,
-                line: self.line(*span),
-            }),
+            Stmt::Goto { span, .. } => {
+                let line = self.line(*span);
+                self.goto_item(self.goto_target(*span)?, line)
+            }
+            Stmt::Return { values, span } => self.return_item(values, *span),
             Stmt::Label { span, .. } => Err(self.fail(
                 *span,
                 "a label inside if or a transferred branch is not in this slice",
@@ -507,7 +520,11 @@ impl<'a> Lower<'a> {
                 continue;
             }
             if let Stmt::Do { body, .. } = stmt {
-                items.extend(self.branch_items(&body.stmts, iteration)?);
+                self.push_scope(false);
+                let mut inner = self.branch_items(&body.stmts, iteration)?;
+                let closes = self.pop_closes(self.line(body.span))?;
+                inner.extend(closes.into_iter().map(Item::Core));
+                items.extend(inner);
             } else {
                 self.append_items(stmt, &mut items, iteration)?;
             }
@@ -686,9 +703,10 @@ impl<'a> Lower<'a> {
 
     fn loop_body(&mut self, body: &Block, owner: Span) -> Result<Vec<CoreStmt>, ParseError> {
         self.push_scope(true);
-        let mut stmts = if !self.block_has_goto(body, Some(owner)) {
-            let (stmts, value) = self.straight(&body.stmts, true)?;
+        let stmts = if !self.block_has_goto(body, Some(owner)) {
+            let (mut stmts, value) = self.straight(&body.stmts, true)?;
             debug_assert!(value.is_none());
+            stmts.extend(self.pop_closes(self.line(owner))?);
             stmts
         } else {
             let line = self.line(owner);
@@ -699,16 +717,19 @@ impl<'a> Lower<'a> {
             let mut stmts = vec![
                 let_expr(state, CoreExpr::Int(1), line),
                 dispatch_loop(state, vec![chain], line),
-                CoreStmt::IfElse {
-                    condition: CoreExpr::Eq(
-                        Box::new(CoreExpr::Var(state)),
-                        Box::new(CoreExpr::Int(ITERATION_BREAK)),
-                    ),
-                    then_branch: vec![CoreStmt::Break { line }],
-                    else_branch: Vec::new(),
-                    line,
-                },
             ];
+            // Break and outward goto leave this source loop from inside the
+            // dispatcher. Close captured body locals before either Break.
+            stmts.extend(self.pop_closes(line)?);
+            stmts.push(CoreStmt::IfElse {
+                condition: CoreExpr::Eq(
+                    Box::new(CoreExpr::Var(state)),
+                    Box::new(CoreExpr::Int(ITERATION_BREAK)),
+                ),
+                then_branch: vec![CoreStmt::Break { line }],
+                else_branch: Vec::new(),
+                line,
+            });
             // A return or outward goto may have left the dispatcher directly, or
             // via a nested loop's guard. Leave the source loop before its post.
             if self.loop_can_exit_chunk_arm(body) {
@@ -716,7 +737,6 @@ impl<'a> Lower<'a> {
             }
             stmts
         };
-        stmts.extend(self.pop_closes(self.line(owner))?);
         Ok(stmts)
     }
 
@@ -802,10 +822,10 @@ impl<'a> Lower<'a> {
         let pending = self.pending_label_state(label, span)?;
         let line = self.line(span);
         self.pending_labels.push(label);
-        Ok(vec![
-            set_slot(state, CoreExpr::Int(pending), line),
-            CoreStmt::Break { line },
-        ])
+        let mut stmts = self.closes_leaving_label(label, line)?;
+        stmts.push(set_slot(state, CoreExpr::Int(pending), line));
+        stmts.push(CoreStmt::Break { line });
+        Ok(stmts)
     }
 
     fn pending_label_state(&self, label: usize, span: Span) -> Result<i64, ParseError> {
@@ -1277,11 +1297,7 @@ impl<'a> Lower<'a> {
         Ok(out)
     }
 
-    fn emit_item(
-        &mut self,
-        item: &Item,
-        state: LocalSlot,
-    ) -> Result<Vec<CoreStmt>, ParseError> {
+    fn emit_item(&mut self, item: &Item, state: LocalSlot) -> Result<Vec<CoreStmt>, ParseError> {
         match item {
             Item::Core(stmt) => Ok(vec![stmt.clone()]),
             Item::If {
@@ -1295,8 +1311,18 @@ impl<'a> Lower<'a> {
                 else_branch: self.emit_items(else_body, state)?,
                 line: *line,
             }]),
-            Item::Goto { label, line } => Ok(transfer(state, self.label_state_id(*label)?, *line)),
-            Item::Return { expr, line } => self.return_transfer(state, expr.clone(), *line),
+            Item::Goto {
+                label,
+                line,
+                closes,
+            } => {
+                let mut stmts = closes.clone();
+                stmts.extend(transfer(state, self.label_state_id(*label)?, *line));
+                Ok(stmts)
+            }
+            Item::Return { expr, line, closes } => {
+                self.return_transfer(state, expr.clone(), *line, closes.clone())
+            }
         }
     }
 
@@ -1317,7 +1343,9 @@ impl<'a> Lower<'a> {
                 Ok(transfer(state, next, 1))
             }
             Exit::Goto { label, line } => Ok(transfer(state, self.label_state_id(*label)?, *line)),
-            Exit::Return { expr, line } => self.return_transfer(state, expr.clone(), *line),
+            Exit::Return { expr, line, closes } => {
+                self.return_transfer(state, expr.clone(), *line, closes.clone())
+            }
             Exit::Stop => Ok(transfer(state, EXIT_STATE, 1)),
         }
     }
@@ -1327,12 +1355,13 @@ impl<'a> Lower<'a> {
         state: LocalSlot,
         expr: CoreExpr,
         line: u32,
+        closes: Vec<CoreStmt>,
     ) -> Result<Vec<CoreStmt>, ParseError> {
         let Some(result) = self.result else {
             return Err(self.fail_line(line, "return without a result slot"));
         };
         let mut stmts = vec![set_slot(result, expr, line)];
-        stmts.extend(self.closes_from(0, line)?);
+        stmts.extend(closes);
         stmts.extend(transfer(state, EXIT_STATE, line));
         Ok(stmts)
     }
@@ -1484,10 +1513,12 @@ impl<'a> Lower<'a> {
     }
 
     fn call_yields_callable(&self, base: &Expr, steps: &[ast::Suffix]) -> bool {
-        let [ast::Suffix::Call {
-            args: Args::List(list),
-            ..
-        }] = steps
+        let [
+            ast::Suffix::Call {
+                args: Args::List(list),
+                ..
+            },
+        ] = steps
         else {
             return false;
         };
@@ -1510,6 +1541,38 @@ impl<'a> Lower<'a> {
             }
         }
         self.closes_from(depth, line)
+    }
+
+    fn closes_leaving_label(
+        &mut self,
+        label: usize,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let Some(depth) = self.label_scope_depth.get(label).copied().flatten() else {
+            return Err(self.fail_line(line, "label has no scope depth"));
+        };
+        if depth > self.scopes.len() {
+            return Err(self.fail_line(line, "goto enters a local scope"));
+        }
+        self.closes_from(depth, line)
+    }
+
+    fn goto_item(&mut self, label: usize, line: u32) -> Result<Item, ParseError> {
+        Ok(Item::Goto {
+            label,
+            line,
+            closes: self.closes_leaving_label(label, line)?,
+        })
+    }
+
+    fn return_item(&mut self, values: &ast::ExprList, span: Span) -> Result<Item, ParseError> {
+        let line = self.line(span);
+        let expr = self.one_value(values, span)?;
+        Ok(Item::Return {
+            expr,
+            line,
+            closes: self.closes_from(0, line)?,
+        })
     }
 
     fn closes_from(&mut self, depth: usize, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
@@ -1664,11 +1727,15 @@ impl<'a> Lower<'a> {
         if func.vararg || func.self_param || !func.params.is_empty() {
             return Err(self.fail(func.span, "function parameters are not in this slice"));
         }
-        let unique = *self
-            .function_ids
-            .get(&(func.span.start, func.span.end))
-            .ok_or_else(|| self.fail(func.span, "function has no resolver id"))?;
-        let _ = unique;
+        // A nested function must not close the caller's scopes. Those slots
+        // belong to the enclosing frame.
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let lowered = self.lower_function_body(func);
+        self.scopes = saved_scopes;
+        lowered
+    }
+
+    fn lower_function_body(&mut self, func: &FuncBody) -> Result<CoreExpr, ParseError> {
         let saved_dispatching = self.dispatching;
         let saved_state = self.state;
         let saved_result = self.result;
@@ -1894,83 +1961,124 @@ fn set_slot(slot: LocalSlot, expr: CoreExpr, line: u32) -> CoreStmt {
     }
 }
 
-fn function_span_ids(chunk: &Chunk) -> HashMap<(u32, u32), u32> {
-    let mut ids = HashMap::new();
-    let mut next = 1u32;
-    walk_block_ids(&chunk.body, &mut ids, &mut next);
-    ids
+fn label_scope_depths(chunk: &Chunk, resolution: &Resolution) -> Vec<Option<usize>> {
+    let mut depths = vec![None; resolution.labels.len()];
+    // `lower_dispatch` pushes the chunk scope before walking, so a label in
+    // the chunk body is depth 1. Nested `do` and loop bodies add one. A
+    // function starts its own stack at that same depth.
+    walk_label_depth(&chunk.body, resolution, &mut depths, 1);
+    depths
 }
 
-fn walk_block_ids(block: &Block, ids: &mut HashMap<(u32, u32), u32>, next: &mut u32) {
+fn walk_label_depth(
+    block: &Block,
+    resolution: &Resolution,
+    depths: &mut [Option<usize>],
+    depth: usize,
+) {
     for stmt in &block.stmts {
-        walk_stmt_ids(stmt, ids, next);
+        match stmt {
+            Stmt::Do { body, .. } => walk_label_depth(body, resolution, depths, depth + 1),
+            Stmt::While { cond, body, .. } => {
+                walk_expr_label_depth(cond, resolution, depths);
+                walk_label_depth(body, resolution, depths, depth + 1);
+            }
+            Stmt::Repeat { body, until, .. } => {
+                walk_label_depth(body, resolution, depths, depth + 1);
+                walk_expr_label_depth(until, resolution, depths);
+            }
+            Stmt::If {
+                arms, else_body, ..
+            } => {
+                for arm in arms {
+                    walk_expr_label_depth(&arm.cond, resolution, depths);
+                    // `if` arms do not push a close scope. Locals there stay
+                    // in the enclosing scope, matching `branch_items`.
+                    walk_label_depth(&arm.body, resolution, depths, depth);
+                }
+                if let Some(body) = else_body {
+                    walk_label_depth(body, resolution, depths, depth);
+                }
+            }
+            Stmt::NumericFor {
+                start,
+                limit,
+                step,
+                body,
+                ..
+            } => {
+                walk_expr_label_depth(start, resolution, depths);
+                walk_expr_label_depth(limit, resolution, depths);
+                if let Some(step) = step {
+                    walk_expr_label_depth(step, resolution, depths);
+                }
+                walk_label_depth(body, resolution, depths, depth + 1);
+            }
+            Stmt::GenericFor { iters, body, .. } => {
+                walk_expr_list_label_depth(iters, resolution, depths);
+                walk_label_depth(body, resolution, depths, depth + 1);
+            }
+            Stmt::Local { values, .. } => walk_expr_list_label_depth(values, resolution, depths),
+            Stmt::Assign {
+                targets, values, ..
+            } => {
+                for target in targets {
+                    match target {
+                        ast::AssignTarget::Name(_) => {}
+                        ast::AssignTarget::Index { table, key, .. } => {
+                            walk_expr_label_depth(table, resolution, depths);
+                            walk_expr_label_depth(key, resolution, depths);
+                        }
+                        ast::AssignTarget::Field { table, .. } => {
+                            walk_expr_label_depth(table, resolution, depths);
+                        }
+                    }
+                }
+                walk_expr_list_label_depth(values, resolution, depths);
+            }
+            Stmt::CompoundAssign { target, value, .. } => {
+                match target {
+                    ast::AssignTarget::Name(_) => {}
+                    ast::AssignTarget::Index { table, key, .. } => {
+                        walk_expr_label_depth(table, resolution, depths);
+                        walk_expr_label_depth(key, resolution, depths);
+                    }
+                    ast::AssignTarget::Field { table, .. } => {
+                        walk_expr_label_depth(table, resolution, depths);
+                    }
+                }
+                walk_expr_label_depth(value, resolution, depths);
+            }
+            Stmt::Call { call, .. } => walk_expr_label_depth(call, resolution, depths),
+            Stmt::Function { body, .. } => walk_label_depth(&body.body, resolution, depths, 1),
+            Stmt::LocalFunction { func, .. } => walk_label_depth(&func.body, resolution, depths, 1),
+            Stmt::Label { name, .. } => {
+                if let Some(index) = resolution
+                    .labels
+                    .iter()
+                    .position(|label| label.span == name.span)
+                {
+                    depths[index] = Some(depth);
+                }
+            }
+            Stmt::Return { values, .. } => walk_expr_list_label_depth(values, resolution, depths),
+            Stmt::Empty { .. } | Stmt::Goto { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {
+            }
+        }
     }
 }
 
-fn walk_stmt_ids(stmt: &Stmt, ids: &mut HashMap<(u32, u32), u32>, next: &mut u32) {
-    match stmt {
-        Stmt::Empty { .. } | Stmt::Label { .. } | Stmt::Goto { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
-        Stmt::Do { body, .. } => walk_block_ids(body, ids, next),
-        Stmt::While { cond, body, .. } => {
-            walk_expr_ids(cond, ids, next);
-            walk_block_ids(body, ids, next);
-        }
-        Stmt::Repeat { body, until, .. } => {
-            walk_block_ids(body, ids, next);
-            walk_expr_ids(until, ids, next);
-        }
-        Stmt::If {
-            arms, else_body, ..
-        } => {
-            for arm in arms {
-                walk_expr_ids(&arm.cond, ids, next);
-                walk_block_ids(&arm.body, ids, next);
-            }
-            if let Some(body) = else_body {
-                walk_block_ids(body, ids, next);
-            }
-        }
-        Stmt::NumericFor {
-            start,
-            limit,
-            step,
-            body,
-            ..
-        } => {
-            walk_expr_ids(start, ids, next);
-            walk_expr_ids(limit, ids, next);
-            if let Some(step) = step {
-                walk_expr_ids(step, ids, next);
-            }
-            walk_block_ids(body, ids, next);
-        }
-        Stmt::GenericFor { iters, body, .. } => {
-            walk_expr_list_ids(iters, ids, next);
-            walk_block_ids(body, ids, next);
-        }
-        Stmt::Local { values, .. } => walk_expr_list_ids(values, ids, next),
-        Stmt::LocalFunction { func, .. } => note_func_id(func, ids, next),
-        Stmt::Function { body, .. } => note_func_id(body, ids, next),
-        Stmt::Assign { values, .. } => walk_expr_list_ids(values, ids, next),
-        Stmt::CompoundAssign { value, .. } => walk_expr_ids(value, ids, next),
-        Stmt::Call { call, .. } => walk_expr_ids(call, ids, next),
-        Stmt::Return { values, .. } => walk_expr_list_ids(values, ids, next),
-    }
-}
-
-fn note_func_id(func: &FuncBody, ids: &mut HashMap<(u32, u32), u32>, next: &mut u32) {
-    ids.insert((func.span.start, func.span.end), *next);
-    *next += 1;
-    walk_block_ids(&func.body, ids, next);
-}
-
-fn walk_expr_list_ids(list: &ast::ExprList, ids: &mut HashMap<(u32, u32), u32>, next: &mut u32) {
+fn walk_expr_list_label_depth(
+    list: &ast::ExprList,
+    resolution: &Resolution,
+    depths: &mut [Option<usize>],
+) {
     for expr in &list.exprs {
-        walk_expr_ids(expr, ids, next);
+        walk_expr_label_depth(expr, resolution, depths);
     }
 }
 
-fn walk_expr_ids(expr: &Expr, ids: &mut HashMap<(u32, u32), u32>, next: &mut u32) {
+fn walk_expr_label_depth(expr: &Expr, resolution: &Resolution, depths: &mut [Option<usize>]) {
     match expr {
         Expr::Nil { .. }
         | Expr::Bool { .. }
@@ -1979,16 +2087,16 @@ fn walk_expr_ids(expr: &Expr, ids: &mut HashMap<(u32, u32), u32>, next: &mut u32
         | Expr::Vararg { .. }
         | Expr::Name { .. } => {}
         Expr::Paren { inner, .. } | Expr::Unary { expr: inner, .. } => {
-            walk_expr_ids(inner, ids, next)
+            walk_expr_label_depth(inner, resolution, depths);
         }
         Expr::Binary { left, right, .. } => {
-            walk_expr_ids(left, ids, next);
-            walk_expr_ids(right, ids, next);
+            walk_expr_label_depth(left, resolution, depths);
+            walk_expr_label_depth(right, resolution, depths);
         }
         Expr::BinaryChain { base, steps, .. } => {
-            walk_expr_ids(base, ids, next);
+            walk_expr_label_depth(base, resolution, depths);
             for step in steps {
-                walk_expr_ids(&step.expr, ids, next);
+                walk_expr_label_depth(&step.expr, resolution, depths);
             }
         }
         Expr::Ternary {
@@ -1997,36 +2105,41 @@ fn walk_expr_ids(expr: &Expr, ids: &mut HashMap<(u32, u32), u32>, next: &mut u32
             else_expr,
             ..
         } => {
-            walk_expr_ids(cond, ids, next);
-            walk_expr_ids(then_expr, ids, next);
-            walk_expr_ids(else_expr, ids, next);
+            walk_expr_label_depth(cond, resolution, depths);
+            walk_expr_label_depth(then_expr, resolution, depths);
+            walk_expr_label_depth(else_expr, resolution, depths);
         }
         Expr::SuffixChain { base, steps, .. } => {
-            walk_expr_ids(base, ids, next);
+            walk_expr_label_depth(base, resolution, depths);
             for step in steps {
                 match step {
                     ast::Suffix::Field { .. } => {}
-                    ast::Suffix::Index { key, .. } => walk_expr_ids(key, ids, next),
-                    ast::Suffix::Call { args, .. } | ast::Suffix::Method { args, .. } => {
-                        walk_args_ids(args, ids, next)
+                    ast::Suffix::Index { key, .. } => {
+                        walk_expr_label_depth(key, resolution, depths);
+                    }
+                    ast::Suffix::Call { args, .. } => {
+                        walk_args_label_depth(args, resolution, depths)
+                    }
+                    ast::Suffix::Method { args, .. } => {
+                        walk_args_label_depth(args, resolution, depths);
                     }
                 }
             }
         }
-        Expr::Function { body, .. } => note_func_id(body, ids, next),
+        Expr::Function { body, .. } => walk_label_depth(&body.body, resolution, depths, 1),
         Expr::ShortFunction { body, .. } => match body.as_ref() {
-            ast::ShortBody::Expr(expr) => walk_expr_ids(expr, ids, next),
-            ast::ShortBody::Block(block) => walk_block_ids(block, ids, next),
+            ast::ShortBody::Expr(expr) => walk_expr_label_depth(expr, resolution, depths),
+            ast::ShortBody::Block(block) => walk_label_depth(block, resolution, depths, 1),
         },
         Expr::Table { fields, .. } => {
             for field in fields {
                 match field {
                     ast::Field::Index { key, value, .. } => {
-                        walk_expr_ids(key, ids, next);
-                        walk_expr_ids(value, ids, next);
+                        walk_expr_label_depth(key, resolution, depths);
+                        walk_expr_label_depth(value, resolution, depths);
                     }
                     ast::Field::Name { value, .. } | ast::Field::Item { value, .. } => {
-                        walk_expr_ids(value, ids, next)
+                        walk_expr_label_depth(value, resolution, depths);
                     }
                 }
             }
@@ -2034,19 +2147,19 @@ fn walk_expr_ids(expr: &Expr, ids: &mut HashMap<(u32, u32), u32>, next: &mut u32
     }
 }
 
-fn walk_args_ids(args: &Args, ids: &mut HashMap<(u32, u32), u32>, next: &mut u32) {
+fn walk_args_label_depth(args: &ast::Args, resolution: &Resolution, depths: &mut [Option<usize>]) {
     match args {
-        Args::List(list) => walk_expr_list_ids(list, ids, next),
-        Args::String { .. } => {}
-        Args::Table { fields, .. } => {
+        ast::Args::List(list) => walk_expr_list_label_depth(list, resolution, depths),
+        ast::Args::String { .. } => {}
+        ast::Args::Table { fields, .. } => {
             for field in fields {
                 match field {
                     ast::Field::Index { key, value, .. } => {
-                        walk_expr_ids(key, ids, next);
-                        walk_expr_ids(value, ids, next);
+                        walk_expr_label_depth(key, resolution, depths);
+                        walk_expr_label_depth(value, resolution, depths);
                     }
                     ast::Field::Name { value, .. } | ast::Field::Item { value, .. } => {
-                        walk_expr_ids(value, ids, next)
+                        walk_expr_label_depth(value, resolution, depths);
                     }
                 }
             }
