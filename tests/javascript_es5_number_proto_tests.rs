@@ -396,6 +396,18 @@ fn number_to_precision_remains_absent_when_unreferenced() {
     );
 }
 
+#[test]
+fn number_to_precision_coexists_with_array_reverse() {
+    let source = r#"var r=[1,2].reverse();
+var ok=r[0]===2&&r[1]===1;
+ok&&(1).toPrecision(2)==="1.0"&&(1.2345).toPrecision(2)==="1.2"?0:1;"#;
+    assert_eq!(
+        code(source),
+        0,
+        "toPrecision code stays clear of Array.prototype.reverse"
+    );
+}
+
 /// The bounded part of 15.7.4.2 refuses digit conversion it cannot compute
 /// exactly. Those shapes are outside the admitted domain and keep the older
 /// TypeError, which is also why they are listed apart from the radix rule.

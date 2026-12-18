@@ -6680,9 +6680,9 @@ fn number_namespace_excluded_calls() {
     guest_flag(r#"var c=false;try{new Number(1);}catch(e){c=e.name==="TypeError";}c;"#);
     // The carrier is the ES5.1 15.7.1 `Number(value)` function: the direct
     // call and an alias both convert. `Number.prototype` is the private Number
-    // prototype, whose `constructor` row names the same carrier. `toString`
-    // and the newly admitted gated `toFixed` are available; the other two
-    // formatters remain outside this subset.
+    // prototype, whose `constructor` row names the same carrier. `toString`,
+    // `toFixed` and the gated `toPrecision` are available; `toExponential`
+    // remains outside this subset.
     guest_flag(r#"
         var n=Number;
         var x=n.EPSILON;
@@ -6690,7 +6690,7 @@ fn number_namespace_excluded_calls() {
             && typeof n.parseInt==='function' && typeof n.parseFloat==='function'
             && typeof n.prototype==='object' && n.prototype.constructor===n
             && x.toExponential===undefined && typeof x.toFixed==='function'
-            && x.toPrecision===undefined && typeof x.toString==='function';
+            && typeof x.toPrecision==='function' && typeof x.toString==='function';
     "#);
 }
 

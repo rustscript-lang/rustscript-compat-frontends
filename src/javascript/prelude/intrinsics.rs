@@ -457,10 +457,11 @@ pub(crate) const NUMBER_TO_STRING_CODE: i64 = NUMBER_NAMESPACE_CODE + 4;
 /// `name` row.
 pub(crate) const NUMBER_TO_FIXED_NAME: &str = "toFixed";
 pub(crate) const NUMBER_TO_FIXED_CODE: i64 = NUMBER_NAMESPACE_CODE + 3;
-/// `Number.prototype.toPrecision` uses the next free Number-format dispatch
-/// code after the `toString` and `toFixed` methods.
+/// `Number.prototype.toPrecision` uses dispatch code 367, clear of the
+/// 300..=303 Number-format window, ArrayBuffer 300/301, and sibling
+/// `toExponential` code 366. Code 304 belongs to `Array.prototype.reverse`.
 pub(crate) const NUMBER_TO_PRECISION_NAME: &str = "toPrecision";
-pub(crate) const NUMBER_TO_PRECISION_CODE: i64 = NUMBER_NAMESPACE_CODE + 5;
+pub(crate) const NUMBER_TO_PRECISION_CODE: i64 = NUMBER_NAMESPACE_CODE + 68;
 const NUMBER_CONSTANTS: [(&str, f64); 8] = [
     ("MAX_VALUE", f64::MAX),
     ("MIN_VALUE", f64::from_bits(1)),
