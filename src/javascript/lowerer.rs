@@ -192,6 +192,8 @@ pub(super) struct Lowerer<'a> {
     /// Only a source that names `JSON` pays for the object, exactly like the
     /// numeric and URI manifests.
     pub(super) json_used: std::cell::Cell<bool>,
+    pub(super) global_this_used: std::cell::Cell<bool>,
+    pub(super) global_this_aliases: std::collections::HashSet<scope::BindingId>,
     pub(super) number_namespace_used: std::cell::Cell<bool>,
     /// `Number.prototype.toString` row on the private Number prototype. Only a
     /// source that names `toString` pays the row and its function node; the
@@ -1653,9 +1655,13 @@ impl Lowerer<'_> {
                     Kind::String => {
                         self.lower_arguments_string_key_read(args, key_slot, member.span)?
                     }
-                    Kind::Number => {
-                        self.lower_arguments_numeric_key_read(args, key_slot, key_kind, property.span(), member.span)?
-                    }
+                    Kind::Number => self.lower_arguments_numeric_key_read(
+                        args,
+                        key_slot,
+                        key_kind,
+                        property.span(),
+                        member.span,
+                    )?,
                     _ => {
                         let string_key =
                             self.lower_arguments_string_key_read(args, key_slot, member.span)?;
@@ -3546,6 +3552,29 @@ impl Lowerer<'_> {
         step.extend(saved);
         owned.push(rhs);
         let carrier = self.active_carrier(span)?;
+        let global_property_binding = if left.kind == Kind::Object {
+            reference::global_this_property_binding(self, member)
+        } else {
+            None
+        };
+        let existing_global_property = if global_property_binding.is_some() {
+            let own = self.slot(span)?;
+            let helpers = self
+                .objects
+                .ok_or_else(|| self.error(span, "ordinary runtime missing"))?;
+            step.push(Stmt::Let {
+                index: own,
+                declared_schema: Some(super::prelude::object::own_schema()),
+                expr: Self::guest_call(
+                    helpers.own,
+                    vec![Expr::Var(carrier), Expr::Var(base), Expr::Var(key)],
+                ),
+                line: self.line(span),
+            });
+            Some(own)
+        } else {
+            None
+        };
         let helper = self
             .objects
             .ok_or_else(|| self.error(span, "ordinary runtime missing"))?
@@ -3565,6 +3594,28 @@ impl Lowerer<'_> {
             span,
             &mut put,
         )?;
+        if let (Some(binding), Some(own)) = (global_property_binding, existing_global_property) {
+            let name = self.graph.binding(binding).name.clone();
+            let mut sync = Vec::new();
+            let _ = reference::store_local(
+                self,
+                &name,
+                span,
+                Lowered {
+                    expr: Expr::Var(rhs),
+                    kind: Kind::Dynamic,
+                    array_length: None,
+                    owned_roots: Vec::new(),
+                },
+                &mut sync,
+            )?;
+            put.push(Stmt::IfElse {
+                condition: super::prelude::object::field(Expr::Var(own), "found"),
+                then_branch: sync,
+                else_branch: Vec::new(),
+                line: self.line(span),
+            });
+        }
         let mut publish = vec![Stmt::Assign {
             kind: vm::AssignmentKind::Set,
             index: out,
@@ -3907,7 +3958,7 @@ impl Lowerer<'_> {
                 return Err(self.error(
                     member.span,
                     "P0 array length writes require an array binding or call",
-                ))
+                ));
             }
         };
         let (receiver, mut receiver_bound) = self.bind_temp(receiver_expr, member.obj.span())?;
@@ -5406,8 +5457,13 @@ impl Lowerer<'_> {
         // bindings: another binding may alias this same Array.
         if let ast::Expr::Member(member) = Self::unwrap_parens(callee) {
             let mutates_array = match &member.prop {
-                ast::MemberProp::Ident(id) => matches!(id.sym.as_ref(), "push" | "pop" | "shift" | "unshift" | "splice" | "sort"),
-                ast::MemberProp::Computed(computed) => matches!(Self::unwrap_parens(&computed.expr), ast::Expr::Lit(ast::Lit::Str(text)) if text.value == *"push" || text.value == *"pop" || text.value == *"shift" || text.value == *"unshift" || text.value == *"splice" || text.value == *"sort"),
+                ast::MemberProp::Ident(id) => matches!(
+                    id.sym.as_ref(),
+                    "push" | "pop" | "shift" | "unshift" | "splice" | "sort"
+                ),
+                ast::MemberProp::Computed(computed) => {
+                    matches!(Self::unwrap_parens(&computed.expr), ast::Expr::Lit(ast::Lit::Str(text)) if text.value == *"push" || text.value == *"pop" || text.value == *"shift" || text.value == *"unshift" || text.value == *"splice" || text.value == *"sort")
+                }
                 _ => false,
             };
             if mutates_array {
@@ -5749,6 +5805,14 @@ impl Lowerer<'_> {
 
     fn lower_this(&mut self, span: swc_common::Span) -> Result<Lowered, ParseError> {
         let Some(slot) = self.function_this else {
+            if self.graph.scope(self.active_scope).kind == scope::ScopeKind::Script {
+                return Ok(Lowered {
+                    expr: super::representation::null(),
+                    kind: Kind::Null,
+                    array_length: None,
+                    owned_roots: Vec::new(),
+                });
+            }
             return Err(self.error(
                 span,
                 "P0 `this` is admitted only inside closed strict source functions",
@@ -6138,9 +6202,7 @@ impl Lowerer<'_> {
             reference::ConstructRoute::Object { alias: Some(_) } => {
                 self.lower_new_object_alias(construct)
             }
-            reference::ConstructRoute::Object { alias: None } => {
-                self.lower_new_object(construct)
-            }
+            reference::ConstructRoute::Object { alias: None } => self.lower_new_object(construct),
             reference::ConstructRoute::Error => self.lower_new_error(construct),
             reference::ConstructRoute::TypeErrorOne { call }
             | reference::ConstructRoute::RangeErrorOne { call }
@@ -6277,16 +6339,28 @@ impl Lowerer<'_> {
             return Err(refused());
         }
         let (private, takes_rows) = match (forced, alias) {
-            (true, Some(scope::ConstructorAlias::TypeError)) => (self.intrinsics.map(|i| i.type_error), false),
-            (true, Some(scope::ConstructorAlias::RangeError)) => (self.intrinsics.and_then(|i| i.range_error), true),
+            (true, Some(scope::ConstructorAlias::TypeError)) => {
+                (self.intrinsics.map(|i| i.type_error), false)
+            }
+            (true, Some(scope::ConstructorAlias::RangeError)) => {
+                (self.intrinsics.and_then(|i| i.range_error), true)
+            }
             _ => match hit {
-                reference::NameHit::BuiltinTypeError => (self.intrinsics.map(|i| i.type_error), false),
-                reference::NameHit::BuiltinRangeError => (self.intrinsics.and_then(|i| i.range_error), true),
-                reference::NameHit::BuiltinOptionalError(error) => (self.intrinsics.and_then(|i| error.allocator(i)), true),
+                reference::NameHit::BuiltinTypeError => {
+                    (self.intrinsics.map(|i| i.type_error), false)
+                }
+                reference::NameHit::BuiltinRangeError => {
+                    (self.intrinsics.and_then(|i| i.range_error), true)
+                }
+                reference::NameHit::BuiltinOptionalError(error) => {
+                    (self.intrinsics.and_then(|i| error.allocator(i)), true)
+                }
                 _ => return Err(refused()),
             },
         };
-        let private = private.ok_or_else(|| self.error(span, &format!("{} requires an ordinary realm", callee.sym)))?;
+        let private = private.ok_or_else(|| {
+            self.error(span, &format!("{} requires an ordinary realm", callee.sym))
+        })?;
         let carrier = self.active_carrier(span)?;
         let (slot, mut stmts) = self.bind_temp(value::undefined(), span)?;
         let mut allocate = vec![Stmt::Assign {
@@ -6365,12 +6439,7 @@ impl Lowerer<'_> {
     /// rooted through the carrier's empty Core array.
     fn lower_new_error(&mut self, construct: &ast::NewExpr) -> Result<Lowered, ParseError> {
         let span = construct.span;
-        let refused = || {
-            self.error(
-                span,
-                "unsupported JavaScript ES5 P0 primitive expression",
-            )
-        };
+        let refused = || self.error(span, "unsupported JavaScript ES5 P0 primitive expression");
         let ast::Expr::Ident(callee) = Self::unwrap_parens(&construct.callee) else {
             return Err(refused());
         };
@@ -6526,8 +6595,12 @@ impl Lowerer<'_> {
         let carrier = self.active_carrier(span)?;
         let legacy_epoch = matches!(Self::unwrap_parens(argument),
             ast::Expr::Lit(ast::Lit::Num(number)) if number.value == 0.0);
-        let make = |number| Self::guest_call(helper,
-            vec![Expr::Var(carrier), number, Expr::Bool(legacy_epoch)]);
+        let make = |number| {
+            Self::guest_call(
+                helper,
+                vec![Expr::Var(carrier), number, Expr::Bool(legacy_epoch)],
+            )
+        };
         let (slot, stmts, mut owned_roots) = if legacy_epoch {
             let (slot, stmts) = self.bind_temp(make(Expr::Float(0.0)), span)?;
             (slot, stmts, Vec::new())
@@ -6592,9 +6665,9 @@ impl Lowerer<'_> {
     /// guest throw path stays the unchanged dispatch Result.
     fn lower_source_construct(&mut self, construct: &ast::NewExpr) -> Result<Lowered, ParseError> {
         let span = construct.span;
-        let helper = self.helper_construct.ok_or_else(|| {
-            self.error(span, "new requires the private construct helper")
-        })?;
+        let helper = self
+            .helper_construct
+            .ok_or_else(|| self.error(span, "new requires the private construct helper"))?;
         let carrier = self.active_carrier(span)?;
         let mut stmts = Vec::new();
         let mut owned = Vec::new();
@@ -6634,9 +6707,9 @@ impl Lowerer<'_> {
         // never consulted and nothing is allocated for a construction that
         // cannot start. An abrupt actual still wins: the gate sits behind the
         // same `if normal` as the rest of the tail.
-        let check = self.helper_construct_check.ok_or_else(|| {
-            self.error(span, "new requires the private construct check helper")
-        })?;
+        let check = self
+            .helper_construct_check
+            .ok_or_else(|| self.error(span, "new requires the private construct check helper"))?;
         let _ = self.consume_value_result(
             Self::guest_call(check, vec![Expr::Var(carrier), Expr::Var(func)]),
             span,
@@ -6758,9 +6831,9 @@ impl Lowerer<'_> {
         stmts: &mut Vec<Stmt>,
         owned: &mut Vec<u16>,
     ) -> Result<u16, ParseError> {
-        let ref_get = self.helper_ref_get.ok_or_else(|| {
-            self.error(span, "new requires the realm reference helper")
-        })?;
+        let ref_get = self
+            .helper_ref_get
+            .ok_or_else(|| self.error(span, "new requires the realm reference helper"))?;
         let carrier = self.active_carrier(span)?;
         let key_box =
             self.emit_utf16_node(&Self::ident_key_units("prototype"), span, stmts)?;
@@ -7255,9 +7328,9 @@ impl Lowerer<'_> {
                         .ok_or_else(|| self.error(span, "function intrinsic realm missing"))?;
                     let (empty, saved) = self.bind_typed(
                         Self::guest_call(
-                            intrinsics
-                                .function_name_empty
-                                .ok_or_else(|| self.error(span, "function name empty helper missing"))?,
+                            intrinsics.function_name_empty.ok_or_else(|| {
+                                self.error(span, "function name empty helper missing")
+                            })?,
                             vec![Expr::Var(carrier)],
                         ),
                         value::schema(),
@@ -7557,6 +7630,8 @@ fn lower_primitive(
         numeric_globals: std::cell::Cell::new(0),
         uri_used: std::cell::Cell::new(0),
         json_used: std::cell::Cell::new(false),
+        global_this_used: std::cell::Cell::new(false),
+        global_this_aliases: std::collections::HashSet::new(),
         number_namespace_used: std::cell::Cell::new(false),
         number_to_string_used: std::cell::Cell::new(false),
         number_to_fixed_used: std::cell::Cell::new(false),
@@ -8088,6 +8163,8 @@ fn lower_with_realm(
         numeric_globals: std::cell::Cell::new(0),
         uri_used: std::cell::Cell::new(0),
         json_used: std::cell::Cell::new(false),
+        global_this_used: std::cell::Cell::new(false),
+        global_this_aliases: std::collections::HashSet::new(),
         number_namespace_used: std::cell::Cell::new(false),
         number_to_string_used: std::cell::Cell::new(false),
         number_to_fixed_used: std::cell::Cell::new(false),
@@ -8361,9 +8438,10 @@ helper_construct: None,
             // absent. Charge the producer-measured pair, not the Math arm pair.
             let (cells, nodes) = super::prelude::math::default_value_key_request();
             lower.charge_initial_cells(cells, probe_span)?;
-            lower.init_nodes = lower.init_nodes.checked_add(nodes).ok_or_else(|| {
-                lower.error(probe_span, "DefaultValue key node budget overflow")
-            })?;
+            lower.init_nodes = lower
+                .init_nodes
+                .checked_add(nodes)
+                .ok_or_else(|| lower.error(probe_span, "DefaultValue key node budget overflow"))?;
         }
         if lower.uri_used.get() != 0 {
             // Adapter input/result frame and private URIError instance frame.
@@ -8432,9 +8510,8 @@ helper_construct: None,
                         lower.function_prototype_used.get(),
                     )
                     + uri_calls::manifest(lower.uri_used.get()).1
-                    + u64::from(
-                        lower.boolean_used.get() || lower.primitive_constructor_read.get(),
-                    )
+                    + u64::from(lower.boolean_used.get() || lower.primitive_constructor_read.get())
+                    + 2 * u64::from(lower.global_this_used.get())
                     + if super::prelude::intrinsics::range_error_realm_used(&lower) {
                         super::prelude::intrinsics::RANGE_ERROR_EXTRA_NODES
                     } else {
@@ -8554,9 +8631,7 @@ helper_construct: None,
             .checked_add(super::prelude::object::ObjectHelpers::COUNT)
             .and_then(|i| i.checked_add(u16::from(!lower.string_length_sites.borrow().is_empty())))
             .and_then(|i| i.checked_add(u16::from(lower.function_prototype_used.get())))
-            .and_then(|i| {
-                i.checked_add(2 * u16::from(lower.construct_used.get()))
-            })
+            .and_then(|i| i.checked_add(2 * u16::from(lower.construct_used.get())))
             .and_then(|i| {
                 i.checked_add(if super::prelude::math::used(&lower) {
                     super::prelude::math::COUNT
@@ -8564,7 +8639,11 @@ helper_construct: None,
                     0
                 })
             })
-            .and_then(|i| i.checked_add(u16::from(lower.array_buffer_used.get()) + u16::from(lower.typed_array_used())))
+            .and_then(|i| {
+                i.checked_add(
+                    u16::from(lower.array_buffer_used.get()) + u16::from(lower.typed_array_used()),
+                )
+            })
             .and_then(|i| i.checked_add(function_count as u16))
             .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_lastindex.get())))
             .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_global.get())))
@@ -9700,7 +9779,13 @@ mod bootstrap_page_budget_tests {
         source_id: u32,
         base: u32,
         context: &SourceFrontendContext<'_>,
-    ) -> Result<(FrontendIr, Vec<super::super::private_reachability::OwnedHelper>), ParseError> {
+    ) -> Result<
+        (
+            FrontendIr,
+            Vec<super::super::private_reachability::OwnedHelper>,
+        ),
+        ParseError,
+    > {
         let result = lower_with_realm(script, source, source_id, base, context);
         let (cells, refused) = super::realm_budget_witness();
         let line = if refused {

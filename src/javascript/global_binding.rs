@@ -1,9 +1,10 @@
 //! Canonical owners and bounded initializedness for the ten writable names.
 use super::scope::{Binding, BindingId, ScopeGraph, ScopeId};
+use std::collections::HashSet;
 use swc_common::Span;
 use swc_ecma_ast as a;
 
-pub(super) const NAMES: [&str; 10] = [
+pub(super) const NAMES: [&str; 11] = [
     "Object",
     "Math",
     "parseInt",
@@ -14,6 +15,7 @@ pub(super) const NAMES: [&str; 10] = [
     "decodeURIComponent",
     "encodeURI",
     "decodeURI",
+    "globalThis",
 ];
 pub(super) fn index(name: &str) -> Option<u8> {
     NAMES.iter().position(|n| *n == name).map(|i| i as u8)
@@ -53,8 +55,35 @@ struct Scan<'a> {
     deferred_access: u16,
     first: [Option<Span>; NAMES.len()],
     defined: u16,
+    global_this_aliases: HashSet<BindingId>,
 }
 impl Scan<'_> {
+    fn binding(&self, mut scope: ScopeId, name: &str) -> Option<BindingId> {
+        loop {
+            if let Some(id) = self.g.scope(scope).by_name.get(name).copied() {
+                return Some(id);
+            }
+            scope = self.g.scope(scope).parent?;
+        }
+    }
+
+    fn is_global_this_value(&self, expression: &a::Expr, scope: ScopeId) -> bool {
+        match expression {
+            a::Expr::Paren(paren) => self.is_global_this_value(&paren.expr, scope),
+            a::Expr::Ident(ident) => {
+                let name = ident.sym.as_str();
+                if name == "globalThis" && self.defined & (1 << index("globalThis").unwrap()) == 0 {
+                    return self
+                        .binding(scope, name)
+                        .is_none_or(|id| self.g.binding(id).scope == self.g.script);
+                }
+                self.binding(scope, name)
+                    .is_some_and(|id| self.global_this_aliases.contains(&id))
+            }
+            _ => false,
+        }
+    }
+
     fn access(&mut self, scope: ScopeId, name: &str, write: bool, span: Span, proof: bool) {
         if let Some(i) = canonical(self.g, scope, name) {
             let bit = 1 << i;
@@ -87,9 +116,13 @@ impl Scan<'_> {
     fn var(&mut self, d: &a::VarDecl, s: ScopeId, proof: bool) {
         for v in &d.decls {
             if let Some(e) = &v.init {
+                let global_this_value = self.is_global_this_value(e, s);
                 self.expr(e, s, proof);
                 if let a::Pat::Ident(n) = &v.name {
                     self.access(s, n.id.sym.as_str(), true, n.span, proof);
+                    if global_this_value && let Some(id) = self.binding(s, n.id.sym.as_str()) {
+                        self.global_this_aliases.insert(id);
+                    }
                 }
             }
         }
@@ -204,11 +237,23 @@ impl Scan<'_> {
             a::Expr::Paren(p) => self.expr(&p.expr, s, proof),
             a::Expr::Assign(x) => {
                 if let a::AssignTarget::Simple(a::SimpleAssignTarget::Member(m)) = &x.left {
+                    let global_this_value = self.is_global_this_value(&m.obj, s);
                     self.member(m, s, proof);
+                    if global_this_value
+                        && (matches!(&m.prop, a::MemberProp::Ident(prop) if prop.sym == *"globalThis")
+                            || matches!(&m.prop, a::MemberProp::Computed(key) if matches!(key.expr.as_ref(), a::Expr::Lit(a::Lit::Str(value)) if value.value == *"globalThis")))
+                        && canonical(self.g, s, "globalThis").is_some()
+                    {
+                        self.access(s, "globalThis", true, x.span, proof);
+                    }
                 }
                 self.expr(&x.right, s, proof);
                 if let a::AssignTarget::Simple(a::SimpleAssignTarget::Ident(n)) = &x.left {
-                    self.access(s, n.id.sym.as_str(), true, n.span, proof);
+                    let name = n.id.sym.as_str();
+                    if let Some(id) = self.binding(s, name) {
+                        self.global_this_aliases.remove(&id);
+                    }
+                    self.access(s, name, true, n.span, proof);
                 }
             }
             a::Expr::Fn(f) => self.function(&f.function),
@@ -222,7 +267,14 @@ impl Scan<'_> {
                 }
             }
             a::Expr::Unary(u) => self.expr(&u.arg, s, proof),
-            a::Expr::Update(u) => self.expr(&u.arg, s, false),
+            a::Expr::Update(u) => {
+                if let a::Expr::Ident(ident) = u.arg.as_ref()
+                    && let Some(id) = self.binding(s, ident.sym.as_str())
+                {
+                    self.global_this_aliases.remove(&id);
+                }
+                self.expr(&u.arg, s, false);
+            }
             a::Expr::Bin(b) => {
                 self.expr(&b.left, s, proof);
                 self.expr(
@@ -285,6 +337,7 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
         deferred_access: 0,
         first: [None; NAMES.len()],
         defined: 0,
+        global_this_aliases: HashSet::new(),
     };
     for id in &g.scope(g.script).order {
         let b = g.binding(*id);
@@ -336,7 +389,8 @@ mod tests {
                 "encodeURIComponent",
                 "decodeURIComponent",
                 "encodeURI",
-                "decodeURI"
+                "decodeURI",
+                "globalThis"
             ]
         );
         for (source, mutated, initial, shared) in [
