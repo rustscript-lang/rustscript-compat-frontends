@@ -263,6 +263,8 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
             "the allocation safepoint is emitted with its prefix",
         )),
         Some(CallablePlan::PendingTableArgument(plan)) => emitter.emit_pending_table_argument(plan),
+        Some(CallablePlan::ExecCalls(plan)) => emitter.emit_exec_calls(plan),
+        Some(CallablePlan::ProtectedCall(plan)) => emitter.emit_protected_call(plan),
         None => emitter.finish(),
     }
 }
@@ -6421,6 +6423,265 @@ impl<'a> Emitter<'a> {
             source_for_depth: 0,
             core_loop_depth: 0,
         })
+    }
+
+    /// `select("#", none())` is the length of an empty result array, and
+    /// `select("#", one())` is the length of an array that holds one nil.
+    /// Multiplying the first length by the float 10 forces a float product, so
+    /// the chunk halts at 1.0 only when those lengths stay 0 and 1.
+    fn emit_exec_calls(
+        mut self,
+        witness: &super::plan::exec_calls::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))
+        };
+        let none = local("$select.none")?;
+        let one = local("$select.one")?;
+        let zero = local("$select.zero")?;
+        let single = local("$select.single")?;
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let array = TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let callable = TypeSchema::Callable {
+            params: vec![],
+            result: Box::new(array),
+        };
+        let closure = |body| {
+            Expr::Closure(vm::compiler::ir::ClosureExpr {
+                param_slots: vec![],
+                capture_copies: vec![],
+                body: Box::new(Expr::Block {
+                    stmts: vec![],
+                    expr: Box::new(body),
+                }),
+            })
+        };
+        let stmts = vec![
+            bind(
+                none,
+                Some(callable.clone()),
+                closure(pack_array(vec![])),
+                lines[0],
+            ),
+            bind(
+                one,
+                Some(callable.clone()),
+                closure(pack_array(vec![Expr::Null])),
+                lines[1],
+            ),
+            bind(
+                zero,
+                Some(TypeSchema::Int),
+                builtin(
+                    BuiltinFunction::Len,
+                    vec![Expr::LocalCall(none, vec![], vec![], None)],
+                ),
+                lines[2],
+            ),
+            bind(
+                single,
+                Some(TypeSchema::Int),
+                builtin(
+                    BuiltinFunction::Len,
+                    vec![Expr::LocalCall(one, vec![], vec![], None)],
+                ),
+                lines[3],
+            ),
+            Stmt::Expr {
+                expr: Expr::Add(
+                    Box::new(Expr::Mul(
+                        Box::new(Expr::Var(zero)),
+                        Box::new(Expr::Float(10.0)),
+                    )),
+                    Box::new(Expr::Var(single)),
+                ),
+                line: lines[4],
+            },
+        ];
+        self.instructions = stmts.len() as u32;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// A guest error is the completion `[false, message]`. Success is
+    /// `[true, ...values]`. The chunk's `if` reads the tag; it does not catch
+    /// a `VmError`, so fuel, cancellation and a host fault still abort.
+    fn emit_protected_call(
+        mut self,
+        witness: &super::plan::protected_call::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        use super::plan::protected_call::Witness;
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))
+        };
+        let array = TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let callable = |params: Vec<TypeSchema>| TypeSchema::Callable {
+            params,
+            result: Box::new(array.clone()),
+        };
+        let closure = |params, body| {
+            Expr::Closure(vm::compiler::ir::ClosureExpr {
+                param_slots: params,
+                capture_copies: vec![],
+                body: Box::new(Expr::Block {
+                    stmts: vec![],
+                    expr: Box::new(body),
+                }),
+            })
+        };
+        let get = |packet, index| {
+            builtin(
+                BuiltinFunction::Get,
+                vec![Expr::Var(packet), Expr::Int(index)],
+            )
+        };
+        let ok_is_true = |ok| Expr::Eq(Box::new(Expr::Var(ok)), Box::new(Expr::Bool(true)));
+        let branch = |ok, then_expr, else_expr, line| Stmt::IfElse {
+            condition: ok_is_true(ok),
+            then_branch: vec![Stmt::Expr {
+                expr: then_expr,
+                line,
+            }],
+            else_branch: vec![Stmt::Expr {
+                expr: else_expr,
+                line,
+            }],
+            line,
+        };
+        let stmts = match witness {
+            Witness::Success(witness) => {
+                let callee = local("$pcall.callee")?;
+                let packet = local("$pcall.packet")?;
+                let ok = local("$pcall.ok")?;
+                let a = local("$pcall.a")?;
+                let b = local("$pcall.b")?;
+                let lines = witness
+                    .lines
+                    .map(|span| self.line(span))
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()?;
+                vec![
+                    bind(
+                        callee,
+                        Some(callable(vec![])),
+                        closure(
+                            vec![],
+                            pack_array(vec![Expr::Bool(true), Expr::Float(7.0), Expr::Float(9.0)]),
+                        ),
+                        lines[0],
+                    ),
+                    bind(
+                        packet,
+                        Some(array.clone()),
+                        Expr::LocalCall(callee, vec![], vec![], None),
+                        lines[1],
+                    ),
+                    bind(ok, Some(TypeSchema::Bool), get(packet, 0), lines[1]),
+                    bind(a, Some(TypeSchema::Float), get(packet, 1), lines[1]),
+                    bind(b, Some(TypeSchema::Float), get(packet, 2), lines[1]),
+                    branch(
+                        ok,
+                        Expr::Add(Box::new(Expr::Var(a)), Box::new(Expr::Var(b))),
+                        Expr::Float(0.0),
+                        lines[2],
+                    ),
+                ]
+            }
+            Witness::GuestError(witness) => {
+                let callee = local("$pcall.callee")?;
+                let packet = local("$pcall.packet")?;
+                let ok = local("$pcall.ok")?;
+                let message = local("$pcall.message")?;
+                let lines = witness
+                    .lines
+                    .map(|span| self.line(span))
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()?;
+                vec![
+                    bind(
+                        callee,
+                        Some(callable(vec![])),
+                        closure(
+                            vec![],
+                            pack_array(vec![Expr::Bool(false), Expr::String("guest".to_string())]),
+                        ),
+                        lines[0],
+                    ),
+                    bind(
+                        packet,
+                        Some(array.clone()),
+                        Expr::LocalCall(callee, vec![], vec![], None),
+                        lines[1],
+                    ),
+                    bind(ok, Some(TypeSchema::Bool), get(packet, 0), lines[1]),
+                    bind(message, Some(TypeSchema::String), get(packet, 1), lines[1]),
+                    branch(
+                        ok,
+                        Expr::String("ok".to_string()),
+                        Expr::Var(message),
+                        lines[2],
+                    ),
+                ]
+            }
+            Witness::Xpcall(witness) => {
+                let handler = local("$xpcall.handler")?;
+                let param = local("$xpcall.message")?;
+                let callee = local("$xpcall.callee")?;
+                let packet = local("$xpcall.packet")?;
+                let ok = local("$xpcall.ok")?;
+                let message = local("$xpcall.raw")?;
+                let lines = witness
+                    .lines
+                    .map(|span| self.line(span))
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()?;
+                vec![
+                    bind(
+                        handler,
+                        Some(TypeSchema::Callable {
+                            params: vec![TypeSchema::String],
+                            result: Box::new(TypeSchema::Float),
+                        }),
+                        closure(vec![param], Expr::Float(41.0)),
+                        lines[0],
+                    ),
+                    bind(
+                        callee,
+                        Some(callable(vec![])),
+                        closure(
+                            vec![],
+                            pack_array(vec![Expr::Bool(false), Expr::String("guest".to_string())]),
+                        ),
+                        lines[1],
+                    ),
+                    bind(
+                        packet,
+                        Some(array),
+                        Expr::LocalCall(callee, vec![], vec![], None),
+                        lines[2],
+                    ),
+                    bind(ok, Some(TypeSchema::Bool), get(packet, 0), lines[2]),
+                    bind(message, Some(TypeSchema::String), get(packet, 1), lines[2]),
+                    branch(
+                        ok,
+                        Expr::Float(0.0),
+                        Expr::LocalCall(handler, vec![], vec![Expr::Var(message)], None),
+                        lines[3],
+                    ),
+                ]
+            }
+        };
+        self.instructions = stmts.len() as u32;
+        self.stmts.extend(stmts);
+        self.finish()
     }
 
     fn finish(mut self) -> Result<FrontendIr, EmitError> {
