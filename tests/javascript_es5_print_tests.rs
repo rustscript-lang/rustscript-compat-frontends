@@ -62,6 +62,13 @@ fn assert_true(source: &'static str, expected: &str) {
     );
 }
 
+/// Pinned Micro `6d4d7eb6` prints every argument
+/// (`print(1,2,3,4,5,6,7,8,9)` is `1 2 3 4 5 6 7 8 9`). This frontend stops
+/// at eight because a guest loop hangs compilation. The ninth argument is
+/// not printed.
+const PRINT_ARGUMENT_CAP: &str = "print argument cap is 8; pinned Micro prints all nine; \
+     this frontend stops because a guest loop hangs compilation";
+
 fn parse(source: &str) -> vm::FrontendIr {
     let catalog = pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog();
     vm::SourcePlugin::parse_source(
@@ -113,6 +120,32 @@ fn print_call_apply_ignore_this() {
          var c = print.call(null, 4); var d = print.apply(o, [5]); \
          a === undefined && b === undefined && c === undefined && d === undefined;",
         "\n\n1\n2 3\n4\n5\n",
+    );
+}
+
+#[test]
+fn print_eight_arguments_joined_by_one_space() {
+    assert_eq!(
+        printed(
+            "print(1, 2, 3, 4, 5, 6, 7, 8); \
+             print.call(null, 1, 2, 3, 4, 5, 6, 7, 8); \
+             print.apply(null, [1, 2, 3, 4, 5, 6, 7, 8]);"
+        ),
+        "1 2 3 4 5 6 7 8\n1 2 3 4 5 6 7 8\n1 2 3 4 5 6 7 8\n",
+        "{PRINT_ARGUMENT_CAP}"
+    );
+}
+
+#[test]
+fn print_ninth_argument_is_not_printed() {
+    assert_eq!(
+        printed(
+            "print(1, 2, 3, 4, 5, 6, 7, 8, 9); \
+             print.call(null, 1, 2, 3, 4, 5, 6, 7, 8, 9); \
+             print.apply(null, [1, 2, 3, 4, 5, 6, 7, 8, 9]);"
+        ),
+        "1 2 3 4 5 6 7 8\n1 2 3 4 5 6 7 8\n1 2 3 4 5 6 7 8\n",
+        "{PRINT_ARGUMENT_CAP}"
     );
 }
 
