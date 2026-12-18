@@ -3695,6 +3695,90 @@ return different()
     );
 }
 
+#[test]
+fn loop_recreated_closure_closes_upvalue_before_the_slot_is_reused() {
+    // 606 = seen 6 and the closed chain 6. A shared cell that stays open
+    // becomes 609. A copy taken when the closure is created, before `x = i`,
+    // becomes 6.
+    let source = "\
+local seen = 0
+local saved = function() return 0 end
+local i = 0
+while i < 3 do
+  i = i + 1
+  local x = 0
+  local probe = function() return x end
+  x = i
+  seen = seen + probe()
+  local previous = saved
+  saved = function() return x + previous() end
+end
+return seen * 100 + saved()
+";
+    assert_detach_local("loop_upvalue_close", source);
+    expect_number("loop_upvalue_close", source, 606.0);
+}
+
+#[test]
+fn early_return_closes_outer_upvalue_and_skips_the_tail_write() {
+    // 34 is x=3 and y=4 at the return. The tail write would make 94. A copy
+    // taken when the closure is created would make 12.
+    let source = "\
+local function make()
+  local x = 1
+  local f = function() return 0 end
+  do
+    local y = 2
+    f = function() return x * 10 + y end
+    x = 3
+    y = 4
+    return f
+  end
+  x = 9
+end
+local g = make()
+return g()
+";
+    assert_detach_local("early_return_upvalue", source);
+    expect_number("early_return_upvalue", source, 34.0);
+}
+
+#[test]
+fn cross_block_goto_closes_upvalue_before_the_next_iteration() {
+    // The goto leaves the block that owns x, then the loop writes that slot
+    // again. 1 means the first closure stayed closed. 50 means it did not.
+    let source = "\
+local saved = function() return 0 end
+local i = 0
+while i < 3 do
+  i = i + 1
+  do
+    local x = 0
+    local f = function() return x end
+    x = i
+    if i == 1 then
+      saved = f
+      goto next
+    end
+    x = 50
+  end
+  ::next::
+end
+return saved()
+";
+    assert_detach_local("goto_upvalue_close", source);
+    expect_number("goto_upvalue_close", source, 1.0);
+}
+
+fn assert_detach_local(label: &str, source: &str) {
+    let ir = lowered(source);
+    let rendered = format!("{ir:?}");
+    assert!(
+        rendered.contains("MoveVar("),
+        "{label}: leaving a captured block must detach the upvalue"
+    );
+}
+
 fn expect_link_refusal(label: &str, source: &str, message: &str) {
     let path = write_named_link(label, source);
     let error = match compile_source_file_with_options(&path, candidate_options()) {

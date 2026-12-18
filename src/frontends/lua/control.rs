@@ -59,15 +59,24 @@
 //! is an implicit extern. Another binding with the same spelling stays a
 //! local. A non-call use or a rebinding is refused.
 //!
-use super::ast::{self, BinOp, Block, Chunk, Expr, Name, NumberKind, Span, Stmt, UnOp};
+//! A closure captures an outer local as a shared upvalue. Leaving the block
+//! that declared it detaches the open cell: the end of a loop body, `break`,
+//! `continue`, a block `end`, or the function `return`. The cell keeps the
+//! value written before the leave. The next use of that slot does not update
+//! the closed cell.
+//!
+use super::ast::{
+    self, Args, BinOp, Block, Chunk, Expr, FuncBody, Name, NumberKind, Span, Stmt, UnOp,
+};
 use super::imports::{self, ClassifiedLink};
 use super::lexer;
 use super::parser;
 use super::resolve::{self, LexicalLimitKind, Resolution, ResolveError};
+use std::collections::HashMap;
 use vm::compiler::HostCallResolver;
 use vm::{
-    AssignmentKind, Expr as CoreExpr, FrontendIr, LocalIrBuilder, LocalSlot, ParseError,
-    Stmt as CoreStmt, TypeSchema,
+    AssignmentKind, ClosureExpr, Expr as CoreExpr, FrontendIr, LocalIrBuilder, LocalSlot,
+    ParseError, Stmt as CoreStmt, TypeSchema,
 };
 
 const STATE_SLOT: &str = "$lua_dispatch_state";
@@ -105,12 +114,14 @@ pub(super) fn lower_source_with(
         ));
     }
     let links = imports::top_level_links(&chunk);
+    let function_ids = function_span_ids(&chunk);
     let mut lower = Lower::new(
         source,
         &resolution,
         holds,
         label_loop_owners(&chunk, &resolution),
         links,
+        function_ids,
     );
     let stmts = if needs_dispatch(&chunk) {
         lower.lower_dispatch(&chunk)?
@@ -140,12 +151,25 @@ struct Lower<'a> {
     pending_labels: Vec<usize>,
     link_by_binding: Vec<Option<String>>,
     externs: Vec<String>,
+    function_id: u32,
+    function_ids: HashMap<(u32, u32), u32>,
+    captured: Vec<bool>,
+    callable: Vec<bool>,
+    scopes: Vec<Scope>,
+    captures: HashMap<u32, Vec<(usize, LocalSlot, LocalSlot)>>,
+    close_scratch: Option<LocalSlot>,
+    upvalue_seq: u32,
 }
 
 #[derive(Clone, Copy)]
 struct Iteration {
     owner: Span,
     state: LocalSlot,
+}
+
+struct Scope {
+    bindings: Vec<usize>,
+    is_loop: bool,
 }
 
 struct BlockBuf {
@@ -192,6 +216,7 @@ impl<'a> Lower<'a> {
         holds: Option<&'a HostCallResolver<'a>>,
         label_loops: Vec<Option<Span>>,
         links: Vec<ClassifiedLink>,
+        function_ids: HashMap<(u32, u32), u32>,
     ) -> Self {
         let slots = vec![None; resolution.bindings.len()];
         let label_state = vec![None; resolution.labels.len()];
@@ -227,6 +252,14 @@ impl<'a> Lower<'a> {
             pending_labels: Vec::new(),
             link_by_binding,
             externs: Vec::new(),
+            function_id: 0,
+            function_ids,
+            captured: vec![false; resolution.bindings.len()],
+            callable: vec![false; resolution.bindings.len()],
+            scopes: Vec::new(),
+            captures: HashMap::new(),
+            close_scratch: None,
+            upvalue_seq: 0,
         }
     }
 
@@ -276,7 +309,18 @@ impl<'a> Lower<'a> {
         // not dominate each other, so user slots are declared here. The
         // source initializer still runs at the declaration, as an assign.
         let mut root = Vec::new();
-        for slot in self.slots.iter().flatten().copied() {
+        for (index, slot) in self.slots.iter().enumerate() {
+            let Some(slot) = *slot else {
+                continue;
+            };
+            if self
+                .resolution
+                .bindings
+                .get(index)
+                .is_some_and(|binding| binding.function_id != 0)
+            {
+                continue;
+            }
             root.push(let_expr(slot, CoreExpr::Null, 1));
         }
         for slot in &self.nfor_slots {
@@ -422,6 +466,17 @@ impl<'a> Lower<'a> {
             Stmt::Break { span } | Stmt::Continue { span } => {
                 Err(self.fail(*span, "break or continue outside a source loop"))
             }
+            Stmt::LocalFunction {
+                name,
+                const_binding,
+                func,
+                span,
+            } => Ok(Item::Core(self.local_function_stmt(
+                name,
+                *const_binding,
+                func,
+                *span,
+            )?)),
             Stmt::Goto { span, .. } => Ok(Item::Goto {
                 label: self.goto_target(*span)?,
                 line: self.line(*span),
@@ -630,34 +685,38 @@ impl<'a> Lower<'a> {
     }
 
     fn loop_body(&mut self, body: &Block, owner: Span) -> Result<Vec<CoreStmt>, ParseError> {
-        if !self.block_has_goto(body, Some(owner)) {
+        self.push_scope(true);
+        let mut stmts = if !self.block_has_goto(body, Some(owner)) {
             let (stmts, value) = self.straight(&body.stmts, true)?;
             debug_assert!(value.is_none());
-            return Ok(stmts);
-        }
-        let line = self.line(owner);
-        let state = self.alloc_private(&format!("$lua_iteration_state_{}", owner.start))?;
-        let mut blocks = BlockBuf::new();
-        self.walk_list(&body.stmts, &mut blocks, Some(Iteration { owner, state }))?;
-        let chain = self.emit_dispatch(blocks, state)?;
-        let mut stmts = vec![
-            let_expr(state, CoreExpr::Int(1), line),
-            dispatch_loop(state, vec![chain], line),
-            CoreStmt::IfElse {
-                condition: CoreExpr::Eq(
-                    Box::new(CoreExpr::Var(state)),
-                    Box::new(CoreExpr::Int(ITERATION_BREAK)),
-                ),
-                then_branch: vec![CoreStmt::Break { line }],
-                else_branch: Vec::new(),
-                line,
-            },
-        ];
-        // A return or outward goto may have left the dispatcher directly, or
-        // via a nested loop's guard. Leave the source loop before its post.
-        if self.loop_can_exit_chunk_arm(body) {
-            stmts.push(self.exit_propagation(line, true)?);
-        }
+            stmts
+        } else {
+            let line = self.line(owner);
+            let state = self.alloc_private(&format!("$lua_iteration_state_{}", owner.start))?;
+            let mut blocks = BlockBuf::new();
+            self.walk_list(&body.stmts, &mut blocks, Some(Iteration { owner, state }))?;
+            let chain = self.emit_dispatch(blocks, state)?;
+            let mut stmts = vec![
+                let_expr(state, CoreExpr::Int(1), line),
+                dispatch_loop(state, vec![chain], line),
+                CoreStmt::IfElse {
+                    condition: CoreExpr::Eq(
+                        Box::new(CoreExpr::Var(state)),
+                        Box::new(CoreExpr::Int(ITERATION_BREAK)),
+                    ),
+                    then_branch: vec![CoreStmt::Break { line }],
+                    else_branch: Vec::new(),
+                    line,
+                },
+            ];
+            // A return or outward goto may have left the dispatcher directly, or
+            // via a nested loop's guard. Leave the source loop before its post.
+            if self.loop_can_exit_chunk_arm(body) {
+                stmts.push(self.exit_propagation(line, true)?);
+            }
+            stmts
+        };
+        stmts.extend(self.pop_closes(self.line(owner))?);
         Ok(stmts)
     }
 
@@ -720,11 +779,11 @@ impl<'a> Lower<'a> {
         };
         // Exit the nearest Core loop; the guards skip each source loop's post.
         // Evaluate the result once, before recording the pending return.
-        Ok(vec![
-            set_slot(result, expr, line),
-            set_slot(state, CoreExpr::Int(EXIT_STATE), line),
-            CoreStmt::Break { line },
-        ])
+        let mut stmts = vec![set_slot(result, expr, line)];
+        stmts.extend(self.closes_from(0, line)?);
+        stmts.push(set_slot(state, CoreExpr::Int(EXIT_STATE), line));
+        stmts.push(CoreStmt::Break { line });
+        Ok(stmts)
     }
 
     fn loop_goto(&mut self, label: usize, span: Span) -> Result<Vec<CoreStmt>, ParseError> {
@@ -884,8 +943,11 @@ impl<'a> Lower<'a> {
                     return Ok((out, Some(self.one_value(values, *span)?)));
                 }
                 Stmt::Do { body, .. } => {
+                    self.push_scope(false);
                     let (inner, value) = self.straight(&body.stmts, in_loop)?;
+                    let closes = self.pop_closes(self.line(body.span))?;
                     out.extend(inner);
+                    out.extend(closes);
                     if value.is_some() {
                         if !last || in_loop {
                             return Err(self.fail(body.span, "early return needs dispatch"));
@@ -897,17 +959,17 @@ impl<'a> Lower<'a> {
                     if !in_loop {
                         return Err(self.fail(*span, "break outside a source loop"));
                     }
-                    out.push(CoreStmt::Break {
-                        line: self.line(*span),
-                    });
+                    let line = self.line(*span);
+                    out.extend(self.closes_through_loop(line)?);
+                    out.push(CoreStmt::Break { line });
                 }
                 Stmt::Continue { span } => {
                     if !in_loop {
                         return Err(self.fail(*span, "continue outside a source loop"));
                     }
-                    out.push(CoreStmt::Continue {
-                        line: self.line(*span),
-                    });
+                    let line = self.line(*span);
+                    out.extend(self.closes_through_loop(line)?);
+                    out.push(CoreStmt::Continue { line });
                 }
                 Stmt::Goto { span, .. } => {
                     if !in_loop {
@@ -962,6 +1024,12 @@ impl<'a> Lower<'a> {
                 else_body,
                 span,
             } => self.if_core(arms, else_body.as_ref(), *span, in_loop),
+            Stmt::LocalFunction {
+                name,
+                const_binding,
+                func,
+                span,
+            } => self.local_function_stmt(name, *const_binding, func, *span),
             Stmt::Break { span } if in_loop => Ok(CoreStmt::Break {
                 line: self.line(*span),
             }),
@@ -995,6 +1063,8 @@ impl<'a> Lower<'a> {
         }
         let init = self.expr(&values.exprs[0])?;
         let index = self.binding_for_local(&names[0].name, span)?;
+        self.note_declared(index);
+        self.note_callable(index, &values.exprs[0]);
         let slot = self.slot(index)?;
         let line = self.line(span);
         if self.dispatching {
@@ -1021,7 +1091,8 @@ impl<'a> Lower<'a> {
         if self.link_alias(index).is_some() {
             return Err(self.fail(span, "static link cannot be rebound in this slice"));
         }
-        let slot = self.slot(index)?;
+        self.note_callable(index, &values.exprs[0]);
+        let slot = self.assign_slot(index)?;
         Ok(set_slot(slot, expr, self.line(span)))
     }
 
@@ -1043,8 +1114,7 @@ impl<'a> Lower<'a> {
                         self.fail(name.span, "static link is only a direct call in this slice")
                     );
                 }
-                let slot = self.slot(index)?;
-                Ok(CoreExpr::Var(slot))
+                self.read_local(index)
             }
             Expr::Paren { inner, .. } => self.expr(inner),
             Expr::Unary { op, expr, span } => {
@@ -1073,7 +1143,13 @@ impl<'a> Lower<'a> {
                 }
                 Ok(acc)
             }
-            Expr::SuffixChain { base, steps, span } => self.direct_link_call(base, steps, *span),
+            Expr::SuffixChain { base, steps, span } => {
+                if let Some(call) = self.try_local_call(base, steps)? {
+                    return Ok(call);
+                }
+                self.direct_link_call(base, steps, *span)
+            }
+            Expr::Function { body, .. } => self.lower_function(body),
             other => Err(self.fail(expr_span(other), "expression is not in this slice")),
         }
     }
@@ -1189,7 +1265,11 @@ impl<'a> Lower<'a> {
         Ok(dispatch_chain(state, arms))
     }
 
-    fn emit_items(&self, items: &[Item], state: LocalSlot) -> Result<Vec<CoreStmt>, ParseError> {
+    fn emit_items(
+        &mut self,
+        items: &[Item],
+        state: LocalSlot,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
         let mut out = Vec::new();
         for item in items {
             out.extend(self.emit_item(item, state)?);
@@ -1197,7 +1277,11 @@ impl<'a> Lower<'a> {
         Ok(out)
     }
 
-    fn emit_item(&self, item: &Item, state: LocalSlot) -> Result<Vec<CoreStmt>, ParseError> {
+    fn emit_item(
+        &mut self,
+        item: &Item,
+        state: LocalSlot,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
         match item {
             Item::Core(stmt) => Ok(vec![stmt.clone()]),
             Item::If {
@@ -1217,7 +1301,7 @@ impl<'a> Lower<'a> {
     }
 
     fn emit_exit(
-        &self,
+        &mut self,
         exit: &Exit,
         index: usize,
         len: usize,
@@ -1239,7 +1323,7 @@ impl<'a> Lower<'a> {
     }
 
     fn return_transfer(
-        &self,
+        &mut self,
         state: LocalSlot,
         expr: CoreExpr,
         line: u32,
@@ -1248,6 +1332,7 @@ impl<'a> Lower<'a> {
             return Err(self.fail_line(line, "return without a result slot"));
         };
         let mut stmts = vec![set_slot(result, expr, line)];
+        stmts.extend(self.closes_from(0, line)?);
         stmts.extend(transfer(state, EXIT_STATE, line));
         Ok(stmts)
     }
@@ -1270,7 +1355,7 @@ impl<'a> Lower<'a> {
             .bindings
             .iter()
             .position(|binding| {
-                binding.function_id == 0
+                binding.function_id == self.function_id
                     && binding.name == name.bytes
                     && binding.visible_from == stmt_span.end
             })
@@ -1282,7 +1367,7 @@ impl<'a> Lower<'a> {
             .bindings
             .iter()
             .position(|binding| {
-                binding.function_id == 0
+                binding.function_id == self.function_id
                     && binding.name == name.bytes
                     && binding.visible_from == body.span.start
             })
@@ -1292,7 +1377,7 @@ impl<'a> Lower<'a> {
     fn binding_at(&self, name: &[u8], span: Span) -> Result<usize, ParseError> {
         let mut best: Option<(usize, u32)> = None;
         for (index, binding) in self.resolution.bindings.iter().enumerate() {
-            if binding.function_id != 0 || binding.name != name {
+            if binding.name != name {
                 continue;
             }
             if span.start < binding.visible_from || span.start >= binding.visible_to {
@@ -1367,6 +1452,336 @@ impl<'a> Lower<'a> {
 
     fn fail_line(&self, line: u32, message: impl Into<String>) -> ParseError {
         ParseError::at_line(line as usize, message.into())
+    }
+
+    fn push_scope(&mut self, is_loop: bool) {
+        self.scopes.push(Scope {
+            bindings: Vec::new(),
+            is_loop,
+        });
+    }
+
+    fn note_declared(&mut self, binding: usize) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.bindings.push(binding);
+        }
+    }
+
+    fn note_callable(&mut self, index: usize, expr: &Expr) {
+        self.callable[index] = self.expr_is_callable(expr);
+    }
+
+    fn expr_is_callable(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Function { .. } => true,
+            Expr::Name { name, .. } => self
+                .binding_at(&name.bytes, name.span)
+                .ok()
+                .is_some_and(|index| self.callable[index]),
+            Expr::SuffixChain { base, steps, .. } => self.call_yields_callable(base, steps),
+            _ => false,
+        }
+    }
+
+    fn call_yields_callable(&self, base: &Expr, steps: &[ast::Suffix]) -> bool {
+        let [ast::Suffix::Call {
+            args: Args::List(list),
+            ..
+        }] = steps
+        else {
+            return false;
+        };
+        list.exprs.is_empty() && self.expr_is_callable(base)
+    }
+
+    fn pop_closes(&mut self, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
+        let depth = self.scopes.len().saturating_sub(1);
+        let stmts = self.closes_from(depth, line)?;
+        self.scopes.pop();
+        Ok(stmts)
+    }
+
+    fn closes_through_loop(&mut self, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
+        let mut depth = 0;
+        for (index, scope) in self.scopes.iter().enumerate().rev() {
+            depth = index;
+            if scope.is_loop {
+                break;
+            }
+        }
+        self.closes_from(depth, line)
+    }
+
+    fn closes_from(&mut self, depth: usize, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
+        let mut slots = Vec::new();
+        for scope in self.scopes.iter().skip(depth).rev() {
+            for binding in scope.bindings.iter().rev() {
+                if !self.captured[*binding] {
+                    continue;
+                }
+                let Some(slot) = self.slots[*binding] else {
+                    continue;
+                };
+                slots.push(slot);
+            }
+        }
+        let mut stmts = Vec::new();
+        for slot in slots {
+            stmts.push(self.close_stmt(slot, line)?);
+        }
+        Ok(stmts)
+    }
+
+    fn read_local(&mut self, index: usize) -> Result<CoreExpr, ParseError> {
+        if self.resolution.bindings[index].function_id != self.function_id {
+            let target = self.capture_target(index)?;
+            return Ok(CoreExpr::BorrowMut(Box::new(CoreExpr::Var(target))));
+        }
+        let slot = self.slot(index)?;
+        Ok(CoreExpr::Var(slot))
+    }
+
+    fn assign_slot(&mut self, index: usize) -> Result<LocalSlot, ParseError> {
+        if self.resolution.bindings[index].function_id != self.function_id {
+            self.capture_target(index)
+        } else {
+            self.slot(index)
+        }
+    }
+
+    fn callee_slot(&mut self, index: usize) -> Result<LocalSlot, ParseError> {
+        if self.resolution.bindings[index].function_id != self.function_id {
+            self.capture_target(index)
+        } else {
+            self.slot(index)
+        }
+    }
+
+    fn capture_target(&mut self, binding: usize) -> Result<LocalSlot, ParseError> {
+        if let Some(pairs) = self.captures.get(&self.function_id) {
+            if let Some((_, _, target)) = pairs.iter().find(|(index, _, _)| *index == binding) {
+                return Ok(*target);
+            }
+        }
+        let source = self.slot(binding)?;
+        let target = self.alloc_private(&format!(
+            "$upvalue_{}_{binding}_{}",
+            self.function_id, self.upvalue_seq
+        ))?;
+        self.upvalue_seq += 1;
+        self.captures
+            .entry(self.function_id)
+            .or_default()
+            .push((binding, source, target));
+        self.captured[binding] = true;
+        Ok(target)
+    }
+
+    fn close_scratch(&mut self) -> Result<LocalSlot, ParseError> {
+        if let Some(slot) = self.close_scratch {
+            return Ok(slot);
+        }
+        let slot = self.alloc_private("$upvalue_close")?;
+        self.close_scratch = Some(slot);
+        Ok(slot)
+    }
+
+    fn close_stmt(&mut self, slot: LocalSlot, line: u32) -> Result<CoreStmt, ParseError> {
+        let scratch = self.close_scratch()?;
+        // MoveVar is remapped by slot compaction and lowers to ldloc + DetachLocal.
+        // A raw slot integer would keep the pre-compaction index.
+        Ok(let_expr(scratch, CoreExpr::MoveVar(slot), line))
+    }
+
+    fn try_local_call(
+        &mut self,
+        base: &Expr,
+        steps: &[ast::Suffix],
+    ) -> Result<Option<CoreExpr>, ParseError> {
+        let Expr::Name { name, .. } = base else {
+            return Ok(None);
+        };
+        let [ast::Suffix::Call { args, .. }] = steps else {
+            return Ok(None);
+        };
+        let Args::List(list) = args else {
+            return Ok(None);
+        };
+        if !list.exprs.is_empty() {
+            return Ok(None);
+        }
+        let Ok(index) = self.binding_at(&name.bytes, name.span) else {
+            return Ok(None);
+        };
+        if self.link_alias(index).is_some() || !self.callable[index] {
+            return Ok(None);
+        }
+        let slot = self.callee_slot(index)?;
+        Ok(Some(CoreExpr::LocalCall(
+            slot,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )))
+    }
+
+    fn local_function_stmt(
+        &mut self,
+        name: &Name,
+        const_binding: bool,
+        func: &FuncBody,
+        span: Span,
+    ) -> Result<CoreStmt, ParseError> {
+        if const_binding {
+            return Err(self.fail(span, "const locals are not in this slice"));
+        }
+        let closure = self.lower_function(func)?;
+        let index = self.binding_for_function(name)?;
+        self.callable[index] = true;
+        self.note_declared(index);
+        let slot = self.slot(index)?;
+        let line = self.line(span);
+        if self.dispatching {
+            Ok(set_slot(slot, closure, line))
+        } else {
+            Ok(let_expr(slot, closure, line))
+        }
+    }
+
+    fn binding_for_function(&self, name: &Name) -> Result<usize, ParseError> {
+        self.resolution
+            .bindings
+            .iter()
+            .position(|binding| {
+                binding.function_id == self.function_id
+                    && binding.name == name.bytes
+                    && binding.span == name.span
+            })
+            .ok_or_else(|| self.fail(name.span, "function has no resolver binding"))
+    }
+
+    fn lower_function(&mut self, func: &FuncBody) -> Result<CoreExpr, ParseError> {
+        if func.vararg || func.self_param || !func.params.is_empty() {
+            return Err(self.fail(func.span, "function parameters are not in this slice"));
+        }
+        let unique = *self
+            .function_ids
+            .get(&(func.span.start, func.span.end))
+            .ok_or_else(|| self.fail(func.span, "function has no resolver id"))?;
+        let _ = unique;
+        let saved_dispatching = self.dispatching;
+        let saved_state = self.state;
+        let saved_result = self.result;
+        let saved_function = self.function_id;
+        let depth = saved_function + 1;
+        self.function_id = depth;
+        self.dispatching = false;
+        self.state = None;
+        self.result = None;
+        let body = if contains_goto(&func.body) || has_early_return(&func.body.stmts) {
+            self.lower_function_dispatch(func)?
+        } else {
+            self.lower_function_direct(func)?
+        };
+        let captures = self.captures.remove(&depth).unwrap_or_default();
+        let capture_copies = captures
+            .iter()
+            .map(|(_, source, target)| (*source, *target))
+            .collect();
+        let body = self.anchor_captures(&captures, body, self.line(func.span))?;
+        self.function_id = saved_function;
+        self.dispatching = saved_dispatching;
+        self.state = saved_state;
+        self.result = saved_result;
+        Ok(CoreExpr::Closure(ClosureExpr {
+            param_slots: Vec::new(),
+            capture_copies,
+            body: Box::new(body),
+        }))
+    }
+
+    fn lower_function_direct(&mut self, func: &FuncBody) -> Result<CoreExpr, ParseError> {
+        self.push_scope(false);
+        let (mut stmts, value) = self.straight(&func.body.stmts, false)?;
+        let line = self.line(func.span);
+        let closes = self.pop_closes(line)?;
+        let expr = value.unwrap_or(CoreExpr::Null);
+        let result = self.alloc_private(&format!("$lua_fn_value_{}", self.function_id))?;
+        stmts.push(let_expr(result, expr, line));
+        stmts.extend(closes);
+        Ok(CoreExpr::Block {
+            stmts,
+            expr: Box::new(CoreExpr::Var(result)),
+        })
+    }
+
+    fn lower_function_dispatch(&mut self, func: &FuncBody) -> Result<CoreExpr, ParseError> {
+        self.dispatching = true;
+        self.push_scope(false);
+        let line = self.line(func.span);
+        let state = self.alloc_private(&format!("$lua_fn_state_{}", self.function_id))?;
+        self.state = Some(state);
+        let result = self.alloc_private(&format!("$lua_fn_result_{}", self.function_id))?;
+        self.result = Some(result);
+        let mut blocks = BlockBuf::new();
+        self.walk_list(&func.body.stmts, &mut blocks, None)?;
+        let chain = self.emit_dispatch(blocks, state)?;
+        let closes = self.pop_closes(line)?;
+        let mut stmts = Vec::new();
+        for (index, slot) in self.slots.iter().enumerate() {
+            let Some(slot) = *slot else {
+                continue;
+            };
+            if self
+                .resolution
+                .bindings
+                .get(index)
+                .is_some_and(|binding| binding.function_id == self.function_id)
+            {
+                stmts.push(let_expr(slot, CoreExpr::Null, line));
+            }
+        }
+        stmts.push(let_expr(state, CoreExpr::Int(1), line));
+        stmts.push(let_expr(result, CoreExpr::Null, line));
+        stmts.push(dispatch_loop(state, vec![chain], line));
+        stmts.extend(closes);
+        Ok(CoreExpr::Block {
+            stmts,
+            expr: Box::new(CoreExpr::Var(result)),
+        })
+    }
+
+    fn anchor_captures(
+        &mut self,
+        captures: &[(usize, LocalSlot, LocalSlot)],
+        body: CoreExpr,
+        line: u32,
+    ) -> Result<CoreExpr, ParseError> {
+        if captures.is_empty() {
+            return Ok(body);
+        }
+        let mut stmts = Vec::new();
+        for (_, _, target) in captures {
+            let anchor = self.alloc_private(&format!("$upvalue_anchor_{target}"))?;
+            stmts.push(let_expr(
+                anchor,
+                CoreExpr::BorrowMut(Box::new(CoreExpr::Var(*target))),
+                line,
+            ));
+        }
+        match body {
+            CoreExpr::Block {
+                stmts: mut inner,
+                expr,
+            } => {
+                stmts.append(&mut inner);
+                Ok(CoreExpr::Block { stmts, expr })
+            }
+            other => Ok(CoreExpr::Block {
+                stmts,
+                expr: Box::new(other),
+            }),
+        }
     }
 }
 
@@ -1476,6 +1891,166 @@ fn set_slot(slot: LocalSlot, expr: CoreExpr, line: u32) -> CoreStmt {
         index: slot,
         expr,
         line,
+    }
+}
+
+fn function_span_ids(chunk: &Chunk) -> HashMap<(u32, u32), u32> {
+    let mut ids = HashMap::new();
+    let mut next = 1u32;
+    walk_block_ids(&chunk.body, &mut ids, &mut next);
+    ids
+}
+
+fn walk_block_ids(block: &Block, ids: &mut HashMap<(u32, u32), u32>, next: &mut u32) {
+    for stmt in &block.stmts {
+        walk_stmt_ids(stmt, ids, next);
+    }
+}
+
+fn walk_stmt_ids(stmt: &Stmt, ids: &mut HashMap<(u32, u32), u32>, next: &mut u32) {
+    match stmt {
+        Stmt::Empty { .. } | Stmt::Label { .. } | Stmt::Goto { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        Stmt::Do { body, .. } => walk_block_ids(body, ids, next),
+        Stmt::While { cond, body, .. } => {
+            walk_expr_ids(cond, ids, next);
+            walk_block_ids(body, ids, next);
+        }
+        Stmt::Repeat { body, until, .. } => {
+            walk_block_ids(body, ids, next);
+            walk_expr_ids(until, ids, next);
+        }
+        Stmt::If {
+            arms, else_body, ..
+        } => {
+            for arm in arms {
+                walk_expr_ids(&arm.cond, ids, next);
+                walk_block_ids(&arm.body, ids, next);
+            }
+            if let Some(body) = else_body {
+                walk_block_ids(body, ids, next);
+            }
+        }
+        Stmt::NumericFor {
+            start,
+            limit,
+            step,
+            body,
+            ..
+        } => {
+            walk_expr_ids(start, ids, next);
+            walk_expr_ids(limit, ids, next);
+            if let Some(step) = step {
+                walk_expr_ids(step, ids, next);
+            }
+            walk_block_ids(body, ids, next);
+        }
+        Stmt::GenericFor { iters, body, .. } => {
+            walk_expr_list_ids(iters, ids, next);
+            walk_block_ids(body, ids, next);
+        }
+        Stmt::Local { values, .. } => walk_expr_list_ids(values, ids, next),
+        Stmt::LocalFunction { func, .. } => note_func_id(func, ids, next),
+        Stmt::Function { body, .. } => note_func_id(body, ids, next),
+        Stmt::Assign { values, .. } => walk_expr_list_ids(values, ids, next),
+        Stmt::CompoundAssign { value, .. } => walk_expr_ids(value, ids, next),
+        Stmt::Call { call, .. } => walk_expr_ids(call, ids, next),
+        Stmt::Return { values, .. } => walk_expr_list_ids(values, ids, next),
+    }
+}
+
+fn note_func_id(func: &FuncBody, ids: &mut HashMap<(u32, u32), u32>, next: &mut u32) {
+    ids.insert((func.span.start, func.span.end), *next);
+    *next += 1;
+    walk_block_ids(&func.body, ids, next);
+}
+
+fn walk_expr_list_ids(list: &ast::ExprList, ids: &mut HashMap<(u32, u32), u32>, next: &mut u32) {
+    for expr in &list.exprs {
+        walk_expr_ids(expr, ids, next);
+    }
+}
+
+fn walk_expr_ids(expr: &Expr, ids: &mut HashMap<(u32, u32), u32>, next: &mut u32) {
+    match expr {
+        Expr::Nil { .. }
+        | Expr::Bool { .. }
+        | Expr::Number { .. }
+        | Expr::String { .. }
+        | Expr::Vararg { .. }
+        | Expr::Name { .. } => {}
+        Expr::Paren { inner, .. } | Expr::Unary { expr: inner, .. } => {
+            walk_expr_ids(inner, ids, next)
+        }
+        Expr::Binary { left, right, .. } => {
+            walk_expr_ids(left, ids, next);
+            walk_expr_ids(right, ids, next);
+        }
+        Expr::BinaryChain { base, steps, .. } => {
+            walk_expr_ids(base, ids, next);
+            for step in steps {
+                walk_expr_ids(&step.expr, ids, next);
+            }
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            walk_expr_ids(cond, ids, next);
+            walk_expr_ids(then_expr, ids, next);
+            walk_expr_ids(else_expr, ids, next);
+        }
+        Expr::SuffixChain { base, steps, .. } => {
+            walk_expr_ids(base, ids, next);
+            for step in steps {
+                match step {
+                    ast::Suffix::Field { .. } => {}
+                    ast::Suffix::Index { key, .. } => walk_expr_ids(key, ids, next),
+                    ast::Suffix::Call { args, .. } | ast::Suffix::Method { args, .. } => {
+                        walk_args_ids(args, ids, next)
+                    }
+                }
+            }
+        }
+        Expr::Function { body, .. } => note_func_id(body, ids, next),
+        Expr::ShortFunction { body, .. } => match body.as_ref() {
+            ast::ShortBody::Expr(expr) => walk_expr_ids(expr, ids, next),
+            ast::ShortBody::Block(block) => walk_block_ids(block, ids, next),
+        },
+        Expr::Table { fields, .. } => {
+            for field in fields {
+                match field {
+                    ast::Field::Index { key, value, .. } => {
+                        walk_expr_ids(key, ids, next);
+                        walk_expr_ids(value, ids, next);
+                    }
+                    ast::Field::Name { value, .. } | ast::Field::Item { value, .. } => {
+                        walk_expr_ids(value, ids, next)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn walk_args_ids(args: &Args, ids: &mut HashMap<(u32, u32), u32>, next: &mut u32) {
+    match args {
+        Args::List(list) => walk_expr_list_ids(list, ids, next),
+        Args::String { .. } => {}
+        Args::Table { fields, .. } => {
+            for field in fields {
+                match field {
+                    ast::Field::Index { key, value, .. } => {
+                        walk_expr_ids(key, ids, next);
+                        walk_expr_ids(value, ids, next);
+                    }
+                    ast::Field::Name { value, .. } | ast::Field::Item { value, .. } => {
+                        walk_expr_ids(value, ids, next)
+                    }
+                }
+            }
+        }
     }
 }
 
