@@ -499,3 +499,27 @@ addition to `collectgarbage('collect')`. The default spellings require the
 unshadowed builtin in the implicit environment. All three spellings use the
 same full collector and preserve the original cached table. No new collection
 positions or other option forms are admitted by this change.
+
+## Section 4 library priority
+
+These rows are appended for the section 4 library priority. They do not change
+the status of any sealed row above. The status words are 只解析, 可执行,
+库已对齐, and 未支持. A 库已对齐 row names files whose halt values match pinned
+LuaJIT `96f7b297326e9fd454b7186c6858b2773f94a0dc` with
+`LUAJIT_ENABLE_LUA52COMPAT`, run with `-E -joff`. It is not a general library
+claim, and it does not add GC, control flow, or `pcall`. The pins run through
+`pd-vm-compat-run` in
+[compiler_lua52_stdlib_tests.rs](../tests/compiler/compiler_lua52_stdlib_tests.rs).
+
+| Capability | Status | Admitted behavior and limit |
+| --- | --- | --- |
+| `rawlen` | 库已对齐 | [rawlen-string.lua](../tests/fixtures/luajit/lua52-stdlib/rawlen-string.lua) halts at `2`. [rawlen-table.lua](../tests/fixtures/luajit/lua52-stdlib/rawlen-table.lua) halts at `3`. [rawlen-ignores-len.lua](../tests/fixtures/luajit/lua52-stdlib/rawlen-ignores-len.lua) keeps the raw sequence length `2` on the same receiver whose `#` is `37`. A number, boolean, or nil operand stays a plan refusal, not the Lua runtime error. |
+| Table `__len` | 库已对齐 | [after-collect.lua](../tests/fixtures/luajit/strict-table-length/after-collect.lua) halts at `37`, matching the locked LuaJIT hook result. This is the existing certified post-collection numeric hook, not general `__len` dispatch. |
+| `__pairs` | 库已对齐 | [pairs-custom.lua](../tests/fixtures/luajit/pairs-custom.lua) halts at `13`. [pairs-empty-meta.lua](../tests/fixtures/luajit/pairs-empty-meta.lua) sums the live numeric values to `32` and does not invoke a missing hook. Not a general iterator triple. |
+| `__ipairs` | 库已对齐 | [ipairs-custom.lua](../tests/fixtures/luajit/ipairs-custom.lua) halts at `13`. [ipairs-empty-meta.lua](../tests/fixtures/luajit/ipairs-empty-meta.lua) stops at the first hole and halts at `2`. Not a general iterator triple. |
+| `table.pack` | 库已对齐 | [pack-n.lua](../tests/fixtures/luajit/lua52-stdlib/pack-n.lua) records arity `3` in `n` and keeps the hole. [strict-pack-text.lua](../tests/fixtures/luajit/strict-pack-text.lua) halts at `6`. A local operand stays refused. |
+| `table.unpack` | 库已对齐 | [unpack-bounds.lua](../tests/fixtures/luajit/lua52-stdlib/unpack-bounds.lua) selects the explicit start and halts at `20`, not `10`. [strict-unpack-text.lua](../tests/fixtures/luajit/strict-unpack-text.lua) returns the packed `a\0b` slot. |
+| Runtime `require` cache and module return value | 库已对齐 | `--strict-module pd_fixed_bundle_fixture` with [module.lua](../tests/fixtures/luajit/strict-fixed-module/module.lua) and [write-first-read-second.lua](../tests/fixtures/luajit/strict-fixed-module/write-first-read-second.lua) halts at `73`. The second request sees the write, so the cached value is the table the module returned, not a second load. The locked LuaJIT observation on that module text is `73` and the same table. |
+| Ordinary `require` and `package.*` | 未支持 | [ordinary-require.lua](../tests/fixtures/luajit/lua52-stdlib/ordinary-require.lua) is refused with `ImportRefused`. The ordinary `.lua` entry does not search `package.path` or publish a runtime loader. |
+| Same names outside the pinned files | 只解析 | The calls parse as ordinary calls or field access. The planner refuses the chunk. No result is forged. |
+| `coroutine.*` | 未支持 | No `yield`, `resume`, suspension, or coroutine-frame GC roots. [coroutine-yield.lua](../tests/fixtures/luajit/lua52-stdlib/coroutine-yield.lua) parses as an ordinary call and is refused with `UnsupportedCall`. It is not implemented. |

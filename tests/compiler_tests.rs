@@ -256,3 +256,6 @@ mod lua_import_analysis_spike;
 
 #[path = "lua_plan_ir_spike/mod.rs"]
 mod lua_plan_ir_spike;
+
+#[path = "compiler/compiler_lua52_stdlib_tests.rs"]
+mod compiler_lua52_stdlib_tests;
