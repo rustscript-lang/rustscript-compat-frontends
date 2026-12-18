@@ -136,6 +136,15 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TerminalLocalMulAssign(plan)) => {
             emitter.emit_terminal_local_mul_assign(plan)
         }
+        Some(CallablePlan::TerminalLocalSelfAddAssign(plan)) => {
+            emitter.emit_terminal_local_self_add_assign(plan)
+        }
+        Some(CallablePlan::TerminalLocalAddAssign(plan)) => {
+            emitter.emit_terminal_local_add_assign(plan)
+        }
+        Some(CallablePlan::TerminalTwoLocalAddAssign(plan)) => {
+            emitter.emit_terminal_two_local_add_assign(plan)
+        }
         Some(CallablePlan::ReturnLocalTimesLiteral(plan)) => {
             emitter.emit_return_local_times_literal(plan)
         }
@@ -3453,6 +3462,195 @@ impl<'a> Emitter<'a> {
             line: return_line,
         });
         let instructions = return_local_self_remainder_instructions(
+            &stmts,
+            allocated,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed self-addition, storing the result into the declared slot.
+    fn emit_terminal_local_self_add_assign(
+        mut self,
+        witness: &super::plan::terminal_local_self_add_assign::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let declared = {
+            let slot = self
+                .builder
+                .alloc_local_named("$selfadd.local")
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            slot
+        };
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [declaration_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal local self add assign must have a declaration, an assignment and a return",
+            ));
+        };
+        let stmts = [
+            bind(
+                declared,
+                Some(TypeSchema::Float),
+                Expr::Float(f64::from_bits(witness.initialiser)),
+                *declaration_line,
+            ),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: declared,
+                expr: Expr::Add(Box::new(Expr::Var(declared)), Box::new(Expr::Var(declared))),
+                line: *assign_line,
+            },
+            Stmt::Expr {
+                expr: Expr::Var(declared),
+                line: *return_line,
+            },
+        ];
+        let instructions = terminal_local_self_add_assign_instructions(
+            &stmts,
+            allocated,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit one local-plus-integer addition in source order, storing back to
+    /// the local slot and making the terminal result read that slot.
+    fn emit_terminal_local_add_assign(
+        mut self,
+        witness: &super::plan::terminal_local_add_assign::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let declared = {
+            let slot = self
+                .builder
+                .alloc_local_named("$add.local")
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            slot
+        };
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [declaration_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal local add assign must have a declaration, an assignment and a return",
+            ));
+        };
+        let stmts = [
+            bind(
+                declared,
+                Some(TypeSchema::Float),
+                Expr::Float(f64::from_bits(witness.initialiser)),
+                *declaration_line,
+            ),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: declared,
+                expr: Expr::Add(
+                    Box::new(Expr::Var(declared)),
+                    Box::new(Expr::Float(f64::from_bits(witness.literal))),
+                ),
+                line: *assign_line,
+            },
+            Stmt::Expr {
+                expr: Expr::Var(declared),
+                line: *return_line,
+            },
+        ];
+        let instructions =
+            terminal_local_add_assign_instructions(&stmts, allocated, witness, self.plan.budget())?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the ordered sum of two locals, storing back into the left slot.
+    fn emit_terminal_two_local_add_assign(
+        mut self,
+        witness: &super::plan::terminal_two_local_add_assign::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        if witness.initialisers.len() != 2 {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal two local add assign must combine two distinct declared slots",
+            ));
+        }
+        let mut allocated = 0u32;
+        let mut slot = |name: &str| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let left = slot("$twoadd.left")?;
+        let right = slot("$twoadd.right")?;
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [left_line, right_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal two local add assign must have two declarations, an assignment and a return",
+            ));
+        };
+        let left_bits =
+            witness
+                .initialisers
+                .first()
+                .copied()
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "terminal two local add assign has no left literal",
+                ))?;
+        let right_bits =
+            witness
+                .initialisers
+                .get(1)
+                .copied()
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "terminal two local add assign has no right literal",
+                ))?;
+        let float = Some(TypeSchema::Float);
+        let stmts = [
+            bind(
+                left,
+                float.clone(),
+                Expr::Float(f64::from_bits(left_bits)),
+                *left_line,
+            ),
+            bind(
+                right,
+                float,
+                Expr::Float(f64::from_bits(right_bits)),
+                *right_line,
+            ),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: left,
+                expr: Expr::Add(Box::new(Expr::Var(left)), Box::new(Expr::Var(right))),
+                line: *assign_line,
+            },
+            Stmt::Expr {
+                expr: Expr::Var(left),
+                line: *return_line,
+            },
+        ];
+        let instructions = terminal_two_local_add_assign_instructions(
             &stmts,
             allocated,
             witness,
@@ -12499,6 +12697,267 @@ fn terminal_two_local_div_assign_instructions(
         });
     }
     Ok(statements)
+}
+
+/// Verify the self-add stored back into its declared slot and the terminal
+/// read. Both operand nodes stay separate so lowering emits two slot loads.
+fn terminal_local_self_add_assign_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::terminal_local_self_add_assign::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    if stmts.len() != 3 {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self add assign must be one declaration let, one store and one scalar read",
+        ));
+    }
+    let [declaration, sum, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self add assign must be one declaration let, one store and one scalar read",
+        ));
+    };
+    let Stmt::Let {
+        index: declared_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Float(initialiser),
+        ..
+    } = declaration
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self add assign initialiser must be a float let",
+        ));
+    };
+    if initialiser.to_bits() != witness.initialiser {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self add assign initialiser does not match the pinned literal",
+        ));
+    }
+    let Stmt::Assign {
+        kind: AssignmentKind::Set,
+        index: stored_slot,
+        expr: Expr::Add(left, right),
+        ..
+    } = sum
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self add assign must add two loads of the declared slot",
+        ));
+    };
+    if !matches!(left.as_ref(), Expr::Var(slot) if slot == declared_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self add assign must load the declared slot on the left",
+        ));
+    }
+    if !matches!(right.as_ref(), Expr::Var(slot) if slot == declared_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self add assign must load the declared slot on the right",
+        ));
+    }
+    if stored_slot != declared_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self add assign must store the sum back into the declared slot",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self add assign must read the declared slot",
+        ));
+    };
+    if returned_index != declared_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self add assign return must be the declared slot",
+        ));
+    }
+    statement_budget(
+        u32::try_from(stmts.len()).unwrap_or(u32::MAX),
+        locals,
+        budget,
+    )
+}
+
+/// Verify that the local is the left operand and the pinned integer is the
+/// right operand, followed by a store and terminal read of the same slot.
+fn terminal_local_add_assign_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::terminal_local_add_assign::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    if stmts.len() != 3 {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local add assign must be one declaration let, one store and one scalar read",
+        ));
+    }
+    let [declaration, sum, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local add assign must be one declaration let, one store and one scalar read",
+        ));
+    };
+    let Stmt::Let {
+        index: declared_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Float(initialiser),
+        ..
+    } = declaration
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local add assign initialiser must be a float let",
+        ));
+    };
+    if initialiser.to_bits() != witness.initialiser {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local add assign initialiser does not match the pinned literal",
+        ));
+    }
+    let Stmt::Assign {
+        kind: AssignmentKind::Set,
+        index: stored_slot,
+        expr: Expr::Add(left, right),
+        ..
+    } = sum
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local add assign must add the declared slot and the integer",
+        ));
+    };
+    if !matches!(left.as_ref(), Expr::Var(slot) if slot == declared_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local add assign must load the declared slot first",
+        ));
+    }
+    if !matches!(right.as_ref(), Expr::Float(value) if value.to_bits() == witness.literal) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local add assign must load the pinned right-hand integer",
+        ));
+    }
+    if stored_slot != declared_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local add assign must store the sum back into the declared slot",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local add assign must read the declared slot",
+        ));
+    };
+    if returned_index != declared_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local add assign return must be the declared slot",
+        ));
+    }
+    statement_budget(
+        u32::try_from(stmts.len()).unwrap_or(u32::MAX),
+        locals,
+        budget,
+    )
+}
+
+/// Verify left-to-right loads of the two declaration slots, storage to the
+/// first slot and the terminal read of that same slot.
+fn terminal_two_local_add_assign_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::terminal_two_local_add_assign::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    if witness.initialisers.len() != 2 || stmts.len() != 4 {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local add assign must be two declaration lets, one store and one scalar read",
+        ));
+    }
+    let [left_let, right_let, sum, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local add assign must be two declaration lets, one store and one scalar read",
+        ));
+    };
+    let Stmt::Let {
+        index: left_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Float(left_value),
+        ..
+    } = left_let
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local add assign left operand must be a float let",
+        ));
+    };
+    let Stmt::Let {
+        index: right_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Float(right_value),
+        ..
+    } = right_let
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local add assign right operand must be a float let",
+        ));
+    };
+    if left_value.to_bits() != witness.initialisers[0]
+        || right_value.to_bits() != witness.initialisers[1]
+    {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local add assign initialisers do not match the pinned literals",
+        ));
+    }
+    if left_slot == right_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local add assign declarations must use distinct slots",
+        ));
+    }
+    let Stmt::Assign {
+        kind: AssignmentKind::Set,
+        index: stored_slot,
+        expr: Expr::Add(left, right),
+        ..
+    } = sum
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local add assign must add the left slot to the right slot",
+        ));
+    };
+    if !matches!(left.as_ref(), Expr::Var(slot) if slot == left_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local add assign must load the left slot first",
+        ));
+    }
+    if !matches!(right.as_ref(), Expr::Var(slot) if slot == right_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local add assign must load the right slot second",
+        ));
+    }
+    if stored_slot != left_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local add assign must store the sum back into the left slot",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local add assign must read the left slot",
+        ));
+    };
+    if returned_index != left_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local add assign return must be the left slot",
+        ));
+    }
+    statement_budget(
+        u32::try_from(stmts.len()).unwrap_or(u32::MAX),
+        locals,
+        budget,
+    )
 }
 
 /// Count the declaration lets, the multiplication stored back into the left

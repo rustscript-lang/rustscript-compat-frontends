@@ -89,6 +89,8 @@ pub(super) mod table_field_callable;
 pub(super) mod table_iteration;
 #[path = "plan/table_length.rs"]
 pub(super) mod table_length;
+#[path = "plan/terminal_add_assign_common.rs"]
+mod terminal_add_assign_common;
 #[path = "plan/terminal_branch.rs"]
 pub(super) mod terminal_branch;
 #[path = "plan/terminal_eq_name_then.rs"]
@@ -103,6 +105,8 @@ pub(super) mod terminal_le_literal;
 pub(super) mod terminal_le_name_then;
 #[path = "plan/terminal_less_than.rs"]
 pub(super) mod terminal_less_than;
+#[path = "plan/terminal_local_add_assign.rs"]
+pub(super) mod terminal_local_add_assign;
 #[path = "plan/terminal_local_arms.rs"]
 pub(super) mod terminal_local_arms;
 #[path = "plan/terminal_local_concat_assign.rs"]
@@ -119,6 +123,8 @@ pub(super) mod terminal_local_mul_assign;
 pub(super) mod terminal_local_neg_assign;
 #[path = "plan/terminal_local_paren_assign.rs"]
 pub(super) mod terminal_local_paren_assign;
+#[path = "plan/terminal_local_self_add_assign.rs"]
+pub(super) mod terminal_local_self_add_assign;
 #[path = "plan/terminal_local_self_concat_assign.rs"]
 pub(super) mod terminal_local_self_concat_assign;
 #[path = "plan/terminal_local_self_div_assign.rs"]
@@ -135,6 +141,8 @@ pub(super) mod terminal_ne_name_then;
 pub(super) mod terminal_not_equal;
 #[path = "plan/terminal_not_equal_literal.rs"]
 pub(super) mod terminal_not_equal_literal;
+#[path = "plan/terminal_two_local_add_assign.rs"]
+pub(super) mod terminal_two_local_add_assign;
 #[path = "plan/terminal_two_local_cmp_assign.rs"]
 pub(super) mod terminal_two_local_cmp_assign;
 #[path = "plan/terminal_two_local_concat_assign.rs"]
@@ -2656,6 +2664,9 @@ pub(super) enum CallablePlan {
     ReturnTwoLocalSum(Box<return_two_local_sum::Witness>),
     ReturnLocalMinusLiteral(Box<return_local_minus_literal::Witness>),
     TerminalLocalMulAssign(Box<terminal_local_mul_assign::Witness>),
+    TerminalLocalSelfAddAssign(Box<terminal_local_self_add_assign::Witness>),
+    TerminalLocalAddAssign(Box<terminal_local_add_assign::Witness>),
+    TerminalTwoLocalAddAssign(Box<terminal_two_local_add_assign::Witness>),
     ReturnLocalTimesLiteral(Box<return_local_times_literal::Witness>),
     ReturnLocalDivLiteral(Box<return_local_div_literal::Witness>),
     ReturnLocalModLiteral(Box<return_local_mod_literal::Witness>),
@@ -4507,6 +4518,23 @@ pub(super) fn seal_source(
     // and keeps the original refusal.
     if let Some(witness) = terminal_two_local_concat_assign::derive(&unit) {
         return terminal_two_local_concat_assign::seal(&unit, catalog, profile, witness);
+    }
+    // These three terminal addition-assignment witnesses are ordered and
+    // bounded independently: one local added to itself, one local plus a
+    // right-hand integer, and the first of two locals plus the second. The
+    // return-sum seals above require a return expression without an assignment;
+    // the multiplication-assignment seals above require `*`. Each witness
+    // rechecks its exact resolver roles, statement shape and budget. Keep these
+    // derives adjacent before the ordinary planner so their near-misses retain
+    // the ordinary refusal path.
+    if let Some(witness) = terminal_local_self_add_assign::derive(&unit) {
+        return terminal_local_self_add_assign::seal(&unit, catalog, profile, witness);
+    }
+    if let Some(witness) = terminal_local_add_assign::derive(&unit) {
+        return terminal_local_add_assign::seal(&unit, catalog, profile, witness);
+    }
+    if let Some(witness) = terminal_two_local_add_assign::derive(&unit) {
+        return terminal_two_local_add_assign::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -6979,6 +7007,9 @@ impl<'a, 'u> Planner<'a, 'u> {
         } else if let Some(read) = self.plan_number_read(rhs)? {
             read
         } else {
+            if let Some(shape) = self.number_add_assignment_refusal(rhs, binding) {
+                return Err(self.unsupported_expr(rhs.span(), shape));
+            }
             if let Some(shape) = self.set_local_value_refusal(rhs) {
                 return Err(self.unsupported_expr(rhs.span(), shape));
             }
@@ -6994,6 +7025,51 @@ impl<'a, 'u> Planner<'a, 'u> {
             },
             value,
         })
+    }
+
+    /// Refuse an addition assignment that places its destination only on the
+    /// right. The sealed forms preserve source order and require the target on
+    /// the left; this keeps reversed locals and literal-on-left additions on
+    /// the ordinary plan-refusal path.
+    fn number_add_assignment_refusal(
+        &self,
+        rhs: &ast::Expr,
+        target: BindingId,
+    ) -> Option<&'static str> {
+        let ast::Expr::BinaryChain { base, steps, .. } = rhs else {
+            return None;
+        };
+        let [
+            ast::BinStep {
+                op: ast::BinOp::Add,
+                expr: right,
+            },
+        ] = steps.as_slice()
+        else {
+            return None;
+        };
+        let ast::Expr::Name {
+            span: right_span, ..
+        } = right
+        else {
+            return None;
+        };
+        let right_is_target = self
+            .unit
+            .use_at(*right_span)
+            .is_some_and(|site| site.binding == Some(target) && site.function_id == 0);
+        let left_is_target = if let ast::Expr::Name {
+            span: left_span, ..
+        } = base.as_ref()
+        {
+            self.unit
+                .use_at(*left_span)
+                .is_some_and(|site| site.binding == Some(target) && site.function_id == 0)
+        } else {
+            false
+        };
+        (right_is_target && !left_is_target)
+            .then_some("number addition assignment has its target only on the right")
     }
 
     /// Why `rhs` cannot be stored into a number local, naming the class the
@@ -13589,6 +13665,15 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalLocalMulAssign(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalLocalSelfAddAssign(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalLocalAddAssign(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalTwoLocalAddAssign(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnLocalTimesLiteral(plan)) => {
