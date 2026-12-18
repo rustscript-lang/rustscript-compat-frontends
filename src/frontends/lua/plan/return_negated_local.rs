@@ -23,7 +23,8 @@
 //!
 //! A bare `return name` is an `Expr::Name`, so it stays the ordinary bare-name
 //! return. `return (name)` is a `Paren` of a name, so it stays the
-//! parenthesised return. `return -1` is a unary minus of a literal, so it
+//! parenthesised return. `return -(name)` is a unary minus of a `Paren`, so it
+//! stays the negated-parenthesised seal. `return -1` is a unary minus of a literal, so it
 //! stays the ordinary literal refusal. A parenthesised sum, difference or
 //! product is a `Paren` of a chain. The self-sum, self-diff and self-product
 //! seals require an unparenthesised chain. An assignment belongs to an assign
