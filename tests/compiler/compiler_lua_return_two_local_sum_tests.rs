@@ -27,7 +27,7 @@
 //!
 //! The other five refusals are the listed shapes: `a + a`, `a + b + a`, a
 //! const local, a float initialiser and a non-numeric local. Spans are derived
-//! from the fixture bytes.
+//! from each source's own bytes.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

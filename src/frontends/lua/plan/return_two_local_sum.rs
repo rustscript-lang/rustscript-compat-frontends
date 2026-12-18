@@ -9,7 +9,8 @@
 //! One declaration cannot supply two distinct locals, so the two declarations
 //! are exactly the two operands. A same-local sum, a literal operand, a
 //! subtraction, a product, a const, a float, a string, a bare name and a
-//! longer chain are not this shape. A sum of a local and a literal belongs to
+//! longer chain are not this shape. A sum of a local and a literal with at
+//! most one other local belongs to
 //! the return-add seal. A difference of two locals belongs to the return-sub
 //! seal. A product or quotient belongs to the return-product seal. Every
 //! terminal seal requires an `if`. None of those checks can own this chunk,

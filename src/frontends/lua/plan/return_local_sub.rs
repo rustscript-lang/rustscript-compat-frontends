@@ -6,8 +6,8 @@
 //! each initialised from a canonical decimal integer literal. Nothing else is
 //! present, and nothing else uses either local.
 //!
-//! One declaration cannot supply two distinct locals, so "at most two
-//! declarations" is exactly two here. A same-local subtraction, a literal
+//! One declaration cannot supply two distinct locals, so the two declarations
+//! are exactly the two operands. A same-local subtraction, a literal
 //! operand, a const, a string, a global and a longer chain are not this
 //! shape. They fall through and keep the ordinary planner's refusal. A sum
 //! of two distinct numeric locals belongs to the two-local-sum seal.

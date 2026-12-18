@@ -141,6 +141,9 @@ mod compiler_lua_return_local_product_tests;
 #[path = "compiler/compiler_lua_return_two_local_sum_tests.rs"]
 mod compiler_lua_return_two_local_sum_tests;
 
+#[path = "compiler/compiler_lua_return_local_minus_literal_tests.rs"]
+mod compiler_lua_return_local_minus_literal_tests;
+
 #[path = "compiler/compiler_lua_numeric_for_step_tests.rs"]
 mod compiler_lua_numeric_for_step_tests;
 

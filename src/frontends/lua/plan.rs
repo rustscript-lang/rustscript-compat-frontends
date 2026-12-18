@@ -47,6 +47,8 @@ pub(super) mod recursive_accumulator;
 pub(super) mod recursive_sum;
 #[path = "plan/return_local_add.rs"]
 pub(super) mod return_local_add;
+#[path = "plan/return_local_minus_literal.rs"]
+pub(super) mod return_local_minus_literal;
 #[path = "plan/return_local_product.rs"]
 pub(super) mod return_local_product;
 #[path = "plan/return_local_sub.rs"]
@@ -2596,6 +2598,7 @@ pub(super) enum CallablePlan {
     ReturnLocalSub(Box<return_local_sub::Witness>),
     ReturnLocalProduct(Box<return_local_product::Witness>),
     ReturnTwoLocalSum(Box<return_two_local_sum::Witness>),
+    ReturnLocalMinusLiteral(Box<return_local_minus_literal::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -3664,6 +3667,26 @@ pub(super) fn seal_source(
     // earlier seal owns still reaches that seal unchanged.
     if let Some(witness) = return_two_local_sum::derive(&unit) {
         return return_two_local_sum::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `return name - literal` or `return literal - name` is refused
+    // by the ordinary planner as "non-call return value" over the whole
+    // subtraction. The exact chunk is that return plus exactly one one-name
+    // numeric local declared from a canonical decimal integer. It has no
+    // function, call, table, if, do or assignment, so every seal above
+    // declines it. The return-add seal requires `+`. The return-sub seal
+    // requires `-` of two names and two declarations. The return-product seal
+    // requires `*` or `/` of two names. The two-local-sum seal requires `+`
+    // of two names. Every terminal seal requires an `if`. This check requires
+    // one `-` of that one name and one canonical integer, and no other
+    // statement, so it cannot own any of those chunks, and none of them can
+    // own this one. A statement after an `if` is not this shape, so the
+    // empty-then trailing-return pins stay with the ordinary planner.
+    // Dispatch it here, after those terminal and return seals and before the
+    // ordinary planner. A near-miss falls through and keeps the original
+    // refusal. This check is exact, so every source an earlier seal owns
+    // still reaches that seal unchanged.
+    if let Some(witness) = return_local_minus_literal::derive(&unit) {
+        return return_local_minus_literal::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -12740,6 +12763,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnTwoLocalSum(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnLocalMinusLiteral(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {

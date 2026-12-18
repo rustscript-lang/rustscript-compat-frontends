@@ -235,9 +235,11 @@ fn refuse_expr(source: &str, needle: &str, shape: &str) {
     assert_plan_refusal(source, start, end, "UnsupportedExpression", shape);
 }
 
+/// `local x = 5; return x - 1` belongs to the local-minus-literal seal.
+/// A subtraction after a second numeric local is not that seal and not this one.
 #[test]
-fn subtraction_in_the_return_keeps_the_non_call_refusal() {
-    let source = "local x = 5\nreturn x - 1\n";
+fn subtraction_after_a_second_local_keeps_the_non_call_refusal() {
+    let source = "local x = 5\nlocal y = 2\nreturn x - 1\n";
     refuse_expr(source, "x - 1", "non-call return value");
 }
 
