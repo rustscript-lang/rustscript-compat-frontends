@@ -159,6 +159,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TerminalLocalSelfMulAssign(plan)) => {
             emitter.emit_terminal_local_self_mul_assign(plan)
         }
+        Some(CallablePlan::ReturnParenthesisedSelf(plan)) => {
+            emitter.emit_return_parenthesised_self(plan)
+        }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
@@ -3471,6 +3474,67 @@ impl<'a> Emitter<'a> {
             witness,
             self.plan.budget(),
         )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed return of one parenthesised numeric local.
+    ///
+    /// One slot holds the declared literal. A further slot, the return slot,
+    /// holds one load of that slot. `Expr::MoveVar` lowers to `Ldloc` plus a
+    /// `DetachLocal` call, so it is not a move of a number; the copy is
+    /// `Expr::Var`. The parentheses are not a call, and the loaded value is
+    /// not folded into the initialiser. The chunk result loads the return
+    /// slot, which is not the local slot. The instruction count is the number
+    /// of statements built here, and the local count is the slots allocated
+    /// here. Both are checked against the pinned budget before `finish` checks
+    /// them again.
+    fn emit_return_parenthesised_self(
+        mut self,
+        witness: &super::plan::return_parenthesised_self::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let mut slot = |name: &str| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let declared = slot("$paren.local")?;
+        let result = slot("$paren.return")?;
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let float = Some(TypeSchema::Float);
+        let declaration_line = lines
+            .first()
+            .copied()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "return parenthesised self is missing the declaration line",
+            ))?;
+        let return_line = lines.last().copied().ok_or(EmitError::TargetShapeMismatch(
+            "return parenthesised self is missing the return line",
+        ))?;
+        let stmts = [
+            bind(
+                declared,
+                float.clone(),
+                Expr::Float(f64::from_bits(witness.initialiser)),
+                declaration_line,
+            ),
+            bind(result, float, Expr::Var(declared), return_line),
+            Stmt::Expr {
+                expr: Expr::Var(result),
+                line: return_line,
+            },
+        ];
+        let instructions =
+            return_parenthesised_self_instructions(&stmts, allocated, witness, self.plan.budget())?;
         self.instructions = instructions;
         self.stmts.extend(stmts);
         self.finish()
@@ -11966,6 +12030,96 @@ fn terminal_local_self_mul_assign_instructions(
     if returned_index != declared_slot {
         return Err(EmitError::TargetShapeMismatch(
             "terminal local self mul assign return must be the declared slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// Count the declaration let, the one load into a fresh return slot and the
+/// terminal read actually built, then require those figures to match the
+/// pinned budget. The copy must be one `Var` of the declared slot stored into
+/// a different slot. A folded literal, a call, or a return of the local slot
+/// is not this shape. `finish` repeats the instruction and local checks.
+fn return_parenthesised_self_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::return_parenthesised_self::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    if stmts.len() != 3 {
+        return Err(EmitError::TargetShapeMismatch(
+            "return parenthesised self must be one declaration let, one copy and one scalar read",
+        ));
+    }
+    let [declaration, copy, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return parenthesised self must be one declaration let, one copy and one scalar read",
+        ));
+    };
+    let Stmt::Let {
+        index: declared_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Float(initialiser),
+        ..
+    } = declaration
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return parenthesised self initialiser must be a float let",
+        ));
+    };
+    if initialiser.to_bits() != witness.initialiser {
+        return Err(EmitError::TargetShapeMismatch(
+            "return parenthesised self initialiser does not match the pinned literal",
+        ));
+    }
+    let Stmt::Let {
+        index: return_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Var(loaded),
+        ..
+    } = copy
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return parenthesised self must copy one load of the declared slot, not a call or a folded literal",
+        ));
+    };
+    if loaded != declared_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "return parenthesised self must load the declared slot once",
+        ));
+    }
+    if return_slot == declared_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "return parenthesised self must store the load into a fresh return slot",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return parenthesised self must read the return slot",
+        ));
+    };
+    if returned_index != return_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "return parenthesised self return must be the fresh slot, not the local slot",
         ));
     }
     let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);

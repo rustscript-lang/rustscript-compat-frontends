@@ -174,6 +174,9 @@ mod compiler_lua_return_local_self_remainder_tests;
 #[path = "compiler/compiler_lua_terminal_local_self_mul_assign_tests.rs"]
 mod compiler_lua_terminal_local_self_mul_assign_tests;
 
+#[path = "compiler/compiler_lua_return_parenthesised_self_tests.rs"]
+mod compiler_lua_return_parenthesised_self_tests;
+
 #[path = "compiler/compiler_lua_numeric_for_step_tests.rs"]
 mod compiler_lua_numeric_for_step_tests;
 
