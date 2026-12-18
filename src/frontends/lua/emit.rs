@@ -181,6 +181,15 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TerminalTwoLocalMulAssign(plan)) => {
             emitter.emit_terminal_two_local_mul_assign(plan)
         }
+        Some(CallablePlan::TerminalLocalSelfConcatAssign(plan)) => {
+            emitter.emit_terminal_local_self_concat_assign(plan)
+        }
+        Some(CallablePlan::TerminalLocalConcatAssign(plan)) => {
+            emitter.emit_terminal_local_concat_assign(plan)
+        }
+        Some(CallablePlan::TerminalTwoLocalConcatAssign(plan)) => {
+            emitter.emit_terminal_two_local_concat_assign(plan)
+        }
         Some(CallablePlan::ReturnParenthesisedSelf(plan)) => {
             emitter.emit_return_parenthesised_self(plan)
         }
@@ -4117,6 +4126,192 @@ impl<'a> Emitter<'a> {
             },
         ];
         let instructions = terminal_two_local_mul_assign_instructions(
+            &stmts,
+            allocated,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit one self-concatenation stored back into the declared string slot.
+    ///
+    /// Two `Var` nodes, not one shared load. The lowering emits one `Ldloc`
+    /// per node. The call is the only host call. The result is stored back
+    /// into the declared slot, and the last statement reads that slot. Neither
+    /// is folded into the initialiser.
+    fn emit_terminal_local_self_concat_assign(
+        mut self,
+        witness: &super::plan::terminal_local_self_concat_assign::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let slot = self
+            .builder
+            .alloc_local_named("$selfconcat.slot")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        allocated = allocated.saturating_add(1);
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [declare_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal self concat assign must have a declaration, an assignment and a return",
+            ));
+        };
+        let concat = self.call(0)?;
+        let stmts = [
+            bind(
+                slot,
+                Some(TypeSchema::String),
+                Expr::String(witness.text.clone()),
+                *declare_line,
+            ),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: slot,
+                expr: self.call_expr(concat, vec![Expr::Var(slot), Expr::Var(slot)], None)?,
+                line: *assign_line,
+            },
+            Stmt::Expr {
+                expr: Expr::Var(slot),
+                line: *return_line,
+            },
+        ];
+        let instructions = terminal_local_self_concat_assign_instructions(
+            &stmts,
+            allocated,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit one concatenation of the declared slot and a literal, stored back
+    /// into that slot. The literal is the right operand, not a folded result.
+    fn emit_terminal_local_concat_assign(
+        mut self,
+        witness: &super::plan::terminal_local_concat_assign::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let slot = self
+            .builder
+            .alloc_local_named("$litconcat.slot")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        allocated = allocated.saturating_add(1);
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [declare_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal literal concat assign must have a declaration, an assignment and a return",
+            ));
+        };
+        let concat = self.call(0)?;
+        let stmts = [
+            bind(
+                slot,
+                Some(TypeSchema::String),
+                Expr::String(witness.left.clone()),
+                *declare_line,
+            ),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: slot,
+                expr: self.call_expr(
+                    concat,
+                    vec![Expr::Var(slot), Expr::String(witness.right.clone())],
+                    None,
+                )?,
+                line: *assign_line,
+            },
+            Stmt::Expr {
+                expr: Expr::Var(slot),
+                line: *return_line,
+            },
+        ];
+        let instructions = terminal_local_concat_assign_instructions(
+            &stmts,
+            allocated,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit one concatenation of the left slot and the right slot, stored back
+    /// into the left slot. The loads stay in source order. The result is not
+    /// folded, and the last statement reads the left slot.
+    fn emit_terminal_two_local_concat_assign(
+        mut self,
+        witness: &super::plan::terminal_two_local_concat_assign::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        if witness.texts.len() != 2 {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal two local concat assign must combine two distinct declared slots",
+            ));
+        }
+        let mut allocated = 0u32;
+        let mut slot = |name: &str| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let left = slot("$twoconcat.left")?;
+        let right = slot("$twoconcat.right")?;
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [left_line, right_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal two local concat assign must have two declarations, an assignment and a return",
+            ));
+        };
+        let left_text = witness
+            .texts
+            .first()
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "terminal two local concat assign has no left literal",
+            ))?;
+        let right_text = witness
+            .texts
+            .get(1)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "terminal two local concat assign has no right literal",
+            ))?;
+        let concat = self.call(0)?;
+        let string = Some(TypeSchema::String);
+        let stmts = [
+            bind(left, string.clone(), Expr::String(left_text), *left_line),
+            bind(right, string, Expr::String(right_text), *right_line),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: left,
+                expr: self.call_expr(concat, vec![Expr::Var(left), Expr::Var(right)], None)?,
+                line: *assign_line,
+            },
+            Stmt::Expr {
+                expr: Expr::Var(left),
+                line: *return_line,
+            },
+        ];
+        let instructions = terminal_two_local_concat_assign_instructions(
             &stmts,
             allocated,
             witness,
@@ -12050,6 +12245,292 @@ fn terminal_two_local_mul_assign_instructions(
         });
     }
     Ok(statements)
+}
+
+fn concat_store(expr: &Expr) -> Result<&[Expr], EmitError> {
+    let Expr::Call(_, generics, args, Some(resolution), None) = expr else {
+        return Err(EmitError::TargetShapeMismatch(
+            "string concat assign must be one concat_strings call, not a folded literal",
+        ));
+    };
+    if !generics.is_empty()
+        || resolution.name != super::host_owner::CONCAT_STRINGS
+        || args.len() != 2
+    {
+        return Err(EmitError::TargetShapeMismatch(
+            "string concat assign must call concat_strings with two operands",
+        ));
+    }
+    Ok(args)
+}
+
+fn statement_budget(
+    statements: u32,
+    locals: u32,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// The self-concatenation loads the declared slot twice, stores the call back
+/// into that slot, and the last statement reads it. A folded result is not
+/// this shape.
+fn terminal_local_self_concat_assign_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::terminal_local_self_concat_assign::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let [declared, stored, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal self concat assign must be one let, one store and one read",
+        ));
+    };
+    let Stmt::Let {
+        index: slot,
+        declared_schema: Some(TypeSchema::String),
+        expr: Expr::String(text),
+        ..
+    } = declared
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal self concat assign must declare a string slot",
+        ));
+    };
+    if text != &witness.text {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal self concat assign initialiser does not match the pinned literal",
+        ));
+    }
+    let Stmt::Assign {
+        kind: AssignmentKind::Set,
+        index: stored_slot,
+        expr,
+        ..
+    } = stored
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal self concat assign must store the concatenation back",
+        ));
+    };
+    let args = concat_store(expr)?;
+    if !matches!(&args[0], Expr::Var(loaded) if loaded == slot)
+        || !matches!(&args[1], Expr::Var(loaded) if loaded == slot)
+    {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal self concat assign must load the declared slot twice, not a folded result",
+        ));
+    }
+    if stored_slot != slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal self concat assign must store the result back into the declared slot",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal self concat assign must read the declared slot",
+        ));
+    };
+    if returned_index != slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal self concat assign return must be the declared slot",
+        ));
+    }
+    statement_budget(
+        u32::try_from(stmts.len()).unwrap_or(u32::MAX),
+        locals,
+        budget,
+    )
+}
+
+/// The literal concatenation loads the declared slot, then the right literal,
+/// stores the call back, and the last statement reads the slot.
+fn terminal_local_concat_assign_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::terminal_local_concat_assign::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let [declared, stored, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal literal concat assign must be one let, one store and one read",
+        ));
+    };
+    let Stmt::Let {
+        index: slot,
+        declared_schema: Some(TypeSchema::String),
+        expr: Expr::String(text),
+        ..
+    } = declared
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal literal concat assign must declare a string slot",
+        ));
+    };
+    if text != &witness.left {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal literal concat assign initialiser does not match the pinned literal",
+        ));
+    }
+    let Stmt::Assign {
+        kind: AssignmentKind::Set,
+        index: stored_slot,
+        expr,
+        ..
+    } = stored
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal literal concat assign must store the concatenation back",
+        ));
+    };
+    let args = concat_store(expr)?;
+    if !matches!(&args[0], Expr::Var(loaded) if loaded == slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal literal concat assign must load the declared slot first, not a folded result",
+        ));
+    }
+    if !matches!(&args[1], Expr::String(literal) if literal == &witness.right) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal literal concat assign must load the right literal second, not a folded result",
+        ));
+    }
+    if stored_slot != slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal literal concat assign must store the result back into the declared slot",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal literal concat assign must read the declared slot",
+        ));
+    };
+    if returned_index != slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal literal concat assign return must be the declared slot",
+        ));
+    }
+    statement_budget(
+        u32::try_from(stmts.len()).unwrap_or(u32::MAX),
+        locals,
+        budget,
+    )
+}
+
+/// The two-local concatenation loads the left slot then the right slot, stores
+/// the call back into the left slot, and the last statement reads that slot.
+fn terminal_two_local_concat_assign_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::terminal_two_local_concat_assign::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let [left_let, right_let, stored, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local concat assign must be two lets, one store and one read",
+        ));
+    };
+    let Stmt::Let {
+        index: left_slot,
+        declared_schema: Some(TypeSchema::String),
+        expr: Expr::String(left_text),
+        ..
+    } = left_let
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local concat assign left operand must be a string let",
+        ));
+    };
+    let Stmt::Let {
+        index: right_slot,
+        declared_schema: Some(TypeSchema::String),
+        expr: Expr::String(right_text),
+        ..
+    } = right_let
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local concat assign right operand must be a string let",
+        ));
+    };
+    if [left_text.as_str(), right_text.as_str()]
+        != [witness.texts[0].as_str(), witness.texts[1].as_str()]
+    {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local concat assign initialiser does not match the pinned literal",
+        ));
+    }
+    if left_slot == right_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local concat assign declarations must use distinct slots",
+        ));
+    }
+    let Stmt::Assign {
+        kind: AssignmentKind::Set,
+        index: stored_slot,
+        expr,
+        ..
+    } = stored
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local concat assign must store the concatenation back",
+        ));
+    };
+    let args = concat_store(expr)?;
+    if !matches!(&args[0], Expr::Var(slot) if slot == left_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local concat assign must load the left slot first, not a folded result",
+        ));
+    }
+    if !matches!(&args[1], Expr::Var(slot) if slot == right_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local concat assign must load the right slot second, not a folded result",
+        ));
+    }
+    if stored_slot != left_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local concat assign must store the result back into the left slot",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local concat assign must read the left slot",
+        ));
+    };
+    if returned_index != left_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local concat assign return must be the left slot",
+        ));
+    }
+    statement_budget(
+        u32::try_from(stmts.len()).unwrap_or(u32::MAX),
+        locals,
+        budget,
+    )
 }
 
 /// Count the declaration lets, the sum into the return slot and the scalar
