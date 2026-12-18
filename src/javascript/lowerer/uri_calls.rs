@@ -526,16 +526,14 @@ mod tests {
             occupied.contains(&351),
             "replaceAll must be registered at guest code 351"
         );
-        // The tail of the primitive code space: the private Function.prototype
-        // name getter (352), `Function.prototype.toString` (353), the private
-        // `Function.prototype.bind` method node (354), the gated
-        // `String.prototype.search` row (355), the gated
-        // `String.prototype.match` row (356) and the gated
-        // `Function.prototype.prototype` accessor pair (357/358). They never overlap a static,
-        // String, typed-array, error, Math, numeric-global or URI code.
+        // Reserved tail follows the public helper implementations: function.name
+        // getter 352, Function.prototype.toString 353, bind 354, String search/match
+        // 355/356, Function.prototype.prototype accessors 357/358, and global gc 366.
+        // These codes do not overlap static, String, typed-array, error, Math,
+        // numeric-global or URI codes.
         use super::super::super::prelude::intrinsics::{
             FUNCTION_BIND_METHOD_CODE, FUNCTION_NAME_GET_CODE, FUNCTION_PROTOTYPE_GET_CODE,
-            FUNCTION_PROTOTYPE_SET_CODE, FUNCTION_TO_STRING_CODE, STRING_MATCH_CODE,
+            FUNCTION_PROTOTYPE_SET_CODE, FUNCTION_TO_STRING_CODE, GC_CODE, STRING_MATCH_CODE,
             STRING_SEARCH_CODE,
         };
         for (code, expected, label) in [
@@ -546,6 +544,7 @@ mod tests {
             (STRING_MATCH_CODE, 356, "String.prototype.match"),
             (FUNCTION_PROTOTYPE_GET_CODE, 357, "Function.prototype.prototype getter"),
             (FUNCTION_PROTOTYPE_SET_CODE, 358, "Function.prototype.prototype setter"),
+            (GC_CODE, 366, "global gc function"),
         ] {
             assert_eq!(code, expected, "{label}");
             assert!(occupied.insert(code), "guest code collision {code}");

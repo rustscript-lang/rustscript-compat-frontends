@@ -799,6 +799,21 @@ pub(crate) fn append_dispatch(
         tail,
         line,
     )];
+    if let Some(gc_api) = intrinsic.gc_api {
+        tail = vec![branch(
+            eq(var(code), int(super::intrinsics::GC_CODE)),
+            vec![assign(
+                out,
+                value::result_ok(
+                    value::completion_return(call(gc_api, vec![var(carrier)])),
+                    source_span,
+                ),
+                line,
+            )],
+            tail,
+            line,
+        )];
+    }
     tail = vec![branch(
         eq(var(code), int(super::intrinsics::DATE_VALUE_OF_CODE)),
         vec![assign(

@@ -127,9 +127,15 @@ pub(crate) const REGEXP_LASTINDEX_SET_CODE: i64 = REGEXP_LASTINDEX_GET_CODE + 1;
 /// ceiling; it is reachable only through the function node the literal
 /// publishes, so a copied or foreign callee keeps the managed TypeError.
 pub(crate) const REGEXP_EXEC_CODE: i64 = REGEXP_LASTINDEX_SET_CODE + 1;
+/// Public global `gc` function. It follows the admitted RegExp intrinsic codes
+/// and stays in the private 256..511 call range.
+pub(crate) const GC_CODE: i64 = REGEXP_EXEC_CODE + 1;
+pub(crate) const GC_NAME: &str = "gc";
 const _: () = assert!(REGEXP_LASTINDEX_SET_CODE < 512);
 const _: () = assert!(REGEXP_EXEC_CODE < 512);
+const _: () = assert!(GC_CODE < 512);
 const _: () = assert!(REGEXP_EXEC_CODE > SOURCE_FUNCTION_CODE_LIMIT);
+const _: () = assert!(GC_CODE > SOURCE_FUNCTION_CODE_LIMIT);
 const _: () = assert!(ERROR_MESSAGE_GET_CODE > SOURCE_FUNCTION_CODE_LIMIT);
 /// The one admitted public `RegExp.prototype.test`-shaped adapter for the
 /// admitted `/a/` literal. Code 274 follows `Date.prototype.getTime` and, like
@@ -683,6 +689,9 @@ pub(crate) struct Intrinsics {
     /// Private combined `name` getter/`toString` adapter behind codes 352 and
     /// 353. Only a source that names either property pays it.
     pub function_name_api: Option<u16>,
+    /// Private collector adapter behind the `gc` call code. Only an unshadowed
+    /// initial read of the global name emits it.
+    pub gc_api: Option<u16>,
     pub uri_error: Option<u16>,
     /// Private reader for the realm's empty packed Array prototype.
     pub array_proto: u16,
@@ -1296,9 +1305,15 @@ pub(crate) fn function_name_empty_root(lower: &Lowerer<'_>) -> i64 {
     base_root_capacity(lower)
 }
 
+pub(crate) fn gc_root(lower: &Lowerer<'_>) -> i64 {
+    base_root_capacity(lower)
+        + i64::from(lower.function_name_used.get() || lower.function_to_string_used.get())
+}
+
 pub(crate) fn selected_root_capacity(lower: &Lowerer<'_>) -> i64 {
     base_root_capacity(lower)
         + i64::from(lower.function_name_used.get() || lower.function_to_string_used.get())
+        + i64::from(super::super::global_binding::gc_requested(&lower.globals))
 }
 
 /// Ordinary five-row method table rooted after every public realm root. The
@@ -1347,12 +1362,33 @@ fn string_constructor_installed(lower: &Lowerer<'_>) -> bool {
     lower.string_namespace_used.get() || lower.primitive_constructor_read.get()
 }
 
+pub(crate) fn gc_bootstrap_request_cells(lower: &Lowerer<'_>) -> u64 {
+    if !super::super::global_binding::gc_requested(&lower.globals) {
+        return 0;
+    }
+    let names = lower.function_name_used.get() || lower.function_to_string_used.get();
+    3 + layout::FUNCTION_CELLS as u64
+        + layout::ROW_CELLS as u64 * (1 + u64::from(names))
+        + if names {
+            6 + GC_NAME.encode_utf16().count() as u64
+        } else {
+            0
+        }
+}
+
+pub(crate) fn gc_bootstrap_nodes(lower: &Lowerer<'_>) -> u64 {
+    if !super::super::global_binding::gc_requested(&lower.globals) {
+        return 0;
+    }
+    1 + u64::from(lower.function_name_used.get() || lower.function_to_string_used.get())
+}
+
 pub(crate) fn bootstrap_request_cells(lower: &Lowerer<'_>) -> u64 {
     bootstrap_request_cells_with_function_api(
         lower,
         lower.function_name_used.get() || lower.function_to_string_used.get(),
         lower.function_to_string_used.get(),
-    )
+    ) + gc_bootstrap_request_cells(lower)
 }
 
 pub(crate) fn bootstrap_request_cells_with_function_api(
@@ -1860,6 +1896,11 @@ pub(crate) fn append(
         } else {
             function_roots
         };
+        let function_roots = if super::super::global_binding::gc_requested(&e.lower.globals) {
+            or(function_roots, eq(var(entry), int(gc_root(e.lower))))
+        } else {
+            function_roots
+        };
         let function_roots = if range_error_realm_used(e.lower) {
             or(
                 function_roots,
@@ -1896,6 +1937,11 @@ pub(crate) fn append(
         }
         let array_entry = int(array_prototype_root(e.lower));
         let name_empty_entry = int(function_name_empty_root(e.lower));
+        let name_empty_root = if function_names {
+            eq(var(entry), name_empty_entry.clone())
+        } else {
+            E::Bool(false)
+        };
         let mut body = vec![
             assign(frame, e.decoded(int(layout::HDR_INTRINSIC_FRAME)), line),
             assign(end, e.decoded(int(layout::HDR_HEAP_END)), line),
@@ -1939,7 +1985,7 @@ pub(crate) fn append(
                 line,
             ),
             branch(
-                eq(var(entry), name_empty_entry.clone()),
+                name_empty_root.clone(),
                 vec![assert_stmt(
                     eq(e.decoded(var(address)), int(layout::ROOT_STRING)),
                     line,
@@ -1985,7 +2031,7 @@ pub(crate) fn append(
             line,
         ));
         body.push(branch(
-            eq(var(entry), name_empty_entry),
+            name_empty_root.clone(),
             vec![
                 assert_stmt(eq(e.decoded(var(base)), int(layout::KIND_STRING)), line),
                 assert_stmt(eq(e.decoded(add(var(base), int(2))), int(0)), line),
@@ -2001,11 +2047,7 @@ pub(crate) fn append(
             )],
             line,
         ));
-        let value_tag = choose(
-            eq(var(entry), int(function_name_empty_root(e.lower))),
-            int(value::STRING),
-            int(value::OBJECT),
-        );
+        let value_tag = choose(name_empty_root, int(value::STRING), int(value::OBJECT));
         let body = e.finish(body);
         declare(
             ir,
@@ -4470,6 +4512,50 @@ pub(crate) fn append(
                 &mut body,
             )?;
         }
+        if super::super::global_binding::gc_requested(&e.lower.globals) {
+            let gc_function = e.boxed()?;
+            let names = e.lower.function_name_used.get() || e.lower.function_to_string_used.get();
+            body.push(assign(
+                gc_function,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(layout::KIND_FUNCTION),
+                        var(objects[1]),
+                        int(1 + i64::from(names)),
+                        int(GC_CODE),
+                        int(0),
+                        int(0),
+                        var(permanent),
+                        int(gc_root(e.lower)),
+                        E::Float(0.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_data(
+                &mut e,
+                var(gc_function),
+                0,
+                var(length_key),
+                value::number(E::Float(0.0)),
+                (false, false, false),
+                &mut body,
+            )?;
+            if names {
+                let gc_name = string(&mut e, GC_NAME, stage, 1, &mut body)?;
+                trusted_data(
+                    &mut e,
+                    var(gc_function),
+                    1,
+                    var(name),
+                    var(gc_name),
+                    (false, false, false),
+                    &mut body,
+                )?;
+            }
+        }
         body.push(e.effect(h.root_leave, vec![var(carrier), var(stage)])?);
         let body = e.finish(body);
         declare(
@@ -5264,6 +5350,33 @@ pub(crate) fn append(
     } else {
         None
     };
+    let gc_api = if super::super::global_binding::gc_requested(&lower.globals) {
+        let index = super::heap::fresh_index_above(lower, ir, span, ascii_init)?;
+        let carrier = lower.slot(span)?;
+        let reclaimed = lower.slot(span)?;
+        let heap_collect = lower.heap_ref(span)?.helpers.heap_collect;
+        let body = vec![S::Let {
+            index: reclaimed,
+            declared_schema: Some(T::Int),
+            expr: Lowerer::guest_call(heap_collect, vec![E::Var(carrier)]),
+            line,
+        }];
+        super::object::declare(
+            ir,
+            stmts,
+            "__compat_es5_gc",
+            index,
+            vec![carrier],
+            vec![carrier_schema.clone()],
+            value::schema(),
+            body,
+            value::undefined(),
+            line,
+        );
+        Some(index)
+    } else {
+        None
+    };
     Ok(Intrinsics {
         root,
         allocate,
@@ -5275,6 +5388,7 @@ pub(crate) fn append(
         function_name_key,
         function_name_empty,
         function_name_api,
+        gc_api,
         uri_error,
         array_proto,
         array_buffer: None,
