@@ -198,8 +198,11 @@ mod compiler_lua_terminal_two_local_div_assign_tests;
 #[path = "compiler/compiler_lua_terminal_two_local_mul_assign_tests.rs"]
 mod compiler_lua_terminal_two_local_mul_assign_tests;
 
+#[path = "compiler/compiler_lua_terminal_sub_assign_tests.rs"]
+mod compiler_lua_terminal_sub_assign_tests;
 #[path = "compiler/compiler_lua_terminal_two_local_cmp_assign_tests.rs"]
 mod compiler_lua_terminal_two_local_cmp_assign_tests;
+
 #[path = "compiler/compiler_lua_terminal_local_self_concat_assign_tests.rs"]
 mod compiler_lua_terminal_local_self_concat_assign_tests;
 
