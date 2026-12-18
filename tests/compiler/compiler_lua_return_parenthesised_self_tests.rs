@@ -13,11 +13,11 @@
 //! Ten plan-phase refusals. None of them were rewritten. The three
 //! parenthesised arithmetic forms are already outside the sibling seals: a
 //! self-sum, self-diff or self-product requires an unparenthesised chain, and
-//! adding a second local would move the pinned span off the parenthesised
-//! expression. `return -x` has no emitting seal. A parenthesised literal, a
-//! parenthesised string, a const local, a float initialiser, a non-numeric
-//! local and a second local are not shapes any sibling admits. Spans are
-//! derived from each source's own bytes.
+//! adding a second local makes the chunk three statements, so the sibling
+//! declines by statement count. `return -x` has no emitting seal. A
+//! parenthesised literal, a parenthesised string, a const local, a float
+//! initialiser, a non-numeric local and a second local are not shapes any
+//! sibling admits. Spans are derived from each source's own bytes.
 //!
 //! `return x` stays the ordinary bare-name return: it still halts at 5 and
 //! still calls `return_scalar`. That check is not an eleventh refusal. The
