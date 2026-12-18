@@ -18,7 +18,7 @@
 //! halts. A sum of a local and a literal is an ordinary number-local assignment
 //! and halts; this module requires `%` and does not own that chunk. A remainder
 //! of one local and a literal in a return belongs to the local-mod-literal
-//! seal. Every terminal comparison seal requires an `if`. The swap requires
+//! seal. A comparison branch requires an `if`. The swap requires
 //! four statements and two locals. None of those checks can own this chunk, and
 //! this check cannot own theirs: it requires one assignment of one `%` whose
 //! left operand is one name and whose right operand is one integer, then a

@@ -12,7 +12,7 @@
 //! and halt; this module requires `*` and does not own those chunks. A product
 //! or quotient of two locals in a return belongs to the return-product seal.
 //! A sum or difference in a return belongs to the return-add, return-sub,
-//! two-local-sum or local-minus-literal seal. Every terminal comparison seal requires an
+//! two-local-sum or local-minus-literal seal. A comparison branch requires an
 //! `if`. The swap requires four statements and two locals. None of those
 //! checks can own this chunk, and this check cannot own theirs: it requires
 //! one assignment of one `*` of one name and one integer, then a return of

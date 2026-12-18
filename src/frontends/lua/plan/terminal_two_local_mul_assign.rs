@@ -27,8 +27,8 @@
 //! whose left operand is the first binding and whose right operand is the
 //! second, so it cannot own their chunks, and none of the seals above can own
 //! this one. A quotient, a remainder, a sum and a difference are not `*`. The
-//! swap requires an exchange of the two bindings, not a product. Every
-//! terminal comparison seal requires an `if`. A statement after an `if` is
+//! swap requires an exchange of the two bindings, not a product. A comparison
+//! branch requires an `if`. A statement after an `if` is
 //! not this shape, so the empty-then trailing-return pins stay with the
 //! ordinary planner.
 //!

@@ -15,7 +15,7 @@
 //! remainder of one local with itself in a return belongs to the
 //! self-remainder seal and halts. A sum or difference of a local with itself
 //! is an ordinary number-local assignment and halts; this module requires `%`
-//! and does not own those chunks. Every terminal comparison seal requires an
+//! and does not own those chunks. A comparison branch requires an
 //! `if`. The parenthesised return requires a `Paren` and no assignment. The
 //! negated-local return requires a unary minus and no assignment. The swap
 //! requires four statements and two locals. None of those checks can own this

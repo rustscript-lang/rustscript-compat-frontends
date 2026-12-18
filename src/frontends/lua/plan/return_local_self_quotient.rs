@@ -21,7 +21,7 @@
 //! self-diff seal. A product of a local and a literal belongs to the
 //! local-times-literal seal. A difference or remainder of one local and a
 //! literal belongs to that literal seal. An assignment of a product belongs to
-//! the mul-assign seal. Every terminal comparison seal requires an `if`. None
+//! the mul-assign seal. A comparison branch requires an `if`. None
 //! of those checks can own this chunk, and this check cannot own theirs: it
 //! requires one `/` of one name with itself, and no other statement. A
 //! statement after an `if` is not this shape, so the empty-then trailing-return

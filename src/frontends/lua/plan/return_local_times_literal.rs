@@ -16,7 +16,7 @@
 //! other local belongs to the return-add seal. A difference of a local and a
 //! literal in a two-statement chunk belongs to the local-minus-literal seal. A
 //! sum of two locals belongs to the two-local-sum seal. An assignment of a
-//! product belongs to the mul-assign seal. Every terminal comparison seal requires an
+//! product belongs to the mul-assign seal. A comparison branch requires an
 //! `if`. None of those checks can own this chunk, and this check cannot own
 //! theirs: it requires one `*` of one name and one integer, and no other
 //! statement. A statement after an `if` is not this shape, so the empty-then

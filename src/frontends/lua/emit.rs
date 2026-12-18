@@ -181,6 +181,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TerminalTwoLocalMulAssign(plan)) => {
             emitter.emit_terminal_two_local_mul_assign(plan)
         }
+        Some(CallablePlan::TerminalTwoLocalCmpAssign(plan)) => {
+            emitter.emit_terminal_two_local_cmp_assign(plan)
+        }
         Some(CallablePlan::ReturnParenthesisedSelf(plan)) => {
             emitter.emit_return_parenthesised_self(plan)
         }
@@ -4117,6 +4120,103 @@ impl<'a> Emitter<'a> {
             },
         ];
         let instructions = terminal_two_local_mul_assign_instructions(
+            &stmts,
+            allocated,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed assignment of one comparison of two numeric locals.
+    ///
+    /// The left slot is declared without a schema. Core re-infers a slot with
+    /// no declared schema from the stored value, so the boolean comparison can
+    /// overwrite the initial float. A float schema would reject that store.
+    /// The comparison is not folded into `1` or `0`. `<=` is `Not(Gt(left,
+    /// right))`, `~=` is `Not(Eq(left, right))`, and `>=` is `Not(Lt(left,
+    /// right))`, all in source order. IR has no `Le`, `Ne` or `Ge`. The
+    /// instruction count is the number of statements built here, and the local
+    /// count is the slots allocated here. Both are checked against the pinned
+    /// budget before `finish` checks them again.
+    fn emit_terminal_two_local_cmp_assign(
+        mut self,
+        witness: &super::plan::terminal_two_local_cmp_assign::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        if witness.initialisers.len() != 2 {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal two local cmp assign must combine two distinct declared slots",
+            ));
+        }
+        let mut allocated = 0u32;
+        let mut slot = |name: &str| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let left = slot("$twocmpassign.left")?;
+        let right = slot("$twocmpassign.right")?;
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [left_line, right_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal two local cmp assign must have two declarations, an assignment and a return",
+            ));
+        };
+        let left_bits =
+            witness
+                .initialisers
+                .first()
+                .copied()
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "terminal two local cmp assign has no left literal",
+                ))?;
+        let right_bits =
+            witness
+                .initialisers
+                .get(1)
+                .copied()
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "terminal two local cmp assign has no right literal",
+                ))?;
+        // Two `Var` nodes, not one shared load. The lowering emits one Ldloc
+        // per node. The first load is the left operand and the second is the
+        // right operand. The left slot has no declared schema so the boolean
+        // store is not rejected as a float-schema mismatch, and it is not
+        // folded into 1.
+        let stmts = [
+            bind(
+                left,
+                None,
+                Expr::Float(f64::from_bits(left_bits)),
+                *left_line,
+            ),
+            bind(
+                right,
+                Some(TypeSchema::Float),
+                Expr::Float(f64::from_bits(right_bits)),
+                *right_line,
+            ),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: left,
+                expr: compare_expr(witness.op, Expr::Var(left), Expr::Var(right)),
+                line: *assign_line,
+            },
+            Stmt::Expr {
+                expr: Expr::Var(left),
+                line: *return_line,
+            },
+        ];
+        let instructions = terminal_two_local_cmp_assign_instructions(
             &stmts,
             allocated,
             witness,
@@ -12052,6 +12152,116 @@ fn terminal_two_local_mul_assign_instructions(
     Ok(statements)
 }
 
+/// Count the declaration lets, the comparison stored back into the left slot
+/// and the terminal read actually built, then require those figures to match
+/// the pinned budget. The comparison must load the left slot and then the
+/// right slot, in source order, and store the boolean back into the left slot.
+/// `<=` is `Not(Gt)`, `~=` is `Not(Eq)`, and `>=` is `Not(Lt)`. A folded `1`
+/// or `0` is not this shape. The left let has no declared schema. `finish`
+/// repeats the instruction and local checks.
+fn terminal_two_local_cmp_assign_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::terminal_two_local_cmp_assign::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    if witness.initialisers.len() != 2 || stmts.len() != 4 {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local cmp assign must be two declaration lets, one store and one scalar read",
+        ));
+    }
+    let [left_let, right_let, compared, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local cmp assign must be two declaration lets, one store and one scalar read",
+        ));
+    };
+    let Stmt::Let {
+        index: left_slot,
+        declared_schema: None,
+        expr: Expr::Float(left_value),
+        ..
+    } = left_let
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local cmp assign left operand must be an unschemed float let",
+        ));
+    };
+    let Stmt::Let {
+        index: right_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Float(right_value),
+        ..
+    } = right_let
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local cmp assign right operand must be a float let",
+        ));
+    };
+    if left_value.to_bits() != witness.initialisers[0]
+        || right_value.to_bits() != witness.initialisers[1]
+    {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local cmp assign initialiser does not match the pinned literal",
+        ));
+    }
+    if left_slot == right_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local cmp assign declarations must use distinct slots",
+        ));
+    }
+    let Stmt::Assign {
+        kind: AssignmentKind::Set,
+        index: stored_slot,
+        expr,
+        ..
+    } = compared
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local cmp assign must store a comparison",
+        ));
+    };
+    if !is_source_order_compare(witness.op, expr, *left_slot, *right_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local cmp assign must compare the left slot with the right slot in source order",
+        ));
+    }
+    if stored_slot != left_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local cmp assign must store the boolean back into the left slot",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local cmp assign must read the left slot",
+        ));
+    };
+    if returned_index != left_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local cmp assign return must be the left slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
 /// Count the declaration lets, the sum into the return slot and the scalar
 /// return actually built, then require those figures to match the pinned
 /// budget. The add must read the two declared slots in source order; a folded
@@ -13812,6 +14022,52 @@ fn product_expr(op: ProductOp, left: Expr, right: Expr) -> Expr {
     match op {
         ProductOp::Mul => Expr::Mul(Box::new(left), Box::new(right)),
         ProductOp::Div => Expr::Div(Box::new(left), Box::new(right)),
+    }
+}
+
+/// One comparison in source order. IR has no `Le`, `Ne` or `Ge`. `<=` is
+/// `Not(Gt(left, right))`, `~=` is `Not(Eq(left, right))`, and `>=` is
+/// `Not(Lt(left, right))`. The boolean is not folded into `1` or `0`.
+fn compare_expr(
+    op: super::plan::terminal_two_local_cmp_assign::Compare,
+    left: Expr,
+    right: Expr,
+) -> Expr {
+    use super::plan::terminal_two_local_cmp_assign::Compare;
+    let left = Box::new(left);
+    let right = Box::new(right);
+    match op {
+        Compare::Eq => Expr::Eq(left, right),
+        Compare::Lt => Expr::Lt(left, right),
+        Compare::Gt => Expr::Gt(left, right),
+        Compare::Le => Expr::Not(Box::new(Expr::Gt(left, right))),
+        Compare::Ne => Expr::Not(Box::new(Expr::Eq(left, right))),
+        Compare::Ge => Expr::Not(Box::new(Expr::Lt(left, right))),
+    }
+}
+
+fn is_source_order_compare(
+    op: super::plan::terminal_two_local_cmp_assign::Compare,
+    expr: &Expr,
+    left: LocalSlot,
+    right: LocalSlot,
+) -> bool {
+    use super::plan::terminal_two_local_cmp_assign::Compare;
+    let var = |expr: &Expr, slot: LocalSlot| matches!(expr, Expr::Var(found) if *found == slot);
+    match (op, expr) {
+        (Compare::Eq, Expr::Eq(lhs, rhs)) => var(lhs, left) && var(rhs, right),
+        (Compare::Lt, Expr::Lt(lhs, rhs)) => var(lhs, left) && var(rhs, right),
+        (Compare::Gt, Expr::Gt(lhs, rhs)) => var(lhs, left) && var(rhs, right),
+        (Compare::Le, Expr::Not(inner)) => {
+            matches!(inner.as_ref(), Expr::Gt(lhs, rhs) if var(lhs, left) && var(rhs, right))
+        }
+        (Compare::Ne, Expr::Not(inner)) => {
+            matches!(inner.as_ref(), Expr::Eq(lhs, rhs) if var(lhs, left) && var(rhs, right))
+        }
+        (Compare::Ge, Expr::Not(inner)) => {
+            matches!(inner.as_ref(), Expr::Lt(lhs, rhs) if var(lhs, left) && var(rhs, right))
+        }
+        _ => false,
     }
 }
 
