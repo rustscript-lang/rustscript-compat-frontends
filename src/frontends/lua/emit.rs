@@ -185,6 +185,18 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
             emitter.emit_return_parenthesised_self(plan)
         }
         Some(CallablePlan::ReturnNegatedLocal(plan)) => emitter.emit_return_negated_local(plan),
+        Some(CallablePlan::ReturnDoubleParenthesisedSelf(plan)) => {
+            emitter.emit_return_double_parenthesised_self(plan)
+        }
+        Some(CallablePlan::ReturnNegatedParenthesisedLocal(plan)) => {
+            emitter.emit_return_negated_parenthesised_local(plan)
+        }
+        Some(CallablePlan::TerminalLocalNegAssign(plan)) => {
+            emitter.emit_terminal_local_neg_assign(plan)
+        }
+        Some(CallablePlan::TerminalLocalParenAssign(plan)) => {
+            emitter.emit_terminal_local_paren_assign(plan)
+        }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
@@ -4183,6 +4195,262 @@ impl<'a> Emitter<'a> {
         ];
         let instructions =
             return_parenthesised_self_instructions(&stmts, allocated, witness, self.plan.budget())?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed return of one doubly parenthesised numeric local.
+    ///
+    /// One slot holds the declared literal. A further slot, the return slot,
+    /// holds one load of that slot. `Expr::MoveVar` lowers to `Ldloc` plus a
+    /// `DetachLocal` call, so it is not a move of a number; the copy is
+    /// `Expr::Var`. The parentheses are not a call, and the loaded value is
+    /// not folded into the initialiser. The chunk result loads the return
+    /// slot, which is not the local slot. The instruction count is the number
+    /// of statements built here, and the local count is the slots allocated
+    /// here. Both are checked against the pinned budget before `finish` checks
+    /// them again.
+    fn emit_return_double_parenthesised_self(
+        mut self,
+        witness: &super::plan::return_double_parenthesised_self::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let mut slot = |name: &str| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let declared = slot("$dblparen.local")?;
+        let result = slot("$dblparen.return")?;
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let float = Some(TypeSchema::Float);
+        let declaration_line = lines
+            .first()
+            .copied()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "return double parenthesised self is missing the declaration line",
+            ))?;
+        let return_line = lines.last().copied().ok_or(EmitError::TargetShapeMismatch(
+            "return double parenthesised self is missing the return line",
+        ))?;
+        let stmts = [
+            bind(
+                declared,
+                float.clone(),
+                Expr::Float(f64::from_bits(witness.initialiser)),
+                declaration_line,
+            ),
+            bind(result, float, Expr::Var(declared), return_line),
+            Stmt::Expr {
+                expr: Expr::Var(result),
+                line: return_line,
+            },
+        ];
+        let instructions = return_double_parenthesised_self_instructions(
+            &stmts,
+            allocated,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed return of one negated parenthesised numeric local.
+    ///
+    /// One slot holds the declared literal. A further slot, the return slot,
+    /// holds `0.0` minus one load of that slot. The sealed strict emitter has
+    /// no negate path, so it subtracts from `0.0` instead of emitting `Neg`.
+    /// The unary minus is this subtract: first operand `0.0`, second the
+    /// loaded slot. It does not fold the difference into the negation of the
+    /// initialiser. The chunk result loads the return slot, which is not the
+    /// local slot. The instruction count is the number of statements built
+    /// here, and the local count is the slots allocated here. Both are checked
+    /// against the pinned budget before `finish` checks them again.
+    fn emit_return_negated_parenthesised_local(
+        mut self,
+        witness: &super::plan::return_negated_parenthesised_local::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let mut slot = |name: &str| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let declared = slot("$negparen.local")?;
+        let result = slot("$negparen.return")?;
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let float = Some(TypeSchema::Float);
+        let declaration_line = lines
+            .first()
+            .copied()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "return negated parenthesised local is missing the declaration line",
+            ))?;
+        let return_line = lines.last().copied().ok_or(EmitError::TargetShapeMismatch(
+            "return negated parenthesised local is missing the return line",
+        ))?;
+        let stmts = [
+            bind(
+                declared,
+                float.clone(),
+                Expr::Float(f64::from_bits(witness.initialiser)),
+                declaration_line,
+            ),
+            bind(
+                result,
+                float,
+                Expr::Sub(Box::new(Expr::Float(0.0)), Box::new(Expr::Var(declared))),
+                return_line,
+            ),
+            Stmt::Expr {
+                expr: Expr::Var(result),
+                line: return_line,
+            },
+        ];
+        let instructions = return_negated_parenthesised_local_instructions(
+            &stmts,
+            allocated,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed negation of a local, stored back into that slot.
+    ///
+    /// One slot holds the declared literal. The assignment subtracts one load
+    /// of that slot from `0.0` and stores the difference back into the same
+    /// slot. The sealed strict emitter has no negate path, so the unary minus
+    /// is this subtract: first operand `0.0`, second the loaded slot. It does
+    /// not fold the difference and does not allocate a second slot. The chunk
+    /// result loads that same slot. The instruction count is the number of
+    /// statements built here, and the local count is the slot allocated here.
+    /// Both are checked against the pinned budget before `finish` checks them
+    /// again.
+    fn emit_terminal_local_neg_assign(
+        mut self,
+        witness: &super::plan::terminal_local_neg_assign::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let declared = {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named("$negassign.local")
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            allocated_slot
+        };
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [declaration_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal local neg assign must have a declaration, an assignment and a return",
+            ));
+        };
+        let stmts = [
+            bind(
+                declared,
+                Some(TypeSchema::Float),
+                Expr::Float(f64::from_bits(witness.initialiser)),
+                *declaration_line,
+            ),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: declared,
+                expr: Expr::Sub(Box::new(Expr::Float(0.0)), Box::new(Expr::Var(declared))),
+                line: *assign_line,
+            },
+            Stmt::Expr {
+                expr: Expr::Var(declared),
+                line: *return_line,
+            },
+        ];
+        let instructions =
+            terminal_local_neg_assign_instructions(&stmts, allocated, witness, self.plan.budget())?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed parenthesised copy of a local, stored back into that slot.
+    ///
+    /// One slot holds the declared literal. The assignment loads that slot once
+    /// and stores the load back into the same slot. `Expr::MoveVar` lowers to
+    /// `Ldloc` plus a `DetachLocal` call, so it is not a move of a number; the
+    /// copy is `Expr::Var`. The parentheses are not a call. It does not fold
+    /// the load and does not allocate a second slot. The chunk result loads
+    /// that same slot. The instruction count is the number of statements built
+    /// here, and the local count is the slot allocated here. Both are checked
+    /// against the pinned budget before `finish` checks them again.
+    fn emit_terminal_local_paren_assign(
+        mut self,
+        witness: &super::plan::terminal_local_paren_assign::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let declared = {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named("$parenassign.local")
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            allocated_slot
+        };
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [declaration_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal local paren assign must have a declaration, an assignment and a return",
+            ));
+        };
+        let stmts = [
+            bind(
+                declared,
+                Some(TypeSchema::Float),
+                Expr::Float(f64::from_bits(witness.initialiser)),
+                *declaration_line,
+            ),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: declared,
+                expr: Expr::Var(declared),
+                line: *assign_line,
+            },
+            Stmt::Expr {
+                expr: Expr::Var(declared),
+                line: *return_line,
+            },
+        ];
+        let instructions = terminal_local_paren_assign_instructions(
+            &stmts,
+            allocated,
+            witness,
+            self.plan.budget(),
+        )?;
         self.instructions = instructions;
         self.stmts.extend(stmts);
         self.finish()
@@ -13788,6 +14056,340 @@ fn return_negated_local_instructions(
     if returned_index != return_slot {
         return Err(EmitError::TargetShapeMismatch(
             "return negated local return must be the fresh slot, not the local slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// The double-parenthesised return is one let of the literal, one let that
+/// loads that slot into a different return slot, and one scalar read of the
+/// return slot. `Expr::MoveVar` is a detach call, so the copy must be
+/// `Expr::Var`. The loaded value is not folded into the initialiser.
+fn return_double_parenthesised_self_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::return_double_parenthesised_self::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let [
+        Stmt::Let {
+            index: declared,
+            declared_schema: Some(TypeSchema::Float),
+            expr: declared_expr,
+            ..
+        },
+        Stmt::Let {
+            index: returned,
+            declared_schema: Some(TypeSchema::Float),
+            expr: copied,
+            ..
+        },
+        Stmt::Expr {
+            expr: returned_expr,
+            ..
+        },
+    ] = stmts
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return double parenthesised self must be two lets and one scalar read",
+        ));
+    };
+    let Expr::Float(initialiser) = declared_expr else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return double parenthesised self must declare the literal, not a folded copy",
+        ));
+    };
+    if initialiser.to_bits() != witness.initialiser {
+        return Err(EmitError::TargetShapeMismatch(
+            "return double parenthesised self initialiser does not match the witness",
+        ));
+    }
+    let Expr::Var(copied_slot) = copied else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return double parenthesised self must copy with Expr::Var, not MoveVar",
+        ));
+    };
+    if *copied_slot != *declared || *returned == *declared {
+        return Err(EmitError::TargetShapeMismatch(
+            "return double parenthesised self must load the local into a fresh return slot",
+        ));
+    }
+    let Expr::Var(returned_index) = returned_expr else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return double parenthesised self must read the return slot",
+        ));
+    };
+    if returned_index != returned {
+        return Err(EmitError::TargetShapeMismatch(
+            "return double parenthesised self return must be the fresh slot, not the local slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// The negated-parenthesised return is one let of the literal, one let of
+/// `0.0` minus one load of that slot into a different return slot, and one
+/// scalar read of the return slot. The sealed strict emitter has no negate
+/// path. The difference is not folded into the negation of the initialiser.
+fn return_negated_parenthesised_local_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::return_negated_parenthesised_local::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let [
+        Stmt::Let {
+            index: declared,
+            declared_schema: Some(TypeSchema::Float),
+            expr: declared_expr,
+            ..
+        },
+        Stmt::Let {
+            index: returned,
+            declared_schema: Some(TypeSchema::Float),
+            expr: difference,
+            ..
+        },
+        Stmt::Expr {
+            expr: returned_expr,
+            ..
+        },
+    ] = stmts
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return negated parenthesised local must be two lets and one scalar read",
+        ));
+    };
+    let Expr::Float(initialiser) = declared_expr else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return negated parenthesised local must declare the literal, not a folded negation",
+        ));
+    };
+    if initialiser.to_bits() != witness.initialiser {
+        return Err(EmitError::TargetShapeMismatch(
+            "return negated parenthesised local initialiser does not match the witness",
+        ));
+    }
+    let Expr::Sub(left, right) = difference else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return negated parenthesised local must subtract; the sealed strict emitter has no negate path",
+        ));
+    };
+    let (Expr::Float(zero), Expr::Var(loaded)) = (left.as_ref(), right.as_ref()) else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return negated parenthesised local must subtract the loaded slot from 0.0",
+        ));
+    };
+    if zero.to_bits() != 0.0f64.to_bits() || *loaded != *declared || *returned == *declared {
+        return Err(EmitError::TargetShapeMismatch(
+            "return negated parenthesised local must subtract the local from 0.0 into a fresh return slot",
+        ));
+    }
+    let Expr::Var(returned_index) = returned_expr else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return negated parenthesised local must read the return slot",
+        ));
+    };
+    if returned_index != returned {
+        return Err(EmitError::TargetShapeMismatch(
+            "return negated parenthesised local return must be the fresh slot, not the local slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// The self-negation assignment is one let of the literal, one store of `0.0`
+/// minus one load of that same slot, and one scalar read of that slot. The
+/// sealed strict emitter has no negate path. The difference is not folded,
+/// and no second slot is allocated.
+fn terminal_local_neg_assign_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::terminal_local_neg_assign::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let [
+        Stmt::Let {
+            index: declared,
+            declared_schema: Some(TypeSchema::Float),
+            expr: declared_expr,
+            ..
+        },
+        Stmt::Assign {
+            kind: AssignmentKind::Set,
+            index: stored,
+            expr: difference,
+            ..
+        },
+        Stmt::Expr {
+            expr: returned_expr,
+            ..
+        },
+    ] = stmts
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local neg assign must be one let, one store and one scalar read",
+        ));
+    };
+    let Expr::Float(initialiser) = declared_expr else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local neg assign must declare the literal, not a folded negation",
+        ));
+    };
+    if initialiser.to_bits() != witness.initialiser {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local neg assign initialiser does not match the witness",
+        ));
+    }
+    let Expr::Sub(left, right) = difference else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local neg assign must subtract; the sealed strict emitter has no negate path",
+        ));
+    };
+    let (Expr::Float(zero), Expr::Var(loaded)) = (left.as_ref(), right.as_ref()) else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local neg assign must subtract the loaded slot from 0.0",
+        ));
+    };
+    if zero.to_bits() != 0.0f64.to_bits() || *loaded != *declared || *stored != *declared {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local neg assign must store 0.0 minus the loaded slot back into that slot",
+        ));
+    }
+    let Expr::Var(returned_index) = returned_expr else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local neg assign must read the stored slot",
+        ));
+    };
+    if returned_index != declared {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local neg assign return must be the stored slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// The parenthesised self-assignment is one let of the literal, one store of
+/// one load of that same slot, and one scalar read of that slot.
+/// `Expr::MoveVar` is a detach call, so the copy must be `Expr::Var`. The
+/// loaded value is not folded, and no second slot is allocated.
+fn terminal_local_paren_assign_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::terminal_local_paren_assign::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let [
+        Stmt::Let {
+            index: declared,
+            declared_schema: Some(TypeSchema::Float),
+            expr: declared_expr,
+            ..
+        },
+        Stmt::Assign {
+            kind: AssignmentKind::Set,
+            index: stored,
+            expr: copied,
+            ..
+        },
+        Stmt::Expr {
+            expr: returned_expr,
+            ..
+        },
+    ] = stmts
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local paren assign must be one let, one store and one scalar read",
+        ));
+    };
+    let Expr::Float(initialiser) = declared_expr else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local paren assign must declare the literal, not a folded copy",
+        ));
+    };
+    if initialiser.to_bits() != witness.initialiser {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local paren assign initialiser does not match the witness",
+        ));
+    }
+    let Expr::Var(copied_slot) = copied else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local paren assign must copy with Expr::Var, not MoveVar",
+        ));
+    };
+    if *copied_slot != *declared || *stored != *declared {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local paren assign must store one load of the slot back into that slot",
+        ));
+    }
+    let Expr::Var(returned_index) = returned_expr else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local paren assign must read the stored slot",
+        ));
+    };
+    if returned_index != declared {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local paren assign return must be the stored slot",
         ));
     }
     let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);

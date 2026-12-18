@@ -45,6 +45,8 @@ mod pairs_sum;
 pub(super) mod recursive_accumulator;
 #[path = "plan/recursive_sum.rs"]
 pub(super) mod recursive_sum;
+#[path = "plan/return_double_parenthesised_self.rs"]
+pub(super) mod return_double_parenthesised_self;
 #[path = "plan/return_local_add.rs"]
 pub(super) mod return_local_add;
 #[path = "plan/return_local_div_literal.rs"]
@@ -71,6 +73,8 @@ pub(super) mod return_local_sub;
 pub(super) mod return_local_times_literal;
 #[path = "plan/return_negated_local.rs"]
 pub(super) mod return_negated_local;
+#[path = "plan/return_negated_parenthesised_local.rs"]
+pub(super) mod return_negated_parenthesised_local;
 #[path = "plan/return_parenthesised_self.rs"]
 pub(super) mod return_parenthesised_self;
 #[path = "plan/return_two_local_mod.rs"]
@@ -109,6 +113,10 @@ pub(super) mod terminal_local_literal;
 pub(super) mod terminal_local_mod_assign;
 #[path = "plan/terminal_local_mul_assign.rs"]
 pub(super) mod terminal_local_mul_assign;
+#[path = "plan/terminal_local_neg_assign.rs"]
+pub(super) mod terminal_local_neg_assign;
+#[path = "plan/terminal_local_paren_assign.rs"]
+pub(super) mod terminal_local_paren_assign;
 #[path = "plan/terminal_local_self_div_assign.rs"]
 pub(super) mod terminal_local_self_div_assign;
 #[path = "plan/terminal_local_self_mul_assign.rs"]
@@ -2659,6 +2667,10 @@ pub(super) enum CallablePlan {
     TerminalTwoLocalMulAssign(Box<terminal_two_local_mul_assign::Witness>),
     ReturnParenthesisedSelf(Box<return_parenthesised_self::Witness>),
     ReturnNegatedLocal(Box<return_negated_local::Witness>),
+    ReturnDoubleParenthesisedSelf(Box<return_double_parenthesised_self::Witness>),
+    ReturnNegatedParenthesisedLocal(Box<return_negated_parenthesised_local::Witness>),
+    TerminalLocalNegAssign(Box<terminal_local_neg_assign::Witness>),
+    TerminalLocalParenAssign(Box<terminal_local_paren_assign::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -4298,6 +4310,105 @@ pub(super) fn seal_source(
     // source an earlier seal owns still reaches that seal unchanged.
     if let Some(witness) = terminal_two_local_mul_assign::derive(&unit) {
         return terminal_two_local_mul_assign::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `return ((name))` of one numeric chunk local is refused by
+    // the ordinary planner as "non-chain call expression" over the outer
+    // parentheses. The exact chunk is that return plus the declared local. It
+    // has no function, call, table, if, do or assignment, so every seal above
+    // declines it. The parenthesised-return seal requires a `Paren` whose
+    // inner node is a name, not a `Paren`. The negated-local seal requires a
+    // unary minus of a name and no parentheses. Every assignment seal requires
+    // an assignment. Every terminal comparison seal requires an `if`. This
+    // check requires one outer `Paren` whose inner node is a `Paren` of one
+    // name, a use count of one, and no other statement, so it cannot own any
+    // of those chunks, and none of the seals above can own this one. The
+    // emitter copies one load of the declared slot into a fresh return slot
+    // through `Expr::Var`, not `Expr::MoveVar`, and does not fold. A single
+    // pair of parentheses stays with the parenthesised return. A unary minus
+    // of a name stays with the negated-local seal. A statement after an `if`
+    // is not this shape, so the empty-then trailing-return pins stay with the
+    // ordinary planner. Dispatch it here, after the seals above and before
+    // the ordinary planner. A near-miss falls through and keeps the original
+    // refusal. This check is exact, so every source an earlier seal owns
+    // still reaches that seal unchanged.
+    if let Some(witness) = return_double_parenthesised_self::derive(&unit) {
+        return return_double_parenthesised_self::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `return -(name)` is refused by the ordinary planner as
+    // "non-chain call expression" over the unary minus. The exact chunk is
+    // that return plus one non-const numeric local declared from a non-zero
+    // canonical decimal integer. It has no function, call, table, if, do or
+    // assignment, so every seal above declines it. The negated-local seal
+    // requires a unary minus of a name, not of a `Paren`. The
+    // parenthesised-return seal requires a `Paren` of a name and no unary
+    // minus. The double-parenthesised seal requires an outer `Paren` of a
+    // `Paren` and no unary minus. Every assignment seal requires an
+    // assignment. This check requires one unary minus of one `Paren` of one
+    // name, a use count of one, a non-zero canonical integer, and no other
+    // statement, so it cannot own any of those chunks, and none of the seals
+    // above can own this one. The sealed strict emitter has no negate path,
+    // so it subtracts one load of the declared slot from `0.0` into a fresh
+    // return slot and does not fold. Zero is excluded: `0 - 0` is `+0.0`,
+    // which is not Lua's unary minus of zero. A bare unary minus of the name
+    // stays with the negated-local seal. A parenthesised name stays with the
+    // parenthesised return. A statement after an `if` is not this shape, so
+    // the empty-then trailing-return pins stay with the ordinary planner.
+    // Dispatch it here, after the seals above and before the ordinary
+    // planner. A near-miss falls through and keeps the original refusal. This
+    // check is exact, so every source an earlier seal owns still reaches that
+    // seal unchanged.
+    if let Some(witness) = return_negated_parenthesised_local::derive(&unit) {
+        return return_negated_parenthesised_local::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `x = -x`, then `return x`, is refused by the ordinary planner
+    // as "number local assignment value must be a decimal number literal, not
+    // a compound expression" over the unary minus. The exact chunk is that
+    // assignment plus the assigned local's declaration and a return of that
+    // binding. It has no function, call, table, if or do, so every seal above
+    // declines it. The negated-local seal requires a unary minus of a name in
+    // a return and no assignment. The negated-parenthesised seal requires a
+    // unary minus of a `Paren` in a return and no assignment. Every binary
+    // assignment seal requires `*`, `/` or `%`. Every terminal comparison
+    // seal requires an `if`. This check requires one assignment of one unary
+    // minus of that name, then a return of that name, a use count of three,
+    // and a non-zero canonical integer, so it cannot own any of those chunks,
+    // and none of the seals above can own this one. The sealed strict emitter
+    // has no negate path, so it subtracts one load of the declared slot from
+    // `0.0` and stores the difference back into that same slot. It does not
+    // fold. Zero is excluded: `0 - 0` is `+0.0`, which is not Lua's unary
+    // minus of zero. A `return -name` stays with the negated-local seal. A
+    // parenthesised self-assignment belongs to the paren-assign seal. A
+    // statement after an `if` is not this shape, so the empty-then
+    // trailing-return pins stay with the ordinary planner. Dispatch it here,
+    // after the seals above and before the ordinary planner. A near-miss
+    // falls through and keeps the original refusal. This check is exact, so
+    // every source an earlier seal owns still reaches that seal unchanged.
+    if let Some(witness) = terminal_local_neg_assign::derive(&unit) {
+        return terminal_local_neg_assign::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `x = (x)`, then `return x`, is refused by the ordinary
+    // planner as "number local assignment value must be a decimal number
+    // literal, not a compound expression" over the parentheses. The exact
+    // chunk is that assignment plus the assigned local's declaration and a
+    // return of that binding. It has no function, call, table, if or do, so
+    // every seal above declines it. The parenthesised-return seal requires a
+    // `Paren` of a name in a return and no assignment. The neg-assign seal
+    // requires one assignment of one unary minus of that name. Every binary
+    // assignment seal requires `*`, `/` or `%`. This check requires one
+    // assignment of one `Paren` of that name, then a return of that name, and
+    // a use count of three, so it cannot own any of those chunks, and none of
+    // the seals above can own this one. The parentheses are not a call. The
+    // emitter copies one load of the declared slot back into that same slot
+    // through `Expr::Var`, not `Expr::MoveVar`, and does not fold. Zero is
+    // admitted: the copy of `0.0` is `0.0`. A `return (name)` stays with the
+    // parenthesised return. A unary assignment stays with the neg-assign
+    // seal. A statement after an `if` is not this shape, so the empty-then
+    // trailing-return pins stay with the ordinary planner. Dispatch it here,
+    // after the seals above and before the ordinary planner. A near-miss
+    // falls through and keeps the original refusal. This check is exact, so
+    // every source an earlier seal owns still reaches that seal unchanged.
+    if let Some(witness) = terminal_local_paren_assign::derive(&unit) {
+        return terminal_local_paren_assign::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -13437,6 +13548,18 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnNegatedLocal(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnDoubleParenthesisedSelf(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnNegatedParenthesisedLocal(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalLocalNegAssign(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalLocalParenAssign(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {

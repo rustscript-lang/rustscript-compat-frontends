@@ -15,12 +15,14 @@
 //! Three runtime halts: the fixture, two, and seven. Each pins the subtract,
 //! so a folded -5, -2 or -7 cannot satisfy the load.
 //!
-//! Ten plan-phase refusals, spans derived from each source's own bytes. None
-//! were adapted: no sibling seal owns a negative initialiser returned under
-//! unary minus, a float or non-numeric local in that position, a const local,
-//! a second local, `return -x + 1`, `return -(-x)`, `return -(x)`, `return -1`
-//! or `return -x` after an extra statement. A const local is refused at its
-//! name. The others keep the ordinary return refusal.
+//! Ten plan-phase refusals, spans derived from each source's own bytes. One of
+//! the ten is adapted: the parenthesised operand adds an unused local, because
+//! the two-statement `return -(x)` belongs to the negated-parenthesised seal.
+//! The other nine were not adapted. No sibling seal owns a negative
+//! initialiser returned under unary minus, a float or non-numeric local in
+//! that position, a const local, a second local, `return -x + 1`, `return
+//! -(-x)`, `return -1` or `return -x` after an extra statement. A const local
+//! is refused at its name. The others keep the ordinary return refusal.
 //!
 //! `return x` stays the ordinary bare-name return and `return (x)` stays the
 //! parenthesised return. Those checks are not extra refusal categories. The
@@ -363,7 +365,10 @@ fn nested_unary_keeps_the_non_chain_refusal() {
 
 #[test]
 fn unary_of_parentheses_keeps_the_non_chain_refusal() {
-    let source = "local x = 5\nreturn -(x)\n";
+    // The two-statement `return -(x)` belongs to the negated-parenthesised
+    // seal. This category adds an unused local so the exact source stays that
+    // seal's halt, and this pin keeps the original non-chain refusal.
+    let source = "local unused = 1\nlocal x = 5\nreturn -(x)\n";
     refuse_call(source, "-(x)");
 }
 

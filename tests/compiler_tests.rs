@@ -204,6 +204,18 @@ mod compiler_lua_return_parenthesised_self_tests;
 #[path = "compiler/compiler_lua_return_negated_local_tests.rs"]
 mod compiler_lua_return_negated_local_tests;
 
+#[path = "compiler/compiler_lua_terminal_local_neg_assign_tests.rs"]
+mod compiler_lua_terminal_local_neg_assign_tests;
+
+#[path = "compiler/compiler_lua_terminal_local_paren_assign_tests.rs"]
+mod compiler_lua_terminal_local_paren_assign_tests;
+
+#[path = "compiler/compiler_lua_return_double_parenthesised_self_tests.rs"]
+mod compiler_lua_return_double_parenthesised_self_tests;
+
+#[path = "compiler/compiler_lua_return_negated_parenthesised_local_tests.rs"]
+mod compiler_lua_return_negated_parenthesised_local_tests;
+
 #[path = "compiler/compiler_lua_numeric_for_step_tests.rs"]
 mod compiler_lua_numeric_for_step_tests;
 
