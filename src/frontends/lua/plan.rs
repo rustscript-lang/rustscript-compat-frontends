@@ -105,6 +105,8 @@ pub(super) mod terminal_le_name_then;
 pub(super) mod terminal_less_than;
 #[path = "plan/terminal_local_arms.rs"]
 pub(super) mod terminal_local_arms;
+#[path = "plan/terminal_local_concat_assign.rs"]
+pub(super) mod terminal_local_concat_assign;
 #[path = "plan/terminal_local_div_assign.rs"]
 pub(super) mod terminal_local_div_assign;
 #[path = "plan/terminal_local_literal.rs"]
@@ -117,6 +119,8 @@ pub(super) mod terminal_local_mul_assign;
 pub(super) mod terminal_local_neg_assign;
 #[path = "plan/terminal_local_paren_assign.rs"]
 pub(super) mod terminal_local_paren_assign;
+#[path = "plan/terminal_local_self_concat_assign.rs"]
+pub(super) mod terminal_local_self_concat_assign;
 #[path = "plan/terminal_local_self_div_assign.rs"]
 pub(super) mod terminal_local_self_div_assign;
 #[path = "plan/terminal_local_self_mul_assign.rs"]
@@ -133,6 +137,8 @@ pub(super) mod terminal_not_equal;
 pub(super) mod terminal_not_equal_literal;
 #[path = "plan/terminal_two_local_cmp_assign.rs"]
 pub(super) mod terminal_two_local_cmp_assign;
+#[path = "plan/terminal_two_local_concat_assign.rs"]
+pub(super) mod terminal_two_local_concat_assign;
 #[path = "plan/terminal_two_local_div_assign.rs"]
 pub(super) mod terminal_two_local_div_assign;
 #[path = "plan/terminal_two_local_mod_assign.rs"]
@@ -2668,6 +2674,9 @@ pub(super) enum CallablePlan {
     TerminalTwoLocalDivAssign(Box<terminal_two_local_div_assign::Witness>),
     TerminalTwoLocalMulAssign(Box<terminal_two_local_mul_assign::Witness>),
     TerminalTwoLocalCmpAssign(Box<terminal_two_local_cmp_assign::Witness>),
+    TerminalLocalSelfConcatAssign(Box<terminal_local_self_concat_assign::Witness>),
+    TerminalLocalConcatAssign(Box<terminal_local_concat_assign::Witness>),
+    TerminalTwoLocalConcatAssign(Box<terminal_two_local_concat_assign::Witness>),
     ReturnParenthesisedSelf(Box<return_parenthesised_self::Witness>),
     ReturnNegatedLocal(Box<return_negated_local::Witness>),
     ReturnDoubleParenthesisedSelf(Box<return_double_parenthesised_self::Witness>),
@@ -4451,6 +4460,53 @@ pub(super) fn seal_source(
     // every source an earlier seal owns still reaches that seal unchanged.
     if let Some(witness) = terminal_local_paren_assign::derive(&unit) {
         return terminal_local_paren_assign::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal assignment of one proven string local concatenated with
+    // itself, then a return of that binding, is refused by the ordinary
+    // planner as a concatenation outside an initializer or a terminal return.
+    // The exact chunk is three statements: one string local, one assignment of
+    // that binding concatenated with itself, and a return of that binding.
+    // The literal concat-assign seal requires a string on the right. The
+    // two-local concat-assign seal requires two bindings. Every numeric
+    // assignment seal requires a numeric operator. Every terminal comparison
+    // seal requires an `if`. `return s .. s` has no assignment and stays with
+    // the ordinary planner. Concatenation is not swapped, so a different left
+    // operand stays out. None of the seals above can own this chunk, and this
+    // check cannot own a chunk those seals own. Dispatch it here, after the
+    // seals above and before the ordinary planner. A near-miss falls through
+    // and keeps the original refusal.
+    if let Some(witness) = terminal_local_self_concat_assign::derive(&unit) {
+        return terminal_local_self_concat_assign::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal assignment of one proven string local concatenated with a
+    // canonical literal on its right, then a return of that binding. The
+    // self-concat seal requires the right operand to be the same binding. The
+    // two-local concat-assign seal requires two bindings. A literal on the
+    // left is not this shape. `return s .. "cd"` has no assignment and stays
+    // with the ordinary planner. The frozen `local s = 'a'; s = s .. 'b'` has
+    // no return, so it stays with the ordinary planner. None of the seals
+    // above can own this chunk. Dispatch it here, after the seals above and
+    // before the ordinary planner. A near-miss falls through and keeps the
+    // original refusal.
+    if let Some(witness) = terminal_local_concat_assign::derive(&unit) {
+        return terminal_local_concat_assign::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal assignment of one proven string local concatenated with a
+    // different proven string local, then a return of the left-hand binding.
+    // The exact chunk is four statements. The left operand is the assignment
+    // target and the first binding; the right operand is the second binding.
+    // Concatenation is not swapped: `s = t .. s` stays with the ordinary
+    // planner. The self-concat seal requires one binding. The literal
+    // concat-assign seal requires a literal on the right. `return s .. t` has
+    // no assignment and stays with the ordinary planner. None of the seals
+    // above can own this chunk, and this check cannot own a chunk those seals
+    // own. The emitter loads the left slot then the right slot, applies one
+    // concatenation, stores the result back into the left slot, and the last
+    // statement reads that slot. It does not fold. Dispatch it here, after the
+    // seals above and before the ordinary planner. A near-miss falls through
+    // and keeps the original refusal.
+    if let Some(witness) = terminal_two_local_concat_assign::derive(&unit) {
+        return terminal_two_local_concat_assign::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -13587,6 +13643,15 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalTwoLocalCmpAssign(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalLocalSelfConcatAssign(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalLocalConcatAssign(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalTwoLocalConcatAssign(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnParenthesisedSelf(plan)) => {
