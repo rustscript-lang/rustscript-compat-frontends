@@ -53,8 +53,8 @@ struct Declared {
 }
 
 /// One sealed terminal subtract-assign. The pins are the statement spans, the
-/// initialiser bits, the literal bits, which side the literal is on, the
-/// resolver role and the budget.
+/// initialiser bits, the right-hand literal bits, the resolver role and the
+/// budget. The literal stays on the right.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in super::super) struct Witness {
     /// The declaration span, the assignment span, then the return span.
