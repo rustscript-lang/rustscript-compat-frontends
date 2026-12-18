@@ -14,16 +14,18 @@
 //! return 8 end` used to be the equality seal's non-literal-then refusal.
 //! That shape is this seal too, so it moved here as a halt at 1.
 //!
-//! Ten refusal categories keep the original strict plan refusal. This module
-//! does not admit those chunks, and it does not change the ordinary if-arm
-//! refusal. The arm check runs before the condition is planned, so a
-//! less-or-equal, a not-equal, two literals, two names, a non-canonical
-//! literal then value, a float initialiser and a statement after the if still
-//! report `return in if/else arm`. A two-statement arm reports `local
-//! declaration in if/else arm`. An `elseif` reports `if with elseif`. A const
-//! local reports `const local`. A canonical integer then belongs to the
-//! equality seal, so the literal-then pin uses a float spelling that seal
-//! declines.
+//! `local x = 5` / `if x <= 5 then return x else return 0 end` used to be
+//! this module's less-or-equal refusal. That shape is the less-or-equal
+//! name-then seal, so the pin moved there as a halt at 5. Nine refusal
+//! categories keep the original strict plan refusal. This module does not
+//! admit those chunks, and it does not change the ordinary if-arm refusal.
+//! The arm check runs before the condition is planned, so a not-equal, two
+//! literals, two names, a non-canonical literal then value, a float
+//! initialiser and a statement after the if still report `return in if/else
+//! arm`. A two-statement arm reports `local declaration in if/else arm`. An
+//! `elseif` reports `if with elseif`. A const local reports `const local`. A
+//! canonical integer then belongs to the equality seal, so the literal-then
+//! pin uses a float spelling that seal declines.
 
 use std::path::{Path, PathBuf};
 
@@ -443,23 +445,6 @@ fn at(source: &str, needle: &str) -> (usize, usize) {
         .find(needle)
         .unwrap_or_else(|| panic!("missing {needle} in {source}"));
     (start, start + needle.len())
-}
-
-/// `<=` is the less-or-equal literal seal only when both arms are canonical
-/// integers. A named then arm is not that seal, and it is not `==`, so the
-/// arm refusal is preserved.
-#[test]
-fn strict_terminal_eq_name_then_refuses_a_less_or_equal_predicate() {
-    let source = "\
-local x = 5
-if x <= 5 then
-  return x
-else
-  return 0
-end
-";
-    let (start, end) = at(source, "return x");
-    assert_plan_refusal(source, start, end, "return in if/else arm");
 }
 
 #[test]

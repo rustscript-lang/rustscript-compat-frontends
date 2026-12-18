@@ -23,7 +23,10 @@
 //! with named arms belongs to the local-arms seal. The exact two-local `~=`
 //! with named arms belongs to the two-name inequality seal. The exact
 //! one-local `<=` with canonical integer arms belongs to the less-or-equal
-//! literal seal. Those three are not among the nine refusals. The empty-then
+//! literal seal. The one-local `<=` with a named then arm belongs to the
+//! less-or-equal name-then seal, and the mixed-arm form with one named arm and
+//! one literal arm belongs to the two-name less-or-equal mixed-arms seal. Those
+//! five are not among the nine refusals. The empty-then
 //! chunk `local n = 2` / `if n <= 3 then end` / `return n` is a separate
 //! plan-phase pin: this seal declines it, and the ordinary planner keeps
 //! `if condition does not support the <= operator` on the condition span.
