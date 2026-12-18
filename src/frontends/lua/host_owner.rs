@@ -5400,6 +5400,19 @@ fn step_after_validation(
         .map_err(heap_fault)
 }
 
+/// Same step `collectgarbage('step')` calls, with an exact root packet.
+/// Production lowering builds that packet itself; this entry only lets a
+/// test supply one.
+#[cfg(test)]
+pub(crate) fn step_exact_for_test(
+    host: &mut HostContext<'_>,
+    data: i32,
+    roots: &[TableRef],
+) -> Result<bool, HeapError> {
+    let packet = ValidatedPacket(roots.to_vec());
+    heap::scheduler_step_with_roots(host, data, SchedulerRoots::Exact(&packet))
+}
+
 /// Called after all issuance checks, before publishing the dispatch state.
 pub(crate) fn enter_finalizer_callback(host: &mut HostContext<'_>) -> Result<(), VmError> {
     heap::scheduler_enter_finalizer(host).map_err(heap_fault)

@@ -1439,3 +1439,499 @@ fn assert_terminal_large_step_at(path: &Path, expected_data: Value) {
     );
     assert_eq!(vm.stack(), result, "return must preserve the host Boolean");
 }
+
+/// Carrier B witnesses. Real `.lua` goes through the production strict plugin,
+/// Core, and the VM. The heap is the compat-private `LuaHeap` installed by
+/// `scope_state_or_insert_with` and reached only through the existing typed
+/// host. There is no second carrier probe.
+mod carrier_b {
+    use super::fixture;
+    use super::heap::{self, HeapStats, LuaHeap, ScanMeter, TableRef};
+    use super::super::host_owner::{self, Collection};
+    use std::path::Path;
+    use vm::{JitConfig, Program, SourceFlavor, Value, Vm, VmError, VmStatus};
+
+    const SEED_FRAGMENT: &str = "\
+local weak = setmetatable({}, { __mode = \"v\" })
+local function seed()
+  local t = {}
+  t.self = t
+  weak[1] = t
+end
+seed()
+collectgarbage(\"collect\")
+assert(weak[1] == nil)
+";
+
+    const ADMITTED_WEAK_VALUE_CYCLE: &str = "\
+local weak = {}
+local mode = {}
+local strong = {}
+mode.__mode = \"v\"
+setmetatable(weak, mode)
+do
+    local orphan = {}
+    orphan.self = orphan
+    weak[1] = orphan
+    local held = {}
+    held.self = held
+    strong[1] = held
+end
+collectgarbage(\"collect\")
+return rawget(weak, 1) == nil and rawget(strong, 1) ~= nil and 1 or 0
+";
+
+    const STAGED_ARGUMENT: &str = "\
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local target = {}
+  local child = {}
+  local orphan = {}
+  target.child = child
+  weak[1] = target
+  weak[2] = child
+  weak[3] = orphan
+  weak['1'] = 7
+  weak.note = 7
+end
+local function sweep()
+  collectgarbage('collect')
+  return nil
+end
+setmetatable(rawget(weak, 1), (sweep()))
+collectgarbage('collect')
+return 41
+";
+
+    fn compile_source(source: &str) -> Result<Program, String> {
+        match vm::compile_source_with_flavor_and_options(
+            source,
+            SourceFlavor::Lua,
+            pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
+        ) {
+            Ok(compiled) => Ok(compiled.program.with_local_count(compiled.locals)),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn compile_file(path: &Path) -> Program {
+        let compiled = vm::compile_source_file_with_options(
+            path,
+            pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
+        )
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        compiled.program.with_local_count(compiled.locals)
+    }
+
+    fn bind(program: Program) -> Vm {
+        let mut vm = Vm::new_with_jit_config(
+            program,
+            JitConfig {
+                enabled: false,
+                ..JitConfig::default()
+            },
+        );
+        let mut registry = vm::HostFunctionRegistry::empty();
+        host_owner::register(&mut registry).expect("typed host");
+        registry.bind_vm_cached(&mut vm).expect("bind host");
+        host_owner::install(&mut vm, Collection::Enabled).expect("install heap");
+        vm.clear_fuel();
+        vm
+    }
+
+    fn run_program(program: Program) -> Vm {
+        let mut vm = bind(program);
+        let status = Collection::run_vm(&mut vm, None).unwrap_or_else(|error| {
+            panic!("production run failed: {error:?}");
+        });
+        assert_eq!(status, VmStatus::Halted, "stack: {:?}", vm.stack());
+        vm
+    }
+
+    fn run_source(source: &str) -> Vm {
+        run_program(compile_source(source).unwrap_or_else(|error| panic!("{error}")))
+    }
+
+    fn stats(vm: &mut Vm) -> HeapStats {
+        heap::stats(&mut vm.host_context()).expect("heap stats")
+    }
+
+    fn meter(vm: &mut Vm) -> ScanMeter {
+        vm.host_context()
+            .scope_state::<LuaHeap>()
+            .expect("carrier heap")
+            .scan_meter()
+    }
+
+    fn live(vm: &mut Vm) -> Vec<TableRef> {
+        heap::live_tables(&vm.host_context())
+    }
+
+    fn assert_real_collection(vm: &mut Vm) {
+        let stats = stats(vm);
+        let meter = meter(vm);
+        assert!(
+            stats.collections >= 1,
+            "collection counter did not move: {stats:?}"
+        );
+        assert!(
+            stats.live_nodes < stats.peak_nodes,
+            "live nodes did not drop below the high water: {stats:?}"
+        );
+        assert!(
+            meter.mark_passes > 0 || meter.node_slot_visits > 0,
+            "no mark/sweep scan was metered: {meter:?}"
+        );
+        assert_eq!(
+            heap::pending_finalizer_count(&mut vm.host_context()).expect("finalizer queue"),
+            0,
+            "an ordinary table collection must not queue a finalizer"
+        );
+    }
+
+    #[test]
+    fn object_key_write_is_visible_and_local_alias_stops_in_the_planner() {
+        let mut vm = run_program(compile_file(&fixture("strict-object-key/original.lua")));
+        assert_eq!(vm.stack(), &[Value::string("original-value")]);
+        let stats = stats(&mut vm);
+        assert!(stats.live_nodes >= 2, "owner and key must be heap nodes: {stats:?}");
+        let tables = live(&mut vm);
+        assert!(tables.len() >= 2);
+        assert!(tables.iter().all(|table| table.domain() == tables[0].domain()));
+
+        let alias = std::fs::read_to_string(fixture("strict-object-key/alias-original.lua")).unwrap();
+        let error = compile_source(&alias).expect_err("local alias initializer");
+        assert!(
+            error.contains("local initializer aliases another local"),
+            "alias syntax must fail in the planner before the carrier: {error}"
+        );
+        assert!(
+            error.contains("Plan refusal"),
+            "alias failure layer is the planner, not the heap: {error}"
+        );
+    }
+
+    #[test]
+    fn weak_value_self_cycle_collects_while_keep_alive_survives() {
+        let mut vm = run_source(ADMITTED_WEAK_VALUE_CYCLE);
+        assert_eq!(
+            vm.stack(),
+            &[Value::Float(1.0)],
+            "weak[1] must be nil and the strong keep-alive must remain"
+        );
+        assert_real_collection(&mut vm);
+        let surviving = live(&mut vm);
+        assert!(
+            !surviving.is_empty(),
+            "the keep-alive table must still be a live heap node"
+        );
+    }
+
+    #[test]
+    fn plan_seed_fragment_fails_in_the_planner_not_the_heap() {
+        let error = compile_source(SEED_FRAGMENT).expect_err("exact seed fragment");
+        assert!(
+            error.contains("Plan refusal") || error.contains("Parse"),
+            "the seed fragment must fail before the carrier, not inside the heap: {error}"
+        );
+        assert!(
+            !error.contains("lua heap"),
+            "a planner refusal must not be reported as a heap fault: {error}"
+        );
+    }
+
+    #[test]
+    fn staged_argument_stays_valid_across_the_child_collection() {
+        let mut vm = run_source(STAGED_ARGUMENT);
+        assert_eq!(vm.stack(), &[Value::Float(41.0)]);
+        let stats = stats(&mut vm);
+        assert!(
+            stats.collections >= 2,
+            "the child collect and the later source collect must both be recorded: {stats:?}"
+        );
+        assert!(
+            stats.live_nodes < stats.peak_nodes,
+            "the unrooted orphan must be reclaimed, not merely reset: {stats:?}"
+        );
+        assert!(meter(&mut vm).mark_passes > 0, "the child collect must scan");
+    }
+
+    #[test]
+    fn reset_and_a_second_vm_do_not_share_collected_objects() {
+        let mut first = run_source(ADMITTED_WEAK_VALUE_CYCLE);
+        assert_real_collection(&mut first);
+        let first_live = live(&mut first);
+        assert!(!first_live.is_empty());
+        let first_domain = first_live[0].domain();
+
+        let mut second = run_source(ADMITTED_WEAK_VALUE_CYCLE);
+        let second_live = live(&mut second);
+        assert!(!second_live.is_empty());
+        assert_ne!(second_live[0].domain(), first_domain);
+        {
+            let host = second.host_context();
+            let second_heap = host.scope_state::<LuaHeap>().unwrap();
+            assert!(
+                second_live.iter().all(|table| second_heap.alive(*table)),
+                "the second VM must keep its own tables"
+            );
+            assert!(
+                first_live.iter().all(|table| !second_heap.alive(*table)),
+                "the second VM must reject the first VM's handles"
+            );
+        }
+
+        first.reset_for_reuse().expect("start reset");
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(&waker);
+        match first.poll_reset_for_reuse(&mut context) {
+            std::task::Poll::Ready(Ok(())) => {}
+            other => panic!("reset did not finish: {other:?}"),
+        }
+        assert!(
+            first.host_context().scope_state::<LuaHeap>().is_none(),
+            "reset replaces the scope; it is not the collection proof"
+        );
+        {
+            let host = second.host_context();
+            let second_after = host.scope_state::<LuaHeap>().unwrap();
+            assert!(
+                second_live.iter().all(|table| second_after.alive(*table)),
+                "resetting the first VM must not collect the second VM's objects"
+            );
+        }
+    }
+
+    #[test]
+    fn weak_key_and_weak_value_use_different_objects() {
+        let mut values = run_source(ADMITTED_WEAK_VALUE_CYCLE);
+        assert_eq!(values.stack(), &[Value::Float(1.0)]);
+        let value_domain = live(&mut values)[0].domain();
+
+        let mut keys = run_program(compile_file(&fixture(
+            "strict-weak-object-key/backref-k-collect.lua",
+        )));
+        assert_eq!(
+            keys.stack(),
+            &[Value::Bool(false)],
+            "a back-reference must keep the weak key; the value is a different object"
+        );
+        let kept = stats(&mut keys);
+        assert!(kept.collections >= 1, "the weak-key collect must run: {kept:?}");
+        assert_eq!(
+            kept.live_nodes, kept.peak_nodes,
+            "the back-reference must keep every node: {kept:?}"
+        );
+        assert!(meter(&mut keys).mark_passes > 0);
+        assert_ne!(live(&mut keys)[0].domain(), value_domain);
+
+        let mut cleared = run_program(compile_file(&fixture(
+            "strict-weak-object-key/plain-k-collect.lua",
+        )));
+        assert_eq!(
+            cleared.stack(),
+            &[Value::Bool(true)],
+            "a weak key with no back-reference must be cleared"
+        );
+        assert_real_collection(&mut cleared);
+    }
+
+    #[test]
+    fn weak_string_survives_collection_of_a_different_orphan() {
+        let mut vm = run_program(compile_file(&fixture("strict-weak-string/weak-v.lua")));
+        assert!(
+            format!("{:?}", vm.stack()).contains("a\\0b")
+                || format!("{:?}", vm.stack()).contains("a\0b"),
+            "weak string must be retained: {:?}",
+            vm.stack()
+        );
+        assert_real_collection(&mut vm);
+    }
+
+    #[test]
+    fn stop_does_not_cancel_the_host_node_quota() {
+        let stopped = compile_file(&fixture("strict-stop-node-quota/stopped.lua"));
+        let collected = compile_file(&fixture("strict-stop-node-quota/collected.lua"));
+
+        let mut tight = bind(stopped.clone());
+        constrain_nodes(&mut tight, 5);
+        let refused = Collection::run_vm(&mut tight, None);
+        assert!(
+            matches!(&refused, Err(VmError::HostError(message)) if message == "lua heap node capacity"),
+            "stop must not free a node to satisfy the hard quota: {refused:?}"
+        );
+        let stopped_stats = stats(&mut tight);
+        assert_eq!(stopped_stats.collections, 0, "{stopped_stats:?}");
+        assert!(
+            tight.host_context()
+                .scope_state::<LuaHeap>()
+                .unwrap()
+                .scheduler_state()
+                .stopped()
+        );
+
+        let mut room = bind(stopped);
+        constrain_nodes(&mut room, 6);
+        assert_eq!(
+            Collection::run_vm(&mut room, None).expect("six nodes"),
+            VmStatus::Halted
+        );
+        assert_eq!(room.stack(), &[Value::Float(9.0)]);
+        assert_eq!(stats(&mut room).collections, 0);
+
+        let mut reclaimed = bind(collected);
+        constrain_nodes(&mut reclaimed, 5);
+        assert_eq!(
+            Collection::run_vm(&mut reclaimed, None).expect("collect reclaims the orphan"),
+            VmStatus::Halted
+        );
+        assert_eq!(reclaimed.stack(), &[Value::Float(9.0)]);
+        let reclaimed_stats = stats(&mut reclaimed);
+        assert!(
+            reclaimed_stats.collections >= 1,
+            "the same quota succeeds only because collect reclaimed a node: {reclaimed_stats:?}"
+        );
+    }
+
+    fn constrain_nodes(vm: &mut Vm, nodes: u32) {
+        let mut host = vm.host_context();
+        let heap = host.scope_state_mut::<LuaHeap>().expect("installed heap");
+        let mut limits = heap.limits_for_test();
+        limits.nodes = nodes;
+        heap.constrain_capture_limits(limits);
+    }
+
+    #[test]
+    fn guest_step_setpause_and_setstepmul_reach_the_same_scheduler() {
+        let step = run_source("return collectgarbage('step', 1)\n");
+        assert!(
+            matches!(step.stack(), [Value::Bool(_)]),
+            "step must return the cycle-completion boolean: {:?}",
+            step.stack()
+        );
+
+        let mut pause = run_program(compile_file(&fixture("strict-restart-minus-one.lua")));
+        assert_eq!(pause.stack(), &[Value::Float(1.0)]);
+        assert_eq!(
+            pause
+                .host_context()
+                .scope_state::<LuaHeap>()
+                .unwrap()
+                .scheduler_state()
+                .pause,
+            300
+        );
+
+        let mut running = run_program(compile_file(&fixture("strict-isrunning/isrunning-stopped.lua")));
+        assert_eq!(running.stack(), &[Value::Bool(false)]);
+        assert!(
+            running
+                .host_context()
+                .scope_state::<LuaHeap>()
+                .unwrap()
+                .scheduler_state()
+                .stopped()
+        );
+
+        let mut paced = run_program(compile_file(&fixture("running-call-allocation-gc.lua")));
+        assert_eq!(
+            paced
+                .host_context()
+                .scope_state::<LuaHeap>()
+                .unwrap()
+                .scheduler_state()
+                .stepmul,
+            200
+        );
+    }
+
+    #[test]
+    fn paused_step_accepts_a_barrier_write_on_the_lua_heap() {
+        let mut vm = run_source("return collectgarbage('count')\n");
+        assert!(matches!(vm.stack(), [Value::Float(_)]));
+        let (owner, sentinel) = {
+            let mut host = vm.host_context();
+            let heap = host.scope_state_mut::<LuaHeap>().expect("lua-installed heap");
+            assert_eq!(heap.scheduler_set_stepmul(1), 200);
+            let owner = heap.alloc().expect("owner");
+            let kept = heap.alloc().expect("already reachable child");
+            heap.set_edge(owner, 1, kept).expect("owner edge before the scan");
+            let sentinel = heap.alloc().expect("sentinel");
+            let mut previous = sentinel;
+            for key in 0..48 {
+                let next = heap.alloc().expect("sentinel chain");
+                heap.set_edge(previous, key, next)
+                    .expect("sentinel edge before the scan");
+                previous = next;
+            }
+            (owner, sentinel)
+        };
+        let roots = [owner, sentinel];
+        let before = stats(&mut vm);
+        let mut paused = false;
+        let mut owner_black = false;
+        for _ in 0..32 {
+            let completed =
+                host_owner::step_exact_for_test(&mut vm.host_context(), 1, &roots).expect("guest step");
+            if completed {
+                break;
+            }
+            paused = true;
+            let host = vm.host_context();
+            if heap::table_marked(&host, owner) && !heap::table_in_gray(&host, owner) {
+                owner_black = true;
+                break;
+            }
+        }
+        assert!(paused, "stepmul 1 must pause before the cycle finishes");
+        assert!(
+            owner_black,
+            "the owner must be black while the scan is still open: {:?}",
+            heap::saved_mark_watch(&vm.host_context())
+        );
+        assert_eq!(
+            stats(&mut vm).collections,
+            before.collections,
+            "reaching a black owner must not be a collection event"
+        );
+
+        let child = {
+            let mut host = vm.host_context();
+            let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+            let before_marks = heap.scan_meter().parked_barrier_marks;
+            let child = heap.alloc().expect("white child during the parked scan");
+            assert!(
+                !heap.table_marked(child),
+                "a node allocated during the pause starts white"
+            );
+            heap.set_edge(owner, 1_000, child)
+                .expect("the mutation barrier must accept the write");
+            assert!(
+                heap.table_marked(child),
+                "the mutation barrier must shade the new child of a black owner"
+            );
+            assert!(
+                heap.scan_meter().parked_barrier_marks > before_marks,
+                "the shade must be metered as a barrier write: {:?}",
+                heap.scan_meter()
+            );
+            assert!(heap.alive(owner) && heap.alive(child));
+            child
+        };
+        assert!(
+            vm.host_context()
+                .scope_state::<LuaHeap>()
+                .unwrap()
+                .alive(child),
+            "the barrier write must not drop the new child"
+        );
+        assert_eq!(
+            stats(&mut vm).collections,
+            before.collections,
+            "the barrier write is not a collection"
+        );
+    }
+}
