@@ -16,7 +16,7 @@
 //! A product of two distinct locals belongs to the return-product seal and
 //! halts at the product of those initials. A sum of one local with itself
 //! belongs to the self-sum seal. A difference of one local with itself belongs
-//! to the self-diff seal. A quotient of two locals belongs to the
+//! to the self-diff seal. A quotient of two distinct locals belongs to the
 //! return-product seal. A difference, quotient or remainder of one local and a
 //! literal belongs to that literal seal. An assignment of a product belongs to
 //! the mul-assign seal. Every terminal comparison seal requires an `if`. None
