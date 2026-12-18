@@ -13,11 +13,10 @@
 //! literal then arm and an else arm that is a literal or the same local. The
 //! two-local less-than, not-equal and local-arm seals
 //! require three statements and two locals. The local-literal seal requires a
-//! literal in each arm. None owns this chunk, and this module does not own
-//! theirs. Nine near-misses stay with the ordinary planner: an equality
-//! predicate, a not-equal predicate, three statements, a two-statement arm, an
-//! `elseif`, a const local, a float initialiser, a statement after the `if`,
-//! and both arms naming the local.
+//! None owns this chunk, and this module does not own
+//! theirs. Seven near-misses stay with the ordinary planner: three statements,
+//! a two-statement arm, an `elseif`, a const local, a float initialiser, a
+//! statement after the `if`, and both arms naming the local.
 //!
 //! [`derive`] admits only the shape above. [`Witness::validate`] re-runs
 //! [`derive`] and compares the pins and the static budget. The emitter

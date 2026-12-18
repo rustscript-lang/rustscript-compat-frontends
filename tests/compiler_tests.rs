@@ -120,6 +120,9 @@ mod compiler_lua_terminal_le_name_then_tests;
 #[path = "compiler/compiler_lua_terminal_ne_name_then_tests.rs"]
 mod compiler_lua_terminal_ne_name_then_tests;
 
+#[path = "compiler/compiler_lua_terminal_guard_return_tests.rs"]
+mod compiler_lua_terminal_guard_return_tests;
+
 #[path = "compiler/compiler_lua_two_name_local_tests.rs"]
 mod compiler_lua_two_name_local_tests;
 

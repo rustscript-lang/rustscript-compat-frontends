@@ -123,6 +123,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         }
         Some(CallablePlan::TerminalLeNameThen(plan)) => emitter.emit_terminal_le_name_then(plan),
         Some(CallablePlan::TerminalNeNameThen(plan)) => emitter.emit_terminal_ne_name_then(plan),
+        Some(CallablePlan::TerminalGuardReturn(plan)) => emitter.emit_terminal_guard_return(plan),
         Some(CallablePlan::TwoNameLocal(plan)) => emitter.emit_two_name_local(plan),
         Some(CallablePlan::LocalSwap(plan)) => emitter.emit_local_swap(plan),
         Some(CallablePlan::ReturnLocalAdd(plan)) => emitter.emit_return_local_add(plan),
@@ -2070,6 +2071,65 @@ impl<'a> Emitter<'a> {
             branch,
         ];
         let instructions = terminal_ne_name_then_instructions(
+            &stmts,
+            allocated,
+            slot,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed terminal less-than whose sole arm returns a literal.
+    ///
+    /// One slot holds the local. The if is one less-than of that slot and the
+    /// pinned literal, in the source operand order, and one branch. The then
+    /// arm returns the pinned integer. The else arm is empty, so the false
+    /// path is the branch to the end of the chunk: nothing is built after the
+    /// if. The comparison reads the slot; it does not fold the initialiser.
+    /// The instruction count is the number of statements built here, and the
+    /// local count is the slot allocated here. Both are checked against the
+    /// pinned budget before `finish` checks them again. The checker also
+    /// requires the empty else, so the other path reaches that chunk end.
+    fn emit_terminal_guard_return(
+        mut self,
+        witness: &super::plan::terminal_guard_return::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let slot = self
+            .builder
+            .alloc_local_named("$guard.local")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        allocated = allocated.saturating_add(1);
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let initialiser = Expr::Float(f64::from_bits(witness.initialiser));
+        let local = Expr::Var(slot);
+        let compared = Expr::Float(f64::from_bits(witness.compared));
+        let (left, right) = if witness.literal_on_left {
+            (compared, local)
+        } else {
+            (local, compared)
+        };
+        let branch = Stmt::IfElse {
+            condition: Expr::Lt(Box::new(left), Box::new(right)),
+            then_branch: vec![Stmt::Expr {
+                expr: Expr::Float(f64::from_bits(witness.then_value)),
+                line: lines[2],
+            }],
+            else_branch: vec![],
+            line: lines[1],
+        };
+        let stmts = vec![
+            bind(slot, Some(TypeSchema::Float), initialiser, lines[0]),
+            branch,
+        ];
+        let instructions = terminal_guard_return_instructions(
             &stmts,
             allocated,
             slot,
@@ -9003,6 +9063,119 @@ fn terminal_ne_name_then_instructions(
             counter: "locals",
             planned: budget.locals,
             actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// Count the statements, less-than, branch and literal return actually built
+/// for the terminal guard-return branch, then require those figures to match
+/// the pinned budget. The else arm must be empty and the if must be the last
+/// statement, so the other path reaches the end of the chunk. `finish` repeats
+/// the instruction and local checks.
+fn terminal_guard_return_instructions(
+    stmts: &[Stmt],
+    allocated: u32,
+    slot: LocalSlot,
+    witness: &super::plan::terminal_guard_return::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    fn walk(stmts: &[Stmt], statements: &mut u32) {
+        for stmt in stmts {
+            *statements = statements.saturating_add(1);
+            if let Stmt::IfElse {
+                then_branch,
+                else_branch,
+                ..
+            } = stmt
+            {
+                walk(then_branch, statements);
+                walk(else_branch, statements);
+            }
+        }
+    }
+    let mut statements = 0u32;
+    walk(stmts, &mut statements);
+    let [stored, branch] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal guard-return branch must be the let and the if, with nothing after the if",
+        ));
+    };
+    let Stmt::Let {
+        index: stored_slot,
+        expr: Expr::Float(initialiser),
+        ..
+    } = stored
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal guard-return branch must store the pinned initialiser",
+        ));
+    };
+    if *stored_slot != slot || initialiser.to_bits() != witness.initialiser {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal guard-return branch does not match the pinned local",
+        ));
+    }
+    let Stmt::IfElse {
+        condition: Expr::Lt(left, right),
+        then_branch,
+        else_branch,
+        ..
+    } = branch
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal guard-return branch must be one source-order less-than",
+        ));
+    };
+    // The empty else is the branch to the end of this statement list, and the
+    // if is the last statement, so that path is the end of the chunk.
+    if !else_branch.is_empty() {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal guard-return branch other path must reach the chunk end",
+        ));
+    }
+    let compared = witness.compared;
+    let literal_side =
+        |expr: &Expr| matches!(expr, Expr::Float(value) if value.to_bits() == compared);
+    let local_side = |expr: &Expr| matches!(expr, Expr::Var(index) if *index == slot);
+    let source_order = if witness.literal_on_left {
+        literal_side(left.as_ref()) && local_side(right.as_ref())
+    } else {
+        local_side(left.as_ref()) && literal_side(right.as_ref())
+    };
+    if !source_order {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal guard-return branch does not keep the source operand order",
+        ));
+    }
+    let [
+        Stmt::Expr {
+            expr: Expr::Float(then_value),
+            ..
+        },
+    ] = then_branch.as_slice()
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal guard-return branch then arm must return the pinned literal",
+        ));
+    };
+    if then_value.to_bits() != witness.then_value {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal guard-return branch then arm does not match the pinned literal",
+        ));
+    }
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if allocated != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: allocated,
         });
     }
     Ok(statements)

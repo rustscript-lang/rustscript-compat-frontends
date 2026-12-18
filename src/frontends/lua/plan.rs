@@ -65,6 +65,8 @@ pub(super) mod terminal_branch;
 pub(super) mod terminal_eq_name_then;
 #[path = "plan/terminal_equality.rs"]
 pub(super) mod terminal_equality;
+#[path = "plan/terminal_guard_return.rs"]
+pub(super) mod terminal_guard_return;
 #[path = "plan/terminal_le_literal.rs"]
 pub(super) mod terminal_le_literal;
 #[path = "plan/terminal_le_name_then.rs"]
@@ -2585,6 +2587,7 @@ pub(super) enum CallablePlan {
     TerminalTwoNameLeMixed(Box<terminal_two_name_le_mixed::Witness>),
     TerminalLeNameThen(Box<terminal_le_name_then::Witness>),
     TerminalNeNameThen(Box<terminal_ne_name_then::Witness>),
+    TerminalGuardReturn(Box<terminal_guard_return::Witness>),
     TwoNameLocal(Box<two_name_local::Witness>),
     LocalSwap(Box<local_swap::Witness>),
     ReturnLocalAdd(Box<return_local_add::Witness>),
@@ -3590,6 +3593,50 @@ pub(super) fn seal_source(
     // seal owns still reaches that seal unchanged.
     if let Some(witness) = terminal_ne_name_then::derive(&unit) {
         return terminal_ne_name_then::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal less-than of one numeric chunk local against a canonical
+    // decimal integer, whose sole arm returns a canonical integer and which
+    // has no else, is refused by the ordinary planner at the then `return`
+    // (`return inside if`). The at-most-zero seal requires `<=` against `0`
+    // and an else return of the local, and already ran. The equality seal
+    // requires `==` and an else, and already ran. The less-than seal requires
+    // `<` between two locals and an else, and already ran. The not-equal seal
+    // requires `~=` between two locals and an else, and already ran. The
+    // local-arms seal requires `<` and a named return in each arm, and already
+    // ran. The local-literal seal requires `<` and a canonical integer in each
+    // arm, and already ran. The mixed-arms seal requires `<` and exactly one
+    // named arm, and already ran. The product seal requires no `if`, and
+    // already ran. The two-name equality seal requires `==` and two locals,
+    // and already ran. The two-name inequality seal requires `~=` and two
+    // locals, and already ran. The less-or-equal literal seal requires `<=`
+    // and an else, and already ran. The equality name-then seal requires `==`
+    // and an else, and already ran. The two-name less-or-equal seal requires
+    // `<=` between two locals, and already ran. The not-equal literal seal
+    // requires `~=` and an else, and already ran. The two-name less-or-equal
+    // literal seal requires `<=` between two locals, and already ran. The
+    // two-name less-than mixed-arms seal requires `<` between two locals, and
+    // already ran. The two-name not-equal mixed-arms seal requires `~=`
+    // between two locals, and already ran. The two-name equality mixed-arms
+    // seal requires `==` between two locals, and already ran. The two-name
+    // less-or-equal mixed-arms seal requires `<=` between two locals, and
+    // already ran. The less-or-equal name-then seal requires `<=` and an else,
+    // and already ran. The not-equal name-then seal requires `~=` and an else,
+    // and already ran. This check requires two statements, no else, `<`
+    // between one local and a canonical integer, and a then return of a
+    // canonical integer, so it cannot own any of those chunks. None of them
+    // can own this one: every earlier terminal seal requires an else, and the
+    // two-local seals also require two locals. The product seal requires no
+    // `if`. An empty then arm with no else and a trailing return is not this
+    // shape, so this check declines `local n = 2` / `if n == 3 then end` /
+    // `return n` and `local n = 2` / `if n <= 3 then end` / `return n`, and
+    // the ordinary planner keeps `if condition compares against a non-nil
+    // value` and `if condition does not support the <= operator`. Dispatch it
+    // here, after those twenty terminal seals and before the ordinary planner.
+    // A near-miss falls through and keeps the original refusal, including
+    // `return inside if`. This check is exact, so every source an earlier seal
+    // owns still reaches that seal unchanged.
+    if let Some(witness) = terminal_guard_return::derive(&unit) {
+        return terminal_guard_return::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -12645,6 +12692,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalNeNameThen(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalGuardReturn(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TwoNameLocal(plan)) => {

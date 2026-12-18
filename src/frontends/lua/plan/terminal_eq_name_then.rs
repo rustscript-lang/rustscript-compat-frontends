@@ -22,9 +22,9 @@
 //! walked-node count. A miss returns `None` and the ordinary planner keeps
 //! its refusal.
 //!
-//! Nine refusal categories stay with that planner, separate from the projection
+//! Eight refusal categories stay with that planner, separate from the projection
 //! test, the three runtime cases and the moved halt pins. The arm check
-//! runs before the condition is planned, so a not-equal predicate, two
+//! runs before the condition is planned, so two
 //! literals, two names, a non-canonical literal then
 //! value, a float initialiser and a statement after the `if` still report
 //! `return in if/else arm`. A two-statement arm reports `local declaration in
