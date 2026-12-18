@@ -147,6 +147,9 @@ mod compiler_lua_return_local_minus_literal_tests;
 #[path = "compiler/compiler_lua_terminal_local_mul_assign_tests.rs"]
 mod compiler_lua_terminal_local_mul_assign_tests;
 
+#[path = "compiler/compiler_lua_return_local_times_literal_tests.rs"]
+mod compiler_lua_return_local_times_literal_tests;
+
 #[path = "compiler/compiler_lua_numeric_for_step_tests.rs"]
 mod compiler_lua_numeric_for_step_tests;
 

@@ -14,7 +14,7 @@
 //! local belongs to the
 //! return-add seal. A product or quotient of two locals belongs to the
 //! return-product seal. A sum of two locals belongs to the two-local-sum
-//! seal. Every terminal seal requires an `if`. None of those checks can own
+//! seal. Every terminal comparison seal requires an `if`. None of those checks can own
 //! this chunk, and this check cannot own theirs: it requires one `-` of one
 //! name and one integer, and no other statement. A statement after an `if`
 //! is not this shape, so the empty-then trailing-return pins stay with the

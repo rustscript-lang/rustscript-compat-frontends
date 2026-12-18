@@ -53,6 +53,8 @@ pub(super) mod return_local_minus_literal;
 pub(super) mod return_local_product;
 #[path = "plan/return_local_sub.rs"]
 pub(super) mod return_local_sub;
+#[path = "plan/return_local_times_literal.rs"]
+pub(super) mod return_local_times_literal;
 #[path = "plan/return_two_local_sum.rs"]
 pub(super) mod return_two_local_sum;
 #[path = "plan/shared_upvalue_gc.rs"]
@@ -2602,6 +2604,7 @@ pub(super) enum CallablePlan {
     ReturnTwoLocalSum(Box<return_two_local_sum::Witness>),
     ReturnLocalMinusLiteral(Box<return_local_minus_literal::Witness>),
     TerminalLocalMulAssign(Box<terminal_local_mul_assign::Witness>),
+    ReturnLocalTimesLiteral(Box<return_local_times_literal::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -3699,9 +3702,9 @@ pub(super) fn seal_source(
     // declines it. The return-add seal requires `+` in a return and no
     // assignment. The return-sub and local-minus-literal seals require `-`.
     // The return-product seal requires `*` or `/` of two names in a return.
-    // The two-local-sum seal requires `+` of two names. Every one of the
-    // twenty-three terminal and return seals that end at the local-minus-literal
-    // check requires an `if` or a return of an operator, not this assignment.
+    // The two-local-sum seal requires `+` of two names. Every seal above this
+    // check requires either an `if` or a return of an operator, not this
+    // assignment.
     // The swap requires four statements. This check requires one assignment of
     // one `*` of one name and one integer, then a return of that name, so it
     // cannot own any of those chunks, and none of them can own this one. A
@@ -3712,6 +3715,27 @@ pub(super) fn seal_source(
     // source an earlier seal owns still reaches that seal unchanged.
     if let Some(witness) = terminal_local_mul_assign::derive(&unit) {
         return terminal_local_mul_assign::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `return name * literal` or `return literal * name` is refused
+    // by the ordinary planner as "non-call return value" over the whole
+    // product. The exact chunk is that return plus exactly one one-name
+    // numeric local declared from a canonical decimal integer. It has no
+    // function, call, table, if, do or assignment, so every seal above
+    // declines it. The return-add seal requires `+`. The return-sub seal
+    // requires `-` of two names. The return-product seal requires `*` or `/`
+    // of two names. The two-local-sum seal requires `+` of two names. The
+    // local-minus-literal seal requires `-`. The mul-assign seal requires an
+    // assignment of `*` and a return of the name. Every terminal seal requires
+    // an `if`. This check requires one `*` of that one name and one canonical
+    // integer, and no other statement, so it cannot own any of those chunks,
+    // and none of them can own this one. A statement after an `if` is not this
+    // shape, so the empty-then trailing-return pins stay with the ordinary
+    // planner. Dispatch it here, after those twenty-four terminal and return
+    // seals and before the ordinary planner. A near-miss falls through and
+    // keeps the original refusal. This check is exact, so every source an
+    // earlier seal owns still reaches that seal unchanged.
+    if let Some(witness) = return_local_times_literal::derive(&unit) {
+        return return_local_times_literal::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -12794,6 +12818,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalLocalMulAssign(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnLocalTimesLiteral(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {

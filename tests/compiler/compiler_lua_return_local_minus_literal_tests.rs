@@ -20,8 +20,9 @@
 //!
 //! `return x - x` is not adapted. The two-local difference seal requires two
 //! distinct locals and three statements, so a one-local `x - x` is already a
-//! near miss of both seals. A product of a local and a literal is not the
-//! two-local product seal. The other refusals are the listed shapes: `1 - 2`,
+//! near miss of both seals. A one-local product belongs to the
+//! local-times-literal seal and halts; the refusal is that product after a
+//! second local. The other refusals are the listed shapes: `1 - 2`,
 //! a float literal operand, `x - 1 - 2`, a const local, a float initialiser
 //! and a non-numeric local. Spans are derived from the fixture bytes.
 //!
@@ -336,9 +337,11 @@ fn local_plus_literal_stays_with_the_return_add_seal() {
     assert_source_stack("add-kept", "local x = 5\nreturn x + 1\n", "[Float(6.0)]");
 }
 
+/// A one-local product belongs to the local-times-literal seal. A product
+/// after a second numeric local is not that seal and not this one.
 #[test]
-fn product_keeps_the_non_call_refusal() {
-    let source = "local x = 5\nreturn x * 1\n";
+fn product_after_a_second_local_keeps_the_non_call_refusal() {
+    let source = "local x = 5\nlocal y = 1\nreturn x * 1\n";
     refuse_expr(source, "x * 1", "non-call return value");
 }
 

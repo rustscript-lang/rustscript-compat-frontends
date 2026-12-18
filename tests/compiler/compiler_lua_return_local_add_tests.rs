@@ -8,7 +8,9 @@
 //!
 //! A near-miss keeps the original strict plan refusal. A sum of two distinct
 //! numeric locals stays with the two-local-sum seal and halts. A bare
-//! `return x` stays on the admitted number-local path and halts.
+//! `return x` stays on the admitted number-local path and halts. A one-local
+//! product belongs to the local-times-literal seal; the multiplication refusal
+//! is that product after a second local.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -243,9 +245,11 @@ fn subtraction_after_a_second_local_keeps_the_non_call_refusal() {
     refuse_expr(source, "x - 1", "non-call return value");
 }
 
+/// A one-local product belongs to the local-times-literal seal. A product
+/// after a second numeric local is not that seal and not this one.
 #[test]
-fn multiplication_in_the_return_keeps_the_non_call_refusal() {
-    let source = "local x = 5\nreturn x * 2\n";
+fn multiplication_after_a_second_local_keeps_the_non_call_refusal() {
+    let source = "local x = 5\nlocal y = 1\nreturn x * 2\n";
     refuse_expr(source, "x * 2", "non-call return value");
 }
 
