@@ -259,3 +259,6 @@ mod lua_plan_ir_spike;
 
 #[path = "compiler/compiler_lua_exec_values_tests.rs"]
 mod compiler_lua_exec_values_tests;
+
+#[path = "compiler/compiler_lua_exec_calls_tests.rs"]
+mod compiler_lua_exec_calls_tests;

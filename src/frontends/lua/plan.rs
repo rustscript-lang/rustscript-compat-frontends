@@ -27,6 +27,10 @@ pub(super) mod allocation_safepoint;
 pub(super) mod closure_capture_gc;
 #[path = "plan/dynamic_call.rs"]
 pub(super) mod dynamic_call;
+#[path = "plan/exec_calls.rs"]
+pub(super) mod exec_calls;
+#[path = "plan/protected_call.rs"]
+pub(super) mod protected_call;
 #[path = "plan/local_swap.rs"]
 pub(super) mod local_swap;
 #[path = "plan/mutable_number_upvalue.rs"]
@@ -2757,6 +2761,8 @@ pub(super) enum CallablePlan {
     ReturnListIndex(Box<return_list_index::Witness>),
     ReturnAliasWrite(Box<return_alias_write::Witness>),
     ReturnParallelIndexSwap(Box<return_parallel_index_swap::Witness>),
+    ExecCalls(Box<exec_calls::Witness>),
+    ProtectedCall(Box<protected_call::Witness>),
 }
 
 #[derive(Debug)]
@@ -2938,6 +2944,22 @@ pub(super) fn seal_source(
     // shape.
     if dynamic_call::has_tail_collect_shape(&unit, profile) {
         return dynamic_call::seal_tail_collect(&unit, catalog, profile);
+    }
+    // The select-count shape is five statements: two zero-parameter local
+    // functions, two unbound `select("#", ...)` bindings and one product.
+    // It has no table, no field step and no two-parameter callee, so the
+    // dynamic-call seals and the producer prefix gate do not own it. It is
+    // checked here, before that gate, because the gate refuses a local
+    // function it does not plan.
+    if let Some(witness) = exec_calls::derive(&unit) {
+        return exec_calls::seal(&unit, catalog, profile, witness);
+    }
+    // pcall/xpcall completions are exact local-function shapes. They have no
+    // table and no two-parameter producer callee, so they are not owned by
+    // the dynamic-call seals or the producer prefix gate. Dispatch is before
+    // that gate because the gate refuses a local function it does not plan.
+    if let Some(witness) = protected_call::derive(&unit) {
+        return protected_call::seal(&unit, catalog, profile, witness);
     }
     // The `next`-driven generic-for sum is a five-statement chunk with no
     // `local function`, field or index step, so every structural gate above
@@ -13988,6 +14010,12 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnParallelIndexSwap(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ExecCalls(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ProtectedCall(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::UserdataFinalizer(plan, _, install)) => {
