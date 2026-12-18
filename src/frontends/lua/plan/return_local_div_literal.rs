@@ -91,7 +91,7 @@ fn role_use(unit: &Unit<'_>, expr: &Expr, role: BindingId) -> bool {
 /// A canonical decimal integer: `NumberKind::Integer`, digits only, no
 /// leading zero except the literal `0`, and an exact finite binary64 value
 /// whose canonical spelling is that source text. A unary minus is not this
-/// spelling; the negated-initialiser path owns that form.
+/// spelling.
 fn canonical_integer(expr: &Expr) -> Option<u64> {
     let Expr::Number {
         raw,

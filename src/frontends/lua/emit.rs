@@ -142,6 +142,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ReturnLocalDivLiteral(plan)) => {
             emitter.emit_return_local_div_literal(plan)
         }
+        Some(CallablePlan::ReturnLocalModLiteral(plan)) => {
+            emitter.emit_return_local_mod_literal(plan)
+        }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
@@ -2988,6 +2991,75 @@ impl<'a> Emitter<'a> {
         });
         let instructions =
             return_local_div_literal_instructions(&stmts, allocated, witness, self.plan.budget())?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed return of a local modulo a literal, or a literal modulo a local.
+    ///
+    /// One slot holds the declared literal. A further slot, the return slot,
+    /// holds the remainder of that slot and the literal in source order. The
+    /// remainder reads those operands; it does not fold the remainder into the
+    /// initialiser. The chunk result loads the return slot. The instruction
+    /// count is the number of statements built here, and the local count is the
+    /// slots allocated here. Both are checked against the pinned budget before
+    /// `finish` checks them again.
+    fn emit_return_local_mod_literal(
+        mut self,
+        witness: &super::plan::return_local_mod_literal::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let mut slot = |name: &str| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let declared = slot("$mod.local")?;
+        let result = slot("$mod.return")?;
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let float = Some(TypeSchema::Float);
+        let declaration_line = lines
+            .first()
+            .copied()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "return local mod literal is missing the declaration line",
+            ))?;
+        let mut stmts = vec![bind(
+            declared,
+            float.clone(),
+            Expr::Float(f64::from_bits(witness.initialiser)),
+            declaration_line,
+        )];
+        let local = Expr::Var(declared);
+        let literal = Expr::Float(f64::from_bits(witness.literal));
+        let (left, right) = if witness.literal_on_left {
+            (literal, local)
+        } else {
+            (local, literal)
+        };
+        let return_line = lines.last().copied().ok_or(EmitError::TargetShapeMismatch(
+            "return local mod literal is missing the return line",
+        ))?;
+        stmts.push(bind(
+            result,
+            float,
+            Expr::Mod(Box::new(left), Box::new(right)),
+            return_line,
+        ));
+        stmts.push(Stmt::Expr {
+            expr: Expr::Var(result),
+            line: return_line,
+        });
+        let instructions =
+            return_local_mod_literal_instructions(&stmts, allocated, witness, self.plan.budget())?;
         self.instructions = instructions;
         self.stmts.extend(stmts);
         self.finish()
@@ -10719,6 +10791,103 @@ fn return_local_div_literal_instructions(
     if returned_index != quotient_slot {
         return Err(EmitError::TargetShapeMismatch(
             "return local div literal return must be the quotient slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// Count the declaration let, the remainder into the return slot and the scalar
+/// return actually built, then require those figures to match the pinned
+/// budget. The remainder must read the declared slot and the literal in source
+/// order and store into a different slot; a folded remainder is not this shape.
+/// `finish` repeats the instruction and local checks.
+fn return_local_mod_literal_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::return_local_mod_literal::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    if stmts.len() != 3 {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local mod literal must be one declaration let, one remainder let and one scalar return",
+        ));
+    }
+    let [declaration, remainder, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local mod literal must be one declaration let, one remainder let and one scalar return",
+        ));
+    };
+    let Stmt::Let {
+        index: declared_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Float(initialiser),
+        ..
+    } = declaration
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local mod literal initialiser must be a float let",
+        ));
+    };
+    if initialiser.to_bits() != witness.initialiser {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local mod literal initialiser does not match the pinned literal",
+        ));
+    }
+    let Stmt::Let {
+        index: remainder_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Mod(left, right),
+        ..
+    } = remainder
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local mod literal must take the remainder of the declared slot and the literal",
+        ));
+    };
+    let literal_side = if witness.literal_on_left { left } else { right };
+    let local_side = if witness.literal_on_left { right } else { left };
+    if !matches!(literal_side.as_ref(), Expr::Float(value) if value.to_bits() == witness.literal) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local mod literal must use the pinned literal, not a folded remainder",
+        ));
+    }
+    if !matches!(local_side.as_ref(), Expr::Var(slot) if slot == declared_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local mod literal must read the declared local slot",
+        ));
+    }
+    if remainder_slot == declared_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local mod literal must store the remainder in the return slot",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local mod literal must return the remainder slot",
+        ));
+    };
+    if returned_index != remainder_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local mod literal return must be the remainder slot",
         ));
     }
     let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);

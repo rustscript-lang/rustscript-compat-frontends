@@ -7,16 +7,15 @@
 //! local slot and the literal in source order and divides into a fresh return
 //! slot; it does not fold the quotient.
 //!
-//! `local x = 0; return 0 / x` is 0/0. The same `Div` already prints
-//! `[Float(NaN)]` for two zero locals on the return-product seal, so this
-//! module pins that stack. It is not 0.0.
+//! `local x = 0; return 0 / x` is 0/0. The same `Div` prints `[Float(NaN)]`
+//! for two zero locals, so this module pins that stack. It is not 0.0.
 //!
-//! Division by a literal zero was checked on the ordinary path before this
-//! seal: `local x = 2` / `return 2 / 0` is refused as `non-call return value`
-//! over bytes 19..24. The VM never runs it, so this module adds no
-//! divide-by-zero case.
+//! A zero literal divisor is a canonical integer, so this seal owns it:
+//! `local x = 2` / `return x / 0` prints `[Float(inf)]` through float
+//! division. Two literals with no local, `return 2 / 0`, stay refused as
+//! `non-call return value` over bytes 19..24.
 //!
-//! Five runtime halts of this seal, plus the two-local quotient that stays
+//! Six runtime halts of this seal, plus the two-local quotient that stays
 //! with the return-product seal. Both source orders pin the bytecode
 //! projection. The identity case pins the projection too, so a fold to the
 //! initialiser cannot hide behind the unchanged value.
@@ -51,6 +50,7 @@ const TEN_OVER_TWO: &str = "local x = 10\nreturn x / 2\n";
 const LITERAL_ON_LEFT: &str = "local x = 5\nreturn 2 / x\n";
 const ZERO_OVER_LOCAL: &str = "local x = 0\nreturn 0 / x\n";
 const ONE_OVER_ONE: &str = "local y = 1\nreturn 1 / y\n";
+const TWO_OVER_ZERO_LITERAL: &str = "local x = 2\nreturn x / 0\n";
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -235,12 +235,18 @@ fn public_cli_returns_literal_divided_by_local() {
     assert_quotient_is_not_folded(LITERAL_ON_LEFT, 5.0, 2.0, Some(0.4), true);
 }
 
-/// 0/0 through this `Div`. The return-product seal already prints `Float(NaN)`
-/// for two zero locals; this is the same opcode, not a folded 0.0.
+/// 0/0 through this `Div`: the same opcode prints `Float(NaN)` for two zero
+/// locals, not a folded 0.0.
 #[test]
 fn zero_divided_by_zero_local_prints_nan() {
     assert_source_stack("zero-over-local", ZERO_OVER_LOCAL, "[Float(NaN)]");
     assert_quotient_is_not_folded(ZERO_OVER_LOCAL, 0.0, 0.0, None, true);
+}
+
+#[test]
+fn local_divided_by_zero_literal_prints_inf() {
+    assert_source_stack("local-over-zero", TWO_OVER_ZERO_LITERAL, "[Float(inf)]");
+    assert_quotient_is_not_folded(TWO_OVER_ZERO_LITERAL, 2.0, 0.0, None, false);
 }
 
 #[test]
