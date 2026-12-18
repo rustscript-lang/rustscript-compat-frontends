@@ -11,7 +11,7 @@
 //! Each pins the bytecode projection. Zero pins the exact NaN stack and that
 //! NaN is not a constant.
 //!
-//! Ten plan-phase refusals. Three listed shapes belong to a sibling seal, so
+//! Ten plan-phase refusals. Four listed shapes belong to a sibling seal, so
 //! those refusals are near misses that sibling declines. Each of those
 //! categories is also split: the unadapted source is a sibling halt, and the
 //! refusal keeps the offending expression as the pinned span.
@@ -24,16 +24,16 @@
 //! - `return a % b` stays with the two-local modulo seal, which requires one
 //!   `%` of two names in a three-statement return and no assignment, and halts
 //!   at 1. The refusal adds a third local.
+//! - `a = a / b` stays with the two-local div-assign seal, which requires one
+//!   `/` of the first binding over the second in a four-statement chunk, and
+//!   halts at 2 for six divided by three. The refusal adds a third local.
 //!
-//! The other seven are not adapted. No sibling owns them, so they stay
+//! The other six are not adapted. No sibling owns them, so they stay
 //! ordinary refusals and are not near misses:
 //! - `a = b % a` is the operands reversed. Modulo is not commutative, and no
 //!   assignment seal owns a remainder of the second binding over the first.
 //! - `a = a * b` is a product of two distinct locals. The mul-assign seal
 //!   requires a literal factor, and the self-mul-assign seal requires one
-//!   binding. Neither owns this assignment.
-//! - `a = a / b` is a quotient of two distinct locals. The div-assign seal
-//!   requires a literal divisor, and the self-div-assign seal requires one
 //!   binding. Neither owns this assignment.
 //! - a three-operand chain, a float initialiser, a non-numeric local and a
 //!   const divisor. The remainder seals require one `%` of two names, or of
@@ -443,16 +443,25 @@ fn product_of_two_locals_keeps_the_operator_refusal() {
     );
 }
 
-/// A quotient of two distinct locals in an assignment is not this seal. The
-/// div-assign seal requires a literal, and the self-div-assign seal requires
-/// one binding, so the operator refusal stays and this category is not adapted.
+/// A four-statement `a = a / b` belongs to the two-local div-assign seal and
+/// halts at 2. A third local makes five statements, which that seal declines,
+/// and this seal requires `%`.
 #[test]
-fn quotient_of_two_locals_keeps_the_operator_refusal() {
-    let source = "local a = 6\nlocal b = 3\na = a / b\nreturn a\n";
+fn quotient_of_two_locals_after_a_third_local_keeps_the_operator_refusal() {
+    let source = "local a = 6\nlocal b = 3\nlocal c = 1\na = a / b\nreturn a\n";
     refuse_expr(
         source,
         "a / b",
         "binary chain operator is not addition or subtraction",
+    );
+}
+
+#[test]
+fn quotient_of_two_locals_stays_with_the_two_local_div_assign_seal() {
+    assert_source_stack(
+        "div-assign-kept",
+        "local a = 6\nlocal b = 3\na = a / b\nreturn a\n",
+        "[Float(2.0)]",
     );
 }
 

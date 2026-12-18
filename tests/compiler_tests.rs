@@ -192,6 +192,9 @@ mod compiler_lua_return_two_local_mod_tests;
 #[path = "compiler/compiler_lua_terminal_two_local_mod_assign_tests.rs"]
 mod compiler_lua_terminal_two_local_mod_assign_tests;
 
+#[path = "compiler/compiler_lua_terminal_two_local_div_assign_tests.rs"]
+mod compiler_lua_terminal_two_local_div_assign_tests;
+
 #[path = "compiler/compiler_lua_return_parenthesised_self_tests.rs"]
 mod compiler_lua_return_parenthesised_self_tests;
 

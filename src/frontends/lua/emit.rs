@@ -175,6 +175,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TerminalTwoLocalModAssign(plan)) => {
             emitter.emit_terminal_two_local_mod_assign(plan)
         }
+        Some(CallablePlan::TerminalTwoLocalDivAssign(plan)) => {
+            emitter.emit_terminal_two_local_div_assign(plan)
+        }
         Some(CallablePlan::ReturnParenthesisedSelf(plan)) => {
             emitter.emit_return_parenthesised_self(plan)
         }
@@ -3923,6 +3926,100 @@ impl<'a> Emitter<'a> {
             },
         ];
         let instructions = terminal_two_local_mod_assign_instructions(
+            &stmts,
+            allocated,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed quotient of one local by another, stored back into the dividend.
+    ///
+    /// One slot holds each declared literal. The assignment loads the dividend
+    /// slot and then the divisor slot, divides the first load by the second,
+    /// and stores the quotient back into the dividend slot. It does not fold
+    /// the quotient and does not allocate a third slot. The chunk result loads
+    /// that same dividend slot. The instruction count is the number of
+    /// statements built here, and the local count is the slots allocated here.
+    /// Both are checked against the pinned budget before `finish` checks them
+    /// again.
+    fn emit_terminal_two_local_div_assign(
+        mut self,
+        witness: &super::plan::terminal_two_local_div_assign::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        if witness.initialisers.len() != 2 {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal two local div assign must combine two distinct declared slots",
+            ));
+        }
+        let mut allocated = 0u32;
+        let mut slot = |name: &str| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let dividend = slot("$twodivassign.dividend")?;
+        let divisor = slot("$twodivassign.divisor")?;
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [dividend_line, divisor_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal two local div assign must have two declarations, an assignment and a return",
+            ));
+        };
+        let dividend_bits =
+            witness
+                .initialisers
+                .first()
+                .copied()
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "terminal two local div assign has no dividend literal",
+                ))?;
+        let divisor_bits =
+            witness
+                .initialisers
+                .get(1)
+                .copied()
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "terminal two local div assign has no divisor literal",
+                ))?;
+        let float = Some(TypeSchema::Float);
+        // Two `Var` nodes, not one shared load. The lowering emits one Ldloc
+        // per node. The first load is the dividend and the second is the divisor.
+        let stmts = [
+            bind(
+                dividend,
+                float.clone(),
+                Expr::Float(f64::from_bits(dividend_bits)),
+                *dividend_line,
+            ),
+            bind(
+                divisor,
+                float,
+                Expr::Float(f64::from_bits(divisor_bits)),
+                *divisor_line,
+            ),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: dividend,
+                expr: Expr::Div(Box::new(Expr::Var(dividend)), Box::new(Expr::Var(divisor))),
+                line: *assign_line,
+            },
+            Stmt::Expr {
+                expr: Expr::Var(dividend),
+                line: *return_line,
+            },
+        ];
+        let instructions = terminal_two_local_div_assign_instructions(
             &stmts,
             allocated,
             witness,
@@ -11610,6 +11707,120 @@ fn terminal_two_local_mod_assign_instructions(
     if returned_index != dividend_slot {
         return Err(EmitError::TargetShapeMismatch(
             "terminal two local mod assign return must be the dividend slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// Count the declaration lets, the division stored back into the dividend slot
+/// and the terminal read actually built, then require those figures to match
+/// the pinned budget. The division must load the dividend slot and then the
+/// divisor slot, first load divided by the second, and store into the dividend
+/// slot; a folded quotient is not this shape. `finish` repeats the
+/// instruction and local checks.
+fn terminal_two_local_div_assign_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::terminal_two_local_div_assign::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    if witness.initialisers.len() != 2 || stmts.len() != 4 {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local div assign must be two declaration lets, one store and one scalar read",
+        ));
+    }
+    let [dividend_let, divisor_let, quotient, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local div assign must be two declaration lets, one store and one scalar read",
+        ));
+    };
+    let Stmt::Let {
+        index: dividend_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Float(dividend_value),
+        ..
+    } = dividend_let
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local div assign dividend must be a float let",
+        ));
+    };
+    let Stmt::Let {
+        index: divisor_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Float(divisor_value),
+        ..
+    } = divisor_let
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local div assign divisor must be a float let",
+        ));
+    };
+    if dividend_value.to_bits() != witness.initialisers[0]
+        || divisor_value.to_bits() != witness.initialisers[1]
+    {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local div assign initialiser does not match the pinned literal",
+        ));
+    }
+    if dividend_slot == divisor_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local div assign declarations must use distinct slots",
+        ));
+    }
+    let Stmt::Assign {
+        kind: AssignmentKind::Set,
+        index: stored_slot,
+        expr: Expr::Div(left, right),
+        ..
+    } = quotient
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local div assign must divide the dividend slot by the divisor slot",
+        ));
+    };
+    if !matches!(left.as_ref(), Expr::Var(slot) if slot == dividend_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local div assign must load the dividend slot first, not a folded quotient",
+        ));
+    }
+    if !matches!(right.as_ref(), Expr::Var(slot) if slot == divisor_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local div assign must load the divisor slot second, not a folded quotient",
+        ));
+    }
+    if stored_slot != dividend_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local div assign must store the quotient back into the dividend slot",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local div assign must read the dividend slot",
+        ));
+    };
+    if returned_index != dividend_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local div assign return must be the dividend slot",
         ));
     }
     let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
