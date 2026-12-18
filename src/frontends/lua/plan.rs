@@ -81,6 +81,8 @@ pub(super) mod terminal_less_than;
 pub(super) mod terminal_local_arms;
 #[path = "plan/terminal_local_literal.rs"]
 pub(super) mod terminal_local_literal;
+#[path = "plan/terminal_local_mul_assign.rs"]
+pub(super) mod terminal_local_mul_assign;
 #[path = "plan/terminal_mixed_arms.rs"]
 pub(super) mod terminal_mixed_arms;
 #[path = "plan/terminal_ne_name_then.rs"]
@@ -2599,6 +2601,7 @@ pub(super) enum CallablePlan {
     ReturnLocalProduct(Box<return_local_product::Witness>),
     ReturnTwoLocalSum(Box<return_two_local_sum::Witness>),
     ReturnLocalMinusLiteral(Box<return_local_minus_literal::Witness>),
+    TerminalLocalMulAssign(Box<terminal_local_mul_assign::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -3687,6 +3690,28 @@ pub(super) fn seal_source(
     // still reaches that seal unchanged.
     if let Some(witness) = return_local_minus_literal::derive(&unit) {
         return return_local_minus_literal::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `x = x * literal` or `x = literal * x`, then `return x`, is
+    // refused by the ordinary planner as "binary chain operator is not
+    // addition or subtraction" over the multiply. The exact chunk is that
+    // assignment plus the assigned local's declaration and a return of that
+    // binding. It has no function, call, table, if or do, so every seal above
+    // declines it. The return-add seal requires `+` in a return and no
+    // assignment. The return-sub and local-minus-literal seals require `-`.
+    // The return-product seal requires `*` or `/` of two names in a return.
+    // The two-local-sum seal requires `+` of two names. Every one of the
+    // twenty-three terminal and return seals that end at the local-minus-literal
+    // check requires an `if` or a return of an operator, not this assignment.
+    // The swap requires four statements. This check requires one assignment of
+    // one `*` of one name and one integer, then a return of that name, so it
+    // cannot own any of those chunks, and none of them can own this one. A
+    // statement after an `if` is not this shape, so the empty-then
+    // trailing-return pins stay with the ordinary planner. Dispatch it here,
+    // after those seals and before the ordinary planner. A near-miss falls
+    // through and keeps the original refusal. This check is exact, so every
+    // source an earlier seal owns still reaches that seal unchanged.
+    if let Some(witness) = terminal_local_mul_assign::derive(&unit) {
+        return terminal_local_mul_assign::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -12766,6 +12791,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnLocalMinusLiteral(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalLocalMulAssign(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {

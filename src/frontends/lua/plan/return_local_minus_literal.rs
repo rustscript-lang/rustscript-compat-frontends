@@ -10,7 +10,8 @@
 //! Every name is pinned by resolver identity, not by spelling. A difference
 //! of two distinct numeric locals belongs to the return-sub seal and halts;
 //! this module requires a literal operand and exactly one local, so it does
-//! not own that chunk. A sum of a local and a literal belongs to the
+//! not own that chunk. A sum of a local and a literal with at most one other
+//! local belongs to the
 //! return-add seal. A product or quotient of two locals belongs to the
 //! return-product seal. A sum of two locals belongs to the two-local-sum
 //! seal. Every terminal seal requires an `if`. None of those checks can own
