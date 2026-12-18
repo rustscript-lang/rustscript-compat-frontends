@@ -103,6 +103,8 @@ pub(super) mod terminal_local_arms;
 pub(super) mod terminal_local_literal;
 #[path = "plan/terminal_local_mul_assign.rs"]
 pub(super) mod terminal_local_mul_assign;
+#[path = "plan/terminal_local_self_div_assign.rs"]
+pub(super) mod terminal_local_self_div_assign;
 #[path = "plan/terminal_local_self_mul_assign.rs"]
 pub(super) mod terminal_local_self_mul_assign;
 #[path = "plan/terminal_mixed_arms.rs"]
@@ -2633,6 +2635,7 @@ pub(super) enum CallablePlan {
     ReturnLocalSelfQuotient(Box<return_local_self_quotient::Witness>),
     ReturnLocalSelfRemainder(Box<return_local_self_remainder::Witness>),
     TerminalLocalSelfMulAssign(Box<terminal_local_self_mul_assign::Witness>),
+    TerminalLocalSelfDivAssign(Box<terminal_local_self_div_assign::Witness>),
     ReturnParenthesisedSelf(Box<return_parenthesised_self::Witness>),
     ReturnNegatedLocal(Box<return_negated_local::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
@@ -4027,6 +4030,34 @@ pub(super) fn seal_source(
     // source an earlier seal owns still reaches that seal unchanged.
     if let Some(witness) = return_negated_local::derive(&unit) {
         return return_negated_local::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `x = x / x`, then `return x`, is refused by the ordinary
+    // planner as "binary chain operator is not addition or subtraction" over
+    // the quotient. The exact chunk is that assignment plus the assigned
+    // local's declaration and a return of that binding. It has no function,
+    // call, table, if or do, so every seal above declines it. The mul-assign
+    // seal requires one `*` of one name and one integer. The self-mul-assign
+    // seal requires one assignment of one `*` of one name with itself. The
+    // self-quotient seal requires `/` of one name with itself in a return and
+    // no assignment. The parenthesised-return seal requires a `Paren` of a
+    // name and no assignment. The negated-local seal requires a unary minus
+    // of a name and no assignment. Every terminal comparison seal requires an
+    // `if`. This check requires one assignment of one `/` of one name with
+    // itself, then a return of that name, so it cannot own any of those
+    // chunks, and none of them can own this one. Division is not folded: the
+    // emitter loads the slot twice, divides the first load by the second, and
+    // stores the quotient back into that same slot. `0 / 0` is NaN, not 1. A
+    // product of the local with itself stays with the self-mul-assign seal. A
+    // product of the local with an integer literal stays with the mul-assign
+    // seal. A `return name / name` stays with the self-quotient seal. A
+    // statement after an `if` is not this shape, so the empty-then
+    // trailing-return pins stay with the ordinary planner. Dispatch it here,
+    // after the seals above, including the self-mul-assign seal, and before
+    // the ordinary planner. A near-miss falls through and keeps the original
+    // refusal. This check is exact, so every source an earlier seal owns
+    // still reaches that seal unchanged.
+    if let Some(witness) = terminal_local_self_div_assign::derive(&unit) {
+        return terminal_local_self_div_assign::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -13136,6 +13167,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalLocalSelfMulAssign(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalLocalSelfDivAssign(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnParenthesisedSelf(plan)) => {

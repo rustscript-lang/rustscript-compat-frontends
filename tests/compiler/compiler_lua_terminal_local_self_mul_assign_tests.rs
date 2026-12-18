@@ -8,7 +8,7 @@
 //! Four runtime halts: the fixture, zero, two and one. Each pins the bytecode
 //! projection.
 //!
-//! Ten plan-phase refusals. Four listed shapes are not plan refusals of this
+//! Ten plan-phase refusals. Five listed shapes are not plan refusals of this
 //! seal as written, so those categories are adapted:
 //! - `x = x * 2` belongs to the mul-assign seal and halts at 10. The refusal
 //!   adds an unused local, which that seal declines, and the ordinary planner
@@ -20,15 +20,18 @@
 //! - Assigning to a const local is a resolve error, not a plan refusal. The
 //!   refusal reads the const as the factor of a different local's multiply, so
 //!   the ordinary planner still refuses the const declaration.
+//! - The three-statement `x = x / x` belongs to the self-div-assign seal and
+//!   halts at 1. The refusal adds an unused local, which that seal declines,
+//!   and the ordinary planner still refuses `/`.
 //!
-//! The other six are the listed shapes: a self-quotient, a self-remainder, a
-//! product of two distinct locals, a three-operand chain, a float initialiser
-//! and a non-numeric local. Spans are derived from each source's own bytes.
+//! The other five are the listed shapes: a self-remainder, a product of two
+//! distinct locals, a three-operand chain, a float initialiser and a
+//! non-numeric local. Spans are derived from each source's own bytes.
 //!
 //! The frozen empty-then chunks are declined here and stay with the ordinary
 //! planner. A literal product stays with the mul-assign seal. `return x * x`
-//! stays with the self-product seal. A self-sum and a self-difference stay on
-//! the ordinary path and halt.
+//! stays with the self-product seal. `x = x / x` stays with the self-div-assign
+//! seal. A self-sum and a self-difference stay on the ordinary path and halt.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -365,9 +368,12 @@ fn self_difference_stays_on_the_ordinary_path() {
     );
 }
 
+/// The three-statement `x = x / x` belongs to the self-div-assign seal and
+/// halts at 1. An unused local makes that seal decline, and the ordinary
+/// planner still refuses `/`.
 #[test]
-fn self_quotient_keeps_the_operator_refusal() {
-    let source = "local x = 5\nx = x / x\nreturn x\n";
+fn self_quotient_after_an_extra_local_keeps_the_operator_refusal() {
+    let source = "local x = 5\nlocal y = 1\nx = x / x\nreturn x\n";
     refuse_expr(
         source,
         "x / x",
