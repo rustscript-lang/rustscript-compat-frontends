@@ -263,6 +263,18 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
             "the allocation safepoint is emitted with its prefix",
         )),
         Some(CallablePlan::PendingTableArgument(plan)) => emitter.emit_pending_table_argument(plan),
+        Some(CallablePlan::ReturnLiteralQuotient(plan)) => emitter.emit_return_literal_quotient(plan),
+        Some(CallablePlan::ReturnNegatedLiteralMod(plan)) => {
+            emitter.emit_return_negated_literal_mod(plan)
+        }
+        Some(CallablePlan::ReturnNegatedPower(plan)) => emitter.emit_return_negated_power(plan),
+        Some(CallablePlan::ReturnRightPower(plan)) => emitter.emit_return_right_power(plan),
+        Some(CallablePlan::ReturnZeroAndString(plan)) => emitter.emit_return_zero_and_string(plan),
+        Some(CallablePlan::ReturnListIndex(plan)) => emitter.emit_return_list_index(plan),
+        Some(CallablePlan::ReturnAliasWrite(plan)) => emitter.emit_return_alias_write(plan),
+        Some(CallablePlan::ReturnParallelIndexSwap(plan)) => {
+            emitter.emit_return_parallel_index_swap(plan)
+        }
         None => emitter.finish(),
     }
 }
@@ -6421,6 +6433,423 @@ impl<'a> Emitter<'a> {
             source_for_depth: 0,
             core_loop_depth: 0,
         })
+    }
+
+    /// Emit one scalar expression as the chunk result. The expression is the
+    /// only statement. A folded constant would fail the shape check the caller
+    /// already made.
+    fn emit_scalar(mut self, line: u32, expr: Expr) -> Result<FrontendIr, EmitError> {
+        self.stmts.push(Stmt::Expr { expr, line });
+        self.instructions = 1;
+        self.finish()
+    }
+
+    fn emit_return_literal_quotient(
+        self,
+        witness: &super::plan::return_literal_quotient::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let expr = Expr::Div(
+            Box::new(Expr::Float(f64::from_bits(witness.dividend))),
+            Box::new(Expr::Float(f64::from_bits(witness.divisor))),
+        );
+        self.emit_scalar(line, expr)
+    }
+
+    fn emit_return_negated_literal_mod(
+        self,
+        witness: &super::plan::return_negated_literal_mod::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let lhs = || Expr::Neg(Box::new(Expr::Float(f64::from_bits(witness.dividend))));
+        let rhs = || Expr::Float(f64::from_bits(witness.divisor));
+        let quotient = Expr::Div(Box::new(lhs()), Box::new(rhs()));
+        let floored = builtin(BuiltinFunction::MathFloor, vec![quotient]);
+        let expr = Expr::Sub(
+            Box::new(lhs()),
+            Box::new(Expr::Mul(Box::new(floored), Box::new(rhs()))),
+        );
+        self.emit_scalar(line, expr)
+    }
+
+    fn emit_return_negated_power(
+        self,
+        witness: &super::plan::return_negated_power::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let power = builtin(
+            BuiltinFunction::MathPowF,
+            vec![
+                Expr::Float(f64::from_bits(witness.base)),
+                Expr::Float(f64::from_bits(witness.exponent)),
+            ],
+        );
+        self.emit_scalar(line, Expr::Neg(Box::new(power)))
+    }
+
+    fn emit_return_right_power(
+        self,
+        witness: &super::plan::return_right_power::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let inner = builtin(
+            BuiltinFunction::MathPowF,
+            vec![
+                Expr::Float(f64::from_bits(witness.exponent_base)),
+                Expr::Float(f64::from_bits(witness.exponent_exp)),
+            ],
+        );
+        let expr = builtin(
+            BuiltinFunction::MathPowF,
+            vec![Expr::Float(f64::from_bits(witness.base)), inner],
+        );
+        self.emit_scalar(line, expr)
+    }
+
+    fn emit_return_zero_and_string(
+        mut self,
+        witness: &super::plan::return_zero_and_string::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let call = self
+            .plan
+            .call(0)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "zero and string is missing the scalar return call",
+            ))?;
+        let condition = Expr::Not(Box::new(Expr::Or(
+            Box::new(Expr::Eq(
+                Box::new(Expr::Float(0.0)),
+                Box::new(Expr::Null),
+            )),
+            Box::new(Expr::Eq(
+                Box::new(Expr::Float(0.0)),
+                Box::new(Expr::Bool(false)),
+            )),
+        )));
+        let then_expr = self.call_expr(&call, vec![Expr::String(witness.text.clone())], None)?;
+        let else_expr = self.call_expr(&call, vec![Expr::Float(0.0)], None)?;
+        let expr = Expr::IfElse {
+            condition: Box::new(condition),
+            then_expr: Box::new(then_expr),
+            else_expr: Box::new(else_expr),
+        };
+        self.emit_scalar(line, expr)
+    }
+
+    fn emit_return_list_index(
+        mut self,
+        witness: &super::plan::return_list_index::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let slot = self
+            .builder
+            .alloc_local_named("$list.index")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let alloc = self
+            .plan
+            .call(0)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "list index is missing the table allocation",
+            ))?;
+        let table = self.call_expr(&alloc, Vec::new(), None)?;
+        self.stmts.push(Stmt::Let {
+            index: slot,
+            declared_schema: None,
+            expr: table,
+            line,
+        });
+        self.instructions = self.instructions.saturating_add(1);
+        for (id, key, bits) in [
+            (1u32, 1.0, witness.first),
+            (2, 2.0, witness.second),
+        ] {
+            let edge = self
+                .plan
+                .call(id)
+                .cloned()
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "list index is missing an edge write",
+                ))?;
+            let expr = self.call_expr(
+                &edge,
+                vec![
+                    Expr::Var(slot),
+                    Expr::Float(key),
+                    Expr::Float(f64::from_bits(bits)),
+                ],
+                None,
+            )?;
+            self.stmts.push(Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: slot,
+                expr,
+                line,
+            });
+            self.instructions = self.instructions.saturating_add(1);
+        }
+        let read = self
+            .plan
+            .call(3)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "list index is missing the numeric read",
+            ))?;
+        let value = self.call_expr(&read, vec![Expr::Var(slot), Expr::Float(1.0)], None)?;
+        let finish = self
+            .plan
+            .call(4)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "list index is missing the scalar return",
+            ))?;
+        let expr = self.call_expr(&finish, vec![value], None)?;
+        self.stmts.push(Stmt::Expr { expr, line });
+        self.instructions = self.instructions.saturating_add(1);
+        self.finish()
+    }
+
+    fn emit_return_alias_write(
+        mut self,
+        witness: &super::plan::return_alias_write::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let table = self
+            .builder
+            .alloc_local_named("$alias.table")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let alias = self
+            .builder
+            .alloc_local_named("$alias.name")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let alloc = self
+            .plan
+            .call(0)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "alias write is missing the table allocation",
+            ))?;
+        let made = self.call_expr(&alloc, Vec::new(), None)?;
+        self.stmts.push(Stmt::Let {
+            index: table,
+            declared_schema: None,
+            expr: made,
+            line,
+        });
+        let initial = self
+            .plan
+            .call(1)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "alias write is missing the initial edge",
+            ))?;
+        let seeded = self.call_expr(
+            &initial,
+            vec![
+                Expr::Var(table),
+                Expr::Float(1.0),
+                Expr::Float(f64::from_bits(witness.initial)),
+            ],
+            None,
+        )?;
+        self.stmts.push(Stmt::Assign {
+            kind: AssignmentKind::Set,
+            index: table,
+            expr: seeded,
+            line,
+        });
+        self.stmts.push(Stmt::Let {
+            index: alias,
+            declared_schema: None,
+            expr: Expr::Var(table),
+            line,
+        });
+        let write = self
+            .plan
+            .call(2)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "alias write is missing the alias edge",
+            ))?;
+        let written = self.call_expr(
+            &write,
+            vec![
+                Expr::Var(alias),
+                Expr::Float(1.0),
+                Expr::Float(f64::from_bits(witness.written)),
+            ],
+            None,
+        )?;
+        self.stmts.push(Stmt::Assign {
+            kind: AssignmentKind::Set,
+            index: alias,
+            expr: written,
+            line,
+        });
+        let read = self
+            .plan
+            .call(3)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "alias write is missing the original read",
+            ))?;
+        let value = self.call_expr(&read, vec![Expr::Var(table), Expr::Float(1.0)], None)?;
+        let finish = self
+            .plan
+            .call(4)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "alias write is missing the scalar return",
+            ))?;
+        let expr = self.call_expr(&finish, vec![value], None)?;
+        self.stmts.push(Stmt::Expr { expr, line });
+        self.instructions = 5;
+        self.finish()
+    }
+
+    fn emit_return_parallel_index_swap(
+        mut self,
+        witness: &super::plan::return_parallel_index_swap::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let table = self
+            .builder
+            .alloc_local_named("$swap.table")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let saved_left = self
+            .builder
+            .alloc_local_named("$swap.left")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let saved_right = self
+            .builder
+            .alloc_local_named("$swap.right")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let alloc = self
+            .plan
+            .call(0)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "parallel swap is missing the table allocation",
+            ))?;
+        let made = self.call_expr(&alloc, Vec::new(), None)?;
+        self.stmts.push(Stmt::Let {
+            index: table,
+            declared_schema: None,
+            expr: made,
+            line,
+        });
+        for (id, key, bits) in [
+            (1u32, 1.0, witness.first),
+            (2, 2.0, witness.second),
+        ] {
+            let edge = self
+                .plan
+                .call(id)
+                .cloned()
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "parallel swap is missing an initial edge",
+                ))?;
+            let expr = self.call_expr(
+                &edge,
+                vec![
+                    Expr::Var(table),
+                    Expr::Float(key),
+                    Expr::Float(f64::from_bits(bits)),
+                ],
+                None,
+            )?;
+            self.stmts.push(Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: table,
+                expr,
+                line,
+            });
+        }
+        let read_left = self
+            .plan
+            .call(3)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "parallel swap is missing the saved left read",
+            ))?;
+        let read_right = self
+            .plan
+            .call(4)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "parallel swap is missing the saved right read",
+            ))?;
+        let left = self.call_expr(&read_left, vec![Expr::Var(table), Expr::Float(1.0)], None)?;
+        let right = self.call_expr(&read_right, vec![Expr::Var(table), Expr::Float(2.0)], None)?;
+        self.stmts.push(Stmt::Let {
+            index: saved_left,
+            declared_schema: None,
+            expr: left,
+            line,
+        });
+        self.stmts.push(Stmt::Let {
+            index: saved_right,
+            declared_schema: None,
+            expr: right,
+            line,
+        });
+        let write_left = self
+            .plan
+            .call(5)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "parallel swap is missing the left write",
+            ))?;
+        let write_right = self
+            .plan
+            .call(6)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "parallel swap is missing the right write",
+            ))?;
+        let left_written = self.call_expr(
+            &write_left,
+            vec![Expr::Var(table), Expr::Float(1.0), Expr::Var(saved_right)],
+            None,
+        )?;
+        let right_written = self.call_expr(
+            &write_right,
+            vec![Expr::Var(table), Expr::Float(2.0), Expr::Var(saved_left)],
+            None,
+        )?;
+        self.stmts.push(Stmt::Assign {
+            kind: AssignmentKind::Set,
+            index: table,
+            expr: left_written,
+            line,
+        });
+        self.stmts.push(Stmt::Assign {
+            kind: AssignmentKind::Set,
+            index: table,
+            expr: right_written,
+            line,
+        });
+        let observe = self
+            .plan
+            .call(7)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "parallel swap is missing the observed read",
+            ))?;
+        let value = self.call_expr(&observe, vec![Expr::Var(table), Expr::Float(2.0)], None)?;
+        let finish = self
+            .plan
+            .call(8)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "parallel swap is missing the scalar return",
+            ))?;
+        let expr = self.call_expr(&finish, vec![value], None)?;
+        self.stmts.push(Stmt::Expr { expr, line });
+        self.instructions = 8;
+        self.finish()
     }
 
     fn finish(mut self) -> Result<FrontendIr, EmitError> {

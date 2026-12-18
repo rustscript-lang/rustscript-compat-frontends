@@ -204,6 +204,24 @@ pub(super) mod weak_lookup_rooted_delete;
 pub(super) mod weak_value_entry;
 #[path = "plan/zero_arg_collect.rs"]
 pub(super) mod zero_arg_collect;
+#[path = "plan/exec_literal.rs"]
+pub(super) mod exec_literal;
+#[path = "plan/return_literal_quotient.rs"]
+pub(super) mod return_literal_quotient;
+#[path = "plan/return_negated_literal_mod.rs"]
+pub(super) mod return_negated_literal_mod;
+#[path = "plan/return_negated_power.rs"]
+pub(super) mod return_negated_power;
+#[path = "plan/return_right_power.rs"]
+pub(super) mod return_right_power;
+#[path = "plan/return_zero_and_string.rs"]
+pub(super) mod return_zero_and_string;
+#[path = "plan/return_list_index.rs"]
+pub(super) mod return_list_index;
+#[path = "plan/return_alias_write.rs"]
+pub(super) mod return_alias_write;
+#[path = "plan/return_parallel_index_swap.rs"]
+pub(super) mod return_parallel_index_swap;
 
 /// Exact resolver declaration index. A plan binding, a use and a collection
 /// root all carry this identity; the planner never invents a second numbering.
@@ -2731,6 +2749,14 @@ pub(super) enum CallablePlan {
     DynamicCallMissingArgument(Box<dynamic_call::MissingArgument>),
     DynamicCallParenthesized(Box<dynamic_call::ParenthesizedSingleValue>),
     DynamicCallTailCollect(Box<dynamic_call::TailCollect>),
+    ReturnLiteralQuotient(Box<return_literal_quotient::Witness>),
+    ReturnNegatedLiteralMod(Box<return_negated_literal_mod::Witness>),
+    ReturnNegatedPower(Box<return_negated_power::Witness>),
+    ReturnRightPower(Box<return_right_power::Witness>),
+    ReturnZeroAndString(Box<return_zero_and_string::Witness>),
+    ReturnListIndex(Box<return_list_index::Witness>),
+    ReturnAliasWrite(Box<return_alias_write::Witness>),
+    ReturnParallelIndexSwap(Box<return_parallel_index_swap::Witness>),
 }
 
 #[derive(Debug)]
@@ -4556,6 +4582,30 @@ pub(super) fn seal_source(
     }
     if let Some(witness) = terminal_two_local_sub_assign::derive(&unit) {
         return terminal_two_local_sub_assign::seal(&unit, catalog, profile, witness);
+    }
+    if let Some(witness) = return_literal_quotient::derive(&unit) {
+        return return_literal_quotient::seal(&unit, catalog, profile, witness);
+    }
+    if let Some(witness) = return_negated_literal_mod::derive(&unit) {
+        return return_negated_literal_mod::seal(&unit, catalog, profile, witness);
+    }
+    if let Some(witness) = return_negated_power::derive(&unit) {
+        return return_negated_power::seal(&unit, catalog, profile, witness);
+    }
+    if let Some(witness) = return_right_power::derive(&unit) {
+        return return_right_power::seal(&unit, catalog, profile, witness);
+    }
+    if let Some(witness) = return_zero_and_string::derive(&unit) {
+        return return_zero_and_string::seal(&unit, catalog, profile, witness);
+    }
+    if let Some(witness) = return_list_index::derive(&unit) {
+        return return_list_index::seal(&unit, catalog, profile, witness);
+    }
+    if let Some(witness) = return_alias_write::derive(&unit) {
+        return return_alias_write::seal(&unit, catalog, profile, witness);
+    }
+    if let Some(witness) = return_parallel_index_swap::derive(&unit) {
+        return return_parallel_index_swap::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -13914,6 +13964,30 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::DynamicCallTailCollect(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnLiteralQuotient(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnNegatedLiteralMod(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnNegatedPower(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnRightPower(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnZeroAndString(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnListIndex(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnAliasWrite(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnParallelIndexSwap(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::UserdataFinalizer(plan, _, install)) => {
