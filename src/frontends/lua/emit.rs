@@ -156,6 +156,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ReturnLocalSelfRemainder(plan)) => {
             emitter.emit_return_local_self_remainder(plan)
         }
+        Some(CallablePlan::TerminalLocalSelfMulAssign(plan)) => {
+            emitter.emit_terminal_local_self_mul_assign(plan)
+        }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
@@ -3400,6 +3403,69 @@ impl<'a> Emitter<'a> {
             line: return_line,
         });
         let instructions = return_local_self_remainder_instructions(
+            &stmts,
+            allocated,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed square of a local, stored back into that slot.
+    ///
+    /// One slot holds the declared literal. The assignment loads that slot
+    /// twice, multiplies the two loads, and stores the product back into the
+    /// same slot. It does not fold the product into the initialiser and does
+    /// not allocate a second slot. The chunk result loads that same slot. The
+    /// instruction count is the number of statements built here, and the local
+    /// count is the slot allocated here. Both are checked against the pinned
+    /// budget before `finish` checks them again.
+    fn emit_terminal_local_self_mul_assign(
+        mut self,
+        witness: &super::plan::terminal_local_self_mul_assign::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let declared = {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named("$selfmul.local")
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            allocated_slot
+        };
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [declaration_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal local self mul assign must have a declaration, an assignment and a return",
+            ));
+        };
+        // Two `Var` nodes, not one shared load. The lowering emits one Ldloc
+        // per node, so the same slot is loaded twice.
+        let stmts = [
+            bind(
+                declared,
+                Some(TypeSchema::Float),
+                Expr::Float(f64::from_bits(witness.initialiser)),
+                *declaration_line,
+            ),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: declared,
+                expr: Expr::Mul(Box::new(Expr::Var(declared)), Box::new(Expr::Var(declared))),
+                line: *assign_line,
+            },
+            Stmt::Expr {
+                expr: Expr::Var(declared),
+                line: *return_line,
+            },
+        ];
+        let instructions = terminal_local_self_mul_assign_instructions(
             &stmts,
             allocated,
             witness,
@@ -11805,6 +11871,101 @@ fn terminal_local_mul_assign_instructions(
     if returned_index != declared_slot {
         return Err(EmitError::TargetShapeMismatch(
             "terminal local mul assign return must be the declared slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// Count the declaration let, the self-multiply stored back into that slot
+/// and the terminal read actually built, then require those figures to match
+/// the pinned budget. The multiply must load the declared slot twice and
+/// store into that same slot; a folded product or a single load is not this
+/// shape. `finish` repeats the instruction and local checks.
+fn terminal_local_self_mul_assign_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::terminal_local_self_mul_assign::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    if stmts.len() != 3 {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self mul assign must be one declaration let, one store and one scalar read",
+        ));
+    }
+    let [declaration, product, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self mul assign must be one declaration let, one store and one scalar read",
+        ));
+    };
+    let Stmt::Let {
+        index: declared_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Float(initialiser),
+        ..
+    } = declaration
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self mul assign initialiser must be a float let",
+        ));
+    };
+    if initialiser.to_bits() != witness.initialiser {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self mul assign initialiser does not match the pinned literal",
+        ));
+    }
+    let Stmt::Assign {
+        kind: AssignmentKind::Set,
+        index: stored_slot,
+        expr: Expr::Mul(left, right),
+        ..
+    } = product
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self mul assign must multiply two loads of the declared slot",
+        ));
+    };
+    if !matches!(left.as_ref(), Expr::Var(slot) if slot == declared_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self mul assign must load the declared slot on the left, not a folded product",
+        ));
+    }
+    if !matches!(right.as_ref(), Expr::Var(slot) if slot == declared_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self mul assign must load the declared slot on the right, not a folded product",
+        ));
+    }
+    if stored_slot != declared_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self mul assign must store the product back into the declared slot",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self mul assign must read the declared slot",
+        ));
+    };
+    if returned_index != declared_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self mul assign return must be the declared slot",
         ));
     }
     let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);

@@ -13,18 +13,18 @@
 //! Zero pins that neither 0 nor NaN is the folded remainder: the declaration
 //! is the only 0, and the NaN comes from `Mod`.
 //!
-//! Ten plan-phase refusals. Six listed shapes belong to a sibling seal or
-//! would be stolen by a two-local form, so those refusals are near misses.
-//! Each of those categories is also split: the unadapted source stays with
-//! its owner, and the refusal keeps the offending expression as the pinned
-//! span.
+//! Ten plan-phase refusals. Five listed shapes belong to a sibling seal, and
+//! a remainder of two distinct locals has no owner at all. Each of those
+//! categories is also split: the unadapted source stays with its owner or
+//! stays ordinary, and the refusal keeps the offending expression as the
+//! pinned span.
 //! - `return x % 2` stays with the local-mod-literal seal, which requires one
 //!   `%` of one name and one canonical integer in a two-statement chunk, and
 //!   halts at 1. The refusal adds a second local.
 //! - `return a % b` of two distinct locals is an ordinary refusal: there is
 //!   no two-local modulo seal. The local-mod-literal tests already pin the
 //!   three-statement form. The refusal adds a third local so this category
-//!   stays one ordinary refusal and a near miss of this seal.
+//!   stays one ordinary refusal.
 //! - `return x + x` stays with the self-sum seal, which requires one `+` of
 //!   one name with itself, and halts at 10. The refusal adds a second local.
 //! - `return x - x` stays with the self-diff seal, which requires one `-` of
