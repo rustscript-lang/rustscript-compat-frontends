@@ -127,9 +127,9 @@ pub(crate) const REGEXP_LASTINDEX_SET_CODE: i64 = REGEXP_LASTINDEX_GET_CODE + 1;
 /// ceiling; it is reachable only through the function node the literal
 /// publishes, so a copied or foreign callee keeps the managed TypeError.
 pub(crate) const REGEXP_EXEC_CODE: i64 = REGEXP_LASTINDEX_SET_CODE + 1;
-/// Public global `gc` function. It follows the admitted RegExp intrinsic codes
-/// and stays in the private 256..511 call range.
-pub(crate) const GC_CODE: i64 = REGEXP_EXEC_CODE + 1;
+/// Public global `gc` function. Code 368 stays clear of the Number-format
+/// reservations and remains in the private 256..511 call range.
+pub(crate) const GC_CODE: i64 = 368;
 pub(crate) const GC_NAME: &str = "gc";
 const _: () = assert!(REGEXP_LASTINDEX_SET_CODE < 512);
 const _: () = assert!(REGEXP_EXEC_CODE < 512);

@@ -528,7 +528,7 @@ mod tests {
         );
         // Reserved tail follows the public helper implementations: function.name
         // getter 352, Function.prototype.toString 353, bind 354, String search/match
-        // 355/356, Function.prototype.prototype accessors 357/358, and global gc 366.
+        // 355/356, Function.prototype.prototype accessors 357/358, and global gc 368.
         // These codes do not overlap static, String, typed-array, error, Math,
         // numeric-global or URI codes.
         use super::super::super::prelude::intrinsics::{
@@ -544,7 +544,7 @@ mod tests {
             (STRING_MATCH_CODE, 356, "String.prototype.match"),
             (FUNCTION_PROTOTYPE_GET_CODE, 357, "Function.prototype.prototype getter"),
             (FUNCTION_PROTOTYPE_SET_CODE, 358, "Function.prototype.prototype setter"),
-            (GC_CODE, 366, "global gc function"),
+            (GC_CODE, 368, "global gc function"),
         ] {
             assert_eq!(code, expected, "{label}");
             assert!(occupied.insert(code), "guest code collision {code}");
