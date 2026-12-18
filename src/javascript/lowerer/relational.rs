@@ -471,6 +471,7 @@ mod tests {
             number_namespace_used: std::cell::Cell::new(false),
             number_to_string_used: std::cell::Cell::new(false),
             number_to_fixed_used: std::cell::Cell::new(false),
+            number_to_precision_used: std::cell::Cell::new(false),
             function_name_used: std::cell::Cell::new(false),
             function_to_string_used: std::cell::Cell::new(false),
             function_prototype_used: std::cell::Cell::new(false),

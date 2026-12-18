@@ -200,6 +200,9 @@ pub(super) struct Lowerer<'a> {
     /// `Number.prototype.toFixed` row and exact fixed-decimal producer. A
     /// source that names the method also selects its RangeError realm.
     pub(super) number_to_fixed_used: std::cell::Cell<bool>,
+    /// `Number.prototype.toPrecision` row and significant-digit formatter.
+    /// A source that names it also selects its RangeError realm.
+    pub(super) number_to_precision_used: std::cell::Cell<bool>,
     /// `Function.prototype.name` static member name in the source. Only a
     /// source that can spell the property pays the name accessor row, its
     /// getter and the per-source-function `name` row.
@@ -7560,6 +7563,7 @@ fn lower_primitive(
         number_namespace_used: std::cell::Cell::new(false),
         number_to_string_used: std::cell::Cell::new(false),
         number_to_fixed_used: std::cell::Cell::new(false),
+        number_to_precision_used: std::cell::Cell::new(false),
         function_name_used: std::cell::Cell::new(false),
         function_to_string_used: std::cell::Cell::new(false),
 function_prototype_used: std::cell::Cell::new(false),
@@ -8091,6 +8095,7 @@ fn lower_with_realm(
         number_namespace_used: std::cell::Cell::new(false),
         number_to_string_used: std::cell::Cell::new(false),
         number_to_fixed_used: std::cell::Cell::new(false),
+        number_to_precision_used: std::cell::Cell::new(false),
         function_name_used: std::cell::Cell::new(false),
         function_to_string_used: std::cell::Cell::new(false),
 function_prototype_used: std::cell::Cell::new(false),
@@ -8428,6 +8433,7 @@ helper_construct: None,
                     lower.function_to_string_used.get(),
                     lower.primitive_constructor_read.get(),
                 ) + 2 * u64::from(lower.number_to_fixed_used.get())
+                    + 2 * u64::from(lower.number_to_precision_used.get())
                     + super::prelude::intrinsics::bootstrap_function_prototype_nodes(
                         lower.function_prototype_used.get(),
                     )

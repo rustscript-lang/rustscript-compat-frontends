@@ -21,6 +21,7 @@ pub(super) mod intrinsics;
 pub(super) mod math;
 pub(super) mod number_string;
 pub(super) mod number_proto_fixed;
+pub(super) mod number_proto_precision;
 pub(super) mod number_proto_string;
 pub(super) mod object;
 pub(super) mod regexp;

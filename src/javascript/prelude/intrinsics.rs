@@ -457,6 +457,10 @@ pub(crate) const NUMBER_TO_STRING_CODE: i64 = NUMBER_NAMESPACE_CODE + 4;
 /// `name` row.
 pub(crate) const NUMBER_TO_FIXED_NAME: &str = "toFixed";
 pub(crate) const NUMBER_TO_FIXED_CODE: i64 = NUMBER_NAMESPACE_CODE + 3;
+/// `Number.prototype.toPrecision` uses the next free Number-format dispatch
+/// code after the `toString` and `toFixed` methods.
+pub(crate) const NUMBER_TO_PRECISION_NAME: &str = "toPrecision";
+pub(crate) const NUMBER_TO_PRECISION_CODE: i64 = NUMBER_NAMESPACE_CODE + 5;
 const NUMBER_CONSTANTS: [(&str, f64); 8] = [
     ("MAX_VALUE", f64::MAX),
     ("MIN_VALUE", f64::from_bits(1)),
@@ -1373,6 +1377,9 @@ pub(crate) fn bootstrap_request_cells_with_function_api(
     ) + bootstrap_number_to_fixed_request_cells(
         lower.number_to_fixed_used.get(),
         function_names_used,
+    ) + bootstrap_number_to_precision_request_cells(
+        lower.number_to_precision_used.get(),
+        function_names_used,
     ) + bootstrap_function_api_request_cells(function_names_used, function_to_string_used)
         + bootstrap_function_prototype_request_cells(lower.function_prototype_used.get())
         + layout::ROW_CELLS as u64 * u64::from(string_constructor_installed(lower))
@@ -1488,6 +1495,19 @@ fn bootstrap_number_to_fixed_request_cells(used: bool, function_names_used: bool
     let function_rows = 1 + u64::from(function_names_used);
     let function = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64 * function_rows;
     let key = 6 + NUMBER_TO_FIXED_NAME.len() as u64;
+    prototype_row + function + key
+}
+
+/// Extra manifest cells for the significant-digit formatter. Its optional
+/// method-name row reuses the method key String as its value.
+fn bootstrap_number_to_precision_request_cells(used: bool, function_names_used: bool) -> u64 {
+    if !used {
+        return 0;
+    }
+    let prototype_row = layout::ROW_CELLS as u64;
+    let function_rows = 1 + u64::from(function_names_used);
+    let function = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64 * function_rows;
+    let key = 6 + NUMBER_TO_PRECISION_NAME.len() as u64;
     prototype_row + function + key
 }
 
@@ -3062,6 +3082,7 @@ pub(crate) fn append(
                 1 => {
                     1 + i64::from(e.lower.number_to_string_used.get())
                         + i64::from(e.lower.number_to_fixed_used.get())
+                        + i64::from(e.lower.number_to_precision_used.get())
                         + i64::from(
                             function_prototype
                                 && (e.lower.number_namespace_used.get() || primitive_carrier),
@@ -3619,6 +3640,63 @@ pub(crate) fn append(
                 &mut body,
             )?;
         }
+        // The one-row Number.prototype.toPrecision function follows toFixed.
+        // Its optional `name` row reuses the method key String as its value.
+        if e.lower.number_to_precision_used.get() {
+            let to_precision_key = string(&mut e, NUMBER_TO_PRECISION_NAME, stage, 0, &mut body)?;
+            let method_name_used =
+                e.lower.function_name_used.get() || e.lower.function_to_string_used.get();
+            let precision_row = 1
+                + i64::from(e.lower.number_to_string_used.get())
+                + i64::from(e.lower.number_to_fixed_used.get());
+            body.push(assign(
+                function,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(4),
+                        var(objects[1]),
+                        int(1 + i64::from(method_name_used)),
+                        int(NUMBER_TO_PRECISION_CODE),
+                        int(0), int(0),
+                        var(stage),
+                        int(1),
+                        E::Float(0.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_data(
+                &mut e,
+                var(function),
+                0,
+                var(length_key),
+                value::number(E::Float(1.0)),
+                (false, false, false),
+                &mut body,
+            )?;
+            if method_name_used {
+                trusted_data(
+                    &mut e,
+                    var(function),
+                    1,
+                    var(name),
+                    var(to_precision_key),
+                    (false, false, false),
+                    &mut body,
+                )?;
+            }
+            trusted_data(
+                &mut e,
+                var(objects[6]),
+                precision_row,
+                var(to_precision_key),
+                var(function),
+                (true, true, true),
+                &mut body,
+            )?;
+        }
         // `toLowerCase` is row 10. Capacity 1, private arity 0, public length
         // 0, error false. The eleven-unit name is a new stage-0 String. The
         // function publishes at stage 1 and is then installed. No new
@@ -4152,7 +4230,8 @@ pub(crate) fn append(
             if function_prototype {
                 let constructor_row = 1
                     + i64::from(e.lower.number_to_string_used.get())
-                    + i64::from(e.lower.number_to_fixed_used.get());
+                    + i64::from(e.lower.number_to_fixed_used.get())
+                    + i64::from(e.lower.number_to_precision_used.get());
                 trusted_data(
                     &mut e,
                     var(objects[6]),
@@ -5937,6 +6016,19 @@ mod budget_tests {
         assert_eq!(
             bootstrap_number_to_fixed_request_cells(true, true),
             7 + 27 + 13
+        );
+    }
+
+    #[test]
+    fn number_to_precision_request_cells_cover_the_gated_prototype_row() {
+        assert_eq!(bootstrap_number_to_precision_request_cells(false, false), 0);
+        assert_eq!(
+            bootstrap_number_to_precision_request_cells(true, false),
+            7 + 20 + 17
+        );
+        assert_eq!(
+            bootstrap_number_to_precision_request_cells(true, true),
+            7 + 27 + 17
         );
     }
 

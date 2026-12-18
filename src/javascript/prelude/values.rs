@@ -412,6 +412,20 @@ pub(crate) fn append_dispatch(
     } else {
         None
     };
+    let after_number_to_fixed = number_to_fixed.map_or(after_number_to_string, |code| code + 1);
+    let number_to_precision = if lower.number_to_precision_used.get() {
+        super::number_proto_precision::append(
+            lower,
+            ir,
+            carrier_schema,
+            span,
+            statements,
+            after_number_to_fixed,
+        )?;
+        Some(after_number_to_fixed)
+    } else {
+        None
+    };
     let array_constructor = if lower.array_constructor_used.get() {
         Some(super::array_constructor::append(lower, ir, carrier_schema, span, statements)?)
     } else {
@@ -1488,6 +1502,76 @@ pub(crate) fn append_dispatch(
         ];
         tail = vec![branch(
             eq(var(code), int(super::intrinsics::NUMBER_TO_FIXED_CODE)),
+            vec![branch(
+                tag_is(var(receiver), value::NUMBER),
+                receiver_arm,
+                failure.clone(),
+                line,
+            )],
+            tail,
+            line,
+        )];
+    }
+    if e.lower.number_to_precision_used.get() {
+        let precision_helper =
+            number_to_precision.expect("selected Number.prototype.toPrecision helper");
+        let precision_number = e.temp(TypeSchema::Number, Expr::Float(0.0))?;
+        let precision_arg = e.boxed()?;
+        let precision_value = e.temp(TypeSchema::Number, Expr::Float(0.0))?;
+        let precision_provided = e.boolean()?;
+        let argc = e.integer()?;
+        let args_borrow = Expr::Borrow(Box::new(var(args)));
+        let parser = e.lower.objects.expect("object runtime").numeric_default_value - 2;
+        let receiver_arm = vec![
+            assign(precision_number, num(field(var(receiver), "number")), line),
+            assign(argc, call(B::Len.call_index(), vec![args_borrow.clone()]), line),
+            assign(precision_arg, value::undefined(), line),
+            assign(precision_value, Expr::Float(0.0), line),
+            assign(precision_provided, Expr::Bool(false), line),
+            branch(
+                lt(int(0), var(argc)),
+                vec![
+                    assign(
+                        precision_arg,
+                        call(B::Get.call_index(), vec![args_borrow, int(0)]),
+                        line,
+                    ),
+                    branch(
+                        tag_is(var(precision_arg), value::UNDEFINED),
+                        Vec::new(),
+                        vec![
+                            assign(
+                                precision_value,
+                                call(
+                                    B::MathTrunc.call_index(),
+                                    vec![number_argument(parser, carrier, var(precision_arg))],
+                                ),
+                                line,
+                            ),
+                            assign(precision_provided, Expr::Bool(true), line),
+                        ],
+                        line,
+                    ),
+                ],
+                Vec::new(),
+                line,
+            ),
+            assign(
+                out,
+                call(
+                    precision_helper,
+                    vec![
+                        var(carrier),
+                        var(precision_number),
+                        var(precision_value),
+                        var(precision_provided),
+                    ],
+                ),
+                line,
+            ),
+        ];
+        tail = vec![branch(
+            eq(var(code), int(super::intrinsics::NUMBER_TO_PRECISION_CODE)),
             vec![branch(
                 tag_is(var(receiver), value::NUMBER),
                 receiver_arm,

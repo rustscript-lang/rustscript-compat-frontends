@@ -10,6 +10,8 @@
 //! * `Number.prototype.toFixed` rounds the exact binary64 value to fixed
 //!   decimal, with Micro's half-away-from-zero rule and the admitted 0..100
 //!   digit range.
+//! * `Number.prototype.toPrecision` emits the requested significant digits,
+//!   uses Micro's fixed/scientific cutover, and admits precision 1..100.
 //! * `Number.prototype.toString(radix)` reuses the accepted ES5 9.8.1
 //!   shortest-digit producer for radix 10 and converts the integer part by
 //!   exact repeated division for radix 2..=36.
@@ -225,6 +227,172 @@ n===10&&errors===3?0:1;"#;
         code(source),
         0,
         "receiver brand, method identity and metadata"
+    );
+}
+
+/// Expected strings in this group were checked against pinned Micro 6d4d7eb6.
+#[test]
+fn number_to_precision_matches_fixed_micro_midpoint_values() {
+    let source = r#"var n=0;
+if((1.25).toPrecision(2)!=="1.3")n=1;
+else if((-1.25).toPrecision(2)!=="-1.3")n=2;
+else if((2.55).toPrecision(2)!=="2.5")n=3;
+n;"#;
+    assert_eq!(
+        code(source),
+        0,
+        "positive and negative half-away rounding matches Micro"
+    );
+}
+
+#[test]
+fn number_to_precision_carries_into_a_new_exponent() {
+    assert_eq!(
+        code("(1.999).toPrecision(3)===\"2.00\"?0:1;"),
+        0,
+        "rounding a run of nines increments the decimal exponent"
+    );
+}
+
+#[test]
+fn number_to_precision_formats_multiple_significant_digits() {
+    assert_eq!(
+        code("(123.456).toPrecision(5)===\"123.46\"?0:1;"),
+        0,
+        "rounding retains the requested significant-digit count"
+    );
+}
+
+#[test]
+fn number_to_precision_uses_fixed_lower_exponent_cutover() {
+    assert_eq!(
+        code("(0.000001).toPrecision(1)===\"0.000001\"?0:1;"),
+        0,
+        "exponent -6 remains fixed notation"
+    );
+}
+
+#[test]
+fn number_to_precision_matches_fixed_micro_exponential_and_special_values() {
+    let source = r#"var n=0;
+if((0.0000001).toPrecision(1)!=="1e-7")n=1;
+else if((1e20).toPrecision(1)!=="1e+20")n=2;
+else if((1e21).toPrecision(1)!=="1e+21")n=3;
+else if((-0).toPrecision(3)!=="0.00")n=4;
+else if((0/0).toPrecision(3)!=="NaN")n=5;
+else if((1/0).toPrecision(3)!=="Infinity")n=6;
+else if((-1/0).toPrecision(3)!=="-Infinity")n=7;
+n;"#;
+    assert_eq!(
+        code(source),
+        0,
+        "scientific cutover and special values follow fixed Micro"
+    );
+}
+
+#[test]
+fn number_to_precision_formats_smallest_subnormal() {
+    assert_eq!(
+        code("(5e-324).toPrecision(1)===\"5e-324\"?0:1;"),
+        0,
+        "smallest subnormal uses the fixed-Micro significant digit"
+    );
+}
+
+#[test]
+fn number_to_precision_pads_to_one_hundred_digits() {
+    assert_eq!(
+        code("(1).toPrecision(100).length===101?0:1;"),
+        0,
+        "precision 100 emits one digit and 99 fractional zeroes"
+    );
+}
+
+#[test]
+fn number_to_precision_defaults_truncates_and_checks_range() {
+    let source = r#"var n=0;
+if((5).toPrecision()==="5")n=n+1;
+if((5).toPrecision(undefined)==="5")n=n+1;
+if((1).toPrecision("2.9")==="1.0")n=n+1;
+if((12.3).toPrecision(3.9)==="12.3")n=n+1;
+if((1).toPrecision(true)==="1")n=n+1;
+if((1/0).toPrecision(0)==="Infinity")n=n+1;
+if((0/0).toPrecision(101)==="NaN")n=n+1;
+var errors=0;
+try{(1).toPrecision(0);}catch(err1){if(err1.name==="RangeError"&&err1.message==="invalid number of digits")errors=errors+1;}
+try{(1).toPrecision(101);}catch(err2){if(err2.name==="RangeError"&&err2.message==="invalid number of digits")errors=errors+1;}
+try{(1).toPrecision(-1);}catch(err3){if(err3.name==="RangeError"&&err3.message==="invalid number of digits")errors=errors+1;}
+try{(1).toPrecision(1/0);}catch(err4){if(err4.name==="RangeError"&&err4.message==="invalid number of digits")errors=errors+1;}
+try{(1).toPrecision(0/0);}catch(err5){if(err5.name==="RangeError"&&err5.message==="invalid number of digits")errors=errors+1;}
+n===7&&errors===5?0:1;"#;
+    assert_eq!(
+        code(source),
+        0,
+        "ToInteger, defaulting, and precision range"
+    );
+}
+
+#[test]
+fn number_to_precision_call_forwards_its_argument() {
+    let source = r#"var n=0;
+if((3).toPrecision(2)==="3.0")n=n+1;
+if(Number.prototype.toPrecision.call(3,2)==="3.0")n=n+1;
+n===2?0:1;"#;
+    assert_eq!(
+        code(source),
+        0,
+        "Number.prototype.toPrecision.call forwards its precision"
+    );
+}
+
+#[test]
+fn number_to_precision_apply_forwards_its_argument() {
+    let source = r#"var n=0;
+if((3).toPrecision(2)==="3.0")n=n+1;
+if(Number.prototype.toPrecision.apply(3,[2])==="3.0")n=n+1;
+n===2?0:1;"#;
+    assert_eq!(
+        code(source),
+        0,
+        "Number.prototype.toPrecision.apply forwards its argument array"
+    );
+}
+
+#[test]
+fn number_to_precision_function_metadata_and_enumerability() {
+    let source = r#"var n=0;
+if(Number.prototype.toPrecision.length===1)n=n+1;
+if(Number.prototype.toPrecision.name==="toPrecision")n=n+1;
+if(Number.prototype.hasOwnProperty("toPrecision"))n=n+1;
+if(Object.keys(Number.prototype).join("|").indexOf("toPrecision")>=0)n=n+1;
+n===4?0:1;"#;
+    assert_eq!(
+        code(source),
+        0,
+        "function metadata and enumerable Number-prototype descriptor"
+    );
+}
+
+#[test]
+fn number_to_precision_primitive_receiver_throws_type_error() {
+    let source = r#"var errors=0;
+try{Number.prototype.toPrecision.call({},2);}catch(err1){if(err1.name==="TypeError")errors=errors+1;}
+try{Number.prototype.toPrecision.call("3",2);}catch(err2){if(err2.name==="TypeError")errors=errors+1;}
+try{Number.prototype.toPrecision.call({},0);}catch(err3){if(err3.name==="TypeError")errors=errors+1;}
+errors===3?0:1;"#;
+    assert_eq!(
+        code(source),
+        0,
+        "only primitive Number receivers pass the brand check"
+    );
+}
+
+#[test]
+fn number_to_precision_remains_absent_when_unreferenced() {
+    assert_eq!(
+        code("('toPrecision' in Number.prototype)?1:0;"),
+        0,
+        "unused significant-digit formatter leaves no Number-prototype row"
     );
 }
 
