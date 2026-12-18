@@ -4139,12 +4139,28 @@ fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result
                 lower.range_error_used.set(true);
                 lower.needs_ordinary_realm.set(true);
             }
+            if let ast::MemberProp::Ident(prop) = &member.prop
+                && prop.sym.as_str()
+                    == super::prelude::intrinsics::NUMBER_TO_FIXED_NAME
+            {
+                lower.number_to_fixed_used.set(true);
+                lower.range_error_used.set(true);
+                lower.needs_ordinary_realm.set(true);
+            }
             if let ast::MemberProp::Computed(computed) = &member.prop
                 && let ast::Expr::Lit(ast::Lit::Str(literal)) = unwrap_parens(&computed.expr)
                 && literal.value
                     == super::prelude::intrinsics::NUMBER_TO_STRING_NAME
             {
                 lower.number_to_string_used.set(true);
+                lower.range_error_used.set(true);
+                lower.needs_ordinary_realm.set(true);
+            }
+            if let ast::MemberProp::Computed(computed) = &member.prop
+                && let ast::Expr::Lit(ast::Lit::Str(literal)) = unwrap_parens(&computed.expr)
+                && literal.value == super::prelude::intrinsics::NUMBER_TO_FIXED_NAME
+            {
+                lower.number_to_fixed_used.set(true);
                 lower.range_error_used.set(true);
                 lower.needs_ordinary_realm.set(true);
             }

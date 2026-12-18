@@ -9993,6 +9993,7 @@ fn append_function_call(
     let args = lower.slot(span)?;
     let heap = lower.heap_ref(span)?.helpers;
     let intrinsic = lower.intrinsics.expect("intrinsics");
+    let number_to_fixed_used = lower.number_to_fixed_used.get();
     let mut e = Emit::new(lower, span, c)?;
     let l = e.line;
     let sp = e.lower.ir_span(span);
@@ -10009,6 +10010,11 @@ fn append_function_call(
     let forward_own_key = e.boolean()?;
     let cursor = e.integer()?;
     let typed_method = e.boolean()?;
+    let fixed_method = if number_to_fixed_used {
+        eq(var(target), int(super::intrinsics::NUMBER_TO_FIXED_CODE))
+    } else {
+        E::Bool(false)
+    };
     let count = e.integer()?;
     let this_arg = e.boxed()?;
     let empty = e.temp(
@@ -10040,15 +10046,16 @@ fn append_function_call(
     // argument after thisArg is appended in order. A bound product forwards
     // it in exactly the same way; its own stored arguments are prepended by
     // the bind adapter one dispatch level down. Public RegExp test/exec also
-    // receive their single pattern actual through this path. The gate below
-    // keys on the target's code cell, so this whole-vector path stays limited
-    // to source functions, bound products, and those two RegExp adapters.
+    // receive their single pattern actual through this path. Number's fixed
+    // formatter also forwards its one digits argument; it ignores any tail.
+    // The gate keys on the target's code cell so unrelated intrinsics keep
+    // their existing receiver-only call shape.
     prefix.push(branch(
         or(
             var(source),
             or(
                 eq(var(target), int(super::intrinsics::FUNCTION_BIND_CODE)),
-                var(forwards_regexp),
+                or(var(forwards_regexp), fixed_method.clone()),
             ),
         ),
         vec![
@@ -10231,7 +10238,10 @@ fn append_function_call(
             eq(var(target), int(super::intrinsics::FUNCTION_TO_STRING_CODE)),
         ),
     );
-    let accepts_args = or(eq(var(count), int(1)), var(forward_own_key));
+    let accepts_args = or(
+        eq(var(count), int(1)),
+        or(var(forward_own_key), fixed_method.clone()),
+    );
     let can_invoke = if e.lower.typed_array_used() {
         // `Error.prototype.toString` is a zero-arity method: upstream ignores
         // extra arguments, so `.call(e, 1, 2)` must reach the brand check with

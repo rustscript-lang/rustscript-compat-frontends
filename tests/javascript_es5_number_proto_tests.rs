@@ -1,12 +1,15 @@
-//! `Number(value)`, `Number.prototype.toString(radix)` and `String(value)` on
-//! the certified, JIT-disabled interpreter.
+//! `Number(value)`, `Number.prototype.toString(radix)`,
+//! `Number.prototype.toFixed`, and `String(value)` on the certified,
+//! JIT-disabled interpreter.
 //!
-//! The three call carriers used to reject every call with a TypeError. These
-//! tests pin the bounded ES5 semantics that replaced those rejections:
+//! The tests pin the bounded ES5 semantics implemented by these call paths:
 //!
 //! * `Number(value)` is `+0` with no argument, otherwise the bounded ToNumber
 //!   (Number, Null, Boolean, String through the accepted StringNumericLiteral
 //!   parser, and NaN for Undefined and Object).
+//! * `Number.prototype.toFixed` rounds the exact binary64 value to fixed
+//!   decimal, with Micro's half-away-from-zero rule and the admitted 0..20
+//!   digit range.
 //! * `Number.prototype.toString(radix)` reuses the accepted ES5 9.8.1
 //!   shortest-digit producer for radix 10 and converts the integer part by
 //!   exact repeated division for radix 2..=36.
@@ -129,6 +132,95 @@ try{(5).toString.call(null);}catch(e){if(e.name===\"TypeError\")n=n+1;}\
 if(Number.prototype.toString.call(5)===\"5\")n=n+1;\
 n;";
     assert_eq!(code(source), 5, "truncated radix accepted, receiver TypeError kept");
+}
+
+/// `Number.prototype.toFixed` follows pinned Micro's exact binary64 fixed
+/// rounding, including half-away-from-zero ties, negative rounded zero,
+/// non-finite values, and the `1e21` free-format cutoff.
+#[test]
+fn number_to_fixed_matches_fixed_micro_values() {
+    let source = r#"var n=0;
+if((0.1).toFixed(20)!=="0.10000000000000000555")n=1;
+else if((1.005).toFixed(2)!=="1.00")n=2;
+else if((-1.005).toFixed(2)!=="-1.00")n=3;
+else if((1.125).toFixed(2)!=="1.13")n=4;
+else if((-1.125).toFixed(2)!=="-1.13")n=5;
+else if((2.55).toFixed(1)!=="2.5")n=6;
+else if((1.25).toFixed(1)!=="1.3")n=7;
+else if((-1.25).toFixed(1)!=="-1.3")n=8;
+else if((-1e-10).toFixed(0)!=="-0")n=9;
+else if((-0).toFixed(2)!=="0.00")n=10;
+else if((0/0).toFixed(2)!=="NaN")n=11;
+else if((1/0).toFixed(2)!=="Infinity")n=12;
+else if((-1/0).toFixed(2)!=="-Infinity")n=13;
+else if((123.456).toFixed(2)!=="123.46")n=14;
+else if((1).toFixed(20)!=="1.00000000000000000000")n=15;
+else if((1e20).toFixed(0)!=="100000000000000000000")n=16;
+else if((1e21).toFixed(0)!=="1e+21")n=17;
+else if((1).toFixed()!=="1")n=18;
+else if((5e-324).toFixed(20)!=="0.00000000000000000000")n=19;
+else if((2.5e-7).toFixed(20)!=="0.00000025000000000000")n=20;
+else if((1.999).toFixed(2)!=="2.00")n=21;
+else if((9007199254740991).toFixed(0)!=="9007199254740991")n=22;
+else if((1e21-131072).toFixed(0)!=="999999999999999868928")n=23;
+else if((-1e21+131072).toFixed(2)!=="-999999999999999868928.00")n=24;
+else if((-1e21).toFixed(20)!=="-1e+21")n=25;
+n;"#;
+    assert_eq!(code(source), 0, "first fixed-format mismatch");
+}
+
+#[test]
+fn number_to_fixed_remains_absent_when_unreferenced() {
+    assert_eq!(
+        code("('toFixed' in Number.prototype)?1:0;"),
+        0,
+        "unused formatter leaves no Number-prototype row"
+    );
+}
+
+#[test]
+fn number_to_fixed_to_integer_digits_and_range_error() {
+    let source = r#"var n=0;
+if((1).toFixed() === "1")n=n+1;
+if((1).toFixed(undefined)==="1")n=n+1;
+if((1).toFixed(0/0)==="1")n=n+1;
+if((1).toFixed(null)==="1")n=n+1;
+if((1).toFixed(false)==="1")n=n+1;
+if((1).toFixed(true)==="1.0")n=n+1;
+if((1).toFixed(2.9)==="1.00")n=n+1;
+if((1).toFixed(-0.9)==="1")n=n+1;
+if((1).toFixed(20.9)==="1.00000000000000000000")n=n+1;
+if((1).toFixed("2")==="1.00")n=n+1;
+var errors=0;
+try{(1).toFixed(-1);}catch(err1){if(err1.name==="RangeError"&&err1.message==="invalid number of digits")errors=errors+1;}
+try{(1).toFixed(21);}catch(err2){if(err2.name==="RangeError"&&err2.message==="invalid number of digits")errors=errors+1;}
+try{(1).toFixed(1/0);}catch(err3){if(err3.name==="RangeError"&&err3.message==="invalid number of digits")errors=errors+1;}
+try{(1).toFixed(-1/0);}catch(err4){if(err4.name==="RangeError"&&err4.message==="invalid number of digits")errors=errors+1;}
+try{(0/0).toFixed(21);}catch(err5){if(err5.name==="RangeError"&&err5.message==="invalid number of digits")errors=errors+1;}
+n===10&&errors===5?0:1;"#;
+    assert_eq!(code(source), 0, "ToInteger defaults, truncation and bounds");
+}
+
+#[test]
+fn number_to_fixed_receiver_autoboxing_and_metadata() {
+    let source = r#"var n=0;
+if(typeof (3).toFixed==="function")n=n+1;
+if((3).toFixed(2)==="3.00")n=n+1;
+if(Number.prototype.toFixed.call(3,2)==="3.00")n=n+1;
+if(Number.prototype.toFixed===Number.prototype.toFixed)n=n+1;
+if(Number.prototype.toFixed.length===1)n=n+1;
+if(Number.prototype.toFixed.name==="toFixed")n=n+1;
+if(Number.prototype.hasOwnProperty("toFixed"))n=n+1;
+var errors=0;
+try{Number.prototype.toFixed.call({},2);}catch(err1){if(err1.name==="TypeError")errors=errors+1;}
+try{Number.prototype.toFixed.call("3",2);}catch(err2){if(err2.name==="TypeError")errors=errors+1;}
+try{Number.prototype.toFixed.call({},-1);}catch(err3){if(err3.name==="TypeError")errors=errors+1;}
+n===7&&errors===3?0:1;"#;
+    assert_eq!(
+        code(source),
+        0,
+        "receiver brand, method identity and metadata"
+    );
 }
 
 /// The bounded part of 15.7.4.2 refuses digit conversion it cannot compute

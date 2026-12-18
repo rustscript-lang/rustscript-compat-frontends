@@ -397,6 +397,21 @@ pub(crate) fn append_dispatch(
     } else {
         None
     };
+    let after_string_call = string_call.map_or(after_from_code, |code| code + 1);
+    let after_number_to_string = number_to_string.map_or(after_string_call, |code| code + 1);
+    let number_to_fixed = if lower.number_to_fixed_used.get() {
+        super::number_proto_fixed::append(
+            lower,
+            ir,
+            carrier_schema,
+            span,
+            statements,
+            after_number_to_string,
+        )?;
+        Some(after_number_to_string)
+    } else {
+        None
+    };
     let array_constructor = if lower.array_constructor_used.get() {
         Some(super::array_constructor::append(lower, ir, carrier_schema, span, statements)?)
     } else {
@@ -1415,6 +1430,64 @@ pub(crate) fn append_dispatch(
         ];
         tail = vec![branch(
             eq(var(code), int(super::intrinsics::NUMBER_TO_STRING_CODE)),
+            vec![branch(
+                tag_is(var(receiver), value::NUMBER),
+                receiver_arm,
+                failure.clone(),
+                line,
+            )],
+            tail,
+            line,
+        )];
+    }
+    if e.lower.number_to_fixed_used.get() {
+        let fixed_helper = number_to_fixed.expect("selected Number.prototype.toFixed helper");
+        let fixed_number = e.temp(TypeSchema::Number, Expr::Float(0.0))?;
+        let fraction_digits = e.temp(TypeSchema::Number, Expr::Float(0.0))?;
+        let fixed_arg = e.boxed()?;
+        let argc = e.integer()?;
+        let args_borrow = Expr::Borrow(Box::new(var(args)));
+        let parser = e.lower.objects.expect("object runtime").numeric_default_value - 2;
+        let receiver_arm = vec![
+            assign(fixed_number, num(field(var(receiver), "number")), line),
+            assign(argc, call(B::Len.call_index(), vec![args_borrow.clone()]), line),
+            assign(fraction_digits, Expr::Float(0.0), line),
+            branch(
+                lt(int(0), var(argc)),
+                vec![
+                    assign(
+                        fixed_arg,
+                        call(B::Get.call_index(), vec![args_borrow, int(0)]),
+                        line,
+                    ),
+                    branch(
+                        tag_is(var(fixed_arg), value::UNDEFINED),
+                        Vec::new(),
+                        vec![assign(
+                            fraction_digits,
+                            call(
+                                B::MathTrunc.call_index(),
+                                vec![number_argument(parser, carrier, var(fixed_arg))],
+                            ),
+                            line,
+                        )],
+                        line,
+                    ),
+                ],
+                Vec::new(),
+                line,
+            ),
+            assign(
+                out,
+                call(
+                    fixed_helper,
+                    vec![var(carrier), var(fixed_number), var(fraction_digits)],
+                ),
+                line,
+            ),
+        ];
+        tail = vec![branch(
+            eq(var(code), int(super::intrinsics::NUMBER_TO_FIXED_CODE)),
             vec![branch(
                 tag_is(var(receiver), value::NUMBER),
                 receiver_arm,

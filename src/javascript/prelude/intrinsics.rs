@@ -453,6 +453,10 @@ pub(crate) const NUMBER_NAMESPACE_CODE: i64 = ARRAY_UNSHIFT_CODE + 1;
 /// receiver.
 pub(crate) const NUMBER_TO_STRING_NAME: &str = "toString";
 pub(crate) const NUMBER_TO_STRING_CODE: i64 = NUMBER_NAMESPACE_CODE + 1;
+/// `Number.prototype.toFixed` uses the next reserved Number-format code. Its
+/// function has observable `length === 1` and a lazily gated own `name` row.
+pub(crate) const NUMBER_TO_FIXED_NAME: &str = "toFixed";
+pub(crate) const NUMBER_TO_FIXED_CODE: i64 = NUMBER_NAMESPACE_CODE + 2;
 const NUMBER_CONSTANTS: [(&str, f64); 8] = [
     ("MAX_VALUE", f64::MAX),
     ("MIN_VALUE", f64::from_bits(1)),
@@ -1366,6 +1370,9 @@ pub(crate) fn bootstrap_request_cells_with_function_api(
         lower.string_replace_all_used.get(),
         lower.string_search_used.get(),
         lower.string_match_used.get(),
+    ) + bootstrap_number_to_fixed_request_cells(
+        lower.number_to_fixed_used.get(),
+        function_names_used,
     ) + bootstrap_function_api_request_cells(function_names_used, function_to_string_used)
         + bootstrap_function_prototype_request_cells(lower.function_prototype_used.get())
         + layout::ROW_CELLS as u64 * u64::from(string_constructor_installed(lower))
@@ -1468,6 +1475,20 @@ pub(crate) fn bootstrap_function_api_request_cells(
         cells += 3 + layout::FUNCTION_CELLS as u64 + 7;
     }
     cells
+}
+
+/// Extra manifest cells for the gated fixed formatter: one Number-prototype
+/// row, the method function (length and optional name rows), and its key
+/// String. The name row reuses the `toFixed` key String as its value.
+fn bootstrap_number_to_fixed_request_cells(used: bool, function_names_used: bool) -> u64 {
+    if !used {
+        return 0;
+    }
+    let prototype_row = layout::ROW_CELLS as u64;
+    let function_rows = 1 + u64::from(function_names_used);
+    let function = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64 * function_rows;
+    let key = 6 + NUMBER_TO_FIXED_NAME.len() as u64;
+    prototype_row + function + key
 }
 
 /// Pure form of the static bootstrap request: the selected URI manifest, the
@@ -3040,6 +3061,7 @@ pub(crate) fn append(
                 }
                 1 => {
                     1 + i64::from(e.lower.number_to_string_used.get())
+                        + i64::from(e.lower.number_to_fixed_used.get())
                         + i64::from(
                             function_prototype
                                 && (e.lower.number_namespace_used.get() || primitive_carrier),
@@ -3535,6 +3557,63 @@ pub(crate) fn append(
                 var(objects[6]),
                 1,
                 var(to_string_key),
+                var(function),
+                (true, false, true),
+                &mut body,
+            )?;
+        }
+        // The one-row Number.prototype.toFixed function is inserted after the
+        // admitted toString row. Its name row reuses the `name` key String
+        // retained by Error.prototype and its own key as the value. No new
+        // permanent root is needed.
+        if e.lower.number_to_fixed_used.get() {
+            let to_fixed_key = string(&mut e, NUMBER_TO_FIXED_NAME, stage, 0, &mut body)?;
+            let method_name_used =
+                e.lower.function_name_used.get() || e.lower.function_to_string_used.get();
+            let fixed_row = 1 + i64::from(e.lower.number_to_string_used.get());
+            body.push(assign(
+                function,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(4),
+                        var(objects[1]),
+                        int(1 + i64::from(method_name_used)),
+                        int(NUMBER_TO_FIXED_CODE),
+                        int(0), int(0),
+                        var(stage),
+                        int(1),
+                        E::Float(0.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_data(
+                &mut e,
+                var(function),
+                0,
+                var(length_key),
+                value::number(E::Float(1.0)),
+                (false, false, false),
+                &mut body,
+            )?;
+            if method_name_used {
+                trusted_data(
+                    &mut e,
+                    var(function),
+                    1,
+                    var(name),
+                    var(to_fixed_key),
+                    (false, false, false),
+                    &mut body,
+                )?;
+            }
+            trusted_data(
+                &mut e,
+                var(objects[6]),
+                fixed_row,
+                var(to_fixed_key),
                 var(function),
                 (true, false, true),
                 &mut body,
@@ -4071,7 +4150,9 @@ pub(crate) fn append(
             // prototype. The row reuses the fixed `constructor` key String the
             // Object prototype already retains, so only the row is charged.
             if function_prototype {
-                let constructor_row = 1 + i64::from(e.lower.number_to_string_used.get());
+                let constructor_row = 1
+                    + i64::from(e.lower.number_to_string_used.get())
+                    + i64::from(e.lower.number_to_fixed_used.get());
                 trusted_data(
                     &mut e,
                     var(objects[6]),
@@ -5841,6 +5922,21 @@ mod budget_tests {
         eprintln!(
             "PRIMITIVE_CONSTRUCTOR_BUDGET none={none:?} prototype={prototype_read:?} constructor={constructor_read:?} number_read={number_read:?} accessor={accessor} carriers={carriers} rows={rows} page={} roots={roots}",
             layout::DIR_PAGE_CELLS
+        );
+    }
+
+    #[test]
+    fn number_to_fixed_request_cells_cover_the_gated_prototype_row() {
+        // One prototype row, a length-bearing function (plus its optional name
+        // row), and the fixed key String; the common case charges no cells.
+        assert_eq!(bootstrap_number_to_fixed_request_cells(false, false), 0);
+        assert_eq!(
+            bootstrap_number_to_fixed_request_cells(true, false),
+            7 + 20 + 13
+        );
+        assert_eq!(
+            bootstrap_number_to_fixed_request_cells(true, true),
+            7 + 27 + 13
         );
     }
 
