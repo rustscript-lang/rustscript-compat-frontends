@@ -8,7 +8,7 @@
 //! Four runtime halts: the fixture, zero, two and one. Each pins the bytecode
 //! projection.
 //!
-//! Ten plan-phase refusals. Five listed shapes are not plan refusals of this
+//! Ten plan-phase refusals. Six listed shapes are not plan refusals of this
 //! seal as written, so those categories are adapted:
 //! - `x = x * x` belongs to the self-mul-assign seal and halts at 25. The
 //!   refusal adds an unused local, which that seal declines, and the ordinary
@@ -23,16 +23,20 @@
 //! - The three-statement `x = x % x` belongs to the self-rem-assign seal and
 //!   halts at 0. The refusal adds an unused local, which that seal declines,
 //!   and the ordinary planner still refuses `%`.
+//! - The three-statement `x = x / 2` belongs to the div-assign seal and halts
+//!   at 2.5. The refusal adds an unused local, which that seal declines, and
+//!   the ordinary planner still refuses `/`.
 //!
-//! The other five are the listed shapes and are not adapted. No sibling seal
-//! owns them: a quotient with a literal, a two-distinct-local quotient (the
-//! extra local is the second operand's declaration; there is no two-local
-//! quotient-assign seal), a three-operand chain, a float initialiser and a
-//! non-numeric local. Spans are derived from each source's own bytes.
+//! The other four are the listed shapes and are not adapted. No sibling seal
+//! owns them: a two-distinct-local quotient (the extra local is the second
+//! operand's declaration; there is no two-local quotient-assign seal), a
+//! three-operand chain, a float initialiser and a non-numeric local. Spans
+//! are derived from each source's own bytes.
 //!
 //! The frozen empty-then chunks are declined here and stay with the ordinary
 //! planner. `x = x * 2` stays with the mul-assign seal. `x = x * x` stays with
-//! the self-mul-assign seal. `return x / x` stays with the self-quotient seal.
+//! the self-mul-assign seal. `x = x / 2` stays with the div-assign seal.
+//! `return x / x` stays with the self-quotient seal.
 //! `x = x % x` stays with the self-rem-assign seal. A self-sum and a
 //! self-difference stay on the ordinary path and halt.
 
@@ -316,16 +320,25 @@ fn refuse_expr(source: &str, needle: &str, shape: &str) {
     assert_plan_refusal(source, start, end, "UnsupportedExpression", shape);
 }
 
-/// `x = x / 2` is not this seal: one operand must be the binding and the other
-/// must be that same binding. No assignment seal owns a quotient with a
-/// literal, so the operator refusal stays on the listed source.
+/// The three-statement `x = x / 2` belongs to the div-assign seal and halts
+/// at 2.5. An unused local makes that seal decline, and this seal requires
+/// both operands to be the binding.
 #[test]
-fn literal_quotient_keeps_the_operator_refusal() {
-    let source = "local x = 5\nx = x / 2\nreturn x\n";
+fn literal_quotient_after_an_extra_local_keeps_the_operator_refusal() {
+    let source = "local x = 5\nlocal y = 1\nx = x / 2\nreturn x\n";
     refuse_expr(
         source,
         "x / 2",
         "binary chain operator is not addition or subtraction",
+    );
+}
+
+#[test]
+fn literal_quotient_stays_with_the_div_assign_seal() {
+    assert_source_stack(
+        "div-assign-kept",
+        "local x = 5\nx = x / 2\nreturn x\n",
+        "[Float(2.5)]",
     );
 }
 

@@ -99,6 +99,8 @@ pub(super) mod terminal_le_name_then;
 pub(super) mod terminal_less_than;
 #[path = "plan/terminal_local_arms.rs"]
 pub(super) mod terminal_local_arms;
+#[path = "plan/terminal_local_div_assign.rs"]
+pub(super) mod terminal_local_div_assign;
 #[path = "plan/terminal_local_literal.rs"]
 pub(super) mod terminal_local_literal;
 #[path = "plan/terminal_local_mod_assign.rs"]
@@ -2642,6 +2644,7 @@ pub(super) enum CallablePlan {
     TerminalLocalSelfDivAssign(Box<terminal_local_self_div_assign::Witness>),
     TerminalLocalSelfRemAssign(Box<terminal_local_self_rem_assign::Witness>),
     TerminalLocalModAssign(Box<terminal_local_mod_assign::Witness>),
+    TerminalLocalDivAssign(Box<terminal_local_div_assign::Witness>),
     ReturnParenthesisedSelf(Box<return_parenthesised_self::Witness>),
     ReturnNegatedLocal(Box<return_negated_local::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
@@ -4124,6 +4127,38 @@ pub(super) fn seal_source(
     // owns still reaches that seal unchanged.
     if let Some(witness) = terminal_local_mod_assign::derive(&unit) {
         return terminal_local_mod_assign::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `x = x / literal`, then `return x`, is refused by the ordinary
+    // planner as "binary chain operator is not addition or subtraction" over
+    // the quotient. The exact chunk is that assignment plus the assigned
+    // local's declaration and a return of that binding. It has no function,
+    // call, table, if or do, so every seal above declines it. The mul-assign
+    // seal requires one `*` of one name and one integer. The self-div-assign
+    // seal requires one assignment of one `/` of one name with itself. The
+    // mod-assign seal requires one assignment of one `%` whose left operand
+    // is that name and whose right operand is one integer. The
+    // local-div-literal seal requires `/` of one name and one integer in a
+    // return and no assignment. Every terminal comparison seal requires an
+    // `if`. This check requires one assignment of one `/` whose left operand
+    // is that name and whose right operand is one canonical integer, then a
+    // return of that name, so it cannot own any of those chunks, and none of
+    // them can own this one. The literal is the divisor: `x = literal / x` is
+    // a different quotient, because division is not commutative, and stays
+    // with the ordinary planner. Division is not folded: the emitter loads
+    // the slot and then the literal, divides the first load by the second,
+    // and stores the quotient back into that same slot. `x / 0` is inf, not a
+    // trap. A quotient of the local with itself stays with the self-div-assign
+    // seal. A remainder of the local over an integer stays with the mod-assign
+    // seal. A product of the local with an integer literal stays with the
+    // mul-assign seal. A sum of the local and an integer stays the ordinary
+    // add-assign. A statement after an `if` is not this shape, so the
+    // empty-then trailing-return pins stay with the ordinary planner. Dispatch
+    // it here, after the seals above, including the mod-assign seal, and
+    // before the ordinary planner. A near-miss falls through and keeps the
+    // original refusal. This check is exact, so every source an earlier seal
+    // owns still reaches that seal unchanged.
+    if let Some(witness) = terminal_local_div_assign::derive(&unit) {
+        return terminal_local_div_assign::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -13242,6 +13277,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalLocalModAssign(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalLocalDivAssign(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnParenthesisedSelf(plan)) => {

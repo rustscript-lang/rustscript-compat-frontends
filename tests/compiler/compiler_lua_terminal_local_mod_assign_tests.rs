@@ -15,7 +15,7 @@
 //! Four runtime halts: the fixture, seven modulo three, zero, and the zero
 //! divisor. Each pins the bytecode projection.
 //!
-//! Ten plan-phase refusals. Four listed shapes are not plan refusals of this
+//! Ten plan-phase refusals. Five listed shapes are not plan refusals of this
 //! seal as written, so those categories are adapted:
 //! - `x = x % x` belongs to the self-rem-assign seal and halts at 0. The
 //!   refusal adds an unused local, which that seal declines, and the ordinary
@@ -28,18 +28,22 @@
 //! - Assigning to a const local is a resolve error, not a plan refusal. The
 //!   refusal reads the const as the divisor of a different local, so the
 //!   ordinary planner still refuses the const declaration.
+//! - The three-statement `x = x / 2` belongs to the div-assign seal and halts
+//!   at 2.5. The refusal adds an unused local, which that seal declines, and
+//!   the ordinary planner still refuses `/`.
 //!
-//! The other six are the listed shapes and are not adapted. No sibling seal
-//! owns them: a quotient `x = x / 2` (there is no div-literal assign seal), a
-//! two-distinct-local remainder after an extra local (there is no two-local
-//! remainder-assign seal), a three-operand chain, a float literal divisor, a
-//! float initialiser and a non-numeric local. Spans are derived from each
-//! source's own bytes.
+//! The other five are the listed shapes and are not adapted. No sibling seal
+//! owns them: a two-distinct-local remainder after an extra local (there is no
+//! two-local remainder-assign seal), a three-operand chain, a float literal
+//! divisor, a float initialiser and a non-numeric local. Spans are derived
+//! from each source's own bytes.
 //!
 //! `x = 2 % x` is an extra ordinary-path control, not one of those ten. The
 //! frozen empty-then chunks are declined here and stay with the ordinary
-//! planner. `x = x % x` stays with the self-rem-assign seal. `x = x * 2` stays
-//! with the mul-assign seal. `x = x + 1` stays the ordinary add-assign.
+//! planner. `x = x % x` stays with the self-rem-assign seal. `x = x / x` stays
+//! with the self-div-assign seal. `x = x * 2` stays with the mul-assign seal.
+//! `x = x / 2` stays with the div-assign seal. `x = x + 1` stays the ordinary
+//! add-assign.
 //! `return x % 2` stays with the local-mod-literal seal.
 //!
 use std::path::{Path, PathBuf};
@@ -368,15 +372,24 @@ fn product_stays_with_the_mul_assign_seal() {
     );
 }
 
-/// `x = x / 2` is not this seal. No assignment seal owns a quotient of a local
-/// and a literal, so the operator refusal stays on the listed source.
+/// The three-statement `x = x / 2` belongs to the div-assign seal and halts
+/// at 2.5. An unused local makes that seal decline, and this seal requires `%`.
 #[test]
-fn quotient_keeps_the_operator_refusal() {
-    let source = "local x = 5\nx = x / 2\nreturn x\n";
+fn quotient_after_an_extra_local_keeps_the_operator_refusal() {
+    let source = "local x = 5\nlocal y = 1\nx = x / 2\nreturn x\n";
     refuse_expr(
         source,
         "x / 2",
         "binary chain operator is not addition or subtraction",
+    );
+}
+
+#[test]
+fn quotient_stays_with_the_div_assign_seal() {
+    assert_source_stack(
+        "div-assign-kept",
+        "local x = 5\nx = x / 2\nreturn x\n",
+        "[Float(2.5)]",
     );
 }
 
