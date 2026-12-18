@@ -183,6 +183,27 @@ pub(super) fn lower_get(lower: &Lowerer<'_>, ident: &ast::Ident) -> Result<Lower
             owned_roots: Vec::new(),
         }),
         NameHit::Local(id) => {
+            if let Some(entry) = lower.globals.source_entry(id) {
+                let env = lower.global_env.ok_or_else(|| {
+                    lower.error(ident.span, "shared source environment unavailable")
+                })?;
+                let helpers = lower
+                    .global_helpers
+                    .ok_or_else(|| lower.error(ident.span, "shared source helpers unavailable"))?;
+                return Ok(Lowered {
+                    expr: Lowerer::guest_call(
+                        helpers.get,
+                        vec![
+                            Expr::Var(lower.active_carrier(ident.span)?),
+                            Expr::Var(env),
+                            Expr::Int(entry),
+                        ],
+                    ),
+                    kind: Kind::Dynamic,
+                    array_length: None,
+                    owned_roots: Vec::new(),
+                });
+            }
             let slot = *lower.binding_slots.get(&id).ok_or_else(|| {
                 lower.error(ident.span, "P3 binding was collected but not instantiated")
             })?;
@@ -1474,7 +1495,7 @@ impl SourceScan<'_> {
 
     fn expr(&mut self, expr: &ast::Expr, deferred: bool) {
         match expr {
-            ast::Expr::This(this) if deferred => self.refuse_activation(
+            ast::Expr::This(this) if self.activation_local => self.refuse_activation(
                 this.span,
                 "P0 non-strict functions reject own this observations",
             ),
@@ -2040,7 +2061,11 @@ fn predeclare(
     } else {
         None
     };
-    let kind = initial.map(original_kind).unwrap_or(Kind::Undefined);
+    let kind = if lower.globals.source_entry(id).is_some() {
+        Kind::Dynamic
+    } else {
+        initial.map(original_kind).unwrap_or(Kind::Undefined)
+    };
     let initial = if let Some(i) = initial {
         original_value(lower, i, span)?
     } else {
@@ -3471,6 +3496,112 @@ pub(super) fn global_this_property_binding(
     (lower.graph.binding(id).scope == lower.graph.script).then_some(id)
 }
 
+/// Store one declared Script binding in the shared environment used by nested
+/// functions. This is script-global state, not a closure capture.
+pub(super) fn store_shared_source_binding(
+    lower: &mut Lowerer<'_>,
+    binding: BindingId,
+    value: Expr,
+    span: swc_common::Span,
+    out: &mut Vec<Stmt>,
+) -> Result<(), ParseError> {
+    let entry = lower
+        .globals
+        .source_entry(binding)
+        .ok_or_else(|| lower.error(span, "P3 shared script binding was not collected"))?;
+    let env = lower
+        .global_env
+        .ok_or_else(|| lower.error(span, "shared source environment unavailable"))?;
+    let helpers = lower
+        .global_helpers
+        .ok_or_else(|| lower.error(span, "shared source helpers unavailable"))?;
+    let ack = lower.slot(span)?;
+    let line = lower.line(span);
+    let store = Stmt::Let {
+        index: ack,
+        declared_schema: Some(TypeSchema::Int),
+        expr: Lowerer::guest_call(
+            helpers.set,
+            vec![
+                Expr::Var(lower.active_carrier(span)?),
+                Expr::Var(env),
+                Expr::Int(entry),
+                value,
+            ],
+        ),
+        line,
+    };
+    if let Some(normal) = lower.pending_normal {
+        out.push(Stmt::IfElse {
+            condition: Expr::Var(normal),
+            then_branch: vec![store],
+            else_branch: Vec::new(),
+            line,
+        });
+    } else {
+        out.push(store);
+    }
+    Ok(())
+}
+
+/// Synchronize an existing globalThis property write with its exact script
+/// binding. The binding ID is captured from the globalThis member reference;
+/// resolving its name again inside a function could select a shadowing local.
+pub(super) fn sync_global_this_property_binding(
+    lower: &mut Lowerer<'_>,
+    binding: BindingId,
+    value: u16,
+    span: swc_common::Span,
+    out: &mut Vec<Stmt>,
+) -> Result<(), ParseError> {
+    let binding_scope = lower.graph.binding(binding).scope;
+    if binding_scope != lower.graph.script {
+        return Err(lower.error(span, "globalThis property binding is not script-scoped"));
+    }
+    let name = lower.graph.binding(binding).name.clone();
+    if lower.globals.source_entry(binding).is_some() {
+        store_shared_source_binding(lower, binding, Expr::Var(value), span, out)?;
+        lower.global_this_aliases.remove(&binding);
+        lower.binding_kinds.insert(binding, Kind::Dynamic);
+        lower.array_length_ids.remove(&binding);
+        if let Some(&slot) = lower.binding_slots.get(&binding)
+            && lower
+                .bindings
+                .get(&name)
+                .is_some_and(|(existing, _)| *existing == slot)
+        {
+            lower.bindings.insert(name.clone(), (slot, Kind::Dynamic));
+            lower.array_lengths.remove(&name);
+            lower.array_names.remove(&name);
+        }
+        return Ok(());
+    }
+    let slot = *lower
+        .binding_slots
+        .get(&binding)
+        .ok_or_else(|| lower.error(span, "P3 script binding was collected but not instantiated"))?;
+    out.push(Stmt::Assign {
+        kind: vm::AssignmentKind::Set,
+        index: slot,
+        expr: Expr::Var(value),
+        line: lower.line(span),
+    });
+    lower.refresh_root(slot, span, out)?;
+    lower.global_this_aliases.remove(&binding);
+    lower.binding_kinds.insert(binding, Kind::Dynamic);
+    lower.array_length_ids.remove(&binding);
+    if lower
+        .bindings
+        .get(&name)
+        .is_some_and(|(existing, _)| *existing == slot)
+    {
+        lower.bindings.insert(name.clone(), (slot, Kind::Dynamic));
+        lower.array_lengths.remove(&name);
+        lower.array_names.remove(&name);
+    }
+    Ok(())
+}
+
 pub(super) fn store_local(
     lower: &mut Lowerer<'_>,
     name: &str,
@@ -3569,7 +3700,10 @@ pub(super) fn store_local(
         .ok_or_else(|| lower.error(span, "P3 binding was collected but not instantiated"))?;
     lower.global_this_aliases.remove(&id);
     let kind = lowered.kind;
-    let array_len = lowered.array_length.filter(|_| kind == Kind::Array);
+    let source_entry = lower.globals.source_entry(id);
+    let array_len = lowered
+        .array_length
+        .filter(|_| kind == Kind::Array && source_entry.is_none());
     let owned_roots = lowered.owned_roots;
     let line = lower.line(span);
     match lowered.expr {
@@ -3616,6 +3750,9 @@ pub(super) fn store_local(
             }
         }
     }
+    if source_entry.is_some() {
+        store_shared_source_binding(lower, id, Expr::Var(slot), span, out)?;
+    }
     if lower.graph.binding(id).scope == lower.graph.script && lower.global_this_used.get() {
         let mut sync = Vec::new();
         emit_global_property_put(lower, name, Expr::Var(slot), true, span, &mut sync)?;
@@ -3631,8 +3768,13 @@ pub(super) fn store_local(
         }
     }
     release_consumed_roots(lower, &owned_roots, slot, span, out)?;
-    lower.binding_kinds.insert(id, kind);
-    lower.bindings.insert(name.to_owned(), (slot, kind));
+    let binding_kind = if source_entry.is_some() {
+        Kind::Dynamic
+    } else {
+        kind
+    };
+    lower.binding_kinds.insert(id, binding_kind);
+    lower.bindings.insert(name.to_owned(), (slot, binding_kind));
     if let Some(length) = array_len {
         lower.array_lengths.insert(name.to_owned(), length);
         lower.array_length_ids.insert(id, length);
@@ -3640,7 +3782,7 @@ pub(super) fn store_local(
     } else {
         lower.array_lengths.remove(name);
         lower.array_length_ids.remove(&id);
-        if kind != Kind::Array {
+        if binding_kind != Kind::Array {
             lower.array_names.remove(name);
         }
     }

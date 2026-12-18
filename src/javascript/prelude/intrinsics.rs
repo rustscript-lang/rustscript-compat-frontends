@@ -1861,6 +1861,16 @@ pub(crate) fn append(
         } else {
             function_roots
         };
+        // The optional globalThis realm entry is an ordinary Object root,
+        // including when the numeric-global or URI ranges classify later roots.
+        let function_roots = if e.lower.global_this_used.get() {
+            and(
+                function_roots,
+                not(eq(var(entry), int(global_this_root(e.lower)))),
+            )
+        } else {
+            function_roots
+        };
         // The three private primitive prototypes are ordinary Object roots in
         // the permanent tail under every Math/numeric/URI/JSON combination, so
         // they leave the function set the same way. Their node kind is still

@@ -25,6 +25,10 @@ pub(super) struct Plan {
     pub mutated: u16,
     pub initial: u16,
     pub shared: bool,
+    /// Script bindings whose values must remain visible to nested
+    /// globalThis-property writes. These are ordinary shared environment
+    /// entries, not lexical captures.
+    pub source_bindings: Vec<BindingId>,
 }
 impl Plan {
     pub fn contains(&self, i: u8) -> bool {
@@ -33,8 +37,17 @@ impl Plan {
     pub fn entry(&self, i: u8) -> i64 {
         (self.mutated & ((1 << i) - 1)).count_ones() as i64
     }
-    pub fn count(&self) -> i64 {
+    pub fn builtin_count(&self) -> i64 {
         self.mutated.count_ones() as i64
+    }
+    pub fn count(&self) -> i64 {
+        self.builtin_count() + self.source_bindings.len() as i64
+    }
+    pub fn source_entry(&self, id: BindingId) -> Option<i64> {
+        self.source_bindings
+            .iter()
+            .position(|candidate| *candidate == id)
+            .map(|index| self.builtin_count() + index as i64)
     }
 }
 fn canonical(g: &ScopeGraph, mut scope: ScopeId, name: &str) -> Option<u8> {
@@ -56,6 +69,7 @@ struct Scan<'a> {
     first: [Option<Span>; NAMES.len()],
     defined: u16,
     global_this_aliases: HashSet<BindingId>,
+    source_property_writes: HashSet<BindingId>,
 }
 impl Scan<'_> {
     fn binding(&self, mut scope: ScopeId, name: &str) -> Option<BindingId> {
@@ -82,6 +96,22 @@ impl Scan<'_> {
             }
             _ => false,
         }
+    }
+
+    fn script_property_binding(&self, member: &a::MemberExpr) -> Option<BindingId> {
+        let name = match &member.prop {
+            a::MemberProp::Ident(property) => property.sym.to_string(),
+            a::MemberProp::Computed(property) => match property.expr.as_ref() {
+                a::Expr::Lit(a::Lit::Str(value)) => value.value.to_string_lossy().into_owned(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if index(&name).is_some() {
+            return None;
+        }
+        let id = self.g.scope(self.g.script).by_name.get(&name).copied()?;
+        (self.g.binding(id).scope == self.g.script).then_some(id)
     }
 
     fn access(&mut self, scope: ScopeId, name: &str, write: bool, span: Span, proof: bool) {
@@ -238,6 +268,12 @@ impl Scan<'_> {
             a::Expr::Assign(x) => {
                 if let a::AssignTarget::Simple(a::SimpleAssignTarget::Member(m)) = &x.left {
                     let global_this_value = self.is_global_this_value(&m.obj, s);
+                    if global_this_value
+                        && s != self.g.script
+                        && let Some(id) = self.script_property_binding(m)
+                    {
+                        self.source_property_writes.insert(id);
+                    }
                     self.member(m, s, proof);
                     if global_this_value
                         && (matches!(&m.prop, a::MemberProp::Ident(prop) if prop.sym == *"globalThis")
@@ -338,6 +374,7 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
         first: [None; NAMES.len()],
         defined: 0,
         global_this_aliases: HashSet::new(),
+        source_property_writes: HashSet::new(),
     };
     for id in &g.scope(g.script).order {
         let b = g.binding(*id);
@@ -347,7 +384,16 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
     }
     scan.list(&script.body, g.script, true);
     scan.plan.shared = scan.plan.mutated & scan.deferred_access != 0;
-    let Scan { plan, first, .. } = scan;
+    let Scan {
+        mut plan,
+        first,
+        source_property_writes,
+        ..
+    } = scan;
+    let mut source_bindings: Vec<_> = source_property_writes.into_iter().collect();
+    source_bindings.sort_unstable_by_key(|id| id.0);
+    plan.shared |= !source_bindings.is_empty();
+    plan.source_bindings = source_bindings;
     for (i, span) in first.into_iter().enumerate() {
         if let Some(span) = span {
             let name = NAMES[i];

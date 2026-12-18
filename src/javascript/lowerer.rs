@@ -3595,20 +3595,8 @@ impl Lowerer<'_> {
             &mut put,
         )?;
         if let (Some(binding), Some(own)) = (global_property_binding, existing_global_property) {
-            let name = self.graph.binding(binding).name.clone();
             let mut sync = Vec::new();
-            let _ = reference::store_local(
-                self,
-                &name,
-                span,
-                Lowered {
-                    expr: Expr::Var(rhs),
-                    kind: Kind::Dynamic,
-                    array_length: None,
-                    owned_roots: Vec::new(),
-                },
-                &mut sync,
-            )?;
+            reference::sync_global_this_property_binding(self, binding, rhs, span, &mut sync)?;
             put.push(Stmt::IfElse {
                 condition: super::prelude::object::field(Expr::Var(own), "found"),
                 then_branch: sync,
@@ -9553,11 +9541,20 @@ pub(super) fn lower_array_binding(
     {
         lower.publish_into(slot, carrier, &newborn, span, line, statements)?;
         reference::release_consumed_roots(lower, &owned_elements, slot, span, statements)?;
-        lower.bindings.insert(name.to_owned(), (slot, Kind::Array));
-        lower.binding_kinds.insert(id, Kind::Array);
-        lower.array_names.insert(name.to_owned());
-        lower.array_lengths.insert(name.to_owned(), shape);
-        lower.array_length_ids.insert(id, shape);
+        if lower.globals.source_entry(id).is_some() {
+            reference::store_shared_source_binding(lower, id, Expr::Var(slot), span, statements)?;
+            lower.bindings.insert(name.to_owned(), (slot, Kind::Dynamic));
+            lower.binding_kinds.insert(id, Kind::Dynamic);
+            lower.array_names.remove(name);
+            lower.array_lengths.remove(name);
+            lower.array_length_ids.remove(&id);
+        } else {
+            lower.bindings.insert(name.to_owned(), (slot, Kind::Array));
+            lower.binding_kinds.insert(id, Kind::Array);
+            lower.array_names.insert(name.to_owned());
+            lower.array_lengths.insert(name.to_owned(), shape);
+            lower.array_length_ids.insert(id, shape);
+        }
         return Ok(None);
     }
     let boxed = lower.publish_node(carrier, &newborn, span, line, statements)?;

@@ -46,6 +46,30 @@ fn globalthis_bootstrap_is_demand_gated() {
 }
 
 #[test]
+fn globalthis_with_numeric_globals_halts_without_host_assertion() {
+    assert_guest_bool(
+        "var saved=globalThis;var a=parseInt===7;var b=parseFloat===7;var c=isNaN===7;var d=isFinite===7;saved.parseInt=7;a===false&&b===false&&c===false&&d===false&&saved.parseInt===7",
+        true,
+    );
+}
+
+#[test]
+fn nested_globalthis_property_write_updates_script_binding() {
+    assert_guest_bool(
+        "var marker=11;function f(){var saved=globalThis;saved.marker=13;}f();marker===13",
+        true,
+    );
+}
+
+#[test]
+fn nested_globalthis_property_write_avoids_same_named_local_binding() {
+    assert_guest_bool(
+        "var marker=11;function f(){var marker=5;var saved=globalThis;saved.marker=13;return marker;}var r=f();r===5&&marker===13",
+        true,
+    );
+}
+
+#[test]
 fn globalthis_binding_is_self_identical_and_available_in_nested_functions() {
     assert_guest_bool(
         "var saved=globalThis; var nested=(function(){return globalThis;})(); typeof globalThis==='object' && this===null && globalThis===saved && saved.globalThis===saved && nested===saved",
