@@ -10,12 +10,12 @@
 //! with `a` 1 and `b` 2 halts at `[Float(1.0)]`, and the loads keep source
 //! order. Crossed arms return the other binding.
 //!
-//! Ten near-misses keep the original strict plan refusal. This module does
+//! Nine near-misses keep the original strict plan refusal. This module does
 //! not admit those chunks, and it does not change the ordinary if-arm
 //! refusal. The arm check runs before the condition is planned, so a
 //! less-than the local-arms seal declines, an equality the two-name equality
 //! seal declines, a not-equal the two-name inequality seal declines, two
-//! literals, a literal arm and a float initialiser all still report `return
+//! literals and a float initialiser all still report `return
 //! in if/else arm`. A two-statement arm reports `local declaration in if/else
 //! arm`. An `elseif` reports `if with elseif`. A const local reports `const
 //! local` at the name. A statement after the if still reports `return in
@@ -23,13 +23,15 @@
 //! with named arms belongs to the local-arms seal. The exact two-local `~=`
 //! with named arms belongs to the two-name inequality seal. The exact
 //! one-local `<=` with canonical integer arms belongs to the less-or-equal
-//! literal seal. Those three are not among the ten refusals. The empty-then
+//! literal seal. Those three are not among the nine refusals. The empty-then
 //! chunk `local n = 2` / `if n <= 3 then end` / `return n` is a separate
 //! plan-phase pin: this seal declines it, and the ordinary planner keeps
 //! `if condition does not support the <= operator` on the condition span.
 //!
-//! One projection test, four runtime cases, ten plan-phase refusals and one
-//! frozen empty-arm pin.
+//! One projection test, four runtime cases, nine plan-phase refusals and one
+//! frozen empty-arm pin. `strict_terminal_two_name_le_refuses_a_literal_arm_value`
+//! pinned `return 1` / `return b`. That source moved to
+//! `strict_terminal_two_name_le_mixed_literal_then_returns_one_else_the_second_binding`.
 
 use std::path::{Path, PathBuf};
 
@@ -461,23 +463,9 @@ end
     assert_statement_refusal(source, start, end, "return in if/else arm");
 }
 
-/// One arm is a literal. Canonical integer arms on a one-local `<=` belong to
-/// the less-or-equal literal seal, so this near-miss keeps the two locals and
-/// a named else arm.
-#[test]
-fn strict_terminal_two_name_le_refuses_a_literal_arm_value() {
-    let source = "\
-local a = 1
-local b = 2
-if a <= b then
-  return 1
-else
-  return b
-end
-";
-    let (start, end) = at(source, "return 1");
-    assert_statement_refusal(source, start, end, "return in if/else arm");
-}
+// `if a <= b then return 1 else return b end` is admitted by the two-name
+// less-or-equal mixed-arms seal. The refusal pin moved to
+// `strict_terminal_two_name_le_mixed_literal_then_returns_one_else_the_second_binding`.
 
 #[test]
 fn strict_terminal_two_name_le_refuses_a_two_statement_arm() {

@@ -111,6 +111,9 @@ mod compiler_lua_terminal_two_name_ne_mixed_tests;
 #[path = "compiler/compiler_lua_terminal_two_name_eq_mixed_tests.rs"]
 mod compiler_lua_terminal_two_name_eq_mixed_tests;
 
+#[path = "compiler/compiler_lua_terminal_two_name_le_mixed_tests.rs"]
+mod compiler_lua_terminal_two_name_le_mixed_tests;
+
 #[path = "compiler/compiler_lua_two_name_local_tests.rs"]
 mod compiler_lua_two_name_local_tests;
 
