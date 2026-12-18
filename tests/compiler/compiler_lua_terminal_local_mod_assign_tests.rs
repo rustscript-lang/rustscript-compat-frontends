@@ -15,7 +15,7 @@
 //! Four runtime halts: the fixture, seven modulo three, zero, and the zero
 //! divisor. Each pins the bytecode projection.
 //!
-//! Ten plan-phase refusals. Five listed shapes are not plan refusals of this
+//! Ten plan-phase refusals. Six listed shapes are not plan refusals of this
 //! seal as written, so those categories are adapted:
 //! - `x = x % x` belongs to the self-rem-assign seal and halts at 0. The
 //!   refusal adds an unused local, which that seal declines, and the ordinary
@@ -31,12 +31,14 @@
 //! - The three-statement `x = x / 2` belongs to the div-assign seal and halts
 //!   at 2.5. The refusal adds an unused local, which that seal declines, and
 //!   the ordinary planner still refuses `/`.
+//! - The four-statement `x = x % y` belongs to the two-local mod-assign seal
+//!   and halts at 1. The refusal adds a third local, which that seal declines,
+//!   and the ordinary planner still refuses `%`.
 //!
-//! The other five are the listed shapes and are not adapted. No sibling seal
-//! owns them: a two-distinct-local remainder after an extra local (there is no
-//! two-local remainder-assign seal), a three-operand chain, a float literal
-//! divisor, a float initialiser and a non-numeric local. Spans are derived
-//! from each source's own bytes.
+//! The other four are the listed shapes and are not adapted. No sibling seal
+//! owns them: a three-operand chain, a float literal divisor, a float
+//! initialiser and a non-numeric local. Spans are derived from each source's
+//! own bytes.
 //!
 //! `x = 2 % x` is an extra ordinary-path control, not one of those ten. The
 //! frozen empty-then chunks are declined here and stay with the ordinary
@@ -414,17 +416,25 @@ fn add_assign_stays_on_the_ordinary_path() {
     );
 }
 
-/// Two locals in the remainder are not this seal. The extra local is the
-/// second operand's declaration. No assignment seal owns a remainder of two
-/// distinct locals, so the operator refusal stays and this category is not
-/// adapted.
+/// The four-statement `x = x % y` belongs to the two-local mod-assign seal
+/// and halts at 1. A third local makes that seal decline, and this seal
+/// requires one literal operand.
 #[test]
 fn two_distinct_locals_after_an_extra_local_keep_the_operator_refusal() {
-    let source = "local x = 5\nlocal y = 2\nx = x % y\nreturn x\n";
+    let source = "local x = 5\nlocal y = 2\nlocal z = 1\nx = x % y\nreturn x\n";
     refuse_expr(
         source,
         "x % y",
         "binary chain operator is not addition or subtraction",
+    );
+}
+
+#[test]
+fn two_local_remainder_stays_with_the_two_local_mod_assign_seal() {
+    assert_source_stack(
+        "two-local-mod-assign-kept",
+        "local x = 5\nlocal y = 2\nx = x % y\nreturn x\n",
+        "[Float(1.0)]",
     );
 }
 

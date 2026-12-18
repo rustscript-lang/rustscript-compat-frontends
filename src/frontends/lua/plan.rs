@@ -123,6 +123,8 @@ pub(super) mod terminal_ne_name_then;
 pub(super) mod terminal_not_equal;
 #[path = "plan/terminal_not_equal_literal.rs"]
 pub(super) mod terminal_not_equal_literal;
+#[path = "plan/terminal_two_local_mod_assign.rs"]
+pub(super) mod terminal_two_local_mod_assign;
 #[path = "plan/terminal_two_name_eq_mixed.rs"]
 pub(super) mod terminal_two_name_eq_mixed;
 #[path = "plan/terminal_two_name_equality.rs"]
@@ -2648,6 +2650,7 @@ pub(super) enum CallablePlan {
     TerminalLocalModAssign(Box<terminal_local_mod_assign::Witness>),
     TerminalLocalDivAssign(Box<terminal_local_div_assign::Witness>),
     ReturnTwoLocalMod(Box<return_two_local_mod::Witness>),
+    TerminalTwoLocalModAssign(Box<terminal_two_local_mod_assign::Witness>),
     ReturnParenthesisedSelf(Box<return_parenthesised_self::Witness>),
     ReturnNegatedLocal(Box<return_negated_local::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
@@ -4188,6 +4191,37 @@ pub(super) fn seal_source(
     // source an earlier seal owns still reaches that seal unchanged.
     if let Some(witness) = return_two_local_mod::derive(&unit) {
         return return_two_local_mod::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal assignment of one numeric local's remainder over a different
+    // numeric local, then a return of the dividend, is refused by the ordinary
+    // planner as "binary chain operator is not addition or subtraction" over
+    // the remainder. The exact chunk is four statements: two one-name numeric
+    // local declarations, one assignment of the first binding modulo the
+    // second, and a return of the first binding. The two-local modulo seal
+    // requires a return of `%` and three statements, not an assignment. The
+    // self-rem-assign seal requires one local and `%` of that name with
+    // itself. The mod-assign seal requires one local and a literal divisor.
+    // The div-assign and mul-assign seals require a different operator. The
+    // swap requires an exchange of the two bindings, not a remainder. Every
+    // terminal comparison seal requires an `if`. This check requires one
+    // assignment of one `%` whose target and left operand are the first
+    // binding and whose right operand is the second binding, then a return of
+    // that first binding, so it cannot own any of those chunks, and none of
+    // the seals above can own this one. Modulo is not commutative: `a = b % a`
+    // stays with the ordinary planner. The emitter loads the dividend slot
+    // then the divisor slot, applies one modulo, stores the remainder back
+    // into the dividend slot, and the last statement reads that slot. It does
+    // not fold. `0 % 0` is NaN, not 0. A same-local remainder stays with the
+    // self-rem-assign seal. A remainder of a local over an integer stays with
+    // the mod-assign seal. A return of one local modulo another stays with the
+    // two-local modulo seal. A statement after an `if` is not this shape, so
+    // the empty-then trailing-return pins stay with the ordinary planner.
+    // Dispatch it here, after the two-local modulo return seal and before the
+    // ordinary planner. A near-miss falls through and keeps the original
+    // refusal. This check is exact, so every source an earlier seal owns still
+    // reaches that seal unchanged.
+    if let Some(witness) = terminal_two_local_mod_assign::derive(&unit) {
+        return terminal_two_local_mod_assign::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -13312,6 +13346,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnTwoLocalMod(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalTwoLocalModAssign(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnParenthesisedSelf(plan)) => {
