@@ -14,21 +14,25 @@
 //!
 //! `local x = 5` / `if x <= 5 then return x else return 0 end` used to be the
 //! equality name-then seal's less-or-equal refusal. That shape is this seal,
-//! so the case moved here as a halt at 5.
+//! so the case moved here as a halt at 5. `local x = 5` / `if x ~= 5 then
+//! return x else return 0 end` used to be this module's not-equal refusal.
+//! That shape is the not-equal name-then seal, so the pin moved there as a
+//! halt at 0.
 //!
-//! Ten refusal categories keep the original strict plan refusal. One projection
-//! and six runtime cases cover the admitted shape. This module does not admit those chunks, and it does not change the ordinary if-arm
+//! Nine refusal categories keep the original strict plan refusal. One
+//! projection and six runtime cases cover the admitted shape. This module
+//! does not admit those chunks, and it does not change the ordinary if-arm
 //! refusal. The arm check runs before the condition is planned, so a
-//! less-than, an equality, a not-equal, a non-canonical literal then, two
-//! literals, a float initialiser and a statement after the if still report
-//! `return in if/else arm`. A two-statement arm reports `local declaration in
-//! if/else arm`. An `elseif` reports `if with elseif`. A const local reports
-//! `const local`. Three of those categories are adapted so they stay near
-//! misses: a canonical `<` with these arms belongs to the mixed-arms seal, so
-//! the less-than pin compares against `5.0`; a canonical `==` with these arms
-//! belongs to the equality name-then seal, so the equality pin compares
-//! against `5.0`; a canonical integer then belongs to the less-or-equal
-//! literal seal, so the literal-then pin returns `1.0`.
+//! less-than, an equality, a non-canonical literal then, two literals, a float
+//! initialiser and a statement after the if still report `return in if/else
+//! arm`. A two-statement arm reports `local declaration in if/else arm`. An
+//! `elseif` reports `if with elseif`. A const local reports `const local`.
+//! Three of those categories are adapted so they stay near misses: a canonical
+//! `<` with these arms belongs to the mixed-arms seal, so the less-than pin
+//! compares against `5.0`; a canonical `==` with these arms belongs to the
+//! equality name-then seal, so the equality pin compares against `5.0`; a
+//! canonical integer then belongs to the less-or-equal literal seal, so the
+//! literal-then pin returns `1.0`.
 //!
 //! The empty-arm chunk `local n = 2` / `if n <= 3 then end` / `return n` is
 //! three statements with no else. This seal declines it. The ordinary planner
@@ -527,21 +531,9 @@ end
     assert_plan_refusal(source, start, end, "return in if/else arm");
 }
 
-/// `~=` with a named then is not the not-equal literal seal, which requires a
-/// canonical integer in each arm.
-#[test]
-fn strict_terminal_le_name_then_refuses_a_not_equal_predicate() {
-    let source = "\
-local x = 5
-if x ~= 5 then
-  return x
-else
-  return 0
-end
-";
-    let (start, end) = at(source, "return x");
-    assert_plan_refusal(source, start, end, "return in if/else arm");
-}
+// Moved to `strict_terminal_ne_name_then_equal_initial_halts_with_zero`.
+// `local x = 5` / `if x ~= 5 then return x else return 0 end` is that seal's
+// chunk, so this module no longer pins it as `return in if/else arm`.
 
 /// A canonical integer then belongs to the less-or-equal literal seal. A float
 /// spelling is a literal, but not that seal's then arm, so the ordinary arm

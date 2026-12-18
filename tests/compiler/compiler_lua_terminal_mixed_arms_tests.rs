@@ -17,14 +17,16 @@
 //!
 //! `local x = 3` / `if x == 5 then return x else return 0 end` used to be
 //! this module's equality-predicate refusal. That shape is the eq-name-then
-//! seal, so the pin moved there as a halt at 0. Eight near-misses keep the
-//! original strict plan refusal. This module does not admit those chunks,
-//! and it does not change the ordinary if-arm refusal. The arm check runs
-//! before the condition is planned, so a not-equal, three statements, a float
-//! initialiser, a statement after the if and both arms naming the local still
-//! report `return in if/else arm`. A two-statement arm reports `local
-//! declaration in if/else arm`. An `elseif` reports `if with elseif`. A const
-//! local reports `const local`.
+//! seal, so the pin moved there as a halt at 0. `local x = 3` / `if x ~= 5
+//! then return x else return 0 end` used to be this module's not-equal
+//! refusal. That shape is the not-equal name-then seal, so the pin moved
+//! there as a halt at 3. Seven near-misses keep the original strict plan
+//! refusal. This module does not admit those chunks, and it does not change
+//! the ordinary if-arm refusal. The arm check runs before the condition is
+//! planned, so three statements, a float initialiser, a statement after the
+//! if and both arms naming the local still report `return in if/else arm`. A
+//! two-statement arm reports `local declaration in if/else arm`. An `elseif`
+//! reports `if with elseif`. A const local reports `const local`.
 //!
 use std::path::{Path, PathBuf};
 
@@ -517,19 +519,9 @@ fn at(source: &str, needle: &str) -> (usize, usize) {
     (start, start + needle.len())
 }
 
-#[test]
-fn strict_terminal_mixed_arms_refuses_a_not_equal_predicate() {
-    let source = "\
-local x = 3
-if x ~= 5 then
-  return x
-else
-  return 0
-end
-";
-    let (start, end) = at(source, "return x");
-    assert_plan_refusal(source, start, end, "return in if/else arm");
-}
+// Moved to `strict_terminal_ne_name_then_halts_with_three`.
+// `local x = 3` / `if x ~= 5 then return x else return 0 end` is that seal's
+// chunk, so this module no longer pins it as `return in if/else arm`.
 
 /// An extra local makes three statements. The arm check still fires on the
 /// then return; this seal requires exactly two statements.
