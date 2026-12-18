@@ -1,5 +1,6 @@
 //! `Number(value)`, `Number.prototype.toString(radix)`,
-//! `Number.prototype.toFixed`, and `String(value)` on the certified,
+//! `Number.prototype.toFixed`, `Number.prototype.toExponential`, and
+//! `String(value)` on the certified,
 //! JIT-disabled interpreter.
 //!
 //! The tests pin the bounded ES5 semantics implemented by these call paths:
@@ -10,6 +11,9 @@
 //! * `Number.prototype.toFixed` rounds the exact binary64 value to fixed
 //!   decimal, with Micro's half-away-from-zero rule and the admitted 0..100
 //!   digit range.
+//! * `Number.prototype.toExponential` emits Micro's shortest exponent form
+//!   when digits are omitted, or rounds exact binary64 digits half away from
+//!   zero for explicit precision in 0..=100.
 //! * `Number.prototype.toString(radix)` reuses the accepted ES5 9.8.1
 //!   shortest-digit producer for radix 10 and converts the integer part by
 //!   exact repeated division for radix 2..=36.
@@ -116,7 +120,11 @@ try{(0).toString(0/0);}catch(e){if(e.name===\"RangeError\"&&e.message===\"radix 
 try{(0/0).toString(1);}catch(e){if(e.name===\"RangeError\"&&e.message===\"radix must be between 2 and 36\")n=n+1;}\
 try{(1/0).toString(1);}catch(e){if(e.name===\"RangeError\"&&e.message===\"radix must be between 2 and 36\")n=n+1;}\
 n;";
-    assert_eq!(code(source), 10, "every invalid radix throws the RangeError");
+    assert_eq!(
+        code(source),
+        10,
+        "every invalid radix throws the RangeError"
+    );
 }
 
 /// In-domain fractional radix is `ToInteger`'d toward zero, so both ends of
@@ -131,7 +139,11 @@ if((35).toString(36.9)===\"z\")n=n+1;\
 try{(5).toString.call(null);}catch(e){if(e.name===\"TypeError\")n=n+1;}\
 if(Number.prototype.toString.call(5)===\"5\")n=n+1;\
 n;";
-    assert_eq!(code(source), 5, "truncated radix accepted, receiver TypeError kept");
+    assert_eq!(
+        code(source),
+        5,
+        "truncated radix accepted, receiver TypeError kept"
+    );
 }
 
 /// `Number.prototype.toFixed` follows pinned Micro's exact binary64 fixed
@@ -204,6 +216,106 @@ n===13&&errors===4?0:1;"#;
 }
 
 #[test]
+fn number_to_exponential_matches_fixed_micro_values() {
+    let source = r#"var n=0;
+if((1).toExponential()!=="1e+0")n=1;
+else if((0.1).toExponential()!=="1e-1")n=2;
+else if((1e-7).toExponential()!=="1e-7")n=3;
+else if((1e21).toExponential()!=="1e+21")n=4;
+else if((-1).toExponential()!=="-1e+0")n=5;
+else if((1).toExponential(2)!=="1.00e+0")n=6;
+else if((0.1).toExponential(2)!=="1.00e-1")n=7;
+else if((1.25).toExponential(1)!=="1.3e+0")n=8;
+else if((-1.25).toExponential(1)!=="-1.3e+0")n=9;
+else if((1.005).toExponential(2)!=="1.00e+0")n=10;
+else if((9.999).toExponential(2)!=="1.00e+1")n=11;
+else if((0).toExponential(3)!=="0.000e+0")n=12;
+else if((-0).toExponential(2)!=="0.00e+0")n=13;
+else if((0/0).toExponential()!=="NaN")n=14;
+else if((1/0).toExponential(2)!=="Infinity")n=15;
+else if((-1/0).toExponential(2)!=="-Infinity")n=16;
+else if((5e-324).toExponential(2)!=="4.94e-324")n=17;
+else if((1e-308).toExponential(2)!=="1.00e-308")n=18;
+else if((1e308).toExponential(2)!=="1.00e+308")n=19;
+else if((1.7976931348623157e308).toExponential(20)!=="1.79769313486231570815e+308")n=20;
+n;"#;
+    assert_eq!(code(source), 0, "first exponential-format mismatch");
+}
+
+#[test]
+fn number_to_exponential_to_integer_digits_and_range_error() {
+    let source = r#"var n=0;
+if((1).toExponential(undefined)==="1e+0")n=n+1;
+if((1).toExponential(null)==="1e+0")n=n+1;
+if((1).toExponential(false)==="1e+0")n=n+1;
+if((1).toExponential(true)==="1.0e+0")n=n+1;
+if((1).toExponential(2.9)==="1.00e+0")n=n+1;
+if((1).toExponential(-0.9)==="1e+0")n=n+1;
+if((1).toExponential(0/0)==="1e+0")n=n+1;
+if((1).toExponential("2")==="1.00e+0")n=n+1;
+if((1).toExponential(100).length===105)n=n+1;
+if((0/0).toExponential(101)==="NaN")n=n+1;
+if((1/0).toExponential(101)==="Infinity")n=n+1;
+var errors=0;
+try{(1).toExponential(-1);}catch(e1){if(e1.name==="RangeError"&&e1.message==="invalid number of digits")errors=errors+1;}
+try{(1).toExponential(101);}catch(e2){if(e2.name==="RangeError"&&e2.message==="invalid number of digits")errors=errors+1;}
+try{(1).toExponential(1/0);}catch(e3){if(e3.name==="RangeError"&&e3.message==="invalid number of digits")errors=errors+1;}
+try{(1).toExponential(-1/0);}catch(e4){if(e4.name==="RangeError"&&e4.message==="invalid number of digits")errors=errors+1;}
+n===11&&errors===4?0:1;"#;
+    assert_eq!(
+        code(source),
+        0,
+        "ToInteger defaults, truncation, and bounds"
+    );
+}
+
+#[test]
+fn number_to_exponential_receiver_metadata_apply_and_coexistence() {
+    let source = r#"var n=0;
+if(typeof (3).toExponential==="function")n=n+1;
+if((3).toExponential(2)==="3.00e+0")n=n+1;
+if(Number.prototype.toExponential.call(3,2)==="3.00e+0")n=n+1;
+if(Number.prototype.toExponential.apply(3,[2])==="3.00e+0")n=n+1;
+if(Number.prototype.toExponential===Number.prototype.toExponential)n=n+1;
+if(Number.prototype.toExponential.length===1)n=n+1;
+if(Number.prototype.toExponential.name==="toExponential")n=n+1;
+if(Number.prototype.hasOwnProperty("toExponential"))n=n+1;
+if(new ArrayBuffer(8).byteLength===8&&(255).toString(16)==="ff"&&(1).toExponential()==="1e+0")n=n+1;
+var errors=0;try{Number.prototype.toExponential.call({},2);}catch(e1){if(e1.name==="TypeError")errors=errors+1;}
+try{Number.prototype.toExponential.call("3",2);}catch(e2){if(e2.name==="TypeError")errors=errors+1;}
+n===9&&errors===2?0:1;"#;
+    assert_eq!(
+        code(source),
+        0,
+        "receiver brand, metadata, call/apply, and intrinsic coexistence"
+    );
+}
+
+#[test]
+fn number_to_exponential_remains_absent_when_unreferenced() {
+    assert_eq!(
+        code("('toExponential' in Number.prototype)?1:0;"),
+        0,
+        "unused formatter leaves no Number-prototype row"
+    );
+}
+
+#[test]
+fn number_to_exponential_function_body_gate_handles_named_and_computed_access() {
+    let source = r#"function named(x){return x.toExponential(1);}
+function computed(x){return x["toExponential"](2);}
+var n=0;
+if(named(1)!=="1.0e+0")n=1;
+else if(computed(1)!=="1.00e+0")n=2;
+n;"#;
+    assert_eq!(
+        code(source),
+        0,
+        "body member references select the formatter"
+    );
+}
+
+#[test]
 fn number_to_fixed_receiver_autoboxing_and_metadata() {
     let source = r#"var n=0;
 if(typeof (3).toFixed==="function")n=n+1;
@@ -252,7 +364,11 @@ fn number_and_string_construction_runtime_type_error() {
         "var c=0;try{new String(\"x\");}catch(e){if(e.name===",
     ] {
         let script = format!("{} \"TypeError\")c=1;}}c;", source);
-        assert_eq!(code(&script), 1, "construction must throw TypeError: {script}");
+        assert_eq!(
+            code(&script),
+            1,
+            "construction must throw TypeError: {script}"
+        );
         eprintln!("NUMBER_PROTO_CTOR source={script:?} runtime=TypeError");
     }
 }
