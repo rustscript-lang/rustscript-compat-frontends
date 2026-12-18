@@ -4,6 +4,10 @@ use super::*;
 use vm::{BuiltinFunction as B, Expr as E, Stmt as S, TypeSchema as T};
 
 pub(in crate::javascript) const FIRST_CODE: i64 = 536;
+// Codes below 512 are not URI codes. 370 is `Error.prototype.stack`
+// (`intrinsics::ERROR_STACK_GET_CODE`). 366, 367, 368 and 369 belong to
+// other slices (toExponential, toPrecision, gc, print) and must not be
+// reused as URI codes either.
 pub(in crate::javascript) const KIND_COUNT: u8 = 4;
 
 // Keep the legacy two-code expression byte-identical for component-only demand.

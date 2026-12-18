@@ -127,10 +127,27 @@ pub(crate) const REGEXP_LASTINDEX_SET_CODE: i64 = REGEXP_LASTINDEX_GET_CODE + 1;
 /// ceiling; it is reachable only through the function node the literal
 /// publishes, so a copied or foreign callee keeps the managed TypeError.
 pub(crate) const REGEXP_EXEC_CODE: i64 = REGEXP_LASTINDEX_SET_CODE + 1;
+/// `Error.prototype.stack` getter. Code 370 is the free private code above
+/// the 366/367/368 reservations (toExponential, toPrecision, gc) and above
+/// 369, which the print slice owns. It stays below the 512 ceiling and is
+/// not a URI code.
+pub(crate) const ERROR_STACK_NAME: &str = "stack";
+/// One realm template in the pinned frame shape. This frontend has no
+/// backtrace walker, so every branded error returns this string: the column
+/// is not the construct site, and a thrown error does not grow a `native`
+/// or callee frame.
+pub(crate) const ERROR_STACK_TEXT: &str = "    at <eval> (<cmdline>:1:1)\n";
+pub(crate) const ERROR_STACK_GET_CODE: i64 = 370;
 const _: () = assert!(REGEXP_LASTINDEX_SET_CODE < 512);
 const _: () = assert!(REGEXP_EXEC_CODE < 512);
 const _: () = assert!(REGEXP_EXEC_CODE > SOURCE_FUNCTION_CODE_LIMIT);
 const _: () = assert!(ERROR_MESSAGE_GET_CODE > SOURCE_FUNCTION_CODE_LIMIT);
+const _: () = assert!(ERROR_STACK_GET_CODE > REGEXP_EXEC_CODE);
+const _: () = assert!(ERROR_STACK_GET_CODE < 512);
+const _: () = assert!(ERROR_STACK_GET_CODE != 366);
+const _: () = assert!(ERROR_STACK_GET_CODE != 367);
+const _: () = assert!(ERROR_STACK_GET_CODE != 368);
+const _: () = assert!(ERROR_STACK_GET_CODE != 369);
 /// The one admitted public `RegExp.prototype.test`-shaped adapter for the
 /// admitted `/a/` literal. Code 274 follows `Date.prototype.getTime` and, like
 /// it, never overlaps a static (257..267), Math (512..546), numeric-global or
@@ -1373,7 +1390,8 @@ pub(crate) fn bootstrap_request_cells_with_function_api(
     ) + bootstrap_number_to_fixed_request_cells(
         lower.number_to_fixed_used.get(),
         function_names_used,
-    ) + bootstrap_function_api_request_cells(function_names_used, function_to_string_used)
+    ) + bootstrap_error_stack_request_cells(lower.error_stack_used.get())
+        + bootstrap_function_api_request_cells(function_names_used, function_to_string_used)
         + bootstrap_function_prototype_request_cells(lower.function_prototype_used.get())
         + layout::ROW_CELLS as u64 * u64::from(string_constructor_installed(lower))
         + bootstrap_primitive_carrier_request_cells(
@@ -1489,6 +1507,19 @@ fn bootstrap_number_to_fixed_request_cells(used: bool, function_names_used: bool
     let function = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64 * function_rows;
     let key = 6 + NUMBER_TO_FIXED_NAME.len() as u64;
     prototype_row + function + key
+}
+
+/// Extra manifest cells for the gated `Error.prototype.stack` getter: the
+/// five-unit key String and a length-bearing function node. The accessor row
+/// reuses the reserved fourth slot of the Error prototype already charged
+/// above, and the frame text is allocated when the getter runs.
+pub(crate) fn bootstrap_error_stack_request_cells(used: bool) -> u64 {
+    if !used {
+        return 0;
+    }
+    let key = 6 + ERROR_STACK_NAME.len() as u64;
+    let function = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64;
+    key + function
 }
 
 /// Pure form of the static bootstrap request: the selected URI manifest, the
@@ -3516,6 +3547,49 @@ pub(crate) fn append(
             (true, false, true),
             &mut body,
         )?;
+        // `Error.prototype.stack` uses the reserved fourth row. Writing it
+        // after `toString` sets the live count to 4. Enumerable and
+        // configurable, matching the pin's own row; no setter.
+        if e.lower.error_stack_used.get() {
+            let stack_key = string(&mut e, ERROR_STACK_NAME, stage, 0, &mut body)?;
+            body.push(assign(
+                function,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(layout::KIND_FUNCTION),
+                        var(objects[1]),
+                        int(1),
+                        int(ERROR_STACK_GET_CODE),
+                        int(0),
+                        int(0),
+                        var(stage),
+                        int(1),
+                        E::Float(0.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_data(
+                &mut e,
+                var(function),
+                0,
+                var(length_key),
+                value::number(E::Float(0.0)),
+                (false, false, false),
+                &mut body,
+            )?;
+            trusted_accessor(
+                &mut e,
+                var(objects[2]),
+                3,
+                var(stack_key),
+                var(function),
+                (true, true),
+                &mut body,
+            )?;
+        }
         // `Number.prototype.toString` is row 1 on the private Number
         // prototype, directly after the shared `hasOwnProperty` row. Capacity
         // 1, private arity 0, public length 1 (ES5.1 15.7.4.2), error false:
@@ -5938,6 +6012,13 @@ mod budget_tests {
             bootstrap_number_to_fixed_request_cells(true, true),
             7 + 27 + 13
         );
+    }
+
+    #[test]
+    fn error_stack_request_cells_are_zero_until_named() {
+        assert_eq!(bootstrap_error_stack_request_cells(false), 0);
+        // key "stack" is 6 + 5; the getter is header 3 + function 10 + one length row.
+        assert_eq!(bootstrap_error_stack_request_cells(true), 11 + 20);
     }
 
     #[test]
