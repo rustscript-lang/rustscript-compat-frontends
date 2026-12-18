@@ -38,6 +38,7 @@ pub(super) enum NameHit {
     BuiltinOptionalError(OptionalError),
     BuiltinJson,
     BuiltinMath,
+    BuiltinConsole,
     BuiltinNumeric(u8),
     BuiltinUri(u8),
     BuiltinNumber(bool),
@@ -153,6 +154,8 @@ fn resolve_from(lower: &Lowerer<'_>, name: &str, mut scope: ScopeId) -> NameHit 
         NameHit::BuiltinNumeric(i as u8)
     } else if name == "Math" {
         NameHit::BuiltinMath
+    } else if name == "console" {
+        NameHit::BuiltinConsole
     } else if let Some(i @ 6..=9) = super::global_binding::index(name) {
         NameHit::BuiltinUri(i - 6)
     } else {
@@ -239,8 +242,20 @@ pub(super) fn lower_get(lower: &Lowerer<'_>, ident: &ast::Ident) -> Result<Lower
                 ])
             };
             Ok(Lowered { expr, kind: Kind::Function, array_length: None, owned_roots: Vec::new() })
-        }
-        NameHit::BuiltinJson => {
+ }
+ NameHit::BuiltinConsole => Ok(Lowered {
+ expr: Lowerer::guest_call(
+     lower.intrinsics.expect("console realm").root,
+     vec![
+         Expr::Var(lower.active_carrier(ident.span)?),
+         Expr::Int(super::prelude::intrinsics::console_root(lower)),
+     ],
+ ),
+ kind: Kind::Object,
+ array_length: None,
+ owned_roots: Vec::new(),
+ }),
+ NameHit::BuiltinJson => {
             lower.json_used.set(true);
             let intrinsic = lower
                 .intrinsics
@@ -3266,6 +3281,7 @@ pub(super) fn store_local(
         | NameHit::BuiltinOptionalError(_)
         | NameHit::BuiltinJson
         | NameHit::BuiltinMath
+        | NameHit::BuiltinConsole
         | NameHit::BuiltinNumeric(_)
         | NameHit::BuiltinUri(_)
         | NameHit::BuiltinNumber(_)
@@ -4528,7 +4544,11 @@ fn note_function_expr(
 }
 
 pub(super) fn original_kind(i: u8) -> Kind {
-    if i == 1 { Kind::Object } else { Kind::Function }
+    if i == 1 || i == super::global_binding::CONSOLE_INDEX {
+        Kind::Object
+    } else {
+        Kind::Function
+    }
 }
 fn note_original(lower: &Lowerer<'_>, i: u8) {
     lower.needs_ordinary_realm.set(true);
@@ -4551,6 +4571,8 @@ pub(super) fn original_value(
         i64::from(i) + 4
     } else if i < 6 {
         super::prelude::math::global_root(lower, i - 2)
+    } else if i == super::global_binding::CONSOLE_INDEX {
+        super::prelude::intrinsics::console_root(lower)
     } else {
         super::lowerer::uri_calls::function_root(lower, i - 6)
     };
@@ -4569,6 +4591,7 @@ fn note_builtin_name(lower: &Lowerer<'_>, name: &str, scope: ScopeId) {
             lower.needs_ordinary_realm.set(true);
             lower.math_used.set(true);
         }
+        NameHit::BuiltinConsole => lower.needs_ordinary_realm.set(true),
         NameHit::BuiltinNumeric(i) => {
             lower.needs_ordinary_realm.set(true);
             lower
@@ -5909,6 +5932,10 @@ fn ident_fact(
         NameHit::BuiltinMath => {
             lower.needs_ordinary_realm.set(true);
             lower.math_used.set(true);
+            Ok(ProfileFact::scalar(Kind::Object))
+        }
+        NameHit::BuiltinConsole => {
+            lower.needs_ordinary_realm.set(true);
             Ok(ProfileFact::scalar(Kind::Object))
         }
         NameHit::BuiltinObject | NameHit::BuiltinTypeError => {

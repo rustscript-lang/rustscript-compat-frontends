@@ -10008,6 +10008,11 @@ fn append_function_call(
     let source = e.boolean()?;
     let forwards_regexp = e.boolean()?;
     let forward_own_key = e.boolean()?;
+    let forwards_log = if super::super::global_binding::console_requested(&e.lower.globals) {
+        Some(e.boolean()?)
+    } else {
+        None
+    };
     let cursor = e.integer()?;
     let typed_method = e.boolean()?;
     let fixed_method = if number_to_fixed_used {
@@ -10151,6 +10156,13 @@ fn append_function_call(
             l,
         ),
     ];
+    if let Some(slot) = forwards_log {
+        function.push(assign(
+            slot,
+            eq(var(target), int(super::intrinsics::CONSOLE_LOG_CODE)),
+            l,
+        ));
+    }
     if e.lower.typed_array_used() {
         use super::typed_array::{SUBARRAY, TO_STRING};
         function.push(assign(
@@ -10177,6 +10189,33 @@ fn append_function_call(
                 line: l,
             },
         ], Vec::new(), l));
+    }
+    if let Some(slot) = forwards_log {
+        // `console.log` ignores `this` and keeps at most eight arguments.
+        // Copy them with a fixed unroll so this adapter does not emit a guest loop.
+        let mut copies = Vec::new();
+        for index in 1..=8 {
+            copies.push(branch(
+                lt(int(index), var(count)),
+                vec![assign(
+                    empty,
+                    call(
+                        B::ArrayPush.call_index(),
+                        vec![
+                            E::MoveVar(empty),
+                            call(
+                                B::Get.call_index(),
+                                vec![E::Borrow(Box::new(var(args))), int(index)],
+                            ),
+                        ],
+                    ),
+                    l,
+                )],
+                Vec::new(),
+                l,
+            ));
+        }
+        prefix.push(branch(var(slot), copies, Vec::new(), l));
     }
     let mut invoke = prefix;
     invoke.push(assign(
@@ -10258,7 +10297,13 @@ fn append_function_call(
                 ),
                 or(
                     var(typed_method),
-                    or(drops_actuals.clone(), accepts_args.clone()),
+                    match forwards_log {
+                        Some(slot) => or(
+                            var(slot),
+                            or(drops_actuals.clone(), accepts_args.clone()),
+                        ),
+                        None => or(drops_actuals.clone(), accepts_args.clone()),
+                    },
                 ),
             ),
         )
@@ -10273,7 +10318,10 @@ fn append_function_call(
                         var(forwards_regexp),
                     ),
                 ),
-                or(accepts_args, drops_actuals),
+                match forwards_log {
+                    Some(slot) => or(var(slot), or(accepts_args, drops_actuals)),
+                    None => or(accepts_args, drops_actuals),
+                },
             ),
         )
     };
@@ -10559,13 +10607,87 @@ fn append_function_apply(
         expand,
         l,
     )];
-    // The intrinsic fallback keeps the original shape: exactly two arguments,
-    // a null thisArg, and an empty dense array. Every ingredient is required:
-    // `arg_length` defaults to zero for a non-array, so an `{length:0}` object
-    // or a zero-length typed array would otherwise slip through and invoke the
-    // target with no arguments. Source targets, bound products, the exact
-    // RegExp test/exec codes, and exact hasOwnProperty belong to the forward
-    // arm above, and Function.prototype (256) is never callable.
+    // Source targets, bound products, RegExp test/exec, and hasOwnProperty use
+    // the looped forward arm. `console.log` is separate: it ignores thisArg and
+    // copies at most eight dense elements with a fixed unroll, including an
+    // empty array. The remaining intrinsic fallback keeps the original shape:
+    // exactly two arguments, a null thisArg, and an empty dense array. Every
+    // ingredient is required: `arg_length` defaults to zero for a non-array,
+    // so an `{length:0}` object or a zero-length typed array would otherwise
+    // slip through and invoke the target with no arguments. Function.prototype
+    // (256) is never callable.
+    let ordinary = branch(
+        and(
+            and(
+                and(
+                    not(var(source)),
+                    not(eq(
+                        var(target),
+                        int(super::intrinsics::FUNCTION_BIND_CODE),
+                    )),
+                ),
+                and(
+                    not(var(forwards_regexp)),
+                    and(not(var(forwards_own_key)), not(var(forwards_fixed))),
+                ),
+            ),
+            and(
+                not(eq(
+                    var(target),
+                    int(super::intrinsics::FUNCTION_PROTOTYPE_CODE),
+                )),
+                and(
+                    var(dense),
+                    and(
+                        eq(var(count), int(2)),
+                        and(
+                            tag_is(var(this_arg), value::NULL),
+                            eq(var(arg_length), int(0)),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        invoke.clone(),
+        fail.clone(),
+        l,
+    );
+    let fallback = if super::super::global_binding::console_requested(&e.lower.globals) {
+        let mut copies = Vec::new();
+        for index in 0..8 {
+            copies.push(branch(
+                lt(int(index), var(arg_length)),
+                vec![assign(
+                    empty,
+                    call(
+                        B::ArrayPush.call_index(),
+                        vec![
+                            E::MoveVar(empty),
+                            call(
+                                heap.array_get,
+                                vec![var(c), var(arg_base), int(index)],
+                            ),
+                        ],
+                    ),
+                    l,
+                )],
+                Vec::new(),
+                l,
+            ));
+        }
+        copies.extend(invoke.clone());
+        branch(
+            and(
+                eq(var(target), int(super::intrinsics::CONSOLE_LOG_CODE)),
+                and(lt(int(1), var(count)), var(dense)),
+            ),
+            copies,
+            vec![ordinary],
+            l,
+        )
+    } else {
+        ordinary
+    };
     array_args.push(branch(
         and(
             or(
@@ -10581,42 +10703,7 @@ fn append_function_apply(
             and(lt(int(1), var(count)), var(dense)),
         ),
         forward,
-        vec![branch(
-            and(
-                and(
-                    and(
-                        not(var(source)),
-                        not(eq(
-                            var(target),
-                            int(super::intrinsics::FUNCTION_BIND_CODE),
-                        )),
-                    ),
-                    and(
-                        not(var(forwards_regexp)),
-                        and(not(var(forwards_own_key)), not(var(forwards_fixed))),
-                    ),
-                ),
-                and(
-                    not(eq(
-                        var(target),
-                        int(super::intrinsics::FUNCTION_PROTOTYPE_CODE),
-                    )),
-                    and(
-                        var(dense),
-                        and(
-                            eq(var(count), int(2)),
-                            and(
-                                tag_is(var(this_arg), value::NULL),
-                                eq(var(arg_length), int(0)),
-                            ),
-                        ),
-                    ),
-                ),
-            ),
-            invoke,
-            fail.clone(),
-            l,
-        )],
+        vec![fallback],
         l,
     ));
     let mut callable = vec![

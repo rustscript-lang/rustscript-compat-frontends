@@ -799,6 +799,21 @@ pub(crate) fn append_dispatch(
         tail,
         line,
     )];
+    if let Some(print_api) = intrinsic.print_api {
+        tail = vec![branch(
+            eq(var(code), int(super::intrinsics::CONSOLE_LOG_CODE)),
+            vec![assign(
+                out,
+                value::result_ok(
+                    value::completion_return(call(print_api, vec![var(carrier), var(args)])),
+                    source_span,
+                ),
+                line,
+            )],
+            tail,
+            line,
+        )];
+    }
     tail = vec![branch(
         eq(var(code), int(super::intrinsics::DATE_VALUE_OF_CODE)),
         vec![assign(

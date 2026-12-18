@@ -536,7 +536,7 @@ mod tests {
         use super::super::super::prelude::intrinsics::{
             FUNCTION_BIND_METHOD_CODE, FUNCTION_NAME_GET_CODE, FUNCTION_PROTOTYPE_GET_CODE,
             FUNCTION_PROTOTYPE_SET_CODE, FUNCTION_TO_STRING_CODE, STRING_MATCH_CODE,
-            STRING_SEARCH_CODE,
+            STRING_SEARCH_CODE, CONSOLE_LOG_CODE,
         };
         for (code, expected, label) in [
             (FUNCTION_NAME_GET_CODE, 352_i64, "Function.prototype.name getter"),
@@ -546,6 +546,7 @@ mod tests {
             (STRING_MATCH_CODE, 356, "String.prototype.match"),
             (FUNCTION_PROTOTYPE_GET_CODE, 357, "Function.prototype.prototype getter"),
             (FUNCTION_PROTOTYPE_SET_CODE, 358, "Function.prototype.prototype setter"),
+            (CONSOLE_LOG_CODE, 372, "console.log"),
         ] {
             assert_eq!(code, expected, "{label}");
             assert!(occupied.insert(code), "guest code collision {code}");

@@ -1,9 +1,9 @@
-//! Canonical owners and bounded initializedness for the ten writable names.
+//! Canonical owners and bounded initializedness for writable global names.
 use super::scope::{Binding, BindingId, ScopeGraph, ScopeId};
 use swc_common::Span;
 use swc_ecma_ast as a;
 
-pub(super) const NAMES: [&str; 10] = [
+pub(super) const NAMES: [&str; 11] = [
     "Object",
     "Math",
     "parseInt",
@@ -14,7 +14,12 @@ pub(super) const NAMES: [&str; 10] = [
     "decodeURIComponent",
     "encodeURI",
     "decodeURI",
+    "console",
 ];
+pub(super) const CONSOLE_INDEX: u8 = 10;
+pub(super) fn console_requested(plan: &Plan) -> bool {
+    plan.initial & (1 << CONSOLE_INDEX) != 0
+}
 pub(super) fn index(name: &str) -> Option<u8> {
     NAMES.iter().position(|n| *n == name).map(|i| i as u8)
 }
@@ -336,7 +341,8 @@ mod tests {
                 "encodeURIComponent",
                 "decodeURIComponent",
                 "encodeURI",
-                "decodeURI"
+                "decodeURI",
+                "console"
             ]
         );
         for (source, mutated, initial, shared) in [
