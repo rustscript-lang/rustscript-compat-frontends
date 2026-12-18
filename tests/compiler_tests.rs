@@ -168,6 +168,9 @@ mod compiler_lua_return_local_self_product_tests;
 #[path = "compiler/compiler_lua_return_local_self_quotient_tests.rs"]
 mod compiler_lua_return_local_self_quotient_tests;
 
+#[path = "compiler/compiler_lua_return_local_self_remainder_tests.rs"]
+mod compiler_lua_return_local_self_remainder_tests;
+
 #[path = "compiler/compiler_lua_numeric_for_step_tests.rs"]
 mod compiler_lua_numeric_for_step_tests;
 

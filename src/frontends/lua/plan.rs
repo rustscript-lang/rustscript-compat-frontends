@@ -61,6 +61,8 @@ pub(super) mod return_local_self_diff;
 pub(super) mod return_local_self_product;
 #[path = "plan/return_local_self_quotient.rs"]
 pub(super) mod return_local_self_quotient;
+#[path = "plan/return_local_self_remainder.rs"]
+pub(super) mod return_local_self_remainder;
 #[path = "plan/return_local_self_sum.rs"]
 pub(super) mod return_local_self_sum;
 #[path = "plan/return_local_sub.rs"]
@@ -2623,6 +2625,7 @@ pub(super) enum CallablePlan {
     ReturnLocalSelfDiff(Box<return_local_self_diff::Witness>),
     ReturnLocalSelfProduct(Box<return_local_self_product::Witness>),
     ReturnLocalSelfQuotient(Box<return_local_self_quotient::Witness>),
+    ReturnLocalSelfRemainder(Box<return_local_self_remainder::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -3902,27 +3905,50 @@ pub(super) fn seal_source(
     // and a literal operand. The mul-assign seal requires an assignment. The
     // self-sum seal requires `+` of one name with itself. The self-diff seal
     // requires `-` of one name with itself. The self-product seal requires
-    // `*` of one name with itself. Every one of the twenty-one terminal
-    // comparison seals requires an `if`. The twenty-one terminal seals
-    // through the guard-return seal, plus the two-local-sum,
-    // local-minus-literal, mul-assign, local-times-literal, local-div-literal
-    // and local-mod-literal seals, are the twenty-seven existing terminal and
-    // return seals named before the self-sum seal. The self-sum seal and the
-    // self-diff seal already ran, so those twenty-seven plus self-sum and
-    // self-diff are the twenty-nine existing terminal and return seals. The
-    // self-product seal already ran after those twenty-nine. This check
+    // `*` of one name with itself. Every terminal comparison seal requires an
+    // `if`. The earlier terminal and return seals already ran. This check
     // requires one `/` of one name with itself, and no other statement, so it
     // cannot own any of those chunks, and none of them can own this one.
     // Division is not folded: the emitter loads the slot twice and divides
     // the first load by the second into a fresh return slot. `0 / 0` is NaN,
     // not 1. A statement after an `if` is not this shape, so the empty-then
     // trailing-return pins stay with the ordinary planner. Dispatch it here,
-    // after those twenty-nine seals and the self-product seal, and before the
-    // ordinary planner. A near-miss falls through and keeps the original
-    // refusal. This check is exact, so every source an earlier seal owns
-    // still reaches that seal unchanged.
+    // after the seals above and before the ordinary planner. A near-miss falls
+    // through and keeps the original refusal. This check is exact, so every
+    // source an earlier seal owns still reaches that seal unchanged.
     if let Some(witness) = return_local_self_quotient::derive(&unit) {
         return return_local_self_quotient::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `return name % name` of one numeric chunk local modulo itself
+    // is refused by the ordinary planner as "non-call return value" over the
+    // whole remainder. The exact chunk is that return plus exactly one
+    // one-name numeric local declared from a canonical decimal integer. It has
+    // no function, call, table, if, do or assignment, so every seal above
+    // declines it. The return-add seal requires `+` against a literal. The
+    // return-sub seal requires `-` of two distinct names and three statements.
+    // The return-product seal requires `*` or `/` of two distinct names and
+    // three statements. The two-local-sum seal requires `+` of two distinct
+    // names. The local-minus-literal, local-times-literal, local-div-literal
+    // and local-mod-literal seals require their operator and a literal
+    // operand. The mul-assign seal requires an assignment. The self-sum seal
+    // requires `+` of one name with itself. The self-diff seal requires `-` of
+    // one name with itself. The self-product seal requires `*` of one name
+    // with itself. The self-quotient seal requires `/` of one name with
+    // itself. Every terminal comparison seal requires an `if`. This check
+    // requires one `%` of one name with itself, and no other statement, so it
+    // cannot own any of those chunks, and none of them can own this one. A
+    // remainder of two distinct locals is not this shape and stays an ordinary
+    // refusal: there is no two-local modulo seal. Modulo is not folded: the
+    // emitter loads the slot twice and applies modulo of the first load by the
+    // second into a fresh return slot. Nonzero values all give 0; `0 % 0` is
+    // NaN, not 0. A statement after an `if` is not this shape, so the
+    // empty-then trailing-return pins stay with the ordinary planner. Dispatch
+    // it here, after the seals above, including the self-quotient seal, and
+    // before the ordinary planner. A near-miss falls through and keeps the
+    // original refusal. This check is exact, so every source an earlier seal
+    // owns still reaches that seal unchanged.
+    if let Some(witness) = return_local_self_remainder::derive(&unit) {
+        return return_local_self_remainder::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -13026,6 +13052,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnLocalSelfQuotient(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnLocalSelfRemainder(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {

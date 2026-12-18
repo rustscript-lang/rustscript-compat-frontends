@@ -153,6 +153,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ReturnLocalSelfQuotient(plan)) => {
             emitter.emit_return_local_self_quotient(plan)
         }
+        Some(CallablePlan::ReturnLocalSelfRemainder(plan)) => {
+            emitter.emit_return_local_self_remainder(plan)
+        }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {
             emitter.emit_nested_table_field_chain(plan)
         }
@@ -3327,6 +3330,76 @@ impl<'a> Emitter<'a> {
             line: return_line,
         });
         let instructions = return_local_self_quotient_instructions(
+            &stmts,
+            allocated,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed return of one local modulo itself.
+    ///
+    /// One slot holds the declared literal. A further slot, the return slot,
+    /// holds the remainder of two loads of that same slot. The modulo reads
+    /// the slot twice, first load modulo the second; it does not fold the
+    /// remainder into zero and does not reuse one load for both operands. The
+    /// chunk result loads the return slot. The instruction count is the number
+    /// of statements built here, and the local count is the slots allocated
+    /// here. Both are checked against the pinned budget before `finish` checks
+    /// them again.
+    fn emit_return_local_self_remainder(
+        mut self,
+        witness: &super::plan::return_local_self_remainder::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let mut slot = |name: &str| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let declared = slot("$selfrem.local")?;
+        let result = slot("$selfrem.return")?;
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let float = Some(TypeSchema::Float);
+        let declaration_line = lines
+            .first()
+            .copied()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "return local self remainder is missing the declaration line",
+            ))?;
+        let mut stmts = vec![bind(
+            declared,
+            float.clone(),
+            Expr::Float(f64::from_bits(witness.initialiser)),
+            declaration_line,
+        )];
+        let return_line = lines.last().copied().ok_or(EmitError::TargetShapeMismatch(
+            "return local self remainder is missing the return line",
+        ))?;
+        // Two `Var` nodes, not one shared load. The lowering emits one Ldloc
+        // per node, so the same slot is loaded twice. The first load is the
+        // dividend and the second is the divisor.
+        stmts.push(bind(
+            result,
+            float,
+            Expr::Mod(Box::new(Expr::Var(declared)), Box::new(Expr::Var(declared))),
+            return_line,
+        ));
+        stmts.push(Stmt::Expr {
+            expr: Expr::Var(result),
+            line: return_line,
+        });
+        let instructions = return_local_self_remainder_instructions(
             &stmts,
             allocated,
             witness,
@@ -11540,6 +11613,101 @@ fn return_local_self_quotient_instructions(
     if returned_index != quotient_slot {
         return Err(EmitError::TargetShapeMismatch(
             "return local self quotient return must be the quotient slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// Count the declaration let, the self-remainder into the return slot and the
+/// scalar return actually built, then require those figures to match the
+/// pinned budget. The modulo must load the declared slot twice, first load
+/// modulo the second; a folded remainder or a single load is not this shape.
+/// `finish` repeats the instruction and local checks.
+fn return_local_self_remainder_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::return_local_self_remainder::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    if stmts.len() != 3 {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local self remainder must be one declaration let, one remainder let and one scalar return",
+        ));
+    }
+    let [declaration, remainder, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local self remainder must be one declaration let, one remainder let and one scalar return",
+        ));
+    };
+    let Stmt::Let {
+        index: declared_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Float(initialiser),
+        ..
+    } = declaration
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local self remainder initialiser must be a float let",
+        ));
+    };
+    if initialiser.to_bits() != witness.initialiser {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local self remainder initialiser does not match the pinned literal",
+        ));
+    }
+    let Stmt::Let {
+        index: remainder_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Mod(left, right),
+        ..
+    } = remainder
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local self remainder must modulo two loads of the declared slot",
+        ));
+    };
+    if !matches!(left.as_ref(), Expr::Var(slot) if slot == declared_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local self remainder must load the declared slot first, not a folded remainder",
+        ));
+    }
+    if !matches!(right.as_ref(), Expr::Var(slot) if slot == declared_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local self remainder must load the declared slot second, not a folded remainder",
+        ));
+    }
+    if remainder_slot == declared_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local self remainder must store the remainder in the return slot",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local self remainder must return the remainder slot",
+        ));
+    };
+    if returned_index != remainder_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "return local self remainder return must be the remainder slot",
         ));
     }
     let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
