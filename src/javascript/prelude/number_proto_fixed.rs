@@ -20,12 +20,13 @@ use vm::{BuiltinFunction as B, Expr as E, FrontendIr, ParseError, Stmt as S, Typ
 
 const NAME: &str = "__compat_es5_number_proto_to_fixed";
 const FRACTION_ERROR: &str = "invalid number of digits";
-const MAX_FRACTION_DIGITS: f64 = 20.0;
+const MAX_FRACTION_DIGITS: f64 = 100.0;
 const FREE_FORMAT_LIMIT: f64 = 1e21;
 const LIMB_BITS: f64 = 26.0;
 const LIMB_BASE: f64 = 67_108_864.0;
 const DECIMAL_BASE: f64 = 10_000_000.0;
-const LIMBS: usize = 6;
+const LIMBS: usize = 16;
+const MAX_GROUPS: usize = 18;
 
 fn f(value: f64) -> E {
     E::Float(value)
@@ -534,28 +535,16 @@ pub(crate) fn append(
             line,
         ));
     }
+    let mut any_expr = E::Bool(false);
+    for index in 0..LIMBS {
+        any_expr = or(
+            any_expr,
+            not(eq(get(work, int(index as i64)), f(0.0))),
+        );
+    }
     algorithm.extend([
         assign(group_count, int(0), line),
-        assign(
-            any,
-            or(
-                or(
-                    not(eq(get(work, int(0)), f(0.0))),
-                    not(eq(get(work, int(1)), f(0.0))),
-                ),
-                or(
-                    or(
-                        not(eq(get(work, int(2)), f(0.0))),
-                        not(eq(get(work, int(3)), f(0.0))),
-                    ),
-                    or(
-                        not(eq(get(work, int(4)), f(0.0))),
-                        not(eq(get(work, int(5)), f(0.0))),
-                    ),
-                ),
-            ),
-            line,
-        ),
+        assign(any, any_expr, line),
     ]);
     let mut divide_to_groups = vec![
         assign(carry, f(0.0), line),
@@ -580,30 +569,18 @@ pub(crate) fn append(
         ],
         line,
     ));
+    let mut any_expr = E::Bool(false);
+    for index in 0..LIMBS {
+        any_expr = or(
+            any_expr,
+            not(eq(get(work, int(index as i64)), f(0.0))),
+        );
+    }
     divide_to_groups.extend([
         push(groups, var(carry), line),
         assign(group_count, add(var(group_count), int(1)), line),
-        assert_stmt(not(lt(int(LIMBS as i64), var(group_count))), line),
-        assign(
-            any,
-            or(
-                or(
-                    not(eq(get(work, int(0)), f(0.0))),
-                    not(eq(get(work, int(1)), f(0.0))),
-                ),
-                or(
-                    or(
-                        not(eq(get(work, int(2)), f(0.0))),
-                        not(eq(get(work, int(3)), f(0.0))),
-                    ),
-                    or(
-                        not(eq(get(work, int(4)), f(0.0))),
-                        not(eq(get(work, int(5)), f(0.0))),
-                    ),
-                ),
-            ),
-            line,
-        ),
+        assert_stmt(not(lt(int(MAX_GROUPS as i64), var(group_count))), line),
+        assign(any, any_expr, line),
     ]);
     algorithm.push(loop_(
         or(var(any), eq(var(group_count), int(0))),

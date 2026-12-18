@@ -456,7 +456,7 @@ pub(crate) const NUMBER_TO_STRING_CODE: i64 = NUMBER_NAMESPACE_CODE + 1;
 /// `Number.prototype.toFixed` uses the next reserved Number-format code. Its
 /// function has observable `length === 1` and a lazily gated own `name` row.
 pub(crate) const NUMBER_TO_FIXED_NAME: &str = "toFixed";
-pub(crate) const NUMBER_TO_FIXED_CODE: i64 = NUMBER_NAMESPACE_CODE + 2;
+pub(crate) const NUMBER_TO_FIXED_CODE: i64 = NUMBER_NAMESPACE_CODE + 3;
 const NUMBER_CONSTANTS: [(&str, f64); 8] = [
     ("MAX_VALUE", f64::MAX),
     ("MIN_VALUE", f64::from_bits(1)),

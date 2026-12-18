@@ -8,7 +8,7 @@
 //!   (Number, Null, Boolean, String through the accepted StringNumericLiteral
 //!   parser, and NaN for Undefined and Object).
 //! * `Number.prototype.toFixed` rounds the exact binary64 value to fixed
-//!   decimal, with Micro's half-away-from-zero rule and the admitted 0..20
+//!   decimal, with Micro's half-away-from-zero rule and the admitted 0..100
 //!   digit range.
 //! * `Number.prototype.toString(radix)` reuses the accepted ES5 9.8.1
 //!   shortest-digit producer for radix 10 and converts the integer part by
@@ -190,14 +190,16 @@ if((1).toFixed(true)==="1.0")n=n+1;
 if((1).toFixed(2.9)==="1.00")n=n+1;
 if((1).toFixed(-0.9)==="1")n=n+1;
 if((1).toFixed(20.9)==="1.00000000000000000000")n=n+1;
+if((1).toFixed(21)==="1.000000000000000000000")n=n+1;
+if((1).toFixed(100).length===102&&(1).toFixed(100).substring(0,3)==="1.0")n=n+1;
+if((0/0).toFixed(21)==="NaN")n=n+1;
 if((1).toFixed("2")==="1.00")n=n+1;
 var errors=0;
 try{(1).toFixed(-1);}catch(err1){if(err1.name==="RangeError"&&err1.message==="invalid number of digits")errors=errors+1;}
-try{(1).toFixed(21);}catch(err2){if(err2.name==="RangeError"&&err2.message==="invalid number of digits")errors=errors+1;}
+try{(1).toFixed(101);}catch(err2){if(err2.name==="RangeError"&&err2.message==="invalid number of digits")errors=errors+1;}
 try{(1).toFixed(1/0);}catch(err3){if(err3.name==="RangeError"&&err3.message==="invalid number of digits")errors=errors+1;}
 try{(1).toFixed(-1/0);}catch(err4){if(err4.name==="RangeError"&&err4.message==="invalid number of digits")errors=errors+1;}
-try{(0/0).toFixed(21);}catch(err5){if(err5.name==="RangeError"&&err5.message==="invalid number of digits")errors=errors+1;}
-n===10&&errors===5?0:1;"#;
+n===13&&errors===4?0:1;"#;
     assert_eq!(code(source), 0, "ToInteger defaults, truncation and bounds");
 }
 
@@ -207,6 +209,8 @@ fn number_to_fixed_receiver_autoboxing_and_metadata() {
 if(typeof (3).toFixed==="function")n=n+1;
 if((3).toFixed(2)==="3.00")n=n+1;
 if(Number.prototype.toFixed.call(3,2)==="3.00")n=n+1;
+if(Number.prototype.toFixed.apply(3,[2])==="3.00")n=n+1;
+if(new ArrayBuffer(8).byteLength===8&&(1).toFixed(2)==="1.00")n=n+1;
 if(Number.prototype.toFixed===Number.prototype.toFixed)n=n+1;
 if(Number.prototype.toFixed.length===1)n=n+1;
 if(Number.prototype.toFixed.name==="toFixed")n=n+1;
@@ -215,7 +219,7 @@ var errors=0;
 try{Number.prototype.toFixed.call({},2);}catch(err1){if(err1.name==="TypeError")errors=errors+1;}
 try{Number.prototype.toFixed.call("3",2);}catch(err2){if(err2.name==="TypeError")errors=errors+1;}
 try{Number.prototype.toFixed.call({},-1);}catch(err3){if(err3.name==="TypeError")errors=errors+1;}
-n===7&&errors===3?0:1;"#;
+n===9&&errors===3?0:1;"#;
     assert_eq!(
         code(source),
         0,

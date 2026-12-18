@@ -10398,6 +10398,7 @@ fn append_function_apply(
     let args = lower.slot(span)?;
     let heap = lower.heap_ref(span)?.helpers;
     let intrinsic = lower.intrinsics.expect("intrinsics");
+    let number_to_fixed_used = lower.number_to_fixed_used.get();
     let mut e = Emit::new(lower, span, c)?;
     let l = e.line;
     let sp = e.lower.ir_span(span);
@@ -10412,6 +10413,7 @@ fn append_function_apply(
     let source = e.boolean()?;
     let forwards_regexp = e.boolean()?;
     let forwards_own_key = e.boolean()?;
+    let forwards_fixed = e.boolean()?;
     let dense = e.boolean()?;
     let cursor = e.integer()?;
     let count = e.integer()?;
@@ -10574,7 +10576,7 @@ fn append_function_apply(
                         var(forwards_regexp),
                     ),
                 ),
-                var(forwards_own_key),
+                or(var(forwards_own_key), var(forwards_fixed)),
             ),
             and(lt(int(1), var(count)), var(dense)),
         ),
@@ -10589,7 +10591,10 @@ fn append_function_apply(
                             int(super::intrinsics::FUNCTION_BIND_CODE),
                         )),
                     ),
-                    and(not(var(forwards_regexp)), not(var(forwards_own_key))),
+                    and(
+                        not(var(forwards_regexp)),
+                        and(not(var(forwards_own_key)), not(var(forwards_fixed))),
+                    ),
                 ),
                 and(
                     not(eq(
@@ -10661,6 +10666,15 @@ fn append_function_apply(
                     ),
                 ),
             ),
+            l,
+        ),
+        assign(
+            forwards_fixed,
+            if number_to_fixed_used {
+                eq(var(target), int(super::intrinsics::NUMBER_TO_FIXED_CODE))
+            } else {
+                E::Bool(false)
+            },
             l,
         ),
         branch(
