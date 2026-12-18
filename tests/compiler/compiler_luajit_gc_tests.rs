@@ -1739,6 +1739,87 @@ return 41
         assert_real_collection(&mut cleared);
     }
 
+    /// `__mode = "kv"` with a weak key and a weak value that are not the same
+    /// object. A strong root of one side is not a back-reference: the entry is
+    /// cleared and the unreachable side is reclaimed. A strong back-reference
+    /// from either side keeps the entry, and that collection reclaims nothing.
+    #[test]
+    fn weak_kv_retains_an_entry_only_with_a_strong_back_reference_on_either_side() {
+        fn run_kv(name: &str) -> Vm {
+            let path = fixture(&format!("strict-weak-kv/{name}"));
+            let source = std::fs::read_to_string(&path).expect("kv fixture");
+            assert!(
+                source.contains("local key = {}") && source.contains("local value = {}"),
+                "{name} must allocate the weak key and the weak value as different objects"
+            );
+            assert!(
+                source.contains("owner[key] = value") && !source.contains("owner[key] = key"),
+                "{name} must not store the key as its own value"
+            );
+            assert!(source.contains("mode.__mode = 'kv'"), "{name}");
+            run_program(compile_file(&path))
+        }
+
+        let mut cleared = run_kv("plain-collect.lua");
+        assert_eq!(
+            cleared.stack(),
+            &[Value::Bool(true)],
+            "a kv entry with no strong back-reference must be cleared"
+        );
+        let cleared_stats = stats(&mut cleared);
+        assert!(
+            cleared_stats.collections >= 1,
+            "the clear must be a recorded collection: {cleared_stats:?}"
+        );
+        assert_eq!(
+            cleared_stats.live_nodes + 2,
+            cleared_stats.peak_nodes,
+            "the distinct key and value must both be reclaimed: {cleared_stats:?}"
+        );
+        assert!(meter(&mut cleared).mark_passes > 0);
+
+        let mut anchored = run_kv("anchor-only-collect.lua");
+        assert_eq!(
+            anchored.stack(),
+            &[Value::Bool(true)],
+            "anchoring the value without a back-reference must still clear the entry"
+        );
+        let anchored_stats = stats(&mut anchored);
+        assert!(anchored_stats.collections >= 1, "{anchored_stats:?}");
+        assert_eq!(
+            anchored_stats.live_nodes + 1,
+            anchored_stats.peak_nodes,
+            "only the unreferenced key is reclaimed: {anchored_stats:?}"
+        );
+        assert!(anchored_stats.live_nodes >= 4, "{anchored_stats:?}");
+
+        for (name, side) in [
+            ("value-backref-collect.lua", "value"),
+            ("key-backref-collect.lua", "key"),
+        ] {
+            let mut kept = run_kv(name);
+            assert_eq!(
+                kept.stack(),
+                &[Value::Bool(false)],
+                "a strong back-reference from the {side} must keep the kv entry"
+            );
+            let kept_stats = stats(&mut kept);
+            assert!(
+                kept_stats.collections >= 1,
+                "retention is observed after a real collection, not by skipping it: {kept_stats:?}"
+            );
+            assert_eq!(
+                kept_stats.live_nodes, kept_stats.peak_nodes,
+                "the {side} back-reference must keep every node: {kept_stats:?}"
+            );
+            assert!(
+                kept_stats.live_nodes >= 5,
+                "owner, mode, anchor, key and value are five distinct nodes: {kept_stats:?}"
+            );
+            assert!(meter(&mut kept).mark_passes > 0, "{side}");
+        }
+    }
+
     #[test]
     fn weak_string_survives_collection_of_a_different_orphan() {
         let mut vm = run_program(compile_file(&fixture("strict-weak-string/weak-v.lua")));
@@ -1804,47 +1885,52 @@ return 41
         heap.constrain_capture_limits(limits);
     }
 
+    /// One VM. Guest `setstepmul` writes a non-default value, then guest `step`
+    /// runs on that same scheduler. `lim = 10 * stepmul`, so stepmul 1 cannot
+    /// finish the eight-table chain; a fresh scheduler still at 200 could.
     #[test]
-    fn guest_step_setpause_and_setstepmul_reach_the_same_scheduler() {
-        let step = run_source("return collectgarbage('step', 1)\n");
-        assert!(
-            matches!(step.stack(), [Value::Bool(_)]),
-            "step must return the cycle-completion boolean: {:?}",
-            step.stack()
-        );
-
-        let mut pause = run_program(compile_file(&fixture("strict-restart-minus-one.lua")));
-        assert_eq!(pause.stack(), &[Value::Float(1.0)]);
+    fn guest_setstepmul_then_step_uses_the_same_scheduler() {
+        const WRITTEN_STEPMUL: u32 = 1;
+        let mut vm = bind(compile_file(&fixture(
+            "strict-same-vm-step/setstepmul-then-step.lua",
+        )));
+        let before = vm
+            .host_context()
+            .scope_state::<LuaHeap>()
+            .expect("heap before the guest calls")
+            .scheduler_state();
+        assert_eq!(before.stepmul, 200, "this VM's scheduler starts at the default");
+        assert_eq!(before.debt, 0);
         assert_eq!(
-            pause
-                .host_context()
-                .scope_state::<LuaHeap>()
-                .unwrap()
-                .scheduler_state()
-                .pause,
-            300
+            Collection::run_vm(&mut vm, None).expect("guest setstepmul then step"),
+            VmStatus::Halted
         );
-
-        let mut running = run_program(compile_file(&fixture("strict-isrunning/isrunning-stopped.lua")));
-        assert_eq!(running.stack(), &[Value::Bool(false)]);
-        assert!(
-            running
-                .host_context()
-                .scope_state::<LuaHeap>()
-                .unwrap()
-                .scheduler_state()
-                .stopped()
-        );
-
-        let mut paced = run_program(compile_file(&fixture("running-call-allocation-gc.lua")));
+        assert_eq!(vm.stack(), &[Value::Float(9.0)]);
+        let after = vm
+            .host_context()
+            .scope_state::<LuaHeap>()
+            .expect("heap after the guest calls")
+            .scheduler_state();
         assert_eq!(
-            paced
-                .host_context()
-                .scope_state::<LuaHeap>()
-                .unwrap()
-                .scheduler_state()
-                .stepmul,
-            200
+            after.stepmul, WRITTEN_STEPMUL,
+            "the guest write must replace 200; observing the default is not a write"
+        );
+        assert_eq!(
+            after.pause, before.pause,
+            "the step must not replace this scheduler with a fresh record"
+        );
+        assert_ne!(
+            after.threshold, before.threshold,
+            "the step must move this scheduler's threshold, not a replacement record: {after:?}"
+        );
+        assert_eq!(
+            after.logical_total, after.threshold,
+            "a progressing pause settles threshold to this heap's total: {after:?}"
+        );
+        let mark = heap::saved_mark_query(&vm.host_context());
+        assert!(
+            mark.is_some(),
+            "stepmul 1 gives lim 10, so this step must pause the live chain on the same scheduler: {mark:?} {after:?}"
         );
     }
 
