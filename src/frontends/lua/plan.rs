@@ -69,6 +69,8 @@ pub(super) mod return_local_self_sum;
 pub(super) mod return_local_sub;
 #[path = "plan/return_local_times_literal.rs"]
 pub(super) mod return_local_times_literal;
+#[path = "plan/return_negated_local.rs"]
+pub(super) mod return_negated_local;
 #[path = "plan/return_parenthesised_self.rs"]
 pub(super) mod return_parenthesised_self;
 #[path = "plan/return_two_local_sum.rs"]
@@ -2632,6 +2634,7 @@ pub(super) enum CallablePlan {
     ReturnLocalSelfRemainder(Box<return_local_self_remainder::Witness>),
     TerminalLocalSelfMulAssign(Box<terminal_local_self_mul_assign::Witness>),
     ReturnParenthesisedSelf(Box<return_parenthesised_self::Witness>),
+    ReturnNegatedLocal(Box<return_negated_local::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -3982,11 +3985,13 @@ pub(super) fn seal_source(
     // canonical decimal integer, and a last return of exactly one value that
     // is an `Expr::Paren` of that name. The parentheses are that `Paren` node,
     // not a call and not the name. A bare `return name` is an `Expr::Name`, so
-    // it stays the ordinary bare-name return. `return -name` is a unary minus,
-    // which no emitter owns. A parenthesised sum, difference or product is a
-    // `Paren` of a chain; the self-sum, self-diff and self-product seals
-    // require an unparenthesised chain, so they decline those chunks and this
-    // check cannot own theirs. An assignment belongs to an assign seal. Every
+    // it stays the ordinary bare-name return. `return -name` is a unary minus
+    // of that name; the negated-local seal below owns the two-statement form,
+    // and this check cannot own it because it requires a `Paren`, not a
+    // `Unary`. A parenthesised sum, difference or product is a `Paren` of a
+    // chain; the self-sum, self-diff and self-product seals require an
+    // unparenthesised chain, so they decline those chunks and this check
+    // cannot own theirs. An assignment belongs to an assign seal. Every
     // terminal comparison seal requires an `if`. None of those checks can own
     // this chunk, and this check cannot own theirs: it requires one `Paren` of
     // one name, a use count of one, and no other statement. A statement after
@@ -3997,6 +4002,31 @@ pub(super) fn seal_source(
     // owns still reaches that seal unchanged.
     if let Some(witness) = return_parenthesised_self::derive(&unit) {
         return return_parenthesised_self::seal(&unit, catalog, profile, witness);
+    }
+    // One sealed terminal return of a negated numeric chunk local: exactly two
+    // statements, one non-const numeric local declared from a non-zero
+    // canonical decimal integer, and a last return of exactly one unary minus
+    // of that name. There is no negate instruction, so the emitter subtracts
+    // one load of that slot from `0.0`. Zero is excluded: `0 - 0` is `+0.0`,
+    // which is not Lua's unary minus of zero, so a zero initialiser falls
+    // through and the sign of zero is not misreported. A bare `return name` is
+    // an `Expr::Name`, so it stays the ordinary bare-name return. `return
+    // (name)` is a `Paren` of a name, so it stays the parenthesised return
+    // above. `return -1` is a unary minus of a literal, so it stays the
+    // ordinary literal refusal. A sum, difference or product is a chain; the
+    // self-sum, self-diff and self-product seals require an unparenthesised
+    // chain, so they decline a unary minus and this check cannot own theirs.
+    // An assignment belongs to an assign seal. Every terminal comparison seal
+    // requires an `if`. None of those checks can own this chunk, and this
+    // check cannot own theirs: it requires one unary minus of one name, a use
+    // count of one, a non-zero canonical integer, and no other statement. A
+    // statement after an `if` is not this shape, so the empty-then
+    // trailing-return pins stay with the ordinary planner. Dispatch it here,
+    // after the seals above and before the ordinary planner. A near-miss falls
+    // through and keeps the original refusal. This check is exact, so every
+    // source an earlier seal owns still reaches that seal unchanged.
+    if let Some(witness) = return_negated_local::derive(&unit) {
+        return return_negated_local::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -13109,6 +13139,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnParenthesisedSelf(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnNegatedLocal(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {

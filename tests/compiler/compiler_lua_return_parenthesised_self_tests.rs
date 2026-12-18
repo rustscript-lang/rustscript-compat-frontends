@@ -10,14 +10,15 @@
 //! Three runtime halts: the fixture, zero, and two. Each pins the copy, so a
 //! folded 5, 0 or 2 cannot satisfy the load.
 //!
-//! Ten plan-phase refusals. None of them were rewritten. The three
-//! parenthesised arithmetic forms are already outside the sibling seals: a
-//! self-sum, self-diff or self-product requires an unparenthesised chain, and
-//! adding a second local makes the chunk three statements, so the sibling
-//! declines by statement count. `return -x` has no emitting seal. A
-//! parenthesised literal, a parenthesised string, a const local, a float
-//! initialiser, a non-numeric local and a second local are not shapes any
-//! sibling admits. Spans are derived from each source's own bytes.
+//! Ten plan-phase refusals. The unary-minus pin was rewritten: the two-statement
+//! `local x = 5` / `return -x` is now the negated-local seal, so this pin adds
+//! a second local and stays a non-chain refusal. The three parenthesised
+//! arithmetic forms are already outside the sibling seals: a self-sum,
+//! self-diff or self-product requires an unparenthesised chain, and adding a
+//! second local makes the chunk three statements, so the sibling declines by
+//! statement count. A parenthesised literal, a parenthesised string, a const
+//! local, a float initialiser, a non-numeric local and a second local are not
+//! shapes any sibling admits. Spans are derived from each source's own bytes.
 //!
 //! `return x` stays the ordinary bare-name return: it still halts at 5 and
 //! still calls `return_scalar`. That check is not an eleventh refusal. The
@@ -258,9 +259,12 @@ fn bare_name_return_stays_with_the_ordinary_planner() {
     );
 }
 
+/// A unary minus of the declared local is the negated-local seal when the
+/// chunk is exactly that declaration and the return. Adding a second local
+/// keeps this pin refused: that seal requires one binding.
 #[test]
 fn unary_minus_keeps_the_non_chain_refusal() {
-    let source = "local x = 5\nreturn -x\n";
+    let source = "local x = 5\nlocal y = 1\nreturn -x\n";
     refuse_call(source, "-x");
 }
 

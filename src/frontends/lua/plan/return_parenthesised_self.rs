@@ -24,7 +24,9 @@
 //! parentheses are not a call.
 //!
 //! A bare `return name` is an `Expr::Name`, so it stays the ordinary bare-name
-//! return. `return -name` is a unary minus, which no emitter owns. A
+//! return. `return -name` is a unary minus of that binding; the negated-local
+//! seal owns the two-statement form, and a second local keeps this pin
+//! refused. A
 //! parenthesised sum, difference or product is a `Paren` of a chain, not of a
 //! name. The self-sum, self-diff and self-product seals require an
 //! unparenthesised chain, so they decline those chunks and this check cannot
