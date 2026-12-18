@@ -162,6 +162,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TerminalLocalSelfDivAssign(plan)) => {
             emitter.emit_terminal_local_self_div_assign(plan)
         }
+        Some(CallablePlan::TerminalLocalSelfRemAssign(plan)) => {
+            emitter.emit_terminal_local_self_rem_assign(plan)
+        }
         Some(CallablePlan::ReturnParenthesisedSelf(plan)) => {
             emitter.emit_return_parenthesised_self(plan)
         }
@@ -3547,6 +3550,70 @@ impl<'a> Emitter<'a> {
         self.finish()
     }
 
+    /// Emit the sealed self-remainder of a local, stored back into that slot.
+    ///
+    /// One slot holds the declared literal. The assignment loads that slot
+    /// twice, applies modulo of the first load over the second, and stores the
+    /// remainder back into the same slot. It does not fold the remainder into
+    /// zero and does not allocate a second slot. The chunk result loads that
+    /// same slot. The instruction count is the number of statements built here,
+    /// and the local count is the slot allocated here. Both are checked against
+    /// the pinned budget before `finish` checks them again.
+    fn emit_terminal_local_self_rem_assign(
+        mut self,
+        witness: &super::plan::terminal_local_self_rem_assign::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let declared = {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named("$selfremassign.local")
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            allocated_slot
+        };
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [declaration_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal local self rem assign must have a declaration, an assignment and a return",
+            ));
+        };
+        // Two `Var` nodes, not one shared load. The lowering emits one Ldloc
+        // per node, so the same slot is loaded twice. The first load is the
+        // dividend and the second is the divisor.
+        let stmts = [
+            bind(
+                declared,
+                Some(TypeSchema::Float),
+                Expr::Float(f64::from_bits(witness.initialiser)),
+                *declaration_line,
+            ),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: declared,
+                expr: Expr::Mod(Box::new(Expr::Var(declared)), Box::new(Expr::Var(declared))),
+                line: *assign_line,
+            },
+            Stmt::Expr {
+                expr: Expr::Var(declared),
+                line: *return_line,
+            },
+        ];
+        let instructions = terminal_local_self_rem_assign_instructions(
+            &stmts,
+            allocated,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
     /// Emit the sealed return of one parenthesised numeric local.
     ///
     /// One slot holds the declared literal. A further slot, the return slot,
@@ -3611,8 +3678,9 @@ impl<'a> Emitter<'a> {
     /// Emit the sealed return of one negated numeric local.
     ///
     /// One slot holds the declared literal. A further slot, the return slot,
-    /// holds `0.0` minus one load of that slot. There is no negate instruction,
-    /// so the unary minus is this subtract: first operand `0.0`, second the
+    /// holds `0.0` minus one load of that slot. The sealed strict emitter has no
+    /// negate path, so it subtracts from `0.0` instead of emitting `Neg`.
+    /// The unary minus is this subtract: first operand `0.0`, second the
     /// loaded slot. It does not fold the difference into the negation of the
     /// initialiser. The chunk result loads the return slot, which is not the
     /// local slot. The instruction count is the number of statements built
@@ -12259,6 +12327,102 @@ fn terminal_local_self_div_assign_instructions(
     if returned_index != declared_slot {
         return Err(EmitError::TargetShapeMismatch(
             "terminal local self div assign return must be the declared slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// Count the declaration let, the self-modulo stored back into that slot and
+/// the terminal read actually built, then require those figures to match the
+/// pinned budget. The modulo must load the declared slot twice, first load
+/// modulo the second, and store into that same slot; a folded remainder or
+/// a single load is not this shape. `finish` repeats the instruction and local
+/// checks.
+fn terminal_local_self_rem_assign_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::terminal_local_self_rem_assign::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    if stmts.len() != 3 {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self rem assign must be one declaration let, one store and one scalar read",
+        ));
+    }
+    let [declaration, remainder, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self rem assign must be one declaration let, one store and one scalar read",
+        ));
+    };
+    let Stmt::Let {
+        index: declared_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Float(initialiser),
+        ..
+    } = declaration
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self rem assign initialiser must be a float let",
+        ));
+    };
+    if initialiser.to_bits() != witness.initialiser {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self rem assign initialiser does not match the pinned literal",
+        ));
+    }
+    let Stmt::Assign {
+        kind: AssignmentKind::Set,
+        index: stored_slot,
+        expr: Expr::Mod(left, right),
+        ..
+    } = remainder
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self rem assign must modulo two loads of the declared slot",
+        ));
+    };
+    if !matches!(left.as_ref(), Expr::Var(slot) if slot == declared_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self rem assign must load the declared slot on the left, not a folded remainder",
+        ));
+    }
+    if !matches!(right.as_ref(), Expr::Var(slot) if slot == declared_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self rem assign must load the declared slot on the right, not a folded remainder",
+        ));
+    }
+    if stored_slot != declared_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self rem assign must store the remainder back into the declared slot",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self rem assign must read the declared slot",
+        ));
+    };
+    if returned_index != declared_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local self rem assign return must be the declared slot",
         ));
     }
     let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);

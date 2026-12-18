@@ -343,7 +343,7 @@ fn second_local_keeps_the_non_chain_refusal() {
 }
 
 #[test]
-fn unary_plus_literal_keeps_the_non_call_return_refusal() {
+fn unary_of_a_sum_keeps_the_non_call_return_refusal() {
     let source = "local x = 5\nreturn -x + 1\n";
     let (start, end) = at(source, "-x + 1");
     assert_plan_refusal(
@@ -367,8 +367,8 @@ fn unary_of_parentheses_keeps_the_non_chain_refusal() {
     refuse_call(source, "-(x)");
 }
 
-/// `return -1` is the ordinary literal refusal. A decimal literal under unary
-/// minus is not this local.
+/// `return -1` keeps the ordinary unary refusal, a `non-chain call
+/// expression`. A decimal literal under unary minus is not this local.
 #[test]
 fn unary_literal_keeps_the_non_chain_refusal() {
     let source = "return -1\n";

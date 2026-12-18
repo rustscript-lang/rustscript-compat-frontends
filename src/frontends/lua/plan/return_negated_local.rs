@@ -14,8 +14,8 @@
 //! and a use count of one, not the spelling. The use span is the name span
 //! inside the unary, not the minus span.
 //!
-//! The seal excludes zero so the sign of zero is not misreported. There is no
-//! negate instruction. The emitter therefore subtracts the loaded slot from
+//! The seal excludes zero so the sign of zero is not misreported. The sealed
+//! strict emitter has no negate path, so it subtracts the loaded slot from
 //! `0.0`. `0 - 0` is `+0.0`, while Lua unary minus of zero is `-0.0`, so a
 //! zero initialiser is not a witness and falls through to the ordinary
 //! planner. Canonical integers are otherwise non-negative. A unary minus is
