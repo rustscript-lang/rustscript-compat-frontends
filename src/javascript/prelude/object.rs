@@ -10231,13 +10231,18 @@ fn append_function_call(
     ));
     // These zero-arity methods ignore trailing actuals. They need thisArg,
     // but do not need the argument vector copied by the source-function path.
-    let drops_actuals = or(
+    let mut drops_actuals = or(
         eq(var(target), int(super::intrinsics::DATE_VALUE_OF_CODE)),
         or(
             error_proto_code(target),
             eq(var(target), int(super::intrinsics::FUNCTION_TO_STRING_CODE)),
         ),
     );
+    if e.lower.date_now_used.get() {
+        // `Date.now` ignores trailing actuals. The comparison is the literal 371
+        // and is absent unless the source mentioned the method.
+        drops_actuals = or(drops_actuals, eq(var(target), int(371)));
+    }
     let accepts_args = or(
         eq(var(count), int(1)),
         or(var(forward_own_key), fixed_method.clone()),
@@ -10582,37 +10587,50 @@ fn append_function_apply(
         ),
         forward,
         vec![branch(
-            and(
-                and(
+            {
+                let empty_shape = and(
                     and(
-                        not(var(source)),
+                        and(
+                            not(var(source)),
+                            not(eq(
+                                var(target),
+                                int(super::intrinsics::FUNCTION_BIND_CODE),
+                            )),
+                        ),
+                        and(
+                            not(var(forwards_regexp)),
+                            and(not(var(forwards_own_key)), not(var(forwards_fixed))),
+                        ),
+                    ),
+                    and(
                         not(eq(
                             var(target),
-                            int(super::intrinsics::FUNCTION_BIND_CODE),
+                            int(super::intrinsics::FUNCTION_PROTOTYPE_CODE),
                         )),
-                    ),
-                    and(
-                        not(var(forwards_regexp)),
-                        and(not(var(forwards_own_key)), not(var(forwards_fixed))),
-                    ),
-                ),
-                and(
-                    not(eq(
-                        var(target),
-                        int(super::intrinsics::FUNCTION_PROTOTYPE_CODE),
-                    )),
-                    and(
-                        var(dense),
                         and(
-                            eq(var(count), int(2)),
+                            var(dense),
                             and(
-                                tag_is(var(this_arg), value::NULL),
-                                eq(var(arg_length), int(0)),
+                                eq(var(count), int(2)),
+                                and(
+                                    tag_is(var(this_arg), value::NULL),
+                                    eq(var(arg_length), int(0)),
+                                ),
                             ),
                         ),
                     ),
-                ),
-            ),
+                );
+                if e.lower.date_now_used.get() {
+                    or(
+                        empty_shape,
+                        and(
+                            eq(var(target), int(371)),
+                            and(eq(var(count), int(2)), var(dense)),
+                        ),
+                    )
+                } else {
+                    empty_shape
+                }
+            },
             invoke,
             fail.clone(),
             l,

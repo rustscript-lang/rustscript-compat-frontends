@@ -127,6 +127,19 @@ pub(crate) const REGEXP_LASTINDEX_SET_CODE: i64 = REGEXP_LASTINDEX_GET_CODE + 1;
 /// ceiling; it is reachable only through the function node the literal
 /// publishes, so a copied or foreign callee keeps the managed TypeError.
 pub(crate) const REGEXP_EXEC_CODE: i64 = REGEXP_LASTINDEX_SET_CODE + 1;
+/// Demand-gated `Date.now`. The dispatch comparison and this constant are the
+/// literal 371. It is not part of the `+ 1` chain, so earlier private codes
+/// stay fixed. 366..=370 belong to other branches.
+pub(crate) const DATE_NOW_CODE: i64 = 371;
+/// Callable identity of the `Date` function installed only when `Date.now` is
+/// demanded. The constant is the literal 373. 372 is the parallel `console.log`
+/// dispatch and must not be reused. It is not a dispatched method:
+/// `Date(number)` and `new Date(number)` keep their existing shapes, and a
+/// direct call of the function value falls through to the dispatch failure arm.
+pub(crate) const DATE_CARRIER_CODE: i64 = 373;
+const _: () = assert!(DATE_NOW_CODE == 371);
+const _: () = assert!(DATE_CARRIER_CODE == 373);
+const _: () = assert!(DATE_NOW_CODE > REGEXP_EXEC_CODE);
 const _: () = assert!(REGEXP_LASTINDEX_SET_CODE < 512);
 const _: () = assert!(REGEXP_EXEC_CODE < 512);
 const _: () = assert!(REGEXP_EXEC_CODE > SOURCE_FUNCTION_CODE_LIMIT);
@@ -1297,8 +1310,42 @@ pub(crate) fn function_name_empty_root(lower: &Lowerer<'_>) -> i64 {
 }
 
 pub(crate) fn selected_root_capacity(lower: &Lowerer<'_>) -> i64 {
+    date_now_root(lower) + i64::from(lower.date_now_used.get())
+}
+
+/// Permanent root of the demand-gated `Date` function. It follows the optional
+/// anonymous-name root, so a source that never mentions `Date.now` keeps every
+/// earlier index and the previous frame capacity.
+pub(crate) fn date_now_root(lower: &Lowerer<'_>) -> i64 {
     base_root_capacity(lower)
         + i64::from(lower.function_name_used.get() || lower.function_to_string_used.get())
+}
+
+/// Cells and nodes of the demand-gated `Date` function, its `now` method, the
+/// `now` key, the method's length row, and the optional name row/key. Zero
+/// when the source never mentions `Date.now`.
+pub(crate) fn date_now_request_cells(lower: &Lowerer<'_>) -> u64 {
+    if !lower.date_now_used.get() {
+        return 0;
+    }
+    let name = lower.function_name_used.get() || lower.function_to_string_used.get();
+    // One-row Date function, one- or two-row `now` function, `now` key, and
+    // the optional `name` key. Measured against the bootstrap allocator the
+    // same way as the JSON manifest (3 + FUNCTION_CELLS + rows).
+    let date = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64;
+    let now_rows = 1 + u64::from(name);
+    let now = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64 * now_rows;
+    let now_key = 6 + 3;
+    let name_key = if name { 6 + 4 } else { 0 };
+    date + now + now_key + name_key
+}
+
+pub(crate) fn date_now_request_nodes(lower: &Lowerer<'_>) -> u64 {
+    if !lower.date_now_used.get() {
+        return 0;
+    }
+    let name = lower.function_name_used.get() || lower.function_to_string_used.get();
+    3 + u64::from(name)
 }
 
 /// Ordinary five-row method table rooted after every public realm root. The
@@ -1890,12 +1937,30 @@ pub(crate) fn append(
                 lt(var(entry), int(typed_array_root_end(e.lower))),
             ))
         } else { function_roots };
+        let function_roots = if e.lower.date_now_used.get() {
+            or(
+                function_roots,
+                eq(var(entry), int(date_now_root(e.lower))),
+            )
+        } else {
+            function_roots
+        };
         let mut function_roots = function_roots;
         for error in OptionalError::selected(e.lower) {
             function_roots = or(function_roots, eq(var(entry), int(error.constructor_root(e.lower))));
         }
         let array_entry = int(array_prototype_root(e.lower));
         let name_empty_entry = int(function_name_empty_root(e.lower));
+        // The anonymous-name slot is only a String root when that gate is
+        // selected. Otherwise the same index is the demand-gated `Date`
+        // function, and treating it as a String fails the root-kind assert.
+        let name_empty_live =
+            e.lower.function_name_used.get() || e.lower.function_to_string_used.get();
+        let name_empty_hit = if name_empty_live {
+            eq(var(entry), name_empty_entry.clone())
+        } else {
+            E::Bool(false)
+        };
         let mut body = vec![
             assign(frame, e.decoded(int(layout::HDR_INTRINSIC_FRAME)), line),
             assign(end, e.decoded(int(layout::HDR_HEAP_END)), line),
@@ -1939,7 +2004,7 @@ pub(crate) fn append(
                 line,
             ),
             branch(
-                eq(var(entry), name_empty_entry.clone()),
+                name_empty_hit.clone(),
                 vec![assert_stmt(
                     eq(e.decoded(var(address)), int(layout::ROOT_STRING)),
                     line,
@@ -1985,7 +2050,7 @@ pub(crate) fn append(
             line,
         ));
         body.push(branch(
-            eq(var(entry), name_empty_entry),
+            name_empty_hit.clone(),
             vec![
                 assert_stmt(eq(e.decoded(var(base)), int(layout::KIND_STRING)), line),
                 assert_stmt(eq(e.decoded(add(var(base), int(2))), int(0)), line),
@@ -2002,7 +2067,7 @@ pub(crate) fn append(
             line,
         ));
         let value_tag = choose(
-            eq(var(entry), int(function_name_empty_root(e.lower))),
+            name_empty_hit,
             int(value::STRING),
             int(value::OBJECT),
         );
@@ -3999,6 +4064,85 @@ pub(crate) fn append(
                 1,
                 var(parse),
                 var(function),
+                (true, false, true),
+                &mut body,
+            )?;
+        }
+        if e.lower.date_now_used.get() {
+            // Demand-gated `Date` function and its one own `now` method. The
+            // method's dispatch code is the literal 371. A source that never
+            // mentions `Date.now` does not allocate either node.
+            let date = e.boxed()?;
+            let now_fn = e.boxed()?;
+            let name_used =
+                e.lower.function_name_used.get() || e.lower.function_to_string_used.get();
+            let now_rows = 1 + i64::from(name_used);
+            body.push(assign(
+                date,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(4),
+                        var(objects[1]),
+                        int(1),
+                        int(DATE_CARRIER_CODE),
+                        int(0),
+                        int(0),
+                        var(permanent),
+                        int(date_now_root(e.lower)),
+                        E::Float(0.0),
+                    ],
+                ),
+                line,
+            ));
+            body.push(assign(
+                now_fn,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(4),
+                        var(objects[1]),
+                        int(now_rows),
+                        int(371),
+                        int(0),
+                        int(0),
+                        var(stage),
+                        int(5),
+                        E::Float(0.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_data(
+                &mut e,
+                var(now_fn),
+                0,
+                var(length_key),
+                value::number(E::Float(0.0)),
+                (false, false, false),
+                &mut body,
+            )?;
+            let now_key = string(&mut e, "now", stage, 4, &mut body)?;
+            if name_used {
+                let name_key = string(&mut e, "name", stage, 6, &mut body)?;
+                trusted_data(
+                    &mut e,
+                    var(now_fn),
+                    1,
+                    var(name_key),
+                    var(now_key),
+                    (false, false, false),
+                    &mut body,
+                )?;
+            }
+            trusted_data(
+                &mut e,
+                var(date),
+                0,
+                var(now_key),
+                var(now_fn),
                 (true, false, true),
                 &mut body,
             )?;

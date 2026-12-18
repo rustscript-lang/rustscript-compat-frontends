@@ -37,6 +37,7 @@ pub(super) enum NameHit {
     BuiltinRangeError,
     BuiltinOptionalError(OptionalError),
     BuiltinJson,
+    BuiltinDate,
     BuiltinMath,
     BuiltinNumeric(u8),
     BuiltinUri(u8),
@@ -125,6 +126,8 @@ fn resolve_from(lower: &Lowerer<'_>, name: &str, mut scope: ScopeId) -> NameHit 
         NameHit::BuiltinRangeError
     } else if let Some(error) = OptionalError::named(name) {
         NameHit::BuiltinOptionalError(error)
+    } else if name == "Date" && lower.date_now_used.get() {
+        NameHit::BuiltinDate
     } else if name == "JSON" {
         // `JSON` is an ordinary global object, not a writable binding: ordinary
         // resolution still decides it, and its one own `stringify` row is found
@@ -254,6 +257,23 @@ pub(super) fn lower_get(lower: &Lowerer<'_>, ident: &ast::Ident) -> Result<Lower
                     ],
                 ),
                 kind: Kind::Object,
+                array_length: None,
+                owned_roots: Vec::new(),
+            })
+        }
+        NameHit::BuiltinDate => {
+            let intrinsic = lower
+                .intrinsics
+                .ok_or_else(|| lower.error(ident.span, "Date requires an ordinary realm"))?;
+            Ok(Lowered {
+                expr: Lowerer::guest_call(
+                    intrinsic.root,
+                    vec![
+                        Expr::Var(lower.active_carrier(ident.span)?),
+                        Expr::Int(super::prelude::intrinsics::date_now_root(lower)),
+                    ],
+                ),
+                kind: Kind::Function,
                 array_length: None,
                 owned_roots: Vec::new(),
             })
@@ -3265,6 +3285,7 @@ pub(super) fn store_local(
         | NameHit::BuiltinRangeError
         | NameHit::BuiltinOptionalError(_)
         | NameHit::BuiltinJson
+        | NameHit::BuiltinDate
         | NameHit::BuiltinMath
         | NameHit::BuiltinNumeric(_)
         | NameHit::BuiltinUri(_)
@@ -4112,6 +4133,44 @@ fn note_source_construct_gate(
 }
 
 
+/// Unshadowed `Date.now` / `Date["now"]`. The flag is still false during this
+/// walk, so the unshadowed constructor is `Missing`, the same answer
+/// `date_number_call_shape` uses. A local, parameter, catch binding or shared
+/// global named `Date` does not select the method.
+fn note_date_now_member(
+    lower: &Lowerer<'_>,
+    member: &ast::MemberExpr,
+    scope: Option<ScopeId>,
+) {
+    let now = match &member.prop {
+        ast::MemberProp::Ident(prop) => prop.sym.as_str() == "now",
+        ast::MemberProp::Computed(computed) => matches!(
+            unwrap_parens(&computed.expr),
+            ast::Expr::Lit(ast::Lit::Str(literal)) if literal.value == *"now"
+        ),
+        ast::MemberProp::PrivateName(_) => false,
+    };
+    if !now {
+        return;
+    }
+    let ast::Expr::Ident(ident) = unwrap_parens(&member.obj) else {
+        return;
+    };
+    if ident.sym != *"Date" {
+        return;
+    }
+    if matches!(
+        match scope {
+            Some(scope) => resolve_from(lower, "Date", scope),
+            None => resolve(lower, "Date"),
+        },
+        NameHit::Missing
+    ) {
+        lower.date_now_used.set(true);
+        lower.needs_ordinary_realm.set(true);
+    }
+}
+
 fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result<(), ParseError> {
     note_function_prototype_surface(
         lower,
@@ -4139,6 +4198,11 @@ fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result
                 lower.range_error_used.set(true);
                 lower.needs_ordinary_realm.set(true);
             }
+            note_date_now_member(
+                lower,
+                member,
+                Some(lower.catch_overlay.get().unwrap_or(lower.active_scope)),
+            );
             if let ast::MemberProp::Ident(prop) = &member.prop
                 && prop.sym.as_str()
                     == super::prelude::intrinsics::NUMBER_TO_FIXED_NAME
@@ -4414,6 +4478,7 @@ fn note_function_expr(
             // spelling is the only feature site a source may have, and it
             // must never depend on a later Script-side read to open the gate.
             note_function_prototype_member(lower, member);
+            note_date_now_member(lower, member, Some(scope));
             if let ast::MemberProp::Ident(prop) = &member.prop
                 && prop.sym.as_str() == super::prelude::intrinsics::STRING_SEARCH_NAME
             {
@@ -5920,6 +5985,10 @@ fn ident_fact(
             lower.json_used.set(true);
             Ok(ProfileFact::scalar(Kind::Object))
         }
+        NameHit::BuiltinDate => {
+            lower.needs_ordinary_realm.set(true);
+            Ok(ProfileFact::scalar(Kind::Function))
+        }
         NameHit::Outer(_) => Err(lower.error(
             ident.span,
             &format!(
@@ -7146,7 +7215,10 @@ pub(super) fn date_number_call_shape(
         return false;
     };
     ident.sym == *"Date"
-        && matches!(resolve_at(lower, "Date", scope), NameHit::Missing)
+        && matches!(
+            resolve_at(lower, "Date", scope),
+            NameHit::Missing | NameHit::BuiltinDate
+        )
         && matches!(call.args.as_slice(), [argument] if argument.spread.is_none())
 }
 

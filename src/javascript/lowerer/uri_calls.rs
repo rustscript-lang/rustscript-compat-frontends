@@ -531,8 +531,11 @@ mod tests {
         // `Function.prototype.bind` method node (354), the gated
         // `String.prototype.search` row (355), the gated
         // `String.prototype.match` row (356) and the gated
-        // `Function.prototype.prototype` accessor pair (357/358). They never overlap a static,
-        // String, typed-array, error, Math, numeric-global or URI code.
+        // `Function.prototype.prototype` accessor pair (357/358). Date.now
+        // (371) and its demand-gated Date carrier (373) are recorded below.
+        // 372 is the parallel console.log dispatch and is not recorded here.
+        // 371 and 373 never overlap a static, String, typed-array, error, Math,
+        // numeric-global or URI code.
         use super::super::super::prelude::intrinsics::{
             FUNCTION_BIND_METHOD_CODE, FUNCTION_NAME_GET_CODE, FUNCTION_PROTOTYPE_GET_CODE,
             FUNCTION_PROTOTYPE_SET_CODE, FUNCTION_TO_STRING_CODE, STRING_MATCH_CODE,
@@ -550,6 +553,11 @@ mod tests {
             assert_eq!(code, expected, "{label}");
             assert!(occupied.insert(code), "guest code collision {code}");
         }
+        use super::super::super::prelude::intrinsics::{DATE_CARRIER_CODE, DATE_NOW_CODE};
+        assert_eq!(DATE_NOW_CODE, 371, "Date.now dispatch code");
+        assert_eq!(DATE_CARRIER_CODE, 373, "Date carrier code");
+        assert!(occupied.insert(DATE_NOW_CODE), "guest code collision {DATE_NOW_CODE}");
+        assert!(occupied.insert(DATE_CARRIER_CODE), "guest code collision {DATE_CARRIER_CODE}");
         for code in (286..=288).chain(302..=303) {
             assert!(!occupied.contains(&code), "reserved guest code {code}");
         }

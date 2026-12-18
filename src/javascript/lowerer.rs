@@ -192,6 +192,11 @@ pub(super) struct Lowerer<'a> {
     /// Only a source that names `JSON` pays for the object, exactly like the
     /// numeric and URI manifests.
     pub(super) json_used: std::cell::Cell<bool>,
+    /// Unshadowed `Date.now` or `Date["now"]`. Installs the `Date` function and
+    /// its `now` method. A source that never mentions that member pays nothing.
+    pub(super) date_now_used: std::cell::Cell<bool>,
+    /// Host index of `compat_date::now_ms`, installed only when `date_now_used`.
+    pub(super) date_now_host: Option<u16>,
     pub(super) number_namespace_used: std::cell::Cell<bool>,
     /// `Number.prototype.toString` row on the private Number prototype. Only a
     /// source that names `toString` pays the row and its function node; the
@@ -7557,6 +7562,8 @@ fn lower_primitive(
         numeric_globals: std::cell::Cell::new(0),
         uri_used: std::cell::Cell::new(0),
         json_used: std::cell::Cell::new(false),
+        date_now_used: std::cell::Cell::new(false),
+        date_now_host: None,
         number_namespace_used: std::cell::Cell::new(false),
         number_to_string_used: std::cell::Cell::new(false),
         number_to_fixed_used: std::cell::Cell::new(false),
@@ -8088,6 +8095,8 @@ fn lower_with_realm(
         numeric_globals: std::cell::Cell::new(0),
         uri_used: std::cell::Cell::new(0),
         json_used: std::cell::Cell::new(false),
+        date_now_used: std::cell::Cell::new(false),
+        date_now_host: None,
         number_namespace_used: std::cell::Cell::new(false),
         number_to_string_used: std::cell::Cell::new(false),
         number_to_fixed_used: std::cell::Cell::new(false),
@@ -8340,6 +8349,24 @@ helper_construct: None,
     } else {
         None
     };
+    if lower.date_now_used.get() {
+        let catalog = context.host_api_catalog.ok_or_else(|| {
+            lower.error(probe_span, "Date.now requires the approved catalog")
+        })?;
+        let candidates = catalog.functions_named("compat_date::now_ms");
+        if !matches!(candidates.as_slice(), [c] if c.params.is_empty() && c.return_type == vm::HostTypeSchema::Number)
+        {
+            return Err(lower.error(
+                probe_span,
+                "Date.now requires exact compat_date::now_ms() -> Number",
+            ));
+        }
+        lower.date_now_host = Some(context.install_host_function(
+            &mut base_ir,
+            "compat_date::now_ms",
+            0,
+        )?);
+    }
     // Script strictness from the exact raw prologue; inherited by every
     // admitted function without its own directive.
     // Only append the object/function helpers when some source shape needs
@@ -8384,6 +8411,16 @@ helper_construct: None,
                 .init_nodes
                 .checked_add(super::prelude::intrinsics::JSON_REQUEST_NODES)
                 .ok_or_else(|| lower.error(probe_span, "JSON intrinsic node budget overflow"))?;
+        }
+        if lower.date_now_used.get() {
+            lower.charge_initial_cells(
+                super::prelude::intrinsics::date_now_request_cells(&lower),
+                probe_span,
+            )?;
+            lower.init_nodes = lower
+                .init_nodes
+                .checked_add(super::prelude::intrinsics::date_now_request_nodes(&lower))
+                .ok_or_else(|| lower.error(probe_span, "Date.now intrinsic node budget overflow"))?;
         }
         lower.charge_initial_cells(
             super::prelude::intrinsics::bootstrap_request_cells(&lower)
