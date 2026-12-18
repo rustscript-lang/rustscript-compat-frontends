@@ -8,8 +8,9 @@
 //!
 //! One declaration cannot supply two distinct locals, so "at most two
 //! declarations" is exactly two here. A same-local subtraction, a literal
-//! operand, an addition, a const, a string, a global and a longer chain are
-//! not this shape. They fall through and keep the ordinary planner's refusal.
+//! operand, a const, a string, a global and a longer chain are not this
+//! shape. They fall through and keep the ordinary planner's refusal. A sum
+//! of two distinct numeric locals belongs to the two-local-sum seal.
 //!
 //! Every name is pinned by resolver identity, not by spelling. [`derive`]
 //! admits only the shape above. [`Witness::validate`] re-runs [`derive`] and

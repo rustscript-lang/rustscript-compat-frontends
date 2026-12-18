@@ -51,6 +51,8 @@ pub(super) mod return_local_add;
 pub(super) mod return_local_product;
 #[path = "plan/return_local_sub.rs"]
 pub(super) mod return_local_sub;
+#[path = "plan/return_two_local_sum.rs"]
+pub(super) mod return_two_local_sum;
 #[path = "plan/shared_upvalue_gc.rs"]
 pub(super) mod shared_upvalue_gc;
 #[path = "plan/table_field_callable.rs"]
@@ -2593,6 +2595,7 @@ pub(super) enum CallablePlan {
     ReturnLocalAdd(Box<return_local_add::Witness>),
     ReturnLocalSub(Box<return_local_sub::Witness>),
     ReturnLocalProduct(Box<return_local_product::Witness>),
+    ReturnTwoLocalSum(Box<return_two_local_sum::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
     DetachedInnerCapture(Box<nested_table_field_chain::detached_inner_capture::Witness>),
     MutableNumberUpvalue(Box<mutable_number_upvalue::Witness>),
@@ -2913,9 +2916,11 @@ pub(super) fn seal_source(
     // numeric local. It has no function, call, table, if, do or assignment,
     // so every seal above declines it. The two-name local requires a
     // two-name declaration and the swap requires an assignment, so this
-    // check cannot capture those chunks. A near-miss falls through and keeps
-    // the original refusal. This check is exact, so every source an earlier
-    // seal owns still reaches that seal unchanged.
+    // check cannot capture those chunks. A sum of two distinct numeric locals
+    // falls through here and is owned by the later two-local-sum seal. Every
+    // other near-miss falls through and keeps the original refusal. This check
+    // is exact, so every source an earlier seal owns still reaches that seal
+    // unchanged.
     if let Some(witness) = return_local_add::derive(&unit) {
         return return_local_add::seal(&unit, catalog, profile, witness);
     }
@@ -2928,9 +2933,11 @@ pub(super) fn seal_source(
     // declaration, and the swap requires an assignment, so this check cannot
     // capture those chunks. It also cannot own the equality chunk: that seal
     // requires `==` and an if, and this check requires one subtraction of two
-    // names and no other statement. A near-miss falls through and keeps the
-    // original refusal. This check is exact, so every source an earlier seal
-    // owns still reaches that seal unchanged.
+    // names and no other statement. A sum of two distinct numeric locals falls
+    // through here and is owned by the later two-local-sum seal. Every other
+    // near-miss falls through and keeps the original refusal. This check is
+    // exact, so every source an earlier seal owns still reaches that seal
+    // unchanged.
     if let Some(witness) = return_local_sub::derive(&unit) {
         return return_local_sub::seal(&unit, catalog, profile, witness);
     }
@@ -3058,9 +3065,11 @@ pub(super) fn seal_source(
     // seals require an `if` and their own operator. This check requires one
     // `*` or `/` of those two names, so it cannot own any of those chunks,
     // and none of them can own this one. Dispatch it here, after those seals
-    // and before the ordinary planner. A near-miss falls through and keeps
-    // the original refusal. This check is exact, so every source an earlier
-    // seal owns still reaches that seal unchanged.
+    // and before the ordinary planner. A sum of two distinct numeric locals
+    // falls through here and is owned by the later two-local-sum seal. Every
+    // other near-miss falls through and keeps the original refusal. This check
+    // is exact, so every source an earlier seal owns still reaches that seal
+    // unchanged.
     if let Some(witness) = return_local_product::derive(&unit) {
         return return_local_product::seal(&unit, catalog, profile, witness);
     }
@@ -3637,6 +3646,24 @@ pub(super) fn seal_source(
     // owns still reaches that seal unchanged.
     if let Some(witness) = terminal_guard_return::derive(&unit) {
         return terminal_guard_return::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `return left + right` of two numeric chunk locals is refused
+    // by the ordinary planner as "non-call return value" over the whole add.
+    // The exact chunk is that return plus exactly two one-name numeric local
+    // declarations. It has no function, call, table, if, do or assignment, so
+    // every seal above declines it. The return-add seal requires `+` against
+    // a literal. The return-sub seal requires `-` of two names. The
+    // return-product seal requires `*` or `/` of two names. Every one of the
+    // twenty-one terminal seals requires an `if`. This check requires one `+`
+    // of those two names and no other statement, so it cannot own any of those
+    // chunks, and none of them can own this one. A statement after an `if` is
+    // not this shape, so the empty-then trailing-return pins stay with the
+    // ordinary planner. Dispatch it here, after those twenty-one terminal
+    // seals and before the ordinary planner. A near-miss falls through and
+    // keeps the original refusal. This check is exact, so every source an
+    // earlier seal owns still reaches that seal unchanged.
+    if let Some(witness) = return_two_local_sum::derive(&unit) {
+        return return_two_local_sum::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -12710,6 +12737,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnLocalProduct(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnTwoLocalSum(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::NestedTableFieldChain(plan)) => {

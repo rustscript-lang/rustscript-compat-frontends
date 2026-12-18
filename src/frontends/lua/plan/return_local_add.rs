@@ -7,11 +7,12 @@
 //! canonical decimal integer, or one unary minus of one. The addend is a
 //! canonical decimal integer. Nothing else uses either local.
 //!
-//! Every name is pinned by resolver identity, not by spelling. The ordinary
-//! planner still refuses every other return expression; this module does not
-//! own those chunks and does not change that refusal. A bare name return, a
-//! call return, a product, and a negated initialiser used as a bare return
-//! stay on their existing paths.
+//! Every name is pinned by resolver identity, not by spelling. A sum of two
+//! distinct numeric locals belongs to the two-local-sum seal and halts; this
+//! module requires a literal operand, so it does not own that chunk. The
+//! ordinary planner still refuses every other return expression this module
+//! declines. A bare name return, a call return, a product, and a negated
+//! initialiser used as a bare return stay on their existing paths.
 //!
 //! [`derive`] admits only the shape above. [`Witness::validate`] re-runs
 //! [`derive`] and compares the pins and the static budget. The emitter

@@ -8,8 +8,10 @@
 //! A near-miss keeps the refusal the ordinary planner already produced. The
 //! messages below were observed before this seal, then locked by deriving the
 //! span from the fixture bytes. A distinct-local subtraction stays with the
-//! return-sub seal and halts. A numeric bare name stays on the ordinary
-//! number-local path and halts. Neither is this shape.
+//! return-sub seal and halts. A sum of two distinct numeric locals stays with
+//! the two-local-sum seal and halts. A numeric bare name stays on the ordinary
+//! number-local path and halts. Neither subtraction nor the bare name is this
+//! shape.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -260,11 +262,15 @@ fn refuse_expr(source: &str, needle: &str, shape: &str) {
     assert_plan_refusal(source, start, end, "UnsupportedExpression", shape);
 }
 
-/// Observed before this seal: the whole add is still "non-call return value".
+/// The two-local sum belongs to the two-local-sum seal. This module requires
+/// `*` or `/`, so it does not own the chunk.
 #[test]
-fn addition_of_two_locals_keeps_the_observed_non_call_refusal() {
-    let source = "local a = 5\nlocal b = 2\nreturn a + b\n";
-    refuse_expr(source, "a + b", "non-call return value");
+fn addition_of_two_locals_stays_with_the_two_local_sum_seal() {
+    assert_source_stack(
+        "sum-kept",
+        "local a = 5\nlocal b = 2\nreturn a + b\n",
+        "[Float(7.0)]",
+    );
 }
 
 /// The distinct-local subtraction stays with the return-sub seal. A same-local

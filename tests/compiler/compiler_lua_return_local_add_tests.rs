@@ -6,8 +6,9 @@
 //! statements may be that local's declaration and at most one other numeric
 //! local declared from a literal.
 //!
-//! A near-miss keeps the original strict plan refusal. A bare `return x` stays
-//! on the admitted number-local path and halts.
+//! A near-miss keeps the original strict plan refusal. A sum of two distinct
+//! numeric locals stays with the two-local-sum seal and halts. A bare
+//! `return x` stays on the admitted number-local path and halts.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -246,10 +247,15 @@ fn multiplication_in_the_return_keeps_the_non_call_refusal() {
     refuse_expr(source, "x * 2", "non-call return value");
 }
 
+/// A sum of two distinct numeric locals belongs to the two-local-sum seal.
+/// This module requires a literal operand, so it does not own the chunk.
 #[test]
-fn two_names_in_the_return_keep_the_non_call_refusal() {
-    let source = "local x = 5\nlocal y = 1\nreturn x + y\n";
-    refuse_expr(source, "x + y", "non-call return value");
+fn two_names_in_the_return_stay_with_the_two_local_sum_seal() {
+    assert_cli_stack(
+        "two-names",
+        "local x = 5\nlocal y = 1\nreturn x + y\n",
+        "[Float(6.0)]",
+    );
 }
 
 #[test]
