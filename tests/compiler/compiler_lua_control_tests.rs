@@ -3770,6 +3770,89 @@ return saved()
     expect_number("goto_upvalue_close", source, 1.0);
 }
 
+#[test]
+fn break_from_iteration_dispatcher_closes_upvalue_before_the_slot_is_reused() {
+    // 1 is the closed cell from the first trip. The outer loop writes the same
+    // slot again. An open cell becomes 2. A copy taken before `x = i` becomes 0.
+    // The unreachable goto forces the iteration dispatcher, where break used to
+    // leave before the captured local was closed.
+    let source = "\
+local saved = function() return 0 end
+local i = 0
+while i < 2 do
+  i = i + 1
+  while true do
+    local x = 0
+    local f = function() return x end
+    x = i
+    if i == 1 then
+      saved = f
+      break
+    end
+    if false then
+      goto skip
+    end
+    ::skip::
+    break
+  end
+end
+return saved()
+";
+    assert_detach_local("break_upvalue_close", source);
+    expect_number("break_upvalue_close", source, 1.0);
+}
+
+#[test]
+fn outward_goto_closes_upvalue_before_the_slot_is_reused() {
+    // The goto leaves the loop, then the backward jump runs it again and
+    // writes the same slot. 0 means the first cell stayed closed. 9 means it
+    // did not.
+    let source = "\
+local saved = function() return 0 end
+local n = 0
+::again::
+while true do
+  local x = 0
+  local f = function() return x end
+  x = n
+  if n == 0 then
+    saved = f
+    n = 9
+    goto again
+  end
+  break
+end
+return saved()
+";
+    assert_detach_local("outward_goto_upvalue_close", source);
+    expect_number("outward_goto_upvalue_close", source, 0.0);
+}
+
+#[test]
+fn cross_do_goto_outside_a_loop_closes_upvalue_before_the_slot_is_reused() {
+    // The backward goto leaves the do and runs it again. The second trip
+    // writes the same slot. 0 means the first cell stayed closed. 9 means it
+    // did not. 4 would mean the second trip never ran.
+    let source = "\
+local saved = function() return 0 end
+local n = 0
+::again::
+do
+  local x = 0
+  local f = function() return x end
+  x = n
+  if n == 0 then
+    saved = f
+    n = 9
+    goto again
+  end
+end
+return saved()
+";
+    assert_detach_local("chunk_goto_upvalue_close", source);
+    expect_number("chunk_goto_upvalue_close", source, 0.0);
+}
+
 fn assert_detach_local(label: &str, source: &str) {
     let ir = lowered(source);
     let rendered = format!("{ir:?}");
