@@ -41,15 +41,14 @@ fn div(a: Expr, b: Expr) -> Expr {
 fn math(b: BuiltinFunction, x: Expr) -> Expr {
     call(b.call_index(), vec![x])
 }
+fn needs_to_primitive(kind: Kind) -> bool {
+    matches!(kind, Kind::Array | Kind::Object)
+}
 fn positive_zero(x: Expr) -> Expr {
     choose(eq(x.clone(), f(0.0)), f(0.0), x)
 }
 fn signed(x: Expr) -> Expr {
-    choose(
-        lt(x.clone(), f(2147483648.0)),
-        x.clone(),
-        sub(x, f(MODULUS)),
-    )
+    choose(lt(x.clone(), f(2147483648.0)), x.clone(), sub(x, f(MODULUS)))
 }
 
 impl Lowerer<'_> {
@@ -179,6 +178,105 @@ impl Lowerer<'_> {
         Ok((positive_zero(result), stmts))
     }
 
+    fn bind_bitwise_number_projection(
+        &mut self,
+        slot: u16,
+        kind: Kind,
+        span: swc_common::Span,
+        op: Operator,
+        role: Role,
+    ) -> Result<(u16, Vec<Stmt>), ParseError> {
+        if !needs_to_primitive(kind) || self.in_dead_capability() {
+            let (number, projection) = self.bind_typed(
+                self.primitive_number_projection(slot, kind, span, op, role)?,
+                TypeSchema::Float,
+                span,
+            )?;
+            return Ok((number, vec![projection]));
+        }
+
+        self.require_primitive_number_site(kind, span, op, role)?;
+        let helper = self
+            .objects
+            .as_ref()
+            .map(|objects| objects.numeric_default_value)
+            .ok_or_else(|| self.error(span, "ordinary runtime missing"))?;
+        let carrier = self.active_carrier(span)?;
+        let mut statements = Vec::new();
+        let primitive = self.consume_value_result(
+            Self::guest_call(helper, vec![var(carrier), var(slot), Expr::Bool(false)]),
+            span,
+            &mut statements,
+        )?;
+        let (number, initialize) = self.bind_typed(f(0.0), TypeSchema::Float, span)?;
+        statements.push(initialize);
+        let project = self.assign_primitive_number(primitive, number, span)?;
+        if let Some(normal) = self.pending_normal {
+            statements.push(branch(var(normal), project, vec![], self.line(span)));
+        } else {
+            statements.extend(project);
+        }
+        Ok((number, statements))
+    }
+
+    fn assign_primitive_number(
+        &self,
+        primitive: u16,
+        number: u16,
+        span: swc_common::Span,
+    ) -> Result<Vec<Stmt>, ParseError> {
+        let line = self.line(span);
+        let parser = self.published_number_parser().ok_or_else(|| {
+            self.error(
+                span,
+                "Primitive numeric parser must precede the runtime index window",
+            )
+        })?;
+        let carrier = self.active_carrier(span)?;
+        let is = |tag| eq(value::field(primitive, "tag"), Expr::Int(tag));
+        let set = |expr| assign(number, expr, line);
+        let parsed = call(
+            parser,
+            vec![var(carrier), var(primitive), Expr::Int(0), f(0.0)],
+        );
+        let primitive_ok = or(
+            or(is(value::NUMBER), is(value::BOOLEAN)),
+            or(or(is(value::NULL), is(value::UNDEFINED)), is(value::STRING)),
+        );
+        Ok(vec![
+            Stmt::Expr {
+                expr: call(BuiltinFunction::Assert.call_index(), vec![primitive_ok]),
+                line,
+            },
+            branch(
+                is(value::NUMBER),
+                vec![set(div(value::field(primitive, "number"), f(1.0)))],
+                vec![branch(
+                    is(value::BOOLEAN),
+                    vec![branch(
+                        value::field(primitive, "flag"),
+                        vec![set(f(1.0))],
+                        vec![set(f(0.0))],
+                        line,
+                    )],
+                    vec![branch(
+                        is(value::NULL),
+                        vec![set(f(0.0))],
+                        vec![branch(
+                            is(value::UNDEFINED),
+                            vec![set(f(f64::NAN))],
+                            vec![set(parsed)],
+                            line,
+                        )],
+                        line,
+                    )],
+                    line,
+                )],
+                line,
+            ),
+        ])
+    }
+
     pub(in super::super) fn lower_bitwise(
         &mut self,
         binary: &ast::BinExpr,
@@ -201,29 +299,37 @@ impl Lowerer<'_> {
         };
         let (r, mut rhs) = self.bind_evaluation(right.expr, right.kind, binary.right.span())?;
         owned.extend([l, r].into_iter().filter(|slot| self.has_root(*slot)));
-        let (a, pa) = self.bind_typed(
-            self.primitive_number_projection(l, left.kind, span, conversion_op, Role::Left)?,
-            TypeSchema::Float,
-            span,
-        )?;
-        let (b, pb) = self.bind_typed(
-            self.primitive_number_projection(r, right.kind, span, conversion_op, Role::Right)?,
-            TypeSchema::Float,
-            span,
-        )?;
+        let (a, pa) =
+            self.bind_bitwise_number_projection(l, left.kind, span, conversion_op, Role::Left)?;
+        let (b, pb) =
+            self.bind_bitwise_number_projection(r, right.kind, span, conversion_op, Role::Right)?;
         let (result, mut computation) = self.bitwise_compute(op, a, b, span)?;
-        let mut compute = vec![pa, pb];
-        compute.append(&mut computation);
+        let object_conversion = needs_to_primitive(left.kind) || needs_to_primitive(right.kind);
         let boxed = value::number(result);
+        let mut compute = pa;
         let result = if let Some(normal) = self.pending_normal {
             let out = out.expect("pending bitwise placeholder");
-            compute.push(assign(out, boxed, line));
+            if object_conversion {
+                // The result slot is bound inside the computation. The store
+                // has to stay in that same branch or the slot is unread on
+                // the path that skipped the binding.
+                let mut guarded = pb;
+                guarded.append(&mut computation);
+                guarded.push(assign(out, boxed, line));
+                compute.push(branch(var(normal), guarded, vec![], line));
+            } else {
+                compute.extend(pb);
+                compute.append(&mut computation);
+                compute.push(assign(out, boxed, line));
+            }
             // Both original evaluations finish before either projection. A
             // throwing RHS therefore wins over an invalid actual LHS type.
             rhs.push(branch(var(normal), compute, vec![], line));
             stmts.push(branch(var(normal), rhs, vec![], line));
             var(out)
         } else {
+            compute.extend(pb);
+            compute.append(&mut computation);
             stmts.append(&mut rhs);
             stmts.append(&mut compute);
             boxed
@@ -255,23 +361,27 @@ impl Lowerer<'_> {
                 .chain(std::iter::once(slot))
                 .filter(|slot| self.has_root(*slot)),
         );
-        let (x, projection) = self.bind_typed(
-            self.primitive_number_projection(slot, operand.kind, span, Operator::Not, Role::Unary)?,
-            TypeSchema::Float,
-            span,
-        )?;
-        let (u, mut conversion) = self.bitwise_uint32(x, span)?;
-        let mut compute = vec![projection];
-        compute.append(&mut conversion);
+        let (x, mut projection) =
+            self.bind_bitwise_number_projection(slot, operand.kind, span, Operator::Not, Role::Unary)?;
+        let (u, conversion) = self.bitwise_uint32(x, span)?;
+        let object_conversion = needs_to_primitive(operand.kind);
         let boxed = value::number(positive_zero(signed(sub(f(4294967295.0), var(u)))));
         let result = if let Some(normal) = self.pending_normal {
             let (out, init) = self.bind_temp_bare(value::number(f(0.0)), span)?;
             stmts.push(init);
-            compute.push(assign(out, boxed, line));
-            stmts.push(branch(var(normal), compute, vec![], line));
+            if object_conversion {
+                let mut finish = conversion;
+                finish.push(assign(out, boxed, line));
+                projection.push(branch(var(normal), finish, vec![], line));
+            } else {
+                projection.extend(conversion);
+                projection.push(assign(out, boxed, line));
+            }
+            stmts.push(branch(var(normal), projection, vec![], line));
             var(out)
         } else {
-            stmts.append(&mut compute);
+            projection.extend(conversion);
+            stmts.append(&mut projection);
             boxed
         };
         Ok(Lowered {

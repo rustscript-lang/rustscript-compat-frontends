@@ -67,6 +67,8 @@ pub(in crate::javascript) enum Mode {
     Null,
     Undefined,
     String,
+    Array,
+    Object,
 }
 
 impl Mode {
@@ -78,6 +80,8 @@ impl Mode {
             Self::Null => Kind::Null,
             Self::Undefined => Kind::Undefined,
             Self::String => Kind::String,
+            Self::Array => Kind::Array,
+            Self::Object => Kind::Object,
         }
     }
     pub(in crate::javascript) fn from_kind(kind: Kind) -> Option<Self> {
@@ -88,6 +92,8 @@ impl Mode {
             Kind::Null => Self::Null,
             Kind::Undefined => Self::Undefined,
             Kind::String => Self::String,
+            Kind::Array => Self::Array,
+            Kind::Object => Self::Object,
             _ => return None,
         })
     }
@@ -258,12 +264,24 @@ impl Lowerer<'_> {
         role: Role,
         kind: Kind,
     ) -> Result<(), ParseError> {
-        let mode = Mode::from_kind(kind).ok_or_else(|| {
-            self.error(
-                span,
-                "Primitive numeric conversion requires numeric primitive operands",
-            )
-        })?;
+        let bitwise = matches!(
+            op,
+            Operator::Not
+                | Operator::And
+                | Operator::Or
+                | Operator::Xor
+                | Operator::LeftShift
+                | Operator::RightShift
+                | Operator::UnsignedRightShift
+        );
+        let mode = Mode::from_kind(kind)
+            .filter(|mode| !matches!(mode, Mode::Array | Mode::Object) || bitwise)
+            .ok_or_else(|| {
+                self.error(
+                    span,
+                    "Primitive numeric conversion requires numeric primitive operands",
+                )
+            })?;
         if self.primitive_number.dead_capability.get() {
             return Ok(());
         }
@@ -277,6 +295,10 @@ impl Lowerer<'_> {
             return Err(self.error(span, "Primitive numeric conversion site is not sealed"));
         }
         conversions.insert(site, mode);
+        // Array/Object are sealed only for bitwise ToPrimitive. They must not
+        // demand the shared string parser: publishing it before the object
+        // runtime changes unrelated helpers, and numeric programs never
+        // install this conversion.
         if matches!(mode, Mode::String | Mode::Dynamic) {
             register(
                 &mut self.primitive_number.sites.borrow_mut(),
@@ -443,18 +465,17 @@ impl Lowerer<'_> {
             owned_roots,
         })
     }
-    pub(super) fn primitive_number_projection(
+    pub(super) fn require_primitive_number_site(
         &self,
-        slot: u16,
         kind: Kind,
         span: swc_common::Span,
         op: Operator,
         role: Role,
-    ) -> Result<Expr, ParseError> {
-        let site = (span.lo.0, span.hi.0, op, role);
+    ) -> Result<(), ParseError> {
         if self.primitive_number.dead_capability.get() {
-            return Ok(Expr::Float(0.0));
+            return Ok(());
         }
+        let site = (span.lo.0, span.hi.0, op, role);
         if !self.primitive_number.sealed.get()
             || self
                 .primitive_number
@@ -469,57 +490,79 @@ impl Lowerer<'_> {
                 "Primitive numeric conversion requires its sealed mode",
             ));
         }
+        Ok(())
+    }
+
+    /// ToNumber for a value already produced by a Number-hint ToPrimitive.
+    /// The caller has established that its tag is one of the five primitives.
+    pub(super) fn primitive_value_number_projection(
+        &self,
+        slot: u16,
+        span: swc_common::Span,
+    ) -> Result<Expr, ParseError> {
+        use super::super::prelude::object::{eq, or};
+        let parser = self.primitive_number.parser.ok_or_else(|| {
+            self.error(
+                span,
+                "Primitive numeric parser must precede the runtime index window",
+            )
+        })?;
+        let carrier = self.active_carrier(span)?;
+        let parsed = call(
+            parser,
+            vec![var(carrier), var(slot), Expr::Int(0), Expr::Float(0.0)],
+        );
+        let is = |tag| eq(value::field(slot, "tag"), Expr::Int(tag));
+        let primitive = or(
+            or(is(value::NUMBER), is(value::BOOLEAN)),
+            or(
+                or(is(value::NULL), is(value::UNDEFINED)),
+                is(value::STRING),
+            ),
+        );
+        Ok(Expr::Block {
+            stmts: vec![Stmt::Expr {
+                expr: call(BuiltinFunction::Assert.call_index(), vec![primitive]),
+                line: self.line(span),
+            }],
+            expr: Box::new(choose(
+                is(value::NUMBER),
+                Expr::Div(
+                    Box::new(value::field(slot, "number")),
+                    Box::new(Expr::Float(1.0)),
+                ),
+                choose(
+                    is(value::BOOLEAN),
+                    choose(
+                        value::field(slot, "flag"),
+                        Expr::Float(1.0),
+                        Expr::Float(0.0),
+                    ),
+                    choose(
+                        is(value::NULL),
+                        Expr::Float(0.0),
+                        choose(is(value::UNDEFINED), Expr::Float(f64::NAN), parsed),
+                    ),
+                ),
+            )),
+        })
+    }
+
+    pub(super) fn primitive_number_projection(
+        &self,
+        slot: u16,
+        kind: Kind,
+        span: swc_common::Span,
+        op: Operator,
+        role: Role,
+    ) -> Result<Expr, ParseError> {
+        if self.primitive_number.dead_capability.get() {
+            return Ok(Expr::Float(0.0));
+        }
+        self.require_primitive_number_site(kind, span, op, role)?;
         Ok(match kind {
             Kind::Number => self.numeric_projection(slot, kind),
-            Kind::Dynamic => {
-                use super::super::prelude::object::{eq, or};
-                let is = |tag| eq(value::field(slot, "tag"), Expr::Int(tag));
-                let parser = self.primitive_number.parser.ok_or_else(|| {
-                    self.error(
-                        span,
-                        "Primitive numeric parser must precede the runtime index window",
-                    )
-                })?;
-                let parsed = call(
-                    parser,
-                    vec![
-                        var(self.active_carrier(span)?),
-                        var(slot),
-                        Expr::Int(0),
-                        Expr::Float(0.0),
-                    ],
-                );
-                let primitive = or(
-                    or(is(value::NUMBER), is(value::BOOLEAN)),
-                    or(or(is(value::NULL), is(value::UNDEFINED)), is(value::STRING)),
-                );
-                Expr::Block {
-                    stmts: vec![Stmt::Expr {
-                        expr: call(BuiltinFunction::Assert.call_index(), vec![primitive]),
-                        line: self.line(span),
-                    }],
-                    expr: Box::new(choose(
-                        is(value::NUMBER),
-                        Expr::Div(
-                            Box::new(value::field(slot, "number")),
-                            Box::new(Expr::Float(1.0)),
-                        ),
-                        choose(
-                            is(value::BOOLEAN),
-                            choose(
-                                value::field(slot, "flag"),
-                                Expr::Float(1.0),
-                                Expr::Float(0.0),
-                            ),
-                            choose(
-                                is(value::NULL),
-                                Expr::Float(0.0),
-                                choose(is(value::UNDEFINED), Expr::Float(f64::NAN), parsed),
-                            ),
-                        ),
-                    )),
-                }
-            }
+            Kind::Dynamic => self.primitive_value_number_projection(slot, span)?,
             Kind::Boolean | Kind::Null | Kind::Undefined => {
                 non_string_projection(slot, kind).expect("proved scalar numeric projection")
             }
