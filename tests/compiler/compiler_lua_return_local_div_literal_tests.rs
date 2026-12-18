@@ -391,6 +391,12 @@ fn two_literals_keep_the_non_call_refusal() {
 }
 
 #[test]
+fn two_literal_zero_divisor_keeps_the_non_call_refusal() {
+    let source = "local x = 5\nreturn 2 / 0\n";
+    refuse_expr(source, "2 / 0", "non-call return value");
+}
+
+#[test]
 fn float_literal_operand_keeps_the_non_call_refusal() {
     let source = "local x = 5\nreturn x / 2.5\n";
     refuse_expr(source, "x / 2.5", "non-call return value");

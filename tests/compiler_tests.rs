@@ -156,6 +156,9 @@ mod compiler_lua_return_local_div_literal_tests;
 #[path = "compiler/compiler_lua_return_local_mod_literal_tests.rs"]
 mod compiler_lua_return_local_mod_literal_tests;
 
+#[path = "compiler/compiler_lua_return_local_self_sum_tests.rs"]
+mod compiler_lua_return_local_self_sum_tests;
+
 #[path = "compiler/compiler_lua_numeric_for_step_tests.rs"]
 mod compiler_lua_numeric_for_step_tests;
 

@@ -6,7 +6,9 @@
 //! operand is a canonical decimal integer. Nothing else is present, and
 //! nothing else uses the local. [`Witness::literal_on_left`] records which
 //! source side the literal is on. Division is not commutative, so that side
-//! is part of the pin and the emitter keeps it.
+//! is part of the pin and the emitter keeps it. The divisor may be the
+//! canonical integer `0`: `local x = 2` / `return x / 0` then halts at `inf`
+//! through float division, since the VM does not trap.
 //!
 //! Every name is pinned by resolver identity, not by spelling. A product or
 //! quotient of two distinct numeric locals belongs to the return-product seal
