@@ -23,6 +23,7 @@ pub(super) mod number_string;
 pub(super) mod number_proto_fixed;
 pub(super) mod number_proto_string;
 pub(super) mod object;
+pub(super) mod print;
 pub(super) mod regexp;
 pub(super) mod string_call;
 pub(super) mod string_from_code;

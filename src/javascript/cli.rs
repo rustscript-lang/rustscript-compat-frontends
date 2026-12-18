@@ -52,7 +52,14 @@ fn initialize(machine: &mut vm::Vm) -> vm::VmResult<()> {
     crate::runtime::array::initialize_typescript_owned_arrays(
         machine,
         crate::runtime::array::OwnedArrayLimits::default(),
-    )
+    )?;
+    // Same sink Core's CLI installs. In-process compilation does not pass
+    // through that path, so the demand-gated `println` wrap would otherwise
+    // discard its line.
+    machine.set_runtime_print_sink(|rendered| {
+        print!("{rendered}");
+    });
+    Ok(())
 }
 
 /// Fresh exact registry per VM; Core retains source facts via `into_vm` before

@@ -8439,7 +8439,8 @@ helper_construct: None,
                         super::prelude::intrinsics::RANGE_ERROR_EXTRA_NODES
                     } else {
                         0
-                    },
+                    }
+                    + super::prelude::intrinsics::print_bootstrap_nodes(&lower),
             )
             .ok_or_else(|| lower.error(probe_span, "intrinsic node budget overflow"))?;
         // The intrinsic request already owns the first directory page; the
