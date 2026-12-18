@@ -9,7 +9,7 @@
 //! Four runtime halts: the fixture, zero, two and one. Each pins the bytecode
 //! projection.
 //!
-//! Ten plan-phase refusals. Five listed shapes are not plan refusals of this
+//! Ten plan-phase refusals. Six listed shapes are not plan refusals of this
 //! seal as written, so those categories are adapted:
 //! - `x = x + x` is an ordinary number-local add-assign and halts at 10. The
 //!   refusal keeps the self-sum but adds a second `+`, which that path refuses.
@@ -24,18 +24,22 @@
 //! - Assigning to a const local is a resolve error, not a plan refusal. The
 //!   refusal reads the const as the divisor of a different local, so the
 //!   ordinary planner still refuses the const declaration.
+//! - The three-statement `x = x % 2` belongs to the mod-assign seal and halts
+//!   at 1. The refusal adds an unused local, which that seal declines, and the
+//!   ordinary planner still refuses `%`.
 //!
-//! The other five are the listed shapes and are not adapted. No sibling seal
-//! owns them: a remainder with a literal, a two-distinct-local remainder (the
-//! extra local is the second operand's declaration; there is no two-local
-//! remainder-assign seal), a three-operand chain, a float initialiser and a
-//! non-numeric local. Spans are derived from each source's own bytes.
+//! The other four are the listed shapes and are not adapted. No sibling seal
+//! owns them: a two-distinct-local remainder (the extra local is the second
+//! operand's declaration; there is no two-local remainder-assign seal), a
+//! three-operand chain, a float initialiser and a non-numeric local. Spans are
+//! derived from each source's own bytes.
 //!
 //! The frozen empty-then chunks are declined here and stay with the ordinary
 //! planner. `x = x * 2` stays with the mul-assign seal. `x = x * x` stays with
 //! the self-mul-assign seal. `x = x / x` stays with the self-div-assign seal.
-//! `return x % x` stays with the self-remainder seal. A self-sum and a
-//! self-difference stay on the ordinary path and halt.
+//! `return x % x` stays with the self-remainder seal. `x = x % 2` stays with
+//! the mod-assign seal. A self-sum and a self-difference stay on the ordinary
+//! path and halt.
 //!
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -319,16 +323,25 @@ fn refuse_expr(source: &str, needle: &str, shape: &str) {
     assert_plan_refusal(source, start, end, "UnsupportedExpression", shape);
 }
 
-/// `x = x % 2` is not this seal: one operand must be the binding and the other
-/// must be that same binding. No assignment seal owns a remainder with a
-/// literal, so the operator refusal stays on the listed source.
+/// The three-statement `x = x % 2` belongs to the mod-assign seal and halts
+/// at 1. An unused local makes that seal decline, and this seal requires both
+/// operands to be the binding.
 #[test]
-fn literal_remainder_keeps_the_operator_refusal() {
-    let source = "local x = 5\nx = x % 2\nreturn x\n";
+fn literal_remainder_after_an_extra_local_keeps_the_operator_refusal() {
+    let source = "local x = 5\nlocal y = 1\nx = x % 2\nreturn x\n";
     refuse_expr(
         source,
         "x % 2",
         "binary chain operator is not addition or subtraction",
+    );
+}
+
+#[test]
+fn literal_remainder_stays_with_the_mod_assign_seal() {
+    assert_source_stack(
+        "mod-assign-kept",
+        "local x = 5\nx = x % 2\nreturn x\n",
+        "[Float(1.0)]",
     );
 }
 

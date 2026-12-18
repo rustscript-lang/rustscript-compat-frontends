@@ -14,8 +14,9 @@
 //! or difference of a local with itself is an ordinary number-local assignment
 //! and halts; this module requires `*` and does not own those chunks. A
 //! quotient of a local with itself in an assignment belongs to the
-//! self-div-assign seal. A remainder of a local with itself has no assignment
-//! seal. Every terminal comparison seal requires an `if`. The swap requires four
+//! self-div-assign seal, and a remainder of a local with itself in an
+//! assignment belongs to the self-rem-assign seal. Every terminal comparison
+//! seal requires an `if`. The swap requires four
 //! statements and two locals. None of those checks can own this chunk, and
 //! this check cannot own theirs: it requires one assignment of one `*` whose
 //! two operands are the same name, then a return of that name. A statement

@@ -1,8 +1,8 @@
 //! A terminal return of one numeric chunk local under unary minus.
 //!
 //! `local x = 5; return -x` halts at -5. `local x = 2` halts at -2. `local x
-//! = 7` halts at -7. There is no negate instruction, so the emitter subtracts
-//! the loaded slot from `0.0` and stores that difference in a fresh return
+//! = 7` halts at -7. The sealed strict emitter has no negate path, so it
+//! subtracts the loaded slot from `0.0` and stores that difference in a fresh return
 //! slot. The fixture pins that bytecode: one `Ldc` of `0.0`, one `Ldloc` of
 //! the declared slot, one `Sub`, one `Stloc` into a different return slot, and
 //! a later `Ldloc` of that return slot. The negation of the initialiser is

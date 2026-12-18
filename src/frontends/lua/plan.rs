@@ -101,6 +101,8 @@ pub(super) mod terminal_less_than;
 pub(super) mod terminal_local_arms;
 #[path = "plan/terminal_local_literal.rs"]
 pub(super) mod terminal_local_literal;
+#[path = "plan/terminal_local_mod_assign.rs"]
+pub(super) mod terminal_local_mod_assign;
 #[path = "plan/terminal_local_mul_assign.rs"]
 pub(super) mod terminal_local_mul_assign;
 #[path = "plan/terminal_local_self_div_assign.rs"]
@@ -2639,6 +2641,7 @@ pub(super) enum CallablePlan {
     TerminalLocalSelfMulAssign(Box<terminal_local_self_mul_assign::Witness>),
     TerminalLocalSelfDivAssign(Box<terminal_local_self_div_assign::Witness>),
     TerminalLocalSelfRemAssign(Box<terminal_local_self_rem_assign::Witness>),
+    TerminalLocalModAssign(Box<terminal_local_mod_assign::Witness>),
     ReturnParenthesisedSelf(Box<return_parenthesised_self::Witness>),
     ReturnNegatedLocal(Box<return_negated_local::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
@@ -4013,7 +4016,8 @@ pub(super) fn seal_source(
     // statements, one non-const numeric local declared from a non-zero
     // canonical decimal integer, and a last return of exactly one unary minus
     // of that name. The sealed strict emitter has no negate path, so it
-    // subtracts one load of that slot from `0.0`. Zero is excluded: `0 - 0` is `+0.0`,
+    // subtracts one load of that slot from `0.0`. Zero is excluded: `0 - 0`
+    // is `+0.0`,
     // which is not Lua's unary minus of zero, so a zero initialiser falls
     // through and the sign of zero is not misreported. A bare `return name` is
     // an `Expr::Name`, so it stays the ordinary bare-name return. `return
@@ -4091,6 +4095,35 @@ pub(super) fn seal_source(
     // every source an earlier seal owns still reaches that seal unchanged.
     if let Some(witness) = terminal_local_self_rem_assign::derive(&unit) {
         return terminal_local_self_rem_assign::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `x = x % literal`, then `return x`, is refused by the ordinary
+    // planner as "binary chain operator is not addition or subtraction" over
+    // the remainder. The exact chunk is that assignment plus the assigned
+    // local's declaration and a return of that binding. It has no function,
+    // call, table, if or do, so every seal above declines it. The mul-assign
+    // seal requires one `*` of one name and one integer. The self-rem-assign
+    // seal requires one assignment of one `%` of one name with itself. The
+    // local-mod-literal seal requires `%` of one name and one integer in a
+    // return and no assignment. Every terminal comparison seal requires an
+    // `if`. This check requires one assignment of one `%` whose left operand
+    // is that name and whose right operand is one canonical integer, then a
+    // return of that name, so it cannot own any of those chunks, and none of
+    // them can own this one. The literal is the divisor: `x = literal % x` is
+    // a different remainder, because modulo is not commutative, and stays with
+    // the ordinary planner. Modulo is not folded: the emitter loads the slot
+    // and then the literal, applies modulo of the first load over the second,
+    // and stores the remainder back into that same slot. `x % 0` is NaN, not
+    // 0. A remainder of the local with itself stays with the self-rem-assign
+    // seal. A product of the local with an integer literal stays with the
+    // mul-assign seal. A sum of the local and an integer stays the ordinary
+    // add-assign. A statement after an `if` is not this shape, so the
+    // empty-then trailing-return pins stay with the ordinary planner. Dispatch
+    // it here, after the seals above, including the self-rem-assign seal, and
+    // before the ordinary planner. A near-miss falls through and keeps the
+    // original refusal. This check is exact, so every source an earlier seal
+    // owns still reaches that seal unchanged.
+    if let Some(witness) = terminal_local_mod_assign::derive(&unit) {
+        return terminal_local_mod_assign::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -13206,6 +13239,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalLocalSelfRemAssign(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalLocalModAssign(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnParenthesisedSelf(plan)) => {

@@ -165,6 +165,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TerminalLocalSelfRemAssign(plan)) => {
             emitter.emit_terminal_local_self_rem_assign(plan)
         }
+        Some(CallablePlan::TerminalLocalModAssign(plan)) => {
+            emitter.emit_terminal_local_mod_assign(plan)
+        }
         Some(CallablePlan::ReturnParenthesisedSelf(plan)) => {
             emitter.emit_return_parenthesised_self(plan)
         }
@@ -3609,6 +3612,67 @@ impl<'a> Emitter<'a> {
             witness,
             self.plan.budget(),
         )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed remainder of a local over a literal, stored back into that slot.
+    ///
+    /// One slot holds the declared literal. The assignment loads that slot and
+    /// then the literal, applies modulo of the first load over the second, and
+    /// stores the remainder back into the same slot. It does not fold the
+    /// remainder into the initialiser and does not allocate a second slot. The
+    /// chunk result loads that same slot. The instruction count is the number
+    /// of statements built here, and the local count is the slot allocated
+    /// here. Both are checked against the pinned budget before `finish` checks
+    /// them again.
+    fn emit_terminal_local_mod_assign(
+        mut self,
+        witness: &super::plan::terminal_local_mod_assign::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let declared = {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named("$modassign.local")
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            allocated_slot
+        };
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [declaration_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal local mod assign must have a declaration, an assignment and a return",
+            ));
+        };
+        let stmts = [
+            bind(
+                declared,
+                Some(TypeSchema::Float),
+                Expr::Float(f64::from_bits(witness.initialiser)),
+                *declaration_line,
+            ),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: declared,
+                expr: Expr::Mod(
+                    Box::new(Expr::Var(declared)),
+                    Box::new(Expr::Float(f64::from_bits(witness.literal))),
+                ),
+                line: *assign_line,
+            },
+            Stmt::Expr {
+                expr: Expr::Var(declared),
+                line: *return_line,
+            },
+        ];
+        let instructions =
+            terminal_local_mod_assign_instructions(&stmts, allocated, witness, self.plan.budget())?;
         self.instructions = instructions;
         self.stmts.extend(stmts);
         self.finish()
@@ -12423,6 +12487,102 @@ fn terminal_local_self_rem_assign_instructions(
     if returned_index != declared_slot {
         return Err(EmitError::TargetShapeMismatch(
             "terminal local self rem assign return must be the declared slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// Count the declaration let, the modulo stored back into that slot and the
+/// terminal read actually built, then require those figures to match the
+/// pinned budget. The modulo must load the declared slot and then the literal,
+/// first load modulo the second, and store into that same slot; a folded
+/// remainder is not this shape. `finish` repeats the instruction and local
+/// checks.
+fn terminal_local_mod_assign_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::terminal_local_mod_assign::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    if stmts.len() != 3 {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local mod assign must be one declaration let, one store and one scalar read",
+        ));
+    }
+    let [declaration, remainder, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local mod assign must be one declaration let, one store and one scalar read",
+        ));
+    };
+    let Stmt::Let {
+        index: declared_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Float(initialiser),
+        ..
+    } = declaration
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local mod assign initialiser must be a float let",
+        ));
+    };
+    if initialiser.to_bits() != witness.initialiser {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local mod assign initialiser does not match the pinned literal",
+        ));
+    }
+    let Stmt::Assign {
+        kind: AssignmentKind::Set,
+        index: stored_slot,
+        expr: Expr::Mod(left, right),
+        ..
+    } = remainder
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local mod assign must modulo the declared slot over the literal",
+        ));
+    };
+    if !matches!(left.as_ref(), Expr::Var(slot) if slot == declared_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local mod assign must load the declared slot on the left, not a folded remainder",
+        ));
+    }
+    if !matches!(right.as_ref(), Expr::Float(value) if value.to_bits() == witness.literal) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local mod assign must modulo the pinned literal, not a folded remainder",
+        ));
+    }
+    if stored_slot != declared_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local mod assign must store the remainder back into the declared slot",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local mod assign must read the declared slot",
+        ));
+    };
+    if returned_index != declared_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal local mod assign return must be the declared slot",
         ));
     }
     let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);

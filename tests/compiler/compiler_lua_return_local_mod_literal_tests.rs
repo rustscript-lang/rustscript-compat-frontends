@@ -38,7 +38,7 @@
 //!
 //! The frozen empty-then chunks are declined here and stay with the ordinary
 //! planner. No sibling pin asserted `return x % 2` as a refusal, so none moved.
-//! `x = x % 2` stays a mul-assign refusal; that shape is an assignment, not
+//! `x = x % 2` stays with the mod-assign seal; that shape is an assignment, not
 //! this return.
 
 use std::path::{Path, PathBuf};

@@ -14,8 +14,9 @@
 //! one local with itself in a return belongs to the self-quotient seal and
 //! halts. A sum or difference of a local with itself is an ordinary
 //! number-local assignment and halts; this module requires `/` and does not
-//! own those chunks. A remainder of a local with itself has no assignment
-//! seal. Every terminal comparison seal requires an `if`. The parenthesised
+//! own those chunks. A remainder of a local with itself in an assignment
+//! belongs to the self-rem-assign seal. Every terminal comparison seal
+//! requires an `if`. The parenthesised
 //! return requires a `Paren` and no assignment. The negated-local return
 //! requires a unary minus and no assignment. The swap requires four
 //! statements and two locals. None of those checks can own this chunk, and

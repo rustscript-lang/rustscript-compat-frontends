@@ -289,8 +289,9 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
         // slot plus the return slot. The emitter re-checks both against the
         // statements it builds and the slots it allocates; `finish` checks
         // them again. The difference is not folded, and the return slot is
-        // not the local slot. There is no negate instruction, so the unary
-        // minus is that subtract: first operand `0.0`, second the loaded slot.
+        // not the local slot. The sealed strict emitter has no negate path,
+        // so the unary minus is this subtract: first operand `0.0`, second
+        // the loaded slot.
         budget: Budget {
             source_bytes: unit.source_len(),
             blocks: 1,

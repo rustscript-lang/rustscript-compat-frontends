@@ -9,7 +9,7 @@
 //! Four runtime halts: the fixture, the reversed operands, the zero case and
 //! the identity factor. Each pins the bytecode projection.
 //!
-//! Ten plan-phase refusals. Four listed shapes are not plan refusals of this
+//! Ten plan-phase refusals. Five listed shapes are not plan refusals of this
 //! seal as written, so those categories are adapted:
 //! - `x = x + 2` is an ordinary number-local add-assign and halts. The refusal
 //!   keeps addition but adds a second `+`, which that path refuses.
@@ -21,14 +21,17 @@
 //! - A statement after `return` in the same block is a syntax error. The
 //!   refusal nests the return in `do`/`end` and places a local after that
 //!   block, which parses and still is not this three-statement shape.
+//! - The three-statement `x = x % 2` belongs to the mod-assign seal and halts
+//!   at 1. The refusal adds an unused local, which that seal declines, and the
+//!   ordinary planner still refuses `%`.
 //!
-//! The other refusals are the listed shapes: division, modulo, a global name,
-//! a float literal, a float initialiser and two locals. Spans are derived
-//! from each source's own bytes.
+//! The other refusals are the listed shapes: division, a global name, a float
+//! literal, a float initialiser and two locals. Spans are derived from each
+//! source's own bytes.
 //!
 //! The frozen empty-then chunks are declined here and stay with the ordinary
 //! planner. An add-assign, a sub-assign and a literal assign stay on the
-//! ordinary path and halt.
+//! ordinary path and halt. `x = x % 2` stays with the mod-assign seal.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -353,13 +356,24 @@ fn division_keeps_the_operator_refusal() {
     );
 }
 
+/// The three-statement `x = x % 2` belongs to the mod-assign seal and halts
+/// at 1. An unused local makes that seal decline, and this seal requires `*`.
 #[test]
-fn modulo_keeps_the_operator_refusal() {
-    let source = "local x = 5\nx = x % 2\nreturn x\n";
+fn modulo_after_an_extra_local_keeps_the_operator_refusal() {
+    let source = "local x = 5\nlocal y = 1\nx = x % 2\nreturn x\n";
     refuse_expr(
         source,
         "x % 2",
         "binary chain operator is not addition or subtraction",
+    );
+}
+
+#[test]
+fn modulo_stays_with_the_mod_assign_seal() {
+    assert_source_stack(
+        "mod-assign-kept",
+        "local x = 5\nx = x % 2\nreturn x\n",
+        "[Float(1.0)]",
     );
 }
 
