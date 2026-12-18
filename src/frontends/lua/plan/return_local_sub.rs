@@ -7,10 +7,12 @@
 //! present, and nothing else uses either local.
 //!
 //! One declaration cannot supply two distinct locals, so the two declarations
-//! are exactly the two operands. A same-local subtraction, a literal
-//! operand, a const, a string, a global and a longer chain are not this
-//! shape. They fall through and keep the ordinary planner's refusal. A sum
-//! of two distinct numeric locals belongs to the two-local-sum seal.
+//! are exactly the two operands. A same-local subtraction of one local in a
+//! two-statement chunk belongs to the self-diff seal and halts at zero. A
+//! same-local subtraction with a second local, a literal operand, a const, a
+//! string, a global and a longer chain are not this shape. They fall through
+//! and keep the ordinary planner's refusal. A sum of two distinct numeric
+//! locals belongs to the two-local-sum seal.
 //!
 //! Every name is pinned by resolver identity, not by spelling. [`derive`]
 //! admits only the shape above. [`Witness::validate`] re-runs [`derive`] and

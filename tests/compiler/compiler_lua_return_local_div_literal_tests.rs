@@ -20,10 +20,10 @@
 //! projection. The identity case pins the projection too, so a fold to the
 //! initialiser cannot hide behind the unchanged value.
 //!
-//! Ten plan-phase refusals. Four listed shapes belong to a sibling seal, so
-//! those refusals are near misses that sibling declines. Each of those
-//! categories is also split: the unadapted source is a sibling halt, and the
-//! refusal keeps the offending expression as the pinned span.
+//! Ten plan-phase refusal categories in eleven tests. Four listed shapes belong
+//! to a sibling seal, so those refusals are near misses that sibling declines.
+//! Each of those categories is also split: the unadapted source is a sibling
+//! halt, and the refusal keeps the offending expression as the pinned span.
 //! - `return a / b` of two locals stays with the return-product seal, which
 //!   requires exactly two declarations. The refusal adds a third local.
 //! - `return x + 2` stays with the return-add seal, which admits at most one
@@ -33,9 +33,10 @@
 //! - `return x * 2` stays with the local-times-literal seal, which requires
 //!   exactly two statements. The refusal adds a second local.
 //!
-//! The other six are not adapted: `return 2 / 3`, a float literal operand,
-//! `return 2 / x / 3`, a const local, a float initialiser and a non-numeric
-//! local. Spans are derived from the fixture bytes.
+//! The other six are not adapted: the two-literal category (`return 2 / 3` and
+//! `return 2 / 0`, one test each), a float literal operand, `return 2 / x / 3`,
+//! a const local, a float initialiser and a non-numeric local. Spans are derived
+//! from the fixture bytes.
 //!
 //! The frozen empty-then chunks are declined here and stay with the ordinary
 //! planner.

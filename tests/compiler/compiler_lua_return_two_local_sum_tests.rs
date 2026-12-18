@@ -308,8 +308,9 @@ fn same_local_sum_keeps_the_non_call_refusal() {
     refuse_expr(source, "a + a", "non-call return value");
 }
 
-/// `a - b` belongs to the return-sub seal. A same-local difference is not that
-/// seal and not this one.
+/// `a - b` belongs to the return-sub seal. A same-local difference with an
+/// unused second local is not that seal, not this one, and not the self-diff
+/// seal: that seal requires one local and two statements.
 #[test]
 fn same_local_difference_keeps_the_non_call_refusal() {
     let source = "local a = 1\nlocal b = 2\nreturn a - a\n";

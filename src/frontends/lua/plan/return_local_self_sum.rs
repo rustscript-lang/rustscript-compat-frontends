@@ -14,7 +14,9 @@
 //! A sum of a local and a literal with at most one other local belongs to the
 //! return-add seal. A sum of two
 //! distinct locals belongs to the two-local-sum seal and halts at the sum of
-//! those initials. A difference of two locals belongs to the return-sub seal.
+//! those initials. A difference of two distinct locals belongs to the
+//! return-sub seal. A difference of one local with itself belongs to the
+//! self-diff seal.
 //! A product or quotient of two locals belongs to the return-product seal. A
 //! difference, product, quotient or remainder of one local and a literal
 //! belongs to that literal seal. An assignment of a product belongs to the

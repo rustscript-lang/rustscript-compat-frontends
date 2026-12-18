@@ -274,8 +274,9 @@ fn addition_of_two_locals_stays_with_the_two_local_sum_seal() {
 }
 
 /// The distinct-local subtraction stays with the return-sub seal. A same-local
-/// subtraction is not that seal and not this one, so the ordinary planner
-/// still refuses the whole subtraction.
+/// subtraction with an unused second local is not that seal, not this one, and
+/// not the self-diff seal (one local and two statements), so the ordinary
+/// planner still refuses the whole subtraction.
 #[test]
 fn subtraction_keeps_the_observed_non_call_refusal() {
     let source = "local a = 5\nlocal b = 2\nreturn a - a\n";

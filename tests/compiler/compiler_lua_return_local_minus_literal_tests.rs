@@ -18,9 +18,10 @@
 //! - A numeric bare name stays on the ordinary number-local path and halts.
 //!   The refusal is a non-numeric bare name.
 //!
-//! `return x - x` is not adapted. The two-local difference seal requires two
-//! distinct locals and three statements, so a one-local `x - x` is already a
-//! near miss of both seals. A one-local product belongs to the
+//! A two-statement `return x - x` belongs to the self-diff seal and halts at
+//! 0. The refusal keeps `x - x` after a second local, which that seal declines
+//! and which this seal declines because it requires a literal operand. A
+//! one-local product belongs to the
 //! local-times-literal seal and halts; the refusal is that product after a
 //! second local. The other refusals are the listed shapes: `1 - 2`,
 //! a float literal operand, `x - 1 - 2`, a const local, a float initialiser
@@ -315,11 +316,12 @@ fn refuse_expr(source: &str, needle: &str, shape: &str) {
     assert_plan_refusal(source, start, end, "UnsupportedExpression", shape);
 }
 
-/// The two-local difference seal requires two distinct locals. One local used
-/// twice is not that seal and not this one.
+/// A two-statement `return x - x` belongs to the self-diff seal. A second
+/// local makes three statements, which that seal declines. This seal requires
+/// a literal operand, so it does not own the chunk either.
 #[test]
 fn same_local_difference_keeps_the_non_call_refusal() {
-    let source = "local x = 5\nreturn x - x\n";
+    let source = "local x = 5\nlocal y = 1\nreturn x - x\n";
     refuse_expr(source, "x - x", "non-call return value");
 }
 
