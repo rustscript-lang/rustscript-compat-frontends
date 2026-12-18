@@ -14,8 +14,9 @@
 //! is NaN, so the remainder is not replaced by the constant zero.
 //!
 //! A remainder of a local and a literal belongs to the local-mod-literal seal.
-//! A remainder of two distinct locals is owned by no seal, so the ordinary
-//! planner keeps that refusal. A quotient of one
+//! A remainder of two distinct locals in a three-statement chunk belongs to
+//! the two-local modulo seal. A remainder with another statement stays an
+//! ordinary refusal. A quotient of one
 //! local with itself belongs to the self-quotient seal. A product of one local
 //! with itself belongs to the self-product seal. A sum of one local with
 //! itself belongs to the self-sum seal. A difference of one local with itself

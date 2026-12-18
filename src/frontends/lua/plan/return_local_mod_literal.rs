@@ -29,9 +29,11 @@
 //! None of those checks can own this chunk, and this check cannot own theirs:
 //! it requires one `%` of one name and one integer, and no other statement. A
 //! statement after an `if` is not this shape, so the empty-then
-//! trailing-return pins stay with the ordinary planner. A modulo of two locals
-//! is not a product or a quotient, so the return-product seal declines it and
-//! the ordinary planner keeps that refusal.
+//! trailing-return pins stay with the ordinary planner. A modulo of two
+//! distinct locals is not this shape: this check requires a literal operand.
+//! The three-statement form belongs to the two-local modulo seal. The
+//! return-product seal requires `*` or `/`, so it does not own that chunk
+//! either.
 //!
 //! [`derive`] admits only the shape above. [`Witness::validate`] re-runs
 //! [`derive`] and compares the pins and the static budget. The emitter

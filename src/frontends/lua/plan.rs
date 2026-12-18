@@ -73,6 +73,8 @@ pub(super) mod return_local_times_literal;
 pub(super) mod return_negated_local;
 #[path = "plan/return_parenthesised_self.rs"]
 pub(super) mod return_parenthesised_self;
+#[path = "plan/return_two_local_mod.rs"]
+pub(super) mod return_two_local_mod;
 #[path = "plan/return_two_local_sum.rs"]
 pub(super) mod return_two_local_sum;
 #[path = "plan/shared_upvalue_gc.rs"]
@@ -2645,6 +2647,7 @@ pub(super) enum CallablePlan {
     TerminalLocalSelfRemAssign(Box<terminal_local_self_rem_assign::Witness>),
     TerminalLocalModAssign(Box<terminal_local_mod_assign::Witness>),
     TerminalLocalDivAssign(Box<terminal_local_div_assign::Witness>),
+    ReturnTwoLocalMod(Box<return_two_local_mod::Witness>),
     ReturnParenthesisedSelf(Box<return_parenthesised_self::Witness>),
     ReturnNegatedLocal(Box<return_negated_local::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
@@ -3958,8 +3961,9 @@ pub(super) fn seal_source(
     // itself. Every terminal comparison seal requires an `if`. This check
     // requires one `%` of one name with itself, and no other statement, so it
     // cannot own any of those chunks, and none of them can own this one. A
-    // remainder of two distinct locals is not this shape and stays an ordinary
-    // refusal: there is no two-local modulo seal. Modulo is not folded: the
+    // remainder of two distinct locals is not this shape. The three-statement
+    // form is owned by the two-local modulo seal below. A remainder with
+    // another statement stays an ordinary refusal. Modulo is not folded: the
     // emitter loads the slot twice and applies modulo of the first load by the
     // second into a fresh return slot. Nonzero values all give 0; `0 % 0` is
     // NaN, not 0. A statement after an `if` is not this shape, so the
@@ -4159,6 +4163,31 @@ pub(super) fn seal_source(
     // owns still reaches that seal unchanged.
     if let Some(witness) = terminal_local_div_assign::derive(&unit) {
         return terminal_local_div_assign::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal `return left % right` of two numeric chunk locals is refused
+    // by the ordinary planner as "non-call return value" over the whole
+    // remainder. The exact chunk is that return plus exactly two one-name
+    // numeric local declarations. It has no function, call, table, if, do or
+    // assignment, so every seal above declines it. The return-product seal
+    // requires `*` or `/` of two names. The return-sub seal requires `-` of
+    // two names. The two-local-sum seal requires `+` of two names. The
+    // self-remainder seal requires `%` of one name with itself and two
+    // statements. The local-mod-literal seal requires `%` of one name and one
+    // integer and two statements. The div-assign seal requires an assignment
+    // of `/`. This check requires one `%` of those two distinct names, so it
+    // cannot own any of those chunks, and none of them can own this one.
+    // Modulo is not commutative: the witness records which binding is the
+    // dividend and which is the divisor, and the emitter loads that source
+    // order. It does not fold. `0 % 0` is NaN, not 0. A same-local remainder
+    // stays with the self-remainder seal. A remainder of a local and a literal
+    // stays with the local-mod-literal seal. A statement after an `if` is not
+    // this shape, so the empty-then trailing-return pins stay with the ordinary
+    // planner. Dispatch it here, after the seals above, including the
+    // div-assign seal, and before the ordinary planner. A near-miss falls
+    // through and keeps the original refusal. This check is exact, so every
+    // source an earlier seal owns still reaches that seal unchanged.
+    if let Some(witness) = return_two_local_mod::derive(&unit) {
+        return return_two_local_mod::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -13280,6 +13309,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalLocalDivAssign(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnTwoLocalMod(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnParenthesisedSelf(plan)) => {

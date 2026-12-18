@@ -13,18 +13,20 @@
 //! Zero pins that neither 0 nor NaN is the folded remainder: the declaration
 //! is the only 0, and the NaN comes from `Mod`.
 //!
-//! Ten plan-phase refusals. Five listed shapes belong to a sibling seal, and
-//! a remainder of two distinct locals has no owner at all. Each of those
-//! categories is also split: the unadapted source stays with its owner or
-//! stays ordinary, and the refusal keeps the offending expression as the
-//! pinned span.
+//! Ten plan-phase refusals. Six listed shapes have an owner for the unadapted
+//! source. Five of those owners are sibling seals, and the three-statement
+//! `return a % b` belongs to the two-local modulo seal. Each of those
+//! categories is also split: the unadapted source stays with its owner, and
+//! the refusal keeps the offending expression as the pinned span. The
+//! two-local refusal adds a third local, which no seal owns, so that category
+//! stays an ordinary refusal rather than a near miss.
 //! - `return x % 2` stays with the local-mod-literal seal, which requires one
 //!   `%` of one name and one canonical integer in a two-statement chunk, and
 //!   halts at 1. The refusal adds a second local.
-//! - `return a % b` of two distinct locals is an ordinary refusal: there is
-//!   no two-local modulo seal. The local-mod-literal tests already pin the
-//!   three-statement form. The refusal adds a third local so this category
-//!   stays one ordinary refusal.
+//! - `return a % b` of two distinct locals in a three-statement chunk belongs
+//!   to the two-local modulo seal and halts at 1. This seal requires one
+//!   local. The refusal adds a third local, which neither seal owns, so it
+//!   stays an ordinary refusal.
 //! - `return x + x` stays with the self-sum seal, which requires one `+` of
 //!   one name with itself, and halts at 10. The refusal adds a second local.
 //! - `return x - x` stays with the self-diff seal, which requires one `-` of
@@ -261,8 +263,9 @@ fn local_mod_literal_stays_with_the_local_mod_literal_seal() {
     assert_source_stack("mod-kept", "local x = 5\nreturn x % 2\n", "[Float(1.0)]");
 }
 
-/// `return a % b` of two distinct locals is an ordinary refusal. A third local
-/// keeps that refusal and is not this one-local seal.
+/// `return a % b` of two distinct locals in three statements belongs to the
+/// two-local modulo seal. A third local keeps that remainder an ordinary
+/// refusal: no seal owns four statements of this shape.
 #[test]
 fn two_local_remainder_after_a_third_local_keeps_the_non_call_refusal() {
     let source = "local a = 7\nlocal b = 3\nlocal c = 1\nreturn a % b\n";

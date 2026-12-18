@@ -32,9 +32,10 @@
 //!
 //! The other six are not adapted: `return 5 % 2`, a float literal operand,
 //! `return 2 % x % 3`, a const local, a float initialiser and a non-numeric
-//! local. Spans are derived from the fixture bytes. A two-local `return a % b`
-//! is an eleventh ordinary-path control: the return-product seal requires `*`
-//! or `/`, so it does not own that chunk.
+//! local. Spans are derived from the fixture bytes. A three-statement
+//! `return a % b` belongs to the two-local modulo seal and halts at 1. The
+//! eleventh control adds a third local, which that seal declines, so the
+//! ordinary planner keeps the refusal.
 //!
 //! The frozen empty-then chunks are declined here and stay with the ordinary
 //! planner. No sibling pin asserted `return x % 2` as a refusal, so none moved.
@@ -370,12 +371,12 @@ fn non_numeric_local_keeps_the_non_call_refusal() {
     refuse_expr(source, "x % 2", "non-call return value");
 }
 
-/// `local a = 7; local b = 3; return a % b` is not the return-product seal.
-/// That seal requires `*` or `/` of two names. This module requires one local
-/// and a literal. The ordinary planner keeps the refusal.
+/// `local a = 7; local b = 3; return a % b` belongs to the two-local modulo
+/// seal. A third local is not that seal and not this one. The ordinary
+/// planner keeps the refusal.
 #[test]
-fn two_local_modulo_keeps_the_non_call_refusal() {
-    let source = "local a = 7\nlocal b = 3\nreturn a % b\n";
+fn two_local_modulo_after_a_third_local_keeps_the_non_call_refusal() {
+    let source = "local a = 7\nlocal b = 3\nlocal c = 1\nreturn a % b\n";
     refuse_expr(source, "a % b", "non-call return value");
 }
 
