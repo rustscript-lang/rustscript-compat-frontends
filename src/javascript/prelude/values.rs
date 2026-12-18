@@ -413,8 +413,8 @@ pub(crate) fn append_dispatch(
         None
     };
     let after_number_to_fixed = number_to_fixed.map_or(after_number_to_string, |code| code + 1);
-    let number_to_precision = if lower.number_to_precision_used.get() {
-        super::number_proto_precision::append(
+    let number_to_exponential = if lower.number_to_exponential_used.get() {
+        super::number_proto_exponential::append(
             lower,
             ir,
             carrier_schema,
@@ -423,6 +423,21 @@ pub(crate) fn append_dispatch(
             after_number_to_fixed,
         )?;
         Some(after_number_to_fixed)
+    } else {
+        None
+    };
+    let after_number_to_exponential =
+        number_to_exponential.map_or(after_number_to_fixed, |code| code + 1);
+    let number_to_precision = if lower.number_to_precision_used.get() {
+        super::number_proto_precision::append(
+            lower,
+            ir,
+            carrier_schema,
+            span,
+            statements,
+            after_number_to_exponential,
+        )?;
+        Some(after_number_to_exponential)
     } else {
         None
     };
@@ -1502,6 +1517,82 @@ pub(crate) fn append_dispatch(
         ];
         tail = vec![branch(
             eq(var(code), int(super::intrinsics::NUMBER_TO_FIXED_CODE)),
+            vec![branch(
+                tag_is(var(receiver), value::NUMBER),
+                receiver_arm,
+                failure.clone(),
+                line,
+            )],
+            tail,
+            line,
+        )];
+    }
+    if e.lower.number_to_exponential_used.get() {
+        let exponential_helper = number_to_exponential
+            .expect("selected Number.prototype.toExponential helper");
+        let exponential_number = e.temp(TypeSchema::Number, Expr::Float(0.0))?;
+        let fraction_digits = e.temp(TypeSchema::Number, Expr::Float(0.0))?;
+        let has_fraction_digits = e.boolean()?;
+        let exponential_arg = e.boxed()?;
+        let argc = e.integer()?;
+        let args_borrow = Expr::Borrow(Box::new(var(args)));
+        let parser = e.lower.objects.expect("object runtime").numeric_default_value - 2;
+        let receiver_arm = vec![
+            assign(
+                exponential_number,
+                num(field(var(receiver), "number")),
+                line,
+            ),
+            assign(argc, call(B::Len.call_index(), vec![args_borrow.clone()]), line),
+            assign(fraction_digits, Expr::Float(0.0), line),
+            assign(has_fraction_digits, Expr::Bool(false), line),
+            branch(
+                lt(int(0), var(argc)),
+                vec![
+                    assign(
+                        exponential_arg,
+                        call(B::Get.call_index(), vec![args_borrow, int(0)]),
+                        line,
+                    ),
+                    branch(
+                        tag_is(var(exponential_arg), value::UNDEFINED),
+                        Vec::new(),
+                        vec![
+                            assign(
+                                fraction_digits,
+                                call(
+                                    B::MathTrunc.call_index(),
+                                    vec![number_argument(parser, carrier, var(exponential_arg))],
+                                ),
+                                line,
+                            ),
+                            assign(has_fraction_digits, Expr::Bool(true), line),
+                        ],
+                        line,
+                    ),
+                ],
+                Vec::new(),
+                line,
+            ),
+            assign(
+                out,
+                call(
+                    exponential_helper,
+                    vec![
+                        var(carrier),
+                        var(exponential_number),
+                        var(fraction_digits),
+                        var(has_fraction_digits),
+                    ],
+                ),
+                line,
+            ),
+        ];
+        tail = vec![branch(
+            eq(
+                var(code),
+                int(super::intrinsics::NUMBER_TO_EXPONENTIAL_CODE),
+            ),
             vec![branch(
                 tag_is(var(receiver), value::NUMBER),
                 receiver_arm,

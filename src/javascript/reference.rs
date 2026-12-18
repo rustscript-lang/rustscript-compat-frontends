@@ -4149,6 +4149,14 @@ fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result
             }
             if let ast::MemberProp::Ident(prop) = &member.prop
                 && prop.sym.as_str()
+                    == super::prelude::intrinsics::NUMBER_TO_EXPONENTIAL_NAME
+            {
+                lower.number_to_exponential_used.set(true);
+                lower.range_error_used.set(true);
+                lower.needs_ordinary_realm.set(true);
+            }
+            if let ast::MemberProp::Ident(prop) = &member.prop
+                && prop.sym.as_str()
                     == super::prelude::intrinsics::NUMBER_TO_PRECISION_NAME
             {
                 lower.number_to_precision_used.set(true);
@@ -4169,6 +4177,14 @@ fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result
                 && literal.value == super::prelude::intrinsics::NUMBER_TO_FIXED_NAME
             {
                 lower.number_to_fixed_used.set(true);
+                lower.range_error_used.set(true);
+                lower.needs_ordinary_realm.set(true);
+            }
+            if let ast::MemberProp::Computed(computed) = &member.prop
+                && let ast::Expr::Lit(ast::Lit::Str(literal)) = unwrap_parens(&computed.expr)
+                && literal.value == super::prelude::intrinsics::NUMBER_TO_EXPONENTIAL_NAME
+            {
+                lower.number_to_exponential_used.set(true);
                 lower.range_error_used.set(true);
                 lower.needs_ordinary_realm.set(true);
             }
@@ -4407,6 +4423,39 @@ fn note_target_member_for_builtins(lower: &Lowerer<'_>, member: &ast::MemberExpr
     }
 }
 
+fn note_number_format_member(lower: &Lowerer<'_>, member: &ast::MemberExpr) {
+    let name = match &member.prop {
+        ast::MemberProp::Ident(prop) => prop.sym.as_str(),
+        ast::MemberProp::Computed(computed) => {
+            let ast::Expr::Lit(ast::Lit::Str(literal)) = unwrap_parens(&computed.expr) else {
+                return;
+            };
+            let Some(name) = literal.value.as_str() else {
+                return;
+            };
+            name
+        }
+        _ => return,
+    };
+    match name {
+        super::prelude::intrinsics::NUMBER_TO_STRING_NAME => {
+            lower.number_to_string_used.set(true);
+        }
+        super::prelude::intrinsics::NUMBER_TO_FIXED_NAME => {
+            lower.number_to_fixed_used.set(true);
+        }
+        super::prelude::intrinsics::NUMBER_TO_EXPONENTIAL_NAME => {
+            lower.number_to_exponential_used.set(true);
+        }
+        super::prelude::intrinsics::NUMBER_TO_PRECISION_NAME => {
+            lower.number_to_precision_used.set(true);
+        }
+        _ => return,
+    }
+    lower.range_error_used.set(true);
+    lower.needs_ordinary_realm.set(true);
+}
+
 fn note_function_expr(
     lower: &Lowerer<'_>,
     expression: &ast::Expr,
@@ -4430,6 +4479,7 @@ fn note_function_expr(
             // spelling is the only feature site a source may have, and it
             // must never depend on a later Script-side read to open the gate.
             note_function_prototype_member(lower, member);
+            note_number_format_member(lower, member);
             if let ast::MemberProp::Ident(prop) = &member.prop
                 && prop.sym.as_str() == super::prelude::intrinsics::STRING_SEARCH_NAME
             {

@@ -457,9 +457,14 @@ pub(crate) const NUMBER_TO_STRING_CODE: i64 = NUMBER_NAMESPACE_CODE + 4;
 /// `name` row.
 pub(crate) const NUMBER_TO_FIXED_NAME: &str = "toFixed";
 pub(crate) const NUMBER_TO_FIXED_CODE: i64 = NUMBER_NAMESPACE_CODE + 3;
+/// `Number.prototype.toExponential` uses free function code 366, after the
+/// existing RegExp lastIndex setter at 365. It stays clear of ArrayBuffer
+/// 300/301, fixed formatting 302 and Number.prototype.toString 303.
+pub(crate) const NUMBER_TO_EXPONENTIAL_NAME: &str = "toExponential";
+pub(crate) const NUMBER_TO_EXPONENTIAL_CODE: i64 = 366;
 /// `Number.prototype.toPrecision` uses dispatch code 367, clear of the
-/// 300..=303 Number-format window, ArrayBuffer 300/301, and sibling
-/// `toExponential` code 366. Code 304 belongs to `Array.prototype.reverse`.
+/// 300..=303 Number-format/ArrayBuffer window and sibling `toExponential`
+/// code 366. Code 304 belongs to `Array.prototype.reverse`.
 pub(crate) const NUMBER_TO_PRECISION_NAME: &str = "toPrecision";
 pub(crate) const NUMBER_TO_PRECISION_CODE: i64 = NUMBER_NAMESPACE_CODE + 68;
 const NUMBER_CONSTANTS: [(&str, f64); 8] = [
@@ -1378,6 +1383,9 @@ pub(crate) fn bootstrap_request_cells_with_function_api(
     ) + bootstrap_number_to_fixed_request_cells(
         lower.number_to_fixed_used.get(),
         function_names_used,
+    ) + bootstrap_number_to_exponential_request_cells(
+        lower.number_to_exponential_used.get(),
+        function_names_used,
     ) + bootstrap_number_to_precision_request_cells(
         lower.number_to_precision_used.get(),
         function_names_used,
@@ -1496,6 +1504,19 @@ fn bootstrap_number_to_fixed_request_cells(used: bool, function_names_used: bool
     let function_rows = 1 + u64::from(function_names_used);
     let function = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64 * function_rows;
     let key = 6 + NUMBER_TO_FIXED_NAME.len() as u64;
+    prototype_row + function + key
+}
+
+/// Extra manifest cells for the gated exponential formatter, with the same
+/// function metadata shape as `toFixed` and its own method-key String.
+fn bootstrap_number_to_exponential_request_cells(used: bool, function_names_used: bool) -> u64 {
+    if !used {
+        return 0;
+    }
+    let prototype_row = layout::ROW_CELLS as u64;
+    let function_rows = 1 + u64::from(function_names_used);
+    let function = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64 * function_rows;
+    let key = 6 + NUMBER_TO_EXPONENTIAL_NAME.len() as u64;
     prototype_row + function + key
 }
 
@@ -3060,12 +3081,11 @@ pub(crate) fn append(
         .into_iter()
         .enumerate()
         {
-            // The Number prototype owns a second row, its `toString`, only for
-            // a source that can name it. Every realm that never mentions
-            // `toString` keeps the exact one-row Number bridge and the exact
-            // previous bootstrap request. When the `.prototype` accessor is
-            // selected each existing prototype also gains one `constructor`
-            // row naming its carrier again, so `Number.prototype.constructor
+            // The Number prototype gains gated formatter rows only when the source
+            // can name them. A realm that selects none keeps its one-row bridge and
+            // exact previous bootstrap request. When `.prototype` is selected,
+            // each existing prototype gains one `constructor` row naming its
+            // carrier again, so `Number.prototype.constructor
             // === Number` holds without materializing a second object.
             // A `.constructor` read installs the three back-link rows even
             // when the source never spells the matching carrier name, because
@@ -3081,8 +3101,9 @@ pub(crate) fn append(
                         + i64::from(string_constructor)
                 }
                 1 => {
-                    1 + i64::from(e.lower.number_to_string_used.get())
+                    1 + i64::from(e.lower.number_to_exponential_used.get())
                         + i64::from(e.lower.number_to_fixed_used.get())
+                        + i64::from(e.lower.number_to_string_used.get())
                         + i64::from(e.lower.number_to_precision_used.get())
                         + i64::from(
                             function_prototype
@@ -3538,15 +3559,18 @@ pub(crate) fn append(
             (true, false, true),
             &mut body,
         )?;
-        // `Number.prototype.toString` is row 1 on the private Number
-        // prototype, directly after the shared `hasOwnProperty` row. Capacity
-        // 1, private arity 0, public length 1 (ES5.1 15.7.4.2), error false:
-        // the dispatcher reads the argument container, so the private arity
-        // stays 0 while the observable `length` matches the specification. It
-        // reuses the `toString` key String published for the String prototype
-        // row above, so the row costs seven cells and the function node twenty,
-        // never a second key. Only a source that names `toString` pays them.
-        if e.lower.number_to_string_used.get() {
+        // The bootstrap row writer publishes count=position+1, so keep these
+        // methods in ascending row order; a lower row written later would hide
+        // higher rows already installed on this prototype.
+        // The exponential formatter occupies the first Number-prototype
+        // method row, before the existing toFixed/toString entries, matching
+        // pinned Micro's Number.prototype key order. Its function has public
+        // length 1, private arity 0 and an optional shared name row.
+        if e.lower.number_to_exponential_used.get() {
+            let to_exponential_key =
+                string(&mut e, NUMBER_TO_EXPONENTIAL_NAME, stage, 0, &mut body)?;
+            let method_name_used =
+                e.lower.function_name_used.get() || e.lower.function_to_string_used.get();
             body.push(assign(
                 function,
                 call(
@@ -3555,8 +3579,8 @@ pub(crate) fn append(
                         var(carrier),
                         int(4),
                         var(objects[1]),
-                        int(1),
-                        int(NUMBER_TO_STRING_CODE),
+                        int(1 + i64::from(method_name_used)),
+                        int(NUMBER_TO_EXPONENTIAL_CODE),
                         int(0), int(0),
                         var(stage),
                         int(1),
@@ -3574,25 +3598,36 @@ pub(crate) fn append(
                 (false, false, false),
                 &mut body,
             )?;
+            if method_name_used {
+                trusted_data(
+                    &mut e,
+                    var(function),
+                    1,
+                    var(name),
+                    var(to_exponential_key),
+                    (false, false, false),
+                    &mut body,
+                )?;
+            }
             trusted_data(
                 &mut e,
                 var(objects[6]),
                 1,
-                var(to_string_key),
+                var(to_exponential_key),
                 var(function),
                 (true, false, true),
                 &mut body,
             )?;
         }
-        // The one-row Number.prototype.toFixed function is inserted after the
-        // admitted toString row. Its name row reuses the `name` key String
+        // The one-row Number.prototype.toFixed function follows the exponential
+        // formatter row when both are selected. Its name row reuses the `name` key String
         // retained by Error.prototype and its own key as the value. No new
         // permanent root is needed.
         if e.lower.number_to_fixed_used.get() {
             let to_fixed_key = string(&mut e, NUMBER_TO_FIXED_NAME, stage, 0, &mut body)?;
             let method_name_used =
                 e.lower.function_name_used.get() || e.lower.function_to_string_used.get();
-            let fixed_row = 1 + i64::from(e.lower.number_to_string_used.get());
+            let fixed_row = 1 + i64::from(e.lower.number_to_exponential_used.get());
             body.push(assign(
                 function,
                 call(
@@ -3641,15 +3676,65 @@ pub(crate) fn append(
                 &mut body,
             )?;
         }
-        // The one-row Number.prototype.toPrecision function follows toFixed.
-        // Its optional `name` row reuses the method key String as its value.
+        // `Number.prototype.toString` follows the formatter rows on the private Number
+        // prototype, after the shared `hasOwnProperty` and formatter rows. Capacity
+        // 1, private arity 0, public length 1 (ES5.1 15.7.4.2), error false:
+        // the dispatcher reads the argument container, so the private arity
+        // stays 0 while the observable `length` matches the specification. It
+        // reuses the `toString` key String published for the String prototype
+        // row above, so the row costs seven cells and the function node twenty,
+        // never a second key. Only a source that names `toString` pays them.
+        if e.lower.number_to_string_used.get() {
+            body.push(assign(
+                function,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(4),
+                        var(objects[1]),
+                        int(1),
+                        int(NUMBER_TO_STRING_CODE),
+                        int(0), int(0),
+                        var(stage),
+                        int(1),
+                        E::Float(0.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_data(
+                &mut e,
+                var(function),
+                0,
+                var(length_key),
+                value::number(E::Float(1.0)),
+                (false, false, false),
+                &mut body,
+            )?;
+            let to_string_row = 1
+                + i64::from(e.lower.number_to_exponential_used.get())
+                + i64::from(e.lower.number_to_fixed_used.get());
+            trusted_data(
+                &mut e,
+                var(objects[6]),
+                to_string_row,
+                var(to_string_key),
+                var(function),
+                (true, false, true),
+                &mut body,
+            )?;
+        }
+        // `Number.prototype.toPrecision` is installed immediately after the
+        // other formatter rows, preserving ascending property indices.
         if e.lower.number_to_precision_used.get() {
             let to_precision_key = string(&mut e, NUMBER_TO_PRECISION_NAME, stage, 0, &mut body)?;
             let method_name_used =
                 e.lower.function_name_used.get() || e.lower.function_to_string_used.get();
             let precision_row = 1
-                + i64::from(e.lower.number_to_string_used.get())
-                + i64::from(e.lower.number_to_fixed_used.get());
+                + i64::from(e.lower.number_to_exponential_used.get())
+                + i64::from(e.lower.number_to_fixed_used.get())
+                + i64::from(e.lower.number_to_string_used.get());
             body.push(assign(
                 function,
                 call(
@@ -4230,6 +4315,7 @@ pub(crate) fn append(
             // Object prototype already retains, so only the row is charged.
             if function_prototype {
                 let constructor_row = 1
+                    + i64::from(e.lower.number_to_exponential_used.get())
                     + i64::from(e.lower.number_to_string_used.get())
                     + i64::from(e.lower.number_to_fixed_used.get())
                     + i64::from(e.lower.number_to_precision_used.get());
@@ -6021,6 +6107,20 @@ mod budget_tests {
     }
 
     #[test]
+    fn number_to_exponential_request_cells_cover_the_gated_prototype_row() {
+        assert_eq!(bootstrap_number_to_exponential_request_cells(false, false), 0);
+        let key = 6 + NUMBER_TO_EXPONENTIAL_NAME.len() as u64;
+        assert_eq!(
+            bootstrap_number_to_exponential_request_cells(true, false),
+            7 + 3 + layout::FUNCTION_CELLS as u64 + 7 + key,
+        );
+        assert_eq!(
+            bootstrap_number_to_exponential_request_cells(true, true),
+            7 + 3 + layout::FUNCTION_CELLS as u64 + 14 + key,
+        );
+    }
+
+    #[test]
     fn number_to_precision_request_cells_cover_the_gated_prototype_row() {
         assert_eq!(bootstrap_number_to_precision_request_cells(false, false), 0);
         assert_eq!(
@@ -6071,7 +6171,7 @@ mod budget_tests {
                 + 1
         );
         // Emission-level witness: naming `toString` adds exactly one row to one
-        // permanent prototype and exactly one code-300 function node, and it
+        // permanent prototype and exactly one code-303 function node, and it
         // never moves the permanent root capacity.
         let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
         let context = vm::SourceFrontendContext {

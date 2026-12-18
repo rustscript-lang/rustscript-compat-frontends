@@ -1,4 +1,4 @@
-//! `Number.prototype.toString(radix)` body (dispatch code 300).
+//! `Number.prototype.toString(radix)` body (dispatch code 303).
 //!
 //! ES5.1 15.7.4.2 with a bounded domain:
 //!
