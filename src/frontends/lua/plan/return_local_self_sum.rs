@@ -17,8 +17,9 @@
 //! those initials. A difference of two distinct locals belongs to the
 //! return-sub seal. A difference of one local with itself belongs to the
 //! self-diff seal.
-//! A product or quotient of two locals belongs to the return-product seal. A
-//! difference, product, quotient or remainder of one local and a literal
+//! A product or quotient of two distinct locals belongs to the return-product
+//! seal. A product of one local with itself belongs to the self-product seal.
+//! A difference, product, quotient or remainder of one local and a literal
 //! belongs to that literal seal. An assignment of a product belongs to the
 //! mul-assign seal. Every terminal comparison seal requires an `if`. None of
 //! those checks can own this chunk, and this check cannot own theirs: it

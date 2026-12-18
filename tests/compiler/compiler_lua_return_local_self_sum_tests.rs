@@ -11,21 +11,24 @@
 //! cannot: the sum equals the initialiser, so the two loads and the `Add`
 //! are the pin.
 //!
-//! Ten plan-phase refusals. Two listed shapes belong to a sibling seal, so
-//! those refusals are near misses that sibling declines. Each of those
-//! categories is also split: the unadapted source is a sibling halt, and the
-//! refusal keeps the offending expression as the pinned span.
+//! Ten plan-phase refusals. Four belong to a sibling seal, so those refusals
+//! are near misses that sibling declines. Two of those are also split: the
+//! unadapted source is a sibling halt, and the refusal keeps the offending
+//! expression as the pinned span.
 //! - `return x + 1` stays with the return-add seal, which admits at most one
 //!   other local. The refusal adds two further locals.
 //! - `return a + b` stays with the two-local-sum seal, which requires exactly
 //!   two distinct locals and three statements. The refusal adds a third local.
 //!
-//! The other eight are not adapted: `return x - x`, `return x * x`,
-//! `return x + x + x`, `return 5 + 5`, a float operand, a const local, a
-//! float initialiser and a non-numeric local. No sibling owns those: the
-//! difference and product seals require two distinct locals, and the literal
-//! seals require a literal operand. Spans are derived from each source's own
-//! bytes.
+//! A two-statement `return x - x` belongs to the self-diff seal and halts at
+//! 0. This module's refusal adds a second local, which that seal declines.
+//! A two-statement `return x * x` belongs to the self-product seal and halts
+//! at 25. This module's refusal adds a second local, which that seal declines.
+//! The other six are not adapted: `return x + x + x`, `return 5 + 5`, a float
+//! operand, a const local, a float initialiser and a non-numeric local. No
+//! sibling owns those: the product seal requires two distinct locals, and the
+//! literal seals require a literal operand. Spans are derived from each
+//! source's own bytes.
 //!
 //! The frozen empty-then chunks are declined here and stay with the ordinary
 //! planner. No sibling pin asserted the two-statement `return x + x` as a
@@ -249,15 +252,19 @@ fn two_distinct_locals_stay_with_the_two_local_sum_seal() {
     );
 }
 
+/// A two-statement `return x - x` belongs to the self-diff seal. A second
+/// local makes three statements, which that seal declines.
 #[test]
 fn same_local_difference_keeps_the_non_call_refusal() {
-    let source = "local x = 5\nreturn x - x\n";
+    let source = "local x = 5\nlocal y = 1\nreturn x - x\n";
     refuse_expr(source, "x - x", "non-call return value");
 }
 
+/// A two-statement `return x * x` belongs to the self-product seal. A second
+/// local makes three statements, which that seal declines.
 #[test]
 fn same_local_product_keeps_the_non_call_refusal() {
-    let source = "local x = 5\nreturn x * x\n";
+    let source = "local x = 5\nlocal y = 1\nreturn x * x\n";
     refuse_expr(source, "x * x", "non-call return value");
 }
 

@@ -8,13 +8,16 @@
 //! local. The operator and the operand order are the source order.
 //!
 //! One declaration cannot supply two distinct locals, so the two declarations
-//! are exactly the two operands. A same-local product, a literal operand, a
-//! subtraction, a const, a string, a global, a mixed chain and a longer chain
-//! are not this shape. They fall through. A sum of two distinct numeric locals
-//! belongs to the two-local-sum seal. The return-add seal requires `+` against
-//! a literal. The return-sub seal requires `-` of two names. The comparison,
-//! equality and inequality seals require an `if`. None of those checks can own
-//! this chunk, and this check cannot own theirs.
+//! are exactly the two operands. A two-statement product of one local with
+//! itself belongs to the self-product seal; this check declines it because it
+//! requires two distinct locals. A same-local product after a second
+//! declaration, a literal operand, a subtraction, a const, a string, a global,
+//! a mixed chain and a longer chain are not this shape. They fall through. A
+//! sum of two distinct numeric locals belongs to the two-local-sum seal. The
+//! return-add seal requires `+` against a literal. The return-sub seal requires
+//! `-` of two names. The comparison, equality and inequality seals require an
+//! `if`. None of those checks can own this chunk, and this check cannot own
+//! theirs.
 //!
 //! Every name is pinned by resolver identity, not by spelling. [`derive`]
 //! admits only the shape above. [`Witness::validate`] re-runs [`derive`] and

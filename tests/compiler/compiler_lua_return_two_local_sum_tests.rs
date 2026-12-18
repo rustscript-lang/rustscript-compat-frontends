@@ -326,8 +326,10 @@ fn distinct_local_difference_stays_with_the_return_sub_seal() {
     );
 }
 
-/// `a * b` belongs to the return-product seal. A same-local product is not
-/// that seal and not this one.
+/// `a * b` belongs to the return-product seal. A two-statement `return x * x`
+/// belongs to the self-product seal. This refusal keeps two locals, which that
+/// seal declines, and a same-local product, which the return-product seal
+/// declines.
 #[test]
 fn same_local_product_keeps_the_non_call_refusal() {
     let source = "local a = 1\nlocal b = 2\nreturn a * a\n";

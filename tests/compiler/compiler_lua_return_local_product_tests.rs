@@ -292,8 +292,9 @@ fn distinct_local_subtraction_stays_with_the_return_sub_seal() {
     );
 }
 
-/// A product of one binding with itself fails the distinct-operand rule, so the
-/// ordinary planner still refuses the whole product.
+/// A two-statement product of one binding with itself belongs to the
+/// self-product seal. This refusal keeps a second local, which that seal
+/// declines, so the ordinary planner still refuses the whole product.
 #[test]
 fn same_local_product_keeps_the_non_call_refusal() {
     let source = "local a = 5\nlocal b = 2\nreturn a * a\n";
