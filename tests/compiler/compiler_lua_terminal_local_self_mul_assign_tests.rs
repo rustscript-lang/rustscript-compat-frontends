@@ -8,7 +8,7 @@
 //! Four runtime halts: the fixture, zero, two and one. Each pins the bytecode
 //! projection.
 //!
-//! Ten plan-phase refusals. Six listed shapes are not plan refusals of this
+//! Ten plan-phase refusals. Seven listed shapes are not plan refusals of this
 //! seal as written, so those categories are adapted:
 //! - `x = x * 2` belongs to the mul-assign seal and halts at 10. The refusal
 //!   adds an unused local, which that seal declines, and the ordinary planner
@@ -26,15 +26,20 @@
 //! - The three-statement `x = x % x` belongs to the self-rem-assign seal and
 //!   halts at 0. The refusal adds an unused local, which that seal declines,
 //!   and the ordinary planner still refuses `%`.
+//! - The four-statement `x = x * y` belongs to the two-local mul-assign seal
+//!   and halts at 10. The refusal adds a third local, which that seal
+//!   declines, and this seal requires one binding and `*` of that name with
+//!   itself.
 //!
-//! The other four are the listed shapes: a product of two distinct locals, a
-//! three-operand chain, a float initialiser and a non-numeric local. Spans are
-//! derived from each source's own bytes.
+//! The other three are the listed shapes: a three-operand chain, a float
+//! initialiser and a non-numeric local. Spans are derived from each source's
+//! own bytes.
 //!
 //! The frozen empty-then chunks are declined here and stay with the ordinary
-//! planner. A literal product stays with the mul-assign seal. `return x * x`
-//! stays with the self-product seal. `x = x / x` stays with the self-div-assign
-//! seal. `x = x % x` stays with the self-rem-assign seal. A self-sum and a
+//! planner. A literal product stays with the mul-assign seal. `x = x * y`
+//! stays with the two-local mul-assign seal. `return x * x` stays with the
+//! self-product seal. `x = x / x` stays with the self-div-assign seal.
+//! `x = x % x` stays with the self-rem-assign seal. A self-sum and a
 //! self-difference stay on the ordinary path and halt.
 
 use std::path::{Path, PathBuf};
@@ -398,15 +403,25 @@ fn self_remainder_after_an_extra_local_keeps_the_operator_refusal() {
     );
 }
 
-/// Two locals in the product are not this seal. No assignment seal owns a
-/// product of two distinct locals, so the operator refusal stays.
+/// The four-statement `x = x * y` belongs to the two-local mul-assign seal and
+/// halts at 10. A third local makes that seal decline, and this seal requires
+/// one binding and `*` of that name with itself.
 #[test]
-fn two_distinct_locals_keep_the_operator_refusal() {
-    let source = "local x = 5\nlocal y = 2\nx = x * y\nreturn x\n";
+fn two_distinct_locals_after_a_third_local_keep_the_operator_refusal() {
+    let source = "local x = 5\nlocal y = 2\nlocal z = 1\nx = x * y\nreturn x\n";
     refuse_expr(
         source,
         "x * y",
         "binary chain operator is not addition or subtraction",
+    );
+}
+
+#[test]
+fn two_distinct_locals_stay_with_the_two_local_mul_assign_seal() {
+    assert_source_stack(
+        "two-local-mul-kept",
+        "local x = 5\nlocal y = 2\nx = x * y\nreturn x\n",
+        "[Float(10.0)]",
     );
 }
 

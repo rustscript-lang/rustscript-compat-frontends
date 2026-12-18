@@ -178,6 +178,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TerminalTwoLocalDivAssign(plan)) => {
             emitter.emit_terminal_two_local_div_assign(plan)
         }
+        Some(CallablePlan::TerminalTwoLocalMulAssign(plan)) => {
+            emitter.emit_terminal_two_local_mul_assign(plan)
+        }
         Some(CallablePlan::ReturnParenthesisedSelf(plan)) => {
             emitter.emit_return_parenthesised_self(plan)
         }
@@ -4020,6 +4023,100 @@ impl<'a> Emitter<'a> {
             },
         ];
         let instructions = terminal_two_local_div_assign_instructions(
+            &stmts,
+            allocated,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Emit the sealed product of one local and another, stored back into the left slot.
+    ///
+    /// One slot holds each declared literal. The assignment loads the left
+    /// slot and then the right slot, multiplies the first load by the second,
+    /// and stores the product back into the left slot. It does not fold the
+    /// product and does not allocate a third slot. The chunk result loads that
+    /// same left slot. The instruction count is the number of statements built
+    /// here, and the local count is the slots allocated here. Both are checked
+    /// against the pinned budget before `finish` checks them again.
+    fn emit_terminal_two_local_mul_assign(
+        mut self,
+        witness: &super::plan::terminal_two_local_mul_assign::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        if witness.initialisers.len() != 2 {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal two local mul assign must combine two distinct declared slots",
+            ));
+        }
+        let mut allocated = 0u32;
+        let mut slot = |name: &str| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let left = slot("$twomulassign.left")?;
+        let right = slot("$twomulassign.right")?;
+        let lines = witness
+            .lines
+            .iter()
+            .map(|span| self.line(*span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [left_line, right_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "terminal two local mul assign must have two declarations, an assignment and a return",
+            ));
+        };
+        let left_bits =
+            witness
+                .initialisers
+                .first()
+                .copied()
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "terminal two local mul assign has no left literal",
+                ))?;
+        let right_bits =
+            witness
+                .initialisers
+                .get(1)
+                .copied()
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "terminal two local mul assign has no right literal",
+                ))?;
+        let float = Some(TypeSchema::Float);
+        // Two `Var` nodes, not one shared load. The lowering emits one Ldloc
+        // per node. The first load is the left operand and the second is the
+        // right operand.
+        let stmts = [
+            bind(
+                left,
+                float.clone(),
+                Expr::Float(f64::from_bits(left_bits)),
+                *left_line,
+            ),
+            bind(
+                right,
+                float,
+                Expr::Float(f64::from_bits(right_bits)),
+                *right_line,
+            ),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: left,
+                expr: Expr::Mul(Box::new(Expr::Var(left)), Box::new(Expr::Var(right))),
+                line: *assign_line,
+            },
+            Stmt::Expr {
+                expr: Expr::Var(left),
+                line: *return_line,
+            },
+        ];
+        let instructions = terminal_two_local_mul_assign_instructions(
             &stmts,
             allocated,
             witness,
@@ -11821,6 +11918,120 @@ fn terminal_two_local_div_assign_instructions(
     if returned_index != dividend_slot {
         return Err(EmitError::TargetShapeMismatch(
             "terminal two local div assign return must be the dividend slot",
+        ));
+    }
+    let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);
+    if statements != budget.instructions {
+        return Err(EmitError::BudgetMismatch {
+            counter: "instructions",
+            planned: budget.instructions,
+            actual: statements,
+        });
+    }
+    if locals != budget.locals {
+        return Err(EmitError::BudgetMismatch {
+            counter: "locals",
+            planned: budget.locals,
+            actual: locals,
+        });
+    }
+    Ok(statements)
+}
+
+/// Count the declaration lets, the multiplication stored back into the left
+/// slot and the terminal read actually built, then require those figures to
+/// match the pinned budget. The multiplication must load the left slot and
+/// then the right slot, first load multiplied by the second, and store into
+/// the left slot; a folded product is not this shape. `finish` repeats the
+/// instruction and local checks.
+fn terminal_two_local_mul_assign_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    witness: &super::plan::terminal_two_local_mul_assign::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    if witness.initialisers.len() != 2 || stmts.len() != 4 {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local mul assign must be two declaration lets, one store and one scalar read",
+        ));
+    }
+    let [left_let, right_let, product, returned] = stmts else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local mul assign must be two declaration lets, one store and one scalar read",
+        ));
+    };
+    let Stmt::Let {
+        index: left_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Float(left_value),
+        ..
+    } = left_let
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local mul assign left operand must be a float let",
+        ));
+    };
+    let Stmt::Let {
+        index: right_slot,
+        declared_schema: Some(TypeSchema::Float),
+        expr: Expr::Float(right_value),
+        ..
+    } = right_let
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local mul assign right operand must be a float let",
+        ));
+    };
+    if left_value.to_bits() != witness.initialisers[0]
+        || right_value.to_bits() != witness.initialisers[1]
+    {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local mul assign initialiser does not match the pinned literal",
+        ));
+    }
+    if left_slot == right_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local mul assign declarations must use distinct slots",
+        ));
+    }
+    let Stmt::Assign {
+        kind: AssignmentKind::Set,
+        index: stored_slot,
+        expr: Expr::Mul(left, right),
+        ..
+    } = product
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local mul assign must multiply the left slot by the right slot",
+        ));
+    };
+    if !matches!(left.as_ref(), Expr::Var(slot) if slot == left_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local mul assign must load the left slot first, not a folded product",
+        ));
+    }
+    if !matches!(right.as_ref(), Expr::Var(slot) if slot == right_slot) {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local mul assign must load the right slot second, not a folded product",
+        ));
+    }
+    if stored_slot != left_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local mul assign must store the product back into the left slot",
+        ));
+    }
+    let Stmt::Expr {
+        expr: Expr::Var(returned_index),
+        ..
+    } = returned
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local mul assign must read the left slot",
+        ));
+    };
+    if returned_index != left_slot {
+        return Err(EmitError::TargetShapeMismatch(
+            "terminal two local mul assign return must be the left slot",
         ));
     }
     let statements = u32::try_from(stmts.len()).unwrap_or(u32::MAX);

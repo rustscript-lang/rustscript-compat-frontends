@@ -127,6 +127,8 @@ pub(super) mod terminal_not_equal_literal;
 pub(super) mod terminal_two_local_div_assign;
 #[path = "plan/terminal_two_local_mod_assign.rs"]
 pub(super) mod terminal_two_local_mod_assign;
+#[path = "plan/terminal_two_local_mul_assign.rs"]
+pub(super) mod terminal_two_local_mul_assign;
 #[path = "plan/terminal_two_name_eq_mixed.rs"]
 pub(super) mod terminal_two_name_eq_mixed;
 #[path = "plan/terminal_two_name_equality.rs"]
@@ -2654,6 +2656,7 @@ pub(super) enum CallablePlan {
     ReturnTwoLocalMod(Box<return_two_local_mod::Witness>),
     TerminalTwoLocalModAssign(Box<terminal_two_local_mod_assign::Witness>),
     TerminalTwoLocalDivAssign(Box<terminal_two_local_div_assign::Witness>),
+    TerminalTwoLocalMulAssign(Box<terminal_two_local_mul_assign::Witness>),
     ReturnParenthesisedSelf(Box<return_parenthesised_self::Witness>),
     ReturnNegatedLocal(Box<return_negated_local::Witness>),
     NestedTableFieldChain(Box<nested_table_field_chain::Witness>),
@@ -4258,6 +4261,43 @@ pub(super) fn seal_source(
     // source an earlier seal owns still reaches that seal unchanged.
     if let Some(witness) = terminal_two_local_div_assign::derive(&unit) {
         return terminal_two_local_div_assign::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal assignment of one numeric local's product with a different
+    // numeric local, then a return of the left-hand binding, is refused by
+    // the ordinary planner as "binary chain operator is not addition or
+    // subtraction" over the product. The exact chunk is four statements: two
+    // one-name numeric local declarations, one assignment of the first
+    // binding multiplied by the second, and a return of the first binding.
+    // The return-product seal requires a return of `*` or `/` and three
+    // statements, not an assignment. The self-mul-assign seal requires one
+    // local and `*` of that name with itself. The mul-assign seal requires
+    // one local and a literal factor. The two-local div-assign seal requires
+    // `/`, not `*`. The two-local mod-assign seal requires `%`. The
+    // self-div-assign, self-rem-assign, div-assign and mod-assign seals
+    // require a different operator. The swap requires an exchange of the two
+    // bindings, not a product. Every terminal comparison seal requires an
+    // `if`. This check requires one assignment of one `*` whose target and
+    // left operand are the first binding and whose right operand is the
+    // second binding, then a return of that first binding, so it cannot own
+    // any of those chunks, and none of the seals above can own this one.
+    // Finite multiplication is commutative, but this seal still requires the
+    // target to be the left operand: `a = b * a` stays with the ordinary
+    // planner. The emitter loads the left slot then the right slot, applies
+    // one multiplication, stores the product back into the left slot, and
+    // the last statement reads that slot. It does not fold. `0 * 0` is 0,
+    // not NaN. `1 * 1` is 1. A same-local product stays with the
+    // self-mul-assign seal. A product of a local and an integer stays with
+    // the mul-assign seal. A return of one local multiplied by another stays
+    // with the return-product seal. A quotient of one local by another stays
+    // with the two-local div-assign seal. A remainder of one local over
+    // another stays with the two-local mod-assign seal. A statement after an
+    // `if` is not this shape, so the empty-then trailing-return pins stay
+    // with the ordinary planner. Dispatch it here, after the two-local
+    // div-assign seal and before the ordinary planner. A near-miss falls
+    // through and keeps the original refusal. This check is exact, so every
+    // source an earlier seal owns still reaches that seal unchanged.
+    if let Some(witness) = terminal_two_local_mul_assign::derive(&unit) {
+        return terminal_two_local_mul_assign::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -13388,6 +13428,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalTwoLocalDivAssign(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalTwoLocalMulAssign(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnParenthesisedSelf(plan)) => {
