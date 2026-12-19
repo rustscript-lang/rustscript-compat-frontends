@@ -84,6 +84,9 @@ impl Mode {
             Self::Object => Kind::Object,
         }
     }
+    /// Shared numeric conversion. Object and Array stay refused here so
+    /// equality, relational, addition, and assignment keep their nonprimitive
+    /// refusal. Bitwise lowering uses `from_kind_bitwise`.
     pub(in crate::javascript) fn from_kind(kind: Kind) -> Option<Self> {
         Some(match kind {
             Kind::Dynamic => Self::Dynamic,
@@ -92,10 +95,19 @@ impl Mode {
             Kind::Null => Self::Null,
             Kind::Undefined => Self::Undefined,
             Kind::String => Self::String,
-            Kind::Array => Self::Array,
-            Kind::Object => Self::Object,
             _ => return None,
         })
+    }
+
+    /// Number-hint ToPrimitive modes. Only `lower_bitwise` and
+    /// `lower_bitwise_not` may consult this; every other caller uses
+    /// `from_kind` and continues to refuse Object and Array.
+    pub(in crate::javascript) fn from_kind_bitwise(kind: Kind) -> Option<Self> {
+        match kind {
+            Kind::Array => Some(Self::Array),
+            Kind::Object => Some(Self::Object),
+            other => Self::from_kind(other),
+        }
     }
 }
 
@@ -274,14 +286,19 @@ impl Lowerer<'_> {
                 | Operator::RightShift
                 | Operator::UnsignedRightShift
         );
-        let mode = Mode::from_kind(kind)
-            .filter(|mode| !matches!(mode, Mode::Array | Mode::Object) || bitwise)
-            .ok_or_else(|| {
-                self.error(
-                    span,
-                    "Primitive numeric conversion requires numeric primitive operands",
-                )
-            })?;
+        // Object/Array are a bitwise-only seal. Other operators must not
+        // record them even if a caller passes those kinds.
+        let mode = if bitwise {
+            Mode::from_kind_bitwise(kind)
+        } else {
+            Mode::from_kind(kind)
+        }
+        .ok_or_else(|| {
+            self.error(
+                span,
+                "Primitive numeric conversion requires numeric primitive operands",
+            )
+        })?;
         if self.primitive_number.dead_capability.get() {
             return Ok(());
         }
@@ -476,6 +493,21 @@ impl Lowerer<'_> {
             return Ok(());
         }
         let site = (span.lo.0, span.hi.0, op, role);
+        let bitwise = matches!(
+            op,
+            Operator::Not
+                | Operator::And
+                | Operator::Or
+                | Operator::Xor
+                | Operator::LeftShift
+                | Operator::RightShift
+                | Operator::UnsignedRightShift
+        );
+        let expected = if bitwise {
+            Mode::from_kind_bitwise(kind)
+        } else {
+            Mode::from_kind(kind)
+        };
         if !self.primitive_number.sealed.get()
             || self
                 .primitive_number
@@ -483,7 +515,7 @@ impl Lowerer<'_> {
                 .borrow()
                 .get(&site)
                 .copied()
-                != Mode::from_kind(kind)
+                != expected
         {
             return Err(self.error(
                 span,
