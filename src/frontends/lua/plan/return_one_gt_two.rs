@@ -11,6 +11,8 @@
 //! above own them. `return 2 > 1` has the operands reversed, so the
 //! two-greater-than-one seal owns it. `return 1 >= 2` is the
 //! one-greater-or-equal-two seal, so it is not a near miss of this one.
+//! `return 2 >= 1` is the two-greater-or-equal-one seal, so it is not a
+//! near miss of this one.
 //! `<=`, `>=`, `==`, `~=`, `+`, `and`,
 //! `or`, and `not` are different operators. Another integer pair, a second
 //! comparison, and a spacing change are different chunks. An if condition

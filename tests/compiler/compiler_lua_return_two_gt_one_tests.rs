@@ -7,13 +7,15 @@
 //! One admitted runtime halt, which also pins `Cgt`, the operand order, and
 //! the absent `Not` / `Clt`. `return 1 > 2` still stops at `Bool(false)`
 //! through the one-greater-than-two seal. `return 1 < 2` still stops at
-//! `Bool(true)` through the one-less-than-two seal. `return 2 < 1` still
-//! stops at `Bool(false)` through the two-less-than-one seal.
+//! `Bool(true)` through the one-less-than-two seal.
+//! `return 2 < 1` still stops at `Bool(false)` through the two-less-than-one
+//! seal. `return 2 >= 1` is the two-greater-or-equal-one seal, not a
+//! refusal of this one.
 //!
 //! Four refusal categories, none adapted. No sibling owns them:
 //! - `return 4 > 1` stays `UnsupportedExpression { shape: "non-call return value" }`
 //! - `return 3 > 1` stays that same expression refusal
-//! - `return 2 >= 1` stays that same expression refusal
+//! - `return 4 >= 1` stays that same expression refusal
 //! - `return 1 + 1` stays that same expression refusal
 
 use std::path::{Path, PathBuf};
@@ -253,9 +255,9 @@ fn three_greater_than_one_keeps_the_expression_refusal() {
 }
 
 #[test]
-fn two_greater_or_equal_one_keeps_the_expression_refusal() {
-    let source = "return 2 >= 1\n";
-    refuse_expr(source, "2 >= 1");
+fn four_greater_or_equal_one_keeps_the_expression_refusal() {
+    let source = "return 4 >= 1\n";
+    refuse_expr(source, "4 >= 1");
 }
 
 #[test]
