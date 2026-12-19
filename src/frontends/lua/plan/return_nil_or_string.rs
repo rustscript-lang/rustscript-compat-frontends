@@ -8,12 +8,13 @@
 //!
 //! Exclusion is the nil left, the `or`, and the string `"yes"`, not dispatch
 //! order. An `and`, an integer zero, `false`, and any other string are a
-//! different chunk. `return false or "yes"` is the false-or-string seal, not
-//! a refusal of this one. Six near misses stay with the ordinary planner, and
-//! none is adapted: `return true or "yes"`, `return true and "yes"`,
-//! `return nil or "no"`, `return nil or 1`, `return 0 or "yes"`, and
-//! `return 1 + 1`. `return (42)` and `return -42` are a parenthesis and a
-//! unary minus, so they are not this shape either.
+//! different chunk. `return false or "yes"` is the false-or-string seal, and
+//! `return true and "yes"` is the true-and-string seal, not a refusal of this
+//! one. Six near misses stay with the ordinary planner, and none is adapted:
+//! `return true or "yes"`, `return true and "no"`, `return nil or "no"`,
+//! `return nil or 1`, `return 0 or "yes"`, and `return 1 + 1`. `return (42)`
+//! and `return -42` are a parenthesis and a unary minus, so they are not this
+//! shape either.
 
 use super::exec_literal::{
     chain_one, count_stmt, lone_return, return_span, short_string,
