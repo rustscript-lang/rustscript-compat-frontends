@@ -11,7 +11,7 @@
 //!
 //! Four refusal categories, none adapted. No sibling owns them:
 //! - `return 3 < 1` stays `UnsupportedExpression { shape: "non-call return value" }`
-//! - `return 1 > 2` stays that same expression refusal
+//! - `return 3 > 1` stays that same expression refusal
 //! - `return 2 <= 1` stays that same expression refusal
 //! - `return 1 + 1` stays that same expression refusal
 
@@ -242,9 +242,9 @@ fn three_less_than_one_keeps_the_expression_refusal() {
 }
 
 #[test]
-fn one_greater_than_two_keeps_the_expression_refusal() {
-    let source = "return 1 > 2\n";
-    refuse_expr(source, "1 > 2");
+fn three_greater_than_one_keeps_the_expression_refusal() {
+    let source = "return 3 > 1\n";
+    refuse_expr(source, "3 > 1");
 }
 
 #[test]
