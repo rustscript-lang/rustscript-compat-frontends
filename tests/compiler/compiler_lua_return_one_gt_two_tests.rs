@@ -7,11 +7,12 @@
 //! One admitted runtime halt, which also pins `Cgt`, the operand order, and
 //! the absent `Not` / `Clt`. `return 1 < 2` still stops at `Bool(true)`
 //! through the one-less-than-two seal. `return 2 < 1` still stops at
-//! `Bool(false)` through the two-less-than-one seal.
+//! `Bool(false)` through the two-less-than-one seal. `return 2 > 1` still
+//! stops at `Bool(true)` through the two-greater-than-one seal.
 //!
 //! Four refusal categories, none adapted. No sibling owns them:
 //! - `return 3 > 1` stays `UnsupportedExpression { shape: "non-call return value" }`
-//! - `return 2 > 1` stays that same expression refusal
+//! - `return 4 > 1` stays that same expression refusal
 //! - `return 1 >= 2` stays that same expression refusal
 //! - `return 1 + 1` stays that same expression refusal
 
@@ -241,9 +242,14 @@ fn three_greater_than_one_keeps_the_expression_refusal() {
 }
 
 #[test]
-fn two_greater_than_one_keeps_the_expression_refusal() {
-    let source = "return 2 > 1\n";
-    refuse_expr(source, "2 > 1");
+fn two_greater_than_one_stays_with_its_seal() {
+    assert_source_stack("two-gt-one", "return 2 > 1\n", "[Bool(true)]");
+}
+
+#[test]
+fn four_greater_than_one_keeps_the_expression_refusal() {
+    let source = "return 4 > 1\n";
+    refuse_expr(source, "4 > 1");
 }
 
 #[test]

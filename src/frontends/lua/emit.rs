@@ -294,6 +294,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ReturnOneLtTwo(plan)) => emitter.emit_return_one_lt_two(plan),
         Some(CallablePlan::ReturnTwoLtOne(plan)) => emitter.emit_return_two_lt_one(plan),
         Some(CallablePlan::ReturnOneGtTwo(plan)) => emitter.emit_return_one_gt_two(plan),
+        Some(CallablePlan::ReturnTwoGtOne(plan)) => emitter.emit_return_two_gt_one(plan),
         Some(CallablePlan::ReturnListIndex(plan)) => emitter.emit_return_list_index(plan),
         Some(CallablePlan::ReturnAliasWrite(plan)) => emitter.emit_return_alias_write(plan),
         Some(CallablePlan::ObjectKeyAlias(plan)) => emitter.emit_object_key_alias(plan),
@@ -7441,6 +7442,21 @@ impl<'a> Emitter<'a> {
     fn emit_return_one_gt_two(
         self,
         witness: &super::plan::return_one_gt_two::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let expr = Expr::Gt(
+            Box::new(Expr::Float(f64::from_bits(witness.left))),
+            Box::new(Expr::Float(f64::from_bits(witness.right))),
+        );
+        self.emit_scalar(line, expr)
+    }
+
+    /// Emit `2 > 1` as `Gt(left, right)` in source order. Core lowers that
+    /// comparison with `Cgt`. `>` is not wrapped in `Not`, and the bool is
+    /// not folded to a constant. The left operand is 2 and the right is 1.
+    fn emit_return_two_gt_one(
+        self,
+        witness: &super::plan::return_two_gt_one::Witness,
     ) -> Result<FrontendIr, EmitError> {
         let line = self.line(witness.line)?;
         let expr = Expr::Gt(
