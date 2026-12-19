@@ -298,6 +298,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ReturnOneGeTwo(plan)) => emitter.emit_return_one_ge_two(plan),
         Some(CallablePlan::ReturnTwoGeOne(plan)) => emitter.emit_return_two_ge_one(plan),
         Some(CallablePlan::ReturnOneLeTwo(plan)) => emitter.emit_return_one_le_two(plan),
+        Some(CallablePlan::ReturnTwoLeOne(plan)) => emitter.emit_return_two_le_one(plan),
         Some(CallablePlan::ReturnListIndex(plan)) => emitter.emit_return_list_index(plan),
         Some(CallablePlan::ReturnAliasWrite(plan)) => emitter.emit_return_alias_write(plan),
         Some(CallablePlan::ObjectKeyAlias(plan)) => emitter.emit_object_key_alias(plan),
@@ -7514,6 +7515,24 @@ impl<'a> Emitter<'a> {
     fn emit_return_one_le_two(
         self,
         witness: &super::plan::return_one_le_two::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let expr = Expr::Not(Box::new(Expr::Gt(
+            Box::new(Expr::Float(f64::from_bits(witness.left))),
+            Box::new(Expr::Float(f64::from_bits(witness.right))),
+        )));
+        self.emit_scalar(line, expr)
+    }
+
+    /// Emit `2 <= 1` as `Not(Gt(left, right))` in source order. IR has no
+    /// `Le`; `compare_expr` records that same mapping and is not changed
+    /// here. Core lowers the inner `Gt` with `Cgt` and then emits `Not`.
+    /// The comparison is not folded to `Bool(false)`. This path does not
+    /// allocate comparison temps and does not emit `Or` or `Eq`. The left
+    /// operand is 2 and the right is 1.
+    fn emit_return_two_le_one(
+        self,
+        witness: &super::plan::return_two_le_one::Witness,
     ) -> Result<FrontendIr, EmitError> {
         let line = self.line(witness.line)?;
         let expr = Expr::Not(Box::new(Expr::Gt(

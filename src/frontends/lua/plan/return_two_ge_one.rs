@@ -13,15 +13,16 @@
 //! above own them. `return 1 > 2` and `return 2 > 1` are `>`, so the seals
 //! above own them. `return 1 >= 2` has the operands reversed, so the
 //! one-greater-or-equal-two seal owns it. `return 4 >= 1` and
-//! `return 3 >= 1` are other integers. `<=`, `==`, `~=`, `+`, `and`, `or`,
-//! and `not` are different operators. A second comparison and a spacing
+//! `return 3 >= 1` are other integers. `return 2 <= 1` is `<=`, so the
+//! two-less-or-equal-one seal below owns it. `<=`, `==`, `~=`, `+`, `and`,
+//! `or`, and `not` are different operators. A second comparison and a spacing
 //! change are different chunks. An if condition is not a lone return, so
 //! this seal does not own the ordinary planner's `>=` condition refusal.
 //! The terminal less-than seal requires two locals and an if, so it cannot
 //! own this return.
 //!
 //! Four near misses stay with the ordinary planner, and none is adapted:
-//! `return 4 >= 1`, `return 3 >= 1`, `return 2 <= 1`, and `return 1 + 1`.
+//! `return 4 >= 1`, `return 3 >= 1`, `return 4 <= 1`, and `return 1 + 1`.
 //! Each stays `UnsupportedExpression { shape: "non-call return value" }`.
 //! `return (42)` and `return -42` are a parenthesis and a unary minus, so
 //! they are not this shape either.
