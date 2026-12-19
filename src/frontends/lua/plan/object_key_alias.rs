@@ -6,6 +6,8 @@
 //! the original table. The alias slot is a copy of the original table, so the
 //! write and the read name the same identity. A numeric alias write, a
 //! receiver alias, and any other local alias stay with the ordinary planner.
+//! A visible lexical `_ENV` among the five locals also stays there: `rawget`
+//! would then be `_ENV.rawget`, not the implicit root builtin.
 
 use super::exec_literal::return_span;
 use super::*;
@@ -107,7 +109,13 @@ fn unbound_rawget<'a>(unit: &Unit<'a>, expr: &'a Expr, owner: &[u8], original: &
         return None;
     }
     let site = unit.use_at(name.span)?;
-    if site.binding.is_some() {
+    // Lua 5.2 looks `rawget` up as a free name in the lexically visible
+    // environment. A local binding, a nested function, or a visible `_ENV`
+    // selects a different callable and leaves this seal.
+    if site.binding.is_some() || site.function_id != 0 {
+        return None;
+    }
+    if !has_no_visible_env(unit.resolution(), name.span, site.function_id) {
         return None;
     }
     let [Suffix::Call {

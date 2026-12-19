@@ -4664,8 +4664,9 @@ pub(super) fn seal_source(
     }
     // Object-key alias: four empty tables, an alias of the second used only as
     // a write key, then rawget of the original name. The numeric alias write
-    // above is a different statement shape. A weak-table alias receiver and an
-    // ipairs alias do not match, so they keep the ordinary refusal.
+    // above is a different statement shape. A weak-table alias receiver, an
+    // ipairs alias, and a visible lexical `_ENV` do not match, so they keep
+    // the ordinary refusal.
     if let Some(witness) = object_key_alias::derive(&unit) {
         return object_key_alias::seal(&unit, catalog, profile, witness);
     }
