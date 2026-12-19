@@ -870,3 +870,15 @@ fn nested_uncalled_require_refuses_before_missing_module_read() {
     let err = expect_load_error(compile_production(&main_path), "uncalled nested require");
     assert_eq!(parse_message(&err), "global require call is not an import");
 }
+
+#[test]
+fn directive_chunk_name_getter_keeps_space_and_bom_names_distinct() {
+    let named = analysis::analyze("# 7 \"foo.lua\"\nreturn 1\n").expect("named directive");
+    let spaced = analysis::analyze("# 1 \" foo\"\nreturn 1\n").expect("space name");
+    let bom_name = analysis::analyze("# 1 \"\u{feff}foo\"\nreturn 1\n").expect("bom name");
+    assert_eq!(named.chunk_name(), Some(&b"@foo.lua"[..]));
+    assert_eq!(spaced.chunk_name(), Some(&b" foo"[..]));
+    assert_eq!(bom_name.chunk_name(), Some(b"@\xef\xbb\xbffoo".as_slice()));
+    assert_ne!(named.chunk_name(), spaced.chunk_name());
+    assert_ne!(spaced.chunk_name(), bom_name.chunk_name());
+}

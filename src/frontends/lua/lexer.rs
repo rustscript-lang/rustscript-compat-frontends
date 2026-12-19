@@ -7,6 +7,9 @@
 
 use super::ast::{NumberKind, Span};
 
+/// `LJ_MAX_LINE` in `lj_def.h` is `LJ_MAX_MEM32`, not `i32::MAX`.
+const LJ_MAX_LINE: u32 = 0x7fff_ff00;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyntaxError {
     pub span: Span,
@@ -87,19 +90,34 @@ pub struct Lexed {
     pub has_bom: bool,
 }
 
+/// Directive chunk name from the same scan as [`Lexed`].
+///
+/// `None` means no directive supplied a name. Empty and whitespace names stay
+/// `Some` so they are not confused with a missing name. The `@` / `=` / space
+/// prefix is chosen from the raw first byte, before escapes.
+pub type LexMetadata = Option<Vec<u8>>;
+
 struct Scan<'a> {
     src: &'a [u8],
     pos: usize,
     line: u32,
     has_bom: bool,
+    chunk_name: Option<Vec<u8>>,
 }
 
+/// Token scan. Callers that need the directive name use [`lex_with_metadata`];
+/// this projection keeps the same scan and drops the name it does not return.
 pub fn lex(source: &[u8]) -> Result<Lexed, SyntaxError> {
+    Ok(lex_with_metadata(source)?.0)
+}
+
+pub fn lex_with_metadata(source: &[u8]) -> Result<(Lexed, LexMetadata), SyntaxError> {
     let mut scan = Scan {
         src: source,
         pos: 0,
         line: 1,
         has_bom: false,
+        chunk_name: None,
     };
     if source.starts_with(&[0xef, 0xbb, 0xbf]) {
         scan.pos = 3;
@@ -113,9 +131,12 @@ pub fn lex(source: &[u8]) -> Result<Lexed, SyntaxError> {
             // A leading '#' that is not '#!' is a line directive, as if a
             // newline had just been consumed. Do not consume the '#" here.
             scan.line = 1;
-            let hash = scan.pos;
-            if !scan.line_directive()? {
-                tokens.push(scan.token(Tok::Char(b'#'), hash, hash + 1, Vec::new(), None));
+            while scan.cur() == Some(b'#') {
+                let hash = scan.pos;
+                if !scan.line_directive()? {
+                    tokens.push(scan.token(Tok::Char(b'#'), hash, hash + 1, Vec::new(), None));
+                    break;
+                }
             }
         }
     }
@@ -138,10 +159,13 @@ pub fn lex(source: &[u8]) -> Result<Lexed, SyntaxError> {
             number_kind: None,
         });
     }
-    Ok(Lexed {
-        tokens,
-        has_bom: scan.has_bom,
-    })
+    Ok((
+        Lexed {
+            tokens,
+            has_bom: scan.has_bom,
+        },
+        scan.chunk_name,
+    ))
 }
 
 /// Width of a Lua newline at the start of the byte slice, or zero.
@@ -195,15 +219,20 @@ impl<'a> Scan<'a> {
         c == b'\n' || c == b'\r'
     }
 
-    fn finish_newline(&mut self) {
+    fn finish_newline(&mut self) -> Result<(), SyntaxError> {
+        let start = self.pos;
         self.pos += newline_width(&self.src[self.pos..]);
         self.line = self.line.saturating_add(1);
+        if self.line >= LJ_MAX_LINE {
+            return Err(self.err(start, "chunk has too many lines"));
+        }
+        Ok(())
     }
 
     fn skip_shebang(&mut self) -> Result<(), SyntaxError> {
         while let Some(c) = self.cur() {
             if Self::is_eol(c) {
-                self.finish_newline();
+                self.finish_newline()?;
                 return Ok(());
             }
             self.advance();
@@ -232,7 +261,7 @@ impl<'a> Scan<'a> {
             if !digit.is_ascii_digit() {
                 break;
             }
-            if line >= (i32::MAX as u32 - 9) / 10 {
+            if line >= (LJ_MAX_LINE - 9) / 10 {
                 return Err(self.err(start, "malformed line number directive"));
             }
             line = line * 10 + u32::from(digit - b'0');
@@ -244,19 +273,30 @@ impl<'a> Scan<'a> {
         if self.cur() == Some(b'"') {
             let before = self.line;
             self.advance();
-            self.short_string(b'"', start)?;
+            // Prefix is decided from the raw first byte, before escapes.
+            // Space, '=', and '@' are kept as written. Anything else gets '@'.
+            let prefix_at = !matches!(self.cur(), Some(b'=' | b'@' | b' '));
+            let bytes = self.short_string(b'"', start)?;
             if self.line != before {
                 return Err(self.err(start, "malformed line number directive"));
             }
+            let mut name = Vec::with_capacity(bytes.len() + usize::from(prefix_at));
+            if prefix_at {
+                name.push(b'@');
+            }
+            name.extend_from_slice(&bytes);
+            self.chunk_name = Some(name);
             while matches!(self.cur(), Some(b' ' | b'\t')) {
                 self.advance();
             }
         }
         match self.cur() {
-            Some(c) if Self::is_eol(c) => self.finish_newline(),
+            Some(c) if Self::is_eol(c) => self.finish_newline()?,
             None => {}
             _ => return Err(self.err(start, "malformed line number directive")),
         }
+        // Count the terminating newline before assigning. A `# 1` whose
+        // newline reaches LJ_MAX_LINE is "chunk has too many lines", not a reset.
         self.line = line;
         Ok(true)
     }
@@ -281,7 +321,7 @@ impl<'a> Scan<'a> {
             let start = self.pos;
             match c {
                 b'\n' | b'\r' => {
-                    self.finish_newline();
+                    self.finish_newline()?;
                     while self.cur() == Some(b'#') {
                         let hash = self.pos;
                         if !self.line_directive()? {
@@ -681,7 +721,7 @@ impl<'a> Scan<'a> {
         let start = self.pos;
         self.advance();
         if self.cur().is_some_and(Self::is_eol) {
-            self.finish_newline();
+            self.finish_newline()?;
         }
         let mut bytes = Vec::new();
         loop {
@@ -711,7 +751,7 @@ impl<'a> Scan<'a> {
                 if keep {
                     bytes.push(b'\n');
                 }
-                self.finish_newline();
+                self.finish_newline()?;
                 continue;
             }
             if keep {
@@ -776,7 +816,7 @@ impl<'a> Scan<'a> {
                                     break;
                                 }
                                 if Self::is_eol(ch) {
-                                    self.finish_newline();
+                                    self.finish_newline()?;
                                 } else {
                                     self.advance();
                                 }
@@ -784,7 +824,7 @@ impl<'a> Scan<'a> {
                         }
                         b'\n' | b'\r' => {
                             bytes.push(b'\n');
-                            self.finish_newline();
+                            self.finish_newline()?;
                         }
                         b'\\' | b'"' | b'\'' => {
                             bytes.push(esc);
