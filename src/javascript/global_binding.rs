@@ -23,6 +23,10 @@ pub(super) struct Plan {
     pub mutated: u16,
     pub initial: u16,
     pub shared: bool,
+    /// Unshadowed `globalThis` or script-level `this` demanded the intrinsic
+    /// object. Programs that never mention either leave this false and pay
+    /// nothing: no binding, no object, no key strings.
+    pub global_this: bool,
 }
 impl Plan {
     pub fn contains(&self, i: u8) -> bool {
@@ -294,7 +298,11 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
     }
     scan.list(&script.body, g.script, true);
     scan.plan.shared = scan.plan.mutated & scan.deferred_access != 0;
-    let Scan { plan, first, .. } = scan;
+    let Scan { mut plan, mut first, .. } = scan;
+    let mut global_this_span = None;
+    if script_demands_global_this(g, script, &mut plan, &mut first, &mut global_this_span) {
+        plan.global_this = true;
+    }
     for (i, span) in first.into_iter().enumerate() {
         if let Some(span) = span {
             let name = NAMES[i];
@@ -316,7 +324,318 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
             }
         }
     }
+    if plan.global_this && !g.scope(g.script).by_name.contains_key("globalThis") {
+        let span = global_this_span.unwrap_or_default();
+        let id = BindingId(g.bindings.len() as u32);
+        g.bindings.push(Binding {
+            id,
+            name: "globalThis".into(),
+            scope: g.script,
+            first_span: span,
+            fn_sites: Vec::new(),
+            alias: None,
+            written: true,
+        });
+        g.scopes[g.script.0 as usize]
+            .by_name
+            .insert("globalThis".into(), id);
+        g.scopes[g.script.0 as usize].order.push(id);
+    }
     plan
+}
+
+fn name_is_bound(g: &ScopeGraph, mut scope: ScopeId, name: &str) -> bool {
+    loop {
+        if g.scope(scope).by_name.contains_key(name) {
+            return true;
+        }
+        let Some(parent) = g.scope(scope).parent else {
+            return false;
+        };
+        scope = parent;
+    }
+}
+
+/// Unshadowed `globalThis`, script-level `this`, or a write of one of the ten
+/// writable names through that object. Nested bindings named `globalThis`
+/// shadow the intrinsic and do not demand it.
+fn script_demands_global_this(
+    g: &ScopeGraph,
+    script: &a::Script,
+    plan: &mut Plan,
+    first: &mut [Option<Span>; NAMES.len()],
+    span_out: &mut Option<Span>,
+) -> bool {
+    fn note(span_out: &mut Option<Span>, span: Span) {
+        if span_out.is_none() {
+            *span_out = Some(span);
+        }
+    }
+    fn walk_expr(
+        g: &ScopeGraph,
+        expr: &a::Expr,
+        scope: ScopeId,
+        plan: &mut Plan,
+        first: &mut [Option<Span>; NAMES.len()],
+        span_out: &mut Option<Span>,
+        hit: &mut bool,
+    ) {
+        match expr {
+            a::Expr::Ident(ident) if ident.sym == *"globalThis" && !name_is_bound(g, scope, "globalThis") => {
+                *hit = true;
+                note(span_out, ident.span);
+            }
+            a::Expr::This(this) if scope == g.script => {
+                *hit = true;
+                note(span_out, this.span);
+            }
+            a::Expr::Paren(paren) => walk_expr(g, &paren.expr, scope, plan, first, span_out, hit),
+            a::Expr::Assign(assign) => {
+                if let a::AssignTarget::Simple(a::SimpleAssignTarget::Member(member)) = &assign.left
+                {
+                    if member_base_is_unbound_global_this(g, member, scope) {
+                        if let Some((name, span)) = member_static_name(member) {
+                            if let Some(i) = index(name) {
+                                plan.mutated |= 1 << i;
+                                first[i as usize].get_or_insert(span);
+                                *hit = true;
+                                note(span_out, span);
+                            }
+                        }
+                    }
+                    walk_member(g, member, scope, plan, first, span_out, hit);
+                }
+                walk_expr(g, &assign.right, scope, plan, first, span_out, hit);
+                if let a::AssignTarget::Simple(a::SimpleAssignTarget::Ident(binding)) = &assign.left
+                {
+                    if binding.id.sym == *"globalThis" && !name_is_bound(g, scope, "globalThis") {
+                        *hit = true;
+                        note(span_out, binding.span);
+                    }
+                }
+            }
+            a::Expr::Member(member) => walk_member(g, member, scope, plan, first, span_out, hit),
+            a::Expr::Call(call) => {
+                if let a::Callee::Expr(callee) = &call.callee {
+                    walk_expr(g, callee, scope, plan, first, span_out, hit);
+                }
+                for arg in &call.args {
+                    walk_expr(g, &arg.expr, scope, plan, first, span_out, hit);
+                }
+            }
+            a::Expr::New(new) => {
+                walk_expr(g, &new.callee, scope, plan, first, span_out, hit);
+                if let Some(args) = &new.args {
+                    for arg in args {
+                        walk_expr(g, &arg.expr, scope, plan, first, span_out, hit);
+                    }
+                }
+            }
+            a::Expr::Unary(unary) => walk_expr(g, &unary.arg, scope, plan, first, span_out, hit),
+            a::Expr::Update(update) => walk_expr(g, &update.arg, scope, plan, first, span_out, hit),
+            a::Expr::Bin(binary) => {
+                walk_expr(g, &binary.left, scope, plan, first, span_out, hit);
+                walk_expr(g, &binary.right, scope, plan, first, span_out, hit);
+            }
+            a::Expr::Cond(cond) => {
+                walk_expr(g, &cond.test, scope, plan, first, span_out, hit);
+                walk_expr(g, &cond.cons, scope, plan, first, span_out, hit);
+                walk_expr(g, &cond.alt, scope, plan, first, span_out, hit);
+            }
+            a::Expr::Seq(seq) => {
+                for item in &seq.exprs {
+                    walk_expr(g, item, scope, plan, first, span_out, hit);
+                }
+            }
+            a::Expr::Array(array) => {
+                for elem in array.elems.iter().flatten() {
+                    walk_expr(g, &elem.expr, scope, plan, first, span_out, hit);
+                }
+            }
+            a::Expr::Object(object) => {
+                for prop in &object.props {
+                    if let a::PropOrSpread::Prop(prop) = prop {
+                        if let a::Prop::KeyValue(pair) = prop.as_ref() {
+                            if let a::PropName::Computed(key) = &pair.key {
+                                walk_expr(g, &key.expr, scope, plan, first, span_out, hit);
+                            }
+                            walk_expr(g, &pair.value, scope, plan, first, span_out, hit);
+                        }
+                    }
+                }
+            }
+            a::Expr::Fn(function) => walk_function(g, &function.function, plan, first, span_out, hit),
+            _ => {}
+        }
+    }
+    fn walk_member(
+        g: &ScopeGraph,
+        member: &a::MemberExpr,
+        scope: ScopeId,
+        plan: &mut Plan,
+        first: &mut [Option<Span>; NAMES.len()],
+        span_out: &mut Option<Span>,
+        hit: &mut bool,
+    ) {
+        walk_expr(g, &member.obj, scope, plan, first, span_out, hit);
+        if let a::MemberProp::Computed(key) = &member.prop {
+            walk_expr(g, &key.expr, scope, plan, first, span_out, hit);
+        }
+    }
+    fn walk_stmt(
+        g: &ScopeGraph,
+        stmt: &a::Stmt,
+        scope: ScopeId,
+        plan: &mut Plan,
+        first: &mut [Option<Span>; NAMES.len()],
+        span_out: &mut Option<Span>,
+        hit: &mut bool,
+    ) {
+        match stmt {
+            a::Stmt::Expr(expr) => walk_expr(g, &expr.expr, scope, plan, first, span_out, hit),
+            a::Stmt::Block(block) => {
+                for item in &block.stmts {
+                    walk_stmt(g, item, scope, plan, first, span_out, hit);
+                }
+            }
+            a::Stmt::Decl(a::Decl::Var(decl)) => {
+                for declarator in &decl.decls {
+                    if let Some(init) = &declarator.init {
+                        walk_expr(g, init, scope, plan, first, span_out, hit);
+                    }
+                }
+            }
+            a::Stmt::Decl(a::Decl::Fn(decl)) => {
+                walk_function(g, &decl.function, plan, first, span_out, hit)
+            }
+            a::Stmt::If(if_stmt) => {
+                walk_expr(g, &if_stmt.test, scope, plan, first, span_out, hit);
+                walk_stmt(g, &if_stmt.cons, scope, plan, first, span_out, hit);
+                if let Some(alt) = &if_stmt.alt {
+                    walk_stmt(g, alt, scope, plan, first, span_out, hit);
+                }
+            }
+            a::Stmt::Return(ret) => {
+                if let Some(arg) = &ret.arg {
+                    walk_expr(g, arg, scope, plan, first, span_out, hit);
+                }
+            }
+            a::Stmt::Throw(throw) => walk_expr(g, &throw.arg, scope, plan, first, span_out, hit),
+            a::Stmt::While(loop_) => {
+                walk_expr(g, &loop_.test, scope, plan, first, span_out, hit);
+                walk_stmt(g, &loop_.body, scope, plan, first, span_out, hit);
+            }
+            a::Stmt::DoWhile(loop_) => {
+                walk_stmt(g, &loop_.body, scope, plan, first, span_out, hit);
+                walk_expr(g, &loop_.test, scope, plan, first, span_out, hit);
+            }
+            a::Stmt::For(loop_) => {
+                if let Some(init) = &loop_.init {
+                    match init {
+                        a::VarDeclOrExpr::VarDecl(decl) => {
+                            for declarator in &decl.decls {
+                                if let Some(init) = &declarator.init {
+                                    walk_expr(g, init, scope, plan, first, span_out, hit);
+                                }
+                            }
+                        }
+                        a::VarDeclOrExpr::Expr(expr) => {
+                            walk_expr(g, expr, scope, plan, first, span_out, hit)
+                        }
+                    }
+                }
+                if let Some(test) = &loop_.test {
+                    walk_expr(g, test, scope, plan, first, span_out, hit);
+                }
+                if let Some(update) = &loop_.update {
+                    walk_expr(g, update, scope, plan, first, span_out, hit);
+                }
+                walk_stmt(g, &loop_.body, scope, plan, first, span_out, hit);
+            }
+            a::Stmt::ForIn(loop_) => {
+                if let a::ForHead::VarDecl(decl) = &loop_.left {
+                    for declarator in &decl.decls {
+                        if let Some(init) = &declarator.init {
+                            walk_expr(g, init, scope, plan, first, span_out, hit);
+                        }
+                    }
+                }
+                walk_expr(g, &loop_.right, scope, plan, first, span_out, hit);
+                walk_stmt(g, &loop_.body, scope, plan, first, span_out, hit);
+            }
+            a::Stmt::Try(try_stmt) => {
+                for item in &try_stmt.block.stmts {
+                    walk_stmt(g, item, scope, plan, first, span_out, hit);
+                }
+                if let Some(handler) = &try_stmt.handler {
+                    let handler_scope = g
+                        .catch_scopes
+                        .get(&(handler.span.lo.0, handler.span.hi.0))
+                        .copied()
+                        .unwrap_or(scope);
+                    for item in &handler.body.stmts {
+                        walk_stmt(g, item, handler_scope, plan, first, span_out, hit);
+                    }
+                }
+                if let Some(finalizer) = &try_stmt.finalizer {
+                    for item in &finalizer.stmts {
+                        walk_stmt(g, item, scope, plan, first, span_out, hit);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_function(
+        g: &ScopeGraph,
+        function: &a::Function,
+        plan: &mut Plan,
+        first: &mut [Option<Span>; NAMES.len()],
+        span_out: &mut Option<Span>,
+        hit: &mut bool,
+    ) {
+        let Some(body) = &function.body else {
+            return;
+        };
+        let scope = g
+            .function_scopes
+            .get(&(function.span.lo.0, function.span.hi.0))
+            .copied()
+            .unwrap_or(g.script);
+        for stmt in &body.stmts {
+            walk_stmt(g, stmt, scope, plan, first, span_out, hit);
+        }
+    }
+    let mut hit = false;
+    for stmt in &script.body {
+        walk_stmt(g, stmt, g.script, plan, first, span_out, &mut hit);
+    }
+    hit
+}
+
+fn member_base_is_unbound_global_this(
+    g: &ScopeGraph,
+    member: &a::MemberExpr,
+    scope: ScopeId,
+) -> bool {
+    match member.obj.as_ref() {
+        a::Expr::Ident(ident) => ident.sym == *"globalThis" && !name_is_bound(g, scope, "globalThis"),
+        a::Expr::Paren(paren) => match paren.expr.as_ref() {
+            a::Expr::Ident(ident) => {
+                ident.sym == *"globalThis" && !name_is_bound(g, scope, "globalThis")
+            }
+            _ => false,
+        },
+        a::Expr::This(_) => scope == g.script,
+        _ => false,
+    }
+}
+
+fn member_static_name(member: &a::MemberExpr) -> Option<(&str, Span)> {
+    match &member.prop {
+        a::MemberProp::Ident(ident) => Some((ident.sym.as_str(), ident.span)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

@@ -439,6 +439,19 @@ impl<'a> Builder<'a> {
                             }
                         }
                     }
+                } else if for_in_right_is_global_this(&loop_.right) {
+                    // The globalThis enumeration header is a real `var`. Other
+                    // for-in shapes still collect nothing and stay refused.
+                    if let ast::ForHead::VarDecl(declaration) = &loop_.left {
+                        self.walk_var_decl(declaration, scope)?;
+                        for declarator in &declaration.decls {
+                            if let ast::Pat::Ident(binding) = &declarator.name {
+                                self.note_write(scope, binding.id.sym.as_str());
+                            }
+                        }
+                    }
+                    self.walk_expr(&loop_.right, scope)?;
+                    self.walk_stmt(&loop_.body, scope)?;
                 }
                 Ok(())
             }
@@ -617,6 +630,15 @@ impl<'a> Builder<'a> {
             self.walk_stmts(&body.stmts, child)?;
         }
         Ok(())
+    }
+}
+
+/// Direct `for (var k in globalThis)` right-hand side, including parentheses.
+fn for_in_right_is_global_this(right: &ast::Expr) -> bool {
+    match right {
+        ast::Expr::Ident(ident) => ident.sym == *"globalThis",
+        ast::Expr::Paren(paren) => for_in_right_is_global_this(&paren.expr),
+        _ => false,
     }
 }
 

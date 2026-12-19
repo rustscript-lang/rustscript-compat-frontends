@@ -1,0 +1,108 @@
+//! First slice of a first-class globalThis: reads, enumeration, binding writes.
+use pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source;
+use vm::{Value, Vm, VmStatus};
+
+fn execute(source: &str) -> Value {
+    let mut machine: Vm = compile_javascript_es5_source(source)
+        .unwrap_or_else(|error| panic!("source must compile: {source}\n{error:?}"));
+    machine.set_jit_config(vm::JitConfig {
+        enabled: false,
+        ..vm::JitConfig::default()
+    });
+    machine.set_fuel(10_000_000);
+    let status = machine
+        .run()
+        .unwrap_or_else(|error| panic!("guest execution: {error:?}; stack={:?}", machine.stack()));
+    assert_eq!(status, VmStatus::Halted, "{source}");
+    machine.stack().last().expect("completion value").clone()
+}
+
+fn assert_guest_bool(source: &str, expected: bool) {
+    let result = execute(source);
+    let Value::Map(fields) = result else {
+        panic!("boxed Boolean result: {result:?}");
+    };
+    assert_eq!(
+        fields.get(&Value::string("tag")),
+        Some(&Value::Int(2)),
+        "{source} => {fields:?}"
+    );
+    assert_eq!(
+        fields.get(&Value::string("flag")),
+        Some(&Value::Bool(expected)),
+        "{source}"
+    );
+}
+
+#[test]
+fn global_object_bare_and_property_identity() {
+    assert_guest_bool(
+        "globalThis.Object===Object && globalThis.Math===Math && globalThis.globalThis===globalThis",
+        true,
+    );
+}
+
+#[test]
+fn global_object_this_is_global_this() {
+    assert_guest_bool(
+        "typeof globalThis==='object' && this===globalThis && typeof global==='undefined'",
+        true,
+    );
+}
+
+#[test]
+fn global_object_unknown_property_is_undefined() {
+    assert_guest_bool(
+        "typeof globalThis.notInstalled==='undefined' && globalThis.notInstalled===undefined",
+        true,
+    );
+}
+
+#[test]
+fn global_object_write_routes_to_script_binding() {
+    assert_guest_bool(
+        "var marker=11; globalThis.marker=13; marker===13",
+        true,
+    );
+}
+
+#[test]
+fn global_object_write_routes_to_writable_global() {
+    assert_guest_bool("globalThis.parseInt=7; parseInt===7", true);
+}
+
+#[test]
+fn global_object_for_in_order_prefix() {
+    // Prefix is the pinned order filtered to names this frontend installs.
+    // Function, Date, RegExp, Error, eval, console, performance, print, gc,
+    // load, setTimeout and clearTimeout are not installed here. The four URI
+    // functions are installed but absent from the pinned prefix, so they are
+    // not inserted. Script vars `names` and `k` follow the prefix.
+    let prefix = "Object,Number,Boolean,String,Array,Math,JSON,EvalError,RangeError,ReferenceError,SyntaxError,TypeError,URIError,InternalError,ArrayBuffer,Uint8ClampedArray,Int8Array,Uint8Array,Int16Array,Uint16Array,Int32Array,Uint32Array,Float32Array,Float64Array,parseInt,parseFloat,isNaN,isFinite,Infinity,NaN,undefined,globalThis,names,k,";
+    assert_guest_bool(
+        &format!(
+            "var names=''; for(var k in globalThis) names=names+k+','; names==='{prefix}'"
+        ),
+        true,
+    );
+}
+
+#[test]
+fn global_object_unmentioned_program_pays_nothing() {
+    let quiet = compile_javascript_es5_source("1;").expect("1; compiles");
+    let mentioned = compile_javascript_es5_source("globalThis;").expect("globalThis compiles");
+    assert!(
+        !quiet
+            .program()
+            .constants
+            .contains(&Value::string("globalThis")),
+        "a program that never mentions globalThis must not pay a globalThis constant"
+    );
+    let quiet_ops = quiet.program().code.len();
+    let mentioned_ops = mentioned.program().code.len();
+    assert!(
+        mentioned_ops > quiet_ops + 20,
+        "mentioning globalThis must allocate the object; quiet={quiet_ops} mentioned={mentioned_ops}"
+    );
+    assert_guest_bool("1===1", true);
+}
