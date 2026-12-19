@@ -1,4 +1,8 @@
 //! Demand-gated primitive URI calls. Guest codes are not IR indices.
+//!
+//! This file's URI codes stay 536..539. Private dispatch 374 is
+//! `performance.now` (`prelude::intrinsics`, literal `374`); 366..373 belong
+//! to sibling slices and are not assigned here.
 use super::super::prelude::{heap as heap_emit, object::*, uri, utf16_bridge};
 use super::*;
 use vm::{BuiltinFunction as B, Expr as E, Stmt as S, TypeSchema as T};

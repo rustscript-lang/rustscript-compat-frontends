@@ -131,6 +131,11 @@ const _: () = assert!(REGEXP_LASTINDEX_SET_CODE < 512);
 const _: () = assert!(REGEXP_EXEC_CODE < 512);
 const _: () = assert!(REGEXP_EXEC_CODE > SOURCE_FUNCTION_CODE_LIMIT);
 const _: () = assert!(ERROR_MESSAGE_GET_CODE > SOURCE_FUNCTION_CODE_LIMIT);
+/// Demand-gated `performance.now`. Literal 374. Sibling slices own 366..373.
+pub(crate) const PERFORMANCE_NOW_CODE: i64 = 374;
+const _: () = assert!(PERFORMANCE_NOW_CODE == 374);
+const _: () = assert!(PERFORMANCE_NOW_CODE > SOURCE_FUNCTION_CODE_LIMIT);
+const _: () = assert!(PERFORMANCE_NOW_CODE < 512);
 /// The one admitted public `RegExp.prototype.test`-shaped adapter for the
 /// admitted `/a/` literal. Code 274 follows `Date.prototype.getTime` and, like
 /// it, never overlaps a static (257..267), Math (512..546), numeric-global or
@@ -1297,8 +1302,46 @@ pub(crate) fn function_name_empty_root(lower: &Lowerer<'_>) -> i64 {
 }
 
 pub(crate) fn selected_root_capacity(lower: &Lowerer<'_>) -> i64 {
+    let names = lower.function_name_used.get() || lower.function_to_string_used.get();
+    let performance = lower.performance_used.get();
+    // A performance-only program must not occupy `function_name_empty_root`:
+    // the root helper treats that index as a String even when the name root
+    // is not installed. The extra slot is the skip, not a second object.
     base_root_capacity(lower)
-        + i64::from(lower.function_name_used.get() || lower.function_to_string_used.get())
+        + i64::from(names)
+        + i64::from(performance)
+        + i64::from(performance && !names)
+}
+
+/// Permanent root for the `performance` object. Always one past the anonymous
+/// name slot, so a source that never mentions `performance` keeps every
+/// earlier index and the previous frame capacity.
+pub(crate) fn performance_root(lower: &Lowerer<'_>) -> i64 {
+    base_root_capacity(lower) + 1
+}
+
+/// Cells of the demand-gated `performance` object, its `now` method, the
+/// `now` key, the method's length row, and the optional name row/key. Zero
+/// when the source never resolves `performance`.
+pub(crate) fn performance_now_request_cells(lower: &Lowerer<'_>) -> u64 {
+    if !lower.performance_used.get() {
+        return 0;
+    }
+    let name = lower.function_name_used.get() || lower.function_to_string_used.get();
+    let object = 3 + layout::OBJECT_HEADER_CELLS as u64 + layout::ROW_CELLS as u64;
+    let now_rows = 1 + u64::from(name);
+    let now = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64 * now_rows;
+    let now_key = 6 + 3;
+    let name_key = if name { 6 + 4 } else { 0 };
+    object + now + now_key + name_key
+}
+
+pub(crate) fn performance_now_request_nodes(lower: &Lowerer<'_>) -> u64 {
+    if !lower.performance_used.get() {
+        return 0;
+    }
+    let name = lower.function_name_used.get() || lower.function_to_string_used.get();
+    3 + u64::from(name)
 }
 
 /// Ordinary five-row method table rooted after every public realm root. The
@@ -1828,6 +1871,14 @@ pub(crate) fn append(
         // ordinary Object root, so its tail entry leaves the function set.
         let function_roots = if e.lower.json_used.get() {
             and(function_roots, not(eq(var(entry), int(json_root(e.lower)))))
+        } else {
+            function_roots
+        };
+        let function_roots = if e.lower.performance_used.get() {
+            and(
+                function_roots,
+                not(eq(var(entry), int(performance_root(e.lower)))),
+            )
         } else {
             function_roots
         };
@@ -4467,6 +4518,85 @@ pub(crate) fn append(
                 var(prototype),
                 call(root, vec![var(carrier), int(boolean_proto_entry)]),
                 (true, true, true),
+                &mut body,
+            )?;
+        }
+        if e.lower.performance_used.get() {
+            // Demand-gated `performance` object and its one own `now` method.
+            // The method's dispatch code is the literal 374. A source that
+            // never resolves `performance` does not allocate either node.
+            let performance = e.boxed()?;
+            let now_fn = e.boxed()?;
+            let name_used =
+                e.lower.function_name_used.get() || e.lower.function_to_string_used.get();
+            let now_rows = 1 + i64::from(name_used);
+            body.push(assign(
+                performance,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(3),
+                        var(objects[0]),
+                        int(1),
+                        int(0),
+                        int(0),
+                        int(0),
+                        var(permanent),
+                        int(performance_root(e.lower)),
+                        E::Float(0.0),
+                    ],
+                ),
+                line,
+            ));
+            body.push(assign(
+                now_fn,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(4),
+                        var(objects[1]),
+                        int(now_rows),
+                        int(374),
+                        int(0),
+                        int(0),
+                        var(stage),
+                        int(1),
+                        E::Float(0.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_data(
+                &mut e,
+                var(now_fn),
+                0,
+                var(length_key),
+                value::number(E::Float(0.0)),
+                (false, false, false),
+                &mut body,
+            )?;
+            let now_key = string(&mut e, "now", stage, 0, &mut body)?;
+            if name_used {
+                let name_key = string(&mut e, "name", stage, 3, &mut body)?;
+                trusted_data(
+                    &mut e,
+                    var(now_fn),
+                    1,
+                    var(name_key),
+                    var(now_key),
+                    (false, false, false),
+                    &mut body,
+                )?;
+            }
+            trusted_data(
+                &mut e,
+                var(performance),
+                0,
+                var(now_key),
+                var(now_fn),
+                (true, false, true),
                 &mut body,
             )?;
         }
