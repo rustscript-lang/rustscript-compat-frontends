@@ -192,6 +192,8 @@ mod tests {
                 json_used: std::cell::Cell::new(false),
                 performance_used: std::cell::Cell::new(false),
                 performance_now_host: None,
+                date_now_used: std::cell::Cell::new(false),
+                date_now_host: None,
                 global_this_used: std::cell::Cell::new(false),
                 global_this_aliases: std::collections::HashSet::new(),
                 number_namespace_used: std::cell::Cell::new(false),

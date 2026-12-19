@@ -1764,17 +1764,6 @@ impl SourceScan<'_> {
                 self.expr(&loop_.right, deferred);
                 self.statement(&loop_.body, deferred);
             }
-            ast::Stmt::ForIn(loop_) => {
-            if let ast::ForHead::VarDecl(decl) = &loop_.left {
-                for declarator in &decl.decls {
-                    if let Some(init) = &declarator.init {
-                        note_function_expr(lower, init, scope)?;
-                    }
-                }
-            }
-            note_function_expr(lower, &loop_.right, scope)?;
-            note_function_stmt(lower, &loop_.body, scope)
-        }
         ast::Stmt::ForOf(loop_) => {
                 // Numeric dense-Array iteration can throw a managed TypeError
                 // for a non-array RHS, and the body can throw.
@@ -4570,12 +4559,12 @@ fn note_stmt_for_builtins(lower: &Lowerer<'_>, statement: &ast::Stmt) -> Result<
             if let ast::ForHead::VarDecl(decl) = &loop_.left {
                 for declarator in &decl.decls {
                     if let Some(init) = &declarator.init {
-                        note_function_expr(lower, init, scope)?;
+                        note_expr_for_builtins(lower, init)?;
                     }
                 }
             }
-            note_function_expr(lower, &loop_.right, scope)?;
-            note_function_stmt(lower, &loop_.body, scope)
+            note_expr_for_builtins(lower, &loop_.right)?;
+            note_stmt_for_builtins(lower, &loop_.body)
         }
         ast::Stmt::ForOf(loop_) => {
             // The type-error arm is always emitted, so the ordinary realm
