@@ -242,6 +242,8 @@ pub(super) mod return_parallel_index_swap;
 pub(super) mod parallel_index_value_swap;
 #[path = "plan/parallel_index_saved_index.rs"]
 pub(super) mod parallel_index_saved_index;
+#[path = "plan/missing_key_read.rs"]
+pub(super) mod missing_key_read;
 
 /// Exact resolver declaration index. A plan binding, a use and a collection
 /// root all carry this identity; the planner never invents a second numbering.
@@ -2788,6 +2790,7 @@ pub(super) enum CallablePlan {
     ReturnParallelIndexSwap(Box<return_parallel_index_swap::Witness>),
     ParallelIndexValueSwap(Box<parallel_index_value_swap::Witness>),
     ParallelIndexSavedIndex(Box<parallel_index_saved_index::Witness>),
+    MissingKeyRead(Box<missing_key_read::Witness>),
     ExecCalls(Box<exec_calls::Witness>),
     ProtectedCall(Box<protected_call::Witness>),
     ShortCircuit(Box<short_circuit::Witness>),
@@ -4706,6 +4709,17 @@ pub(super) fn seal_source(
     // the ordinary refusal.
     if let Some(witness) = object_key_alias::derive(&unit) {
         return object_key_alias::seal(&unit, catalog, profile, witness);
+    }
+    // Empty table, one local read of absent key 1 or field k, and a
+    // return of that local. Exactly three statements, so a while body,
+    // `return t.k` and `return 1 + 1` cannot match. The table has no
+    // fields, so a present `t[1]` stays with the ordinary planner. This
+    // check is after the producer prefix gate and the seals above, and
+    // before the ordinary planner. Exclusion is the statement count, the
+    // empty field list and the pinned key, not this order. A near miss
+    // falls through and keeps the original refusal.
+    if let Some(witness) = missing_key_read::derive(&unit) {
+        return missing_key_read::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -14112,6 +14126,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ParallelIndexSavedIndex(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::MissingKeyRead(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ExecCalls(plan)) => {

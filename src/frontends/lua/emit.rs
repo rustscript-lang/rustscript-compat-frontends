@@ -286,6 +286,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ParallelIndexSavedIndex(plan)) => {
             emitter.emit_parallel_index_saved_index(plan)
         }
+        Some(CallablePlan::MissingKeyRead(plan)) => emitter.emit_missing_key_read(plan),
         Some(CallablePlan::ExecCalls(plan)) => emitter.emit_exec_calls(plan),
         Some(CallablePlan::ProtectedCall(plan)) => emitter.emit_protected_call(plan),
         Some(CallablePlan::ShortCircuit(plan)) => emitter.emit_short_circuit(plan),
@@ -6965,6 +6966,46 @@ impl<'a> Emitter<'a> {
             else_expr: Box::new(else_expr),
         };
         self.emit_scalar(line, expr)
+    }
+
+    fn emit_missing_key_read(
+        mut self,
+        witness: &super::plan::missing_key_read::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let table = self
+            .builder
+            .alloc_local_named("$missing.table")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let result = self
+            .builder
+            .alloc_local_named("$missing.result")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let alloc = self.plan.call(0).cloned().ok_or(EmitError::TargetShapeMismatch(
+            "missing key read is missing the table allocation",
+        ))?;
+        let made = self.call_expr(&alloc, Vec::new(), None)?;
+        self.stmts.push(Stmt::Let {
+            index: table,
+            declared_schema: None,
+            expr: made,
+            line,
+        });
+        // The key is absent on the empty table, so the result is Null.
+        // A number read would refuse this key or answer a float.
+        self.stmts.push(Stmt::Let {
+            index: result,
+            declared_schema: None,
+            expr: Expr::Null,
+            line,
+        });
+        let finish = self.plan.call(1).cloned().ok_or(EmitError::TargetShapeMismatch(
+            "missing key read is missing the scalar return",
+        ))?;
+        let expr = self.call_expr(&finish, vec![Expr::Var(result)], None)?;
+        self.stmts.push(Stmt::Expr { expr, line });
+        self.instructions = 3;
+        self.finish()
     }
 
     fn emit_return_list_index(
