@@ -248,6 +248,8 @@ pub(super) mod return_zero_or_string;
 pub(super) mod return_true_and_string;
 #[path = "plan/return_false_and_string.rs"]
 pub(super) mod return_false_and_string;
+#[path = "plan/return_not_false.rs"]
+pub(super) mod return_not_false;
 #[path = "plan/return_list_index.rs"]
 pub(super) mod return_list_index;
 #[path = "plan/return_alias_write.rs"]
@@ -2813,6 +2815,7 @@ pub(super) enum CallablePlan {
     ReturnZeroOrString(Box<return_zero_or_string::Witness>),
     ReturnTrueAndString(Box<return_true_and_string::Witness>),
     ReturnFalseAndString(Box<return_false_and_string::Witness>),
+    ReturnNotFalse(Box<return_not_false::Witness>),
     ReturnListIndex(Box<return_list_index::Witness>),
     ReturnAliasWrite(Box<return_alias_write::Witness>),
     ObjectKeyAlias(Box<object_key_alias::Witness>),
@@ -4886,6 +4889,19 @@ pub(super) fn seal_source(
     // through and keeps the original refusal.
     if let Some(witness) = return_literal_concat_chain::derive(&unit) {
         return return_literal_concat_chain::seal(&unit, catalog, profile, witness);
+    }
+    // `return not false` is one return. The operator is unary not and the
+    // operand is false. True, nil, a number, a second not, and, and or do
+    // not match. The seals above keep `return false and "yes"`,
+    // `return true or "yes"`, `return 0 or "yes"`, `return nil or "yes"`,
+    // `return false or "yes"`, `return true and "yes"`, and
+    // `return 0 and "yes"`. `return 1 + 1` does not match. This check is
+    // after the producer prefix gate: a one-statement return has no local
+    // function, so that gate does not own it. Exclusion is the unary not
+    // and the false operand, not this order. A near miss falls through and
+    // keeps the original refusal.
+    if let Some(witness) = return_not_false::derive(&unit) {
+        return return_not_false::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -14301,6 +14317,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnFalseAndString(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnNotFalse(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnListIndex(plan)) => {
