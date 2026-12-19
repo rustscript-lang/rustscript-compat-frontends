@@ -1107,6 +1107,29 @@ pub(super) fn try_global_property_read(
     Ok(Some(lower.expr(&ast::Expr::Ident(ident))?))
 }
 
+/// If `member` is a static read of an installed numeric global builtin
+/// (`parseInt`, `parseFloat`, `isNaN`, `isFinite`) on `globalThis` or
+/// script-level `this`, return the synthetic bare identifier so call lowering
+/// routes it through the exact bare-name `Ident` path (`receiver = undefined`).
+pub(super) fn try_global_numeric_callee(
+    lower: &Lowerer<'_>,
+    member: &ast::MemberExpr,
+) -> Option<ast::Ident> {
+    if !lower.globals.global_this || !is_global_object_expr(lower, &member.obj) {
+        return None;
+    }
+    let key = static_member_key(member)?;
+    if matches!(resolve(lower, &key), NameHit::BuiltinNumeric(_)) {
+        Some(ast::Ident::new(
+            key.into(),
+            member.span,
+            swc_common::SyntaxContext::empty(),
+        ))
+    } else {
+        None
+    }
+}
+
 /// Record realm demand for non-optional-error builtins read statically through
 /// `globalThis.<name>` or top-level `this.<name>`. Optional error constructors
 /// are intentionally excluded so an uninstalled optional error reads `undefined`
@@ -6888,6 +6911,7 @@ fn validate_expr(
                 }
                 ast::Expr::Member(member) => {
                     let base = validate_member_base(lower, member, facts)?;
+                    note_global_property_read(lower, member);
                     receiver_shape_stale = base.kind == Kind::Array;
                     if !named_primitive_read(lower, member, base.kind)? {
                         admit_object_receiver(lower, member.span, base.kind)?;

@@ -5280,96 +5280,118 @@ impl Lowerer<'_> {
             ast::Expr::Member(member) => Some(member),
             _ => None,
         };
-        let (func, receiver) = match Self::unwrap_parens(callee) {
-            ast::Expr::Ident(ident) => {
-                let callee = reference::lower_get(self, ident)?;
-                reference::admit_callable_kind(self, ident.span, callee.kind)?;
-                let (func, mut saved) = self.bind_temp(callee.expr, span)?;
-                stmts.append(&mut saved);
-                owned.extend(callee.owned_roots);
-                owned.push(func);
-                let (receiver, saved) = self.bind_temp_bare(value::undefined(), span)?;
-                stmts.push(saved);
-                (func, receiver)
+        let bare_ident = match Self::unwrap_parens(callee) {
+            ast::Expr::Ident(ident) => Some(std::borrow::Cow::Borrowed(ident)),
+            ast::Expr::Member(member)
+                if !self.primitive_key_role(member.span, primitive_key::Role::Call) =>
+            {
+                reference::try_global_numeric_callee(self, member).map(std::borrow::Cow::Owned)
             }
-            ast::Expr::Member(member) => {
-                if self.primitive_key_role(member.span, primitive_key::Role::Call) {
-                    let (func, receiver, saved, extra) =
-                        self.prepare_primitive_call(member, span)?;
-                    stmts.extend(saved);
-                    owned.extend(extra);
-                    owned.push(func);
-                    owned.push(receiver);
-                    (func, receiver)
-                } else {
-                    let base = self.expr(&member.obj)?;
-                    if !reference::named_primitive_read(self, member, base.kind)? {
-                        reference::admit_object_receiver(self, member.span, base.kind)?;
-                    }
-                    let callee_kind = reference::admit_object_member_read(self, member, base.kind)?;
-                    reference::admit_callable_kind(self, member.span, callee_kind)?;
-                    owned.extend(base.owned_roots);
-                    let (receiver, mut saved) = self.bind_temp(base.expr, span)?;
-                    stmts.append(&mut saved);
-                    owned.push(receiver);
-                    let (func, saved) = self.bind_temp_bare(value::undefined(), span)?;
-                    stmts.push(saved);
-                    let mut access = Vec::new();
-                    let units = self.member_key_units(member)?;
-                    let key = self.emit_utf16_node(&units, span, &mut access)?;
-                    owned.push(key);
-                    let reference = value::reference(
-                        Expr::Var(receiver),
-                        value::field(key, "ref_slot"),
-                        value::field(key, "generation"),
-                        Expr::Bool(self.enclosing_strict),
-                    );
-                    let (reference, saved) =
-                        self.bind_typed(reference, value::reference_schema(), span)?;
-                    access.push(saved);
-                    let get = self
-                        .helper_ref_get
-                        .ok_or_else(|| self.error(span, "ordinary Get helper missing"))?;
-                    let got = self.consume_value_result(
-                        Self::guest_call(get, vec![Expr::Var(carrier), Expr::Var(reference)]),
-                        span,
-                        &mut access,
-                    )?;
-                    access.push(Stmt::Assign {
-                        kind: vm::AssignmentKind::Set,
-                        index: func,
-                        expr: Expr::Var(got),
-                        line: self.line(span),
-                    });
-                    self.refresh_root(func, span, &mut access)?;
-                    if let Some(normal) = self.pending_normal {
-                        stmts.push(Stmt::IfElse {
-                            condition: Expr::Var(normal),
-                            then_branch: access,
-                            else_branch: Vec::new(),
+            _ => None,
+        };
+        let (func, receiver) = if let Some(ident) = bare_ident {
+            let callee = reference::lower_get(self, ident.as_ref())?;
+            reference::admit_callable_kind(self, ident.span, callee.kind)?;
+            let (func, mut saved) = self.bind_temp(callee.expr, span)?;
+            stmts.append(&mut saved);
+            owned.extend(callee.owned_roots);
+            owned.push(func);
+            let (receiver, saved) = self.bind_temp_bare(value::undefined(), span)?;
+            stmts.push(saved);
+            (func, receiver)
+        } else {
+            match Self::unwrap_parens(callee) {
+                ast::Expr::Ident(_) => unreachable!(),
+                ast::Expr::Member(member) => {
+                    if self.primitive_key_role(member.span, primitive_key::Role::Call) {
+                        let (func, receiver, saved, extra) =
+                            self.prepare_primitive_call(member, span)?;
+                        stmts.extend(saved);
+                        owned.extend(extra);
+                        owned.push(func);
+                        owned.push(receiver);
+                        (func, receiver)
+                    } else if let Some(lowered) = reference::try_global_property_read(self, member)? {
+                        let base = self.expr(&member.obj)?;
+                        owned.extend(base.owned_roots);
+                        let (receiver, mut saved) = self.bind_temp(base.expr, span)?;
+                        stmts.append(&mut saved);
+                        owned.push(receiver);
+                        owned.extend(lowered.owned_roots);
+                        let (func, mut saved) = self.bind_temp(lowered.expr, span)?;
+                        stmts.append(&mut saved);
+                        owned.push(func);
+                        (func, receiver)
+                    } else {
+                        let base = self.expr(&member.obj)?;
+                        if !reference::named_primitive_read(self, member, base.kind)? {
+                            reference::admit_object_receiver(self, member.span, base.kind)?;
+                        }
+                        let callee_kind = reference::admit_object_member_read(self, member, base.kind)?;
+                        reference::admit_callable_kind(self, member.span, callee_kind)?;
+                        owned.extend(base.owned_roots);
+                        let (receiver, mut saved) = self.bind_temp(base.expr, span)?;
+                        stmts.append(&mut saved);
+                        owned.push(receiver);
+                        let (func, saved) = self.bind_temp_bare(value::undefined(), span)?;
+                        stmts.push(saved);
+                        let mut access = Vec::new();
+                        let units = self.member_key_units(member)?;
+                        let key = self.emit_utf16_node(&units, span, &mut access)?;
+                        owned.push(key);
+                        let reference = value::reference(
+                            Expr::Var(receiver),
+                            value::field(key, "ref_slot"),
+                            value::field(key, "generation"),
+                            Expr::Bool(self.enclosing_strict),
+                        );
+                        let (reference, saved) =
+                            self.bind_typed(reference, value::reference_schema(), span)?;
+                        access.push(saved);
+                        let get = self
+                            .helper_ref_get
+                            .ok_or_else(|| self.error(span, "ordinary Get helper missing"))?;
+                        let got = self.consume_value_result(
+                            Self::guest_call(get, vec![Expr::Var(carrier), Expr::Var(reference)]),
+                            span,
+                            &mut access,
+                        )?;
+                        access.push(Stmt::Assign {
+                            kind: vm::AssignmentKind::Set,
+                            index: func,
+                            expr: Expr::Var(got),
                             line: self.line(span),
                         });
-                    } else {
-                        stmts.extend(access);
+                        self.refresh_root(func, span, &mut access)?;
+                        if let Some(normal) = self.pending_normal {
+                            stmts.push(Stmt::IfElse {
+                                condition: Expr::Var(normal),
+                                then_branch: access,
+                                else_branch: Vec::new(),
+                                line: self.line(span),
+                            });
+                        } else {
+                            stmts.extend(access);
+                        }
+                        owned.push(func);
+                        (func, receiver)
                     }
+                }
+                other => {
+                    // GetValue once. The saved box is rooted before any actual.
+                    // Strict source functions receive undefined; this is not a
+                    // Reference, so a member inside the expression does not
+                    // contribute its base.
+                    let lowered = self.expr(other)?;
+                    reference::admit_callable_kind(self, other.span(), lowered.kind)?;
+                    owned.extend(lowered.owned_roots);
+                    let (func, mut saved) = self.bind_temp(lowered.expr, span)?;
+                    stmts.append(&mut saved);
                     owned.push(func);
+                    let (receiver, saved) = self.bind_temp_bare(value::undefined(), span)?;
+                    stmts.push(saved);
                     (func, receiver)
                 }
-            }
-            other => {
-                // GetValue once. The saved box is rooted before any actual.
-                // Strict source functions receive undefined; this is not a
-                // Reference, so a member inside the expression does not
-                // contribute its base.
-                let lowered = self.expr(other)?;
-                reference::admit_callable_kind(self, other.span(), lowered.kind)?;
-                owned.extend(lowered.owned_roots);
-                let (func, mut saved) = self.bind_temp(lowered.expr, span)?;
-                stmts.append(&mut saved);
-                owned.push(func);
-                let (receiver, saved) = self.bind_temp_bare(value::undefined(), span)?;
-                stmts.push(saved);
-                (func, receiver)
             }
         };
         if member_callee.is_some() {
