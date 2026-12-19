@@ -5,18 +5,20 @@
 //! `Not`, and the comparison is not folded to `Bool(true)`.
 //!
 //! One admitted runtime halt, which also pins `Clt`, the operand order, and
-//! the absent `Not` / `Cgt`. Four sibling runtimes stay with their seals:
+//! the absent `Not` / `Cgt`. Five sibling runtimes stay with their seals:
 //! `return not false` still stops at `Bool(true)`,
 //! `return not true` still stops at `Bool(false)`,
-//! `return false and "yes"` still stops at `Bool(false)`, and
-//! `return true or "yes"` still stops at `Bool(true)`. The three-statement
+//! `return false and "yes"` still stops at `Bool(false)`,
+//! `return true or "yes"` still stops at `Bool(true)`, and
+//! `return 1 >= 2` still stops at `Bool(false)` through the
+//! one-greater-or-equal-two seal. The three-statement
 //! less-than if still stops at `Float(1.0)`.
 //!
 //! Nine refusal categories, none adapted. No sibling owns them:
 //! - `return 3 < 1` stays `UnsupportedExpression { shape: "non-call return value" }`
 //! - `return 3 > 1` stays that same expression refusal
 //! - `return 1 <= 2` stays that same expression refusal
-//! - `return 1 >= 2` stays that same expression refusal
+//! - `return 1 >= 3` stays that same expression refusal
 //! - `return 1 == 2` stays that same expression refusal
 //! - `return 1 ~= 2` stays that same expression refusal
 //! - `return 1 + 1` stays that same expression refusal
@@ -259,6 +261,11 @@ fn terminal_less_than_if_stays_with_its_seal() {
 }
 
 #[test]
+fn one_greater_or_equal_two_stays_with_its_seal() {
+    assert_source_stack("one-ge-two", "return 1 >= 2\n", "[Bool(false)]");
+}
+
+#[test]
 fn three_less_than_one_keeps_the_expression_refusal() {
     let source = "return 3 < 1\n";
     refuse_expr(source, "3 < 1");
@@ -277,9 +284,9 @@ fn one_less_or_equal_two_keeps_the_expression_refusal() {
 }
 
 #[test]
-fn one_greater_or_equal_two_keeps_the_expression_refusal() {
-    let source = "return 1 >= 2\n";
-    refuse_expr(source, "1 >= 2");
+fn one_greater_or_equal_three_keeps_the_expression_refusal() {
+    let source = "return 1 >= 3\n";
+    refuse_expr(source, "1 >= 3");
 }
 
 #[test]

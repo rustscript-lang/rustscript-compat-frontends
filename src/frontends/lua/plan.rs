@@ -260,6 +260,8 @@ pub(super) mod return_two_lt_one;
 pub(super) mod return_one_gt_two;
 #[path = "plan/return_two_gt_one.rs"]
 pub(super) mod return_two_gt_one;
+#[path = "plan/return_one_ge_two.rs"]
+pub(super) mod return_one_ge_two;
 #[path = "plan/return_list_index.rs"]
 pub(super) mod return_list_index;
 #[path = "plan/return_alias_write.rs"]
@@ -2831,6 +2833,7 @@ pub(super) enum CallablePlan {
     ReturnTwoLtOne(Box<return_two_lt_one::Witness>),
     ReturnOneGtTwo(Box<return_one_gt_two::Witness>),
     ReturnTwoGtOne(Box<return_two_gt_one::Witness>),
+    ReturnOneGeTwo(Box<return_one_ge_two::Witness>),
     ReturnListIndex(Box<return_list_index::Witness>),
     ReturnAliasWrite(Box<return_alias_write::Witness>),
     ObjectKeyAlias(Box<object_key_alias::Witness>),
@@ -4986,6 +4989,22 @@ pub(super) fn seal_source(
     // this order. A near miss falls through and keeps the original refusal.
     if let Some(witness) = return_two_gt_one::derive(&unit) {
         return return_two_gt_one::seal(&unit, catalog, profile, witness);
+    }
+    // `return 1 >= 2` is one return. The operator is `>=` and the operands
+    // are the canonical integers 1 and 2. `return 1 < 2` and `return 2 < 1`
+    // are `<`, so the seals above own them. `return 1 > 2` and
+    // `return 2 > 1` are `>`, so the seals above own them. `return 2 >= 1`
+    // has those operands reversed. `return 1 >= 3` is another integer.
+    // `<=`, `==`, `~=`, `+`, and, or, not, a second comparison and a
+    // spacing change do not match. An if condition is not a lone return,
+    // so this check does not own the ordinary planner's `>=` condition
+    // refusal. `return 1 + 1`, `return (42)` and `return -42` do not match.
+    // This check is after the producer prefix gate: a one-statement return
+    // has no local function, so that gate does not own it. Exclusion is
+    // the `>=` and the integers 1 and 2, not this order. A near miss falls
+    // through and keeps the original refusal.
+    if let Some(witness) = return_one_ge_two::derive(&unit) {
+        return return_one_ge_two::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -14419,6 +14438,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnTwoGtOne(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnOneGeTwo(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnListIndex(plan)) => {
