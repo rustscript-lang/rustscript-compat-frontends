@@ -252,6 +252,8 @@ pub(super) mod return_false_and_string;
 pub(super) mod return_not_false;
 #[path = "plan/return_not_true.rs"]
 pub(super) mod return_not_true;
+#[path = "plan/return_one_lt_two.rs"]
+pub(super) mod return_one_lt_two;
 #[path = "plan/return_list_index.rs"]
 pub(super) mod return_list_index;
 #[path = "plan/return_alias_write.rs"]
@@ -2819,6 +2821,7 @@ pub(super) enum CallablePlan {
     ReturnFalseAndString(Box<return_false_and_string::Witness>),
     ReturnNotFalse(Box<return_not_false::Witness>),
     ReturnNotTrue(Box<return_not_true::Witness>),
+    ReturnOneLtTwo(Box<return_one_lt_two::Witness>),
     ReturnListIndex(Box<return_list_index::Witness>),
     ReturnAliasWrite(Box<return_alias_write::Witness>),
     ObjectKeyAlias(Box<object_key_alias::Witness>),
@@ -4918,6 +4921,18 @@ pub(super) fn seal_source(
     // keeps the original refusal.
     if let Some(witness) = return_not_true::derive(&unit) {
         return return_not_true::seal(&unit, catalog, profile, witness);
+    }
+    // `return 1 < 2` is one return. The operator is `<` and the operands
+    // are the canonical integers 1 and 2. `>`, `<=`, `>=`, `==`, `~=`,
+    // `+`, and, or, not, another integer, a second comparison and a
+    // spacing change do not match. The seals above keep `return not false`,
+    // `return not true`, and the and/or string returns. `return 1 + 1`
+    // does not match. This check is after the producer prefix gate: a
+    // one-statement return has no local function, so that gate does not
+    // own it. Exclusion is the `<` and the two integers, not this order.
+    // A near miss falls through and keeps the original refusal.
+    if let Some(witness) = return_one_lt_two::derive(&unit) {
+        return return_one_lt_two::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -14339,6 +14354,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnNotTrue(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnOneLtTwo(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnListIndex(plan)) => {

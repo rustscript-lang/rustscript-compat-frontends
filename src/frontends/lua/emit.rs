@@ -291,6 +291,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ReturnFalseAndString(plan)) => emitter.emit_return_false_and_string(plan),
         Some(CallablePlan::ReturnNotFalse(plan)) => emitter.emit_return_not_false(plan),
         Some(CallablePlan::ReturnNotTrue(plan)) => emitter.emit_return_not_true(plan),
+        Some(CallablePlan::ReturnOneLtTwo(plan)) => emitter.emit_return_one_lt_two(plan),
         Some(CallablePlan::ReturnListIndex(plan)) => emitter.emit_return_list_index(plan),
         Some(CallablePlan::ReturnAliasWrite(plan)) => emitter.emit_return_alias_write(plan),
         Some(CallablePlan::ObjectKeyAlias(plan)) => emitter.emit_object_key_alias(plan),
@@ -7399,6 +7400,21 @@ impl<'a> Emitter<'a> {
                 else_expr: Box::new(when_other),
             }),
         };
+        self.emit_scalar(line, expr)
+    }
+
+    /// Emit `1 < 2` as `Lt(left, right)` in source order. Core lowers that
+    /// comparison with `Clt`. `<` is not wrapped in `Not`, and the bool is
+    /// not folded to a constant. The left operand is 1 and the right is 2.
+    fn emit_return_one_lt_two(
+        self,
+        witness: &super::plan::return_one_lt_two::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let expr = Expr::Lt(
+            Box::new(Expr::Float(f64::from_bits(witness.left))),
+            Box::new(Expr::Float(f64::from_bits(witness.right))),
+        );
         self.emit_scalar(line, expr)
     }
 
