@@ -9,9 +9,10 @@
 //! Exclusion is the true left, the `and`, and the string `"yes"`, not dispatch
 //! order. False, nil, `or`, and integer zero are different chunks.
 //! `return false or "yes"` is the false-or-string seal, `return nil or "yes"`
-//! is the nil-or-string seal, and `return 0 and "yes"` is the zero-and-string
-//! seal. Five near misses stay with the ordinary planner, and none is adapted:
-//! `return false and "yes"`, `return true or "yes"`, `return true and "no"`,
+//! is the nil-or-string seal, `return 0 and "yes"` is the zero-and-string
+//! seal, and `return false and "yes"` is the false-and-string seal.
+//! Five near misses stay with the ordinary planner, and none is adapted:
+//! `return false and "no"`, `return true or "yes"`, `return true and "no"`,
 //! `return 1 and "yes"`, and `return 1 + 1`. `return (42)` and `return -42`
 //! are a parenthesis and a unary minus, so they are not this shape either.
 //! The five-statement `local kept = true and bump()` is not this spelling.
