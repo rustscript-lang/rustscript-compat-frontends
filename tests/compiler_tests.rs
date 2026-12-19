@@ -304,6 +304,9 @@ mod compiler_lua_return_false_or_string_tests;
 #[path = "compiler/compiler_lua_return_true_or_string_tests.rs"]
 mod compiler_lua_return_true_or_string_tests;
 
+#[path = "compiler/compiler_lua_return_zero_or_string_tests.rs"]
+mod compiler_lua_return_zero_or_string_tests;
+
 #[path = "compiler/compiler_lua_return_true_and_string_tests.rs"]
 mod compiler_lua_return_true_and_string_tests;
 

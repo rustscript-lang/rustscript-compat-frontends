@@ -8,13 +8,15 @@
 //!
 //! Exclusion is the false left, the `or`, and the string `"yes"`, not dispatch
 //! order. Nil is the nil-or-string seal. True is the true-or-string seal.
-//! An `and` with true is the true-and-string seal. An `and` with false is the
-//! false-and-string seal. An integer zero and any other string are a different
-//! chunk. Five near misses stay with the ordinary planner, and none is adapted:
+//! Integer zero with `or` and `"yes"` is the zero-or-string seal. An `and`
+//! with true is the true-and-string seal. An `and` with false is the
+//! false-and-string seal. Integer zero with `and` is the zero-and-string
+//! seal. Another integer and any other string are a different chunk. Five
+//! near misses stay with the ordinary planner, and none is adapted:
 //! `return true or "no"`, `return false and "no"`, `return false or "no"`,
-//! `return 0 or "yes"`, and `return 1 + 1`. `return (42)` and `return -42`
-//! are a parenthesis and a unary minus, so they are not this shape either. The five-statement
-//! `local kept = false or bump()` is not this spelling.
+//! `return 0 or "no"`, and `return 1 + 1`. `return (42)` and `return -42`
+//! are a parenthesis and a unary minus, so they are not this shape either.
+//! The five-statement `local kept = false or bump()` is not this spelling.
 
 use super::exec_literal::{
     chain_one, count_stmt, lone_return, return_span, short_string,
