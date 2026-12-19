@@ -238,6 +238,8 @@ pub(super) mod return_two_literal_power;
 pub(super) mod return_zero_and_string;
 #[path = "plan/return_nil_or_string.rs"]
 pub(super) mod return_nil_or_string;
+#[path = "plan/return_false_or_string.rs"]
+pub(super) mod return_false_or_string;
 #[path = "plan/return_list_index.rs"]
 pub(super) mod return_list_index;
 #[path = "plan/return_alias_write.rs"]
@@ -2798,6 +2800,7 @@ pub(super) enum CallablePlan {
     ReturnTwoLiteralPower(Box<return_two_literal_power::Witness>),
     ReturnZeroAndString(Box<return_zero_and_string::Witness>),
     ReturnNilOrString(Box<return_nil_or_string::Witness>),
+    ReturnFalseOrString(Box<return_false_or_string::Witness>),
     ReturnListIndex(Box<return_list_index::Witness>),
     ReturnAliasWrite(Box<return_alias_write::Witness>),
     ObjectKeyAlias(Box<object_key_alias::Witness>),
@@ -4727,13 +4730,24 @@ pub(super) fn seal_source(
     }
     // `return nil or "yes"` is one return. The left leaf is nil, the operator
     // is or, and the right leaf is the short string "yes". `return 0 and "yes"`
-    // has an integer left and an and, so the seal above keeps it. A false left,
-    // another string, and `return 1 + 1` do not match. This check is after the
-    // producer prefix gate: a one-statement return has no local function, so
-    // that gate does not own it. Exclusion is the nil, the or, and the string,
-    // not this order. A near miss falls through and keeps the original refusal.
+    // has an integer left and an and, so the seal above keeps it. The exact
+    // `return false or "yes"` is the seal below. Another string and
+    // `return 1 + 1` do not match. This check is after the producer prefix
+    // gate: a one-statement return has no local function, so that gate does
+    // not own it. Exclusion is the nil, the or, and the string, not this
+    // order. A near miss falls through and keeps the original refusal.
     if let Some(witness) = return_nil_or_string::derive(&unit) {
         return return_nil_or_string::seal(&unit, catalog, profile, witness);
+    }
+    // `return false or "yes"` is one return. The left leaf is false, the
+    // operator is or, and the right leaf is the short string "yes". Nil is
+    // the seal above. An and, an integer zero, another string, and
+    // `return 1 + 1` do not match. This check is after the producer prefix
+    // gate: a one-statement return has no local function, so that gate does
+    // not own it. Exclusion is the false, the or, and the string, not this
+    // order. A near miss falls through and keeps the original refusal.
+    if let Some(witness) = return_false_or_string::derive(&unit) {
+        return return_false_or_string::seal(&unit, catalog, profile, witness);
     }
     if let Some(witness) = return_list_index::derive(&unit) {
         return return_list_index::seal(&unit, catalog, profile, witness);
@@ -14198,6 +14212,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnNilOrString(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnFalseOrString(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnListIndex(plan)) => {

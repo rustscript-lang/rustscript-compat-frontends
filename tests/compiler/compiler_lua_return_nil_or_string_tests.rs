@@ -6,11 +6,13 @@
 //! boolean or.
 //!
 //! One admitted runtime halt, which also pins the two comparisons and the
-//! scalar returns. One sibling runtime stays with the zero-and-string seal:
-//! `return 0 and "yes"` still stops at `String("yes")`.
+//! scalar returns. `return 0 and "yes"` still stops at `String("yes")`
+//! through the zero-and-string seal. `return false or "yes"` moved to the
+//! false-or-string module as a halt; this file pins `return true or "yes"`
+//! in its place, still refused.
 //!
 //! Six refusal categories, none adapted. No sibling owns them:
-//! - `return false or "yes"`
+//! - `return true or "yes"`
 //! - `return true and "yes"`
 //! - `return nil or "no"`
 //! - `return nil or 1`
@@ -226,9 +228,9 @@ fn zero_and_yes_stays_with_its_seal() {
 }
 
 #[test]
-fn false_or_yes_keeps_the_non_call_refusal() {
-    let source = "return false or \"yes\"\n";
-    refuse_expr(source, "false or \"yes\"");
+fn true_or_yes_keeps_the_non_call_refusal() {
+    let source = "return true or \"yes\"\n";
+    refuse_expr(source, "true or \"yes\"");
 }
 
 #[test]
