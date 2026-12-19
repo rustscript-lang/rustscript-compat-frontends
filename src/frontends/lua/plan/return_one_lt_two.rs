@@ -17,7 +17,9 @@
 //! seal, so it is not a near miss of this one.
 //! `return 1 <= 2` is the one-less-or-equal-two seal, so it
 //! is not a near miss of this one.
-//! `>`, `<=`, `>=`, `==`, `~=`, `+`,
+//! `return 1 == 2` is the one-equal-two seal, so it is not a near miss
+//! of this one.
+//! `>`, `<=`, `>=`, `~=`, `+`,
 //! `and`, `or`, and `not` are different operators. Another integer pair,
 //! a second comparison, and a spacing change are different chunks. The
 //! not, and, and or seals require their own operators. The terminal
@@ -26,7 +28,7 @@
 //!
 //! Nine near misses stay with the ordinary planner, and none is adapted:
 //! `return 3 < 1`, `return 3 > 1`, `return 1 <= 3`, `return 1 >= 3`,
-//! `return 1 == 2`, `return 1 ~= 2`, `return 1 + 1`, `return 1 < 2 < 3`,
+//! `return 1 == 3`, `return 1 ~= 2`, `return 1 + 1`, `return 1 < 2 < 3`,
 //! and `return 1<2`. Each stays
 //! `UnsupportedExpression { shape: "non-call return value" }`.
 //! `return (42)` and `return -42` are a parenthesis and a unary minus, so

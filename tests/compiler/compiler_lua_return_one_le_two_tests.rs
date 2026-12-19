@@ -13,11 +13,12 @@
 //! stops at `Bool(true)`, `return 1 >= 2` still stops at `Bool(false)`,
 //! and `return 2 >= 1` still stops at `Bool(true)`. `return 2 <= 1` is
 //! the two-less-or-equal-one seal, not a refusal of this one.
+//! `return 1 == 2` is the one-equal-two seal, not a refusal of this one.
 //!
 //! Four refusal categories, none adapted. No sibling owns them:
 //! - `return 1 <= 3` stays `UnsupportedExpression { shape: "non-call return value" }`
 //! - `return 4 <= 1` stays that same expression refusal
-//! - `return 1 == 2` stays that same expression refusal
+//! - `return 1 == 3` stays that same expression refusal
 //! - `return 1 + 1` stays that same expression refusal
 
 use std::path::{Path, PathBuf};
@@ -278,9 +279,9 @@ fn four_less_or_equal_one_keeps_the_expression_refusal() {
 }
 
 #[test]
-fn one_equal_two_keeps_the_expression_refusal() {
-    let source = "return 1 == 2\n";
-    refuse_expr(source, "1 == 2");
+fn one_equal_three_keeps_the_expression_refusal() {
+    let source = "return 1 == 3\n";
+    refuse_expr(source, "1 == 3");
 }
 
 #[test]
