@@ -13,6 +13,8 @@ use nested_table_field_chain::detached_inner_capture;
 pub(crate) mod mutable_number_upvalue;
 #[path = "host_owner/shared_upvalue_gc.rs"]
 pub(crate) mod shared_upvalue_gc;
+#[path = "host_owner/method_call.rs"]
+pub(crate) mod method_call;
 #[path = "host_owner/table_field_callable.rs"]
 pub(crate) mod table_field_callable;
 #[path = "host_owner/table_iteration.rs"]
@@ -564,6 +566,18 @@ fn register_adapters(
             u8::try_from(schema.arity()).map_err(|_| fault("table field callable host arity"))?;
         registry.register_exact_owned(name, argc, schema, move |_| {
             Box::new(table_field_callable::Adapter(site))
+        })?;
+        registry.authorize_registered_builtin_import(name);
+    }
+    let private = method_call::catalog()?;
+    for (site, name) in method_call::OPERATIONS {
+        let function = private
+            .function(name)
+            .ok_or_else(|| fault("missing method call schema"))?;
+        let schema = HostImportSchema::from_function(&private, function);
+        let argc = u8::try_from(schema.arity()).map_err(|_| fault("method call host arity"))?;
+        registry.register_exact_owned(name, argc, schema, move |_| {
+            Box::new(method_call::Adapter(site))
         })?;
         registry.authorize_registered_builtin_import(name);
     }

@@ -89,6 +89,8 @@ pub(super) mod return_two_local_mod;
 pub(super) mod return_two_local_sum;
 #[path = "plan/shared_upvalue_gc.rs"]
 pub(super) mod shared_upvalue_gc;
+#[path = "plan/method_call.rs"]
+pub(super) mod method_call;
 #[path = "plan/table_field_callable.rs"]
 pub(super) mod table_field_callable;
 #[path = "plan/table_iteration.rs"]
@@ -1786,6 +1788,7 @@ pub enum HostOrigin {
     ClosureQualification,
     SharedUpvalueQualification,
     TableFieldCallable,
+    MethodCall,
     TableLengthCallback,
     TableIteration,
     NestedTableFieldChain,
@@ -2659,6 +2662,7 @@ pub(super) enum CallablePlan {
     ClosureQualification(Box<closure_capture_gc::Witness>),
     SharedUpvalueQualification(Box<shared_upvalue_gc::Witness>),
     TableFieldCallable(Box<table_field_callable::Witness>),
+    MethodCall(Box<method_call::Witness>),
     TableLength(Box<table_length::Witness>),
     TableIteration(Box<table_iteration::Witness>),
     NextTableSum(Box<next_table_sum::Witness>),
@@ -2833,6 +2837,9 @@ pub(super) fn seal_source(
 ) -> Result<PlannedUnit, PlanError> {
     let profile = s1a_profile();
     let unit = analyze_with_caps(source, profile.caps)?;
+    if let Some(witness) = method_call::derive(&unit) {
+        return method_call::seal(&unit, catalog, profile, witness);
+    }
     if let Some(witness) = table_iteration::derive(&unit) {
         return table_iteration::seal(&unit, catalog, profile, witness);
     }
@@ -13708,6 +13715,7 @@ fn validate_sites_and_calls(
             | HostOrigin::ClosureQualification
             | HostOrigin::SharedUpvalueQualification
             | HostOrigin::TableFieldCallable
+            | HostOrigin::MethodCall
             | HostOrigin::TableLengthCallback
             | HostOrigin::TableIteration
             | HostOrigin::NestedTableFieldChain
@@ -13736,6 +13744,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TableFieldCallable(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::MethodCall(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TableIteration(plan)) => {
