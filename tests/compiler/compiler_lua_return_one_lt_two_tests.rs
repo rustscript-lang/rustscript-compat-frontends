@@ -11,13 +11,14 @@
 //! `return false and "yes"` still stops at `Bool(false)`,
 //! `return true or "yes"` still stops at `Bool(true)`, and
 //! `return 1 >= 2` still stops at `Bool(false)` through the
-//! one-greater-or-equal-two seal. The three-statement
+//! one-greater-or-equal-two seal. `return 1 <= 2` is the
+//! one-less-or-equal-two seal, not a refusal of this one. The three-statement
 //! less-than if still stops at `Float(1.0)`.
 //!
 //! Nine refusal categories, none adapted. No sibling owns them:
 //! - `return 3 < 1` stays `UnsupportedExpression { shape: "non-call return value" }`
 //! - `return 3 > 1` stays that same expression refusal
-//! - `return 1 <= 2` stays that same expression refusal
+//! - `return 1 <= 3` stays that same expression refusal
 //! - `return 1 >= 3` stays that same expression refusal
 //! - `return 1 == 2` stays that same expression refusal
 //! - `return 1 ~= 2` stays that same expression refusal
@@ -278,9 +279,9 @@ fn three_greater_than_one_keeps_the_expression_refusal() {
 }
 
 #[test]
-fn one_less_or_equal_two_keeps_the_expression_refusal() {
-    let source = "return 1 <= 2\n";
-    refuse_expr(source, "1 <= 2");
+fn one_less_or_equal_three_keeps_the_expression_refusal() {
+    let source = "return 1 <= 3\n";
+    refuse_expr(source, "1 <= 3");
 }
 
 #[test]
