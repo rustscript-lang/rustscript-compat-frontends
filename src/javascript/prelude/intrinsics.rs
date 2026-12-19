@@ -154,6 +154,13 @@ const _: () = assert!(ERROR_STACK_GET_CODE != 366);
 const _: () = assert!(ERROR_STACK_GET_CODE != 367);
 const _: () = assert!(ERROR_STACK_GET_CODE != 368);
 const _: () = assert!(ERROR_STACK_GET_CODE != 369);
+/// Demand-gated global `print`. 369 is the first free private code above
+/// `gc` (368) and below the 512 ceiling. 365–367 belong to other branches.
+pub(crate) const PRINT_CODE: i64 = 369;
+const PRINT_NAME: &str = "print";
+const _: () = assert!(PRINT_CODE < 512);
+const _: () = assert!(PRINT_CODE > 368);
+const _: () = assert!(PRINT_CODE > SOURCE_FUNCTION_CODE_LIMIT);
 /// The one admitted public `RegExp.prototype.test`-shaped adapter for the
 /// admitted `/a/` literal. Code 274 follows `Date.prototype.getTime` and, like
 /// it, never overlaps a static (257..267), Math (512..546), numeric-global or
@@ -709,6 +716,8 @@ pub(crate) struct Intrinsics {
     /// Private collector adapter behind the `gc` call code. Only an unshadowed
     /// initial read of the global name emits it.
     pub gc_api: Option<u16>,
+    /// Demand-gated global `print` adapter. Absent unless the source reads `print`.
+    pub print_api: Option<u16>,
     pub uri_error: Option<u16>,
     /// Private reader for the realm's empty packed Array prototype.
     pub array_proto: u16,
@@ -1322,15 +1331,28 @@ pub(crate) fn function_name_empty_root(lower: &Lowerer<'_>) -> i64 {
     base_root_capacity(lower)
 }
 
+fn function_name_root_live(lower: &Lowerer<'_>) -> bool {
+    lower.function_name_used.get() || lower.function_to_string_used.get()
+}
+
 pub(crate) fn gc_root(lower: &Lowerer<'_>) -> i64 {
-    base_root_capacity(lower)
-        + i64::from(lower.function_name_used.get() || lower.function_to_string_used.get())
+    base_root_capacity(lower) + i64::from(function_name_root_live(lower))
+}
+
+/// Permanent root for global `print`. Placed after `function_name_empty_root`
+/// and `gc_root` so neither can collide with it.
+pub(crate) fn print_root(lower: &Lowerer<'_>) -> i64 {
+    gc_root(lower) + i64::from(super::super::global_binding::gc_requested(&lower.globals))
 }
 
 pub(crate) fn selected_root_capacity(lower: &Lowerer<'_>) -> i64 {
+    let names = function_name_root_live(lower);
+    let gc = super::super::global_binding::gc_requested(&lower.globals);
+    let print = super::super::global_binding::print_requested(&lower.globals);
     base_root_capacity(lower)
-        + i64::from(lower.function_name_used.get() || lower.function_to_string_used.get())
-        + i64::from(super::super::global_binding::gc_requested(&lower.globals))
+        + i64::from(names)
+        + i64::from(gc)
+        + i64::from(print)
 }
 
 /// Ordinary five-row method table rooted after every public realm root. The
@@ -1393,8 +1415,29 @@ pub(crate) fn gc_bootstrap_request_cells(lower: &Lowerer<'_>) -> u64 {
         }
 }
 
+pub(crate) fn print_bootstrap_request_cells(lower: &Lowerer<'_>) -> u64 {
+    if !super::super::global_binding::print_requested(&lower.globals) {
+        return 0;
+    }
+    let names = lower.function_name_used.get() || lower.function_to_string_used.get();
+    3 + layout::FUNCTION_CELLS as u64
+        + layout::ROW_CELLS as u64 * (1 + u64::from(names))
+        + if names {
+            6 + PRINT_NAME.encode_utf16().count() as u64
+        } else {
+            0
+        }
+}
+
 pub(crate) fn gc_bootstrap_nodes(lower: &Lowerer<'_>) -> u64 {
     if !super::super::global_binding::gc_requested(&lower.globals) {
+        return 0;
+    }
+    1 + u64::from(lower.function_name_used.get() || lower.function_to_string_used.get())
+}
+
+pub(crate) fn print_bootstrap_nodes(lower: &Lowerer<'_>) -> u64 {
+    if !super::super::global_binding::print_requested(&lower.globals) {
         return 0;
     }
     1 + u64::from(lower.function_name_used.get() || lower.function_to_string_used.get())
@@ -1406,6 +1449,7 @@ pub(crate) fn bootstrap_request_cells(lower: &Lowerer<'_>) -> u64 {
         lower.function_name_used.get() || lower.function_to_string_used.get(),
         lower.function_to_string_used.get(),
     ) + gc_bootstrap_request_cells(lower)
+        + print_bootstrap_request_cells(lower)
 }
 
 pub(crate) fn bootstrap_request_cells_with_function_api(
@@ -1962,6 +2006,11 @@ pub(crate) fn append(
                 lt(var(entry), int(typed_array_root_end(e.lower))),
             ))
         } else { function_roots };
+        let function_roots = if super::super::global_binding::print_requested(&e.lower.globals) {
+            or(function_roots, eq(var(entry), int(print_root(e.lower))))
+        } else {
+            function_roots
+        };
         let mut function_roots = function_roots;
         for error in OptionalError::selected(e.lower) {
             function_roots = or(function_roots, eq(var(entry), int(error.constructor_root(e.lower))));
@@ -4630,6 +4679,50 @@ pub(crate) fn append(
                 )?;
             }
         }
+        if super::super::global_binding::print_requested(&e.lower.globals) {
+            let print_function = e.boxed()?;
+            let names = e.lower.function_name_used.get() || e.lower.function_to_string_used.get();
+            body.push(assign(
+                print_function,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(layout::KIND_FUNCTION),
+                        var(objects[1]),
+                        int(1 + i64::from(names)),
+                        int(PRINT_CODE),
+                        int(0),
+                        int(0),
+                        var(permanent),
+                        int(print_root(e.lower)),
+                        E::Float(1.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_data(
+                &mut e,
+                var(print_function),
+                0,
+                var(length_key),
+                value::number(E::Float(1.0)),
+                (false, false, false),
+                &mut body,
+            )?;
+            if names {
+                let print_name = string(&mut e, PRINT_NAME, stage, 1, &mut body)?;
+                trusted_data(
+                    &mut e,
+                    var(print_function),
+                    1,
+                    var(name),
+                    var(print_name),
+                    (false, false, false),
+                    &mut body,
+                )?;
+            }
+        }
         body.push(e.effect(h.root_leave, vec![var(carrier), var(stage)])?);
         let body = e.finish(body);
         declare(
@@ -5451,6 +5544,11 @@ pub(crate) fn append(
     } else {
         None
     };
+    let print_api = if super::super::global_binding::print_requested(&lower.globals) {
+        Some(super::print::append(lower, ir, carrier_schema, span, stmts)?)
+    } else {
+        None
+    };
     Ok(Intrinsics {
         root,
         allocate,
@@ -5463,6 +5561,7 @@ pub(crate) fn append(
         function_name_empty,
         function_name_api,
         gc_api,
+        print_api,
         uri_error,
         array_proto,
         array_buffer: None,
