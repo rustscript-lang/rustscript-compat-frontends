@@ -9,9 +9,11 @@
 //! return.
 //!
 //! Exclusion is the unary `not` and the false operand, not dispatch order.
-//! True, nil, a number, a second `not`, `and`, and `or` are different
-//! shapes. Five near misses stay with the ordinary planner, and none is
-//! adapted: `return not true`, `return not nil`, `return not 0`,
+//! Nil, a number, a second `not`, `and`, and `or` are different shapes.
+//! True is a different operand, so `return not true` stays with the
+//! not-true seal and is not one of these near misses.
+//! Five near misses stay with the ordinary planner, and none is
+//! adapted: `return not 1`, `return not nil`, `return not 0`,
 //! `return not not false`, and `return 1 + 1`. The first four stay
 //! `UnsupportedCall { shape: "non-chain call expression" }`. `return 1 + 1`
 //! stays `UnsupportedExpression { shape: "non-call return value" }`.

@@ -6,7 +6,8 @@
 //! The not is not folded to `Bool(true)`, and it is not Core's boolean not.
 //!
 //! One admitted runtime halt, which also pins the two comparisons and the
-//! scalar returns. Seven sibling runtimes stay with their seals:
+//! scalar returns. Eight sibling runtimes stay with their seals:
+//! `return not true` still stops at `Bool(false)`,
 //! `return false and "yes"` still stops at `Bool(false)`,
 //! `return true or "yes"` still stops at `Bool(true)`,
 //! `return 0 or "yes"` still stops at `Float(0.0)`,
@@ -16,7 +17,7 @@
 //! `return 0 and "yes"` still stops at `String("yes")`.
 //!
 //! Five refusal categories, none adapted. No sibling owns them:
-//! - `return not true` stays `UnsupportedCall { shape: "non-chain call expression" }`
+//! - `return not 1` stays `UnsupportedCall { shape: "non-chain call expression" }`
 //! - `return not nil` stays that same call refusal
 //! - `return not 0` stays that same call refusal
 //! - `return not not false` stays that same call refusal
@@ -244,6 +245,11 @@ fn public_cli_halts_at_true() {
 }
 
 #[test]
+fn not_true_stays_with_its_seal() {
+    assert_source_stack("not-true", "return not true\n", "[Bool(false)]");
+}
+
+#[test]
 fn false_and_yes_stays_with_its_seal() {
     assert_source_stack("false-and", "return false and \"yes\"\n", "[Bool(false)]");
 }
@@ -279,9 +285,9 @@ fn zero_and_yes_stays_with_its_seal() {
 }
 
 #[test]
-fn not_true_keeps_the_call_refusal() {
-    let source = "return not true\n";
-    refuse_call(source, "not true");
+fn not_one_keeps_the_call_refusal() {
+    let source = "return not 1\n";
+    refuse_call(source, "not 1");
 }
 
 #[test]

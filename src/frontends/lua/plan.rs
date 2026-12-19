@@ -250,6 +250,8 @@ pub(super) mod return_true_and_string;
 pub(super) mod return_false_and_string;
 #[path = "plan/return_not_false.rs"]
 pub(super) mod return_not_false;
+#[path = "plan/return_not_true.rs"]
+pub(super) mod return_not_true;
 #[path = "plan/return_list_index.rs"]
 pub(super) mod return_list_index;
 #[path = "plan/return_alias_write.rs"]
@@ -2816,6 +2818,7 @@ pub(super) enum CallablePlan {
     ReturnTrueAndString(Box<return_true_and_string::Witness>),
     ReturnFalseAndString(Box<return_false_and_string::Witness>),
     ReturnNotFalse(Box<return_not_false::Witness>),
+    ReturnNotTrue(Box<return_not_true::Witness>),
     ReturnListIndex(Box<return_list_index::Witness>),
     ReturnAliasWrite(Box<return_alias_write::Witness>),
     ObjectKeyAlias(Box<object_key_alias::Witness>),
@@ -4891,17 +4894,30 @@ pub(super) fn seal_source(
         return return_literal_concat_chain::seal(&unit, catalog, profile, witness);
     }
     // `return not false` is one return. The operator is unary not and the
-    // operand is false. True, nil, a number, a second not, and, and or do
-    // not match. The seals above keep `return false and "yes"`,
-    // `return true or "yes"`, `return 0 or "yes"`, `return nil or "yes"`,
-    // `return false or "yes"`, `return true and "yes"`, and
-    // `return 0 and "yes"`. `return 1 + 1` does not match. This check is
+    // operand is false. Nil, a number, a second not, and, and or do not
+    // match. The true operand is the seal below. The seals above keep
+    // `return false and "yes"`, `return true or "yes"`, `return 0 or "yes"`,
+    // `return nil or "yes"`, `return false or "yes"`, `return true and "yes"`,
+    // and `return 0 and "yes"`. `return 1 + 1` does not match. This check is
     // after the producer prefix gate: a one-statement return has no local
     // function, so that gate does not own it. Exclusion is the unary not
     // and the false operand, not this order. A near miss falls through and
     // keeps the original refusal.
     if let Some(witness) = return_not_false::derive(&unit) {
         return return_not_false::seal(&unit, catalog, profile, witness);
+    }
+    // `return not true` is one return. The operator is unary not and the
+    // operand is true. False, nil, a number, a second not, and, and or do
+    // not match. The seals above keep `return not false`,
+    // `return false and "yes"`, `return true or "yes"`, `return 0 or "yes"`,
+    // `return nil or "yes"`, `return false or "yes"`, `return true and "yes"`,
+    // and `return 0 and "yes"`. `return 1 + 1` does not match. This check is
+    // after the producer prefix gate: a one-statement return has no local
+    // function, so that gate does not own it. Exclusion is the unary not
+    // and the true operand, not this order. A near miss falls through and
+    // keeps the original refusal.
+    if let Some(witness) = return_not_true::derive(&unit) {
+        return return_not_true::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -14320,6 +14336,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnNotFalse(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnNotTrue(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnListIndex(plan)) => {
