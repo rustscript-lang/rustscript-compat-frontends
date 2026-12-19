@@ -93,6 +93,10 @@ pub(super) mod shared_upvalue_gc;
 pub(super) mod method_call;
 #[path = "plan/table_call.rs"]
 pub(super) mod table_call;
+#[path = "plan/index_fallback.rs"]
+pub(super) mod index_fallback;
+#[path = "plan/newindex_store.rs"]
+pub(super) mod newindex_store;
 #[path = "plan/table_field_callable.rs"]
 pub(super) mod table_field_callable;
 #[path = "plan/table_iteration.rs"]
@@ -1798,6 +1802,8 @@ pub enum HostOrigin {
     TableFieldCallable,
     MethodCall,
     TableCall,
+    /// Private catalog for the sealed `__index` read and `__newindex` write.
+    IndexMeta,
     TableLengthCallback,
     TableIteration,
     NestedTableFieldChain,
@@ -2673,6 +2679,8 @@ pub(super) enum CallablePlan {
     TableFieldCallable(Box<table_field_callable::Witness>),
     MethodCall(Box<method_call::Witness>),
     TableCall(Box<table_call::Witness>),
+    IndexFallback(Box<index_fallback::Witness>),
+    NewindexStore(Box<newindex_store::Witness>),
     TableLength(Box<table_length::Witness>),
     TableIteration(Box<table_iteration::Witness>),
     NextTableSum(Box<next_table_sum::Witness>),
@@ -2861,6 +2869,19 @@ pub(super) fn seal_source(
     // expression, not a statement the gate owns.
     if let Some(witness) = table_call::derive(&unit) {
         return table_call::seal(&unit, catalog, profile, witness);
+    }
+    // `{ n = 7 }`, two empty tables, `mt.__index = fallback`, `setmetatable`,
+    // and `return obj.n`. The constructor is refused by the ordinary planner,
+    // so this seal runs before that refusal. A missing metatable, another
+    // literal, or a function `__index` does not match.
+    if let Some(witness) = index_fallback::derive(&unit) {
+        return index_fallback::seal(&unit, catalog, profile, witness);
+    }
+    // Three empty tables, `mt.__newindex = store`, `setmetatable`, `obj.n = 9`,
+    // and `return store.n`. The return is refused by the ordinary planner.
+    // Another literal or a function `__newindex` does not match.
+    if let Some(witness) = newindex_store::derive(&unit) {
+        return newindex_store::seal(&unit, catalog, profile, witness);
     }
     if let Some(witness) = table_iteration::derive(&unit) {
         return table_iteration::seal(&unit, catalog, profile, witness);
@@ -13757,6 +13778,7 @@ fn validate_sites_and_calls(
             | HostOrigin::TableFieldCallable
             | HostOrigin::MethodCall
             | HostOrigin::TableCall
+            | HostOrigin::IndexMeta
             | HostOrigin::TableLengthCallback
             | HostOrigin::TableIteration
             | HostOrigin::NestedTableFieldChain
@@ -13791,6 +13813,12 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TableCall(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::IndexFallback(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::NewindexStore(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TableIteration(plan)) => {

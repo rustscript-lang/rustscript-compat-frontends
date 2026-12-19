@@ -83,6 +83,8 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::TableFieldCallable(plan)) => emitter.emit_table_field_callable(plan),
         Some(CallablePlan::MethodCall(plan)) => emitter.emit_method_call(plan),
         Some(CallablePlan::TableCall(plan)) => emitter.emit_table_call(plan),
+        Some(CallablePlan::IndexFallback(plan)) => emitter.emit_index_fallback(plan),
+        Some(CallablePlan::NewindexStore(plan)) => emitter.emit_newindex_store(plan),
         Some(CallablePlan::TableLength(plan)) => emitter.emit_table_length(plan),
         Some(CallablePlan::TableIteration(plan)) => emitter.emit_table_iteration(plan),
         Some(CallablePlan::NextTableSum(plan)) => emitter.emit_next_table_sum(plan),
@@ -5483,6 +5485,134 @@ impl<'a> Emitter<'a> {
             Stmt::Expr {
                 expr: Expr::LocalCall(callee, vec![], vec![v(obj), argument], None),
                 line: lines[4],
+            },
+        ];
+        self.instructions = stmts.len() as u32;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    fn emit_index_fallback(
+        mut self,
+        witness: &super::plan::index_fallback::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|err| EmitError::Builder(err.message))
+        };
+        let fallback = local("$index.fallback")?;
+        let obj = local("$index.obj")?;
+        let mt = local("$index.mt")?;
+        let discard = local("$index.discard")?;
+        let result = local("$index.result")?;
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let table = || TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let v = Expr::Var;
+        let stored = Expr::Float(f64::from_bits(witness.stored));
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let stmts = vec![
+            bind(fallback, Some(table()), host(0, vec![])?, lines[0]),
+            bind(
+                discard,
+                None,
+                host(1, vec![v(fallback), Expr::String("n".into()), stored])?,
+                lines[1],
+            ),
+            bind(obj, Some(table()), host(2, vec![])?, lines[2]),
+            bind(mt, Some(table()), host(3, vec![])?, lines[3]),
+            Stmt::Assign {
+                index: discard,
+                expr: host(
+                    4,
+                    vec![v(mt), Expr::String("__index".into()), v(fallback)],
+                )?,
+                line: lines[4],
+                kind: AssignmentKind::Set,
+            },
+            Stmt::Assign {
+                index: discard,
+                expr: host(5, vec![v(obj), v(mt)])?,
+                line: lines[5],
+                kind: AssignmentKind::Set,
+            },
+            bind(
+                result,
+                Some(TypeSchema::Float),
+                host(6, vec![v(obj), Expr::String("n".into())])?,
+                lines[6],
+            ),
+            Stmt::Expr {
+                expr: Expr::Var(result),
+                line: lines[6],
+            },
+        ];
+        self.instructions = stmts.len() as u32;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    fn emit_newindex_store(
+        mut self,
+        witness: &super::plan::newindex_store::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|err| EmitError::Builder(err.message))
+        };
+        let obj = local("$newindex.obj")?;
+        let store = local("$newindex.store")?;
+        let mt = local("$newindex.mt")?;
+        let discard = local("$newindex.discard")?;
+        let result = local("$newindex.result")?;
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let table = || TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let v = Expr::Var;
+        let stored = Expr::Float(f64::from_bits(witness.stored));
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let stmts = vec![
+            bind(obj, Some(table()), host(0, vec![])?, lines[0]),
+            bind(store, Some(table()), host(1, vec![])?, lines[1]),
+            bind(mt, Some(table()), host(2, vec![])?, lines[2]),
+            bind(
+                discard,
+                None,
+                host(
+                    3,
+                    vec![v(mt), Expr::String("__newindex".into()), v(store)],
+                )?,
+                lines[3],
+            ),
+            Stmt::Assign {
+                index: discard,
+                expr: host(4, vec![v(obj), v(mt)])?,
+                line: lines[4],
+                kind: AssignmentKind::Set,
+            },
+            Stmt::Assign {
+                index: discard,
+                expr: host(5, vec![v(obj), Expr::String("n".into()), stored])?,
+                line: lines[5],
+                kind: AssignmentKind::Set,
+            },
+            bind(
+                result,
+                Some(TypeSchema::Float),
+                host(6, vec![v(store), Expr::String("n".into())])?,
+                lines[6],
+            ),
+            Stmt::Expr {
+                expr: Expr::Var(result),
+                line: lines[6],
             },
         ];
         self.instructions = stmts.len() as u32;
