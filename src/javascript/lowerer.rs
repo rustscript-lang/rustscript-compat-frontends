@@ -5711,7 +5711,7 @@ impl Lowerer<'_> {
         if units.len() > MAX_LITERAL_UTF16_UNITS {
             return Err(self.error(
                 span,
-                "JavaScript ES5 string literal exceeds the 16384 UTF-16 unit bound",
+                &super::string_literal::literal_utf16_bound_message(),
             ));
         }
         let length = units.len() as i64;
@@ -5786,7 +5786,7 @@ impl Lowerer<'_> {
                 if units.len() > MAX_LITERAL_UTF16_UNITS {
                     return Err(self.error(
                         s.span,
-                        "JavaScript ES5 string literal exceeds the 16384 UTF-16 unit bound",
+                        &super::string_literal::literal_utf16_bound_message(),
                     ));
                 }
                 // Duplicate detection compares the exact UTF-16 units, so
@@ -5822,7 +5822,7 @@ impl Lowerer<'_> {
                     if units.len() > MAX_LITERAL_UTF16_UNITS {
                         return Err(self.error(
                             s.span,
-                            "JavaScript ES5 string literal exceeds the 16384 UTF-16 unit bound",
+                            &super::string_literal::literal_utf16_bound_message(),
                         ));
                     }
                     Ok(units)

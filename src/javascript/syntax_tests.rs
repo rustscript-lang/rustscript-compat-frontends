@@ -1065,10 +1065,16 @@ fn codec_mixed_escape_payload() {
     assert_eq!(kind, StringCodecErrorKind::Lexical);
 }
 
-/// The unit bound stops decoding one past the limit as a resource error,
-// distinct from lexical errors.
+/// The unit bound stops decoding one past the physical raw-block ceiling as
+/// a resource error, distinct from lexical errors. 16384 was the old emission
+/// policy; the refusal now cites the pool remainder.
 #[test]
 fn codec_unit_bound_is_a_resource_error() {
+    assert_eq!(
+        super::string_literal::MAX_LITERAL_UTF16_UNITS,
+        65_530,
+        "ceiling must stay PHYSICAL_CEILING - raw header - string header"
+    );
     let bound = "a".repeat(super::string_literal::MAX_LITERAL_UTF16_UNITS);
     assert_eq!(
         decoded_ok(&format!("\"{bound}\""), false).len(),
@@ -1077,23 +1083,25 @@ fn codec_unit_bound_is_a_resource_error() {
     let over = "a".repeat(super::string_literal::MAX_LITERAL_UTF16_UNITS + 1);
     let (kind, _, message) = decoded_err_kind(&format!("\"{over}\""), false);
     assert_eq!(kind, StringCodecErrorKind::Oversize);
-    assert!(message.contains("16384"), "bound wording, got: {message}");
+    assert!(message.contains("65530"), "bound wording, got: {message}");
 }
 
-/// Braced astral escapes count two units each against the unchanged
-/// 16384-unit literal bound: 8192 fit exactly, 8193 are the same resource
+/// Braced astral escapes count two units each against the physical raw-block
+/// ceiling: half the ceiling fits exactly, one more pair is the same resource
 /// refusal as any other oversized literal.
 #[test]
-fn codec_braced_astral_bound_is_the_existing_16384_units() {
-    let astral = "\\u{10000}".repeat(8192);
+fn codec_braced_astral_bound_is_the_physical_raw_block_ceiling() {
+    let fit = super::string_literal::MAX_LITERAL_UTF16_UNITS / 2;
+    assert_eq!(fit * 2, super::string_literal::MAX_LITERAL_UTF16_UNITS);
+    let astral = "\\u{10000}".repeat(fit);
     assert_eq!(
         decoded_ok(&format!("\"{astral}\""), false).len(),
         super::string_literal::MAX_LITERAL_UTF16_UNITS
     );
-    let over = "\\u{10000}".repeat(8193);
+    let over = "\\u{10000}".repeat(fit + 1);
     let (kind, _, message) = decoded_err_kind(&format!("\"{over}\""), false);
     assert_eq!(kind, StringCodecErrorKind::Oversize);
-    assert!(message.contains("16384"), "bound wording, got: {message}");
+    assert!(message.contains("65530"), "bound wording, got: {message}");
 }
 
 /// Codec offsets narrow to the offending escape inside the token span.

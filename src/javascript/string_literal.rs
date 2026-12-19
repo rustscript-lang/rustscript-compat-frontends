@@ -32,9 +32,24 @@
 
 use swc_common::{BytePos, Span as SwcSpan};
 
-/// Bounded literal emission: at most this many UTF-16 units per literal.
+/// Representational ceiling for one ES5 string literal, in UTF-16 units.
+///
+/// A string node is one raw block of `RAW_HEADER_CELLS + STRING_HEADER_CELLS
+/// + units`. Both the raw size and the length cell are decoded by
+/// `__compat_es5_decode_int`, which accepts the inclusive physical ceiling
+/// (`heap::PHYSICAL_CEILING`, shared with `MAX_REALM_INITIAL_CELLS`). A longer
+/// literal cannot have its raw size decoded and cannot fit in the cell pool,
+/// so the refusal is that remainder. The previous 16384 cap was an emission
+/// policy of the original-source codec, not a u16 length field: length is a
+/// Number cell, and the UTF-16 bridge ceiling is the full 65536-cell domain.
 /// Single owner; lowering reuses this instead of a second constant.
-pub(super) const MAX_LITERAL_UTF16_UNITS: usize = 16384;
+pub(super) const MAX_LITERAL_UTF16_UNITS: usize = (super::heap::PHYSICAL_CEILING
+    - super::heap::RAW_HEADER_CELLS
+    - super::heap::STRING_HEADER_CELLS) as usize;
+
+pub(super) fn literal_utf16_bound_message() -> String {
+    format!("JavaScript ES5 string literal exceeds the {MAX_LITERAL_UTF16_UNITS} UTF-16 unit bound")
+}
 
 /// Explicit strict/sloppy-AnnexB policy: the whole containing code's
 /// resolved strictness, never the physical typing policy.
@@ -354,7 +369,7 @@ pub(super) fn decode_string_literal(
             return Err(error(
                 index.min(end),
                 StringCodecErrorKind::Oversize,
-                "JavaScript ES5 string literal exceeds the 16384 UTF-16 unit bound".to_owned(),
+                literal_utf16_bound_message(),
             ));
         }
     }

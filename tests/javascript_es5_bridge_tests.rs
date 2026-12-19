@@ -704,13 +704,29 @@ fn utf16_lone_strings_execute_native_with_ssa_lowering() {
 #[test]
 fn utf16_oversized_literal_rejects_before_emission() {
     let catalog = js_realm_catalog();
-    let source = format!("var s=\"{}\";s===s;", "a".repeat(16385));
+    // One past the physical raw-block ceiling (65536 - 3 - 3). The old 16384
+    // policy no longer refuses; this must still cite the representational bound.
+    let source = format!("var s=\"{}\";s===s;", "a".repeat(65_531));
     let text = compile_rejection(&catalog, &source, "oversized UTF-16 literal");
     eprintln!("UTF16_OVERSIZED_REJECTION: {text}");
     assert!(
-        text.contains("16384"),
+        text.contains("65530"),
         "oversized literal must cite the unit bound, got {text}"
     );
+}
+
+/// Pinned Micro accepts a 20000-unit literal. Compile through the production
+/// ES5 services (they allow the numeric builtins a length read binds) and
+/// require the header length, not a unit walk.
+#[test]
+fn utf16_literal_20000_units_reports_length() {
+    let source = format!("var s=\"{}\";s.length;", "a".repeat(20_000));
+    let mut machine = pd_vm_compat_frontends::compile_javascript_es5_source(&source)
+        .unwrap_or_else(|error| panic!("20000-unit literal must compile: {error}"));
+    machine.set_fuel(10_000_000);
+    let value = js_realm_unboxed_number(&mut machine);
+    eprintln!("UTF16_LITERAL_20000 length={value:?}");
+    assert_eq!(value, Value::Float(20_000.0));
 }
 
 #[test]
