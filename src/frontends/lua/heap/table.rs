@@ -3303,6 +3303,59 @@ impl LuaHeap {
         self.set_named_closure(owner, name, closure)
     }
 
+    /// Binds one closure as the raw `__call` field of a live table.
+    ///
+    /// The name is fixed. This is not [`Self::install_named_method`]: that
+    /// writer rejects every `__` name, and a metamethod must not widen it.
+    /// The stored Arc is the callable later returned by
+    /// [`Self::read_metatable_raw_call`]. An existing record is refused
+    /// before any slot is allocated.
+    pub(crate) fn install_raw_call(
+        &mut self,
+        owner: TableRef,
+        callable: Arc<CallableValue>,
+    ) -> Result<(), HeapError> {
+        self.require_live(owner)?;
+        self.deny_unbarriered()?;
+        if callable.kind != CallableKind::Closure {
+            return Err(HeapError::WrongKind);
+        }
+        if self
+            .stored_from(owner.slot(), &EdgeKey::named("__call"))
+            .is_some()
+        {
+            return Err(HeapError::WrongKind);
+        }
+        let closure = self.alloc_closure()?;
+        let index = closure.slot() as usize;
+        if self.slots[index].carrier.is_some() {
+            return Err(HeapError::CarrierAlreadyBound);
+        }
+        self.slots[index].carrier = Some(SlotCarrier::Callable(callable));
+        self.set_named_closure(owner, "__call", closure)
+    }
+
+    /// The callable stored as raw `__call` on this receiver's own metatable.
+    ///
+    /// One layer only: the receiver's current metatable, then its raw
+    /// `__call` record. `__index` and the metatable's own metatable are not
+    /// followed. A missing field, a non-closure, or a closure with no bound
+    /// carrier is [`HeapError::WrongKind`].
+    pub(crate) fn read_metatable_raw_call(
+        &self,
+        receiver: TableRef,
+    ) -> Result<Arc<CallableValue>, HeapError> {
+        self.require_live(receiver)?;
+        let CurrentRawCall::Closure(call) = self.current_metatable_raw_call(receiver.slot())
+        else {
+            return Err(HeapError::WrongKind);
+        };
+        self.closure_callable(call).map_err(|error| match error {
+            HeapError::CarrierNotBound => HeapError::WrongKind,
+            other => other,
+        })
+    }
+
     /// Stores one admitted callable on one live closure generation.
     ///
     /// Private to this module. The only non-test caller is
