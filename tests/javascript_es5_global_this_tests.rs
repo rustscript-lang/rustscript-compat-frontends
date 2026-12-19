@@ -72,7 +72,7 @@ fn nested_globalthis_property_write_avoids_same_named_local_binding() {
 #[test]
 fn globalthis_binding_is_self_identical_and_available_in_nested_functions() {
     assert_guest_bool(
-        "var saved=globalThis; var nested=(function(){return globalThis;})(); typeof globalThis==='object' && this===globalThis && globalThis===saved && saved.globalThis===saved && nested===saved",
+        "var saved=globalThis; var nested=(function(){return globalThis;})(); typeof globalThis==='object' && typeof this==='object' && this===null && this!==globalThis && globalThis===saved && saved.globalThis===saved && nested===saved",
         true,
     );
 }

@@ -1178,7 +1178,6 @@ fn is_global_object_expr_in_scope(
             resolve_from(lower, ident.sym.as_str(), scope),
             NameHit::BuiltinGlobalThis
         ),
-        ast::Expr::This(_) => scope == lower.graph.script,
         _ => false,
     }
 }
@@ -1194,7 +1193,7 @@ fn static_member_key(member: &ast::MemberExpr) -> Option<String> {
     }
 }
 
-/// Reads of `globalThis.<name>` and top-level `this.<name>`. Unmutated builtin
+/// Reads of `globalThis.<name>`. Unmutated builtin
 /// intrinsics return the same value as the bare name in script scope. Own
 /// properties of the `globalThis` object (its self-reference, seeded script
 /// bindings, mutated writable globals, user-added properties, and missing
@@ -1229,14 +1228,14 @@ pub(super) fn try_global_property_read(
 
 pub(super) fn try_script_this(
     lower: &Lowerer<'_>,
-    span: swc_common::Span,
+    _span: swc_common::Span,
 ) -> Result<Option<Lowered>, ParseError> {
     if lower.active_scope != lower.graph.script {
         return Ok(None);
     }
     Ok(Some(Lowered {
-        expr: global_this_object_value(lower, span)?,
-        kind: Kind::Object,
+        expr: value::null(),
+        kind: Kind::Null,
         array_length: None,
         owned_roots: Vec::new(),
     }))
@@ -2569,7 +2568,6 @@ fn global_this_alias_initializer(lower: &Lowerer<'_>, initializer: &ast::Expr, k
         return false;
     }
     match unwrap_parens(initializer) {
-        ast::Expr::This(_) => lower.active_scope == lower.graph.script,
         ast::Expr::Ident(identifier) => match resolve(lower, identifier.sym.as_str()) {
             NameHit::BuiltinGlobalThis => true,
             NameHit::Local(id) => {
@@ -3794,7 +3792,6 @@ pub(super) fn global_this_property_binding(
     member: &ast::MemberExpr,
 ) -> Option<BindingId> {
     let global_receiver = match unwrap_parens(&member.obj) {
-        ast::Expr::This(_) => lower.active_scope == lower.graph.script,
         ast::Expr::Ident(receiver) => {
             let shared_global_this = lower
                 .graph
@@ -5425,11 +5422,6 @@ fn note_function_expr(
     match expression {
         ast::Expr::Ident(ident) => {
             note_builtin_name(lower, ident.sym.as_str(), scope);
-            Ok(())
-        }
-        ast::Expr::This(_) if scope == lower.graph.script => {
-            lower.needs_ordinary_realm.set(true);
-            lower.global_this_used.set(true);
             Ok(())
         }
         ast::Expr::Fn(func) => note_function_for_builtins(lower, &func.function),
@@ -7708,11 +7700,7 @@ fn validate_expr(
         ast::Expr::New(construct) => return validate_new_expr(lower, construct, facts),
         ast::Expr::Fn(_) => Kind::Function,
         ast::Expr::This(this) => match lower.graph.scope(lower.active_scope).kind {
-            super::scope::ScopeKind::Script => {
-                lower.needs_ordinary_realm.set(true);
-                lower.global_this_used.set(true);
-                Kind::Object
-            }
+            super::scope::ScopeKind::Script => Kind::Null,
             super::scope::ScopeKind::Function => Kind::Object,
             super::scope::ScopeKind::Catch => {
                 return Err(lower.error(

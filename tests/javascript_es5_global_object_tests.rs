@@ -43,9 +43,25 @@ fn global_object_bare_and_property_identity() {
 }
 
 #[test]
-fn global_object_this_is_global_this() {
+fn global_object_script_this_is_null() {
     assert_guest_bool(
-        "typeof globalThis==='object' && this===globalThis && typeof global==='undefined'",
+        "typeof globalThis==='object' && typeof this==='object' && this===null && this!==globalThis && typeof global==='undefined'",
+        true,
+    );
+}
+
+#[test]
+fn unattached_function_this_is_undefined() {
+    assert_guest_bool(
+        "function f(){'use strict'; return this===undefined && this!==null && this!==globalThis;} this===null && f()",
+        true,
+    );
+}
+
+#[test]
+fn script_this_property_read_and_write_throw_type_error() {
+    assert_guest_bool(
+        "var marker=11; var readThrew=false; var writeThrew=false; try { this.Object; } catch (e) { readThrew = e.name==='TypeError'; } try { this.marker=13; } catch (e) { writeThrew = e.name==='TypeError'; } readThrew && writeThrew && marker===11 && globalThis.Object===Object",
         true,
     );
 }

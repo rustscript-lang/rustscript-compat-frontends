@@ -3723,7 +3723,13 @@ impl Lowerer<'_> {
                 .get(object.sym.as_str())
                 .map(|(_, kind)| *kind)
                 .unwrap_or(Kind::Undefined),
-            ast::Expr::This(_) => Kind::Object,
+            ast::Expr::This(_) => {
+                if self.active_scope == self.graph.script {
+                    Kind::Null
+                } else {
+                    Kind::Object
+                }
+            }
             _ => Kind::Dynamic,
         };
         if kind == Kind::Array {
@@ -9713,7 +9719,13 @@ pub(super) fn lower_member_write_stmt(
                 .get(object.sym.as_str())
                 .map(|(_, kind)| *kind)
                 .unwrap_or(Kind::Undefined),
-            ast::Expr::This(_) => Kind::Object,
+            ast::Expr::This(_) => {
+                if lower.active_scope == lower.graph.script {
+                    Kind::Null
+                } else {
+                    Kind::Object
+                }
+            }
             _ => Kind::Undefined,
         }
     };
