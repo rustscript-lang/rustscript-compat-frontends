@@ -295,5 +295,8 @@ mod compiler_lua_exec_calls_tests;
 #[path = "compiler/compiler_lua_short_circuit_tests.rs"]
 mod compiler_lua_short_circuit_tests;
 
+#[path = "compiler/compiler_lua_return_nil_or_string_tests.rs"]
+mod compiler_lua_return_nil_or_string_tests;
+
 #[path = "compiler/compiler_lua52_stdlib_tests.rs"]
 mod compiler_lua52_stdlib_tests;
