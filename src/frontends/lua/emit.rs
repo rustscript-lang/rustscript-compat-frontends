@@ -284,6 +284,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         }
         Some(CallablePlan::ReturnZeroAndString(plan)) => emitter.emit_return_zero_and_string(plan),
         Some(CallablePlan::ReturnNilOrString(plan)) => emitter.emit_return_nil_or_string(plan),
+        Some(CallablePlan::ReturnFalseOrString(plan)) => emitter.emit_return_false_or_string(plan),
         Some(CallablePlan::ReturnListIndex(plan)) => emitter.emit_return_list_index(plan),
         Some(CallablePlan::ReturnAliasWrite(plan)) => emitter.emit_return_alias_write(plan),
         Some(CallablePlan::ObjectKeyAlias(plan)) => emitter.emit_object_key_alias(plan),
@@ -7120,6 +7121,43 @@ impl<'a> Emitter<'a> {
             else_expr: Box::new(Expr::IfElse {
                 condition: Box::new(Expr::Eq(
                     Box::new(Expr::Null),
+                    Box::new(Expr::Bool(false)),
+                )),
+                then_expr: Box::new(when_false),
+                else_expr: Box::new(when_left),
+            }),
+        };
+        self.emit_scalar(line, expr)
+    }
+
+    /// Compare the left false with nil, then with false. A match selects the
+    /// string; the other arm returns the left. Each arm is `return_scalar`.
+    /// Nested equality is not Core's boolean `or`, and the `or` is not folded
+    /// to the string.
+    fn emit_return_false_or_string(
+        mut self,
+        witness: &super::plan::return_false_or_string::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let call = self
+            .plan
+            .call(0)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "false or string is missing the scalar return call",
+            ))?;
+        let when_nil = self.call_expr(&call, vec![Expr::String(witness.text.clone())], None)?;
+        let when_false = self.call_expr(&call, vec![Expr::String(witness.text.clone())], None)?;
+        let when_left = self.call_expr(&call, vec![Expr::Bool(false)], None)?;
+        let expr = Expr::IfElse {
+            condition: Box::new(Expr::Eq(
+                Box::new(Expr::Bool(false)),
+                Box::new(Expr::Null),
+            )),
+            then_expr: Box::new(when_nil),
+            else_expr: Box::new(Expr::IfElse {
+                condition: Box::new(Expr::Eq(
+                    Box::new(Expr::Bool(false)),
                     Box::new(Expr::Bool(false)),
                 )),
                 then_expr: Box::new(when_false),
