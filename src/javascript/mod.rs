@@ -41,6 +41,7 @@ mod lowerer;
 #[cfg(test)]
 mod number_string_tests;
 mod parser;
+pub mod performance_clock;
 mod prelude;
 mod private_reachability;
 mod reference;

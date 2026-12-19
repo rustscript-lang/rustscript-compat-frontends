@@ -38,6 +38,7 @@ pub(super) enum NameHit {
     BuiltinOptionalError(OptionalError),
     BuiltinJson,
     BuiltinDate,
+    BuiltinPerformance,
     BuiltinMath,
     BuiltinGc,
     BuiltinPrint,
@@ -138,6 +139,13 @@ fn resolve_from(lower: &Lowerer<'_>, name: &str, mut scope: ScopeId) -> NameHit 
         // optional object, exactly like `Math`.
         lower.json_used.set(true);
         NameHit::BuiltinJson
+    } else if name == "performance" {
+        // `performance` is an ordinary global object, not a writable binding.
+        // A local binding of the same name is found by the scope walk above
+        // and never reaches this arm, so a shadow does not select the clock.
+        lower.performance_used.set(true);
+        lower.needs_ordinary_realm.set(true);
+        NameHit::BuiltinPerformance
     } else if name == "Number" {
         NameHit::BuiltinNumberNamespace
     } else if name == "String" {
@@ -319,6 +327,25 @@ pub(super) fn lower_get(lower: &Lowerer<'_>, ident: &ast::Ident) -> Result<Lower
                     ],
                 ),
                 kind: Kind::Function,
+                array_length: None,
+                owned_roots: Vec::new(),
+            })
+        }
+        NameHit::BuiltinPerformance => {
+            lower.performance_used.set(true);
+            lower.needs_ordinary_realm.set(true);
+            let intrinsic = lower.intrinsics.ok_or_else(|| {
+                lower.error(ident.span, "performance requires an ordinary realm")
+            })?;
+            Ok(Lowered {
+                expr: Lowerer::guest_call(
+                    intrinsic.root,
+                    vec![
+                        Expr::Var(lower.active_carrier(ident.span)?),
+                        Expr::Int(super::prelude::intrinsics::performance_root(lower)),
+                    ],
+                ),
+                kind: Kind::Object,
                 array_length: None,
                 owned_roots: Vec::new(),
             })
@@ -3657,6 +3684,7 @@ pub(super) fn store_local(
         | NameHit::BuiltinOptionalError(_)
         | NameHit::BuiltinJson
         | NameHit::BuiltinDate
+        | NameHit::BuiltinPerformance
         | NameHit::BuiltinMath
         | NameHit::BuiltinGc
         | NameHit::BuiltinPrint
@@ -5107,6 +5135,10 @@ fn note_builtin_name(lower: &Lowerer<'_>, name: &str, scope: ScopeId) {
             lower.range_error_used.set(true);
         }
         NameHit::BuiltinObject | NameHit::BuiltinTypeError => lower.needs_ordinary_realm.set(true),
+        NameHit::BuiltinPerformance => {
+            lower.needs_ordinary_realm.set(true);
+            lower.performance_used.set(true);
+        }
         NameHit::BuiltinUri(i) => note_original(lower, i + 6),
         _ => {}
     }
@@ -6446,6 +6478,11 @@ fn ident_fact(
         NameHit::BuiltinDate => {
             lower.needs_ordinary_realm.set(true);
             Ok(ProfileFact::scalar(Kind::Function))
+        }
+        NameHit::BuiltinPerformance => {
+            lower.needs_ordinary_realm.set(true);
+            lower.performance_used.set(true);
+            Ok(ProfileFact::scalar(Kind::Object))
         }
         NameHit::Outer(_) => Err(lower.error(
             ident.span,

@@ -197,6 +197,12 @@ pub(super) struct Lowerer<'a> {
     pub(super) date_now_used: std::cell::Cell<bool>,
     /// Host index of `compat_date::now_ms`, installed only when `date_now_used`.
     pub(super) date_now_host: Option<u16>,
+    /// The optional `performance` object and its one own `now` method.
+    /// Only a source that resolves the unbound name pays for the object.
+    pub(super) performance_used: std::cell::Cell<bool>,
+    /// Host index of `compat_performance::now_ms`, installed only when
+    /// `performance_used`.
+    pub(super) performance_now_host: Option<u16>,
     pub(super) number_namespace_used: std::cell::Cell<bool>,
     /// `Number.prototype.toString` row on the private Number prototype. Only a
     /// source that names `toString` pays the row and its function node; the
@@ -7593,6 +7599,8 @@ fn lower_primitive(
         json_used: std::cell::Cell::new(false),
         date_now_used: std::cell::Cell::new(false),
         date_now_host: None,
+        performance_used: std::cell::Cell::new(false),
+        performance_now_host: None,
         number_namespace_used: std::cell::Cell::new(false),
         number_to_string_used: std::cell::Cell::new(false),
         number_to_fixed_used: std::cell::Cell::new(false),
@@ -8129,6 +8137,8 @@ fn lower_with_realm(
         json_used: std::cell::Cell::new(false),
         date_now_used: std::cell::Cell::new(false),
         date_now_host: None,
+        performance_used: std::cell::Cell::new(false),
+        performance_now_host: None,
         number_namespace_used: std::cell::Cell::new(false),
         number_to_string_used: std::cell::Cell::new(false),
         number_to_fixed_used: std::cell::Cell::new(false),
@@ -8402,6 +8412,29 @@ helper_construct: None,
             0,
         )?);
     }
+    if lower.performance_used.get() {
+        let catalog = context.host_api_catalog.ok_or_else(|| {
+            lower.error(
+                probe_span,
+                "performance.now requires the approved catalog",
+            )
+        })?;
+        let candidates = catalog.functions_named("compat_performance::now_ms");
+        if !matches!(
+            candidates.as_slice(),
+            [c] if c.params.is_empty() && c.return_type == vm::HostTypeSchema::Number
+        ) {
+            return Err(lower.error(
+                probe_span,
+                "performance.now requires exact compat_performance::now_ms() -> Number",
+            ));
+        }
+        lower.performance_now_host = Some(context.install_host_function(
+            &mut base_ir,
+            "compat_performance::now_ms",
+            0,
+        )?);
+    }
     // Script strictness from the exact raw prologue; inherited by every
     // admitted function without its own directive.
     // Only append the object/function helpers when some source shape needs
@@ -8456,6 +8489,18 @@ helper_construct: None,
                 .init_nodes
                 .checked_add(super::prelude::intrinsics::date_now_request_nodes(&lower))
                 .ok_or_else(|| lower.error(probe_span, "Date.now intrinsic node budget overflow"))?;
+        }
+        if lower.performance_used.get() {
+            lower.charge_initial_cells(
+                super::prelude::intrinsics::performance_now_request_cells(&lower),
+                probe_span,
+            )?;
+            lower.init_nodes = lower
+                .init_nodes
+                .checked_add(super::prelude::intrinsics::performance_now_request_nodes(&lower))
+                .ok_or_else(|| {
+                    lower.error(probe_span, "performance.now intrinsic node budget overflow")
+                })?;
         }
         lower.charge_initial_cells(
             super::prelude::intrinsics::bootstrap_request_cells(&lower)

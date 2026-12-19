@@ -428,6 +428,7 @@ pub(crate) fn append_dispatch(
     // write helper; every other dispatch arm still only reads or calls.
     let helper_write = lower.heap_ref(span)?.helper_write;
     let date_now_host = lower.date_now_host;
+    let performance_now_host = lower.performance_now_host;
     let mut e = Emit {
         lower,
         span,
@@ -837,6 +838,24 @@ pub(crate) fn append_dispatch(
         // Demand-gated `Date.now`. The comparison is the literal 371.
         tail = vec![branch(
             eq(var(code), int(371)),
+            vec![assign(
+                out,
+                value::result_ok(
+                    value::completion_return(value::number(num(call(host, vec![])))),
+                    source_span,
+                ),
+                line,
+            )],
+            tail,
+            line,
+        )];
+    }
+    if let Some(host) = performance_now_host {
+        // Demand-gated `performance.now`. The comparison is the literal 374.
+        // Arguments and the receiver are ignored; the host is monotonic
+        // milliseconds truncated toward zero.
+        tail = vec![branch(
+            eq(var(code), int(374)),
             vec![assign(
                 out,
                 value::result_ok(
