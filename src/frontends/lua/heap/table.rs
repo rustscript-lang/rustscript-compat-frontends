@@ -3274,6 +3274,35 @@ impl LuaHeap {
             || (self.slots.len() < self.limits.nodes as usize && self.limits.max_generation != 0)
     }
 
+    /// Binds one ordinary named method on a live table that may already hold
+    /// scalar fields. The name is not a metamethod. The stored Arc is the
+    /// callable later returned by [`Self::read_table_field_callable`].
+    pub(crate) fn install_named_method(
+        &mut self,
+        owner: TableRef,
+        name: &str,
+        callable: Arc<CallableValue>,
+    ) -> Result<(), HeapError> {
+        self.require_live(owner)?;
+        self.deny_unbarriered()?;
+        if name.is_empty() || name.starts_with("__") || callable.kind != CallableKind::Closure {
+            return Err(HeapError::WrongKind);
+        }
+        if self
+            .stored_from(owner.slot(), &EdgeKey::named(name))
+            .is_some()
+        {
+            return Err(HeapError::WrongKind);
+        }
+        let closure = self.alloc_closure()?;
+        let index = closure.slot() as usize;
+        if self.slots[index].carrier.is_some() {
+            return Err(HeapError::CarrierAlreadyBound);
+        }
+        self.slots[index].carrier = Some(SlotCarrier::Callable(callable));
+        self.set_named_closure(owner, name, closure)
+    }
+
     /// Stores one admitted callable on one live closure generation.
     ///
     /// Private to this module. The only non-test caller is

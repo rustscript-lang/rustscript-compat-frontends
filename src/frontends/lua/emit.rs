@@ -81,6 +81,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ClosureQualification(plan)) => emitter.emit_closure_qualification(plan),
         Some(CallablePlan::SharedUpvalueQualification(plan)) => emitter.emit_shared_upvalue(plan),
         Some(CallablePlan::TableFieldCallable(plan)) => emitter.emit_table_field_callable(plan),
+        Some(CallablePlan::MethodCall(plan)) => emitter.emit_method_call(plan),
         Some(CallablePlan::TableLength(plan)) => emitter.emit_table_length(plan),
         Some(CallablePlan::TableIteration(plan)) => emitter.emit_table_iteration(plan),
         Some(CallablePlan::NextTableSum(plan)) => emitter.emit_next_table_sum(plan),
@@ -5306,6 +5307,98 @@ impl<'a> Emitter<'a> {
         let instructions =
             terminal_local_sub_assign_instructions(&stmts, allocated, witness, self.plan.budget())?;
         self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// The receiver name is copied once. Lookup and `self` both use that slot.
+    /// The definition local is dropped before the call, so the callee is the
+    /// field that was stored, not the closure that defined it.
+    fn emit_method_call(
+        mut self,
+        witness: &super::plan::method_call::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|err| EmitError::Builder(err.message))
+        };
+        let obj = local("$method.obj")?;
+        let method = local("$method.fn")?;
+        let self_slot = local("$method.self")?;
+        let param = local("$method.param")?;
+        let installed = local("$method.installed")?;
+        let receiver = local("$method.receiver")?;
+        let callee = local("$method.callee")?;
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let table = || TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let callable = || TypeSchema::Callable {
+            params: vec![
+                TypeSchema::Array(Box::new(TypeSchema::Unknown)),
+                TypeSchema::Float,
+            ],
+            result: Box::new(TypeSchema::Float),
+        };
+        let v = Expr::Var;
+        let field = || Expr::String(witness.field.clone());
+        let method_name = || Expr::String(witness.method.clone());
+        let init = Expr::Float(f64::from_bits(witness.init));
+        let argument = Expr::Float(f64::from_bits(witness.argument));
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let body = Expr::Add(
+            Box::new(host(3, vec![v(self_slot), field()])?),
+            Box::new(v(param)),
+        );
+        let stmts = vec![
+            bind(obj, Some(table()), host(0, vec![])?, lines[0]),
+            Stmt::Assign {
+                index: obj,
+                expr: host(1, vec![v(obj), field(), init])?,
+                line: lines[1],
+                kind: AssignmentKind::Set,
+            },
+            bind(
+                method,
+                Some(callable()),
+                Expr::Closure(vm::compiler::ir::ClosureExpr {
+                    param_slots: vec![self_slot, param],
+                    capture_copies: vec![],
+                    body: Box::new(body),
+                }),
+                lines[2],
+            ),
+            bind(
+                installed,
+                Some(TypeSchema::Null),
+                host(2, vec![v(obj), method_name(), v(method)])?,
+                lines[2],
+            ),
+            Stmt::Drop {
+                index: method,
+                line: lines[2],
+            },
+            bind(receiver, Some(table()), v(obj), lines[4]),
+            bind(
+                callee,
+                Some(callable()),
+                host(4, vec![v(receiver), method_name()])?,
+                lines[4],
+            ),
+            Stmt::Expr {
+                expr: Expr::LocalCall(
+                    callee,
+                    vec![],
+                    vec![v(receiver), argument],
+                    None,
+                ),
+                line: lines[4],
+            },
+        ];
+        self.instructions = stmts.len() as u32;
         self.stmts.extend(stmts);
         self.finish()
     }
