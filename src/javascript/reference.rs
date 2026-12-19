@@ -160,8 +160,6 @@ fn resolve_from(lower: &Lowerer<'_>, name: &str, mut scope: ScopeId) -> NameHit 
     } else if name == "Boolean" {
         NameHit::BuiltinBoolean
     } else if name == "globalThis" {
-        lower.needs_ordinary_realm.set(true);
-        lower.global_this_used.set(true);
         NameHit::BuiltinGlobalThis
     } else if name == "NaN" || name == "Infinity" {
         NameHit::BuiltinNumber(name == "Infinity")
@@ -4696,7 +4694,9 @@ fn note_function_stmt(
                     }
                 }
             }
-            note_function_expr(lower, &loop_.right, scope)?;
+            if !is_global_object_expr_in_scope(lower, &loop_.right, scope) {
+                note_function_expr(lower, &loop_.right, scope)?;
+            }
             note_function_stmt(lower, &loop_.body, scope)
         }
         ast::Stmt::ForOf(loop_) => {

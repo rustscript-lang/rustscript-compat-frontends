@@ -7553,7 +7553,7 @@ fn stmt_needs_heap(statement: &ast::Stmt) -> bool {
                     .is_some_and(|update| expr_needs_heap(update))
                 || stmt_needs_heap(&loop_.body)
         }
-        ast::Stmt::ForOf(_) => true,
+        ast::Stmt::ForIn(_) | ast::Stmt::ForOf(_) => true,
         ast::Stmt::Labeled(labeled) => stmt_needs_heap(&labeled.body),
         ast::Stmt::Return(ret) => ret.arg.as_deref().is_some_and(expr_needs_heap),
         ast::Stmt::Switch(select) => {
