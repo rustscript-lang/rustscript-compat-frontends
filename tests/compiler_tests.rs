@@ -334,5 +334,8 @@ mod compiler_lua_return_two_gt_one_tests;
 #[path = "compiler/compiler_lua_return_one_ge_two_tests.rs"]
 mod compiler_lua_return_one_ge_two_tests;
 
+#[path = "compiler/compiler_lua_return_two_ge_one_tests.rs"]
+mod compiler_lua_return_two_ge_one_tests;
+
 #[path = "compiler/compiler_lua52_stdlib_tests.rs"]
 mod compiler_lua52_stdlib_tests;
