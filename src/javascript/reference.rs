@@ -4367,9 +4367,14 @@ fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result
                 }
                 note_expr_for_builtins(lower, &member.obj)?;
                 // The target is not an `ast::Expr::Member`, so the read-side
-                // name checks never see it: `o.search = v` and `o["search"] =
-                // v` spell the gated row in the assignment left side.
+                // name checks never see it: `o.search = v`, `o["search"] = v`,
+                // and `Date.now = v` spell gated rows in the assignment left side.
                 note_target_member_for_builtins(lower, member);
+                note_date_now_member(
+                    lower,
+                    member,
+                    Some(lower.catch_overlay.get().unwrap_or(lower.active_scope)),
+                );
                 if let ast::MemberProp::Computed(computed) = &member.prop {
                     note_expr_for_builtins(lower, &computed.expr)?;
                 }
@@ -4548,6 +4553,7 @@ fn note_function_expr(
             {
                 note_function_expr(lower, &member.obj, scope)?;
                 note_target_member_for_builtins(lower, member);
+                note_date_now_member(lower, member, Some(scope));
                 if let ast::MemberProp::Computed(computed) = &member.prop {
                     note_function_expr(lower, &computed.expr, scope)?;
                 }

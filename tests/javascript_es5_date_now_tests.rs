@@ -102,3 +102,30 @@ fn local_date_shadow_next_to_date_now_call() {
         "function shadowed() { var Date = { now: function () { return 42; } }; return Date.now(); } function shadowedCtor() { function Date() { 'use strict'; this.x = 7; } return typeof Date.now === 'undefined' && new Date(1).x === 7; } var now = Date.now(); shadowed() === 42 && shadowedCtor() && typeof now === 'number' && now > 1000000000000 && new Date(0).valueOf() === 0;"
     ));
 }
+
+#[test]
+fn date_static_length_name_and_prototype_match_pin() {
+    assert!(boolean(
+        "typeof Date === 'function' && Date.length === 7 && Date.name === 'Date' && Date.prototype !== undefined && typeof Date.prototype === 'object' && Date.prototype.constructor === Date && typeof Date.now === 'function' && Date.now.length === 0 && Date.now.name === 'now';"
+    ));
+}
+
+#[test]
+fn date_now_assignment_matches_pin() {
+    let assigned = run("Date.now = 1;");
+    assert_eq!(field(&assigned, "number"), Value::Float(1.0), "{assigned:?}");
+    assert!(boolean(
+        "var r = (Date.now = 1); var t = typeof Date.now; var v = Date.now; var caught = ''; try { Date.now(); } catch (e) { caught = e.name; } r === 1 && t === 'number' && v === 1 && caught === 'TypeError';"
+    ));
+    assert!(boolean(
+        "function overwrite() { Date.now = 1; } overwrite(); typeof Date.now === 'number' && Date.now === 1;"
+    ));
+}
+
+#[test]
+fn delete_date_now_matches_pin() {
+    assert!(boolean("delete Date.now;"));
+    assert!(boolean(
+        "var r = delete Date.now; var t = typeof Date.now; var caught = ''; try { typeof Date.now(); } catch (e) { caught = e.name; } r === true && t === 'undefined' && caught === 'TypeError';"
+    ));
+}
