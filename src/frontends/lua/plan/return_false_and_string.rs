@@ -7,10 +7,11 @@
 //! the `and` to `Bool(false)`, and it does not use Core's boolean `and`.
 //!
 //! Exclusion is the false left, the `and`, and the string `"yes"`, not
-//! dispatch order. True is the true-and-string seal. Nil is the nil-or-string
-//! seal. `or` is the false-or-string seal. Integer zero is the zero-and-string
+//! dispatch order. True with `and` is the true-and-string seal. True with
+//! `or` is the true-or-string seal. Nil is the nil-or-string seal. False with
+//! `or` is the false-or-string seal. Integer zero is the zero-and-string
 //! seal. Five near misses stay with the ordinary planner, and none is adapted:
-//! `return false and "no"`, `return true or "yes"`, `return nil and "yes"`,
+//! `return false and "no"`, `return true or "no"`, `return nil and "yes"`,
 //! `return 1 and "yes"`, and `return 1 + 1`. `return (42)` and `return -42`
 //! are a parenthesis and a unary minus, so they are not this shape either.
 //! The five-statement `local kept = false and bump()` is not this spelling.
