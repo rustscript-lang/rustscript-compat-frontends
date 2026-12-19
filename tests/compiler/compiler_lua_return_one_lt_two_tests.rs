@@ -13,7 +13,7 @@
 //! less-than if still stops at `Float(1.0)`.
 //!
 //! Nine refusal categories, none adapted. No sibling owns them:
-//! - `return 2 < 1` stays `UnsupportedExpression { shape: "non-call return value" }`
+//! - `return 3 < 1` stays `UnsupportedExpression { shape: "non-call return value" }`
 //! - `return 1 > 2` stays that same expression refusal
 //! - `return 1 <= 2` stays that same expression refusal
 //! - `return 1 >= 2` stays that same expression refusal
@@ -259,9 +259,9 @@ fn terminal_less_than_if_stays_with_its_seal() {
 }
 
 #[test]
-fn two_less_than_one_keeps_the_expression_refusal() {
-    let source = "return 2 < 1\n";
-    refuse_expr(source, "2 < 1");
+fn three_less_than_one_keeps_the_expression_refusal() {
+    let source = "return 3 < 1\n";
+    refuse_expr(source, "3 < 1");
 }
 
 #[test]

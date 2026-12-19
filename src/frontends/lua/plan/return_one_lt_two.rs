@@ -7,14 +7,16 @@
 //! `Not`. The comparison is not folded to `Bool(true)`.
 //!
 //! Exclusion is the `<` operator and the two canonical integers, not
-//! dispatch order. `>`, `<=`, `>=`, `==`, `~=`, `+`, `and`, `or`, and
-//! `not` are different operators. Another integer pair, a second
-//! comparison, and a spacing change are different chunks. The not, and,
-//! and or seals require their own operators. The terminal less-than seal
-//! requires two locals and an if, so it cannot own this return.
+//! dispatch order. `return 2 < 1` is the two-less-than-one seal, so it
+//! is not a near miss of this one. `>`, `<=`, `>=`, `==`, `~=`, `+`,
+//! `and`, `or`, and `not` are different operators. Another integer pair,
+//! a second comparison, and a spacing change are different chunks. The
+//! not, and, and or seals require their own operators. The terminal
+//! less-than seal requires two locals and an if, so it cannot own this
+//! return.
 //!
 //! Nine near misses stay with the ordinary planner, and none is adapted:
-//! `return 2 < 1`, `return 1 > 2`, `return 1 <= 2`, `return 1 >= 2`,
+//! `return 3 < 1`, `return 1 > 2`, `return 1 <= 2`, `return 1 >= 2`,
 //! `return 1 == 2`, `return 1 ~= 2`, `return 1 + 1`, `return 1 < 2 < 3`,
 //! and `return 1<2`. Each stays
 //! `UnsupportedExpression { shape: "non-call return value" }`.

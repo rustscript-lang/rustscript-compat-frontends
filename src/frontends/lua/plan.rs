@@ -254,6 +254,8 @@ pub(super) mod return_not_false;
 pub(super) mod return_not_true;
 #[path = "plan/return_one_lt_two.rs"]
 pub(super) mod return_one_lt_two;
+#[path = "plan/return_two_lt_one.rs"]
+pub(super) mod return_two_lt_one;
 #[path = "plan/return_list_index.rs"]
 pub(super) mod return_list_index;
 #[path = "plan/return_alias_write.rs"]
@@ -2822,6 +2824,7 @@ pub(super) enum CallablePlan {
     ReturnNotFalse(Box<return_not_false::Witness>),
     ReturnNotTrue(Box<return_not_true::Witness>),
     ReturnOneLtTwo(Box<return_one_lt_two::Witness>),
+    ReturnTwoLtOne(Box<return_two_lt_one::Witness>),
     ReturnListIndex(Box<return_list_index::Witness>),
     ReturnAliasWrite(Box<return_alias_write::Witness>),
     ObjectKeyAlias(Box<object_key_alias::Witness>),
@@ -4933,6 +4936,20 @@ pub(super) fn seal_source(
     // A near miss falls through and keeps the original refusal.
     if let Some(witness) = return_one_lt_two::derive(&unit) {
         return return_one_lt_two::seal(&unit, catalog, profile, witness);
+    }
+    // `return 2 < 1` is one return. The operator is `<` and the operands
+    // are the canonical integers 2 and 1. `return 1 < 2` has those operands
+    // reversed, so the one-less-than-two seal above owns it. `>`, `<=`,
+    // `>=`, `==`, `~=`, `+`, and, or, not, another integer, a second
+    // comparison and a spacing change do not match. The terminal less-than
+    // seal requires two locals and an if, so it cannot own this return.
+    // `return 1 + 1`, `return (42)` and `return -42` do not match. This
+    // check is after the producer prefix gate: a one-statement return has
+    // no local function, so that gate does not own it. Exclusion is the
+    // `<` and the integers 2 and 1, not this order. A near miss falls
+    // through and keeps the original refusal.
+    if let Some(witness) = return_two_lt_one::derive(&unit) {
+        return return_two_lt_one::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -14357,6 +14374,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnOneLtTwo(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnTwoLtOne(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnListIndex(plan)) => {
