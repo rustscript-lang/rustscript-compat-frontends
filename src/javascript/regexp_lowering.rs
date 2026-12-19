@@ -33,6 +33,22 @@ pub(super) struct Flags {
     pub ignore_case: bool,
     pub multiline: bool,
 }
+
+/// MicroQuickJS `6d4d7eb6` publishes `.flags` in the order `g`, then `i`, then
+/// `m`, independent of the source spelling (`"ig"` and `"mi"` both canonicalize).
+pub(super) fn canonical_flags(flags: &str) -> &'static str {
+    match flags {
+        "" => "",
+        "g" => "g",
+        "i" => "i",
+        "m" => "m",
+        "gi" | "ig" => "gi",
+        "gm" | "mg" => "gm",
+        "im" | "mi" => "im",
+        "gim" | "gmi" | "igm" | "img" | "mgi" | "mig" => "gim",
+        _ => "",
+    }
+}
 #[derive(Clone, Debug)]
 pub(super) struct Pattern {
     pub flags: Flags,
@@ -763,9 +779,10 @@ pub(super) fn append_matcher(
     ir: &mut FrontendIr,
     pattern: &[u16],
     flags: &str,
+    shared_fold: Option<u16>,
 ) -> Result<u16, PatternError> {
     let p = compile_pattern(pattern, flags)?;
-    super::prelude::regexp::append(ir, &p)
+    super::prelude::regexp::append(ir, &p, shared_fold)
         .map_err(|_: ParseError| err(0, "guest kernel emission failed"))
 }
 #[cfg(test)]

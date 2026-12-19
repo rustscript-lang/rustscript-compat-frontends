@@ -750,6 +750,8 @@ mod tests {
                 needs_ordinary_realm: std::cell::Cell::new(false),
                 needs_regexp_global: std::cell::Cell::new(false),
                 needs_regexp_lastindex: std::cell::Cell::new(false),
+                needs_regexp_ignore: std::cell::Cell::new(false),
+                needs_regexp_multiline: std::cell::Cell::new(false),
                 pending_normal: None,
                 pending_completion: None,
                 pending_payload: None,
