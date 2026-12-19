@@ -3853,6 +3853,34 @@ return saved()
     expect_number("chunk_goto_upvalue_close", source, 0.0);
 }
 
+#[test]
+fn chunk_return_closes_upvalue_before_the_slot_is_reused() {
+    // Outside any loop. The function chunk returns early out of the do that
+    // captured x, then the caller reuses a slot. 419 is the closed cell 4,
+    // the taken return (1), and the later local 9. An open cell is cleared
+    // with the slot after the return, so the halt is not 419. 19 means the
+    // closure still has the value from before x = 4. 409 means the return
+    // did not leave.
+    let source = "\
+local saved = function() return 0 end
+local function run()
+  do
+    local x = 0
+    local f = function() return x end
+    x = 4
+    saved = f
+    return 1
+  end
+  return 0
+end
+local left = run()
+local reused = 9
+return saved() * 100 + left * 10 + reused
+";
+    assert_detach_local("chunk_return_upvalue_close", source);
+    expect_number("chunk_return_upvalue_close", source, 419.0);
+}
+
 fn assert_detach_local(label: &str, source: &str) {
     let ir = lowered(source);
     let rendered = format!("{ir:?}");
