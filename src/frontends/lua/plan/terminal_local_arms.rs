@@ -13,10 +13,11 @@
 //! `==` between one local and a literal. The less-than seal requires literal
 //! arm values. The not-equal seal requires `~=` with literal arms, and a
 //! two-name inequality with named arms belongs to the two-name inequality
-//! seal, not here. None owns this chunk, and this module does not own theirs.
-//! The ordinary planner still refuses every other return inside an if/else
-//! arm; this module does not own those chunks and does not change that
-//! refusal.
+//! seal, not here. A two-name equality with named arms belongs to the
+//! two-name equality named-arms seal, not here. None owns this chunk, and
+//! this module does not own theirs. The ordinary planner still refuses every
+//! other return inside an if/else arm; this module does not own those chunks
+//! and does not change that refusal.
 //!
 //! [`derive`] admits only the shape above. [`Witness::validate`] re-runs
 //! [`derive`] and compares the pins and the static budget. The emitter

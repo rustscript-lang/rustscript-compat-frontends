@@ -175,6 +175,8 @@ pub(super) mod terminal_two_local_mul_assign;
 pub(super) mod terminal_two_local_sub_assign;
 #[path = "plan/terminal_two_name_eq_mixed.rs"]
 pub(super) mod terminal_two_name_eq_mixed;
+#[path = "plan/terminal_two_name_eq_arms.rs"]
+pub(super) mod terminal_two_name_eq_arms;
 #[path = "plan/terminal_two_name_equality.rs"]
 pub(super) mod terminal_two_name_equality;
 #[path = "plan/terminal_two_name_inequality.rs"]
@@ -2710,6 +2712,7 @@ pub(super) enum CallablePlan {
     TerminalTwoNameLtMixed(Box<terminal_two_name_lt_mixed::Witness>),
     TerminalTwoNameNeMixed(Box<terminal_two_name_ne_mixed::Witness>),
     TerminalTwoNameEqMixed(Box<terminal_two_name_eq_mixed::Witness>),
+    TerminalTwoNameEqArms(Box<terminal_two_name_eq_arms::Witness>),
     TerminalTwoNameLeMixed(Box<terminal_two_name_le_mixed::Witness>),
     TerminalLeNameThen(Box<terminal_le_name_then::Witness>),
     TerminalNeNameThen(Box<terminal_ne_name_then::Witness>),
@@ -3667,6 +3670,26 @@ pub(super) fn seal_source(
     // every source an earlier seal owns still reaches that seal unchanged.
     if let Some(witness) = terminal_two_name_eq_mixed::derive(&unit) {
         return terminal_two_name_eq_mixed::seal(&unit, catalog, profile, witness);
+    }
+    // A terminal equality of two numeric chunk locals whose arms each return
+    // one of those bindings is refused by the ordinary planner at the then
+    // `return`. The two-name equality seal requires a canonical integer in
+    // each arm, and already ran. The equality name-then seal requires one
+    // local and a literal else arm, and already ran. The two-name equality
+    // mixed-arms seal requires exactly one named arm, and already ran. The
+    // local-arms seal requires `<`. The two-name inequality seal requires
+    // `~=`. This check requires three statements, `==` between those two
+    // locals, and a return of one of those bindings in each arm, so it cannot
+    // own any of those chunks. None of them can own this one: two-name
+    // equality requires literal arms, eq-name-then requires one local,
+    // two-name equality mixed-arms requires one literal arm, local-arms
+    // requires `<`, and two-name inequality requires `~=`. A near-miss falls
+    // through and keeps the original refusal, including `return in if/else
+    // arm`. This check is exact, so every source an earlier seal owns still
+    // reaches that seal unchanged. The frozen `if n < 1` arm that returns `n`
+    // is not this shape.
+    if let Some(witness) = terminal_two_name_eq_arms::derive(&unit) {
+        return terminal_two_name_eq_arms::seal(&unit, catalog, profile, witness);
     }
     // A terminal less-or-equal of two numeric chunk locals, one arm returning
     // one of those bindings and the other a canonical integer, is refused by
@@ -13934,6 +13957,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalTwoNameEqMixed(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TerminalTwoNameEqArms(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TerminalTwoNameLeMixed(plan)) => {

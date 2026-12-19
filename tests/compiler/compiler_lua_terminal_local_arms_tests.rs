@@ -9,9 +9,10 @@
 //!
 //! A near-miss keeps the original strict plan refusal. This module does not
 //! admit those chunks, and it does not change the ordinary if-arm refusal.
-//! The arm check runs before the condition is planned, so an equality, an
-//! undeclared name, a float initialiser and a
-//! statement after the if all still report `return in if/else arm`. An arm
+//! The arm check runs before the condition is planned, so an equality the
+//! named-arms seal declines, here a float operand, an undeclared name, a float
+//! initialiser and a statement after the if all still report `return in
+//! if/else arm`. An arm
 //! returning a literal, or one arm returning a binding and the other a
 //! canonical integer, belongs to the two-name less-than mixed-arms seal. A
 //! named-arm inequality belongs to the two-name inequality seal. Canonical
@@ -361,12 +362,14 @@ fn at(source: &str, needle: &str) -> (usize, usize) {
     (start, start + needle.len())
 }
 
+/// The exact two-local `==` with named arms belongs to the two-name equality
+/// named-arms seal. This near-miss uses a float operand that seal declines.
 #[test]
 fn strict_terminal_local_arms_refuses_an_equality_predicate() {
     let source = "\
 local a = 1
 local b = 2
-if a == b then
+if a == 1.0 then
   return a
 else
   return b

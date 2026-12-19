@@ -15,13 +15,15 @@
 //! local-arms seal requires `<` and a return of one of those bindings in each
 //! arm. The local-literal and mixed-arms seals require one local. The
 //! two-name equality seal requires `==` and a canonical integer in each arm.
-//! None owns this chunk, and this module does not own theirs. Nine near-misses
-//! stay with the ordinary planner: an equality the two-name equality seal
-//! declines, a less-than the local-arms seal declines, a literal on either
-//! side of `~=`, a literal arm, a two-statement arm, an `elseif`, a const
-//! local, a float initialiser and a statement after the if. The exact
-//! two-local `<` with named arms, the exact two-local `~=` with canonical
-//! integer arms and the exact two-local `==` with canonical integer arms are
+//! The two-name equality named-arms seal requires `==` and a return of one of
+//! those bindings in each arm. None owns this chunk, and this module does not
+//! own theirs. Nine near-misses stay with the ordinary planner: an equality
+//! the named-arms seal declines, here a float operand, a less-than the
+//! local-arms seal declines, a literal on either side of `~=`, a literal arm,
+//! a two-statement arm, an `elseif`, a const local, a float initialiser and a
+//! statement after the if. The exact two-local `<` with named arms, the exact
+//! two-local `~=` with canonical integer arms, the exact two-local `==` with
+//! canonical integer arms and the exact two-local `==` with named arms are
 //! not among those refusals; those seals already own them.
 //!
 //! [`derive`] admits only the shape above. [`Witness::validate`] re-runs
