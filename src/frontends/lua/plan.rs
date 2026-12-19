@@ -91,6 +91,8 @@ pub(super) mod return_two_local_sum;
 pub(super) mod shared_upvalue_gc;
 #[path = "plan/method_call.rs"]
 pub(super) mod method_call;
+#[path = "plan/table_call.rs"]
+pub(super) mod table_call;
 #[path = "plan/table_field_callable.rs"]
 pub(super) mod table_field_callable;
 #[path = "plan/table_iteration.rs"]
@@ -1789,6 +1791,7 @@ pub enum HostOrigin {
     SharedUpvalueQualification,
     TableFieldCallable,
     MethodCall,
+    TableCall,
     TableLengthCallback,
     TableIteration,
     NestedTableFieldChain,
@@ -2663,6 +2666,7 @@ pub(super) enum CallablePlan {
     SharedUpvalueQualification(Box<shared_upvalue_gc::Witness>),
     TableFieldCallable(Box<table_field_callable::Witness>),
     MethodCall(Box<method_call::Witness>),
+    TableCall(Box<table_call::Witness>),
     TableLength(Box<table_length::Witness>),
     TableIteration(Box<table_iteration::Witness>),
     NextTableSum(Box<next_table_sum::Witness>),
@@ -2839,6 +2843,15 @@ pub(super) fn seal_source(
     let unit = analyze_with_caps(source, profile.caps)?;
     if let Some(witness) = method_call::derive(&unit) {
         return method_call::seal(&unit, catalog, profile, witness);
+    }
+    // Two empty table locals, one `__call` function-value assignment,
+    // `setmetatable`, and a one-literal call of the first local. The
+    // colon-method seal above requires a method statement, so it cannot own
+    // this chunk. The check is before the producer prefix gate: that gate
+    // refuses a local function it does not plan, and this function is an
+    // expression, not a statement the gate owns.
+    if let Some(witness) = table_call::derive(&unit) {
+        return table_call::seal(&unit, catalog, profile, witness);
     }
     if let Some(witness) = table_iteration::derive(&unit) {
         return table_iteration::seal(&unit, catalog, profile, witness);
@@ -13716,6 +13729,7 @@ fn validate_sites_and_calls(
             | HostOrigin::SharedUpvalueQualification
             | HostOrigin::TableFieldCallable
             | HostOrigin::MethodCall
+            | HostOrigin::TableCall
             | HostOrigin::TableLengthCallback
             | HostOrigin::TableIteration
             | HostOrigin::NestedTableFieldChain
@@ -13747,6 +13761,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::MethodCall(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::TableCall(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::TableIteration(plan)) => {

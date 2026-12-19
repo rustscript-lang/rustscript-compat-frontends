@@ -54,6 +54,9 @@ mod compiler_lua_dynamic_call_tests;
 #[path = "compiler/compiler_lua_method_call_tests.rs"]
 mod compiler_lua_method_call_tests;
 
+#[path = "compiler/compiler_lua_table_call_tests.rs"]
+mod compiler_lua_table_call_tests;
+
 #[path = "compiler/compiler_lua_next_table_sum_tests.rs"]
 mod compiler_lua_next_table_sum_tests;
 

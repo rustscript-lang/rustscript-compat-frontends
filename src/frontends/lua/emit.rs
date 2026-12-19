@@ -82,6 +82,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::SharedUpvalueQualification(plan)) => emitter.emit_shared_upvalue(plan),
         Some(CallablePlan::TableFieldCallable(plan)) => emitter.emit_table_field_callable(plan),
         Some(CallablePlan::MethodCall(plan)) => emitter.emit_method_call(plan),
+        Some(CallablePlan::TableCall(plan)) => emitter.emit_table_call(plan),
         Some(CallablePlan::TableLength(plan)) => emitter.emit_table_length(plan),
         Some(CallablePlan::TableIteration(plan)) => emitter.emit_table_iteration(plan),
         Some(CallablePlan::NextTableSum(plan)) => emitter.emit_next_table_sum(plan),
@@ -5395,6 +5396,85 @@ impl<'a> Emitter<'a> {
                     vec![v(receiver), argument],
                     None,
                 ),
+                line: lines[4],
+            },
+        ];
+        self.instructions = stmts.len() as u32;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    fn emit_table_call(
+        mut self,
+        witness: &super::plan::table_call::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut local = |name| {
+            self.builder
+                .alloc_local_named(name)
+                .map_err(|err| EmitError::Builder(err.message))
+        };
+        let obj = local("$call.obj")?;
+        let mt = local("$call.mt")?;
+        let method = local("$call.fn")?;
+        let self_slot = local("$call.self")?;
+        let param = local("$call.param")?;
+        let callee = local("$call.callee")?;
+        let discard = local("$call.discard")?;
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let table = || TypeSchema::Array(Box::new(TypeSchema::Unknown));
+        let callable = || TypeSchema::Callable {
+            params: vec![
+                TypeSchema::Array(Box::new(TypeSchema::Unknown)),
+                TypeSchema::Float,
+            ],
+            result: Box::new(TypeSchema::Float),
+        };
+        let v = Expr::Var;
+        let addend = Expr::Float(f64::from_bits(witness.addend));
+        let argument = Expr::Float(f64::from_bits(witness.argument));
+        let mut host = |id, args| self.call_expr(self.call(id)?, args, None);
+        let body = Expr::Add(Box::new(v(param)), Box::new(addend));
+        let stmts = vec![
+            bind(obj, Some(table()), host(0, vec![])?, lines[0]),
+            bind(mt, Some(table()), host(1, vec![])?, lines[1]),
+            bind(
+                method,
+                Some(callable()),
+                Expr::Closure(vm::compiler::ir::ClosureExpr {
+                    param_slots: vec![self_slot, param],
+                    capture_copies: vec![],
+                    body: Box::new(body),
+                }),
+                lines[2],
+            ),
+            bind(
+                discard,
+                None,
+                host(2, vec![v(mt), v(method)])?,
+                lines[2],
+            ),
+            Stmt::Drop {
+                index: method,
+                line: lines[2],
+            },
+            Stmt::Assign {
+                index: discard,
+                expr: host(3, vec![v(obj), v(mt)])?,
+                line: lines[3],
+                kind: AssignmentKind::Set,
+            },
+            bind(
+                callee,
+                Some(callable()),
+                host(4, vec![v(obj)])?,
+                lines[4],
+            ),
+            Stmt::Expr {
+                expr: Expr::LocalCall(callee, vec![], vec![v(obj), argument], None),
                 line: lines[4],
             },
         ];
