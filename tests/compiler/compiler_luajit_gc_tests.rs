@@ -41,6 +41,9 @@ mod resolve;
 #[path = "compiler_luajit_gc_tests/core_pre_close.rs"]
 mod core_pre_close;
 
+#[path = "compiler_luajit_gc_tests/root_transfer.rs"]
+mod root_transfer;
+
 use super::heap;
 
 use std::path::{Path, PathBuf};

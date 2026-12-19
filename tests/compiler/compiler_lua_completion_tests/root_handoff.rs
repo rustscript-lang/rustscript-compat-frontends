@@ -12,9 +12,11 @@
 //! The completion protocol is decoded by its own shape, never by a fixture
 //! singleton: `[true, ...values]` retires the callee frame with its original
 //! arity and typed values, `[false, scalar]` retires it with no root, and
-//! `[false, issued_table]` publishes that same-heap table. A table in a normal
-//! completion, or an array that is not a live issued table, is refused with a
-//! precise host error. The error object and its strong child are canonical
+//! `[false, issued_table]` publishes that same-heap table. One issued table in
+//! a normal completion is published the same way, into the caller temp slot,
+//! before the callee frame is retired. More than one table, or an array that
+//! is not a live issued table, is refused with a precise host error. The error
+//! object and its strong child are canonical
 //! issued table carriers, never Core arrays standing in for a table.
 //!
 //! A normal chunk completion must never carry a table. The chunk exit has no
@@ -814,13 +816,27 @@ impl RootHost {
                 let Value::Array(items) = completion else {
                     unreachable!("decode_completion accepted a non-array");
                 };
-                if items[1..]
+                let carriers: Vec<_> = items[1..]
                     .iter()
-                    .any(|value| matches!(value, Value::Array(_)))
-                {
-                    return Err(
-                        self.fail("a table value in a normal completion has no root in this slice")
-                    );
+                    .filter(|value| matches!(value, Value::Array(_)))
+                    .collect();
+                if carriers.len() > 1 {
+                    return Err(self.fail(
+                        "a table value in a normal completion has no root in this slice",
+                    ));
+                }
+                if let Some(payload) = carriers.first() {
+                    match classify(&mut host, payload)? {
+                        heap::GuestClass::Table(table) => {
+                            payload_table = Some(table);
+                            payload_carrier = carrier_ptr(payload);
+                        }
+                        other => {
+                            return Err(self.fail(format!(
+                                "root handoff payload is not an issued table: {other:?}"
+                            )));
+                        }
+                    }
                 }
             }
             CompletionClass::Error { .. } => {
@@ -1112,6 +1128,28 @@ impl RootHost {
         let current = current_frame(&mut host)?;
         if current != Some(own) {
             return Err(self.fail("the finishing chunk is not the current frame"));
+        }
+        let parented = {
+            let state = self.witness.lock().expect("root witness");
+            state
+                .enters
+                .iter()
+                .find(|record| record.child == own.parts())
+                .and_then(|record| record.parent)
+                .is_some()
+        };
+        let carried = matches!(
+            completion,
+            Value::Array(items)
+                if items.iter().skip(1).any(|item| matches!(item, Value::Array(_)))
+        );
+        // A block frame has a parent. Retire it without collecting, so the
+        // caller's later collect is the proof that a block-local table died.
+        // A table in that completion still falls through and is refused: the
+        // block has no extra slot to keep it.
+        if parented && !carried {
+            heap::with_heap(&mut host, |heap| heap.leave_roots(own)).map_err(heap_fault)?;
+            return Ok(CallOutcome::Return(CallReturn::one(completion.clone())));
         }
         let formal_before = rooted_table(&mut host, own, formal)?;
         let completion_class =

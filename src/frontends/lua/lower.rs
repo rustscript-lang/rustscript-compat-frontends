@@ -47,9 +47,12 @@
 //! only after that write is the callee frame retired. A `pcall` that binds the
 //! payload moves it from the temp slot into its formal slot; a status-only or
 //! statement `pcall` discards the object and clears the exact temp root in the
-//! same statement. A protected call in tail-return position and a table literal
-//! have no root handoff in this slice, so both are refused at lowering. That
-//! entry is compiled only by the root-handoff test. Production `LuaPlugin`
+//! same statement. One issued table in a normal return is published by that
+//! same handoff, into the caller temp slot, before the callee frame is retired.
+//! A rooted `do` enters its own frame; leaving it, including by an outward
+//! `goto`, finishes that frame with the same close. A protected call in
+//! tail-return position, a table literal, and a jump into a local stay refused.
+//! That entry is compiled only by the root-handoff test. Production `LuaPlugin`
 //! never reaches it.
 use std::collections::{HashMap, HashSet};
 
@@ -72,7 +75,7 @@ const HOST_IMPORTS: &[&str] = &["mark", "note", "fault", "tick"];
 
 /// Guest-visible host calls admitted only by the private root-handoff mode.
 /// They allocate real LuaHeap tables; no Core array stands in for a table.
-const ROOT_GUEST_IMPORTS: &[&str] = &["newtable", "setchild"];
+const ROOT_GUEST_IMPORTS: &[&str] = &["newtable", "setchild", "collect"];
 
 /// Private root transport calls. Their host bodies live in the test; the
 /// lowerer only emits the frame protocol around the existing completion
@@ -836,8 +839,10 @@ impl<'a> Lower<'a> {
         self.root_host_call(ROOT_HANDOFF, vec![completion, Expr::Var(frame)], span)
     }
 
-    /// Closes the chunk root frame. Only the chunk uses this: a callee frame
-    /// is retired by its caller's handoff after the parent root is written.
+    /// Closes a root frame that is not retired by a caller's handoff.
+    /// The chunk uses this at file exit. A rooted `do` uses it when the block
+    /// is left, including by an outward goto, so that frame does not leak.
+    /// A callee frame is still retired by its caller's handoff.
     fn root_finish_call(
         &mut self,
         completion: Expr,
@@ -950,6 +955,20 @@ impl<'a> Lower<'a> {
                 LuaStmt::Return { values, span } => {
                     let expr = self.lower_return(values, *span)?;
                     return Ok(block(pre, expr));
+                }
+                LuaStmt::Do { span, body } if self.roots => {
+                    let label = self.lower_rooted_block(*span, body, &stmts[index + 1..], &mut pre)?;
+                    index = match label {
+                        Some(label_index) => index + 1 + label_index,
+                        None => index + 1,
+                    };
+                }
+                LuaStmt::Label { .. } if self.roots => index += 1,
+                LuaStmt::Goto { span, .. } if self.roots => {
+                    return Err(self.fail(
+                        *span,
+                        "goto outside a rooted block is not in the completion slice",
+                    ));
                 }
                 other => {
                     return Err(
@@ -1575,6 +1594,120 @@ impl<'a> Lower<'a> {
     }
 
     // ---- small helpers ----------------------------------------------------
+
+    /// Enters a block frame, lowers the statements that run, then finishes the
+    /// frame. An outward goto finishes the frame and skips to its label; the
+    /// label itself is a no-op in the caller. Jumping into a local is already
+    /// refused by the resolver.
+    fn lower_rooted_block(
+        &mut self,
+        span: Span,
+        body: &'a Block,
+        following: &'a [LuaStmt],
+        pre: &mut Vec<Stmt>,
+    ) -> Result<Option<usize>, ParseError> {
+        let jump = self.outward_goto(span, &body.stmts, following)?;
+        let prefix = match jump {
+            Some((goto_index, _)) => &body.stmts[..goto_index],
+            None => body.stmts.as_slice(),
+        };
+        if prefix.iter().any(|stmt| {
+            matches!(stmt, LuaStmt::Return { .. } | LuaStmt::Goto { .. })
+        }) {
+            return Err(self.fail(
+                span,
+                "return or nested goto inside a rooted block is not in the completion slice",
+            ));
+        }
+        let frame_slot = self.alloc_temp("root_block")?;
+        let enter = self.root_enter_call()?;
+        pre.push(Stmt::Let {
+            index: frame_slot,
+            declared_schema: None,
+            expr: enter,
+            line: self.line(span),
+        });
+        // The block is not a function. Swapping the root slot makes calls
+        // inside it hand off to the block frame, without turning outer locals
+        // into captures.
+        let saved = self
+            .frames
+            .last()
+            .and_then(|frame| frame.root)
+            .ok_or_else(|| self.fail(span, "a rooted block has no enclosing root frame"))?;
+        self.frames
+            .last_mut()
+            .expect("completion frame")
+            .root = Some(frame_slot);
+        let inner = self.lower_block(prefix)?;
+        self.frames.last_mut().expect("completion frame").root = Some(saved);
+        let finish = self.root_finish_call(completion(&[]), frame_slot, span.start)?;
+        let inner_slot = self.alloc_temp("root_block_body")?;
+        let finish_slot = self.alloc_temp("root_block_finish")?;
+        let line = self.line(span);
+        pre.push(Stmt::Let {
+            index: inner_slot,
+            declared_schema: None,
+            expr: inner,
+            line,
+        });
+        pre.push(Stmt::Let {
+            index: finish_slot,
+            declared_schema: None,
+            expr: finish,
+            line,
+        });
+        Ok(jump.map(|(_, label_index)| label_index))
+    }
+
+    fn outward_goto(
+        &self,
+        span: Span,
+        body: &'a [LuaStmt],
+        following: &'a [LuaStmt],
+    ) -> Result<Option<(usize, usize)>, ParseError> {
+        let mut found = None;
+        for (index, stmt) in body.iter().enumerate() {
+            let LuaStmt::Goto { span: goto_span, .. } = stmt else {
+                continue;
+            };
+            let target = self.goto_target_span(*goto_span).ok_or_else(|| {
+                self.fail(*goto_span, "goto has no resolved target")
+            })?;
+            let inside = body.iter().any(|stmt| {
+                matches!(stmt, LuaStmt::Label { name, .. } if name.span == target)
+            });
+            if inside {
+                return Err(self.fail(
+                    *goto_span,
+                    "goto inside a rooted block is not in the completion slice",
+                ));
+            }
+            let Some(label_index) = following.iter().position(|stmt| {
+                matches!(stmt, LuaStmt::Label { name, .. } if name.span == target)
+            }) else {
+                return Err(self.fail(
+                    *goto_span,
+                    "goto target is not in the enclosing block",
+                ));
+            };
+            if found.is_some() {
+                return Err(self.fail(span, "a rooted block admits one outward goto"));
+            }
+            found = Some((index, label_index));
+        }
+        Ok(found)
+    }
+
+    fn goto_target_span(&self, goto_span: Span) -> Option<Span> {
+        let jump = self
+            .resolution
+            .gotos
+            .iter()
+            .find(|goto| goto.span == goto_span)?;
+        let target = jump.target?;
+        self.resolution.labels.get(target).map(|label| label.span)
+    }
 
     fn fail(&self, span: Span, message: impl Into<String>) -> ParseError {
         ParseError::at_line(line_of(self.source, span), message)

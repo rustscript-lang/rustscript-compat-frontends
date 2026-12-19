@@ -1,14 +1,13 @@
--- Roots-mode normal completion carrying an issued table value. No root slot
--- is reserved for a table in a successful completion in this slice, so the
--- handoff must refuse it explicitly instead of returning a carrier that a
--- later collection can reclaim.
+-- Two issued tables in one normal completion. The handoff has one temp
+-- slot, so this still refuses before the callee frame is retired. A single
+-- returned table is published by that same handoff; this pin stays on the
+-- shape that does not fit.
 
 local function make()
     mark("make")
-    local table_value = newtable()
-    local child = newtable()
-    setchild(table_value, child)
-    return table_value
+    local first = newtable()
+    local second = newtable()
+    return first, second
 end
 
 mark("outer")
