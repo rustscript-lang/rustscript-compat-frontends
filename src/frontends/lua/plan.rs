@@ -266,6 +266,8 @@ pub(super) mod return_one_ge_two;
 pub(super) mod return_two_ge_one;
 #[path = "plan/return_one_le_two.rs"]
 pub(super) mod return_one_le_two;
+#[path = "plan/return_two_le_one.rs"]
+pub(super) mod return_two_le_one;
 #[path = "plan/return_list_index.rs"]
 pub(super) mod return_list_index;
 #[path = "plan/return_alias_write.rs"]
@@ -2840,6 +2842,7 @@ pub(super) enum CallablePlan {
     ReturnOneGeTwo(Box<return_one_ge_two::Witness>),
     ReturnTwoGeOne(Box<return_two_ge_one::Witness>),
     ReturnOneLeTwo(Box<return_one_le_two::Witness>),
+    ReturnTwoLeOne(Box<return_two_le_one::Witness>),
     ReturnListIndex(Box<return_list_index::Witness>),
     ReturnAliasWrite(Box<return_alias_write::Witness>),
     ObjectKeyAlias(Box<object_key_alias::Witness>),
@@ -5035,7 +5038,8 @@ pub(super) fn seal_source(
     // are `<`, so the seals above own them. `return 1 > 2` and
     // `return 2 > 1` are `>`, so the seals above own them. `return 1 >= 2`
     // and `return 2 >= 1` are `>=`, so the seals above own them.
-    // `return 1 <= 3` and `return 2 <= 1` are other integers.
+    // `return 2 <= 1` has those operands reversed, so the seal below owns
+    // it. `return 1 <= 3` and `return 4 <= 1` are other integers.
     // `==`, `~=`, `+`, and, or, not, a second comparison and a spacing
     // change do not match. An if condition is not a lone return, so this
     // check does not own the ordinary planner's `<=` condition refusal.
@@ -5046,6 +5050,25 @@ pub(super) fn seal_source(
     // through and keeps the original refusal.
     if let Some(witness) = return_one_le_two::derive(&unit) {
         return return_one_le_two::seal(&unit, catalog, profile, witness);
+    }
+    // `return 2 <= 1` is one return. The operator is `<=` and the operands
+    // are the canonical integers 2 and 1. `return 1 < 2` and `return 2 < 1`
+    // are `<`, so the seals above own them. `return 1 > 2` and
+    // `return 2 > 1` are `>`, so the seals above own them. `return 1 >= 2`
+    // and `return 2 >= 1` are `>=`, so the seals above own them.
+    // `return 1 <= 2` has those operands reversed, so the
+    // one-less-or-equal-two seal above owns it. `return 4 <= 1` and
+    // `return 3 <= 1` are other integers. `==`, `~=`, `+`, and, or, not,
+    // a second comparison and a spacing change do not match. An if
+    // condition is not a lone return, so this check does not own the
+    // ordinary planner's `<=` condition refusal. `return 1 + 1`,
+    // `return (42)` and `return -42` do not match. This check is after the
+    // producer prefix gate: a one-statement return has no local function,
+    // so that gate does not own it. Exclusion is the `<=` and the integers
+    // 2 and 1, not this order. A near miss falls through and keeps the
+    // original refusal.
+    if let Some(witness) = return_two_le_one::derive(&unit) {
+        return return_two_le_one::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -14488,6 +14511,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnOneLeTwo(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnTwoLeOne(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnListIndex(plan)) => {

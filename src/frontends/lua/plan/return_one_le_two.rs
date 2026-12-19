@@ -12,7 +12,8 @@
 //! dispatch order. `return 1 < 2` and `return 2 < 1` are `<`, so the seals
 //! above own them. `return 1 > 2` and `return 2 > 1` are `>`, so the seals
 //! above own them. `return 1 >= 2` and `return 2 >= 1` are `>=`, so the
-//! seals above own them. `return 1 <= 3` and `return 2 <= 1` are other
+//! seals above own them. `return 2 <= 1` has those operands reversed, so
+//! the seal below owns it. `return 1 <= 3` and `return 4 <= 1` are other
 //! integers. `==`, `~=`, `+`, `and`, `or`, and `not` are different
 //! operators. A second comparison and a spacing change are different
 //! chunks. An if condition is not a lone return, so this seal does not own
@@ -20,7 +21,7 @@
 //! seal requires two locals and an if, so it cannot own this return.
 //!
 //! Four near misses stay with the ordinary planner, and none is adapted:
-//! `return 1 <= 3`, `return 2 <= 1`, `return 1 == 2`, and `return 1 + 1`.
+//! `return 1 <= 3`, `return 4 <= 1`, `return 1 == 2`, and `return 1 + 1`.
 //! Each stays `UnsupportedExpression { shape: "non-call return value" }`.
 //! `return (42)` and `return -42` are a parenthesis and a unary minus, so
 //! they are not this shape either.
