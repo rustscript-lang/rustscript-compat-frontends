@@ -244,6 +244,8 @@ pub(super) mod parallel_index_value_swap;
 pub(super) mod parallel_index_saved_index;
 #[path = "plan/missing_key_read.rs"]
 pub(super) mod missing_key_read;
+#[path = "plan/return_local_index.rs"]
+pub(super) mod return_local_index;
 
 /// Exact resolver declaration index. A plan binding, a use and a collection
 /// root all carry this identity; the planner never invents a second numbering.
@@ -2791,6 +2793,7 @@ pub(super) enum CallablePlan {
     ParallelIndexValueSwap(Box<parallel_index_value_swap::Witness>),
     ParallelIndexSavedIndex(Box<parallel_index_saved_index::Witness>),
     MissingKeyRead(Box<missing_key_read::Witness>),
+    ReturnLocalIndex(Box<return_local_index::Witness>),
     ExecCalls(Box<exec_calls::Witness>),
     ProtectedCall(Box<protected_call::Witness>),
     ShortCircuit(Box<short_circuit::Witness>),
@@ -4720,6 +4723,20 @@ pub(super) fn seal_source(
     // falls through and keeps the original refusal.
     if let Some(witness) = missing_key_read::derive(&unit) {
         return missing_key_read::seal(&unit, catalog, profile, witness);
+    }
+    // `local t = {7}` / `return t[1]`, or `local t = {7, 42}` /
+    // `return t[2]`. Exactly two statements, the name `t`, those
+    // literal lists and those keys. The parenthesized list seal is one
+    // statement and has no local. The absent-key seal is three
+    // statements and an empty field list. A while body, `local t = {}`
+    // / `return t[1]`, bare `return t[1]`, and `local n = t[1]` /
+    // `return n` cannot match. This check is after the producer prefix
+    // gate and the seals above, and before the ordinary planner.
+    // Exclusion is the statement count, the field list and the pinned
+    // key, not this order. A near miss falls through and keeps the
+    // original refusal.
+    if let Some(witness) = return_local_index::derive(&unit) {
+        return return_local_index::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -14129,6 +14146,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::MissingKeyRead(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnLocalIndex(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ExecCalls(plan)) => {
