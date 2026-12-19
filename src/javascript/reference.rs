@@ -1079,9 +1079,11 @@ fn undefined_lowered() -> Lowered {
 
 /// Reads of `globalThis.<name>` and top-level `this.<name>`. Installed names
 /// return the same value as the bare name. A name this frontend does not
-/// install reads `undefined` instead of throwing. There is no general
-/// string-keyed property table: an alias such as `var saved = globalThis;
-/// saved.Object` is an ordinary empty-object read.
+/// install — including an optional error constructor (`EvalError`,
+/// `ReferenceError`, `SyntaxError`, `URIError`, `InternalError`) that the
+/// program never installs — reads `undefined` instead of throwing or panicking.
+/// There is no general string-keyed property table: an alias such as
+/// `var saved = globalThis; saved.Object` is an ordinary empty-object read.
 pub(super) fn try_global_property_read(
     lower: &mut Lowerer<'_>,
     member: &ast::MemberExpr,
@@ -1092,11 +1094,88 @@ pub(super) fn try_global_property_read(
     let Some(key) = static_member_key(member) else {
         return Ok(Some(undefined_lowered()));
     };
-    if matches!(resolve(lower, &key), NameHit::Missing) {
-        return Ok(Some(undefined_lowered()));
+    match resolve(lower, &key) {
+        NameHit::Missing => return Ok(Some(undefined_lowered())),
+        NameHit::BuiltinOptionalError(error)
+            if lower.optional_errors_used.get() & error.bit() == 0 =>
+        {
+            return Ok(Some(undefined_lowered()));
+        }
+        _ => {}
     }
     let ident = ast::Ident::new(key.into(), member.span, swc_common::SyntaxContext::empty());
     Ok(Some(lower.expr(&ast::Expr::Ident(ident))?))
+}
+
+/// Record realm demand for non-optional-error builtins read statically through
+/// `globalThis.<name>` or top-level `this.<name>`. Optional error constructors
+/// are intentionally excluded so an uninstalled optional error reads `undefined`
+/// unless the program otherwise uses it or enumerates `globalThis`.
+fn note_global_property_read(lower: &Lowerer<'_>, member: &ast::MemberExpr) {
+    if !lower.globals.global_this || !is_global_object_expr(lower, &member.obj) {
+        return;
+    }
+    let Some(key) = static_member_key(member) else {
+        return;
+    };
+    match resolve(lower, &key) {
+        NameHit::BuiltinNumeric(i) => {
+            lower.needs_ordinary_realm.set(true);
+            lower
+                .numeric_globals
+                .set(lower.numeric_globals.get() | (1 << i));
+        }
+        NameHit::BuiltinUri(i) => note_original(lower, i + 6),
+        NameHit::BuiltinNumberNamespace => {
+            lower.needs_ordinary_realm.set(true);
+            lower.number_namespace_used.set(true);
+        }
+        NameHit::BuiltinStringNamespace => {
+            lower.needs_ordinary_realm.set(true);
+            lower.string_namespace_used.set(true);
+        }
+        NameHit::BuiltinArrayBuffer => {
+            lower.needs_ordinary_realm.set(true);
+            lower.array_buffer_used.set(true);
+        }
+        NameHit::BuiltinTypedArray(element) => {
+            lower.needs_ordinary_realm.set(true);
+            lower
+                .typed_array_elements
+                .set(lower.typed_array_elements.get() | element.bit());
+        }
+        NameHit::BuiltinArrayNamespace => {
+            lower.needs_ordinary_realm.set(true);
+            lower.array_namespace_used.set(true);
+            lower.array_constructor_used.set(true);
+        }
+        NameHit::BuiltinBoolean => {
+            lower.needs_ordinary_realm.set(true);
+            lower.boolean_used.set(true);
+        }
+        NameHit::BuiltinRangeError => {
+            lower.needs_ordinary_realm.set(true);
+            lower.range_error_used.set(true);
+        }
+        NameHit::BuiltinMath => {
+            lower.needs_ordinary_realm.set(true);
+            lower.math_used.set(true);
+        }
+        NameHit::BuiltinJson => {
+            lower.needs_ordinary_realm.set(true);
+            lower.json_used.set(true);
+        }
+        NameHit::BuiltinObject | NameHit::BuiltinTypeError => {
+            lower.needs_ordinary_realm.set(true);
+        }
+        NameHit::BuiltinOptionalError(_)
+        | NameHit::Global(_)
+        | NameHit::Local(_)
+        | NameHit::Outer(_)
+        | NameHit::BuiltinUndefined
+        | NameHit::BuiltinNumber(_)
+        | NameHit::Missing => {}
+    }
 }
 
 /// Writes of a static name that already has a script or writable-global
@@ -1205,6 +1284,12 @@ fn validate_global_this_for_in(
     let ast::Stmt::ForIn(loop_) = statement else {
         return Err(lower.error(statement.span(), "globalThis for-in shape"));
     };
+    // Enumeration lists the five optional error constructors in the pinned
+    // order, so install them whenever `globalThis` is enumerated to ensure
+    // every listed key is readable and the declared-omission list stays honest.
+    for error in OptionalError::ALL {
+        note_optional_error(lower, error);
+    }
     let name = for_in_var_name(lower, loop_)?;
     if let NameHit::Local(id) = resolve(lower, name) {
         facts.insert(id, ProfileFact::scalar(Kind::String));
@@ -6672,6 +6757,7 @@ fn validate_expr(
                 return validate_arguments_read(lower, member, facts);
             }
             let base = validate_member_base(lower, member, facts)?;
+            note_global_property_read(lower, member);
             // A dense-Array element or `length` read stays inside the dense
             // slice. Every other name is an ordinary prototype-chain
             // Reference, so the realm helpers are required.

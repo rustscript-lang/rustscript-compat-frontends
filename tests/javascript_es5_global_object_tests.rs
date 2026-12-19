@@ -106,3 +106,49 @@ fn global_object_unmentioned_program_pays_nothing() {
     );
     assert_guest_bool("1===1", true);
 }
+
+#[test]
+fn global_object_standalone_optional_error_read_is_undefined() {
+    for name in [
+        "EvalError",
+        "ReferenceError",
+        "SyntaxError",
+        "URIError",
+        "InternalError",
+    ] {
+        assert_guest_bool(
+            &format!("typeof globalThis.{name}==='undefined' && globalThis.{name}===undefined"),
+            true,
+        );
+    }
+}
+
+#[test]
+fn global_object_installed_optional_error_and_type_error_identity() {
+    for name in [
+        "EvalError",
+        "ReferenceError",
+        "SyntaxError",
+        "URIError",
+        "InternalError",
+    ] {
+        assert_guest_bool(
+            &format!("typeof {name}==='function' && globalThis.{name}==={name}"),
+            true,
+        );
+    }
+    assert_guest_bool("globalThis.TypeError===TypeError", true);
+}
+
+#[test]
+fn global_object_for_in_uninstalled_optional_error_is_readable() {
+    assert_guest_bool(
+        "var seen=''; for(var k in globalThis) seen=seen+k+','; \
+         typeof globalThis.EvalError==='function' \
+         && typeof globalThis.ReferenceError==='function' \
+         && typeof globalThis.SyntaxError==='function' \
+         && typeof globalThis.URIError==='function' \
+         && typeof globalThis.InternalError==='function'",
+        true,
+    );
+}
