@@ -203,22 +203,9 @@ pub(super) fn lower_get(lower: &Lowerer<'_>, ident: &ast::Ident) -> Result<Lower
             owned_roots: Vec::new(),
         }),
         NameHit::Local(id) => {
-            if let Some(entry) = lower.globals.source_entry(id) {
-                let env = lower.global_env.ok_or_else(|| {
-                    lower.error(ident.span, "shared source environment unavailable")
-                })?;
-                let helpers = lower
-                    .global_helpers
-                    .ok_or_else(|| lower.error(ident.span, "shared source helpers unavailable"))?;
+            if lower.globals.source_entry(id).is_some() || lower.closures.is_captured(id) {
                 return Ok(Lowered {
-                    expr: Lowerer::guest_call(
-                        helpers.get,
-                        vec![
-                            Expr::Var(lower.active_carrier(ident.span)?),
-                            Expr::Var(env),
-                            Expr::Int(entry),
-                        ],
-                    ),
+                    expr: load_captured_binding_expr(lower, id, ident.span)?,
                     kind: Kind::Dynamic,
                     array_length: None,
                     owned_roots: Vec::new(),
@@ -492,13 +479,12 @@ pub(super) fn lower_get(lower: &Lowerer<'_>, ident: &ast::Ident) -> Result<Lower
             array_length: None,
             owned_roots: Vec::new(),
         }),
-        NameHit::Outer(_) => Err(lower.error(
-            ident.span,
-            &format!(
-                "P4 free-variable capture of '{}' is outside this closed subset",
-                ident.sym
-            ),
-        )),
+        NameHit::Outer(id) => Ok(Lowered {
+            expr: load_captured_binding_expr(lower, id, ident.span)?,
+            kind: Kind::Dynamic,
+            array_length: None,
+            owned_roots: Vec::new(),
+        }),
         NameHit::Missing => Err(lower.error(ident.span, &format!("unknown local '{}'", ident.sym))),
     }
 }
@@ -2340,6 +2326,14 @@ fn instantiate(
     scope: ScopeId,
     out: &mut Vec<Stmt>,
 ) -> Result<(), ParseError> {
+    if lower.closures.scope_owns_env(scope) {
+        let span = lower
+            .closures
+            .scope_first_binding(scope)
+            .map(|id| lower.graph.binding(id).first_span)
+            .unwrap_or(swc_common::DUMMY_SP);
+        lower.initialize_scope_environment(scope, span, out)?;
+    }
     let order = lower.graph.scope(scope).order.clone();
     if scope == lower.graph.script && lower.global_this_used.get() {
         for id in &order {
@@ -2424,7 +2418,7 @@ fn predeclare(
     } else {
         None
     };
-    let kind = if lower.globals.source_entry(id).is_some() {
+    let kind = if lower.globals.source_entry(id).is_some() || lower.closures.is_captured(id) {
         Kind::Dynamic
     } else {
         initial.map(original_kind).unwrap_or(Kind::Undefined)
@@ -2670,7 +2664,10 @@ pub(super) fn lower_var_declarator(
         initial,
         out,
     )?;
-    if aliases_global_this && let Some(id) = binding_id(lower, binding.id.sym.as_str()) {
+    if aliases_global_this
+        && let Some(id) = binding_id(lower, binding.id.sym.as_str())
+        && !lower.closures.is_captured(id)
+    {
         lower.global_this_aliases.insert(id);
     }
     Ok(())
@@ -2703,7 +2700,7 @@ fn immediate_local_call_initializer(
     let NameHit::Local(destination) = resolve(lower, binding.id.sym.as_str()) else {
         return false;
     };
-    if !lower.binding_slots.contains_key(&destination) {
+    if !lower.binding_slots.contains_key(&destination) || lower.closures.is_captured(destination) {
         return false;
     }
     let NameHit::Local(callee_binding) = resolve(lower, callee.sym.as_str()) else {
@@ -3193,6 +3190,7 @@ pub(super) fn lower_controlled_try(
             .copied()
             .ok_or_else(|| lower.error(handler.span, "P6 catch scope was not collected"))?;
         let mut then_branch = Vec::new();
+        let mut catch_param_binding: Option<(BindingId, u16)> = None;
         if let Some(ast::Pat::Ident(binding)) = &handler.param {
             let saved = lower.active_scope;
             lower.active_scope = catch_scope;
@@ -3209,6 +3207,7 @@ pub(super) fn lower_controlled_try(
             let slot = *lower.binding_slots.get(&id).ok_or_else(|| {
                 lower.error(binding.id.span, "P6 catch parameter was not instantiated")
             })?;
+            catch_param_binding = Some((id, slot));
             let line = lower.line(handler.span);
             then_branch.push(assign(slot, Expr::Var(tail.payload), line));
             lower.refresh_root(slot, handler.span, &mut then_branch)?;
@@ -3229,12 +3228,22 @@ pub(super) fn lower_controlled_try(
         }
         let saved_scope = lower.active_scope;
         let saved_names = lower.type_names;
+        let saved_env = lower.current_env;
         lower.active_scope = catch_scope;
+        if lower.closures.scope_owns_env(catch_scope) {
+            lower.initialize_scope_environment(catch_scope, handler.span, &mut then_branch)?;
+            if let Some((id, slot)) = catch_param_binding
+                && lower.closures.is_captured(id)
+            {
+                store_captured_binding(lower, id, Expr::Var(slot), handler.span, &mut then_branch)?;
+            }
+        }
         if lower.iteration.mode {
             super::iteration::lower_try_list(lower, &handler.body.stmts, &mut then_branch)?;
         } else {
             lower_function_list(lower, &handler.body.stmts, &mut then_branch, tail)?;
         }
+        lower.current_env = saved_env;
         lower.active_scope = saved_scope;
         lower.type_names = saved_names;
         // P6B-PENDING-RELEASE: retire catch-owned storage at catch exit.
@@ -3916,6 +3925,108 @@ pub(super) fn store_shared_source_binding(
     Ok(())
 }
 
+fn resolve_captured_env(
+    lower: &Lowerer<'_>,
+    id: BindingId,
+    span: swc_common::Span,
+) -> Result<(Expr, i64), ParseError> {
+    let (owner_scope, entry) = lower
+        .closures
+        .entry(id)
+        .ok_or_else(|| lower.error(span, "P4 captured binding was not planned"))?;
+    let hops = lower
+        .closures
+        .hops_to_scope(&lower.graph, lower.active_scope, owner_scope)
+        .ok_or_else(|| lower.error(span, "P4 captured binding scope is unreachable"))?;
+    let env = lower
+        .current_env
+        .ok_or_else(|| lower.error(span, "P4 closure environment unavailable"))?;
+    let helpers = lower
+        .closure_helpers
+        .ok_or_else(|| lower.error(span, "P4 closure environment helpers unavailable"))?;
+    let carrier = lower.active_carrier(span)?;
+    let mut env_expr = Expr::Var(env);
+    for _ in 0..hops {
+        env_expr = Lowerer::guest_call(helpers.parent, vec![Expr::Var(carrier), env_expr]);
+    }
+    Ok((env_expr, entry))
+}
+
+pub(super) fn load_captured_binding_expr(
+    lower: &Lowerer<'_>,
+    id: BindingId,
+    span: swc_common::Span,
+) -> Result<Expr, ParseError> {
+    if let Some(entry) = lower.globals.source_entry(id) {
+        let env = lower
+            .global_env
+            .ok_or_else(|| lower.error(span, "shared source environment unavailable"))?;
+        let helpers = lower
+            .global_helpers
+            .ok_or_else(|| lower.error(span, "shared source helpers unavailable"))?;
+        return Ok(Lowerer::guest_call(
+            helpers.get,
+            vec![
+                Expr::Var(lower.active_carrier(span)?),
+                Expr::Var(env),
+                Expr::Int(entry),
+            ],
+        ));
+    }
+    let (env_expr, entry) = resolve_captured_env(lower, id, span)?;
+    let helpers = lower
+        .closure_helpers
+        .ok_or_else(|| lower.error(span, "P4 closure environment helpers unavailable"))?;
+    Ok(Lowerer::guest_call(
+        helpers.get,
+        vec![
+            Expr::Var(lower.active_carrier(span)?),
+            env_expr,
+            Expr::Int(entry),
+        ],
+    ))
+}
+
+pub(super) fn store_captured_binding(
+    lower: &mut Lowerer<'_>,
+    id: BindingId,
+    value: Expr,
+    span: swc_common::Span,
+    out: &mut Vec<Stmt>,
+) -> Result<(), ParseError> {
+    let (env_expr, entry) = resolve_captured_env(lower, id, span)?;
+    let helpers = lower
+        .closure_helpers
+        .ok_or_else(|| lower.error(span, "P4 closure environment helpers unavailable"))?;
+    let ack = lower.slot(span)?;
+    let line = lower.line(span);
+    let store = Stmt::Let {
+        index: ack,
+        declared_schema: Some(TypeSchema::Int),
+        expr: Lowerer::guest_call(
+            helpers.set,
+            vec![
+                Expr::Var(lower.active_carrier(span)?),
+                env_expr,
+                Expr::Int(entry),
+                value,
+            ],
+        ),
+        line,
+    };
+    if let Some(normal) = lower.pending_normal {
+        out.push(Stmt::IfElse {
+            condition: Expr::Var(normal),
+            then_branch: vec![store],
+            else_branch: Vec::new(),
+            line,
+        });
+    } else {
+        out.push(store);
+    }
+    Ok(())
+}
+
 /// Synchronize an existing globalThis property write with its exact script
 /// binding. The binding ID is captured from the globalThis member reference;
 /// resolving its name again inside a function could select a shadowing local.
@@ -3998,6 +4109,9 @@ pub(super) fn sync_global_this_property_binding(
         line: lower.line(span),
     });
     lower.refresh_root(slot, span, out)?;
+    if lower.closures.is_captured(binding) {
+        store_captured_binding(lower, binding, Expr::Var(slot), span, out)?;
+    }
     lower.global_this_aliases.remove(&binding);
     lower.binding_kinds.insert(binding, Kind::Dynamic);
     lower.array_length_ids.remove(&binding);
@@ -4075,15 +4189,38 @@ pub(super) fn store_local(
         release_consumed_roots(lower, &owned, rhs, span, out)?;
         return Ok((Expr::Var(rhs), kind));
     }
+    if let NameHit::Outer(id) = resolve(lower, name) {
+        lower.global_this_aliases.remove(&id);
+        let kind = lowered.kind;
+        let owned = lowered.owned_roots;
+        let (rhs, mut eval) = lower.bind_evaluation(lowered.expr, kind, span)?;
+        out.append(&mut eval);
+        if lower.globals.source_entry(id).is_some() {
+            store_shared_source_binding(lower, id, Expr::Var(rhs), span, out)?;
+        } else {
+            store_captured_binding(lower, id, Expr::Var(rhs), span, out)?;
+        }
+        if lower.graph.binding(id).scope == lower.graph.script && lower.global_this_used.get() {
+            let mut sync = Vec::new();
+            emit_global_property_put(lower, name, Expr::Var(rhs), true, span, &mut sync)?;
+            let line = lower.line(span);
+            if let Some(normal) = lower.pending_normal {
+                out.push(Stmt::IfElse {
+                    condition: Expr::Var(normal),
+                    then_branch: sync,
+                    else_branch: Vec::new(),
+                    line,
+                });
+            } else {
+                out.extend(sync);
+            }
+        }
+        release_consumed_roots(lower, &owned, rhs, span, out)?;
+        return Ok((Expr::Var(rhs), kind));
+    }
     let id = match resolve(lower, name) {
         NameHit::Local(id) => id,
-        NameHit::Global(_) => unreachable!(),
-        NameHit::Outer(_) => {
-            return Err(lower.error(
-                span,
-                &format!("P4 free-variable capture of '{name}' is outside this closed subset"),
-            ));
-        }
+        NameHit::Global(_) | NameHit::Outer(_) => unreachable!(),
         NameHit::Missing
         | NameHit::BuiltinUndefined
         | NameHit::BuiltinObject
@@ -4117,9 +4254,11 @@ pub(super) fn store_local(
     lower.global_this_aliases.remove(&id);
     let kind = lowered.kind;
     let source_entry = lower.globals.source_entry(id);
+    let captured = lower.closures.is_captured(id);
+    let dynamic_storage = source_entry.is_some() || captured;
     let array_len = lowered
         .array_length
-        .filter(|_| kind == Kind::Array && source_entry.is_none());
+        .filter(|_| kind == Kind::Array && !dynamic_storage);
     let owned_roots = lowered.owned_roots;
     let line = lower.line(span);
     match lowered.expr {
@@ -4168,6 +4307,8 @@ pub(super) fn store_local(
     }
     if source_entry.is_some() {
         store_shared_source_binding(lower, id, Expr::Var(slot), span, out)?;
+    } else if captured {
+        store_captured_binding(lower, id, Expr::Var(slot), span, out)?;
     }
     if lower.graph.binding(id).scope == lower.graph.script && lower.global_this_used.get() {
         let mut sync = Vec::new();
@@ -4184,7 +4325,7 @@ pub(super) fn store_local(
         }
     }
     release_consumed_roots(lower, &owned_roots, slot, span, out)?;
-    let binding_kind = if source_entry.is_some() {
+    let binding_kind = if dynamic_storage {
         Kind::Dynamic
     } else {
         kind
@@ -5802,6 +5943,8 @@ fn validate_statements(
                 } else {
                     Kind::Undefined
                 }
+            } else if lower.globals.source_entry(*id).is_some() || lower.closures.is_captured(*id) {
+                Kind::Dynamic
             } else if !lower.graph.binding(*id).fn_sites.is_empty() {
                 Kind::Function
             } else if lower
@@ -6949,10 +7092,16 @@ fn ident_fact(
 ) -> Result<ProfileFact, ParseError> {
     match resolve(lower, ident.sym.as_str()) {
         NameHit::Global(_) => Ok(ProfileFact::scalar(Kind::Dynamic)),
-        NameHit::Local(id) => facts
-            .get(&id)
-            .copied()
-            .ok_or_else(|| lower.error(ident.span, "P3 profile binding fact missing")),
+        NameHit::Local(id) => {
+            if lower.globals.source_entry(id).is_some() || lower.closures.is_captured(id) {
+                Ok(ProfileFact::scalar(Kind::Dynamic))
+            } else {
+                facts
+                    .get(&id)
+                    .copied()
+                    .ok_or_else(|| lower.error(ident.span, "P3 profile binding fact missing"))
+            }
+        }
         NameHit::BuiltinUndefined => Ok(ProfileFact::scalar(Kind::Undefined)),
         NameHit::BuiltinNumeric(i) => {
             lower.needs_ordinary_realm.set(true);
@@ -7046,13 +7195,10 @@ fn ident_fact(
             lower.performance_used.set(true);
             Ok(ProfileFact::scalar(Kind::Object))
         }
-        NameHit::Outer(_) => Err(lower.error(
-            ident.span,
-            &format!(
-                "P4 free-variable capture of '{}' is outside this closed subset",
-                ident.sym
-            ),
-        )),
+        NameHit::Outer(_) => {
+            lower.needs_ordinary_realm.set(true);
+            Ok(ProfileFact::scalar(Kind::Dynamic))
+        }
         NameHit::Missing => Err(lower.error(ident.span, &format!("unknown local '{}'", ident.sym))),
     }
 }
@@ -8988,13 +9134,7 @@ fn mutation_place(
                     None,
                 )),
                 NameHit::Local(id) => Ok((lower.binding_owner(id), fact.kind, Some(id))),
-                NameHit::Outer(_) => Err(lower.error(
-                    ident.span,
-                    &format!(
-                        "P4 free-variable capture of '{}' is outside this closed subset",
-                        ident.sym
-                    ),
-                )),
+                NameHit::Outer(id) => Ok((lower.binding_owner(id), fact.kind, None)),
                 _ => Err(lower.error(ident.span, &format!("unknown local '{}'", ident.sym))),
             }
         }

@@ -30,6 +30,7 @@
 mod admission;
 pub mod analysis;
 pub mod cli;
+mod closure;
 pub mod date_clock;
 pub mod corpus;
 #[cfg(test)]
