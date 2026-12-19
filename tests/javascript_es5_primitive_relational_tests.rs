@@ -725,24 +725,41 @@ fn parse(source: &str) -> Result<vm::FrontendIr, vm::ParseError> {
 }
 #[test]
 fn primitive145_demand_and_refusals() {
-    for (source, parser, compare) in [
-        ("true<null;", 0, 0),
-        ("false>=null;", 0, 0),
-        ("1<2;", 0, 0),
-        ("'1'<'2';", 0, 1),
-        ("'1'<2;", 1, 0),
-        ("function f(a){return a<2;}f(1);", 1, 0),
-        ("function f(a){return a<'2';}f(1);", 1, 1),
-        ("function f(a,b){return a<b;}f(1,2);", 1, 1),
-        ("Math.abs('1');function f(a){return a<'2';}f(1);", 1, 1),
-        ("+'1';function f(a){return a<'2';}f(1);", 1, 1),
+    // Sources that install the ordinary object runtime (`need_ref || function_count > 0`)
+    // unconditionally install `ensure_number_string_prerequisites` for
+    // `Object.prototype.hasOwnProperty` (`__compat_es5_number_string_managed`,
+    // `__compat_es5_managed_to_units`, `__compat_es5_units_to_managed`).
+    for (source, parser, compare, object_runtime) in [
+        ("true<null;", 0, 0, 0),
+        ("false>=null;", 0, 0, 0),
+        ("1<2;", 0, 0, 0),
+        ("'1'<'2';", 0, 1, 0),
+        ("'1'<2;", 1, 0, 0),
+        ("function f(a){return a<2;}f(1);", 1, 0, 1),
+        ("function f(a){return a<'2';}f(1);", 1, 1, 1),
+        ("function f(a,b){return a<b;}f(1,2);", 1, 1, 1),
+        ("Math.abs('1');function f(a){return a<'2';}f(1);", 1, 1, 1),
+        ("+'1';function f(a){return a<'2';}f(1);", 1, 1, 1),
     ] {
         let ir = parse(source).unwrap();
         let count = |name| ir.functions.iter().filter(|f| f.name == name).count();
         assert_eq!(count("__compat_es5_numeric_scan"), parser, "{source}");
         assert_eq!(count("__compat_es5_string_compare"), compare, "{source}");
-        assert_eq!(count("__compat_es5_number_string_managed"), 0, "{source}");
-        assert_eq!(count("__compat_es5_managed_to_units"), 0, "{source}");
+        assert_eq!(
+            count("__compat_es5_number_string_managed"),
+            object_runtime,
+            "{source}"
+        );
+        assert_eq!(
+            count("__compat_es5_managed_to_units"),
+            object_runtime,
+            "{source}"
+        );
+        assert_eq!(
+            count("__compat_es5_units_to_managed"),
+            object_runtime,
+            "{source}"
+        );
         assert_eq!(
             ir.functions
                 .iter()

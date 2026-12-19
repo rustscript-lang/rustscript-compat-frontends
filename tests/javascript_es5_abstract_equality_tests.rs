@@ -267,18 +267,25 @@ fn parse(source: &str) -> Result<vm::FrontendIr, vm::ParseError> {
 }
 #[test]
 fn primitive147_demand_and_refusals() {
-    for (source, parser) in [
-        ("1==true;", 0),
-        ("null==undefined;", 0),
-        ("'a'=='a';", 0),
-        ("null=='0';", 0),
-        ("undefined=='0';", 0),
-        ("function f(x){return null==x;}f('0');", 0),
-        ("function f(x){return undefined==x;}f('0');", 0),
-        ("'0'==false;", 1),
-        ("function f(x){return x=='0';}f(false);", 1),
-        ("function f(a,b){return a==b;}f('0',false);", 1),
-        ("Math.abs(-1);'0'==false;", 1),
+    // Ordinary realms (`need_ref || function_count > 0`) unconditionally
+    // install the object-runtime helpers (`__compat_es5_char_code_at_numeric_scan`
+    // / `__compat_es5_char_code_at_round_decimal` for `String.prototype.charCodeAt`,
+    // and `__compat_es5_number_string_managed` + UTF-16 bridge for
+    // `Object.prototype.hasOwnProperty`). Keep the demand-gated conversion
+    // parser (`__compat_es5_numeric_scan` / `__compat_es5_round_decimal`) and
+    // object-runtime helper counts exact and distinct.
+    for (source, parser, object_runtime) in [
+        ("1==true;", 0, 0),
+        ("null==undefined;", 0, 0),
+        ("'a'=='a';", 0, 0),
+        ("null=='0';", 0, 0),
+        ("undefined=='0';", 0, 0),
+        ("function f(x){return null==x;}f('0');", 0, 1),
+        ("function f(x){return undefined==x;}f('0');", 0, 1),
+        ("'0'==false;", 1, 0),
+        ("function f(x){return x=='0';}f(false);", 1, 1),
+        ("function f(a,b){return a==b;}f('0',false);", 1, 1),
+        ("Math.abs(-1);'0'==false;", 1, 1),
     ] {
         let ir = parse(source).unwrap();
         let count = |part: &str| {
@@ -287,16 +294,29 @@ fn primitive147_demand_and_refusals() {
                 .filter(|f| f.name.contains(part))
                 .count()
         };
-        assert_eq!(count("numeric_scan"), parser, "{source}");
-        assert_eq!(count("round_decimal"), parser, "{source}");
+        let exact = |name: &str| ir.functions.iter().filter(|f| f.name == name).count();
+        assert_eq!(exact("__compat_es5_numeric_scan"), parser, "{source}");
+        assert_eq!(exact("__compat_es5_round_decimal"), parser, "{source}");
+        assert_eq!(
+            exact("__compat_es5_char_code_at_numeric_scan"),
+            object_runtime,
+            "{source}"
+        );
+        assert_eq!(
+            exact("__compat_es5_char_code_at_round_decimal"),
+            object_runtime,
+            "{source}"
+        );
+        assert_eq!(count("numeric_scan"), parser + object_runtime, "{source}");
+        assert_eq!(count("round_decimal"), parser + object_runtime, "{source}");
         assert_eq!(
             count("string_compare"),
             0,
             "reuse equality, not relational comparator"
         );
-        assert_eq!(count("number_string_managed"), 0);
-        assert_eq!(count("managed_to_units"), 0);
-        assert_eq!(count("units_to_managed"), 0);
+        assert_eq!(count("number_string_managed"), object_runtime, "{source}");
+        assert_eq!(count("managed_to_units"), object_runtime, "{source}");
+        assert_eq!(count("units_to_managed"), object_runtime, "{source}");
         assert_eq!(
             ir.functions
                 .iter()

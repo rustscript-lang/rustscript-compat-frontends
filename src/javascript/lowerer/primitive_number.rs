@@ -312,6 +312,13 @@ impl Lowerer<'_> {
             return Err(self.error(span, "Primitive numeric conversion site is not sealed"));
         }
         conversions.insert(site, mode);
+        // Bitwise Number-hint ToPrimitive on Array/Object lowers through the
+        // ordinary runtime's `numeric_default_value` helper, so a live sealed
+        // site must demand the ordinary realm (array literals do not raise it
+        // on their own).
+        if matches!(mode, Mode::Array | Mode::Object) {
+            self.needs_ordinary_realm.set(true);
+        }
         // Array/Object are sealed only for bitwise ToPrimitive. They must not
         // demand the shared string parser: publishing it before the object
         // runtime changes unrelated helpers, and numeric programs never

@@ -694,12 +694,11 @@ fn numeric138_source_nonprimitive_and_excluded() {
         }).unwrap().join().unwrap();
     }
 
-    for op in [
-        "+", "-", "~", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>",
-    ] {
+    // Arithmetic numeric conversions still refuse all nonprimitive operands.
+    for op in ["+", "-", "*", "/", "%"] {
         for operand in ["({})", "[1]", "(function(){})"] {
             for prefix in ["", "'unrelated';"] {
-                let expression = if matches!(op, "+" | "-" | "~") {
+                let expression = if matches!(op, "+" | "-") {
                     format!("{op}{operand}")
                 } else {
                     format!("{operand}{op}2")
@@ -708,6 +707,30 @@ fn numeric138_source_nonprimitive_and_excluded() {
                 let e = parse(&source).expect_err("proved nonprimitive numeric refusal");
                 assert!(e.span.is_some() && format!("{e:?}").contains("numeric"));
                 eprintln!("NUM138_REFUSED source={source:?} error={e:?}");
+            }
+        }
+    }
+    // Bitwise operators implement Number-hint ToPrimitive for Object and Array
+    // operands (`({})`, `[1]`), while Function operands remain refused.
+    for op in ["~", "&", "|", "^", "<<", ">>", ">>>"] {
+        for operand in ["({})", "[1]", "(function(){})"] {
+            for prefix in ["", "'unrelated';"] {
+                let expression = if op == "~" {
+                    format!("{op}{operand}")
+                } else {
+                    format!("{operand}{op}2")
+                };
+                let source = format!("{prefix}{expression};");
+                if operand == "(function(){})" {
+                    let e = parse(&source).expect_err("proved nonprimitive numeric refusal");
+                    assert!(e.span.is_some() && format!("{e:?}").contains("numeric"));
+                    eprintln!("NUM138_REFUSED source={source:?} error={e:?}");
+                } else {
+                    parse(&source).unwrap_or_else(|e| {
+                        panic!("bitwise Number-hint ToPrimitive admits {source:?}: {e:?}")
+                    });
+                    eprintln!("NUM138_BITWISE_ADMITTED source={source:?}");
+                }
             }
         }
     }
