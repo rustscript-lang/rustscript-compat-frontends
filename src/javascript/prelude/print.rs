@@ -5,18 +5,20 @@
 //! is `1 2 3 4 5 6 7 8 9`). Arguments past the fixed cap of 8 are ignored.
 //! There is no guest loop.
 //!
-//! Each admitted argument is a number in the focused slice. Its Core number
-//! field goes through the existing `ToString` builtin, which does not scan
-//! UTF-16 units. Pieces are joined with one space. Zero arguments still call
-//! `println` with an empty string, so the host writes a blank line. The
-//! helper returns undefined.
+//! Each admitted argument is rendered by tag without a guest loop: tag 0 as
+//! `undefined`, tag 1 as `null`, tag 2 as `true` or `false` from `flag`, and
+//! tag 3 (plus the existing fallback for tags 4 and 5) via the `ToString`
+//! builtin on the Core number field, which does not scan UTF-16 units. Pieces
+//! are joined with one space. Zero arguments still call `println` with an empty
+//! string, so the host writes a blank line. The helper returns undefined.
 //!
 //! The host call is one discarded call of the existing `println` import, the
 //! same statement shape as the `gc` wrap.
 
 use super::super::lowerer::Lowerer;
+use super::super::representation as value;
 use super::heap::fresh_index_above;
-use super::object::{Emit, assign, branch, call, declare, field, int, lt, num, var};
+use super::object::{Emit, assign, branch, call, declare, field, int, lt, num, tag_is, var};
 use vm::compiler::ir::FunctionDecl;
 use vm::{
     BuiltinFunction as B, Expr as E, FrontendIr, ParseError, Stmt as S, TypeSchema as T, ValueType,
@@ -125,14 +127,36 @@ fn format_slot(e: &Emit<'_, '_>, out: u16, value: u16, part: u16, args: u16, ind
         ),
         line,
     ));
-    // Generic record Get stays Tagged. `num` is the existing pure projection
-    // every other number-field read uses before a numeric builtin.
-    slot.push(assign(
+    // Generic record Get stays Tagged. `tag_is` and `num` project numeric
+    // fields with single-call helpers; conditional branches unbox `flag`.
+    let fallback_number = vec![assign(
         part,
         call(
             B::ToString.call_index(),
             vec![num(field(var(value), "number"))],
         ),
+        line,
+    )];
+    let boolean_branch = vec![branch(
+        field(var(value), "flag"),
+        vec![assign(part, E::String("true".to_string()), line)],
+        vec![assign(part, E::String("false".to_string()), line)],
+        line,
+    )];
+    slot.push(branch(
+        tag_is(var(value), value::UNDEFINED),
+        vec![assign(part, E::String("undefined".to_string()), line)],
+        vec![branch(
+            tag_is(var(value), value::NULL),
+            vec![assign(part, E::String("null".to_string()), line)],
+            vec![branch(
+                tag_is(var(value), value::BOOLEAN),
+                boolean_branch,
+                fallback_number,
+                line,
+            )],
+            line,
+        )],
         line,
     ));
     slot.push(assign(

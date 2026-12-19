@@ -95,6 +95,14 @@ fn print_one_and_two() {
 }
 
 #[test]
+fn print_boolean_null_and_undefined() {
+    assert_eq!(
+        printed("print(true, false, null, undefined);"),
+        "true false null undefined\n"
+    );
+}
+
+#[test]
 fn print_blank_line_returns_undefined() {
     assert_true("var r = print(); r === undefined;", "\n");
 }
