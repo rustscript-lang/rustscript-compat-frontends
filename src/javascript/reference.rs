@@ -38,6 +38,7 @@ pub(super) enum NameHit {
     BuiltinOptionalError(OptionalError),
     BuiltinJson,
     BuiltinMath,
+    BuiltinGc,
     BuiltinNumeric(u8),
     BuiltinUri(u8),
     BuiltinNumber(bool),
@@ -153,6 +154,8 @@ fn resolve_from(lower: &Lowerer<'_>, name: &str, mut scope: ScopeId) -> NameHit 
         NameHit::BuiltinNumeric(i as u8)
     } else if name == "Math" {
         NameHit::BuiltinMath
+    } else if name == "gc" {
+        NameHit::BuiltinGc
     } else if let Some(i @ 6..=9) = super::global_binding::index(name) {
         NameHit::BuiltinUri(i - 6)
     } else {
@@ -240,6 +243,18 @@ pub(super) fn lower_get(lower: &Lowerer<'_>, ident: &ast::Ident) -> Result<Lower
             };
             Ok(Lowered { expr, kind: Kind::Function, array_length: None, owned_roots: Vec::new() })
         }
+        NameHit::BuiltinGc => Ok(Lowered {
+            expr: Lowerer::guest_call(
+                lower.intrinsics.expect("gc realm").root,
+                vec![
+                    Expr::Var(lower.active_carrier(ident.span)?),
+                    Expr::Int(super::prelude::intrinsics::gc_root(lower)),
+                ],
+            ),
+            kind: Kind::Function,
+            array_length: None,
+            owned_roots: Vec::new(),
+        }),
         NameHit::BuiltinJson => {
             lower.json_used.set(true);
             let intrinsic = lower
@@ -3266,6 +3281,7 @@ pub(super) fn store_local(
         | NameHit::BuiltinOptionalError(_)
         | NameHit::BuiltinJson
         | NameHit::BuiltinMath
+        | NameHit::BuiltinGc
         | NameHit::BuiltinNumeric(_)
         | NameHit::BuiltinUri(_)
         | NameHit::BuiltinNumber(_)
@@ -4540,6 +4556,8 @@ fn note_original(lower: &Lowerer<'_>, i: u8) {
             .set(lower.numeric_globals.get() | (1 << (i - 2)));
     } else if (6..10).contains(&i) {
         lower.uri_used.set(lower.uri_used.get() | (1 << (i - 6)));
+    } else if i == super::global_binding::GC_INDEX {
+        lower.needs_ordinary_realm.set(true);
     }
 }
 pub(super) fn original_value(
@@ -4547,7 +4565,9 @@ pub(super) fn original_value(
     i: u8,
     span: swc_common::Span,
 ) -> Result<Expr, ParseError> {
-    let root = if i < 2 {
+    let root = if i == super::global_binding::GC_INDEX {
+        super::prelude::intrinsics::gc_root(lower)
+    } else if i < 2 {
         i64::from(i) + 4
     } else if i < 6 {
         super::prelude::math::global_root(lower, i - 2)
@@ -4569,6 +4589,7 @@ fn note_builtin_name(lower: &Lowerer<'_>, name: &str, scope: ScopeId) {
             lower.needs_ordinary_realm.set(true);
             lower.math_used.set(true);
         }
+        NameHit::BuiltinGc => lower.needs_ordinary_realm.set(true),
         NameHit::BuiltinNumeric(i) => {
             lower.needs_ordinary_realm.set(true);
             lower
@@ -5863,6 +5884,10 @@ fn ident_fact(
         }
         NameHit::BuiltinUri(i) => {
             note_original(lower, i + 6);
+            Ok(ProfileFact::scalar(Kind::Function))
+        }
+        NameHit::BuiltinGc => {
+            lower.needs_ordinary_realm.set(true);
             Ok(ProfileFact::scalar(Kind::Function))
         }
         NameHit::BuiltinNumber(_) => Ok(ProfileFact::scalar(Kind::Number)),

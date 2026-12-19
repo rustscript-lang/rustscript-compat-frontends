@@ -8427,7 +8427,8 @@ helper_construct: None,
                     lower.function_name_used.get() || lower.function_to_string_used.get(),
                     lower.function_to_string_used.get(),
                     lower.primitive_constructor_read.get(),
-                ) + 2 * u64::from(lower.number_to_fixed_used.get())
+                ) + super::prelude::intrinsics::gc_bootstrap_nodes(&lower)
+                    + 2 * u64::from(lower.number_to_fixed_used.get())
                     + super::prelude::intrinsics::bootstrap_function_prototype_nodes(
                         lower.function_prototype_used.get(),
                     )

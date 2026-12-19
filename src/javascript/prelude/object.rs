@@ -10229,13 +10229,17 @@ fn append_function_call(
         var(target),
         int(super::intrinsics::FUNCTION_PROTOTYPE_CODE),
     ));
-    // These zero-arity methods ignore trailing actuals. They need thisArg,
-    // but do not need the argument vector copied by the source-function path.
+    // These methods ignore trailing actuals. They need thisArg, but do not
+    // need the argument vector copied by the source-function path. The gc
+    // adapter follows this route because the pinned API ignores call arguments.
     let drops_actuals = or(
         eq(var(target), int(super::intrinsics::DATE_VALUE_OF_CODE)),
         or(
-            error_proto_code(target),
-            eq(var(target), int(super::intrinsics::FUNCTION_TO_STRING_CODE)),
+            eq(var(target), int(super::intrinsics::GC_CODE)),
+            or(
+                error_proto_code(target),
+                eq(var(target), int(super::intrinsics::FUNCTION_TO_STRING_CODE)),
+            ),
         ),
     );
     let accepts_args = or(
@@ -10376,6 +10380,8 @@ const MAX_APPLY_ARGUMENTS: i64 = 65_535;
 /// TypeError. Borrowed `hasOwnProperty` (exact code only) uses that same
 /// expansion: a dense second argument, including an empty array, is forwarded
 /// in order. A non-empty array passes the key; an empty array passes no key.
+/// The demand-gated global `gc` function also takes the expansion route so an
+/// arbitrary `thisArg` and argument array reach its adapter, which ignores them.
 /// Missing argument or a non-array second argument keeps the throw,
 /// matching upstream `TypeError: not an array`.
 /// The intrinsic path keeps the pre-existing shape: exactly two arguments, a
@@ -10399,6 +10405,7 @@ fn append_function_apply(
     let heap = lower.heap_ref(span)?.helpers;
     let intrinsic = lower.intrinsics.expect("intrinsics");
     let number_to_fixed_used = lower.number_to_fixed_used.get();
+    let gc_used = super::super::global_binding::gc_requested(&lower.globals);
     let mut e = Emit::new(lower, span, c)?;
     let l = e.line;
     let sp = e.lower.ir_span(span);
@@ -10520,12 +10527,12 @@ fn append_function_apply(
         ),
     ];
     // A closed source-function target, a bound product, the exact RegExp
-    // test/exec codes, and exact hasOwnProperty take the dense array's
-    // elements in order, one per element, and ignore arguments past the array.
-    // An empty array therefore passes no key. The bound owns the whole
-    // expansion: an overlong vector returns the TypeError without running a
-    // single iteration or invoking the target. The limit is inclusive, so
-    // 65535 expands and 65536 refuses. The RegExp adapters brand the borrowed
+    // test/exec codes, exact hasOwnProperty, and an admitted global gc target
+    // take a dense array's elements in order and ignore arguments past the
+    // array. An empty array therefore passes no arguments. The bound applies
+    // to GC too: an overlong vector returns the TypeError without running any
+    // iteration or invoking the target. The limit is inclusive, so 65535
+    // expands and 65536 refuses. The RegExp adapters brand the borrowed
     // receiver themselves, and hasOwnProperty checks its receiver after key
     // conversion; this arm does not special-case an ordinary object.
     let mut expand = vec![
@@ -10563,9 +10570,9 @@ fn append_function_apply(
     // a null thisArg, and an empty dense array. Every ingredient is required:
     // `arg_length` defaults to zero for a non-array, so an `{length:0}` object
     // or a zero-length typed array would otherwise slip through and invoke the
-    // target with no arguments. Source targets, bound products, the exact
-    // RegExp test/exec codes, and exact hasOwnProperty belong to the forward
-    // arm above, and Function.prototype (256) is never callable.
+    // target with no arguments. Source targets, bound products, exact RegExp
+    // test/exec codes, hasOwnProperty, Number.toFixed and demand-gated gc use
+    // the forwarding arm above. Function.prototype (256) is never callable.
     array_args.push(branch(
         and(
             or(
@@ -10670,11 +10677,18 @@ fn append_function_apply(
         ),
         assign(
             forwards_fixed,
-            if number_to_fixed_used {
-                eq(var(target), int(super::intrinsics::NUMBER_TO_FIXED_CODE))
-            } else {
-                E::Bool(false)
-            },
+            or(
+                if number_to_fixed_used {
+                    eq(var(target), int(super::intrinsics::NUMBER_TO_FIXED_CODE))
+                } else {
+                    E::Bool(false)
+                },
+                if gc_used {
+                    eq(var(target), int(super::intrinsics::GC_CODE))
+                } else {
+                    E::Bool(false)
+                },
+            ),
             l,
         ),
         branch(

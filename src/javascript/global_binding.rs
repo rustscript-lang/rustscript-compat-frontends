@@ -1,9 +1,9 @@
-//! Canonical owners and bounded initializedness for the ten writable names.
+//! Canonical owners and bounded initializedness for writable global names.
 use super::scope::{Binding, BindingId, ScopeGraph, ScopeId};
 use swc_common::Span;
 use swc_ecma_ast as a;
 
-pub(super) const NAMES: [&str; 10] = [
+pub(super) const NAMES: [&str; 11] = [
     "Object",
     "Math",
     "parseInt",
@@ -14,7 +14,9 @@ pub(super) const NAMES: [&str; 10] = [
     "decodeURIComponent",
     "encodeURI",
     "decodeURI",
+    "gc",
 ];
+pub(super) const GC_INDEX: u8 = 10;
 pub(super) fn index(name: &str) -> Option<u8> {
     NAMES.iter().position(|n| *n == name).map(|i| i as u8)
 }
@@ -34,6 +36,9 @@ impl Plan {
     pub fn count(&self) -> i64 {
         self.mutated.count_ones() as i64
     }
+}
+pub(super) fn gc_requested(plan: &Plan) -> bool {
+    plan.initial & (1 << GC_INDEX) != 0
 }
 fn canonical(g: &ScopeGraph, mut scope: ScopeId, name: &str) -> Option<u8> {
     let i = index(name)?;
@@ -336,7 +341,8 @@ mod tests {
                 "encodeURIComponent",
                 "decodeURIComponent",
                 "encodeURI",
-                "decodeURI"
+                "decodeURI",
+                "gc"
             ]
         );
         for (source, mutated, initial, shared) in [
@@ -374,6 +380,15 @@ mod tests {
                 0,
                 false,
             ),
+            ("gc=1;gc;", 1 << GC_INDEX, 0, false),
+            ("gc;gc=1;", 1 << GC_INDEX, 1 << GC_INDEX, false),
+            (
+                "function f(){return gc;}gc=1;",
+                1 << GC_INDEX,
+                1 << GC_INDEX,
+                true,
+            ),
+            ("function f(gc){return gc;}f(1);", 0, 0, false),
         ] {
             let (script, base) = crate::javascript::parser::parse_script(source, 0).unwrap();
             let mut graph = crate::javascript::scope::build(&script, source, 0, base).unwrap();
