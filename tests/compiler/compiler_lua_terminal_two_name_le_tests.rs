@@ -13,9 +13,9 @@
 //! Nine near-misses keep the original strict plan refusal. This module does
 //! not admit those chunks, and it does not change the ordinary if-arm
 //! refusal. The arm check runs before the condition is planned, so a
-//! less-than the local-arms seal declines, an equality the two-name equality
-//! seal declines, a not-equal the two-name inequality seal declines, two
-//! literals and a float initialiser all still report `return
+//! less-than the local-arms seal declines, an equality the named-arms seal
+//! declines, here a float operand, a not-equal the two-name inequality seal
+//! declines, two literals and a float initialiser all still report `return
 //! in if/else arm`. A two-statement arm reports `local declaration in if/else
 //! arm`. An `elseif` reports `if with elseif`. A const local reports `const
 //! local` at the name. A statement after the if still reports `return in
@@ -413,15 +413,15 @@ end
     assert_statement_refusal(source, start, end, "return in if/else arm");
 }
 
-/// Two-local `==` with named arms is not the two-name equality seal's chunk:
-/// that seal requires a canonical integer in each arm. The arm gate still
-/// fires on the then return.
+/// The exact two-local `==` with named arms belongs to the two-name equality
+/// named-arms seal. This near-miss uses a float operand that seal declines.
+/// The arm gate still fires on the then return.
 #[test]
 fn strict_terminal_two_name_le_refuses_an_equality_predicate() {
     let source = "\
 local a = 1
 local b = 2
-if a == b then
+if a == 1.0 then
   return a
 else
   return b

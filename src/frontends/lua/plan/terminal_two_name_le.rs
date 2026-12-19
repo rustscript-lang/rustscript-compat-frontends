@@ -17,20 +17,23 @@
 //! not-equal seal requires `~=` and literal arms. The two-name inequality seal
 //! requires `~=` and a return of one of those bindings in each arm. The
 //! two-name equality seal requires `==` and a canonical integer in each arm.
-//! The local-literal and mixed-arms seals require one local and `<`. None
-//! owns this chunk, and this module does not own theirs.
+//! The two-name equality named-arms seal requires `==` and a return of one of
+//! those bindings in each arm. The local-literal and mixed-arms seals require
+//! one local and `<`. None owns this chunk, and this module does not own
+//! theirs.
 //!
 //! Ten near-miss categories stay with the ordinary planner. The arm check
 //! runs before the condition is planned, so a less-than the local-arms seal
-//! declines, an equality the two-name equality seal declines, a not-equal the
-//! two-name inequality seal declines, two literals, a literal arm and a float
-//! initialiser all still report `return in if/else arm`. A two-statement arm
-//! reports `local declaration in if/else arm`. An `elseif` reports `if with
-//! elseif`. A const local reports `const local` at the name. A statement
-//! after the if still reports `return in if/else arm`, because the arm gate
-//! runs first. The exact two-local `<` with named arms, the exact two-local
-//! `~=` with named arms and the exact one-local `<=` with canonical integer
-//! arms are not among those ten. An empty then arm, no else and a trailing
+//! declines, an equality the named-arms seal declines, here a float operand,
+//! a not-equal the two-name inequality seal declines, two literals, a literal
+//! arm and a float initialiser all still report `return in if/else arm`. A
+//! two-statement arm reports `local declaration in if/else arm`. An `elseif`
+//! reports `if with elseif`. A const local reports `const local` at the name.
+//! A statement after the if still reports `return in if/else arm`, because
+//! the arm gate runs first. The exact two-local `<` with named arms, the
+//! exact two-local `~=` with named arms, the exact two-local `==` with named
+//! arms and the exact one-local `<=` with canonical integer arms are not
+//! among those ten. An empty then arm, no else and a trailing
 //! return is not this shape, so `local n = 2` / `if n <= 3 then end` /
 //! `return n` stays with the ordinary planner and keeps `if condition does
 //! not support the <= operator` on the condition span.

@@ -15,7 +15,8 @@
 //! arms. The not-equal seal requires `~=` with literal arms. The local-arms
 //! seal requires `<` and a name in each arm. The local-literal and mixed-arms
 //! seals require one local. The two-name equality seal requires `==` and a
-//! canonical integer in each arm. The two-name inequality seal requires `~=`
+//! canonical integer in each arm. The two-name equality named-arms seal
+//! requires `==` and a name in each arm. The two-name inequality seal requires `~=`
 //! and a name in each arm. The less-or-equal seals require `<=`. The equality
 //! name-then seal requires `==` and one local. The not-equal literal seal
 //! requires `~=` and one local. The two-name less-than mixed-arms seal
