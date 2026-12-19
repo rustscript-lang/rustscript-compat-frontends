@@ -161,6 +161,15 @@ const PRINT_NAME: &str = "print";
 const _: () = assert!(PRINT_CODE < 512);
 const _: () = assert!(PRINT_CODE > 368);
 const _: () = assert!(PRINT_CODE > SOURCE_FUNCTION_CODE_LIMIT);
+/// Demand-gated `console.log`. Code 372 is the first free private code above
+/// the codes other branches own (366 toExponential, 367 toPrecision, 368 gc,
+/// 369 print, 370 Error.stack, 371 Date.now). It stays below the 512 ceiling.
+pub(crate) const CONSOLE_LOG_CODE: i64 = 372;
+const CONSOLE_LOG_NAME: &str = "log";
+const _: () = assert!(CONSOLE_LOG_CODE == 372);
+const _: () = assert!(CONSOLE_LOG_CODE < 512);
+const _: () = assert!(CONSOLE_LOG_CODE > 371);
+const _: () = assert!(CONSOLE_LOG_CODE > SOURCE_FUNCTION_CODE_LIMIT);
 /// The one admitted public `RegExp.prototype.test`-shaped adapter for the
 /// admitted `/a/` literal. Code 274 follows `Date.prototype.getTime` and, like
 /// it, never overlaps a static (257..267), Math (512..546), numeric-global or
@@ -716,7 +725,9 @@ pub(crate) struct Intrinsics {
     /// Private collector adapter behind the `gc` call code. Only an unshadowed
     /// initial read of the global name emits it.
     pub gc_api: Option<u16>,
-    /// Demand-gated global `print` adapter. Absent unless the source reads `print`.
+    /// Shared print formatter behind global `print` (code 369) and
+    /// `console.log` (code 372). Absent unless the source reads `print` or
+    /// `console`.
     pub print_api: Option<u16>,
     pub uri_error: Option<u16>,
     /// Private reader for the realm's empty packed Array prototype.
@@ -1345,14 +1356,23 @@ pub(crate) fn print_root(lower: &Lowerer<'_>) -> i64 {
     gc_root(lower) + i64::from(super::super::global_binding::gc_requested(&lower.globals))
 }
 
+/// Permanent root for the `console` object. Placed after `print_root` so
+/// neither `function_name_empty_root`, `gc_root`, nor `print_root` can collide
+/// with it.
+pub(crate) fn console_root(lower: &Lowerer<'_>) -> i64 {
+    print_root(lower) + i64::from(super::super::global_binding::print_requested(&lower.globals))
+}
+
 pub(crate) fn selected_root_capacity(lower: &Lowerer<'_>) -> i64 {
     let names = function_name_root_live(lower);
     let gc = super::super::global_binding::gc_requested(&lower.globals);
     let print = super::super::global_binding::print_requested(&lower.globals);
+    let console = super::super::global_binding::console_requested(&lower.globals);
     base_root_capacity(lower)
         + i64::from(names)
         + i64::from(gc)
         + i64::from(print)
+        + i64::from(console)
 }
 
 /// Ordinary five-row method table rooted after every public realm root. The
@@ -1429,6 +1449,28 @@ pub(crate) fn print_bootstrap_request_cells(lower: &Lowerer<'_>) -> u64 {
         }
 }
 
+pub(crate) fn console_bootstrap_request_cells(lower: &Lowerer<'_>) -> u64 {
+    if !super::super::global_binding::console_requested(&lower.globals) {
+        return 0;
+    }
+    let names = function_name_root_live(lower);
+    let function_rows = 1 + u64::from(names);
+    // One-row object, one function (plus the name row when that gate is
+    // live), the three-unit `log` key, and the same-length name value.
+    3 + layout::OBJECT_HEADER_CELLS as u64
+        + layout::ROW_CELLS as u64
+        + 3
+        + layout::FUNCTION_CELLS as u64
+        + layout::ROW_CELLS as u64 * function_rows
+        + 6
+        + CONSOLE_LOG_NAME.encode_utf16().count() as u64
+        + if names {
+            6 + CONSOLE_LOG_NAME.encode_utf16().count() as u64
+        } else {
+            0
+        }
+}
+
 pub(crate) fn gc_bootstrap_nodes(lower: &Lowerer<'_>) -> u64 {
     if !super::super::global_binding::gc_requested(&lower.globals) {
         return 0;
@@ -1443,6 +1485,15 @@ pub(crate) fn print_bootstrap_nodes(lower: &Lowerer<'_>) -> u64 {
     1 + u64::from(lower.function_name_used.get() || lower.function_to_string_used.get())
 }
 
+pub(crate) fn console_bootstrap_nodes(lower: &Lowerer<'_>) -> u64 {
+    if !super::super::global_binding::console_requested(&lower.globals) {
+        return 0;
+    }
+    // Object, log function, key string, and the name string when that gate
+    // is live.
+    3 + u64::from(function_name_root_live(lower))
+}
+
 pub(crate) fn bootstrap_request_cells(lower: &Lowerer<'_>) -> u64 {
     bootstrap_request_cells_with_function_api(
         lower,
@@ -1450,6 +1501,7 @@ pub(crate) fn bootstrap_request_cells(lower: &Lowerer<'_>) -> u64 {
         lower.function_to_string_used.get(),
     ) + gc_bootstrap_request_cells(lower)
         + print_bootstrap_request_cells(lower)
+        + console_bootstrap_request_cells(lower)
 }
 
 pub(crate) fn bootstrap_request_cells_with_function_api(
@@ -2014,6 +2066,14 @@ pub(crate) fn append(
         let mut function_roots = function_roots;
         for error in OptionalError::selected(e.lower) {
             function_roots = or(function_roots, eq(var(entry), int(error.constructor_root(e.lower))));
+        }
+        if super::super::global_binding::console_requested(&e.lower.globals) {
+            // `console` is an ordinary object in the permanent tail. Leaving
+            // it in the function set would assert KIND_FUNCTION on read.
+            function_roots = and(
+                function_roots,
+                not(eq(var(entry), int(console_root(e.lower)))),
+            );
         }
         let array_entry = int(array_prototype_root(e.lower));
         let name_empty_entry = int(function_name_empty_root(e.lower));
@@ -4723,6 +4783,79 @@ pub(crate) fn append(
                 )?;
             }
         }
+        if super::super::global_binding::console_requested(&e.lower.globals) {
+            let names = function_name_root_live(e.lower);
+            let console_object = e.boxed()?;
+            let log_key = string(&mut e, CONSOLE_LOG_NAME, stage, 0, &mut body)?;
+            body.push(assign(
+                function,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(layout::KIND_FUNCTION),
+                        var(objects[1]),
+                        int(1 + i64::from(names)),
+                        int(CONSOLE_LOG_CODE),
+                        int(0),
+                        int(0),
+                        var(stage),
+                        int(1),
+                        E::Float(1.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_data(
+                &mut e,
+                var(function),
+                0,
+                var(length_key),
+                value::number(E::Float(1.0)),
+                (false, false, false),
+                &mut body,
+            )?;
+            if names {
+                let log_name = string(&mut e, CONSOLE_LOG_NAME, stage, 2, &mut body)?;
+                trusted_data(
+                    &mut e,
+                    var(function),
+                    1,
+                    var(name),
+                    var(log_name),
+                    (false, false, false),
+                    &mut body,
+                )?;
+            }
+            body.push(assign(
+                console_object,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(layout::KIND_OBJECT),
+                        var(objects[0]),
+                        int(1),
+                        int(0),
+                        int(0),
+                        int(0),
+                        var(permanent),
+                        int(console_root(e.lower)),
+                        E::Float(0.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_data(
+                &mut e,
+                var(console_object),
+                0,
+                var(log_key),
+                var(function),
+                (true, true, true),
+                &mut body,
+            )?;
+        }
         body.push(e.effect(h.root_leave, vec![var(carrier), var(stage)])?);
         let body = e.finish(body);
         declare(
@@ -5544,7 +5677,9 @@ pub(crate) fn append(
     } else {
         None
     };
-    let print_api = if super::super::global_binding::print_requested(&lower.globals) {
+    let print_api = if super::super::global_binding::print_requested(&lower.globals)
+        || super::super::global_binding::console_requested(&lower.globals)
+    {
         Some(super::print::append(lower, ir, carrier_schema, span, stmts)?)
     } else {
         None

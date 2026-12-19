@@ -537,9 +537,8 @@ mod tests {
         // numeric-global or URI codes.
         use super::super::super::prelude::intrinsics::{
             FUNCTION_BIND_METHOD_CODE, FUNCTION_NAME_GET_CODE, FUNCTION_PROTOTYPE_GET_CODE,
-            FUNCTION_PROTOTYPE_SET_CODE, FUNCTION_TO_STRING_CODE, GC_CODE, PRINT_CODE,
-            STRING_MATCH_CODE,
-            STRING_SEARCH_CODE,
+            CONSOLE_LOG_CODE, FUNCTION_PROTOTYPE_SET_CODE, FUNCTION_TO_STRING_CODE, GC_CODE,
+            PRINT_CODE, STRING_MATCH_CODE, STRING_SEARCH_CODE,
         };
         for (code, expected, label) in [
             (FUNCTION_NAME_GET_CODE, 352_i64, "Function.prototype.name getter"),
@@ -551,6 +550,7 @@ mod tests {
             (FUNCTION_PROTOTYPE_SET_CODE, 358, "Function.prototype.prototype setter"),
             (GC_CODE, 368, "global gc function"),
             (PRINT_CODE, 369, "global print function"),
+            (CONSOLE_LOG_CODE, 372, "console.log"),
         ] {
             assert_eq!(code, expected, "{label}");
             assert!(occupied.insert(code), "guest code collision {code}");

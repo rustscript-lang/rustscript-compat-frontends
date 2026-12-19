@@ -3,7 +3,7 @@ use super::scope::{Binding, BindingId, ScopeGraph, ScopeId};
 use swc_common::Span;
 use swc_ecma_ast as a;
 
-pub(super) const NAMES: [&str; 12] = [
+pub(super) const NAMES: [&str; 13] = [
     "Object",
     "Math",
     "parseInt",
@@ -16,11 +16,16 @@ pub(super) const NAMES: [&str; 12] = [
     "decodeURI",
     "gc",
     "print",
+    "console",
 ];
 pub(super) const GC_INDEX: u8 = 10;
 pub(super) const PRINT_INDEX: u8 = 11;
+pub(super) const CONSOLE_INDEX: u8 = 12;
 pub(super) fn print_requested(plan: &Plan) -> bool {
     plan.initial & (1 << PRINT_INDEX) != 0
+}
+pub(super) fn console_requested(plan: &Plan) -> bool {
+    plan.initial & (1 << CONSOLE_INDEX) != 0
 }
 pub(super) fn index(name: &str) -> Option<u8> {
     NAMES.iter().position(|n| *n == name).map(|i| i as u8)
@@ -667,7 +672,8 @@ mod tests {
                 "encodeURI",
                 "decodeURI",
                 "gc",
-                "print"
+                "print",
+                "console"
             ]
         );
         for (source, mutated, initial, shared) in [

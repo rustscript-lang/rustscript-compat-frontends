@@ -816,7 +816,10 @@ pub(crate) fn append_dispatch(
     }
     if let Some(print_api) = intrinsic.print_api {
         tail = vec![branch(
-            eq(var(code), int(super::intrinsics::PRINT_CODE)),
+            or(
+                eq(var(code), int(super::intrinsics::PRINT_CODE)),
+                eq(var(code), int(super::intrinsics::CONSOLE_LOG_CODE)),
+            ),
             vec![assign(
                 out,
                 value::result_ok(

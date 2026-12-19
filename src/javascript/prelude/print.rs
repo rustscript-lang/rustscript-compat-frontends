@@ -1,8 +1,9 @@
-//! Demand-gated global `print`.
+//! Shared print formatter used by demand-gated global `print` and `console.log`.
 //!
 //! Straight-line formatting only. Pinned Micro `6d4d7eb6` prints every
-//! argument (`print(1,2,3,4,5,6,7,8,9)` is `1 2 3 4 5 6 7 8 9`). Arguments
-//! past the fixed cap of 8 are ignored. There is no guest loop.
+//! argument (`print(1,2,3,4,5,6,7,8,9)` / `console.log(1,2,3,4,5,6,7,8,9)`
+//! is `1 2 3 4 5 6 7 8 9`). Arguments past the fixed cap of 8 are ignored.
+//! There is no guest loop.
 //!
 //! Each admitted argument is a number in the focused slice. Its Core number
 //! field goes through the existing `ToString` builtin, which does not scan
