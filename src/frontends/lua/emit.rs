@@ -286,6 +286,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ReturnNilOrString(plan)) => emitter.emit_return_nil_or_string(plan),
         Some(CallablePlan::ReturnFalseOrString(plan)) => emitter.emit_return_false_or_string(plan),
         Some(CallablePlan::ReturnTrueOrString(plan)) => emitter.emit_return_true_or_string(plan),
+        Some(CallablePlan::ReturnZeroOrString(plan)) => emitter.emit_return_zero_or_string(plan),
         Some(CallablePlan::ReturnTrueAndString(plan)) => emitter.emit_return_true_and_string(plan),
         Some(CallablePlan::ReturnFalseAndString(plan)) => emitter.emit_return_false_and_string(plan),
         Some(CallablePlan::ReturnListIndex(plan)) => emitter.emit_return_list_index(plan),
@@ -7199,6 +7200,44 @@ impl<'a> Emitter<'a> {
             else_expr: Box::new(Expr::IfElse {
                 condition: Box::new(Expr::Eq(
                     Box::new(Expr::Bool(true)),
+                    Box::new(Expr::Bool(false)),
+                )),
+                then_expr: Box::new(when_false),
+                else_expr: Box::new(when_left),
+            }),
+        };
+        self.emit_scalar(line, expr)
+    }
+
+    /// Compare the left zero with nil, then with false. Neither match selects
+    /// the left numeric zero through `return_scalar`. A match would return
+    /// the string. Each arm is `return_scalar`. Nested equality is not Core's
+    /// boolean `or`, and the `or` is not folded to `Float(0.0)`. The left is
+    /// the canonical integer zero, not true, false, or nil.
+    fn emit_return_zero_or_string(
+        mut self,
+        witness: &super::plan::return_zero_or_string::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let call = self
+            .plan
+            .call(0)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "zero or string is missing the scalar return call",
+            ))?;
+        let when_nil = self.call_expr(&call, vec![Expr::String(witness.text.clone())], None)?;
+        let when_false = self.call_expr(&call, vec![Expr::String(witness.text.clone())], None)?;
+        let when_left = self.call_expr(&call, vec![Expr::Float(0.0)], None)?;
+        let expr = Expr::IfElse {
+            condition: Box::new(Expr::Eq(
+                Box::new(Expr::Float(0.0)),
+                Box::new(Expr::Null),
+            )),
+            then_expr: Box::new(when_nil),
+            else_expr: Box::new(Expr::IfElse {
+                condition: Box::new(Expr::Eq(
+                    Box::new(Expr::Float(0.0)),
                     Box::new(Expr::Bool(false)),
                 )),
                 then_expr: Box::new(when_false),

@@ -10,7 +10,9 @@
 //! through the zero-and-string seal. `return false or "yes"` moved to the
 //! false-or-string module as a halt. `return true or "yes"` moved to the
 //! true-or-string module as a halt at `Bool(true)`; this file pins
-//! `return true or "no"` in its place, still refused. `return true and "yes"`
+//! `return true or "no"` in its place, still refused. `return 0 or "yes"`
+//! moved to the zero-or-string module as a halt at `Float(0.0)`; this file
+//! pins `return 0 or "no"` in its place, still refused. `return true and "yes"`
 //! moved to the true-and-string module as a halt; this file pins
 //! `return true and "no"` in its place, still refused.
 //!
@@ -19,7 +21,7 @@
 //! - `return true and "no"`
 //! - `return nil or "no"`
 //! - `return nil or 1`
-//! - `return 0 or "yes"`
+//! - `return 0 or "no"`
 //! - `return 1 + 1`
 
 use std::path::{Path, PathBuf};
@@ -255,9 +257,9 @@ fn nil_or_one_keeps_the_non_call_refusal() {
 }
 
 #[test]
-fn zero_or_yes_keeps_the_non_call_refusal() {
-    let source = "return 0 or \"yes\"\n";
-    refuse_expr(source, "0 or \"yes\"");
+fn zero_or_no_keeps_the_non_call_refusal() {
+    let source = "return 0 or \"no\"\n";
+    refuse_expr(source, "0 or \"no\"");
 }
 
 #[test]

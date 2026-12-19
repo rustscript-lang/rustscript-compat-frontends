@@ -10,7 +10,8 @@
 //! order. False, nil, `or`, and integer zero are different chunks.
 //! `return false or "yes"` is the false-or-string seal, `return nil or "yes"`
 //! is the nil-or-string seal, `return true or "yes"` is the true-or-string
-//! seal, `return 0 and "yes"` is the zero-and-string seal, and
+//! seal, `return 0 or "yes"` is the zero-or-string seal,
+//! `return 0 and "yes"` is the zero-and-string seal, and
 //! `return false and "yes"` is the false-and-string seal.
 //! Five near misses stay with the ordinary planner, and none is adapted:
 //! `return false and "no"`, `return true or "no"`, `return true and "no"`,
