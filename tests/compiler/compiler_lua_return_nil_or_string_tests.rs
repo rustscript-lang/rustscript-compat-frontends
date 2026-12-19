@@ -9,11 +9,13 @@
 //! scalar returns. `return 0 and "yes"` still stops at `String("yes")`
 //! through the zero-and-string seal. `return false or "yes"` moved to the
 //! false-or-string module as a halt; this file pins `return true or "yes"`
+//! in its place, still refused. `return true and "yes"` moved to the
+//! true-and-string module as a halt; this file pins `return true and "no"`
 //! in its place, still refused.
 //!
 //! Six refusal categories, none adapted. No sibling owns them:
 //! - `return true or "yes"`
-//! - `return true and "yes"`
+//! - `return true and "no"`
 //! - `return nil or "no"`
 //! - `return nil or 1`
 //! - `return 0 or "yes"`
@@ -234,9 +236,9 @@ fn true_or_yes_keeps_the_non_call_refusal() {
 }
 
 #[test]
-fn true_and_yes_keeps_the_non_call_refusal() {
-    let source = "return true and \"yes\"\n";
-    refuse_expr(source, "true and \"yes\"");
+fn true_and_no_keeps_the_non_call_refusal() {
+    let source = "return true and \"no\"\n";
+    refuse_expr(source, "true and \"no\"");
 }
 
 #[test]

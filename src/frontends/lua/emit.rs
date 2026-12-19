@@ -285,6 +285,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ReturnZeroAndString(plan)) => emitter.emit_return_zero_and_string(plan),
         Some(CallablePlan::ReturnNilOrString(plan)) => emitter.emit_return_nil_or_string(plan),
         Some(CallablePlan::ReturnFalseOrString(plan)) => emitter.emit_return_false_or_string(plan),
+        Some(CallablePlan::ReturnTrueAndString(plan)) => emitter.emit_return_true_and_string(plan),
         Some(CallablePlan::ReturnListIndex(plan)) => emitter.emit_return_list_index(plan),
         Some(CallablePlan::ReturnAliasWrite(plan)) => emitter.emit_return_alias_write(plan),
         Some(CallablePlan::ObjectKeyAlias(plan)) => emitter.emit_object_key_alias(plan),
@@ -7162,6 +7163,43 @@ impl<'a> Emitter<'a> {
                 )),
                 then_expr: Box::new(when_false),
                 else_expr: Box::new(when_left),
+            }),
+        };
+        self.emit_scalar(line, expr)
+    }
+
+    /// Compare the left true with nil, then with false. Neither match selects
+    /// the string; a match returns the left. Each arm is `return_scalar`.
+    /// Nested equality is not Core's boolean `and`, and the `and` is not folded
+    /// to the string. The left is true, not zero, false, or nil.
+    fn emit_return_true_and_string(
+        mut self,
+        witness: &super::plan::return_true_and_string::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let call = self
+            .plan
+            .call(0)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "true and string is missing the scalar return call",
+            ))?;
+        let when_nil = self.call_expr(&call, vec![Expr::Bool(true)], None)?;
+        let when_false = self.call_expr(&call, vec![Expr::Bool(true)], None)?;
+        let when_string = self.call_expr(&call, vec![Expr::String(witness.text.clone())], None)?;
+        let expr = Expr::IfElse {
+            condition: Box::new(Expr::Eq(
+                Box::new(Expr::Bool(true)),
+                Box::new(Expr::Null),
+            )),
+            then_expr: Box::new(when_nil),
+            else_expr: Box::new(Expr::IfElse {
+                condition: Box::new(Expr::Eq(
+                    Box::new(Expr::Bool(true)),
+                    Box::new(Expr::Bool(false)),
+                )),
+                then_expr: Box::new(when_false),
+                else_expr: Box::new(when_string),
             }),
         };
         self.emit_scalar(line, expr)
