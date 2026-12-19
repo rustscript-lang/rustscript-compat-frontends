@@ -206,13 +206,34 @@ fn current_frame(host: &mut vm::HostContext<'_>) -> Result<Option<heap::RootFram
     heap::with_heap(host, |heap| Ok(heap.current_frame())).map_err(heap_fault)
 }
 
+fn names_current(
+    host: &mut vm::HostContext<'_>,
+    frame: heap::RootFrameId,
+) -> Result<bool, VmError> {
+    heap::with_heap(host, |heap| match heap.current_frame() {
+        None => Ok(false),
+        Some(current) => heap.root_frames_match(current, frame),
+    })
+    .map_err(heap_fault)
+}
+
+fn names_same(
+    host: &mut vm::HostContext<'_>,
+    left: heap::RootFrameId,
+    right: heap::RootFrameId,
+) -> Result<bool, VmError> {
+    heap::with_heap(host, |heap| heap.root_frames_match(left, right)).map_err(heap_fault)
+}
+
 fn classify_table(
     host: &mut vm::HostContext<'_>,
     value: &Value,
 ) -> Result<heap::TableRef, VmError> {
     match heap::with_heap(host, |heap| Ok(heap.guest_class(value))).map_err(heap_fault)? {
         heap::GuestClass::Table(table) => Ok(table),
-        other => Err(host_fault(format!("value is not an issued table: {other:?}"))),
+        other => Err(host_fault(format!(
+            "value is not an issued table: {other:?}"
+        ))),
     }
 }
 
@@ -269,7 +290,8 @@ impl TransferHost {
         let width = u32_arg(width, "root frame width")?;
         let mut host = vm.host_context();
         let parent = current_frame(&mut host)?;
-        let frame = heap::with_heap(&mut host, |heap| heap.enter_roots(width)).map_err(heap_fault)?;
+        let frame =
+            heap::with_heap(&mut host, |heap| heap.enter_roots(width)).map_err(heap_fault)?;
         let mut state = self.witness.lock().expect("root transfer witness");
         state.enters.push(EnterRecord {
             child: frame.parts(),
@@ -281,11 +303,14 @@ impl TransferHost {
 
     fn handoff(&self, vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         let [completion, frame_value] = args else {
-            return Err(host_fault("root handoff expects completion and caller frame"));
+            return Err(host_fault(
+                "root handoff expects completion and caller frame",
+            ));
         };
         let own = decode_frame_token(frame_value)?;
         let mut host = vm.host_context();
-        let child = current_frame(&mut host)?.ok_or_else(|| host_fault("handoff has no child root frame"))?;
+        let child = current_frame(&mut host)?
+            .ok_or_else(|| host_fault("handoff has no child root frame"))?;
         let parent = {
             let state = self.witness.lock().expect("root transfer witness");
             state
@@ -301,11 +326,14 @@ impl TransferHost {
             ));
         }
         if rooted_table(&mut host, own, 0)?.is_some() {
-            return Err(host_fault("the reserved parent handoff root slot is not empty"));
+            return Err(host_fault(
+                "the reserved parent handoff root slot is not empty",
+            ));
         }
         let table = one_handoff_table(&mut host, completion)?;
         if let Some(table) = table {
-            heap::with_heap(&mut host, |heap| heap.write_root(own, 0, table)).map_err(heap_fault)?;
+            heap::with_heap(&mut host, |heap| heap.write_root(own, 0, table))
+                .map_err(heap_fault)?;
             self.witness
                 .lock()
                 .expect("root transfer witness")
@@ -314,12 +342,18 @@ impl TransferHost {
         }
         heap::with_heap(&mut host, |heap| heap.leave_roots(child)).map_err(heap_fault)?;
         let top = current_frame(&mut host)?;
-        if top != Some(own) {
+        let retired_onto_caller = match top {
+            None => false,
+            Some(top) => names_same(&mut host, top, own)?,
+        };
+        if !retired_onto_caller {
             return Err(host_fault("callee frame was not retired onto the caller"));
         }
         let mut state = self.witness.lock().expect("root transfer witness");
         if state.stack.last().copied() != Some(child) {
-            return Err(host_fault("handoff retired a frame that was not the top frame"));
+            return Err(host_fault(
+                "handoff retired a frame that was not the top frame",
+            ));
         }
         state.stack.pop();
         Ok(CallOutcome::Return(CallReturn::one(completion.clone())))
@@ -335,8 +369,10 @@ impl TransferHost {
         let temp = u32_arg(temp, "temp root slot")?;
         let formal = u32_arg(formal, "formal root slot")?;
         let mut host = vm.host_context();
-        if current_frame(&mut host)? != Some(own) {
-            return Err(host_fault("the formal receiver is not the current parent frame"));
+        if !names_current(&mut host, own)? {
+            return Err(host_fault(
+                "the formal receiver is not the current parent frame",
+            ));
         }
         if matches!(value, Value::Array(_)) {
             let table = classify_table(&mut host, value)?;
@@ -361,12 +397,14 @@ impl TransferHost {
 
     fn discard(&self, vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         let [_sequence, frame_value, temp] = args else {
-            return Err(host_fault("root discard expects sequence, frame and temp slot"));
+            return Err(host_fault(
+                "root discard expects sequence, frame and temp slot",
+            ));
         };
         let own = decode_frame_token(frame_value)?;
         let temp = u32_arg(temp, "temp root slot")?;
         let mut host = vm.host_context();
-        if current_frame(&mut host)? != Some(own) {
+        if !names_current(&mut host, own)? {
             return Err(host_fault("the discard receiver is not the current frame"));
         }
         heap::with_heap(&mut host, |heap| heap.clear_root(own, temp)).map_err(heap_fault)?;
@@ -375,11 +413,13 @@ impl TransferHost {
 
     fn finish(&self, vm: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
         let [completion, frame_value, _formal] = args else {
-            return Err(host_fault("root finish expects completion, frame and formal slot"));
+            return Err(host_fault(
+                "root finish expects completion, frame and formal slot",
+            ));
         };
         let own = decode_frame_token(frame_value)?;
         let mut host = vm.host_context();
-        if current_frame(&mut host)? != Some(own) {
+        if !names_current(&mut host, own)? {
             return Err(host_fault("the finishing frame is not the current frame"));
         }
         let parent = {
@@ -408,8 +448,15 @@ impl TransferHost {
             return Err(host_fault("finish did not retire onto the recorded parent"));
         }
         let mut state = self.witness.lock().expect("root transfer witness");
-        if state.stack.last().copied() != Some(own) {
-            return Err(host_fault("finish retired a frame that was not the top frame"));
+        let stacked = state.stack.last().copied();
+        let same_top = match stacked {
+            None => false,
+            Some(stacked) => names_same(&mut host, stacked, own)?,
+        };
+        if !same_top {
+            return Err(host_fault(
+                "finish retired a frame that was not the top frame",
+            ));
         }
         state.stack.pop();
         Ok(CallOutcome::Return(CallReturn::one(completion.clone())))
@@ -436,7 +483,8 @@ impl TransferHost {
         let after = heap::with_heap(&mut host, |heap| Ok(heap.stats())).map_err(heap_fault)?;
         let mut alive_after = Vec::with_capacity(tables.len());
         for table in &tables {
-            let alive = heap::with_heap(&mut host, |heap| Ok(heap.alive(*table))).map_err(heap_fault)?;
+            let alive =
+                heap::with_heap(&mut host, |heap| Ok(heap.alive(*table))).map_err(heap_fault)?;
             alive_after.push(alive);
         }
         self.witness.lock().expect("root transfer witness").collect = Some(CollectSnapshot {
@@ -473,7 +521,9 @@ impl TransferHost {
             alive,
             rooted,
         });
-        Ok(CallOutcome::Return(CallReturn::one(Value::Bool(alive && rooted))))
+        Ok(CallOutcome::Return(CallReturn::one(Value::Bool(
+            alive && rooted,
+        ))))
     }
 
     fn new_table(&self, vm: &mut Vm) -> vm::VmResult<CallOutcome> {
@@ -635,7 +685,10 @@ fn assert_caller_collect(name: &str, run: &Run) {
         .as_ref()
         .unwrap_or_else(|| panic!("{name}: note did not run"));
     assert!(note.alive, "{name}: the handed-off table was not readable");
-    assert!(note.rooted, "{name}: the handed-off table was not in the caller root");
+    assert!(
+        note.rooted,
+        "{name}: the handed-off table was not in the caller root"
+    );
     assert_eq!(run.values, vec![Value::Bool(true)], "{name}: note result");
     assert_eq!(run.final_stats.collections, snap.collections_after);
     assert_eq!(run.final_stats.live_nodes, snap.live_after);
@@ -652,7 +705,9 @@ fn root_normal_return_publishes_to_the_caller_and_collects_the_callee_table() {
     assert_caller_collect("normal return", &run);
     assert_eq!(run.witness.tables.len(), 2);
     assert!(
-        run.witness.published.contains(&run.witness.note.as_ref().unwrap().table),
+        run.witness
+            .published
+            .contains(&run.witness.note.as_ref().unwrap().table),
         "the readable table must be the one the handoff published"
     );
 }

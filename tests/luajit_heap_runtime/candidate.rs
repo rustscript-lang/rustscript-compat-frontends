@@ -1083,11 +1083,14 @@ fn leave_pending(call: &mut OwnedHostCall<'_>) -> Result<Value, VmError> {
         _ => return Err(host_fault("invalid pending release")),
     };
     let frame = decode_frame(call, &frame_token)?;
-    let current = heap::with_heap(&mut call.vm().host_context(), |heap| {
-        Ok(heap.current_frame())
+    let on_frame = heap::with_heap(&mut call.vm().host_context(), |heap| {
+        match heap.current_frame() {
+            None => Ok(false),
+            Some(current) => heap.root_frames_match(current, frame),
+        }
     })
     .map_err(heap_error)?;
-    if current != Some(frame) {
+    if !on_frame {
         return Err(host_fault("pending release is not the current frame"));
     }
     heap::with_heap(&mut call.vm().host_context(), |heap| {
@@ -1457,7 +1460,12 @@ fn retire_callee(call: &mut OwnedHostCall<'_>) -> Result<Value, VmError> {
             heap.current_frame().ok_or(heap::HeapError::StaleFrame)
         })
         .map_err(heap_error)?;
-        if caller == Some(callee) {
+        let same_caller = heap::with_heap(&mut call.vm().host_context(), |heap| match caller {
+            None => Ok(false),
+            Some(caller) => heap.root_frames_match(caller, callee),
+        })
+        .map_err(heap_error)?;
+        if same_caller {
             return Err(host_fault("would retire the caller result frame"));
         }
         retired = Some(callee.parts());
@@ -1474,8 +1482,15 @@ fn retire_callee(call: &mut OwnedHostCall<'_>) -> Result<Value, VmError> {
         left = true;
     }
     let (top_is_caller, frame_after) = heap::with_heap(&mut call.vm().host_context(), |heap| {
+        let top_is_caller = match caller {
+            None => Ok(false),
+            Some(caller) => match heap.current_frame() {
+                None => Ok(false),
+                Some(current) => heap.root_frames_match(current, caller),
+            },
+        }?;
         Ok((
-            caller.is_some() && heap.current_frame() == caller,
+            top_is_caller,
             heap.current_frame().map(|frame| frame.parts()),
         ))
     })

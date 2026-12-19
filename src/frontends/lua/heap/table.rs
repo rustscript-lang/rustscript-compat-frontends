@@ -507,6 +507,10 @@ pub(super) struct FrameRetirement {
 pub struct RootFrameId {
     index: u32,
     generation: u32,
+    /// Heap that issued this value. Zero is the IR reconstruction from
+    /// [`Self::parts`] and is resolved only against the heap that uses it.
+    /// A non-zero domain is not a guest integer and is not part of `parts`.
+    domain: u64,
 }
 
 impl RootFrameId {
@@ -516,8 +520,16 @@ impl RootFrameId {
     }
 
     /// Rebuilds a frame id from those IR parts. A stale pair fails at use.
+    ///
+    /// The pair names a frame on the heap that receives it. It is not a
+    /// capability copied from another heap: an issued id carries that heap's
+    /// domain and is refused elsewhere even when the index and generation match.
     pub fn from_parts(index: u32, generation: u32) -> Self {
-        Self { index, generation }
+        Self {
+            index,
+            generation,
+            domain: 0,
+        }
     }
 }
 
@@ -3346,8 +3358,7 @@ impl LuaHeap {
         receiver: TableRef,
     ) -> Result<Arc<CallableValue>, HeapError> {
         self.require_live(receiver)?;
-        let CurrentRawCall::Closure(call) = self.current_metatable_raw_call(receiver.slot())
-        else {
+        let CurrentRawCall::Closure(call) = self.current_metatable_raw_call(receiver.slot()) else {
             return Err(HeapError::WrongKind);
         };
         self.closure_callable(call).map_err(|error| match error {
@@ -5141,6 +5152,13 @@ impl LuaHeap {
         Ok(Value::Array(Arc::clone(carrier)))
     }
 
+    /// Test seam for a generation the production counter cannot reach in a
+    /// unit. Entry still goes through `check_root_frame`.
+    #[cfg(test)]
+    pub(super) fn plant_next_frame_generation(&mut self, generation: u32) {
+        self.next_frame_generation = generation;
+    }
+
     /// Opens a root frame of `width` slots. Failure does not grow root storage.
     pub fn enter_roots(&mut self, width: u32) -> Result<RootFrameId, HeapError> {
         let frame = self.check_root_frame(width)?;
@@ -5151,8 +5169,15 @@ impl LuaHeap {
     }
 
     fn check_root_frame(&self, width: u32) -> Result<Frame, HeapError> {
-        if width == 0 || self.next_frame_generation == 0 {
+        if width == 0 {
             return Err(HeapError::StaleFrame);
+        }
+        let generation = self.next_frame_generation;
+        // `saturating_add` would reissue `u32::MAX` at the same index. Refuse
+        // before any root, frame, meter, or cursor write. A zero successor is
+        // the same exhausted sentinel.
+        if generation == 0 || generation.checked_add(1).is_none() {
+            return Err(HeapError::GenerationExhausted);
         }
         let start = u32::try_from(self.roots.len()).map_err(|_| HeapError::RootCapacity)?;
         let end = start.checked_add(width).ok_or(HeapError::RootCapacity)?;
@@ -5183,10 +5208,12 @@ impl LuaHeap {
         for (slot, &table) in self.roots[start as usize..].iter_mut().zip(tables) {
             *slot = Some(Rooted::Table(table));
         }
-        self.next_frame_generation = generation.saturating_add(1);
+        self.next_frame_generation = generation
+            .checked_add(1)
+            .expect("check_root_frame reserved a successor");
         self.frames.push(frame);
         self.note_root_peak();
-        RootFrameId { index, generation }
+        self.issued_frame(index, generation)
     }
 
     /// Read-only preflight. A condemned identity outranks frame capacity,
@@ -5226,10 +5253,9 @@ impl LuaHeap {
 
     /// The open top frame, if any.
     pub fn current_frame(&self) -> Option<RootFrameId> {
-        self.frames.last().map(|frame| RootFrameId {
-            index: frame.index,
-            generation: frame.generation,
-        })
+        self.frames
+            .last()
+            .map(|frame| self.issued_frame(frame.index, frame.generation))
     }
 
     /// Stores `handle` in an open frame. A closure uses [`Self::write_closure_root`].
@@ -5241,6 +5267,7 @@ impl LuaHeap {
         slot: u32,
         handle: TableRef,
     ) -> Result<(), HeapError> {
+        self.check_domain(frame)?;
         self.require_live(handle)?;
         self.store_root(frame, slot, Rooted::Table(handle))
     }
@@ -5254,6 +5281,7 @@ impl LuaHeap {
         slot: u32,
         handle: ClosureRef,
     ) -> Result<(), HeapError> {
+        self.check_domain(frame)?;
         self.require_closure(handle)?;
         self.store_root(frame, slot, Rooted::Closure(handle))
     }
@@ -5269,6 +5297,7 @@ impl LuaHeap {
         slot: u32,
         handle: UpvalueRef,
     ) -> Result<(), HeapError> {
+        self.check_domain(frame)?;
         self.require_upvalue(handle)?;
         self.store_root(frame, slot, Rooted::Upvalue(handle))
     }
@@ -5285,6 +5314,7 @@ impl LuaHeap {
         slot: u32,
         handle: UserdataRef,
     ) -> Result<(), HeapError> {
+        self.check_domain(frame)?;
         self.require_userdata(handle)?;
         self.store_root(frame, slot, Rooted::Userdata(handle))
     }
@@ -5323,6 +5353,7 @@ impl LuaHeap {
         caller: RootFrameId,
         slot: u32,
     ) -> Result<usize, HeapError> {
+        self.check_domain(caller)?;
         let tail = self.sweep_tail.as_ref().ok_or(HeapError::SweepDenied)?;
         if tail.phase() != sweep::TailPhase::Release {
             return Err(HeapError::SweepPending);
@@ -5888,6 +5919,7 @@ impl LuaHeap {
 
     /// Drops the top frame. A frame that is not top is refused.
     pub fn leave_roots(&mut self, frame: RootFrameId) -> Result<(), HeapError> {
+        self.check_domain(frame)?;
         let top = self.frames.last().ok_or(HeapError::NoRootFrame)?;
         if top.index != frame.index || top.generation != frame.generation {
             return Err(HeapError::StaleFrame);
@@ -5902,10 +5934,12 @@ impl LuaHeap {
 
     /// Drops the top frame while a published tail is saved.
     ///
-    /// The frame is checked before the tail. No frame is [`HeapError::NoRootFrame`].
-    /// A frame that is not top, or an old generation, is [`HeapError::StaleFrame`].
-    /// A valid top frame with no tail is [`HeapError::SweepDenied`]. Refusal
-    /// does not change the cursor, counts, root vector, or frame stack.
+    /// A nonzero foreign domain is [`HeapError::WrongDomain`] before the empty
+    /// heap, the top-frame check, and the tail. No frame is
+    /// [`HeapError::NoRootFrame`]. A frame that is not top, or an old
+    /// generation, is [`HeapError::StaleFrame`]. A valid top frame with no tail
+    /// is [`HeapError::SweepDenied`]. Refusal does not change the cursor,
+    /// counts, root vector, or frame stack.
     ///
     /// On success the tail adjusts its own prefix, then this truncates the root
     /// vector to the frame start and pops the frame. It does not resume the sweep.
@@ -5913,6 +5947,7 @@ impl LuaHeap {
         &mut self,
         frame: RootFrameId,
     ) -> Result<FrameRetirement, HeapError> {
+        self.check_domain(frame)?;
         let (start, width) = {
             let top = self.frames.last().ok_or(HeapError::NoRootFrame)?;
             if top.index != frame.index || top.generation != frame.generation {
@@ -8055,7 +8090,42 @@ impl LuaHeap {
         }
     }
 
+    fn issued_frame(&self, index: u32, generation: u32) -> RootFrameId {
+        RootFrameId {
+            index,
+            generation,
+            domain: self.domain,
+        }
+    }
+
+    /// A nonzero domain from another heap is refused before any frame scan.
+    /// Domain zero is the IR name from [`RootFrameId::from_parts`].
+    fn check_domain(&self, id: RootFrameId) -> Result<(), HeapError> {
+        if id.domain != 0 && id.domain != self.domain {
+            return Err(HeapError::WrongDomain);
+        }
+        Ok(())
+    }
+
+    /// Compares two frame names on this heap.
+    ///
+    /// A nonzero domain from another heap is [`HeapError::WrongDomain`] before
+    /// the names are compared. Domain zero is the IR name from
+    /// [`RootFrameId::from_parts`] and is resolved only as a name on this heap.
+    /// A match is an observation. It does not prove the frame is open, top, or
+    /// writable, and it does not authorize a later write or retirement.
+    pub fn root_frames_match(
+        &self,
+        left: RootFrameId,
+        right: RootFrameId,
+    ) -> Result<bool, HeapError> {
+        self.check_domain(left)?;
+        self.check_domain(right)?;
+        Ok(left.index == right.index && left.generation == right.generation)
+    }
+
     fn frame(&self, id: RootFrameId) -> Result<&Frame, HeapError> {
+        self.check_domain(id)?;
         self.frames
             .iter()
             .find(|frame| frame.index == id.index && frame.generation == id.generation)
@@ -9077,6 +9147,9 @@ mod published_sweep;
 #[cfg(test)]
 #[path = "../../../../tests/luajit_heap_runtime/resume_cycle.rs"]
 mod resume_cycle;
+#[cfg(test)]
+#[path = "../../../../tests/luajit_heap_runtime/root_frame_identity.rs"]
+mod root_frame_identity;
 #[cfg(test)]
 #[path = "../../../../tests/luajit_heap_runtime/safepoint_roots.rs"]
 mod safepoint_roots;

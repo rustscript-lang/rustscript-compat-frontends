@@ -548,6 +548,25 @@ fn current_frame(host: &mut vm::HostContext<'_>) -> Result<Option<heap::RootFram
     heap::with_heap(host, |heap| Ok(heap.current_frame())).map_err(heap_fault)
 }
 
+fn names_current(
+    host: &mut vm::HostContext<'_>,
+    frame: heap::RootFrameId,
+) -> Result<bool, VmError> {
+    heap::with_heap(host, |heap| match heap.current_frame() {
+        None => Ok(false),
+        Some(current) => heap.root_frames_match(current, frame),
+    })
+    .map_err(heap_fault)
+}
+
+fn names_same(
+    host: &mut vm::HostContext<'_>,
+    left: heap::RootFrameId,
+    right: heap::RootFrameId,
+) -> Result<bool, VmError> {
+    heap::with_heap(host, |heap| heap.root_frames_match(left, right)).map_err(heap_fault)
+}
+
 fn rooted_table(
     host: &mut vm::HostContext<'_>,
     frame: heap::RootFrameId,
@@ -821,9 +840,9 @@ impl RootHost {
                     .filter(|value| matches!(value, Value::Array(_)))
                     .collect();
                 if carriers.len() > 1 {
-                    return Err(self.fail(
-                        "a table value in a normal completion has no root in this slice",
-                    ));
+                    return Err(
+                        self.fail("a table value in a normal completion has no root in this slice")
+                    );
                 }
                 if let Some(payload) = carriers.first() {
                     match classify(&mut host, payload)? {
@@ -891,7 +910,10 @@ impl RootHost {
         // frame is still the top frame. Only now retire it.
         heap::with_heap(&mut host, |heap| heap.leave_roots(child_frame)).map_err(heap_fault)?;
         let top_after = current_frame(&mut host)?;
-        let top_after_parent = top_after == Some(own);
+        let top_after_parent = match top_after {
+            None => false,
+            Some(top_after) => names_same(&mut host, top_after, own)?,
+        };
 
         let window = if index < 2 {
             Some(collect_window(&mut host, &observed)?)
@@ -937,7 +959,11 @@ impl RootHost {
         let formal = u32_arg(formal, "formal root slot")?;
         let mut host = vm.host_context();
         let current = current_frame(&mut host)?;
-        if current != Some(own) {
+        let on_frame = match current {
+            None => false,
+            Some(current) => names_same(&mut host, current, own)?,
+        };
+        if !on_frame {
             return Err(self.fail("the formal receiver is not the current parent frame"));
         }
         let temp_before = rooted_table(&mut host, own, temp)?;
@@ -975,7 +1001,7 @@ impl RootHost {
                                 carrier_value: Some(value.clone()),
                                 temp_after,
                                 formal_after,
-                                frame_retained: current == Some(own),
+                                frame_retained: on_frame,
                                 reason: reason.to_string(),
                             });
                         return Err(self.fail(reason));
@@ -1039,8 +1065,7 @@ impl RootHost {
         let temp = u32_arg(temp, "temp root slot")?;
         let formal_slot = 1u32;
         let mut host = vm.host_context();
-        let current = current_frame(&mut host)?;
-        if current != Some(own) {
+        if !names_current(&mut host, own)? {
             return Err(self.fail("the discard receiver is not the current parent frame"));
         }
         let temp_before = rooted_table(&mut host, own, temp)?;
@@ -1125,8 +1150,7 @@ impl RootHost {
                 .collect::<Vec<_>>()
         };
         let mut host = vm.host_context();
-        let current = current_frame(&mut host)?;
-        if current != Some(own) {
+        if !names_current(&mut host, own)? {
             return Err(self.fail("the finishing chunk is not the current frame"));
         }
         let parented = {
@@ -1174,6 +1198,10 @@ impl RootHost {
                     };
                     let temp_before = rooted_table(&mut host, own, 0)?;
                     let top = current_frame(&mut host)?;
+                    let frame_retained = match top {
+                        None => false,
+                        Some(top) => names_same(&mut host, top, own)?,
+                    };
                     let reason = "the chunk finish refuses a table in a normal completion: a normal chunk exit has no root slot and must not return a carrier";
                     self.witness.lock().expect("root witness").finish = Some(FinishRecord {
                         frame: own.parts(),
@@ -1195,7 +1223,7 @@ impl RootHost {
                             table,
                             carrier: carrier_ptr(item),
                             carrier_value: Some(item.clone()),
-                            frame_retained: top == Some(own),
+                            frame_retained,
                             reason: reason.to_string(),
                         }),
                     });
@@ -1608,11 +1636,17 @@ fn resolve_refusal_boundary(vm: &mut Vm, witness: &RootWitness) -> Option<Refusa
     let child = witness.tables.iter().map(|table| table.table).nth(1);
     let mut host = vm.host_context();
     let top = current_frame(&mut host).ok()?;
+    let frame_retained = match top {
+        None => Some(false),
+        Some(top) => heap::with_heap(&mut host, |heap| heap.root_frames_match(top, frame))
+            .map_err(heap_fault)
+            .ok(),
+    }?;
     let mut boundary = RefusalBoundary {
         site: refused.site,
         frame: refused.frame,
         top_after_run: top.map(heap::RootFrameId::parts),
-        frame_retained: top == Some(frame),
+        frame_retained,
         temp_after_run: rooted_table(&mut host, frame, refused.temp_slot).ok()?,
         formal_after_run: rooted_table(&mut host, frame, refused.formal_slot).ok()?,
         carrier_is_table_before_release: false,
