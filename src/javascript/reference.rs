@@ -645,6 +645,13 @@ pub(super) fn lower_script_statements(
     lower.active_scope = scope;
     validate_statements(lower, statements, false)?;
     instantiate(lower, scope, out)?;
+    if lower.globals.global_this {
+        let span = statements
+            .first()
+            .map(|statement| statement.span())
+            .unwrap_or(swc_common::DUMMY_SP);
+        emit_global_this_object(lower, span, out)?;
+    }
     // The scan borrows `lower` only for binding-resolved `new` classification;
     // end that borrow before the enhanced-flow check mutates the iteration
     // state.
@@ -949,6 +956,322 @@ fn is_inventory_for_in_single_a(statement: &ast::Stmt) -> bool {
         return false;
     };
     body.stmts.is_empty()
+}
+
+/// Pinned Micro for-in order. Names this frontend does not install are skipped;
+/// see `frontend_installs_global`.
+const PINNED_GLOBAL_KEYS: &[&str] = &[
+    "Object",
+    "Function",
+    "Number",
+    "Boolean",
+    "String",
+    "Array",
+    "Math",
+    "Date",
+    "JSON",
+    "RegExp",
+    "Error",
+    "EvalError",
+    "RangeError",
+    "ReferenceError",
+    "SyntaxError",
+    "TypeError",
+    "URIError",
+    "InternalError",
+    "ArrayBuffer",
+    "Uint8ClampedArray",
+    "Int8Array",
+    "Uint8Array",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float32Array",
+    "Float64Array",
+    "parseInt",
+    "parseFloat",
+    "eval",
+    "isNaN",
+    "isFinite",
+    "Infinity",
+    "NaN",
+    "undefined",
+    "globalThis",
+    "console",
+    "performance",
+    "print",
+    "gc",
+    "load",
+    "setTimeout",
+    "clearTimeout",
+];
+
+/// Installed as bare functions, but absent from the pinned 44-key prefix, so
+/// for-in does not insert them. Property reads still return the bare value.
+const URI_GLOBALS_ABSENT_FROM_PIN: &[&str] = &[
+    "encodeURI",
+    "encodeURIComponent",
+    "decodeURI",
+    "decodeURIComponent",
+];
+
+fn frontend_installs_global(name: &str) -> bool {
+    matches!(
+        name,
+        "Object"
+            | "Number"
+            | "Boolean"
+            | "String"
+            | "Array"
+            | "Math"
+            | "JSON"
+            | "EvalError"
+            | "RangeError"
+            | "ReferenceError"
+            | "SyntaxError"
+            | "TypeError"
+            | "URIError"
+            | "InternalError"
+            | "ArrayBuffer"
+            | "Uint8ClampedArray"
+            | "Int8Array"
+            | "Uint8Array"
+            | "Int16Array"
+            | "Uint16Array"
+            | "Int32Array"
+            | "Uint32Array"
+            | "Float32Array"
+            | "Float64Array"
+            | "parseInt"
+            | "parseFloat"
+            | "isNaN"
+            | "isFinite"
+            | "Infinity"
+            | "NaN"
+            | "undefined"
+            | "globalThis"
+    )
+}
+
+fn intrinsic_global_this_binding(lower: &Lowerer<'_>, id: super::scope::BindingId) -> bool {
+    lower.globals.global_this
+        && lower.graph.binding(id).scope == lower.graph.script
+        && lower.graph.binding(id).name == "globalThis"
+}
+
+fn is_global_object_expr(lower: &Lowerer<'_>, expr: &ast::Expr) -> bool {
+    match unwrap_parens(expr) {
+        ast::Expr::Ident(ident) => {
+            matches!(resolve(lower, ident.sym.as_str()), NameHit::Local(id) if intrinsic_global_this_binding(lower, id))
+        }
+        ast::Expr::This(_) => {
+            lower.globals.global_this && lower.active_scope == lower.graph.script
+        }
+        _ => false,
+    }
+}
+
+fn static_member_key(member: &ast::MemberExpr) -> Option<String> {
+    match &member.prop {
+        ast::MemberProp::Ident(ident) => Some(ident.sym.to_string()),
+        ast::MemberProp::Computed(computed) => match unwrap_parens(&computed.expr) {
+            ast::Expr::Lit(ast::Lit::Str(text)) => text.value.as_atom().map(|atom| atom.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn undefined_lowered() -> Lowered {
+    Lowered {
+        expr: value::undefined(),
+        kind: Kind::Undefined,
+        array_length: None,
+        owned_roots: Vec::new(),
+    }
+}
+
+/// Reads of `globalThis.<name>` and top-level `this.<name>`. Installed names
+/// return the same value as the bare name. A name this frontend does not
+/// install reads `undefined` instead of throwing. There is no general
+/// string-keyed property table: an alias such as `var saved = globalThis;
+/// saved.Object` is an ordinary empty-object read.
+pub(super) fn try_global_property_read(
+    lower: &mut Lowerer<'_>,
+    member: &ast::MemberExpr,
+) -> Result<Option<Lowered>, ParseError> {
+    if !lower.globals.global_this || !is_global_object_expr(lower, &member.obj) {
+        return Ok(None);
+    }
+    let Some(key) = static_member_key(member) else {
+        return Ok(Some(undefined_lowered()));
+    };
+    if matches!(resolve(lower, &key), NameHit::Missing) {
+        return Ok(Some(undefined_lowered()));
+    }
+    let ident = ast::Ident::new(key.into(), member.span, swc_common::SyntaxContext::empty());
+    Ok(Some(lower.expr(&ast::Expr::Ident(ident))?))
+}
+
+/// Writes of a static name that already has a script or writable-global
+/// binding update that binding. Other names are refused: this slice does not
+/// store arbitrary properties.
+pub(super) fn try_global_property_write(
+    lower: &mut Lowerer<'_>,
+    member: &ast::MemberExpr,
+    right: &ast::Expr,
+    span: swc_common::Span,
+    out: &mut Vec<Stmt>,
+) -> Result<Option<u16>, ParseError> {
+    if !lower.globals.global_this || !is_global_object_expr(lower, &member.obj) {
+        return Ok(None);
+    }
+    let Some(key) = static_member_key(member) else {
+        return Err(lower.error(
+            span,
+            "computed globalThis write is outside this slice",
+        ));
+    };
+    match resolve(lower, &key) {
+        NameHit::Local(_) | NameHit::Global(_) => {}
+        _ => {
+            return Err(lower.error(
+                span,
+                &format!("globalThis write of '{key}' has no binding in this slice"),
+            ));
+        }
+    }
+    let lowered = lower.expr(right)?;
+    let (expr, _) = store_local(lower, &key, span, lowered, out)?;
+    let Expr::Var(slot) = expr else {
+        return Err(lower.error(span, "globalThis write did not land in a binding slot"));
+    };
+    Ok(Some(slot))
+}
+
+pub(super) fn try_script_this(
+    lower: &Lowerer<'_>,
+    span: swc_common::Span,
+) -> Result<Option<Lowered>, ParseError> {
+    if !lower.globals.global_this || lower.active_scope != lower.graph.script {
+        return Ok(None);
+    }
+    let NameHit::Local(id) = resolve(lower, "globalThis") else {
+        return Err(lower.error(span, "globalThis binding was demanded but not installed"));
+    };
+    let _ = id;
+    lower_get(
+        lower,
+        &ast::Ident::new(
+            "globalThis".into(),
+            span,
+            swc_common::SyntaxContext::empty(),
+        ),
+    )
+    .map(|mut lowered| {
+        lowered.kind = Kind::Object;
+        Some(lowered)
+    })
+}
+
+fn emit_global_this_object(
+    lower: &mut Lowerer<'_>,
+    span: swc_common::Span,
+    out: &mut Vec<Stmt>,
+) -> Result<(), ParseError> {
+    let literal = ast::Expr::Object(ast::ObjectLit {
+        span,
+        props: Vec::new(),
+    });
+    let lowered = lower.expr(&literal)?;
+    store_local(lower, "globalThis", span, lowered, out)?;
+    Ok(())
+}
+
+fn is_global_this_for_in(lower: &Lowerer<'_>, statement: &ast::Stmt) -> bool {
+    let ast::Stmt::ForIn(loop_) = statement else {
+        return false;
+    };
+    lower.globals.global_this && is_global_object_expr(lower, &loop_.right)
+}
+
+fn for_in_var_name<'a>(lower: &Lowerer<'_>, loop_: &'a ast::ForInStmt) -> Result<&'a str, ParseError> {
+    let ast::ForHead::VarDecl(decl) = &loop_.left else {
+        return Err(lower.error(
+            loop_.span,
+            "globalThis for-in admits only a var header",
+        ));
+    };
+    if decl.decls.len() != 1 {
+        return Err(lower.error(loop_.span, "globalThis for-in admits one var"));
+    }
+    let ast::Pat::Ident(binding) = &decl.decls[0].name else {
+        return Err(lower.error(loop_.span, "globalThis for-in admits an identifier var"));
+    };
+    Ok(binding.id.sym.as_str())
+}
+
+fn validate_global_this_for_in(
+    lower: &Lowerer<'_>,
+    statement: &ast::Stmt,
+    facts: &mut ProfileFacts,
+) -> Result<StmtFlow, ParseError> {
+    let ast::Stmt::ForIn(loop_) = statement else {
+        return Err(lower.error(statement.span(), "globalThis for-in shape"));
+    };
+    let name = for_in_var_name(lower, loop_)?;
+    if let NameHit::Local(id) = resolve(lower, name) {
+        facts.insert(id, ProfileFact::scalar(Kind::String));
+    }
+    validate_stmt(lower, &loop_.body, facts)
+}
+
+fn enumeration_keys(lower: &Lowerer<'_>) -> Vec<String> {
+    let mut keys: Vec<String> = PINNED_GLOBAL_KEYS
+        .iter()
+        .copied()
+        .filter(|name| frontend_installs_global(name))
+        .map(str::to_owned)
+        .collect();
+    let script = lower.graph.script;
+    for id in lower.graph.scope(script).order.clone() {
+        let name = lower.graph.binding(id).name.clone();
+        if keys.iter().any(|key| key == &name) || URI_GLOBALS_ABSENT_FROM_PIN.contains(&name.as_str())
+        {
+            continue;
+        }
+        keys.push(name);
+    }
+    keys
+}
+
+fn lower_global_this_for_in(
+    lower: &mut Lowerer<'_>,
+    statement: &ast::Stmt,
+    out: &mut Vec<Stmt>,
+    in_function: bool,
+) -> Result<(), ParseError> {
+    let ast::Stmt::ForIn(loop_) = statement else {
+        return Err(lower.error(statement.span(), "globalThis for-in shape"));
+    };
+    let name = for_in_var_name(lower, loop_)?.to_owned();
+    let keys = enumeration_keys(lower);
+    for key in keys {
+        let units: Vec<u16> = key.encode_utf16().collect();
+        let mut emitted = Vec::new();
+        let boxed = lower.emit_utf16_node(&units, loop_.span, &mut emitted)?;
+        out.append(&mut emitted);
+        let lowered = Lowered {
+            expr: Expr::Var(boxed),
+            kind: Kind::String,
+            array_length: None,
+            owned_roots: vec![boxed],
+        };
+        store_local(lower, &name, loop_.span, lowered, out)?;
+        lower_one(lower, &loop_.body, out, in_function, false)?;
+    }
+    Ok(())
 }
 
 /// Validate the one admitted for-in inventory shape. The RHS still runs
@@ -2156,6 +2479,9 @@ fn lower_one(
         )),
         ast::Stmt::ForIn(_) if is_inventory_for_in_single_a(statement) => {
             lower_inventory_for_in(lower, statement, out)
+        }
+        ast::Stmt::ForIn(_) if is_global_this_for_in(lower, statement) => {
+            lower_global_this_for_in(lower, statement, out, in_function)
         }
         _ => Err(lower.error(statement.span(), "unsupported JavaScript ES5 P0 statement")),
     }
@@ -4646,7 +4972,7 @@ pub(super) fn script_needs_ordinary_realm(
             note_original(lower, i);
         }
     }
-    if lower.globals.shared {
+    if lower.globals.shared || lower.globals.global_this {
         lower.needs_ordinary_realm.set(true);
     }
     note_function_builtin_uses(lower, statements)?;
@@ -5319,6 +5645,9 @@ fn validate_stmt(
         ast::Stmt::ForIn(_) if is_inventory_for_in_single_a(statement) => {
             validate_inventory_for_in(lower, statement, facts)
         }
+        ast::Stmt::ForIn(_) if is_global_this_for_in(lower, statement) => {
+            validate_global_this_for_in(lower, statement, facts)
+        }
         _ => Err(lower.error(statement.span(), "unsupported JavaScript ES5 P0 statement")),
     }
 }
@@ -5870,10 +6199,15 @@ fn ident_fact(
 ) -> Result<ProfileFact, ParseError> {
     match resolve(lower, ident.sym.as_str()) {
         NameHit::Global(_) => Ok(ProfileFact::scalar(Kind::Dynamic)),
-        NameHit::Local(id) => facts
+        NameHit::Local(id) => {
+            if intrinsic_global_this_binding(lower, id) {
+                return Ok(ProfileFact::scalar(Kind::Object));
+            }
+            facts
             .get(&id)
             .copied()
-            .ok_or_else(|| lower.error(ident.span, "P3 profile binding fact missing")),
+            .ok_or_else(|| lower.error(ident.span, "P3 profile binding fact missing"))
+        }
         NameHit::BuiltinUndefined => Ok(ProfileFact::scalar(Kind::Undefined)),
         NameHit::BuiltinNumeric(i) => {
             lower.needs_ordinary_realm.set(true);
@@ -6624,6 +6958,9 @@ fn validate_expr(
         ast::Expr::Fn(_) => Kind::Function,
         ast::Expr::This(this) => {
             if lower.graph.scope(lower.active_scope).kind != super::scope::ScopeKind::Function {
+                if lower.globals.global_this && lower.active_scope == lower.graph.script {
+                    return Ok(ProfileFact::scalar(Kind::Object));
+                }
                 return Err(lower.error(
                     this.span,
                     "P0 `this` is admitted only inside closed strict source functions",

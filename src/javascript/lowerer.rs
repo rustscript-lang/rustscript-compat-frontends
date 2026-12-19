@@ -1495,6 +1495,9 @@ impl Lowerer<'_> {
     }
 
     fn lower_member_read(&mut self, member: &ast::MemberExpr) -> Result<Lowered, ParseError> {
+        if let Some(lowered) = super::reference::try_global_property_read(self, member)? {
+            return Ok(lowered);
+        }
         // Direct `arguments` observations inside a source activation: the
         // invocation vector supplies `.length` and numeric element reads.
         // No heap, no roots, no ordinary realm, and no aliasing of formals.
@@ -3481,6 +3484,20 @@ impl Lowerer<'_> {
         right: &ast::Expr,
         span: swc_common::Span,
     ) -> Result<Lowered, ParseError> {
+        let mut stmts = Vec::new();
+        if let Some(slot) =
+            super::reference::try_global_property_write(self, member, right, span, &mut stmts)?
+        {
+            return Ok(Lowered {
+                expr: Expr::Block {
+                    stmts,
+                    expr: Box::new(Expr::Var(slot)),
+                },
+                kind: Kind::Dynamic,
+                array_length: None,
+                owned_roots: Vec::new(),
+            });
+        }
         if super::reference::is_arguments_base(member)
             && self.function_args.is_some()
             && super::reference::implicit_arguments(self)
@@ -5755,6 +5772,9 @@ impl Lowerer<'_> {
     }
 
     fn lower_this(&mut self, span: swc_common::Span) -> Result<Lowered, ParseError> {
+        if let Some(lowered) = super::reference::try_script_this(self, span)? {
+            return Ok(lowered);
+        }
         let Some(slot) = self.function_this else {
             return Err(self.error(
                 span,
@@ -9511,6 +9531,11 @@ pub(super) fn lower_member_write_stmt(
     span: swc_common::Span,
     statements: &mut Vec<Stmt>,
 ) -> Result<u16, ParseError> {
+    if let Some(slot) =
+        super::reference::try_global_property_write(lower, member, right, span, statements)?
+    {
+        return Ok(slot);
+    }
     if super::reference::is_arguments_base(member)
         && lower.function_args.is_some()
         && super::reference::implicit_arguments(lower)
