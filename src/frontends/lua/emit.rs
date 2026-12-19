@@ -295,6 +295,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ReturnTwoLtOne(plan)) => emitter.emit_return_two_lt_one(plan),
         Some(CallablePlan::ReturnOneGtTwo(plan)) => emitter.emit_return_one_gt_two(plan),
         Some(CallablePlan::ReturnTwoGtOne(plan)) => emitter.emit_return_two_gt_one(plan),
+        Some(CallablePlan::ReturnOneGeTwo(plan)) => emitter.emit_return_one_ge_two(plan),
         Some(CallablePlan::ReturnListIndex(plan)) => emitter.emit_return_list_index(plan),
         Some(CallablePlan::ReturnAliasWrite(plan)) => emitter.emit_return_alias_write(plan),
         Some(CallablePlan::ObjectKeyAlias(plan)) => emitter.emit_object_key_alias(plan),
@@ -7463,6 +7464,24 @@ impl<'a> Emitter<'a> {
             Box::new(Expr::Float(f64::from_bits(witness.left))),
             Box::new(Expr::Float(f64::from_bits(witness.right))),
         );
+        self.emit_scalar(line, expr)
+    }
+
+    /// Emit `1 >= 2` as `Not(Lt(left, right))` in source order. IR has no
+    /// `Ge`; `compare_expr` records that same mapping and is not changed
+    /// here. Core lowers the inner `Lt` with `Clt` and then emits `Not`.
+    /// The comparison is not folded to `Bool(false)`. This path does not
+    /// allocate comparison temps and does not emit `Or` or `Eq`. The left
+    /// operand is 1 and the right is 2.
+    fn emit_return_one_ge_two(
+        self,
+        witness: &super::plan::return_one_ge_two::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let expr = Expr::Not(Box::new(Expr::Lt(
+            Box::new(Expr::Float(f64::from_bits(witness.left))),
+            Box::new(Expr::Float(f64::from_bits(witness.right))),
+        )));
         self.emit_scalar(line, expr)
     }
 

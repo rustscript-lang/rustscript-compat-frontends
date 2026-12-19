@@ -9,11 +9,13 @@
 //! through the one-less-than-two seal. `return 2 < 1` still stops at
 //! `Bool(false)` through the two-less-than-one seal. `return 2 > 1` still
 //! stops at `Bool(true)` through the two-greater-than-one seal.
+//! `return 1 >= 2` still stops at `Bool(false)` through the
+//! one-greater-or-equal-two seal.
 //!
 //! Four refusal categories, none adapted. No sibling owns them:
 //! - `return 3 > 1` stays `UnsupportedExpression { shape: "non-call return value" }`
 //! - `return 4 > 1` stays that same expression refusal
-//! - `return 1 >= 2` stays that same expression refusal
+//! - `return 1 >= 3` stays that same expression refusal
 //! - `return 1 + 1` stays that same expression refusal
 
 use std::path::{Path, PathBuf};
@@ -247,15 +249,20 @@ fn two_greater_than_one_stays_with_its_seal() {
 }
 
 #[test]
+fn one_greater_or_equal_two_stays_with_its_seal() {
+    assert_source_stack("one-ge-two", "return 1 >= 2\n", "[Bool(false)]");
+}
+
+#[test]
 fn four_greater_than_one_keeps_the_expression_refusal() {
     let source = "return 4 > 1\n";
     refuse_expr(source, "4 > 1");
 }
 
 #[test]
-fn one_greater_or_equal_two_keeps_the_expression_refusal() {
-    let source = "return 1 >= 2\n";
-    refuse_expr(source, "1 >= 2");
+fn one_greater_or_equal_three_keeps_the_expression_refusal() {
+    let source = "return 1 >= 3\n";
+    refuse_expr(source, "1 >= 3");
 }
 
 #[test]
