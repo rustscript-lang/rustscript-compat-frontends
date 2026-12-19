@@ -8599,6 +8599,7 @@ helper_construct: None,
                     lower.function_to_string_used.get(),
                     lower.primitive_constructor_read.get(),
                 ) + super::prelude::intrinsics::gc_bootstrap_nodes(&lower)
+                    + 2 * u64::from(lower.error_stack_used.get())
                     + 2 * u64::from(lower.number_to_fixed_used.get())
                     + 2 * u64::from(lower.number_to_exponential_used.get())
                     + 2 * u64::from(lower.number_to_precision_used.get())

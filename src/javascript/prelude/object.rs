@@ -10368,13 +10368,16 @@ fn append_function_call(
     let mut drops_actuals = or(
         eq(var(target), int(super::intrinsics::DATE_VALUE_OF_CODE)),
         or(
-            eq(var(target), int(super::intrinsics::GC_CODE)),
-            or(
-                error_proto_code(target, e.lower.error_stack_used.get()),
-                eq(var(target), int(super::intrinsics::FUNCTION_TO_STRING_CODE)),
-            ),
+            error_proto_code(target, e.lower.error_stack_used.get()),
+            eq(var(target), int(super::intrinsics::FUNCTION_TO_STRING_CODE)),
         ),
     );
+    if super::super::global_binding::gc_requested(&e.lower.globals) {
+        drops_actuals = or(
+            drops_actuals,
+            eq(var(target), int(super::intrinsics::GC_CODE)),
+        );
+    }
     if e.lower.date_now_used.get() {
         // `Date.now` ignores trailing actuals. The comparison is the literal 371
         // and is absent unless the source mentioned the method.

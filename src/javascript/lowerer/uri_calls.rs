@@ -537,12 +537,14 @@ mod tests {
         // Reserved tail follows the public helper implementations: function.name
         // getter 352, Function.prototype.toString 353, bind 354, String search/match
         // 355/356, Function.prototype.prototype accessors 357/358, global gc 368,
-        // global print 369, Date.now 371, console.log 372, and Date carrier 373.
+        // global print 369, Error.prototype.stack 370, Date.now 371, console.log 372,
+        // Date carrier 373, and performance.now 374.
         // These codes do not overlap static, String, typed-array, error, Math,
         // numeric-global or URI codes.
         use super::super::super::prelude::intrinsics::{
+            CONSOLE_LOG_CODE, DATE_CARRIER_CODE, DATE_NOW_CODE, ERROR_STACK_GET_CODE,
             FUNCTION_BIND_METHOD_CODE, FUNCTION_NAME_GET_CODE, FUNCTION_PROTOTYPE_GET_CODE,
-            CONSOLE_LOG_CODE, FUNCTION_PROTOTYPE_SET_CODE, FUNCTION_TO_STRING_CODE, GC_CODE,
+            FUNCTION_PROTOTYPE_SET_CODE, FUNCTION_TO_STRING_CODE, GC_CODE, PERFORMANCE_NOW_CODE,
             PRINT_CODE, STRING_MATCH_CODE, STRING_SEARCH_CODE,
         };
         for (code, expected, label) in [
@@ -555,16 +557,15 @@ mod tests {
             (FUNCTION_PROTOTYPE_SET_CODE, 358, "Function.prototype.prototype setter"),
             (GC_CODE, 368, "global gc function"),
             (PRINT_CODE, 369, "global print function"),
+            (ERROR_STACK_GET_CODE, 370, "Error.prototype.stack getter"),
+            (DATE_NOW_CODE, 371, "Date.now dispatch code"),
             (CONSOLE_LOG_CODE, 372, "console.log"),
+            (DATE_CARRIER_CODE, 373, "Date carrier code"),
+            (PERFORMANCE_NOW_CODE, 374, "performance.now dispatch code"),
         ] {
             assert_eq!(code, expected, "{label}");
             assert!(occupied.insert(code), "guest code collision {code}");
         }
-        use super::super::super::prelude::intrinsics::{DATE_CARRIER_CODE, DATE_NOW_CODE};
-        assert_eq!(DATE_NOW_CODE, 371, "Date.now dispatch code");
-        assert_eq!(DATE_CARRIER_CODE, 373, "Date carrier code");
-        assert!(occupied.insert(DATE_NOW_CODE), "guest code collision {DATE_NOW_CODE}");
-        assert!(occupied.insert(DATE_CARRIER_CODE), "guest code collision {DATE_CARRIER_CODE}");
         for code in (286..=288).chain(302..=303) {
             assert!(!occupied.contains(&code), "reserved guest code {code}");
         }

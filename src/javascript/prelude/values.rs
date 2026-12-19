@@ -846,22 +846,33 @@ pub(crate) fn append_dispatch(
         )];
     }
     if let Some(print_api) = intrinsic.print_api {
-        tail = vec![branch(
-            or(
+        let print_cond = match (
+            super::super::global_binding::print_requested(&e.lower.globals),
+            super::super::global_binding::console_requested(&e.lower.globals),
+        ) {
+            (true, true) => Some(or(
                 eq(var(code), int(super::intrinsics::PRINT_CODE)),
                 eq(var(code), int(super::intrinsics::CONSOLE_LOG_CODE)),
-            ),
-            vec![assign(
-                out,
-                value::result_ok(
-                    value::completion_return(call(print_api, vec![var(carrier), var(args)])),
-                    source_span,
-                ),
+            )),
+            (true, false) => Some(eq(var(code), int(super::intrinsics::PRINT_CODE))),
+            (false, true) => Some(eq(var(code), int(super::intrinsics::CONSOLE_LOG_CODE))),
+            (false, false) => None,
+        };
+        if let Some(cond) = print_cond {
+            tail = vec![branch(
+                cond,
+                vec![assign(
+                    out,
+                    value::result_ok(
+                        value::completion_return(call(print_api, vec![var(carrier), var(args)])),
+                        source_span,
+                    ),
+                    line,
+                )],
+                tail,
                 line,
-            )],
-            tail,
-            line,
-        )];
+            )];
+        }
     }
     if let Some(host) = date_now_host {
         // Demand-gated `Date.now`. The comparison is the literal 371.

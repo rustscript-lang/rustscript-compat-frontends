@@ -1439,23 +1439,28 @@ pub(crate) fn global_this_request_cells(lower: &Lowerer<'_>) -> u64 {
         + "globalThis".encode_utf16().count() as u64
 }
 
-/// Cells and nodes of the demand-gated `Date` function, its `now` method, the
-/// `now` key, the method's length row, and the optional name row/key. Zero
-/// when the source never mentions `Date.now`.
+/// Cells and nodes of the demand-gated `Date` function, its `now` method, its
+/// `prototype` object, the `now` key, and the optional `Date` name string.
+/// Zero when the source never mentions `Date.now`.
 pub(crate) fn date_now_request_cells(lower: &Lowerer<'_>) -> u64 {
     if !lower.date_now_used.get() {
         return 0;
     }
     let name = lower.function_name_used.get() || lower.function_to_string_used.get();
-    // One-row Date function, one- or two-row `now` function, `now` key, and
-    // the optional `name` key. Measured against the bootstrap allocator the
-    // same way as the JSON manifest (3 + FUNCTION_CELLS + rows).
-    let date = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64;
+    // Three- or four-row Date function (`length`, `now`, `prototype`, optional
+    // `name`), one- or two-row `now` function (`length`, optional `name`),
+    // one-row `Date.prototype` (`constructor`), `now` key, and the optional
+    // `Date` name string (`name`/`length`/`prototype`/`constructor` keys are
+    // reused from earlier permanent roots). Measured against the bootstrap
+    // allocator the same way as the JSON manifest (3 + header + rows).
+    let date_rows = 3 + u64::from(name);
+    let date = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64 * date_rows;
     let now_rows = 1 + u64::from(name);
     let now = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64 * now_rows;
+    let date_proto = 3 + layout::OBJECT_HEADER_CELLS as u64 + layout::ROW_CELLS as u64;
     let now_key = 6 + 3;
-    let name_key = if name { 6 + 4 } else { 0 };
-    date + now + now_key + name_key
+    let date_name = if name { 6 + 4 } else { 0 };
+    date + now + date_proto + now_key + date_name
 }
 
 pub(crate) fn date_now_request_nodes(lower: &Lowerer<'_>) -> u64 {
@@ -1463,7 +1468,7 @@ pub(crate) fn date_now_request_nodes(lower: &Lowerer<'_>) -> u64 {
         return 0;
     }
     let name = lower.function_name_used.get() || lower.function_to_string_used.get();
-    3 + u64::from(name)
+    4 + u64::from(name)
 }
 
 /// Cells of the demand-gated `performance` object, its `now` method, the
@@ -4571,13 +4576,16 @@ pub(crate) fn append(
             )?;
         }
         if e.lower.date_now_used.get() {
-            // Demand-gated `Date` function and its one own `now` method. The
-            // method's dispatch code is the literal 371. A source that never
-            // mentions `Date.now` does not allocate either node.
+            // Demand-gated `Date` function (`length: 7`, `now`, `prototype`,
+            // optional `name: "Date"`), its `now` method (dispatch code 371),
+            // and `Date.prototype`. A source that never mentions `Date.now`
+            // does not allocate any of these nodes.
             let date = e.boxed()?;
             let now_fn = e.boxed()?;
+            let date_proto = e.boxed()?;
             let name_used =
                 e.lower.function_name_used.get() || e.lower.function_to_string_used.get();
+            let date_rows = 3 + i64::from(name_used);
             let now_rows = 1 + i64::from(name_used);
             body.push(assign(
                 date,
@@ -4587,9 +4595,9 @@ pub(crate) fn append(
                         var(carrier),
                         int(4),
                         var(objects[1]),
-                        int(1),
+                        int(date_rows),
                         int(DATE_CARRIER_CODE),
-                        int(0),
+                        int(7),
                         int(0),
                         var(permanent),
                         int(date_now_root(e.lower)),
@@ -4598,6 +4606,15 @@ pub(crate) fn append(
                 ),
                 line,
             ));
+            trusted_data(
+                &mut e,
+                var(date),
+                0,
+                var(length_key),
+                value::number(E::Float(7.0)),
+                (false, false, false),
+                &mut body,
+            )?;
             body.push(assign(
                 now_fn,
                 call(
@@ -4628,12 +4645,11 @@ pub(crate) fn append(
             )?;
             let now_key = string(&mut e, "now", stage, 4, &mut body)?;
             if name_used {
-                let name_key = string(&mut e, "name", stage, 6, &mut body)?;
                 trusted_data(
                     &mut e,
                     var(now_fn),
                     1,
-                    var(name_key),
+                    var(name),
                     var(now_key),
                     (false, false, false),
                     &mut body,
@@ -4642,12 +4658,61 @@ pub(crate) fn append(
             trusted_data(
                 &mut e,
                 var(date),
-                0,
+                1,
                 var(now_key),
                 var(now_fn),
                 (true, false, true),
                 &mut body,
             )?;
+            body.push(assign(
+                date_proto,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(3),
+                        var(objects[0]),
+                        int(1),
+                        int(0),
+                        int(0),
+                        int(0),
+                        var(stage),
+                        int(5),
+                        E::Float(0.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_data(
+                &mut e,
+                var(date_proto),
+                0,
+                var(constructor),
+                var(date),
+                (true, true, true),
+                &mut body,
+            )?;
+            trusted_data(
+                &mut e,
+                var(date),
+                2,
+                var(prototype),
+                var(date_proto),
+                (true, true, true),
+                &mut body,
+            )?;
+            if name_used {
+                let date_name = string(&mut e, "Date", stage, 6, &mut body)?;
+                trusted_data(
+                    &mut e,
+                    var(date),
+                    3,
+                    var(name),
+                    var(date_name),
+                    (false, false, false),
+                    &mut body,
+                )?;
+            }
         }
         if e.lower.math_used.get() {
             super::math::bootstrap(
