@@ -8443,7 +8443,12 @@ pub(super) fn construct_route_in_scope(
     // Date spelling is an ordinary source construction instead.
     let builtin_date = matches!(
         unwrap_parens(&construct.callee),
-        ast::Expr::Ident(ident) if ident.sym == *"Date" && matches!(resolve_at(lower, "Date", scope), NameHit::Missing)
+        ast::Expr::Ident(ident)
+            if ident.sym == *"Date"
+                && matches!(
+                    resolve_at(lower, "Date", scope),
+                    NameHit::Missing | NameHit::BuiltinDate
+                )
     );
     if builtin_date {
         return ConstructRoute::Date;
@@ -8902,7 +8907,12 @@ fn validate_new_date(
     let ast::Expr::Ident(callee) = unwrap_parens(&construct.callee) else {
         return Err(refused());
     };
-    if callee.sym != *"Date" || !matches!(resolve(lower, callee.sym.as_str()), NameHit::Missing) {
+    if callee.sym != *"Date"
+        || !matches!(
+            resolve(lower, callee.sym.as_str()),
+            NameHit::Missing | NameHit::BuiltinDate
+        )
+    {
         return Err(refused());
     }
     let Some(args) = construct.args.as_ref() else {
