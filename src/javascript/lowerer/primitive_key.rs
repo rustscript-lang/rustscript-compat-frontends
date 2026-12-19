@@ -1959,6 +1959,8 @@ mod tests {
             json_used: std::cell::Cell::new(false),
             performance_used: std::cell::Cell::new(false),
             performance_now_host: None,
+            global_this_used: std::cell::Cell::new(false),
+            global_this_aliases: std::collections::HashSet::new(),
             number_namespace_used: std::cell::Cell::new(false),
             number_to_string_used: std::cell::Cell::new(false),
             number_to_fixed_used: std::cell::Cell::new(false),

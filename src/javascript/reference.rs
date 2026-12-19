@@ -52,6 +52,7 @@ pub(super) enum NameHit {
     BuiltinArrayBuffer,
     BuiltinTypedArray(Element),
     BuiltinBoolean,
+    BuiltinGlobalThis,
     Missing,
 }
 
@@ -158,6 +159,10 @@ fn resolve_from(lower: &Lowerer<'_>, name: &str, mut scope: ScopeId) -> NameHit 
         NameHit::BuiltinArrayNamespace
     } else if name == "Boolean" {
         NameHit::BuiltinBoolean
+    } else if name == "globalThis" {
+        lower.needs_ordinary_realm.set(true);
+        lower.global_this_used.set(true);
+        NameHit::BuiltinGlobalThis
     } else if name == "NaN" || name == "Infinity" {
         NameHit::BuiltinNumber(name == "Infinity")
     } else if let Some(i) = super::prelude::math::GLOBALS
@@ -198,6 +203,27 @@ pub(super) fn lower_get(lower: &Lowerer<'_>, ident: &ast::Ident) -> Result<Lower
             owned_roots: Vec::new(),
         }),
         NameHit::Local(id) => {
+            if let Some(entry) = lower.globals.source_entry(id) {
+                let env = lower.global_env.ok_or_else(|| {
+                    lower.error(ident.span, "shared source environment unavailable")
+                })?;
+                let helpers = lower
+                    .global_helpers
+                    .ok_or_else(|| lower.error(ident.span, "shared source helpers unavailable"))?;
+                return Ok(Lowered {
+                    expr: Lowerer::guest_call(
+                        helpers.get,
+                        vec![
+                            Expr::Var(lower.active_carrier(ident.span)?),
+                            Expr::Var(env),
+                            Expr::Int(entry),
+                        ],
+                    ),
+                    kind: Kind::Dynamic,
+                    array_length: None,
+                    owned_roots: Vec::new(),
+                });
+            }
             let slot = *lower.binding_slots.get(&id).ok_or_else(|| {
                 lower.error(ident.span, "P3 binding was collected but not instantiated")
             })?;
@@ -251,7 +277,9 @@ pub(super) fn lower_get(lower: &Lowerer<'_>, ident: &ast::Ident) -> Result<Lower
             let expr = if lower.in_dead_capability() && lower.optional_errors_used.get() & error.bit() == 0 {
                 value::undefined()
             } else {
-                let intrinsic = lower.intrinsics.ok_or_else(|| lower.error(ident.span, "Error constructor requires an ordinary realm"))?;
+                let intrinsic = lower.intrinsics.ok_or_else(|| {
+                    lower.error(ident.span, "Error constructor requires an ordinary realm")
+                })?;
                 debug_assert_ne!(lower.optional_errors_used.get() & error.bit(), 0);
                 Lowerer::guest_call(intrinsic.root, vec![
                     Expr::Var(lower.active_carrier(ident.span)?),
@@ -419,6 +447,18 @@ pub(super) fn lower_get(lower: &Lowerer<'_>, ident: &ast::Ident) -> Result<Lower
                 ],
             ),
             kind: Kind::Function,
+            array_length: None,
+            owned_roots: Vec::new(),
+        }),
+        NameHit::BuiltinGlobalThis => Ok(Lowered {
+            expr: Lowerer::guest_call(
+                lower.intrinsics.expect("globalThis realm").root,
+                vec![
+                    Expr::Var(lower.active_carrier(ident.span)?),
+                    Expr::Int(super::prelude::intrinsics::global_this_root(lower)),
+                ],
+            ),
+            kind: Kind::Object,
             array_length: None,
             owned_roots: Vec::new(),
         }),
@@ -722,13 +762,6 @@ pub(super) fn lower_script_statements(
     lower.active_scope = scope;
     validate_statements(lower, statements, false)?;
     instantiate(lower, scope, out)?;
-    if lower.globals.global_this {
-        let span = statements
-            .first()
-            .map(|statement| statement.span())
-            .unwrap_or(swc_common::DUMMY_SP);
-        emit_global_this_object(lower, span, out)?;
-    }
     // The scan borrows `lower` only for binding-resolved `new` classification;
     // end that borrow before the enhanced-flow check mutates the iteration
     // state.
@@ -937,12 +970,12 @@ pub(super) fn arguments_member_key(
                     }
                     Ok(arguments_index_units(&units).map(ArgumentsKey::Static))
                 }
-                ast::Expr::Lit(ast::Lit::Num(_)) => Ok(Some(
-                    match Lowerer::member_index_literal(key) {
+                ast::Expr::Lit(ast::Lit::Num(_)) => {
+                    Ok(Some(match Lowerer::member_index_literal(key) {
                         Some(index) => ArgumentsKey::Static(index),
                         None => ArgumentsKey::Absent,
-                    },
-                )),
+                    }))
+                }
                 _ => Ok(Some(ArgumentsKey::Dynamic)),
             }
         }
@@ -1131,20 +1164,21 @@ fn frontend_installs_global(name: &str) -> bool {
     )
 }
 
-fn intrinsic_global_this_binding(lower: &Lowerer<'_>, id: super::scope::BindingId) -> bool {
-    lower.globals.global_this
-        && lower.graph.binding(id).scope == lower.graph.script
-        && lower.graph.binding(id).name == "globalThis"
+pub(super) fn is_global_object_expr(lower: &Lowerer<'_>, expr: &ast::Expr) -> bool {
+    is_global_object_expr_in_scope(lower, expr, lower.active_scope)
 }
 
-fn is_global_object_expr(lower: &Lowerer<'_>, expr: &ast::Expr) -> bool {
+fn is_global_object_expr_in_scope(
+    lower: &Lowerer<'_>,
+    expr: &ast::Expr,
+    scope: ScopeId,
+) -> bool {
     match unwrap_parens(expr) {
-        ast::Expr::Ident(ident) => {
-            matches!(resolve(lower, ident.sym.as_str()), NameHit::Local(id) if intrinsic_global_this_binding(lower, id))
-        }
-        ast::Expr::This(_) => {
-            lower.globals.global_this && lower.active_scope == lower.graph.script
-        }
+        ast::Expr::Ident(ident) => matches!(
+            resolve_from(lower, ident.sym.as_str(), scope),
+            NameHit::BuiltinGlobalThis
+        ),
+        ast::Expr::This(_) => scope == lower.graph.script,
         _ => false,
     }
 }
@@ -1160,117 +1194,59 @@ fn static_member_key(member: &ast::MemberExpr) -> Option<String> {
     }
 }
 
-fn undefined_lowered() -> Lowered {
-    Lowered {
-        expr: value::undefined(),
-        kind: Kind::Undefined,
-        array_length: None,
-        owned_roots: Vec::new(),
-    }
-}
-
-/// Reads of `globalThis.<name>` and top-level `this.<name>`. Installed names
-/// return the same value as the bare name. A name this frontend does not
-/// install reads `undefined` instead of throwing. There is no general
-/// string-keyed property table: an alias such as `var saved = globalThis;
-/// saved.Object` is an ordinary empty-object read.
+/// Reads of `globalThis.<name>` and top-level `this.<name>`. Unmutated builtin
+/// intrinsics return the same value as the bare name in script scope. Own
+/// properties of the `globalThis` object (its self-reference, seeded script
+/// bindings, mutated writable globals, user-added properties, and missing
+/// names) fall through to ordinary member reads on the `globalThis` object.
 pub(super) fn try_global_property_read(
     lower: &mut Lowerer<'_>,
     member: &ast::MemberExpr,
 ) -> Result<Option<Lowered>, ParseError> {
-    if !lower.globals.global_this || !is_global_object_expr(lower, &member.obj) {
+    if !is_global_object_expr(lower, &member.obj) {
         return Ok(None);
     }
     let Some(key) = static_member_key(member) else {
-        return Ok(Some(undefined_lowered()));
-    };
-    if matches!(resolve(lower, &key), NameHit::Missing) {
-        return Ok(Some(undefined_lowered()));
-    }
-    let ident = ast::Ident::new(key.into(), member.span, swc_common::SyntaxContext::empty());
-    Ok(Some(lower.expr(&ast::Expr::Ident(ident))?))
-}
-
-/// Writes of a static name that already has a script or writable-global
-/// binding update that binding. Other names are refused: this slice does not
-/// store arbitrary properties.
-pub(super) fn try_global_property_write(
-    lower: &mut Lowerer<'_>,
-    member: &ast::MemberExpr,
-    right: &ast::Expr,
-    span: swc_common::Span,
-    out: &mut Vec<Stmt>,
-) -> Result<Option<u16>, ParseError> {
-    if !lower.globals.global_this || !is_global_object_expr(lower, &member.obj) {
         return Ok(None);
-    }
-    let Some(key) = static_member_key(member) else {
-        return Err(lower.error(
-            span,
-            "computed globalThis write is outside this slice",
-        ));
     };
-    match resolve(lower, &key) {
-        NameHit::Local(_) | NameHit::Global(_) => {}
+    match resolve_from(lower, &key, lower.graph.script) {
+        NameHit::Local(_)
+        | NameHit::Outer(_)
+        | NameHit::Global(_)
+        | NameHit::BuiltinGlobalThis
+        | NameHit::Missing => Ok(None),
         _ => {
-            return Err(lower.error(
-                span,
-                &format!("globalThis write of '{key}' has no binding in this slice"),
-            ));
+            let ident =
+                ast::Ident::new(key.into(), member.span, swc_common::SyntaxContext::empty());
+            let saved_scope = lower.active_scope;
+            lower.active_scope = lower.graph.script;
+            let lowered = lower.expr(&ast::Expr::Ident(ident));
+            lower.active_scope = saved_scope;
+            Ok(Some(lowered?))
         }
     }
-    let lowered = lower.expr(right)?;
-    let (expr, _) = store_local(lower, &key, span, lowered, out)?;
-    let Expr::Var(slot) = expr else {
-        return Err(lower.error(span, "globalThis write did not land in a binding slot"));
-    };
-    Ok(Some(slot))
 }
 
 pub(super) fn try_script_this(
     lower: &Lowerer<'_>,
     span: swc_common::Span,
 ) -> Result<Option<Lowered>, ParseError> {
-    if !lower.globals.global_this || lower.active_scope != lower.graph.script {
+    if lower.active_scope != lower.graph.script {
         return Ok(None);
     }
-    let NameHit::Local(id) = resolve(lower, "globalThis") else {
-        return Err(lower.error(span, "globalThis binding was demanded but not installed"));
-    };
-    let _ = id;
-    lower_get(
-        lower,
-        &ast::Ident::new(
-            "globalThis".into(),
-            span,
-            swc_common::SyntaxContext::empty(),
-        ),
-    )
-    .map(|mut lowered| {
-        lowered.kind = Kind::Object;
-        Some(lowered)
-    })
-}
-
-fn emit_global_this_object(
-    lower: &mut Lowerer<'_>,
-    span: swc_common::Span,
-    out: &mut Vec<Stmt>,
-) -> Result<(), ParseError> {
-    let literal = ast::Expr::Object(ast::ObjectLit {
-        span,
-        props: Vec::new(),
-    });
-    let lowered = lower.expr(&literal)?;
-    store_local(lower, "globalThis", span, lowered, out)?;
-    Ok(())
+    Ok(Some(Lowered {
+        expr: global_this_object_value(lower, span)?,
+        kind: Kind::Object,
+        array_length: None,
+        owned_roots: Vec::new(),
+    }))
 }
 
 fn is_global_this_for_in(lower: &Lowerer<'_>, statement: &ast::Stmt) -> bool {
     let ast::Stmt::ForIn(loop_) = statement else {
         return false;
     };
-    lower.globals.global_this && is_global_object_expr(lower, &loop_.right)
+    is_global_object_expr(lower, &loop_.right)
 }
 
 fn for_in_var_name<'a>(lower: &Lowerer<'_>, loop_: &'a ast::ForInStmt) -> Result<&'a str, ParseError> {
@@ -1788,7 +1764,18 @@ impl SourceScan<'_> {
                 self.expr(&loop_.right, deferred);
                 self.statement(&loop_.body, deferred);
             }
-            ast::Stmt::ForOf(loop_) => {
+            ast::Stmt::ForIn(loop_) => {
+            if let ast::ForHead::VarDecl(decl) = &loop_.left {
+                for declarator in &decl.decls {
+                    if let Some(init) = &declarator.init {
+                        note_function_expr(lower, init, scope)?;
+                    }
+                }
+            }
+            note_function_expr(lower, &loop_.right, scope)?;
+            note_function_stmt(lower, &loop_.body, scope)
+        }
+        ast::Stmt::ForOf(loop_) => {
                 // Numeric dense-Array iteration can throw a managed TypeError
                 // for a non-array RHS, and the body can throw.
                 if !deferred {
@@ -1870,10 +1857,11 @@ impl SourceScan<'_> {
 
     fn expr(&mut self, expr: &ast::Expr, deferred: bool) {
         match expr {
-            ast::Expr::This(this) => self.refuse_activation(
+            ast::Expr::This(this) if self.activation_local => self.refuse_activation(
                 this.span,
                 "P0 non-strict functions reject own this observations",
             ),
+            ast::Expr::This(_) => {}
             ast::Expr::Ident(ident) => self.identifier(ident),
             ast::Expr::Lit(ast::Lit::Regex(literal)) => {
                 // Coarse: the feature validation decides admission. Any
@@ -2352,6 +2340,11 @@ fn instantiate(
     out: &mut Vec<Stmt>,
 ) -> Result<(), ParseError> {
     let order = lower.graph.scope(scope).order.clone();
+    if scope == lower.graph.script && lower.global_this_used.get() {
+        for id in &order {
+            seed_global_property(lower, *id, out)?;
+        }
+    }
     for id in &order {
         predeclare(lower, *id, scope, out)?;
     }
@@ -2430,7 +2423,11 @@ fn predeclare(
     } else {
         None
     };
-    let kind = initial.map(original_kind).unwrap_or(Kind::Undefined);
+    let kind = if lower.globals.source_entry(id).is_some() {
+        Kind::Dynamic
+    } else {
+        initial.map(original_kind).unwrap_or(Kind::Undefined)
+    };
     let initial = if let Some(i) = initial {
         original_value(lower, i, span)?
     } else {
@@ -2477,6 +2474,9 @@ fn install_functions(
         };
         let lowered = lower.lower_function_expr(&synthetic, Some(&name))?;
         let _ = store_local(lower, &name, site.span, lowered, out)?;
+        if lower.graph.binding(id).scope == lower.graph.script && name == "globalThis" {
+            emit_global_property_delete(lower, "globalThis", site.span, out)?;
+        }
     }
     Ok(())
 }
@@ -2575,6 +2575,43 @@ fn lower_var(
     Ok(())
 }
 
+fn global_this_alias_initializer(lower: &Lowerer<'_>, initializer: &ast::Expr, kind: Kind) -> bool {
+    if kind != Kind::Object {
+        return false;
+    }
+    match unwrap_parens(initializer) {
+        ast::Expr::This(_) => lower.active_scope == lower.graph.script,
+        ast::Expr::Ident(identifier) => match resolve(lower, identifier.sym.as_str()) {
+            NameHit::BuiltinGlobalThis => true,
+            NameHit::Local(id) => {
+                lower.global_this_aliases.contains(&id)
+                    || lower.graph.binding(id).scope == lower.graph.script
+                        && lower.graph.binding(id).name == "globalThis"
+                        && lower.binding_kinds.get(&id) == Some(&Kind::Object)
+            }
+            NameHit::Global(index) => {
+                index == super::global_binding::GLOBAL_THIS_INDEX
+                    && lower.globals.initial & (1 << index) != 0
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn binding_id(lower: &Lowerer<'_>, name: &str) -> Option<BindingId> {
+    match resolve(lower, name) {
+        NameHit::Local(id) | NameHit::Outer(id) => Some(id),
+        NameHit::Global(_) => lower
+            .graph
+            .scope(lower.graph.script)
+            .by_name
+            .get(name)
+            .copied(),
+        _ => None,
+    }
+}
+
 /// Lower exactly one `var` declarator. Exposed to the enhanced statement
 /// owner so each declarator can be wrapped in its own Normal guard: after an
 /// abrupt initializer no later initializer may evaluate.
@@ -2615,6 +2652,7 @@ pub(super) fn lower_var_declarator(
         CallResultRooting::Temporary
     };
     let initial = lower.expr_with(initializer, rooting)?;
+    let aliases_global_this = global_this_alias_initializer(lower, initializer, initial.kind);
     if lower.emission_known_throw() {
         // Discarded value: retire consumed roots, then the temporary itself.
         let owned = initial.owned_roots;
@@ -2631,6 +2669,9 @@ pub(super) fn lower_var_declarator(
         initial,
         out,
     )?;
+    if aliases_global_this && let Some(id) = binding_id(lower, binding.id.sym.as_str()) {
+        lower.global_this_aliases.insert(id);
+    }
     Ok(())
 }
 
@@ -3622,6 +3663,355 @@ pub(super) fn lower_expr_value(
     }
 }
 
+fn global_this_object_value(
+    lower: &Lowerer<'_>,
+    span: swc_common::Span,
+) -> Result<Expr, ParseError> {
+    let intrinsic = lower
+        .intrinsics
+        .ok_or_else(|| lower.error(span, "globalThis requires the ordinary realm"))?;
+    Ok(Lowerer::guest_call(
+        intrinsic.root,
+        vec![
+            Expr::Var(lower.active_carrier(span)?),
+            Expr::Int(super::prelude::intrinsics::global_this_root(lower)),
+        ],
+    ))
+}
+
+fn emit_global_property_put(
+    lower: &mut Lowerer<'_>,
+    name: &str,
+    value: Expr,
+    only_if_present: bool,
+    span: swc_common::Span,
+    out: &mut Vec<Stmt>,
+) -> Result<(), ParseError> {
+    if !lower.global_this_used.get() {
+        return Ok(());
+    }
+    let helpers = lower
+        .objects
+        .ok_or_else(|| lower.error(span, "globalThis property requires the object runtime"))?;
+    let (object, mut setup) = lower.bind_temp(global_this_object_value(lower, span)?, span)?;
+    out.append(&mut setup);
+    let key = lower.emit_utf16_node(&name.encode_utf16().collect::<Vec<_>>(), span, out)?;
+    let (rhs, mut setup) = lower.bind_temp(value, span)?;
+    out.append(&mut setup);
+    let carrier = lower.active_carrier(span)?;
+    let line = lower.line(span);
+    let reference = value::reference(
+        Expr::Var(object),
+        super::prelude::object::field(Expr::Var(key), "ref_slot"),
+        super::prelude::object::field(Expr::Var(key), "generation"),
+        Expr::Bool(false),
+    );
+    let mut put = Vec::new();
+    let discarded = lower.consume_result(
+        Lowerer::guest_call(
+            helpers.put,
+            vec![Expr::Var(carrier), reference, Expr::Var(rhs)],
+        ),
+        TypeSchema::Null,
+        Expr::Null,
+        |_| value::undefined(),
+        span,
+        &mut put,
+    )?;
+    lower.clear_root(discarded, span, &mut put)?;
+    if only_if_present {
+        let descriptor = lower.slot(span)?;
+        out.push(Stmt::Let {
+            index: descriptor,
+            declared_schema: Some(super::prelude::object::own_schema()),
+            expr: Lowerer::guest_call(
+                helpers.own,
+                vec![Expr::Var(carrier), Expr::Var(object), Expr::Var(key)],
+            ),
+            line,
+        });
+        out.push(Stmt::IfElse {
+            condition: super::prelude::object::field(Expr::Var(descriptor), "found"),
+            then_branch: put,
+            else_branch: Vec::new(),
+            line,
+        });
+    } else {
+        out.extend(put);
+    }
+    lower.clear_root(key, span, out)?;
+    lower.clear_root(rhs, span, out)?;
+    lower.clear_root(object, span, out)?;
+    Ok(())
+}
+
+fn seed_global_property(
+    lower: &mut Lowerer<'_>,
+    id: BindingId,
+    out: &mut Vec<Stmt>,
+) -> Result<(), ParseError> {
+    let binding = lower.graph.binding(id).clone();
+    if binding.name == "globalThis" {
+        return Ok(());
+    }
+    let value = if let Some(i) = super::global_binding::index(&binding.name)
+        && (!lower.globals.contains(i) || lower.globals.initial & (1 << i) != 0)
+    {
+        original_value(lower, i, binding.first_span)?
+    } else {
+        value::undefined()
+    };
+    emit_global_property_put(lower, &binding.name, value, false, binding.first_span, out)
+}
+
+fn emit_global_property_delete(
+    lower: &mut Lowerer<'_>,
+    name: &str,
+    span: swc_common::Span,
+    out: &mut Vec<Stmt>,
+) -> Result<(), ParseError> {
+    if !lower.global_this_used.get() {
+        return Ok(());
+    }
+    let helpers = lower
+        .objects
+        .ok_or_else(|| lower.error(span, "globalThis property requires the object runtime"))?;
+    let (object, mut setup) = lower.bind_temp(global_this_object_value(lower, span)?, span)?;
+    out.append(&mut setup);
+    let key = lower.emit_utf16_node(&name.encode_utf16().collect::<Vec<_>>(), span, out)?;
+    let carrier = lower.active_carrier(span)?;
+    let reference = value::reference(
+        Expr::Var(object),
+        super::prelude::object::field(Expr::Var(key), "ref_slot"),
+        super::prelude::object::field(Expr::Var(key), "generation"),
+        Expr::Bool(false),
+    );
+    let discarded = lower.consume_result(
+        Lowerer::guest_call(helpers.delete, vec![Expr::Var(carrier), reference]),
+        TypeSchema::Bool,
+        Expr::Bool(false),
+        Expr::Var,
+        span,
+        out,
+    )?;
+    lower.clear_root(discarded, span, out)?;
+    lower.clear_root(key, span, out)?;
+    lower.clear_root(object, span, out)?;
+    Ok(())
+}
+
+pub(super) fn global_this_property_binding(
+    lower: &Lowerer<'_>,
+    member: &ast::MemberExpr,
+) -> Option<BindingId> {
+    let global_receiver = match unwrap_parens(&member.obj) {
+        ast::Expr::This(_) => lower.active_scope == lower.graph.script,
+        ast::Expr::Ident(receiver) => {
+            let shared_global_this = lower
+                .graph
+                .scope(lower.graph.script)
+                .by_name
+                .get("globalThis")
+                .is_some_and(|id| lower.graph.binding(*id).fn_sites.is_empty());
+            match resolve(lower, receiver.sym.as_str()) {
+                NameHit::BuiltinGlobalThis => true,
+                NameHit::Local(id)
+                    if lower.global_this_aliases.contains(&id)
+                        || lower.graph.binding(id).scope == lower.graph.script
+                            && lower.graph.binding(id).name == "globalThis"
+                            && lower.graph.binding(id).fn_sites.is_empty()
+                            && lower.binding_kinds.get(&id) == Some(&Kind::Object) =>
+                {
+                    true
+                }
+                NameHit::Global(i)
+                    if i == super::global_binding::GLOBAL_THIS_INDEX
+                        && lower.globals.initial & (1 << i) != 0
+                        && shared_global_this
+                        || lower
+                            .graph
+                            .scope(lower.graph.script)
+                            .by_name
+                            .get(receiver.sym.as_str())
+                            .is_some_and(|id| lower.global_this_aliases.contains(id)) =>
+                {
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    if !global_receiver {
+        return None;
+    }
+    let name = match &member.prop {
+        ast::MemberProp::Ident(property) => property.sym.to_string(),
+        ast::MemberProp::Computed(property)
+            if matches!(
+                unwrap_parens(&property.expr),
+                ast::Expr::Lit(ast::Lit::Str(_))
+            ) =>
+        {
+            let units = lower.member_key_units(member).ok()?;
+            String::from_utf16(&units).ok()?
+        }
+        _ => return None,
+    };
+    let id = lower
+        .graph
+        .scope(lower.graph.script)
+        .by_name
+        .get(&name)
+        .copied()?;
+    (lower.graph.binding(id).scope == lower.graph.script).then_some(id)
+}
+
+/// Store one declared Script binding in the shared environment used by nested
+/// functions. This is script-global state, not a closure capture.
+pub(super) fn store_shared_source_binding(
+    lower: &mut Lowerer<'_>,
+    binding: BindingId,
+    value: Expr,
+    span: swc_common::Span,
+    out: &mut Vec<Stmt>,
+) -> Result<(), ParseError> {
+    let entry = lower
+        .globals
+        .source_entry(binding)
+        .ok_or_else(|| lower.error(span, "P3 shared script binding was not collected"))?;
+    let env = lower
+        .global_env
+        .ok_or_else(|| lower.error(span, "shared source environment unavailable"))?;
+    let helpers = lower
+        .global_helpers
+        .ok_or_else(|| lower.error(span, "shared source helpers unavailable"))?;
+    let ack = lower.slot(span)?;
+    let line = lower.line(span);
+    let store = Stmt::Let {
+        index: ack,
+        declared_schema: Some(TypeSchema::Int),
+        expr: Lowerer::guest_call(
+            helpers.set,
+            vec![
+                Expr::Var(lower.active_carrier(span)?),
+                Expr::Var(env),
+                Expr::Int(entry),
+                value,
+            ],
+        ),
+        line,
+    };
+    if let Some(normal) = lower.pending_normal {
+        out.push(Stmt::IfElse {
+            condition: Expr::Var(normal),
+            then_branch: vec![store],
+            else_branch: Vec::new(),
+            line,
+        });
+    } else {
+        out.push(store);
+    }
+    Ok(())
+}
+
+/// Synchronize an existing globalThis property write with its exact script
+/// binding. The binding ID is captured from the globalThis member reference;
+/// resolving its name again inside a function could select a shadowing local.
+pub(super) fn sync_global_this_property_binding(
+    lower: &mut Lowerer<'_>,
+    binding: BindingId,
+    value: u16,
+    span: swc_common::Span,
+    out: &mut Vec<Stmt>,
+) -> Result<(), ParseError> {
+    let binding_scope = lower.graph.binding(binding).scope;
+    if binding_scope != lower.graph.script {
+        return Err(lower.error(span, "globalThis property binding is not script-scoped"));
+    }
+    let name = lower.graph.binding(binding).name.clone();
+    if let Some(i) = super::global_binding::index(&name)
+        && lower.globals.contains(i)
+        && lower.globals.shared
+    {
+        let env = lower
+            .global_env
+            .ok_or_else(|| lower.error(span, "shared environment unavailable"))?;
+        let helpers = lower
+            .global_helpers
+            .ok_or_else(|| lower.error(span, "shared helpers unavailable"))?;
+        let ack = lower.slot(span)?;
+        let line = lower.line(span);
+        let store = Stmt::Let {
+            index: ack,
+            declared_schema: Some(TypeSchema::Int),
+            expr: Lowerer::guest_call(
+                helpers.set,
+                vec![
+                    Expr::Var(lower.active_carrier(span)?),
+                    Expr::Var(env),
+                    Expr::Int(lower.globals.entry(i)),
+                    Expr::Var(value),
+                ],
+            ),
+            line,
+        };
+        if let Some(normal) = lower.pending_normal {
+            out.push(Stmt::IfElse {
+                condition: Expr::Var(normal),
+                then_branch: vec![store],
+                else_branch: Vec::new(),
+                line,
+            });
+        } else {
+            out.push(store);
+        }
+        lower.global_this_aliases.remove(&binding);
+        return Ok(());
+    }
+    if lower.globals.source_entry(binding).is_some() {
+        store_shared_source_binding(lower, binding, Expr::Var(value), span, out)?;
+        lower.global_this_aliases.remove(&binding);
+        lower.binding_kinds.insert(binding, Kind::Dynamic);
+        lower.array_length_ids.remove(&binding);
+        if let Some(&slot) = lower.binding_slots.get(&binding)
+            && lower
+                .bindings
+                .get(&name)
+                .is_some_and(|(existing, _)| *existing == slot)
+        {
+            lower.bindings.insert(name.clone(), (slot, Kind::Dynamic));
+            lower.array_lengths.remove(&name);
+            lower.array_names.remove(&name);
+        }
+        return Ok(());
+    }
+    let slot = *lower
+        .binding_slots
+        .get(&binding)
+        .ok_or_else(|| lower.error(span, "P3 script binding was collected but not instantiated"))?;
+    out.push(Stmt::Assign {
+        kind: vm::AssignmentKind::Set,
+        index: slot,
+        expr: Expr::Var(value),
+        line: lower.line(span),
+    });
+    lower.refresh_root(slot, span, out)?;
+    lower.global_this_aliases.remove(&binding);
+    lower.binding_kinds.insert(binding, Kind::Dynamic);
+    lower.array_length_ids.remove(&binding);
+    if lower
+        .bindings
+        .get(&name)
+        .is_some_and(|(existing, _)| *existing == slot)
+    {
+        lower.bindings.insert(name.clone(), (slot, Kind::Dynamic));
+        lower.array_lengths.remove(&name);
+        lower.array_names.remove(&name);
+    }
+    Ok(())
+}
+
 pub(super) fn store_local(
     lower: &mut Lowerer<'_>,
     name: &str,
@@ -3630,6 +4020,9 @@ pub(super) fn store_local(
     out: &mut Vec<Stmt>,
 ) -> Result<(Expr, Kind), ParseError> {
     if let NameHit::Global(i) = resolve(lower, name) {
+        if let Some(id) = binding_id(lower, name) {
+            lower.global_this_aliases.remove(&id);
+        }
         let kind = lowered.kind;
         let owned = lowered.owned_roots;
         let (rhs, mut eval) = lower.bind_evaluation(lowered.expr, kind, span)?;
@@ -3664,6 +4057,20 @@ pub(super) fn store_local(
         } else {
             out.push(store);
         }
+        if lower.global_this_used.get() {
+            let mut sync = Vec::new();
+            emit_global_property_put(lower, name, Expr::Var(rhs), true, span, &mut sync)?;
+            if let Some(normal) = lower.pending_normal {
+                out.push(Stmt::IfElse {
+                    condition: Expr::Var(normal),
+                    then_branch: sync,
+                    else_branch: Vec::new(),
+                    line,
+                });
+            } else {
+                out.extend(sync);
+            }
+        }
         release_consumed_roots(lower, &owned, rhs, span, out)?;
         return Ok((Expr::Var(rhs), kind));
     }
@@ -3697,7 +4104,8 @@ pub(super) fn store_local(
         | NameHit::BuiltinArrayNamespace
         | NameHit::BuiltinArrayBuffer
         | NameHit::BuiltinTypedArray(_)
-        | NameHit::BuiltinBoolean => {
+        | NameHit::BuiltinBoolean
+        | NameHit::BuiltinGlobalThis => {
             return Err(lower.error(span, &format!("unknown local '{name}'")));
         }
     };
@@ -3705,8 +4113,12 @@ pub(super) fn store_local(
         .binding_slots
         .get(&id)
         .ok_or_else(|| lower.error(span, "P3 binding was collected but not instantiated"))?;
+    lower.global_this_aliases.remove(&id);
     let kind = lowered.kind;
-    let array_len = lowered.array_length.filter(|_| kind == Kind::Array);
+    let source_entry = lower.globals.source_entry(id);
+    let array_len = lowered
+        .array_length
+        .filter(|_| kind == Kind::Array && source_entry.is_none());
     let owned_roots = lowered.owned_roots;
     let line = lower.line(span);
     match lowered.expr {
@@ -3753,9 +4165,31 @@ pub(super) fn store_local(
             }
         }
     }
+    if source_entry.is_some() {
+        store_shared_source_binding(lower, id, Expr::Var(slot), span, out)?;
+    }
+    if lower.graph.binding(id).scope == lower.graph.script && lower.global_this_used.get() {
+        let mut sync = Vec::new();
+        emit_global_property_put(lower, name, Expr::Var(slot), true, span, &mut sync)?;
+        if let Some(normal) = lower.pending_normal {
+            out.push(Stmt::IfElse {
+                condition: Expr::Var(normal),
+                then_branch: sync,
+                else_branch: Vec::new(),
+                line,
+            });
+        } else {
+            out.extend(sync);
+        }
+    }
     release_consumed_roots(lower, &owned_roots, slot, span, out)?;
-    lower.binding_kinds.insert(id, kind);
-    lower.bindings.insert(name.to_owned(), (slot, kind));
+    let binding_kind = if source_entry.is_some() {
+        Kind::Dynamic
+    } else {
+        kind
+    };
+    lower.binding_kinds.insert(id, binding_kind);
+    lower.bindings.insert(name.to_owned(), (slot, binding_kind));
     if let Some(length) = array_len {
         lower.array_lengths.insert(name.to_owned(), length);
         lower.array_length_ids.insert(id, length);
@@ -3763,7 +4197,7 @@ pub(super) fn store_local(
     } else {
         lower.array_lengths.remove(name);
         lower.array_length_ids.remove(&id);
-        if kind != Kind::Array {
+        if binding_kind != Kind::Array {
             lower.array_names.remove(name);
         }
     }
@@ -4132,6 +4566,17 @@ fn note_stmt_for_builtins(lower: &Lowerer<'_>, statement: &ast::Stmt) -> Result<
             }
             note_stmt_for_builtins(lower, &for_stmt.body)
         }
+        ast::Stmt::ForIn(loop_) => {
+            if let ast::ForHead::VarDecl(decl) = &loop_.left {
+                for declarator in &decl.decls {
+                    if let Some(init) = &declarator.init {
+                        note_function_expr(lower, init, scope)?;
+                    }
+                }
+            }
+            note_function_expr(lower, &loop_.right, scope)?;
+            note_function_stmt(lower, &loop_.body, scope)
+        }
         ast::Stmt::ForOf(loop_) => {
             // The type-error arm is always emitted, so the ordinary realm
             // (TypeError intrinsic) must exist even for a known array RHS.
@@ -4256,6 +4701,17 @@ fn note_function_stmt(
                 note_function_expr(lower, update, scope)?;
             }
             note_function_stmt(lower, &for_stmt.body, scope)
+        }
+        ast::Stmt::ForIn(loop_) => {
+            if let ast::ForHead::VarDecl(decl) = &loop_.left {
+                for declarator in &decl.decls {
+                    if let Some(init) = &declarator.init {
+                        note_function_expr(lower, init, scope)?;
+                    }
+                }
+            }
+            note_function_expr(lower, &loop_.right, scope)?;
+            note_function_stmt(lower, &loop_.body, scope)
         }
         ast::Stmt::ForOf(loop_) => {
             lower.needs_ordinary_realm.set(true);
@@ -4982,12 +5438,22 @@ fn note_function_expr(
             note_builtin_name(lower, ident.sym.as_str(), scope);
             Ok(())
         }
+        ast::Expr::This(_) if scope == lower.graph.script => {
+            lower.needs_ordinary_realm.set(true);
+            lower.global_this_used.set(true);
+            Ok(())
+        }
         ast::Expr::Fn(func) => note_function_for_builtins(lower, &func.function),
         ast::Expr::Paren(paren) => note_function_expr(lower, &paren.expr, scope),
         ast::Expr::Member(member) => {
             note_function_expr(lower, &member.obj, scope)?;
             if let ast::MemberProp::Computed(computed) = &member.prop {
                 note_function_expr(lower, &computed.expr, scope)?;
+            }
+            if is_global_object_expr_in_scope(lower, &member.obj, scope)
+                && let Some(key) = static_member_key(member)
+            {
+                note_builtin_name(lower, &key, lower.graph.script);
             }
             // The body walk must select the same `Function.prototype` rows as
             // the Script walk: a body-local `.prototype`/`.constructor`
@@ -5110,7 +5576,10 @@ fn note_function_expr(
 }
 
 pub(super) fn original_kind(i: u8) -> Kind {
-    if i == 1 || i == super::global_binding::CONSOLE_INDEX {
+    if i == 1
+        || i == super::global_binding::CONSOLE_INDEX
+        || i == super::global_binding::GLOBAL_THIS_INDEX
+    {
         Kind::Object
     } else {
         Kind::Function
@@ -5127,6 +5596,9 @@ fn note_original(lower: &Lowerer<'_>, i: u8) {
     } else if (6..10).contains(&i) {
         lower.uri_used.set(lower.uri_used.get() | (1 << (i - 6)));
     } else if i == super::global_binding::GC_INDEX {
+        lower.needs_ordinary_realm.set(true);
+    } else if i == super::global_binding::GLOBAL_THIS_INDEX {
+        lower.global_this_used.set(true);
         lower.needs_ordinary_realm.set(true);
     }
 }
@@ -5145,6 +5617,8 @@ pub(super) fn original_value(
         super::prelude::intrinsics::print_root(lower)
     } else if i == super::global_binding::CONSOLE_INDEX {
         super::prelude::intrinsics::console_root(lower)
+    } else if i == super::global_binding::GLOBAL_THIS_INDEX {
+        super::prelude::intrinsics::global_this_root(lower)
     } else {
         super::lowerer::uri_calls::function_root(lower, i - 6)
     };
@@ -5196,6 +5670,10 @@ fn note_builtin_name(lower: &Lowerer<'_>, name: &str, scope: ScopeId) {
             lower.needs_ordinary_realm.set(true);
             lower.boolean_used.set(true);
         }
+        NameHit::BuiltinGlobalThis => {
+            lower.needs_ordinary_realm.set(true);
+            lower.global_this_used.set(true);
+        }
         NameHit::BuiltinRangeError => {
             lower.needs_ordinary_realm.set(true);
             lower.range_error_used.set(true);
@@ -5226,7 +5704,16 @@ pub(super) fn script_needs_ordinary_realm(
             note_original(lower, i);
         }
     }
-    if lower.globals.shared || lower.globals.global_this {
+    if lower
+        .graph
+        .scope(lower.graph.script)
+        .by_name
+        .contains_key("globalThis")
+    {
+        lower.needs_ordinary_realm.set(true);
+        lower.global_this_used.set(true);
+    }
+    if lower.globals.shared {
         lower.needs_ordinary_realm.set(true);
     }
     note_function_builtin_uses(lower, statements)?;
@@ -5758,12 +6245,14 @@ fn validate_stmt(
                     }
                 } else if base.kind == Kind::Array && !length_name {
                     let hole = match &member.prop {
-                        ast::MemberProp::Computed(property) => Lowerer::member_index_literal(&property.expr)
-                            .and_then(|index| usize::try_from(index).ok())
-                            .is_some_and(|index| {
-                                base.array_length
-                                    .is_some_and(|shape| index >= shape.number_only_below)
-                            }),
+                        ast::MemberProp::Computed(property) => {
+                            Lowerer::member_index_literal(&property.expr)
+                                .and_then(|index| usize::try_from(index).ok())
+                                .is_some_and(|index| {
+                                    base.array_length
+                                        .is_some_and(|shape| index >= shape.number_only_below)
+                                })
+                        }
                         _ => false,
                     };
                     let repr = if hole {
@@ -6453,15 +6942,10 @@ fn ident_fact(
 ) -> Result<ProfileFact, ParseError> {
     match resolve(lower, ident.sym.as_str()) {
         NameHit::Global(_) => Ok(ProfileFact::scalar(Kind::Dynamic)),
-        NameHit::Local(id) => {
-            if intrinsic_global_this_binding(lower, id) {
-                return Ok(ProfileFact::scalar(Kind::Object));
-            }
-            facts
+        NameHit::Local(id) => facts
             .get(&id)
             .copied()
-            .ok_or_else(|| lower.error(ident.span, "P3 profile binding fact missing"))
-        }
+            .ok_or_else(|| lower.error(ident.span, "P3 profile binding fact missing")),
         NameHit::BuiltinUndefined => Ok(ProfileFact::scalar(Kind::Undefined)),
         NameHit::BuiltinNumeric(i) => {
             lower.needs_ordinary_realm.set(true);
@@ -6509,6 +6993,11 @@ fn ident_fact(
             lower.needs_ordinary_realm.set(true);
             lower.boolean_used.set(true);
             Ok(ProfileFact::scalar(Kind::Function))
+        }
+        NameHit::BuiltinGlobalThis => {
+            lower.needs_ordinary_realm.set(true);
+            lower.global_this_used.set(true);
+            Ok(ProfileFact::scalar(Kind::Object))
         }
         NameHit::BuiltinRangeError => {
             lower.needs_ordinary_realm.set(true);
@@ -7066,7 +7555,9 @@ fn validate_expr(
             if let ast::Callee::Expr(callee) = &call.callee
                 && let ast::Expr::Ident(ident) = unwrap_parens(callee)
                 && match resolve(lower, ident.sym.as_str()) {
-                    NameHit::BuiltinTypeError => !call.args.is_empty() && !one_plain_actual(&call.args),
+                    NameHit::BuiltinTypeError => {
+                        !call.args.is_empty() && !one_plain_actual(&call.args)
+                    }
                     NameHit::BuiltinRangeError => !call.args.is_empty(),
                     _ => false,
                 }
@@ -7227,18 +7718,20 @@ fn validate_expr(
         }
         ast::Expr::New(construct) => return validate_new_expr(lower, construct, facts),
         ast::Expr::Fn(_) => Kind::Function,
-        ast::Expr::This(this) => {
-            if lower.graph.scope(lower.active_scope).kind != super::scope::ScopeKind::Function {
-                if lower.globals.global_this && lower.active_scope == lower.graph.script {
-                    return Ok(ProfileFact::scalar(Kind::Object));
-                }
+        ast::Expr::This(this) => match lower.graph.scope(lower.active_scope).kind {
+            super::scope::ScopeKind::Script => {
+                lower.needs_ordinary_realm.set(true);
+                lower.global_this_used.set(true);
+                Kind::Object
+            }
+            super::scope::ScopeKind::Function => Kind::Object,
+            super::scope::ScopeKind::Catch => {
                 return Err(lower.error(
                     this.span,
                     "P0 `this` is admitted only inside closed strict source functions",
                 ));
             }
-            Kind::Object
-        }
+        },
         ast::Expr::Update(update) => return validate_update(lower, update, facts),
         _ => {
             return Err(lower.error(
@@ -7570,9 +8063,7 @@ fn construct_quota(
             .owned_length_quota_site()
             // Unknown actuals include real arrays, whose copied length is
             // subject to the same byte budget as an owned numeric length.
-            .filter(|_| {
-                first_actual_may_reach_byte_quota(construct, element.width(), lower, scope)
-            })
+            .filter(|_| first_actual_may_reach_byte_quota(construct, element.width(), lower, scope))
             .map_or(ConstructQuota::None, ConstructQuota::OwnedTypedArray),
         _ => ConstructQuota::None,
     }
@@ -7935,7 +8426,9 @@ pub(super) fn construct_route_in_scope(
     // form is a runtime TypeError; every other readable builtin and every
     // alias keeps or gains a real construction route.
     let unsupported = match alias {
-        Some(ConstructorAlias::Number | ConstructorAlias::String | ConstructorAlias::Boolean) => true,
+        Some(ConstructorAlias::Number | ConstructorAlias::String | ConstructorAlias::Boolean) => {
+            true
+        }
         _ => matches!(
             unwrap_parens(&construct.callee),
             ast::Expr::Ident(callee)
@@ -7991,7 +8484,9 @@ pub(super) fn array_buffer_constructor_call(
     scope: Option<ScopeId>,
 ) -> Option<ast::CallExpr> {
     if !matches!(alias, Some(ConstructorAlias::ArrayBuffer)) {
-        let ast::Expr::Ident(ident) = unwrap_parens(&construct.callee) else { return None };
+        let ast::Expr::Ident(ident) = unwrap_parens(&construct.callee) else {
+            return None;
+        };
         if !matches!(
             resolve_at(lower, ident.sym.as_str(), scope),
             NameHit::BuiltinArrayBuffer
@@ -8017,7 +8512,9 @@ pub(super) fn typed_array_constructor_call(
     let element = if let Some(ConstructorAlias::TypedArray(element)) = alias {
         element
     } else {
-        let ast::Expr::Ident(ident) = unwrap_parens(&construct.callee) else { return None };
+        let ast::Expr::Ident(ident) = unwrap_parens(&construct.callee) else {
+            return None;
+        };
         let NameHit::BuiltinTypedArray(element) = resolve_at(lower, ident.sym.as_str(), scope)
         else {
             return None;
@@ -8217,8 +8714,12 @@ pub(super) fn admit_optional_error_args(
 ) -> Result<(), ParseError> {
     match args {
         [] => Ok(()),
-        [arg] if arg.spread.is_none()
-            && matches!(unwrap_parens(&arg.expr), ast::Expr::Lit(ast::Lit::Str(s)) if s.value == *"x") => Ok(()),
+        [arg]
+            if arg.spread.is_none()
+                && matches!(unwrap_parens(&arg.expr), ast::Expr::Lit(ast::Lit::Str(s)) if s.value == *"x") =>
+        {
+            Ok(())
+        }
         _ => Err(lower.error(span, "unsupported JavaScript ES5 P0 primitive expression")),
     }
 }

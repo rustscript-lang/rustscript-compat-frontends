@@ -1367,7 +1367,11 @@ fn base_root_capacity(lower: &Lowerer<'_>) -> i64 {
 /// it, so guest writes or deletes on `Error.prototype.message` can neither
 /// change nor unpublish it.
 pub(crate) fn function_name_empty_root(lower: &Lowerer<'_>) -> i64 {
-    base_root_capacity(lower)
+    if lower.function_name_used.get() || lower.function_to_string_used.get() {
+        base_root_capacity(lower)
+    } else {
+        -1
+    }
 }
 
 fn function_name_root_live(lower: &Lowerer<'_>) -> bool {
@@ -1408,8 +1412,31 @@ pub(crate) fn performance_root(lower: &Lowerer<'_>) -> i64 {
     date_now_root(lower) + i64::from(lower.date_now_used.get())
 }
 
-pub(crate) fn selected_root_capacity(lower: &Lowerer<'_>) -> i64 {
+/// Permanent root of the demand-gated globalThis object, after every prior
+/// intrinsic root.
+pub(crate) fn global_this_root(lower: &Lowerer<'_>) -> i64 {
     performance_root(lower) + i64::from(lower.performance_used.get())
+}
+
+pub(crate) fn selected_root_capacity(lower: &Lowerer<'_>) -> i64 {
+    global_this_root(lower) + i64::from(lower.global_this_used.get())
+}
+
+fn global_this_property_capacity(lower: &Lowerer<'_>) -> i64 {
+    1 + lower.graph.scope(lower.graph.script).order.len() as i64
+}
+
+/// The globalThis object and its self-key String are allocated only for an
+/// admitted source reference or a global declaration named `globalThis`.
+pub(crate) fn global_this_request_cells(lower: &Lowerer<'_>) -> u64 {
+    if !lower.global_this_used.get() {
+        return 0;
+    }
+    (layout::RAW_HEADER_CELLS as u64
+        + layout::OBJECT_HEADER_CELLS as u64
+        + global_this_property_capacity(lower) as u64 * layout::OBJECT_CELLS_PER_PROPERTY as u64)
+        + 6
+        + "globalThis".encode_utf16().count() as u64
 }
 
 /// Cells and nodes of the demand-gated `Date` function, its `now` method, the
@@ -1635,6 +1662,7 @@ pub(crate) fn bootstrap_request_cells_with_function_api(
             lower.array_namespace_used.get(),
             lower.boolean_used.get(),
         )
+        + global_this_request_cells(lower)
 }
 
 /// The one gated `prototype` accessor row on `Function.prototype` and its two
@@ -2124,6 +2152,16 @@ pub(crate) fn append(
         } else {
             function_roots
         };
+        // The optional globalThis realm entry is an ordinary Object root,
+        // including when the numeric-global or URI ranges classify later roots.
+        let function_roots = if e.lower.global_this_used.get() {
+            and(
+                function_roots,
+                not(eq(var(entry), int(global_this_root(e.lower)))),
+            )
+        } else {
+            function_roots
+        };
         // The three private primitive prototypes are ordinary Object roots in
         // the permanent tail under every Math/numeric/URI/JSON combination, so
         // they leave the function set the same way. Their node kind is still
@@ -2558,6 +2596,11 @@ pub(crate) fn append(
         // The private empty packed Array prototype, captured for the Array
         // carrier's own `prototype` row.
         let array_proto_object = e.boxed()?;
+        let global_this_object = if e.lower.global_this_used.get() {
+            Some(e.boxed()?)
+        } else {
+            None
+        };
         // The private primitive prototype rows reuse the already published
         // code-267 function and its `hasOwnProperty` key String. Both are
         // captured where they are installed and stay permanently reachable
@@ -2662,6 +2705,37 @@ pub(crate) fn append(
             (true, false, true),
             &mut body,
         )?;
+        if let Some(object) = global_this_object {
+            body.push(assign(
+                object,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(layout::KIND_OBJECT),
+                        var(objects[0]),
+                        int(global_this_property_capacity(e.lower)),
+                        int(0),
+                        int(0),
+                        int(0),
+                        var(permanent),
+                        int(global_this_root(e.lower)),
+                        E::Float(0.0),
+                    ],
+                ),
+                line,
+            ));
+            let global_this_key = string(&mut e, "globalThis", stage, 0, &mut body)?;
+            trusted_data(
+                &mut e,
+                var(object),
+                0,
+                var(global_this_key),
+                var(object),
+                (true, true, true),
+                &mut body,
+            )?;
+        }
         let prototype = string(&mut e, "prototype", stage, 0, &mut body)?;
         trusted_data(
             &mut e,
@@ -2747,9 +2821,13 @@ pub(crate) fn append(
             (false, false, false),
             &mut body,
         )?;
-        let range_error = range_error_realm_used(e.lower).then(|| (
-            "RangeError", RANGE_ERROR_CODE, range_error_constructor_root(e.lower),
-        ));
+        let range_error = range_error_realm_used(e.lower).then(|| {
+            (
+                "RangeError",
+                RANGE_ERROR_CODE,
+                range_error_constructor_root(e.lower),
+            )
+        });
         let optional_errors: Vec<_> = OptionalError::selected(e.lower)
             .filter(|error| !matches!(error, OptionalError::Uri))
             .map(|error| (error.name(), error.code(), error.constructor_root(e.lower)))
@@ -6868,8 +6946,9 @@ mod budget_tests {
             host_api_catalog: Some(&catalog),
             imports: &[],
         };
-        let lower =
-            |source| vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, source, &context);
+        let lower = |source| {
+            vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, source, &context)
+        };
         let shape = |ir: &FrontendIr| {
             let bootstrap = ir
                 .functions
@@ -7090,29 +7169,65 @@ mod budget_tests {
             host_api_catalog: Some(&catalog),
             imports: &[],
         };
-        let lower = |source| vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, source, &context);
+        let lower = |source| {
+            vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, source, &context)
+        };
         let allocations = |ir: &FrontendIr| {
             let bootstrap = ir.functions.iter().find(|f| f.name == BOOTSTRAP_NAME).unwrap().index;
             let allocate = ir.functions.iter().find(|f| f.name == ALLOC_NAME).unwrap().index;
             let body = &ir.function_impls[&bootstrap].body_stmts;
-            let root_enter = ir.functions.iter().find(|f| f.name == layout::ROOT_ENTER_HELPER).unwrap().index;
-            let (permanent, capacity) = body.iter().find_map(|stmt| match stmt {
-                S::Assign { index, expr: E::Call(id, _, args, _, _), .. } if *id == root_enter => {
-                    let E::Int(capacity) = args[1] else { panic!("nonconstant root capacity") };
-                    Some((index, capacity))
-                }
-                _ => None,
-            }).expect("permanent root frame");
-            let roots = body.iter().filter_map(|stmt| {
-                let S::Assign { expr: E::Call(id, _, args, _, _), .. } = stmt else { return None };
-                if *id != allocate { return None; }
-                match args.as_slice() {
-                    [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry), _] if frame == permanent => {
-                        Some((*entry, *kind, *rows, *code))
+            let root_enter = ir
+                .functions
+                .iter()
+                .find(|f| f.name == layout::ROOT_ENTER_HELPER)
+                .unwrap()
+                .index;
+            let (permanent, capacity) = body
+                .iter()
+                .find_map(|stmt| match stmt {
+                    S::Assign {
+                        index,
+                        expr: E::Call(id, _, args, _, _),
+                        ..
+                    } if *id == root_enter => {
+                        let E::Int(capacity) = args[1] else {
+                            panic!("nonconstant root capacity")
+                        };
+                        Some((index, capacity))
                     }
                     _ => None,
-                }
-            }).collect::<Vec<_>>();
+                })
+                .expect("permanent root frame");
+            let roots = body
+                .iter()
+                .filter_map(|stmt| {
+                    let S::Assign {
+                        expr: E::Call(id, _, args, _, _),
+                        ..
+                    } = stmt
+                    else {
+                        return None;
+                    };
+                    if *id != allocate {
+                        return None;
+                    }
+                    match args.as_slice() {
+                        [
+                            _,
+                            E::Int(kind),
+                            _,
+                            E::Int(rows),
+                            E::Int(code),
+                            _,
+                            _,
+                            E::Var(frame),
+                            E::Int(entry),
+                            _,
+                        ] if frame == permanent => Some((*entry, *kind, *rows, *code)),
+                        _ => None,
+                    }
+                })
+                .collect::<Vec<_>>();
             (capacity, roots)
         };
         let base = lower("Object;").expect("default realm");
@@ -7255,9 +7370,9 @@ mod budget_tests {
             host_api_catalog: Some(&catalog),
             imports: &[],
         };
-        let lower = |source: &str| vm::SourcePlugin::parse_source(
-            &crate::JAVASCRIPT_ES5_PLUGIN, source, &context,
-        );
+        let lower = |source: &str| {
+            vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, source, &context)
+        };
         for (prefix, manifest, delta, n) in [
             ("Object;", (3876, 126), 501, 7639),
             ("RangeError;", (4388, 129), 50, 7632),
@@ -7486,7 +7601,9 @@ mod budget_tests {
             host_api_catalog: Some(&catalog),
             imports: &[],
         };
-        let lower = |source: &str| vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, source, &context);
+        let lower = |source: &str| {
+            vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, source, &context)
+        };
         lower("Object;").expect("default realm");
         let (base_cells, base_nodes) = intrinsic_budget();
         let namespace = lower("Array.isArray();").expect("Array namespace without constructor");
@@ -7598,29 +7715,65 @@ mod budget_tests {
             host_api_catalog: Some(&catalog),
             imports: &[],
         };
-        let lower = |source| vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, source, &context);
+        let lower = |source| {
+            vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, source, &context)
+        };
         let allocations = |ir: &FrontendIr| {
             let bootstrap = ir.functions.iter().find(|f| f.name == BOOTSTRAP_NAME).unwrap().index;
             let allocate = ir.functions.iter().find(|f| f.name == ALLOC_NAME).unwrap().index;
             let body = &ir.function_impls[&bootstrap].body_stmts;
-            let root_enter = ir.functions.iter().find(|f| f.name == layout::ROOT_ENTER_HELPER).unwrap().index;
-            let (permanent, capacity) = body.iter().find_map(|stmt| match stmt {
-                S::Assign { index, expr: E::Call(id, _, args, _, _), .. } if *id == root_enter => {
-                    let E::Int(capacity) = args[1] else { panic!("nonconstant root capacity") };
-                    Some((index, capacity))
-                }
-                _ => None,
-            }).expect("permanent root frame");
-            let roots = body.iter().filter_map(|stmt| {
-                let S::Assign { expr: E::Call(id, _, args, _, _), .. } = stmt else { return None };
-                if *id != allocate { return None; }
-                match args.as_slice() {
-                    [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry), _] if frame == permanent => {
-                        Some((*entry, *kind, *rows, *code))
+            let root_enter = ir
+                .functions
+                .iter()
+                .find(|f| f.name == layout::ROOT_ENTER_HELPER)
+                .unwrap()
+                .index;
+            let (permanent, capacity) = body
+                .iter()
+                .find_map(|stmt| match stmt {
+                    S::Assign {
+                        index,
+                        expr: E::Call(id, _, args, _, _),
+                        ..
+                    } if *id == root_enter => {
+                        let E::Int(capacity) = args[1] else {
+                            panic!("nonconstant root capacity")
+                        };
+                        Some((index, capacity))
                     }
                     _ => None,
-                }
-            }).collect::<Vec<_>>();
+                })
+                .expect("permanent root frame");
+            let roots = body
+                .iter()
+                .filter_map(|stmt| {
+                    let S::Assign {
+                        expr: E::Call(id, _, args, _, _),
+                        ..
+                    } = stmt
+                    else {
+                        return None;
+                    };
+                    if *id != allocate {
+                        return None;
+                    }
+                    match args.as_slice() {
+                        [
+                            _,
+                            E::Int(kind),
+                            _,
+                            E::Int(rows),
+                            E::Int(code),
+                            _,
+                            _,
+                            E::Var(frame),
+                            E::Int(entry),
+                            _,
+                        ] if frame == permanent => Some((*entry, *kind, *rows, *code)),
+                        _ => None,
+                    }
+                })
+                .collect::<Vec<_>>();
             (capacity, roots)
         };
         let base = lower("Object;").expect("default realm");
@@ -7651,29 +7804,65 @@ mod budget_tests {
             host_api_catalog: Some(&catalog),
             imports: &[],
         };
-        let lower = |source| vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, source, &context);
+        let lower = |source| {
+            vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, source, &context)
+        };
         let allocations = |ir: &FrontendIr| {
             let bootstrap = ir.functions.iter().find(|f| f.name == BOOTSTRAP_NAME).unwrap().index;
             let allocate = ir.functions.iter().find(|f| f.name == ALLOC_NAME).unwrap().index;
             let body = &ir.function_impls[&bootstrap].body_stmts;
-            let root_enter = ir.functions.iter().find(|f| f.name == layout::ROOT_ENTER_HELPER).unwrap().index;
-            let (permanent, capacity) = body.iter().find_map(|stmt| match stmt {
-                S::Assign { index, expr: E::Call(id, _, args, _, _), .. } if *id == root_enter => {
-                    let E::Int(capacity) = args[1] else { panic!("nonconstant root capacity") };
-                    Some((index, capacity))
-                }
-                _ => None,
-            }).expect("permanent root frame");
-            let roots = body.iter().filter_map(|stmt| {
-                let S::Assign { expr: E::Call(id, _, args, _, _), .. } = stmt else { return None };
-                if *id != allocate { return None; }
-                match args.as_slice() {
-                    [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry), _] if frame == permanent => {
-                        Some((*entry, *kind, *rows, *code))
+            let root_enter = ir
+                .functions
+                .iter()
+                .find(|f| f.name == layout::ROOT_ENTER_HELPER)
+                .unwrap()
+                .index;
+            let (permanent, capacity) = body
+                .iter()
+                .find_map(|stmt| match stmt {
+                    S::Assign {
+                        index,
+                        expr: E::Call(id, _, args, _, _),
+                        ..
+                    } if *id == root_enter => {
+                        let E::Int(capacity) = args[1] else {
+                            panic!("nonconstant root capacity")
+                        };
+                        Some((index, capacity))
                     }
                     _ => None,
-                }
-            }).collect::<Vec<_>>();
+                })
+                .expect("permanent root frame");
+            let roots = body
+                .iter()
+                .filter_map(|stmt| {
+                    let S::Assign {
+                        expr: E::Call(id, _, args, _, _),
+                        ..
+                    } = stmt
+                    else {
+                        return None;
+                    };
+                    if *id != allocate {
+                        return None;
+                    }
+                    match args.as_slice() {
+                        [
+                            _,
+                            E::Int(kind),
+                            _,
+                            E::Int(rows),
+                            E::Int(code),
+                            _,
+                            _,
+                            E::Var(frame),
+                            E::Int(entry),
+                            _,
+                        ] if frame == permanent => Some((*entry, *kind, *rows, *code)),
+                        _ => None,
+                    }
+                })
+                .collect::<Vec<_>>();
             (capacity, roots)
         };
         let base = lower("Object;").expect("default realm");
@@ -7701,24 +7890,59 @@ mod budget_tests {
         let bootstrap = selected.functions.iter().find(|f| f.name == BOOTSTRAP_NAME).unwrap().index;
         let allocate = selected.functions.iter().find(|f| f.name == ALLOC_NAME).unwrap().index;
         let body = &selected.function_impls[&bootstrap].body_stmts;
-        let root_enter = selected.functions.iter().find(|f| f.name == layout::ROOT_ENTER_HELPER).unwrap().index;
-        let stage_frame = body.iter().filter_map(|stmt| match stmt {
-            S::Assign { index, expr: E::Call(id, _, args, _, _), .. } if *id == root_enter => {
-                let E::Int(8) = args[1] else { return None };
-                Some(*index)
-            }
-            _ => None,
-        }).next().expect("stage frame");
-        let stage = body.iter().filter_map(|stmt| {
-            let S::Assign { expr: E::Call(id, _, args, _, _), .. } = stmt else { return None };
-            if *id != allocate { return None; }
-            match args.as_slice() {
-                [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry), _] if *frame == stage_frame && *kind == 3 && *rows == 1 && *code == 0 => {
-                    Some((*entry, *kind, *rows, *code))
+        let root_enter = selected
+            .functions
+            .iter()
+            .find(|f| f.name == layout::ROOT_ENTER_HELPER)
+            .unwrap()
+            .index;
+        let stage_frame = body
+            .iter()
+            .filter_map(|stmt| match stmt {
+                S::Assign {
+                    index,
+                    expr: E::Call(id, _, args, _, _),
+                    ..
+                } if *id == root_enter => {
+                    let E::Int(8) = args[1] else { return None };
+                    Some(*index)
                 }
                 _ => None,
-            }
-        }).collect::<Vec<_>>();
+            })
+            .next()
+            .expect("stage frame");
+        let stage = body
+            .iter()
+            .filter_map(|stmt| {
+                let S::Assign {
+                    expr: E::Call(id, _, args, _, _),
+                    ..
+                } = stmt
+                else {
+                    return None;
+                };
+                if *id != allocate {
+                    return None;
+                }
+                match args.as_slice() {
+                    [
+                        _,
+                        E::Int(kind),
+                        _,
+                        E::Int(rows),
+                        E::Int(code),
+                        _,
+                        _,
+                        E::Var(frame),
+                        E::Int(entry),
+                        _,
+                    ] if *frame == stage_frame && *kind == 3 && *rows == 1 && *code == 0 => {
+                        Some((*entry, *kind, *rows, *code))
+                    }
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
         assert_eq!(stage, vec![(RANGE_ERROR_STAGE_ENTRY, 3, 1, 0)]);
         eprintln!(
             "RANGE_ERROR_BUDGET function_node={RANGE_ERROR_FUNCTION_CELLS} property_rows=14 proto_node={RANGE_ERROR_PROTO_CELLS} property_rows=7 name_string={RANGE_ERROR_NAME_CELLS} roots=1 frame_cells={frame} saved_vs_dual_root=3 dir_delta={dir_delta} cells={base_cells}->{cells} delta={} nodes={base_nodes}->{nodes} delta={} roots={base_capacity}->{capacity} code={RANGE_ERROR_CODE} micro_divergence=prototype_holds_name_inherits_message_accessor",
@@ -8280,9 +8504,18 @@ mod function_name_budget_tests {
                         return None;
                     }
                     match args.as_slice() {
-                        [_, E::Int(kind), _, E::Int(rows), E::Int(code), _, _, E::Var(frame), E::Int(entry), _] => {
-                            Some((*kind, *rows, *code, *entry, *frame))
-                        }
+                        [
+                            _,
+                            E::Int(kind),
+                            _,
+                            E::Int(rows),
+                            E::Int(code),
+                            _,
+                            _,
+                            E::Var(frame),
+                            E::Int(entry),
+                            _,
+                        ] => Some((*kind, *rows, *code, *entry, *frame)),
                         _ => None,
                     }
                 })
@@ -8340,9 +8573,8 @@ mod function_name_budget_tests {
         let charged = |probe_source: &'static str, base_source: &'static str| {
             let (probe_cells, probe_nodes) = measure(probe_source);
             let (base_cells, base_nodes) = measure(base_source);
-            let pages = |nodes: u64| {
-                (nodes - 1) / layout::PAGE_ROWS as u64 * layout::DIR_PAGE_CELLS as u64
-            };
+            let pages =
+                |nodes: u64| (nodes - 1) / layout::PAGE_ROWS as u64 * layout::DIR_PAGE_CELLS as u64;
             (probe_cells - base_cells) - (pages(probe_nodes) - pages(base_nodes))
         };
         let mut deltas = Vec::new();
