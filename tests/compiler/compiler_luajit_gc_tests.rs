@@ -1596,25 +1596,25 @@ return 41
     }
 
     #[test]
-    fn object_key_write_is_visible_and_local_alias_stops_in_the_planner() {
+    fn object_key_write_is_visible_through_the_original_and_its_alias() {
         let mut vm = run_program(compile_file(&fixture("strict-object-key/original.lua")));
         assert_eq!(vm.stack(), &[Value::string("original-value")]);
-        let stats = stats(&mut vm);
-        assert!(stats.live_nodes >= 2, "owner and key must be heap nodes: {stats:?}");
+        let original_stats = stats(&mut vm);
+        assert!(original_stats.live_nodes >= 2, "owner and key must be heap nodes: {original_stats:?}");
         let tables = live(&mut vm);
         assert!(tables.len() >= 2);
         assert!(tables.iter().all(|table| table.domain() == tables[0].domain()));
 
-        let alias = std::fs::read_to_string(fixture("strict-object-key/alias-original.lua")).unwrap();
-        let error = compile_source(&alias).expect_err("local alias initializer");
+        let mut alias = run_program(compile_file(&fixture("strict-object-key/alias-original.lua")));
+        assert_eq!(alias.stack(), &[Value::string("original-value")]);
+        let alias_stats = stats(&mut alias);
         assert!(
-            error.contains("local initializer aliases another local"),
-            "alias syntax must fail in the planner before the carrier: {error}"
+            alias_stats.live_nodes >= 2,
+            "owner and aliased key must be heap nodes: {alias_stats:?}"
         );
-        assert!(
-            error.contains("Plan refusal"),
-            "alias failure layer is the planner, not the heap: {error}"
-        );
+        let alias_tables = live(&mut alias);
+        assert!(alias_tables.len() >= 2);
+        assert!(alias_tables.iter().all(|table| table.domain() == alias_tables[0].domain()));
     }
 
     #[test]

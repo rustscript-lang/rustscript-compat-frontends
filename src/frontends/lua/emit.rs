@@ -274,6 +274,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ReturnZeroAndString(plan)) => emitter.emit_return_zero_and_string(plan),
         Some(CallablePlan::ReturnListIndex(plan)) => emitter.emit_return_list_index(plan),
         Some(CallablePlan::ReturnAliasWrite(plan)) => emitter.emit_return_alias_write(plan),
+        Some(CallablePlan::ObjectKeyAlias(plan)) => emitter.emit_object_key_alias(plan),
         Some(CallablePlan::ReturnParallelIndexSwap(plan)) => {
             emitter.emit_return_parallel_index_swap(plan)
         }
@@ -6998,6 +6999,126 @@ impl<'a> Emitter<'a> {
         let expr = self.call_expr(&finish, vec![value], None)?;
         self.stmts.push(Stmt::Expr { expr, line });
         self.instructions = 5;
+        self.finish()
+    }
+
+    fn emit_object_key_alias(
+        mut self,
+        witness: &super::plan::object_key_alias::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let owner = self
+            .builder
+            .alloc_local_named("$object.owner")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let original = self
+            .builder
+            .alloc_local_named("$object.original")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let other = self
+            .builder
+            .alloc_local_named("$object.other")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let absent = self
+            .builder
+            .alloc_local_named("$object.absent")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let alias = self
+            .builder
+            .alloc_local_named("$object.alias")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let owner_alloc = self.plan.call(0).cloned().ok_or(EmitError::TargetShapeMismatch(
+            "object-key alias is missing the owner table",
+        ))?;
+        let made = self.call_expr(&owner_alloc, Vec::new(), None)?;
+        self.stmts.push(Stmt::Let {
+            index: owner,
+            declared_schema: None,
+            expr: made,
+            line,
+        });
+        let original_alloc = self.plan.call(1).cloned().ok_or(EmitError::TargetShapeMismatch(
+            "object-key alias is missing the original table",
+        ))?;
+        let made = self.call_expr(&original_alloc, Vec::new(), None)?;
+        self.stmts.push(Stmt::Let {
+            index: original,
+            declared_schema: None,
+            expr: made,
+            line,
+        });
+        let other_alloc = self.plan.call(2).cloned().ok_or(EmitError::TargetShapeMismatch(
+            "object-key alias is missing the other table",
+        ))?;
+        let made = self.call_expr(&other_alloc, Vec::new(), None)?;
+        self.stmts.push(Stmt::Let {
+            index: other,
+            declared_schema: None,
+            expr: made,
+            line,
+        });
+        let absent_alloc = self.plan.call(3).cloned().ok_or(EmitError::TargetShapeMismatch(
+            "object-key alias is missing the absent table",
+        ))?;
+        let made = self.call_expr(&absent_alloc, Vec::new(), None)?;
+        self.stmts.push(Stmt::Let {
+            index: absent,
+            declared_schema: None,
+            expr: made,
+            line,
+        });
+        self.stmts.push(Stmt::Let {
+            index: alias,
+            declared_schema: None,
+            expr: Expr::Var(original),
+            line,
+        });
+        let alias_write = self.plan.call(4).cloned().ok_or(EmitError::TargetShapeMismatch(
+            "object-key alias is missing the alias write",
+        ))?;
+        let written = self.call_expr(
+            &alias_write,
+            vec![
+                Expr::Var(owner),
+                Expr::Var(alias),
+                Expr::String(witness.written.clone()),
+            ],
+            None,
+        )?;
+        self.stmts.push(Stmt::Assign {
+            kind: AssignmentKind::Set,
+            index: owner,
+            expr: written,
+            line,
+        });
+        let other_write = self.plan.call(5).cloned().ok_or(EmitError::TargetShapeMismatch(
+            "object-key alias is missing the other write",
+        ))?;
+        let written = self.call_expr(
+            &other_write,
+            vec![
+                Expr::Var(owner),
+                Expr::Var(other),
+                Expr::String(witness.other_value.clone()),
+            ],
+            None,
+        )?;
+        self.stmts.push(Stmt::Assign {
+            kind: AssignmentKind::Set,
+            index: owner,
+            expr: written,
+            line,
+        });
+        let read = self.plan.call(6).cloned().ok_or(EmitError::TargetShapeMismatch(
+            "object-key alias is missing the original read",
+        ))?;
+        let value = self.call_expr(&read, vec![Expr::Var(owner), Expr::Var(original)], None)?;
+        let finish = self.plan.call(7).cloned().ok_or(EmitError::TargetShapeMismatch(
+            "object-key alias is missing the scalar return",
+        ))?;
+        let expr = self.call_expr(&finish, vec![value], None)?;
+        self.stmts.push(Stmt::Expr { expr, line });
+        self.instructions = 8;
         self.finish()
     }
 
