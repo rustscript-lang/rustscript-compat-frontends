@@ -1963,6 +1963,8 @@ mod tests {
             number_to_string_used: std::cell::Cell::new(false),
             number_to_fixed_used: std::cell::Cell::new(false),
             error_stack_used: std::cell::Cell::new(false),
+            number_to_exponential_used: std::cell::Cell::new(false),
+            number_to_precision_used: std::cell::Cell::new(false),
             function_name_used: std::cell::Cell::new(false),
             function_to_string_used: std::cell::Cell::new(false),
             function_prototype_used: std::cell::Cell::new(false),

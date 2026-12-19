@@ -10048,6 +10048,8 @@ fn append_function_call(
     let heap = lower.heap_ref(span)?.helpers;
     let intrinsic = lower.intrinsics.expect("intrinsics");
     let number_to_fixed_used = lower.number_to_fixed_used.get();
+    let number_to_exponential_used = lower.number_to_exponential_used.get();
+    let number_to_precision_used = lower.number_to_precision_used.get();
     let mut e = Emit::new(lower, span, c)?;
     let l = e.line;
     let sp = e.lower.ir_span(span);
@@ -10072,6 +10074,16 @@ fn append_function_call(
     let typed_method = e.boolean()?;
     let fixed_method = if number_to_fixed_used {
         eq(var(target), int(super::intrinsics::NUMBER_TO_FIXED_CODE))
+    } else {
+        E::Bool(false)
+    };
+    let exponential_method = if number_to_exponential_used {
+        eq(var(target), int(super::intrinsics::NUMBER_TO_EXPONENTIAL_CODE))
+    } else {
+        E::Bool(false)
+    };
+    let precision_method = if number_to_precision_used {
+        eq(var(target), int(super::intrinsics::NUMBER_TO_PRECISION_CODE))
     } else {
         E::Bool(false)
     };
@@ -10106,16 +10118,23 @@ fn append_function_call(
     // argument after thisArg is appended in order. A bound product forwards
     // it in exactly the same way; its own stored arguments are prepended by
     // the bind adapter one dispatch level down. Public RegExp test/exec also
-    // receive their single pattern actual through this path. Number's fixed
-    // formatter also forwards its one digits argument; it ignores any tail.
-    // The gate keys on the target's code cell so unrelated intrinsics keep
-    // their existing receiver-only call shape.
+    // receive their single pattern actual through this path. Number's
+    // fixed, exponential and significant-digit formatters forward
+    // their optional digits argument and ignore any tail. The gate keys on the
+    // target's code cell so unrelated intrinsics keep their existing
+    // receiver-only call shape.
     prefix.push(branch(
         or(
             var(source),
             or(
                 eq(var(target), int(super::intrinsics::FUNCTION_BIND_CODE)),
-                or(var(forwards_regexp), fixed_method.clone()),
+                or(
+                    var(forwards_regexp),
+                    or(
+                        fixed_method.clone(),
+                        or(exponential_method.clone(), precision_method.clone()),
+                    ),
+                ),
             ),
         ),
         vec![
@@ -10368,7 +10387,13 @@ fn append_function_call(
     }
     let accepts_args = or(
         eq(var(count), int(1)),
-        or(var(forward_own_key), fixed_method.clone()),
+        or(
+            var(forward_own_key),
+            or(
+                fixed_method.clone(),
+                or(exponential_method.clone(), precision_method.clone()),
+            ),
+        ),
     );
     let can_invoke = if e.lower.typed_array_used() {
         // `Error.prototype.toString` is a zero-arity method: upstream ignores
@@ -10545,6 +10570,8 @@ fn append_function_apply(
     let intrinsic = lower.intrinsics.expect("intrinsics");
     let number_to_fixed_used = lower.number_to_fixed_used.get();
     let gc_used = super::super::global_binding::gc_requested(&lower.globals);
+    let number_to_exponential_used = lower.number_to_exponential_used.get();
+    let number_to_precision_used = lower.number_to_precision_used.get();
     let mut e = Emit::new(lower, span, c)?;
     let l = e.line;
     let sp = e.lower.ir_span(span);
@@ -10560,6 +10587,8 @@ fn append_function_apply(
     let forwards_regexp = e.boolean()?;
     let forwards_own_key = e.boolean()?;
     let forwards_fixed = e.boolean()?;
+    let forwards_exponential = e.boolean()?;
+    let forwards_precision = e.boolean()?;
     let dense = e.boolean()?;
     let cursor = e.integer()?;
     let count = e.integer()?;
@@ -10727,7 +10756,13 @@ fn append_function_apply(
                 ),
                 and(
                     not(var(forwards_regexp)),
-                    and(not(var(forwards_own_key)), not(var(forwards_fixed))),
+                    and(
+                        not(var(forwards_own_key)),
+                        and(
+                            not(var(forwards_fixed)),
+                            and(not(var(forwards_exponential)), not(var(forwards_precision))),
+                        ),
+                    ),
                 ),
             ),
             and(
@@ -10797,7 +10832,13 @@ fn append_function_apply(
                         var(forwards_regexp),
                     ),
                 ),
-                or(var(forwards_own_key), var(forwards_fixed)),
+                or(
+                    var(forwards_own_key),
+                    or(
+                        var(forwards_fixed),
+                        or(var(forwards_exponential), var(forwards_precision)),
+                    ),
+                ),
             ),
             and(lt(int(1), var(count)), var(dense)),
         ),
@@ -10931,6 +10972,24 @@ fn append_function_apply(
                     E::Bool(false)
                 },
             ),
+            l,
+        ),
+        assign(
+            forwards_exponential,
+            if number_to_exponential_used {
+                eq(var(target), int(super::intrinsics::NUMBER_TO_EXPONENTIAL_CODE))
+            } else {
+                E::Bool(false)
+            },
+            l,
+        ),
+        assign(
+            forwards_precision,
+            if number_to_precision_used {
+                eq(var(target), int(super::intrinsics::NUMBER_TO_PRECISION_CODE))
+            } else {
+                E::Bool(false)
+            },
             l,
         ),
         branch(

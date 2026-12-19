@@ -6678,19 +6678,15 @@ fn number_namespace_excluded_calls() {
     // `new Number(1)` is not a compile refusal: this slice throws the realm
     // TypeError at run time, and only the catchable `name` is part of it.
     guest_flag(r#"var c=false;try{new Number(1);}catch(e){c=e.name==="TypeError";}c;"#);
-    // The carrier is the ES5.1 15.7.1 `Number(value)` function: the direct
-    // call and an alias both convert. `Number.prototype` is the private Number
-    // prototype, whose `constructor` row names the same carrier. `toString`
-    // and the newly admitted gated `toFixed` are available; the other two
-    // formatters remain outside this subset.
-    guest_flag(r#"
-        var n=Number;
+    // The private Number prototype exposes each gated format method only
+    // when that method is selected by the source.
+    guest_flag(r#"var n=Number;
         var x=n.EPSILON;
         Number(1)===1 && n("12")===12
             && typeof n.parseInt==='function' && typeof n.parseFloat==='function'
             && typeof n.prototype==='object' && n.prototype.constructor===n
-            && x.toExponential===undefined && typeof x.toFixed==='function'
-            && x.toPrecision===undefined && typeof x.toString==='function';
+            && typeof x.toExponential==='function' && typeof x.toFixed==='function'
+            && typeof x.toPrecision==='function' && typeof x.toString==='function';
     "#);
 }
 
