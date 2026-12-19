@@ -278,6 +278,9 @@ mod compiler_lua_exec_values_tests;
 #[path = "compiler/compiler_lua_missing_key_read_tests.rs"]
 mod compiler_lua_missing_key_read_tests;
 
+#[path = "compiler/compiler_lua_return_local_index_tests.rs"]
+mod compiler_lua_return_local_index_tests;
+
 #[path = "compiler/compiler_lua_exec_calls_tests.rs"]
 mod compiler_lua_exec_calls_tests;
 

@@ -287,6 +287,7 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
             emitter.emit_parallel_index_saved_index(plan)
         }
         Some(CallablePlan::MissingKeyRead(plan)) => emitter.emit_missing_key_read(plan),
+        Some(CallablePlan::ReturnLocalIndex(plan)) => emitter.emit_return_local_index(plan),
         Some(CallablePlan::ExecCalls(plan)) => emitter.emit_exec_calls(plan),
         Some(CallablePlan::ProtectedCall(plan)) => emitter.emit_protected_call(plan),
         Some(CallablePlan::ShortCircuit(plan)) => emitter.emit_short_circuit(plan),
@@ -7005,6 +7006,68 @@ impl<'a> Emitter<'a> {
         let expr = self.call_expr(&finish, vec![Expr::Var(result)], None)?;
         self.stmts.push(Stmt::Expr { expr, line });
         self.instructions = 3;
+        self.finish()
+    }
+
+    fn emit_return_local_index(
+        mut self,
+        witness: &super::plan::return_local_index::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let slot = self
+            .builder
+            .alloc_local_named("$return.index")
+            .map_err(|error| EmitError::Builder(error.message))?;
+        let alloc = self.plan.call(0).cloned().ok_or(EmitError::TargetShapeMismatch(
+            "return local index is missing the table allocation",
+        ))?;
+        let table = self.call_expr(&alloc, Vec::new(), None)?;
+        self.stmts.push(Stmt::Let {
+            index: slot,
+            declared_schema: None,
+            expr: table,
+            line,
+        });
+        self.instructions = self.instructions.saturating_add(1);
+        for (offset, (key, value)) in witness.edge_values().iter().enumerate() {
+            let id = u32::try_from(offset).unwrap_or(u32::MAX).saturating_add(1);
+            let edge = self.plan.call(id).cloned().ok_or(EmitError::TargetShapeMismatch(
+                "return local index is missing an edge write",
+            ))?;
+            let expr = self.call_expr(
+                &edge,
+                vec![Expr::Var(slot), Expr::Float(*key), Expr::Float(*value)],
+                None,
+            )?;
+            self.stmts.push(Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: slot,
+                expr,
+                line,
+            });
+            self.instructions = self.instructions.saturating_add(1);
+        }
+        let read_id = u32::try_from(witness.edge_values().len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        let read = self.plan.call(read_id).cloned().ok_or(EmitError::TargetShapeMismatch(
+            "return local index is missing the numeric read",
+        ))?;
+        let value = self.call_expr(
+            &read,
+            vec![Expr::Var(slot), Expr::Float(witness.read_key())],
+            None,
+        )?;
+        let finish = self
+            .plan
+            .call(read_id.saturating_add(1))
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "return local index is missing the scalar return",
+            ))?;
+        let expr = self.call_expr(&finish, vec![value], None)?;
+        self.stmts.push(Stmt::Expr { expr, line });
+        self.instructions = self.instructions.saturating_add(1);
         self.finish()
     }
 
