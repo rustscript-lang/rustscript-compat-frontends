@@ -19,6 +19,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use ast::Stmt;
+use vm::SourcePlugin;
 
 const ORACLE_SHA: &str = "96f7b297326e9fd454b7186c6858b2773f94a0dc";
 const ORACLE_VERSION_BASELINE: &str = "LuaJIT 2.1.1795119671";
@@ -2052,4 +2053,687 @@ fn numeric_for_scalar_control_executes_like_locked_luajit() {
         "oracle: status={:?} stdout={:?} stderr={:?}",
         output.status, output.stdout, output.stderr
     );
+}
+
+/// Line-number limits are one category. The matrix varies the directive
+/// constant, the whitespace before it, and the newline spelling that crosses
+/// `LJ_MAX_LINE`. It does not pin one source sample.
+const LINE_DRIVER: &str = "\
+local src = io.read('*a')\n\
+local fn, err = load(src, '@probe', 't')\n\
+if fn then\n\
+  io.write('ACCEPT\\n')\n\
+else\n\
+  io.write('REJECT\\t')\n\
+  io.write(err or '')\n\
+  io.write('\\n')\n\
+end\n\
+";
+
+struct Bound {
+    name: String,
+    source: Vec<u8>,
+    accept: bool,
+    message: Option<&'static str>,
+    line: Option<u32>,
+    span: Option<(u32, u32)>,
+    chunk_name: Option<Vec<u8>>,
+    check_name: bool,
+    string_bytes: Option<Vec<u8>>,
+    return_lines: Option<Vec<u32>>,
+    eof_line: Option<u32>,
+    has_bom: Option<bool>,
+}
+
+fn bound(name: impl Into<String>, source: Vec<u8>) -> Bound {
+    Bound {
+        name: name.into(),
+        source,
+        accept: true,
+        message: None,
+        line: None,
+        span: None,
+        chunk_name: None,
+        check_name: false,
+        string_bytes: None,
+        return_lines: None,
+        eof_line: None,
+        has_bom: None,
+    }
+}
+
+fn reject(
+    name: impl Into<String>,
+    source: Vec<u8>,
+    message: &'static str,
+    line: u32,
+    span: (u32, u32),
+) -> Bound {
+    let mut row = bound(name, source);
+    row.accept = false;
+    row.message = Some(message);
+    row.line = Some(line);
+    row.span = Some(span);
+    row
+}
+
+fn qmark(source: &[u8]) -> (u32, u32) {
+    let at = source
+        .iter()
+        .rposition(|byte| *byte == b'?')
+        .expect("error token");
+    (at as u32, at as u32 + 1)
+}
+
+fn oracle_report(path: &str, source: &[u8]) -> (bool, String) {
+    let output = spawn_oracle(path, &["-e", LINE_DRIVER], Some(source));
+    require_success(path, &output, "line protocol");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    (text.starts_with("ACCEPT\n"), text)
+}
+
+fn oracle_error_line(text: &str) -> Option<u32> {
+    let rest = text.split_once('\t')?.1;
+    let mut parts = rest.rsplitn(3, ':');
+    let _message = parts.next()?;
+    parts.next()?.trim().parse().ok()
+}
+
+fn push_bound(
+    failures: &mut Vec<String>,
+    oracle: Option<&str>,
+    row: &Bound,
+    wired: &mut u32,
+    refused: &mut u32,
+) {
+    let label = &row.name;
+    match lexer::lex_with_metadata(&row.source) {
+        Ok((lexed, chunk_name)) => {
+            if let Some(expected) = row.has_bom {
+                if lexed.has_bom != expected {
+                    failures.push(format!("{label}: has_bom {} != {expected}", lexed.has_bom));
+                }
+            }
+            if row.check_name && chunk_name != row.chunk_name {
+                failures.push(format!(
+                    "{label}: chunk_name {:?} != {:?}",
+                    chunk_name, row.chunk_name
+                ));
+            }
+            if let Some(bytes) = &row.string_bytes {
+                match lexed
+                    .tokens
+                    .iter()
+                    .find(|token| token.kind == lexer::Tok::String)
+                {
+                    Some(token) if &token.text == bytes => {}
+                    Some(token) => {
+                        failures.push(format!("{label}: string {:?} != {bytes:?}", token.text))
+                    }
+                    None => failures.push(format!("{label}: missing string token")),
+                }
+            }
+            if let Some(lines) = &row.return_lines {
+                let found: Vec<u32> = lexed
+                    .tokens
+                    .iter()
+                    .filter(|token| token.kind == lexer::Tok::Return)
+                    .map(|token| token.line)
+                    .collect();
+                if found != *lines {
+                    failures.push(format!("{label}: return lines {found:?} != {lines:?}"));
+                }
+            }
+            if let Some(line) = row.eof_line {
+                match lexed.tokens.last() {
+                    Some(token) if token.kind == lexer::Tok::Eof && token.line == line => {}
+                    Some(token) => failures.push(format!(
+                        "{label}: eof {:?} line {} != {line}",
+                        token.kind, token.line
+                    )),
+                    None => failures.push(format!("{label}: missing eof")),
+                }
+            }
+        }
+        Err(err) => {
+            if row.accept || row.check_name || row.string_bytes.is_some() {
+                failures.push(format!(
+                    "{label}: lex failed: {} line {} span {}..{}",
+                    err.message, err.line, err.span.start, err.span.end
+                ));
+            }
+        }
+    }
+    match parser::parse_chunk(&row.source) {
+        Ok(chunk) => {
+            if row.accept {
+                let resolution = resolve::resolve(&chunk);
+                if !resolution.errors.is_empty() || !resolution.limits.is_empty() {
+                    failures.push(format!("{label}: resolve did not bind"));
+                }
+            } else {
+                failures.push(format!("{label}: parse accepted"));
+            }
+        }
+        Err(err) => {
+            if row.accept {
+                failures.push(format!(
+                    "{label}: parse rejected {} line {} span {}..{}",
+                    err.message, err.line, err.span.start, err.span.end
+                ));
+            } else {
+                if row.message.is_some_and(|message| err.message != message) {
+                    failures.push(format!(
+                        "{label}: message {:?} != {:?}",
+                        err.message, row.message
+                    ));
+                }
+                if row.line.is_some_and(|line| err.line != line) {
+                    failures.push(format!("{label}: line {} != {:?}", err.line, row.line));
+                }
+                if let Some((start, end)) = row.span {
+                    if err.span.start != start || err.span.end != end {
+                        failures.push(format!(
+                            "{label}: span {}..{} != {start}..{end}",
+                            err.span.start, err.span.end
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(path) = oracle {
+        let (accept, text) = oracle_report(path, &row.source);
+        if accept != row.accept {
+            failures.push(format!(
+                "{label}: oracle {} != local {}",
+                if accept { "ACCEPT" } else { "REJECT" },
+                if row.accept { "ACCEPT" } else { "REJECT" }
+            ));
+        }
+        if !accept {
+            if let Some(line) = row.line {
+                if oracle_error_line(&text) != Some(line) {
+                    failures.push(format!("{label}: oracle line text {text:?} != {line}"));
+                }
+            }
+            if let Some(message) = row.message {
+                if message != "expected expression" && !text.contains(message) {
+                    failures.push(format!("{label}: oracle text {text:?} missing {message}"));
+                }
+            }
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(&row.source) {
+        let produced = pd_vm_compat_frontends::LuaPlugin.parse_source(text);
+        if row.accept {
+            if produced.is_ok() {
+                *wired += 1;
+            } else {
+                *refused += 1;
+            }
+        } else if produced.is_ok() {
+            failures.push(format!(
+                "{label}: production parse accepted a rejected sample"
+            ));
+        }
+    }
+}
+
+fn channels() -> [(&'static str, &'static [u8]); 4] {
+    [
+        ("lf", &[b'\n'][..]),
+        ("cr", &[b'\r'][..]),
+        ("crlf", &[b'\r', b'\n'][..]),
+        ("lfcr", &[b'\n', b'\r'][..]),
+    ]
+}
+
+#[test]
+fn line_number_limit_matrix_matches_oracle() {
+    const LJ_MAX_LINE: u32 = 0x7fff_ff00;
+    const DIGIT_LIMIT: u32 = (LJ_MAX_LINE - 9) / 10;
+    let last = (DIGIT_LIMIT - 1) * 10 + 9;
+    let oracle = configured_oracle();
+    if let Some(path) = &oracle {
+        assert_oracle_baseline(path);
+    }
+    let require_chunk = parser::parse_chunk(b"require \"x\"\n").expect("require stays parseable");
+    assert!(
+        matches!(require_chunk.body.stmts.as_slice(), [Stmt::Call { .. }]),
+        "require must remain a call"
+    );
+
+    let mut rows = Vec::new();
+    for number in [DIGIT_LIMIT, last, DIGIT_LIMIT * 10, DIGIT_LIMIT * 10 + 240] {
+        let accept = number == DIGIT_LIMIT || number == last;
+        for space in ["", " ", "\t", "  "] {
+            let prefix = format!("#{space}{number}");
+            let source = format!("{prefix}\nreturn 1").into_bytes();
+            if accept {
+                let mut row = bound(format!("directive/{number}/ws={space:?}"), source);
+                row.check_name = true;
+                rows.push(row);
+            } else {
+                rows.push(reject(
+                    format!("directive/{number}/ws={space:?}"),
+                    source,
+                    "malformed line number directive",
+                    1,
+                    (0, (prefix.len() - 1) as u32),
+                ));
+            }
+        }
+        let prefix = format!("#{number}");
+        let mut source = format!("{prefix}\nreturn 1").into_bytes();
+        source.splice(0..0, [0xef, 0xbb, 0xbf]);
+        if accept {
+            let mut row = bound(format!("directive/{number}/bom"), source);
+            row.has_bom = Some(true);
+            row.check_name = true;
+            rows.push(row);
+        } else {
+            let mut row = reject(
+                format!("directive/{number}/bom"),
+                source,
+                "malformed line number directive",
+                1,
+                (3, (3 + prefix.len() - 1) as u32),
+            );
+            row.has_bom = Some(true);
+            rows.push(row);
+        }
+    }
+    let overflow_at = LJ_MAX_LINE - last;
+    for (kind, nl) in channels() {
+        for extra in [overflow_at - 1, overflow_at] {
+            let mut source = format!("# {last}").into_bytes();
+            source.extend_from_slice(nl);
+            for _ in 0..extra {
+                source.extend_from_slice(nl);
+            }
+            source.extend_from_slice(b"return 1");
+            let name = format!("newline/{kind}/{extra}");
+            if extra < overflow_at {
+                rows.push(bound(name, source));
+            } else {
+                let start = (format!("# {last}").len() + nl.len() * extra as usize) as u32;
+                rows.push(reject(
+                    name,
+                    source,
+                    "chunk has too many lines",
+                    LJ_MAX_LINE,
+                    (start, start + nl.len() as u32),
+                ));
+            }
+        }
+    }
+
+    let reset_now = format!("#{last}\n# 1\n?").into_bytes();
+    rows.push(reject(
+        "reset/immediate",
+        reset_now.clone(),
+        "expected expression",
+        1,
+        qmark(&reset_now),
+    ));
+    let mut near = format!("#{last}\n").into_bytes();
+    near.extend(std::iter::repeat(b'\n').take(11));
+    near.extend(b"# 1\n?");
+    rows.push(reject(
+        "reset/max-minus-2",
+        near.clone(),
+        "expected expression",
+        1,
+        qmark(&near),
+    ));
+    let mut over = format!("#{last}\n").into_bytes();
+    over.extend(std::iter::repeat(b'\n').take(12));
+    let over_hash = over.len();
+    over.extend(b"# 1\n?");
+    let over_nl = over_hash + 3;
+    rows.push(reject(
+        "reset/max-minus-1",
+        over,
+        "chunk has too many lines",
+        LJ_MAX_LINE,
+        (over_nl as u32, over_nl as u32 + 1),
+    ));
+    let crlf = format!("#{last}\r\n# 1\r\n?").into_bytes();
+    rows.push(reject(
+        "reset/crlf",
+        crlf.clone(),
+        "expected expression",
+        1,
+        qmark(&crlf),
+    ));
+
+    let cont = b"# 10 \"foo\\\nbar\"\n?".to_vec();
+    let cont_end = cont.iter().rposition(|byte| *byte == b'"').unwrap() + 1;
+    rows.push(reject(
+        "cont/normal",
+        cont,
+        "malformed line number directive",
+        2,
+        (0, cont_end as u32),
+    ));
+    for (name, extra, too_many) in [
+        ("cont/max-minus-2", 11, false),
+        ("cont/max-minus-1", 12, true),
+    ] {
+        let mut source = format!("#{last}\n").into_bytes();
+        source.extend(std::iter::repeat(b'\n').take(extra));
+        let hash = source.len();
+        source.extend(b"# 2 \"a\\\nb\"\n?");
+        if too_many {
+            let nl = source.windows(2).position(|pair| pair == b"\\\n").unwrap() + 1;
+            rows.push(reject(
+                name,
+                source,
+                "chunk has too many lines",
+                LJ_MAX_LINE,
+                (nl as u32, nl as u32 + 1),
+            ));
+        } else {
+            let end = source.iter().rposition(|byte| *byte == b'"').unwrap() + 1;
+            rows.push(reject(
+                name,
+                source,
+                "malformed line number directive",
+                2147483391,
+                (hash as u32, end as u32),
+            ));
+        }
+    }
+    for (name, extra, too_many) in [("z/max-minus-2", 11, false), ("z/max-minus-1", 12, true)] {
+        let mut source = format!("#{last}\n").into_bytes();
+        source.extend(std::iter::repeat(b'\n').take(extra));
+        let hash = source.len();
+        source.extend(b"# 2 \"a\\z\n b\"\n?");
+        if too_many {
+            let nl = source.windows(2).position(|pair| pair == b"z\n").unwrap() + 1;
+            rows.push(reject(
+                name,
+                source,
+                "chunk has too many lines",
+                LJ_MAX_LINE,
+                (nl as u32, nl as u32 + 1),
+            ));
+        } else {
+            let end = source.iter().rposition(|byte| *byte == b'"').unwrap() + 1;
+            rows.push(reject(
+                name,
+                source,
+                "malformed line number directive",
+                2147483391,
+                (hash as u32, end as u32),
+            ));
+        }
+    }
+    let z_ok = b"# 3 \"a\\z  b\"\n?".to_vec();
+    let mut z_row = reject(
+        "z/spaces",
+        z_ok.clone(),
+        "expected expression",
+        3,
+        qmark(&z_ok),
+    );
+    z_row.check_name = true;
+    z_row.chunk_name = Some(b"@ab".to_vec());
+    rows.push(z_row);
+
+    let samples: [(&str, &[u8], &[u8], u32); 10] = [
+        ("name/empty", b"# 4 \"\"\n?", b"@", 4),
+        ("name/at", b"# 5 \"@x\"\n?", b"@x", 5),
+        ("name/eq", b"# 6 \"=x\"\n?", b"=x", 6),
+        ("name/plain", b"# 7 \"foo.lua\"\n?", b"@foo.lua", 7),
+        ("name/space", b"# 1 \" foo\"\n?", b" foo", 1),
+        (
+            "name/bom",
+            b"# 1 \"\xef\xbb\xbffoo\"\n?",
+            b"@\xef\xbb\xbffoo",
+            1,
+        ),
+        ("name/last", b"# 1 \"a\"\n# 2 \"b\"\n?", b"@b", 2),
+        ("name/kept", b"# 1 \"a\"\n# 2\n?", b"@a", 2),
+        ("header/two", b"# 10\n# 20\n?", b"", 20),
+        ("header/three", b"# 4\n# 5\n# 6\n?", b"", 6),
+    ];
+    for (name, source, chunk_name, line) in samples {
+        let mut row = reject(
+            name,
+            source.to_vec(),
+            "expected expression",
+            line,
+            qmark(source),
+        );
+        if name.starts_with("name/") {
+            row.check_name = true;
+            row.chunk_name = Some(chunk_name.to_vec());
+        }
+        rows.push(row);
+    }
+    let file_bom = b"\xef\xbb\xbf# 1 \" foo\"\nreturn 1".to_vec();
+    let mut file_bom_row = bound("name/file-bom-space", file_bom.clone());
+    file_bom_row.has_bom = Some(true);
+    file_bom_row.check_name = true;
+    file_bom_row.chunk_name = Some(b" foo".to_vec());
+    rows.push(file_bom_row);
+
+    let shebang = b"#!/bin/lua\n# 30\n?".to_vec();
+    rows.push(reject(
+        "shebang/direct",
+        shebang.clone(),
+        "expected expression",
+        2,
+        qmark_hash(&shebang),
+    ));
+    let shebang_blank = b"#!/bin/lua\n\n# 30\n?".to_vec();
+    rows.push(reject(
+        "shebang/blank",
+        shebang_blank.clone(),
+        "expected expression",
+        30,
+        qmark(&shebang_blank),
+    ));
+
+    for (kind, nl) in channels() {
+        let mut long = b"return [[".to_vec();
+        long.extend_from_slice(nl);
+        long.extend(b"foo");
+        long.extend_from_slice(nl);
+        long.extend(b"]]");
+        let mut row = bound(format!("long/{kind}"), long);
+        row.string_bytes = Some(b"foo\n".to_vec());
+        row.eof_line = Some(3);
+        rows.push(row);
+
+        let mut short = b"return \"a\\".to_vec();
+        short.extend_from_slice(nl);
+        short.extend(b"b\"");
+        let mut row = bound(format!("short-esc/{kind}"), short);
+        row.string_bytes = Some(b"a\nb".to_vec());
+        row.eof_line = Some(2);
+        rows.push(row);
+
+        let mut skipped = b"return \"a\\z".to_vec();
+        skipped.extend_from_slice(nl);
+        skipped.extend(b" b\"");
+        let mut row = bound(format!("z-skip/{kind}"), skipped);
+        row.string_bytes = Some(b"ab".to_vec());
+        rows.push(row);
+
+        let mut comment = b"-- c".to_vec();
+        comment.extend_from_slice(nl);
+        comment.extend(b"return 1");
+        let mut row = bound(format!("comment/{kind}"), comment);
+        row.return_lines = Some(vec![2]);
+        rows.push(row);
+    }
+    let mut body = bound("long/body", b"return [[x\ny]]".to_vec());
+    body.string_bytes = Some(b"x\ny".to_vec());
+    rows.push(body);
+    let mut ws = bound("ws/ordinary", b" \t return 1".to_vec());
+    ws.return_lines = Some(vec![1]);
+    rows.push(ws);
+    let mut raw = bound("string/raw-ff", b"return \"\xff\"".to_vec());
+    raw.string_bytes = Some(b"\xff".to_vec());
+    rows.push(raw);
+    let mut long_comment = bound("comment/long", b"--[[\n\n]]\nreturn 1".to_vec());
+    long_comment.return_lines = Some(vec![4]);
+    rows.push(long_comment);
+    rows.push(reject(
+        "long/unfinished-first-line",
+        b"return [[\n?".to_vec(),
+        "unfinished long string",
+        2,
+        (8, 11),
+    ));
+
+    let escaped_first = b"# 1 \"\\x20foo\"\n?".to_vec();
+    let mut escaped_row = reject(
+        "name/escaped-first",
+        escaped_first.clone(),
+        "expected expression",
+        1,
+        qmark(&escaped_first),
+    );
+    escaped_row.check_name = true;
+    escaped_row.chunk_name = Some(b"@ foo".to_vec());
+    rows.push(escaped_row);
+
+    let nul_name = b"# 1 \"a\\000b\"\n?".to_vec();
+    let mut nul_name_row = reject(
+        "name/embedded-nul",
+        nul_name.clone(),
+        "expected expression",
+        1,
+        qmark(&nul_name),
+    );
+    nul_name_row.check_name = true;
+    nul_name_row.chunk_name = Some(b"@a\x00b".to_vec());
+    rows.push(nul_name_row);
+    let mut nul_string = bound("string/embedded-nul", b"return \"a\\000b\"".to_vec());
+    nul_string.string_bytes = Some(b"a\x00b".to_vec());
+    rows.push(nul_string);
+
+    let mut shebang_multi = bound(
+        "shebang/blank-consecutive",
+        b"#!/bin/lua\n\n# 10 \"kept.lua\"\n# 20\nreturn 1".to_vec(),
+    );
+    shebang_multi.check_name = true;
+    shebang_multi.chunk_name = Some(b"@kept.lua".to_vec());
+    shebang_multi.return_lines = Some(vec![20]);
+    rows.push(shebang_multi);
+
+    for (kind, nl) in channels() {
+        if kind == "lf" {
+            continue;
+        }
+        let mut source = b"--[[".to_vec();
+        source.extend_from_slice(nl);
+        source.extend_from_slice(nl);
+        source.extend(b"]]\nreturn 1");
+        let mut row = bound(format!("comment/long-{kind}"), source);
+        row.return_lines = Some(vec![4]);
+        rows.push(row);
+    }
+
+    let mut failures = Vec::new();
+    let mut wired = 0u32;
+    let mut refused = 0u32;
+    for row in &rows {
+        push_bound(
+            &mut failures,
+            oracle.as_deref(),
+            row,
+            &mut wired,
+            &mut refused,
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "line/directive/newline boundaries:\n{}",
+        failures.join("\n")
+    );
+    eprintln!(
+        "line-directive rows={} oracle_compared={} production_wired={wired} production_refused={refused}",
+        rows.len(),
+        if oracle.is_some() { rows.len() } else { 0 }
+    );
+}
+
+fn qmark_hash(source: &[u8]) -> (u32, u32) {
+    let at = source
+        .windows(2)
+        .position(|pair| pair == b"\n#")
+        .expect("shebang hash")
+        + 1;
+    (at as u32, at as u32 + 1)
+}
+
+#[test]
+fn public_file_byte_boundary_is_separate_from_lexer_string_bytes() {
+    let raw = b"return \"\xff\"";
+    let lexed = lexer::lex(raw).expect("lexer keeps a raw 0xFF string byte");
+    assert_eq!(
+        lexed
+            .tokens
+            .iter()
+            .find(|token| token.kind == lexer::Tok::String)
+            .expect("string")
+            .text,
+        b"\xff"
+    );
+    let parsed = parser::parse_chunk(b"return \"\\xFF\"\n").expect("utf8 escape parses");
+    let resolution = resolve::resolve(&parsed);
+    assert!(resolution.errors.is_empty() && resolution.limits.is_empty());
+
+    let dir = std::env::temp_dir();
+    let raw_path = dir.join(format!("lua52-chj6-raw-{}.lua", std::process::id()));
+    let utf8_path = dir.join(format!("lua52-chj6-utf8-{}.lua", std::process::id()));
+    std::fs::write(&raw_path, raw).expect("write raw file");
+    std::fs::write(&utf8_path, "return \"\\xFF\"\n").expect("write utf8 file");
+    let raw_options = pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options");
+    match vm::compile_source_file_with_options(&raw_path, raw_options) {
+        Err(vm::SourcePathError::Io(err)) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+        Err(err) => panic!("raw 0xFF file must stop at the public read, got {err}"),
+        Ok(_) => panic!("raw 0xFF file must stop at the public read, compiled"),
+    }
+    let utf8_options =
+        pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options");
+    let utf8_read = vm::compile_source_file_with_options(&utf8_path, utf8_options);
+    if let Err(vm::SourcePathError::Io(err)) = &utf8_read {
+        assert_ne!(
+            err.kind(),
+            std::io::ErrorKind::InvalidData,
+            "UTF-8 \\\\xFF file must pass the public byte read"
+        );
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
+        .arg(&utf8_path)
+        .output()
+        .expect("spawn public cli");
+    let full_stdout = output.stdout.clone();
+    let stdout_text = String::from_utf8_lossy(&full_stdout);
+    let run_delivered = output.status.success() && stdout_text.contains("stack:");
+    if run_delivered {
+        assert_eq!(output.status.code(), Some(0), "wired run exit");
+        assert_eq!(
+            full_stdout.as_slice(),
+            b"vm halted\nstack: [Bytes([255])]\n",
+            "wired run full stdout must be exactly Bytes([255])"
+        );
+    }
+    eprintln!(
+        "public-file raw=InvalidData utf8_compile={} run_delivered={run_delivered} exit={:?} full_stdout={:?} stderr={:?}",
+        if utf8_read.is_ok() { "ok" } else { "refused" },
+        output.status.code(),
+        stdout_text,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_file(raw_path);
+    let _ = std::fs::remove_file(utf8_path);
 }

@@ -289,6 +289,7 @@ pub(crate) struct AnalyzedLuaUnit<'a> {
     resolution: Resolution,
     tokens: Vec<Token>,
     has_bom: bool,
+    chunk_name: Option<Vec<u8>>,
     physical: PhysicalMap,
     candidates: Vec<ImportCandidate>,
     import_by_binding: Vec<Option<ImportRole>>,
@@ -329,6 +330,12 @@ impl<'a> AnalyzedLuaUnit<'a> {
 
     pub(crate) fn has_bom(&self) -> bool {
         self.has_bom
+    }
+
+    /// Directive chunk name, if one was supplied. A leading space name and a
+    /// BOM-prefixed name are different byte strings.
+    pub(crate) fn chunk_name(&self) -> Option<&[u8]> {
+        self.chunk_name.as_deref()
     }
 
     pub(crate) fn physical(&self) -> &PhysicalMap {
@@ -587,8 +594,8 @@ fn analyze_core<'a>(
         );
     }
     let physical = PhysicalMap::new(source.as_bytes());
-    let lexed = match lexer::lex(source.as_bytes()) {
-        Ok(lexed) => lexed,
+    let (lexed, chunk_name) = match lexer::lex_with_metadata(source.as_bytes()) {
+        Ok(scanned) => scanned,
         Err(error) => {
             return (
                 Err(AnalysisError::new(
@@ -668,6 +675,7 @@ fn analyze_core<'a>(
     let mut unit = AnalyzedLuaUnit {
         source,
         has_bom: lexed.has_bom,
+        chunk_name,
         tokens: lexed.tokens,
         chunk,
         import_by_binding: vec![None; resolution.bindings.len()],
